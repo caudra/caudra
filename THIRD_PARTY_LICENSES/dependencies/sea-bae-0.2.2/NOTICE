@@ -1,0 +1,8 @@
+sea-bae 0.2.2
+https://github.com/SeaQL/sea-bae (revision 69863a9b02bbc2eed3d04fe20a5845a147e3a749)
+Authors (Cargo.toml): David Pedersen <david.pdrsn@gmail.com>
+License (Cargo.toml): MIT
+
+Neither the published crate nor the repository at that revision contains a
+license text. The MIT License terms that apply are in
+THIRD_PARTY_LICENSES/dependencies/siphasher-1.0.3/LICENSE-MIT.txt.

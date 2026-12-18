@@ -2631,6 +2631,7 @@ async fn refresh_fleet(
     let caller = Caller {
         principal: Some(principal),
         same_origin: true,
+        session: None,
     };
     tokio::spawn(async move {
         ask_each(lessees, |node| {

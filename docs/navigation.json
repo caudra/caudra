@@ -65,6 +65,7 @@
         "serve/media-api",
         "serve/workbench-api",
         "serve/node-api",
+        "computers",
         "connect",
         "connect/security",
         "connect/self-host",

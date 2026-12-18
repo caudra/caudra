@@ -17,6 +17,7 @@ pub mod profile_policy;
 pub mod registry;
 pub mod report;
 pub mod schema;
+pub mod shell_result;
 
 pub use crate::agent::tool_dispatch::ResponseObservations;
 pub use caudra_config::{

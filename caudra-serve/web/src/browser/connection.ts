@@ -1,5 +1,5 @@
 import { errorMessage } from "@/lib/error-message"
-import type { Viewer, ViewerEvents } from "./client"
+import type { Viewer, ViewerListeners } from "./client"
 import type { ClientMessage } from "@/browser/schema"
 import { INVALID_MESSAGE_CLOSE, NEWER_PROTOCOL_CLOSE } from "@/transport/socket"
 
@@ -21,17 +21,20 @@ export function retryDelay(attempt: number) {
   return Math.min(MAX_RETRY_MS, INITIAL_RETRY_MS * 2 ** Math.min(attempt, 10))
 }
 
-export function connectViewer(
-  connect: (events: ViewerEvents) => Promise<Viewer>,
-  events: Omit<ViewerEvents, "closed"> & {
+/** Keeps a viewer connected through `connect`, reconnecting with backoff. `noun` names what it
+ * views in the reasons it gives. */
+export function connectViewer<M extends { type: string }, F, R = never, C = ClientMessage>(
+  connect: (events: ViewerListeners<M, F, R>) => Promise<Viewer<C>>,
+  events: Omit<ViewerListeners<M, F, R>, "closed"> & {
     state: (state: ConnectionState, reason?: string) => void
   },
   clock: Clock = {
     set: (run, delay) => setTimeout(run, delay),
     clear: (timer) => clearTimeout(timer)
-  }
+  },
+  noun = "Browser"
 ) {
-  let viewer: Viewer | undefined
+  let viewer: Viewer<C> | undefined
   let stopped = false
   let generation = 0
   let attempt = 0
@@ -56,10 +59,10 @@ export function connectViewer(
       viewer?.close()
       viewer = undefined
       const fatal = FATAL_CLOSES.has(code)
-      events.state(fatal ? "failed" : "reconnecting", reason || refusal || "Browser connection interrupted")
+      events.state(fatal ? "failed" : "reconnecting", reason || refusal || `${noun} connection interrupted`)
       if (!fatal) timer = clock.set(start, retryDelay(attempt++))
     }
-    timer = clock.set(() => closed(1006, "Browser connection timed out"), CONNECT_TIMEOUT_MS)
+    timer = clock.set(() => closed(1006, `${noun} connection timed out`), CONNECT_TIMEOUT_MS)
     void connect({
       message: (message) => {
         if (stopped || current !== generation) return
@@ -70,7 +73,7 @@ export function connectViewer(
             attempt = 0
           }, STABLE_CONNECTION_MS)
           events.state("live")
-        } else if (message.type === "error" && !ready) refusal = message.message
+        } else if (message.type === "error" && !ready && "message" in message) refusal = String(message.message)
         events.message(message)
       },
       frame: (frame) => {
@@ -90,7 +93,7 @@ export function connectViewer(
   }
   start()
   return {
-    send(message: ClientMessage) {
+    send(message: C) {
       if (ready) viewer?.send(message)
     },
     close() {

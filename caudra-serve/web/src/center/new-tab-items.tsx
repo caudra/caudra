@@ -1,18 +1,22 @@
 import { useContext, type ReactNode } from "react"
-import { FilePlusIcon, GlobeIcon, MessageSquarePlusIcon, SquareTerminalIcon } from "lucide-react"
+import { FilePlusIcon, GlobeIcon, MessageSquarePlusIcon, MonitorIcon, PlusIcon, SquareTerminalIcon } from "lucide-react"
+import { toast } from "sonner"
 import { useShallow } from "zustand/react/shallow"
 
 import { sessionBrowserProject, useSessionBrowserProject } from "#web/browser/discovery"
 import type { GroupId, WorktreeRef } from "@/center/model"
 import { NEW_CHAT, newChatTab } from "#web/center/tab-menu"
 import { FileTypeIcon } from "#web/components/file-icon"
-import { nodeOf, type NodeId } from "@/lib/node"
+import { isRunning } from "@/computers/text"
+import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
 import { randomId } from "@/lib/random-id"
 import { useKept } from "@/lib/use-kept"
 import { newTerminalDirectory, newTerminalNode } from "#web/lib/session-directory"
 import { checkouts } from "@/projects/api"
 import { usePanel } from "#web/router"
-import { everyProject, machineLabel, newTerminalRefusal, StoreContext, useApp } from "@/store"
+import { everyProject, machineLabel, newTerminalRefusal, nodeComputers, StoreContext, useApp } from "@/store"
+import { useNewComputer, useOpenComputerTerminal } from "#web/computers/address"
+import { useWatchComputers } from "@/headless/use-computers"
 import { NEW_FILE_KINDS, NEW_FILE_TYPES, newFileName, type NewFileKind } from "@/workbench/new-file"
 
 export const NEW_FILE = "New file"
@@ -23,6 +27,12 @@ export const NEW_BROWSER_TAB = "New browser tab"
 export const NEW_TERMINAL_IN = "New terminal in…"
 export const NEW_BROWSER_TAB_IN = "New browser tab in…"
 export const ADDS_PROJECT = "Adds this directory as a project first."
+export const COMPUTERS_SECTION = "Computers"
+export const NEW_COMPUTER_ITEM = "New computer…"
+export const COMPUTER_TERMINAL = "Open computer terminal…"
+export const NO_RUNNING_COMPUTERS = "No computer is running."
+export const COMPUTER_DESKTOP = "Open computer…"
+export const NO_RUNNING_DESKTOPS = "No computer with a desktop is running."
 const TERMINAL = "Terminal"
 const BROWSER_TAB = "Browser tab"
 
@@ -39,7 +49,7 @@ export interface OpenPlace {
 /** What a New menu offers: a tab it opens at once, or `places` to pick from
  * first, each greyed out with the reason its machine refuses when `refuses`. */
 export interface NewTabItem {
-  id: "new-chat" | "new-file" | "new-terminal" | "new-browser-tab" | (typeof NEW_FILE_IDS)[NewFileKind]
+  id: "new-chat" | "new-file" | "new-terminal" | "new-browser-tab" | "new-computer" | "computer-desktop" | "computer-terminal" | (typeof NEW_FILE_IDS)[NewFileKind]
   label: string
   /** The shorter name Home's buttons show. */
   short: string
@@ -50,6 +60,8 @@ export interface NewTabItem {
   run?: () => void
   places?: OpenPlace[]
   refuses?: boolean
+  /** What shows in place of `places` while there are none, else that there are no projects. */
+  empty?: string
 }
 
 /** A run of New menu items, under `label` when it has one. */
@@ -189,7 +201,7 @@ export function useCreateCommands(group: GroupId, opened: () => void = () => und
 
 /** What the `+` menu and the New picker offer for pane `group`, in sections. `opened`
  * runs first whenever an item opens a tab. */
-export function useNewTabItems(group: GroupId, opened: () => void = () => undefined): NewTabSection[] {
+export function useNewTabItems(group: GroupId, opened: () => void = () => undefined, shown = true): NewTabSection[] {
   const online = useApp((state) => state.connection === "online")
   const store = useContext(StoreContext)!
   const openTab = useApp((state) => state.openCenterTab)
@@ -206,9 +218,75 @@ export function useNewTabItems(group: GroupId, opened: () => void = () => undefi
       openTab(newChatTab(store.getState()), { group, focus: true })
     },
   }
+  const computers = useComputerItems(group, opened, shown)
   return [
     { id: "session", items: [chat] },
     { id: "open", label: OPEN_SECTION, items: open },
+    ...(computers === null ? [] : [{ id: "computers", label: COMPUTERS_SECTION, items: computers }]),
     { id: "files", label: NEW_FILE, items: files },
+  ]
+}
+
+/** New computer, and the desktop of or a terminal in one of the server's running computers, once the server listed its computers,
+ * which it does only where it runs them. They are read while the menu `shown`. */
+function useComputerItems(group: GroupId, opened: () => void, shown: boolean): NewTabItem[] | null {
+  useWatchComputers(SELF_NODE, shown)
+  const listed = useApp((state) => nodeComputers(state, SELF_NODE).listing !== null)
+  const running = useApp(useKept((state) => (nodeComputers(state, SELF_NODE).listing ?? []).filter(isRunning).map((computer) => computer.name)))
+  const desktops = useApp(useKept((state) => (nodeComputers(state, SELF_NODE).listing ?? []).filter((computer) => isRunning(computer) && computer.capabilities.desktop).map((computer) => computer.name)))
+  const openTab = useApp((state) => state.openCenterTab)
+  const online = useApp((state) => state.connection === "online")
+  const newComputer = useNewComputer()
+  const openTerminal = useOpenComputerTerminal()
+  if (!listed) return null
+  return [
+    {
+      id: "new-computer",
+      label: NEW_COMPUTER_ITEM,
+      short: NEW_COMPUTER_ITEM,
+      icon: <PlusIcon />,
+      disabled: !online,
+      note: null,
+      run: () => {
+        opened()
+        newComputer()
+      },
+    },
+    {
+      id: "computer-desktop",
+      label: COMPUTER_DESKTOP,
+      short: COMPUTER_DESKTOP,
+      icon: <MonitorIcon />,
+      disabled: !online,
+      note: null,
+      empty: NO_RUNNING_DESKTOPS,
+      places: desktops.map((name) => ({
+        key: name,
+        label: name,
+        node: SELF_NODE,
+        open: () => {
+          opened()
+          openTab({ kind: "computer", node: SELF_NODE, name }, { group, focus: true })
+        },
+      })),
+    },
+    {
+      id: "computer-terminal",
+      label: COMPUTER_TERMINAL,
+      short: COMPUTER_TERMINAL,
+      icon: <SquareTerminalIcon />,
+      disabled: !online,
+      note: null,
+      empty: NO_RUNNING_COMPUTERS,
+      places: running.map((name) => ({
+        key: name,
+        label: name,
+        node: SELF_NODE,
+        open: () => {
+          opened()
+          void openTerminal(SELF_NODE, name, group).then((refusal) => refusal && toast.error(refusal))
+        },
+      })),
+    },
   ]
 }

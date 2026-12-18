@@ -20,13 +20,13 @@ use caudra_config::shell_env::ShellEnvConfig;
 use caudra_config::steering::{SteeringRule, SteeringRulesConfig};
 use caudra_config::websearch::{WebsearchBackendName, WebsearchConfig};
 use caudra_config::{
-    AgentConfig, AppsConfig, AutopilotConfig, CodeIntelConfig, ConfigField, ConfigValue,
-    ConnectConfig, DEFAULT_MAX_LOG_FILES, DEFAULT_MAX_OUTPUT_LINES, DEFAULT_MOUSE_SCROLL_LINES,
-    DecisionsConfig, Feature, FeatureFlags, HooksConfig, LinkConfig, MIN_TOOL_OUTPUT_LINES,
-    MemoryConfig, MessagingConfig, NATIVE_PLUGIN_OPTIONS, PERMISSIONS_FORMAT, ProjectsConfig,
-    ProviderConfig, PushConfig, RetentionConfig, ServeConfig, SnapshotsConfig, SteeringConfig,
-    StorageConfig, TOP_LEVEL_FIELDS, TelemetryConfig, ToolOutputLines, UiConfig, WebConfig,
-    WorktreesConfig,
+    AgentConfig, AppsConfig, AutopilotConfig, CodeIntelConfig, ComputersConfig, ConfigField,
+    ConfigValue, ConnectConfig, DEFAULT_MAX_LOG_FILES, DEFAULT_MAX_OUTPUT_LINES,
+    DEFAULT_MOUSE_SCROLL_LINES, DecisionsConfig, Feature, FeatureFlags, HooksConfig, LinkConfig,
+    MIN_TOOL_OUTPUT_LINES, MemoryConfig, MessagingConfig, NATIVE_PLUGIN_OPTIONS,
+    PERMISSIONS_FORMAT, ProjectsConfig, ProviderConfig, PushConfig, RetentionConfig, ServeConfig,
+    SnapshotsConfig, SteeringConfig, StorageConfig, TOP_LEVEL_FIELDS, TelemetryConfig,
+    ToolOutputLines, UiConfig, WebConfig, WorktreesConfig,
 };
 use caudra_lua::MANIFEST_FORMAT;
 use jiff::civil::{Date, date};
@@ -516,6 +516,25 @@ fn write_apps_section(out: &mut String) {
     out.push_str(r#"Only the global `caudra.toml` accepts `[apps]`. Even an empty table invalidates `.caudra/caudra.toml`. Repositories cannot raise limits or grant private network access.
 
 "#);
+}
+
+fn write_computers_section(out: &mut String) {
+    write_section(
+        out,
+        "[computers]",
+        ComputersConfig::FIELDS,
+        "`[computers]` shapes the [computers](/docs/computers/) that `caudra serve` runs.",
+    );
+    out.push_str(
+        "Only the global `caudra.toml` may hold this table. Caudra rejects a project \
+         `.caudra/caudra.toml` that contains it, even an empty one, so a repository cannot \
+         choose what this machine runs.\n\n\
+         ```toml\n\
+         [computers]\n\
+         memory_mib = 8192\n\
+         network = \"none\"\n\
+         ```\n\n",
+    );
 }
 
 fn write_serve_section(out: &mut String) {
@@ -1491,6 +1510,7 @@ Model filters apply to selectors, CLI and API model changes, delegation, and `ca
     write_autopilot_section(&mut out);
     write_web_section(&mut out);
     write_serve_section(&mut out);
+    write_computers_section(&mut out);
     write_link_section(&mut out);
     write_connect_section(&mut out);
     write_push_section(&mut out);

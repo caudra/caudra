@@ -9,7 +9,7 @@ use std::thread;
 use std::time::Duration;
 
 use caudra_agent::tools::native::browser::{Answer, BrowserReach};
-use caudra_browser::agent::{AgentCall, AgentReply};
+use caudra_browser::agent::{AGENT_PATH, AgentCall, AgentReply};
 use caudra_browser::deck_export::EXPORT_DEADLINE;
 use caudra_browser::discover::{self, Places};
 use caudra_storage::StateDir;
@@ -21,7 +21,8 @@ use tokio_util::task::AbortOnDropHandle;
 use super::{Browsers, answer};
 use crate::ServeError;
 use crate::client::{Client, Endpoint};
-use crate::instance::{BrowserHost, browser_host, read_record, record_path};
+use crate::instance::{ServiceHost, read_record, record_path, service_host};
+use crate::node::SELF_NODE;
 #[cfg(unix)]
 use crate::node_instance::read_node_record;
 
@@ -83,12 +84,12 @@ pub(super) struct OverSocket {
 impl OverSocket {
     /// The process this reach calls for `state_dir`. With neither running it reads the server's
     /// record, so it is told none runs.
-    fn host(state_dir: &StateDir, serve_only: bool) -> BrowserHost {
+    fn host(state_dir: &StateDir, serve_only: bool) -> ServiceHost {
         if serve_only {
-            return BrowserHost::Serve;
+            return ServiceHost::Serve;
         }
-        match browser_host(state_dir, false) {
-            BrowserHost::Here => BrowserHost::Serve,
+        match service_host(state_dir, false) {
+            ServiceHost::Here => ServiceHost::Serve,
             host => host,
         }
     }
@@ -131,9 +132,9 @@ pub(super) struct Linked {
 
 impl Linked {
     /// The process that runs the browsers now, stopping this process's when another does.
-    fn host(here: &InProcess, state_dir: &StateDir, node_here: bool) -> BrowserHost {
-        let host = browser_host(state_dir, node_here);
-        if host != BrowserHost::Here {
+    fn host(here: &InProcess, state_dir: &StateDir, node_here: bool) -> ServiceHost {
+        let host = service_host(state_dir, node_here);
+        if host != ServiceHost::Here {
             here.browsers.yield_to_server(&here.runtime);
         }
         host
@@ -154,7 +155,7 @@ impl BrowserReach for Linked {
         let (mut routed, route) = oneshot::channel();
         thread::spawn(move || {
             let decided = match Self::host(&deciding, &state_dir, node_here) {
-                BrowserHost::Here => Routed::Here(call),
+                ServiceHost::Here => Routed::Here(call),
                 host => Routed::Answered(over_socket(&state_dir, host, &call, routed.closed())),
             };
             let _ = routed.send(decided);
@@ -170,7 +171,7 @@ impl BrowserReach for Linked {
 
     fn unavailable(&self) -> Option<String> {
         match Self::host(&self.here, &self.served.state_dir, self.node_here) {
-            BrowserHost::Here => self.here.unavailable(),
+            ServiceHost::Here => self.here.unavailable(),
             host => unavailable_over_socket(&self.served.state_dir, host, &self.served.places),
         }
     }
@@ -184,19 +185,19 @@ struct Unreached {
     unreachable: &'static str,
 }
 
-/// The answer to `call` of the process `host` names, `caudra serve` for [`BrowserHost::Here`],
+/// The answer to `call` of the process `host` names, `caudra serve` for [`ServiceHost::Here`],
 /// unless `cancelled` resolves first.
 fn over_socket(
     state_dir: &StateDir,
-    host: BrowserHost,
+    host: ServiceHost,
     call: &AgentCall,
     cancelled: impl Future<Output = ()>,
 ) -> AgentReply {
     let answered = match host {
         #[cfg(unix)]
-        BrowserHost::Node => published(read_node_record(state_dir), &NODE_UNREACHED)
+        ServiceHost::Node => published(read_node_record(state_dir), &NODE_UNREACHED)
             .and_then(|record| ask(&record, call, cancelled, &NODE_UNREACHED)),
-        BrowserHost::Serve | BrowserHost::Here => {
+        ServiceHost::Serve | ServiceHost::Here => {
             published(read_record(&record_path(state_dir)), &SERVE_UNREACHED)
                 .and_then(|record| ask(&record, call, cancelled, &SERVE_UNREACHED))
         }
@@ -208,13 +209,13 @@ fn over_socket(
 /// it, `None` when they can.
 fn unavailable_over_socket(
     state_dir: &StateDir,
-    host: BrowserHost,
+    host: ServiceHost,
     places: &Places,
 ) -> Option<String> {
     let found = match host {
         #[cfg(unix)]
-        BrowserHost::Node => published(read_node_record(state_dir), &NODE_UNREACHED).map(drop),
-        BrowserHost::Serve | BrowserHost::Here => {
+        ServiceHost::Node => published(read_node_record(state_dir), &NODE_UNREACHED).map(drop),
+        ServiceHost::Serve | ServiceHost::Here => {
             published(read_record(&record_path(state_dir)), &SERVE_UNREACHED).map(drop)
         }
     };
@@ -241,7 +242,17 @@ fn ask(
     unreached: &Unreached,
 ) -> Result<AgentReply, String> {
     Client::new()
-        .and_then(|client| client.browser(record, call, AGENT_CALL_TIMEOUT, cancelled))
+        .and_then(|client| {
+            client.agent_call(
+                record,
+                SELF_NODE,
+                AGENT_PATH,
+                call,
+                None,
+                AGENT_CALL_TIMEOUT,
+                cancelled,
+            )
+        })
         .map_err(|error| format!("{}: {error}", unreached.unreachable))
 }
 

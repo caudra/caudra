@@ -1,0 +1,906 @@
+//! A node's computers: the registry over `caudra.db` and the backend, opened on first use, the
+//! guest kernel's consent download, and the clock the event stream tells as computers change.
+
+#[cfg(debug_assertions)]
+use std::collections::BTreeMap;
+#[cfg(debug_assertions)]
+use std::env;
+use std::future::Future;
+#[cfg(debug_assertions)]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use caudra_browser::codrive::Waiting;
+#[cfg(debug_assertions)]
+use caudra_computer::backend::ImageInfo;
+use caudra_computer::backend::{ComputerBackend, ComputerState};
+#[cfg(debug_assertions)]
+use caudra_computer::catalog::{Catalog, USER_LABEL, VNC_LABEL};
+use caudra_computer::desktop::Desktops;
+#[cfg(debug_assertions)]
+use caudra_computer::desktop::fake::FakeDesktops;
+#[cfg(debug_assertions)]
+use caudra_computer::fake::FakeBackend;
+use caudra_computer::microsandbox::{MicrosandboxBackend, OpenError};
+use caudra_computer::registry::{Computer, Computers, Opened};
+use caudra_computer::runtime::home;
+use caudra_computer::runtime::kernel::{self, KernelError, KernelOffer, KernelStatus};
+use caudra_config::ComputersConfig;
+use caudra_storage::StateDir;
+use caudra_storage::auth::now_millis;
+use caudra_storage::computers::ComputerStore;
+use caudra_storage::id::{ComputerId, SessionId};
+use caudra_storage::sessions::SessionName;
+use serde::Serialize;
+use thiserror::Error;
+use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::watch;
+use tokio::task::JoinError;
+use tokio::time::{self, MissedTickBehavior};
+use tokio_util::sync::CancellationToken;
+
+use super::ComputerRefusal;
+use super::codrive::CoDrives;
+use super::streams::Streams;
+use crate::link::spawn_blocking;
+use crate::node::{NodeChanges, SessionNames};
+use crate::terminal::Terminals;
+
+/// Set to `1` in a debug build, computers run on the in-memory backend, with an in-memory
+/// kernel that starts missing, for the web e2e tests.
+#[cfg(debug_assertions)]
+const FAKE_VAR: &str = "CAUDRA_COMPUTERS_FAKE";
+#[cfg(debug_assertions)]
+const FAKE_ON: &str = "1";
+/// How long the in-memory kernel takes to download.
+#[cfg(debug_assertions)]
+const FAKE_DOWNLOAD: Duration = Duration::from_secs(1);
+/// The VNC port and user the in-memory catalog's desktop images declare, as `desktop-ubuntu` does.
+#[cfg(debug_assertions)]
+const FAKE_VNC_PORT: &str = "5901";
+#[cfg(debug_assertions)]
+const FAKE_USER: &str = "ubuntu";
+/// How often the computers are listed again while an event stream is open, to tell what
+/// changed elsewhere: a computer that crashed, or one `caudra computer` started or removed.
+const RECONCILE_EVERY: Duration = Duration::from_secs(15);
+const KERNEL_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// How often the running computers are checked for one idle past `[computers] idle_stop_minutes`.
+const IDLE_CHECK_EVERY: Duration = Duration::from_secs(60);
+const MILLIS_PER_MINUTE: u64 = 60 * 1000;
+
+/// Where the guest kernel stands, and its download.
+#[derive(Debug, Serialize)]
+pub(crate) struct RuntimeStatus {
+    pub installed: bool,
+    /// What a consent downloads, while the kernel is missing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub download: Option<String>,
+    pub install: Install,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub(crate) enum Install {
+    #[default]
+    Idle,
+    Downloading,
+    Failed {
+        error: String,
+    },
+}
+
+#[derive(Debug, Error)]
+enum DownloadError {
+    #[error(transparent)]
+    Kernel(#[from] KernelError),
+    #[error("the kernel download took longer than {} minutes", KERNEL_DOWNLOAD_TIMEOUT.as_secs() / 60)]
+    TimedOut,
+    #[error("the server stopped before the kernel downloaded")]
+    Stopped,
+    #[error("the kernel download stopped: {0}")]
+    Task(#[from] JoinError),
+    #[cfg(test)]
+    #[error("the in-memory kernel failed to download, as the test asked")]
+    Fake,
+}
+
+/// The kernel as it stands now.
+enum Kernel {
+    Installed,
+    Missing { url: String, download: Download },
+}
+
+/// What a consent downloads.
+enum Download {
+    Offer(KernelOffer),
+    #[cfg(debug_assertions)]
+    Fake(Arc<FakeKernel>),
+}
+
+impl Download {
+    async fn accept(self) -> Result<(), DownloadError> {
+        match self {
+            Self::Offer(offer) => {
+                let path = offer.accept().await?;
+                tracing::info!(path = %path.display(), "installed the computers' kernel");
+                Ok(())
+            }
+            #[cfg(debug_assertions)]
+            Self::Fake(fake) => {
+                time::sleep(FAKE_DOWNLOAD).await;
+                #[cfg(test)]
+                if fake.fails {
+                    return Err(DownloadError::Fake);
+                }
+                fake.installed.store(true, Ordering::Relaxed);
+                Ok(())
+            }
+        }
+    }
+}
+
+/// A kernel that only says whether it is installed, which its download sets after
+/// [`FAKE_DOWNLOAD`] without touching the network, and the one in-memory backend the
+/// computers run on once it is.
+#[cfg(debug_assertions)]
+struct FakeKernel {
+    backend: Arc<FakeBackend>,
+    desktops: Arc<FakeDesktops>,
+    installed: AtomicBool,
+    #[cfg(test)]
+    fails: bool,
+}
+
+/// The in-memory backend, on which the catalog's desktop images declare their desktop as their
+/// labels would, so a computer made from one answers on an in-memory desktop.
+#[cfg(debug_assertions)]
+fn fake_backend(config: &ComputersConfig) -> FakeBackend {
+    let backend = FakeBackend::default();
+    let labels = BTreeMap::from([
+        (VNC_LABEL.to_owned(), FAKE_VNC_PORT.to_owned()),
+        (USER_LABEL.to_owned(), FAKE_USER.to_owned()),
+    ]);
+    match Catalog::new(&config.images) {
+        Ok(catalog) => {
+            for image in catalog.images().iter().filter(|image| image.desktop) {
+                let info = ImageInfo {
+                    labels: labels.clone(),
+                    ..ImageInfo::default()
+                };
+                backend.add_image(&image.pull_reference(), info);
+            }
+        }
+        Err(error) => tracing::warn!(%error, "the in-memory computers offer no desktop image"),
+    }
+    backend
+}
+
+/// The computers as last listed, and the number of the listing that found them.
+#[derive(Default)]
+struct Seen {
+    generation: u64,
+    computers: Vec<Computer>,
+}
+
+pub(crate) struct ComputerService {
+    state_dir: StateDir,
+    config: ComputersConfig,
+    changes: NodeChanges,
+    stop: CancellationToken,
+    /// Set when computers run on the in-memory backend.
+    #[cfg(debug_assertions)]
+    fake: Option<Arc<FakeKernel>>,
+    opened: AsyncMutex<Option<Arc<Computers>>>,
+    listings: AtomicU64,
+    seen: Mutex<Seen>,
+    install: Mutex<Install>,
+    desktops: Desktops,
+    streams: Streams,
+    codrives: CoDrives,
+    names: Mutex<SessionNames>,
+}
+
+impl ComputerService {
+    /// Computers recorded in `state_dir`'s `caudra.db`, which tell `changes` as they change,
+    /// and whose kernel download ends at `stop`. Tests run them on the in-memory backend with
+    /// the kernel installed.
+    pub(crate) fn new(
+        state_dir: StateDir,
+        config: ComputersConfig,
+        changes: NodeChanges,
+        stop: CancellationToken,
+    ) -> Self {
+        #[cfg(debug_assertions)]
+        let fake =
+            (cfg!(test) || env::var(FAKE_VAR).is_ok_and(|value| value == FAKE_ON)).then(|| {
+                Arc::new(FakeKernel {
+                    backend: Arc::new(fake_backend(&config)),
+                    desktops: Arc::default(),
+                    installed: AtomicBool::new(cfg!(test)),
+                    #[cfg(test)]
+                    fails: false,
+                })
+            });
+        #[cfg(debug_assertions)]
+        let desktops = fake.as_ref().map_or_else(Desktops::rfb, |fake| {
+            Desktops::new(fake.desktops.connector())
+        });
+        #[cfg(not(debug_assertions))]
+        let desktops = Desktops::rfb();
+        Self {
+            state_dir,
+            config,
+            changes,
+            stop,
+            desktops,
+            #[cfg(debug_assertions)]
+            fake,
+            opened: AsyncMutex::default(),
+            listings: AtomicU64::default(),
+            seen: Mutex::default(),
+            install: Mutex::default(),
+            streams: Streams::default(),
+            codrives: CoDrives::default(),
+            names: Mutex::default(),
+        }
+    }
+
+    pub(crate) fn config(&self) -> &ComputersConfig {
+        &self.config
+    }
+
+    /// The in-memory backend the computers run on, for a test to set what commands print.
+    #[cfg(test)]
+    pub(crate) fn fake_backend(&self) -> Option<&Arc<FakeBackend>> {
+        self.fake.as_ref().map(|fake| &fake.backend)
+    }
+
+    /// The in-memory desktops, for a test to read the input sent to them.
+    #[cfg(test)]
+    pub(crate) fn fake_desktops(&self) -> Option<&Arc<FakeDesktops>> {
+        self.fake.as_ref().map(|fake| &fake.desktops)
+    }
+
+    /// The VNC sessions with the running computers' desktops.
+    pub(crate) fn desktops(&self) -> &Desktops {
+        &self.desktops
+    }
+
+    pub(super) fn streams(&self) -> &Streams {
+        &self.streams
+    }
+
+    /// The runs that drive the desktops, which their viewers watch and steer.
+    pub(super) fn codrives(&self) -> &CoDrives {
+        &self.codrives
+    }
+
+    /// The desktops that wait for the user, as they change: those whose runs stopped for them,
+    /// and those a session handed to them. Spawns the task that follows them.
+    pub(crate) fn desktop_waits(&self) -> watch::Receiver<Vec<Waiting>> {
+        self.codrives
+            .desktop_waits(self.desktops.controls().holds(), self.stop.clone())
+    }
+
+    /// The title of `session` from the session store, None for one untitled or not held here,
+    /// such as a linked node's. Blocks.
+    pub(super) fn session_title(&self, session: &str) -> Option<String> {
+        let session = session.parse::<SessionId>().ok()?;
+        match lock(&self.names)
+            .of(&self.state_dir, &[session])
+            .remove(&session)
+        {
+            Some(SessionName::Title(title)) => Some(title),
+            _ => None,
+        }
+    }
+
+    /// The registry, opened on first use. A kernel that is missing is refused each time until
+    /// it is installed, as microsandbox opens only with one.
+    pub(crate) async fn computers(&self) -> Result<Arc<Computers>, ComputerRefusal> {
+        let mut opened = self.opened.lock().await;
+        if let Some(computers) = &*opened {
+            return Ok(Arc::clone(computers));
+        }
+        let backend = self.backend().await?;
+        let state_dir = self.state_dir.clone();
+        let store = spawn_blocking(move || ComputerStore::open(&state_dir)).await??;
+        let Opened { computers, missing } =
+            Computers::open(store, backend, self.config.clone()).await?;
+        tracing::info!(missing = missing.len(), "opened the computers");
+        let computers = Arc::new(computers);
+        *opened = Some(Arc::clone(&computers));
+        Ok(computers)
+    }
+
+    async fn backend(&self) -> Result<Arc<dyn ComputerBackend>, ComputerRefusal> {
+        #[cfg(debug_assertions)]
+        if let Some(fake) = &self.fake {
+            return match fake.installed.load(Ordering::Relaxed) {
+                true => Ok(Arc::clone(&fake.backend) as Arc<dyn ComputerBackend>),
+                false => Err(ComputerRefusal::RuntimeMissing),
+            };
+        }
+        let home = spawn_blocking(home::resolve).await??;
+        match spawn_blocking(move || MicrosandboxBackend::open_in(home)).await? {
+            Ok(backend) => Ok(Arc::new(backend)),
+            Err(OpenError::KernelMissing(_)) => Err(ComputerRefusal::RuntimeMissing),
+            Err(error) => Err(ComputerRefusal::Open(error)),
+        }
+    }
+
+    /// Every computer, none while the kernel is missing, telling a change in which there are
+    /// or how they stand.
+    pub(crate) async fn list(&self) -> Result<Vec<Computer>, ComputerRefusal> {
+        let computers = match self.computers().await {
+            Err(ComputerRefusal::RuntimeMissing) => return Ok(Vec::new()),
+            opened => opened?,
+        };
+        let listing = self.next_listing();
+        let listed = computers.list().await?;
+        self.observe(listing, &listed);
+        Ok(listed)
+    }
+
+    /// Runs `work` on the registry in a task of its own, which a dropped request does not
+    /// cancel, and answers without waiting for the listing that then tells the change it made.
+    pub(crate) async fn mutate<T, Work, Done>(
+        self: &Arc<Self>,
+        work: Work,
+    ) -> Result<T, ComputerRefusal>
+    where
+        T: Send + 'static,
+        Work: FnOnce(Arc<Computers>) -> Done + Send + 'static,
+        Done: Future<Output = Result<T, ComputerRefusal>> + Send,
+    {
+        let service = Arc::clone(self);
+        tokio::spawn(async move {
+            let done = work(service.computers().await?).await?;
+            tokio::spawn(async move {
+                if let Err(error) = service.list().await {
+                    tracing::debug!(%error, "could not list the computers after a change");
+                    service.changes.computers();
+                }
+            });
+            Ok(done)
+        })
+        .await?
+    }
+
+    fn next_listing(&self) -> u64 {
+        self.listings.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// Keeps what `listing` found unless a later listing was kept already, and tells a change.
+    fn observe(&self, listing: u64, listed: &[Computer]) {
+        let mut seen = lock(&self.seen);
+        if listing < seen.generation {
+            return;
+        }
+        seen.generation = listing;
+        self.desktops.retain(|computer| {
+            listed.iter().any(|listed| {
+                listed.record.id == computer && listed.state.is_some_and(ComputerState::is_up)
+            })
+        });
+        if seen.computers != listed {
+            seen.computers = listed.to_vec();
+            self.changes.computers();
+        }
+    }
+
+    /// Lists the computers each [`RECONCILE_EVERY`] while an event stream or a hub link is
+    /// open and something opened them, until the server stops.
+    pub(crate) async fn reconcile(self: Arc<Self>) {
+        let mut watched = self.changes.watched();
+        let mut every = time::interval(RECONCILE_EVERY);
+        every.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = every.tick() => {}
+                () = self.stop.cancelled() => return,
+            }
+            tokio::select! {
+                open = opened(&mut watched) => if !open { return },
+                () = self.stop.cancelled() => return,
+            }
+            let Some(computers) = self.opened.lock().await.clone() else {
+                continue;
+            };
+            let listing = self.next_listing();
+            tokio::select! {
+                listed = computers.list() => match listed {
+                    Ok(listed) => self.observe(listing, &listed),
+                    Err(error) => tracing::debug!(%error, "could not list the computers"),
+                },
+                () = self.stop.cancelled() => return,
+            }
+        }
+    }
+
+    /// Stops each computer idle past `[computers] idle_stop_minutes`, checked each
+    /// [`IDLE_CHECK_EVERY`] until the server stops. A terminal in `terminals` running inside a
+    /// computer keeps it busy.
+    pub(crate) async fn stop_idle(self: Arc<Self>, terminals: Arc<Terminals>) {
+        let mut every = time::interval(IDLE_CHECK_EVERY);
+        every.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = every.tick() => {}
+                () = self.stop.cancelled() => return,
+            }
+            self.stop_idle_at(now_millis(), |computer| terminals.runs_inside(computer))
+                .await;
+        }
+    }
+
+    /// Stops the running computers that no viewer watches, that no run drives, that `busy`
+    /// does not hold, and that nothing used for `[computers] idle_stop_minutes` before `now_ms`,
+    /// and names them. Stops none with 0 minutes. Opens the computers when some are recorded,
+    /// so those left running when the server last stopped stop too, but never installs the
+    /// kernel.
+    async fn stop_idle_at(
+        self: &Arc<Self>,
+        now_ms: u64,
+        busy: impl Fn(ComputerId) -> bool,
+    ) -> Vec<String> {
+        let minutes = self.config.idle_stop_minutes;
+        if minutes == 0 {
+            return Vec::new();
+        }
+        let Some(computers) = self.recorded().await else {
+            return Vec::new();
+        };
+        let listed = match computers.list().await {
+            Ok(listed) => listed,
+            Err(error) => {
+                tracing::debug!(%error, "could not list the computers to stop idle ones");
+                return Vec::new();
+            }
+        };
+        let unused_since_ms = now_ms.saturating_sub(u64::from(minutes) * MILLIS_PER_MINUTE);
+        let mut idle_stopped = Vec::new();
+        for computer in listed {
+            let id = computer.record.id;
+            if !computer.state.is_some_and(ComputerState::is_up)
+                || computer.record.used_ms > unused_since_ms
+            {
+                continue;
+            }
+            let name = computer.record.name;
+            let in_use = || busy(id) || self.streams.viewed(id) || self.codrives.driven(id);
+            match computers
+                .stop_if_idle(&name, id, unused_since_ms, in_use)
+                .await
+            {
+                Ok(true) => {
+                    tracing::info!(computer = %name, idle_minutes = minutes, "stopped an idle computer");
+                    self.desktops.close(id);
+                    self.codrives.forget(id);
+                    idle_stopped.push(name);
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::warn!(computer = %name, %error, "an idle computer did not stop");
+                }
+            }
+        }
+        if !idle_stopped.is_empty() {
+            Arc::clone(self).relist();
+        }
+        idle_stopped
+    }
+
+    /// The registry, opened when it is not yet and some computer is recorded. `None` while the
+    /// kernel is missing, which only an explicit install changes.
+    async fn recorded(&self) -> Option<Arc<Computers>> {
+        if let Some(computers) = self.opened.lock().await.clone() {
+            return Some(computers);
+        }
+        let state_dir = self.state_dir.clone();
+        let recorded = async {
+            let records = spawn_blocking(move || ComputerStore::open(&state_dir)?.list()).await??;
+            Ok::<_, ComputerRefusal>(!records.is_empty())
+        };
+        match recorded.await {
+            Ok(true) => {}
+            Ok(false) => return None,
+            Err(error) => {
+                tracing::debug!(%error, "could not read the recorded computers");
+                return None;
+            }
+        }
+        match self.computers().await {
+            Ok(computers) => Some(computers),
+            Err(ComputerRefusal::RuntimeMissing) => None,
+            Err(error) => {
+                tracing::debug!(%error, "could not open the computers to stop idle ones");
+                None
+            }
+        }
+    }
+
+    /// Lists the computers in a task of its own, which tells the change a stop made.
+    fn relist(self: Arc<Self>) {
+        tokio::spawn(async move {
+            if let Err(error) = self.list().await {
+                tracing::debug!(%error, "could not list the computers after a change");
+                self.changes.computers();
+            }
+        });
+    }
+
+    pub(crate) async fn runtime(&self) -> Result<RuntimeStatus, ComputerRefusal> {
+        Ok(self.status_of(&self.kernel().await?))
+    }
+
+    /// Starts the kernel download the user agreed to, unless it is installed or downloading,
+    /// in a task a dropped request does not cancel. The download runs on until it ends, times
+    /// out or the server stops, and each step of it moves the computers clock.
+    pub(crate) async fn install(self: &Arc<Self>) -> Result<RuntimeStatus, ComputerRefusal> {
+        let service = Arc::clone(self);
+        tokio::spawn(async move { service.start_install().await }).await?
+    }
+
+    async fn start_install(self: Arc<Self>) -> Result<RuntimeStatus, ComputerRefusal> {
+        {
+            let mut install = lock(&self.install);
+            if *install == Install::Downloading {
+                return Err(ComputerRefusal::Installing);
+            }
+            *install = Install::Downloading;
+        }
+        let (url, download) = match self.kernel().await {
+            Ok(Kernel::Missing { url, download }) => (url, download),
+            Ok(Kernel::Installed) => {
+                *lock(&self.install) = Install::Idle;
+                return Ok(self.status_of(&Kernel::Installed));
+            }
+            Err(error) => {
+                *lock(&self.install) = Install::Idle;
+                return Err(error);
+            }
+        };
+        self.changes.computers();
+        let stop = self.stop.clone();
+        let downloading = tokio::spawn(async move {
+            tokio::select! {
+                done = time::timeout(KERNEL_DOWNLOAD_TIMEOUT, download.accept()) => {
+                    done.map_err(|_| DownloadError::TimedOut)?
+                }
+                () = stop.cancelled() => Err(DownloadError::Stopped),
+            }
+        });
+        let service = Arc::clone(&self);
+        tokio::spawn(async move {
+            let done = match downloading.await {
+                Ok(Ok(())) => Install::Idle,
+                Ok(Err(error)) => Install::Failed {
+                    error: error.to_string(),
+                },
+                Err(error) => Install::Failed {
+                    error: DownloadError::Task(error).to_string(),
+                },
+            };
+            if let Install::Failed { error } = &done {
+                tracing::warn!(%error, "the computers' kernel did not install");
+            }
+            *lock(&service.install) = done;
+            service.changes.computers();
+        });
+        Ok(RuntimeStatus {
+            installed: false,
+            download: Some(url),
+            install: Install::Downloading,
+        })
+    }
+
+    async fn kernel(&self) -> Result<Kernel, ComputerRefusal> {
+        #[cfg(debug_assertions)]
+        if let Some(fake) = &self.fake {
+            return Ok(match fake.installed.load(Ordering::Relaxed) {
+                true => Kernel::Installed,
+                false => Kernel::Missing {
+                    url: kernel::download_url()?,
+                    download: Download::Fake(Arc::clone(fake)),
+                },
+            });
+        }
+        let home = spawn_blocking(home::resolve).await??;
+        Ok(
+            match spawn_blocking(move || kernel::status(&home)).await?? {
+                KernelStatus::Installed(_) => Kernel::Installed,
+                KernelStatus::Missing(offer) => Kernel::Missing {
+                    url: offer.url().to_owned(),
+                    download: Download::Offer(offer),
+                },
+            },
+        )
+    }
+
+    /// Where `kernel` and its download stand, forgetting a failed download once a kernel is
+    /// installed after all.
+    fn status_of(&self, kernel: &Kernel) -> RuntimeStatus {
+        let mut install = lock(&self.install);
+        let download = match kernel {
+            Kernel::Installed => {
+                if matches!(*install, Install::Failed { .. }) {
+                    *install = Install::Idle;
+                }
+                None
+            }
+            Kernel::Missing { url, .. } => Some(url.clone()),
+        };
+        RuntimeStatus {
+            installed: download.is_none(),
+            download,
+            install: install.clone(),
+        }
+    }
+}
+
+/// Waits until an event stream is open, and says whether one may still open.
+async fn opened(watched: &mut watch::Receiver<(bool, usize)>) -> bool {
+    watched
+        .wait_for(|(streams, links)| *streams || *links > 0)
+        .await
+        .is_ok()
+}
+
+pub(super) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::Future;
+
+    use caudra_computer::registry::{CreateRequest, USER_CREATOR};
+    use tempfile::TempDir;
+    use test_case::test_case;
+    use tokio::runtime::Builder;
+
+    use super::*;
+
+    const IDLE_MINUTES: u32 = 30;
+    const NAME: &str = "dev";
+    const IMAGE: &str = "ubuntu:24.04";
+
+    struct Rig {
+        _state: TempDir,
+        service: Arc<ComputerService>,
+        changes: NodeChanges,
+        stop: CancellationToken,
+    }
+
+    impl Rig {
+        /// A service whose in-memory kernel is missing, and whose download fails when `fails`.
+        fn missing(fails: bool) -> Self {
+            let state = TempDir::new().unwrap();
+            let (changes, stop) = (NodeChanges::default(), CancellationToken::new());
+            let mut service = ComputerService::new(
+                StateDir::from_path(state.path().to_owned()),
+                ComputersConfig::default(),
+                changes.clone(),
+                stop.clone(),
+            );
+            service.fake = Some(Arc::new(FakeKernel {
+                backend: Arc::default(),
+                desktops: Arc::default(),
+                installed: AtomicBool::new(false),
+                fails,
+            }));
+            Self {
+                _state: state,
+                service: Arc::new(service),
+                changes,
+                stop,
+            }
+        }
+
+        fn fake(&self) -> &FakeKernel {
+            self.service.fake.as_deref().unwrap()
+        }
+
+        /// Where the kernel stands once its download ended.
+        async fn settled(&self) -> RuntimeStatus {
+            let mut counts = self.changes.subscribe();
+            loop {
+                let status = self.service.runtime().await.unwrap();
+                if status.install != Install::Downloading {
+                    return status;
+                }
+                counts.changed().await.unwrap();
+            }
+        }
+    }
+
+    fn request() -> CreateRequest {
+        CreateRequest {
+            name: NAME.to_owned(),
+            image: IMAGE.to_owned(),
+            created_by: USER_CREATOR.to_owned(),
+            ..CreateRequest::default()
+        }
+    }
+
+    fn run<F: Future>(future: F) -> F::Output {
+        Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap()
+            .block_on(future)
+    }
+
+    #[test]
+    fn a_missing_kernel_lists_no_computers_and_offers_its_download() {
+        let rig = Rig::missing(false);
+
+        let (listed, runtime) = run(async {
+            (
+                rig.service.list().await.unwrap(),
+                rig.service.runtime().await.unwrap(),
+            )
+        });
+
+        assert!(listed.is_empty());
+        assert!(!runtime.installed);
+        assert_eq!(runtime.download, Some(kernel::download_url().unwrap()));
+        assert_eq!(runtime.install, Install::Idle);
+    }
+
+    #[test]
+    fn a_second_install_while_downloading_is_refused() {
+        let rig = Rig::missing(false);
+
+        let (first, second) = run(async {
+            let first = rig.service.install().await.unwrap();
+            (first, rig.service.install().await)
+        });
+
+        assert_eq!(first.install, Install::Downloading);
+        assert!(matches!(second, Err(ComputerRefusal::Installing)));
+    }
+
+    #[test]
+    fn an_install_downloads_the_kernel_and_opens_the_computers() {
+        let rig = Rig::missing(false);
+
+        let (settled, listed) = run(async {
+            rig.service.install().await.unwrap();
+            let settled = rig.settled().await;
+            (settled, rig.service.computers().await.map(drop))
+        });
+
+        assert!(settled.installed);
+        assert_eq!(settled.download, None);
+        assert_eq!(settled.install, Install::Idle);
+        assert!(listed.is_ok());
+    }
+
+    #[test_case(true, false, DownloadError::Fake; "a_failed_download")]
+    #[test_case(false, true, DownloadError::Stopped; "a_server_that_stops")]
+    fn an_install_fails_on(fails: bool, stops: bool, error: DownloadError) {
+        let rig = Rig::missing(fails);
+
+        let settled = run(async {
+            rig.service.install().await.unwrap();
+            if stops {
+                rig.stop.cancel();
+            }
+            rig.settled().await
+        });
+
+        assert!(!settled.installed);
+        assert_eq!(
+            settled.install,
+            Install::Failed {
+                error: error.to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn a_failed_install_is_forgotten_once_the_kernel_is_installed() {
+        let rig = Rig::missing(true);
+
+        let status = run(async {
+            rig.service.install().await.unwrap();
+            rig.settled().await;
+            rig.fake().installed.store(true, Ordering::Relaxed);
+            rig.service.runtime().await.unwrap()
+        });
+
+        assert!(status.installed);
+        assert_eq!(status.install, Install::Idle);
+    }
+
+    /// A running computer last used `minutes_unused` ago, where it idles after
+    /// [`IDLE_MINUTES`] or never with `idle_stop_minutes`, stops unless a terminal runs inside.
+    #[test_case(IDLE_MINUTES, IDLE_MINUTES, false, true ; "an_idle_computer")]
+    #[test_case(IDLE_MINUTES, IDLE_MINUTES - 1, false, false ; "one_used_lately")]
+    #[test_case(IDLE_MINUTES, IDLE_MINUTES, true, false ; "one_a_terminal_runs_inside")]
+    #[test_case(0, IDLE_MINUTES, false, false ; "with_idle_stop_off")]
+    fn idle_stop_stops_a_running_computer(
+        idle_stop_minutes: u32,
+        minutes_unused: u32,
+        terminal: bool,
+        stops: bool,
+    ) {
+        let state = TempDir::new().unwrap();
+        let service = Arc::new(ComputerService::new(
+            StateDir::from_path(state.path().to_owned()),
+            ComputersConfig {
+                idle_stop_minutes,
+                ..ComputersConfig::default()
+            },
+            NodeChanges::default(),
+            CancellationToken::new(),
+        ));
+
+        let (idle_stopped, after) = run(async {
+            let created = service
+                .mutate(|computers| async move { Ok(computers.create(request()).await?) })
+                .await
+                .unwrap();
+            let now = created.record.used_ms + u64::from(minutes_unused) * MILLIS_PER_MINUTE;
+            let idle_stopped = service.stop_idle_at(now, |_| terminal).await;
+            let after = service.computers().await.unwrap().get(NAME).await.unwrap();
+            (idle_stopped, after.state)
+        });
+
+        assert_eq!(
+            idle_stopped,
+            stops
+                .then(|| NAME.to_owned())
+                .into_iter()
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(after.is_some_and(ComputerState::is_up), !stops);
+    }
+
+    #[test]
+    fn a_computer_left_running_stops_once_idle_after_a_restart() {
+        let state = TempDir::new().unwrap();
+        let config = ComputersConfig {
+            idle_stop_minutes: IDLE_MINUTES,
+            ..ComputersConfig::default()
+        };
+        let service = |backend: Option<Arc<FakeBackend>>| {
+            let mut service = ComputerService::new(
+                StateDir::from_path(state.path().to_owned()),
+                config.clone(),
+                NodeChanges::default(),
+                CancellationToken::new(),
+            );
+            if let Some(backend) = backend {
+                service.fake = Some(Arc::new(FakeKernel {
+                    backend,
+                    desktops: Arc::default(),
+                    installed: AtomicBool::new(true),
+                    fails: false,
+                }));
+            }
+            Arc::new(service)
+        };
+        let before = service(None);
+
+        let (idle_stopped, after) = run(async {
+            let created = before
+                .mutate(|computers| async move { Ok(computers.create(request()).await?) })
+                .await
+                .unwrap();
+            let restarted = service(before.fake_backend().cloned());
+            let now = created.record.used_ms + u64::from(IDLE_MINUTES) * MILLIS_PER_MINUTE;
+            let idle_stopped = restarted.stop_idle_at(now, |_| false).await;
+            let after = restarted.computers().await.unwrap().get(NAME).await;
+            (idle_stopped, after.unwrap().state)
+        });
+
+        assert_eq!(idle_stopped, [NAME]);
+        assert_eq!(after.map(ComputerState::is_up), Some(false));
+    }
+}

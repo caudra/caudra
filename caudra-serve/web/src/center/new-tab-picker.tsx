@@ -39,7 +39,7 @@ function PlacePicker({ item, close, back }: { item: NewTabItem; close: () => voi
   return (
     <ListPicker
       title={item.label}
-      description={places.length === 0 ? NO_PROJECTS : "Backspace goes back."}
+      description={places.length === 0 ? (item.empty ?? NO_PROJECTS) : "Backspace goes back."}
       label="Filter"
       close={close}
       back={back}

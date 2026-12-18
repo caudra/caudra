@@ -508,7 +508,7 @@ Wrapped lines count once per row. Click the card to see all output. Values are i
 | `read` | 3 | `file_read` |
 | `write` | 7 | `file_write`, `file_edit`, `file_apply_patch`, `image_generate`, `memory`, `plan`, `sheet`, `drawing`, `graph`, `typst`, `pdf`, `docs` |
 | `web` | 3 | `webfetch`, `websearch` |
-| `other` | 3 | `batch`, `browser`, `commission`, `execution_environment`, `html_render`, `list_sessions`, `publish_message`, `question`, `read_topic`, `request_secret`, `send_message`, `skill`, `todo_write`, `tool_output`, `view_image`, `work_assignment` |
+| `other` | 3 | `batch`, `browser`, `commission`, `computer`, `execution_environment`, `html_render`, `list_sessions`, `publish_message`, `question`, `read_topic`, `request_secret`, `send_message`, `skill`, `todo_write`, `tool_output`, `view_image`, `work_assignment` |
 
 ### `agent`
 
@@ -937,7 +937,7 @@ Errors for `base_url`, `protocol`, `model`, `api_key_env`, and `allow_http` iden
 |-------|------|---------|-----|-------------|
 | `timeout_ms` | integer | `10000` | 1 | Positive decision-request deadline in milliseconds, separate from shell execution timeouts. Tool search and every reranking feature except memory recall use `rerank_timeout_ms` instead. |
 | `rerank_timeout_ms` | integer | `10000` | 1 | Positive deadline in milliseconds for tool search and the reranking features, per 16 candidates a request judges. A request holds up to 64, so a full one waits up to four budgets. Memory recall keeps `timeout_ms` because it delays the start of a turn. A `decide()` or `rerank()` call from a `code` snippet may ask for up to the larger of the two. |
-| `browser_timeout_ms` | integer | `15000` | 1 | Positive deadline in milliseconds for one decision of the `browser` feature, which can carry screenshots. |
+| `browser_timeout_ms` | integer | `15000` | 1 | Positive deadline in milliseconds for one decision of the `browser` and `computer` features, which can carry screenshots. |
 | `log` | boolean | `false` | - | Retain bounded decision records in the local `caudra.db`. |
 | `log_retention_days` | integer | `90` | 1 | Positive retention period for decision records. |
 | `features` | table | `{}` | - | Per-feature modes below. |
@@ -996,6 +996,7 @@ YOLO skips permission advice, Auto screening, and permission checks for shell ef
 | `memory_index` | `enforce` | `off`, `shadow`, `enforce` | When `[memory] index` is on, judge which rows of the project's topic index fit a new user message before recall, and add the notes of the rows judged relevant to the notes recall weighs. When the feature is off or the engine fails, the rows that share words with the request add theirs. Sends a redacted excerpt of the request and each row's topic, cue and note names. |
 | `skill_candidate` | `enforce` | `off`, `shadow`, `advise`, `enforce` | Before a learning run or a dream proposes a skill draft in `/learn`, judge whether it holds a reusable procedure rather than a fact, a one-off fix or a status. `enforce` leaves out a draft judged no procedure at `routing_confidence`. `advise` only logs the judgement. Sends the draft's name, description, a redacted excerpt of its steps, and how many sessions it cites. |
 | `browser` | `enforce` | `off`, `shadow`, `enforce` | Let the engine drive the built-in browser, picking each step's action and target on the page. `off` leaves the browser to the agent. Sends the goal, the page URL and title, a redacted excerpt of its elements and text, and, when the endpoint takes images, unredacted screenshots. |
+| `computer` | `enforce` | `off`, `shadow`, `enforce` | Let the engine drive a computer's desktop for `computer.run`, picking each step's action and target from the active window's elements, or from its screenshot when the window lists none. `off` leaves the desktop to the agent. Sends the goal, the window title, a redacted excerpt of its elements and of a terminal's newest text, and, when the endpoint takes images, unredacted screenshots. |
 | `task_outcome` | `off` | `off`, `shadow`, `enforce` | Label finished turns for the Efficiency view of the Usage page: what the next prompt was (a new request, a correction, a continuation or an acceptance), how the turn ended, what kind of work it was, and how big. Labels go out in the background once a turn's task can close, never while a turn runs. `shadow` only logs them. Needs `[models] measure_efficiency`. Sends redacted excerpts of the prompt, the final reply and the next prompt, and the names of the tools the turn called. |
 
 #### `decisions.thresholds`
@@ -1165,6 +1166,29 @@ allowed_hosts = ["box.tailnet.ts.net"]
 allowed_origins = ["https://box.tailnet.ts.net"]
 ```
 
+### `[computers]`
+
+`[computers]` shapes the [computers](/docs/computers/) that `caudra serve` runs.
+
+| Field | Type | Default | Min | Description |
+|-------|------|---------|-----|-------------|
+| `cpus` | u32 | `2` | 1 | Virtual CPUs a new computer gets when its request names none |
+| `memory_mib` | u32 | `4096` | 256 | Memory in MiB a new computer gets when its request names none |
+| `disk_gib` | u32 | `16` | 1 | Size in GiB of a new computer's writable disk when its request names none. Where the file system cannot share blocks between files, each computer's disk is a full copy |
+| `max_running` | u32 | `4` | 1 | Computers that may run at once on this machine. Caudra refuses to create or start one more until another stops |
+| `idle_stop_minutes` | u32 | `60` | - | Minutes a running computer may sit idle before `caudra serve` or `caudra node` stops it: no terminal open in it, no desktop viewer, and no command, run or agent call. `0` never stops one |
+| `network` | string | `public` | - | What a new computer may reach when its request says nothing: `public` reaches the internet but not this machine or its private networks, `none` reaches nothing |
+| `images` | table | `[]` | - | Images the catalog offers beside Caudra's own, each a `[[computers.images]]` table with `id`, `ref` (an OCI image reference), and optional `title` and `description` |
+| `driver` | string | `auto` | - | Reserved for driving a computer's desktop. It has no effect yet |
+
+Only the global `caudra.toml` may hold this table. Caudra rejects a project `.caudra/caudra.toml` that contains it, even an empty one, so a repository cannot choose what this machine runs.
+
+```toml
+[computers]
+memory_mib = 8192
+network = "none"
+```
+
 ### `[link]`
 
 `[link]` selects hubs for [linked processes](/docs/serve/nodes/).
@@ -1288,6 +1312,7 @@ enabled = false
 | `docs` | boolean | `true` | Offer the builtin caudra-docs skill: this build's user documentation, loaded one page or section at a time. |
 | `typst` | boolean | `true` | Offer the builtin typst skill: Typst syntax, fixes for common errors, and templates for reports, letters, invoices, CVs, slides, papers and math. |
 | `slide_decks` | boolean | `true` | Offer the builtin slide-decks skill: slide decks as Excalidraw drawings, with layouts, speaker notes, steps, checks and exports. |
+| `computers` | boolean | `true` | Offer the builtin caudra-computers skill: running commands, files, shared terminals and desktops in the computers of `caudra serve`, and which calls ask. |
 | `pstack` | boolean | `false` | Offer the bundled pstack: its skills as the `pstack` skill, the `/pstack:` commands, the `pstack-poteto-agent` and `pstack-comment-sicko` task profiles, and its scripts as `pstack` calls in `code`. |
 | `mattpocock` | boolean | `false` | Offer Matt Pocock's bundled skills (grilling, TDD, diagnosing bugs, code review, specs, tickets): the `mattpocock` skill and the `/mattpocock:` commands. |
 | `emil` | boolean | `false` | Offer Emil Kowalski's bundled design-engineering skills (animation, motion review, UI stress tests, prototypes, mobile polish, Swift): the `emil` skill and the `/emil:` commands. |

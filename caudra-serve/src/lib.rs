@@ -17,6 +17,12 @@ mod browser;
 mod client;
 pub mod commissions;
 mod compression;
+mod computer_reach;
+#[cfg(target_os = "linux")]
+mod computers;
+#[cfg(not(target_os = "linux"))]
+#[path = "computers/unavailable.rs"]
+mod computers;
 mod connect;
 mod console;
 mod detect_language;
@@ -108,13 +114,17 @@ use caudra_agent::apps::release as release_apps;
 use caudra_agent::library::LibraryRoots;
 use caudra_agent::peers::PeerHost;
 use caudra_agent::session::persist::SessionWriter;
-use caudra_config::{ConnectConfig, MessagingConfig, PushConfig};
+#[cfg(all(test, target_os = "linux"))]
+use caudra_agent::tools::native::computer::ComputerReach;
+use caudra_config::{ComputersConfig, ConnectConfig, MessagingConfig, PushConfig};
 use caudra_docs::DocsLibrary;
 use caudra_integrations::Hub;
 use caudra_integrations::connection::Http;
 use caudra_integrations::transport::Transport;
 use caudra_link::control::ProcessKind;
 use caudra_storage::private_file::PrivateFileError;
+#[cfg(target_os = "linux")]
+use caudra_storage::sessions::process_started;
 use caudra_storage::{StateDir, StorageError};
 pub use client::Client as ServeClient;
 use http::StatusCode;
@@ -149,6 +159,8 @@ use apps::AppFrames;
 #[cfg(feature = "web-ui")]
 use assets::{print_assets, web_ui_build};
 use auth::{Auth, Hosts, Principal, Secret};
+#[cfg(target_os = "linux")]
+use computers::ComputerService;
 use connect::Connect;
 use device_proof::{KeyAge, PairingKey, PairingUnavailable};
 use device_sessions::DeviceSessions;
@@ -187,6 +199,9 @@ pub use browser::{
     use_browser_profile,
 };
 pub use caudra_link::{CloseCode, LinkError};
+pub use computer_reach::computer_reach;
+#[cfg(all(target_os = "linux", debug_assertions))]
+pub use computers::{desktop_clipboard, desktop_element_call};
 #[cfg(debug_assertions)]
 pub use connect::{CA_FILE_VAR, RELAY_ADDRESS_VAR, RELAY_UDP_ADDRESS_VAR};
 pub use connect::{
@@ -331,6 +346,8 @@ const LISTEN_BACKLOG: i32 = 1024;
 /// How the sign-in line names a browser that came over the control socket.
 #[cfg(unix)]
 const CONTROL_PEER: &str = "this machine's control socket";
+#[cfg(target_os = "linux")]
+const PEER_NOT_TIMED: &str = "could not read when the process on the control socket started";
 pub(crate) const SERVE_LIMITS: Limits = Limits {
     lifetime: CONNECTION_LIFETIME,
     connections: MAX_CONNECTIONS,
@@ -593,6 +610,10 @@ pub struct Server {
     triggers: Arc<Triggers>,
     #[cfg(test)]
     state: Weak<AppState>,
+    #[cfg(all(test, target_os = "linux"))]
+    computers: Arc<ComputerService>,
+    #[cfg(all(test, target_os = "linux"))]
+    sessions_reach: Arc<dyn ComputerReach>,
 }
 
 /// Whom a server answers besides loopback and the addresses it listens on:
@@ -617,6 +638,8 @@ pub struct Access {
     pub memory: bool,
     /// How the server restarts in place, `None` when it cannot.
     pub restarts: Option<Restarts>,
+    /// What the computers this machine runs get by default, and how many may run.
+    pub computers: ComputersConfig,
     /// Where app frames read their runtime, in place of the embedded web UI build.
     #[cfg(test)]
     pub(crate) app_frame_runtime: Option<PathBuf>,
@@ -842,6 +865,13 @@ impl Server {
             None => AppFrames::new(state_dir.clone(), notices.clone()),
         };
         let apps = Arc::new(apps);
+        #[cfg(target_os = "linux")]
+        let computers = Arc::new(ComputerService::new(
+            state_dir.clone(),
+            access.computers,
+            projects.changes().clone(),
+            stop.clone(),
+        ));
         let (serving, signals, events) = {
             let _context = runtime.enter();
             let events = EventHub::start(
@@ -857,6 +887,10 @@ impl Server {
             );
             tokio::spawn(Arc::clone(auth.devices()).expire_when_due(Timestamp::now));
             if let (Ok(push), Some(waiting)) = (&push, waiting) {
+                #[cfg(target_os = "linux")]
+                let desktop_waits = Some(computers.desktop_waits());
+                #[cfg(not(target_os = "linux"))]
+                let desktop_waits = None;
                 Notifier {
                     host: Arc::clone(&acp),
                     live: Arc::clone(&live),
@@ -867,6 +901,7 @@ impl Server {
                     feed: status.clone(),
                     links: links.as_ref().ok().cloned(),
                     browsers: projects.browsers(),
+                    desktops: desktop_waits,
                 }
                 .start(waiting, stop.clone());
                 LiveNotifier::new(
@@ -893,6 +928,12 @@ impl Server {
         let browsers = projects.browsers();
         runtime.spawn(Arc::clone(&browsers).stop_when_idle(stop.clone()));
         browser::serve_sessions(Arc::clone(&browsers), runtime.handle().clone());
+        #[cfg(target_os = "linux")]
+        runtime.spawn(Arc::clone(&computers).reconcile());
+        #[cfg(target_os = "linux")]
+        runtime.spawn(Arc::clone(&computers).stop_idle(Arc::clone(&terminals)));
+        #[cfg(all(test, target_os = "linux"))]
+        let computers_held = Arc::clone(&computers);
         let cause = StopCause::default();
         runtime.spawn(hear_stop_requests(
             signals,
@@ -900,7 +941,7 @@ impl Server {
             Arc::clone(&changing),
             cause.clone(),
         ));
-        let own_node: Arc<dyn Node> = Arc::new(LocalNode::new(Arc::new(NodeState {
+        let node_state = Arc::new(NodeState {
             auth: Arc::clone(&auth),
             stop: stop.clone(),
             sockets: Arc::clone(&sockets),
@@ -929,7 +970,10 @@ impl Server {
             hub_links: links.as_ref().ok().map(Arc::downgrade),
             tuis: None,
             library,
-        })));
+            #[cfg(target_os = "linux")]
+            computers: Some(computers),
+        });
+        let own_node: Arc<dyn Node> = Arc::new(LocalNode::new(Arc::clone(&node_state)));
         if let Ok(links) = &links {
             let sessions = HostedSessions::new(Arc::clone(&acp), status.clone(), state_dir.clone());
             links.host_natively(Arc::clone(&own_node), Arc::new(sessions));
@@ -997,7 +1041,14 @@ impl Server {
             vault_quota,
             apps,
             triggers,
+            state_dir: state_dir.clone(),
         });
+        #[cfg(all(not(test), target_os = "linux"))]
+        computer_reach::serve_sessions(&node_state, &state, runtime.handle().clone());
+        #[cfg(all(test, target_os = "linux"))]
+        let sessions_reach =
+            computer_reach::serve_sessions(&node_state, &state, runtime.handle().clone());
+        drop(node_state);
         #[cfg(test)]
         let state_held = Arc::downgrade(&state);
         let router = routes::router(state);
@@ -1054,7 +1105,22 @@ impl Server {
             triggers: triggers_held,
             #[cfg(test)]
             state: state_held,
+            #[cfg(all(test, target_os = "linux"))]
+            computers: computers_held,
+            #[cfg(all(test, target_os = "linux"))]
+            sessions_reach,
         })
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn computers(&self) -> &Arc<ComputerService> {
+        &self.computers
+    }
+
+    /// How the sessions this server hosts reach computers, trusted with the session they name.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn sessions_reach(&self) -> &Arc<dyn ComputerReach> {
+        &self.sessions_reach
     }
 
     /// What the routes serve from, while the server runs.
@@ -1493,8 +1559,9 @@ fn exclusive_address_use(socket: &Socket) -> io::Result<()> {
 #[derive(Clone)]
 pub(crate) enum Peer {
     Network(SocketAddr),
+    /// A process of this user on the state's socket.
     #[cfg(unix)]
-    ControlSocket,
+    ControlSocket(ControlPeer),
 }
 
 /// An IPv4 peer of the IPv6 wildcard shows as IPv4, not in its mapped form.
@@ -1504,10 +1571,51 @@ impl From<SocketAddr> for Peer {
     }
 }
 
+/// A connection to the state's socket, from the process the kernel named at its other end when it
+/// connected.
 #[cfg(unix)]
-impl From<tokio::net::unix::SocketAddr> for Peer {
-    fn from(_: tokio::net::unix::SocketAddr) -> Self {
-        Self::ControlSocket
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ControlPeer {
+    #[cfg(target_os = "linux")]
+    pub(crate) process: Option<PeerProcess>,
+}
+
+/// A process by its ID and the time it started, which no later process reusing the ID shares. A
+/// Unix socket keeps the credentials of the process that connected for its whole life, even after
+/// that process exits and a child that inherited the socket writes to it.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+pub(crate) struct PeerProcess {
+    pub(crate) pid: u32,
+    pub(crate) started: u64,
+}
+
+#[cfg(unix)]
+impl ControlPeer {
+    #[cfg(target_os = "linux")]
+    fn of(pid: Option<i32>) -> Self {
+        let process = pid
+            .and_then(|pid| u32::try_from(pid).ok())
+            .filter(|&pid| pid != 0)
+            .and_then(|pid| {
+                let started = process_started(pid)
+                    .inspect_err(|error| tracing::debug!(pid, %error, "{PEER_NOT_TIMED}"))
+                    .ok()?;
+                Some(PeerProcess { pid, started })
+            });
+        Self { process }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn of(_pid: Option<i32>) -> Self {
+        Self::default()
+    }
+}
+
+#[cfg(unix)]
+impl From<ControlPeer> for Peer {
+    fn from(peer: ControlPeer) -> Self {
+        Self::ControlSocket(peer)
     }
 }
 
@@ -1516,7 +1624,7 @@ impl Display for Peer {
         match self {
             Self::Network(addr) => addr.fmt(formatter),
             #[cfg(unix)]
-            Self::ControlSocket => formatter.write_str(CONTROL_PEER),
+            Self::ControlSocket { .. } => formatter.write_str(CONTROL_PEER),
         }
     }
 }
@@ -1571,13 +1679,15 @@ struct OwnUser(UnixListener);
 #[cfg(unix)]
 impl Listener for OwnUser {
     type Io = UnixStream;
-    type Addr = tokio::net::unix::SocketAddr;
+    type Addr = ControlPeer;
 
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
         loop {
-            let (stream, addr) = Listener::accept(&mut self.0).await;
+            let (stream, _) = Listener::accept(&mut self.0).await;
             match stream.peer_cred() {
-                Ok(peer) if peer.uid() == geteuid().as_raw() => return (stream, addr),
+                Ok(peer) if peer.uid() == geteuid().as_raw() => {
+                    return (stream, ControlPeer::of(peer.pid()));
+                }
                 Ok(peer) => tracing::warn!(uid = peer.uid(), "refused another user's connection"),
                 Err(error) => tracing::debug!(%error, "dropped a connection with no peer"),
             }
@@ -1585,7 +1695,7 @@ impl Listener for OwnUser {
     }
 
     fn local_addr(&self) -> io::Result<Self::Addr> {
-        Listener::local_addr(&self.0)
+        Ok(ControlPeer::default())
     }
 }
 

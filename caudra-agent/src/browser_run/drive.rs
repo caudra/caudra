@@ -1,27 +1,25 @@
 //! One call of a run: observe, decide, act, until the goal is met or the run must stop.
 
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD;
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use caudra_browser::agent::{AgentError, AgentRequest};
 use caudra_browser::codrive::{Likely, MAX_LIKELY, RUN_PAUSED, RunEvent, RunStep, StepStatus};
 use caudra_browser::marks::{Image, JPEG};
 use caudra_browser::observe::{Element, Observation, Op, STALE_ELEMENT};
-use caudra_decision::{
-    DecisionError, DecisionImage, DecisionResponse, ImageDetail, ImageType, QuestionSet,
-};
+use caudra_decision::{DecisionError, DecisionImage, DecisionResponse, QuestionSet};
 use caudra_storage::id::BrowserRunId;
 use serde_json::{Value, json};
 use url::Url;
 
 use super::ask::{self, Action, Plan, ValueFrom};
-use super::table::{self, clip, input_id};
-use super::{
-    ACT_CONFIDENCE, COMPOSED, Composed, DISAMBIGUATE_CONFIDENCE, Driver, Ending, Field, GIVEN,
-    Images, Need, Run, Step, op_name,
-};
+use super::table;
+use super::{DISAMBIGUATE_CONFIDENCE, Driver, Ending, Field, Run, op_name};
 use crate::decisions::{DecisionContext, DecisionFeature, Decisions};
+use crate::engine_run::{
+    self, ACT_CONFIDENCE, COMPOSED, Composed, GIVEN, Images, Need, Step, choice, clip, guide,
+    input_id, intro,
+};
 
 const STATE_FIELD: &str = "browser";
 const SCREEN_IMAGE: &str = "screen";
@@ -316,7 +314,7 @@ impl<'a> Drive<'a> {
         }
         if let Some(control) = &mut observation.run {
             for steer in control.steer.drain(..) {
-                self.run.guidance.push(steer.clone());
+                guide(&mut self.run.guidance, steer.clone());
                 self.steered = Some(steer);
             }
         }
@@ -381,8 +379,10 @@ impl<'a> Drive<'a> {
         };
         match outcome.result {
             Ok(response) => {
-                self.run.cost.decision_input_tokens += response.usage.input_tokens;
-                self.run.cost.decision_output_tokens += response.usage.output_tokens;
+                if !response.cache_hit {
+                    self.run.cost.decision_input_tokens += response.usage.input_tokens;
+                    self.run.cost.decision_output_tokens += response.usage.output_tokens;
+                }
                 Ok(response)
             }
             Err(DecisionError::Http {
@@ -482,9 +482,9 @@ impl<'a> Drive<'a> {
 
     async fn act(&mut self, observation: &Observation, action: Action) -> Result<Took, Halt> {
         let element = match action.target.element() {
-            Some(id) => {
-                Some(find(observation, id).ok_or(Ending::needs(Need::Guidance, ask::MALFORMED))?)
-            }
+            Some(id) => Some(
+                find(observation, id).ok_or(Ending::needs(Need::Guidance, choice::MALFORMED))?,
+            ),
             None => None,
         };
         let (value, source) = match (action.op, element) {
@@ -586,7 +586,7 @@ impl<'a> Drive<'a> {
                     .find(|(_, (key, _))| **key == name)
                     .map(|(index, (_, text))| (index, text.clone()))
                 else {
-                    return Err(Ending::needs(Need::Guidance, ask::MALFORMED).into());
+                    return Err(Ending::needs(Need::Guidance, choice::MALFORMED).into());
                 };
                 if element.sensitive {
                     self.run.secret_inputs.insert(name);
@@ -686,16 +686,7 @@ fn screen_image(observation: &Observation, screen: bool) -> Vec<DecisionImage> {
 }
 
 fn decision_image(id: &str, image: &Image) -> Option<DecisionImage> {
-    let bytes = STANDARD.decode(&image.data).ok()?;
-    Some(DecisionImage {
-        id: id.to_owned(),
-        media_type: match image.mime == JPEG {
-            true => ImageType::Jpeg,
-            false => ImageType::Png,
-        },
-        bytes: bytes.into(),
-        detail: ImageDetail::Auto,
-    })
+    engine_run::decision_image(id, image.mime == JPEG, &image.data)
 }
 
 /// Whether `url` lies on one of `allowed`, each an origin such as `https://example.com`.
@@ -730,10 +721,7 @@ fn field_key(element: &Element) -> String {
 }
 
 fn field_prompt(run: &Run, element: &Element) -> String {
-    let mut prompt = format!("Goal: {}\n", run.goal);
-    for guidance in &run.guidance {
-        prompt.push_str(&format!("Guidance: {guidance}\n"));
-    }
+    let mut prompt = intro(&run.goal, &run.guidance, &BTreeMap::new());
     prompt.push_str(&format!(
         "Field, from the page: {} \"{}\" near \"{}\"\n",
         element.role,

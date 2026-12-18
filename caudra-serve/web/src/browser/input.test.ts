@@ -4,10 +4,13 @@ import {
   CLICK_SLOP_PX,
   clickCounter,
   keyMessage,
+  LONG_PRESS_MS,
   modifiers,
   mouseButton,
   point,
   resizeMessage,
+  TOUCH_SLOP_PX,
+  touchGesture,
   touchPoints,
   wheelDelta
 } from "./input"
@@ -98,6 +101,48 @@ describe("browser input coordinates", () => {
       text: "\r"
     })
     expect(modifiers({ altKey: true, ctrlKey: true, metaKey: true, shiftKey: true })).toBe(15)
+  })
+})
+
+describe("one finger as a mouse", () => {
+  const at = (x: number, y: number) => ({ client: { x, y }, at: { x: x * 2, y: y * 2 } })
+  const events = (messages: ReturnType<ReturnType<typeof touchGesture>["end"]>) =>
+    messages.map((message) =>
+      message.type === "mouse" ? [message.event, message.x, message.y]
+      : message.type === "wheel" ? [message.type, message.x, message.y]
+      : [message.type]
+    )
+  const FAR = TOUCH_SLOP_PX + 1
+
+  test("a tap clicks where it landed, even after a jitter within the slop", () => {
+    const gesture = touchGesture()
+    gesture.start(at(10, 10), 0)
+    expect(gesture.move(at(12, 11), 50)).toEqual([])
+    expect(events(gesture.end())).toEqual([
+      ["mouseMoved", 20, 20],
+      ["mousePressed", 20, 20],
+      ["mouseReleased", 20, 20]
+    ])
+  })
+  test("a finger that moves at once scrolls and never clicks", () => {
+    const gesture = touchGesture()
+    gesture.start(at(10, 10), 0)
+    expect(events(gesture.move(at(10, 10 + FAR), 50))).toEqual([["wheel", 20, 20]])
+    expect(events(gesture.move(at(10, 10 + 2 * FAR), 60))).toEqual([["wheel", 20, 20 + 4 * FAR]])
+    expect(gesture.end()).toEqual([])
+  })
+  test("a finger that rests before it moves drags, and lifting it or a cancel releases the button", () => {
+    const gesture = touchGesture()
+    gesture.start(at(10, 10), 0)
+    expect(events(gesture.move(at(10 + FAR, 10), LONG_PRESS_MS))).toEqual([
+      ["mouseMoved", 20, 20],
+      ["mousePressed", 20, 20],
+      ["mouseMoved", 20 + 2 * FAR, 20]
+    ])
+    expect(events(gesture.cancel())).toEqual([["mouseReleased", 20 + 2 * FAR, 20]])
+    gesture.start(at(10, 10), 0)
+    gesture.move(at(10 + FAR, 10), LONG_PRESS_MS)
+    expect(events(gesture.end())).toEqual([["mouseReleased", 20 + 2 * FAR, 20]])
   })
 })
 

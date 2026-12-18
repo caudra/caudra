@@ -18,7 +18,7 @@ import type { Ask } from "@/chat/types"
 import { Button } from "#web/components/ui/button"
 import { Card, CardContent, CardFooter, CardHeader, CardTitle } from "#web/components/ui/card"
 import { Input } from "#web/components/ui/input"
-import { rejects, shownOptions, UNTITLED_ASK, type Answer, type PermissionAsk } from "@/headless/asks"
+import { permissionPlace, rejects, shownOptions, UNTITLED_ASK, type Answer, type PermissionAsk } from "@/headless/asks"
 
 type FormAsk = Extract<Ask, { kind: "form" }>
 
@@ -66,11 +66,17 @@ export function PermissionCard({ ask, answer }: { ask: PermissionAsk; answer: An
   const options = shownOptions(ask)
   const command = commandOf(toolCall.rawInput)
   const diff = inputDiff(toolCall.rawInput)
+  const place = permissionPlace(toolCall)
   const shell = toolEntry(null, caudraMeta(toolCall._meta).toolName).drafts === "command"
   return (
     <Card size="sm" className="attention-card" data-tone="approval" data-testid="permission-card">
       <CardHeader>
         <CardTitle>{brief(toolCall.title || UNTITLED_ASK)}</CardTitle>
+        {place !== null && (
+          <p className="text-xs text-muted-foreground" data-testid="permission-place">
+            {brief(place)}
+          </p>
+        )}
       </CardHeader>
       <CardContent className="flex flex-col gap-2">
         {command !== null && (shell ? <ShellCommand command={command} /> : <BoundedCommand command={command} />)}

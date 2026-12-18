@@ -25,6 +25,7 @@ const REMOTE_SHELL: TerminalInfo = { id: 1, command: null, cwd: "/work/site", ex
 const MOVED_TO = "/work/app/src"
 const STARTED = 9
 const TITLE = "app"
+const COMPUTER = "dev"
 const REFUSAL = "No such directory"
 const NEW_ROW = "switch-terminal-new"
 const ALL_ROW = "switch-terminal-all"
@@ -72,7 +73,17 @@ test("New terminal starts a shell where the shown one is now, on its machine, an
   const { open } = await setup({ terminalStatus: { [terminalKey(SHOWN.id, SELF_NODE)]: { title: null, cwd: MOVED_TO, progress: null, attention: false, sync: false } } })
   expect(screen.getByTestId(NEW_ROW)).toHaveTextContent(`${NEW_TERMINAL}${MOVED_TO}`)
   await fireEvent.press(screen.getByTestId(NEW_ROW))
-  expect(open).toHaveBeenCalledWith(MOVED_TO, undefined, SELF_NODE)
+  expect(open).toHaveBeenCalledWith(MOVED_TO, undefined, SELF_NODE, undefined)
+  expect(jest.mocked(router.replace).mock.calls).toEqual([[terminalHref(SELF_NODE, STARTED)]])
+})
+
+test("New terminal in a computer's terminal starts another shell in that computer", async () => {
+  const openComputerTerminal = jest.fn<AppState["openComputerTerminal"]>(async (node, computer) => ({ id: STARTED, command: null, cwd: "/home/ubuntu", exited: false, computer, node }))
+  const { open } = await setup({ terminals: [{ ...SHOWN, computer: COMPUTER }], openComputerTerminal })
+  expect(screen.getByTestId(NEW_ROW)).toHaveTextContent(`${NEW_TERMINAL}${COMPUTER}`)
+  await act(() => fireEvent.press(screen.getByTestId(NEW_ROW)))
+  expect(openComputerTerminal.mock.calls).toEqual([[SELF_NODE, COMPUTER, undefined]])
+  expect(open).not.toHaveBeenCalled()
   expect(jest.mocked(router.replace).mock.calls).toEqual([[terminalHref(SELF_NODE, STARTED)]])
 })
 

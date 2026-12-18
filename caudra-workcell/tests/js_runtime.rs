@@ -12,6 +12,8 @@ use caudra_agent::code::runner::{
 use caudra_agent::code::sheet::engine;
 use caudra_agent::tools::native as native_tools;
 use caudra_agent::tools::native::code::CodeTool;
+use caudra_agent::tools::native::computer::wire::{AgentCall, AgentReply, AgentRequest, ExecReply};
+use caudra_agent::tools::native::computer::{self, Answer, ComputerReach};
 use caudra_agent::tools::{CODE_TOOL_NAME, Tool, ToolRegistry, cli_tool_ctx};
 use caudra_agent::types::ToolOutput;
 use caudra_storage::StateDir;
@@ -21,6 +23,7 @@ use serde_json::{Value, json};
 use std::path::Path;
 use std::sync::Arc;
 use tempfile::TempDir;
+use workcell::shell::RenderedStream;
 
 const CODE: &str = "console.log('summing');\nreturn [1, 2, 3, 4].reduce((sum, n) => sum + n, 0);";
 const EXPECTED_RESULT: &str = "10";
@@ -46,6 +49,20 @@ const [arrow] = (await drawing.read("flow.excalidraw", { ids: ["ab"] })).element
 return arrow.start === "a" && arrow.end === "b";"#;
 const DRAWING_BOUND: &str = "true";
 const STATE_DIR: &str = "state";
+const COMPUTER_STDOUT: &str = "hi\n";
+const COMPUTER_SNIPPET: &str = r#"const run = await computer.exec("box", "echo hi");
+return run.exit_code === 0 && run.output.includes("\nhi\n");"#;
+const COMPUTER_RAN: &str = "true";
+const TIMEOUT_THROWN: &str = "true";
+const TIMED_OUT_SNIPPET: &str = r#"try {
+  await computer.exec("box", "sleep 900");
+  return "ran";
+} catch (error) {
+  return error.code === "timeout";
+}"#;
+const COMPUTER_ID: &str = "0f3c9a52";
+const COMPUTER_IMAGE: &str = "ubuntu";
+const COMPUTER_NETWORK: &str = "public";
 
 /// Plain computation runs through the `code` tool on the embedded JavaScript runtime, and
 /// Workcell's own isolated `code` is not registered in its place.
@@ -120,6 +137,64 @@ pub fn production_host_draws_through_the_code_tool() {
     let output = run_with_native_tools(root.path(), DRAWING_SNIPPET);
     assert_eq!(output.result.as_deref(), Some(DRAWING_BOUND), "{output:?}");
     assert!(root.path().join(DRAWING_FILE).exists());
+}
+
+/// A `caudra serve` with one computer, whose every command ends as its reply says.
+struct Computers(ExecReply);
+
+impl ComputerReach for Computers {
+    fn call(&self, call: AgentCall) -> Answer {
+        let reply = match call.request {
+            AgentRequest::Get { name } => {
+                json!({"id": COMPUTER_ID, "name": name, "image": COMPUTER_IMAGE, "network": COMPUTER_NETWORK})
+            }
+            _ => json!(self.0),
+        };
+        Box::pin(async move { AgentReply::Ok(reply) })
+    }
+
+    fn unavailable(&self) -> Option<String> {
+        None
+    }
+}
+
+/// A `computer.exec` snippet reaches the server and answers the command's exit code and output,
+/// through the `code` tool and the hosted `computer` tool on the embedded runtime.
+#[cfg_attr(test, test)]
+pub fn production_host_runs_a_command_in_a_computer_through_the_code_tool() {
+    computer::install(Arc::new(Computers(printed())));
+    let root = TempDir::new().expect("tempdir");
+    let output = run_with_native_tools(root.path(), COMPUTER_SNIPPET);
+    assert_eq!(output.result.as_deref(), Some(COMPUTER_RAN), "{output:?}");
+}
+
+/// A command that prints [`COMPUTER_STDOUT`] and exits 0.
+fn printed() -> ExecReply {
+    ExecReply {
+        stdout: RenderedStream {
+            text: COMPUTER_STDOUT.to_owned(),
+            truncated: false,
+            redraws: 0,
+        },
+        stdout_utf8_bytes: COMPUTER_STDOUT.len() as u64,
+        exit_code: Some(0),
+        ..ExecReply::default()
+    }
+}
+
+/// A `computer.exec` whose command ran out of time throws with the code `timeout`, as `shell`
+/// does in a snippet.
+#[cfg_attr(test, test)]
+pub fn production_host_throws_when_a_command_in_a_computer_times_out() {
+    let timed_out = ExecReply {
+        timed_out: true,
+        exit_code: None,
+        ..printed()
+    };
+    computer::install(Arc::new(Computers(timed_out)));
+    let root = TempDir::new().expect("tempdir");
+    let output = run_with_native_tools(root.path(), TIMED_OUT_SNIPPET);
+    assert_eq!(output.result.as_deref(), Some(TIMEOUT_THROWN), "{output:?}");
 }
 
 struct Echo;

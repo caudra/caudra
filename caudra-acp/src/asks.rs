@@ -8,9 +8,9 @@ use std::{iter, mem};
 
 use agent_client_protocol_schema::v1::{
     AgentNotification, AgentRequest, CompleteElicitationNotification, ContentBlock, ElicitationId,
-    ExtRequest, InitializeRequest, RequestPermissionOutcome, RequestPermissionRequest,
-    RequestPermissionResponse, SessionId, SessionUpdate, TextContent, ToolCallContent, ToolCallId,
-    ToolCallUpdate, ToolCallUpdateFields,
+    ExtRequest, ImageContent, InitializeRequest, RequestPermissionOutcome,
+    RequestPermissionRequest, RequestPermissionResponse, SessionId, SessionUpdate, TextContent,
+    ToolCallContent, ToolCallId, ToolCallUpdate, ToolCallUpdateFields,
 };
 use caudra_agent::ElicitAction;
 use caudra_agent::mcp::call::{ElicitMode, ElicitRequest, ElicitResponse, Elicitor};
@@ -53,6 +53,12 @@ pub(crate) const CLIENT_PLAN_CHOICE: &str = "caudra/planChoice";
 pub(crate) const CLIENT_NATIVE_QUESTIONS: &str = "caudra/nativeQuestions";
 /// The client `_meta` flag of a page that opens an app's UI when the agent's `apps.open` asks.
 pub(crate) const CLIENT_APPS_OPEN: &str = "caudra/appsOpen";
+/// The client `_meta` flag of a page that shows a computer's terminal when the agent's
+/// `computer.open` asks.
+pub(crate) const CLIENT_COMPUTERS_OPEN: &str = "caudra/computersOpen";
+/// The client `_meta` flag of a page that shows a computer's desktop when the agent's
+/// `computer.open` asks for it.
+pub(crate) const CLIENT_COMPUTER_DESKTOPS_OPEN: &str = "caudra/computerDesktopsOpen";
 /// A client that relied on that convention before the flag existed, so it is
 /// still matched by name.
 pub(crate) const PERMISSION_QUESTION_CLIENT: &str = "openmausbot";
@@ -73,6 +79,13 @@ const CANCEL_ACTION: &str = "cancel";
 const TOOL_CALL_FIELD: &str = "toolCall";
 const MOBILE_TARGETS: &str = "permissionTargets";
 const MOBILE_TOOL: &str = "permissionTool";
+/// Where a call runs when it is not this machine, as the prompt's line under the action says.
+const PERMISSION_PLACE: &str = "permissionPlace";
+/// Opens the text block of a desktop call's prompt that spells out the keys it presses.
+const KEYS_HEADING: &str = "Keys:";
+const PNG_MIME: &str = "image/png";
+const FENCE_TICK: char = '`';
+const MIN_FENCE: usize = 3;
 
 /// How the client said, on `initialize`, it can be asked things.
 #[derive(Clone, Default)]
@@ -102,6 +115,12 @@ pub(crate) struct ClientProfile {
     pub(crate) editor_saves: bool,
     /// Whether the client announced `caudra/appsOpen`: it opens an app's UI when asked.
     pub(crate) apps_open: bool,
+    /// Whether the client announced `caudra/computersOpen`: it shows a computer's terminal when
+    /// asked.
+    pub(crate) computers_open: bool,
+    /// Whether the client announced `caudra/computerDesktopsOpen`: it shows a computer's desktop
+    /// when asked.
+    pub(crate) computer_desktops_open: bool,
 }
 
 /// The session updates ACP lets an agent send only to a client that said it
@@ -122,6 +141,8 @@ impl ClientProfile {
             task_queue: self.task_queue,
             editor_saves: self.editor_saves,
             apps_open: self.apps_open,
+            computers_open: self.computers_open,
+            computer_desktops_open: self.computer_desktops_open,
         }
     }
 
@@ -166,6 +187,8 @@ impl ClientProfile {
             native_questions: structured && flag(CLIENT_NATIVE_QUESTIONS),
             editor_saves: flag(CLIENT_EDITOR_SAVES),
             apps_open: flag(CLIENT_APPS_OPEN),
+            computers_open: flag(CLIENT_COMPUTERS_OPEN),
+            computer_desktops_open: flag(CLIENT_COMPUTER_DESKTOPS_OPEN),
         }
     }
 
@@ -572,10 +595,11 @@ pub(crate) fn settle(
         AskKind::Permission {
             request_id,
             exact_project_deny,
+            in_computer,
             ..
         } => {
             let permissions = session.owner.permissions();
-            let answer = permission_answer(raw, exact_project_deny);
+            let answer = permission_answer(raw, exact_project_deny, in_computer);
             if !permissions.answer_as(&request_id, answer, by.clone())
                 && permissions.pending_request(&request_id).is_some()
             {
@@ -624,12 +648,18 @@ fn as_shown(raw: &Value, replaced: bool) -> Cow<'_, Value> {
 
 /// A response we cannot read still has to answer the agent, or the tool waits
 /// on a permission that will never come.
-pub(crate) fn permission_answer(raw: &Value, exact_project_deny: bool) -> PermissionAnswer {
+pub(crate) fn permission_answer(
+    raw: &Value,
+    exact_project_deny: bool,
+    in_computer: bool,
+) -> PermissionAnswer {
     match raw
         .get("result")
         .map(|result| serde_json::from_value::<RequestPermissionResponse>(result.clone()))
     {
-        Some(Ok(resp)) => permissions::outcome_to_answer(&resp.outcome, exact_project_deny),
+        Some(Ok(resp)) => {
+            permissions::outcome_to_answer(&resp.outcome, exact_project_deny, in_computer)
+        }
         _ => PermissionAnswer::Deny,
     }
 }
@@ -719,9 +749,11 @@ pub(crate) fn ask_permission_with_card(
             .collect()
     });
     let exact_project_deny = permissions::exact_project_deny_is_representable(&request);
+    let in_computer = request.in_computer();
     let kind = AskKind::Permission {
         request_id: request.id.clone(),
         exact_project_deny,
+        in_computer,
         tool_call_id,
     };
     let asked = asker.outbound.ask_viewed(
@@ -736,6 +768,7 @@ pub(crate) fn ask_permission_with_card(
         let cancelled = permissions::outcome_to_answer(
             &RequestPermissionOutcome::Cancelled,
             exact_project_deny,
+            in_computer,
         );
         asker.permissions.answer(&request.id, cancelled);
     }
@@ -777,10 +810,37 @@ fn permission_request(
         fields.remove(MOBILE_TARGETS);
         fields.remove(MOBILE_TOOL);
     }
+    match &request.presentation.place {
+        Some(place) => {
+            if let Some(fields) = tool_call
+                .meta
+                .get_or_insert_with(Default::default)
+                .entry(META_NAMESPACE.to_owned())
+                .or_insert_with(|| json!({}))
+                .as_object_mut()
+            {
+                fields.insert(PERMISSION_PLACE.into(), json!(place));
+            }
+        }
+        None => {
+            if let Some(fields) = tool_call
+                .meta
+                .as_mut()
+                .and_then(|meta| meta.get_mut(META_NAMESPACE))
+                .and_then(Value::as_object_mut)
+            {
+                fields.remove(PERMISSION_PLACE);
+            }
+        }
+    }
+    let options = match request.in_computer() {
+        true => permissions::computer_options(request),
+        false => permissions::permission_options(),
+    };
     AgentRequest::RequestPermissionRequest(RequestPermissionRequest::new(
         sid.clone(),
         tool_call,
-        permissions::permission_options(),
+        options,
     ))
 }
 
@@ -809,9 +869,34 @@ fn permission_content(request: &CaudraPermissionRequest) -> Vec<ToolCallContent>
         text.push_str("\n\n");
         text.push_str(DECISION_ADVISORY_GUIDANCE);
     }
-    vec![ToolCallContent::from(ContentBlock::Text(TextContent::new(
+    let mut content = vec![ToolCallContent::from(ContentBlock::Text(TextContent::new(
         text,
-    )))]
+    )))];
+    let Some(preview) = &request.presentation.preview else {
+        return content;
+    };
+    if let Some(png) = &preview.png {
+        content.push(ToolCallContent::from(ContentBlock::Image(
+            ImageContent::new(png.clone(), PNG_MIME),
+        )));
+    }
+    if let Some(keys) = &preview.keys {
+        content.push(ToolCallContent::from(ContentBlock::Text(TextContent::new(
+            keys_block(keys),
+        ))));
+    }
+    content
+}
+
+/// `keys` under [`KEYS_HEADING`] in a code fence longer than any run of backticks they hold.
+fn keys_block(keys: &str) -> String {
+    let longest = keys
+        .split(|character| character != FENCE_TICK)
+        .map(str::len)
+        .max()
+        .unwrap_or_default();
+    let fence = FENCE_TICK.to_string().repeat(MIN_FENCE.max(longest + 1));
+    format!("{KEYS_HEADING}\n\n{fence}\n{keys}\n{fence}")
 }
 
 /// Shows the client what changed about a request it is still asking about,
@@ -1043,7 +1128,7 @@ pub(crate) fn withdraw_asks(session: &SessionState, cancels: &RunCancels) {
 
 #[cfg(test)]
 mod tests {
-    use caudra_agent::permissions::PermissionLifetime;
+    use caudra_agent::permissions::{PermissionLifetime, PermissionPreview};
     use caudra_agent::secrets::SecretVaults;
     use caudra_agent::tools::test_support::stub_ctx;
     use caudra_agent::types::AskedQuestion;
@@ -1067,7 +1152,12 @@ mod tests {
     const OTHER_CLIENT: &str = "zed";
     const CLIENT_VERSION: &str = "0.0.0";
     const MCP_NOTE: &str = "Home Assistant lock devices always ask";
+    const COMPUTER_PLACE: &str =
+        "In computer `web-test` (desktop-ubuntu · isolated VM · network: public · no host folders)";
     const MCP_SERVER: &str = "deploys";
+    const PREVIEW_PNG: &str = "iVBORw0KGgo=";
+    const PREVIEW_PATH: &str = "/tmp/caudra/computer-screenshots/preview-0123456789abcdef.png";
+    const REQUEST_CARD: &str = "call-1";
     const MCP_URL: &str = "https://example.com/authorize";
     const MCP_ELICITATION_ID: &str = "server-elicitation-1";
     const OTHER_MCP_SERVER: &str = "billing";
@@ -1181,6 +1271,28 @@ mod tests {
         }
     }
 
+    #[test_case(Some(COMPUTER_PLACE) ; "in_a_computer")]
+    #[test_case(None ; "on_this_machine")]
+    fn the_place_a_call_runs_reaches_the_client(place: Option<&str>) {
+        let mut request = advisory_request(EngineFlag::Deletes, f64::NAN);
+        request.presentation.place = place.map(str::to_owned);
+        let sid = SessionId::from(SessionRef::generate().to_string());
+
+        let AgentRequest::RequestPermissionRequest(asked) =
+            permission_request(&sid, CAUDRA_REQUEST_ID.into(), &request, None)
+        else {
+            panic!("not a permission request");
+        };
+
+        let meta = serde_json::to_value(&asked.tool_call.meta).unwrap();
+        assert_eq!(
+            meta[META_NAMESPACE][PERMISSION_PLACE].as_str(),
+            place,
+            "{meta}"
+        );
+        assert_eq!(asked.options, permissions::permission_options());
+    }
+
     #[test]
     fn mcp_note_leads_the_permission_text() {
         let mut request = advisory_request(EngineFlag::Deletes, f64::NAN);
@@ -1198,6 +1310,43 @@ mod tests {
                 permission_scope_summary(&request.scopes)
             )
         );
+    }
+
+    #[test_case(Some(PREVIEW_PNG), None, &[json!({"type": "image", "data": PREVIEW_PNG, "mimeType": PNG_MIME})] ; "a_click_shows_its_target")]
+    #[test_case(None, Some("Ctrl+C"), &[json!({"type": "text", "text": format!("{KEYS_HEADING}\n\n```\nCtrl+C\n```")})] ; "a_key_call_spells_its_keys")]
+    #[test_case(None, Some("\"a```b\""), &[json!({"type": "text", "text": format!("{KEYS_HEADING}\n\n````\n\"a```b\"\n````")})] ; "typed_backticks_never_close_the_fence")]
+    #[test_case(None, None, &[] ; "no_preview")]
+    fn a_desktop_call_prompt_shows_its_preview_after_the_scopes(
+        png: Option<&str>,
+        keys: Option<&str>,
+        shown: &[Value],
+    ) {
+        let mut request = advisory_request(EngineFlag::Deletes, f64::NAN);
+        request.presentation.preview = Some(PermissionPreview {
+            png: png.map(str::to_owned),
+            path: Some(PREVIEW_PATH.to_owned()),
+            keys: keys.map(str::to_owned),
+        });
+
+        let content = serde_json::to_value(permission_content(&request)).unwrap();
+        let asked = serde_json::to_string(&permission_request(
+            &SessionId::from(SessionRef::generate().to_string()),
+            REQUEST_CARD.to_owned(),
+            &request,
+            None,
+        ))
+        .unwrap();
+
+        let blocks: Vec<Value> = content.as_array().unwrap()[1..]
+            .iter()
+            .map(|item| item["content"].clone())
+            .collect();
+        assert_eq!(blocks, shown);
+        assert_eq!(
+            content[0]["content"]["text"],
+            permission_scope_summary(&request.scopes)
+        );
+        assert!(!asked.contains(PREVIEW_PATH), "{asked}");
     }
 
     #[test]
@@ -1379,7 +1528,7 @@ mod tests {
         exact_project_deny: bool,
         expected: PermissionAnswer,
     ) {
-        assert_eq!(permission_answer(&raw, exact_project_deny), expected);
+        assert_eq!(permission_answer(&raw, exact_project_deny, false), expected);
     }
 
     fn url_elicitor(outbound: Outbound, pending: PendingState, url: bool) -> McpElicitor {
@@ -1625,6 +1774,24 @@ mod tests {
         ClientProfile::from_initialize(&serde_json::from_value(request).unwrap())
             .ask_caps()
             .apps_open
+    }
+
+    #[test_case(json!({"_meta": {CLIENT_COMPUTERS_OPEN: true}}) => true ; "a_client_that_announced_it")]
+    #[test_case(json!({"_meta": {CLIENT_APPS_OPEN: true}}) => false ; "a_client_that_opens_only_apps")]
+    fn only_a_client_that_announced_it_shows_computer_terminals(capabilities: Value) -> bool {
+        let request = json!({"protocolVersion": 1, "clientCapabilities": capabilities});
+        ClientProfile::from_initialize(&serde_json::from_value(request).unwrap())
+            .ask_caps()
+            .computers_open
+    }
+
+    #[test_case(json!({"_meta": {CLIENT_COMPUTER_DESKTOPS_OPEN: true}}) => true ; "a_client_that_announced_it")]
+    #[test_case(json!({"_meta": {CLIENT_COMPUTERS_OPEN: true}}) => false ; "a_client_that_shows_only_terminals")]
+    fn only_a_client_that_announced_it_shows_computer_desktops(capabilities: Value) -> bool {
+        let request = json!({"protocolVersion": 1, "clientCapabilities": capabilities});
+        ClientProfile::from_initialize(&serde_json::from_value(request).unwrap())
+            .ask_caps()
+            .computer_desktops_open
     }
 
     /// A flagged client's session keeps the agent's own question tools, and its MCP servers

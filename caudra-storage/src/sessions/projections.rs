@@ -1113,7 +1113,10 @@ mod tests {
         let saved = stored(&database, session.id);
         database
             .connection
-            .execute_batch(session_projections_downgrade!())
+            .execute_batch(concat!(
+                computers_downgrade!(),
+                session_projections_downgrade!()
+            ))
             .unwrap();
         database
             .connection

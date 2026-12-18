@@ -61,7 +61,12 @@ pub(super) fn verdict(
     }
     if matches!(
         alert,
-        Alert::Permission | Alert::Question | Alert::Plan | Alert::Secret | Alert::Browser
+        Alert::Permission
+            | Alert::Question
+            | Alert::Plan
+            | Alert::Secret
+            | Alert::Browser
+            | Alert::Desktop
     ) {
         return Verdict::Send { quiet: false };
     }

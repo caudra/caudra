@@ -84,6 +84,8 @@ mod local {
     use crate::auth::{Auth, Secret, unauthorized};
     use crate::browser;
     use crate::client::{Client, Endpoint};
+    #[cfg(target_os = "linux")]
+    use crate::computers;
     use crate::instance::{
         PrivateSocket, RECORD_MODE, REQUEST_TIMEOUT, SOCKET_FILE, ensure_state_dir_private, poll,
         read_private_record, remove_if_present, remove_own_record,
@@ -250,13 +252,18 @@ mod local {
         })
     }
 
-    /// The agent browser route under [`SELF_PREFIX`], where `caudra serve`
-    /// answers it too, and the restart and stop requests of `controls`, for
-    /// a caller with the node's secret.
+    /// The agent browser and computer routes under [`SELF_PREFIX`], where
+    /// `caudra serve` answers them too, and the restart and stop requests
+    /// of `controls`, for a caller with the node's secret.
     fn command_line_router(state: Arc<NodeState>, controls: NodeControls) -> Router {
         let auth = Arc::clone(&state.auth);
+        let routes = browser::command_line_routes();
+        #[cfg(target_os = "linux")]
+        let routes = routes.merge(computers::command_line_routes().route_layer(
+            middleware::from_fn_with_state(Arc::clone(&state), computers::unless_served_elsewhere),
+        ));
         Router::new()
-            .nest(SELF_PREFIX, browser::command_line_routes())
+            .nest(SELF_PREFIX, routes)
             .with_state(state)
             .merge(controls.routes())
             .route_layer(middleware::from_fn_with_state(auth, secret_only))

@@ -3,6 +3,7 @@ mod agents;
 mod browser_open;
 mod browser_profiles;
 mod commissions;
+mod computer;
 mod config;
 mod connect;
 mod decisions;
@@ -54,6 +55,7 @@ use std::time::Duration;
 use color_eyre::Result;
 use color_eyre::eyre::{Context, bail};
 
+use caudra_agent::scratch;
 use caudra_agent::speed::SpeedModels;
 use caudra_agent::tools::ToolRegistry;
 use caudra_agent::tools::native::browser;
@@ -553,6 +555,10 @@ fn configure_native_tools(config: &Config) {
         agent.builtin_skills.slide_decks,
         caudra_agent::code::drawing::skill::slide_decks_skill(),
     );
+    switch_builtin_skill(
+        agent.builtin_skills.computers,
+        caudra_agent::tools::native::computer::skill::computers_skill(),
+    );
     caudra_agent::skill_pack::install_all(&agent.builtin_skills.packs());
     if let Some(skill) = caudra_terminal_host::detect().and_then(|host| host.skill()) {
         install_builtin_skill(host_skill(skill));
@@ -560,6 +566,9 @@ fn configure_native_tools(config: &Config) {
     caudra_agent::tools::native::task::set_max_concurrent(agent.task_max_concurrent);
     caudra_workcell::configure_web(&config.web);
     if let (Ok(storage), Ok(cache)) = (StateDir::resolve(), paths::cache_dir()) {
+        caudra_agent::tools::native::computer::install(caudra_serve::computer_reach(
+            storage.clone(),
+        ));
         browser::install(caudra_serve::browser_reach(
             storage,
             agent.browser.executable.clone(),
@@ -606,14 +615,14 @@ fn redirect_temp_dir() {
             return;
         }
     };
-    if env::temp_dir() == scratch {
-        return;
+    if env::temp_dir() != scratch {
+        for name in TEMP_DIR_VARS {
+            // SAFETY: called before any thread is spawned, so nothing can be
+            // reading the environment concurrently.
+            unsafe { env::set_var(name, &scratch) };
+        }
     }
-    for name in TEMP_DIR_VARS {
-        // SAFETY: called before any thread is spawned, so nothing can be
-        // reading the environment concurrently.
-        unsafe { env::set_var(name, &scratch) };
-    }
+    scratch::settle(scratch);
 }
 
 /// Settings notices for subcommands. A session reports its own once its
@@ -664,6 +673,9 @@ pub fn dispatch(
         Some(Command::Memory { action }) => return memory::run(action).map(Finish::Exit),
         Some(Command::Project { action, path, json }) => project::run(action, &path, json, &cli)?,
         Some(Command::Browser { action }) => browser_profiles::run(action, &mut io::stdout())?,
+        Some(Command::Computer { node, action }) => {
+            return computer::run(action, node, &cli).map(Finish::Exit);
+        }
         Some(Command::Auth { action }) => {
             let storage = StateDir::resolve().context("resolve data directory")?;
             match action {
@@ -977,6 +989,7 @@ mod tests {
     use caudra_agent::apps::skill::app_dev_skill;
     use caudra_agent::code::drawing::skill::slide_decks_skill;
     use caudra_agent::hooks::skill::hooks_skill;
+    use caudra_agent::tools::native::computer::skill::computers_skill;
     use caudra_agent::tools::native::skill::{self, BuiltinSkill};
     use caudra_agent::tools::{ToolFilter, ToolRegistry};
     use caudra_config::{Config, Feature, FeatureFlags, RawConfig};
@@ -1274,11 +1287,16 @@ mod tests {
         config.agent.builtin_skills.apps = on;
     }
 
+    fn switch_computers(config: &mut Config, on: bool) {
+        config.agent.builtin_skills.computers = on;
+    }
+
     /// A reload that turns the switch off removes the skill an earlier load installed, and one
     /// that turns it back on installs it again.
     #[test_case(switch_slide_decks, slide_decks_skill ; "slide_decks")]
     #[test_case(switch_hooks, hooks_skill ; "hooks")]
     #[test_case(switch_apps, app_dev_skill ; "apps")]
+    #[test_case(switch_computers, computers_skill ; "computers")]
     fn a_skill_switch_installs_and_removes_its_skill(
         switch: fn(&mut Config, bool),
         builtin: fn() -> BuiltinSkill,

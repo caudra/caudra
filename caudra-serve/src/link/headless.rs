@@ -18,8 +18,8 @@ use caudra_agent::peers::PeerHost;
 use caudra_agent::session::persist::SessionWriter;
 #[cfg(all(test, unix))]
 use caudra_agent::tools::native::browser::BrowserReach;
-use caudra_config::LinkService;
 use caudra_config::link_limits::LimitsError;
+use caudra_config::{ComputersConfig, LinkService};
 use caudra_link::control::{Hello, Holder, NodeLabel, ProcessKind};
 use caudra_link::identity::random_id;
 use caudra_link::{
@@ -59,6 +59,10 @@ use super::{hello, now_ms};
 use crate::acp_socket::{SOCKET_LIMITS, Sockets};
 use crate::auth::{Auth, Secret};
 use crate::browser::{self, Browsers};
+#[cfg(target_os = "linux")]
+use crate::computer_reach;
+#[cfg(target_os = "linux")]
+use crate::computers::ComputerService;
 use crate::console::{self, Look, NodeScreen};
 use crate::devices::Devices;
 use crate::instance::SERVE_DIRECTORY;
@@ -598,6 +602,8 @@ pub struct NodeParts {
     /// Keeps `policy` at the machine's link limits in force, filling what
     /// they leave unset from these. `None` holds `policy` as it is.
     pub limits: Option<LimitDefaults>,
+    /// What the computers a `caudra node` runs for its hubs are made with.
+    pub computers: ComputersConfig,
 }
 
 /// A process serving its host to hubs on a runtime of its own. Disconnecting
@@ -651,6 +657,8 @@ impl LinkedProcess {
             peer_host,
             mail_hub,
             limits,
+            #[cfg_attr(not(target_os = "linux"), expect(unused_variables))]
+            computers,
         } = parts;
         let hubs = match kind {
             ProcessKind::Tui => tui_hubs(auto_local, &state_dir),
@@ -779,6 +787,18 @@ impl LinkedProcess {
         let tui_links = tui_links.map(|(tuis, _)| tuis);
         #[cfg(not(unix))]
         let relayed: Option<Relayed> = None;
+        #[cfg(target_os = "linux")]
+        let computers = headless.then(|| {
+            let computers = Arc::new(ComputerService::new(
+                state_dir.clone(),
+                computers,
+                projects.changes().clone(),
+                stop.clone(),
+            ));
+            runtime.spawn(Arc::clone(&computers).reconcile());
+            runtime.spawn(Arc::clone(&computers).stop_idle(Arc::clone(&terminals)));
+            computers
+        });
         let node_state = Arc::new(NodeState {
             auth: Arc::new(Auth::new(Secret::generate()?, devices)),
             stop: stop.clone(),
@@ -805,7 +825,17 @@ impl LinkedProcess {
             hub_links: None,
             tuis: relayed.as_ref().map(|relayed| Arc::clone(&relayed.tuis)),
             library: library::own_roots(&state_dir),
+            #[cfg(target_os = "linux")]
+            computers,
         });
+        #[cfg(target_os = "linux")]
+        if headless {
+            computer_reach::serve_linked_sessions(
+                &node_state,
+                runtime.handle().clone(),
+                stop.clone(),
+            );
+        }
         let node: Arc<dyn Node> = Arc::new(LocalNode::new(Arc::clone(&node_state)));
         let dialer = Arc::new(Dialer {
             hello,

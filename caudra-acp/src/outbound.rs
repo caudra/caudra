@@ -79,6 +79,11 @@ pub(crate) const BOUNDARY_METHOD: &str = "_caudra/session/boundary";
 pub(crate) const COMMISSION_SPAN_METHOD: &str = "_caudra/commission/span";
 /// Asks a page to open an app's UI, for the agent's `apps.open`.
 pub(crate) const APPS_OPEN_METHOD: &str = "_caudra/apps/open";
+/// Asks a page to show a computer's terminal in a tab, for the agent's `computer.open`.
+pub(crate) const COMPUTERS_OPEN_METHOD: &str = "_caudra/computers/open";
+/// The `view` of a `_caudra/computers/open` that shows a computer's desktop.
+const DESKTOP_VIEW: &str = "desktop";
+const NODE_FIELD: &str = "node";
 /// What a load counts against its connection's budget from when it is
 /// admitted until what its conversation holds as stored, or once read, the
 /// conversation itself, is counted instead.
@@ -158,6 +163,8 @@ pub(crate) enum AskKind {
     Permission {
         request_id: String,
         exact_project_deny: bool,
+        /// Whether it acts in a computer, so a client's pick of one of its own grants answers it.
+        in_computer: bool,
         /// The card it was asked on, which a change to it is shown on too.
         tool_call_id: String,
     },
@@ -208,6 +215,10 @@ pub(crate) struct AskCaps {
     pub(crate) editor_saves: bool,
     /// Whether the connection opens an app's UI when the agent's `apps.open` asks.
     pub(crate) apps_open: bool,
+    /// Whether the connection shows a computer's terminal when the agent's `computer.open` asks.
+    pub(crate) computers_open: bool,
+    /// Whether the connection shows a computer's desktop when the agent's `computer.open` asks.
+    pub(crate) computer_desktops_open: bool,
 }
 
 impl AskCaps {
@@ -1378,6 +1389,8 @@ impl Outbound {
             task_queue: false,
             editor_saves: true,
             apps_open: true,
+            computers_open: true,
+            computer_desktops_open: true,
         });
         (outbound, frames.queue)
     }
@@ -3244,15 +3257,62 @@ impl Outbound {
     /// Sends `_caudra/apps/open` for app `name`, which session `sid` asked for, to the
     /// connections attached that open apps' UIs, and answers how many it reached.
     pub(crate) fn open_app(&self, sid: &SessionId, name: &str) -> usize {
+        self.open_tab(
+            APPS_OPEN_METHOD,
+            json!({ "sessionId": sid, "name": name }),
+            |asks| asks.apps_open,
+        )
+    }
+
+    /// Sends `_caudra/computers/open` for terminal `terminal` of computer `computer` of linked
+    /// machine `node`, which session `sid` asked for, to the connections attached that show
+    /// computers' terminals, and answers how many it reached.
+    pub(crate) fn open_computer_terminal(
+        &self,
+        sid: &SessionId,
+        computer: &str,
+        terminal: u64,
+        node: Option<&str>,
+    ) -> usize {
+        self.open_tab(
+            COMPUTERS_OPEN_METHOD,
+            on_node(
+                json!({ "sessionId": sid, "computer": computer, "terminal": terminal }),
+                node,
+            ),
+            |asks| asks.computers_open,
+        )
+    }
+
+    /// Sends `_caudra/computers/open` for the desktop of computer `computer` of linked machine
+    /// `node`, which session `sid` asked for, to the connections attached that show computers'
+    /// desktops, and answers how many it reached.
+    pub(crate) fn open_computer_desktop(
+        &self,
+        sid: &SessionId,
+        computer: &str,
+        node: Option<&str>,
+    ) -> usize {
+        self.open_tab(
+            COMPUTERS_OPEN_METHOD,
+            on_node(
+                json!({ "sessionId": sid, "computer": computer, "view": DESKTOP_VIEW }),
+                node,
+            ),
+            |asks| asks.computer_desktops_open,
+        )
+    }
+
+    fn open_tab(&self, method: &str, params: Value, wants: fn(&AskCaps) -> bool) -> usize {
         let Some(line) = frame(Notification {
-            method: Arc::from(APPS_OPEN_METHOD),
-            params: Some(json!({ "sessionId": sid, "name": name })),
+            method: Arc::from(method),
+            params: Some(params),
         }) else {
             return 0;
         };
         let audience = locked(&self.0);
         let keeps = |_: ConnectionId, member: &Member| {
-            !member.boundary && member.sees(None) && member.asks.apps_open
+            !member.boundary && member.sees(None) && wants(&member.asks)
         };
         let unsent = audience.deliver(&line, false, keeps);
         if audience.closed {
@@ -3486,6 +3546,14 @@ pub(crate) fn next_request_id() -> i64 {
     NEXT_OUTGOING_REQUEST_ID.fetch_add(1, Ordering::Relaxed)
 }
 
+/// `params` naming linked machine `node` too, when it names one.
+fn on_node(mut params: Value, node: Option<&str>) -> Value {
+    if let Some(node) = node {
+        params[NODE_FIELD] = node.into();
+    }
+    params
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -3584,6 +3652,9 @@ mod tests {
     /// it nests past that.
     const DEEP_INPUT_LEVELS: usize = 127;
     const APP_NAME: &str = "tracker";
+    const COMPUTER_NAME: &str = "box";
+    const TERMINAL_ID: u64 = 7;
+    const NODE_ID: &str = "4b1d";
     const FORMS: AskCaps = AskCaps {
         form: true,
         url: false,
@@ -3592,6 +3663,8 @@ mod tests {
         task_queue: false,
         editor_saves: false,
         apps_open: false,
+        computers_open: false,
+        computer_desktops_open: false,
     };
 
     /// A queue change meant for structured clients reaches no plain one, each revision
@@ -3636,27 +3709,70 @@ mod tests {
         );
     }
 
-    #[test]
-    fn an_app_opens_only_on_connections_that_open_apps() {
+    fn open_app(audience: &Outbound) -> usize {
+        audience.open_app(&sid(), APP_NAME)
+    }
+
+    fn open_computer_terminal(audience: &Outbound) -> usize {
+        audience.open_computer_terminal(&sid(), COMPUTER_NAME, TERMINAL_ID, None)
+    }
+
+    fn open_computer_desktop(audience: &Outbound) -> usize {
+        audience.open_computer_desktop(&sid(), COMPUTER_NAME, None)
+    }
+
+    fn open_linked_computer_desktop(audience: &Outbound) -> usize {
+        audience.open_computer_desktop(&sid(), COMPUTER_NAME, Some(NODE_ID))
+    }
+
+    #[test_case(
+        open_app,
+        APPS_OPEN_METHOD,
+        json!({ "sessionId": SESSION, "name": APP_NAME }) ;
+        "an_app"
+    )]
+    #[test_case(
+        open_computer_terminal,
+        COMPUTERS_OPEN_METHOD,
+        json!({ "sessionId": SESSION, "computer": COMPUTER_NAME, "terminal": TERMINAL_ID }) ;
+        "a_computer_terminal"
+    )]
+    #[test_case(
+        open_computer_desktop,
+        COMPUTERS_OPEN_METHOD,
+        json!({ "sessionId": SESSION, "computer": COMPUTER_NAME, "view": DESKTOP_VIEW }) ;
+        "a_computer_desktop"
+    )]
+    #[test_case(
+        open_linked_computer_desktop,
+        COMPUTERS_OPEN_METHOD,
+        json!({ "sessionId": SESSION, "computer": COMPUTER_NAME, "view": DESKTOP_VIEW, "node": NODE_ID }) ;
+        "a_linked_machines_computer_desktop"
+    )]
+    fn a_tab_opens_only_on_connections_that_open_it(
+        open: fn(&Outbound) -> usize,
+        method: &str,
+        params: Value,
+    ) {
         let (opener, opener_frames) = Outbound::channel();
         let (plain, plain_frames) =
             Outbound::connection(ConnectionId::next(), usize::MAX, usize::MAX);
         plain.renders(&AskCaps::default());
         let audience = opener.session();
         audience.join(&plain);
-        assert_eq!(audience.open_app(&sid(), APP_NAME), 1);
+        assert_eq!(open(&audience), 1);
         let opened: Vec<Value> = opener_frames
             .drain()
             .map(|frame| frame.message())
-            .filter(|message| message["method"] == APPS_OPEN_METHOD)
+            .filter(|message| message["method"] == method)
             .map(|mut message| message["params"].take())
             .collect();
-        assert_eq!(opened, [json!({ "sessionId": SESSION, "name": APP_NAME })]);
+        assert_eq!(opened, [params]);
         assert!(
             plain_frames
                 .queue
                 .drain()
-                .all(|frame| frame.message()["method"] != APPS_OPEN_METHOD)
+                .all(|frame| frame.message()["method"] != method)
         );
     }
 
@@ -4190,6 +4306,7 @@ mod tests {
                 AskKind::Permission {
                     request_id: PROMPT_ID.to_owned(),
                     exact_project_deny: false,
+                    in_computer: false,
                     tool_call_id: CALL.to_owned(),
                 },
                 Rendering::Permission,

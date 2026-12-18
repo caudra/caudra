@@ -18,7 +18,7 @@ use tempfile::TempDir;
 use tokio::runtime::{Handle, Runtime};
 
 use super::*;
-use crate::browser_run::Sleep;
+use crate::engine_run::Sleep;
 
 const PROJECT: &str = "p1";
 const PROFILE: &str = "run";

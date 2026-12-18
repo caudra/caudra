@@ -3,6 +3,7 @@ import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-rout
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
+import { COMPUTERS_TITLE } from "@/computers/text"
 import { EFFECTS_KEY, REDUCED_EFFECTS, setEffects, useAppliedEffects } from "#web/components/effects"
 import { MESSAGING } from "#web/messaging/search"
 import { destinations, MIGRATE_TITLE, NOTIFICATIONS, RESTART_SERVER, RESTARTING, SERVER_SETTINGS, SettingsMenu, settingsActions, SETTINGS } from "#web/components/settings-menu"
@@ -262,7 +263,7 @@ test("the launcher separates workspace destinations, browser preferences and man
   await mount("online", null, NO_TOKENS)
   await openMenu()
   const items = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].map((item) => item.textContent)
-  expect(items.slice(0, 5)).toEqual([`${INBOX}…`, MESSAGING, APPS, `${PREFERENCES}This browser`, `${MANAGE}Hub & nodes`])
+  expect(items.slice(0, 6)).toEqual([`${INBOX}…`, MESSAGING, APPS, COMPUTERS_TITLE, `${PREFERENCES}This browser`, `${MANAGE}Hub & nodes`])
   expect(menuItem(DEVICES)).toBeUndefined()
 })
 

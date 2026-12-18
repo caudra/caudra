@@ -297,6 +297,17 @@
   background: var(--background);
   overflow-wrap: anywhere;
 }
+.browser-agent-pointer {
+  pointer-events: none;
+  position: absolute;
+  z-index: 1;
+  width: 14px;
+  height: 14px;
+  margin: -7px 0 0 -7px;
+  border: 2px solid var(--primary);
+  border-radius: 50%;
+  background: color-mix(in oklab, var(--primary) 30%, transparent);
+}
 .browser-run {
   display: flex;
   flex-shrink: 0;

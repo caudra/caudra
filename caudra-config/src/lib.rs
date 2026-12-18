@@ -131,6 +131,7 @@ pub mod apps;
 pub mod atomic_file;
 pub mod browser;
 pub mod code_intel;
+pub mod computers;
 pub mod config_file;
 pub mod config_version;
 pub mod connect;
@@ -169,6 +170,7 @@ pub use apps::{AppsConfig, AppsFileConfig};
 pub use browser::BrowserConfig;
 pub use caudra_proxy::{ProxyEnv, ProxyRoute, client, user_agent};
 pub use code_intel::{CodeIntelConfig, CodeIntelFileConfig, EditFeedback};
+pub use computers::ComputersConfig;
 pub use connect::{ConnectConfig, ConnectFileConfig};
 pub use decisions::{DecisionsConfig, FeatureMode};
 pub use experimental::{Feature, FeatureDisabled, FeatureFlags};
@@ -284,6 +286,9 @@ pub const DEFAULT_SKILL_TYPST: bool = true;
 /// On by default: the `drawing` module of `code` is always there, and the skill
 /// is how the model learns to lay out, check and export a slide deck.
 pub const DEFAULT_SKILL_SLIDE_DECKS: bool = true;
+/// On by default: the skill is how the model learns which `computer` calls ask the user and that
+/// terminals in a computer are shared with them.
+pub const DEFAULT_SKILL_COMPUTERS: bool = true;
 /// Off for now: pstack is an opinionated third-party workflow, and turning it
 /// on also adds its `/pstack:` commands, task profiles and `code` calls.
 pub const DEFAULT_SKILL_PSTACK: bool = false;
@@ -303,17 +308,19 @@ const SKILL_APPS_FIELD: &str = "apps";
 const SKILL_DOCS_FIELD: &str = "docs";
 const SKILL_TYPST_FIELD: &str = "typst";
 const SKILL_SLIDE_DECKS_FIELD: &str = "slide_decks";
+const SKILL_COMPUTERS_FIELD: &str = "computers";
 const SKILL_PSTACK_FIELD: &str = "pstack";
 const SKILL_MATTPOCOCK_FIELD: &str = "mattpocock";
 const SKILL_EMIL_FIELD: &str = "emil";
 const SKILL_KNOWLEDGE_WORK_FIELD: &str = "knowledge_work";
-const SKILL_FIELDS: [&str; 10] = [
+const SKILL_FIELDS: [&str; 11] = [
     SKILL_PLUGIN_DEV_FIELD,
     SKILL_HOOKS_FIELD,
     SKILL_APPS_FIELD,
     SKILL_DOCS_FIELD,
     SKILL_TYPST_FIELD,
     SKILL_SLIDE_DECKS_FIELD,
+    SKILL_COMPUTERS_FIELD,
     SKILL_PSTACK_FIELD,
     SKILL_MATTPOCOCK_FIELD,
     SKILL_EMIL_FIELD,
@@ -465,6 +472,17 @@ pub const SKILL_OPTIONS: &[ConfigField] = &[
         ..ConfigField::SHARED
     },
     ConfigField {
+        name: SKILL_COMPUTERS_FIELD,
+        ty: "boolean",
+        default: ConfigValue::Bool(DEFAULT_SKILL_COMPUTERS),
+        min: None,
+        max: None,
+        env: None,
+        choices: &[],
+        description: "Offer the builtin caudra-computers skill: running commands, files, shared terminals and desktops in the computers of `caudra serve`, and which calls ask.",
+        ..ConfigField::SHARED
+    },
+    ConfigField {
         name: SKILL_PSTACK_FIELD,
         ty: "boolean",
         default: ConfigValue::Bool(DEFAULT_SKILL_PSTACK),
@@ -551,6 +569,7 @@ pub const CAUDRA_NATIVE_TOOL_NAMES: &[&str] = &[
     "browser",
     "code",
     "commission",
+    "computer",
     "docs",
     "drawing",
     "graph",
@@ -609,6 +628,7 @@ pub const CODE_TOOL_NAME: &str = "code";
 /// same as when the model called them.
 pub const CODE_HOSTED_TOOLS: &[&str] = &[
     "browser",
+    "computer",
     "html_render",
     "image_generate",
     "sheet",
@@ -907,6 +927,15 @@ pub enum ConfigError {
     )]
     ProjectBrowser,
     #[error(
+        "invalid project config: [computers] is global-only because it decides what this machine runs; move it to the global caudra.toml"
+    )]
+    ProjectComputers,
+    #[error("invalid [computers] {field}: {message}")]
+    Computers {
+        field: &'static str,
+        message: &'static str,
+    },
+    #[error(
         "invalid project config: [agent.shell_env] is global-only; move it to the global caudra.toml"
     )]
     ProjectShellEnv,
@@ -1102,6 +1131,9 @@ pub struct RawConfig {
     pub project_browser_override: bool,
     #[serde(skip)]
     #[doc(hidden)]
+    pub project_computers_override: bool,
+    #[serde(skip)]
+    #[doc(hidden)]
     pub project_shell_env_override: bool,
     #[serde(skip)]
     #[doc(hidden)]
@@ -1125,6 +1157,9 @@ pub struct RawConfig {
     /// `Some` for any `[browser]` table, even an empty one, so a project layer
     /// that holds one is refused.
     pub browser: Option<BrowserConfig>,
+    /// `Some` for any `[computers]` table, even an empty one, so a project layer
+    /// that holds one is refused.
+    pub computers: Option<ComputersConfig>,
     /// `Some` for any `[hooks]` table, even an empty one, so a project
     /// layer that holds one is refused.
     pub hooks: Option<HooksFileConfig>,
@@ -1187,6 +1222,8 @@ impl RawConfig {
             overlay.project_images_override || overlay.images.take().is_some();
         self.project_browser_override |=
             overlay.project_browser_override || overlay.browser.take().is_some();
+        self.project_computers_override |=
+            overlay.project_computers_override || overlay.computers.take().is_some();
         let holds_shell_env = overlay.agent.shell_env.take().is_some();
         self.project_shell_env_override |= overlay.project_shell_env_override || holds_shell_env;
         let holds_cache_warming = overlay.agent.cache_warming.take().is_some();
@@ -1259,6 +1296,7 @@ impl RawConfig {
         self.project_projects_override |= overlay.project_projects_override;
         self.project_images_override |= overlay.project_images_override;
         self.project_browser_override |= overlay.project_browser_override;
+        self.project_computers_override |= overlay.project_computers_override;
         self.project_shell_env_override |= overlay.project_shell_env_override;
         self.project_cache_warming_override |= overlay.project_cache_warming_override;
         self.project_websearch_override |= overlay.project_websearch_override;
@@ -1301,6 +1339,9 @@ impl RawConfig {
         }
         if let Some(browser) = overlay.browser.take() {
             self.browser.get_or_insert_default().merge(browser);
+        }
+        if let Some(computers) = overlay.computers.take() {
+            self.computers = Some(computers);
         }
         self.decisions.overlay(mem::take(&mut overlay.decisions));
         self.merge_shared(overlay);
@@ -1378,6 +1419,9 @@ impl RawConfig {
         if self.project_browser_override {
             return Err(ConfigError::ProjectBrowser);
         }
+        if self.project_computers_override {
+            return Err(ConfigError::ProjectComputers);
+        }
         if self.project_shell_env_override {
             return Err(ConfigError::ProjectShellEnv);
         }
@@ -1415,6 +1459,7 @@ impl RawConfig {
                     .take()
                     .map(BrowserConfig::from_file)
                     .unwrap_or_default(),
+                computers: self.computers.take().unwrap_or_default().validated()?,
                 code_intel: CodeIntelConfig::from_file(mem::take(&mut self.code_intel))?,
                 ..AgentConfig::from_file(
                     self.agent,
@@ -1574,6 +1619,7 @@ impl RawConfig {
             docs: self.skill_flag(SKILL_DOCS_FIELD, DEFAULT_SKILL_DOCS)?,
             typst: self.skill_flag(SKILL_TYPST_FIELD, DEFAULT_SKILL_TYPST)?,
             slide_decks: self.skill_flag(SKILL_SLIDE_DECKS_FIELD, DEFAULT_SKILL_SLIDE_DECKS)?,
+            computers: self.skill_flag(SKILL_COMPUTERS_FIELD, DEFAULT_SKILL_COMPUTERS)?,
             pstack: self.skill_flag(SKILL_PSTACK_FIELD, DEFAULT_SKILL_PSTACK)?,
             mattpocock: self.skill_flag(SKILL_MATTPOCOCK_FIELD, DEFAULT_SKILL_MATTPOCOCK)?,
             emil: self.skill_flag(SKILL_EMIL_FIELD, DEFAULT_SKILL_EMIL)?,
@@ -3216,6 +3262,7 @@ impl ToolOutputLines {
                 "batch",
                 "browser",
                 "commission",
+                "computer",
                 "execution_environment",
                 "html_render",
                 "list_sessions",
@@ -3560,6 +3607,10 @@ pub struct AgentConfig {
     #[config(skip, default = "BrowserConfig::default()")]
     pub browser: BrowserConfig,
 
+    /// `[computers]`, which `caudra serve` and the `computer` tool read through the agent config.
+    #[config(skip, default = "ComputersConfig::default()")]
+    pub computers: ComputersConfig,
+
     /// `[code_intel]`, which the file tools, the `code_intel` tool and `caudra serve` read
     /// through the agent config.
     #[config(skip, default = "CodeIntelConfig::default()")]
@@ -3736,6 +3787,7 @@ impl AgentConfig {
             shell_native_redirect: file.shell_native_redirect.unwrap_or_default(),
             images: ImagesConfig::default(),
             browser: BrowserConfig::default(),
+            computers: ComputersConfig::default(),
             code_intel: CodeIntelConfig::default(),
             memory: MemoryConfig::default(),
             projects: ProjectsConfig::default(),
@@ -3772,6 +3824,7 @@ pub struct BuiltinSkills {
     pub docs: bool,
     pub typst: bool,
     pub slide_decks: bool,
+    pub computers: bool,
     pub pstack: bool,
     pub mattpocock: bool,
     pub emil: bool,
@@ -3787,6 +3840,7 @@ impl Default for BuiltinSkills {
             docs: DEFAULT_SKILL_DOCS,
             typst: DEFAULT_SKILL_TYPST,
             slide_decks: DEFAULT_SKILL_SLIDE_DECKS,
+            computers: DEFAULT_SKILL_COMPUTERS,
             pstack: DEFAULT_SKILL_PSTACK,
             mattpocock: DEFAULT_SKILL_MATTPOCOCK,
             emil: DEFAULT_SKILL_EMIL,
@@ -6612,6 +6666,17 @@ mod tests {
     }
 
     #[test]
+    fn a_project_computers_table_is_refused_and_a_global_one_is_read() {
+        let mut global: RawConfig = toml::from_str("[computers]\ncpus = 6\n").unwrap();
+        global.merge(toml::from_str("[computers]\n").unwrap());
+        let error = global.into_config(false).err().unwrap();
+        assert!(matches!(error, ConfigError::ProjectComputers), "{error}");
+
+        let global: RawConfig = toml::from_str("[computers]\ncpus = 6\n").unwrap();
+        assert_eq!(global.into_config(false).unwrap().agent.computers.cpus, 6);
+    }
+
+    #[test]
     fn the_global_browser_executable_reaches_the_agent_config() {
         let global: RawConfig = toml::from_str(BROWSER_EXECUTABLE).unwrap();
         let config = global.into_config(false).unwrap();
@@ -9134,13 +9199,14 @@ allow = [\"list_issues\"]
     #[test_case("docs = false", BuiltinSkills { docs: false, ..BuiltinSkills::default() } ; "docs_alone")]
     #[test_case("typst = false", BuiltinSkills { typst: false, ..BuiltinSkills::default() } ; "typst_alone")]
     #[test_case("slide_decks = false", BuiltinSkills { slide_decks: false, ..BuiltinSkills::default() } ; "slide_decks_alone")]
+    #[test_case("computers = false", BuiltinSkills { computers: false, ..BuiltinSkills::default() } ; "computers_alone")]
     #[test_case("pstack = true", BuiltinSkills { pstack: true, ..BuiltinSkills::default() } ; "pstack_alone")]
     #[test_case("mattpocock = true", BuiltinSkills { mattpocock: true, ..BuiltinSkills::default() } ; "mattpocock_alone")]
     #[test_case("emil = true", BuiltinSkills { emil: true, ..BuiltinSkills::default() } ; "emil_alone")]
     #[test_case("knowledge_work = false", BuiltinSkills { knowledge_work: false, ..BuiltinSkills::default() } ; "knowledge_work_alone")]
     #[test_case(
-        "plugin_dev = true\nhooks = false\napps = false\ndocs = false\ntypst = false\nslide_decks = false\npstack = true\nmattpocock = true\nemil = true\nknowledge_work = false",
-        BuiltinSkills { plugin_dev: true, hooks: false, apps: false, docs: false, typst: false, slide_decks: false, pstack: true, mattpocock: true, emil: true, knowledge_work: false } ;
+        "plugin_dev = true\nhooks = false\napps = false\ndocs = false\ntypst = false\nslide_decks = false\ncomputers = false\npstack = true\nmattpocock = true\nemil = true\nknowledge_work = false",
+        BuiltinSkills { plugin_dev: true, hooks: false, apps: false, docs: false, typst: false, slide_decks: false, computers: false, pstack: true, mattpocock: true, emil: true, knowledge_work: false } ;
         "all"
     )]
     fn skill_flags_are_read_independently(options: &str, expected: BuiltinSkills) {

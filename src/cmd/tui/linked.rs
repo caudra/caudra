@@ -7,7 +7,7 @@ use caudra_acp::{AcpHost, AcpParams, TabParams};
 use caudra_agent::peers::PeerHost;
 use caudra_agent::tools::ToolRegistry;
 use caudra_agent::worktree::Backend;
-use caudra_config::Config;
+use caudra_config::{ComputersConfig, Config};
 use caudra_providers::{Model, Timeouts};
 use caudra_serve::{
     AcpConnector, AttachError, CloseCode, HostSessions, Instance, LimitDefaults, LinkError,
@@ -312,6 +312,7 @@ fn connect(
             peer_host: peer_host.cloned(),
             mail_hub: config.link.mail_hub.clone(),
             limits: Some(defaults),
+            computers: ComputersConfig::default(),
         },
     )?)
 }

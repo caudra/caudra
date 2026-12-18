@@ -1661,8 +1661,8 @@ impl Server {
             }
             let writes_rule = matches!(
                 locked(&state.pending).asks.get(&id),
-                Some(AskKind::Permission { exact_project_deny, .. })
-                    if permission_answer(raw, *exact_project_deny).writes_rule()
+                Some(AskKind::Permission { exact_project_deny, in_computer, .. })
+                    if permission_answer(raw, *exact_project_deny, *in_computer).writes_rule()
             );
             if writes_rule
                 && let Some(policy) = self
@@ -2404,6 +2404,7 @@ mod tests {
         AskKind::Permission {
             request_id: request_id.into(),
             exact_project_deny: true,
+            in_computer: false,
             tool_call_id: request_id.into(),
         }
     }

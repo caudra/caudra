@@ -156,7 +156,7 @@ use library_store::Catalog;
 pub(crate) use library_store::HubLibrary;
 pub use limits::{LimitDefaults, LimitsChange, change_limits, limit_lines, services_in_force};
 pub(crate) use limits::{NodeLimits, limits_in_force};
-pub(crate) use linked::{HUB_HEADER_PREFIX, PROTOCOL_HEADER};
+pub(crate) use linked::{HUB_HEADER_PREFIX, PROTOCOL_HEADER, SESSION_HEADER};
 use linked::{HubLink, LinkedNode};
 use lists::{Heard, Watched, listed};
 use mail::{HubRouter, mail_only};
@@ -1773,6 +1773,7 @@ impl LinkHub {
                     terminals,
                     browsers,
                     browser_projects,
+                    computers,
                 }) => {
                     let heard = Heard {
                         revision,
@@ -1780,6 +1781,7 @@ impl LinkHub {
                         sessions,
                         terminals,
                         browsers,
+                        computers,
                     };
                     self.hear_changed(id, instance, heard, browser_projects);
                     Ok(())

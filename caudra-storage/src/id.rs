@@ -156,6 +156,10 @@ id_kinds! {
     App / AppId => "app",
     /// One call of an app's tool.
     AppRun / AppRunId => "aprun",
+    /// A computer: a microVM `caudra serve` starts from an OCI image.
+    Computer / ComputerId => "pc" {
+        const BARE: bool = false;
+    },
     /// A link node or hub, named by the first bytes of the SHA-256 of its
     /// Ed25519 key. Before, its id was that whole digest in base64url.
     Node / NodeId => "node" {
@@ -401,6 +405,9 @@ slug_kinds! {
     /// A goal the browser driver pursues over several steps, which a later call resumes:
     /// `brn_sign-in-staging`.
     BrowserRun / BrowserRunId,
+    /// A goal the decision engine pursues on a computer's desktop over several steps, which a
+    /// later call resumes: `crn_save-hello`.
+    ComputerRun / ComputerRunId,
     /// A session's messaging name: `peer_fix-login-bug`.
     PeerName / PeerNameId,
 }
@@ -416,6 +423,11 @@ impl SlugKind for BrowserTab {
 
 impl SlugKind for BrowserRun {
     const PREFIX: &'static str = "brn";
+    const BARE: bool = false;
+}
+
+impl SlugKind for ComputerRun {
+    const PREFIX: &'static str = "crn";
     const BARE: bool = false;
 }
 

@@ -46,6 +46,7 @@ The model calls these tools through modules in [`code`](/docs/code/#tools-reache
 | Tool | Module call |
 |------|-------------|
 | `browser` | `await browser.<action>(...)` |
+| `computer` | `await computer.<action>(...)` |
 | `html_render` | `await render.html(html, { title })` |
 | `image_generate` | `await image.generate(prompt, out)` |
 | `sheet` | `await sheet.<action>(...)` |

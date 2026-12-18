@@ -74,6 +74,8 @@ pub use database::{
 };
 #[cfg(debug_assertions)]
 pub use lease::hold_lease_catalog;
+#[cfg(target_os = "linux")]
+pub use lease::{process_started, session_lease_pids};
 pub use lease::{
     HeldSession, INSTANCES_LOCK_FILE, InstanceHold, InstanceLock, NodeLock, OpenSession, ServeLock,
     SessionLease, hold_instance, is_leased_here, leased_here, migration_lock_pids, node_lock_held,

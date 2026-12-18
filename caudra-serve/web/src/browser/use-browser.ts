@@ -17,7 +17,7 @@ import { createStore, type StoreApi } from "zustand/vanilla"
 import { errorMessage } from "@/lib/error-message"
 import { shared } from "@/lib/share"
 import type { AreaControl } from "./area-select"
-import type { Frame, Viewer } from "./client"
+import type { Frame, Viewer, ViewerEvents } from "./client"
 import { connectViewer, type ConnectionState } from "./connection"
 import {
   EMPTY_CONSOLE,
@@ -216,7 +216,7 @@ export function useBrowserPage(
      * request, so none of its tabs is a new one asked for on this connection, even one the user
      * owns. */
     let listed = false
-    const socket = connectViewer((events) => client.connect(kind, events, pageRef.current ?? undefined), {
+    const socket = connectViewer((events: ViewerEvents) => client.connect(kind, events, pageRef.current ?? undefined), {
       state: (state, reason) => {
         setConnection(state)
         setError(reason ?? null)

@@ -40,7 +40,7 @@ afterEach(() => { jest.restoreAllMocks(); jest.clearAllMocks() })
 async function setup(state: Partial<AppState> = {}) {
   const store = quietStore()
   const refresh = jest.fn<AppState["refreshTerminals"]>(async () => {})
-  const close = jest.fn<AppState["closeTerminal"]>(async () => {})
+  const close = jest.fn<AppState["closeTerminal"]>(async () => null)
   const open = jest.fn<AppState["openTerminal"]>(async (cwd, _, node) => {
     const started = { ...RUNNING, id: STARTED, node, cwd }
     const elsewhere = { ...started, id: ELSEWHERE }

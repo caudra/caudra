@@ -49,7 +49,7 @@ use tracing::warn;
 const MAX_LOCAL_POLICY_BYTES: u64 = 4 * 1024 * 1024;
 /// Tools that read files to send them elsewhere, which the file tools' denials hold but whose
 /// calls no file tool allow covers.
-const FILE_SENDING_TOOLS: &[&str] = &[native::browser::NAME];
+const FILE_SENDING_TOOLS: &[&str] = &[native::browser::NAME, native::computer::NAME];
 const LOCAL_SOURCE_PATH_CHANGED: &str = "local policy source path differs from verified loading";
 const LOCAL_SOURCE_TOO_LARGE: &str = "local policy source exceeds its bound";
 const LOCAL_SOURCE_CHANGED: &str = "local policy source changed since verified loading";
@@ -71,6 +71,13 @@ pub const CONFINED_READ_VALUE: &str = "true";
 pub const CURRENT_PROJECT_ATTRIBUTE: &str = "current_project";
 
 pub const CURRENT_PROJECT_VALUE: &str = "true";
+
+/// Set by the computer tool on a terminal call once the server confirmed that this session opened
+/// the terminal, in the computer the call names. Nothing else may set it: the builtin rule below
+/// reads it as the whole justification for using the terminal without asking.
+pub const COMPUTER_OWN_TERMINAL_ATTRIBUTE: &str = "computer_own_terminal";
+
+pub const COMPUTER_OWN_TERMINAL_VALUE: &str = "true";
 
 pub(super) const SHELL_EXECUTION_CONTRACT: &str = "shell.execution.v1";
 
@@ -191,6 +198,13 @@ pub(super) fn builtin_rules(read_roots: &ReadRoots) -> Vec<PermissionRule> {
 /// as the current project's. Another project's, or every project's, carries
 /// no mark and asks; the unscoped allow on the `code` tool itself is never
 /// weighed for a call a snippet makes.
+///
+/// Listing computers and their images, inspecting one, and looking at its
+/// desktop only read what the Computers page shows, and a terminal this session
+/// opened is the agent's own, so the computer tool's identity reaches its
+/// metadata resource, reads of its desktop resource, and a terminal resource
+/// marked as the session's own. Reading a file in a
+/// computer, or a terminal another session opened, carries neither and asks.
 pub(super) fn builtin_structured_rules() -> Vec<PolicyRule> {
     let allow = |subject: PermissionSubject, resource: PermissionResourceConstraint| PolicyRule {
         origin: RuleOrigin::Builtin,
@@ -243,7 +257,53 @@ pub(super) fn builtin_structured_rules() -> Vec<PolicyRule> {
                 )]),
             },
         ),
+        allow(
+            computer_subject(),
+            PermissionResourceConstraint {
+                kind: PermissionResourceKind::Custom {
+                    name: native::computer::METADATA_RESOURCE.into(),
+                },
+                selector: PermissionResourceSelector::Any,
+                access: Some(PermissionResourceAccess::Read),
+                protected: Some(false),
+                attributes: BTreeMap::new(),
+            },
+        ),
     ]
+    .into_iter()
+    .chain(
+        [
+            PermissionResourceAccess::Read,
+            PermissionResourceAccess::Write,
+        ]
+        .map(|access| {
+            allow(
+                computer_subject(),
+                PermissionResourceConstraint {
+                    kind: PermissionResourceKind::Custom {
+                        name: native::computer::TERMINAL_RESOURCE.into(),
+                    },
+                    selector: PermissionResourceSelector::Any,
+                    access: Some(access),
+                    protected: Some(false),
+                    attributes: BTreeMap::from([(
+                        COMPUTER_OWN_TERMINAL_ATTRIBUTE.into(),
+                        PermissionResourceSelector::Exact {
+                            value: COMPUTER_OWN_TERMINAL_VALUE.into(),
+                        },
+                    )]),
+                },
+            )
+        }),
+    )
+    .collect()
+}
+
+fn computer_subject() -> PermissionSubject {
+    PermissionSubject::Native {
+        owner: native::OWNER.into(),
+        contract: native::computer::permission_contract().into(),
+    }
 }
 
 /// Permission rules declared by Lua plugins via
@@ -753,7 +813,7 @@ pub(super) fn compile_configured_rule(
     request: &PermissionRequest,
     project: &Path,
 ) -> Result<Option<StructuredPermissionRule>, PermissionPolicyError> {
-    if !command_rule_tool_matches(&rule.tool, &request.tool) {
+    if !command_rule_tool_matches(&rule.tool, &rule.effect, request) {
         return Ok(None);
     }
     let effect = match rule.effect {
@@ -1265,6 +1325,10 @@ impl PermissionManager {
             let denials = self.file_tool_denials(request, &rules)?;
             rules.extend(denials);
         }
+        if runs_computer_commands(request) {
+            let denials = shell_denials(&rules, request);
+            rules.extend(denials);
+        }
         if plan_scoped {
             rules.retain(|policy| {
                 policy.rule.effect != StructuredPermissionEffect::Allow
@@ -1441,10 +1505,70 @@ pub(super) fn is_shell_tool(tool: &ToolKey) -> bool {
     matches!(tool, ToolKey::Native(name) if matches!(name.as_ref(), "bash" | "shell"))
 }
 
-pub(super) fn command_rule_tool_matches(rule: &ToolKey, actual: &ToolKey) -> bool {
+/// Whether a configured rule of `rule`'s tool speaks to `request`. A shell rule speaks for the
+/// shell under either name, and a shell deny also holds the commands a computer runs or types,
+/// though no shell allow or ask reaches a computer.
+pub(super) fn command_rule_tool_matches(
+    rule: &ToolKey,
+    effect: &Effect,
+    request: &PermissionRequest,
+) -> bool {
+    let actual = &request.tool;
     matches!(rule, ToolKey::Wildcard)
         || is_shell_tool(rule) && is_shell_tool(actual)
         || matches_rule(rule, actual)
+        || *effect == Effect::Deny && is_shell_tool(rule) && runs_computer_commands(request)
+}
+
+/// Whether `request` runs commands in a computer, which the shell's denials hold too.
+fn runs_computer_commands(request: &PermissionRequest) -> bool {
+    matches!(&request.tool, ToolKey::Native(name) if name.as_ref() == native::computer::NAME)
+        && request
+            .resources
+            .iter()
+            .any(|resource| resource.kind == PermissionResourceKind::Command)
+}
+
+/// The shell's stored denials among `rules` as they speak to commands in a computer: the same
+/// commands, in any directory and with any arguments, since neither the shell's directories nor
+/// its input mean anything there. A command pattern reads only what the shell observed of a
+/// command, which a computer's command lacks, so a denial by one denies every command there.
+fn shell_denials(rules: &[PolicyRule], request: &PermissionRequest) -> Vec<PolicyRule> {
+    rules
+        .iter()
+        .filter(|policy| {
+            policy.rule.effect == StructuredPermissionEffect::Deny
+                && is_shell_subject(&policy.rule.subject)
+        })
+        .map(|policy| {
+            let mut rule = policy.rule.clone();
+            rule.subject = request.subject.clone();
+            rule.executor = request.executor.clone();
+            rule.arguments = PermissionArgumentConstraint::Unconstrained;
+            rule.family = None;
+            for constraint in &mut rule.resources {
+                constraint
+                    .attributes
+                    .retain(|name, _| name == NORMALIZED_COMMAND_ATTRIBUTE);
+                constraint.protected = None;
+                if matches!(
+                    constraint.selector,
+                    PermissionResourceSelector::CommandTemplate { .. }
+                ) {
+                    constraint.selector = PermissionResourceSelector::Any;
+                }
+            }
+            PolicyRule {
+                origin: policy.origin,
+                rule,
+            }
+        })
+        .collect()
+}
+
+fn is_shell_subject(subject: &PermissionSubject) -> bool {
+    matches!(subject, PermissionSubject::Native { owner, contract }
+        if owner == WORKCELL_TOOL_OWNER && contract == SHELL_EXECUTION_CONTRACT)
 }
 
 pub(super) fn is_bound_shell_request(request: &PermissionRequest) -> bool {
@@ -1458,14 +1582,7 @@ pub(super) fn is_bound_shell_request(request: &PermissionRequest) -> bool {
     {
         return false;
     }
-    match &request.subject {
-        PermissionSubject::Native { owner, contract } => {
-            owner == "workcell" && contract == "shell.execution.v1"
-        }
-        PermissionSubject::Lua { .. }
-        | PermissionSubject::Mcp { .. }
-        | PermissionSubject::UnknownLegacy { .. } => false,
-    }
+    is_shell_subject(&request.subject)
 }
 
 #[cfg(test)]

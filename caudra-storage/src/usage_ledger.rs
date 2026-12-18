@@ -396,6 +396,7 @@ pub enum LedgerPurpose {
     CacheWarm,
     Learning,
     Browser,
+    Computer,
     /// An app's own calls, such as its `ctx.decisions`, which no session makes.
     App,
 }
@@ -418,6 +419,7 @@ impl LedgerPurpose {
             Self::CacheWarm => "cache_warm",
             Self::Learning => "learning",
             Self::Browser => "browser",
+            Self::Computer => "computer",
             Self::App => "app",
         }
     }
@@ -439,6 +441,7 @@ impl LedgerPurpose {
             "cache_warm" => Some(Self::CacheWarm),
             "learning" => Some(Self::Learning),
             "browser" => Some(Self::Browser),
+            "computer" => Some(Self::Computer),
             "app" => Some(Self::App),
             _ => None,
         }
@@ -2003,6 +2006,7 @@ mod tests {
     #[test_case(LedgerPurpose::CacheWarm ; "cache_warm")]
     #[test_case(LedgerPurpose::Learning ; "learning")]
     #[test_case(LedgerPurpose::Browser ; "browser")]
+    #[test_case(LedgerPurpose::Computer ; "computer")]
     #[test_case(LedgerPurpose::App ; "app")]
     fn a_purpose_round_trips_through_the_ledger(purpose: LedgerPurpose) {
         let (_temp, dir) = state_dir();

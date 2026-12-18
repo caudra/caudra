@@ -1,9 +1,9 @@
-import { useState, type FormEvent } from "react"
-import { PauseIcon, PlayIcon, StepForwardIcon } from "lucide-react"
+import { useState, type CSSProperties, type FormEvent } from "react"
+import { PauseIcon, PlayIcon, SquareIcon, StepForwardIcon } from "lucide-react"
 import { Notice } from "#web/components/surfaces/notice"
 import { Button } from "#web/components/ui/button"
 import { Input } from "#web/components/ui/input"
-import type { ClientMessage, Driving } from "@/browser/schema"
+import type { ClientMessage, Driving, RunStep } from "@/browser/schema"
 import { Control } from "./control"
 import { usePageSize, useRunStep, type PageFeed } from "./use-browser"
 
@@ -13,16 +13,21 @@ export const STEER = "Steer the agent"
 const MAX_STEER_CHARS = 500
 const PERCENT = 100
 
-/** What the user does with the run that drives the tab: pause it, let one step through, resume
- * it, or tell it what to do next. */
+/** What the user does with the run that drives the tab or desktop: pause it, let one step through,
+ * resume it, or tell it what to do next. `chip` says who drives what, and `endable` offers ending
+ * the run, which only a desktop takes. */
 export function RunBar({
   driving,
   send,
-  unavailable
+  unavailable,
+  chip = DRIVING,
+  endable = false
 }: {
   driving: Driving
   send: (message: ClientMessage) => void
   unavailable: string | null
+  chip?: string
+  endable?: boolean
 }) {
   const [text, setText] = useState("")
   const steer = (event: FormEvent) => {
@@ -47,7 +52,7 @@ export function RunBar({
       )}
       <div className="browser-run-bar">
         <span className="browser-run-chip" title={driving.goal}>
-          {DRIVING}
+          {chip}
         </span>
         {driving.paused ? (
           !driving.waiting && resume
@@ -61,6 +66,12 @@ export function RunBar({
           <StepForwardIcon />
           <span className="browser-label">Step</span>
         </Control>
+        {endable && (
+          <Control unavailable={unavailable} onClick={() => send({ type: "endRun" })}>
+            <SquareIcon />
+            <span className="browser-label">End</span>
+          </Control>
+        )}
         <form className="browser-run-steer" onSubmit={steer}>
           <Input
             aria-label={STEER}
@@ -88,13 +99,26 @@ export function RunStepOverlay({ feed, tab, run }: { feed: PageFeed; tab: string
   const step = useRunStep(feed, tab, run)
   const size = usePageSize(feed)
   if (!step) return null
+  return <RunStepView step={step} size={size} />
+}
+
+/** `step` over a screen of `size`, in the box `fit` gives it, else the full width of the stage. */
+export function RunStepView({
+  step,
+  size,
+  fit
+}: {
+  step: RunStep
+  size: { width: number; height: number } | null
+  fit?: CSSProperties
+}) {
   const target = step.status === "acting" ? step.target : null
   return (
     <div
       className="browser-run-overlay"
       data-testid="browser-run-step"
       data-status={step.status}
-      style={size ? { aspectRatio: `${size.width} / ${size.height}` } : { height: "100%" }}
+      style={size ? { aspectRatio: `${size.width} / ${size.height}`, ...fit } : { height: "100%" }}
     >
       {target && size && (
         <div

@@ -1,0 +1,320 @@
+//! Computers: microVMs `caudra serve` starts from OCI images. This table is Caudra's record of
+//! each one, its source of truth beside the backend's own state: who made it, for which project,
+//! from which image, and the settings it was created with.
+
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
+
+use crate::StateDir;
+use crate::id::{ComputerId, IdParseError};
+use crate::sessions::{SessionDatabase, SessionError, from_i64};
+
+/// Schema 90.
+pub(crate) const TABLES: &str = r#"
+CREATE TABLE computers (
+    computer_id  TEXT PRIMARY KEY,
+    name         TEXT NOT NULL UNIQUE,
+    backend      TEXT NOT NULL,
+    image_ref    TEXT NOT NULL,
+    image_digest TEXT,
+    project      TEXT,
+    created_by   TEXT NOT NULL,
+    created_ms   INTEGER NOT NULL,
+    used_ms      INTEGER NOT NULL,
+    desktop_port INTEGER CHECK (desktop_port BETWEEN 1 AND 65535),
+    settings     TEXT NOT NULL
+) STRICT;
+"#;
+
+const COLUMNS: &str = "computer_id, name, backend, image_ref, image_digest, project, created_by, \
+     created_ms, used_ms, desktop_port, settings";
+const COMPUTER_ID_FIELD: &str = "computers.computer_id";
+const DESKTOP_PORT_FIELD: &str = "computers.desktop_port";
+const CREATED_MS_FIELD: &str = "computers.created_ms";
+const USED_MS_FIELD: &str = "computers.used_ms";
+
+#[derive(Debug, thiserror::Error)]
+pub enum ComputerStoreError {
+    #[error(transparent)]
+    Session(#[from] SessionError),
+    #[error("a computer named `{0}` already exists")]
+    NameTaken(String),
+    #[error("no computer is named `{0}`")]
+    Unknown(String),
+}
+
+impl From<rusqlite::Error> for ComputerStoreError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Session(error.into())
+    }
+}
+
+/// One computer as Caudra records it. `settings` is the JSON the computer crate owns.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComputerRecord {
+    pub id: ComputerId,
+    pub name: String,
+    pub backend: String,
+    pub image_ref: String,
+    pub image_digest: Option<String>,
+    pub project: Option<String>,
+    /// `user`, or the id of the session that created it.
+    pub created_by: String,
+    pub created_ms: u64,
+    pub used_ms: u64,
+    pub desktop_port: Option<u16>,
+    pub settings: String,
+}
+
+/// Synchronous operations; callers must keep database work off async executors.
+pub struct ComputerStore {
+    database: SessionDatabase,
+}
+
+impl ComputerStore {
+    pub fn open(state: &StateDir) -> Result<Self, ComputerStoreError> {
+        Ok(Self {
+            database: SessionDatabase::open_state(state)?,
+        })
+    }
+
+    pub fn insert(&mut self, record: &ComputerRecord) -> Result<(), ComputerStoreError> {
+        let transaction = self.immediate()?;
+        if record_named(&transaction, &record.name)?.is_some() {
+            return Err(ComputerStoreError::NameTaken(record.name.clone()));
+        }
+        transaction.execute(
+            &format!("INSERT INTO computers ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)"),
+            params![
+                record.id.to_string(),
+                record.name,
+                record.backend,
+                record.image_ref,
+                record.image_digest,
+                record.project,
+                record.created_by,
+                i64::try_from(record.created_ms).unwrap_or(i64::MAX),
+                i64::try_from(record.used_ms).unwrap_or(i64::MAX),
+                record.desktop_port,
+                record.settings,
+            ],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    pub fn get(&self, name: &str) -> Result<Option<ComputerRecord>, ComputerStoreError> {
+        record_named(self.database.connection(), name)
+    }
+
+    /// Every computer, oldest first.
+    pub fn list(&self) -> Result<Vec<ComputerRecord>, ComputerStoreError> {
+        let mut statement = self.database.connection().prepare_cached(&format!(
+            "SELECT {COLUMNS} FROM computers ORDER BY created_ms, computer_id"
+        ))?;
+        let mut rows = statement.query([])?;
+        let mut records = Vec::new();
+        while let Some(row) = rows.next()? {
+            records.push(record_row(row)?);
+        }
+        Ok(records)
+    }
+
+    /// Marks the computer used now, which the idle stop reads.
+    pub fn touch(&mut self, name: &str, now_ms: u64) -> Result<(), ComputerStoreError> {
+        self.update(
+            name,
+            "UPDATE computers SET used_ms = max(used_ms, ?2) WHERE name = ?1",
+            i64::try_from(now_ms).unwrap_or(i64::MAX),
+        )
+    }
+
+    /// The host loopback port the desktop is published on while the computer runs.
+    pub fn set_desktop_port(
+        &mut self,
+        name: &str,
+        port: Option<u16>,
+    ) -> Result<(), ComputerStoreError> {
+        self.update(
+            name,
+            "UPDATE computers SET desktop_port = ?2 WHERE name = ?1",
+            port,
+        )
+    }
+
+    pub fn set_image_digest(&mut self, name: &str, digest: &str) -> Result<(), ComputerStoreError> {
+        self.update(
+            name,
+            "UPDATE computers SET image_digest = ?2 WHERE name = ?1",
+            digest,
+        )
+    }
+
+    pub fn set_settings(&mut self, name: &str, settings: &str) -> Result<(), ComputerStoreError> {
+        self.update(
+            name,
+            "UPDATE computers SET settings = ?2 WHERE name = ?1",
+            settings,
+        )
+    }
+
+    pub fn remove(&mut self, name: &str) -> Result<(), ComputerStoreError> {
+        let removed = self
+            .database
+            .connection()
+            .execute("DELETE FROM computers WHERE name = ?1", [name])?;
+        if removed == 0 {
+            return Err(ComputerStoreError::Unknown(name.to_owned()));
+        }
+        Ok(())
+    }
+
+    fn update(
+        &mut self,
+        name: &str,
+        sql: &str,
+        value: impl rusqlite::ToSql,
+    ) -> Result<(), ComputerStoreError> {
+        let changed = self
+            .database
+            .connection()
+            .execute(sql, params![name, value])?;
+        if changed == 0 {
+            return Err(ComputerStoreError::Unknown(name.to_owned()));
+        }
+        Ok(())
+    }
+
+    fn immediate(&mut self) -> Result<Transaction<'_>, ComputerStoreError> {
+        Ok(self
+            .database
+            .connection_mut()
+            .transaction_with_behavior(TransactionBehavior::Immediate)?)
+    }
+}
+
+fn record_named(
+    connection: &Connection,
+    name: &str,
+) -> Result<Option<ComputerRecord>, ComputerStoreError> {
+    connection
+        .prepare_cached(&format!("SELECT {COLUMNS} FROM computers WHERE name = ?1"))?
+        .query_row([name], |row| Ok(record_row(row)))
+        .optional()?
+        .transpose()
+}
+
+fn record_row(row: &Row<'_>) -> Result<ComputerRecord, ComputerStoreError> {
+    let id: String = row.get(0)?;
+    let desktop_port: Option<i64> = row.get(9)?;
+    Ok(ComputerRecord {
+        id: id
+            .parse()
+            .map_err(|error: IdParseError| SessionError::CorruptDatabaseValue {
+                field: COMPUTER_ID_FIELD,
+                reason: error.to_string(),
+            })?,
+        name: row.get(1)?,
+        backend: row.get(2)?,
+        image_ref: row.get(3)?,
+        image_digest: row.get(4)?,
+        project: row.get(5)?,
+        created_by: row.get(6)?,
+        created_ms: from_i64(row.get(7)?, CREATED_MS_FIELD)?,
+        used_ms: from_i64(row.get(8)?, USED_MS_FIELD)?,
+        desktop_port: desktop_port
+            .map(|port| {
+                u16::try_from(port).map_err(|_| SessionError::CorruptDatabaseValue {
+                    field: DESKTOP_PORT_FIELD,
+                    reason: port.to_string(),
+                })
+            })
+            .transpose()?,
+        settings: row.get(10)?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::{TempDir, tempdir};
+
+    use super::{ComputerRecord, ComputerStore, ComputerStoreError};
+    use crate::StateDir;
+    use crate::id::ComputerId;
+
+    const NAME: &str = "web-test";
+    const IMAGE: &str = "ghcr.io/caudra/computer-desktop-ubuntu:latest";
+    const SETTINGS: &str = r#"{"cpus":2}"#;
+    const NEW_SETTINGS: &str = r#"{"cpus":4}"#;
+    const CREATED: u64 = 1_000;
+    const LATER: u64 = 5_000;
+    const DESKTOP_PORT: u16 = 40_123;
+
+    fn fixture() -> (TempDir, ComputerStore) {
+        let temp = tempdir().unwrap();
+        let state = StateDir::from_path(temp.path().to_owned());
+        let store = ComputerStore::open(&state).unwrap();
+        (temp, store)
+    }
+
+    fn record(name: &str) -> ComputerRecord {
+        ComputerRecord {
+            id: ComputerId::generate(),
+            name: name.to_owned(),
+            backend: "fake".to_owned(),
+            image_ref: IMAGE.to_owned(),
+            image_digest: None,
+            project: None,
+            created_by: "user".to_owned(),
+            created_ms: CREATED,
+            used_ms: CREATED,
+            desktop_port: None,
+            settings: SETTINGS.to_owned(),
+        }
+    }
+
+    #[test]
+    fn a_computer_round_trips_and_its_name_stays_unique() {
+        let (_temp, mut store) = fixture();
+        let first = record(NAME);
+        store.insert(&first).unwrap();
+        assert_eq!(store.get(NAME).unwrap(), Some(first));
+        assert!(matches!(
+            store.insert(&record(NAME)),
+            Err(ComputerStoreError::NameTaken(name)) if name == NAME
+        ));
+    }
+
+    #[test]
+    fn touching_never_moves_last_use_back_and_ports_digests_and_settings_are_kept() {
+        let (_temp, mut store) = fixture();
+        store.insert(&record(NAME)).unwrap();
+        store.touch(NAME, LATER).unwrap();
+        store.touch(NAME, CREATED).unwrap();
+        store.set_desktop_port(NAME, Some(DESKTOP_PORT)).unwrap();
+        store.set_image_digest(NAME, "sha256:abc").unwrap();
+        store.set_settings(NAME, NEW_SETTINGS).unwrap();
+        let stored = store.get(NAME).unwrap().unwrap();
+        assert_eq!(stored.used_ms, LATER);
+        assert_eq!(stored.desktop_port, Some(DESKTOP_PORT));
+        assert_eq!(stored.image_digest.as_deref(), Some("sha256:abc"));
+        assert_eq!(stored.settings, NEW_SETTINGS);
+    }
+
+    #[test]
+    fn listing_is_oldest_first_and_removal_forgets_the_computer() {
+        let (_temp, mut store) = fixture();
+        let mut newer = record("newer");
+        newer.created_ms = LATER;
+        store.insert(&newer).unwrap();
+        store.insert(&record(NAME)).unwrap();
+        let names: Vec<String> = store.list().unwrap().into_iter().map(|r| r.name).collect();
+        assert_eq!(names, [NAME, "newer"]);
+        store.remove(NAME).unwrap();
+        assert!(matches!(
+            store.remove(NAME),
+            Err(ComputerStoreError::Unknown(name)) if name == NAME
+        ));
+        assert_eq!(store.list().unwrap().len(), 1);
+    }
+}

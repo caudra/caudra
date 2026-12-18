@@ -527,6 +527,37 @@ const = "AGENT_PROTOCOL_VERSION"
 kind = "protocol"
 
 [[tracked]]
+name = "computer-agent-protocol"
+path = "caudra-agent/src/tools/native/computer/wire.rs"
+const = "PROTOCOL_VERSION"
+# The requests and replies of the `computer` calls between an agent and the
+# `caudra serve` that runs its computers, which another build may run.
+kind = "protocol"
+
+[[tracked]]
+name = "computer-desktop-stream"
+path = "caudra-serve/src/computers/viewer.rs"
+const = "STREAM_PROTOCOL_VERSION"
+# The messages of the `caudra.desktop` viewer socket that a computer's desktop
+# tab speaks with the server.
+kind = "protocol"
+
+[[tracked]]
+name = "computer-a11y-helper"
+path = "caudra-computer/src/desktop/a11y.rs"
+const = "HELPER_VERSION"
+# The output of `caudra-a11y` inside a computer's image, which an image built
+# for another Caudra may hold. A build refuses another version.
+kind = "protocol"
+
+[[tracked]]
+name = "shell-output"
+path = "workcell/crates/shell/src/types.rs"
+const = "VERSION"
+# The shape of a `shell` or `computer.exec` result that a session keeps.
+kind = "record"
+
+[[tracked]]
 name = "connect-wire"
 path = "caudra-connect/src/wire.rs"
 const = "CONNECT_WIRE_VERSION"
@@ -562,6 +593,11 @@ kind = "record"
 path = "caudra-browser/src/render.rs"
 const = "THEME_VERSION"
 reason = "Version of the theme message posted to a page being screenshotted, the web UI frame's own message, never persisted or sent to another Caudra"
+
+[[exempt]]
+path = "caudra-computer/src/catalog.rs"
+const = "CATALOG_VERSION"
+reason = "Version of the image catalog compiled into the same binary that reads it, never persisted or sent to another Caudra"
 
 [[exempt]]
 path = "caudra-serve/src/take_over.rs"
@@ -687,6 +723,16 @@ reason = "The caudra.db schema version whose step files each named endpoint's sp
 path = "caudra-storage/src/sessions/database.rs"
 const = "AGENT_HOLDER_VERSION"
 reason = "The caudra.db schema version whose step records the session holding each agent's alias, tracked as SCHEMA_VERSION"
+
+[[exempt]]
+path = "caudra-storage/src/sessions/database.rs"
+const = "COMPUTERS_VERSION"
+reason = "The caudra.db schema version whose step adds the computers table, tracked as SCHEMA_VERSION"
+
+[[exempt]]
+path = "caudra-storage/src/sessions/database.rs"
+const = "SESSION_PROJECTIONS_VERSION"
+reason = "The caudra.db schema version whose step adds the subagent stream projections, tracked as SCHEMA_VERSION"
 
 [[exempt]]
 path = "caudra-storage/src/sessions/database.rs"

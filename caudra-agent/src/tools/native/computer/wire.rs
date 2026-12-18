@@ -1,0 +1,735 @@
+//! What a session's `computer` calls send `caudra serve` and what it answers, kept here so the
+//! agent speaks it without linking the computers' runtime.
+
+use std::collections::BTreeMap;
+use std::ops::Not;
+
+use caudra_browser::codrive::{RunControl, RunEvent};
+use caudra_config::computers::ComputerNetwork;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use workcell_shell::RenderedStream;
+
+/// Raised whenever a request or a reply changes shape.
+pub const PROTOCOL_VERSION: u32 = 13;
+/// Where a terminal posts an [`AgentCall`], with the server's secret, below the prefix of the
+/// server's own node.
+pub const AGENT_PATH: &str = "/computers/agent";
+/// The largest file `write`, `upload` and `download` move.
+pub const MAX_FILE_BYTES: usize = 16 * 1024 * 1024;
+/// The bytes of a file one `read` answers when the call names no `length`.
+pub const DEFAULT_READ_BYTES: usize = 256 * 1024;
+/// The most one `read` answers: a page of control characters, each escaped to six bytes in JSON,
+/// still fits the 8 MiB a `code` call may return.
+pub const MAX_READ_BYTES: usize = 1024 * 1024;
+/// The most terminal output one `since` answers, its newest bytes.
+pub const MAX_SINCE_BYTES: usize = 256 * 1024;
+/// The most a `send` types at once, as much as one page's input message holds.
+pub const MAX_KEYS_BYTES: usize = 64 * 1024;
+/// How long an `exec` runs when the call names no `timeout_sec`, as the shell tool's default.
+pub const DEFAULT_EXEC_TIMEOUT_SECS: u64 = 120;
+pub const MIN_EXEC_TIMEOUT_SECS: u64 = 1;
+pub const MAX_EXEC_TIMEOUT_SECS: u64 = 600;
+/// The most text one `clipboard` call sets or answers.
+pub const MAX_CLIPBOARD_BYTES: usize = 64 * 1024;
+/// How long a `wait_for` waits when the call names no `timeout_sec`.
+pub const DEFAULT_WAIT_SECS: u64 = 10;
+pub const MIN_WAIT_SECS: u64 = 1;
+pub const MAX_WAIT_SECS: u64 = 60;
+/// Why the server refuses an agent's input while the user holds the run on the desktop paused.
+pub const RUN_PAUSED: &str =
+    "the user paused the run on this desktop; observe again once they resume it";
+/// The states and role of an element an observation lists, as the image's helper names them.
+pub const FOCUSED_STATE: &str = "focused";
+pub const EDITABLE_STATE: &str = "editable";
+pub const MULTI_LINE_STATE: &str = "multi_line";
+pub const TERMINAL_ROLE: &str = "terminal";
+/// Why the desktop sent none of a run's input: the active window belongs to none of its apps.
+pub const OUTSIDE_RUN_APPS: &str = "the active window belongs to none of the run's apps";
+/// The field of a `get` answer that says the user holds the desktop now.
+pub const USER_HOLDS_FIELD: &str = "user_holds";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentCall {
+    pub version: u32,
+    /// The session whose agent makes the call, which a computer it creates records as its creator.
+    /// Never on the wire: a caller over the server's socket names it in a header, which the server
+    /// keeps only once the caller proves it holds the session.
+    #[serde(skip)]
+    pub session: Option<String>,
+    /// Made by the user at the command line, which a computer it creates records as its creator.
+    #[serde(default, skip_serializing_if = "Not::not")]
+    pub user: bool,
+    /// The ID of the computer the user approved the call in, which the server refuses the call
+    /// for when another computer has since taken its name.
+    #[serde(default)]
+    pub computer: Option<String>,
+    /// The desktop's control generation when the call was checked, before any approval, which
+    /// refuses its input once the user took the desktop since.
+    #[serde(default)]
+    pub control: Option<u64>,
+    /// The call of a run that makes it, new for each call, which a desktop driven by a later
+    /// call of the run, or by none, refuses the input and drive events of.
+    #[serde(default)]
+    pub lease: Option<u64>,
+    /// The linked machine that runs the computer, by the hub's id for it; the machine of the
+    /// server the call reaches when `None`. The hub clears it once it forwards the call there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<String>,
+    /// The apps the run that sends this input is scoped to, which the desktop checks the active
+    /// window against while it holds the input, and sends nothing outside of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apps: Option<Vec<String>>,
+    pub request: AgentRequest,
+}
+
+/// Whether the active window of app `app` is one a run scoped to `apps` may send input to.
+pub fn in_apps(apps: Option<&[String]>, app: Option<&str>) -> bool {
+    apps.is_none_or(|apps| {
+        app.is_some_and(|app| apps.iter().any(|allowed| allowed.eq_ignore_ascii_case(app)))
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AgentRequest {
+    Images,
+    List,
+    Create {
+        name: String,
+        image: String,
+        #[serde(default)]
+        cpus: Option<u32>,
+        #[serde(default)]
+        memory_mib: Option<u32>,
+        #[serde(default)]
+        disk_gib: Option<u32>,
+        #[serde(default)]
+        network: Option<ComputerNetwork>,
+    },
+    Get {
+        name: String,
+    },
+    Start {
+        name: String,
+    },
+    Stop {
+        name: String,
+    },
+    Remove {
+        name: String,
+        #[serde(default)]
+        stop: bool,
+    },
+    Exec {
+        name: String,
+        command: String,
+        #[serde(default)]
+        cwd: Option<String>,
+        #[serde(default)]
+        env: BTreeMap<String, String>,
+        #[serde(default)]
+        timeout_sec: Option<u64>,
+    },
+    /// `length` bytes of the file from `offset`, as text.
+    Read {
+        name: String,
+        path: String,
+        #[serde(default)]
+        offset: Option<u64>,
+        #[serde(default)]
+        length: Option<usize>,
+    },
+    Write {
+        name: String,
+        path: String,
+        text: String,
+    },
+    /// `data` is the file's bytes in base64.
+    Upload {
+        name: String,
+        path: String,
+        data: String,
+    },
+    Download {
+        name: String,
+        path: String,
+    },
+    /// Opens a terminal in computer `name`, or names `terminal`, one already open there.
+    Terminal {
+        name: String,
+        #[serde(default)]
+        terminal: Option<u64>,
+    },
+    Send {
+        terminal: u64,
+        keys: String,
+    },
+    Screen {
+        terminal: u64,
+    },
+    Since {
+        terminal: u64,
+        #[serde(default)]
+        cursor: Option<u64>,
+    },
+    Resize {
+        terminal: u64,
+        cols: u16,
+        rows: u16,
+    },
+    Close {
+        terminal: u64,
+    },
+    /// The computer a terminal runs in, and the session that opened it.
+    Describe {
+        terminal: u64,
+    },
+    /// A PNG of computer `name`'s desktop whose longer edge is at most `max_dimension`. Without
+    /// `fresh`, a note naming the session's newest screenshot when the screen looks the same.
+    Screenshot {
+        name: String,
+        #[serde(default)]
+        max_dimension: Option<u32>,
+        #[serde(default)]
+        fresh: bool,
+    },
+    /// The pointer calls take (`x`, `y`) in the pixels of screenshot `screenshot_id`.
+    Click {
+        name: String,
+        x: u32,
+        y: u32,
+        screenshot_id: String,
+        #[serde(default)]
+        button: PointerButton,
+        /// Answers a screenshot of the screen once the input settled.
+        #[serde(default)]
+        screenshot: bool,
+    },
+    DoubleClick {
+        name: String,
+        x: u32,
+        y: u32,
+        screenshot_id: String,
+        #[serde(default)]
+        button: PointerButton,
+        /// Answers a screenshot of the screen once the input settled.
+        #[serde(default)]
+        screenshot: bool,
+    },
+    Move {
+        name: String,
+        x: u32,
+        y: u32,
+        screenshot_id: String,
+        /// Answers a screenshot of the screen once the input settled.
+        #[serde(default)]
+        screenshot: bool,
+    },
+    Drag {
+        name: String,
+        x: u32,
+        y: u32,
+        to_x: u32,
+        to_y: u32,
+        screenshot_id: String,
+        #[serde(default)]
+        button: PointerButton,
+        /// Answers a screenshot of the screen once the input settled.
+        #[serde(default)]
+        screenshot: bool,
+    },
+    /// Turns the wheel `dx` notches right and `dy` down, negative for left and up.
+    Scroll {
+        name: String,
+        x: u32,
+        y: u32,
+        screenshot_id: String,
+        #[serde(default)]
+        dx: i32,
+        #[serde(default)]
+        dy: i32,
+        /// Answers a screenshot of the screen once the input settled.
+        #[serde(default)]
+        screenshot: bool,
+    },
+    Type {
+        name: String,
+        text: String,
+        /// Answers a screenshot of the screen once the input settled.
+        #[serde(default)]
+        screenshot: bool,
+    },
+    /// Presses key combos like `ctrl+l`, separated by spaces.
+    Key {
+        name: String,
+        keys: String,
+        /// Answers a screenshot of the screen once the input settled.
+        #[serde(default)]
+        screenshot: bool,
+    },
+    /// Sets the desktop's clipboard to `text`, or answers it when `text` is unset.
+    Clipboard {
+        name: String,
+        #[serde(default)]
+        text: Option<String>,
+    },
+    /// The elements of computer `name`'s active window, with a screenshot whose pixels their
+    /// centers count in. `marks` draws each element's number on a copy of it. A `run` that
+    /// drives the desktop also reads what the user told it.
+    Observe {
+        name: String,
+        #[serde(default)]
+        max_dimension: Option<u32>,
+        #[serde(default)]
+        marks: bool,
+        #[serde(default)]
+        run: Option<String>,
+    },
+    /// Sends `op` to the center of element `element` of observation `observation`, once the
+    /// element is found again as it was observed.
+    Act {
+        name: String,
+        observation: String,
+        element: String,
+        op: ElementOp,
+        /// For `type`, the text typed once the element is clicked; for `key`, the combos pressed.
+        #[serde(default)]
+        text: Option<String>,
+        /// Answers a screenshot of the screen once the input settled.
+        #[serde(default)]
+        screenshot: bool,
+    },
+    /// Waits up to `timeout_sec` for exactly one element of role `role` named `label` in the
+    /// active window.
+    WaitFor {
+        name: String,
+        role: String,
+        label: String,
+        #[serde(default)]
+        timeout_sec: Option<u64>,
+    },
+    /// Checks that computer `name` has a desktop to show, and answers its size.
+    Desktop {
+        name: String,
+    },
+    /// Tells computer `name`'s desktop viewers about the run that drives it.
+    Drive {
+        name: String,
+        event: RunEvent,
+    },
+    /// Hands computer `name`'s desktop to the user, and answers the hold to wait on. With `hold`,
+    /// waits on that hold again, or answers how it ended.
+    Handoff {
+        name: String,
+        #[serde(default)]
+        reason: Option<String>,
+        #[serde(default)]
+        hold: Option<u64>,
+    },
+    /// Waits a while for the user to hand back `hold`.
+    AwaitHandBack {
+        name: String,
+        hold: u64,
+    },
+    /// What the approval card shows for desktop input `request`: the screen around its target
+    /// with a marker, or the keys it presses.
+    Preview {
+        request: Box<AgentRequest>,
+    },
+    /// Waits a while for the user to take computer `name`'s desktop past control generation
+    /// `control`.
+    AwaitControl {
+        name: String,
+        control: u64,
+    },
+    /// Stops waiting for `hold`, leaving the user in control. Without `hold`, stops waiting for
+    /// the session's own pending hold, whose answer never arrived.
+    ForgetWait {
+        name: String,
+        #[serde(default)]
+        hold: Option<u64>,
+    },
+}
+
+/// Where a hold the agent waits on stands.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum HoldState {
+    /// The call's time ran out with the user still holding the desktop.
+    Waiting {
+        hold: u64,
+    },
+    HandedBack {
+        note: Option<String>,
+    },
+    /// The user kept the desktop and told the session to stop waiting.
+    Stopped,
+    /// The session stopped waiting when its call was cancelled.
+    Forgotten,
+    Closed,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PointerButton {
+    #[default]
+    Left,
+    Middle,
+    Right,
+}
+
+/// What an `act` does at an element's center.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ElementOp {
+    Click,
+    DoubleClick,
+    RightClick,
+    /// Clicks, then types the call's text.
+    Type,
+    /// Types the call's text into the element without a click, once it is found to hold the
+    /// keyboard focus. Only a run sends it.
+    TypeFocused,
+    /// Presses the call's key combos without a click, once the element is found to hold the
+    /// keyboard focus. Only a run sends it.
+    Key,
+}
+
+impl AgentRequest {
+    /// Whether the request sends input to a desktop: a pointer, key or text event, an `act`, or
+    /// a clipboard write.
+    pub fn sends_input(&self) -> bool {
+        matches!(
+            self,
+            Self::Click { .. }
+                | Self::DoubleClick { .. }
+                | Self::Move { .. }
+                | Self::Drag { .. }
+                | Self::Scroll { .. }
+                | Self::Type { .. }
+                | Self::Key { .. }
+                | Self::Act { .. }
+                | Self::Clipboard { text: Some(_), .. }
+        )
+    }
+
+    /// The computer the request acts on, `None` for one about all of them or a terminal, which
+    /// the server knows the computer of.
+    pub fn computer(&self) -> Option<&str> {
+        match self {
+            Self::Create { name, .. }
+            | Self::Get { name }
+            | Self::Start { name }
+            | Self::Stop { name }
+            | Self::Remove { name, .. }
+            | Self::Exec { name, .. }
+            | Self::Read { name, .. }
+            | Self::Write { name, .. }
+            | Self::Upload { name, .. }
+            | Self::Download { name, .. }
+            | Self::Terminal { name, .. }
+            | Self::Screenshot { name, .. }
+            | Self::Click { name, .. }
+            | Self::DoubleClick { name, .. }
+            | Self::Move { name, .. }
+            | Self::Drag { name, .. }
+            | Self::Scroll { name, .. }
+            | Self::Type { name, .. }
+            | Self::Key { name, .. }
+            | Self::Clipboard { name, .. }
+            | Self::Observe { name, .. }
+            | Self::Act { name, .. }
+            | Self::WaitFor { name, .. }
+            | Self::Desktop { name }
+            | Self::Drive { name, .. }
+            | Self::Handoff { name, .. }
+            | Self::AwaitHandBack { name, .. }
+            | Self::AwaitControl { name, .. }
+            | Self::ForgetWait { name, .. } => Some(name),
+            Self::Preview { request } => request.computer(),
+            Self::Images
+            | Self::List
+            | Self::Send { .. }
+            | Self::Screen { .. }
+            | Self::Since { .. }
+            | Self::Resize { .. }
+            | Self::Close { .. }
+            | Self::Describe { .. } => None,
+        }
+    }
+
+    /// The terminal the request acts on, as the server numbers it.
+    pub fn terminal(&self) -> Option<u64> {
+        match self {
+            Self::Terminal { terminal, .. } => *terminal,
+            Self::Send { terminal, .. }
+            | Self::Screen { terminal }
+            | Self::Since { terminal, .. }
+            | Self::Resize { terminal, .. }
+            | Self::Close { terminal }
+            | Self::Describe { terminal } => Some(*terminal),
+            Self::Images
+            | Self::List
+            | Self::Create { .. }
+            | Self::Get { .. }
+            | Self::Start { .. }
+            | Self::Stop { .. }
+            | Self::Remove { .. }
+            | Self::Exec { .. }
+            | Self::Read { .. }
+            | Self::Write { .. }
+            | Self::Upload { .. }
+            | Self::Download { .. }
+            | Self::Screenshot { .. }
+            | Self::Click { .. }
+            | Self::DoubleClick { .. }
+            | Self::Move { .. }
+            | Self::Drag { .. }
+            | Self::Scroll { .. }
+            | Self::Type { .. }
+            | Self::Key { .. }
+            | Self::Clipboard { .. }
+            | Self::Observe { .. }
+            | Self::Act { .. }
+            | Self::WaitFor { .. }
+            | Self::Desktop { .. }
+            | Self::Drive { .. }
+            | Self::Handoff { .. }
+            | Self::AwaitHandBack { .. }
+            | Self::AwaitControl { .. }
+            | Self::Preview { .. }
+            | Self::ForgetWait { .. } => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentReply {
+    Ok(Value),
+    Error(String),
+}
+
+impl From<AgentReply> for Result<Value, String> {
+    fn from(reply: AgentReply) -> Self {
+        match reply {
+            AgentReply::Ok(value) => Ok(value),
+            AgentReply::Error(message) => Err(message),
+        }
+    }
+}
+
+/// What an `exec` answers: each stream rendered as the shell tool renders it, its newest bytes
+/// kept, and how the command ended.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ExecReply {
+    pub stdout: RenderedStream,
+    pub stderr: RenderedStream,
+    /// The UTF-8 bytes each stream decoded to, kept or not.
+    pub stdout_utf8_bytes: u64,
+    pub stderr_utf8_bytes: u64,
+    /// The decoded chunks the command wrote.
+    pub chunks: u64,
+    /// `None` when the command was killed for its time or its output.
+    pub exit_code: Option<i32>,
+    pub timed_out: bool,
+    pub output_limit_exceeded: bool,
+    pub duration_ms: u64,
+}
+
+/// What `read` answers: the text from `offset` up to `next`, where the next page starts.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ReadReply {
+    pub text: String,
+    pub offset: u64,
+    pub next: u64,
+    pub eof: bool,
+}
+
+/// What `describe` answers: the computer as `get` answers it, and the session that opened the
+/// terminal, `None` when a person or a call outside a session did.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DescribeReply {
+    pub computer: Value,
+    #[serde(default)]
+    pub opener: Option<String>,
+}
+
+/// What `since` answers: terminal output from `from` up to `cursor`, as text with escape
+/// sequences stripped and progress frames collapsed.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SinceReply {
+    pub text: String,
+    /// Where the next `since` goes on from.
+    pub cursor: u64,
+    /// Where `text` starts, later than the cursor asked for when the terminal dropped older
+    /// output or more came than one answer holds.
+    pub from: u64,
+    pub exited: bool,
+}
+
+/// What `screenshot` answers: the PNG in base64, its size, and the ID the pointer calls name it by.
+/// No PNG when the screen looked as it did in screenshot `unchanged_since`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScreenshotReply {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub png: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unchanged_since: Option<String>,
+    pub width: u32,
+    pub height: u32,
+    pub screenshot_id: String,
+}
+
+/// What pointer and key calls answer: the events sent, whether the screen changed once it
+/// settled, anywhere and around a pointer call's target, and the screenshot the call asked for.
+/// `settled` is false when the desktop did not draw its screen again after the input, which
+/// leaves what changed unknown, `note` tells why `changed` is unknown on a settled screen, and
+/// `screenshot_error` tells why a screenshot asked for is missing.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InputReply {
+    pub sent: usize,
+    #[serde(default)]
+    pub changed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed_near: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(default = "settled_default", skip_serializing_if = "is_settled")]
+    pub settled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screenshot: Option<ScreenshotReply>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screenshot_error: Option<String>,
+}
+
+fn settled_default() -> bool {
+    true
+}
+
+fn is_settled(settled: &bool) -> bool {
+    *settled
+}
+
+/// What `preview` answers: the screen around the target with a marker, as a PNG in base64, and
+/// the keys the input presses, spelled out.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PreviewReply {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub png: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keys: Option<String>,
+}
+
+/// What `await_control` answers: why the agent's call is refused once the user took the desktop
+/// or it stopped, `None` while neither happened.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ControlReply {
+    #[serde(default)]
+    pub took_control: Option<String>,
+}
+
+/// What reading the clipboard answers: its text, cut at [`MAX_CLIPBOARD_BYTES`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClipboardReply {
+    pub text: String,
+    pub truncated: bool,
+}
+
+/// What `observe` answers: the observation's id, which `act` names, the active window's title
+/// and the name its application gives itself, its elements, the foreground first, and the screenshot their centers count in.
+/// `screenshot_only` is true when the window shows no element, as for an application without
+/// an accessibility tree.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ObserveReply {
+    pub observation: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
+    pub elements: Vec<ElementReply>,
+    pub truncated: bool,
+    pub screenshot_only: bool,
+    /// Why only the screenshot shows the desktop, when the elements could not be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub screenshot: ScreenshotReply,
+    /// The screenshot with each element's number drawn on it, when the call asked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marks: Option<MarksReply>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marks_error: Option<String>,
+    /// What the user told the run that drives the desktop, when the call named it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<RunControl>,
+}
+
+/// An element as the agent is shown it, its center in the pixels of the observation's
+/// screenshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ElementReply {
+    pub id: String,
+    pub role: String,
+    pub label: String,
+    pub center: [u32; 2],
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub states: Vec<String>,
+    /// Whether it belongs to a panel or the desktop rather than the active window.
+    #[serde(default, skip_serializing_if = "Not::not")]
+    pub shell: bool,
+    /// A terminal's text, its newest characters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// For an element that takes text, the server's identity of it, the same across
+    /// observations while the element lives. Absent when the element could not be told apart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field: Option<String>,
+}
+
+/// An image in base64, a PNG or a JPEG as `mime` says.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarksReply {
+    pub mime: String,
+    pub data: String,
+}
+
+/// How an `act` ended. Only `stale_before_input` sent nothing, so only it is safe to retry after
+/// a new observation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActResult {
+    StaleBeforeInput,
+    SentEffectUnknown,
+    Changed,
+    Unchanged,
+}
+
+/// What `act` answers: how it ended, why when the input was not sent, its effect is unknown, or
+/// only a caret-sized area changed, and the input's report once it was sent.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ActReply {
+    pub result: ActResult,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<InputReply>,
+}
+
+/// What `wait_for` answers: the element found, or why none was, and how long it waited.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaitForReply {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub found: Option<FoundReply>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub waited_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FoundReply {
+    pub role: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<String>,
+}

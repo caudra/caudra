@@ -25,7 +25,7 @@ The `.claude`, `.opencode`, and `.agents` directories are there so skills you al
 
 A skill at the repository root and a skill in a subdirectory both load. When two skills share a name, the one found last takes precedence. From lowest to highest precedence:
 
-1. The builtins `caudra-docs`, `typst`, `slide-decks`, `caudra-hooks`, `caudra-app-dev`, and `caudra-plugin-dev`. Any file of the same name replaces one.
+1. The builtins `caudra-docs`, `typst`, `slide-decks`, `caudra-hooks`, `caudra-app-dev`, `caudra-computers`, and `caudra-plugin-dev`. Any file of the same name replaces one.
 2. Personal skills
 3. Project skills in a nested directory
 4. Project skills at the repository root
@@ -135,6 +135,7 @@ Caudra ships builtin skills and skill packs. Each has an entry in the `skill` to
 | [`slide-decks`](#slide-decks) | Yes | `slide_decks` | Excalidraw slide decks |
 | [`caudra-hooks`](#caudra-hooks) | Yes | `hooks` | Hooks |
 | [`caudra-app-dev`](#caudra-app-dev) | Yes | `apps` | Apps |
+| [`caudra-computers`](#caudra-computers) | Yes | `computers` | Computers |
 | [`caudra-plugin-dev`](#caudra-plugin-dev) | No, and it needs [`experimental.lua_plugins`](/docs/configuration/#experimental-features) | `plugin_dev` | Lua plugins |
 | [`pstack`](#pstack) | No | `pstack` | An engineering workflow |
 | [`mattpocock`](#mattpocock) | No | `mattpocock` | Engineering disciplines |
@@ -151,6 +152,7 @@ Each builtin has a switch under `plugins.skill`:
 docs = false
 emil = true
 apps = true
+computers = true
 hooks = true
 knowledge_work = false
 mattpocock = true
@@ -167,11 +169,12 @@ Turning a switch off removes only what this table names:
 | `docs` | The skill | `/docs` |
 | `typst` | The skill | The `typst` calls in `code` |
 | `slide_decks` | The `slide-decks` skill | The `drawing` calls |
+| `computers` | The `caudra-computers` skill | The `computer` calls in `code` |
 | `pstack` | The skill, its commands, its profiles, and its `code` calls | |
 | `mattpocock`, `emil`, `knowledge_work` | That pack's skill and commands | |
 
 - `plugin_dev` has no effect while experimental Lua plugins are off.
-- While the terminal UI runs, switching `docs`, `hooks`, `typst`, `slide_decks`, `pstack`, `mattpocock`, `emil`, or `knowledge_work` applies as soon as you save the file.
+- While the terminal UI runs, switching `docs`, `hooks`, `computers`, `typst`, `slide_decks`, `pstack`, `mattpocock`, `emil`, or `knowledge_work` applies as soon as you save the file.
 
 ### caudra-docs
 
@@ -231,6 +234,10 @@ The agent arms a hook with the `hooks` calls in [`code`](/docs/code/#tools-reach
 The `caudra-app-dev` skill is the authoring guide for [apps](/docs/apps/): the app format, the `ctx` API, the test files, and app UIs. Its page `caudra-app-dev/app-ui.d.ts` holds the declarations of `@caudra/app-ui` and `window.caudra`.
 
 A hook belongs to one session and acts only while that session is open. An app runs with no session open, or has a UI or webhook.
+
+### caudra-computers
+
+The `caudra-computers` skill teaches the agent to work in [computers](/docs/computers/): commands through `exec` and terminals, files through `read`, `write`, `upload` and `download`, shared terminals it shows you with `computer.open`, and the desktop of an image that has one. It tells the agent to reuse a computer that fits, to say why before it creates or removes one, and that what you allow holds only in the computer you allowed it in.
 
 ### caudra-plugin-dev
 

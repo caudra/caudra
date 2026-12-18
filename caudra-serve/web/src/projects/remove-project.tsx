@@ -96,7 +96,7 @@ export function removalPreview(state: RemovalState, project: Project): RemovalGr
     .sort((a, b) => STATE_ORDER.indexOf(a.state) - STATE_ORDER.indexOf(b.state))
   const listed = projectsOf(state, node) ?? []
   const terminals = state.terminals
-    .filter((terminal) => nodeOf(terminal) === node && ownedBy(project, listed, terminal.cwd))
+    .filter((terminal) => nodeOf(terminal) === node && terminal.computer === undefined && ownedBy(project, listed, terminal.cwd))
     .map((terminal): RemovalItem => ({ name: terminalLabel(terminal), jump: { kind: "tab", tab: { kind: "terminal", id: terminal.id, node }, cwd: terminal.cwd } }))
   const key = browserProjectKey(node, project.id)
   const pages = (state.browserPages[key] ?? state.browserNews[key]?.tabs ?? []).map(

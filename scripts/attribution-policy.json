@@ -1146,6 +1146,1328 @@
         "manifest_sha256": "a6afead2eae3f8ebba6e7e3c8468d66cc12ccd7ecbe2d3364b4b3642176f4704",
         "verification": "The published archive SHA-256 matches Cargo.lock. Its original files, Cargo.toml.orig, README.md and src/lib.rs, match the exact upstream revision; the rest are Cargo's generated manifest, lockfile and VCS metadata. The original manifest declares its own workspace and inherits nothing. The root LICENSE is the only upstream legal file; no NOTICE was found in the pinned repository or published source."
       }
+    },
+    "age-core@0.11.0": {
+      "reason": "The published crate omits license texts. The exact upstream revision's LICENSE-APACHE and LICENSE-MIT cover its age-core member, which declares MIT OR Apache-2.0. Preserve both texts verbatim, including the MIT copyright notice; do not infer copyright ownership from author metadata.",
+      "provenance": {
+        "source": "registry+https://github.com/rust-lang/crates.io-index",
+        "checksum": "e2bf6a89c984ca9d850913ece2da39e1d200563b0a94b002b253beee4c5acf99",
+        "declared_license": "MIT OR Apache-2.0",
+        "cargo_vcs_info": {
+          "git": {
+            "sha1": "17446612f865c705e44fe392d9d41dd102fed137"
+          },
+          "path_in_vcs": "age-core"
+        }
+      },
+      "files": [
+        {
+          "path": "THIRD_PARTY_LICENSES/dependencies/age-core-0.11.0/LICENSE-APACHE",
+          "sha256": "3708458dee7f359ac6c9c5558023ed481be87e5372c43ebd7f2ca7ad23c12026"
+        },
+        {
+          "path": "THIRD_PARTY_LICENSES/dependencies/age-core-0.11.0/LICENSE-MIT",
+          "sha256": "fe56c030c2d8c3404a37fe711cebb27ebea13d0aacf7e3524db4198335ad8cd1"
+        }
+      ],
+      "required_files": [
+        "supplements/THIRD_PARTY_LICENSES/dependencies/age-core-0.11.0/LICENSE-APACHE",
+        "supplements/THIRD_PARTY_LICENSES/dependencies/age-core-0.11.0/LICENSE-MIT"
+      ],
+      "review_evidence": {
+        "repository": "https://github.com/str4d/rage",
+        "upstream_revision": "17446612f865c705e44fe392d9d41dd102fed137",
+        "upstream_files": [
+          {
+            "upstream_path": "LICENSE-APACHE",
+            "git_blob_sha1": "1e5006dc141e22213c898c27abaded8d936c32f0",
+            "sha256": "3708458dee7f359ac6c9c5558023ed481be87e5372c43ebd7f2ca7ad23c12026"
+          },
+          {
+            "upstream_path": "LICENSE-MIT",
+            "git_blob_sha1": "c775f6102aead463c9d606fd34d47a3c2218148f",
+            "sha256": "fe56c030c2d8c3404a37fe711cebb27ebea13d0aacf7e3524db4198335ad8cd1"
+          }
+        ],
+        "manifest_git_blob_sha1": "131a54dde6cce868dffc381cd2a28688441741b8",
+        "manifest_sha256": "7f584ee3549d32cd6917f5bfa3d4a28c4855120e865462fd21b9c5dc48d6f678",
+        "verification": "The published archive SHA-256 matches Cargo.lock. Every original packaged file, Cargo.toml.orig included, matches the age-core directory at the exact upstream revision; the rest are Cargo's generated manifest and VCS metadata. LICENSE-APACHE and LICENSE-MIT are the upstream legal files covering it, and no NOTICE was found in the pinned repository or published source."
+      }
+    },
+    "age@0.11.5": {
+      "reason": "The published crate omits license texts. The exact upstream revision's LICENSE-APACHE and LICENSE-MIT cover its age member, which declares MIT OR Apache-2.0. Preserve both texts verbatim, including the MIT copyright notice; do not infer copyright ownership from author metadata.",
+      "provenance": {
+        "source": "registry+https://github.com/rust-lang/crates.io-index",
+        "checksum": "047a482d1843edf1ce76ada63183698144030fe1191bd5ddba6e41e164e0bc43",
+        "declared_license": "MIT OR Apache-2.0",
+        "cargo_vcs_info": {
+          "git": {
+            "sha1": "7f29934dc58e058e7a588ac3a9a7e946198a73a7"
+          },
+          "path_in_vcs": "age"
+        }
+      },
+      "files": [
+        {
+          "path": "THIRD_PARTY_LICENSES/dependencies/age-0.11.5/LICENSE-APACHE",
+          "sha256": "3708458dee7f359ac6c9c5558023ed481be87e5372c43ebd7f2ca7ad23c12026"
+        },
+        {
+          "path": "THIRD_PARTY_LICENSES/dependencies/age-0.11.5/LICENSE-MIT",
+          "sha256": "fe56c030c2d8c3404a37fe711cebb27ebea13d0aacf7e3524db4198335ad8cd1"
+        }
+      ],
+      "required_files": [
+        "supplements/THIRD_PARTY_LICENSES/dependencies/age-0.11.5/LICENSE-APACHE",
+        "supplements/THIRD_PARTY_LICENSES/dependencies/age-0.11.5/LICENSE-MIT"
+      ],
+      "review_evidence": {
+        "repository": "https://github.com/str4d/rage",
+        "upstream_revision": "7f29934dc58e058e7a588ac3a9a7e946198a73a7",
+        "upstream_files": [
+          {
+            "upstream_path": "LICENSE-APACHE",
+            "git_blob_sha1": "1e5006dc141e22213c898c27abaded8d936c32f0",
+            "sha256": "3708458dee7f359ac6c9c5558023ed481be87e5372c43ebd7f2ca7ad23c12026"
+          },
+          {
+            "upstream_path": "LICENSE-MIT",
+            "git_blob_sha1": "c775f6102aead463c9d606fd34d47a3c2218148f",
+            "sha256": "fe56c030c2d8c3404a37fe711cebb27ebea13d0aacf7e3524db4198335ad8cd1"
+          }
+        ],
+        "manifest_git_blob_sha1": "9a85e436f28d87d0570d1b4e8dcab03fb8831b8b",
+        "manifest_sha256": "e4060e0806c93157376f2b0ac9273821e32795c5b6f7a275cb23b790b00ae0fe",
+        "verification": "The published archive SHA-256 matches Cargo.lock. Every original packaged file, Cargo.toml.orig included, matches the age directory at the exact upstream revision; the rest are Cargo's generated manifest, lockfile and VCS metadata. LICENSE-APACHE and LICENSE-MIT are the upstream legal files covering it, and no NOTICE was found in the pinned repository or published source."
+      }
+    },
+    "cookie-factory@0.3.3": {
+      "reason": "The published crate omits its license text. The exact upstream revision's LICENSES/MIT.txt, the MIT License, covers it; the crate declares MIT. Preserve the text verbatim, including its copyright notice; do not infer copyright ownership from author metadata.",
+      "provenance": {
+        "source": "registry+https://github.com/rust-lang/crates.io-index",
+        "checksum": "9885fa71e26b8ab7855e2ec7cae6e9b380edff76cd052e07c683a0319d51b3a2",
+        "declared_license": "MIT",
+        "cargo_vcs_info": {
+          "git": {
+            "sha1": "d36b805dbd7dd65f2df947235c5bcc573afe2c76"
+          },
+          "path_in_vcs": ""
+        }
+      },
+      "files": [
+        {
+          "path": "THIRD_PARTY_LICENSES/dependencies/cookie-factory-0.3.3/LICENSES/MIT.txt",
+          "sha256": "d09216dc1ea5f273997667935a8d6514d80f00b89fb6954ecc3a43e0a6e360de"
+        }
+      ],
+      "required_files": [
+        "supplements/THIRD_PARTY_LICENSES/dependencies/cookie-factory-0.3.3/LICENSES/MIT.txt"
+      ],
+      "review_evidence": {
+        "repository": "https://github.com/rust-bakery/cookie-factory",
+        "upstream_revision": "d36b805dbd7dd65f2df947235c5bcc573afe2c76",
+        "upstream_files": [
+          {
+            "upstream_path": "LICENSES/MIT.txt",
+            "git_blob_sha1": "d9e66dc90589bbf32cdf66d1431c03434d65bdf3",
+            "sha256": "d09216dc1ea5f273997667935a8d6514d80f00b89fb6954ecc3a43e0a6e360de"
+          }
+        ],
+        "manifest_git_blob_sha1": "c50635ac75dad41ff4dfec813fdc62a72dddc5a1",
+        "manifest_sha256": "b513c5d8db79914a73eae526d8d59d96197a665dd378e8186f52dbe84653d504",
+        "verification": "The published archive SHA-256 matches Cargo.lock. Every original packaged file, Cargo.toml.orig included, matches the exact upstream revision; the rest are Cargo's generated manifest, lockfile and VCS metadata. LICENSES/MIT.txt is the upstream legal file covering it, and no NOTICE was found in the pinned repository or published source."
+      }
+    },
+    "fluent-langneg@0.13.1": {
+      "reason": "The published crate omits license texts. The exact upstream revision's LICENSE-APACHE and LICENSE-MIT cover it, which declares Apache-2.0 OR MIT. Preserve both texts verbatim, including the MIT copyright notice; do not infer copyright ownership from author metadata.",
+      "provenance": {
+        "source": "registry+https://github.com/rust-lang/crates.io-index",
+        "checksum": "7eebbe59450baee8282d71676f3bfed5689aeab00b27545e83e5f14b1195e8b0",
+        "declared_license": "Apache-2.0 OR MIT",
+        "cargo_vcs_info": {
+          "git": {
+            "sha1": "7fdc590466ea63ca2367ac10fb1b881fe561f1a8"
+          },
+          "path_in_vcs": ""
+        }
+      },
+      "files": [
+        {
+          "path": "THIRD_PARTY_LICENSES/dependencies/fluent-langneg-0.13.1/LICENSE-APACHE",
+          "sha256": "b40930bbcf80744c86c46a12bc9da056641d722716c378f5659b9e555ef833e1"
+        },
+        {
+          "path": "THIRD_PARTY_LICENSES/dependencies/fluent-langneg-0.13.1/LICENSE-MIT",
+          "sha256": "016fcc02048817d628b04b140c54db290fd9d29a5e8a55b77871194e810716ac"
+        }
+      ],
+      "required_files": [
+        "supplements/THIRD_PARTY_LICENSES/dependencies/fluent-langneg-0.13.1/LICENSE-APACHE",
+        "supplements/THIRD_PARTY_LICENSES/dependencies/fluent-langneg-0.13.1/LICENSE-MIT"
+      ],
+      "review_evidence": {
+        "repository": "https://github.com/projectfluent/fluent-langneg-rs",
+        "upstream_revision": "7fdc590466ea63ca2367ac10fb1b881fe561f1a8",
+        "upstream_files": [
+          {
+            "upstream_path": "LICENSE-APACHE",
+            "git_blob_sha1": "8dada3edaf50dbc082c9a125058f25def75e625a",
+            "sha256": "b40930bbcf80744c86c46a12bc9da056641d722716c378f5659b9e555ef833e1"
+          },
+          {
+            "upstream_path": "LICENSE-MIT",
+            "git_blob_sha1": "00ec7a238dcd2fb765a6abc64ae43d80f0514140",
+            "sha256": "016fcc02048817d628b04b140c54db290fd9d29a5e8a55b77871194e810716ac"
+          }
+        ],
+        "manifest_git_blob_sha1": "2864013b20b94b6f0e41f6df6741f7ae6f414ef8",
+        "manifest_sha256": "259f89a8d41e9c905c80edffe2e904b073d89e675f561d918424df67618a12c7",
+        "verification": "The published archive SHA-256 matches Cargo.lock. Every original packaged file, Cargo.toml.orig included, matches the exact upstream revision; the rest are Cargo's generated manifest, lockfile and VCS metadata. LICENSE-APACHE and LICENSE-MIT are the upstream legal files covering it, and no NOTICE was found in the pinned repository or published source."
+      }
+    },
+    "httlib-hpack@0.1.3": {
+      "reason": "The published crate omits its license text. The exact upstream revision's LICENSE, the MIT License, covers its hpack directory; the crate declares MIT. Preserve the text verbatim, including its copyright notice; do not infer copyright ownership from author metadata.",
+      "provenance": {
+        "source": "registry+https://github.com/rust-lang/crates.io-index",
+        "checksum": "40cf60e5e8567c6ff914a590f1452821de9377a560338a562e570a6ff052aae3",
+        "declared_license": "MIT",
+        "cargo_vcs_info": {
+          "git": {
+            "sha1": "07f01eceeb7cdb869ffd96cce2e1324f44057286"
+          }
+        }
+      },
+      "files": [
+        {
+          "path": "THIRD_PARTY_LICENSES/dependencies/httlib-hpack-0.1.3/LICENSE",
+          "sha256": "e9c2aae5b318871e726b787374b6acc637e4ea002301e938c620d14b437fb0fe"
+        }
+      ],
+      "required_files": [
+        "supplements/THIRD_PARTY_LICENSES/dependencies/httlib-hpack-0.1.3/LICENSE"
+      ],
+      "review_evidence": {
+        "repository": "https://github.com/xpepermint/httlib-rs",
+        "upstream_revision": "07f01eceeb7cdb869ffd96cce2e1324f44057286",
+        "upstream_files": [
+          {
+            "upstream_path": "LICENSE",
+            "git_blob_sha1": "8c0c8a0241504494a6abf1ece67358675b7bb4cb",
+            "sha256": "e9c2aae5b318871e726b787374b6acc637e4ea002301e938c620d14b437fb0fe"
+          }
+        ],
+        "manifest_git_blob_sha1": "aad0bcf3428889fe129aeb29ac1a413e2d6380ac",
+        "manifest_sha256": "c1370fd16cd12e52a3158bd5ea2a2b28ef75b2be18873f90af96b3a80149b8e0",
+        "verification": "The published archive SHA-256 matches Cargo.lock. Every original packaged file, Cargo.toml.orig included, matches the hpack directory at the exact upstream revision; the rest are Cargo's generated manifest and VCS metadata. LICENSE is the upstream legal file covering it, and no NOTICE was found in the pinned repository or published source."
+      }
+    },
+    "httlib-huffman@0.3.4": {
+      "reason": "The published crate omits its license text. The exact upstream revision's LICENSE, the MIT License, covers its huffman directory; the crate declares MIT. Preserve the text verbatim, including its copyright notice; do not infer copyright ownership from author metadata.",
+      "provenance": {
+        "source": "registry+https://github.com/rust-lang/crates.io-index",
+        "checksum": "1a9fcbcc408c5526c3ab80d534e5c86e7967c1fb7aa0a8c76abd1edc27deb877",
+        "declared_license": "MIT",
+        "cargo_vcs_info": {
+          "git": {
+            "sha1": "b7e958aa0f7e0a9a10d8b31f1a782863e85542f8"
+          }
+        }
+      },
+      "files": [
+        {
+          "path": "THIRD_PARTY_LICENSES/dependencies/httlib-huffman-0.3.4/LICENSE",
+          "sha256": "e9c2aae5b318871e726b787374b6acc637e4ea002301e938c620d14b437fb0fe"
+        }
+      ],
+      "required_files": [
+        "supplements/THIRD_PARTY_LICENSES/dependencies/httlib-huffman-0.3.4/LICENSE"
+      ],
+      "review_evidence": {
+        "repository": "https://github.com/xpepermint/httlib-rs",
+        "upstream_revision": "b7e958aa0f7e0a9a10d8b31f1a782863e85542f8",
+        "upstream_files": [
+          {
+            "upstream_path": "LICENSE",
+            "git_blob_sha1": "8c0c8a0241504494a6abf1ece67358675b7bb4cb",
+            "sha256": "e9c2aae5b318871e726b787374b6acc637e4ea002301e938c620d14b437fb0fe"
+          }
+        ],
+        "manifest_git_blob_sha1": "889c5672a53ac1c4e5d88debb21f4df68498bf12",
+        "manifest_sha256": "c1ab115af9c439280d623845e718cd5a96068a95a81ed20984066cf66d01a011",
+        "verification": "The published archive SHA-256 matches Cargo.lock. Every original packaged file, Cargo.toml.orig included, matches the huffman directory at the exact upstream revision; the rest are Cargo's generated manifest, lockfile and VCS metadata. LICENSE is the upstream legal file covering it, and no NOTICE was found in the pinned repository or published source."
+      }
+    },
+    "intl_pluralrules@7.0.2": {
+      "reason": "The published crate omits license texts. The exact upstream revision's intl_pluralrules/LICENSE-APACHE and intl_pluralrules/LICENSE-MIT cover its intl_pluralrules member, which declares Apache-2.0/MIT. Preserve both texts verbatim, including the MIT copyright notice; do not infer copyright ownership from author metadata.",
+      "provenance": {
+        "source": "registry+https://github.com/rust-lang/crates.io-index",
+        "checksum": "078ea7b7c29a2b4df841a7f6ac8775ff6074020c6776d48491ce2268e068f972",
+        "declared_license": "Apache-2.0/MIT",
+        "cargo_vcs_info": {
+          "git": {
+            "sha1": "d0715d5b7cca72e228d6e6c4de154bd30dfdd06a"
+          },
+          "path_in_vcs": "intl_pluralrules"
+        }
+      },
+      "files": [
+        {
+          "path": "THIRD_PARTY_LICENSES/dependencies/intl_pluralrules-7.0.2/LICENSE-APACHE",
+          "sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a"
+        },
+        {
+          "path": "THIRD_PARTY_LICENSES/dependencies/intl_pluralrules-7.0.2/LICENSE-MIT",
+          "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"
+        }
+      ],
+      "required_files": [
+        "supplements/THIRD_PARTY_LICENSES/dependencies/intl_pluralrules-7.0.2/LICENSE-APACHE",
+        "supplements/THIRD_PARTY_LICENSES/dependencies/intl_pluralrules-7.0.2/LICENSE-MIT"
+      ],
+      "review_evidence": {
+        "repository": "https://github.com/zbraniecki/pluralrules",
+        "upstream_revision": "d0715d5b7cca72e228d6e6c4de154bd30dfdd06a",
+        "upstream_files": [
+          {
+            "upstream_path": "intl_pluralrules/LICENSE-APACHE",
+            "git_blob_sha1": "1b5ec8b78e237b5c3b3d812a7c0a6589d0f7161d",
+            "sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a"
+          },
+          {
+            "upstream_path": "intl_pluralrules/LICENSE-MIT",
+            "git_blob_sha1": "31aa79387f27e730e33d871925e152e35e428031",
+            "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"
+          }
+        ],
+        "manifest_git_blob_sha1": "3bf3b8e2fccfc007a1f741203882047bd8e6063c",
+        "manifest_sha256": "e361470b666d4609c301b2c45e8822c36623684b6bbbd490186fc45ebfb7f360",
+        "verification": "The published archive SHA-256 matches Cargo.lock. Every original packaged file, Cargo.toml.orig included, matches the intl_pluralrules directory at the exact upstream revision; the rest are Cargo's generated manifest and VCS metadata. intl_pluralrules/LICENSE-APACHE and intl_pluralrules/LICENSE-MIT are the upstream legal files covering it, and no NOTICE was found in the pinned repository or published source."
+      }
+    },
+    "microsandbox-agent-client@0.8.5": {
+      "reason": "The published crate omits license texts. The exact upstream revision's root LICENSE, the Apache License 2.0, covers its packages/agent-client/rust member, which declares Apache-2.0 through the workspace. Preserve the text verbatim; do not infer copyright ownership from author metadata.",
+      "provenance": {
+        "source": "registry+https://github.com/rust-lang/crates.io-index",
+        "checksum": "835d29a0b7b2d815b39f1d3df7ed221a754951cb3357822bae3a2b4a8a1d5560",
+        "declared_license": "Apache-2.0",
+        "cargo_vcs_info": {
+          "git": {
+            "sha1": "051eb600cca8c47147264ee5cb90a490ec14b395"
+          },
+          "path_in_vcs": "packages/agent-client/rust"
+        }
+      },
+      "files": [
+        {
+          "path": "THIRD_PARTY_LICENSES/dependencies/microsandbox-agent-client-0.8.5/LICENSE",
+          "sha256": "a276ca3381fefb9cde42fccae847856085c76027557d62eee83f057eb6c53433"
+        }
+      ],
+      "required_files": [
+        "supplements/THIRD_PARTY_LICENSES/dependencies/microsandbox-agent-client-0.8.5/LICENSE"
+      ],
+      "review_evidence": {
+        "repository": "https://github.com/superradcompany/microsandbox",
+        "upstream_revision": "051eb600cca8c47147264ee5cb90a490ec14b395",
+        "upstream_files": [
+          {
+            "upstream_path": "LICENSE",
+            "git_blob_sha1": "821ac5b21e4d7576cbf28663a40d22fb0441a223",
+            "sha256": "a276ca3381fefb9cde42fccae847856085c76027557d62eee83f057eb6c53433"
+          }
+        ],
+        "manifest_git_blob_sha1": "4832e668476c035daffc1ac7fae3eaacc42d26a1",
+        "manifest_sha256": "1cbaddf90802e6a162a0e2dede4570f474ef9ec71b2d75bede83e5ed2d4a9209",
+        "verification": "The published archive SHA-256 matches Cargo.lock. Every original packaged file, Cargo.toml.orig included, matches the packages/agent-client/rust directory at the exact upstream revision; the rest are Cargo's generated manifest, lockfile and VCS metadata. LICENSE is the upstream legal file covering it, and no NOTICE was found in the pinned repository or published source."
+      }
+    },
+    "microsandbox-control-client@0.8.5": {
+      "reason": "The published crate omits license texts. The exact upstream revision's root LICENSE, the Apache License 2.0, covers its packages/control-client/rust member, which declares Apache-2.0 through the workspace. Preserve the text verbatim; do not infer copyright ownership from author metadata.",
+      "provenance": {
+        "source": "registry+https://github.com/rust-lang/crates.io-index",
+        "checksum": "c4377753e6bfb3f8c02ae4f27d15f5247efef39eb7cca5dd4102c5d4d9673b66",
+        "declared_license": "Apache-2.0",
+        "cargo_vcs_info": {
+          "git": {
+            "sha1": "051eb600cca8c47147264ee5cb90a490ec14b395"
+          },
+          "path_in_vcs": "packages/control-client/rust"
+        }
+      },
+      "files": [
+        {
+          "path": "THIRD_PARTY_LICENSES/dependencies/microsandbox-control-client-0.8.5/LICENSE",
+          "sha256": "a276ca3381fefb9cde42fccae847856085c76027557d62eee83f057eb6c53433"
+        }
+      ],
+      "required_files": [
+        "supplements/THIRD_PARTY_LICENSES/dependencies/microsandbox-control-client-0.8.5/LICENSE"
+      ],
+      "review_evidence": {
+        "repository": "https://github.com/superradcompany/microsandbox",
+        "upstream_revision": "051eb600cca8c47147264ee5cb90a490ec14b395",
+        "upstream_files": [
+          {
+            "upstream_path": "LICENSE",
+            "git_blob_sha1": "821ac5b21e4d7576cbf28663a40d22fb0441a223",
+            "sha256": "a276ca3381fefb9cde42fccae847856085c76027557d62eee83f057eb6c53433"
+          }
+        ],
+        "manifest_git_blob_sha1": "9b0d1155d6153a7cbef97a08b3170428a576b7b9",
+        "manifest_sha256": "7fa190ff54ab2bd04c4d19dfac2abe591902d05cd9d8f7078e0983f88e99f102",
+        "verification": "The published archive SHA-256 matches Cargo.lock. Every original packaged file, Cargo.toml.orig included, matches the packages/control-client/rust directory at the exact upstream revision; the rest are Cargo's generated manifest, lockfile and VCS metadata. LICENSE is the upstream legal file covering it, and no NOTICE was found in the pinned repository or published source."
+      }
+    },
+    "microsandbox-db@0.8.5": {
+      "reason": "The published crate omits license texts. The exact upstream revision's root LICENSE, the Apache License 2.0, covers its crates/db member, which declares Apache-2.0 through the workspace. Preserve the text verbatim; do not infer copyright ownership from author metadata.",
+      "provenance": {
+        "source": "registry+https://github.com/rust-lang/crates.io-index",
+        "checksum": "f739a5d387205672fbee2f60943d1e9c8f3b830b83b07165f140e18f531e74f2",
+        "declared_license": "Apache-2.0",
+        "cargo_vcs_info": {
+          "git": {
+            "sha1": "051eb600cca8c47147264ee5cb90a490ec14b395"
+          },
+          "path_in_vcs": "crates/db"
+        }
+      },
+      "files": [
+        {
+          "path": "THIRD_PARTY_LICENSES/dependencies/microsandbox-db-0.8.5/LICENSE",
+          "sha256": "a276ca3381fefb9cde42fccae847856085c76027557d62eee83f057eb6c53433"
+        }
+      ],
+      "required_files": [
+        "supplements/THIRD_PARTY_LICENSES/dependencies/microsandbox-db-0.8.5/LICENSE"
+      ],
+      "review_evidence": {
+        "repository": "https://github.com/superradcompany/microsandbox",
+        "upstream_revision": "051eb600cca8c47147264ee5cb90a490ec14b395",
+        "upstream_files": [
+          {
+            "upstream_path": "LICENSE",
+            "git_blob_sha1": "821ac5b21e4d7576cbf28663a40d22fb0441a223",
+            "sha256": "a276ca3381fefb9cde42fccae847856085c76027557d62eee83f057eb6c53433"
+          }
+        ],
+        "manifest_git_blob_sha1": "3b5c25aa99a655a6cdddaa2863e1402f9756da9a",
+        "manifest_sha256": "424b44e537d00926ca88cb550555a825fc9696049ce6905f011d2f2e957724eb",
+        "verification": "The published archive SHA-256 matches Cargo.lock. Every original packaged file, Cargo.toml.orig included, matches the crates/db directory at the exact upstream revision; the rest are Cargo's generated manifest, lockfile and VCS metadata. LICENSE is the upstream legal file covering it, and no NOTICE was found in the pinned repository or published source."
+      }
+    },
+    "microsandbox-filesystem@0.8.5": {
+      "reason": "The published crate omits license texts. The exact upstream revision's root LICENSE, the Apache License 2.0, covers its crates/filesystem member, which declares Apache-2.0 through the workspace. Preserve the text verbatim; do not infer copyright ownership from author metadata. Its build.rs embeds the guest agent agentd that MSB_EMBED_AGENTD_PATH names, which Caudra pins to microsandbox's v0.8.5 release assets (scripts/fetch-msb-agentd.py, flake.nix), so the agent's licenses are recorded as an embedded component. GPL-3.0.txt and GCC-exception-3.1.txt are COPYING3 and COPYING.RUNTIME from gcc-mirror/gcc, byte-identical at tags releases/gcc-9.4.0 and releases/gcc-15.2.0 (Git blobs 94a9ed024d3859793618152ea559a168bbcbb5e2 and e1b3c69c179dfaff5744ea4bf853e6b0d90c9ef9). Musl-1.2.5.txt is COPYRIGHT at musl tag v1.2.5 (Git blob c1628e9ac84f927fe791124ec172fb61c760bb9b). LlvmLibunwind.txt is libunwind/LICENSE.TXT at rust-lang/llvm-project 0a5579eb649d3634a9c30ac873300cc2944fa070, the submodule of rustc 1.100.1 (Git blob 1e3120621caeb62648745a42f7a9a25d1e2731ab). MicrosandboxAgentd.txt lists the agent's crates and holds their published license texts verbatim, each distinct text once.",
+      "provenance": {
+        "source": "registry+https://github.com/rust-lang/crates.io-index",
+        "checksum": "f18ad445676e499452cacc25c63ec438d10740d89b48e1a23995a6d219a2cd67",
+        "declared_license": "Apache-2.0",
+        "cargo_vcs_info": {
+          "git": {
+            "sha1": "051eb600cca8c47147264ee5cb90a490ec14b395"
+          },
+          "path_in_vcs": "crates/filesystem"
+        }
+      },
+      "files": [
+        {
+          "path": "THIRD_PARTY_LICENSES/dependencies/microsandbox-filesystem-0.8.5/LICENSE",
+          "sha256": "a276ca3381fefb9cde42fccae847856085c76027557d62eee83f057eb6c53433"
+        },
+        {
+          "path": "THIRD_PARTY_LICENSES/MicrosandboxAgentd.txt",
+          "sha256": "d868074cdff404eb5f049f7b44ea8fa74680a2b5957705a269d1bf0e17afd3ff"
+        },
+        {
+          "path": "THIRD_PARTY_LICENSES/Musl-1.2.5.txt",
+          "sha256": "f9bc4423732350eb0b3f7ed7e91d530298476f8fec0c6c427a1c04ade22655af"
+        },
+        {
+          "path": "THIRD_PARTY_LICENSES/GPL-3.0.txt",
+          "sha256": "8ceb4b9ee5adedde47b31e975c1d90c73ad27b6b165a1dcd80c7c545eb65b903"
+        },
+        {
+          "path": "THIRD_PARTY_LICENSES/GCC-exception-3.1.txt",
+          "sha256": "9d6b43ce4d8de0c878bf16b54d8e7a10d9bd42b75178153e3af6a815bdc90f74"
+        },
+        {
+          "path": "THIRD_PARTY_LICENSES/LlvmLibunwind.txt",
+          "sha256": "b5efebcaca80879234098e52d1725e6d9eb8fb96a19fce625d39184b705f7b6d"
+        }
+      ],
+      "required_files": [
+        "supplements/THIRD_PARTY_LICENSES/dependencies/microsandbox-filesystem-0.8.5/LICENSE",
+        "supplements/THIRD_PARTY_LICENSES/MicrosandboxAgentd.txt",
+        "supplements/THIRD_PARTY_LICENSES/Musl-1.2.5.txt",
+        "supplements/THIRD_PARTY_LICENSES/GPL-3.0.txt",
+        "supplements/THIRD_PARTY_LICENSES/GCC-exception-3.1.txt",
+        "supplements/THIRD_PARTY_LICENSES/LlvmLibunwind.txt"
+      ],
+      "review_evidence": {
+        "repository": "https://github.com/superradcompany/microsandbox",
+        "upstream_revision": "051eb600cca8c47147264ee5cb90a490ec14b395",
+        "upstream_files": [
+          {
+            "upstream_path": "LICENSE",
+            "git_blob_sha1": "821ac5b21e4d7576cbf28663a40d22fb0441a223",
+            "sha256": "a276ca3381fefb9cde42fccae847856085c76027557d62eee83f057eb6c53433"
+          }
+        ],
+        "manifest_git_blob_sha1": "35f0c5e99dca3abd582a159df952cd2ec812c0fb",
+        "manifest_sha256": "7a69c120c6b2fc644eedfeb4d484b627e2371fd05ffa6a6c9a2c28ced7810e94",
+        "verification": "The published archive SHA-256 matches Cargo.lock. Every original packaged file, Cargo.toml.orig included, matches the crates/filesystem directory at the exact upstream revision; the rest are Cargo's generated manifest, lockfile and VCS metadata. LICENSE is the upstream legal file covering it, and no NOTICE was found in the pinned repository or published source."
+      },
+      "embedded_components": [
+        {
+          "name": "microsandbox guest agent (agentd) 0.8.5",
+          "license": "Apache-2.0 AND MIT AND (MIT OR Apache-2.0) AND BSD-2-Clause AND Unlicense AND GPL-3.0-or-later WITH GCC-exception-3.1 AND Apache-2.0 WITH LLVM-exception",
+          "revision_evidence": {
+            "package_path": "build.rs",
+            "sha256": "b82933bc3f7ea01c085d0eed9e379c3990583ef4561ef6a5cbeb9a79da7736eb"
+          },
+          "release_assets": {
+            "agentd-x86_64": "5e808aca14716a167337276f35a8b162fe583eccf96a08aad0e2d0907490c6a6",
+            "agentd-aarch64": "fb5b4f29377935ab657135eabd08f8e89ca81f9755f142d874f5b1e9c9b356df"
+          },
+          "build": "microsandbox's release workflow runs `cargo build --release --manifest-path crates/agentd/Cargo.toml --target <arch>-unknown-linux-musl` at commit 051eb600cca8c47147264ee5cb90a490ec14b395, whose Cargo.lock (sha256 0e354e49d95b85cfed8ea496ad45203652d65c4f87b2824033c646b0f3f6ecf9) resolves the same 42 third-party crates for both targets with `cargo tree -e normal,no-proc-macro`, every one shipping its license text. Both binaries record rustc 1.100.1, whose self-contained musl targets link musl 1.2.5, GCC 9.4.0 start and end objects, and LLVM libunwind.",
+          "license_files": [
+            "THIRD_PARTY_LICENSES/MicrosandboxAgentd.txt",
+            "THIRD_PARTY_LICENSES/Musl-1.2.5.txt",
+            "THIRD_PARTY_LICENSES/GPL-3.0.txt",
+            "THIRD_PARTY_LICENSES/GCC-exception-3.1.txt",
+            "THIRD_PARTY_LICENSES/LlvmLibunwind.txt"
+          ]
+        }
+      ]
+    },
+    "microsandbox-image@0.8.5": {
+      "reason": "The published crate omits license texts. The exact upstream revision's root LICENSE, the Apache License 2.0, covers its crates/image member, which declares Apache-2.0 through the workspace. Preserve the text verbatim; do not infer copyright ownership from author metadata.",
+      "provenance": {
+        "source": "registry+https://github.com/rust-lang/crates.io-index",
+        "checksum": "f3be04ed6075ca2c678b073bb496957d118142bc0e655a1a43c5fa3b62975c89",
+        "declared_license": "Apache-2.0",
+        "cargo_vcs_info": {
+          "git": {
+            "sha1": "051eb600cca8c47147264ee5cb90a490ec14b395"
+          },
+          "path_in_vcs": "crates/image"
+        }
+      },
+      "files": [
+        {
+          "path": "THIRD_PARTY_LICENSES/dependencies/microsandbox-image-0.8.5/LICENSE",
+          "sha256": "a276ca3381fefb9cde42fccae847856085c76027557d62eee83f057eb6c53433"
+        }
+      ],
+      "required_files": [
+        "supplements/THIRD_PARTY_LICENSES/dependencies/microsandbox-image-0.8.5/LICENSE"
+      ],
+      "review_evidence": {
+        "repository": "https://github.com/superradcompany/microsandbox",
+        "upstream_revision": "051eb600cca8c47147264ee5cb90a490ec14b395",
+        "upstream_files": [
+          {
+            "upstream_path": "LICENSE",
+            "git_blob_sha1": "821ac5b21e4d7576cbf28663a40d22fb0441a223",
+            "sha256": "a276ca3381fefb9cde42fccae847856085c76027557d62eee83f057eb6c53433"
+          }
+        ],
+        "manifest_git_blob_sha1": "44db2e53044c12f297f6ee4954294df19cfc406e",
+        "manifest_sha256": "ca672af41b527c212c1b8cbeecd68686925210a11d8953b95e6c305fc2c894eb",
+        "verification": "The published archive SHA-256 matches Cargo.lock. Every original packaged file, Cargo.toml.orig included, matches the crates/image directory at the exact upstream revision; the rest are Cargo's generated manifest, lockfile and VCS metadata. LICENSE is the upstream legal file covering it, and no NOTICE was found in the pinned repository or published source."
+      }
+    },
+    "microsandbox-metrics@0.8.5": {
+      "reason": "The published crate omits license texts. The exact upstream revision's root LICENSE, the Apache License 2.0, covers its crates/metrics member, which declares Apache-2.0 through the workspace. Preserve the text verbatim; do not infer copyright ownership from author metadata.",
+      "provenance": {
+        "source": "registry+https://github.com/rust-lang/crates.io-index",
+        "checksum": "6461f125f96b4c41087004be744aad2884aa9b89d0b2be23af649b6c9e7b4096",
+        "declared_license": "Apache-2.0",
+        "cargo_vcs_info": {
+          "git": {
+            "sha1": "051eb600cca8c47147264ee5cb90a490ec14b395"
+          },
+          "path_in_vcs": "crates/metrics"
+        }
+      },
+      "files": [
+        {
+          "path": "THIRD_PARTY_LICENSES/dependencies/microsandbox-metrics-0.8.5/LICENSE",
+          "sha256": "a276ca3381fefb9cde42fccae847856085c76027557d62eee83f057eb6c53433"
+        }
+      ],
+      "required_files": [
+        "supplements/THIRD_PARTY_LICENSES/dependencies/microsandbox-metrics-0.8.5/LICENSE"
+      ],
+      "review_evidence": {
+        "repository": "https://github.com/superradcompany/microsandbox",
+        "upstream_revision": "051eb600cca8c47147264ee5cb90a490ec14b395",
+        "upstream_files": [
+          {
+            "upstream_path": "LICENSE",
+            "git_blob_sha1": "821ac5b21e4d7576cbf28663a40d22fb0441a223",
+            "sha256": "a276ca3381fefb9cde42fccae847856085c76027557d62eee83f057eb6c53433"
+          }
+        ],
+        "manifest_git_blob_sha1": "538ea664908070885b6e34384e8eb6aa6e23efe8",
+        "manifest_sha256": "99bacbe17bf1ddfddde8af3eaf0f918a34ee9ac7204d16e2d07983ca457c1498",
+        "verification": "The published archive SHA-256 matches Cargo.lock. Every original packaged file, Cargo.toml.orig included, matches the crates/metrics directory at the exact upstream revision; the rest are Cargo's generated manifest, lockfile and VCS metadata. LICENSE is the upstream legal file covering it, and no NOTICE was found in the pinned repository or published source."
+      }
+    },
+    "microsandbox-migration@0.8.5": {
+      "reason": "The published crate omits license texts. The exact upstream revision's root LICENSE, the Apache License 2.0, covers its crates/migration member, which declares Apache-2.0 through the workspace. Preserve the text verbatim; do not infer copyright ownership from author metadata.",
+      "provenance": {
+        "source": "registry+https://github.com/rust-lang/crates.io-index",
+        "checksum": "26e830ae7828ed51b67952f3a990e75a18b25277261b8877cc140008e2eba0bb",
+        "declared_license": "Apache-2.0",
+        "cargo_vcs_info": {
+          "git": {
+            "sha1": "051eb600cca8c47147264ee5cb90a490ec14b395"
+          },
+          "path_in_vcs": "crates/migration"
+        }
+      },
+      "files": [
+        {
+          "path": "THIRD_PARTY_LICENSES/dependencies/microsandbox-migration-0.8.5/LICENSE",
+          "sha256": "a276ca3381fefb9cde42fccae847856085c76027557d62eee83f057eb6c53433"
+        }
+      ],
+      "required_files": [
+        "supplements/THIRD_PARTY_LICENSES/dependencies/microsandbox-migration-0.8.5/LICENSE"
+      ],
+      "review_evidence": {
+        "repository": "https://github.com/superradcompany/microsandbox",
+        "upstream_revision": "051eb600cca8c47147264ee5cb90a490ec14b395",
+        "upstream_files": [
+          {
+            "upstream_path": "LICENSE",
+            "git_blob_sha1": "821ac5b21e4d7576cbf28663a40d22fb0441a223",
+            "sha256": "a276ca3381fefb9cde42fccae847856085c76027557d62eee83f057eb6c53433"
+          }
+        ],
+        "manifest_git_blob_sha1": "a6b935b429b0c2da7277fb532e9f8717bfb45dc0",
+        "manifest_sha256": "429ecad7d20688158f85529c72919a58fe894e570244070bd227f85bb6b47ad3",
+        "verification": "The published archive SHA-256 matches Cargo.lock. Every original packaged file, Cargo.toml.orig included, matches the crates/migration directory at the exact upstream revision; the rest are Cargo's generated manifest, lockfile and VCS metadata. LICENSE is the upstream legal file covering it, and no NOTICE was found in the pinned repository or published source."
+      }
+    },
+    "microsandbox-network@0.8.5": {
+      "reason": "The published crate omits license texts. The exact upstream revision's root LICENSE, the Apache License 2.0, covers its crates/network member, which declares Apache-2.0 through the workspace. Preserve the text verbatim; do not infer copyright ownership from author metadata.",
+      "provenance": {
+        "source": "registry+https://github.com/rust-lang/crates.io-index",
+        "checksum": "0612de2367014ffe028cc635a88ec98a86e6ef42d0d62905435673e35003bb45",
+        "declared_license": "Apache-2.0",
+        "cargo_vcs_info": {
+          "git": {
+            "sha1": "051eb600cca8c47147264ee5cb90a490ec14b395"
+          },
+          "path_in_vcs": "crates/network"
+        }
+      },
+      "files": [
+        {
+          "path": "THIRD_PARTY_LICENSES/dependencies/microsandbox-network-0.8.5/LICENSE",
+          "sha256": "a276ca3381fefb9cde42fccae847856085c76027557d62eee83f057eb6c53433"
+        }
+      ],
+      "required_files": [
+        "supplements/THIRD_PARTY_LICENSES/dependencies/microsandbox-network-0.8.5/LICENSE"
+      ],
+      "review_evidence": {
+        "repository": "https://github.com/superradcompany/microsandbox",
+        "upstream_revision": "051eb600cca8c47147264ee5cb90a490ec14b395",
+        "upstream_files": [
+          {
+            "upstream_path": "LICENSE",
+            "git_blob_sha1": "821ac5b21e4d7576cbf28663a40d22fb0441a223",
+            "sha256": "a276ca3381fefb9cde42fccae847856085c76027557d62eee83f057eb6c53433"
+          }
+        ],
+        "manifest_git_blob_sha1": "cdcd3d81b952ca71fda19475568edbe57602e9ba",
+        "manifest_sha256": "d12a4875d7a758b7ec62fd8f7509779a7087fa3c78357e58434b18756c589771",
+        "verification": "The published archive SHA-256 matches Cargo.lock. Every original packaged file, Cargo.toml.orig included, matches the crates/network directory at the exact upstream revision; the rest are Cargo's generated manifest, lockfile and VCS metadata. LICENSE is the upstream legal file covering it, and no NOTICE was found in the pinned repository or published source."
+      }
+    },
+    "microsandbox-protocol-client@0.8.5": {
+      "reason": "The published crate omits license texts. The exact upstream revision's root LICENSE, the Apache License 2.0, covers its packages/protocol-client/rust member, which declares Apache-2.0 through the workspace. Preserve the text verbatim; do not infer copyright ownership from author metadata.",
+      "provenance": {
+        "source": "registry+https://github.com/rust-lang/crates.io-index",
+        "checksum": "4af145fa9927c1c114b499fa21a8ee32bf566c7a3659630112ba6931a5bf12ac",
+        "declared_license": "Apache-2.0",
+        "cargo_vcs_info": {
+          "git": {
+            "sha1": "051eb600cca8c47147264ee5cb90a490ec14b395"
+          },
+          "path_in_vcs": "packages/protocol-client/rust"
+        }
+      },
+      "files": [
+        {
+          "path": "THIRD_PARTY_LICENSES/dependencies/microsandbox-protocol-client-0.8.5/LICENSE",
+          "sha256": "a276ca3381fefb9cde42fccae847856085c76027557d62eee83f057eb6c53433"
+        }
+      ],
+      "required_files": [
+        "supplements/THIRD_PARTY_LICENSES/dependencies/microsandbox-protocol-client-0.8.5/LICENSE"
+      ],
+      "review_evidence": {
+        "repository": "https://github.com/superradcompany/microsandbox",
+        "upstream_revision": "051eb600cca8c47147264ee5cb90a490ec14b395",
+        "upstream_files": [
+          {
+            "upstream_path": "LICENSE",
+            "git_blob_sha1": "821ac5b21e4d7576cbf28663a40d22fb0441a223",
+            "sha256": "a276ca3381fefb9cde42fccae847856085c76027557d62eee83f057eb6c53433"
+          }
+        ],
+        "manifest_git_blob_sha1": "c2ce366cec8e83a4d03131e8660f5c00c126ab4f",
+        "manifest_sha256": "357f49452365f95f0d6b8e8fa65264c7413273d1326a714ca9ec5a24f8b62c16",
+        "verification": "The published archive SHA-256 matches Cargo.lock. Every original packaged file, Cargo.toml.orig included, matches the packages/protocol-client/rust directory at the exact upstream revision; the rest are Cargo's generated manifest, lockfile and VCS metadata. LICENSE is the upstream legal file covering it, and no NOTICE was found in the pinned repository or published source."
+      }
+    },
+    "microsandbox-protocol@0.8.5": {
+      "reason": "The published crate omits license texts. The exact upstream revision's root LICENSE, the Apache License 2.0, covers its crates/protocol member, which declares Apache-2.0 through the workspace. Preserve the text verbatim; do not infer copyright ownership from author metadata.",
+      "provenance": {
+        "source": "registry+https://github.com/rust-lang/crates.io-index",
+        "checksum": "5da82a79b5c829c9e57a20b7aff71c1aa2d5ea0d7418ed34a9cc8b3aeed3ce56",
+        "declared_license": "Apache-2.0",
+        "cargo_vcs_info": {
+          "git": {
+            "sha1": "051eb600cca8c47147264ee5cb90a490ec14b395"
+          },
+          "path_in_vcs": "crates/protocol"
+        }
+      },
+      "files": [
+        {
+          "path": "THIRD_PARTY_LICENSES/dependencies/microsandbox-protocol-0.8.5/LICENSE",
+          "sha256": "a276ca3381fefb9cde42fccae847856085c76027557d62eee83f057eb6c53433"
+        }
+      ],
+      "required_files": [
+        "supplements/THIRD_PARTY_LICENSES/dependencies/microsandbox-protocol-0.8.5/LICENSE"
+      ],
+      "review_evidence": {
+        "repository": "https://github.com/superradcompany/microsandbox",
+        "upstream_revision": "051eb600cca8c47147264ee5cb90a490ec14b395",
+        "upstream_files": [
+          {
+            "upstream_path": "LICENSE",
+            "git_blob_sha1": "821ac5b21e4d7576cbf28663a40d22fb0441a223",
+            "sha256": "a276ca3381fefb9cde42fccae847856085c76027557d62eee83f057eb6c53433"
+          }
+        ],
+        "manifest_git_blob_sha1": "02cc1fa709d36eb78ce609a6a9a03d159ce8c650",
+        "manifest_sha256": "d9306a2fb67c58f02a396a99c164e603caebc206c57309a45ac7e9b6bb2240a9",
+        "verification": "The published archive SHA-256 matches Cargo.lock. Every original packaged file, Cargo.toml.orig included, matches the crates/protocol directory at the exact upstream revision; the rest are Cargo's generated manifest, lockfile and VCS metadata. LICENSE is the upstream legal file covering it, and no NOTICE was found in the pinned repository or published source."
+      }
+    },
+    "microsandbox-runtime@0.8.5": {
+      "reason": "The published crate omits license texts. The exact upstream revision's root LICENSE, the Apache License 2.0, covers its crates/runtime member, which declares Apache-2.0 through the workspace. Preserve the text verbatim; do not infer copyright ownership from author metadata.",
+      "provenance": {
+        "source": "registry+https://github.com/rust-lang/crates.io-index",
+        "checksum": "aa4977381a46531fa66ec995381e6340f697825d5927f7b44ac34b0baf8f001f",
+        "declared_license": "Apache-2.0",
+        "cargo_vcs_info": {
+          "git": {
+            "sha1": "051eb600cca8c47147264ee5cb90a490ec14b395"
+          },
+          "path_in_vcs": "crates/runtime"
+        }
+      },
+      "files": [
+        {
+          "path": "THIRD_PARTY_LICENSES/dependencies/microsandbox-runtime-0.8.5/LICENSE",
+          "sha256": "a276ca3381fefb9cde42fccae847856085c76027557d62eee83f057eb6c53433"
+        }
+      ],
+      "required_files": [
+        "supplements/THIRD_PARTY_LICENSES/dependencies/microsandbox-runtime-0.8.5/LICENSE"
+      ],
+      "review_evidence": {
+        "repository": "https://github.com/superradcompany/microsandbox",
+        "upstream_revision": "051eb600cca8c47147264ee5cb90a490ec14b395",
+        "upstream_files": [
+          {
+            "upstream_path": "LICENSE",
+            "git_blob_sha1": "821ac5b21e4d7576cbf28663a40d22fb0441a223",
+            "sha256": "a276ca3381fefb9cde42fccae847856085c76027557d62eee83f057eb6c53433"
+          }
+        ],
+        "manifest_git_blob_sha1": "db8309667be9913f1dcb3e356525cc98ce325b83",
+        "manifest_sha256": "246c150787a90221d494c66c5d648d88d0cd3de3d93f1e505fa45331533463cf",
+        "verification": "The published archive SHA-256 matches Cargo.lock. Every original packaged file, Cargo.toml.orig included, matches the crates/runtime directory at the exact upstream revision; the rest are Cargo's generated manifest, lockfile and VCS metadata. LICENSE is the upstream legal file covering it, and no NOTICE was found in the pinned repository or published source."
+      }
+    },
+    "microsandbox-types-macros@0.8.5": {
+      "reason": "The published crate omits license texts. The exact upstream revision's root LICENSE, the Apache License 2.0, covers its packages/microsandbox-types/macros member, which declares Apache-2.0 through the workspace. Preserve the text verbatim; do not infer copyright ownership from author metadata.",
+      "provenance": {
+        "source": "registry+https://github.com/rust-lang/crates.io-index",
+        "checksum": "fcb891eda4a27239ea09a69c69a63af697ac60b3292e56303fd94ddfa416cf0b",
+        "declared_license": "Apache-2.0",
+        "cargo_vcs_info": {
+          "git": {
+            "sha1": "051eb600cca8c47147264ee5cb90a490ec14b395"
+          },
+          "path_in_vcs": "packages/microsandbox-types/macros"
+        }
+      },
+      "files": [
+        {
+          "path": "THIRD_PARTY_LICENSES/dependencies/microsandbox-types-macros-0.8.5/LICENSE",
+          "sha256": "a276ca3381fefb9cde42fccae847856085c76027557d62eee83f057eb6c53433"
+        }
+      ],
+      "required_files": [
+        "supplements/THIRD_PARTY_LICENSES/dependencies/microsandbox-types-macros-0.8.5/LICENSE"
+      ],
+      "review_evidence": {
+        "repository": "https://github.com/superradcompany/microsandbox",
+        "upstream_revision": "051eb600cca8c47147264ee5cb90a490ec14b395",
+        "upstream_files": [
+          {
+            "upstream_path": "LICENSE",
+            "git_blob_sha1": "821ac5b21e4d7576cbf28663a40d22fb0441a223",
+            "sha256": "a276ca3381fefb9cde42fccae847856085c76027557d62eee83f057eb6c53433"
+          }
+        ],
+        "manifest_git_blob_sha1": "628d08c12077bbf6f04025135af48178d5b803cf",
+        "manifest_sha256": "9ef7f1c441c6239e7ac8fd8a145a7eb17cb48c34c3b72b73d6514067c25db316",
+        "verification": "The published archive SHA-256 matches Cargo.lock. Every original packaged file, Cargo.toml.orig included, matches the packages/microsandbox-types/macros directory at the exact upstream revision; the rest are Cargo's generated manifest, lockfile and VCS metadata. LICENSE is the upstream legal file covering it, and no NOTICE was found in the pinned repository or published source."
+      }
+    },
+    "microsandbox-types@0.8.5": {
+      "reason": "The published crate omits license texts. The exact upstream revision's root LICENSE, the Apache License 2.0, covers its packages/microsandbox-types/rust member, which declares Apache-2.0 through the workspace. Preserve the text verbatim; do not infer copyright ownership from author metadata.",
+      "provenance": {
+        "source": "registry+https://github.com/rust-lang/crates.io-index",
+        "checksum": "727d5f1defa0792816de8123f962f27cf6bedb6fac86b4c20ec8fa247611b976",
+        "declared_license": "Apache-2.0",
+        "cargo_vcs_info": {
+          "git": {
+            "sha1": "051eb600cca8c47147264ee5cb90a490ec14b395"
+          },
+          "path_in_vcs": "packages/microsandbox-types/rust"
+        }
+      },
+      "files": [
+        {
+          "path": "THIRD_PARTY_LICENSES/dependencies/microsandbox-types-0.8.5/LICENSE",
+          "sha256": "a276ca3381fefb9cde42fccae847856085c76027557d62eee83f057eb6c53433"
+        }
+      ],
+      "required_files": [
+        "supplements/THIRD_PARTY_LICENSES/dependencies/microsandbox-types-0.8.5/LICENSE"
+      ],
+      "review_evidence": {
+        "repository": "https://github.com/superradcompany/microsandbox",
+        "upstream_revision": "051eb600cca8c47147264ee5cb90a490ec14b395",
+        "upstream_files": [
+          {
+            "upstream_path": "LICENSE",
+            "git_blob_sha1": "821ac5b21e4d7576cbf28663a40d22fb0441a223",
+            "sha256": "a276ca3381fefb9cde42fccae847856085c76027557d62eee83f057eb6c53433"
+          }
+        ],
+        "manifest_git_blob_sha1": "215acbf6b5a378603a02e935d505649405a838c3",
+        "manifest_sha256": "4d8c223a8059799aa4231df278c8d457b51caa6206644046a427b2056c57669e",
+        "verification": "The published archive SHA-256 matches Cargo.lock. Every original packaged file, Cargo.toml.orig included, matches the packages/microsandbox-types/rust directory at the exact upstream revision; the rest are Cargo's generated manifest, lockfile and VCS metadata. LICENSE is the upstream legal file covering it, and no NOTICE was found in the pinned repository or published source."
+      }
+    },
+    "microsandbox-utils@0.8.5": {
+      "reason": "The published crate omits license texts. The exact upstream revision's root LICENSE, the Apache License 2.0, covers its crates/utils member, which declares Apache-2.0 through the workspace. Preserve the text verbatim; do not infer copyright ownership from author metadata.",
+      "provenance": {
+        "source": "registry+https://github.com/rust-lang/crates.io-index",
+        "checksum": "3bc3cc3aa3d9069f8ab10accceecedb67729ea3bb30bc1396a49d0cab03cdf42",
+        "declared_license": "Apache-2.0",
+        "cargo_vcs_info": {
+          "git": {
+            "sha1": "051eb600cca8c47147264ee5cb90a490ec14b395"
+          },
+          "path_in_vcs": "crates/utils"
+        }
+      },
+      "files": [
+        {
+          "path": "THIRD_PARTY_LICENSES/dependencies/microsandbox-utils-0.8.5/LICENSE",
+          "sha256": "a276ca3381fefb9cde42fccae847856085c76027557d62eee83f057eb6c53433"
+        }
+      ],
+      "required_files": [
+        "supplements/THIRD_PARTY_LICENSES/dependencies/microsandbox-utils-0.8.5/LICENSE"
+      ],
+      "review_evidence": {
+        "repository": "https://github.com/superradcompany/microsandbox",
+        "upstream_revision": "051eb600cca8c47147264ee5cb90a490ec14b395",
+        "upstream_files": [
+          {
+            "upstream_path": "LICENSE",
+            "git_blob_sha1": "821ac5b21e4d7576cbf28663a40d22fb0441a223",
+            "sha256": "a276ca3381fefb9cde42fccae847856085c76027557d62eee83f057eb6c53433"
+          }
+        ],
+        "manifest_git_blob_sha1": "326b0e516ebcbb6722f91de2a9238c0cf2247ecd",
+        "manifest_sha256": "f4245ccf0a2faf08e335ca184824299b7227ba3541dc0c41aa34e467e132e791",
+        "verification": "The published archive SHA-256 matches Cargo.lock. Every original packaged file, Cargo.toml.orig included, matches the crates/utils directory at the exact upstream revision; the rest are Cargo's generated manifest, lockfile and VCS metadata. LICENSE is the upstream legal file covering it, and no NOTICE was found in the pinned repository or published source."
+      }
+    },
+    "microsandbox-vsock@0.8.5": {
+      "reason": "The published crate omits license texts. The exact upstream revision's root LICENSE, the Apache License 2.0, covers its crates/vsock member, which declares Apache-2.0 through the workspace. Preserve the text verbatim; do not infer copyright ownership from author metadata.",
+      "provenance": {
+        "source": "registry+https://github.com/rust-lang/crates.io-index",
+        "checksum": "694fa5915c6afe59866e0a8aa43e4e2824bcea60398dbe274e4056e1b8b2ad0a",
+        "declared_license": "Apache-2.0",
+        "cargo_vcs_info": {
+          "git": {
+            "sha1": "051eb600cca8c47147264ee5cb90a490ec14b395"
+          },
+          "path_in_vcs": "crates/vsock"
+        }
+      },
+      "files": [
+        {
+          "path": "THIRD_PARTY_LICENSES/dependencies/microsandbox-vsock-0.8.5/LICENSE",
+          "sha256": "a276ca3381fefb9cde42fccae847856085c76027557d62eee83f057eb6c53433"
+        }
+      ],
+      "required_files": [
+        "supplements/THIRD_PARTY_LICENSES/dependencies/microsandbox-vsock-0.8.5/LICENSE"
+      ],
+      "review_evidence": {
+        "repository": "https://github.com/superradcompany/microsandbox",
+        "upstream_revision": "051eb600cca8c47147264ee5cb90a490ec14b395",
+        "upstream_files": [
+          {
+            "upstream_path": "LICENSE",
+            "git_blob_sha1": "821ac5b21e4d7576cbf28663a40d22fb0441a223",
+            "sha256": "a276ca3381fefb9cde42fccae847856085c76027557d62eee83f057eb6c53433"
+          }
+        ],
+        "manifest_git_blob_sha1": "6139a3066e6380a2f8efe8a957b26bdef3142856",
+        "manifest_sha256": "6bdc58fce692a5906687220050b1bd33c9df9cd24939be10caa0084e79ba3261",
+        "verification": "The published archive SHA-256 matches Cargo.lock. Every original packaged file, Cargo.toml.orig included, matches the crates/vsock directory at the exact upstream revision; the rest are Cargo's generated manifest, lockfile and VCS metadata. LICENSE is the upstream legal file covering it, and no NOTICE was found in the pinned repository or published source."
+      }
+    },
+    "microsandbox@0.8.5": {
+      "reason": "The published crate omits license texts. The exact upstream revision's root LICENSE, the Apache License 2.0, covers its sdk/rust member, which declares Apache-2.0 through the workspace. Preserve the text verbatim; do not infer copyright ownership from author metadata.",
+      "provenance": {
+        "source": "registry+https://github.com/rust-lang/crates.io-index",
+        "checksum": "3fa1732d150d73830c6d083af563c397de5284ae7ea788dffb8a5228d67113a1",
+        "declared_license": "Apache-2.0",
+        "cargo_vcs_info": {
+          "git": {
+            "sha1": "051eb600cca8c47147264ee5cb90a490ec14b395"
+          },
+          "path_in_vcs": "sdk/rust"
+        }
+      },
+      "files": [
+        {
+          "path": "THIRD_PARTY_LICENSES/dependencies/microsandbox-0.8.5/LICENSE",
+          "sha256": "a276ca3381fefb9cde42fccae847856085c76027557d62eee83f057eb6c53433"
+        }
+      ],
+      "required_files": [
+        "supplements/THIRD_PARTY_LICENSES/dependencies/microsandbox-0.8.5/LICENSE"
+      ],
+      "review_evidence": {
+        "repository": "https://github.com/superradcompany/microsandbox",
+        "upstream_revision": "051eb600cca8c47147264ee5cb90a490ec14b395",
+        "upstream_files": [
+          {
+            "upstream_path": "LICENSE",
+            "git_blob_sha1": "821ac5b21e4d7576cbf28663a40d22fb0441a223",
+            "sha256": "a276ca3381fefb9cde42fccae847856085c76027557d62eee83f057eb6c53433"
+          }
+        ],
+        "manifest_git_blob_sha1": "6839300046c82b0f55fa2ea021c7eb07c4cf3e42",
+        "manifest_sha256": "266230c5449d536eaa47146fc97bdedb732f89f8ae13f57585d2647ba7202098",
+        "verification": "The published archive SHA-256 matches Cargo.lock. Every original packaged file, Cargo.toml.orig included, matches the sdk/rust directory at the exact upstream revision; the rest are Cargo's generated manifest, lockfile and VCS metadata. LICENSE is the upstream legal file covering it, and no NOTICE was found in the pinned repository or published source."
+      }
+    },
+    "sea-orm-migration@2.0.4": {
+      "reason": "The published crate omits license texts. The exact upstream revision's LICENSE-APACHE and LICENSE-MIT cover its sea-orm-migration member, which declares MIT OR Apache-2.0. Preserve both texts verbatim, including the MIT copyright notice; do not infer copyright ownership from author metadata.",
+      "provenance": {
+        "source": "registry+https://github.com/rust-lang/crates.io-index",
+        "checksum": "07970137dbbed6daf56a2429db349abfb68ed1c79206957c30d4a0e9ea808c08",
+        "declared_license": "MIT OR Apache-2.0",
+        "cargo_vcs_info": {
+          "git": {
+            "sha1": "db40a19a7bde7be8e1c4b346b1b70d72e87f0245"
+          },
+          "path_in_vcs": "sea-orm-migration"
+        }
+      },
+      "files": [
+        {
+          "path": "THIRD_PARTY_LICENSES/dependencies/sea-orm-migration-2.0.4/LICENSE-APACHE",
+          "sha256": "769f80b5bcb42ed0af4e4d2fd74e1ac9bf843cb80c5a29219d1ef3544428a6bb"
+        },
+        {
+          "path": "THIRD_PARTY_LICENSES/dependencies/sea-orm-migration-2.0.4/LICENSE-MIT",
+          "sha256": "b937e4dc7e279159e5e61f9360ebb516fefb622791c445cdc88f504c4b58b019"
+        }
+      ],
+      "required_files": [
+        "supplements/THIRD_PARTY_LICENSES/dependencies/sea-orm-migration-2.0.4/LICENSE-APACHE",
+        "supplements/THIRD_PARTY_LICENSES/dependencies/sea-orm-migration-2.0.4/LICENSE-MIT"
+      ],
+      "review_evidence": {
+        "repository": "https://github.com/SeaQL/sea-orm",
+        "upstream_revision": "db40a19a7bde7be8e1c4b346b1b70d72e87f0245",
+        "upstream_files": [
+          {
+            "upstream_path": "LICENSE-APACHE",
+            "git_blob_sha1": "f8e5e5ea03400291957779488f5e542e6964c39d",
+            "sha256": "769f80b5bcb42ed0af4e4d2fd74e1ac9bf843cb80c5a29219d1ef3544428a6bb"
+          },
+          {
+            "upstream_path": "LICENSE-MIT",
+            "git_blob_sha1": "719424ff8eca9a16296d9e2bb29b705298741071",
+            "sha256": "b937e4dc7e279159e5e61f9360ebb516fefb622791c445cdc88f504c4b58b019"
+          }
+        ],
+        "manifest_git_blob_sha1": "6d7d2cc3a8084e81cc0333eee5b5e3d545b37ee8",
+        "manifest_sha256": "58a79263fcd959323ee172fc6a270b15bfd8dd48ef11a9a9ddd92969246b46eb",
+        "verification": "The published archive SHA-256 matches Cargo.lock. Every original packaged file, Cargo.toml.orig included, matches the sea-orm-migration directory at the exact upstream revision; the rest are Cargo's generated manifest, lockfile and VCS metadata. LICENSE-APACHE and LICENSE-MIT are the upstream legal files covering it, and no NOTICE was found in the pinned repository or published source."
+      }
+    },
+    "sea-query-derive@1.0.0": {
+      "reason": "The published crate omits license texts. The exact upstream revision's LICENSE-APACHE and LICENSE-MIT cover its sea-query-derive member, which declares MIT OR Apache-2.0. Preserve both texts verbatim, including the MIT copyright notice; do not infer copyright ownership from author metadata.",
+      "provenance": {
+        "source": "registry+https://github.com/rust-lang/crates.io-index",
+        "checksum": "a0b0f466921cdd3cf4b89d5c3ac2173dba89a873ab395b123a645de181ec7537",
+        "declared_license": "MIT OR Apache-2.0",
+        "cargo_vcs_info": {
+          "git": {
+            "sha1": "f4f75ea470ce25572f3d3c856d6ebf1b10d6f62f"
+          },
+          "path_in_vcs": "sea-query-derive"
+        }
+      },
+      "files": [
+        {
+          "path": "THIRD_PARTY_LICENSES/dependencies/sea-query-derive-1.0.0/LICENSE-APACHE",
+          "sha256": "769f80b5bcb42ed0af4e4d2fd74e1ac9bf843cb80c5a29219d1ef3544428a6bb"
+        },
+        {
+          "path": "THIRD_PARTY_LICENSES/dependencies/sea-query-derive-1.0.0/LICENSE-MIT",
+          "sha256": "382b1ae2eb3b0eb5391c3c049e62c7170bd080906724f87c1c632d8a2967563d"
+        }
+      ],
+      "required_files": [
+        "supplements/THIRD_PARTY_LICENSES/dependencies/sea-query-derive-1.0.0/LICENSE-APACHE",
+        "supplements/THIRD_PARTY_LICENSES/dependencies/sea-query-derive-1.0.0/LICENSE-MIT"
+      ],
+      "review_evidence": {
+        "repository": "https://github.com/SeaQL/sea-query",
+        "upstream_revision": "f4f75ea470ce25572f3d3c856d6ebf1b10d6f62f",
+        "upstream_files": [
+          {
+            "upstream_path": "LICENSE-APACHE",
+            "git_blob_sha1": "f8e5e5ea03400291957779488f5e542e6964c39d",
+            "sha256": "769f80b5bcb42ed0af4e4d2fd74e1ac9bf843cb80c5a29219d1ef3544428a6bb"
+          },
+          {
+            "upstream_path": "LICENSE-MIT",
+            "git_blob_sha1": "14bf0d7d5d86d4e75f6590a6d93d5bb396710b7a",
+            "sha256": "382b1ae2eb3b0eb5391c3c049e62c7170bd080906724f87c1c632d8a2967563d"
+          }
+        ],
+        "manifest_git_blob_sha1": "3ddce687cb375472b384aedff1beb49827b5f69f",
+        "manifest_sha256": "15e4a909853b24e3d34ad18c39889a77f3ae75580a28989836590cb84bbea086",
+        "verification": "The published archive SHA-256 matches Cargo.lock. Every original packaged file, Cargo.toml.orig included, matches the sea-query-derive directory at the exact upstream revision; the rest are Cargo's generated manifest, lockfile and VCS metadata. LICENSE-APACHE and LICENSE-MIT are the upstream legal files covering it, and no NOTICE was found in the pinned repository or published source."
+      }
+    },
+    "sea-query-sqlx@0.9.1": {
+      "reason": "The published crate omits license texts. The exact upstream revision's LICENSE-APACHE and LICENSE-MIT cover its sea-query-sqlx member, which declares MIT OR Apache-2.0. Preserve both texts verbatim, including the MIT copyright notice; do not infer copyright ownership from author metadata.",
+      "provenance": {
+        "source": "registry+https://github.com/rust-lang/crates.io-index",
+        "checksum": "4eaa419cdb9157da1361186b1959983eb2ea0dcb9a3c69dc45c449ecb2af8fef",
+        "declared_license": "MIT OR Apache-2.0",
+        "cargo_vcs_info": {
+          "git": {
+            "sha1": "24986a26992729e235e9078abd7e1b9407471837"
+          },
+          "path_in_vcs": "sea-query-sqlx"
+        }
+      },
+      "files": [
+        {
+          "path": "THIRD_PARTY_LICENSES/dependencies/sea-query-sqlx-0.9.1/LICENSE-APACHE",
+          "sha256": "769f80b5bcb42ed0af4e4d2fd74e1ac9bf843cb80c5a29219d1ef3544428a6bb"
+        },
+        {
+          "path": "THIRD_PARTY_LICENSES/dependencies/sea-query-sqlx-0.9.1/LICENSE-MIT",
+          "sha256": "382b1ae2eb3b0eb5391c3c049e62c7170bd080906724f87c1c632d8a2967563d"
+        }
+      ],
+      "required_files": [
+        "supplements/THIRD_PARTY_LICENSES/dependencies/sea-query-sqlx-0.9.1/LICENSE-APACHE",
+        "supplements/THIRD_PARTY_LICENSES/dependencies/sea-query-sqlx-0.9.1/LICENSE-MIT"
+      ],
+      "review_evidence": {
+        "repository": "https://github.com/SeaQL/sea-query",
+        "upstream_revision": "24986a26992729e235e9078abd7e1b9407471837",
+        "upstream_files": [
+          {
+            "upstream_path": "LICENSE-APACHE",
+            "git_blob_sha1": "f8e5e5ea03400291957779488f5e542e6964c39d",
+            "sha256": "769f80b5bcb42ed0af4e4d2fd74e1ac9bf843cb80c5a29219d1ef3544428a6bb"
+          },
+          {
+            "upstream_path": "LICENSE-MIT",
+            "git_blob_sha1": "14bf0d7d5d86d4e75f6590a6d93d5bb396710b7a",
+            "sha256": "382b1ae2eb3b0eb5391c3c049e62c7170bd080906724f87c1c632d8a2967563d"
+          }
+        ],
+        "manifest_git_blob_sha1": "f32572662039b194339ad046a6de3dd8818fafc9",
+        "manifest_sha256": "d9ad3fa796c80860293a853a5e6326d47ddd4bccd9f8590330a4ba3a41b92370",
+        "verification": "The published archive SHA-256 matches Cargo.lock. Every original packaged file, Cargo.toml.orig included, matches the sea-query-sqlx directory at the exact upstream revision; the rest are Cargo's generated manifest, lockfile and VCS metadata. LICENSE-APACHE and LICENSE-MIT are the upstream legal files covering it, and no NOTICE was found in the pinned repository or published source."
+      }
+    },
+    "sea-schema-derive@0.3.0": {
+      "reason": "The published crate omits license texts. The exact upstream revision's LICENSE-APACHE and LICENSE-MIT cover its sea-schema-derive member, which declares MIT OR Apache-2.0. Preserve both texts verbatim, including the MIT copyright notice; do not infer copyright ownership from author metadata. The crate's recorded revision, 3adebabf9e27cecedf200d82016b7d0dfec16c19, is not on GitHub; its release commit a4000c068a97d8f482ce7e159344ff5e2dd180ea holds byte-identical original files.",
+      "provenance": {
+        "source": "registry+https://github.com/rust-lang/crates.io-index",
+        "checksum": "debdc8729c37fdbf88472f97fd470393089f997a909e535ff67c544d18cfccf0",
+        "declared_license": "MIT OR Apache-2.0",
+        "cargo_vcs_info": {
+          "git": {
+            "sha1": "3adebabf9e27cecedf200d82016b7d0dfec16c19"
+          },
+          "path_in_vcs": "sea-schema-derive"
+        }
+      },
+      "files": [
+        {
+          "path": "THIRD_PARTY_LICENSES/dependencies/sea-schema-derive-0.3.0/LICENSE-APACHE",
+          "sha256": "769f80b5bcb42ed0af4e4d2fd74e1ac9bf843cb80c5a29219d1ef3544428a6bb"
+        },
+        {
+          "path": "THIRD_PARTY_LICENSES/dependencies/sea-schema-derive-0.3.0/LICENSE-MIT",
+          "sha256": "382b1ae2eb3b0eb5391c3c049e62c7170bd080906724f87c1c632d8a2967563d"
+        }
+      ],
+      "required_files": [
+        "supplements/THIRD_PARTY_LICENSES/dependencies/sea-schema-derive-0.3.0/LICENSE-APACHE",
+        "supplements/THIRD_PARTY_LICENSES/dependencies/sea-schema-derive-0.3.0/LICENSE-MIT"
+      ],
+      "review_evidence": {
+        "repository": "https://github.com/SeaQL/sea-schema",
+        "upstream_revision": "a4000c068a97d8f482ce7e159344ff5e2dd180ea",
+        "upstream_files": [
+          {
+            "upstream_path": "LICENSE-APACHE",
+            "git_blob_sha1": "f8e5e5ea03400291957779488f5e542e6964c39d",
+            "sha256": "769f80b5bcb42ed0af4e4d2fd74e1ac9bf843cb80c5a29219d1ef3544428a6bb"
+          },
+          {
+            "upstream_path": "LICENSE-MIT",
+            "git_blob_sha1": "14bf0d7d5d86d4e75f6590a6d93d5bb396710b7a",
+            "sha256": "382b1ae2eb3b0eb5391c3c049e62c7170bd080906724f87c1c632d8a2967563d"
+          }
+        ],
+        "manifest_git_blob_sha1": "19c377ee5f391347d82f1c268ac961dca2cd5456",
+        "manifest_sha256": "a720c10b019bc0671bba6e6394297e95ef95b460a62e1fc0a9d41ba1262799fe",
+        "verification": "The published archive SHA-256 matches Cargo.lock. Every original packaged file, Cargo.toml.orig included, matches the sea-schema-derive directory at the exact upstream revision; the rest are Cargo's generated manifest and VCS metadata. LICENSE-APACHE and LICENSE-MIT are the upstream legal files covering it, and no NOTICE was found in the pinned repository or published source."
+      }
+    },
+    "bech32@0.9.1": {
+      "reason": "The published crate ships no license file. Its src/lib.rs opens with the MIT License and the notice Copyright (c) 2017 Clark Moody. LICENSE is lines 1 to 19 of that file, byte for byte, comment markers included. Preserve it verbatim; do not infer other copyright holders from author metadata.",
+      "provenance": {
+        "source": "registry+https://github.com/rust-lang/crates.io-index",
+        "checksum": "d86b93f97252c47b41663388e6d155714a9d0c398b99f1005cbc5f978b29f445",
+        "declared_license": "MIT",
+        "cargo_vcs_info": {
+          "git": {
+            "sha1": "d12513f1e3768a7f2a2e1b4d650139eb92a4ae9b"
+          },
+          "path_in_vcs": ""
+        }
+      },
+      "files": [
+        {
+          "path": "THIRD_PARTY_LICENSES/dependencies/bech32-0.9.1/LICENSE",
+          "sha256": "74375f18b087dc11b0d356d423601acf4bcfc2bc86ac95dc72336d362f869f0d"
+        }
+      ],
+      "required_files": [
+        "supplements/THIRD_PARTY_LICENSES/dependencies/bech32-0.9.1/LICENSE"
+      ],
+      "review_evidence": {
+        "repository": "https://github.com/rust-bitcoin/rust-bech32",
+        "upstream_revision": "d12513f1e3768a7f2a2e1b4d650139eb92a4ae9b",
+        "upstream_files": [
+          {
+            "upstream_path": "src/lib.rs",
+            "git_blob_sha1": "50cf64d35229b537ecb4c594ddb97eb54b9e3685",
+            "sha256": "8a4efd91229148ea1e86234c9513628910a7419a3c8a6500e8ce18149b8f3a85",
+            "excerpt": "lines 1-19"
+          }
+        ],
+        "manifest_git_blob_sha1": "d4f2391e12ea55215910418e05e9ad4a66e9d88d",
+        "manifest_sha256": "323adee0e7bca0c1951c4aafb96976f7eede0fbaa8d8539c4752d05873638c26",
+        "verification": "The published archive SHA-256 matches Cargo.lock. Every original packaged file, Cargo.toml.orig included, matches the exact upstream revision; the rest are Cargo's generated manifest and VCS metadata. The repository has no license file at that revision. Upstream commit ded35fe58b33eb9459c7ddd9f833acaccaf02829, 34 commits later, moved this header into LICENSE-MIT."
+      }
+    },
+    "io_tee@0.1.1": {
+      "reason": "The published crate and its upstream repository, at this revision and at its latest commit, have no license file. The manifest declares MIT OR Apache-2.0 and the README offers the Apache License 2.0 or the MIT license. Select Apache-2.0, whose text names no licensor, using Apache-2.0.txt, which is byte-identical to https://www.apache.org/licenses/LICENSE-2.0.txt. The MIT option would need a copyright notice the project never published.",
+      "provenance": {
+        "source": "registry+https://github.com/rust-lang/crates.io-index",
+        "checksum": "4b3f7cef34251886990511df1c61443aa928499d598a9473929ab5a90a527304",
+        "declared_license": "MIT OR Apache-2.0",
+        "cargo_vcs_info": {
+          "git": {
+            "sha1": "8a7adecebf3429cbc58a0368751d1851dfaf58ed"
+          }
+        }
+      },
+      "files": [
+        {
+          "path": "THIRD_PARTY_LICENSES/Apache-2.0.txt",
+          "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+        }
+      ],
+      "required_files": [
+        "supplements/THIRD_PARTY_LICENSES/Apache-2.0.txt"
+      ],
+      "review_evidence": {
+        "repository": "https://github.com/TheOnlyMrCat/io_tee",
+        "upstream_revision": "8a7adecebf3429cbc58a0368751d1851dfaf58ed",
+        "upstream_files": [],
+        "manifest_git_blob_sha1": "fc902bb1f4d3da9cc14de198d4a876b17d7e1e3e",
+        "manifest_sha256": "9556395f55b7c67a6041f84553c7c27b3ab3fe5505769f4f1003a7b0988f2586",
+        "readme_sha256": "0ba20a4b5d8188a85014c5f6d52b5407aec2077986c05f6ba686f9899b767b95",
+        "verification": "The published archive SHA-256 matches Cargo.lock. Every original packaged file, Cargo.toml.orig included, matches the exact upstream revision; the rest are Cargo's generated manifest and VCS metadata. The repository's history, through its latest commit, never held a license or NOTICE file."
+      }
+    },
+    "self_cell@1.3.0": {
+      "expression": "Apache-2.0",
+      "reason": "Cargo.toml declares \"Apache-2.0 OR GPL-2.0-only\" and the crate ships LICENSE-APACHE and LICENSE-GPLv2, so select the offered Apache-2.0 alternative. It arrives through self_cell 0.10.3, fluent-bundle, fluent and i18n-embed from age, which microsandbox uses. Its .cargo_vcs_info.json pins upstream revision 93cb06e430e7516ac9b436029a15127782b6c2b6.",
+      "provenance": {
+        "source": "registry+https://github.com/rust-lang/crates.io-index",
+        "checksum": "2ab42ca02749e120097e328d91d415325bdf43b1c72c4c8badf37375fe40a813",
+        "declared_license": "Apache-2.0 OR GPL-2.0-only",
+        "cargo_vcs_info": {
+          "git": {
+            "sha1": "93cb06e430e7516ac9b436029a15127782b6c2b6"
+          }
+        }
+      }
+    },
+    "msb_krun_devices@0.1.47": {
+      "reason": "The crate links its prebuilt guest init, the file `init`, through `static INIT_BINARY = include_bytes!(\"../../../../init\")` in src/virtio/fs/{linux,macos,windows}/passthrough.rs, for every target. Record that binary and the licenses of what it was built from. GPL-3.0.txt and GCC-exception-3.1.txt are COPYING3 and COPYING.RUNTIME from gcc-mirror/gcc, byte-identical at tags releases/gcc-9.4.0 and releases/gcc-15.2.0 (Git blobs 94a9ed024d3859793618152ea559a168bbcbb5e2 and e1b3c69c179dfaff5744ea4bf853e6b0d90c9ef9). Jsmn.txt copies lines 1-23 of init/jsmn.h (Git blob 30d37a24aa66baf55e528b6eff6282e2dc8d6552). Musl-1.2.6.txt is COPYRIGHT at musl tag v1.2.6 (Git blob 2f15edc7a17936b15d563363a1e9b70aa3bcbc2b).",
+      "embedded_components": [
+        {
+          "name": "libkrun guest init (init.krun)",
+          "license": "Apache-2.0 AND MIT AND GPL-3.0-or-later WITH GCC-exception-3.1",
+          "revision_evidence": {
+            "package_path": "init",
+            "sha256": "8fe5bbb0b0cbcf39618ffc91a3991ca67c9031a65169c7179b888227ee7fc2f3"
+          },
+          "upstream_git_blob_sha1": "ee405e5cda443746258fb31be347a0cabab88211",
+          "sources": {
+            "init/init.c": "855b3778c632b0ddee93b5e932dd950b11131b17",
+            "init/jsmn.h": "30d37a24aa66baf55e528b6eff6282e2dc8d6552"
+          },
+          "build": "A static-pie aarch64 ELF that libkrun's Makefile builds with BUILD_INIT=1 as `$(CC) -O2 -static -Wall -o init/init init/init.c`. Its .comment records GCC (Alpine 15.2.0) 15.2.0, and its strings name musl 1.2.6 sources, so it links musl libc 1.2.6 (MIT) and libgcc with its start and end objects (GPL-3.0-or-later WITH GCC-exception-3.1). init.c is libkrun's own code under its Apache-2.0 LICENSE and includes jsmn.h (MIT). It includes no yajl. Every target carries the same aarch64 file.",
+          "use": "Caudra never executes it. Only msb_krun's built-in passthrough FsBackend reads INIT_BINARY (src/devices/src/virtio/fs/device.rs:243), and microsandbox-runtime 0.8.5 never chooses that backend: it mounts each root through a custom backend (lib/runner/vm.rs:2221-2291), and its AgentBootstrapFs serves agentd as init.krun (lib/runner/bootstrap_fs.rs:25 and 80). The bytes are linked because the backend is reachable.",
+          "license_files": [
+            "THIRD_PARTY_LICENSES/Jsmn.txt",
+            "THIRD_PARTY_LICENSES/Musl-1.2.6.txt",
+            "THIRD_PARTY_LICENSES/GPL-3.0.txt",
+            "THIRD_PARTY_LICENSES/GCC-exception-3.1.txt"
+          ]
+        }
+      ],
+      "files": [
+        {
+          "path": "THIRD_PARTY_LICENSES/Jsmn.txt",
+          "sha256": "d3d192df444cbe8abdaf824a246e15c2dfe41943b5ddfb13daab8469172362fe"
+        },
+        {
+          "path": "THIRD_PARTY_LICENSES/Musl-1.2.6.txt",
+          "sha256": "b870108ec5e7790e9f9919064f1b9421d62d5f9b0e6c230c6adf7ea2da62e97b"
+        },
+        {
+          "path": "THIRD_PARTY_LICENSES/GPL-3.0.txt",
+          "sha256": "8ceb4b9ee5adedde47b31e975c1d90c73ad27b6b165a1dcd80c7c545eb65b903"
+        },
+        {
+          "path": "THIRD_PARTY_LICENSES/GCC-exception-3.1.txt",
+          "sha256": "9d6b43ce4d8de0c878bf16b54d8e7a10d9bd42b75178153e3af6a815bdc90f74"
+        }
+      ],
+      "required_files": [
+        "supplements/THIRD_PARTY_LICENSES/Jsmn.txt",
+        "supplements/THIRD_PARTY_LICENSES/Musl-1.2.6.txt",
+        "supplements/THIRD_PARTY_LICENSES/GPL-3.0.txt",
+        "supplements/THIRD_PARTY_LICENSES/GCC-exception-3.1.txt"
+      ]
+    },
+    "msb_krun_vmm@0.1.47": {
+      "reason": "The crate source holds libkrun's EDK2 firmware, KRUN_EFI.silent.fd, which src/builder.rs:164 includes for aarch64 targets. Edk2.txt copies edk2/License.txt (BSD-2-Clause-Patent) byte for byte at the locked revision (Git blob ee840505cb0c041145ee87fa07be69a51fa325b2).",
+      "embedded_components": [
+        {
+          "name": "EDK2 firmware (KRUN_EFI.silent.fd)",
+          "license": "BSD-2-Clause-Patent",
+          "revision_evidence": {
+            "package_path": "KRUN_EFI.silent.fd",
+            "sha256": "9ba725c245f634c86d9cc0850ddcb60b7efe05c6abb53f7ebabf9cd0b070d3de"
+          },
+          "upstream_git_blob_sha1": "6ae840f9817c79380be05eaac2657b7a0c7b7685",
+          "build": "libkrun's edk2/Sources.txt: built from commit 13e8adac8a83141b51375c799996946082e1eb43 of https://github.com/slp/edk2.",
+          "use": "EDK2_BINARY is compiled only for aarch64 and read only with msb_krun's efi feature, which microsandbox-runtime 0.8.5 does not enable (it asks for blk), so Caudra's binaries do not link it. It is recorded because the package source carries it.",
+          "license_files": [
+            "THIRD_PARTY_LICENSES/Edk2.txt"
+          ]
+        }
+      ],
+      "files": [
+        {
+          "path": "THIRD_PARTY_LICENSES/Edk2.txt",
+          "sha256": "50ce20c9cfdb0e19ee34fe0a51fc0afe961f743697b068359ab2f862b494df80"
+        }
+      ],
+      "required_files": [
+        "supplements/THIRD_PARTY_LICENSES/Edk2.txt"
+      ]
+    },
+    "sea-bae@0.2.2": {
+      "reason": "The published crate and its upstream repository, at this revision and at its latest commit, have no license file, and the README states no license. The manifest declares MIT and names David Pedersen as author. Use the canonical MIT terms already collected for siphasher 1.0.3, whose copyright template stays unfilled, and a NOTICE that records the declared license and the manifest's author without inferring copyright ownership.",
+      "provenance": {
+        "source": "registry+https://github.com/rust-lang/crates.io-index",
+        "checksum": "260bbc7148a8d6818ac5032a1b9970da1a68bdd723d45b12d59f7c1bf3565e24",
+        "declared_license": "MIT",
+        "cargo_vcs_info": {
+          "git": {
+            "sha1": "69863a9b02bbc2eed3d04fe20a5845a147e3a749"
+          },
+          "path_in_vcs": ""
+        }
+      },
+      "files": [
+        {
+          "path": "THIRD_PARTY_LICENSES/dependencies/siphasher-1.0.3/LICENSE-MIT.txt",
+          "sha256": "4790c01c0726db5d666ede1ad9b0875ed4789b89c9a38a37c7b214b707b69249"
+        },
+        {
+          "path": "THIRD_PARTY_LICENSES/dependencies/sea-bae-0.2.2/NOTICE",
+          "sha256": "c7fd11612e347b1750c4e15ab3fc940beeca92d5a3ff914e00834b246a860f14"
+        }
+      ],
+      "required_files": [
+        "supplements/THIRD_PARTY_LICENSES/dependencies/siphasher-1.0.3/LICENSE-MIT.txt",
+        "supplements/THIRD_PARTY_LICENSES/dependencies/sea-bae-0.2.2/NOTICE"
+      ],
+      "review_evidence": {
+        "repository": "https://github.com/SeaQL/sea-bae",
+        "upstream_revision": "69863a9b02bbc2eed3d04fe20a5845a147e3a749",
+        "upstream_files": [],
+        "manifest_git_blob_sha1": "857f99b2eec8432a38e57f653bbd0b44e9e76735",
+        "manifest_sha256": "7f748b7c48b37b31a27a154a3e235591d90fe5610594098814254b4698d352d3",
+        "readme_sha256": "56b7d4f3aa314ff5b4e9e96e4e976e6374049c46481672b309137a32bbd167d7",
+        "verification": "The published archive SHA-256 matches Cargo.lock and Cargo.toml.orig matches the upstream manifest blob at the exact revision. The repository at that revision and at its latest commit holds .gitignore, CHANGELOG.md, Cargo.toml, README.md, rustfmt.toml and src/, and no license or NOTICE file."
+      }
     }
   },
   "native_license_reviews": {
@@ -1190,6 +2512,47 @@
         }
       }
     },
+    "nix@0.30.1": {
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "74523f3a35e05aba87a1d978330aef40f67b0304ac79c1c00b294c9830543db6",
+      "declared_license": "MIT",
+      "repository": "https://github.com/nix-rust/nix",
+      "revision": "3cf9007216086b17a6ef5a09fa42dc00cde5c2bf",
+      "reason": "The exact hello.c source expressly offers GPL-2.0+ or MIT and separately declares MODULE_LICENSE(\"Dual MIT/GPL\"). Select the offered MIT alternative using the upstream package LICENSE, retaining Carl Lerche + nix-rust Authors attribution and the complete original dual-license source and notice. This is not a reinterpretation of an AND expression, a general unknown-SPDX exception, a test-directory exemption or legal clearance.",
+      "verification": "The published archive SHA-256 matches Cargo.lock and every extracted file matches the archive. Cargo.toml.orig, LICENSE, build.rs, test/test.rs, test/test_kmod/mod.rs, hello.c and its Makefile match raw upstream files at the exact recorded revision. Git blob identities below record those upstream bytes.",
+      "reachability": "build.rs only establishes cfg aliases. test/test.rs:14-15 includes test_kmod only under linux_android. test/test_kmod/mod.rs:7-32 copies hello.c and runs its kernel-module Makefile from integration tests; no production build step compiles it, and Darwin does not enable that test module. The file is nevertheless scanned, preserved and attributed; reachability is corroboration, not an exclusion criterion.",
+      "upstream_git_blobs": {
+        "Cargo.toml": "9970f121cb0e07ce4e9de3356e268f14e5147d1d",
+        "LICENSE": "aff9096fdf11d161613202fe9329fcfa5e35d212",
+        "build.rs": "eb279438f5ae02b94f3da3bb44e11e51d6550ee4",
+        "test/test.rs": "71a42a64441832d37756bd56534d6bc5b1c2ab46",
+        "test/test_kmod/mod.rs": "6f9aaa897f1ded10bdcb85754a298cb8feb97b9d",
+        "test/test_kmod/hello_mod/hello.c": "1c34987d2ac399af2a498233967a425119036f71",
+        "test/test_kmod/hello_mod/Makefile": "74c99b77e96e1434c00eee89f44b0baa07951760"
+      },
+      "reviewed_files": {
+        ".cargo_vcs_info.json": "e0b4f38e363ad12c70d851861508611c6bb949afb07d28e656836285ab8a8551",
+        "Cargo.toml": "f70a6f4e89f0347208d6d430e99454e295c41ee7dd93808f21fe041817301dbf",
+        "Cargo.toml.orig": "e4724609c17c3c3cc37f5ff3d325d6e4b5b1cdc576a07069cb67e0049c13d8b4",
+        "LICENSE": "66e3ee1fa7f909ad3c612d556f2a0cdabcd809ad6e66f3b0605015ac64841b70",
+        "build.rs": "b41a7d4331f46c610c5f2bcb151894b5cf49527677d39174223c634c0d7162ed",
+        "test/test.rs": "6518d60fd48f5a4084c9d665e7409b5691c5e6de077f05501ca5930ed67a8b2f",
+        "test/test_kmod/mod.rs": "b4ae25841c2f06f32de9f1acd8230eeccd7095721302ebe78ad454e4e4f9c783",
+        "test/test_kmod/hello_mod/hello.c": "bcac6b19c5bd807e1f3878c15e426acc85785a8ade9840c3bb4d068635c9188c",
+        "test/test_kmod/hello_mod/Makefile": "0219f7bce0603f97d997fb377ca071966c90333ecc665e78a54dfeb97a9c811b"
+      },
+      "evidence_files": {
+        "THIRD_PARTY_LICENSES/dependencies/nix-0.30.1/hello.c": "bcac6b19c5bd807e1f3878c15e426acc85785a8ade9840c3bb4d068635c9188c",
+        "THIRD_PARTY_LICENSES/dependencies/nix-0.30.1/LICENSE": "66e3ee1fa7f909ad3c612d556f2a0cdabcd809ad6e66f3b0605015ac64841b70"
+      },
+      "notices": {
+        "test/test_kmod/hello_mod/hello.c": {
+          "notice_sha256": "84f6d530934fb1b8e57b01a43698621e5ea42532a4d3c43cb4a21e5fcfbf3846",
+          "declared_expression": "GPL-2.0+ or MIT",
+          "selected_license": "MIT"
+        }
+      }
+    },
     "nix@0.31.3": {
       "source": "registry+https://github.com/rust-lang/crates.io-index",
       "checksum": "cf20d2fde8ff38632c426f1165ed7436270b44f199fc55284c38276f9db47c3d",
@@ -1222,6 +2585,47 @@
       "evidence_files": {
         "THIRD_PARTY_LICENSES/dependencies/nix-0.31.3/hello.c": "bcac6b19c5bd807e1f3878c15e426acc85785a8ade9840c3bb4d068635c9188c",
         "THIRD_PARTY_LICENSES/dependencies/nix-0.31.3/LICENSE": "66e3ee1fa7f909ad3c612d556f2a0cdabcd809ad6e66f3b0605015ac64841b70"
+      },
+      "notices": {
+        "test/test_kmod/hello_mod/hello.c": {
+          "notice_sha256": "84f6d530934fb1b8e57b01a43698621e5ea42532a4d3c43cb4a21e5fcfbf3846",
+          "declared_expression": "GPL-2.0+ or MIT",
+          "selected_license": "MIT"
+        }
+      }
+    },
+    "nix@0.31.4": {
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "2bc81ce8148d3b4f3274da811f11cdd824ae661ee4ef732cdb229825cf5be7f7",
+      "declared_license": "MIT",
+      "repository": "https://github.com/nix-rust/nix",
+      "revision": "e9cde51b62589b375c4db3d2c706d2bcb0147472",
+      "reason": "The exact hello.c source expressly offers GPL-2.0+ or MIT and separately declares MODULE_LICENSE(\"Dual MIT/GPL\"). Select the offered MIT alternative using the upstream package LICENSE, retaining Carl Lerche + nix-rust Authors attribution and the complete original dual-license source and notice. This is not a reinterpretation of an AND expression, a general unknown-SPDX exception, a test-directory exemption or legal clearance.",
+      "verification": "The published archive SHA-256 matches Cargo.lock and every extracted file matches the archive. Cargo.toml.orig, LICENSE, build.rs, test/test.rs, test/test_kmod/mod.rs, hello.c and its Makefile match raw upstream files at the exact recorded revision. Git blob identities below record those upstream bytes.",
+      "reachability": "build.rs only establishes cfg aliases. test/test.rs:14-15 includes test_kmod only under linux_android. test/test_kmod/mod.rs:7-32 copies hello.c and runs its kernel-module Makefile from integration tests; no production build step compiles it, and Darwin does not enable that test module. The file is nevertheless scanned, preserved and attributed; reachability is corroboration, not an exclusion criterion.",
+      "upstream_git_blobs": {
+        "Cargo.toml": "a3e2bd20c96e19a552d4cf1f2f3955a0b8900f82",
+        "LICENSE": "aff9096fdf11d161613202fe9329fcfa5e35d212",
+        "build.rs": "eb279438f5ae02b94f3da3bb44e11e51d6550ee4",
+        "test/test.rs": "71a42a64441832d37756bd56534d6bc5b1c2ab46",
+        "test/test_kmod/mod.rs": "6f9aaa897f1ded10bdcb85754a298cb8feb97b9d",
+        "test/test_kmod/hello_mod/hello.c": "1c34987d2ac399af2a498233967a425119036f71",
+        "test/test_kmod/hello_mod/Makefile": "74c99b77e96e1434c00eee89f44b0baa07951760"
+      },
+      "reviewed_files": {
+        ".cargo_vcs_info.json": "b8f468340319b827830d9176e55206f016217637ddd85ec3e9507e8f6425e10c",
+        "Cargo.toml": "c89758c6aa311d68757c9ce951883318413a6fd1f41d6b8e4456efbbff0a4063",
+        "Cargo.toml.orig": "3ce03123b33dbbb826f73e40b0ee1adf3e08ab2aba0a18a4257c33ffeab3ed1b",
+        "LICENSE": "66e3ee1fa7f909ad3c612d556f2a0cdabcd809ad6e66f3b0605015ac64841b70",
+        "build.rs": "b41a7d4331f46c610c5f2bcb151894b5cf49527677d39174223c634c0d7162ed",
+        "test/test.rs": "6518d60fd48f5a4084c9d665e7409b5691c5e6de077f05501ca5930ed67a8b2f",
+        "test/test_kmod/mod.rs": "b4ae25841c2f06f32de9f1acd8230eeccd7095721302ebe78ad454e4e4f9c783",
+        "test/test_kmod/hello_mod/hello.c": "bcac6b19c5bd807e1f3878c15e426acc85785a8ade9840c3bb4d068635c9188c",
+        "test/test_kmod/hello_mod/Makefile": "0219f7bce0603f97d997fb377ca071966c90333ecc665e78a54dfeb97a9c811b"
+      },
+      "evidence_files": {
+        "THIRD_PARTY_LICENSES/dependencies/nix-0.31.4/hello.c": "bcac6b19c5bd807e1f3878c15e426acc85785a8ade9840c3bb4d068635c9188c",
+        "THIRD_PARTY_LICENSES/dependencies/nix-0.31.4/LICENSE": "66e3ee1fa7f909ad3c612d556f2a0cdabcd809ad6e66f3b0605015ac64841b70"
       },
       "notices": {
         "test/test_kmod/hello_mod/hello.c": {
@@ -1393,6 +2797,53 @@
           "name": "oxc/THIRD-PARTY-LICENSE",
           "sha256": "77643247a04db72198cea3c8b73751091821b4d51b5448fd65501127a9db5111",
           "path": "THIRD_PARTY_LICENSES/OxcThirdParty.txt"
+        }
+      ]
+    },
+    "git+https://github.com/superradcompany/libkrun?rev=39d0e41dfead1cecda876799d7a2c4c8fc9cf55a#39d0e41dfead1cecda876799d7a2c4c8fc9cf55a": {
+      "reason": "A git pin of superradcompany/libkrun, the msb_krun VMM microsandbox-runtime 0.8.5 needs before a msb_krun release carries it (superradcompany/libkrun#173). The members declare Apache-2.0, or Apache-2.0 AND BSD-3-Clause for code derived from crosvm. The root LICENSE is byte-identical to Apache-2.0.txt and LibkrunThirdParty.txt copies the root THIRD-PARTY (the Chromium OS BSD-3-Clause notice) byte for byte at the locked revision (Git blobs d645695673349e3947e8e5ae42332d0ac3164cd7 and fd7894e3b4681f3a503c9104c57f195ae95592d6). No member directory holds its own legal file. Accepted manifest hashes are the original Git bytes, which the Nix vendor keeps as Cargo.toml.orig.",
+      "packages": {
+        "msb_krun@0.1.47": [
+          "701fc696e46499d34a2831954eda52650dd9b75443118dc485ffca64335f67e5"
+        ],
+        "msb_krun_arch@0.1.47": [
+          "045624435898daead17b54dae68f47b0f82ea694f7ba8d7007bad3322dde8ed5"
+        ],
+        "msb_krun_arch_gen@0.1.47": [
+          "1e422890ebf5020dcb5f93a57bf6d4daf6dab00b0d81e8157be189eb12e3df88"
+        ],
+        "msb_krun_cpuid@0.1.47": [
+          "8e32f68915dda5131420ec433f03db1d0fcd94f96d4627be90865fa5c63cc1ad"
+        ],
+        "msb_krun_devices@0.1.47": [
+          "fcc14e6831e2b161c05703023b187ce740f9a1dbd214286f2baacb21f0b9c96f"
+        ],
+        "msb_krun_kernel@0.1.47": [
+          "b9fd41d9bca364cd9e6fa0fffb8333a06692446d943d7a824eb8daee59a91594"
+        ],
+        "msb_krun_polly@0.1.47": [
+          "1ea96c3f195a526218466c9d81936235dfa12a0a6e7ff17a1bc2adec0660923d"
+        ],
+        "msb_krun_smbios@0.1.47": [
+          "00930033fb5982727fc6ae397c2534ff949adab012523e195216ec3d10b48a63"
+        ],
+        "msb_krun_utils@0.1.47": [
+          "d702feb2cbb2687ed58238519b46d9aa5bc7027a34f47c3208d3986cac06d953"
+        ],
+        "msb_krun_vmm@0.1.47": [
+          "6298e2e7d646910713828af25aaf774c1dc96693d596f3a82b67d21d625cb669"
+        ]
+      },
+      "notices": [
+        {
+          "name": "libkrun/LICENSE",
+          "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+          "path": "THIRD_PARTY_LICENSES/Apache-2.0.txt"
+        },
+        {
+          "name": "libkrun/THIRD-PARTY",
+          "sha256": "27d2a3f846e1ca85546c85117757b8a2d3f951b28cc69554e2d5ae3d9a32635c",
+          "path": "THIRD_PARTY_LICENSES/LibkrunThirdParty.txt"
         }
       ]
     }

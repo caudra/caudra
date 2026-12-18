@@ -8,12 +8,14 @@ pub mod background;
 mod background_reminder;
 pub use background_reminder::BackgroundReminderContext;
 pub(crate) mod browser_run;
+pub(crate) mod computer_run;
 pub use caudra_terminal_host::bounded_process;
 pub mod cancel;
 pub mod card;
 pub mod child_guard;
 pub mod code;
 pub mod engine;
+pub(crate) mod engine_run;
 pub mod nudge;
 pub use child_guard::ChildGuard;
 pub mod headless;
@@ -112,9 +114,9 @@ pub use stored_session::{
 pub use subagent_history::{
     DeferredTask, SubagentHistoryError, SubagentHistoryLease, SubagentHistoryRecord,
     SubagentHistorySnapshot, SubagentHistoryStore, SubagentTaskMode, SubagentTaskSpec,
-    SubagentTaskSpecCandidate, TaskHistoryError,
-    active_task_history_versions, active_task_history_versions_with_batch_state,
-    active_task_history_versions_with_outputs, batch_task_history_versions, history_tool_call_ids,
+    SubagentTaskSpecCandidate, TaskHistoryError, active_task_history_versions,
+    active_task_history_versions_with_batch_state, active_task_history_versions_with_outputs,
+    batch_task_history_versions, history_tool_call_ids,
 };
 
 use std::collections::HashMap;

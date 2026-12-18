@@ -1,11 +1,13 @@
 import { useContext, useRef, useState } from "react"
 import { useRouter } from "@tanstack/react-router"
-import { BellIcon, BlocksIcon, GaugeIcon, InboxIcon, KeyboardIcon, MessagesSquareIcon, PaletteIcon, RotateCwIcon, ScrollTextIcon, SettingsIcon, SlidersHorizontalIcon, WebhookIcon, type LucideIcon } from "lucide-react"
+import { BellIcon, BlocksIcon, GaugeIcon, InboxIcon, KeyboardIcon, MessagesSquareIcon, MonitorIcon, PaletteIcon, RotateCwIcon, ScrollTextIcon, SettingsIcon, SlidersHorizontalIcon, WebhookIcon, type LucideIcon } from "lucide-react"
 import { toast } from "sonner"
 
+import { COMPUTERS_TITLE } from "@/computers/text"
 import { EFFECTS, setEffects, useEffects } from "#web/components/effects"
 import { useShell, type Shell } from "#web/components/shell"
 import { ConfirmAction } from "#web/components/surfaces/confirm-action"
+import { useShowComputers } from "#web/computers/address"
 import { setTheme, THEMES, useTheme } from "#web/components/theme"
 import { Button } from "#web/components/ui/button"
 import { Dialog, DialogBody, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "#web/components/ui/dialog"
@@ -216,6 +218,7 @@ export function SettingsDialog({ panel, close, onCloseAutoFocus }: { panel: Sett
 export function SettingsMenu({ iconOnly = false }: { iconOnly?: boolean }) {
   const { openHelp, openApps, openMessaging, openInbox } = useShell()
   const show = useContext(SettingsNavigation)!
+  const showComputers = useShowComputers()
   const online = useApp((state) => state.connection === "online")
   const version = useApp(serverVersion)
   const versionNumber = useApp((state) => state.info?.version ?? null)
@@ -271,6 +274,9 @@ export function SettingsMenu({ iconOnly = false }: { iconOnly?: boolean }) {
         </DropdownMenuItem>
         <DropdownMenuItem disabled={!online} onSelect={opens(openApps)} data-testid="open-apps">
           <BlocksIcon />Apps<AttentionMark path="apps" />
+        </DropdownMenuItem>
+        <DropdownMenuItem disabled={!online} onSelect={showComputers} data-testid="open-computers">
+          <MonitorIcon />{COMPUTERS_TITLE}
         </DropdownMenuItem>
         <DropdownMenuSeparator />
         <DropdownMenuItem onSelect={opens(() => show("preferences"))} data-testid="open-preferences">

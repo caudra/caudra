@@ -12,7 +12,7 @@ use super::notes::{
     READ_ONLY_BADGE, action_lines, coverage_phrase, is_shell, mcp_note, reason_sentence,
     row_coverage, tilde,
 };
-use super::scope::{SHELL_REACH, option_summary, tool_text};
+use super::scope::{command_reach, option_summary, tool_text};
 use crate::components::escape_terminal_controls;
 
 pub(super) const MAX_REVIEW_CHARS: usize = 32_768;
@@ -365,6 +365,9 @@ impl Section {
 }
 
 fn places(request: &PermissionRequest) -> Vec<String> {
+    if let Some(place) = &request.presentation.place {
+        return vec![review_text(place)];
+    }
     let project = request.presentation.project.as_deref();
     let place = |path: &str| {
         let mut text = tilde(path);
@@ -548,10 +551,10 @@ impl PermissionPrompt {
                 lines.push(format!("‹{}›", grant_label(request, row, grant)));
                 match grant {
                     PermissionRowGrant::Pattern { definition, .. } => {
-                        lines.extend(pattern_summary(definition).lines)
+                        lines.extend(pattern_summary(definition, command_reach(request)).lines)
                     }
                     PermissionRowGrant::Written(_) => {
-                        lines.extend([WRITTEN_SCOPE.to_owned(), SHELL_REACH.to_owned()])
+                        lines.extend([WRITTEN_SCOPE.to_owned(), command_reach(request).to_owned()])
                     }
                     PermissionRowGrant::Offered(_) => {
                         if let Some(option) = grant_option(request, row, grant) {

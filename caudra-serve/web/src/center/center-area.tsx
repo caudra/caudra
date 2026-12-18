@@ -23,6 +23,7 @@ const Home = lazy(() => import("#web/home/home"))
 const IntelSurfaces = lazy(() => import("#web/intel/surfaces"))
 const TerminalView = lazy(() => import("#web/terminal/terminal-view").then((module) => ({ default: module.TerminalView })))
 const BrowserPage = lazy(() => import("#web/browser/page"))
+const DesktopView = lazy(() => import("#web/computers/desktop-view").then((module) => ({ default: module.DesktopView })))
 const FileTab = lazy(() => import("#web/workbench/file-tab"))
 const UntitledTab = lazy(() => import("#web/workbench/untitled-tab"))
 const LanguagePicker = lazy(() => import("#web/workbench/language-picker"))
@@ -137,7 +138,7 @@ function BrowserContent({ id, tab }: { id: TabId; tab: BrowserTab }) {
   )
 }
 
-/** A tab's content. A browser page streams only while its pane shows it,
+/** A tab's content. A browser page or a desktop streams only while its pane shows it,
  * except a new one, which stays until the page it asked for exists. A file's
  * editor stays, so its undo history does, as a merge editor's does, and a diff
  * loads when shown. A hidden board, graph, commit or compare keeps its state but runs no
@@ -174,6 +175,14 @@ function TabContent({ id }: { id: TabId }) {
       return <AppContent app={tab.app} shown={shown} />
     case "terminal":
       return <TerminalContent tab={tab} focused={focused} />
+    case "computer":
+      return shown ? (
+        <MainPane>
+          <Suspense fallback={<p className={LOADING}>Loading desktop…</p>}>
+            <DesktopView node={tab.node} name={tab.name} />
+          </Suspense>
+        </MainPane>
+      ) : null
     case "browser":
       return shown ? <BrowserContent id={id} tab={tab} /> : null
     case "browser-new":

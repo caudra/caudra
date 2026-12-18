@@ -2,10 +2,9 @@
 //! a window of unacknowledged frames and a quality ladder, and the socket's input turned into CDP
 //! input events on the tab it shows.
 
-use std::collections::VecDeque;
 use std::future;
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -18,6 +17,7 @@ use tokio_util::sync::CancellationToken;
 use crate::BrowserError;
 use crate::cdp::Event;
 use crate::codrive::CoDrive;
+use crate::ladder::{Ladder, SETTLE, SETTLE_CHECK, STATS_INTERVAL, STILL_QUALITY};
 use crate::origin;
 use crate::page_cursor::PageCursor;
 use crate::perform::{ACTION_STILL_RUNNING, FENCE_WAIT};
@@ -29,25 +29,9 @@ use crate::wire::{
     KeyInput, MouseEvent, Owner, STREAM_PROTOCOL_VERSION, ServerMessage, ViewerKind, encode_frame,
 };
 
-/// JPEG quality and scale, best first. The viewer steps down while frames wait for acks.
-const LADDER: &[(u8, f64)] = &[(80, 1.0), (70, 1.0), (55, 0.85), (45, 0.7), (35, 0.55)];
-/// Frames sent but not yet acknowledged.
-const WINDOW: usize = 2;
-/// How long the page must stay still before a lowered level sends one full-quality frame.
-const SETTLE: Duration = Duration::from_millis(400);
-const SETTLE_CHECK: Duration = Duration::from_millis(100);
-const STATS_INTERVAL: Duration = Duration::from_secs(1);
-const STILL_QUALITY: u8 = 85;
-/// Acks needed in one interval before the ladder moves.
-const MIN_ACKS_TO_ADAPT: u64 = 5;
-/// Good intervals in a row before the ladder climbs a step.
-const GOOD_TICKS_TO_CLIMB: u32 = 3;
-const RTT_FLOOR_DECAY: f64 = 1.02;
-const SLOW_RTT_FACTOR: f64 = 2.0;
-const SLOW_RTT_MARGIN_MS: f64 = 40.0;
-const GOOD_RTT_FACTOR: f64 = 1.5;
-const GOOD_RTT_MARGIN_MS: f64 = 20.0;
 const MAX_STREAM_DPR: f64 = 2.0;
+/// A tab's run stops through the agent alone: only a desktop's viewer ends its run.
+const END_RUN_ON_DESKTOP: &str = "only a computer's desktop viewer ends the run that drives it";
 const DEFAULT_WIDTH: u32 = 1280;
 const DEFAULT_HEIGHT: u32 = 800;
 const MIN_SIDE: u32 = 200;
@@ -232,6 +216,7 @@ fn ordered(message: &ClientMessage) -> bool {
             | ClientMessage::Pause
             | ClientMessage::Resume
             | ClientMessage::Step
+            | ClientMessage::EndRun
             | ClientMessage::DomRegions { .. }
             | ClientMessage::DomSnapshot
             | ClientMessage::DomGrab { .. }
@@ -301,22 +286,6 @@ struct Captured {
     tab: String,
     started: Instant,
     shot: Result<Value, BrowserError>,
-}
-
-struct InFlight {
-    seq: u64,
-    sent_at: Instant,
-    chromium: Option<i64>,
-}
-
-#[derive(Default)]
-struct Stats {
-    produced: u64,
-    sent: u64,
-    acked: u64,
-    bytes: u64,
-    rtt_total: f64,
-    rtt_min: Option<f64>,
 }
 
 pub(crate) struct Viewport {
@@ -404,11 +373,8 @@ struct Viewer {
     /// The client asked for a tab another browser holds.
     moved: bool,
     viewport: Viewport,
-    level: usize,
-    good_ticks: u32,
-    rtt_floor: f64,
-    seq: u64,
-    in_flight: VecDeque<InFlight>,
+    /// The frames in flight, each with the Chromium frame it acks once acknowledged.
+    ladder: Ladder<Option<i64>>,
     pending: Option<Frame>,
     last_frame_at: Instant,
     still_sent: bool,
@@ -416,7 +382,6 @@ struct Viewer {
     still: Option<JoinHandle<Captured>>,
     /// The screenshot under way, which the loop awaits beside its socket.
     shooting: Option<JoinHandle<ServerMessage>>,
-    stats: Stats,
     out: mpsc::UnboundedSender<Outgoing>,
     /// The tab list sent last, as sent.
     last_tabs: String,
@@ -459,17 +424,12 @@ pub async fn run(
         held: false,
         moved: false,
         viewport: Viewport::default(),
-        level: 0,
-        good_ticks: 0,
-        rtt_floor: f64::MAX,
-        seq: 0,
-        in_flight: VecDeque::new(),
+        ladder: Ladder::default(),
         pending: None,
         last_frame_at: Instant::now(),
         still_sent: true,
         still: None,
         shooting: None,
-        stats: Stats::default(),
         out,
         last_tabs: String::new(),
         gate: InputGate::default(),
@@ -693,6 +653,7 @@ pub(crate) async fn control(
         ClientMessage::Pause => steer(browser, session, CoDrive::pause)?,
         ClientMessage::Resume => steer(browser, session, CoDrive::resume)?,
         ClientMessage::Step => steer(browser, session, CoDrive::step)?,
+        ClientMessage::EndRun => return Err(BrowserError::Refused(END_RUN_ON_DESKTOP.to_owned())),
         ClientMessage::InsertText { text } | ClientMessage::Paste { text } => {
             if claim_input(browser, session).await.is_some()
                 && let Some(session) = session
@@ -806,20 +767,13 @@ impl Viewer {
     }
 
     fn send_frame(&mut self, frame: Frame) {
-        self.seq += 1;
         let header = FrameHeader {
-            seq: self.seq,
-            level: self.level,
+            seq: self.ladder.next_seq(),
+            level: self.ladder.level(),
             ..frame.header
         };
         let bytes = encode_frame(&header, &frame.jpeg);
-        self.stats.sent += 1;
-        self.stats.bytes += bytes.len() as u64;
-        self.in_flight.push_back(InFlight {
-            seq: self.seq,
-            sent_at: Instant::now(),
-            chromium: frame.chromium,
-        });
+        self.ladder.sent(bytes.len(), frame.chromium);
         let _ = self.out.send(Outgoing::Frame(bytes));
     }
 
@@ -834,7 +788,7 @@ impl Viewer {
         match event["method"].as_str().unwrap_or_default() {
             "Page.screencastFrame" => {
                 let chromium = params["sessionId"].as_i64().unwrap_or_default();
-                self.stats.produced += 1;
+                self.ladder.produced();
                 self.last_frame_at = Instant::now();
                 self.still_sent = false;
                 let Ok(jpeg) = STANDARD.decode(params["data"].as_str().unwrap_or_default()) else {
@@ -849,7 +803,7 @@ impl Viewer {
                         ts: metadata["timestamp"].as_f64().unwrap_or_else(now_seconds),
                         width: metadata["deviceWidth"].as_f64().unwrap_or_default() as u32,
                         height: metadata["deviceHeight"].as_f64().unwrap_or_default() as u32,
-                        level: self.level,
+                        level: self.ladder.level(),
                         offset_top: metadata["offsetTop"].as_f64().unwrap_or_default(),
                         scroll_x: metadata["scrollOffsetX"].as_f64().unwrap_or_default(),
                         scroll_y: metadata["scrollOffsetY"].as_f64().unwrap_or_default(),
@@ -857,7 +811,7 @@ impl Viewer {
                     },
                     chromium: Some(chromium),
                 };
-                if self.in_flight.len() < WINDOW {
+                if self.ladder.open() {
                     self.send_frame(frame);
                 } else if let Some(dropped) = self.pending.replace(frame)
                     && let Some(chromium) = dropped.chromium
@@ -874,68 +828,25 @@ impl Viewer {
     }
 
     fn on_ack(&mut self, seq: u64) {
-        while let Some(front) = self.in_flight.front() {
-            if front.seq > seq {
-                break;
-            }
-            let rtt = front.sent_at.elapsed().as_secs_f64() * 1000.0;
-            let chromium = front.chromium;
-            self.in_flight.pop_front();
-            self.stats.acked += 1;
-            self.stats.rtt_total += rtt;
-            self.stats.rtt_min = Some(self.stats.rtt_min.map_or(rtt, |min| min.min(rtt)));
-            if let Some(chromium) = chromium {
-                self.ack_chromium(chromium);
-            }
+        for chromium in self.ladder.acked(seq).into_iter().flatten() {
+            self.ack_chromium(chromium);
         }
-        if self.in_flight.len() < WINDOW
+        if self.ladder.open()
             && let Some(frame) = self.pending.take()
         {
             self.send_frame(frame);
         }
     }
 
-    /// Steps the ladder down while acks come back slower than the link's best, and back up after
-    /// a few good intervals.
+    /// Moves the ladder, restarting the screencast at the step it moved to.
     async fn on_stats(&mut self) {
-        let stats = std::mem::take(&mut self.stats);
-        if stats.produced == 0 && stats.sent == 0 {
+        let Some((stats, moved)) = self.ladder.tick() else {
             return;
-        }
-        let rtt = match stats.acked {
-            0 => 0.0,
-            acked => stats.rtt_total / acked as f64,
         };
-        if let Some(min) = stats.rtt_min {
-            self.rtt_floor = (self.rtt_floor * RTT_FLOOR_DECAY).min(min);
-        }
-        let previous = self.level;
-        if stats.acked >= MIN_ACKS_TO_ADAPT {
-            if rtt > self.rtt_floor * SLOW_RTT_FACTOR + SLOW_RTT_MARGIN_MS {
-                self.level = (self.level + 1).min(LADDER.len() - 1);
-                self.good_ticks = 0;
-            } else if rtt < self.rtt_floor * GOOD_RTT_FACTOR + GOOD_RTT_MARGIN_MS {
-                self.good_ticks += 1;
-                if self.good_ticks >= GOOD_TICKS_TO_CLIMB && self.level > 0 {
-                    self.level -= 1;
-                    self.good_ticks = 0;
-                }
-            }
-        }
-        if previous != self.level {
+        if moved {
             self.start_screencast().await;
         }
-        let (quality, scale) = LADDER[self.level];
-        self.send(&ServerMessage::Stats {
-            produced: stats.produced,
-            sent: stats.sent,
-            acked: stats.acked,
-            bytes: stats.bytes,
-            rtt_ms: rtt,
-            level: self.level,
-            quality,
-            scale,
-        });
+        self.send(&stats);
     }
 
     /// A lowered level blurs the last frame; once the page stays still, one full-quality capture
@@ -943,9 +854,9 @@ impl Viewer {
     fn on_settle(&mut self) {
         if self.still_sent
             || self.still.is_some()
-            || self.level == 0
+            || self.ladder.level() == 0
             || self.last_frame_at.elapsed() < SETTLE
-            || !self.in_flight.is_empty()
+            || !self.ladder.caught_up()
         {
             return;
         }
@@ -983,7 +894,7 @@ impl Viewer {
             ts: now_seconds(),
             width: self.viewport.width,
             height: self.viewport.height,
-            level: self.level,
+            level: self.ladder.level(),
             offset_top: 0.0,
             scroll_x: 0.0,
             scroll_y: 0.0,
@@ -1082,7 +993,7 @@ impl Viewer {
         let Some(session) = self.session.as_ref().filter(|_| !self.held) else {
             return;
         };
-        let (quality, scale) = LADDER[self.level];
+        let (quality, scale) = self.ladder.step();
         let side =
             |css: u32| (f64::from(css) * self.viewport.dpr.min(MAX_STREAM_DPR) * scale).round();
         let restart = async {
@@ -1099,7 +1010,7 @@ impl Viewer {
             .unless_dialog(session.tab(), restart)
             .await
             .is_none();
-        self.in_flight.clear();
+        self.ladder.forget_in_flight();
         self.pending = None;
         self.still_sent = false;
         self.last_frame_at = Instant::now();
@@ -1346,7 +1257,7 @@ mod tests {
     use tokio::sync::Mutex as AsyncMutex;
     use tokio::time;
 
-    use super::{FENCE_WAIT, InputGate, LADDER, Taken, concerns, takes_over};
+    use super::{FENCE_WAIT, InputGate, Taken, concerns, takes_over};
     use crate::codrive::StepStatus;
     use crate::wire::{
         ClientMessage, DomInputKind, DomTarget, Download, DownloadState, MouseButton, MouseEvent,
@@ -1539,13 +1450,5 @@ mod tests {
     #[test_case(cursor(OTHER_TAB), false ; "the_agent_cursor_on_another_tab")]
     fn a_viewer_hears_only_of_its_own_project_and_tab(event: ServerMessage, heard: bool) {
         assert_eq!(concerns(PROJECT, Some(SHOWN), &event), heard);
-    }
-
-    #[test]
-    fn the_ladder_only_lowers_quality_and_scale() {
-        for step in LADDER.windows(2) {
-            assert!(step[1].0 < step[0].0);
-            assert!(step[1].1 <= step[0].1);
-        }
     }
 }

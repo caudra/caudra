@@ -19,8 +19,10 @@ use std::thread::{self, JoinHandle};
 use caudra_agent::tools::native::skill::SKILL_FILE;
 use caudra_agent::worktree::Backend;
 #[cfg(unix)]
-use caudra_browser::agent::{AGENT_PROTOCOL_VERSION, AgentCall, AgentReply, AgentRequest};
-use caudra_config::LinkService;
+use caudra_browser::agent::{
+    AGENT_PATH, AGENT_PROTOCOL_VERSION, AgentCall, AgentReply, AgentRequest,
+};
+use caudra_config::{ComputersConfig, LinkService};
 #[cfg(unix)]
 use caudra_link::CloseCode;
 use caudra_link::{
@@ -569,6 +571,7 @@ pub(super) fn parts(
         peer_host: None,
         mail_hub: None,
         limits: None,
+        computers: ComputersConfig::default(),
     }
 }
 
@@ -1250,7 +1253,15 @@ fn a_node_answers_agent_browser_calls_on_the_socket_its_record_names() {
     let record = read_node_record(&storage).unwrap().unwrap();
     let reply = Client::new()
         .unwrap()
-        .browser(&record, &call, WAIT, future::pending())
+        .agent_call::<AgentReply>(
+            &record,
+            SELF_NODE,
+            AGENT_PATH,
+            &call,
+            None,
+            WAIT,
+            future::pending(),
+        )
         .unwrap();
     stop.0.cancel();
     ended.recv_timeout(WAIT).expect(NEVER_STOPPED).unwrap();

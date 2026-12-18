@@ -1,0 +1,33 @@
+name: Cached microsandbox guest agent
+description: Fetch the pinned microsandbox guest agent that caudra-computer embeds, and export MSB_EMBED_AGENTD_PATH
+inputs:
+  arch:
+    description: The guest CPU of the build target, x86_64 or aarch64. Defaults to the runner's.
+    required: false
+    default: ""
+runs:
+  using: composite
+  steps:
+    - id: arch
+      shell: bash
+      env:
+        ARCH: ${{ inputs.arch }}
+      run: |
+        arch="${ARCH:-$(uname -m)}"
+        echo "arch=${arch/arm64/aarch64}" >> "$GITHUB_OUTPUT"
+    - uses: actions/cache/restore@v6.1.0
+      id: cache
+      with:
+        key: msb-agentd-v1-${{ steps.arch.outputs.arch }}-${{ hashFiles('scripts/fetch-msb-agentd.py', '.github/actions/msb-agentd/action.yml') }}
+        path: target/msb-agentd
+    - shell: bash
+      env:
+        ARCH: ${{ steps.arch.outputs.arch }}
+      run: |
+        python3 scripts/fetch-msb-agentd.py --arch "$ARCH"
+        echo "MSB_EMBED_AGENTD_PATH=$GITHUB_WORKSPACE/target/msb-agentd/agentd-$ARCH" >> "$GITHUB_ENV"
+    - uses: actions/cache/save@v6.1.0
+      if: steps.cache.outputs.cache-hit != 'true'
+      with:
+        key: ${{ steps.cache.outputs.cache-primary-key }}
+        path: target/msb-agentd

@@ -33,7 +33,9 @@ workspace-hack-line-style = "workspace-dotted"
 # The mobile app's Rust library cross-compiles for Android and iOS with only the features it needs:
 # the workspace-hack would bring host-only crates such as crossterm and image along. The syntax
 # runtime and the crates under it are path dependencies of workcell/crates/syntax-parity, which
-# resolves outside this workspace and must not build the workspace-hack's 400 crates.
+# resolves outside this workspace and must not build the workspace-hack's 400 crates. chrono reaches
+# the build only through dependencies (ironcalc, microsandbox); as a workspace-hack dependency,
+# cargo-deny would count its unmaintained advisory against the workspace itself.
 [final-excludes]
 workspace-members = [
     "caudra-h3",
@@ -42,6 +44,7 @@ workspace-members = [
     "workcell-syntax-runtime",
     "workcell-wasm-host",
 ]
+third-party = [{ name = "chrono" }]
 
 # Only the mobile library uses UniFFI, and only its bindings generator turns on `cli`, so UniFFI must
 # not unify features into the workspace-hack for every other crate. caudra-typst's build script embeds

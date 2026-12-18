@@ -31,12 +31,17 @@ import {
 } from "@/acp/meta"
 import type { AcpSocket } from "@/acp/socket"
 import { APP_NAME } from "@/apps/name"
+import { nodeIdSchema, type NodeId } from "@/lib/node"
 import { rewoundSchema, rewindSchema, serverFeatures } from "@/acp/composer"
 import {
   CHILD_WORK_METHODS,
   CLIENT_CAPABILITIES,
   APPS_OPEN,
   CLIENT_APPS_OPEN,
+  CLIENT_COMPUTERS_OPEN,
+  CLIENT_COMPUTER_DESKTOPS_OPEN,
+  DESKTOP_VIEW,
+  COMPUTERS_OPEN,
   EDITOR_SAVE,
   INTERRUPTION_ENDED,
   MODELS_LIST,
@@ -120,6 +125,10 @@ export const refusedRequestSchema = z.object({ sessionId: z.string(), requestId:
 const deliveryNoticeSchema = z.object({ sessionId: z.string(), kind: z.enum(["retrying", "recovered", STOP_FAILED_KIND]), message: z.string() })
 const editorSaveSchema = z.object({ paths: z.array(z.string()), named: z.string().optional(), file: z.string().optional() })
 const appsOpenSchema = z.object({ sessionId: z.string(), name: z.string().regex(APP_NAME) })
+const computersOpenSchema = z.union([
+  z.object({ sessionId: z.string(), computer: z.string(), terminal: z.number().int().nonnegative(), node: nodeIdSchema.optional() }),
+  z.object({ sessionId: z.string(), computer: z.string(), view: z.literal(DESKTOP_VIEW), node: nodeIdSchema.optional() }),
+])
 const runSeenSchema = z.looseObject({ sessionId: z.string(), runId: z.number().int().nonnegative().nullish() })
 const CLIENT_VERSION = "0"
 
@@ -174,6 +183,12 @@ export interface AcpEvents {
   /** Opens app `app`'s UI, which session `sessionId`'s agent asked for. The page announces that
    * it opens apps only when it has this. */
   openApp?: (app: string, sessionId: string) => void
+  /** Shows terminal `terminal`, which session `sessionId`'s agent opened in computer `computer` of linked node `node`,
+   * or of the session's own node without one. The page announces that it shows them only when it has this. */
+  openComputerTerminal?: (terminal: number, computer: string, sessionId: string, node?: NodeId) => void
+  /** Shows the desktop of computer `computer` of linked node `node`, or of the session's own node without one, which
+   * session `sessionId`'s agent asked for. The page announces that it shows desktops only when it has this. */
+  openComputerDesktop?: (computer: string, sessionId: string, node?: NodeId) => void
 }
 
 export type AskAnswer = RequestPermissionResponse | CreateElicitationResponse | NativeAnswer
@@ -386,6 +401,13 @@ export function connectAcp(socket: AcpSocket, events: AcpEvents): AcpChannel {
       const parsed = appsOpenSchema.safeParse(params)
       if (parsed.success) events.openApp?.(parsed.data.name, parsed.data.sessionId)
     })
+    .onNotification(COMPUTERS_OPEN, identity, ({ params }) => {
+      const parsed = computersOpenSchema.safeParse(params)
+      if (!parsed.success) return
+      const { computer, sessionId, node } = parsed.data
+      if ("terminal" in parsed.data) events.openComputerTerminal?.(parsed.data.terminal, computer, sessionId, node)
+      else events.openComputerDesktop?.(computer, sessionId, node)
+    })
     .onNotification(QUESTION_RESOLVED, identity, ({ params }) => {
       const parsed = questionResolvedSchema.safeParse(params)
       if (parsed.success) events.questionResolved?.(parsed.data)
@@ -521,7 +543,10 @@ export function connectAcp(socket: AcpSocket, events: AcpEvents): AcpChannel {
     initialize: async () => {
       const initialized: InitializeResponse = await agent.request("initialize", {
         protocolVersion: PROTOCOL_VERSION,
-        clientCapabilities: events.openApp ? { ...CLIENT_CAPABILITIES, _meta: { ...CLIENT_CAPABILITIES._meta, [CLIENT_APPS_OPEN]: true } } : CLIENT_CAPABILITIES,
+        clientCapabilities: {
+          ...CLIENT_CAPABILITIES,
+          _meta: { ...CLIENT_CAPABILITIES._meta, ...(events.openApp && { [CLIENT_APPS_OPEN]: true }), ...(events.openComputerTerminal && { [CLIENT_COMPUTERS_OPEN]: true }), ...(events.openComputerDesktop && { [CLIENT_COMPUTER_DESKTOPS_OPEN]: true }) },
+        },
         clientInfo: { name: CLIENT_NAME, title: CLIENT_TITLE, version: CLIENT_VERSION },
       })
       const catalog = readCatalog(initialized._meta?.caudra)

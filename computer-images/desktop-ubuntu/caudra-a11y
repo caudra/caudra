@@ -1,0 +1,483 @@
+#!/usr/bin/python3 -I
+import hashlib
+import json
+import signal
+import sys
+import time
+
+import pyatspi as spi
+from gi.repository import Atspi, GLib
+from Xlib import X, display
+from Xlib.error import XError
+
+VERSION = 3
+CALL_TIMEOUT_MS = 1500
+PROCESS_TIMEOUT_S = 8
+WALK_BUDGET_S = 5.0
+MAX_VISITED, MAX_KEPT, MAX_DEPTH = 4000, 400, 40
+MAX_OUTPUT = 512 * 1024
+MAX_NAME, MAX_TITLE, MAX_TEXT, MAX_ACTIONS = 512, 512, 4096, 16
+MAX_SIBLINGS, MAX_HOLLOW = 256, 2
+FINGERPRINT_HEX = 32
+EDGE = 2
+TERMINAL = 'terminal'
+PASSWORD = 'password text'
+CONTAINERS = {'filler', 'panel', 'scroll pane', 'viewport', 'layered pane', 'split pane',
+              'internal frame', 'root pane', 'glass pane', 'option pane', 'redundant object',
+              'unknown', 'section', 'grouping', 'form', 'scroll bar', 'separator', 'tool bar',
+              'menu bar', 'page tab list', 'tree table', 'table', 'list', 'tree', 'image'}
+STATES = {s: getattr(spi, 'STATE_' + s.upper()) for s in
+          ('focused', 'focusable', 'enabled', 'sensitive', 'editable', 'checked', 'selected',
+           'expanded', 'pressed', 'multi_line')}
+SHELL_TYPES = ('_NET_WM_WINDOW_TYPE_DOCK', '_NET_WM_WINDOW_TYPE_DESKTOP')
+ERRORS = (GLib.Error, LookupError, NotImplementedError, RuntimeError, TypeError, AttributeError,
+          ValueError)
+
+
+class Expired(Exception):
+    pass
+
+
+def expire(*_):
+    raise Expired
+
+
+def optional(fn, default=None):
+    try:
+        return fn()
+    except ERRORS:
+        return default
+
+
+def matches(one, other):
+    return contains(one, other, EDGE) and contains(other, one, EDGE)
+
+
+def contains(outer, inner, edge=0):
+    ox, oy, ow, oh = outer
+    ix, iy, iw, ih = inner
+    return ix >= ox - edge and iy >= oy - edge and ix + iw <= ox + ow + edge and iy + ih <= oy + oh + edge
+
+
+def inside(rect, x, y):
+    rx, ry, rw, rh = rect
+    return rx <= x < rx + rw and ry <= y < ry + rh
+
+
+def prop(win, atom, kind=X.AnyPropertyType):
+    try:
+        p = win.get_full_property(atom, kind)
+    except XError:
+        return None
+    return p.value if p else None
+
+
+class Screen:
+    """The X server's stacking order, active window, and the panels and desktop around it, read
+    at one moment. With no active window, the desktop stands in for it."""
+
+    def __init__(self, d):
+        self.d = d
+        self.root = d.screen().root
+        self.atom = {n: d.intern_atom(n) for n in
+                     ('_NET_ACTIVE_WINDOW', '_NET_WM_PID', '_NET_WM_NAME', 'UTF8_STRING',
+                      'WM_TRANSIENT_FOR', '_NET_WM_WINDOW_TYPE') + SHELL_TYPES}
+        geometry = self.root.get_geometry()
+        self.size = (geometry.width, geometry.height)
+        self.stack = []
+        shells = []
+        for win in self.root.query_tree().children:
+            try:
+                attrs = win.get_attributes()
+                if attrs.map_state != X.IsViewable:
+                    continue
+                g = win.get_geometry()
+                border = g.border_width
+                rect = (g.x, g.y, g.width + 2 * border, g.height + 2 * border)
+                self.stack.append((win.id, rect, bool(attrs.override_redirect), self.pid(win)))
+                client = self.shell(win)
+                if client is not None:
+                    shells.append((win.id, client))
+            except XError:
+                continue
+        self.window, self.frame = self.active()
+        if self.window is None:
+            desktop = next((client for _, client in shells if self.typed(client, '_NET_WM_WINDOW_TYPE_DESKTOP')), None)
+            if desktop is not None:
+                self.window, self.frame = self.describe(desktop)
+        self.shells = [(frame, self.pid(client, 0)) for frame, client in shells
+                       if frame != self.frame]
+
+    def typed(self, win, kind):
+        value = prop(win, self.atom['_NET_WM_WINDOW_TYPE'])
+        return value is not None and self.atom[kind] in value
+
+    def shell(self, win, depth=1):
+        """The panel or desktop client window at or below `win`, None when it is neither."""
+        if any(self.typed(win, kind) for kind in SHELL_TYPES):
+            return win
+        if depth:
+            try:
+                kids = win.query_tree().children
+            except XError:
+                return None
+            for kid in kids:
+                found = self.shell(kid, depth - 1)
+                if found is not None:
+                    return found
+        return None
+
+    def pid(self, win, depth=2):
+        value = prop(win, self.atom['_NET_WM_PID'])
+        if value is not None and len(value):
+            return int(value[0])
+        if depth:
+            try:
+                kids = win.query_tree().children
+            except XError:
+                return None
+            for kid in kids:
+                found = self.pid(kid, depth - 1)
+                if found is not None:
+                    return found
+        return None
+
+    def frame_of(self, win):
+        try:
+            while True:
+                parent = win.query_tree().parent
+                if parent is None or parent.id == self.root.id:
+                    return win.id
+                win = parent
+        except XError:
+            return None
+
+    def active(self):
+        value = prop(self.root, self.atom['_NET_ACTIVE_WINDOW'])
+        if value is None or not len(value) or not value[0]:
+            return None, None
+        return self.describe(self.d.create_resource_object('window', int(value[0])))
+
+    def describe(self, win):
+        pid = self.pid(win, 0)
+        title = prop(win, self.atom['_NET_WM_NAME'], self.atom['UTF8_STRING'])
+        transient = prop(win, self.atom['WM_TRANSIENT_FOR'])
+        try:
+            g = win.get_geometry()
+            origin = win.translate_coords(self.root, 0, 0)
+            bounds = [-origin.x, -origin.y, g.width, g.height]
+        except XError:
+            return None, None
+        if isinstance(title, bytes):
+            title = title.decode('utf-8', 'replace')
+        transient_for = int(transient[0]) if transient is not None and len(transient) and transient[0] else None
+        window = dict(xid=win.id, pid=pid, title=(title or '')[:MAX_TITLE], bounds=bounds,
+                      transient_for=transient_for)
+        return window, self.frame_of(win)
+
+    def layer_of(self, xid):
+        return next((i for i, entry in enumerate(self.stack) if entry[0] == xid), None)
+
+    def top(self, x, y):
+        for layer in range(len(self.stack) - 1, -1, -1):
+            if inside(self.stack[layer][1], x, y):
+                return layer
+        return None
+
+    def same(self, other):
+        return self.stack == other.stack and self.window == other.window and self.shells == other.shells
+
+
+def extents(obj):
+    r = obj.queryComponent().getExtents(spi.DESKTOP_COORDS)
+    if r.width > 0 and r.height > 0 and min(r.x, r.y) > -2 ** 30:
+        return (r.x, r.y, r.width, r.height)
+    return None
+
+
+def native(obj):
+    return obj.app.bus_name, obj.path
+
+
+def fingerprint(name):
+    return hashlib.sha256(name.encode('utf-8', 'surrogatepass')).hexdigest()[:FINGERPRINT_HEX]
+
+
+def shown_name(obj, role, flags):
+    """The element's name, never one that may hold what a field contains."""
+    name = obj.name or ''
+    if role == PASSWORD:
+        return ''
+    if 'editable' in flags and name.strip():
+        text = optional(lambda: obj.queryText())
+        count = optional(lambda: text.characterCount, 0) if text is not None else 0
+        if 0 < count <= len(name):
+            content = optional(lambda: text.getText(0, count), '')
+            if content.strip() and content in name:
+                return ''
+    return name
+
+
+class Walk:
+    """The elements of the active window's top-levels, with what visibility is decided from."""
+
+    def __init__(self, deadline):
+        self.deadline = deadline
+        self.visited = self.errors = 0
+        self.truncated = False
+        self.found = []
+        self.walked = set()
+
+    def stop(self):
+        if self.visited >= MAX_VISITED or len(self.found) >= MAX_KEPT or time.monotonic() > self.deadline:
+            self.truncated = True
+            return True
+        return False
+
+    def toplevel(self, top, owner):
+        """Walks `top` once, though a popup shows above every window of its process."""
+        if native(top) in self.walked:
+            return
+        self.walked.add(native(top))
+        self.consider(top, top.getState(), (top,), top, owner)
+        self.node(top, (top,), top, owner, 0)
+
+    def node(self, obj, ancestors, top, owner, depth):
+        for i in range(obj.childCount):
+            if self.stop() or depth >= MAX_DEPTH:
+                self.truncated = self.truncated or depth >= MAX_DEPTH
+                return
+            self.visited += 1
+            try:
+                child = obj[i]
+                if child is None:
+                    continue
+                states = child.getState()
+                if not states.contains(spi.STATE_SHOWING):
+                    continue
+                chain = ancestors + (child,)
+                self.consider(child, states, chain, top, owner)
+                self.node(child, chain, top, owner, depth + 1)
+            except ERRORS:
+                self.errors += 1
+
+    def consider(self, obj, states, chain, top, owner):
+        if not states.contains(spi.STATE_VISIBLE):
+            return
+        role = obj.getRoleName()
+        flags = [s for s, flag in STATES.items() if states.contains(flag)]
+        box = optional(lambda: extents(obj))
+        if box is None:
+            return
+        full = shown_name(obj, role, flags)
+        actions = optional(lambda: names(obj.queryAction()), [])
+        wanted = (role == TERMINAL or 'focused' in flags or 'editable' in flags
+                  or (full.strip() and (actions or role not in CONTAINERS)))
+        if not wanted:
+            return
+        bus, path = native(obj)
+        element = dict(bus=bus, path=path, toplevel=list(native(top)), role=role,
+                       name=full[:MAX_NAME], fingerprint=fingerprint(full), states=flags,
+                       bounds=list(box), actions=actions, covered=True, layer=-1)
+        if role == TERMINAL:
+            element['text'] = optional(lambda: tail(obj.queryText()), '')
+        self.found.append((element, chain, owner))
+
+
+def names(action):
+    return [action.getName(i)[:MAX_NAME] for i in range(min(MAX_ACTIONS, action.nActions))]
+
+
+def tail(text):
+    count = text.characterCount
+    return text.getText(max(0, count - 4 * MAX_TEXT), count).rstrip()[-MAX_TEXT:]
+
+
+def covers(obj, x, y):
+    box = optional(lambda: extents(obj))
+    return box is not None and inside(box, x, y)
+
+
+def holds(obj, x, y, depth):
+    """Whether `obj` or exactly one of its showing children holds the point. A GTK notebook's
+    page tab has the tab label's extents, or none, while its child is the page below."""
+    box = optional(lambda: extents(obj))
+    if box is not None and inside(box, x, y):
+        return True
+    return depth > 0 and sole_child_at(obj, x, y, depth - 1) is not None
+
+
+def sole_child_at(obj, x, y, depth=MAX_HOLLOW):
+    """The one showing child of `obj` that holds the point, None when not exactly one."""
+    found = None
+    for i in range(min(obj.childCount, MAX_SIBLINGS + 1)):
+        if i == MAX_SIBLINGS:
+            return None
+        child = obj[i]
+        if child is None or not child.getState().contains(spi.STATE_SHOWING) or not holds(child, x, y, depth):
+            continue
+        if found is not None:
+            return None
+        found = child
+    return found
+
+
+def hit(chain, x, y):
+    """Whether the hit test at the point, from the chain's first element down, reaches its last.
+    A step that answers nothing passes only to the one showing child holding the point, and any
+    other answer, or a failing call, counts as covered."""
+    keys = [native(obj) for obj in chain]
+    step = 0
+    try:
+        while step < len(chain) - 1:
+            current = chain[step]
+            child = current.queryComponent().getAccessibleAtPoint(x, y, spi.DESKTOP_COORDS)
+            if child is None:
+                child = sole_child_at(current, x, y)
+                if child is None or native(child) != keys[step + 1]:
+                    return False
+                step += 1
+                continue
+            key = native(child)
+            if key not in keys[step + 1:]:
+                return False
+            step = keys.index(key, step + 1)
+    except ERRORS:
+        return False
+    return True
+
+
+def visible(screen, chain, box, owner):
+    """Whether the element's center shows the element: the X window on top there must be the
+    frame of the window `owner` names, or a popup of its process stacked above it, and the hit
+    test must reach the element."""
+    x, y = box[0] + box[2] // 2, box[1] + box[3] // 2
+    width, height = screen.size
+    if not (0 <= x < width and 0 <= y < height):
+        return None
+    own_frame, own_pid = owner
+    layer = screen.top(x, y)
+    frame = screen.layer_of(own_frame)
+    if layer is None or frame is None:
+        return None
+    xid, _, override, pid = screen.stack[layer]
+    if xid == own_frame:
+        return layer if hit(chain, x, y) else None
+    if override and pid == own_pid and layer > frame:
+        start = max((i for i in range(len(chain) - 1) if not covers(chain[i], x, y)), default=0)
+        return layer if hit(chain[start:], x, y) else None
+    return None
+
+
+def application(pid):
+    desktop = spi.Registry.getDesktop(0)
+    for i in range(desktop.childCount):
+        app = optional(lambda: desktop[i])
+        if app is not None and optional(app.get_process_id) == pid:
+            return app
+    return None
+
+
+def windows(screen, app, owner):
+    """The app's top-levels that are the window `owner` names or a popup of its process above
+    it. None when more than one top-level matches that window."""
+    own_frame, own_pid = owner
+    frame = screen.layer_of(own_frame)
+    if frame is None:
+        return []
+    popups = [rect for _, rect, override, pid in screen.stack[frame + 1:]
+              if override and pid == own_pid]
+    active, others = [], []
+    for i in range(app.childCount):
+        top = optional(lambda: app[i])
+        if top is None:
+            continue
+        states = optional(top.getState)
+        if states is None or states.contains(spi.STATE_ICONIFIED) or not states.contains(spi.STATE_SHOWING):
+            continue
+        box = optional(lambda: extents(top))
+        if box is None:
+            continue
+        if matches(box, screen.stack[frame][1]):
+            active.append(top)
+        elif any(matches(box, rect) for rect in popups):
+            others.append(top)
+    if len(active) != 1:
+        return None
+    return active + others
+
+
+def read(walk, screen, app, owner):
+    """Walks the top-levels of `app` that show the window `owner` names, with the popups of its
+    process. False when more than one top-level matches that window. A panel or the desktop
+    walked after the active window never cuts the tree short: what it lists is whole, and what
+    the walk's limits leave out of it only goes unlisted."""
+    if app is None:
+        return True
+    tops = windows(screen, app, owner)
+    if tops is None:
+        return False
+    for top in tops:
+        if walk.stop():
+            break
+        try:
+            walk.toplevel(top, owner)
+        except ERRORS:
+            walk.errors += 1
+    return True
+
+
+def emit(result):
+    elements = result['elements']
+    while True:
+        text = json.dumps(result, ensure_ascii=False, separators=(',', ':'))
+        if len(text.encode()) <= MAX_OUTPUT or not elements:
+            break
+        del elements[len(elements) // 2:]
+        result['truncated'] = True
+    sys.stdout.write(text + '\n')
+
+
+def main():
+    signal.signal(signal.SIGALRM, expire)
+    signal.alarm(PROCESS_TIMEOUT_S)
+    Atspi.set_timeout(CALL_TIMEOUT_MS, CALL_TIMEOUT_MS * 2)
+    start = time.monotonic()
+    result = dict(version=VERSION, window=None, app=None, elements=[], visited=0, kept=0,
+                  truncated=False, moved=False, errors=0, walk_ms=0)
+    try:
+        d = display.Display()
+        screen = Screen(d)
+        window = screen.window
+        if window is not None and window['pid'] is not None:
+            result['window'] = window
+            app = application(window['pid'])
+            if app is not None:
+                result['app'] = (app.name or '')[:MAX_NAME]
+            walk = Walk(start + WALK_BUDGET_S)
+            if not read(walk, screen, app, (screen.frame, window['pid'])):
+                walk.truncated = True
+            cut = walk.truncated
+            for shell in screen.shells:
+                if shell[1] is not None:
+                    read(walk, screen, application(shell[1]), shell)
+            for element, chain, owner in walk.found:
+                element['shell'] = owner[0] != screen.frame
+                layer = visible(screen, chain, element['bounds'], owner)
+                if layer is not None:
+                    element.update(covered=False, layer=layer)
+            if not screen.same(Screen(d)):
+                result['moved'] = True
+                walk.found = []
+            elements = sorted((element for element, _, _ in walk.found),
+                              key=lambda e: (e['shell'], -e['layer']))
+            result.update(elements=elements, visited=walk.visited, kept=len(elements),
+                          errors=walk.errors, truncated=cut)
+    except Expired:
+        result['truncated'] = True
+    signal.alarm(0)
+    result['walk_ms'] = round((time.monotonic() - start) * 1000)
+    emit(result)
+
+
+main()

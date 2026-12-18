@@ -5,8 +5,8 @@ use std::path::PathBuf;
 
 use clap::builder::{PossibleValue, PossibleValuesParser, TypedValueParser};
 use clap::{
-    ArgGroup, Args, CommandFactory, Error as CliError, Parser, Subcommand, ValueEnum,
-    error::ErrorKind, value_parser,
+    Arg, ArgGroup, Args, Command as ClapCommand, CommandFactory, Error as CliError, FromArgMatches,
+    Parser, Subcommand, ValueEnum, error::ErrorKind, value_parser,
 };
 use color_eyre::Result;
 use color_eyre::eyre::bail;
@@ -58,6 +58,11 @@ const EVENT_KINDS: [EventKind; 5] = [
 ];
 const INVALID_COMMISSION_ID: &str = "a commission id looks like com_01m74j70wseejvse8rx38arjz7";
 const DEFAULT_COMMISSION_LIMIT: u32 = 20;
+/// The subcommand group whose help leaves out the session flags, which it accepts and ignores.
+const COMPUTER_COMMAND: &str = "computer";
+const COMPUTER_PATH_SEPARATOR: char = ':';
+/// The one character besides lowercase letters and digits that a computer name holds.
+const COMPUTER_NAME_SEPARATOR: char = '-';
 const MAX_COMMISSION_LIMIT: i64 = MAX_COMMISSION_PAGE as i64;
 
 #[derive(Clone, ValueEnum, Default)]
@@ -320,7 +325,22 @@ pub struct Cli {
 
 impl Cli {
     pub fn parse_validated(args: impl IntoIterator<Item = OsString>) -> Result<Self, CliError> {
-        Self::try_parse_from(args)?.validate()
+        let mut matches = Self::parsing_command().try_get_matches_from(args)?;
+        Self::from_arg_matches_mut(&mut matches)
+            .map_err(|error| error.format(&mut Self::command()))?
+            .validate()
+    }
+
+    /// The command line as parsed: `caudra computer` takes the session flags as every command
+    /// does, hidden, since clap leaves a global flag a subcommand has out of it.
+    fn parsing_command() -> ClapCommand {
+        let root = Self::command();
+        let hidden: Vec<Arg> = root
+            .get_arguments()
+            .filter(|arg| arg.is_global_set())
+            .map(|arg| arg.clone().hide(true))
+            .collect();
+        root.mut_subcommand(COMPUTER_COMMAND, |computer| computer.args(hidden))
     }
 
     pub fn validate(self) -> Result<Self, CliError> {
@@ -740,6 +760,121 @@ pub enum Command {
         #[command(subcommand)]
         action: BrowserAction,
     },
+    /// Create, run, and remove computers: VMs started from container images (Linux only for now)
+    Computer {
+        /// Act on the computers of this linked machine, by its id, through the running `caudra
+        /// serve` that links it. This machine's computers when left out
+        #[arg(long, global = true, value_name = "NODE")]
+        node: Option<String>,
+        #[command(subcommand)]
+        action: ComputerAction,
+    },
+}
+
+#[derive(Subcommand, Debug, PartialEq, Eq)]
+pub enum ComputerAction {
+    /// List the computers and whether each runs
+    List {
+        /// Print each computer as a line of JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create a computer and start it
+    Create {
+        /// Lowercase letters, digits and hyphens, starting with a letter
+        name: String,
+        /// A catalog image id, such as dev-ubuntu, or an image reference, such as ubuntu:24.04
+        #[arg(long)]
+        image: String,
+        /// Virtual CPUs; [computers] cpus when left out
+        #[arg(long)]
+        cpus: Option<u32>,
+        /// Memory in MiB; [computers] memory_mib when left out
+        #[arg(long)]
+        memory_mib: Option<u32>,
+        /// Disk size in GiB; [computers] disk_gib when left out
+        #[arg(long)]
+        disk_gib: Option<u32>,
+        /// What the computer may reach; [computers] network when left out
+        #[arg(long, value_enum)]
+        network: Option<ComputerNetworkArg>,
+    },
+    /// Start a stopped computer, and say whether its desktop is up
+    Start { name: String },
+    /// Stop a computer, keeping its disk
+    Stop { name: String },
+    /// Remove a computer and its disk
+    Rm {
+        name: String,
+        /// Stop the computer first if it runs
+        #[arg(long)]
+        stop: bool,
+    },
+    /// Run a command in a computer and exit with its exit code
+    Exec {
+        name: String,
+        /// The program and its arguments, after `--`
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
+    /// Open a shell in a computer. Leave it with `exit`. Not with --node
+    Shell { name: String },
+    /// Copy a file into or out of a computer, up to 16 MiB. One side is NAME:PATH in the
+    /// computer, the other a path on this machine
+    Cp {
+        #[arg(value_parser = parse_copy_end)]
+        source: CopyEnd,
+        #[arg(value_parser = parse_copy_end)]
+        destination: CopyEnd,
+    },
+    /// Download the Linux kernel that computers boot
+    InstallKernel {
+        /// Download without asking
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+/// One side of `caudra computer cp`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CopyEnd {
+    /// `NAME:PATH`, where NAME could name a computer.
+    Computer {
+        name: String,
+        path: String,
+    },
+    Here(PathBuf),
+}
+
+/// `NAME:PATH` names a path in a computer when NAME has a computer name's characters,
+/// otherwise the whole argument is a path on this machine.
+fn parse_copy_end(value: &str) -> Result<CopyEnd, String> {
+    let in_computer = value
+        .split_once(COMPUTER_PATH_SEPARATOR)
+        .filter(|(name, path)| {
+            name.starts_with(|first: char| first.is_ascii_lowercase())
+                && name.chars().all(|character| {
+                    character.is_ascii_lowercase()
+                        || character.is_ascii_digit()
+                        || character == COMPUTER_NAME_SEPARATOR
+                })
+                && !path.is_empty()
+        });
+    Ok(match in_computer {
+        Some((name, path)) => CopyEnd::Computer {
+            name: name.to_owned(),
+            path: path.to_owned(),
+        },
+        None => CopyEnd::Here(PathBuf::from(value)),
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum ComputerNetworkArg {
+    /// The internet, but not this machine or its private networks
+    Public,
+    /// No network
+    None,
 }
 
 #[derive(Subcommand, Debug, PartialEq, Eq)]
@@ -871,6 +1006,7 @@ impl Command {
                 | Self::Storage { .. }
                 | Self::Decisions { .. }
                 | Self::Message { .. }
+                | Self::Computer { .. }
         )
     }
 }
@@ -2434,6 +2570,12 @@ mod tests {
     const LEGACY_NODE_AS_NODE_ID: &str = "node_7r041061050r3gg28a1c60t3gf";
     const ATTACHED_SESSION: &str = "ses_01m232df0he19brhpvqh0g0vnj";
     const PROFILE: &str = "work";
+    const COMPUTER: &str = "web-test";
+    const COMPUTER_IMAGE: &str = "dev-ubuntu";
+    const LINKED_NODE: &str = "4b1d-9c2e";
+    const START_SUBCOMMAND: &str = "start";
+    const NODE_FLAG: &str = "--node";
+    const SESSION_FLAGS: [&str; 4] = ["--yolo", "--model", "--ephemeral", "--allowed-tools"];
     const PROJECT_DIR: &str = "/work/app";
     const EXTENSION_DIR: &str = "/work/extension";
     const COOKIES_FILE: &str = "/work/cookies.txt";
@@ -2639,6 +2781,69 @@ mod tests {
                 }
             }) if action == expected
         ));
+    }
+
+    #[test_case(&["caudra", "computer", "list", "--json"], ComputerAction::List { json: true } ; "list")]
+    #[test_case(&["caudra", "computer", "create", COMPUTER, "--image", COMPUTER_IMAGE], ComputerAction::Create { name: COMPUTER.to_owned(), image: COMPUTER_IMAGE.to_owned(), cpus: None, memory_mib: None, disk_gib: None, network: None } ; "create_with_defaults")]
+    #[test_case(&["caudra", "computer", "create", COMPUTER, "--image", COMPUTER_IMAGE, "--cpus", "4", "--memory-mib", "8192", "--disk-gib", "32", "--network", "none"], ComputerAction::Create { name: COMPUTER.to_owned(), image: COMPUTER_IMAGE.to_owned(), cpus: Some(4), memory_mib: Some(8192), disk_gib: Some(32), network: Some(ComputerNetworkArg::None) } ; "create_with_settings")]
+    #[test_case(&["caudra", "computer", "start", COMPUTER], ComputerAction::Start { name: COMPUTER.to_owned() } ; "start")]
+    #[test_case(&["caudra", "computer", "stop", COMPUTER], ComputerAction::Stop { name: COMPUTER.to_owned() } ; "stop")]
+    #[test_case(&["caudra", "computer", "rm", "--stop", COMPUTER], ComputerAction::Rm { name: COMPUTER.to_owned(), stop: true } ; "rm_stop")]
+    #[test_case(&["caudra", "computer", "exec", COMPUTER, "--", "ls", "-la", "/"], ComputerAction::Exec { name: COMPUTER.to_owned(), command: vec!["ls".to_owned(), "-la".to_owned(), "/".to_owned()] } ; "exec")]
+    #[test_case(&["caudra", "computer", "shell", COMPUTER], ComputerAction::Shell { name: COMPUTER.to_owned() } ; "shell")]
+    #[test_case(&["caudra", "computer", "install-kernel", "--yes"], ComputerAction::InstallKernel { yes: true } ; "install_kernel")]
+    #[test_case(&["caudra", "computer", "cp", "notes.txt", "web-test:/home/ubuntu/notes.txt"], ComputerAction::Cp { source: CopyEnd::Here(PathBuf::from("notes.txt")), destination: CopyEnd::Computer { name: COMPUTER.to_owned(), path: "/home/ubuntu/notes.txt".to_owned() } } ; "cp_into")]
+    #[test_case(&["caudra", "computer", "cp", "web-test:out.log", "./a:b"], ComputerAction::Cp { source: CopyEnd::Computer { name: COMPUTER.to_owned(), path: "out.log".to_owned() }, destination: CopyEnd::Here(PathBuf::from("./a:b")) } ; "cp_out_to_a_path_with_a_colon")]
+    #[test_case(&["caudra", "computer", "cp", "Dev:x", "c:"], ComputerAction::Cp { source: CopyEnd::Here(PathBuf::from("Dev:x")), destination: CopyEnd::Here(PathBuf::from("c:")) } ; "cp_between_paths_here")]
+    fn computer_actions_parse(args: &[&str], expected: ComputerAction) {
+        assert!(matches!(
+            Cli::parse_validated(args.iter().map(OsString::from)).unwrap().command,
+            Some(Command::Computer { node: None, action }) if action == expected
+        ));
+    }
+
+    #[test_case(&["caudra", "computer", "--node", LINKED_NODE, "stop", COMPUTER] ; "before_the_subcommand")]
+    #[test_case(&["caudra", "computer", "stop", COMPUTER, "--node", LINKED_NODE] ; "after_it")]
+    fn a_computer_command_names_a_linked_machine(args: &[&str]) {
+        assert!(matches!(
+            Cli::parse_validated(args.iter().map(OsString::from)).unwrap().command,
+            Some(Command::Computer { node: Some(node), action: ComputerAction::Stop { .. } }) if node == LINKED_NODE
+        ));
+    }
+
+    /// The session flags still parse after a computer subcommand, and stay out of its help.
+    #[test]
+    fn computer_help_leaves_out_the_session_flags() {
+        let cli = Cli::parse_validated(
+            [
+                "caudra", "computer", "start", COMPUTER, "--yolo", "--model", MODEL_SPEC,
+            ]
+            .map(OsString::from),
+        )
+        .unwrap();
+        let mut command = Cli::parsing_command();
+        command.build();
+        let help = command
+            .find_subcommand_mut(COMPUTER_COMMAND)
+            .and_then(|computer| computer.find_subcommand_mut(START_SUBCOMMAND))
+            .unwrap()
+            .render_long_help()
+            .to_string();
+
+        assert!(cli.yolo);
+        assert_eq!(cli.model.as_deref(), Some(MODEL_SPEC));
+        assert!(help.contains(NODE_FLAG), "{help}");
+        for flag in SESSION_FLAGS {
+            assert!(!help.contains(flag), "{flag} in {help}");
+        }
+    }
+
+    #[test_case(&["caudra", "computer", "exec", COMPUTER] ; "exec_without_a_command")]
+    #[test_case(&["caudra", "computer", "exec", COMPUTER, "ls"] ; "exec_without_the_separator")]
+    #[test_case(&["caudra", "computer", "create", COMPUTER] ; "create_without_an_image")]
+    #[test_case(&["caudra", "computer", "create", COMPUTER, "--image", COMPUTER_IMAGE, "--network", "private"] ; "unknown_network")]
+    fn bad_computer_commands_are_refused(args: &[&str]) {
+        assert!(Cli::try_parse_from(args).is_err());
     }
 
     #[test_case(&["caudra", "browser", "profile", "cookies", "import", PROFILE, "--from", COOKIES_FILE] ; "without_a_domain")]

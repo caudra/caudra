@@ -1,10 +1,11 @@
 use std::path::Path;
 
 use caudra_agent::permissions::{
-    PatternParts, PermissionArgumentConstraint, PermissionCapabilityFamily, PermissionExecutorKind,
-    PermissionLifetime, PermissionRequest, PermissionResourceAccess, PermissionResourceConstraint,
-    PermissionResourceKind, PermissionResourceSelector, PermissionReview, PermissionReviewResource,
-    PermissionRuleOption, PermissionSubject, StructuredPermissionRule,
+    COMPUTER_CWD_ATTRIBUTE, PatternParts, PermissionArgumentConstraint, PermissionCapabilityFamily,
+    PermissionExecutorKind, PermissionLifetime, PermissionRequest, PermissionResourceAccess,
+    PermissionResourceConstraint, PermissionResourceKind, PermissionResourceSelector,
+    PermissionReview, PermissionReviewResource, PermissionRuleOption, PermissionSubject,
+    StructuredPermissionRule, all_in_computer,
     review::{command_template_phrase, command_template_values, recovered_value, review_for_rule},
 };
 use caudra_storage::permission_patterns::PatternDefinition;
@@ -16,6 +17,8 @@ use crate::components::permission_scope::model::{ScopeActivity, ScopeModel, Scop
 
 pub(super) const SHELL_REACH: &str =
     "Commands may read or change files elsewhere. The starting folder is not a sandbox.";
+pub(super) const COMPUTER_REACH: &str =
+    "Commands run only inside this computer, an isolated VM, and never on this machine.";
 pub(crate) const MISSING_SCOPE: &str = "Some details of this scope can't be shown.";
 const PROTECTED_SCOPE: &str = "Includes protected files such as keys and settings.";
 const EXACT_CALL: &str = "Only this exact call.";
@@ -102,11 +105,14 @@ fn start(
     resource: &PermissionResourceConstraint,
     shown: Option<&PermissionReviewResource>,
 ) -> Start {
-    let Some(selector) = resource.attributes.get(WORKDIR_ATTRIBUTE) else {
+    let Some((name, selector)) = [WORKDIR_ATTRIBUTE, COMPUTER_CWD_ATTRIBUTE]
+        .into_iter()
+        .find_map(|name| Some((name, resource.attributes.get(name)?)))
+    else {
         return Start::Anywhere;
     };
     shown
-        .and_then(|shown| shown.attributes.get(WORKDIR_ATTRIBUTE))
+        .and_then(|shown| shown.attributes.get(name))
         .and_then(|label| recovered_value(selector, label))
         .map_or(Start::Hidden, |workdir| Start::In(workdir.to_owned()))
 }
@@ -269,7 +275,9 @@ pub(crate) fn rule_summary(
                 Start::Anywhere => sentence.push_str(", started in any folder"),
                 Start::In(workdir) => {
                     sentence.push_str(&format!(", started in {}", tilde(&workdir)));
-                    if here.is_some_and(|here| Path::new(&workdir) == here) {
+                    if resource.attributes.contains_key(WORKDIR_ATTRIBUTE)
+                        && here.is_some_and(|here| Path::new(&workdir) == here)
+                    {
                         sentence.push_str(THIS_PROJECT);
                     }
                 }
@@ -330,7 +338,13 @@ pub(crate) fn rule_summary(
     if rule.resources.iter().any(|resource| {
         resource.kind == PermissionResourceKind::Command && !exact_selector(&resource.selector)
     }) {
-        summary.lines.push(SHELL_REACH.into());
+        summary.lines.push(
+            match all_in_computer(rule.resources.iter().map(|resource| &resource.attributes)) {
+                true => COMPUTER_REACH,
+                false => SHELL_REACH,
+            }
+            .into(),
+        );
     }
     summary.complete &= summary.lines.iter().all(|line| complete_text(line));
     if !summary.complete {
@@ -415,13 +429,21 @@ pub(super) fn option_summary(
     option: &PermissionRuleOption,
 ) -> ScopeSummary {
     if let Some(definition) = offered_pattern(option) {
-        return pattern_summary(definition);
+        return pattern_summary(definition, command_reach(request));
     }
     rule_summary(
         &option.rule,
         Some(&review_for_rule(request, &option.rule)),
         request.presentation.project.as_deref(),
     )
+}
+
+/// Where the commands `request` asks to run may reach.
+pub(super) fn command_reach(request: &PermissionRequest) -> &'static str {
+    match request.in_computer() {
+        true => COMPUTER_REACH,
+        false => SHELL_REACH,
+    }
 }
 
 /// The literal command line, or what the call does.

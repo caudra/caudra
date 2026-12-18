@@ -1,0 +1,68 @@
+import { useRouter } from "@tanstack/react-router"
+
+import type { GroupId } from "@/center/model"
+import type { NodeId } from "@/lib/node"
+import { isComputerRefusal, useApp } from "@/store"
+import { usePhoneLayout } from "#web/hooks/use-mobile"
+import { onFleetPage, useLeaveFleet, useShowPanel, type AppRouter } from "#web/router"
+
+export const COMPUTERS_PATH = "/hub/computers"
+
+/** What the Computers page's address keeps: whether the New computer dialog is open. */
+export interface ComputersSearch {
+  create?: true
+}
+
+export function computersSearch(search: Record<string, unknown>): ComputersSearch {
+  return search.create === true || search.create === "true" ? { create: true } : {}
+}
+
+/** Shows the Computers page with the New computer dialog open, from a component that may render outside the router, as
+ * in its own tests, where it does nothing. */
+export function useNewComputer(): () => void {
+  const router = useRouter({ warn: false }) as AppRouter | undefined
+  return () => void router?.navigate({ to: COMPUTERS_PATH, search: { create: true } })
+}
+
+/** Shows the Computers page, from a component that may render outside the router, where it does nothing. */
+export function useShowComputers(): () => void {
+  const router = useRouter({ warn: false }) as AppRouter | undefined
+  return () => void router?.navigate({ to: COMPUTERS_PATH })
+}
+
+/** Leaves a server page for the workspace to show a terminal or desktop tab, in the center panel on a phone, whose
+ * workspace may have been showing another. */
+export function useShowCenterTab(): () => void {
+  const router = useRouter({ warn: false }) as AppRouter | undefined
+  const leave = useLeaveFleet()
+  const showPanel = useShowPanel()
+  const phone = usePhoneLayout()
+  return () => {
+    if (!router || !onFleetPage(router, router.latestLocation.pathname)) return
+    if (phone) showPanel("chat")
+    else leave()
+  }
+}
+
+/** Opens computer `name`'s desktop in a focused tab, shown as [`useShowCenterTab`] shows it. */
+export function useOpenComputerDesktop(): (node: NodeId, name: string) => void {
+  const open = useApp((state) => state.openCenterTab)
+  const show = useShowCenterTab()
+  return (node, name) => {
+    open({ kind: "computer", node, name }, { focus: true })
+    show()
+  }
+}
+
+/** Opens a terminal in computer `name` in a focused tab, shown as [`useShowCenterTab`] shows it, and answers why
+ * it did not open. */
+export function useOpenComputerTerminal(): (node: NodeId, name: string, group?: GroupId) => Promise<string | null> {
+  const open = useApp((state) => state.openComputerTerminal)
+  const show = useShowCenterTab()
+  return async (node, name, group) => {
+    const opened = await open(node, name, group)
+    if (isComputerRefusal(opened)) return opened.error
+    show()
+    return null
+  }
+}

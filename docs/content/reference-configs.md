@@ -279,10 +279,10 @@ version = 14
 # Type: usize, at least 1.
 # web = 3
 
-# Rows for `batch`, `browser`, `commission`, `execution_environment`,
-# `html_render`, `list_sessions`, `publish_message`, `question`, `read_topic`,
-# `request_secret`, `send_message`, `skill`, `todo_write`, `tool_output`,
-# `view_image`, `work_assignment`.
+# Rows for `batch`, `browser`, `commission`, `computer`,
+# `execution_environment`, `html_render`, `list_sessions`, `publish_message`,
+# `question`, `read_topic`, `request_secret`, `send_message`, `skill`,
+# `todo_write`, `tool_output`, `view_image`, `work_assignment`.
 # Type: usize, at least 1.
 # other = 3
 
@@ -1109,8 +1109,8 @@ version = 14
 # Type: integer, at least 1.
 # rerank_timeout_ms = 10000
 
-# Positive deadline in milliseconds for one decision of the `browser` feature,
-# which can carry screenshots.
+# Positive deadline in milliseconds for one decision of the `browser` and
+# `computer` features, which can carry screenshots.
 # Type: integer, at least 1.
 # browser_timeout_ms = 15000
 
@@ -1320,6 +1320,15 @@ version = 14
 # enforce.
 # Type: string.
 # browser = "enforce"
+
+# Let the engine drive a computer's desktop for `computer.run`, picking each
+# step's action and target from the active window's elements, or from its
+# screenshot when the window lists none. `off` leaves the desktop to the agent.
+# Sends the goal, the window title, a redacted excerpt of its elements and of a
+# terminal's newest text, and, when the endpoint takes images, unredacted
+# screenshots. Modes: off, shadow, enforce.
+# Type: string.
+# computer = "enforce"
 
 # Label finished turns for the Efficiency view of the Usage page: what the next
 # prompt was (a new request, a correction, a continuation or an acceptance),
@@ -1687,6 +1696,51 @@ version = 14
 # Type: string.
 # user_agent = "auto"
 
+[computers]
+# The computers `caudra serve` starts from OCI images. Only the global
+# caudra.toml may hold this table, because it decides what this machine runs.
+
+# Virtual CPUs a new computer gets when its request names none.
+# Type: u32, at least 1.
+# cpus = 2
+
+# Memory in MiB a new computer gets when its request names none.
+# Type: u32, at least 256.
+# memory_mib = 4096
+
+# Size in GiB of a new computer's writable disk when its request names none.
+# Where the file system cannot share blocks between files, each computer's disk
+# is a full copy.
+# Type: u32, at least 1.
+# disk_gib = 16
+
+# Computers that may run at once on this machine. Caudra refuses to create or
+# start one more until another stops.
+# Type: u32, at least 1.
+# max_running = 4
+
+# Minutes a running computer may sit idle before `caudra serve` or
+# `caudra node` stops it: no terminal open in it, no desktop viewer, and no
+# command, run or agent call. `0` never stops one.
+# Type: u32.
+# idle_stop_minutes = 60
+
+# What a new computer may reach when its request says nothing: `public` reaches
+# the internet but not this machine or its private networks, `none` reaches
+# nothing.
+# Type: string.
+# network = "public"
+
+# Images the catalog offers beside Caudra's own, each a `[[computers.images]]`
+# table with `id`, `ref` (an OCI image reference), and optional `title` and
+# `description`.
+# Type: table.
+# images = []
+
+# Reserved for driving a computer's desktop. It has no effect yet.
+# Type: string.
+# driver = "auto"
+
 [websearch]
 # Backends of the websearch tool. Only the global caudra.toml may hold this
 # table and its backend tables, because they hold credentials and decide where
@@ -1806,6 +1860,12 @@ version = 14
 # layouts, speaker notes, steps, checks and exports.
 # Type: boolean.
 # slide_decks = true
+
+# Offer the builtin caudra-computers skill: running commands, files, shared
+# terminals and desktops in the computers of `caudra serve`, and which calls
+# ask.
+# Type: boolean.
+# computers = true
 
 # Offer the bundled pstack: its skills as the `pstack` skill, the `/pstack:`
 # commands, the `pstack-poteto-agent` and `pstack-comment-sicko` task profiles,

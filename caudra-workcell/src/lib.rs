@@ -59,12 +59,13 @@ use caudra_agent::permissions::{
 use caudra_agent::secrets::redact::Redactor;
 use caudra_agent::shell_environment::LocalShell;
 use caudra_agent::tools::native::browser;
+use caudra_agent::tools::shell_result::shell_result;
 use caudra_agent::tools::{
     BoxFuture, DEADLINE_EXCEEDED, DescriptionContext, ExecFuture, HeaderFuture, HeaderResult,
     PYTHON_EXECUTION_TOOL_NAME, ParseError, PartialOutputFilter, PermissionIntent,
     PermissionScopes, PlanModeAccess, RegistryError, SHELL_TOOL_NAME, Tool, ToolAudience,
     ToolContext, ToolEffect, ToolError, ToolExecResult, ToolFailure, ToolInvocation, ToolLive,
-    ToolRegistry, ToolSource, expand_tilde, humanize_duration, output_so_far,
+    ToolRegistry, ToolSource, expand_tilde, output_so_far,
 };
 use caudra_agent::{
     AgentEvent, DocumentSource, EnvironmentCommand, EnvironmentFact, GrepFileEntry, GrepMatchGroup,
@@ -72,8 +73,8 @@ use caudra_agent::{
     IndexDirectoryEntryKind as AgentIndexDirectoryEntryKind, IndexLine as AgentIndexLine,
     IndexLineSemantic as AgentIndexLineSemantic, IndexOutput as AgentIndexOutput,
     IndexSourceRange as AgentIndexSourceRange, PDF_DATA_URL_PREFIX, PatchedFile, SearchCap,
-    ShellFilterInfo as AgentShellFilterInfo, ShellOutput as AgentShellOutput, SnapshotLine,
-    SourceCodeGraphRow, TextOutput, TokenScale, ToolInput, ToolOutput, counted, tally,
+    SnapshotLine, SourceCodeGraphRow, TextOutput, TokenScale, ToolInput, ToolOutput, counted,
+    tally,
 };
 use caudra_config::{
     CODE_INTEL_TOOL_NAME, ShellNativeRedirect, WebConfig, WebNetwork, WebUserAgent,
@@ -107,9 +108,8 @@ use workcell::files::{
 };
 use workcell::output_filter::RowRenderer;
 use workcell::shell::{
-    PreparedShell, ShellExecution, ShellFilterInfo as WorkcellShellFilterInfo, ShellInput,
-    ShellOutput as WorkcellShellOutput, ShellPreparationError, ShellProgressChunk,
-    ShellProgressSink, ShellStream, ShellToolGroup,
+    PreparedShell, ShellInput, ShellPreparationError, ShellProgressChunk, ShellProgressSink,
+    ShellStream, ShellToolGroup,
 };
 use workcell::source_code_graph::{
     GraphProgress, GraphProgressSink, ModelText as SourceCodeGraphModelText, RankedSymbol,
@@ -166,12 +166,8 @@ const NOTHING_SHOWN: &str = "none";
 const ANNOTATION_SEPARATOR: &str = " \u{b7} ";
 const REFS_DECLINED: &str = "same-name calls declined";
 const SHELL_CANCELLED: &str = "Shell execution cancelled";
-const MILLIS_PER_SEC: u64 = 1000;
 const PYTHON_EXECUTION_DEFAULT_TIMEOUT_SECS: u64 = 5;
 const PYTHON_EXECUTION_MAX_TIMEOUT_SECS: u64 = 30;
-/// Shorter runs say nothing a model could plan around, so they leave the
-/// status line as it was.
-const SHELL_DURATION_SHOWN_FROM_SECS: u64 = 1;
 const PROGRESS_MAX_BYTES: usize = 64 * 1024;
 const PROGRESS_TRUNCATED: &str = "[earlier output truncated]\n";
 const BYTES_PER_MIB: usize = 1024 * 1024;
@@ -1509,7 +1505,7 @@ impl ToolInvocation for WorkcellInvocation {
             .map(|prepared| &prepared.execution)
         {
             Some(PreparedExecution::Shell(_, shell, _)) => {
-                let filter = shell.partial_output_filter();
+                let filter = shell.output_filter();
                 Some(Arc::new(move |text: &str| filter.apply(text)))
             }
             _ => None,
@@ -1878,7 +1874,7 @@ impl WorkcellInvocation {
                 let progress = Arc::new(NativeProgressSink::new(ctx, Arc::clone(&redactor)));
                 progress.publish_live_buf(ctx);
                 let printed = Arc::clone(&progress.body);
-                let reduce = prepared.partial_output_filter();
+                let reduce = prepared.output_filter();
                 let capture = origin_capture(ctx);
                 match self
                     .host
@@ -3040,91 +3036,6 @@ fn take_document(output: &mut WebfetchOutput) -> Option<DocumentSource> {
     })
 }
 
-fn shell_result(execution: ShellExecution, redactor: &Redactor) -> ToolExecResult {
-    shell_result_parts(
-        execution.output,
-        execution.model_text,
-        execution.filter,
-        redactor,
-    )
-}
-
-fn shell_result_parts(
-    output: WorkcellShellOutput,
-    model_text: String,
-    filter: Option<WorkcellShellFilterInfo>,
-    redactor: &Redactor,
-) -> ToolExecResult {
-    let mut model_text = redactor.owned(model_text);
-    model_text.push_str("\n\n");
-    model_text.push_str(&shell_status(&output));
-    let output = AgentShellOutput {
-        model_text: model_text.clone(),
-        relative_workdir: output.relative_workdir,
-        timeout_ms: output.timeout_ms,
-        duration_ms: output.duration_ms,
-        exit_code: output.exit_code,
-        signal: output.signal,
-        timed_out: output.timed_out,
-        output_limit_exceeded: output.output_limit_exceeded,
-        final_sequence: output.final_sequence,
-        stdout_utf8_bytes: output.stdout_utf8_bytes,
-        stderr_utf8_bytes: output.stderr_utf8_bytes,
-        stdout: redactor.owned(output.stdout),
-        stderr: redactor.owned(output.stderr),
-        stdout_capture_truncated: output.stdout_capture_truncated,
-        stderr_capture_truncated: output.stderr_capture_truncated,
-        stdout_preview_truncated: output.stdout_preview_truncated,
-        stderr_preview_truncated: output.stderr_preview_truncated,
-        stdout_redraws_collapsed: output.stdout_redraws_collapsed,
-        stderr_redraws_collapsed: output.stderr_redraws_collapsed,
-        filter: filter.map(|filter| AgentShellFilterInfo {
-            stages: filter.stages,
-            unfiltered_utf8_bytes: filter.unfiltered_utf8_bytes,
-            filtered_utf8_bytes: filter.filtered_utf8_bytes,
-        }),
-    };
-    shell_exec_result(output, model_text)
-}
-
-/// A command that ran and failed on its own states no reason. Only Workcell's
-/// own time limit makes it a timeout, whatever the command printed.
-fn shell_exec_result(output: AgentShellOutput, model_output: String) -> ToolExecResult {
-    let timed_out = output.timed_out;
-    let is_error = output.exit_code != Some(0) || timed_out || output.output_limit_exceeded;
-    let result = ToolExecResult::from(Ok::<_, String>(ToolOutput::Shell(output)))
-        .with_model_output(Some(model_output))
-        .with_error(is_error);
-    if timed_out {
-        result.with_failure(ToolFailure::Timeout)
-    } else {
-        result
-    }
-}
-
-fn shell_status(output: &WorkcellShellOutput) -> String {
-    let secs = output.duration_ms / MILLIS_PER_SEC;
-    let took = humanize_duration(Duration::from_secs(secs));
-    let mut statuses = Vec::new();
-    if output.timed_out {
-        statuses.push(format!("timed out after {took}"));
-    }
-    if output.output_limit_exceeded {
-        statuses.push("output limit exceeded".into());
-    }
-    if let Some(exit_code) = output.exit_code {
-        statuses.push(format!("exit code {exit_code}"));
-    } else if let Some(signal) = output.signal {
-        statuses.push(format!("signal {signal}"));
-    } else if statuses.is_empty() {
-        statuses.push("exit unknown".into());
-    }
-    if !output.timed_out && secs >= SHELL_DURATION_SHOWN_FROM_SECS {
-        statuses.push(format!("took {took}"));
-    }
-    format!("[shell status: {}]", statuses.join("; "))
-}
-
 /// Turns one source-code answer into a card.
 ///
 /// The model text is Workcell's own `ModelText`, never a restatement: that
@@ -3825,11 +3736,7 @@ mod tests {
     const ENVIRONMENT_CALL: &str = "host.environment()";
     const STATE_DIRECTORY: &str = "state";
     const PLAN_FILE: &str = "plan.md";
-    /// Output that names every failure class, so a result is proven to be
-    /// placed by Workcell's flags rather than by what the command printed.
-    const MISLEADING_OUTPUT: &str = "cancelled: not found, permission denied, timeout exceeded";
     const RUN_DEADLINE: Duration = Duration::from_millis(50);
-    const FAILING_EXIT_CODE: i32 = 1;
     const EMBEDDED_SHELL_CALL: &str = "embedded-shell-call";
     const EMBEDDED_SHELL_READY: &[u8] = b"ready\n";
     const EMBEDDED_SHELL_OUTPUT: &str = "embedded-shell-terminal";
@@ -6668,114 +6575,6 @@ mod tests {
                 );
             }
         });
-    }
-
-    fn shell_output(exit_code: i32) -> WorkcellShellOutput {
-        WorkcellShellOutput {
-            version: 1,
-            kind: "shell",
-            relative_workdir: ".".into(),
-            timeout_ms: 120_000,
-            duration_ms: 10,
-            exit_code: Some(exit_code),
-            signal: None,
-            timed_out: false,
-            output_limit_exceeded: false,
-            final_sequence: 1,
-            stdout_utf8_bytes: 3,
-            stderr_utf8_bytes: 0,
-            stdout: "raw".into(),
-            stderr: String::new(),
-            stdout_capture_truncated: false,
-            stderr_capture_truncated: false,
-            stdout_preview_truncated: false,
-            stderr_preview_truncated: false,
-            stdout_redraws_collapsed: 190,
-            stderr_redraws_collapsed: 2,
-        }
-    }
-
-    #[test]
-    fn shell_result_keeps_raw_output_and_surfaces_exit_status_to_the_model() {
-        let success = shell_result_parts(
-            shell_output(0),
-            "filtered\n[filtered: make, progress]".into(),
-            Some(WorkcellShellFilterInfo {
-                stages: vec!["make".into(), "progress".into()],
-                unfiltered_utf8_bytes: 100,
-                filtered_utf8_bytes: 20,
-            }),
-            &Redactor::default(),
-        );
-        assert!(!success.is_error);
-        assert_eq!(
-            success.model_output.as_deref(),
-            Some("filtered\n[filtered: make, progress]\n\n[shell status: exit code 0]")
-        );
-        let ToolOutput::Shell(output) = success.output.unwrap() else {
-            panic!("expected typed shell output");
-        };
-        assert_eq!(output.stdout, "raw");
-        assert_eq!(
-            output.model_text,
-            "filtered\n[filtered: make, progress]\n\n[shell status: exit code 0]"
-        );
-        // Every reduction is named, and rendering is disclosed separately
-        // because it can absorb frames with no rule matching at all.
-        assert_eq!(output.redraws_collapsed(), 192);
-        assert_eq!(output.filter.unwrap().stages, ["make", "progress"]);
-
-        let failure = shell_result_parts(
-            shell_output(101),
-            "filtered".into(),
-            None,
-            &Redactor::default(),
-        );
-        assert!(failure.is_error);
-        assert_eq!(
-            failure.model_output.as_deref(),
-            Some("filtered\n\n[shell status: exit code 101]")
-        );
-        assert!(matches!(
-            failure.output.as_ref().unwrap(),
-            ToolOutput::Shell(output) if output.filter.is_none()
-        ));
-    }
-
-    #[test_case(10, false, Some(0) => "[shell status: exit code 0]" ; "a_quick_run_states_no_duration")]
-    #[test_case(192_400, false, Some(0) => "[shell status: exit code 0; took 3m12s]" ; "a_long_run_states_its_duration")]
-    #[test_case(120_000, true, None => "[shell status: timed out after 2m]" ; "a_timeout_states_when_it_was_cut_off")]
-    fn the_status_line_states_how_long_a_command_ran(
-        duration_ms: u64,
-        timed_out: bool,
-        exit_code: Option<i32>,
-    ) -> String {
-        let output = WorkcellShellOutput {
-            duration_ms,
-            timed_out,
-            exit_code,
-            ..shell_output(0)
-        };
-        shell_status(&output)
-    }
-
-    /// Workcell's flags place a command's failure, never its output.
-    #[test_case(0, false, false => (false, None) ; "a_clean_exit")]
-    #[test_case(FAILING_EXIT_CODE, false, false => (true, None) ; "a_failed_command_states_no_reason")]
-    #[test_case(0, false, true => (true, None) ; "an_exceeded_output_limit_states_no_reason")]
-    #[test_case(FAILING_EXIT_CODE, true, false => (true, Some(ToolFailure::Timeout)) ; "a_timed_out_command")]
-    fn a_command_fails_by_its_flags(
-        exit_code: i32,
-        timed_out: bool,
-        output_limit_exceeded: bool,
-    ) -> (bool, Option<ToolFailure>) {
-        let mut output = shell_output(exit_code);
-        output.stdout = MISLEADING_OUTPUT.into();
-        output.timed_out = timed_out;
-        output.output_limit_exceeded = output_limit_exceeded;
-        let local =
-            shell_result_parts(output, MISLEADING_OUTPUT.into(), None, &Redactor::default());
-        (local.is_error, local.failure)
     }
 
     #[test]

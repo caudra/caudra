@@ -70,6 +70,7 @@ wire_unit_enum!(WireLedgerPurpose from LedgerPurpose {
     CacheWarm,
     Learning,
     Browser,
+    Computer,
     App,
 });
 
@@ -161,6 +162,7 @@ wire_unit_enum!(WireDecisionFeature from DecisionFeature {
     SkillCandidate,
     TodoNudge,
     Browser,
+    Computer,
     TaskOutcome,
 });
 

@@ -21,6 +21,8 @@ pub(super) const READ_ONLY_BADGE: &str = "read-only, as the server describes it"
 /// for one is a single call out of a snippet that may make many.
 pub(super) const FROM_MCP_SNIPPET: &str = "called from an mcp snippet";
 const WORKDIR_PREFIX: &str = "in ";
+pub(super) const KEYS_PREFIX: &str = "keys: ";
+pub(super) const PREVIEW_PREFIX: &str = "screen around the target: ";
 const HOME_PREFIX: &str = "~";
 const READ_ONLY: &str = "read-only";
 const BUILT_IN: &str = "built-in";
@@ -223,7 +225,20 @@ impl PermissionPrompt {
             return Vec::new();
         };
         let project = request.presentation.project.as_deref();
-        let mut context = Vec::new();
+        let mut context: Vec<Note> = request
+            .presentation
+            .place
+            .iter()
+            .map(|place| Note::muted(review_text(place)))
+            .collect();
+        if let Some(preview) = &request.presentation.preview {
+            if let Some(keys) = &preview.keys {
+                context.push(Note::muted(format!("{KEYS_PREFIX}{}", review_text(keys))));
+            }
+            if let Some(path) = &preview.path {
+                context.push(Note::muted(format!("{PREVIEW_PREFIX}{}", tilde(path))));
+            }
+        }
         if request.tool.is_mcp() {
             context.push(Note::muted(FROM_MCP_SNIPPET));
         }

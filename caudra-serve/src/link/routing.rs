@@ -30,6 +30,8 @@ const MACHINE_SERVICES: [LinkService; 3] = [
 ];
 /// The first segment of each node route, relative to the node's prefix.
 const TERMINALS_SEGMENT: &str = "terminals";
+/// Served as terminals are, since a computer's terminals are among them.
+const COMPUTERS_SEGMENT: &str = "computers";
 const BROWSER_SEGMENT: &str = "browser";
 const OVERVIEW_SEGMENT: &str = "overview";
 pub(crate) const WORKTREES_SEGMENT: &str = "worktrees";
@@ -145,7 +147,7 @@ impl Selection {
         self.mutation = mutation;
         let mut parts = path.trim_start_matches('/').split('/');
         self.service = match parts.next()? {
-            TERMINALS_SEGMENT => Some(LinkService::Terminal),
+            TERMINALS_SEGMENT | COMPUTERS_SEGMENT => Some(LinkService::Terminal),
             BROWSER_SEGMENT => Some(LinkService::Browser),
             OVERVIEW_SEGMENT => Some(LinkService::Workbench),
             WORKTREES_SEGMENT => match parts.nth(1) {
@@ -516,6 +518,7 @@ mod tests {
     #[test_case("/sheet/convert", Some(None); "sheet_convert")]
     #[test_case("/pdf/diff", Some(None); "pdf_diff")]
     #[test_case("/terminals/1", Some(Some(LinkService::Terminal)); "terminal")]
+    #[test_case("/computers/dev/terminals", Some(Some(LinkService::Terminal)); "computer_terminal")]
     #[test_case("/browser/project/status", Some(Some(LinkService::Browser)); "browser")]
     #[test_case("/f/media/hash/frame", None; "frame_segment")]
     #[test_case("/unknown", None; "unknown_segment")]

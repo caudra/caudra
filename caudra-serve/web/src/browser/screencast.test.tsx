@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, mock, spyOn, test } from "bun:test"
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
-import Screencast, { type BrowserViewProps } from "./screencast"
+import Screencast, { type BrowserViewProps, type ScreenFrame } from "./screencast"
 import type { Frame } from "./client"
 import type { ClientMessage } from "@/browser/schema"
 
@@ -47,7 +47,7 @@ afterEach(() => {
 
 function mount(enabled = true, props: Partial<BrowserViewProps> = {}) {
   const sent: ClientMessage[] = []
-  let deliver: (frame: Frame) => void = () => {}
+  let deliver: (frame: ScreenFrame) => void = () => {}
   let subscribed = false
   const container = document.createElement("div")
   document.body.append(container)
@@ -84,7 +84,7 @@ function mount(enabled = true, props: Partial<BrowserViewProps> = {}) {
     canvas,
     keyboard,
     sent,
-    frame: (frame = FRAME) => deliver(frame),
+    frame: (frame: ScreenFrame = FRAME) => deliver(frame),
     subscribed: () => subscribed
   }
 }
@@ -123,6 +123,28 @@ test("the canvas drops the page's cursor once a new tab has none", () => {
   )
 
   expect(view.canvas.style.cursor).toBe("")
+})
+
+const AGENT_CURSOR = { x: 640, y: 400, action: "click" }
+const SHOWN_WIDTH = 640
+
+test.each([
+  ["marks where the agent points on a screen that draws no pointer", true, { left: "320px", top: "200px" }],
+  ["leaves a page that draws its own pointer unmarked", false, null],
+] as const)("the stage %s", async (_name, marksCursor, shown) => {
+  const rect = spyOn(HTMLCanvasElement.prototype, "getBoundingClientRect").mockReturnValue(
+    new DOMRect(0, 0, SHOWN_WIDTH, SHOWN_WIDTH / 2),
+  )
+  try {
+    const view = mount(true, { cursor: AGENT_CURSOR, marksCursor })
+    view.frame()
+    await act(async () => {})
+    const marker = view.container.querySelector<HTMLElement>("[data-testid=agent-pointer]")
+
+    expect(marker && { left: marker.style.left, top: marker.style.top }).toEqual(shown)
+  } finally {
+    rect.mockRestore()
+  }
 })
 
 test("keeps the canvas backing store across frames of the same size", async () => {
@@ -354,4 +376,85 @@ test.each([
   } finally {
     media.mockRestore()
   }
+})
+
+const SCREEN = { width: 1280, height: 800 }
+const RECTS = [
+  [0, 0, 1280, 800],
+  [40, 60, 200, 100],
+] as const
+
+test("a screen's rectangles draw in the order they came, where they belong, even when a later one decodes first", async () => {
+  const decodes = RECTS.map(() => Promise.withResolvers<{ width: number; height: number; close: () => void }>())
+  let decoding = 0
+  Object.defineProperty(globalThis, "createImageBitmap", { configurable: true, value: () => decodes[decoding++]!.promise })
+  const view = mount()
+  RECTS.forEach((rect, seq) => view.frame({ header: { seq, ...SCREEN, rect }, jpeg: new Uint8Array([seq]) }))
+  const bitmaps = RECTS.map(([, , width, height]) => ({ width, height, close: closed }))
+  await act(async () => {
+    decodes[1]!.resolve(bitmaps[1]!)
+  })
+  expect(draw).not.toHaveBeenCalled()
+  await act(async () => {
+    decodes[0]!.resolve(bitmaps[0]!)
+  })
+  expect(draw.mock.calls).toEqual(RECTS.map((rect, index) => [bitmaps[index], ...rect]) as never)
+  expect([view.canvas.width, view.canvas.height]).toEqual([SCREEN.width, SCREEN.height])
+  expect(view.sent).toEqual(RECTS.map((_, seq) => ({ type: "ack", seq })))
+})
+
+test("on a screen that takes no touch, a tap clicks where it landed", async () => {
+  const view = mount(true, { touchAsMouse: true })
+  await act(async () => view.frame())
+  spyOn(view.canvas, "getBoundingClientRect").mockReturnValue({ left: 0, top: 0, width: 1280, height: 800 } as DOMRect)
+  for (const type of ["touchstart", "touchend"]) {
+    const tap = new Event(type, { bubbles: true, cancelable: true })
+    const finger = { clientX: 100, clientY: 50, identifier: 1 }
+    Object.defineProperties(tap, { changedTouches: { value: [finger] }, touches: { value: type === "touchstart" ? [finger] : [] } })
+    act(() => view.canvas.dispatchEvent(tap))
+  }
+  expect(view.sent.flatMap((message) => (message.type === "mouse" ? [[message.event, message.x, message.y]] : []))).toEqual([
+    ["mouseMoved", 100, 50],
+    ["mousePressed", 100, 50],
+    ["mouseReleased", 100, 50],
+  ])
+})
+
+test("where a key press types, Ctrl+C reaches the screen as a key rather than copying the page", () => {
+  const view = mount(true, { typedAsText: true })
+  const copy = new KeyboardEvent("keydown", { key: "c", code: "KeyC", ctrlKey: true, bubbles: true, cancelable: true })
+  act(() => {
+    view.keyboard.focus()
+    view.keyboard.dispatchEvent(copy)
+  })
+  expect(copy.defaultPrevented).toBe(true)
+  expect(view.sent).toContainEqual(expect.objectContaining({ type: "key", event: "keyDown", key: "c", modifiers: 2 }))
+})
+
+test("a rectangle that fails to decode asks for a fresh screen instead of acknowledging it", async () => {
+  Object.defineProperty(globalThis, "createImageBitmap", {
+    configurable: true,
+    value: async () => {
+      throw new Error("Invalid JPEG")
+    }
+  })
+  const refresh = mock(() => {})
+  const view = mount(true, { refresh })
+  await act(async () => {
+    view.frame()
+  })
+  expect(refresh).toHaveBeenCalledTimes(1)
+  expect(view.sent).toEqual([])
+})
+
+test("where a key press types, letters from the keyboard go only as text, so they type once", () => {
+  const view = mount(true, { typedAsText: true })
+  act(() => {
+    view.keyboard.focus()
+    view.keyboard.dispatchEvent(new KeyboardEvent("keydown", { key: "a", code: "KeyA", bubbles: true, cancelable: true }))
+    view.keyboard.value += "a"
+    view.keyboard.dispatchEvent(new InputEvent("input", { inputType: "insertText", data: "a", bubbles: true }))
+    view.keyboard.dispatchEvent(new KeyboardEvent("keyup", { key: "a", code: "KeyA", bubbles: true, cancelable: true }))
+  })
+  expect(view.sent).toEqual([{ type: "insertText", text: "a" }])
 })

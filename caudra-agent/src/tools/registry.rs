@@ -25,8 +25,8 @@ use serde_json::{Value, json};
 
 use crate::mcp::kind::McpCallFacts;
 use crate::permissions::{
-    PermissionAuthorityProfile, PermissionExecutorKind, PermissionManager, PermissionResource,
-    PermissionRisk, PermissionSubject,
+    PermissionAuthorityProfile, PermissionExecutorKind, PermissionManager, PermissionPreview,
+    PermissionResource, PermissionRisk, PermissionSubject,
 };
 use crate::template::Vars;
 use crate::types::Annotation;
@@ -533,6 +533,9 @@ pub struct PermissionIntent {
     pub mcp: Option<McpCallFacts>,
     /// What the prompt says the call does, one line each, in place of the tool's own summary.
     pub action: Option<String>,
+    /// Where the call runs when that is not this machine, a line the prompt shows under the action.
+    pub place: Option<String>,
+    pub preview: Option<PermissionPreview>,
 }
 
 impl PermissionIntent {
@@ -548,6 +551,8 @@ impl PermissionIntent {
             authority: PermissionAuthorityProfile::default(),
             mcp: None,
             action: None,
+            place: None,
+            preview: None,
         }
     }
 
@@ -558,6 +563,16 @@ impl PermissionIntent {
 
     pub fn with_action(mut self, action: String) -> Self {
         self.action = Some(action);
+        self
+    }
+
+    pub fn with_place(mut self, place: String) -> Self {
+        self.place = Some(place);
+        self
+    }
+
+    pub fn with_preview(mut self, preview: PermissionPreview) -> Self {
+        self.preview = Some(preview);
         self
     }
 }
@@ -577,6 +592,11 @@ pub trait ToolInvocation: Send + Sync {
 
     fn start_header(&self, root: &Path) -> HeaderFuture;
     fn shell_timeout(&self) -> Option<Duration> {
+        None
+    }
+    /// What the saved full output of a call that runs a command is named after, when it is not
+    /// the shell tool's command.
+    fn output_label(&self) -> Option<String> {
         None
     }
     /// Reduces what a shell command has printed so far as its final result
@@ -663,6 +683,20 @@ pub trait ToolInvocation: Send + Sync {
         Box::pin(std::future::ready(None))
     }
     fn permission_input(&self) -> Option<&Value> {
+        None
+    }
+    /// What the call's prompt shows of it beyond its intent, built only once dispatch knows the
+    /// call asks, since building it costs more than the check.
+    fn prompt_preview<'a>(
+        &'a self,
+        _ctx: &'a ToolContext,
+    ) -> Option<BoxFuture<'a, Option<PermissionPreview>>> {
+        None
+    }
+    /// Resolves, with why, once the call may no longer run whatever the user answers, as a
+    /// desktop call does once the user took the desktop. Dispatch then withdraws its prompt and
+    /// fails the call with that.
+    fn withdrawn<'a>(&'a self, _ctx: &'a ToolContext) -> Option<BoxFuture<'a, String>> {
         None
     }
     /// Runs after permission enforcement and `ToolStart`. Some call paths skip

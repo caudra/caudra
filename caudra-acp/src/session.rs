@@ -14,7 +14,7 @@ use agent_client_protocol_schema::v1::{
 use caudra_agent::agent::task_runner::ModeResolver;
 use caudra_agent::background::BackgroundTasks;
 use caudra_agent::card::{self, Tense};
-use caudra_agent::code::app_tabs::AppTabHost;
+use caudra_agent::code::app_tabs::{AppTabHost, Opening};
 use caudra_agent::code::render::RenderHost;
 use caudra_agent::config_watch::ConfigSource;
 use caudra_agent::headless::{InteractiveHandle, InteractiveRun, Live, billed_cost};
@@ -1032,7 +1032,17 @@ impl EventPump {
             .map(|session| RenderHost::new(session, move || render_outbound.renders_html()));
         let (apps_outbound, apps_sid) = (outbound.clone(), sid.clone());
         let _app_tab_host = host_session.map(|session| {
-            AppTabHost::new(session, move |name| apps_outbound.open_app(&apps_sid, name))
+            AppTabHost::new(session, move |opening| match opening {
+                Opening::App(name) => apps_outbound.open_app(&apps_sid, name),
+                Opening::Terminal {
+                    computer,
+                    terminal,
+                    node,
+                } => apps_outbound.open_computer_terminal(&apps_sid, computer, terminal, node),
+                Opening::Desktop { computer, node } => {
+                    apps_outbound.open_computer_desktop(&apps_sid, computer, node)
+                }
+            })
         });
         let mut ends = child.task_ends();
         let watch = |background: &Option<BackgroundTasks>, ends: &Option<TaskEnds>| {

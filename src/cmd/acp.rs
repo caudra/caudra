@@ -19,8 +19,8 @@ use caudra_agent::session::changes::ChangeStores;
 use caudra_agent::session::control::{ForkedSession, HostImplemented};
 use caudra_agent::tools::ToolRegistry;
 use caudra_config::{
-    BrowserConfig, CodeIntelConfig, ConnectConfig, LinkConfig, MessagingConfig, ProviderConfig,
-    PushConfig, ServeConfig, WorktreesConfig, load_permissions,
+    BrowserConfig, CodeIntelConfig, ComputersConfig, ConnectConfig, LinkConfig, MessagingConfig,
+    ProviderConfig, PushConfig, ServeConfig, WorktreesConfig, load_permissions,
 };
 use caudra_lua::{EventHandle, PluginHost};
 use caudra_providers::Timeouts;
@@ -288,6 +288,8 @@ pub(super) struct Served {
     /// What the sessions message through, `None` when it failed to start.
     pub peer_host: Option<Arc<PeerHost>>,
     pub messaging: MessagingConfig,
+    /// What the computers `caudra serve` runs get by default.
+    pub computers: ComputersConfig,
 }
 
 /// The ephemeral state root, the log sink and the library watch, held for their `Drop`.
@@ -427,6 +429,7 @@ pub(super) fn prepare(
         forks,
         peer_host,
         messaging: config.agent.messaging,
+        computers: config.agent.computers,
     })
 }
 

@@ -16,27 +16,28 @@ pub use caudra_storage::permission_state::{
 pub use caudra_storage::sessions::PermissionMode;
 pub use command_pattern::{PatternFault, PatternGrade, PatternParts, grade_command_pattern};
 pub use sed_script::{sed_only_prints, sed_written_files};
-use structured::NORMALIZED_COMMAND_ATTRIBUTE;
 pub(crate) use structured::hex_encode;
 pub use structured::{
     ALL_PROJECTS_HISTORY, AutoNote, AutopilotNote, BOARD_RESOURCE, COMMAND_EXACT_PREFIX,
     COMMAND_GROUP_PREFIX, COMMAND_OBSERVATION_ATTRIBUTE, COMMAND_OBSERVATION_BINDING_ATTRIBUTE,
     COMMAND_PATTERN_PREFIX, COMMAND_TEMPLATE_PREFIX, COMPOSABLE_SHELL_OPTIONS,
-    CONFINED_READ_AUTHORITY, ComposedAnswerError, ComposedRow, EngineFlag, MCP_SERVER_READS_OPTION,
-    MCP_SERVER_RESOURCE, OPACITY_ATTRIBUTE, PermissionAdvisory, PermissionArgumentConstraint,
+    COMPUTER_ACTION_ATTRIBUTE, COMPUTER_ATTRIBUTE, COMPUTER_CWD_ATTRIBUTE, COMPUTER_ENV_ATTRIBUTE,
+    COMPUTER_OPTION, CONFINED_READ_AUTHORITY, ComposedAnswerError, ComposedRow, ComputerAction,
+    EngineFlag, MCP_SERVER_READS_OPTION, MCP_SERVER_RESOURCE, NORMALIZED_COMMAND_ATTRIBUTE,
+    OPACITY_ATTRIBUTE, PermissionAdvisory, PermissionArgumentConstraint,
     PermissionAuthorityProfile, PermissionCapabilityFamily, PermissionCaution,
     PermissionExecutorKind, PermissionLifetime, PermissionOptionGroup, PermissionPresentation,
-    PermissionRequest, PermissionResource, PermissionResourceAccess, PermissionResourceConstraint,
-    PermissionResourceKind, PermissionResourcePresentation, PermissionResourceSelector,
-    PermissionRisk, PermissionRowGrant, PermissionRuleOption, PermissionRuleRecord,
-    PermissionSubject, PolicyRule, PromptReason, READ_ONLY_MCP_TOOL_OPTION, ResourceCoverage,
-    ResourceStanding, RuleOrigin, SESSION_HISTORY_READS_OPTION, SESSION_HISTORY_RESOURCE,
-    ScriptLanguage, SelectedInputError, SelectedPermissionArgument, ShellOpacity,
-    StructuredPermissionDecision, StructuredPermissionEffect, StructuredPermissionRule,
-    UnknownShellOpacity, argument_constraint_matches, canonical_json, canonical_json_sha256,
-    escape_json_pointer_segment, evaluate_structured_permission_rules,
-    filesystem_permission_resource, json_pointer, mcp_permission_intent,
-    permission_rule_covers_request, permission_rule_covers_resource,
+    PermissionPreview, PermissionRequest, PermissionResource, PermissionResourceAccess,
+    PermissionResourceConstraint, PermissionResourceKind, PermissionResourcePresentation,
+    PermissionResourceSelector, PermissionRisk, PermissionRowGrant, PermissionRuleOption,
+    PermissionRuleRecord, PermissionSubject, PolicyRule, PromptReason, READ_ONLY_MCP_TOOL_OPTION,
+    ResourceCoverage, ResourceStanding, RuleOrigin, SESSION_HISTORY_READS_OPTION,
+    SESSION_HISTORY_RESOURCE, ScriptLanguage, SelectedInputError, SelectedPermissionArgument,
+    ShellOpacity, StructuredPermissionDecision, StructuredPermissionEffect,
+    StructuredPermissionRule, UnknownShellOpacity, all_in_computer, argument_constraint_matches,
+    canonical_json, canonical_json_sha256, escape_json_pointer_segment,
+    evaluate_structured_permission_rules, filesystem_permission_resource, json_pointer,
+    mcp_permission_intent, permission_rule_covers_request, permission_rule_covers_resource,
     permission_rule_intersects_request, permission_rules_cover_request,
     permission_rules_resource_standing, prepared_command_binding, resource_constraint_matches,
     selected_input, selected_input_digest, selected_input_pointer, update_presentation_coverage,
@@ -49,9 +50,9 @@ pub(crate) use manager::PassiveDecisionRevision;
 pub use manager::{PermissionManager, PermissionProjectFilter, RevokedRuleScope};
 mod policy;
 pub use policy::{
-    ActivePolicyRule, CONFINED_READ_ATTRIBUTE, CONFINED_READ_VALUE, CURRENT_PROJECT_ATTRIBUTE,
-    CURRENT_PROJECT_VALUE, PERMISSION_DENIED_PREFIX, PermissionPolicyError, PluginRuleStore,
-    VerifiedLocalSourceLocator,
+    ActivePolicyRule, COMPUTER_OWN_TERMINAL_ATTRIBUTE, COMPUTER_OWN_TERMINAL_VALUE,
+    CONFINED_READ_ATTRIBUTE, CONFINED_READ_VALUE, CURRENT_PROJECT_ATTRIBUTE, CURRENT_PROJECT_VALUE,
+    PERMISSION_DENIED_PREFIX, PermissionPolicyError, PluginRuleStore, VerifiedLocalSourceLocator,
 };
 use policy::{
     ConfiguredPolicy, SharedPermissionState, builtin_rules, configured_policy, shared_policy,

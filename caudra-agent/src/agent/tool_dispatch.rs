@@ -25,7 +25,7 @@ use crate::decisions::{
 };
 use crate::mcp::McpSession;
 use crate::mcp::call::CallScope;
-use crate::permissions::{PermissionError, canonical_json, guard_tool_call};
+use crate::permissions::{PermissionError, UnaskedStanding, canonical_json, guard_tool_call};
 use crate::shell_eta::{Forecast, ShellEta, eta_label};
 use crate::shell_slots::{self, ShellSlot};
 use crate::task_set::TaskSet;
@@ -1141,7 +1141,7 @@ async fn run_inner(
             }
         }
 
-        if let Err(refusal) = enforce_permission(
+        let enforced = enforce_permission(
             invocation.as_ref(),
             prepared_intent.as_ref(),
             entry,
@@ -1149,9 +1149,15 @@ async fn run_inner(
             input,
             ctx,
             &id,
-        )
-        .await
-        {
+        );
+        let enforced = match invocation.withdrawn(ctx) {
+            Some(withdrawn) => {
+                let withdrawn = async { Err(ToolError::new(ToolFailure::Other, withdrawn.await)) };
+                future::or(enforced, withdrawn).await
+            }
+            None => enforced.await,
+        };
+        if let Err(refusal) = enforced {
             invocation.abandon(ctx).await;
             return done_error(refusal.failure, refusal.message);
         }
@@ -1221,13 +1227,15 @@ async fn run_inner(
             }
         };
 
-        let output_label = invocation.shell_timeout().and_then(|_| {
-            invocation
-                .permission_input()
-                .unwrap_or(input)
-                .get(BASH_COMMAND_FIELD)
-                .and_then(Value::as_str)
-                .map(crate::tool_output::shell_output_label)
+        let output_label = invocation.output_label().or_else(|| {
+            invocation.shell_timeout().and_then(|_| {
+                invocation
+                    .permission_input()
+                    .unwrap_or(input)
+                    .get(BASH_COMMAND_FIELD)
+                    .and_then(Value::as_str)
+                    .map(crate::tool_output::shell_output_label)
+            })
         });
         let owned_shell = invocation.shell_timeout().zip(ctx.job_scope());
         if let Some((timeout, scope)) = owned_shell {
@@ -2123,6 +2131,30 @@ async fn enforce_permission(
                 .await
                 .map_err(|error| permission_refusal(ctx, &error));
         }
+        let previewed;
+        let intent = match inv.prompt_preview(ctx) {
+            Some(preview)
+                if matches!(
+                    ctx.permissions.standing_unasked(
+                        &tool_key,
+                        intent,
+                        input,
+                        identity.clone(),
+                        include_builtin_allows,
+                    ),
+                    UnaskedStanding::Asks(_) | UnaskedStanding::Unsettled
+                ) =>
+            {
+                match preview.await {
+                    Some(preview) => {
+                        previewed = intent.clone().with_preview(preview);
+                        &previewed
+                    }
+                    None => intent,
+                }
+            }
+            _ => intent,
+        };
         ctx.permissions
             .enforce_with_intent(
                 &tool_key,

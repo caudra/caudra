@@ -596,6 +596,7 @@ pub fn run(
         forks,
         peer_host,
         messaging,
+        computers,
     } = acp::prepare(None, cli, storage, setup::MODE_SERVE, started)?;
     let provider_accounts = Arc::clone(&params.provider_accounts);
     let status = StatusFeed::default();
@@ -661,6 +662,7 @@ pub fn run(
         push,
         memory: true,
         restarts,
+        computers,
     };
     let server = instance.serve(
         SocketAddr::new(bind, port),

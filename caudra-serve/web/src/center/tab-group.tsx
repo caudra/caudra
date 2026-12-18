@@ -14,6 +14,7 @@ import {
   LoaderCircleIcon,
   MessageSquareIcon,
   MessageSquarePlusIcon,
+  MonitorIcon,
   PinIcon,
   PlusIcon,
   SquareTerminalIcon,
@@ -90,7 +91,7 @@ import { sessionTitle, UNTITLED_SESSION } from "#web/chat/chat-pane"
 import { ATTENTION_LABELS, sessionAttention, sessionMode } from "@/sessions/organization"
 import { MODE_TONES } from "#web/sessions/session-row"
 import { machineLabel, NO_STATUS, projectsOf, terminalKey, useApp } from "@/store"
-import { terminalLabel } from "@/terminal/api"
+import { computerTerminalLabel, terminalLabel } from "@/terminal/api"
 import { PROGRESS_FAILED, PROGRESS_PAUSED, progressLabel, type Progress } from "@/terminal/signals"
 import { useHostedWorkbench } from "#web/workbench/editors"
 import { FileTabTools } from "#web/workbench/file-tab-tools"
@@ -199,7 +200,7 @@ export function useTabFace(tab: CenterTab): TabFace {
   const terminal = useApp((state) =>
     tab.kind === "terminal" ? state.terminals.find((listed) => listed.id === tab.id && nodeOf(listed) === tab.node) : undefined
   )
-  const machine = useApp((state) => (tab.kind === "terminal" || tab.kind === "chat" ? machineLabel(state, tab.node) : null))
+  const machine = useApp((state) => (tab.kind === "terminal" || tab.kind === "chat" || tab.kind === "computer" ? machineLabel(state, tab.node) : null))
   const chatTitle = useApp((state) =>
     tab.kind === "chat" ? (state.sessions[tab.session]?.title ?? state.listed?.find((row) => row.id === tab.session)?.title ?? null) : null
   )
@@ -263,9 +264,12 @@ export function useTabFace(tab: CenterTab): TabFace {
       return { icon: <AppWindowIcon aria-hidden />, label: tab.app, data: { "data-testid": "app-tab" } }
     case "terminal":
       return {
-        icon: <SquareTerminalIcon aria-hidden />,
-        label: status.title || (terminal ? terminalLabel(terminal) : "Terminal"),
-        place: [terminal && baseName(terminal.cwd), machine],
+        icon: terminal?.computer === undefined ? <SquareTerminalIcon aria-hidden /> : <MonitorIcon aria-hidden />,
+        label:
+          terminal?.computer === undefined
+            ? status.title || (terminal ? terminalLabel(terminal) : "Terminal")
+            : computerTerminalLabel(terminal.computer, tab.id, status.title),
+        place: [terminal && (terminal.computer ?? baseName(terminal.cwd)), machine],
         extra: (
           <>
             {machine !== null && <span className="max-w-24 truncate text-xs text-muted-foreground">{machine}</span>}
@@ -281,7 +285,15 @@ export function useTabFace(tab: CenterTab): TabFace {
             {terminal?.exited && <span className="text-xs text-muted-foreground">{EXITED}</span>}
           </>
         ),
-        data: { "data-testid": "terminal-tab", "data-exited": terminal?.exited ?? false, "data-node": tab.node },
+        data: { "data-testid": "terminal-tab", "data-exited": terminal?.exited ?? false, "data-node": tab.node, "data-computer": terminal?.computer },
+      }
+    case "computer":
+      return {
+        icon: <MonitorIcon aria-hidden />,
+        label: tab.name,
+        extra: machine !== null && <span className="max-w-24 truncate text-xs text-muted-foreground">{machine}</span>,
+        data: { "data-testid": "computer-tab", "data-node": tab.node },
+        place: [machine],
       }
     case "browser":
       return {
@@ -391,7 +403,7 @@ function OpenInMenu({ item }: { item: NewTabItem }) {
       <DropdownMenuPortal>
         <DropdownMenuSubContent className="max-h-(--radix-dropdown-menu-content-available-height) max-w-80 overflow-y-auto">
           {places.length === 0 ? (
-            <DropdownMenuItem disabled>{NO_PROJECTS}</DropdownMenuItem>
+            <DropdownMenuItem disabled>{item.empty ?? NO_PROJECTS}</DropdownMenuItem>
           ) : (
             places.map((place) => {
               const refusal = item.refuses ? refusals[place.node] : null
@@ -414,16 +426,17 @@ function OpenInMenu({ item }: { item: NewTabItem }) {
 /** The New tab menu: a plus button in a tab bar, or a labelled one that `wide` stretches across a list. */
 function NewTabMenu({ group, wide = false, opened }: { group: GroupId; wide?: boolean; opened?: () => void }) {
   const opening = useRef(false)
+  const [shown, setShown] = useState(false)
   const sections = useNewTabItems(group, () => {
     opening.current = true
     opened?.()
-  })
+  }, shown)
   // While the menu shrinks away, an item sliding off the pointer would focus the menu and take the new tab's keys.
   const keepNewTabFocus = (event: PointerEvent) => {
     if (opening.current) event.preventDefault()
   }
   return (
-    <DropdownMenu>
+    <DropdownMenu onOpenChange={setShown}>
       <DropdownMenuTrigger asChild>
         {wide ? (
           <Button className="min-h-11 justify-start" variant="outline">

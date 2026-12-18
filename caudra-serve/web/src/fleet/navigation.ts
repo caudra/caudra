@@ -1,7 +1,8 @@
 import { createContext } from "react"
-import { BellIcon, BlocksIcon, BrainIcon, ChartColumnIcon, CpuIcon, FolderGitIcon, KeyRoundIcon, LibraryBigIcon, MessagesSquareIcon, MonitorSmartphoneIcon, NetworkIcon, PlugIcon, RadioTowerIcon, ServerCogIcon, VariableIcon } from "lucide-react"
+import { BellIcon, BlocksIcon, BrainIcon, ChartColumnIcon, CpuIcon, FolderGitIcon, KeyRoundIcon, LibraryBigIcon, MessagesSquareIcon, MonitorIcon, MonitorSmartphoneIcon, NetworkIcon, PlugIcon, RadioTowerIcon, ServerCogIcon, VariableIcon } from "lucide-react"
 
 import { MESSAGING } from "#web/messaging/search"
+import { COMPUTERS_TITLE } from "@/computers/text"
 import { ENV_TITLE } from "@/env/text"
 import { PROJECTS_TITLE } from "@/hub-projects/text"
 import { CONNECT_INTERFACE } from "@/lib/pair-interface"
@@ -38,6 +39,7 @@ export const FLEET_PAGES = [
   { id: "push", to: "/hub/push", label: NOTIFICATIONS, icon: BellIcon, group: THIS_BROWSER, aliases: "push alerts preferences" },
   { id: "messaging", to: "/hub/messaging", label: MESSAGING, icon: MessagesSquareIcon, group: WORKSPACE, aliases: "messages mail" },
   { id: "apps", to: "/hub/apps", label: "Apps", icon: BlocksIcon, group: WORKSPACE, aliases: "applications" },
+  { id: "computers", to: "/hub/computers", label: COMPUTERS_TITLE, icon: MonitorIcon, group: WORKSPACE, aliases: "microvms sandboxes virtual machines desktops" },
 ] as const
 export type FleetAddress = typeof FLEET_PAGES[number]["to"]
 type FleetPage = typeof FLEET_PAGES[number]

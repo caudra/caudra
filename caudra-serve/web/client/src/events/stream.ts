@@ -30,6 +30,8 @@ export const TERMINALS_EVENT = "terminals"
 export const BROWSER_EVENT = "browser"
 /** A repository's board changed: its clock moved. */
 export const BOARD_EVENT = "board"
+/** A node's computers may have changed: its clock moved. */
+export const COMPUTERS_EVENT = "computers"
 /** The browsers signed in to the server changed: their clock moved. */
 export const DEVICES_EVENT = "devices"
 /** An app's state changed, it was published or rolled back to `revision`, or it was removed. */
@@ -179,6 +181,7 @@ export type StreamEvent =
   | { kind: typeof TERMINALS_EVENT; node: NodeId; terminals: TerminalInfo[] }
   | { kind: typeof BROWSER_EVENT; browser: BrowserNews }
   | { kind: typeof BOARD_EVENT; node: NodeId; repository: string; clock: number }
+  | { kind: typeof COMPUTERS_EVENT; node: NodeId; clock: number }
   | { kind: typeof DEVICES_EVENT; clock: number }
   | { kind: typeof APPS_EVENT; change: AppChange }
   | { kind: typeof APPS_SNAPSHOT_EVENT; apps: AppChange[] }
@@ -240,6 +243,9 @@ export function parseEvents(text: string): { events: StreamEvent[]; rest: string
     } else if (name === BOARD_EVENT) {
       const { node, repository, clock } = value as { node: NodeId; repository: string; clock: number }
       events.push({ kind: BOARD_EVENT, node, repository, clock })
+    } else if (name === COMPUTERS_EVENT) {
+      const { node, clock } = value as { node: NodeId; clock: number }
+      events.push({ kind: COMPUTERS_EVENT, node, clock })
     } else if (name === DEVICES_EVENT) {
       events.push({ kind: DEVICES_EVENT, clock: (value as { clock: number }).clock })
     } else if (name === APPS_EVENT) {

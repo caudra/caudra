@@ -11,6 +11,10 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use caudra_connect::label::redact;
 use caudra_link::Acting;
+use caudra_storage::StateDir;
+use caudra_storage::id::SessionId;
+#[cfg(target_os = "linux")]
+use caudra_storage::sessions::{process_started, session_lease_pids};
 use hmac::{Hmac, KeyInit, Mac};
 use http::header::{AUTHORIZATION, HOST, ORIGIN, UPGRADE, WWW_AUTHENTICATE};
 use http::uri::Authority;
@@ -30,10 +34,13 @@ use crate::device_proof::refuse_pairing;
 use crate::devices::{DeviceId, Devices, UnsavedSignOut};
 use crate::instance::{HTTP_SCHEME, ServerUrl};
 use crate::interfaces::{PairChoice, PairInterface};
+use crate::link::SESSION_HEADER;
 use crate::node::{Caller, HUB_OWN_READS};
 use crate::route::Route;
 use crate::routes::AppState;
-use crate::{Ingress, ServeError};
+#[cfg(target_os = "linux")]
+use crate::{ControlPeer, PeerProcess};
+use crate::{Ingress, Peer, ServeError};
 
 pub(crate) const UNAUTHORIZED: &str = "Unauthorized: open the link `caudra serve` or `caudra serve pair` prints, or send the secret in serve.json as a bearer token\n";
 const LOGIN_REFUSED: &str = "This sign-in link was used already or has expired. Run `caudra serve`, or `caudra serve pair` for another device, for a fresh one.\n";
@@ -75,6 +82,12 @@ pub(crate) const PLAYBACK_TICKET_LIFETIME: Duration = Duration::from_secs(10 * 6
 pub(crate) const FOREIGN_ORIGIN_REFUSED: &str = "refused a request from another origin";
 const UNKNOWN_HOST_REFUSED: &str = "refused a request for a host the server does not know";
 pub(crate) const NO_CREDENTIAL_REFUSED: &str = "refused a request without a credential";
+#[cfg(target_os = "linux")]
+const SESSION_NOT_HELD: &str = "the caller does not hold the session it claims";
+#[cfg(target_os = "linux")]
+const SESSION_NOT_READ: &str = "could not read who holds the session a caller claims";
+#[cfg(target_os = "linux")]
+const SESSION_PEER_GONE: &str = "the process that connected has exited, and another now has its ID";
 pub(crate) const CLI_ONLY_REFUSED: &str = "refused a browser a command-line route";
 pub(crate) const HUB_OWN_WORK_REFUSED: &str =
     "refused a request the hub made for no one beyond reading its lists";
@@ -1100,10 +1113,78 @@ fn foreign_origin(request: &Request) -> Response {
 
 /// What the hub tells a node of the caller of `request`.
 pub(crate) fn caller(state: &AppState, request: &Request) -> Caller {
+    let principal = state.auth.principal(request.headers());
+    let session = principal
+        .as_ref()
+        .filter(|principal| matches!(principal, Principal::Cli))
+        .and_then(|_| {
+            proven_session(
+                &state.state_dir,
+                request.extensions().get(),
+                request.headers(),
+            )
+        });
     Caller {
-        principal: state.auth.principal(request.headers()),
+        principal,
         same_origin: admits_origin(state, request),
+        session,
     }
+}
+
+/// The session `headers` claim to act for, unproven.
+pub(crate) fn claimed_session(headers: &HeaderMap) -> Option<SessionId> {
+    headers.get(SESSION_HEADER)?.to_str().ok()?.parse().ok()
+}
+
+/// The session `headers` claim, once the process at the other end of this server's own socket holds
+/// its lease. Each request reads the lease's holders from the kernel afresh, then checks that the
+/// process with the connecting ID is still the one that connected, so a process that reused the ID
+/// of an exited one cannot pass for it.
+///
+/// This separates sessions from each other and from processes that only hold the server's secret.
+/// It is no boundary against a process of the same user that can rewrite the state directory or
+/// trace another process.
+#[cfg(target_os = "linux")]
+pub(crate) fn proven_session(
+    state_dir: &StateDir,
+    peer: Option<&Peer>,
+    headers: &HeaderMap,
+) -> Option<SessionId> {
+    let Some(Peer::ControlSocket(ControlPeer {
+        process: Some(PeerProcess { pid, started }),
+    })) = peer
+    else {
+        return None;
+    };
+    let session = claimed_session(headers)?;
+    match session_lease_pids(state_dir, session) {
+        Ok(holders) if holders.contains(pid) => {
+            if process_started(*pid).ok() == Some(*started) {
+                Some(session)
+            } else {
+                tracing::debug!(%session, pid, "{SESSION_PEER_GONE}");
+                None
+            }
+        }
+        Ok(_) => {
+            tracing::debug!(%session, pid, "{SESSION_NOT_HELD}");
+            None
+        }
+        Err(error) => {
+            tracing::debug!(%session, pid, %error, "{SESSION_NOT_READ}");
+            None
+        }
+    }
+}
+
+/// No session is proven where the kernel does not name a lock's holders.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn proven_session(
+    _state_dir: &StateDir,
+    _peer: Option<&Peer>,
+    _headers: &HeaderMap,
+) -> Option<SessionId> {
+    None
 }
 
 /// The template of the route a request matched, never its path, which may carry a ticket or a
@@ -1179,6 +1260,20 @@ pub(crate) async fn require_cli(request: Request, next: Next) -> Response {
     (StatusCode::FORBIDDEN, CLI_ONLY).into_response()
 }
 
+/// [`require_cli`], or a hub over its link acting for its own command line.
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) async fn require_command_line(request: Request, next: Next) -> Response {
+    if request
+        .extensions()
+        .get::<Principal>()
+        .is_some_and(|principal| principal.acting() == Some(Acting::Cli))
+    {
+        return next.run(request).await;
+    }
+    tracing::debug!(route = route(&request), "{CLI_ONLY_REFUSED}");
+    (StatusCode::FORBIDDEN, CLI_ONLY).into_response()
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use http::header::{AUTHORIZATION, CONNECTION, COOKIE, HOST, SET_COOKIE};
@@ -1190,6 +1285,7 @@ pub(crate) mod tests {
     use axum::middleware;
     use axum::routing::any;
     use caudra_connect::label::{Label, REDACTED_LABEL};
+    use caudra_link::identity::random_id;
     use futures_lite::future;
     use http::{HeaderName, Method, StatusCode};
     use hyper::service::Service;
@@ -2564,11 +2660,43 @@ pub(crate) mod tests {
                 on_behalf_of,
             })),
             same_origin: true,
+            session: None,
         };
         let request = Request::builder()
             .method(method)
             .uri(path)
             .extension(caller)
+            .body(Body::empty())
+            .unwrap();
+
+        let reply = future::block_on(TowerToHyperService::new(router).call(request)).unwrap();
+
+        assert_eq!(reply.status(), expected);
+    }
+
+    fn hub_acting(on_behalf_of: Option<Acting>) -> Principal {
+        Principal::Hub(HubCaller {
+            hub: LABEL.to_owned(),
+            on_behalf_of,
+        })
+    }
+
+    /// Only the command line, its own or a hub's over the link, reaches a command-line route
+    /// that a hub may call.
+    #[test_case(Principal::Cli, StatusCode::OK ; "the_command_line")]
+    #[test_case(hub_acting(Some(Acting::Cli)), StatusCode::OK ; "a_hub_for_its_command_line")]
+    #[test_case(hub_acting(Some(Acting::Device { id: ANY_ID.to_owned() })), StatusCode::FORBIDDEN ; "a_hub_for_a_device")]
+    #[test_case(hub_acting(Some(Acting::Local { instance: random_id().unwrap() })), StatusCode::FORBIDDEN ; "a_hub_for_a_local_process")]
+    #[test_case(hub_acting(None), StatusCode::FORBIDDEN ; "a_hub_for_no_one")]
+    #[test_case(Principal::Device(DeviceId::try_from(ANY_ID.to_owned()).unwrap()), StatusCode::FORBIDDEN ; "a_device")]
+    fn a_command_line_route_a_hub_may_call(principal: Principal, expected: StatusCode) {
+        let router = Router::new()
+            .route(TERMINALS_PATH, any(|| async { StatusCode::OK }))
+            .route_layer(middleware::from_fn(require_command_line));
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri(TERMINALS_PATH)
+            .extension(principal)
             .body(Body::empty())
             .unwrap();
 

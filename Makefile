@@ -33,6 +33,9 @@ endif
 export WORKCELL_JS_GUEST_WASM := $(CURDIR)/target/js-guest/js-guest.wasm
 export WORKCELL_TYPESCRIPT_JS_GZ := $(CURDIR)/target/js-guest/typescript.js.gz
 export WORKCELL_SYNTAX_GUEST_WASM := $(CURDIR)/target/syntax-guest/syntax-guest.wasm
+# The microsandbox guest agent caudra-computer embeds, for this machine's CPU.
+MSB_AGENTD_ARCH := $(patsubst arm64,aarch64,$(shell uname -m))
+export MSB_EMBED_AGENTD_PATH := $(CURDIR)/target/msb-agentd/agentd-$(MSB_AGENTD_ARCH)
 JS_GUEST_MANIFEST := workcell/crates/js-guest/Cargo.toml
 SYNTAX_GUEST_MANIFEST := workcell/crates/syntax-guest/Cargo.toml
 # Outside the workspace, with its own lockfile and target directory.
@@ -43,7 +46,7 @@ SYNTAX_PARITY := --locked --manifest-path workcell/crates/syntax-parity/Cargo.to
 ANDROID_TARGET := aarch64-linux-android
 ANDROID_FORBIDDEN := crossterm|image|hyper
 
-.PHONY: help hooks js-guest syntax-guest dev-dylib syntax-parity fuzz-grammars target-sweep jobserver-status jobserver-reset install install-fast build check run test test-all test-mcp-servers test-ui-hosts lint lint-all lint-fix fmt-check fmt pylint distribution-tests formats-lint formats-check features-lint standalone-check gen-docs gen-docs-check sync-pstack sync-mattpocock sync-emil sync-knowledge-work workcell-check-native workcell-doc-test machete hakari web web-dev ci
+.PHONY: help hooks js-guest syntax-guest msb-agentd dev-dylib syntax-parity fuzz-grammars target-sweep jobserver-status jobserver-reset install install-fast build check run test test-all test-mcp-servers test-ui-hosts lint lint-all lint-fix fmt-check fmt pylint distribution-tests formats-lint formats-check features-lint standalone-check gen-docs gen-docs-check sync-pstack sync-mattpocock sync-emil sync-knowledge-work workcell-check-native workcell-doc-test machete hakari web web-dev ci
 
 help:
 	@printf '%s\n' \
@@ -55,6 +58,7 @@ help:
 		'  make hooks          Install the repository git hooks for every worktree' \
 		'  make js-guest       Build the QuickJS guest wasm without building Caudra' \
 		'  make syntax-guest   Build the tree-sitter guest wasm without building Caudra' \
+		'  make msb-agentd     Fetch the microsandbox guest agent that computers embed' \
 		'  make syntax-parity  Run Clippy and the suite that checks the syntax guest against native tree-sitter' \
 		'  make fuzz-grammars  Fuzz every shipped tree-sitter grammar for FUZZ_SECONDS each (GRAMMARS= to pick)' \
 		'  make dev-dylib      Link test binaries against one shared library on Linux (DEV_DYLIB=0 to opt out)' \
@@ -118,6 +122,9 @@ js-guest:
 syntax-guest:
 	$(PYTHON) scripts/build-syntax-guest.py
 
+msb-agentd:
+	$(PYTHON) scripts/fetch-msb-agentd.py --arch $(MSB_AGENTD_ARCH)
+
 # Nothing the parity crate builds embeds the JavaScript guest, so it needs only the syntax guest.
 syntax-parity: WORKCELL_JS_GUEST_WASM :=
 syntax-parity: WORKCELL_TYPESCRIPT_JS_GZ :=
@@ -140,49 +147,49 @@ jobserver-status:
 jobserver-reset:
 	$(PYTHON) scripts/host-jobserver.py reset
 
-install: js-guest syntax-guest dev-dylib target-sweep
+install: js-guest syntax-guest msb-agentd dev-dylib target-sweep
 	$(CARGO) install --locked --path . --force $(WEB_UI_FEATURES)
 
-install-fast: js-guest syntax-guest dev-dylib target-sweep
+install-fast: js-guest syntax-guest msb-agentd dev-dylib target-sweep
 	$(CARGO) install --locked --path . --force --profile release-fast $(WEB_UI_FEATURES)
 
-build: js-guest syntax-guest dev-dylib target-sweep
+build: js-guest syntax-guest msb-agentd dev-dylib target-sweep
 	$(CARGO) build $(WEB_UI_FEATURES) $(ARGS)
 
-check: js-guest syntax-guest dev-dylib target-sweep
+check: js-guest syntax-guest msb-agentd dev-dylib target-sweep
 	$(CARGO) check --workspace --tests $(WEB_UI_FEATURES) $(ARGS)
 
-run: js-guest syntax-guest dev-dylib target-sweep
+run: js-guest syntax-guest msb-agentd dev-dylib target-sweep
 	$(CARGO) run --package caudra $(WEB_UI_FEATURES) $(ARGS)
 
 test: export CARGO := $(CARGO)
-test: js-guest syntax-guest dev-dylib target-sweep
+test: js-guest syntax-guest msb-agentd dev-dylib target-sweep
 	$(CARGO) nextest run --workspace --no-run $(WEB_UI_FEATURES) $(ARGS)
 	$(PYTHON) scripts/changed-tests.py $(WEB_UI_FEATURES) $(ARGS)
 
-test-all: js-guest syntax-guest dev-dylib target-sweep
+test-all: js-guest syntax-guest msb-agentd dev-dylib target-sweep
 	$(CARGO) nextest run --workspace $(WEB_UI_FEATURES) $(ARGS)
 
-test-ui-hosts: js-guest syntax-guest dev-dylib target-sweep
+test-ui-hosts: js-guest syntax-guest msb-agentd dev-dylib target-sweep
 	CAUDRA_UI_TEST_HOST=slots $(CARGO) nextest run -p caudra-ui $(ARGS)
 	CAUDRA_UI_TEST_HOST=native $(CARGO) nextest run -p caudra-ui $(ARGS)
 
 test-mcp-servers: export CARGO := $(CARGO)
-test-mcp-servers: js-guest syntax-guest dev-dylib target-sweep
+test-mcp-servers: js-guest syntax-guest msb-agentd dev-dylib target-sweep
 	$(PYTHON) scripts/mcp-servers.py test $(ARGS)
 
 lint: export CARGO := $(CARGO)
-lint: js-guest syntax-guest dev-dylib target-sweep
+lint: js-guest syntax-guest msb-agentd dev-dylib target-sweep
 	$(PYTHON) scripts/build-js-guest.py --lint
 	$(PYTHON) scripts/build-syntax-guest.py --lint
 	$(PYTHON) scripts/changed-lint.py $(WEB_UI_FEATURES)
 
-lint-all: js-guest syntax-guest dev-dylib target-sweep
+lint-all: js-guest syntax-guest msb-agentd dev-dylib target-sweep
 	$(PYTHON) scripts/build-js-guest.py --lint
 	$(PYTHON) scripts/build-syntax-guest.py --lint
 	$(CARGO) clippy --all --tests $(WEB_UI_FEATURES) -- -D warnings
 
-lint-fix: js-guest syntax-guest dev-dylib target-sweep
+lint-fix: js-guest syntax-guest msb-agentd dev-dylib target-sweep
 	$(CARGO) clippy --all --tests --fix $(WEB_UI_FEATURES)
 
 fmt-check:
@@ -243,10 +250,10 @@ standalone-check: target-sweep
 	$(CARGO) tree -p caudra-mobile-transport --target $(ANDROID_TARGET) -e normal,build --prefix none \
 		| { ! grep -E '^($(ANDROID_FORBIDDEN)) '; }
 
-gen-docs: js-guest syntax-guest dev-dylib target-sweep
+gen-docs: js-guest syntax-guest msb-agentd dev-dylib target-sweep
 	$(CARGO) run -p caudra-docgen
 
-gen-docs-check: js-guest syntax-guest dev-dylib target-sweep
+gen-docs-check: js-guest syntax-guest msb-agentd dev-dylib target-sweep
 	$(CARGO) run -p caudra-docgen -- --check
 
 sync-pstack:
@@ -261,10 +268,10 @@ sync-emil:
 sync-knowledge-work:
 	$(PYTHON) scripts/sync-skillpack.py knowledge-work $(ARGS)
 
-workcell-check-native: js-guest syntax-guest dev-dylib target-sweep
+workcell-check-native: js-guest syntax-guest msb-agentd dev-dylib target-sweep
 	$(MAKE) -C workcell check-native
 
-workcell-doc-test: js-guest syntax-guest dev-dylib target-sweep
+workcell-doc-test: js-guest syntax-guest msb-agentd dev-dylib target-sweep
 	$(CARGO) test --locked --doc --package 'workcell*'
 
 machete:

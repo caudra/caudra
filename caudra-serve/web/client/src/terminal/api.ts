@@ -2,6 +2,7 @@ import { DEVICE_TOKEN, type Fetch, type TokenStorage } from "@/store/shell"
 import { TerminalGone } from "@/terminal/link"
 import { nodePrefix, SELF_NODE, type NodeId } from "@/lib/node"
 import { baseName } from "@/lib/paths"
+import { PLACE_SEPARATOR } from "@/projects/api"
 import type { FileRef } from "@/terminal/file-links"
 import { openNoticeSchema, type OpenNotice } from "@/terminal/open"
 
@@ -15,11 +16,24 @@ export interface TerminalInfo {
   exited: boolean
   /** The node that runs it, the server's own when absent. */
   node?: NodeId
+  /** The computer it runs inside, whose file system `cwd` is in; absent for one on the node itself. */
+  computer?: string
 }
 
-/** What a terminal's tab is named: its command, else its directory's name. */
-export function terminalLabel({ cwd, command }: Pick<TerminalInfo, "cwd" | "command">): string {
-  return command ?? baseName(cwd)
+/** What a terminal's tab is named: its computer, else its command, else its directory's name. */
+export function terminalLabel({ cwd, command, computer }: Pick<TerminalInfo, "cwd" | "command" | "computer">): string {
+  return computer ?? command ?? baseName(cwd)
+}
+
+/** A terminal by its number, for one whose programs named it nothing. */
+export function terminalName(id: number): string {
+  return `Terminal ${id}`
+}
+
+/** What the tab of terminal `id` inside `computer` is named: the computer, then the title its programs gave it, else
+ * its number, so two in one computer tell apart. */
+export function computerTerminalLabel(computer: string, id: number, title: string | null): string {
+  return `${computer}${PLACE_SEPARATOR}${title || terminalName(id)}`
 }
 
 /** A terminal's size in cells, and in CSS pixels as its renderer measured

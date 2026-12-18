@@ -2788,6 +2788,7 @@ pub(crate) mod tests {
         let unsent = AskKind::Permission {
             request_id: CAUDRA_REQUEST_ID.into(),
             exact_project_deny: false,
+            in_computer: false,
             tool_call_id: CAUDRA_REQUEST_ID.into(),
         };
         locked(&harness.pending).asks.insert(UNSENT_ASK, unsent);

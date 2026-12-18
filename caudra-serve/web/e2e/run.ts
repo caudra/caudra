@@ -30,6 +30,8 @@ const env: NodeJS.ProcessEnv = {
   CAUDRA_MODELS_REFRESH: "0",
   CAUDRA_ENABLE_TELEMETRY: "0",
   CAUDRA_REMOTE_IMAGES_ALLOW_LOOPBACK: "1",
+  /** Computers run on the debug build's in-memory backend, whose kernel downloads from nowhere. */
+  CAUDRA_COMPUTERS_FAKE: "1",
   ...(LIVE_SERVICE ? {} : { CAUDRA_INTEGRATIONS_FIXTURES: resolve(import.meta.dirname, "fixtures/integrations") }),
   ...(process.env.CAUDRA_INTEGRATIONS_CA_FILE ? { CAUDRA_INTEGRATIONS_CA_FILE: process.env.CAUDRA_INTEGRATIONS_CA_FILE } : {}),
   NO_PROXY: "127.0.0.1,localhost",

@@ -5,19 +5,15 @@
 //! child exits, so conflating these conditions can hang forever or discard trailing output.
 
 use crate::{
-    output::{
-        COMBINED_OUTPUT_BYTES, FALLBACK_PREVIEW_BYTES, OUTPUT_CHANNEL_CAPACITY, Tail, read_stream,
-    },
+    capture::{OutputCapture, OutputFilter},
+    output::{COMBINED_OUTPUT_BYTES, OUTPUT_CHANNEL_CAPACITY, read_stream},
     permission::{MAX_COMMAND_BYTES, ShellPermissionPolicy},
     process::{
         SharedShellLauncher, ShellLauncher, exit_signal, platform_command, terminate_and_reap,
         terminate_residual_group,
     },
     progress::{ProgressPump, ShellProgressSink, receive_failure},
-    types::{
-        PreparedShell, ShellCommandAnalysis, ShellExecution, ShellFilterInfo, ShellInput,
-        ShellOutput, ShellStream,
-    },
+    types::{PreparedShell, ShellExecution, ShellInput, ShellOutput, ShellStream},
     workdir,
 };
 use std::{
@@ -30,14 +26,7 @@ use std::{
 };
 use tokio::sync::{Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
-use workcell_output_filter::{Rule as FilterRule, collapse_progress_lines, strip_escape_sequences};
 use workcell_tool_contract::shell_env::command_environment;
-
-/// Name reported for the command-independent escape reduction.
-const ESCAPE_STAGE: &str = "escapes";
-
-/// Name reported for the command-independent progress reduction.
-const PROGRESS_STAGE: &str = "progress";
 
 const SHELL_CONCURRENCY: usize = 4;
 const HOME_VARIABLE: &str = "HOME";
@@ -294,8 +283,7 @@ impl ShellToolGroup {
         let (sender, mut receiver) = mpsc::channel(OUTPUT_CHANNEL_CAPACITY);
         let stdout_task = tokio::spawn(read_stream(stdout, ShellStream::Stdout, sender.clone()));
         let stderr_task = tokio::spawn(read_stream(stderr, ShellStream::Stderr, sender));
-        let mut stdout_tail = Tail::default();
-        let mut stderr_tail = Tail::default();
+        let mut capture = OutputCapture::default();
         let mut total_bytes = 0_u64;
         let mut sequence = 0_u64;
         let mut stdout_utf8_bytes = 0_u64;
@@ -341,10 +329,7 @@ impl ShellToolGroup {
                          terminate_and_reap(&mut child,pid).await?;
                          stdout_task.abort(); stderr_task.abort(); p.task.abort(); return Err(e);
                      }
-                     match event.stream {
-                         ShellStream::Stdout=>stdout_tail.push(&event.text),
-                         ShellStream::Stderr=>stderr_tail.push(&event.text)
-                     }
+                     capture.push(event.stream,&event.text);
                  },
                  None=>pipes_closed=true
              }
@@ -360,132 +345,38 @@ impl ShellToolGroup {
             // Drain accepted progress before exposing the final result to preserve observable order.
             progress.finish().await?;
         }
-        // A stream can end mid-row, either without a trailing newline or with a
-        // bar still redrawing when the command exited.
-        stdout_tail.finish();
-        stderr_tail.finish();
-        let (stdout, stdout_preview_truncated) = stdout_tail.preview(FALLBACK_PREVIEW_BYTES / 2);
-        let (stderr, stderr_preview_truncated) = stderr_tail.preview(FALLBACK_PREVIEW_BYTES / 2);
+        let exit_code = status.as_ref().and_then(ExitStatus::code);
+        let captured = capture.finish(
+            exit_code,
+            OutputFilter::for_command(&analysis, output_filter),
+        );
         let output = ShellOutput {
-            version: 1,
-            kind: "shell",
+            version: ShellOutput::VERSION,
+            kind: ShellOutput::KIND,
             relative_workdir,
             timeout_ms,
             duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-            exit_code: status.as_ref().and_then(ExitStatus::code),
+            exit_code,
             signal: status.as_ref().and_then(exit_signal),
             timed_out,
             output_limit_exceeded,
             final_sequence: sequence,
             stdout_utf8_bytes,
             stderr_utf8_bytes,
-            stdout,
-            stderr,
-            stdout_capture_truncated: stdout_tail.truncated,
-            stderr_capture_truncated: stderr_tail.truncated,
-            stdout_preview_truncated,
-            stderr_preview_truncated,
-            stdout_redraws_collapsed: stdout_tail.redraws(),
-            stderr_redraws_collapsed: stderr_tail.redraws(),
+            stdout: captured.stdout,
+            stderr: captured.stderr,
+            stdout_capture_truncated: captured.stdout_capture_truncated,
+            stderr_capture_truncated: captured.stderr_capture_truncated,
+            stdout_preview_truncated: captured.stdout_preview_truncated,
+            stderr_preview_truncated: captured.stderr_preview_truncated,
+            stdout_redraws_collapsed: captured.stdout_redraws_collapsed,
+            stderr_redraws_collapsed: captured.stderr_redraws_collapsed,
         };
-        let (model_text, filter) = self.render_with_filter(
-            &output,
-            &analysis,
-            &stdout_tail,
-            &stderr_tail,
-            output_filter,
-        );
         Ok(Some(ShellExecution {
             output,
-            model_text,
-            filter,
+            model_text: captured.model_text,
+            filter: captured.filter,
         }))
-    }
-
-    /// Builds the model-facing rendering for a completed execution.
-    ///
-    /// Filtering is applied to the full retained tails rather than to the
-    /// previews already placed in the structured result. Reducing first means
-    /// the same preview budget carries what survived filtering instead of the
-    /// raw end of the stream.
-    #[cfg(test)]
-    fn render(
-        &self,
-        output: &ShellOutput,
-        analysis: &ShellCommandAnalysis,
-        stdout_tail: &Tail,
-        stderr_tail: &Tail,
-    ) -> String {
-        self.render_with_filter(
-            output,
-            analysis,
-            stdout_tail,
-            stderr_tail,
-            self.output_filter,
-        )
-        .0
-    }
-
-    /// Builds the model-facing rendering from the retained tails.
-    ///
-    /// Three reductions can apply. A corpus rule is selected by command and
-    /// knows the format it is reading. The escape strip and the progress
-    /// collapse are command-independent, because the commands that emit
-    /// decoration and bars are overwhelmingly ones no rule names — a deploy
-    /// script or an ad-hoc program — and a rule cannot be written for a program
-    /// that does not exist yet.
-    fn render_with_filter(
-        &self,
-        output: &ShellOutput,
-        analysis: &ShellCommandAnalysis,
-        stdout_tail: &Tail,
-        stderr_tail: &Tail,
-        output_filter: bool,
-    ) -> (String, Option<ShellFilterInfo>) {
-        let unfiltered = model_text(output);
-        if !output_filter {
-            return (unfiltered, None);
-        }
-        // Both reductions read the full retained window rather than the preview
-        // already in the structured result, so the preview budget is spent on
-        // what survived instead of on the raw end of the stream.
-        match filtered_rendering(
-            Self::matching_rule(analysis, output_filter),
-            &stdout_tail.text(),
-            &stderr_tail.text(),
-            output.exit_code,
-            &unfiltered,
-        ) {
-            Some((candidate, stages)) => {
-                let filter = ShellFilterInfo {
-                    stages,
-                    unfiltered_utf8_bytes: unfiltered.len(),
-                    filtered_utf8_bytes: candidate.len(),
-                };
-                (candidate, Some(filter))
-            }
-            None => (unfiltered, None),
-        }
-    }
-
-    /// Selects the rule for a command, or `None` when none should apply.
-    ///
-    /// A rule is only used for a request that resolves to exactly one
-    /// classified command scope. In a pipeline the captured output belongs to
-    /// the last stage rather than the program a rule names, and in a chain it
-    /// belongs to several programs at once, so applying a single rule would
-    /// describe output it did not produce.
-    fn matching_rule(
-        analysis: &ShellCommandAnalysis,
-        output_filter: bool,
-    ) -> Option<&'static FilterRule> {
-        if !output_filter || analysis.opaque {
-            return None;
-        }
-        let [scope] = analysis.scopes.as_slice() else {
-            return None;
-        };
-        workcell_output_filter::builtin().find(&scope.normalized)
     }
 
     pub async fn execute(
@@ -525,148 +416,11 @@ async fn wait_for_pipe_deadline(deadline: Option<tokio::time::Instant>) {
     }
 }
 
-/// Caps a filtered rendering at the same budget the unfiltered one uses.
-///
-/// A rule reduces output but does not guarantee a bound, so the rendering is
-/// capped independently. The tail is kept for the same reason the capture ring
-/// keeps it: failures and summaries appear last.
-fn bound_rendering(rendered: &str) -> &str {
-    if rendered.len() <= FALLBACK_PREVIEW_BYTES {
-        return rendered;
-    }
-    let start = rendered.len() - FALLBACK_PREVIEW_BYTES;
-    let start = (start..rendered.len())
-        .find(|index| rendered.is_char_boundary(*index))
-        .unwrap_or(rendered.len());
-    &rendered[start..]
-}
-
-fn model_text(output: &ShellOutput) -> String {
-    let redraws = output
-        .stdout_redraws_collapsed
-        .saturating_add(output.stderr_redraws_collapsed);
-    // Rendering a redraw stream is faithful but not lossless: the intermediate
-    // frames are gone. Saying so costs one line and stops a reader from assuming
-    // the command only ever printed the frame it can see.
-    let note = if redraws == 0 {
-        String::new()
-    } else {
-        format!("\n[{redraws} progress redraws collapsed]")
-    };
-    if output.stdout.is_empty() && output.stderr.is_empty() {
-        format!(
-            "Command exited with code {} and produced no output.{note}",
-            output
-                .exit_code
-                .map_or_else(|| "unknown".into(), |v| v.to_string())
-        )
-    } else {
-        format!(
-            "stdout tail:\n{}\nstderr tail:\n{}{note}",
-            output.stdout, output.stderr
-        )
-    }
-}
-
-/// The filtered rendering and the stages that changed it, or `None` when
-/// filtering would not make `unfiltered` smaller.
-///
-/// The escape strip runs before rule selection for two reasons. Rule patterns
-/// are authored against clean text, so a coloured line silently evades a
-/// `strip_lines_matching` that was written to catch it, and the progress
-/// collapse compares line shapes, which decoration makes incomparable.
-fn filtered_rendering(
-    rule: Option<&FilterRule>,
-    stdout: &str,
-    stderr: &str,
-    exit_code: Option<i32>,
-    unfiltered: &str,
-) -> Option<(String, Vec<String>)> {
-    let mut stages: Vec<String> = Vec::new();
-    let (stdout, stdout_escapes) = strip_escape_sequences(stdout);
-    let (stderr, stderr_escapes) = strip_escape_sequences(stderr);
-    if stdout_escapes > 0 || stderr_escapes > 0 {
-        stages.push(ESCAPE_STAGE.to_owned());
-    }
-
-    let mut consumed_stderr = false;
-    let mut body = stdout;
-    if let Some(rule) = rule {
-        let filtered = rule.apply(&body, &stderr, exit_code);
-        // A rule that matched but removed nothing is not announced.
-        // Announcing a filter that did not filter would tell a reader to go
-        // looking for output that was never dropped.
-        if filtered.lossy {
-            body = filtered.text;
-            consumed_stderr = filtered.consumed_stderr;
-            stages.push(rule.name().to_owned());
-        }
-    }
-
-    let mut rendered = body;
-    if !consumed_stderr && !stderr.is_empty() {
-        // A rule that describes stdout must not make a diagnostic written to
-        // stderr disappear from the rendering.
-        if !rendered.is_empty() {
-            rendered.push('\n');
-        }
-        rendered.push_str("stderr tail:\n");
-        rendered.push_str(&stderr);
-    }
-
-    // Runs last so a rule that already knows the format gets first refusal,
-    // and so the collapse sees whatever that rule left behind.
-    let (collapsed, removed) = collapse_progress_lines(&rendered);
-    if removed > 0 {
-        rendered = collapsed;
-        stages.push(PROGRESS_STAGE.to_owned());
-    }
-
-    if stages.is_empty() || rendered.trim().is_empty() {
-        return None;
-    }
-    // The notice is deliberately terse. It is paid on every filtered result
-    // and is compared against the complete capture below, so a verbose
-    // notice would stop small reductions from ever being worth taking.
-    let candidate = format!(
-        "{}\n[filtered: {}]",
-        bound_rendering(&rendered),
-        stages.join(", ")
-    );
-    // Filtering exists to reduce what a model reads, and the notice is not
-    // free. A rendering that is not smaller than the complete capture is
-    // strictly worse than it: it costs more and says less.
-    (candidate.len() < unfiltered.len()).then_some((candidate, stages))
-}
-
-/// Reduces what a command has printed so far the way its final result will
-/// be reduced. With no exit code yet, a rule never collapses the output to a
-/// success message and keeps both ends of a long one.
-#[derive(Clone, Copy)]
-pub struct PartialOutputFilter {
-    enabled: bool,
-    rule: Option<&'static FilterRule>,
-}
-
-impl PartialOutputFilter {
-    #[must_use]
-    pub fn apply(&self, text: &str) -> String {
-        if !self.enabled {
-            return text.to_owned();
-        }
-        filtered_rendering(self.rule, text, "", None, text)
-            .map_or_else(|| text.to_owned(), |(candidate, _)| candidate)
-    }
-}
-
 impl PreparedShell {
     /// Taken before execution consumes the prepared shell.
     #[must_use]
-    pub fn partial_output_filter(&self) -> PartialOutputFilter {
-        PartialOutputFilter {
-            enabled: self.output_filter_enabled(),
-            rule: ShellToolGroup::matching_rule(self.analysis(), self.output_filter_enabled()),
-        }
+    pub fn output_filter(&self) -> OutputFilter {
+        OutputFilter::for_command(self.analysis(), self.output_filter_enabled())
     }
 }
 
@@ -692,45 +446,6 @@ mod tests {
         }
     }
 
-    /// Builds a completed result carrying the given previews. Callers pass the
-    /// same text they push into the corresponding tail, because in execution the
-    /// previews are derived from the tails and the two cannot disagree.
-    fn rendered_output(stdout: &str, stderr: &str, exit_code: Option<i32>) -> ShellOutput {
-        ShellOutput {
-            version: 1,
-            kind: "shell",
-            relative_workdir: ".".into(),
-            timeout_ms: DEFAULT_TIMEOUT_MS,
-            duration_ms: 0,
-            exit_code,
-            signal: None,
-            timed_out: false,
-            output_limit_exceeded: false,
-            final_sequence: 0,
-            stdout_utf8_bytes: 0,
-            stderr_utf8_bytes: 0,
-            stdout: stdout.to_owned(),
-            stderr: stderr.to_owned(),
-            stdout_capture_truncated: false,
-            stderr_capture_truncated: false,
-            stdout_preview_truncated: false,
-            stderr_preview_truncated: false,
-            stdout_redraws_collapsed: 0,
-            stderr_redraws_collapsed: 0,
-        }
-    }
-
-    fn tail(text: &str) -> Tail {
-        let mut tail = Tail::default();
-        tail.push(text);
-        tail.finish();
-        tail
-    }
-
-    const MAKE_OUTPUT: &str =
-        "make[1]: Entering directory '/x'\ngcc -O2 foo.c\nmake[1]: Leaving directory '/x'\n";
-    const CARGO_TEST_STDOUT: &str = "running 2 tests\ntest sdk_mode::tests::wire_init ... ok\ntest sdk_mode::tests::wire_result ... ok\ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n";
-    const CARGO_TEST_STDERR: &str = "warning: future incompatibility\n";
     const PREPARED_TIMEOUT_SECS: u64 = 321;
     const HOURS_LONG_TIMEOUT_SECS: u64 = 10_800;
     #[cfg(unix)]
@@ -740,35 +455,15 @@ mod tests {
     #[cfg(unix)]
     const NOT_FOUND_CODE: &str = "not_found";
 
-    async fn group_for_render(output_filter: bool) -> (tempfile::TempDir, ShellToolGroup) {
+    #[test_case::test_case(true; "filtered")]
+    #[test_case::test_case(false; "filter_off")]
+    #[tokio::test]
+    async fn prepared_output_filter_follows_the_group_switch(enabled: bool) {
         let root = tempfile::tempdir().unwrap();
         let group = ShellToolGroup::new(root.path())
             .await
             .unwrap()
-            .with_output_filter(output_filter);
-        (root, group)
-    }
-
-    #[tokio::test]
-    async fn a_matched_single_scope_is_filtered_and_labelled() {
-        let (_root, group) = group_for_render(true).await;
-        let analysis = crate::permission::inspect("make build");
-        let rendered = group.render(
-            &rendered_output(MAKE_OUTPUT, "", Some(0)),
-            &analysis,
-            &tail(MAKE_OUTPUT),
-            &Tail::default(),
-        );
-        assert!(rendered.starts_with("gcc -O2 foo.c"), "{rendered}");
-        assert!(!rendered.contains("Entering directory"), "{rendered}");
-        assert!(rendered.contains("[filtered: make]"), "{rendered}");
-    }
-
-    #[test_case::test_case(true; "filtered")]
-    #[test_case::test_case(false; "filter_off")]
-    #[tokio::test]
-    async fn output_so_far_is_reduced_like_the_final_result(enabled: bool) {
-        let (_root, group) = group_for_render(enabled).await;
+            .with_output_filter(enabled);
         let prepared = group
             .prepare(ShellInput {
                 command: "make build".into(),
@@ -777,131 +472,10 @@ mod tests {
             })
             .await
             .unwrap();
-        let reduced = prepared.partial_output_filter().apply(MAKE_OUTPUT);
-        assert_eq!(
-            !reduced.contains("Entering directory"),
-            enabled,
-            "{reduced}"
+        let reduced = prepared.output_filter().apply(
+            "make[1]: Entering directory '/x'\ngcc -O2 foo.c\nmake[1]: Leaving directory '/x'\n",
         );
         assert_eq!(reduced.contains("[filtered: make]"), enabled, "{reduced}");
-    }
-
-    #[tokio::test]
-    async fn cargo_test_hides_passing_rows_and_keeps_summary_and_warnings() {
-        let (_root, group) = group_for_render(true).await;
-        let analysis = crate::permission::inspect("cargo test");
-        let rendered = group.render(
-            &rendered_output(CARGO_TEST_STDOUT, CARGO_TEST_STDERR, Some(0)),
-            &analysis,
-            &tail(CARGO_TEST_STDOUT),
-            &tail(CARGO_TEST_STDERR),
-        );
-
-        assert!(!rendered.contains("wire_init"), "{rendered}");
-        assert!(!rendered.contains("wire_result"), "{rendered}");
-        assert!(rendered.contains("test result: ok. 2 passed"), "{rendered}");
-        assert!(
-            rendered.contains("warning: future incompatibility"),
-            "{rendered}"
-        );
-        assert!(rendered.contains("[filtered: cargo-test]"), "{rendered}");
-    }
-
-    #[tokio::test]
-    async fn filtering_never_returns_a_larger_rendering() {
-        let (_root, group) = group_for_render(true).await;
-        // A matched rule that strips nothing, or strips less than the notice
-        // costs, must fall back to the complete capture. Otherwise announcing
-        // the filter makes the rendering larger than the output it reduced.
-        let clean = "gcc -O2 foo.c\n";
-        let analysis = crate::permission::inspect("make build");
-        let rendered = group.render(
-            &rendered_output(clean, "", Some(0)),
-            &analysis,
-            &tail(clean),
-            &Tail::default(),
-        );
-        assert_eq!(rendered, format!("stdout tail:\n{clean}\nstderr tail:\n"));
-        assert!(!rendered.contains("[filtered:"), "{rendered}");
-    }
-
-    #[tokio::test]
-    async fn multi_scope_requests_are_never_filtered() {
-        let (_root, group) = group_for_render(true).await;
-        // The capture belongs to the last stage of a pipeline and to several
-        // programs in a chain, so no single rule describes it.
-        for command in ["make build | cat", "make build && echo done"] {
-            let analysis = crate::permission::inspect(command);
-            let rendered = group.render(
-                &rendered_output(MAKE_OUTPUT, "", Some(0)),
-                &analysis,
-                &tail(MAKE_OUTPUT),
-                &Tail::default(),
-            );
-            assert!(rendered.contains("Entering directory"), "{command}");
-            assert!(!rendered.contains("[filtered:"), "{command}");
-        }
-    }
-
-    #[tokio::test]
-    async fn opaque_commands_are_never_filtered() {
-        let (_root, group) = group_for_render(true).await;
-        let analysis = crate::permission::inspect("eval \"$CMD\"");
-        assert!(analysis.opaque);
-        let rendered = group.render(
-            &rendered_output(MAKE_OUTPUT, "", Some(0)),
-            &analysis,
-            &tail(MAKE_OUTPUT),
-            &Tail::default(),
-        );
-        assert!(rendered.contains("Entering directory"));
-    }
-
-    #[tokio::test]
-    async fn disabling_the_filter_restores_the_unfiltered_rendering() {
-        let (_root, group) = group_for_render(false).await;
-        let analysis = crate::permission::inspect("make build");
-        let rendered = group.render(
-            &rendered_output(MAKE_OUTPUT, "", Some(0)),
-            &analysis,
-            &tail(MAKE_OUTPUT),
-            &Tail::default(),
-        );
-        assert_eq!(
-            rendered,
-            format!("stdout tail:\n{MAKE_OUTPUT}\nstderr tail:\n")
-        );
-    }
-
-    #[tokio::test]
-    async fn a_failing_command_is_never_rendered_as_success() {
-        let (_root, group) = group_for_render(true).await;
-        let analysis = crate::permission::inspect("make build");
-        // Every line of this capture is stripped by the rule, which would
-        // otherwise emit the rule's `on_empty` success message.
-        let stripped = "make[1]: Entering directory '/x'\n";
-        let rendered = group.render(
-            &rendered_output(stripped, "ld: undefined reference", Some(2)),
-            &analysis,
-            &tail(stripped),
-            &Tail::default(),
-        );
-        assert!(!rendered.contains("make: ok"), "{rendered}");
-        assert!(rendered.contains("ld: undefined reference"), "{rendered}");
-    }
-
-    #[tokio::test]
-    async fn stderr_survives_a_rule_that_only_describes_stdout() {
-        let (_root, group) = group_for_render(true).await;
-        let analysis = crate::permission::inspect("make build");
-        let rendered = group.render(
-            &rendered_output(MAKE_OUTPUT, "warning: deprecated", Some(0)),
-            &analysis,
-            &tail(MAKE_OUTPUT),
-            &tail("warning: deprecated"),
-        );
-        assert!(rendered.contains("gcc -O2 foo.c"), "{rendered}");
-        assert!(rendered.contains("warning: deprecated"), "{rendered}");
     }
 
     #[tokio::test]

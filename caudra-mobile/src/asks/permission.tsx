@@ -1,9 +1,9 @@
 import { useMemo, useState } from "react"
-import { Text, View } from "react-native"
+import { Image, Text, View } from "react-native"
 
 import type { PermissionOption } from "@agentclientprotocol/sdk"
 import type { Clipped } from "@/chat/budget"
-import { cutNote, FINAL_LINE_BREAK, linesNote, permissionReview, WORKDIR, type Answer, type PermissionAction, type PermissionAsk } from "@/headless/asks"
+import { cutNote, FINAL_LINE_BREAK, linesNote, permissionReview, PREVIEW_MIME, WORKDIR, type Answer, type PermissionAction, type PermissionAsk } from "@/headless/asks"
 import { SheetContent, Buttons, ErrorText, SheetButton } from "~/asks/controls"
 import { icons } from "~/ui/icons"
 
@@ -11,9 +11,14 @@ const WHOLE_FILE = "Whole file"
 const OTHER_INPUT = "Other input"
 const SCOPES = "Scopes"
 const THIS_CALL_ONLY = "This decision applies to this call only."
+const AS_LONG_AS_NAMED = "An allow below lasts as long as it says."
 const REVIEW_ON_COMPUTER = "Review on the computer to allow this call."
 const SCROLL_TO_ALLOW = "Scroll to the end to allow"
 const REMEMBER = "Remember a decision"
+const KEYS = "Keys"
+const PREVIEW_LABEL = "The screen around the target"
+/** The shape of the screen the server crops around a single target. */
+const PREVIEW_STYLE = { width: "100%", aspectRatio: 240 / 108 } as const
 const BLOCK = "rounded-md bg-muted"
 /** Commands and paths read left to right whatever script they hold, so no reordering hides an argument. */
 const LEFT_TO_RIGHT = { writingDirection: "ltr", textAlign: "left" } as const
@@ -106,14 +111,14 @@ export function PermissionCard(props: PermissionProps) {
 function PermissionReview({ ask, answer, asker }: PermissionProps) {
   const [seen, setSeen] = useState(false)
   const [confirm, setConfirm] = useState<PermissionOption | null>(null)
-  const { faithful, title, targets, action, input, notes, scopes } = useMemo(() => permissionReview(ask), [ask])
+  const { faithful, title, place, targets, action, input, notes, scopes, preview } = useMemo(() => permissionReview(ask), [ask])
   const once = ask.options.find((option) => option.kind === "allow_once")
   const deny = ask.options.find((option) => option.kind === "reject_once")
   const select = (option: PermissionOption) => answer(ask.requestId, { outcome: { outcome: "selected", optionId: option.optionId } })
   const lasting = ask.options.filter((option) => option.kind === "allow_always" || option.kind === "reject_always")
   return (
     <SheetContent onEndReached={faithful && !seen ? () => setSeen(true) : undefined} footer={<>
-      <Text testID="permission-lifetime" className="text-sm text-muted-foreground">{faithful ? THIS_CALL_ONLY : REVIEW_ON_COMPUTER}</Text>
+      <Text testID="permission-lifetime" className="text-sm text-muted-foreground">{!faithful ? REVIEW_ON_COMPUTER : once ? THIS_CALL_ONLY : AS_LONG_AS_NAMED}</Text>
       <ErrorText text={ask.policyDenied} />
       {faithful && !seen && (once || lasting.some(option => option.kind === "allow_always")) && <Text className="text-sm text-muted-foreground">{SCROLL_TO_ALLOW}</Text>}
       <Buttons>
@@ -123,6 +128,14 @@ function PermissionReview({ ask, answer, asker }: PermissionProps) {
     </>}>
       <Text className="text-sm text-muted-foreground">Requested by {asker}</Text>
       <Text className="text-base font-semibold text-foreground">{title}</Text>
+      {place && <Text testID="permission-place" selectable className="text-sm text-muted-foreground">{place}</Text>}
+      {preview?.image && <Image testID="permission-preview" accessibilityLabel={PREVIEW_LABEL} source={{ uri: `data:${PREVIEW_MIME};base64,${preview.image}` }} resizeMode="contain" style={PREVIEW_STYLE} className={BLOCK} />}
+      {preview?.keys && <>
+        <Text className="text-sm text-muted-foreground">{KEYS}</Text>
+        <View className={`${BLOCK} p-2`}>
+          <Text testID="permission-keys" selectable style={LEFT_TO_RIGHT} className="font-mono text-xs text-foreground">{preview.keys}</Text>
+        </View>
+      </>}
       {action && <Action action={action} />}
       {input && <>
         <Text className="text-sm text-muted-foreground">{OTHER_INPUT}</Text>

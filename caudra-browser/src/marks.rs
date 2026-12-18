@@ -63,7 +63,7 @@ pub struct Image {
 
 /// Draws a box and its number on viewport PNG `png` for each of `boxes`: an element id `e<N>`
 /// and its box in CSS pixels of a viewport `css_width` wide.
-pub(crate) fn draw(
+pub fn draw(
     png: &[u8],
     css_width: i64,
     boxes: &[(String, [i64; 4])],

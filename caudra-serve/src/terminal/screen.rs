@@ -152,6 +152,13 @@ impl Emulator {
     fn columns(&self) -> usize {
         self.term.columns()
     }
+
+    #[cfg(any(test, target_os = "linux"))]
+    fn text(&self, line: i32) -> String {
+        let row = &self.term.grid()[Line(line)];
+        let text: String = row.into_iter().map(|cell| cell.c).collect();
+        text.trim_end().to_owned()
+    }
 }
 
 /// A terminal's screen, fed all its output beside the ring.
@@ -202,6 +209,16 @@ impl Screen {
             self.history = Some(0);
             self.restarts += 1;
         }
+    }
+
+    /// What the screen shows, one line per row, without trailing blanks on a row or blank rows
+    /// at the end.
+    #[cfg(target_os = "linux")]
+    pub(super) fn text(&self) -> String {
+        let rows: Vec<String> = (0..self.emulator.rows())
+            .map(|row| self.emulator.text(i32::try_from(row).unwrap_or(i32::MAX)))
+            .collect();
+        rows.join("\n").trim_end().to_owned()
     }
 
     /// The number the next pass-through item gets.
@@ -690,12 +707,6 @@ impl Emulator {
             && grid.cursor.input_needs_wrap == other_grid.cursor.input_needs_wrap
             && self.term.mode().intersection(modes) == other.term.mode().intersection(modes)
             && self.term.cursor_style() == other.term.cursor_style()
-    }
-
-    fn text(&self, line: i32) -> String {
-        let row = &self.term.grid()[Line(line)];
-        let text: String = row.into_iter().map(|cell| cell.c).collect();
-        text.trim_end().to_owned()
     }
 }
 

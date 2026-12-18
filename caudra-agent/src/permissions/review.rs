@@ -23,11 +23,13 @@ use super::matching::{
     filesystem_subtree_digest, normalized_filesystem_path, resource_value_digest, url_origin_digest,
 };
 use super::{
-    COMMAND_OBSERVATION_ATTRIBUTE, CONFINED_READ_ATTRIBUTE, NORMALIZED_COMMAND_ATTRIBUTE,
-    PermissionArgumentConstraint, PermissionCapabilityFamily, PermissionRequest,
-    PermissionResourceKind, PermissionResourceSelector, PermissionSubject,
-    StructuredPermissionRule, argument_constraint_matches, attribute_kind, canonical_json_sha256,
-    selected_input_pointer, strict_http_url, url_subtree_digest, url_subtree_roots,
+    COMMAND_OBSERVATION_ATTRIBUTE, COMPUTER_ACTION_ATTRIBUTE, COMPUTER_ATTRIBUTE,
+    COMPUTER_CWD_ATTRIBUTE, COMPUTER_ENV_ATTRIBUTE, COMPUTER_OWN_TERMINAL_ATTRIBUTE,
+    CONFINED_READ_ATTRIBUTE, NORMALIZED_COMMAND_ATTRIBUTE, PermissionArgumentConstraint,
+    PermissionCapabilityFamily, PermissionRequest, PermissionResourceKind,
+    PermissionResourceSelector, PermissionSubject, StructuredPermissionRule,
+    argument_constraint_matches, attribute_kind, canonical_json_sha256, selected_input_pointer,
+    strict_http_url, url_subtree_digest, url_subtree_roots,
 };
 
 pub const COMMAND_TEMPLATE_EXECUTION_NOTICE: &str =
@@ -69,6 +71,11 @@ const KNOWN_RESOURCE_ATTRIBUTES: &[&str] = &[
     BROWSE_RECURSION_ATTRIBUTE,
     NORMALIZED_COMMAND_ATTRIBUTE,
     CONFINED_READ_ATTRIBUTE,
+    COMPUTER_ATTRIBUTE,
+    COMPUTER_ACTION_ATTRIBUTE,
+    COMPUTER_CWD_ATTRIBUTE,
+    COMPUTER_ENV_ATTRIBUTE,
+    COMPUTER_OWN_TERMINAL_ATTRIBUTE,
     "display_path",
 ];
 const CREDENTIAL_FIELDS: &[&str] = &[

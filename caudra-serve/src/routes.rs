@@ -12,6 +12,7 @@ use axum::{Extension, Json, Router};
 use caudra_docs::DocsLibrary;
 use caudra_integrations::Hub;
 use caudra_link::Acting;
+use caudra_storage::StateDir;
 use caudra_storage::id::{Node as NodeKind, canonical_id};
 use http::header::InvalidHeaderValue;
 use http::header::{
@@ -47,6 +48,7 @@ use crate::commissions;
 #[cfg(test)]
 use crate::compression::COMPRESSIBLE_ROUTE;
 use crate::compression::compressed;
+use crate::computers::DESKTOP_TICKET_PATH;
 use crate::connect::{self, Connect, ConnectLink};
 use crate::detect_language;
 use crate::device_proof::{
@@ -108,8 +110,12 @@ const NODE_ROUTE: &str = "/api/n/{node}/{*path}";
 const NODE_ROUTE_PREFIX: &str = "/api/n/{node}";
 /// The node routes that admit a socket at their sibling
 /// [`CONNECT_SEGMENT`], whose ticket the hub mints.
-const SOCKET_TICKET_ROUTES: [&str; 3] =
-    [TERMINAL_TICKET_PATH, STREAM_TICKET_PATH, VIEWER_TICKET_PATH];
+const SOCKET_TICKET_ROUTES: [&str; 4] = [
+    TERMINAL_TICKET_PATH,
+    STREAM_TICKET_PATH,
+    VIEWER_TICKET_PATH,
+    DESKTOP_TICKET_PATH,
+];
 /// The last segment of a route in [`SOCKET_TICKET_ROUTES`].
 const TICKET_SEGMENT: &str = "ticket";
 /// The last segment of the socket a route in [`SOCKET_TICKET_ROUTES`]
@@ -274,6 +280,8 @@ pub(crate) struct AppState {
     pub vault_quota: Arc<VaultQuota>,
     pub apps: Arc<AppFrames>,
     pub triggers: Arc<Triggers>,
+    /// Where the sessions a command-line caller proves it acts for keep their leases.
+    pub state_dir: StateDir,
 }
 
 pub(crate) fn router(state: Arc<AppState>) -> Router {
@@ -1434,6 +1442,7 @@ mod tests {
         let caller = Caller {
             principal: Some(Principal::Cli),
             same_origin: true,
+            session: None,
         };
 
         let (node, request) =
@@ -1468,6 +1477,7 @@ mod tests {
         let caller = Caller {
             principal: Some(Principal::Cli),
             same_origin: true,
+            session: None,
         };
 
         let reply = future::block_on(delivered(&nodes, class, caller, request, None));
@@ -1642,6 +1652,7 @@ mod tests {
         let caller = Caller {
             principal,
             same_origin: true,
+            session: None,
         };
         let sandbox = sandbox_of(request.uri().path());
         hardened(

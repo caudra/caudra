@@ -40,6 +40,8 @@ const PROMPT_JUMPS: Record<string, -1 | 1> = { ArrowUp: -1, ArrowDown: 1 }
 /** How often a terminal that shows checks how long the server was silent. */
 const SILENCE_CHECK_MS = 1000
 const SCROLL_KEPT = { preventScroll: true }
+/** The id of an animation frame never requested, which cancelling ignores. */
+const NO_FRAME = 0
 const NO_MOUSE_TRACKING = "none"
 const MOUSE = "mouse"
 export const SELECTION = "Selection"
@@ -111,6 +113,7 @@ export function TerminalView({ id, node, shown }: { id: number; node: NodeId; sh
   const resizeTerminal = useApp((state) => state.resizeTerminal)
   const updateStatus = useApp((state) => state.updateTerminalStatus)
   const focusTab = useApp((state) => state.focusCenterTab)
+  const takeKeyboardHold = useApp((state) => state.takeTerminalKeyboardHold)
   const openFromTerminal = useApp((state) => state.openFromTerminal)
   const openClickedFile = useApp((state) => state.openClickedFile)
   const predictSetting = useApp((state) => state.terminalPredict)
@@ -236,8 +239,9 @@ export function TerminalView({ id, node, shown }: { id: number; node: NodeId; sh
     noticed()
     const listening = window.setInterval(() => setSilence(silenceNotice(linked.current?.silence ?? null)), SILENCE_CHECK_MS)
     // A click on a tab focuses the tab itself once its handlers ran, so the
-    // terminal takes the keyboard on the next frame.
-    const frame = requestAnimationFrame(() => moveKeyboardTo(field.current, SCROLL_KEPT))
+    // terminal takes the keyboard on the next frame. One an agent brought to
+    // the front leaves the keyboard where the person was typing.
+    const frame = takeKeyboardHold(id, node) ? NO_FRAME : requestAnimationFrame(() => moveKeyboardTo(field.current, SCROLL_KEPT))
     const refocus = () => {
       noticed()
       if (mayRefocus(element)) {
@@ -259,7 +263,7 @@ export function TerminalView({ id, node, shown }: { id: number; node: NodeId; sh
       element.removeEventListener("focusin", typed)
       element.removeEventListener("focusout", typed)
     }
-  }, [shown, id, node, updateStatus])
+  }, [shown, id, node, updateStatus, takeKeyboardHold])
   const dropParts = useTerminalDrop(screen, id, node, (text) => {
     terminal.current?.xterm.paste(text)
     moveKeyboardTo(field.current, SCROLL_KEPT)

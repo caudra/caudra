@@ -68,6 +68,7 @@ pub static MODULE_DOCS: &[&ModuleDoc] = &[
     &tool_module::HOST_DOC,
     &hooks::DOC,
     &tool_module::BROWSER_DOC,
+    &tool_module::COMPUTER_DOC,
     &integrations::DOC,
     &apps::DOC,
 ];

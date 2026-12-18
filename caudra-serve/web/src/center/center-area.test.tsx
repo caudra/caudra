@@ -350,7 +350,7 @@ test.each([
   ["leaves a pinned tab open", true, 0],
 ])("a middle click %s", async (_, pin, closed) => {
   const store = signedOutStore()
-  const closeTerminal = mock(async () => undefined)
+  const closeTerminal = mock(async () => null)
   store.setState({ closeTerminal })
   if (pin) store.getState().pinCenterTab(tabId(SECOND))
   await mount(store)

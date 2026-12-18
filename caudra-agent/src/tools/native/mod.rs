@@ -12,6 +12,7 @@
 pub mod batch;
 pub mod browser;
 pub mod code;
+pub mod computer;
 pub mod docs;
 pub mod drawing;
 mod drawing_export;
@@ -94,6 +95,7 @@ fn entries(skill: skill::SkillTool) -> Vec<(Arc<dyn Tool>, ToolSource, ToolEffec
         entry(view_image::ViewImage, ToolEffect::ReadOnly),
         entry(html_render::HtmlRender, ToolEffect::Isolated),
         entry(browser::BrowserTool, ToolEffect::Mutating),
+        entry(computer::ComputerTool, ToolEffect::Mutating),
         entry(graph::GraphTool, ToolEffect::Mutating),
         entry(peers::ListSessions, ToolEffect::ReadOnly),
         entry(peers::SendMessage, ToolEffect::Mutating),

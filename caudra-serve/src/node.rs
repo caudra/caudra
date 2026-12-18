@@ -36,8 +36,13 @@ use tracing::Level;
 
 use crate::access::Scope;
 use crate::acp_socket::{AcpConnector, AcpInput, AcpOutput, NativeJoin, Sockets};
+#[cfg(target_os = "linux")]
+use crate::auth::require_command_line;
 use crate::auth::{Auth, Principal, require_admitted_origin, require_cli, require_principal};
 use crate::compression::compressed;
+use crate::computers;
+#[cfg(target_os = "linux")]
+use crate::computers::ComputerService;
 use crate::grouped::{self, PROJECT_SESSIONS_PATH, WORKTREE_SESSIONS_PATH};
 use crate::link::{
     HubProviderAccountsStore, LinkHub, LinkingUnavailable, LiveNodePolicy, NodeLimits, PAUSED,
@@ -133,11 +138,15 @@ pub(crate) trait Node: Send + Sync {
 
 /// What the hub learned of a request before handing it to a node: who sent
 /// it, and whether it came from a page the hub served, or from the command
-/// line with the secret. Each node route decides which of these it needs.
+/// line with the secret, and the session it proved it acts for. Each node
+/// route decides which of these it needs.
 #[derive(Clone)]
 pub(crate) struct Caller {
     pub principal: Option<Principal>,
     pub same_origin: bool,
+    /// The session whose lease the calling process holds, as the hub saw on
+    /// its own socket, or as the agent named it in process.
+    pub session: Option<SessionId>,
 }
 
 /// One ACP client: requests in on `input`, frames out on `output`, each a
@@ -217,28 +226,70 @@ pub(crate) struct ChangeCounts {
     pub projects: u64,
     pub terminals: u64,
     pub browsers: u64,
+    pub computers: u64,
 }
 
-/// Where a node's projects, terminals and browsers say they changed, which
-/// the event stream wakes on to list them again.
+/// Where a node's projects, terminals, browsers and computers say they
+/// changed, which the event stream wakes on to list or tell them again, and
+/// whether an event stream or a hub link is open to hear it, as
+/// `(streams, links)`.
 #[derive(Clone, Default)]
-pub(crate) struct NodeChanges(Arc<watch::Sender<ChangeCounts>>);
+pub(crate) struct NodeChanges {
+    counts: Arc<watch::Sender<ChangeCounts>>,
+    watched: Arc<watch::Sender<(bool, usize)>>,
+}
+
+/// A hub link telling the node's changes, which keeps them watched until dropped.
+pub(crate) struct LinkWatching(NodeChanges);
+
+impl Drop for LinkWatching {
+    fn drop(&mut self) {
+        self.0
+            .watched
+            .send_modify(|(_, links)| *links = links.saturating_sub(1));
+    }
+}
 
 impl NodeChanges {
     pub(crate) fn projects(&self) {
-        self.0.send_modify(|counts| counts.projects += 1);
+        self.counts.send_modify(|counts| counts.projects += 1);
     }
 
     pub(crate) fn terminals(&self) {
-        self.0.send_modify(|counts| counts.terminals += 1);
+        self.counts.send_modify(|counts| counts.terminals += 1);
     }
 
     pub(crate) fn browsers(&self) {
-        self.0.send_modify(|counts| counts.browsers += 1);
+        self.counts.send_modify(|counts| counts.browsers += 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn computers(&self) {
+        self.counts.send_modify(|counts| counts.computers += 1);
     }
 
     pub(crate) fn subscribe(&self) -> watch::Receiver<ChangeCounts> {
-        self.0.subscribe()
+        self.counts.subscribe()
+    }
+
+    /// Says whether an event stream is open now.
+    pub(crate) fn watch(&self, open: bool) {
+        self.watched.send_if_modified(|(streams, _)| {
+            let changed = *streams != open;
+            *streams = open;
+            changed
+        });
+    }
+
+    /// Keeps the changes watched while a hub link tells them.
+    pub(crate) fn watch_linked(&self) -> LinkWatching {
+        self.watched.send_modify(|(_, links)| *links += 1);
+        LinkWatching(self.clone())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn watched(&self) -> watch::Receiver<(bool, usize)> {
+        self.watched.subscribe()
     }
 }
 
@@ -452,6 +503,9 @@ pub(crate) struct NodeState {
     /// Where `manage/library` reads and writes the node's skills, profiles
     /// and commands, and the copies its hub assigned it.
     pub library: LibraryRoots,
+    /// The computers the node runs, `None` on a process that runs none.
+    #[cfg(target_os = "linux")]
+    pub computers: Option<Arc<ComputerService>>,
 }
 
 impl NodeState {
@@ -562,6 +616,19 @@ fn services(state: Arc<NodeState>) -> Router {
         .route(TERMINAL_TICKET_PATH, post(terminal::ticket))
         .route(TERMINAL_CONNECT_PATH, websocket::route(terminal::connect))
         .route(TERMINAL_OPEN_PATH, post(terminal::open_clicked));
+    // A computer runs shells for whoever reaches it, so a hub reaches computers where it may
+    // open terminals, and its agents' calls where it acts for its command line.
+    let computing = computers::routes();
+    #[cfg(target_os = "linux")]
+    let computing = computing
+        .merge(
+            computers::command_line_routes().route_layer(middleware::from_fn(require_command_line)),
+        )
+        .route_layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            computers::unless_served_elsewhere,
+        ));
+    let terminals = terminals.merge(computing);
     let credentialed = Router::new()
         .merge(compressed_reads(serving(
             LinkService::Workbench,
@@ -791,6 +858,7 @@ mod tests {
                 on_behalf_of: None,
             })),
             same_origin: false,
+            session: None,
         });
 
         tracing::subscriber::with_default(subscriber, || {

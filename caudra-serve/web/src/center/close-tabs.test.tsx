@@ -53,7 +53,7 @@ function setup(saves = true): { store: AppStore; discard: ReturnType<typeof mock
     newPromptId: () => crypto.randomUUID(),
     setTimeout: () => () => undefined,
   })
-  const closeTerminal = mock(async (_id: number, _node?: NodeId) => undefined)
+  const closeTerminal = mock(async (_id: number, _node?: NodeId) => null)
   store.setState({ connection: "online", closeTerminal, terminals: [{ id: 1, cwd: "/repo", command: COMMAND, exited: false }] })
   for (const tab of [TERMINAL, file(EDITED), file(SAVED), file(SAVING)]) store.getState().openCenterTab(tab)
   const discard = mock((_path: string) => undefined)

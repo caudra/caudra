@@ -26,7 +26,7 @@ On a screen 1024 pixels wide or more, the sidebar, the center tabs, and the righ
 
 | Item | Opens |
 |---|---|
-| `Inbox…`, `Messaging`, and `Apps`, under `Workspace` | The [inbox](/docs/messaging/web/#the-inbox-in-the-web-ui), and the `Messaging` and `Apps` [server pages](#server-pages) |
+| `Inbox…`, `Messaging`, `Apps`, and `Computers`, under `Workspace` | The [inbox](/docs/messaging/web/#the-inbox-in-the-web-ui), and the `Messaging`, `Apps`, and `Computers` [server pages](#server-pages) |
 | `Preferences` | A dialog for this browser alone: `Theme`, `Effects`, `Open new artifacts beside the chat`, and `Notifications`, as [Accessibility and appearance](#accessibility-and-appearance) describes |
 | `Manage` | A dialog that lists the server's pages and dialogs by what they affect, as the next table shows |
 | `Keyboard shortcuts` | The [shortcut list](#keyboard-shortcuts) |
@@ -38,7 +38,7 @@ On a screen 1024 pixels wide or more, the sidebar, the center tabs, and the righ
 | `Across nodes` | [`Nodes`](/docs/serve/nodes/), `Usage`, and the [`Provider accounts`](#provider-accounts-dialog) dialog |
 | `Hub` | `Providers`, `MCP servers`, `Env & secrets`, `Skills & prompts`, `Memory`, `Projects`, [`Devices`](/docs/serve/sign-in/#devices), [`Session hosts`](/docs/serve/#session-hosts), `Integrations`, `caudra connect`, [`Webhooks`](/docs/serve/sign-in/#webhooks) while the hub's mail is available, and `Restart server…` |
 | `This browser` | `Notifications` and `Preferences` |
-| `Workspace` | `Messaging` and `Apps` |
+| `Workspace` | `Messaging`, `Apps`, and `Computers` |
 
 - The search field in `Manage` matches page names and other words for them, so `machines` finds `Nodes`.
 - While the server is unreachable, `Manage` and the `Workspace` items are greyed out. `Preferences` still opens.
@@ -240,6 +240,7 @@ Each page has its own address, so Back, a reload, and a link reopen it:
 | `/hub/devices` | The signed-in [devices](/docs/serve/sign-in/#devices) |
 | `/hub/integrations` | The server's [integrations](/docs/integrations/) |
 | `/hub/apps` | The server's [apps](/docs/apps/page/), their health, and `/hub/apps/<name>` for each app's triggers, runs, tools, and revisions |
+| `/hub/computers` | The server's [computers](/docs/computers/), and `/hub/computers/self/<name>` for each one's details and terminals |
 | `/hub/messaging` | The [Messaging page](/docs/messaging/web/#the-messaging-page): the inbox, participants, topics, work, activity, and map of agent messaging across every machine |
 | `/hub/connect` | The [caudra connect](/docs/connect/#set-up) status and setup |
 | `/hub/push` | Whether this browser shows the server's [notifications](/docs/serve/sign-in/#browser-notifications), and the button that turns them on or off |

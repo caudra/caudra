@@ -1,5 +1,6 @@
-//! The front ends that open an app's UI when `apps.open` asks, each for the session it shows, and
-//! the address of the running `caudra serve` page that shows the app.
+//! The front ends that open a tab when the agent asks, each for the session it shows: an app's UI
+//! for `apps.open`, a computer's terminal or desktop for `computer.open`. Also the address of the running
+//! `caudra serve` page that shows an app.
 
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 
@@ -12,8 +13,27 @@ use sysinfo::{Pid, ProcessesToUpdate, System};
 /// Where a `caudra serve` page shows an app's UI, under the server's address.
 const APP_PAGE: &str = "/app/";
 
-/// Asks the front end to open app `name`, and answers how many clients it asked.
-type Opener = dyn Fn(&str) -> usize + Send + Sync;
+/// What the agent asks a front end to show in a tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Opening<'a> {
+    /// The UI of app `name`.
+    App(&'a str),
+    /// Terminal `terminal`, which runs in computer `computer` of linked machine `node`, the
+    /// server's own when `None`.
+    Terminal {
+        computer: &'a str,
+        terminal: u64,
+        node: Option<&'a str>,
+    },
+    /// The desktop of computer `computer` of linked machine `node`, the server's own when `None`.
+    Desktop {
+        computer: &'a str,
+        node: Option<&'a str>,
+    },
+}
+
+/// Asks the front end to open a tab, and answers how many clients it asked.
+type Opener = dyn Fn(Opening<'_>) -> usize + Send + Sync;
 static HOSTS: LazyLock<Mutex<Vec<Host>>> = LazyLock::new(Mutex::default);
 
 struct Host {
@@ -21,13 +41,17 @@ struct Host {
     opener: Weak<Opener>,
 }
 
-/// Keeps a session's front end reachable by `apps.open` for as long as it lives.
+/// Keeps a session's front end reachable by `apps.open` and `computer.open` for as long as it
+/// lives.
 pub struct AppTabHost {
     _opener: Arc<Opener>,
 }
 
 impl AppTabHost {
-    pub fn new(session: SessionId, open: impl Fn(&str) -> usize + Send + Sync + 'static) -> Self {
+    pub fn new(
+        session: SessionId,
+        open: impl Fn(Opening<'_>) -> usize + Send + Sync + 'static,
+    ) -> Self {
         let opener: Arc<Opener> = Arc::new(open);
         let mut hosts = HOSTS.lock().unwrap_or_else(|error| error.into_inner());
         hosts.retain(|host| host.opener.strong_count() > 0);
@@ -39,9 +63,9 @@ impl AppTabHost {
     }
 }
 
-/// Asks every front end that shows `session` to open app `name`, and answers how many clients
-/// it asked.
-pub fn open(session: SessionId, name: &str) -> usize {
+/// Asks every front end that shows `session` to open `opening`, and answers how many clients it
+/// asked.
+pub fn open(session: SessionId, opening: Opening<'_>) -> usize {
     let openers: Vec<Arc<Opener>> = HOSTS
         .lock()
         .unwrap_or_else(|error| error.into_inner())
@@ -49,7 +73,7 @@ pub fn open(session: SessionId, name: &str) -> usize {
         .filter(|host| host.session == session)
         .filter_map(|host| host.opener.upgrade())
         .collect();
-    openers.iter().map(|opener| opener(name)).sum()
+    openers.iter().map(|opener| opener(opening)).sum()
 }
 
 /// The fields of `serve.json` an app's address needs. The record also holds the server's
@@ -93,39 +117,43 @@ mod tests {
     use tempfile::TempDir;
     use test_case::test_case;
 
-    use super::{APP_PAGE, AppTabHost, open, page_url};
+    use super::{APP_PAGE, AppTabHost, Opening, open, page_url};
 
     const APP: &str = "tracker";
     const OTHER_APP: &str = "notes";
+    const COMPUTER: &str = "box";
+    const TERMINAL: u64 = 7;
     const URL: &str = "http://127.0.0.1:22838";
     /// A pid no process holds on any system this runs on.
     const GONE_PID: u32 = u32::MAX - 1;
     #[cfg(unix)]
     const PRIVATE: u32 = 0o600;
 
-    #[test]
-    fn opens_in_the_front_ends_of_the_calling_session_only() {
+    #[test_case(Opening::App(APP) ; "an_app")]
+    #[test_case(Opening::Terminal { computer: COMPUTER, terminal: TERMINAL, node: None } ; "a_terminal")]
+    #[test_case(Opening::Desktop { computer: COMPUTER, node: None } ; "a_desktop")]
+    fn opens_in_the_front_ends_of_the_calling_session_only(opening: Opening<'static>) {
         let (shown, other) = (SessionId::generate(), SessionId::generate());
         let asked = Arc::new(Mutex::new(Vec::new()));
         let heard = Arc::clone(&asked);
-        let _shown = AppTabHost::new(shown, move |name| {
-            heard.lock().unwrap().push(name.to_owned());
+        let _shown = AppTabHost::new(shown, move |opened| {
+            heard.lock().unwrap().push(format!("{opened:?}"));
             2
         });
         let _other = AppTabHost::new(other, |_| 1);
         assert_eq!(
-            open(shown, APP),
+            open(shown, opening),
             2,
             "each client the session's front end asked counts"
         );
-        assert_eq!(*asked.lock().unwrap(), vec![APP.to_owned()]);
+        assert_eq!(*asked.lock().unwrap(), vec![format!("{opening:?}")]);
     }
 
     #[test]
     fn a_front_end_gone_opens_nothing() {
         let shown = SessionId::generate();
         drop(AppTabHost::new(shown, |_| 1));
-        assert_eq!(open(shown, OTHER_APP), 0);
+        assert_eq!(open(shown, Opening::App(OTHER_APP)), 0);
     }
 
     fn state_with_record(record: Option<Value>) -> (TempDir, StateDir) {

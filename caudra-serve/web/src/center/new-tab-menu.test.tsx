@@ -5,9 +5,10 @@ import { createRoot, type Root } from "react-dom/client"
 
 import { CenterArea } from "#web/center/center-area"
 import { activeTab, HOME_TAB } from "@/center/model"
-import { ADDS_PROJECT, NEW_BROWSER_TAB, NEW_BROWSER_TAB_IN, NEW_FILE, NEW_TERMINAL_IN, OPEN_SECTION, TEXT_DRAFT, useNewTabItems } from "#web/center/new-tab-items"
+import { ADDS_PROJECT, COMPUTERS_SECTION, NEW_BROWSER_TAB, NEW_BROWSER_TAB_IN, NEW_FILE, NEW_TERMINAL_IN, OPEN_SECTION, TEXT_DRAFT, useNewTabItems } from "#web/center/new-tab-items"
 import type { ChatSession } from "@/chat/types"
 import { emptySession } from "@/chat/reducer"
+import { computersPath, type Computer } from "@/computers/api"
 import { TooltipProvider } from "#web/components/ui/tooltip"
 import { EVENTS_PATH } from "@/events/stream"
 import { SELF_NODE, type NodeId } from "@/lib/node"
@@ -28,6 +29,9 @@ const NODE = testNodeId("node")
 const INSTANCE = "i-node"
 const SEEN = Date.UTC(2026, 9, 30, 12)
 const OPEN_IN = '[data-testid="open-in"]'
+const COMPUTERS = computersPath()
+const RUNNING_COMPUTER = "dev"
+const STOPPED_COMPUTER = "old"
 
 const APP: Project = {
   id: "app",
@@ -86,14 +90,20 @@ function nowhere() {
 
 /** The `+` menu of a page at `path`, which lists the nodes `nodes` and holds
  * `sessions`, open. */
-async function menuAt(path: string, nodes: LinkedNode[] = [NO_TERMINALS_NODE], sessions: Record<string, ChatSession> = {}) {
+async function menuAt(path: string, nodes: LinkedNode[] = [NO_TERMINALS_NODE], sessions: Record<string, ChatSession> = {}, computers: Computer[] | null = null) {
   const remotePath = projectsPath(NODE)
+  const computerReads: string[] = []
   globalThis.fetch = (() => new Promise<Response>(() => undefined)) as unknown as typeof globalThis.fetch
   const store: AppStore = createAppStore({
     fetch: (async (path: string) => {
       if (path === EVENTS_PATH) return new Promise<Response>(() => undefined)
       if (path === projectsPath()) return Response.json([APP, NOT_GIT])
       if (path === remotePath) return Response.json([REMOTE])
+      if (path.startsWith(COMPUTERS)) {
+        computerReads.push(path)
+        if (computers === null) return new Response("Not Found", { status: 404 })
+        return Response.json(path === COMPUTERS ? computers : { installed: true, install: { state: "idle" } })
+      }
       return Response.json([])
     }) as unknown as typeof globalThis.fetch,
     storage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
@@ -104,7 +114,8 @@ async function menuAt(path: string, nodes: LinkedNode[] = [NO_TERMINALS_NODE], s
     setTimeout: () => () => undefined,
   })
   const openTerminal = mock(async (_cwd: string, _command?: string, _node?: NodeId) => "")
-  store.setState({ connection: "online", openTerminal, nodeListing: { kind: "listed", nodes }, sessions })
+  const openComputerTerminal = mock(async (_node: NodeId, name: string) => ({ error: name, reason: null }))
+  store.setState({ connection: "online", openTerminal, openComputerTerminal, nodeListing: { kind: "listed", nodes }, sessions })
   await store.getState().refreshProjects()
   const router = appRouter(createMemoryHistory({ initialEntries: [path] }))
   await router.load()
@@ -123,8 +134,9 @@ async function menuAt(path: string, nodes: LinkedNode[] = [NO_TERMINALS_NODE], s
       </RouterContextProvider>
     )
   )
+  const readsBefore = computerReads.length
   await openMenu()
-  return { store, openTerminal }
+  return { store, openTerminal, openComputerTerminal, computerReads, readsBefore }
 }
 
 async function openMenu() {
@@ -262,3 +274,37 @@ test.each<[string, NodeId, string, NodeId, string]>([
   const tabs = Object.values(store.getState().center.tabs)
   expect(tabs).toContainEqual(expect.objectContaining({ kind: "browser-new", node, project }))
 })
+
+test("a server that runs computers reads them while the menu is open, and opens a terminal in a running one", async () => {
+  const { openComputerTerminal, computerReads, readsBefore } = await menuAt("/", [NO_TERMINALS_NODE], {}, [computer(RUNNING_COMPUTER, "running"), computer(STOPPED_COMPUTER, "stopped")])
+  await act(async () => undefined)
+
+  expect(readsBefore).toBe(0)
+  expect(computerReads).toContain(COMPUTERS)
+  const labels = [...document.querySelectorAll('[data-slot="dropdown-menu-label"]')].map((label) => label.textContent)
+  expect(labels).toEqual([OPEN_SECTION, COMPUTERS_SECTION, NEW_FILE])
+  const places = await openSubmenu("computer-terminal")
+  expect(places.map((place) => place.firstElementChild?.textContent)).toEqual([RUNNING_COMPUTER])
+  await act(async () => places[0]!.click())
+
+  expect(openComputerTerminal.mock.calls[0]?.slice(0, 2)).toEqual([SELF_NODE, RUNNING_COMPUTER])
+})
+
+test("a running computer's desktop opens in a tab, and only a computer with a desktop offers one", async () => {
+  const desktop = { ...computer(RUNNING_COMPUTER, "running"), capabilities: { desktop: true, a11y: false, user: "ubuntu" } }
+  const { store } = await menuAt("/", [NO_TERMINALS_NODE], {}, [desktop, computer(STOPPED_COMPUTER, "running")])
+  await act(async () => undefined)
+
+  const places = await openSubmenu("computer-desktop")
+  expect(places.map((place) => place.firstElementChild?.textContent)).toEqual([RUNNING_COMPUTER])
+  await act(async () => places[0]!.click())
+
+  expect(Object.values(store.getState().center.tabs)).toContainEqual({ kind: "computer", node: SELF_NODE, name: RUNNING_COMPUTER })
+})
+
+function computer(name: string, state: Computer["state"]): Computer {
+  return {
+    name, id: `cmp_${name}`, image: "dev-ubuntu", image_id: "dev-ubuntu", image_digest: null, state, cpus: 2, memory_mib: 4096, disk_gib: 16, network: "public",
+    project: null, created_by: "user", created_ms: 1, used_ms: 2, capabilities: { desktop: false, a11y: false, user: "ubuntu" },
+  }
+}

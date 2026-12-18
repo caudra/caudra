@@ -5,7 +5,21 @@
 //! pre-allow rule read back from there.
 
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+static SETTLED: OnceLock<PathBuf> = OnceLock::new();
+
+/// Records `dir` as the private scratch directory startup made, which only the first call sets.
+pub fn settle(dir: PathBuf) {
+    let _ = SETTLED.set(dir);
+}
+
+/// The private scratch directory startup made, `None` when it made none, so nothing private is
+/// written to a temp directory that may be shared.
+pub fn private_dir() -> Option<&'static Path> {
+    SETTLED.get().map(PathBuf::as_path)
+}
 
 /// The directory the model is told to put temporary work in, or `None` when
 /// there is none to name.

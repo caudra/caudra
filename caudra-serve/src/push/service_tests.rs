@@ -1300,6 +1300,7 @@ impl Rig {
             feed: feed.clone(),
             links: None,
             browsers: projects_of(&server.state_dir).browsers(),
+            desktops: None,
         }
         .start(waiting, stop.clone());
         Self {

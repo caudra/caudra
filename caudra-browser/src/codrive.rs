@@ -11,6 +11,8 @@ pub const RUN_PAUSED: &str =
 pub const NOT_DRIVEN: &str = "no run drives this tab";
 pub const ANOTHER_RUN: &str = "another run drives this tab; open another tab or wait for it to end";
 pub const EMPTY_STEER: &str = "write what the run should do";
+/// Why a run whose call ended while the user held it paused waits.
+pub const PAUSED_BY_USER: &str = "the user paused the run";
 /// Steer texts every side refuses, which the web UI's schema test reads too.
 #[cfg(debug_assertions)]
 #[doc(hidden)]
@@ -112,9 +114,9 @@ struct Run {
     session: Option<String>,
 }
 
-/// A tab's co-drive state.
+/// The co-drive state of a tab, or of a computer's desktop.
 #[derive(Debug, Default)]
-pub(crate) struct CoDrive {
+pub struct CoDrive {
     run: Option<Run>,
     paused: bool,
     step: bool,
@@ -125,7 +127,7 @@ pub(crate) struct CoDrive {
 impl CoDrive {
     /// Run `id` drives the tab, unless another run's call drives it now. Another run's start on a
     /// tab left waiting leaves nothing of the one before.
-    pub(crate) fn start(
+    pub fn start(
         &mut self,
         id: String,
         goal: &str,
@@ -146,23 +148,32 @@ impl CoDrive {
         Ok(())
     }
 
-    /// Run `id`'s call ended, which leaves a tab no run drives as it is.
-    pub(crate) fn end(&mut self, id: &str, waiting: Option<&str>) -> Result<(), &'static str> {
+    /// Run `id`'s call ended, which leaves a tab no run drives as it is. A run the user holds
+    /// paused waits for them, so its next call starts paused too.
+    pub fn end(&mut self, id: &str, waiting: Option<&str>) -> Result<(), &'static str> {
         let Some(run) = &self.run else {
             return Ok(());
         };
         if run.id != id {
             return Err(ANOTHER_RUN);
         }
-        match waiting {
+        match waiting.or(self.paused.then_some(PAUSED_BY_USER)) {
             Some(reason) => self.waiting = Some(clip(reason, MAX_REASON_CHARS)),
             None => *self = Self::default(),
         }
         Ok(())
     }
 
+    /// The user ends the run that drives the tab: it drives it no more, and its next look finds
+    /// so.
+    pub fn release(&mut self) -> Result<(), &'static str> {
+        self.driven_or_refuse()?;
+        *self = Self::default();
+        Ok(())
+    }
+
     /// Refuses a step of any run but the one that drives the tab.
-    pub(crate) fn driven_by(&self, id: &str) -> Result<(), &'static str> {
+    pub fn driven_by(&self, id: &str) -> Result<(), &'static str> {
         match &self.run {
             Some(run) if run.id == id => Ok(()),
             Some(_) => Err(ANOTHER_RUN),
@@ -170,14 +181,14 @@ impl CoDrive {
         }
     }
 
-    pub(crate) fn pause(&mut self) -> Result<(), &'static str> {
+    pub fn pause(&mut self) -> Result<(), &'static str> {
         self.driven_or_refuse()?;
         self.paused = true;
         Ok(())
     }
 
     /// Lets the run go on: out of a pause, and past what it waited for.
-    pub(crate) fn resume(&mut self) -> Result<(), &'static str> {
+    pub fn resume(&mut self) -> Result<(), &'static str> {
         self.driven_or_refuse()?;
         self.paused = false;
         self.step = false;
@@ -186,7 +197,7 @@ impl CoDrive {
     }
 
     /// Lets one step through and pauses after it.
-    pub(crate) fn step(&mut self) -> Result<(), &'static str> {
+    pub fn step(&mut self) -> Result<(), &'static str> {
         self.driven_or_refuse()?;
         self.paused = true;
         self.step = true;
@@ -194,7 +205,7 @@ impl CoDrive {
         Ok(())
     }
 
-    pub(crate) fn steer(&mut self, text: &str) -> Result<(), &'static str> {
+    pub fn steer(&mut self, text: &str) -> Result<(), &'static str> {
         self.driven_or_refuse()?;
         let text = clip(text, MAX_STEER_CHARS);
         if text.is_empty() {
@@ -209,7 +220,7 @@ impl CoDrive {
 
     /// What the run reads before a step. Only run `reader` takes the steer texts, when it drives
     /// the tab.
-    pub(crate) fn control(&mut self, reader: Option<&str>) -> Option<RunControl> {
+    pub fn control(&mut self, reader: Option<&str>) -> Option<RunControl> {
         let run = self.run.as_ref()?;
         let steer = match reader == Some(run.id.as_str()) {
             true => self.steer.drain(..).collect(),
@@ -223,7 +234,7 @@ impl CoDrive {
     }
 
     /// Whether the run may act: not while paused unless the user let a step through.
-    pub(crate) fn admit(&self) -> Result<(), &'static str> {
+    pub fn admit(&self) -> Result<(), &'static str> {
         match self.paused && !self.step {
             true => Err(RUN_PAUSED),
             false => Ok(()),
@@ -231,16 +242,43 @@ impl CoDrive {
     }
 
     /// The run took the step the user let through.
-    pub(crate) fn stepped(&mut self) {
+    pub fn stepped(&mut self) {
         self.step = false;
     }
 
+    /// Admits one input as [`Self::admit`] does, and answers whether it takes the step the user
+    /// let through, which no other input takes then.
+    pub fn reserve(&mut self) -> Result<bool, &'static str> {
+        self.admit()?;
+        let stepping = self.paused;
+        if stepping {
+            self.step = false;
+        }
+        Ok(stepping)
+    }
+
+    /// Gives the user's step back to them: the input that took it sent nothing.
+    pub fn unreserve(&mut self) {
+        if self.paused {
+            self.step = true;
+        }
+    }
+
+    /// Whether an input admitted earlier may still go out: not once the user paused the run,
+    /// unless it took the step they let through.
+    pub fn still_admits(&self, stepping: bool) -> Result<(), &'static str> {
+        match self.paused && !stepping {
+            true => Err(RUN_PAUSED),
+            false => Ok(()),
+        }
+    }
+
     /// The run that drives the tab.
-    pub(crate) fn run_id(&self) -> Option<&str> {
+    pub fn run_id(&self) -> Option<&str> {
         self.run.as_ref().map(|run| run.id.as_str())
     }
 
-    pub(crate) fn view(&self) -> Option<Driving> {
+    pub fn view(&self) -> Option<Driving> {
         self.run.as_ref().map(|run| Driving {
             run: run.id.clone(),
             goal: run.goal.clone(),
@@ -249,14 +287,20 @@ impl CoDrive {
         })
     }
 
-    pub(crate) fn waiting(&self, project: &str, tab: &str) -> Option<Waiting> {
+    /// The tab as a notification names it while its run waits for the user, never for a pause
+    /// the user made themselves.
+    pub fn waiting(&self, project: &str, tab: &str) -> Option<Waiting> {
         let run = self.run.as_ref()?;
+        let reason = self
+            .waiting
+            .clone()
+            .filter(|reason| reason != PAUSED_BY_USER)?;
         Some(Waiting {
             project: project.to_owned(),
             tab: tab.to_owned(),
             run: run.id.clone(),
             session: run.session.clone(),
-            reason: self.waiting.clone()?,
+            reason,
         })
     }
 
@@ -269,7 +313,7 @@ impl CoDrive {
 }
 
 /// `step` within its bounds: so many likely actions, each label so long.
-pub(crate) fn bounded(mut step: RunStep) -> RunStep {
+pub fn bounded(mut step: RunStep) -> RunStep {
     step.top.truncate(MAX_LIKELY);
     for likely in &mut step.top {
         likely.label = clip(&likely.label, MAX_LIKELY_CHARS);
@@ -277,7 +321,7 @@ pub(crate) fn bounded(mut step: RunStep) -> RunStep {
     step
 }
 
-pub(crate) fn clip(text: &str, limit: usize) -> String {
+pub fn clip(text: &str, limit: usize) -> String {
     text.trim().chars().take(limit).collect()
 }
 
@@ -285,13 +329,19 @@ pub(crate) fn clip(text: &str, limit: usize) -> String {
 mod tests {
     use test_case::test_case;
 
-    use super::*;
+    use super::{
+        ANOTHER_RUN, BLANK_STEERS, CoDrive, EMPTY_STEER, Likely, MAX_LIKELY, MAX_LIKELY_CHARS,
+        MAX_STEERS, NOT_DRIVEN, PAUSED_BY_USER, RUN_PAUSED, RunStep, StepStatus, bounded,
+    };
 
     const RUN: &str = "brn_sign-up";
     const OTHER_RUN: &str = "brn_check-prices";
     const GOAL: &str = "Sign up";
     const STEER: &str = "use the work address";
     const HANDOFF: &str = "a person has to solve the check";
+    const PROFILE: &str = "p";
+    const TAB: &str = "t";
+    const LIKELY_PROBABILITY: f64 = 0.1;
 
     fn driven() -> CoDrive {
         let mut codrive = CoDrive::default();
@@ -354,19 +404,70 @@ mod tests {
         assert!(codrive.control(Some(RUN)).unwrap().steer.is_empty());
     }
 
-    #[test_case(Some(HANDOFF), true ; "waiting_keeps_the_run")]
-    #[test_case(None, false ; "ending_clears_it")]
-    fn an_ended_call_leaves_the_tab_waiting_or_undriven(waiting: Option<&str>, driven_after: bool) {
+    #[test_case(Some(HANDOFF), true, Some(HANDOFF) ; "waiting_keeps_the_run")]
+    #[test_case(None, true, Some(PAUSED_BY_USER) ; "a_pause_keeps_the_run")]
+    #[test_case(None, false, None ; "ending_clears_it")]
+    fn an_ended_call_leaves_the_tab_waiting_or_undriven(
+        waiting: Option<&str>,
+        paused: bool,
+        expected: Option<&str>,
+    ) {
         let mut codrive = driven();
-        codrive.pause().unwrap();
+        if paused {
+            codrive.pause().unwrap();
+        }
 
         codrive.end(RUN, waiting).unwrap();
 
-        assert_eq!(codrive.driven_by(RUN).is_ok(), driven_after);
+        assert_eq!(codrive.driven_by(RUN).is_ok(), expected.is_some());
         assert_eq!(
             codrive.view().and_then(|view| view.waiting),
+            expected.map(str::to_owned)
+        );
+        assert_eq!(codrive.view().is_some_and(|view| view.paused), paused);
+        assert_eq!(
+            codrive.waiting(PROFILE, TAB).map(|waiting| waiting.reason),
             waiting.map(str::to_owned)
         );
+    }
+
+    #[test]
+    fn one_input_takes_the_step_let_through_and_gives_it_back_unsent() {
+        let mut codrive = driven();
+        codrive.pause().unwrap();
+        codrive.step().unwrap();
+
+        let first = codrive.reserve();
+        let second = codrive.reserve();
+        codrive.unreserve();
+        let again = codrive.reserve();
+
+        assert_eq!(
+            (first, second, again),
+            (Ok(true), Err(RUN_PAUSED), Ok(true))
+        );
+    }
+
+    #[test]
+    fn a_pause_holds_back_an_input_admitted_before_it() {
+        let mut codrive = driven();
+        let stepping = codrive.reserve().unwrap();
+
+        codrive.pause().unwrap();
+
+        assert!(!stepping);
+        assert_eq!(codrive.still_admits(stepping), Err(RUN_PAUSED));
+    }
+
+    #[test]
+    fn a_released_run_drives_the_tab_no_more() {
+        let mut codrive = driven();
+        codrive.pause().unwrap();
+
+        codrive.release().unwrap();
+
+        assert_eq!(codrive.view(), None);
+        assert_eq!(codrive.release(), Err(NOT_DRIVEN));
     }
 
     #[test]
@@ -377,7 +478,7 @@ mod tests {
         codrive.resume().unwrap();
 
         assert_eq!(codrive.view().unwrap().waiting, None);
-        assert!(codrive.waiting("p", "t").is_none());
+        assert!(codrive.waiting(PROFILE, TAB).is_none());
     }
 
     #[test]
@@ -418,7 +519,7 @@ mod tests {
             top: (0..=MAX_LIKELY)
                 .map(|index| Likely {
                     label: "x".repeat(MAX_LIKELY_CHARS + index),
-                    probability: 0.1,
+                    probability: LIKELY_PROBABILITY,
                 })
                 .collect(),
             status: StepStatus::Acting,

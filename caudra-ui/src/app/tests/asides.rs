@@ -28,6 +28,7 @@ const QUESTION_BTW_BACK_CONTROL: usize = 0;
 #[test_case(LedgerPurpose::Learning; "learning")]
 #[test_case(LedgerPurpose::Image; "image")]
 #[test_case(LedgerPurpose::Browser; "browser")]
+#[test_case(LedgerPurpose::Computer; "computer")]
 fn activity_excludes_auxiliary_model_responses(purpose: LedgerPurpose) {
     let mut app = test_app();
     app.run_id = 1;

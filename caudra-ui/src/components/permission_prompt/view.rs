@@ -1572,11 +1572,13 @@ pub(super) mod tests {
     use std::path::Path;
 
     use caudra_agent::permissions::{
-        AutoNote, CONFINED_READ_AUTHORITY, EngineFlag, OPACITY_ATTRIBUTE, PermissionAdvisory,
-        PermissionAuthorityProfile, PermissionExecutorKind, PermissionLifetime, PermissionRequest,
-        PermissionResource, PermissionResourceAccess, PermissionResourceKind, PermissionRisk,
-        PermissionSubject, PromptReason, ResourceCoverage, RuleOrigin, ScriptLanguage,
-        ShellOpacity, StructuredPermissionEffect, mcp_permission_intent,
+        AutoNote, COMPUTER_ACTION_ATTRIBUTE, COMPUTER_ATTRIBUTE, COMPUTER_CWD_ATTRIBUTE,
+        CONFINED_READ_AUTHORITY, ComputerAction, EngineFlag, NORMALIZED_COMMAND_ATTRIBUTE,
+        OPACITY_ATTRIBUTE, PermissionAdvisory, PermissionAuthorityProfile, PermissionExecutorKind,
+        PermissionLifetime, PermissionPreview, PermissionRequest, PermissionResource,
+        PermissionResourceAccess, PermissionResourceKind, PermissionRisk, PermissionSubject,
+        PromptReason, ResourceCoverage, RuleOrigin, ScriptLanguage, ShellOpacity,
+        StructuredPermissionEffect, mcp_permission_intent,
     };
     use caudra_agent::tools::native;
     use caudra_agent::tools::native::plan::{self, PlanAccess};
@@ -1598,7 +1600,8 @@ pub(super) mod tests {
         PROJECT, command_resource, commands_request, native_shell_request, shell_request,
     };
     use super::super::inspector::tests::learned_request;
-    use super::super::notes::READ_ONLY_BADGE;
+    use super::super::notes::{KEYS_PREFIX, PREVIEW_PREFIX, READ_ONLY_BADGE};
+    use super::super::scope::{COMPUTER_REACH, SHELL_REACH, option_summary};
     use super::super::{Panel, PermissionPrompt};
     use super::{PLAN_READ_QUESTION, PLAN_WRITE_QUESTION, WARNING_MARK};
     use crate::components::buffer_text;
@@ -1634,6 +1637,15 @@ pub(super) mod tests {
     const OPERATION_ATTRIBUTE: &str = "operation";
     const PLAN_PLUGIN: &str = "planner";
     const GENERIC_READ_QUESTION: &str = "Allow reading a file?";
+    const COMPUTER_ID: &str = "0f3c9a52";
+    const COMPUTER_PLACE: &str =
+        "In computer `web-test` (desktop-ubuntu · isolated VM · network: public · no host folders)";
+    const COMPUTER_CWD: &str = "/srv/app";
+    const PREVIEW_PNG: &str = "iVBORw0KGgo=";
+    const PREVIEW_PATH: &str = "/tmp/screenshots/preview-0f3c9a52.png";
+    const PREVIEW_KEYS: &str = "\"hi\" Enter";
+    const COMPUTER_START: &str = "started in /srv/app.";
+    const PROJECT_CHOICE: &str = "in this project";
     #[cfg(unix)]
     const PRIVATE_ARTIFACT_MODE: u32 = 0o600;
     #[cfg(unix)]
@@ -1870,6 +1882,47 @@ pub(super) mod tests {
         request
     }
 
+    /// `SINGLE_COMMAND` run in a computer, as the computer tool asks about it.
+    pub(crate) fn computer_request() -> PermissionRequest {
+        let resource = PermissionResource {
+            kind: PermissionResourceKind::Command,
+            value: SINGLE_COMMAND.into(),
+            access: Some(PermissionResourceAccess::Execute),
+            protected: false,
+            requires_prompt: false,
+            attributes: BTreeMap::from([
+                (COMPUTER_ATTRIBUTE.into(), COMPUTER_ID.into()),
+                (
+                    COMPUTER_ACTION_ATTRIBUTE.into(),
+                    ComputerAction::Exec.as_str().into(),
+                ),
+                (NORMALIZED_COMMAND_ATTRIBUTE.into(), SINGLE_COMMAND.into()),
+                (COMPUTER_CWD_ATTRIBUTE.into(), COMPUTER_CWD.into()),
+            ]),
+        };
+        let intent = PermissionIntent::new(
+            PermissionScopes::single(SINGLE_COMMAND.into()),
+            vec![resource],
+            PermissionRisk::High,
+        )
+        .with_authority(PermissionAuthorityProfile::Shell)
+        .with_place(COMPUTER_PLACE.into());
+        let mut request = PermissionRequest::from_intent_with_identity(
+            "computer".into(),
+            ToolKey::native(native::computer::NAME),
+            &intent,
+            json!({"action": "exec", "name": "web-test", "command": SINGLE_COMMAND}),
+            Path::new(PROJECT),
+            PermissionSubject::Native {
+                owner: native::OWNER.into(),
+                contract: native::computer::NAME.into(),
+            },
+            PermissionExecutorKind::Native,
+        );
+        request.presentation.project = Some(PROJECT.into());
+        request
+    }
+
     /// A `plan` call the way the native tool asks about it: a local plan by
     /// its path, a remote one by its document reference.
     fn plan_request(access: PlanAccess) -> PermissionRequest {
@@ -1962,6 +2015,7 @@ pub(super) mod tests {
                 ))),
             ),
             ("learned", prompt_for(learned_request(LEARNED_SEEN, &[]))),
+            ("computer", prompt_for(computer_request())),
         ];
         let mut guidance = shell_prompt(SINGLE_COMMAND);
         guidance.open_guidance();
@@ -2154,6 +2208,81 @@ pub(super) mod tests {
             "4. No, and tell the agent what to do instead",
         ] {
             assert!(text.contains(line), "{line}\n{text}");
+        }
+    }
+
+    #[test]
+    fn a_desktop_prompt_spells_its_keys_and_points_to_the_screen_around_its_target() {
+        let mut request = computer_request();
+        request.presentation.preview = Some(PermissionPreview {
+            png: Some(PREVIEW_PNG.into()),
+            path: Some(PREVIEW_PATH.into()),
+            keys: Some(PREVIEW_KEYS.into()),
+        });
+        let mut prompt = prompt_for(request);
+
+        let text = screen(&mut prompt, ROOMY_WIDTH, ROOMY_HEIGHT);
+
+        for line in [
+            format!("{KEYS_PREFIX}{PREVIEW_KEYS}"),
+            format!("{PREVIEW_PREFIX}{PREVIEW_PATH}"),
+        ] {
+            assert!(text.contains(&line), "{line}\n{text}");
+        }
+        assert!(!text.contains(PREVIEW_PNG), "{text}");
+    }
+
+    #[test]
+    fn a_computer_prompt_names_the_computer_and_reaches_only_it() {
+        let mut prompt = prompt_for(computer_request());
+        let text = screen(&mut prompt, ROOMY_WIDTH, ROOMY_HEIGHT);
+        for line in [
+            COMPUTER_PLACE,
+            "❯ 1. Yes",
+            "2. Yes, and allow ‹cargo test * in this computer› for this conversation",
+            "3. No, and tell the agent what to do instead",
+        ] {
+            assert!(text.contains(line), "{line}\n{text}");
+        }
+        assert!(!text.contains(PROJECT_CHOICE), "{text}");
+        let details: Vec<String> = prompt
+            .details()
+            .into_iter()
+            .flat_map(|section| section.lines)
+            .collect();
+        assert!(
+            details.iter().any(|line| line == COMPUTER_PLACE),
+            "{details:?}"
+        );
+        assert!(
+            details.iter().any(|line| line == COMPUTER_REACH),
+            "{details:?}"
+        );
+        assert!(
+            !details.iter().any(|line| line == SHELL_REACH),
+            "{details:?}"
+        );
+        let request = computer_request();
+        for option in &request.options {
+            let summary = option_summary(&request, option);
+            assert!(
+                !summary.lines.iter().any(|line| line == SHELL_REACH),
+                "{:?}",
+                summary.lines
+            );
+            let pins_cwd = option
+                .rule
+                .resources
+                .iter()
+                .all(|resource| resource.attributes.contains_key(COMPUTER_CWD_ATTRIBUTE));
+            assert!(summary.complete, "{}: {:?}", option.id, summary.lines);
+            assert_eq!(
+                summary.lines[0].ends_with(COMPUTER_START),
+                pins_cwd,
+                "{}: {:?}",
+                option.id,
+                summary.lines
+            );
         }
     }
 

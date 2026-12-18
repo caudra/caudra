@@ -17,7 +17,7 @@ use ratatui::style::Style;
 use super::customize::ScopeItem;
 use super::decision::{grant_option, row_ladder};
 use super::details::review_text;
-use super::scope::{SHELL_REACH, ScopeSummary, complete_text};
+use super::scope::{ScopeSummary, complete_text};
 use super::step_through::PageItem;
 use super::view::KeyHint;
 use super::{Panel, PermissionPrompt, PromptTarget, RowChoice};
@@ -260,7 +260,8 @@ fn compile_error(definition: &PatternDefinition, error: PatternCompileError) -> 
     review_text(&message)
 }
 
-pub(super) fn pattern_summary(definition: &PatternDefinition) -> ScopeSummary {
+/// `reach` says where the pattern's commands may reach.
+pub(super) fn pattern_summary(definition: &PatternDefinition, reach: &str) -> ScopeSummary {
     let mut lines = vec![
         format!("Name: {}", review_text(&definition.name)),
         format!(
@@ -279,7 +280,7 @@ pub(super) fn pattern_summary(definition: &PatternDefinition) -> ScopeSummary {
     }
     lines.push(format!("Combinations: {}", combinations_text(definition)));
     lines.push(EXCLUSIONS.into());
-    lines.push(SHELL_REACH.into());
+    lines.push(reach.into());
     let validation = CompiledPattern::compile(definition);
     let complete = validation.is_ok() && lines.iter().all(|line| complete_text(line));
     if let Err(error) = validation {
@@ -878,6 +879,7 @@ pub(super) mod tests {
     use test_case::test_case;
 
     use super::super::decision::tests::commands_request;
+    use super::super::scope::SHELL_REACH;
     use super::super::view::tests::{key, prose, render};
     use super::super::{Panel, PromptMouse};
     use super::{
@@ -1366,7 +1368,7 @@ pub(super) mod tests {
         assert_eq!(definition.slots[0].label, "crate");
         assert_eq!(definition.fingerprint().unwrap(), fingerprint);
         assert!(
-            pattern_summary(&definition)
+            pattern_summary(&definition, SHELL_REACH)
                 .lines
                 .iter()
                 .any(|line| line.starts_with(RENAMED_SLOT))

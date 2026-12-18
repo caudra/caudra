@@ -13,6 +13,7 @@ import {
   NO_TERMINALS_REFUSAL,
   NOT_LINKED_REFUSAL,
   MODE_KEY,
+  NO_PLACE_REFUSAL,
   NO_STATUS,
   PREDICT_KEY,
   shownTerminals,
@@ -401,4 +402,17 @@ test("a terminal's status says while its link shows the latest screen", () => {
   link.dispose()
 
   expect([linked, sync()]).toEqual([true, false])
+})
+
+test("a new terminal beside one opens in the same computer, or where the host terminal said it is, or says why not", async () => {
+  const guest: TerminalInfo = { ...terminal(GONE), computer: "dev" }
+  const { store, requests } = rig([terminal(1), guest])
+  const openComputerTerminal = async (_node: NodeId, name: string) => ({ error: name, reason: null })
+  store.setState({ openComputerTerminal, terminals: [terminal(1), guest] })
+  store.getState().updateTerminalStatus(1, SELF_NODE, { cwd: PICKED })
+
+  expect(await store.getState().openTerminalBeside(GONE, SELF_NODE)).toBe("dev")
+  expect(await store.getState().openTerminalBeside(1, SELF_NODE)).toEqual(terminal(SHOWN))
+  expect(requests.filter(({ method }) => method === "POST").map(({ body }) => body)).toEqual([expect.objectContaining({ cwd: PICKED })])
+  expect(await store.getState().openTerminalBeside(SHOWN + 100, SELF_NODE)).toBe(NO_PLACE_REFUSAL)
 })

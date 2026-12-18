@@ -56,7 +56,7 @@ use super::{
 };
 use crate::SERVE_LIMITS;
 use crate::acp_socket::{AcpConnector, SOCKET_LIMITS};
-use crate::auth::{HubCaller, Principal};
+use crate::auth::{HubCaller, Principal, claimed_session};
 use crate::events::{Activity, StatusFeed, saved_open};
 use crate::lifetime::Lifetime;
 use crate::node::{AcpClient, Caller, Node, SessionNames, SessionsClock};
@@ -901,6 +901,7 @@ async fn serve_http(channel: Channel, node: Arc<dyn Node>, caller: HubCaller) {
                 .headers()
                 .get(SAME_ORIGIN_HEADER)
                 .is_some_and(|value| value == SAME_ORIGIN),
+            session: claimed_session(request.headers()),
         };
         let mut request = request.map(Body::new);
         let accept = websocket::as_connect(&mut request);
@@ -1095,6 +1096,7 @@ async fn tell_changes(
     mut lists: Option<watch::Receiver<()>>,
 ) -> LinkError {
     let control = link.control();
+    let _watching = projects.changes().watch_linked();
     let mut counts = projects.changes().subscribe();
     let clock = Arc::new(Mutex::new(SessionsClock::default()));
     let mut sessions = 0;
@@ -1146,6 +1148,7 @@ async fn tell_changes(
             Counter(current.terminals),
             Counter(current.browsers),
             browser_projects.clone(),
+            Counter(current.computers),
         )) {
             return error;
         }
