@@ -6,6 +6,8 @@
 #[cfg(all(test, caudra_dev_dylib))]
 extern crate dev_dylib;
 
+#[path = "serve/computer_sessions.rs"]
+mod computer_sessions;
 #[path = "serve/session_holders.rs"]
 mod session_holders;
 

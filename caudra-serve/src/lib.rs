@@ -868,10 +868,6 @@ impl Server {
             projects.changes().clone(),
             stop.clone(),
         ));
-        #[cfg(target_os = "linux")]
-        let desktop_waits = Some(computers.run_waits());
-        #[cfg(not(target_os = "linux"))]
-        let desktop_waits = None;
         let (serving, signals, events) = {
             let _context = runtime.enter();
             let events = EventHub::start(
@@ -887,6 +883,10 @@ impl Server {
             );
             tokio::spawn(Arc::clone(auth.devices()).expire_when_due(Timestamp::now));
             if let (Ok(push), Some(waiting)) = (&push, waiting) {
+                #[cfg(target_os = "linux")]
+                let desktop_waits = Some(computers.desktop_waits());
+                #[cfg(not(target_os = "linux"))]
+                let desktop_waits = None;
                 Notifier {
                     host: Arc::clone(&acp),
                     live: Arc::clone(&live),

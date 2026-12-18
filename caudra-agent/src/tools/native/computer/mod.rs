@@ -128,6 +128,7 @@ const OBSERVE_DESKTOP: &str = "observe the desktop";
 const ACT_ACTION: &str = "act";
 const OBSERVATION_FIELD: &str = "observation";
 const WINDOW_FIELD: &str = "window";
+const APP_FIELD: &str = "app";
 const ELEMENTS_FIELD: &str = "elements";
 const TRUNCATED_FIELD: &str = "truncated";
 const SCREENSHOT_ONLY_FIELD: &str = "screenshot_only";
@@ -428,6 +429,14 @@ static IMAGES_PARAM: ParamSchema = ParamSchema::Enum {
     variants: IMAGE_MODES,
     description: "Whether the decision engine also sees the screen: `auto` when the endpoint takes images, or `off`.",
 };
+static APP_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::String,
+    description: "An application name as observe shows it in app, such as mousepad.",
+};
+static APPS_PARAM: ParamSchema = ParamSchema::Array {
+    items: &APP_PARAM,
+    description: "Applications a run may act in. A step in another application's window stops for guidance before any input.",
+};
 static RESUME_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::String,
     description: "Run id to resume, from a run or step result.",
@@ -490,6 +499,7 @@ static PROPERTIES: &[Property] = &[
     ("max_unchanged", &MAX_UNCHANGED_PARAM, false, &[]),
     ("max_seconds", &MAX_SECONDS_PARAM, false, &[]),
     ("max_usd", &MAX_USD_PARAM, false, &[]),
+    ("apps", &APPS_PARAM, false, &[]),
     ("images", &IMAGES_PARAM, false, &[]),
     ("resume", &RESUME_PARAM, false, &[]),
     ("guidance", &GUIDANCE_PARAM, false, &[]),
@@ -1919,6 +1929,7 @@ async fn observe(ctx: &ToolContext, request: AgentRequest, aim: &Aim<'_>) -> Res
     let ObserveReply {
         observation,
         window,
+        app,
         elements,
         truncated,
         screenshot_only,
@@ -1935,6 +1946,9 @@ async fn observe(ctx: &ToolContext, request: AgentRequest, aim: &Aim<'_>) -> Res
     answer.insert(OBSERVATION_FIELD.to_owned(), observation.clone().into());
     if let Some(window) = window {
         answer.insert(WINDOW_FIELD.to_owned(), window.into());
+    }
+    if let Some(app) = app {
+        answer.insert(APP_FIELD.to_owned(), app.into());
     }
     answer.insert(ELEMENTS_FIELD.to_owned(), json!(elements));
     answer.insert(TRUNCATED_FIELD.to_owned(), truncated.into());
@@ -2753,6 +2767,7 @@ mod tests {
     const SAVE_LABEL: &str = "Save";
     const WAIT_GESTURE: &str = "wait_for push button Save";
     const WINDOW_TITLE: &str = "notes.txt - Mousepad";
+    const WINDOW_APP: &str = "mousepad";
     const BUTTON_CENTER: [u32; 2] = [640, 400];
     const STALE_REASON: &str = "the element moved since the observation";
     const CARET_NOTE: &str = "Only a caret-sized area changed.";
@@ -5426,6 +5441,7 @@ mod tests {
         ObserveReply {
             observation,
             window: Some(WINDOW_TITLE.to_owned()),
+            app: Some(WINDOW_APP.to_owned()),
             elements: vec![ElementReply {
                 id: ELEMENT.to_owned(),
                 role: BUTTON_ROLE.to_owned(),
@@ -5488,6 +5504,7 @@ mod tests {
             json!({
                 "observation": observation,
                 "window": WINDOW_TITLE,
+                "app": WINDOW_APP,
                 "elements": [{"id": ELEMENT, "role": BUTTON_ROLE, "label": SAVE_LABEL, "center": BUTTON_CENTER}],
                 "truncated": false,
                 "screenshot_only": false,

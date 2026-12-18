@@ -277,9 +277,11 @@ impl ComputerService {
         &self.codrives
     }
 
-    /// The desktops whose runs stopped for the user, as they change.
-    pub(crate) fn run_waits(&self) -> watch::Receiver<Vec<Waiting>> {
-        self.codrives.waits()
+    /// The desktops that wait for the user, as they change: those whose runs stopped for them,
+    /// and those a session handed to them. Spawns the task that follows them.
+    pub(crate) fn desktop_waits(&self) -> watch::Receiver<Vec<Waiting>> {
+        self.codrives
+            .desktop_waits(self.desktops.controls().holds(), self.stop.clone())
     }
 
     /// The title of `session` from the session store, None for one untitled or not held here,

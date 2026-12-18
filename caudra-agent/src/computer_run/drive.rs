@@ -99,6 +99,7 @@ pub(super) const SECRET_INPUT: &str =
     "an input typed into a password field goes into no other field; resume with `text`";
 pub(super) const NO_FOCUSED_ELEMENT: &str = "no listed element holds the keyboard focus, so the key was not pressed; resume with `guidance`";
 pub(super) const FIELD_UNTOLD: &str = "the desktop could not tell this field apart from another, so text given for it could land elsewhere; resume with `guidance`";
+pub(super) const OUTSIDE_APPS: &str = "the active window belongs to none of the run's apps, so nothing was sent. Bring one of them to the front, or resume with other apps";
 pub(super) const SCREEN_ONLY: &str = "the window lists no elements and the decision engine does not see the screen; drive it with screenshot and the pointer calls";
 pub(super) const NO_EVIDENCE: &str = "the engine judged the goal met, but a fresh look shows neither elements nor an image the engine sees to confirm it; check the desktop yourself";
 pub(super) const GRID_UNSURE: &str =
@@ -296,6 +297,9 @@ impl<'a> Drive<'a> {
         let screen = self.screen();
         let observation = self.ready(screen).await?;
         self.still_driving().await?;
+        if !in_apps(self.run.apps.as_deref(), observation.app.as_deref()) {
+            return Err(Ending::needs(Need::Guidance, OUTSIDE_APPS).into());
+        }
         let look = Look::of(&observation, self.run.guards.last.as_ref());
         self.notice(look.clone())?;
         if let Some(uncertain) = &self.run.guards.uncertain {
@@ -962,6 +966,13 @@ impl<'a> Drive<'a> {
             ..Ending::needs(Need::Text, reason)
         }
     }
+}
+
+/// Whether the run may act in the active window's application, any when it names no apps.
+fn in_apps(apps: Option<&[String]>, app: Option<&str>) -> bool {
+    apps.is_none_or(|apps| {
+        app.is_some_and(|app| apps.iter().any(|allowed| allowed.eq_ignore_ascii_case(app)))
+    })
 }
 
 fn find<'a>(observation: &'a ObserveReply, id: &str) -> Option<&'a ElementReply> {

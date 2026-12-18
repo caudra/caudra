@@ -34,10 +34,10 @@ use test_case::test_case;
 use super::ask;
 use super::drive::{
     EFFECT_UNKNOWN, EFFECT_UNSEEN, FIELD_UNTOLD, HOLD_POLL, NO_EVIDENCE, NO_FOCUSED_ELEMENT,
-    NOT_CONFIRMED, PAUSED, RUN_ENDED, SCREEN_ONLY, SENSITIVE_FIELD, SPEND_LIMIT, TAKEN_OVER,
-    TIME_LIMIT, UNCHANGED_LIMIT,
+    NOT_CONFIRMED, OUTSIDE_APPS, PAUSED, RUN_ENDED, SCREEN_ONLY, SENSITIVE_FIELD, SPEND_LIMIT,
+    TAKEN_OVER, TIME_LIMIT, UNCHANGED_LIMIT,
 };
-use super::grid::{self, GRID_IMAGE, Region};
+use super::grid::{self, GRID_IMAGE, MAX_LEVELS, Region};
 use super::{Driver, NO_ENGINE, Run, RunSpec};
 use crate::decisions::Decisions;
 use crate::engine_run::{ACT_CONFIDENCE, Clock, Compose, Composed, GIVEN, NOT_WAITING_FOR_TEXT};
@@ -92,6 +92,10 @@ const FIRST_SHOT: &str = "shot-a";
 const SECOND_SHOT: &str = "shot-b";
 const UNKNOWN_SHOT: &str = "shot-z";
 const KEPT_PNG: &str = "iVBORw0KGgo=";
+const MOUSEPAD: &str = "mousepad";
+const MOUSEPAD_TITLE_CASE: &str = "Mousepad";
+const OTHER_APP: &str = "firefox";
+const DELAYED_FEEDBACK: &str = "delayed_feedback";
 
 #[derive(Debug, Deserialize)]
 struct Fixtures {
@@ -169,6 +173,7 @@ pub(crate) fn observation(elements: Vec<ElementReply>) -> ObserveReply {
     ObserveReply {
         observation: "obs-1".to_owned(),
         window: Some("Untitled 1 - Mousepad".to_owned()),
+        app: Some(MOUSEPAD.to_owned()),
         screenshot_only: elements.is_empty(),
         elements,
         truncated: false,
@@ -266,9 +271,9 @@ impl Desk {
         let frame = self.frames[&self.observe[index]].clone();
         self.observed += 1;
         let png = self.png(frame.shade);
-        let window = RECORDED.helpers[&frame.helper]["window"]["title"]
-            .as_str()
-            .map(str::to_owned);
+        let helper = &RECORDED.helpers[&frame.helper];
+        let window = helper["window"]["title"].as_str().map(str::to_owned);
+        let app = helper["app"].as_str().map(str::to_owned);
         let control = RunControl {
             paused: self.paused > 0,
             step: false,
@@ -288,6 +293,7 @@ impl Desk {
         ObserveReply {
             observation: format!("obs-{}", self.observed),
             window,
+            app,
             screenshot_only: frame.elements.is_empty(),
             elements: frame.elements,
             truncated: false,
@@ -637,6 +643,10 @@ fn spec(inputs: BTreeMap<String, String>) -> RunSpec {
 }
 
 fn replayed(scenario: &Scenario) -> (Harness, Value) {
+    replayed_with(scenario, spec(scenario.inputs.clone()))
+}
+
+fn replayed_with(scenario: &Scenario, spec: RunSpec) -> (Harness, Value) {
     let mut desk = desk(
         &scenario
             .observe
@@ -648,8 +658,19 @@ fn replayed(scenario: &Scenario) -> (Harness, Value) {
     desk.control = scenario.control;
     desk.taken = scenario.taken;
     let harness = harness(desk, scenario.sees, &scenario.answers, scenario.control);
-    let result = harness.call(spec(scenario.inputs.clone()));
+    let result = harness.call(spec);
     (harness, result)
+}
+
+fn apps(names: &[&str]) -> Option<Vec<String>> {
+    Some(names.iter().map(|name| (*name).to_owned()).collect())
+}
+
+fn scoped(scenario: &Scenario, names: &[&str]) -> RunSpec {
+    RunSpec {
+        apps: apps(names),
+        ..spec(scenario.inputs.clone())
+    }
 }
 
 fn sent(harness: &Harness) -> Vec<Value> {
@@ -770,6 +791,41 @@ fn a_run_taken_over_waits_for_the_user_then_resumes_with_guidance() {
     let state = requests.last().unwrap().state.to_string();
     assert!(state.contains(&format!("Guidance: {STEER}")), "{state}");
     assert_eq!(harness.desk().inputs.len(), 1);
+}
+
+#[test_case(&[MOUSEPAD] ; "its_app")]
+#[test_case(&[OTHER_APP, MOUSEPAD_TITLE_CASE] ; "its_app_in_another_case")]
+fn a_scoped_run_acts_in_a_window_of_its_apps(names: &[&str]) {
+    let scenario = scenario(DELAYED_FEEDBACK);
+
+    let (harness, result) = replayed_with(&scenario, scoped(&scenario, names));
+
+    assert_eq!(result["status"], scenario.status, "{result}");
+    assert_eq!(sent(&harness).len(), scenario.sent.len());
+}
+
+#[test]
+fn a_step_outside_the_runs_apps_stops_for_guidance_before_any_input() {
+    let scenario = scenario(DELAYED_FEEDBACK);
+    let (harness, held) = replayed_with(&scenario, scoped(&scenario, &[OTHER_APP]));
+
+    assert_eq!(held["status"], "needs", "{held}");
+    assert_eq!(held["needs"], "guidance", "{held}");
+    assert_eq!(held["reason"], OUTSIDE_APPS);
+    assert!(harness.desk().inputs.is_empty());
+    assert!(harness.requests.lock().unwrap().is_empty());
+
+    harness.desk().observed = 0;
+    harness.answer(&scenario.answers);
+    let resumed = harness.call(RunSpec {
+        name: NAME.to_owned(),
+        resume: held["run"].as_str().map(str::to_owned),
+        apps: apps(&[MOUSEPAD]),
+        ..RunSpec::default()
+    });
+
+    assert_eq!(resumed["status"], scenario.status, "{resumed}");
+    assert_eq!(sent(&harness).len(), scenario.sent.len());
 }
 
 #[test]
@@ -1266,7 +1322,14 @@ struct Truth {
     met: Option<bool>,
 }
 
-/// Whether `row` matches the reference, and how sure the engine was of what it answered.
+/// Whether the point `(x, y)` lies in the box `[x, y, width, height]`.
+fn lands_in((x, y): (u32, u32), [bx, by, bw, bh]: [u32; 4]) -> bool {
+    (bx..bx + bw).contains(&x) && (by..by + bh).contains(&y)
+}
+
+/// Whether `row` matches the reference, and how sure the engine was of what it answered. A grid
+/// level the step would click on is right only when its click lands on the target, one it would
+/// narrow on when the block it narrows to holds part of the target.
 fn scored(row: &Calibrated, reference: &CalibrationReference) -> (bool, f64) {
     let truth = &reference.states[&reference.screens[&row.screen]];
     let question = match row.set {
@@ -1287,13 +1350,15 @@ fn scored(row: &Calibrated, reference: &CalibrationReference) -> (bool, f64) {
                 .fold(Region::SCREEN, |region, cells| region.block(cells).unwrap());
             let weights: [f64; ask::CELLS] =
                 array::from_fn(|index| p.get(&ask::cell_key(index)).copied().unwrap_or_default());
-            if let Some(block) = grid::sure_block(&weights) {
-                let held = region.block(&block).unwrap().overlaps(
-                    target,
-                    reference.width,
-                    reference.height,
-                );
-                return (held, block.iter().map(|index| weights[*index]).sum());
+            if let Some(cells) = grid::sure_block(&weights) {
+                let (width, height) = (reference.width, reference.height);
+                let block = region.block(&cells).unwrap();
+                let clicked = row.path.len() + 1 == MAX_LEVELS || block.clickable(width, height);
+                let right = match clicked {
+                    true => lands_in(region.aim(&weights, block, width, height), target),
+                    false => block.overlaps(target, width, height),
+                };
+                return (right, cells.iter().map(|index| weights[*index]).sum());
             }
             let expected: Vec<String> = (0..ask::CELLS)
                 .filter(|index| {

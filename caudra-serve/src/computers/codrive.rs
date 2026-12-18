@@ -13,10 +13,12 @@ use caudra_browser::codrive::{
     self, ANOTHER_RUN, CoDrive, Driving, NOT_DRIVEN, RunControl, RunEvent, RunStep, Waiting,
 };
 use caudra_computer::desktop::SendFailure;
+use caudra_computer::desktop::control::Hold;
 use caudra_storage::id::ComputerId;
 use http::StatusCode;
 use serde::Serialize;
 use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
 
 use super::ComputerRefusal;
 
@@ -27,6 +29,9 @@ pub(crate) const DESKTOP_ANOTHER_RUN: &str =
 pub(super) const DESKTOP_RUN_GONE: &str = "this call no longer drives the desktop: the user ended the run or a later call took it over, so no input was sent";
 /// A desktop belongs to no project, so its waits name the computer alone.
 const DESKTOP_PROJECT: &str = "";
+/// What a desktop a session handed to the user waits under in place of a run, by the hold's
+/// number.
+const HOLD_PREFIX: &str = "hold-";
 
 /// What a desktop's viewers show of the run that drives it.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
@@ -102,6 +107,41 @@ impl CoDrives {
     /// The desktops whose runs stopped for the user, as they change, for the push notifier.
     pub(super) fn waits(&self) -> watch::Receiver<Vec<Waiting>> {
         self.waits.subscribe()
+    }
+
+    /// The desktops that wait for the user, as they change: those whose runs stopped for them,
+    /// and those `holds` says a session handed to them. Follows both on a task of its own until
+    /// `stop` or until no one watches.
+    pub(super) fn desktop_waits(
+        &self,
+        mut holds: watch::Receiver<HashMap<ComputerId, Hold>>,
+        stop: CancellationToken,
+    ) -> watch::Receiver<Vec<Waiting>> {
+        let mut runs = self.waits();
+        let (told, waits) = watch::channel(Vec::new());
+        tokio::spawn(async move {
+            loop {
+                let mut waiting = runs.borrow_and_update().clone();
+                waiting.extend(
+                    holds
+                        .borrow_and_update()
+                        .iter()
+                        .map(|(computer, hold)| hold_wait(*computer, hold)),
+                );
+                told.send_if_modified(|told| {
+                    let changed = *told != waiting;
+                    *told = waiting;
+                    changed
+                });
+                tokio::select! {
+                    Ok(()) = runs.changed() => {}
+                    Ok(()) = holds.changed() => {}
+                    () = told.closed() => break,
+                    () = stop.cancelled() => break,
+                }
+            }
+        });
+        waits
     }
 
     /// Changes `computer`'s desk, tells its viewers when what they show changed, and forgets a
@@ -340,14 +380,31 @@ fn refused(refusal: &'static str) -> ComputerRefusal {
     }
 }
 
+/// The wait of `computer`'s desktop that a session handed to the user with `hold`.
+fn hold_wait(computer: ComputerId, hold: &Hold) -> Waiting {
+    Waiting {
+        project: DESKTOP_PROJECT.to_owned(),
+        tab: computer.to_string(),
+        run: format!("{HOLD_PREFIX}{}", hold.id),
+        session: Some(hold.session.clone()),
+        reason: hold.reason.clone().unwrap_or_default(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use caudra_agent::tools::native::computer::wire::RUN_PAUSED;
-    use caudra_browser::codrive::{CoDrive, RunEvent, RunStep, StepStatus};
+    use caudra_browser::codrive::{CoDrive, RunEvent, RunStep, StepStatus, Waiting};
+    use caudra_computer::desktop::control::Controls;
     use caudra_computer::desktop::{DesktopError, SendFailure};
     use caudra_storage::id::ComputerId;
     use futures_lite::future;
     use test_case::test_case;
+    use tokio::sync::watch;
+    use tokio::time::timeout;
+    use tokio_util::sync::CancellationToken;
 
     use super::{CoDrives, DESKTOP_ANOTHER_RUN, DESKTOP_NOT_DRIVEN, DESKTOP_RUN_GONE, Permit};
     use crate::computers::ComputerRefusal;
@@ -361,6 +418,7 @@ mod tests {
     const REASON: &str = "the save dialog asks for a password";
     const LEASE: Option<u64> = Some(41);
     const LATER_LEASE: Option<u64> = Some(42);
+    const WAIT: Duration = Duration::from_secs(10);
 
     fn started(
         codrives: &CoDrives,
@@ -552,6 +610,38 @@ mod tests {
         assert!(other.is_empty());
         assert_eq!(read, [STEER]);
         assert!(again.is_empty());
+    }
+
+    async fn waits_until(
+        waits: &mut watch::Receiver<Vec<Waiting>>,
+        done: impl FnMut(&Vec<Waiting>) -> bool,
+    ) -> Vec<Waiting> {
+        timeout(WAIT, waits.wait_for(done))
+            .await
+            .unwrap()
+            .unwrap()
+            .clone()
+    }
+
+    #[tokio::test]
+    async fn a_desktop_handed_to_the_user_waits_until_they_hand_it_back() {
+        let codrives = CoDrives::default();
+        let controls = Controls::default();
+        let computer = ComputerId::generate();
+        let mut waits = codrives.desktop_waits(controls.holds(), CancellationToken::new());
+
+        controls
+            .handoff(computer, SESSION, Some(REASON.to_owned()), None)
+            .unwrap();
+        let waiting = waits_until(&mut waits, |waiting| !waiting.is_empty()).await;
+        assert!(controls.hand_back(computer, controls.generation(computer), None));
+        let handed_back = waits_until(&mut waits, Vec::is_empty).await;
+
+        assert_eq!(waiting.len(), 1);
+        assert_eq!(waiting[0].tab, computer.to_string());
+        assert_eq!(waiting[0].session.as_deref(), Some(SESSION));
+        assert_eq!(waiting[0].reason, REASON);
+        assert!(handed_back.is_empty());
     }
 
     #[test]

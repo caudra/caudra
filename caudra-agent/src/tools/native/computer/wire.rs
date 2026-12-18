@@ -11,7 +11,7 @@ use serde_json::Value;
 use workcell_shell::RenderedStream;
 
 /// Raised whenever a request or a reply changes shape.
-pub const PROTOCOL_VERSION: u32 = 11;
+pub const PROTOCOL_VERSION: u32 = 12;
 /// Where a terminal posts an [`AgentCall`], with the server's secret, below the prefix of the
 /// server's own node.
 pub const AGENT_PATH: &str = "/computers/agent";
@@ -624,8 +624,8 @@ pub struct ClipboardReply {
     pub truncated: bool,
 }
 
-/// What `observe` answers: the observation's id, which `act` names, the active window's title,
-/// its elements, the foreground first, and the screenshot their centers count in.
+/// What `observe` answers: the observation's id, which `act` names, the active window's title
+/// and the name its application gives itself, its elements, the foreground first, and the screenshot their centers count in.
 /// `screenshot_only` is true when the window shows no element, as for an application without
 /// an accessibility tree.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -633,6 +633,8 @@ pub struct ObserveReply {
     pub observation: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
     pub elements: Vec<ElementReply>,
     pub truncated: bool,
     pub screenshot_only: bool,

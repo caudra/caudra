@@ -68,6 +68,8 @@ pub(crate) struct RunSpec {
     #[serde(default)]
     pub max_usd: Option<f64>,
     #[serde(default)]
+    pub apps: Option<Vec<String>>,
+    #[serde(default)]
     pub images: Option<Images>,
     #[serde(default)]
     pub resume: Option<String>,
@@ -91,6 +93,8 @@ pub(crate) struct Run {
     max_unchanged: usize,
     max_seconds: u64,
     max_usd: Option<f64>,
+    /// The applications whose windows the run may act in, any when `None`.
+    apps: Option<Vec<String>>,
     images: Images,
     /// The endpoint refused this run's images once, so it gets text only.
     text_only: bool,
@@ -129,6 +133,7 @@ impl Run {
             max_unchanged: spec.max_unchanged.unwrap_or(DEFAULT_MAX_UNCHANGED),
             max_seconds: spec.max_seconds.unwrap_or(DEFAULT_MAX_SECONDS),
             max_usd: spec.max_usd,
+            apps: spec.apps.clone(),
             images: spec.images.unwrap_or_default(),
             ..Self::default()
         }
@@ -154,7 +159,7 @@ impl Run {
     }
 
     /// Takes what a resuming call adds: text for the field it stopped on, more inputs, guidance,
-    /// and new caps.
+    /// new caps, and other apps.
     fn resume(&mut self, spec: RunSpec) -> Result<(), String> {
         let added = spec
             .inputs
@@ -187,6 +192,9 @@ impl Run {
         }
         if spec.max_usd.is_some() {
             self.max_usd = spec.max_usd;
+        }
+        if spec.apps.is_some() {
+            self.apps = spec.apps;
         }
         if let Some(images) = spec.images {
             self.images = images;

@@ -326,6 +326,8 @@ impl Default for Desk {
 #[derive(Default)]
 pub struct Controls {
     desks: Mutex<HashMap<ComputerId, Desk>>,
+    /// The pending hold of each desktop a session handed to the user.
+    holds: watch::Sender<HashMap<ComputerId, Hold>>,
 }
 
 impl Controls {
@@ -343,6 +345,27 @@ impl Controls {
 
     pub fn generation(&self, computer: ComputerId) -> u64 {
         self.sender(computer).borrow().generation
+    }
+
+    /// The pending hold of each desktop, as they begin and end.
+    pub fn holds(&self) -> watch::Receiver<HashMap<ComputerId, Hold>> {
+        self.holds.subscribe()
+    }
+
+    /// Tells the watchers of [`Self::holds`] the pending holds, once they changed.
+    fn holds_changed(&self) {
+        let pending: HashMap<ComputerId, Hold> = lock(&self.desks)
+            .iter()
+            .filter_map(|(computer, desk)| {
+                let hold = desk.control.borrow().hold.clone()?;
+                Some((*computer, hold))
+            })
+            .collect();
+        self.holds.send_if_modified(|told| {
+            let changed = *told != pending;
+            *told = pending;
+            changed
+        });
     }
 
     /// The agent's claim on the desktop for one batch, refused while the user holds it and once
@@ -420,7 +443,7 @@ impl Controls {
     /// Gives the desktop back, unless the user does not hold it at `generation`, the one the
     /// viewer was shown, as when another viewer handed it back or took it since.
     pub fn hand_back(&self, computer: ComputerId, generation: u64, note: Option<String>) -> bool {
-        self.sender(computer).send_if_modified(|control| {
+        let handed = self.sender(computer).send_if_modified(|control| {
             let held = control.owner == Owner::User && control.generation == generation;
             if held {
                 control.owner = Owner::Unclaimed;
@@ -428,19 +451,23 @@ impl Controls {
                 control.bump();
             }
             held
-        })
+        });
+        self.holds_changed();
+        handed
     }
 
     /// Lets the session waiting on `hold` go on without the desktop, which the user keeps.
     pub fn stop_waiting(&self, computer: ComputerId, hold: u64) -> bool {
-        self.sender(computer).send_if_modified(|control| {
+        let stopped = self.sender(computer).send_if_modified(|control| {
             let pending = control.owner == Owner::User
                 && control.hold.as_ref().is_some_and(|held| held.id == hold);
             if pending {
                 control.end_hold(HoldEnd::Stopped);
             }
             pending
-        })
+        });
+        self.holds_changed();
+        stopped
     }
 
     /// Hands the desktop to the user for `session` until they hand it back, and names the hold
@@ -478,6 +505,7 @@ impl Controls {
             answer = Ok(control.holds);
             true
         });
+        self.holds_changed();
         answer
     }
 
@@ -528,6 +556,7 @@ impl Controls {
             }
             pending
         });
+        self.holds_changed();
         answer
     }
 
@@ -542,6 +571,7 @@ impl Controls {
             control.closed += 1;
             control.bump();
         });
+        self.holds_changed();
     }
 }
 
@@ -737,6 +767,7 @@ mod tests {
         );
     }
 
+    #[test_case(HoldEnd::HandedBack(Some(NOTE.to_owned())) ; "the_user_handed_it_back")]
     #[test_case(HoldEnd::Stopped ; "the_user_stopped_the_wait")]
     #[test_case(HoldEnd::Forgotten ; "the_session_stopped_waiting")]
     #[test_case(HoldEnd::Closed ; "the_computer_stopped")]
@@ -744,13 +775,22 @@ mod tests {
     async fn an_ended_hold_answers_how_it_ended(end: HoldEnd) {
         let controls = Controls::default();
         let computer = ComputerId::generate();
+        let mut holds = controls.holds();
         let hold = controls.handoff(computer, SESSION, None, None).unwrap();
+        assert!(holds.has_changed().unwrap());
+        let pending = holds.borrow_and_update()[&computer].clone();
+        assert_eq!((pending.id, pending.session.as_str()), (hold, SESSION));
 
-        match end {
+        match &end {
+            HoldEnd::HandedBack(note) => {
+                assert!(controls.hand_back(computer, controls.generation(computer), note.clone()));
+            }
             HoldEnd::Stopped => assert!(controls.stop_waiting(computer, hold)),
             HoldEnd::Forgotten => controls.forget_wait(computer, SESSION, Some(hold)).unwrap(),
-            _ => controls.close(computer),
+            HoldEnd::Closed => controls.close(computer),
         }
+
+        assert!(holds.borrow_and_update().is_empty());
 
         assert_eq!(
             controls

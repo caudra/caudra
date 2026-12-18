@@ -30,6 +30,7 @@ pub const MAX_ELEMENTS: usize = 400;
 /// The most characters of an element's name the agent is shown, from its start.
 pub const MAX_LABEL_CHARS: usize = 200;
 const MAX_TITLE_CHARS: usize = 200;
+const MAX_APP_CHARS: usize = 64;
 /// The most of a terminal's text an observation keeps, its newest characters.
 pub const MAX_TEXT_CHARS: usize = 4096;
 const MAX_NATIVE_BYTES: usize = 255;
@@ -181,6 +182,8 @@ pub struct Element {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Tree {
     pub window: Option<Window>,
+    /// The name the active window's application gives itself on the accessibility bus.
+    pub app: Option<String>,
     pub elements: Vec<Element>,
     /// Whether the helper or Caudra left elements out to stay within bounds, or because more
     /// than one claimed the same identity.
@@ -201,8 +204,7 @@ struct RawTree {
     #[serde(rename = "version")]
     _version: u32,
     window: Option<RawWindow>,
-    #[serde(rename = "app")]
-    _app: Option<String>,
+    app: Option<String>,
     elements: Vec<RawElement>,
     #[serde(rename = "visited")]
     _visited: u64,
@@ -290,6 +292,7 @@ pub fn parse(output: &[u8]) -> Result<Tree, A11yError> {
             title: line(&window.title, MAX_TITLE_CHARS),
             transient_for: window.transient_for,
         }),
+        app: raw.app.map(|app| line(&app, MAX_APP_CHARS)),
         elements,
         truncated,
         moved: raw.moved,
@@ -912,6 +915,7 @@ mod tests {
                 transient_for: None,
             })
         );
+        assert_eq!(tree.app.as_deref(), Some("xfce4-terminal"));
         assert_eq!(tree.elements[0].native.path, PATH);
         assert_eq!(tree.elements[0].bounds.center(), (50, 35));
         assert!(tree.elements[0].states.is_empty());

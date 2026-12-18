@@ -335,6 +335,7 @@ fn observed_reply(
     ObserveReply {
         observation: observed.id,
         window: tree.window.as_ref().map(|window| window.title.clone()),
+        app: tree.app.clone(),
         screenshot_only: elements.is_empty(),
         elements,
         truncated: tree.truncated,

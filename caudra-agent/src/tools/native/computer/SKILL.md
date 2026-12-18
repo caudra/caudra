@@ -45,6 +45,7 @@ Images with a desktop, such as `desktop-ubuntu`, take desktop calls. On other im
 - `computer.run(name, { goal, inputs })` lets the decision engine drive the desktop. Each step observes, the engine picks one action, and `act` sends it. Use it for a short chain of clicks and typing in desktop applications. Keep shell work in `exec`.
 - When the goal allows it, start the application with `exec` first, such as `computer.exec(name, "setsid -f mousepad >/dev/null 2>&1")`, and give the run only the steps inside it. Each step through menus costs decisions and time.
 - Pass text the run types as `inputs`, such as `{ greeting: "hello" }`. The engine sees the names, never the values.
+- Pass `apps`, such as `["mousepad"]`, to keep the run in those applications' windows. `observe` shows the active window's `app`. In any other window the run stops with `needs: "guidance"` before any input.
 - `status` says how it ended. On `needs`, resume with `computer.run(name, { resume: result.run, text, guidance })`. `needs: "user"` means the user took the desktop or holds the run. End your turn and resume once they hand it back. On `agent`, drive the desktop yourself with `observe` and `act`. On `limit`, check the screen before you resume.
 - `computer.step` takes one decision and at most one action, so you can check the screen between actions.
 - Check what the run claims before you report it, for example with `exec` on the file it saved.
