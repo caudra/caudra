@@ -125,6 +125,7 @@ export type Inbound = Over &
     | { type: "BoundaryCrossed"; sessionId: string; runId: number | null; cwd?: string }
     | { type: "Rewound"; sessionId: string; messageId: string }
     | { type: "SessionClosed"; sessionId: string; worktree: string }
+    | { type: "HostEnded"; sessionId: string }
     | { type: "Unshown"; sessionId: string }
     | { type: "InterruptionEnded"; sessionId: string }
     | { type: "ModelsChanged"; models: ModelCatalog }

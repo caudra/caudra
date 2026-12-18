@@ -25,7 +25,7 @@ use smol::Task;
 use smol::channel::{self, Receiver, Sender};
 use smol::io::{AsyncBufRead, AsyncWrite, AsyncWriteExt, BufReader};
 use smol::net::unix::UnixStream;
-use tracing::warn;
+use tracing::{debug, warn};
 
 use super::Holders;
 
@@ -44,6 +44,9 @@ const SESSION_NEW: &str = "session/new";
 const SESSION_LOAD: &str = "session/load";
 const SESSION_RESUME: &str = "session/resume";
 const SESSION_OBSERVE: &str = "_caudra/session/observe";
+const SESSION_CLOSE: &str = "session/close";
+const SESSION_HOST_ENDED: &str = "_caudra/session/hostEnded";
+const HOST_ENDED: &str = "The session host ended before answering.";
 const REQUEST_RESOLVED: &str = "_caudra/request/resolved";
 const REQUEST_REFUSED: &str = "_caudra/request/refused";
 const CANCEL_REQUEST: &str = "$/cancel_request";
@@ -114,6 +117,7 @@ fn start(
         controller,
         shared: Arc::default(),
         backends: Vec::new(),
+        waiting: HashMap::new(),
         _tasks: vec![
             smol::spawn(write_out(output, lines)),
             smol::spawn(read_client(input, max_line, events.clone())),
@@ -129,8 +133,19 @@ fn start(
 enum Event {
     Line(Vec<u8>),
     Oversized(Value),
+    Placed(Placement),
     ClientEnded,
-    Ended,
+    /// A host's channel closed: the host ended, or none of the client's chats
+    /// used it any more.
+    Ended(usize),
+}
+
+/// A placement that ran off the routing loop, and the request it was for.
+struct Placement {
+    placing: Option<(SessionId, String)>,
+    id: Value,
+    line: Vec<u8>,
+    placed: Result<Option<UnixStream>>,
 }
 
 /// The leading fields routing reads; the rest of a message is skipped.
@@ -153,17 +168,59 @@ struct Scope {
 }
 
 /// What the client's channels share: which host holds each placed session,
-/// and the requests a host sent the client, numbered apart from the
-/// in-process host's, since every host counts its own from the same start.
+/// the client's requests each host has yet to answer, by their id's text, and
+/// the requests a host sent the client, numbered apart from the in-process
+/// host's, since every host counts its own from the same start.
 #[derive(Default)]
 struct Shared {
     sessions: HashMap<String, usize>,
+    pending: HashMap<String, (usize, Value)>,
     asks: HashMap<i64, (usize, i64)>,
     proxied: HashMap<(usize, i64), i64>,
     last_ask: i64,
 }
 
 impl Shared {
+    fn sent(&mut self, backend: usize, id: &Value) {
+        if backend != LOCAL {
+            self.pending.insert(id.to_string(), (backend, id.clone()));
+        }
+    }
+
+    /// Whether `id` answered a request `backend` had yet to.
+    fn answered(&mut self, backend: usize, id: &Value) -> bool {
+        let key = id.to_string();
+        let answered = self
+            .pending
+            .get(&key)
+            .is_some_and(|(held, _)| *held == backend);
+        if answered {
+            self.pending.remove(&key);
+        }
+        answered
+    }
+
+    /// Whether none of the client's chats or requests is on `backend`.
+    fn unused(&self, backend: usize) -> bool {
+        !self.sessions.values().any(|held| *held == backend)
+            && !self.pending.values().any(|(held, _)| *held == backend)
+    }
+
+    /// Takes the sessions `backend` held and the requests it never answered.
+    fn lose(&mut self, backend: usize) -> (Vec<String>, Vec<Value>) {
+        let sessions = self
+            .sessions
+            .extract_if(|_, held| *held == backend)
+            .map(|(session, _)| session)
+            .collect();
+        let pending = self
+            .pending
+            .extract_if(|_, (held, _)| *held == backend)
+            .map(|(_, (_, id))| id)
+            .collect();
+        (sessions, pending)
+    }
+
     fn ask(&mut self, backend: usize, original: i64) -> i64 {
         self.last_ask -= 1;
         self.asks.insert(self.last_ask, (backend, original));
@@ -192,7 +249,10 @@ struct Router<P> {
     max_line: usize,
     controller: Option<String>,
     shared: Arc<Mutex<Shared>>,
-    backends: Vec<Backend>,
+    /// `None` for a host that ended holding none of the client's sessions.
+    backends: Vec<Option<Backend>>,
+    /// The lines for each session whose placement is under way, sent once it is.
+    waiting: HashMap<String, Vec<Vec<u8>>>,
     _tasks: Vec<Task<()>>,
     events: Sender<Event>,
     out: Sender<Vec<u8>>,
@@ -200,14 +260,51 @@ struct Router<P> {
 }
 
 impl<P: Placer> Router<P> {
-    /// Routes until the client or any host it reaches ends, then drops every
-    /// channel, so the client reconnects and places its sessions again.
+    /// Routes until the client or the in-process host ends, then drops every
+    /// channel, so the client reconnects. A session host that ends costs the
+    /// client only its own chat.
     async fn run(mut self, heard: Receiver<Event>) {
         while let Ok(event) = heard.recv().await {
             match event {
                 Event::Line(line) => self.route(line).await,
                 Event::Oversized(id) => self.refuse(id, LINE_TOO_LONG.to_owned()).await,
-                Event::ClientEnded | Event::Ended => return,
+                Event::Placed(placement) => self.placed(placement).await,
+                Event::ClientEnded => return,
+                Event::Ended(LOCAL) => {
+                    warn!("the in-process host ended, so the chat socket closes");
+                    return;
+                }
+                Event::Ended(backend) => self.lost(backend).await,
+            }
+        }
+    }
+
+    /// Lets go of a host's channel, refusing the requests it never answered
+    /// and telling the client which of its chats lost their host.
+    async fn lost(&mut self, backend: usize) {
+        self.backends[backend] = None;
+        let (sessions, pending) = locked(&self.shared).lose(backend);
+        if sessions.is_empty() && pending.is_empty() {
+            debug!(backend, "closed a session host channel no chat uses");
+            return;
+        }
+        warn!(
+            backend,
+            ?sessions,
+            refused = pending.len(),
+            "a session host ended; only its chats reload"
+        );
+        for id in pending {
+            self.refuse(id, HOST_ENDED.to_owned()).await;
+        }
+        for session in sessions {
+            let notice = json!({
+                "jsonrpc": "2.0",
+                "method": SESSION_HOST_ENDED,
+                "params": {"sessionId": session},
+            });
+            if let Ok(line) = serde_json::to_vec(&notice) {
+                let _ = self.out.send(line).await;
             }
         }
     }
@@ -218,6 +315,7 @@ impl<P: Placer> Router<P> {
             index,
             shared: Arc::clone(&self.shared),
             creating,
+            unused: false,
         };
         let reader = smol::spawn(read_backend(
             relay,
@@ -226,10 +324,10 @@ impl<P: Placer> Router<P> {
             self.out.clone(),
             self.events.clone(),
         ));
-        self.backends.push(Backend {
+        self.backends.push(Some(Backend {
             stream,
             _reader: reader,
-        });
+        }));
         index
     }
 
@@ -241,6 +339,9 @@ impl<P: Placer> Router<P> {
             return self.answer(envelope.id, line).await;
         };
         let session = envelope.params.and_then(|scope| scope.session_id);
+        if let Some(waiting) = session.as_ref().and_then(|key| self.waiting.get_mut(key)) {
+            return waiting.push(line);
+        }
         let placed = session
             .as_ref()
             .and_then(|session| locked(&self.shared).sessions.get(session).copied());
@@ -257,10 +358,23 @@ impl<P: Placer> Router<P> {
         };
         match (placing, envelope.id) {
             (Some(placing), Some(id)) if self.initialize.is_some() => {
-                self.place(placing, method == SESSION_OBSERVE, id, line)
-                    .await;
+                self.place(placing, method == SESSION_OBSERVE, id, line);
             }
-            _ => self.write(placed.unwrap_or(LOCAL), &line).await,
+            (_, id) => {
+                let backend = placed.unwrap_or(LOCAL);
+                {
+                    let mut shared = locked(&self.shared);
+                    if let Some(id) = &id {
+                        shared.sent(backend, id);
+                    }
+                    if method == SESSION_CLOSE
+                        && let Some(session) = &session
+                    {
+                        shared.sessions.remove(session);
+                    }
+                }
+                self.write(backend, &line).await;
+            }
         }
     }
 
@@ -279,35 +393,74 @@ impl<P: Placer> Router<P> {
         }
     }
 
-    async fn place(
+    /// Places a session off the routing loop, since starting its host can take
+    /// seconds the client's other chats should not wait for. The session's
+    /// lines wait until it is placed.
+    fn place(
         &mut self,
         placing: Option<(SessionId, String)>,
         observe: bool,
         id: Value,
         line: Vec<u8>,
     ) {
+        if let Some((_, key)) = &placing {
+            self.waiting.insert(key.clone(), Vec::new());
+        }
         let placer = self.placer.clone();
         let session = placing.as_ref().map(|(session, _)| *session);
         let (max_line, controller) = (self.max_line, self.controller.clone());
-        let placed = smol::unblock(move || placer.place(session, observe, max_line, controller))
-            .await
-            .and_then(|stream| Ok(stream.map(UnixStream::try_from).transpose()?));
-        let stream = match placed {
-            Ok(Some(stream)) => stream,
-            Ok(None) => return self.write(LOCAL, &line).await,
-            Err(error) => {
-                warn!(?session, %error, "could not place a chat on a session host");
-                return self.refuse(id, error.to_string()).await;
+        let events = self.events.clone();
+        smol::spawn(async move {
+            let placed =
+                smol::unblock(move || placer.place(session, observe, max_line, controller))
+                    .await
+                    .and_then(|stream| Ok(stream.map(UnixStream::try_from).transpose()?));
+            let placement = Placement {
+                placing,
+                id,
+                line,
+                placed,
+            };
+            let _ = events.send(Event::Placed(placement)).await;
+        })
+        .detach();
+    }
+
+    async fn placed(&mut self, placement: Placement) {
+        let Placement {
+            placing,
+            id,
+            line,
+            placed,
+        } = placement;
+        let waiting = placing
+            .as_ref()
+            .and_then(|(_, key)| self.waiting.remove(key))
+            .unwrap_or_default();
+        match placed {
+            Ok(Some(stream)) => {
+                let index = self.attach(stream, placing.is_none().then(|| id.clone()));
+                {
+                    let mut shared = locked(&self.shared);
+                    shared.sent(index, &id);
+                    if let Some((_, key)) = placing {
+                        shared.sessions.insert(key, index);
+                    }
+                }
+                let initialize = self.initialize.clone().unwrap_or_default();
+                self.write(index, &initialize).await;
+                self.write(index, &line).await;
             }
-        };
-        let creating = placing.is_none().then_some(id);
-        let index = self.attach(stream, creating);
-        if let Some((_, key)) = placing {
-            locked(&self.shared).sessions.insert(key, index);
+            Ok(None) => self.write(LOCAL, &line).await,
+            Err(error) => {
+                let session = placing.map(|(session, _)| session);
+                warn!(?session, %error, "could not place a chat on a session host");
+                self.refuse(id, error.to_string()).await;
+            }
         }
-        let initialize = self.initialize.clone().unwrap_or_default();
-        self.write(index, &initialize).await;
-        self.write(index, &line).await;
+        for line in waiting {
+            self.route(line).await;
+        }
     }
 
     async fn refuse(&self, id: Value, message: String) {
@@ -321,9 +474,12 @@ impl<P: Placer> Router<P> {
         }
     }
 
-    /// A host that stops taking input ends its reader, which ends the routing.
+    /// A host that stops taking input ends its reader.
     async fn write(&self, backend: usize, line: &[u8]) {
-        let mut stream = self.backends[backend].stream.clone();
+        let Some(Backend { stream, .. }) = &self.backends[backend] else {
+            return;
+        };
+        let mut stream = stream.clone();
         if let Err(error) = write_line(&mut stream, line).await {
             warn!(backend, %error, "a session host stopped taking a chat's input");
         }
@@ -350,6 +506,9 @@ struct Relay {
     /// The id of the session/new this host was opened for, whose answer names
     /// the session it holds.
     creating: Option<Value>,
+    /// Whether the last answer left none of the client's chats or requests on
+    /// this host, which then closes its channel so the host may sleep.
+    unused: bool,
 }
 
 impl Relay {
@@ -369,6 +528,10 @@ impl Relay {
                     if let Some(session) = envelope.result.and_then(|result| result.session_id) {
                         locked(&self.shared).sessions.insert(session, self.index);
                     }
+                }
+                if let Some(id) = &envelope.id {
+                    let mut shared = locked(&self.shared);
+                    self.unused = shared.answered(self.index, id) && shared.unused(self.index);
                 }
                 Some(line)
             }
@@ -419,9 +582,12 @@ async fn read_backend(
         {
             break;
         }
+        if relay.unused {
+            break;
+        }
         line.clear();
     }
-    let _ = events.send(Event::Ended).await;
+    let _ = events.send(Event::Ended(relay.index)).await;
 }
 
 async fn read_client(mut input: AcpInput, max_line: usize, events: Sender<Event>) {
@@ -556,6 +722,7 @@ mod tests {
     const HOLDER_FAILED: &str = "Session host unavailable";
     const QUIET: &str = "no line arrived in time";
     const HOST_ASK_ID: i64 = 1000;
+    const SESSION_PROMPT: &str = "session/prompt";
 
     /// Hands out the queued channels, one per placement, and records the
     /// sessions asked for.
@@ -564,6 +731,8 @@ mod tests {
         channels: Arc<Mutex<VecDeque<Result<Option<StdUnixStream>>>>>,
         asked: Arc<Mutex<Vec<Option<SessionId>>>>,
         running: bool,
+        /// Holds each placement until the test sends on its other end.
+        release: Option<Receiver<()>>,
     }
 
     impl Placer for Fake {
@@ -578,6 +747,9 @@ mod tests {
                 return Ok(None);
             }
             self.asked.lock().unwrap().push(session);
+            if let Some(release) = &self.release {
+                release.recv_blocking().unwrap();
+            }
             self.channels
                 .lock()
                 .unwrap()
@@ -826,22 +998,146 @@ mod tests {
         });
     }
 
+    fn answer(id: i64) -> Value {
+        json!({"jsonrpc": "2.0", "id": id, "result": {}})
+    }
+
+    /// Loads `session` under request `id` on `holder`, which answers it.
+    async fn loaded(wired: &mut Wired, holder: &mut Peer, id: i64, session: &str) {
+        let load = request(id, SESSION_LOAD, json!({"sessionId": session}));
+        wired.client.send(load).await;
+        assert_eq!(holder.next().await["method"], INITIALIZE);
+        assert_eq!(holder.next().await["method"], SESSION_LOAD);
+        holder.send(answer(id)).await;
+        assert_eq!(wired.client.next().await["id"], id);
+    }
+
+    async fn assert_ended(peer: &mut Peer) {
+        let mut rest = String::new();
+        let read = peer.reader.read_line(&mut rest);
+        let ended = future::or(async { Some(read.await) }, async {
+            Timer::after(WAIT).await;
+            None
+        });
+        assert_eq!(ended.await.expect(QUIET).unwrap(), 0);
+    }
+
+    /// Asserts the client still reaches the in-process host, under request `id`.
+    async fn assert_connected(wired: &mut Wired, id: i64) {
+        let other = SessionId::generate().to_string();
+        let prompt = request(id, SESSION_PROMPT, json!({"sessionId": other}));
+        wired.client.send(prompt).await;
+        assert_eq!(wired.local.next().await["id"], id);
+        wired.local.send(answer(id)).await;
+        assert_eq!(wired.client.next().await["id"], id);
+    }
+
     #[test]
-    fn a_host_ending_ends_the_client() {
+    fn a_host_ending_before_its_new_chat_opened_refuses_only_that_chat() {
         let placer = Fake::default();
-        let holder = placer.holder();
+        let mut holder = placer.holder();
         let mut wired = wire(placer);
         smol::block_on(async {
             initialized(&mut wired).await;
             wired.client.send(request(1, SESSION_NEW, json!({}))).await;
+            assert_eq!(holder.next().await["method"], INITIALIZE);
+            assert_eq!(holder.next().await["method"], SESSION_NEW);
             drop(holder);
-            let mut rest = String::new();
-            let read = wired.client.reader.read_line(&mut rest);
-            let ended = future::or(async { Some(read.await) }, async {
-                Timer::after(WAIT).await;
-                None
-            });
-            assert_eq!(ended.await.expect(QUIET).unwrap(), 0);
+            let refusal = wired.client.next().await;
+            assert_eq!(
+                (&refusal["id"], &refusal["error"]["message"]),
+                (&json!(1), &json!(HOST_ENDED))
+            );
+            assert_connected(&mut wired, 2).await;
+        });
+    }
+
+    #[test]
+    fn a_host_ending_under_an_open_chat_tells_the_client_which_chat_lost_it() {
+        let placer = Fake::default();
+        let mut holder = placer.holder();
+        let mut again = placer.holder();
+        let mut wired = wire(placer.clone());
+        let session = SessionId::generate();
+        let key = session.to_string();
+        smol::block_on(async {
+            initialized(&mut wired).await;
+            loaded(&mut wired, &mut holder, 1, &key).await;
+            let prompt = request(2, SESSION_PROMPT, json!({"sessionId": key}));
+            wired.client.send(prompt).await;
+            assert_eq!(holder.next().await["id"], 2);
+            drop(holder);
+
+            let refusal = wired.client.next().await;
+            assert_eq!(
+                (&refusal["id"], &refusal["error"]["message"]),
+                (&json!(2), &json!(HOST_ENDED))
+            );
+            let notice = wired.client.next().await;
+            assert_eq!(
+                (&notice["method"], &notice["params"]["sessionId"]),
+                (&json!(SESSION_HOST_ENDED), &json!(key))
+            );
+            assert_connected(&mut wired, 3).await;
+            loaded(&mut wired, &mut again, 4, &key).await;
+        });
+        assert_eq!(
+            *placer.asked.lock().unwrap(),
+            [Some(session), Some(session)]
+        );
+    }
+
+    #[test]
+    fn a_closed_chat_lets_go_of_its_host() {
+        let placer = Fake::default();
+        let mut holder = placer.holder();
+        let mut wired = wire(placer);
+        let session = SessionId::generate().to_string();
+        smol::block_on(async {
+            initialized(&mut wired).await;
+            loaded(&mut wired, &mut holder, 1, &session).await;
+            let close = request(2, SESSION_CLOSE, json!({"sessionId": session}));
+            wired.client.send(close).await;
+            assert_eq!(holder.next().await["method"], SESSION_CLOSE);
+            holder.send(answer(2)).await;
+            assert_eq!(wired.client.next().await["id"], 2);
+            assert_ended(&mut holder).await;
+            assert_connected(&mut wired, 3).await;
+        });
+    }
+
+    #[test]
+    fn the_in_process_host_ending_ends_the_client() {
+        let Wired { mut client, local } = wire(Fake::default());
+        drop(local);
+        smol::block_on(assert_ended(&mut client));
+    }
+
+    #[test]
+    fn a_slow_placement_holds_only_its_own_chat() {
+        let (release, held) = channel::unbounded();
+        let placer = Fake {
+            release: Some(held),
+            ..Fake::default()
+        };
+        let mut holder = placer.holder();
+        let mut wired = wire(placer);
+        let session = SessionId::generate().to_string();
+        let other = SessionId::generate().to_string();
+        smol::block_on(async {
+            initialized(&mut wired).await;
+            let load = request(1, SESSION_LOAD, json!({"sessionId": session}));
+            wired.client.send(load).await;
+            let prompt = request(2, "session/prompt", json!({"sessionId": session}));
+            wired.client.send(prompt).await;
+            let elsewhere = request(3, "session/prompt", json!({"sessionId": other}));
+            wired.client.send(elsewhere).await;
+            assert_eq!(wired.local.next().await["id"], 3);
+
+            release.send(()).await.unwrap();
+            assert_eq!(holder.next().await["method"], INITIALIZE);
+            assert_eq!(holder.next().await["id"], 1);
+            assert_eq!(holder.next().await["id"], 2);
         });
     }
 }

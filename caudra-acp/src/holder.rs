@@ -40,6 +40,8 @@ pub fn session_holder(
 pub struct HolderStatus {
     pub busy: bool,
     pub viewers: usize,
+    /// Clients connected to the host, whether or not they opened its session yet.
+    pub connections: usize,
     /// The loop accepted this stop. Await `AcpHost::shutdown` for completion.
     pub stopped: bool,
     /// Continuous time without work or an attached viewer.
@@ -186,6 +188,7 @@ impl Server {
         Some(HolderStatus {
             busy,
             viewers,
+            connections: self.connections.len(),
             stopped,
             idle_for,
         })
@@ -252,6 +255,24 @@ mod tests {
         let status = test.server.check_holder(true, false, now).unwrap();
         assert!(status.stopped);
         assert!(test.session().owner.handle().queue.stopping());
+    }
+
+    #[test]
+    fn a_client_counts_before_it_opens_the_session() {
+        let mut test = holder();
+        let (_control, _frames) = test.connect();
+        let attached = test
+            .server
+            .check_holder(false, false, Instant::now())
+            .unwrap();
+        test.session().detach(ConnectionId::TEST);
+        let detached = test
+            .server
+            .check_holder(false, false, Instant::now())
+            .unwrap();
+        assert_eq!(detached.viewers, 0);
+        assert_ne!(detached.connections, 0);
+        assert_eq!(detached.connections, attached.connections);
     }
 
     #[test_case(true; "a goal came and went")]

@@ -298,6 +298,14 @@ function hostStarted(ctx: Ctx, sessionId: string) {
   restore(ctx, sessionTarget(ctx.m, sessionId), sessionId, true)
 }
 
+/** Loads again, on its own, a shown session whose host ended under it. A load
+ * still out fails on the host's refusal instead, so this never loops. */
+function hostEnded(ctx: Ctx, key: string, sessionId: string) {
+  if (sessionKey(ctx.m, sessionId) !== key || ctx.m.sessions[sessionId]?.readiness !== "ready") return
+  stopped(ctx, sessionId)
+  hostStarted(ctx, sessionId)
+}
+
 /** Follows a linked owner the status names, for a session the page shows on
  * the server's own node; else the refusal stands. */
 function followOwner(ctx: Ctx, restoration: Restoration, error: Failure) {
@@ -567,6 +575,9 @@ export function handleLoad(ctx: Ctx, msg: Msg): boolean {
       return true
     case "HostStarted":
       hostStarted(ctx, msg.sessionId)
+      return true
+    case "HostEnded":
+      hostEnded(ctx, msg.key, msg.sessionId)
       return true
     case "PickedDirectory": {
       const session = ctx.m.sessions[msg.sessionId]
