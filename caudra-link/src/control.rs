@@ -179,7 +179,7 @@ pub const REFUSED_DUPLICATE_NAME: &str = "duplicate_variable_name";
 /// The comma between two entries of a JSON list.
 const SEPARATOR_BYTES: usize = 1;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Counter(pub u64);
 
 impl Serialize for Counter {
@@ -1459,6 +1459,8 @@ pub enum Message {
         terminals: Counter,
         browsers: Counter,
         browser_projects: Vec<String>,
+        #[serde(default)]
+        computers: Counter,
     },
     /// A session the node announced that its own store has saved, told once
     /// per link and only over a link that negotiated `native`.
@@ -1667,6 +1669,7 @@ impl Message {
         terminals: Counter,
         browsers: Counter,
         browser_projects: BTreeSet<String>,
+        computers: Counter,
     ) -> Self {
         let changed = |browser_projects| Self::Changed {
             revision,
@@ -1675,6 +1678,7 @@ impl Message {
             terminals,
             browsers,
             browser_projects,
+            computers,
         };
         let mut room = changed(Vec::new())
             .encode()

@@ -1179,6 +1179,19 @@ pub(crate) async fn require_cli(request: Request, next: Next) -> Response {
     (StatusCode::FORBIDDEN, CLI_ONLY).into_response()
 }
 
+/// [`require_cli`], or a hub over its link acting for its own command line.
+pub(crate) async fn require_command_line(request: Request, next: Next) -> Response {
+    if request
+        .extensions()
+        .get::<Principal>()
+        .is_some_and(|principal| principal.acting() == Some(Acting::Cli))
+    {
+        return next.run(request).await;
+    }
+    tracing::debug!(route = route(&request), "{CLI_ONLY_REFUSED}");
+    (StatusCode::FORBIDDEN, CLI_ONLY).into_response()
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use http::header::{AUTHORIZATION, CONNECTION, COOKIE, HOST, SET_COOKIE};
@@ -1190,6 +1203,7 @@ pub(crate) mod tests {
     use axum::middleware;
     use axum::routing::any;
     use caudra_connect::label::{Label, REDACTED_LABEL};
+    use caudra_link::identity::random_id;
     use futures_lite::future;
     use http::{HeaderName, Method, StatusCode};
     use hyper::service::Service;
@@ -2569,6 +2583,37 @@ pub(crate) mod tests {
             .method(method)
             .uri(path)
             .extension(caller)
+            .body(Body::empty())
+            .unwrap();
+
+        let reply = future::block_on(TowerToHyperService::new(router).call(request)).unwrap();
+
+        assert_eq!(reply.status(), expected);
+    }
+
+    fn hub_acting(on_behalf_of: Option<Acting>) -> Principal {
+        Principal::Hub(HubCaller {
+            hub: LABEL.to_owned(),
+            on_behalf_of,
+        })
+    }
+
+    /// Only the command line, its own or a hub's over the link, reaches a command-line route
+    /// that a hub may call.
+    #[test_case(Principal::Cli, StatusCode::OK ; "the_command_line")]
+    #[test_case(hub_acting(Some(Acting::Cli)), StatusCode::OK ; "a_hub_for_its_command_line")]
+    #[test_case(hub_acting(Some(Acting::Device { id: ANY_ID.to_owned() })), StatusCode::FORBIDDEN ; "a_hub_for_a_device")]
+    #[test_case(hub_acting(Some(Acting::Local { instance: random_id().unwrap() })), StatusCode::FORBIDDEN ; "a_hub_for_a_local_process")]
+    #[test_case(hub_acting(None), StatusCode::FORBIDDEN ; "a_hub_for_no_one")]
+    #[test_case(Principal::Device(DeviceId::try_from(ANY_ID.to_owned()).unwrap()), StatusCode::FORBIDDEN ; "a_device")]
+    fn a_command_line_route_a_hub_may_call(principal: Principal, expected: StatusCode) {
+        let router = Router::new()
+            .route(TERMINALS_PATH, any(|| async { StatusCode::OK }))
+            .route_layer(middleware::from_fn(require_command_line));
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri(TERMINALS_PATH)
+            .extension(principal)
             .body(Body::empty())
             .unwrap();
 

@@ -18,10 +18,18 @@ const APP_PAGE: &str = "/app/";
 pub enum Opening<'a> {
     /// The UI of app `name`.
     App(&'a str),
-    /// Terminal `terminal`, which runs in computer `computer` of the server's own node.
-    Terminal { computer: &'a str, terminal: u64 },
-    /// The desktop of computer `computer` of the server's own node.
-    Desktop { computer: &'a str },
+    /// Terminal `terminal`, which runs in computer `computer` of linked machine `node`, the
+    /// server's own when `None`.
+    Terminal {
+        computer: &'a str,
+        terminal: u64,
+        node: Option<&'a str>,
+    },
+    /// The desktop of computer `computer` of linked machine `node`, the server's own when `None`.
+    Desktop {
+        computer: &'a str,
+        node: Option<&'a str>,
+    },
 }
 
 /// Asks the front end to open a tab, and answers how many clients it asked.
@@ -122,8 +130,8 @@ mod tests {
     const PRIVATE: u32 = 0o600;
 
     #[test_case(Opening::App(APP) ; "an_app")]
-    #[test_case(Opening::Terminal { computer: COMPUTER, terminal: TERMINAL } ; "a_terminal")]
-    #[test_case(Opening::Desktop { computer: COMPUTER } ; "a_desktop")]
+    #[test_case(Opening::Terminal { computer: COMPUTER, terminal: TERMINAL, node: None } ; "a_terminal")]
+    #[test_case(Opening::Desktop { computer: COMPUTER, node: None } ; "a_desktop")]
     fn opens_in_the_front_ends_of_the_calling_session_only(opening: Opening<'static>) {
         let (shown, other) = (SessionId::generate(), SessionId::generate());
         let asked = Arc::new(Mutex::new(Vec::new()));

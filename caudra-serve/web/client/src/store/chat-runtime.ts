@@ -279,8 +279,12 @@ export function createChatRuntime(
     const over = { key, channel }
     return {
       saveEditors: (paths, link) => saveEditors(node, paths, link),
-      // A linked node's agent runs that node's apps and computers, not the ones this page shows.
-      ...(deps.appTabs && node === SELF_NODE && { openApp, openComputerTerminal, openComputerDesktop }),
+      // A linked node's agent runs that node's apps, which this page does not show, and its computers, which it does.
+      ...(deps.appTabs && node === SELF_NODE && { openApp }),
+      ...(deps.appTabs && {
+        openComputerTerminal: (terminal: number, computer: string, sessionId: string, on?: NodeId) => openComputerTerminal(terminal, computer, sessionId, on ?? node),
+        openComputerDesktop: (computer: string, sessionId: string, on?: NodeId) => openComputerDesktop(computer, sessionId, on ?? node),
+      }),
       features: (features) => void (opening.features = features),
       models: (models) => (opening.open ? dispatch({ type: "ModelsChanged", ...over, models }) : void (opening.models = models)),
       rewound: (sessionId, messageId) => dispatch({ type: "Rewound", ...over, sessionId, messageId }),

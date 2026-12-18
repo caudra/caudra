@@ -15,14 +15,14 @@ export function useWatchComputers(node: NodeId, watching = true) {
   useEffect(() => (watching ? watch(node) : undefined), [watch, node, watching])
 }
 
-/** What the page read of `node`'s computers, kept read while the hook is mounted, and its image catalog, read as it
- * mounts. */
-export function useNodeComputers(node: NodeId): NodeComputers {
+/** What the page read of `node`'s computers, kept read while the hook is mounted and `watching`, and its image catalog,
+ * read as it starts watching. */
+export function useNodeComputers(node: NodeId, watching = true): NodeComputers {
   const readImages = useApp((state) => state.readComputerImages)
-  useWatchComputers(node)
+  useWatchComputers(node, watching)
   useEffect(() => {
-    void readImages(node)
-  }, [readImages, node])
+    if (watching) void readImages(node)
+  }, [readImages, node, watching])
   return useApp((state) => nodeComputers(state, node))
 }
 

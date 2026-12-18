@@ -85,6 +85,7 @@ const OPEN_ACTION: &str = "open";
 const TERMINAL_ACTION: &str = "terminal";
 const DESKTOP_ACTION: &str = "desktop";
 const VIEW_FIELD: &str = "view";
+const NODE_FIELD: &str = "node";
 const OPENED_FIELD: &str = "opened";
 const PATH_FIELD: &str = "path";
 /// Where screenshots of a computer's desktop are written, under the scratch directory.
@@ -435,8 +436,13 @@ static GUIDANCE_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::String,
     description: "Advice a resumed run adds to its goal.",
 };
+static NODE_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::String,
+    description: "The id of the linked machine that runs the computer: the session's own machine by default.",
+};
 static PROPERTIES: &[Property] = &[
     (ACTION_FIELD, &ACTION_PARAM, true, &[]),
+    (NODE_FIELD, &NODE_PARAM, false, &[]),
     ("name", &NAME_PARAM, false, &[]),
     ("image", &IMAGE_PARAM, false, &[]),
     ("cpus", &CPUS_PARAM, false, &[]),
@@ -553,6 +559,10 @@ impl Tool for ComputerTool {
         let Value::Object(mut fields) = validate(&SCHEMA, input.clone())? else {
             return Err(ParseError::custom("input must be an object"));
         };
+        let node = match fields.remove(NODE_FIELD) {
+            Some(Value::String(node)) => Some(node),
+            _ => None,
+        };
         let action = fields
             .get(ACTION_FIELD)
             .and_then(Value::as_str)
@@ -601,6 +611,7 @@ impl Tool for ComputerTool {
         };
         Ok(Box::new(ComputerCall {
             request,
+            node,
             approved: OnceLock::new(),
             control: OnceLock::new(),
         }))
@@ -744,12 +755,22 @@ impl Transfer {
 
 struct ComputerCall {
     request: Request,
+    /// The linked machine that runs the computer, by the hub's id for it; the session's own when
+    /// `None`.
+    node: Option<String>,
     /// The ID of the computer the user was asked about, which the server checks the call
     /// still acts in.
     approved: OnceLock<String>,
     /// The desktop's control generation when the call was checked, which the server refuses its
     /// input for once the user took the desktop since.
     control: OnceLock<u64>,
+}
+
+/// Where a call's requests go: the machine that runs the computer, and the computer the user was
+/// asked about there.
+struct Aim<'a> {
+    node: Option<&'a str>,
+    approved: Option<&'a String>,
 }
 
 /// The computer a call acts in, as the server describes it.
@@ -1410,7 +1431,8 @@ impl ToolInvocation for ComputerCall {
             _ => return None,
         };
         let control = *self.control.get()?;
-        let approved = self.approved.get()?;
+        self.approved.get()?;
+        let aim = self.aim();
         Some(Box::pin(async move {
             let mut failures = 0;
             loop {
@@ -1418,7 +1440,7 @@ impl ToolInvocation for ComputerCall {
                     name: name.clone(),
                     control,
                 };
-                match read_answer(ask(ctx, waiting, Some(approved)).await) {
+                match read_answer(ask(ctx, waiting, &aim).await) {
                     Ok(ControlReply {
                         took_control: Some(refusal),
                     }) => return refusal,
@@ -1440,8 +1462,8 @@ impl ToolInvocation for ComputerCall {
         let Request::Agent(request) = &self.request else {
             return None;
         };
-        let approved = self.approved.get().filter(|_| inputs(request))?;
-        Some(Box::pin(preview(ctx, request, approved)))
+        self.approved.get().filter(|_| inputs(request))?;
+        Some(Box::pin(preview(ctx, request, self.aim())))
     }
 
     fn read_targets(&self, _ctx: &ToolContext) -> Vec<PathBuf> {
@@ -1463,42 +1485,44 @@ impl ToolInvocation for ComputerCall {
             let mut written = None;
             let ComputerCall {
                 request,
+                node,
                 approved,
                 control,
             } = *self;
             let approved = approved.into_inner();
-            let approved = approved.as_ref();
+            let aim = &Aim {
+                node: node.as_deref(),
+                approved: approved.as_ref(),
+            };
             let answer = match request {
                 Request::Exec { exec, analysis } => {
-                    return run(ctx, exec, &analysis, approved).await;
+                    return run(ctx, exec, &analysis, aim).await;
                 }
                 Request::Agent(request @ AgentRequest::Screenshot { .. }) => {
-                    screenshot(ctx, request, approved).await
+                    screenshot(ctx, request, aim).await
                 }
                 Request::Agent(request @ AgentRequest::Handoff { .. }) => {
-                    handoff(ctx, request, approved).await
+                    handoff(ctx, request, aim).await
                 }
                 Request::Agent(request @ AgentRequest::Observe { .. }) => {
-                    observe(ctx, request, approved).await
+                    observe(ctx, request, aim).await
                 }
                 Request::Agent(request @ AgentRequest::Act { .. }) => {
-                    act(ctx, request, approved, control.into_inner()).await
+                    act(ctx, request, aim, control.into_inner()).await
                 }
                 Request::Agent(request @ AgentRequest::WaitFor { .. }) => {
-                    waited(ctx, request, approved).await
+                    waited(ctx, request, aim).await
                 }
                 Request::Agent(request) if inputs(&request) => {
-                    acted(ctx, request, approved, control.into_inner()).await
+                    acted(ctx, request, aim, control.into_inner()).await
                 }
-                Request::Agent(request) => {
-                    agent(ctx, request, approved, control.into_inner()).await
-                }
-                Request::Open(request) => open(ctx, request, approved).await,
+                Request::Agent(request) => agent(ctx, request, aim, control.into_inner()).await,
+                Request::Open(request) => open(ctx, request, aim).await,
                 Request::Run { spec, once } => {
-                    drive(ctx, spec, once, approved, control.into_inner()).await
+                    drive(ctx, spec, once, aim, control.into_inner()).await
                 }
-                Request::Upload(transfer) => upload(ctx, transfer, approved).await,
-                Request::Download(transfer) => match download(ctx, &transfer, approved).await {
+                Request::Upload(transfer) => upload(ctx, transfer, aim).await,
+                Request::Download(transfer) => match download(ctx, &transfer, aim).await {
                     Ok(answer) => {
                         written = transfer
                             .resolved
@@ -1531,7 +1555,7 @@ async fn drive(
     ctx: &ToolContext,
     spec: RunSpec,
     once: bool,
-    approved: Option<&String>,
+    aim: &Aim<'_>,
     control: Option<u64>,
 ) -> Result<Value, String> {
     let reach = reach().ok_or(UNAVAILABLE)?;
@@ -1548,7 +1572,8 @@ async fn drive(
     let driver = Driver {
         reach,
         name: spec.name.clone(),
-        computer: approved.cloned(),
+        node: aim.node.map(str::to_owned),
+        computer: aim.approved.cloned(),
         control,
         lease: fastrand::u64(..),
         directory: ctx.permissions.project_cwd(),
@@ -1582,7 +1607,7 @@ async fn drive(
 async fn agent(
     ctx: &ToolContext,
     request: AgentRequest,
-    approved: Option<&String>,
+    aim: &Aim<'_>,
     control: Option<u64>,
 ) -> Result<Value, String> {
     let typed = match &request {
@@ -1590,8 +1615,8 @@ async fn agent(
         AgentRequest::Close { terminal } => Some((*terminal, None)),
         _ => None,
     };
-    let answer = checked(ctx, request, approved, control).await;
-    if let (Ok(_), Some((terminal, keys)), Some(computer)) = (&answer, typed, approved) {
+    let answer = checked(ctx, request, aim, control).await;
+    if let (Ok(_), Some((terminal, keys)), Some(computer)) = (&answer, typed, aim.approved) {
         match keys {
             Some(keys) => Pending::remember(computer, terminal, &keys),
             None => Pending::forget(computer, terminal),
@@ -1603,23 +1628,21 @@ async fn agent(
 /// Opens or attaches to the terminal as [`agent`] does, or checks the computer has a desktop,
 /// then asks every web page that shows the session to show it in a tab, answering how many it
 /// asked as `opened`.
-async fn open(
-    ctx: &ToolContext,
-    request: AgentRequest,
-    approved: Option<&String>,
-) -> Result<Value, String> {
+async fn open(ctx: &ToolContext, request: AgentRequest, aim: &Aim<'_>) -> Result<Value, String> {
     let computer = request.computer().unwrap_or_default().to_owned();
     let desktop = matches!(request, AgentRequest::Desktop { .. });
-    let mut answer = ask(ctx, request, approved).await?;
+    let mut answer = ask(ctx, request, aim).await?;
     let opening = match desktop {
         true => Opening::Desktop {
             computer: &computer,
+            node: aim.node,
         },
         false => Opening::Terminal {
             computer: &computer,
             terminal: answer[TERMINAL_FIELD]
                 .as_u64()
                 .ok_or_else(|| UNREADABLE_ANSWER.to_owned())?,
+            node: aim.node,
         },
     };
     let opened = ctx
@@ -1634,11 +1657,7 @@ async fn open(
 /// until they hand it back or stop the wait, or the computer stops. Past the call's deadline it
 /// answers that the hold still waits, which handoff with the hold's id waits on again. Cancelled
 /// or dropped, it tells the server the session stopped waiting.
-async fn handoff(
-    ctx: &ToolContext,
-    request: AgentRequest,
-    approved: Option<&String>,
-) -> Result<Value, String> {
+async fn handoff(ctx: &ToolContext, request: AgentRequest, aim: &Aim<'_>) -> Result<Value, String> {
     let name = request.computer().unwrap_or_default().to_owned();
     let resumed = match request {
         AgentRequest::Handoff { hold, .. } => hold,
@@ -1649,12 +1668,16 @@ async fn handoff(
             name: name.clone(),
             hold,
         };
-        Some(call(ctx, forget, approved, None))
+        Some(call(ctx, forget, aim, None))
     };
     let mut abandoned = Abandoned(forget(resumed));
-    let mut state: HoldState = read_state(ask(ctx, request, approved).await)?;
+    let mut state: HoldState = read_state(ask(ctx, request, aim).await)?;
     if let (None, HoldState::Waiting { .. }, Some(session)) = (resumed, &state, &ctx.session_id) {
-        app_tabs::open(session.id(), Opening::Desktop { computer: &name });
+        let opening = Opening::Desktop {
+            computer: &name,
+            node: aim.node,
+        };
+        app_tabs::open(session.id(), opening);
     }
     while let HoldState::Waiting { hold } = state {
         abandoned.0 = forget(Some(hold));
@@ -1665,7 +1688,7 @@ async fn handoff(
             name: name.clone(),
             hold,
         };
-        let waited = future::or(async { Some(ask(ctx, waiting, approved).await) }, async {
+        let waited = future::or(async { Some(ask(ctx, waiting, aim).await) }, async {
             Timer::after(left.unwrap_or(Duration::MAX)).await;
             None
         });
@@ -1713,11 +1736,11 @@ fn read_state(answer: Result<Value, String>) -> Result<HoldState, String> {
 async fn screenshot(
     ctx: &ToolContext,
     request: AgentRequest,
-    approved: Option<&String>,
+    aim: &Aim<'_>,
 ) -> Result<Value, String> {
     let fresh = fresh_screenshot(&request);
-    let reply = read_reply(ask(ctx, request, approved).await?)?;
-    delivered(ctx, reply, fresh, approved).await
+    let reply = read_reply(ask(ctx, request, aim).await?)?;
+    delivered(ctx, reply, fresh, aim).await
 }
 
 /// Saves screenshot `reply` as [`saved_screenshot`] does, or takes `fresh` when the earlier
@@ -1726,12 +1749,12 @@ async fn delivered(
     ctx: &ToolContext,
     reply: ScreenshotReply,
     fresh: AgentRequest,
-    approved: Option<&String>,
+    aim: &Aim<'_>,
 ) -> Result<Value, String> {
     if let Some(answer) = smol::unblock(move || saved_screenshot(reply)).await? {
         return Ok(answer);
     }
-    let reply = read_reply(ask(ctx, fresh, approved).await?)?;
+    let reply = read_reply(ask(ctx, fresh, aim).await?)?;
     smol::unblock(move || saved_screenshot(reply))
         .await?
         .ok_or_else(|| UNREADABLE_ANSWER.to_owned())
@@ -1828,14 +1851,14 @@ fn created(path: &Path, bytes: &[u8]) -> io::Result<()> {
 async fn acted(
     ctx: &ToolContext,
     request: AgentRequest,
-    approved: Option<&String>,
+    aim: &Aim<'_>,
     control: Option<u64>,
 ) -> Result<Value, String> {
     let fresh = fresh_screenshot(&request);
     let pointer = points(&request);
-    let reply = read_reply(checked(ctx, request, approved, control).await?)?;
+    let reply = read_reply(checked(ctx, request, aim, control).await?)?;
     let mut answer = Map::new();
-    input_answer(ctx, reply, fresh, pointer, approved, &mut answer).await;
+    input_answer(ctx, reply, fresh, pointer, aim, &mut answer).await;
     Ok(Value::Object(answer))
 }
 
@@ -1847,7 +1870,7 @@ async fn input_answer(
     reply: InputReply,
     fresh: AgentRequest,
     pointer: bool,
-    approved: Option<&String>,
+    aim: &Aim<'_>,
     answer: &mut Map<String, Value>,
 ) {
     let InputReply {
@@ -1877,7 +1900,7 @@ async fn input_answer(
         answer.insert(SETTLED_FIELD.to_owned(), settled.into());
     }
     let shot = match (screenshot, screenshot_error) {
-        (Some(reply), _) => Some(delivered(ctx, reply, fresh, approved).await),
+        (Some(reply), _) => Some(delivered(ctx, reply, fresh, aim).await),
         (None, Some(error)) => Some(Err(error)),
         (None, None) => None,
     };
@@ -1891,11 +1914,7 @@ async fn input_answer(
 /// Observes a computer's active window: its elements, marked as text from the computer, and
 /// the screenshot they count in saved as [`screenshot`] saves one. With marks, a copy of the
 /// screenshot with each element's box and number is saved beside it.
-async fn observe(
-    ctx: &ToolContext,
-    request: AgentRequest,
-    approved: Option<&String>,
-) -> Result<Value, String> {
+async fn observe(ctx: &ToolContext, request: AgentRequest, aim: &Aim<'_>) -> Result<Value, String> {
     let fresh = fresh_screenshot(&request);
     let ObserveReply {
         observation,
@@ -1908,7 +1927,7 @@ async fn observe(
         marks,
         marks_error,
         run: _,
-    } = read_reply(ask(ctx, request, approved).await?)?;
+    } = read_reply(ask(ctx, request, aim).await?)?;
     if !is_observation_id(&observation) {
         return Err(UNREADABLE_ANSWER.to_owned());
     }
@@ -1929,7 +1948,7 @@ async fn observe(
     };
     answer.insert(NOTE_FIELD.to_owned(), note.into());
     answer.insert(UNTRUSTED_FIELD.to_owned(), true.into());
-    let shot = delivered(ctx, screenshot, fresh, approved).await?;
+    let shot = delivered(ctx, screenshot, fresh, aim).await?;
     answer.insert(SCREENSHOT_FIELD.to_owned(), shot);
     let marked = match (marks, marks_error) {
         (Some(marks), _) => Some(smol::unblock(move || saved_marks(&observation, &marks)).await),
@@ -1945,12 +1964,8 @@ async fn observe(
 }
 
 /// Waits for an element to show, marking the label and title it found as text from the computer.
-async fn waited(
-    ctx: &ToolContext,
-    request: AgentRequest,
-    approved: Option<&String>,
-) -> Result<Value, String> {
-    let reply: WaitForReply = read_reply(ask(ctx, request, approved).await?)?;
+async fn waited(ctx: &ToolContext, request: AgentRequest, aim: &Aim<'_>) -> Result<Value, String> {
+    let reply: WaitForReply = read_reply(ask(ctx, request, aim).await?)?;
     let found = reply.found.is_some();
     let Value::Object(mut answer) = json!(reply) else {
         return Err(UNREADABLE_ANSWER.to_owned());
@@ -1982,7 +1997,7 @@ fn saved_marks(observation: &str, marks: &MarksReply) -> Result<PathBuf, String>
 async fn act(
     ctx: &ToolContext,
     request: AgentRequest,
-    approved: Option<&String>,
+    aim: &Aim<'_>,
     control: Option<u64>,
 ) -> Result<Value, String> {
     let fresh = fresh_screenshot(&request);
@@ -1991,14 +2006,14 @@ async fn act(
         result,
         reason,
         input,
-    } = read_reply(checked(ctx, request, approved, control).await?)?;
+    } = read_reply(checked(ctx, request, aim, control).await?)?;
     let mut answer = Map::new();
     answer.insert(RESULT_FIELD.to_owned(), json!(result));
     if let Some(reason) = reason {
         answer.insert(REASON_FIELD.to_owned(), reason.into());
     }
     if let Some(input) = input {
-        input_answer(ctx, input, fresh, pointer, approved, &mut answer).await;
+        input_answer(ctx, input, fresh, pointer, aim, &mut answer).await;
     }
     Ok(Value::Object(answer))
 }
@@ -2052,13 +2067,12 @@ fn inputs(request: &AgentRequest) -> bool {
 async fn preview(
     ctx: &ToolContext,
     request: &AgentRequest,
-    approved: &String,
+    aim: Aim<'_>,
 ) -> Option<PermissionPreview> {
     let asked = AgentRequest::Preview {
         request: Box::new(request.clone()),
     };
-    let PreviewReply { png, keys } =
-        read_reply(ask(ctx, asked, Some(approved)).await.ok()?).ok()?;
+    let PreviewReply { png, keys } = read_reply(ask(ctx, asked, &aim).await.ok()?).ok()?;
     let png = png.filter(|png| png.len() <= MAX_PREVIEW_BASE64_BYTES);
     if png.is_none() && keys.is_none() {
         return None;
@@ -2277,6 +2291,13 @@ fn header(request: &Request) -> String {
 }
 
 impl ComputerCall {
+    fn aim(&self) -> Aim<'_> {
+        Aim {
+            node: self.node.as_deref(),
+            approved: self.approved.get(),
+        }
+    }
+
     /// The computer `name`, which the call is then approved in.
     async fn placed(&self, ctx: &ToolContext, name: &str) -> Result<Placed, ToolError> {
         let answer = ask(
@@ -2284,7 +2305,7 @@ impl ComputerCall {
             AgentRequest::Get {
                 name: name.to_owned(),
             },
-            None,
+            &self.aim(),
         )
         .await;
         let placed: Placed = read_answer(answer)?;
@@ -2297,7 +2318,7 @@ impl ComputerCall {
 
     /// The terminal numbered `terminal`, whose computer the call is then approved in.
     async fn described(&self, ctx: &ToolContext, terminal: u64) -> Result<Described, ToolError> {
-        let answer = ask(ctx, AgentRequest::Describe { terminal }, None).await;
+        let answer = ask(ctx, AgentRequest::Describe { terminal }, &self.aim()).await;
         let reply: DescribeReply = read_answer(answer)?;
         let computer: Placed = read_answer(Ok(reply.computer))?;
         let session = ctx.session_id.as_ref().map(ToString::to_string);
@@ -2315,14 +2336,10 @@ fn read_answer<T: DeserializeOwned>(answer: Result<Value, String>) -> Result<T, 
         .map_err(|message| ToolError::new(ToolFailure::Other, message))
 }
 
-/// Sends `request` to the server's computers and returns its answer, refused when it acts in
-/// another computer than `approved`, the one the user was asked about.
-async fn ask(
-    ctx: &ToolContext,
-    request: AgentRequest,
-    approved: Option<&String>,
-) -> Result<Value, String> {
-    checked(ctx, request, approved, None).await
+/// Sends `request` to the computers of the machine `aim` names and returns its answer, refused
+/// when it acts in another computer than the one `aim` approved, the one the user was asked about.
+async fn ask(ctx: &ToolContext, request: AgentRequest, aim: &Aim<'_>) -> Result<Value, String> {
+    checked(ctx, request, aim, None).await
 }
 
 /// Sends `request` as [`ask`] does, its input refused once the user took the desktop since
@@ -2330,28 +2347,26 @@ async fn ask(
 async fn checked(
     ctx: &ToolContext,
     request: AgentRequest,
-    approved: Option<&String>,
+    aim: &Aim<'_>,
     control: Option<u64>,
 ) -> Result<Value, String> {
     let reach = reach().ok_or(UNAVAILABLE)?;
-    reach
-        .call(call(ctx, request, approved, control))
-        .await
-        .into()
+    reach.call(call(ctx, request, aim, control)).await.into()
 }
 
 fn call(
     ctx: &ToolContext,
     request: AgentRequest,
-    approved: Option<&String>,
+    aim: &Aim<'_>,
     control: Option<u64>,
 ) -> AgentCall {
     AgentCall {
         version: PROTOCOL_VERSION,
         session: ctx.session_id.as_ref().map(ToString::to_string),
-        computer: approved.cloned(),
+        computer: aim.approved.cloned(),
         control,
         lease: None,
+        node: aim.node.map(str::to_owned),
         request,
     }
 }
@@ -2363,7 +2378,7 @@ async fn run(
     ctx: &ToolContext,
     exec: Exec,
     analysis: &ShellCommandAnalysis,
-    approved: Option<&String>,
+    aim: &Aim<'_>,
 ) -> ToolExecResult {
     let redactor = LocalShell::capture(&ctx.config.shell_env, ctx.secrets.as_ref()).redactor;
     let asked = exec_timeout_secs(exec.timeout_sec).unwrap_or(DEFAULT_EXEC_TIMEOUT_SECS);
@@ -2380,7 +2395,7 @@ async fn run(
         env: exec.env,
         timeout_sec: Some(timeout_secs),
     };
-    let reply = match ask(ctx, request, approved).await.and_then(|answer| {
+    let reply = match ask(ctx, request, aim).await.and_then(|answer| {
         serde_json::from_value::<ExecReply>(answer).map_err(|_| UNREADABLE_ANSWER.to_owned())
     }) {
         Ok(reply) => reply,
@@ -2440,11 +2455,7 @@ fn execution(
 }
 
 /// Reads the project file `transfer` names, and has the server write it into the computer.
-async fn upload(
-    ctx: &ToolContext,
-    transfer: Transfer,
-    approved: Option<&String>,
-) -> Result<Value, String> {
+async fn upload(ctx: &ToolContext, transfer: Transfer, aim: &Aim<'_>) -> Result<Value, String> {
     let local = transfer
         .local(ctx)
         .await
@@ -2458,7 +2469,7 @@ async fn upload(
             path: transfer.path,
             data: STANDARD.encode(bytes),
         },
-        approved,
+        aim,
     )
     .await
 }
@@ -2469,11 +2480,7 @@ struct Downloaded {
 }
 
 /// Has the server read the computer's file `transfer` names, and writes it into the project.
-async fn download(
-    ctx: &ToolContext,
-    transfer: &Transfer,
-    approved: Option<&String>,
-) -> Result<Value, String> {
+async fn download(ctx: &ToolContext, transfer: &Transfer, aim: &Aim<'_>) -> Result<Value, String> {
     let local = transfer
         .local(ctx)
         .await
@@ -2485,7 +2492,7 @@ async fn download(
             name: transfer.name.clone(),
             path: transfer.path.clone(),
         },
-        approved,
+        aim,
     )
     .await?;
     let bytes = serde_json::from_value::<Downloaded>(answer)
@@ -4167,6 +4174,7 @@ mod tests {
         let opening = Opening::Terminal {
             computer: BOX,
             terminal: TERMINAL,
+            node: None,
         };
         assert_eq!(*shown.lock().unwrap(), [format!("{opening:?}")]);
         assert_eq!(
@@ -4379,7 +4387,10 @@ mod tests {
 
         smol::block_on(ComputerTool.parse(&desktop_of(BOX)).unwrap().execute(&ctx));
 
-        let opening = Opening::Desktop { computer: BOX };
+        let opening = Opening::Desktop {
+            computer: BOX,
+            node: None,
+        };
         assert_eq!(*shown.lock().unwrap(), [format!("{opening:?}")]);
         assert_eq!(
             fake.calls.lock().unwrap()[0].request,
@@ -4462,7 +4473,16 @@ mod tests {
                 hold: None
             }]
         );
-        assert_eq!(shown, [format!("{:?}", Opening::Desktop { computer: BOX })]);
+        assert_eq!(
+            shown,
+            [format!(
+                "{:?}",
+                Opening::Desktop {
+                    computer: BOX,
+                    node: None
+                }
+            )]
+        );
         assert_eq!(answer, Some(waiting));
         assert!(!failed);
     }

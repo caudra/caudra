@@ -1034,11 +1034,13 @@ impl EventPump {
         let _app_tab_host = host_session.map(|session| {
             AppTabHost::new(session, move |opening| match opening {
                 Opening::App(name) => apps_outbound.open_app(&apps_sid, name),
-                Opening::Terminal { computer, terminal } => {
-                    apps_outbound.open_computer_terminal(&apps_sid, computer, terminal)
-                }
-                Opening::Desktop { computer } => {
-                    apps_outbound.open_computer_desktop(&apps_sid, computer)
+                Opening::Terminal {
+                    computer,
+                    terminal,
+                    node,
+                } => apps_outbound.open_computer_terminal(&apps_sid, computer, terminal, node),
+                Opening::Desktop { computer, node } => {
+                    apps_outbound.open_computer_desktop(&apps_sid, computer, node)
                 }
             })
         });

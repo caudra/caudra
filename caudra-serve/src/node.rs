@@ -36,6 +36,8 @@ use tracing::Level;
 
 use crate::access::Scope;
 use crate::acp_socket::{AcpConnector, AcpInput, AcpOutput, NativeJoin, Sockets};
+#[cfg(target_os = "linux")]
+use crate::auth::require_command_line;
 use crate::auth::{Auth, Principal, require_admitted_origin, require_cli, require_principal};
 use crate::compression::compressed;
 use crate::computers;
@@ -225,11 +227,23 @@ pub(crate) struct ChangeCounts {
 
 /// Where a node's projects, terminals, browsers and computers say they
 /// changed, which the event stream wakes on to list or tell them again, and
-/// whether any event stream is open to hear it.
+/// whether an event stream or a hub link is open to hear it, as
+/// `(streams, links)`.
 #[derive(Clone, Default)]
 pub(crate) struct NodeChanges {
     counts: Arc<watch::Sender<ChangeCounts>>,
-    watched: Arc<watch::Sender<bool>>,
+    watched: Arc<watch::Sender<(bool, usize)>>,
+}
+
+/// A hub link telling the node's changes, which keeps them watched until dropped.
+pub(crate) struct LinkWatching(NodeChanges);
+
+impl Drop for LinkWatching {
+    fn drop(&mut self) {
+        self.0
+            .watched
+            .send_modify(|(_, links)| *links = links.saturating_sub(1));
+    }
 }
 
 impl NodeChanges {
@@ -256,15 +270,21 @@ impl NodeChanges {
 
     /// Says whether an event stream is open now.
     pub(crate) fn watch(&self, open: bool) {
-        self.watched.send_if_modified(|watched| {
-            let changed = *watched != open;
-            *watched = open;
+        self.watched.send_if_modified(|(streams, _)| {
+            let changed = *streams != open;
+            *streams = open;
             changed
         });
     }
 
+    /// Keeps the changes watched while a hub link tells them.
+    pub(crate) fn watch_linked(&self) -> LinkWatching {
+        self.watched.send_modify(|(_, links)| *links += 1);
+        LinkWatching(self.clone())
+    }
+
     #[cfg(target_os = "linux")]
-    pub(crate) fn watched(&self) -> watch::Receiver<bool> {
+    pub(crate) fn watched(&self) -> watch::Receiver<(bool, usize)> {
         self.watched.subscribe()
     }
 }
@@ -585,10 +605,7 @@ fn services(state: Arc<NodeState>) -> Router {
             browser::unless_served_elsewhere,
         ))
     };
-    let command_line = browser::command_line_routes();
-    #[cfg(target_os = "linux")]
-    let command_line = command_line.merge(computers::command_line_routes());
-    let command_line = command_line.route_layer(middleware::from_fn(require_cli));
+    let command_line = browser::command_line_routes().route_layer(middleware::from_fn(require_cli));
     let terminals = Router::new()
         .route(TERMINALS_PATH, get(terminal::list).post(terminal::open))
         .route(TERMINAL_PATH, put(terminal::resize).delete(terminal::close))
@@ -596,8 +613,18 @@ fn services(state: Arc<NodeState>) -> Router {
         .route(TERMINAL_CONNECT_PATH, websocket::route(terminal::connect))
         .route(TERMINAL_OPEN_PATH, post(terminal::open_clicked));
     // A computer runs shells for whoever reaches it, so a hub reaches computers where it may
-    // open terminals.
-    let terminals = terminals.merge(computers::routes());
+    // open terminals, and its agents' calls where it acts for its command line.
+    let computing = computers::routes();
+    #[cfg(target_os = "linux")]
+    let computing = computing
+        .merge(
+            computers::command_line_routes().route_layer(middleware::from_fn(require_command_line)),
+        )
+        .route_layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            computers::unless_served_elsewhere,
+        ));
+    let terminals = terminals.merge(computing);
     let credentialed = Router::new()
         .merge(compressed_reads(serving(
             LinkService::Workbench,

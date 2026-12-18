@@ -48,7 +48,7 @@ use tokio::task;
 use tokio_util::sync::CancellationToken;
 
 use crate::auth::{Principal, request_host};
-use crate::instance::{BrowserHost, browser_host, serves_here};
+use crate::instance::{ServiceHost, serves_here, service_host};
 use crate::lifetime::Lifetime;
 use crate::link::{Selection, spawn_blocking};
 use crate::media::{self, PLAYBACK_CACHE, PlayTicketReply, TicketQuery};
@@ -210,10 +210,10 @@ pub(crate) async fn unless_served_elsewhere(
     }
     let state_dir = state.state_dir.clone();
     let node_here = state.kind == ProcessKind::Headless;
-    let host = spawn_blocking(move || browser_host(&state_dir, node_here))
+    let host = spawn_blocking(move || service_host(&state_dir, node_here))
         .await
-        .unwrap_or(BrowserHost::Here);
-    if host == BrowserHost::Here {
+        .unwrap_or(ServiceHost::Here);
+    if host == ServiceHost::Here {
         return next.run(request).await;
     }
     state
@@ -229,8 +229,8 @@ pub(crate) async fn unless_served_elsewhere(
     }
     let refusal = match host {
         #[cfg(unix)]
-        BrowserHost::Node => RUN_BY_NODE,
-        BrowserHost::Serve | BrowserHost::Here => SERVED_ELSEWHERE,
+        ServiceHost::Node => RUN_BY_NODE,
+        ServiceHost::Serve | ServiceHost::Here => SERVED_ELSEWHERE,
     };
     ApiError::new(StatusCode::CONFLICT, refusal).into_response()
 }

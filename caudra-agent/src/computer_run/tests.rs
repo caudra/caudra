@@ -553,6 +553,7 @@ fn harness(desk: Desk, sees: bool, answers: &[Value], control: Option<u64>) -> H
     let driver = Driver {
         reach: Arc::clone(&reach) as Arc<dyn ComputerReach>,
         name: NAME.to_owned(),
+        node: None,
         computer: Some(COMPUTER_ID.to_owned()),
         control,
         lease: LEASE,

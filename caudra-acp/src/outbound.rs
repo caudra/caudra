@@ -83,6 +83,7 @@ pub(crate) const APPS_OPEN_METHOD: &str = "_caudra/apps/open";
 pub(crate) const COMPUTERS_OPEN_METHOD: &str = "_caudra/computers/open";
 /// The `view` of a `_caudra/computers/open` that shows a computer's desktop.
 const DESKTOP_VIEW: &str = "desktop";
+const NODE_FIELD: &str = "node";
 /// What a load counts against its connection's budget from when it is
 /// admitted until what its conversation holds as stored, or once read, the
 /// conversation itself, is counted instead.
@@ -3263,29 +3264,41 @@ impl Outbound {
         )
     }
 
-    /// Sends `_caudra/computers/open` for terminal `terminal` of computer `computer`, which
-    /// session `sid` asked for, to the connections attached that show computers' terminals, and
-    /// answers how many it reached.
+    /// Sends `_caudra/computers/open` for terminal `terminal` of computer `computer` of linked
+    /// machine `node`, which session `sid` asked for, to the connections attached that show
+    /// computers' terminals, and answers how many it reached.
     pub(crate) fn open_computer_terminal(
         &self,
         sid: &SessionId,
         computer: &str,
         terminal: u64,
+        node: Option<&str>,
     ) -> usize {
         self.open_tab(
             COMPUTERS_OPEN_METHOD,
-            json!({ "sessionId": sid, "computer": computer, "terminal": terminal }),
+            on_node(
+                json!({ "sessionId": sid, "computer": computer, "terminal": terminal }),
+                node,
+            ),
             |asks| asks.computers_open,
         )
     }
 
-    /// Sends `_caudra/computers/open` for the desktop of computer `computer`, which session `sid`
-    /// asked for, to the connections attached that show computers' desktops, and answers how
-    /// many it reached.
-    pub(crate) fn open_computer_desktop(&self, sid: &SessionId, computer: &str) -> usize {
+    /// Sends `_caudra/computers/open` for the desktop of computer `computer` of linked machine
+    /// `node`, which session `sid` asked for, to the connections attached that show computers'
+    /// desktops, and answers how many it reached.
+    pub(crate) fn open_computer_desktop(
+        &self,
+        sid: &SessionId,
+        computer: &str,
+        node: Option<&str>,
+    ) -> usize {
         self.open_tab(
             COMPUTERS_OPEN_METHOD,
-            json!({ "sessionId": sid, "computer": computer, "view": DESKTOP_VIEW }),
+            on_node(
+                json!({ "sessionId": sid, "computer": computer, "view": DESKTOP_VIEW }),
+                node,
+            ),
             |asks| asks.computer_desktops_open,
         )
     }
@@ -3533,6 +3546,14 @@ pub(crate) fn next_request_id() -> i64 {
     NEXT_OUTGOING_REQUEST_ID.fetch_add(1, Ordering::Relaxed)
 }
 
+/// `params` naming linked machine `node` too, when it names one.
+fn on_node(mut params: Value, node: Option<&str>) -> Value {
+    if let Some(node) = node {
+        params[NODE_FIELD] = node.into();
+    }
+    params
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -3633,6 +3654,7 @@ mod tests {
     const APP_NAME: &str = "tracker";
     const COMPUTER_NAME: &str = "box";
     const TERMINAL_ID: u64 = 7;
+    const NODE_ID: &str = "4b1d";
     const FORMS: AskCaps = AskCaps {
         form: true,
         url: false,
@@ -3692,11 +3714,15 @@ mod tests {
     }
 
     fn open_computer_terminal(audience: &Outbound) -> usize {
-        audience.open_computer_terminal(&sid(), COMPUTER_NAME, TERMINAL_ID)
+        audience.open_computer_terminal(&sid(), COMPUTER_NAME, TERMINAL_ID, None)
     }
 
     fn open_computer_desktop(audience: &Outbound) -> usize {
-        audience.open_computer_desktop(&sid(), COMPUTER_NAME)
+        audience.open_computer_desktop(&sid(), COMPUTER_NAME, None)
+    }
+
+    fn open_linked_computer_desktop(audience: &Outbound) -> usize {
+        audience.open_computer_desktop(&sid(), COMPUTER_NAME, Some(NODE_ID))
     }
 
     #[test_case(
@@ -3716,6 +3742,12 @@ mod tests {
         COMPUTERS_OPEN_METHOD,
         json!({ "sessionId": SESSION, "computer": COMPUTER_NAME, "view": DESKTOP_VIEW }) ;
         "a_computer_desktop"
+    )]
+    #[test_case(
+        open_linked_computer_desktop,
+        COMPUTERS_OPEN_METHOD,
+        json!({ "sessionId": SESSION, "computer": COMPUTER_NAME, "view": DESKTOP_VIEW, "node": NODE_ID }) ;
+        "a_linked_machines_computer_desktop"
     )]
     fn a_tab_opens_only_on_connections_that_open_it(
         open: fn(&Outbound) -> usize,

@@ -609,33 +609,33 @@ pub(crate) fn read_private_record<R: DeserializeOwned>(
     })
 }
 
-/// The process that runs the browsers of a state directory.
+/// The process that runs the browsers and computers of a state directory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum BrowserHost {
+pub(crate) enum ServiceHost {
     Here,
     Serve,
     #[cfg(unix)]
     Node,
 }
 
-/// Which process runs the browsers of `state_dir` now: its `caudra serve`, else its `caudra
-/// node` unless this process is that node (`node_here`), else this process. A process that
-/// holds a serve claim is that server, and answers without touching the disk.
-pub(crate) fn browser_host(
+/// Which process runs the browsers and computers of `state_dir` now: its `caudra serve`, else
+/// its `caudra node` unless this process is that node (`node_here`), else this process. A
+/// process that holds a serve claim is that server, and answers without touching the disk.
+pub(crate) fn service_host(
     state_dir: &StateDir,
     #[cfg_attr(not(unix), expect(unused_variables))] node_here: bool,
-) -> BrowserHost {
+) -> ServiceHost {
     if serves_here() {
-        return BrowserHost::Here;
+        return ServiceHost::Here;
     }
     if held(serve_lock_held(state_dir), SERVE_PROCESS) {
-        return BrowserHost::Serve;
+        return ServiceHost::Serve;
     }
     #[cfg(unix)]
     if !node_here && held(node_lock_held(state_dir), NODE_PROCESS) {
-        return BrowserHost::Node;
+        return ServiceHost::Node;
     }
-    BrowserHost::Here
+    ServiceHost::Here
 }
 
 fn held(probed: Result<bool, StorageError>, process: &str) -> bool {
@@ -741,9 +741,9 @@ mod tests {
     const GIT_LEFT_RUNNING: &str = "a claimant won while worktree git the kill left ran on";
     /// Only on Unix does a node publish the socket its browsers answer on.
     #[cfg(unix)]
-    const BESIDE_A_NODE: BrowserHost = BrowserHost::Node;
+    const BESIDE_A_NODE: ServiceHost = ServiceHost::Node;
     #[cfg(not(unix))]
-    const BESIDE_A_NODE: BrowserHost = BrowserHost::Here;
+    const BESIDE_A_NODE: ServiceHost = ServiceHost::Here;
     #[cfg(unix)]
     const NOTHING_LEFT: &str = "the timed-out command was no longer tracked";
     #[cfg(unix)]
@@ -899,7 +899,7 @@ mod tests {
     }
 
     /// The browser host of a state directory as `serving` and `node` describe it.
-    fn host_beside(serving: Serving, node: NodeRuns) -> BrowserHost {
+    fn host_beside(serving: Serving, node: NodeRuns) -> ServiceHost {
         let (_temp, state_dir) = state_dir();
         if matches!(serving, Serving::DeadServer) {
             write_record(&state_dir, &closed().record(process::id().wrapping_add(1)));
@@ -910,27 +910,27 @@ mod tests {
         let _node = (!matches!(node, NodeRuns::Nowhere))
             .then(|| try_node_lock(&state_dir).unwrap().unwrap());
 
-        browser_host(&state_dir, matches!(node, NodeRuns::InThisProcess))
+        service_host(&state_dir, matches!(node, NodeRuns::InThisProcess))
     }
 
-    #[test_case(Serving::Nobody => BrowserHost::Here; "no_server")]
-    #[test_case(Serving::DeadServer => BrowserHost::Here; "a_record_a_dead_server_left")]
-    #[test_case(Serving::ThisProcess => BrowserHost::Here; "this_process")]
-    #[test_case(Serving::AnotherProcess => BrowserHost::Serve; "another_process")]
-    fn only_another_live_server_runs_the_browsers_elsewhere(serving: Serving) -> BrowserHost {
+    #[test_case(Serving::Nobody => ServiceHost::Here; "no_server")]
+    #[test_case(Serving::DeadServer => ServiceHost::Here; "a_record_a_dead_server_left")]
+    #[test_case(Serving::ThisProcess => ServiceHost::Here; "this_process")]
+    #[test_case(Serving::AnotherProcess => ServiceHost::Serve; "another_process")]
+    fn only_another_live_server_runs_the_browsers_elsewhere(serving: Serving) -> ServiceHost {
         host_beside(serving, NodeRuns::Nowhere)
     }
 
     #[test_case(Serving::Nobody, NodeRuns::InAnotherProcess => BESIDE_A_NODE; "a_node_beside")]
-    #[test_case(Serving::Nobody, NodeRuns::InThisProcess => BrowserHost::Here; "the_node_itself")]
-    #[test_case(Serving::AnotherProcess, NodeRuns::InAnotherProcess => BrowserHost::Serve; "a_server_and_a_node_beside")]
-    #[test_case(Serving::AnotherProcess, NodeRuns::InThisProcess => BrowserHost::Serve; "the_node_beside_a_server")]
-    #[test_case(Serving::ThisProcess, NodeRuns::InAnotherProcess => BrowserHost::Here; "the_server_beside_a_node")]
-    #[test_case(Serving::DeadServer, NodeRuns::Nowhere => BrowserHost::Here; "no_node")]
+    #[test_case(Serving::Nobody, NodeRuns::InThisProcess => ServiceHost::Here; "the_node_itself")]
+    #[test_case(Serving::AnotherProcess, NodeRuns::InAnotherProcess => ServiceHost::Serve; "a_server_and_a_node_beside")]
+    #[test_case(Serving::AnotherProcess, NodeRuns::InThisProcess => ServiceHost::Serve; "the_node_beside_a_server")]
+    #[test_case(Serving::ThisProcess, NodeRuns::InAnotherProcess => ServiceHost::Here; "the_server_beside_a_node")]
+    #[test_case(Serving::DeadServer, NodeRuns::Nowhere => ServiceHost::Here; "no_node")]
     fn a_node_runs_the_browsers_only_where_no_server_runs(
         serving: Serving,
         node: NodeRuns,
-    ) -> BrowserHost {
+    ) -> ServiceHost {
         host_beside(serving, node)
     }
 

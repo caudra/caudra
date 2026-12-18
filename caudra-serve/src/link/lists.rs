@@ -45,6 +45,7 @@ pub(super) struct Heard {
     pub sessions: Counter,
     pub terminals: Counter,
     pub browsers: Counter,
+    pub computers: Counter,
 }
 
 /// The lists of a node to fetch next.
@@ -208,6 +209,9 @@ impl LinkHub {
         watched.wanted.projects |= moved(|heard| heard.projects);
         watched.wanted.terminals |= moved(|heard| heard.terminals);
         watched.wanted.browsers |= moved(|heard| heard.browsers);
+        if heard.computers != Counter::default() && moved(|heard| heard.computers) {
+            *watched.lists.computers.get_or_insert_default() += 1;
+        }
         watched.browser_projects = browser_projects.into_iter().collect();
         let fetch = watched.start(self);
         drop(linked);

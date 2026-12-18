@@ -3,7 +3,7 @@ import { PlusIcon } from "lucide-react"
 
 import type { ComputerImage, CreateComputer } from "@/computers/api"
 import type { NodeId } from "@/lib/node"
-import { nodeComputers, useApp } from "@/store"
+import { machineLabel, nodeComputers, useApp } from "@/store"
 import { Notice } from "#web/components/surfaces/notice"
 import { Button } from "#web/components/ui/button"
 import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, DialogForm, DialogHeader, DialogTitle } from "#web/components/ui/dialog"
@@ -11,10 +11,12 @@ import { Input } from "#web/components/ui/input"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "#web/components/ui/select"
 import { Field } from "#web/env/env-sections"
 import { formatBytes } from "#web/lib/bytes"
+import { MachineMark } from "#web/nodes/machine-mark"
 import { FailedRead } from "./parts"
 
 export const NEW_COMPUTER = "New computer"
 export const NEW_COMPUTER_DETAIL = "It starts as soon as it is created. Leave a size empty to use the server's default."
+export const MACHINE = "Machine"
 export const IMAGE = "Image"
 export const OTHER_IMAGE = "Other image"
 export const IMAGE_REFERENCE = "Image reference"
@@ -46,9 +48,17 @@ function imageLabel(image: ComputerImage): string {
   return image.size_bytes === null ? title : `${title} · ${formatBytes(image.size_bytes)}`
 }
 
-/** Creates a computer on `node` from a catalog image or any OCI reference, and stays open on why the node refused. */
-export function CreateComputerDialog({ node, close }: { node: NodeId; close: () => void }) {
+function MachineOption({ node }: { node: NodeId }) {
+  const label = useApp((state) => machineLabel(state, node))
+  return <><MachineMark node={node} />{label}</>
+}
+
+/** Creates a computer on one of `machines`, the first unless the person picks another, from a catalog image or any OCI
+ * reference, and stays open on why the machine refused. */
+export function CreateComputerDialog({ machines, close }: { machines: NodeId[]; close: () => void }) {
   const id = useId()
+  const [picked, setPicked] = useState<NodeId | null>(null)
+  const node = picked !== null && machines.includes(picked) ? picked : machines[0]!
   const images = useApp((state) => nodeComputers(state, node).images)
   const imagesError = useApp((state) => nodeComputers(state, node).imagesError)
   const readImages = useApp((state) => state.readComputerImages)
@@ -97,6 +107,17 @@ export function CreateComputerDialog({ node, close }: { node: NodeId; close: () 
         </DialogHeader>
         <DialogForm onSubmit={(event) => void submit(event)} noValidate>
           <DialogBody className="flex flex-col gap-3">
+            {machines.length > 1 && (
+              <div className="flex flex-col gap-1 text-sm">
+                <span id={`${id}-machine`} className="font-medium">{MACHINE}</span>
+                <Select value={node} disabled={busy} onValueChange={(value) => { setPicked(machines.find((machine) => machine === value) ?? null); setChosen(null) }}>
+                  <SelectTrigger aria-labelledby={`${id}-machine`} className="pointer-coarse:min-h-11" data-testid="computer-create-machine"><SelectValue /></SelectTrigger>
+                  <SelectContent>
+                    {machines.map((machine) => <SelectItem key={machine} value={machine}><MachineOption node={machine} /></SelectItem>)}
+                  </SelectContent>
+                </Select>
+              </div>
+            )}
             <div className="flex flex-col gap-1 text-sm">
               <span id={`${id}-image`} className="font-medium">{IMAGE}</span>
               <Select value={image} disabled={busy} onValueChange={setChosen}>

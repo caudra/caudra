@@ -506,6 +506,16 @@ impl TestNode {
     }
 
     fn local_with(identity: Option<NodeIdentity>, agent: Arc<Agent>, kind: ProcessKind) -> Self {
+        Self::local_altered(identity, agent, kind, |_| {})
+    }
+
+    /// [`Self::local_with`], whose state `alter` changes before the node serves it.
+    fn local_altered(
+        identity: Option<NodeIdentity>,
+        agent: Arc<Agent>,
+        kind: ProcessKind,
+        alter: impl FnOnce(&mut NodeState),
+    ) -> Self {
         Self::new(identity, |state_dir, prefix| {
             let feed = no_status();
             let pins = state_dir.persistent_path().to_path_buf();
@@ -517,7 +527,7 @@ impl TestNode {
             )
             .and_then(|devices| Ok(Auth::new(Secret::generate()?, devices)))
             .unwrap();
-            let node = LocalNode::new(Arc::new(NodeState {
+            let mut state = NodeState {
                 auth: Arc::new(auth),
                 stop: CancellationToken::new(),
                 sockets: Arc::new(Sockets::new(SOCKET_LIMITS)),
@@ -547,7 +557,9 @@ impl TestNode {
                 library: test_library_roots(state_dir.persistent_path()),
                 #[cfg(target_os = "linux")]
                 computers: None,
-            }));
+            };
+            alter(&mut state);
+            let node = LocalNode::new(Arc::new(state));
             let sessions = HostedSessions::new(agent, feed, state_dir.clone());
             (
                 Arc::new(node) as Arc<dyn Node>,
@@ -2769,6 +2781,8 @@ async fn a_hub_dropped_mid_handshake_again_and_again_keeps_the_nodes_pin() {
 mod acp_session;
 #[cfg(unix)]
 mod agents;
+#[cfg(target_os = "linux")]
+mod computers;
 mod connect;
 mod directory;
 mod headless;

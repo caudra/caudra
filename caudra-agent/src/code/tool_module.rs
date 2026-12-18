@@ -29,6 +29,7 @@ const IMAGES_PARAM: &str = "images";
 const ASPECT_RATIO_PARAM: &str = "aspect_ratio";
 const SEED_PARAM: &str = "seed";
 const NAME_PARAM: &str = "name";
+const NODE_PARAM: &str = "node";
 const LIMIT_PARAM: &str = "limit";
 const HTML_PARAM: &str = "html";
 const TITLE_PARAM: &str = "title";
@@ -3072,10 +3073,13 @@ static COMPUTER: ToolBacking = ToolBacking {
 };
 
 const COMPUTER_NAME: Param = Param::required(NAME_PARAM, Type::Str, "The computer's name.");
+/// Which linked machine a call acts on, which the module page explains once.
+const COMPUTER_NODE: Param = Param::optional(NODE_PARAM, Type::Str, Fallback::Null, "");
 /// What `computer.run` and `computer.step` take: a goal for a new run, or `resume` and what the
 /// held run lacked.
 const COMPUTER_RUN_PARAMS: &[Param] = &[
     COMPUTER_NAME,
+    COMPUTER_NODE,
     Param::optional(
         GOAL_PARAM,
         Type::Str,
@@ -3174,12 +3178,12 @@ pub static COMPUTER_DOC: ModuleDoc = ModuleDoc {
     cues: &["computer", "sandbox", "virtual machine", "linux box"],
     namespace: COMPUTER_MODULE,
     summary: "`computer`: Linux microVMs; sandboxes, shells, desktops",
-    page: "computer: Linux computers, each a microVM with its own disk, that `caudra serve` runs and the user sees on its Computers page. A computer is named by `name` and boots from an image that `images` lists. Creating, starting, stopping or removing one, and uploading a file into one, asks the user every time, unless they run Caudra with `--yolo`. Other calls ask as shell commands do, and what the user allows holds only in that computer: nothing allowed on this machine reaches a computer. A command denied on this machine is denied in every computer, whether `exec` runs it or a line `send` submits does, and a denied command pattern denies every command in a computer, since a pattern cannot be checked there. Keys holding a control other than Tab and Enter, such as Ctrl-U or an arrow key, ask every time, since the line they leave cannot be read from them. Changing a terminal another session opened asks every time, and reading one asks once a session. `exec` runs a command to the end; `terminal` opens a shell you drive with `send` and read with `since` or `screen`.\n\
+    page: "computer: Linux computers, each a microVM with its own disk, that `caudra serve` runs and the user sees on its Computers page. A computer is named by `name` and boots from an image that `images` lists. Creating, starting, stopping or removing one, and uploading a file into one, asks the user every time, unless they run Caudra with `--yolo`. Other calls ask as shell commands do, and what the user allows holds only in that computer: nothing allowed on this machine reaches a computer. A command denied on this machine is denied in every computer, whether `exec` runs it or a line `send` submits does, and a denied command pattern denies every command in a computer, since a pattern cannot be checked there. Keys holding a control other than Tab and Enter, such as Ctrl-U or an arrow key, ask every time, since the line they leave cannot be read from them. Changing a terminal another session opened asks every time, and reading one asks once a session. `exec` runs a command to the end; `terminal` opens a shell you drive with `send` and read with `since` or `screen`. Every call takes `node` in its options, the id of a linked machine whose computers it acts on instead of this session's own machine.\n\
 Example: `await computer.create(\"box\", \"ubuntu\")`, then `const run = await computer.exec(\"box\", \"uname -a\")` and `run.output`.",
     members: &[
         MemberDoc {
             name: "images",
-            params: &[],
+            params: &[COMPUTER_NODE],
             returns: Type::List(&Type::Dict),
             replay_safe: true,
             read_first: false,
@@ -3187,7 +3191,7 @@ Example: `await computer.create(\"box\", \"ubuntu\")`, then `const run = await c
         },
         MemberDoc {
             name: "list",
-            params: &[],
+            params: &[COMPUTER_NODE],
             returns: Type::List(&Type::Dict),
             replay_safe: true,
             read_first: false,
@@ -3211,6 +3215,7 @@ Example: `await computer.create(\"box\", \"ubuntu\")`, then `const run = await c
                     Fallback::Null,
                     "`none` cuts the computer off the network.",
                 ),
+                COMPUTER_NODE,
             ],
             returns: Type::Dict,
             replay_safe: false,
@@ -3219,7 +3224,7 @@ Example: `await computer.create(\"box\", \"ubuntu\")`, then `const run = await c
         },
         MemberDoc {
             name: "get",
-            params: &[COMPUTER_NAME],
+            params: &[COMPUTER_NAME, COMPUTER_NODE],
             returns: Type::Dict,
             replay_safe: true,
             read_first: false,
@@ -3227,7 +3232,7 @@ Example: `await computer.create(\"box\", \"ubuntu\")`, then `const run = await c
         },
         MemberDoc {
             name: "start",
-            params: &[COMPUTER_NAME],
+            params: &[COMPUTER_NAME, COMPUTER_NODE],
             returns: Type::Dict,
             replay_safe: false,
             read_first: false,
@@ -3235,7 +3240,7 @@ Example: `await computer.create(\"box\", \"ubuntu\")`, then `const run = await c
         },
         MemberDoc {
             name: "stop",
-            params: &[COMPUTER_NAME],
+            params: &[COMPUTER_NAME, COMPUTER_NODE],
             returns: Type::Dict,
             replay_safe: false,
             read_first: false,
@@ -3251,6 +3256,7 @@ Example: `await computer.create(\"box\", \"ubuntu\")`, then `const run = await c
                     Fallback::Null,
                     "Stop it first if it runs.",
                 ),
+                COMPUTER_NODE,
             ],
             returns: Type::Dict,
             replay_safe: false,
@@ -3280,6 +3286,7 @@ Example: `await computer.create(\"box\", \"ubuntu\")`, then `const run = await c
                     Fallback::Null,
                     "Seconds before it is stopped, from 1 to 600: 120 by default.",
                 ),
+                COMPUTER_NODE,
             ],
             returns: Type::Dict,
             replay_safe: false,
@@ -3303,6 +3310,7 @@ Example: `await computer.create(\"box\", \"ubuntu\")`, then `const run = await c
                     Fallback::Null,
                     "The bytes to read: 256 KiB by default, at most 1 MiB.",
                 ),
+                COMPUTER_NODE,
             ],
             returns: Type::Dict,
             replay_safe: true,
@@ -3315,6 +3323,7 @@ Example: `await computer.create(\"box\", \"ubuntu\")`, then `const run = await c
                 COMPUTER_NAME,
                 GUEST_PATH,
                 Param::required(TEXT_FIELD, Type::Str, "The file's text."),
+                COMPUTER_NODE,
             ],
             returns: Type::Dict,
             replay_safe: false,
@@ -3323,7 +3332,7 @@ Example: `await computer.create(\"box\", \"ubuntu\")`, then `const run = await c
         },
         MemberDoc {
             name: "upload",
-            params: &[COMPUTER_NAME, LOCAL_FILE, GUEST_PATH],
+            params: &[COMPUTER_NAME, LOCAL_FILE, GUEST_PATH, COMPUTER_NODE],
             returns: Type::Dict,
             replay_safe: false,
             read_first: false,
@@ -3331,7 +3340,7 @@ Example: `await computer.create(\"box\", \"ubuntu\")`, then `const run = await c
         },
         MemberDoc {
             name: "download",
-            params: &[COMPUTER_NAME, GUEST_PATH, LOCAL_FILE],
+            params: &[COMPUTER_NAME, GUEST_PATH, LOCAL_FILE, COMPUTER_NODE],
             returns: Type::Dict,
             replay_safe: false,
             read_first: false,
@@ -3347,6 +3356,7 @@ Example: `await computer.create(\"box\", \"ubuntu\")`, then `const run = await c
                     Fallback::Null,
                     "A terminal already open in the computer, to use instead of opening one.",
                 ),
+                COMPUTER_NODE,
             ],
             returns: Type::Dict,
             replay_safe: false,
@@ -3369,6 +3379,7 @@ Example: `await computer.create(\"box\", \"ubuntu\")`, then `const run = await c
                     Fallback::Null,
                     "What to show: `terminal` by default, or `desktop` for the computer's desktop.",
                 ),
+                COMPUTER_NODE,
             ],
             returns: Type::Dict,
             replay_safe: false,
@@ -3384,6 +3395,7 @@ Example: `await computer.create(\"box\", \"ubuntu\")`, then `const run = await c
                     Type::Str,
                     "What to type, with `\\r` for Enter and `\\u0003` for Ctrl-C.",
                 ),
+                COMPUTER_NODE,
             ],
             returns: Type::Dict,
             replay_safe: false,
@@ -3392,7 +3404,7 @@ Example: `await computer.create(\"box\", \"ubuntu\")`, then `const run = await c
         },
         MemberDoc {
             name: "screen",
-            params: &[TERMINAL_ID],
+            params: &[TERMINAL_ID, COMPUTER_NODE],
             returns: Type::Dict,
             replay_safe: true,
             read_first: false,
@@ -3408,6 +3420,7 @@ Example: `await computer.create(\"box\", \"ubuntu\")`, then `const run = await c
                     Fallback::Null,
                     "The `cursor` the last `since` returned.",
                 ),
+                COMPUTER_NODE,
             ],
             returns: Type::Dict,
             replay_safe: true,
@@ -3420,6 +3433,7 @@ Example: `await computer.create(\"box\", \"ubuntu\")`, then `const run = await c
                 TERMINAL_ID,
                 Param::required("cols", Type::Int, "Columns."),
                 Param::required("rows", Type::Int, "Rows."),
+                COMPUTER_NODE,
             ],
             returns: Type::Dict,
             replay_safe: false,
@@ -3428,7 +3442,7 @@ Example: `await computer.create(\"box\", \"ubuntu\")`, then `const run = await c
         },
         MemberDoc {
             name: "close",
-            params: &[TERMINAL_ID],
+            params: &[TERMINAL_ID, COMPUTER_NODE],
             returns: Type::Dict,
             replay_safe: false,
             read_first: false,
@@ -3444,6 +3458,7 @@ Example: `await computer.create(\"box\", \"ubuntu\")`, then `const run = await c
                     Fallback::Null,
                     "The longest edge in pixels, from 64 to 2560: 1280 by default.",
                 ),
+                COMPUTER_NODE,
             ],
             returns: Type::Dict,
             replay_safe: true,
@@ -3459,6 +3474,7 @@ Example: `await computer.create(\"box\", \"ubuntu\")`, then `const run = await c
                 SCREEN_Y,
                 MOUSE_BUTTON,
                 SCREENSHOT_AFTER,
+                COMPUTER_NODE,
             ],
             returns: Type::Dict,
             replay_safe: false,
@@ -3474,6 +3490,7 @@ Example: `await computer.create(\"box\", \"ubuntu\")`, then `const run = await c
                 SCREEN_Y,
                 MOUSE_BUTTON,
                 SCREENSHOT_AFTER,
+                COMPUTER_NODE,
             ],
             returns: Type::Dict,
             replay_safe: false,
@@ -3488,6 +3505,7 @@ Example: `await computer.create(\"box\", \"ubuntu\")`, then `const run = await c
                 SCREEN_X,
                 SCREEN_Y,
                 SCREENSHOT_AFTER,
+                COMPUTER_NODE,
             ],
             returns: Type::Dict,
             replay_safe: false,
@@ -3505,6 +3523,7 @@ Example: `await computer.create(\"box\", \"ubuntu\")`, then `const run = await c
                 Param::required("to_y", Type::Int, "Where it ends, from the top edge."),
                 MOUSE_BUTTON,
                 SCREENSHOT_AFTER,
+                COMPUTER_NODE,
             ],
             returns: Type::Dict,
             replay_safe: false,
@@ -3531,6 +3550,7 @@ Example: `await computer.create(\"box\", \"ubuntu\")`, then `const run = await c
                     "Wheel notches down, negative for up.",
                 ),
                 SCREENSHOT_AFTER,
+                COMPUTER_NODE,
             ],
             returns: Type::Dict,
             replay_safe: false,
@@ -3543,6 +3563,7 @@ Example: `await computer.create(\"box\", \"ubuntu\")`, then `const run = await c
                 COMPUTER_NAME,
                 Param::required(TEXT_FIELD, Type::Str, "The text, up to 4096 characters."),
                 SCREENSHOT_AFTER,
+                COMPUTER_NODE,
             ],
             returns: Type::Dict,
             replay_safe: false,
@@ -3559,6 +3580,7 @@ Example: `await computer.create(\"box\", \"ubuntu\")`, then `const run = await c
                     "Combos separated by spaces, such as `ctrl+l`, `enter` or `ctrl+shift+t alt+f4`.",
                 ),
                 SCREENSHOT_AFTER,
+                COMPUTER_NODE,
             ],
             returns: Type::Dict,
             replay_safe: false,
@@ -3575,6 +3597,7 @@ Example: `await computer.create(\"box\", \"ubuntu\")`, then `const run = await c
                     Fallback::Null,
                     "Text to put on the clipboard, up to 64 KiB. Leave it out to read the clipboard.",
                 ),
+                COMPUTER_NODE,
             ],
             returns: Type::Dict,
             replay_safe: false,
@@ -3597,6 +3620,7 @@ Example: `await computer.create(\"box\", \"ubuntu\")`, then `const run = await c
                     Fallback::Null,
                     "The `hold` an earlier `handoff` answered, to keep waiting on it.",
                 ),
+                COMPUTER_NODE,
             ],
             returns: Type::Dict,
             replay_safe: false,
@@ -3619,6 +3643,7 @@ Example: `await computer.create(\"box\", \"ubuntu\")`, then `const run = await c
                     Fallback::Null,
                     "Also save a copy of the screenshot with each element's box and number drawn on it.",
                 ),
+                COMPUTER_NODE,
             ],
             returns: Type::Dict,
             replay_safe: true,
@@ -3647,6 +3672,7 @@ Example: `await computer.create(\"box\", \"ubuntu\")`, then `const run = await c
                     "For `type`, the text, up to 4096 characters.",
                 ),
                 SCREENSHOT_AFTER,
+                COMPUTER_NODE,
             ],
             returns: Type::Dict,
             replay_safe: false,
@@ -3673,6 +3699,7 @@ Example: `await computer.create(\"box\", \"ubuntu\")`, then `const run = await c
                     Fallback::Null,
                     "Seconds to wait, from 1 to 60: 10 by default.",
                 ),
+                COMPUTER_NODE,
             ],
             returns: Type::Dict,
             replay_safe: true,

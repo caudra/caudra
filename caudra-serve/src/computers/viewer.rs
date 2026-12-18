@@ -47,7 +47,7 @@ use crate::link::{ChannelPolicy, PolicyAdmission};
 use crate::node::NodeState;
 
 pub(crate) const DESKTOP_TICKET_PATH: &str = "/computers/{name}/desktop/ticket";
-pub(super) const DESKTOP_CONNECT_PATH: &str = "/computers/{name}/desktop/connect";
+pub(crate) const DESKTOP_CONNECT_PATH: &str = "/computers/{name}/desktop/connect";
 pub(crate) const DESKTOP_PROTOCOL: &str = "caudra.desktop";
 const HANDSHAKE: Handshake = Handshake {
     protocol: DESKTOP_PROTOCOL,

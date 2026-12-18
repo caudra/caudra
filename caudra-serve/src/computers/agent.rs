@@ -999,6 +999,7 @@ mod tests {
                 computer: computer.map(str::to_owned),
                 control,
                 lease: None,
+                node: None,
                 request,
             })
         }
@@ -1011,6 +1012,7 @@ mod tests {
                 computer: None,
                 control: None,
                 lease: Some(lease),
+                node: None,
                 request,
             })
         }
@@ -1818,6 +1820,7 @@ mod tests {
             computer: None,
             control: Some(ticket),
             lease: None,
+            node: None,
             request: AgentRequest::Clipboard {
                 name: NAME.to_owned(),
                 text: Some(CLIPBOARD_TEXT.to_owned()),
@@ -2102,6 +2105,7 @@ mod tests {
             computer: None,
             control: None,
             lease: None,
+            node: None,
             request: exec(HANGING, None),
         };
         let request = rig

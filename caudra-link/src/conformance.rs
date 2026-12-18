@@ -1123,6 +1123,7 @@ fn changed(revision: u64, browser_projects: &[&str]) -> Message {
             .iter()
             .map(|&project| project.to_owned())
             .collect(),
+        Counter(revision + 5),
     )
 }
 
@@ -1143,9 +1144,53 @@ fn changed_reads_back_as_it_was_sent() {
             "terminals": "4",
             "browsers": "5",
             "browser_projects": ["a", "b"],
+            "computers": "6",
         })
     );
     assert_eq!(Message::decode(&encoded).unwrap(), message);
+}
+
+#[derive(Debug, PartialEq, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum ChangedBeforeComputers {
+    Changed {
+        revision: Counter,
+        projects: Counter,
+        sessions: Counter,
+        terminals: Counter,
+        browsers: Counter,
+        browser_projects: Vec<String>,
+    },
+}
+
+#[test]
+fn a_peer_from_before_computers_reads_changed_without_them() {
+    let encoded = changed(1, &["a"]).encode().unwrap();
+
+    assert_eq!(
+        serde_json::from_slice::<ChangedBeforeComputers>(&encoded).unwrap(),
+        ChangedBeforeComputers::Changed {
+            revision: Counter(1),
+            projects: Counter(2),
+            sessions: Counter(3),
+            terminals: Counter(4),
+            browsers: Counter(5),
+            browser_projects: vec!["a".into()],
+        }
+    );
+}
+
+#[test]
+fn changed_from_a_peer_before_computers_counts_none() {
+    let mut wire: Value = serde_json::from_slice(&changed(1, &[]).encode().unwrap()).unwrap();
+    wire.as_object_mut().unwrap().remove("computers");
+
+    let Message::Changed { computers, .. } =
+        Message::decode(&serde_json::to_vec(&wire).unwrap()).unwrap()
+    else {
+        panic!("not a changed message");
+    };
+    assert_eq!(computers, Counter(0));
 }
 
 fn status(activity: Option<StatusActivity>) -> Message {
@@ -1325,6 +1370,7 @@ fn changed_lists_only_the_browser_projects_that_fit() {
         Counter(0),
         Counter(0),
         projects.iter().rev().cloned().collect(),
+        Counter(0),
     );
 
     let Message::Changed {

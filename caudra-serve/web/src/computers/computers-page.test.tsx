@@ -3,11 +3,13 @@ import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-rout
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
+import { linkedNode, listing, LINKED } from "@/chat/machine/fixtures"
 import { computerPath, computersPath, type Computer, type RuntimeStatus } from "@/computers/api"
+import type { LinkedNode } from "@/nodes/api"
 import { createAppStore, StoreContext } from "@/store"
 import { TooltipProvider } from "#web/components/ui/tooltip"
 import { appRouter } from "#web/router"
-import { ComputersPage, NO_COMPUTERS, NO_SERVICE } from "./computers-page"
+import { ComputersPage, NO_COMPUTERS, NO_SERVICE, OFFLINE_LISTED, OFFLINE_UNLISTED } from "./computers-page"
 import { DOWNLOAD_KERNEL, DOWNLOADING_KERNEL, KERNEL_FAILED, STOP_AND_REMOVE, TRY_AGAIN } from "./parts"
 
 const LIST = computersPath()
@@ -21,6 +23,10 @@ const NO_CONTENT = 204
 const MISSING: RuntimeStatus = { installed: false, download: KERNEL_URL, install: { state: "idle" } }
 const INSTALLED: RuntimeStatus = { installed: true, install: { state: "idle" } }
 const DISK_FULL = "no space left on device"
+const LINKED_LIST = computersPath(LINKED)
+const LINKED_RUNTIME = `${LINKED_LIST}/runtime`
+const LINKED_NAME = "remote-dev"
+const LINKED_IMAGE = "docker.io/library/debian:stable"
 
 interface Sent {
   path: string
@@ -54,15 +60,18 @@ async function removeFrom(row: HTMLElement) {
   await act(async () => testId("computer-remove")!.click())
 }
 
-/** The Computers page on a server whose answers `answer` gives, the catalog empty, never answering what it leaves out. */
-async function mount(answer: Answer, address = "/hub/computers") {
+/** The Computers page on a server whose answers `answer` gives, linked to `nodes`, each catalog empty, never answering
+ * what it leaves out. */
+async function mount(answer: Answer, address = "/hub/computers", nodes: LinkedNode[] = []) {
   const sent: Sent[] = []
+  const read: string[] = []
   const store = createAppStore({
     fetch: async (requested, init) => {
       const path = String(requested)
       const method = init?.method ?? "GET"
-      if (method !== "GET") sent.push({ path, method, body: init?.body ? (JSON.parse(String(init.body)) as unknown) : null })
-      return answer(path, method) ?? (path === IMAGES ? Response.json([]) : new Promise<Response>(() => undefined))
+      if (method === "GET") read.push(path)
+      else sent.push({ path, method, body: init?.body ? (JSON.parse(String(init.body)) as unknown) : null })
+      return answer(path, method) ?? (path.endsWith("/computers/images") ? Response.json([]) : new Promise<Response>(() => undefined))
     },
     storage: { getItem: () => "device-token", setItem: () => {}, removeItem: () => {} },
     openSocket: () => new Promise(() => {}),
@@ -71,6 +80,7 @@ async function mount(answer: Answer, address = "/hub/computers") {
     newPromptId: () => crypto.randomUUID(),
     setTimeout: () => () => {},
   })
+  store.setState({ nodeListing: listing(...nodes) })
   const router = appRouter(createMemoryHistory({ initialEntries: [address] }))
   await router.load()
   const root = createRoot(document.body.appendChild(document.createElement("div")))
@@ -83,7 +93,7 @@ async function mount(answer: Answer, address = "/hub/computers") {
     </RouterContextProvider>,
   ))
   await settled()
-  return { sent, store }
+  return { sent, read, store }
 }
 
 /** What the server holds, which an answer from `more` may change. */
@@ -244,6 +254,58 @@ test("a catalog that does not read says why, offers to read it again, and leaves
   await act(async () => within(failed.parentElement!, TRY_AGAIN).click())
   await settled()
   expect(testId("computer-images-failed")).toBeNull()
+})
+
+/** A server whose own node runs `own` and whose linked machine runs `linked`, each with `runtime`. */
+const machines = (own: Computer[], linked: Computer[], runtime: { own: RuntimeStatus; linked: RuntimeStatus }): Answer => (path, method) => {
+  if (method !== "GET") return undefined
+  if (path === LIST) return Response.json(own)
+  if (path === RUNTIME) return Response.json(runtime.own)
+  if (path === LINKED_LIST) return Response.json(linked)
+  if (path === LINKED_RUNTIME) return Response.json(runtime.linked)
+  return undefined
+}
+
+const rowsIn = (section: HTMLElement) => [...section.querySelectorAll<HTMLElement>('[data-testid="computer-row"]')].map((row) => row.dataset.computer)
+const sections = () => [...document.querySelectorAll<HTMLElement>('[data-testid="computers-machine"]')]
+
+test("with a linked machine, each machine's computers list under it", async () => {
+  await mount(machines([computer(NAME, "running")], [computer(LINKED_NAME, "running")], { own: INSTALLED, linked: INSTALLED }), undefined, [linkedNode()])
+  expect(sections().map((section) => [section.dataset.node, rowsIn(section)])).toEqual([["self", [NAME]], [LINKED, [LINKED_NAME]]])
+  expect(testId("computer-open-terminal", sections()[1]!)).not.toBeNull()
+})
+
+test("a machine that went offline keeps its last listed computers and offers nothing on them", async () => {
+  const { store } = await mount(machines([], [computer(LINKED_NAME, "running")], { own: INSTALLED, linked: INSTALLED }), undefined, [linkedNode()])
+  await act(async () => store.setState({ nodeListing: listing(linkedNode(undefined, { online: false })) }))
+  await settled()
+  const offline = sections()[1]!
+  expect(offline.dataset.offline).toBe("true")
+  expect(testId("computers-offline", offline)!.textContent).toBe(OFFLINE_LISTED)
+  expect(rowsIn(offline)).toEqual([LINKED_NAME])
+  expect(["computer-stop", "computer-open-terminal", "computer-open-desktop", "computer-start", "computer-menu"].map((id) => testId(id, offline))).toEqual([null, null, null, null, null])
+})
+
+test("a machine offline since before the page listed it says so, and the page never asks it", async () => {
+  const { read } = await mount(machines([], [], { own: INSTALLED, linked: INSTALLED }), undefined, [linkedNode(undefined, { online: false })])
+  expect(testId("computers-offline", sections()[1]!)!.textContent).toBe(OFFLINE_UNLISTED)
+  expect(read.filter((path) => path.startsWith(LINKED_LIST))).toEqual([])
+})
+
+/** Sets `input`'s value as typing does. */
+function type(input: HTMLInputElement, value: string) {
+  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, value)
+  input.dispatchEvent(new Event("input", { bubbles: true }))
+}
+
+test("a computer is created on the only machine with its kernel installed", async () => {
+  const { sent } = await mount(machines([], [], { own: MISSING, linked: INSTALLED }), "/hub/computers?create=true", [linkedNode()])
+  expect(testId("computer-create-machine")).toBeNull()
+  await act(async () => type(testId("computer-create-reference") as HTMLInputElement, LINKED_IMAGE))
+  await act(async () => type(testId("computer-create-name") as HTMLInputElement, LINKED_NAME))
+  await act(async () => testId("computer-create-submit")!.click())
+  await settled()
+  expect(sent).toEqual([{ path: LINKED_LIST, method: "POST", body: { name: LINKED_NAME, image: LINKED_IMAGE } }])
 })
 
 function within(parent: HTMLElement, text: string): HTMLElement {

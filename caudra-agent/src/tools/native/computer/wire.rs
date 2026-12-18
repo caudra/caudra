@@ -11,7 +11,7 @@ use serde_json::Value;
 use workcell_shell::RenderedStream;
 
 /// Raised whenever a request or a reply changes shape.
-pub const PROTOCOL_VERSION: u32 = 9;
+pub const PROTOCOL_VERSION: u32 = 10;
 /// Where a terminal posts an [`AgentCall`], with the server's secret, below the prefix of the
 /// server's own node.
 pub const AGENT_PATH: &str = "/computers/agent";
@@ -65,6 +65,10 @@ pub struct AgentCall {
     /// call of the run, or by none, refuses the input and drive events of.
     #[serde(default)]
     pub lease: Option<u64>,
+    /// The linked machine that runs the computer, by the hub's id for it; the machine of the
+    /// server the call reaches when `None`. The hub clears it once it forwards the call there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<String>,
     pub request: AgentRequest,
 }
 

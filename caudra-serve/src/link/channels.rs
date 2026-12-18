@@ -1095,6 +1095,7 @@ async fn tell_changes(
     mut lists: Option<watch::Receiver<()>>,
 ) -> LinkError {
     let control = link.control();
+    let _watching = projects.changes().watch_linked();
     let mut counts = projects.changes().subscribe();
     let clock = Arc::new(Mutex::new(SessionsClock::default()));
     let mut sessions = 0;
@@ -1146,6 +1147,7 @@ async fn tell_changes(
             Counter(current.terminals),
             Counter(current.browsers),
             browser_projects.clone(),
+            Counter(current.computers),
         )) {
             return error;
         }

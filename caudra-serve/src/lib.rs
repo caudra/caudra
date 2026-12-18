@@ -963,9 +963,7 @@ impl Server {
             #[cfg(target_os = "linux")]
             computers: Some(computers),
         });
-        #[cfg(target_os = "linux")]
-        computer_reach::serve_sessions(&node_state, runtime.handle().clone());
-        let own_node: Arc<dyn Node> = Arc::new(LocalNode::new(node_state));
+        let own_node: Arc<dyn Node> = Arc::new(LocalNode::new(Arc::clone(&node_state)));
         if let Ok(links) = &links {
             let sessions = HostedSessions::new(Arc::clone(&acp), status.clone(), state_dir.clone());
             links.host_natively(Arc::clone(&own_node), Arc::new(sessions));
@@ -1034,6 +1032,9 @@ impl Server {
             apps,
             triggers,
         });
+        #[cfg(target_os = "linux")]
+        computer_reach::serve_sessions(&node_state, &state, runtime.handle().clone());
+        drop(node_state);
         #[cfg(test)]
         let state_held = Arc::downgrade(&state);
         let router = routes::router(state);

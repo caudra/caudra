@@ -18,7 +18,8 @@ mod viewer;
 use std::sync::Arc;
 
 use axum::extract::rejection::{JsonRejection, QueryRejection};
-use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
+use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
@@ -39,6 +40,8 @@ use caudra_computer::registry::{
 use caudra_computer::runtime::home::HomeError;
 use caudra_computer::runtime::kernel::KernelError;
 use caudra_config::computers::ComputerNetwork;
+use caudra_link::Acting;
+use caudra_link::control::ProcessKind;
 use caudra_storage::computers::ComputerStoreError;
 use caudra_storage::id::ComputerId;
 use http::StatusCode;
@@ -48,6 +51,8 @@ use tokio::task::JoinError;
 use workcell_output_filter::{render_terminal, strip_escape_sequences};
 
 use crate::auth::Principal;
+use crate::instance::{ServiceHost, service_host};
+use crate::link::spawn_blocking;
 use crate::node::NodeState;
 use crate::terminal::{Inside, TerminalInfo, TerminalRefusal};
 
@@ -61,12 +66,14 @@ use service::RuntimeStatus;
 pub(crate) use unavailable::COMPUTERS_PATH;
 use unavailable::{ErrorReply, REASON_UNAVAILABLE, UNAVAILABLE_MESSAGE};
 pub(crate) use viewer::DESKTOP_TICKET_PATH;
+#[cfg(test)]
+pub(crate) use viewer::{DESKTOP_CONNECT_PATH, DESKTOP_PROTOCOL};
 
 pub(crate) const COMPUTER_PATH: &str = "/computers/{name}";
 const START_PATH: &str = "/computers/{name}/start";
 pub(crate) const STOP_PATH: &str = "/computers/{name}/stop";
 const LOGS_PATH: &str = "/computers/{name}/logs";
-const TERMINALS_PATH: &str = "/computers/{name}/terminals";
+pub(crate) const TERMINALS_PATH: &str = "/computers/{name}/terminals";
 #[cfg(test)]
 pub(crate) const NAME_PLACEHOLDER: &str = "{name}";
 /// This and [`RUNTIME_PATH`] sit where a computer's name would, which
@@ -104,6 +111,7 @@ const REASON_FAILED: &str = "failed";
 const REASON_NO_DESKTOP: &str = "no_desktop";
 const REASON_DESKTOP_UNREACHABLE: &str = "desktop_unreachable";
 const REASON_USER_CONTROLS: &str = "user_controls";
+const REASON_SERVED_ELSEWHERE: &str = "served_elsewhere";
 
 #[derive(Debug, Error)]
 pub(crate) enum ComputerRefusal {
@@ -153,6 +161,8 @@ pub(crate) enum ComputerRefusal {
     ClipboardTooLarge(usize),
     #[error("the clipboard call failed: {0}")]
     Clipboard(String),
+    #[error("this machine's computers run in its `caudra serve`, which a hub reaches as well")]
+    ServedElsewhere,
 }
 
 impl From<JsonRejection> for ComputerRefusal {
@@ -193,6 +203,7 @@ impl ComputerRefusal {
             Self::ConsentRequired => (StatusCode::BAD_REQUEST, REASON_CONSENT_REQUIRED),
             Self::DeviceOnly => (StatusCode::FORBIDDEN, REASON_DEVICE_ONLY),
             Self::Installing => (StatusCode::CONFLICT, REASON_INSTALLING),
+            Self::ServedElsewhere => (StatusCode::CONFLICT, REASON_SERVED_ELSEWHERE),
             Self::Kernel(KernelError::UnsupportedArch(_)) => {
                 (StatusCode::UNPROCESSABLE_ENTITY, REASON_UNSUPPORTED)
             }
@@ -450,6 +461,26 @@ pub(crate) fn routes() -> Router<Arc<NodeState>> {
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
 }
 
+/// Refuses the computers routes of a `caudra node` while the `caudra serve` of its state directory
+/// runs, which runs this machine's computers then.
+pub(crate) async fn unless_served_elsewhere(
+    State(state): State<Arc<NodeState>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if state.kind != ProcessKind::Headless {
+        return next.run(request).await;
+    }
+    let state_dir = state.state_dir.clone();
+    let host = spawn_blocking(move || service_host(&state_dir, true))
+        .await
+        .unwrap_or(ServiceHost::Here);
+    match host {
+        ServiceHost::Serve => ComputerRefusal::ServedElsewhere.into_response(),
+        ServiceHost::Here | ServiceHost::Node => next.run(request).await,
+    }
+}
+
 fn service(state: &NodeState) -> Result<&Arc<ComputerService>, ComputerRefusal> {
     state.computers.as_ref().ok_or(ComputerRefusal::Unavailable)
 }
@@ -655,10 +686,11 @@ async fn install(
     Ok((code, Json(status)))
 }
 
+/// Refuses all but a person at a device, here or through a hub acting for one.
 fn device_only(principal: &Principal) -> Result<(), ComputerRefusal> {
-    match principal {
-        Principal::Device(_) => Ok(()),
-        Principal::Cli | Principal::Hub(_) => Err(ComputerRefusal::DeviceOnly),
+    match principal.acting() {
+        Some(Acting::Device { .. }) => Ok(()),
+        _ => Err(ComputerRefusal::DeviceOnly),
     }
 }
 
@@ -1032,6 +1064,8 @@ mod tests {
 
     #[test_case(Principal::Cli, false; "the_command_line")]
     #[test_case(Principal::Hub(HubCaller { hub: HUB.to_owned(), on_behalf_of: None }), false; "a_hub")]
+    #[test_case(Principal::Hub(HubCaller { hub: HUB.to_owned(), on_behalf_of: Some(Acting::Cli) }), false; "a_hub_for_its_command_line")]
+    #[test_case(Principal::Hub(HubCaller { hub: HUB.to_owned(), on_behalf_of: Some(Acting::Device { id: DEVICE_ID.to_owned() }) }), true; "a_hub_for_a_device")]
     #[test_case(Principal::Device(DeviceId::try_from(DEVICE_ID.to_owned()).unwrap()), true; "a_device")]
     fn only_a_device_may_install_the_kernel(principal: Principal, allowed: bool) {
         assert_eq!(device_only(&principal).is_ok(), allowed);

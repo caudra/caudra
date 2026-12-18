@@ -2,7 +2,7 @@ import type { StateCreator } from "zustand/vanilla"
 
 import { activeTab, chatTabId, type GroupId } from "@/center/model"
 import { computerRefusal, computersApi, type Computer, type ComputerImage, type ComputerRefusal, type ComputersApi, type CreateComputer, type RuntimeStatus } from "@/computers/api"
-import { SELF_NODE, type NodeId } from "@/lib/node"
+import { nodeOf, type NodeId } from "@/lib/node"
 import type { AppState } from "@/store"
 import type { Fetch, TokenStorage } from "@/store/shell"
 import type { TerminalInfo } from "@/terminal/api"
@@ -75,32 +75,32 @@ function placed(listing: Computer[] | null, computer: Computer): Computer[] {
 
 type TerminalOpenerState = Pick<AppState, "center" | "terminals" | "openCenterTab" | "refreshTerminals" | "holdTerminalKeyboard">
 
-/** Shows terminal `terminal` that a session's agent opened in computer `computer` of the server's own node, once the
- * page listed it there: in front only while that session's chat is the tab the person looks at, and never taking the
- * keyboard. A listing that fails, or names no such terminal in that computer, shows nothing. */
-export function agentTerminalOpener(get: () => TerminalOpenerState): (terminal: number, computer: string, sessionId: string) => Promise<void> {
-  return async (terminal, computer, sessionId) => {
+/** Shows terminal `terminal` that a session's agent opened in computer `computer` of node `node`, once the page listed
+ * it there: in front only while that session's chat is the tab the person looks at, and never taking the keyboard. A
+ * listing that fails, or names no such terminal in that computer, shows nothing. */
+export function agentTerminalOpener(get: () => TerminalOpenerState): (terminal: number, computer: string, sessionId: string, node: NodeId) => Promise<void> {
+  return async (terminal, computer, sessionId, node) => {
     try {
-      await get().refreshTerminals(SELF_NODE)
+      await get().refreshTerminals(node)
     } catch (error) {
       console.debug("Caudra did not list the terminals, so it shows no terminal the agent opened", error)
       return
     }
     const state = get()
-    const listed = state.terminals.some((known) => known.id === terminal && (known.node ?? SELF_NODE) === SELF_NODE && known.computer === computer)
+    const listed = state.terminals.some((known) => known.id === terminal && nodeOf(known) === node && known.computer === computer)
     if (!listed) return
     const front = activeTab(state.center) === chatTabId(sessionId)
-    if (front) state.holdTerminalKeyboard(terminal, SELF_NODE)
-    state.openCenterTab({ kind: "terminal", id: terminal, node: SELF_NODE }, { focus: front })
+    if (front) state.holdTerminalKeyboard(terminal, node)
+    state.openCenterTab({ kind: "terminal", id: terminal, node }, { focus: front })
   }
 }
 
-/** Shows the desktop of computer `computer` of the server's own node, which a session's agent asked for: in front only
- * while that session's chat is the tab the person looks at. */
-export function agentDesktopOpener(get: () => Pick<AppState, "center" | "openCenterTab">): (computer: string, sessionId: string) => void {
-  return (computer, sessionId) => {
+/** Shows the desktop of computer `computer` of node `node`, which a session's agent asked for: in front only while that
+ * session's chat is the tab the person looks at. */
+export function agentDesktopOpener(get: () => Pick<AppState, "center" | "openCenterTab">): (computer: string, sessionId: string, node: NodeId) => void {
+  return (computer, sessionId, node) => {
     const state = get()
-    state.openCenterTab({ kind: "computer", node: SELF_NODE, name: computer }, { focus: activeTab(state.center) === chatTabId(sessionId) })
+    state.openCenterTab({ kind: "computer", node, name: computer }, { focus: activeTab(state.center) === chatTabId(sessionId) })
   }
 }
 

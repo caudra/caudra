@@ -42,7 +42,7 @@ use crate::link::{
 use crate::mail_tokens::{
     COMMAND_PATH, ChangeToken, CreateToken, CreatedToken, TOKEN_PATH, TOKENS_PATH, TokenView,
 };
-use crate::node::SELF_PREFIX;
+use crate::node::{NODES_PREFIX, SELF_PREFIX};
 use crate::pairing::{PAIRING_WAIT, pairing_path};
 use crate::restart::RESTART_PATH;
 use crate::routes::{INFO_PATH, LOGIN_CODE_PATH, LoginCodeReply, SHUTDOWN_PATH};
@@ -55,7 +55,7 @@ const MAX_REPLY_BYTES: usize = 4096;
 /// processes add to it.
 const MAX_NODES_REPLY_BYTES: usize = 4 * 1024 * 1024;
 /// A screenshot comes back whole, in base64.
-const MAX_AGENT_REPLY_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_AGENT_REPLY_BYTES: usize = 64 * 1024 * 1024;
 const APPLICATION_JSON: &str = "application/json";
 const MAX_MAIL_REPLY_BYTES: usize = 16 * 1024 * 1024;
 /// How long past the server's own wait a watch may take to answer.
@@ -292,19 +292,19 @@ impl Client {
             .map(drop)
     }
 
-    /// Runs one agent call, posted to `path` below the server's own node, in the process
-    /// `record` names, dropping the request once `cancelled` resolves, which ends that process's
-    /// work on it.
+    /// Runs one agent call, posted to `path` below `node` of the process `record` names,
+    /// dropping the request once `cancelled` resolves, which ends that process's work on it.
     pub(crate) fn agent_call<R: DeserializeOwned>(
         &self,
         record: &impl Endpoint,
+        node: &str,
         path: &str,
         call: &impl Serialize,
         timeout: Duration,
         cancelled: impl Future<Output = ()>,
     ) -> Result<R, ServeError> {
         let body = serde_json::to_vec(call).map_err(failed(record))?;
-        let path = format!("{SELF_PREFIX}{path}");
+        let path = format!("{NODES_PREFIX}{node}{path}");
         let body = Body::from(body);
         let exchanged = exchange(record, Method::POST, &path, body, MAX_AGENT_REPLY_BYTES);
         let reply = self.runtime.block_on(async {

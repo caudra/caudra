@@ -11,6 +11,14 @@ Computers run on Linux for now, on x86-64 or ARM64 processors, and need KVM, so 
 
 Open the **Computers** page at `/hub/computers` from the list of [server pages](/docs/serve/web-ui/#server-pages). The first time, the page asks to download the Linux kernel that computers boot, about 22 MB. Caudra downloads it once, checks it against the digest its publisher released, and keeps it for every later computer. `caudra computer install-kernel` does the same from a shell.
 
+## On linked machines
+
+A [`caudra node`](/docs/serve/nodes/) on another Linux machine runs computers there for its hub, and needs KVM as the server does. The `[computers]` section of the node's configuration sets its defaults. The hub reaches a node's computers where it may open the node's terminals, with the `terminal` service and scope.
+
+Once a machine is linked, the **Computers** page lists each machine's computers under its name, and **New computer** asks which machine to use when more than one has its kernel. When a machine goes offline, the page keeps its last list, marked **Offline**, and offers no actions on it until the machine links again.
+
+A session on the server reaches a linked machine's computers when a `computer` call names the machine's id from the **Nodes** page in its `node` option. The session that asks keeps its own permission prompts and grants. A session on a `caudra node` reaches only that machine's computers. When `caudra serve` runs from the same state directory on that machine, the server runs its computers, and the node refuses the hub's computer calls.
+
 ## Create a computer
 
 **New computer** asks for a name and an image. A name is lowercase letters, digits, and hyphens, starting with a letter. The catalog offers two images:

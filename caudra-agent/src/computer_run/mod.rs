@@ -293,6 +293,8 @@ pub(crate) struct Driver {
     pub reach: Arc<dyn ComputerReach>,
     /// The computer's name, which every request names.
     pub name: String,
+    /// The linked machine that runs the computer; the session's own when `None`.
+    pub node: Option<String>,
     /// The ID of the computer the user approved the run in.
     pub computer: Option<String>,
     /// The desktop's control generation when the run was approved, which the server refuses its
@@ -379,6 +381,7 @@ impl Driver {
             computer: self.computer.clone(),
             control: self.control,
             lease: Some(self.lease),
+            node: self.node.clone(),
             request,
         }
     }

@@ -384,8 +384,8 @@ impl ComputerService {
         }
     }
 
-    /// Lists the computers each [`RECONCILE_EVERY`] while an event stream is open and
-    /// something opened them, until the server stops.
+    /// Lists the computers each [`RECONCILE_EVERY`] while an event stream or a hub link is
+    /// open and something opened them, until the server stops.
     pub(crate) async fn reconcile(self: Arc<Self>) {
         let mut watched = self.changes.watched();
         let mut every = time::interval(RECONCILE_EVERY);
@@ -523,8 +523,11 @@ impl ComputerService {
 }
 
 /// Waits until an event stream is open, and says whether one may still open.
-async fn opened(watched: &mut watch::Receiver<bool>) -> bool {
-    watched.wait_for(|open| *open).await.is_ok()
+async fn opened(watched: &mut watch::Receiver<(bool, usize)>) -> bool {
+    watched
+        .wait_for(|(streams, links)| *streams || *links > 0)
+        .await
+        .is_ok()
 }
 
 pub(super) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

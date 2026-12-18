@@ -1773,6 +1773,7 @@ impl LinkHub {
                     terminals,
                     browsers,
                     browser_projects,
+                    computers,
                 }) => {
                     let heard = Heard {
                         revision,
@@ -1780,6 +1781,7 @@ impl LinkHub {
                         sessions,
                         terminals,
                         browsers,
+                        computers,
                     };
                     self.hear_changed(id, instance, heard, browser_projects);
                     Ok(())

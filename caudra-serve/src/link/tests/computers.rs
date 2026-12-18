@@ -1,0 +1,374 @@
+//! A linked machine's computers through its hub: the hub's pages make, open, stop and remove
+//! them, and the agents of the hub's sessions and command line drive them, while the node takes
+//! an agent's call only from its hub acting for the command line.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use axum::body::{Body, to_bytes};
+use axum::extract::Request;
+use caudra_agent::tools::native::computer::wire::{
+    AGENT_PATH, AgentCall, AgentRequest, ExecReply, PROTOCOL_VERSION, ScreenshotReply,
+};
+use caudra_computer::backend::{Command, ImageInfo};
+use caudra_computer::catalog::{USER_LABEL, VNC_LABEL};
+use caudra_computer::fake::CannedExec;
+use caudra_config::computers::ComputersConfig;
+use caudra_link::control::ProcessKind;
+use futures_util::StreamExt;
+use http::{Method, StatusCode};
+use serde_json::{Value, json};
+use test_case::test_case;
+use tokio::time;
+use tokio_tungstenite::tungstenite::Message;
+
+use super::{ID_FIELD, Linked, NEVER_ECHOED, StatusStream, TICKET_FIELD, TestNode, WAIT, echoes};
+use crate::acp_socket::{NODE_FIELD, TICKET_PROTOCOL_PREFIX};
+use crate::computer_reach::{LINKED_UNREACHABLE, forwarded};
+use crate::computers::{
+    COMPUTER_PATH, COMPUTERS_PATH, ComputerService, DESKTOP_CONNECT_PATH, DESKTOP_PROTOCOL,
+    DESKTOP_TICKET_PATH, NAME_PLACEHOLDER, STOP_PATH, TERMINALS_PATH as COMPUTER_TERMINALS_PATH,
+};
+use crate::events::COMPUTERS_EVENT;
+use crate::node::Caller;
+use crate::routes::NODE_OFFLINE;
+use crate::terminal::{TERMINAL_CONNECT_PATH, TERMINAL_PROTOCOL, TERMINAL_TICKET_PATH};
+use crate::test_server::Reply;
+
+const NAME: &str = "dev";
+const IMAGE: &str = "docker.io/library/ubuntu:24.04";
+const IMAGE_USER: &str = "ubuntu";
+const VNC_PORT: &str = "5901";
+const SESSION: &str = "session-on-the-hub";
+const COMMAND: &str = "uname -n";
+const PRINTED: &str = "a linked machine's computer\n";
+const NAME_FIELD: &str = "name";
+const STATE_FIELD: &str = "state";
+const TYPE_FIELD: &str = "type";
+const PROTOCOL_FIELD: &str = "protocol";
+const HELLO: &str = "hello";
+const STOPPED: &str = "stopped";
+const RUNNING: &str = "running";
+const DESKTOP_STREAM_PROTOCOL: u64 = 4;
+const TERMINAL_ID_PLACEHOLDER: &str = "{id}";
+const NEVER_HELLO: &str = "the desktop never said hello";
+
+/// How an agent's call reaches the hub.
+#[derive(Clone, Copy)]
+enum Via {
+    /// A session the hub hosts, through the server's reach.
+    Session,
+    /// A process of the hub's machine, through the server's socket with its secret.
+    CommandLine,
+}
+
+/// A node whose computers run on the in-memory backend, linked to a hub, and those computers.
+fn computing() -> (Linked, Arc<ComputerService>) {
+    let mut made = None;
+    let node = TestNode::local_altered(None, Arc::default(), ProcessKind::Headless, |state| {
+        let service = Arc::new(ComputerService::new(
+            state.state_dir.clone(),
+            ComputersConfig::default(),
+            state.projects.changes().clone(),
+            state.stop.clone(),
+        ));
+        state.computers = Some(Arc::clone(&service));
+        made = Some(service);
+    });
+    let service = made.unwrap();
+    let labels = BTreeMap::from([
+        (USER_LABEL.to_owned(), IMAGE_USER.to_owned()),
+        (VNC_LABEL.to_owned(), VNC_PORT.to_owned()),
+    ]);
+    service.fake_backend().unwrap().add_image(
+        IMAGE,
+        ImageInfo {
+            labels,
+            ..ImageInfo::default()
+        },
+    );
+    (Linked::start_with(node), service)
+}
+
+fn of(path: &str) -> String {
+    path.replace(NAME_PLACEHOLDER, NAME)
+}
+
+fn json_of(reply: &Reply) -> Value {
+    serde_json::from_str(&reply.body).unwrap()
+}
+
+/// Creates computer [`NAME`] on the node from the hub's page.
+fn created(linked: &Linked) -> Value {
+    let reply = linked.rig.send(
+        Method::POST,
+        &linked.path(COMPUTERS_PATH),
+        Some(json!({ NAME_FIELD: NAME, "image": IMAGE })),
+    );
+    assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
+    json_of(&reply)
+}
+
+fn call(request: AgentRequest) -> AgentCall {
+    AgentCall {
+        version: PROTOCOL_VERSION,
+        session: Some(SESSION.to_owned()),
+        computer: None,
+        control: None,
+        lease: None,
+        node: None,
+        request,
+    }
+}
+
+/// What the node answers `request` sent its way `via` the hub.
+fn agent(linked: &Linked, via: Via, request: AgentRequest) -> Result<Value, String> {
+    let call = call(request);
+    let reply = match via {
+        Via::Session => {
+            let app = linked.rig.hub.server.state();
+            linked
+                .rig
+                .hub
+                .block_on(forwarded(&app.nodes, &linked.id, call))
+        }
+        Via::CommandLine => {
+            let reply = posted_as(linked, linked.rig.hub.server.secret().expose(), &call);
+            assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+            serde_json::from_str(&reply.body).unwrap()
+        }
+    };
+    reply.into()
+}
+
+/// `call` posted to the node's agent route through the hub, signed in with `bearer`.
+fn posted_as(linked: &Linked, bearer: &str, call: &AgentCall) -> Reply {
+    linked
+        .rig
+        .hub
+        .send_without_origin(Method::POST, &linked.path(AGENT_PATH), |request| {
+            request.bearer_auth(bearer).json(call)
+        })
+}
+
+fn listed(linked: &Linked) -> Value {
+    let reply = linked
+        .rig
+        .send(Method::GET, &linked.path(COMPUTERS_PATH), None);
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    json_of(&reply)
+}
+
+#[test]
+fn the_hubs_page_makes_stops_and_removes_a_linked_machines_computer() {
+    let (linked, _service) = computing();
+    let mut stream = StatusStream::open(&linked.rig);
+
+    let made = created(&linked);
+    stream.until(&linked.rig, |name, told| {
+        name == COMPUTERS_EVENT && told[NODE_FIELD] == linked.id.as_str()
+    });
+    let listed_made = listed(&linked);
+    let stopped = linked
+        .rig
+        .send(Method::POST, &linked.path(&of(STOP_PATH)), None);
+    let removed = linked
+        .rig
+        .send(Method::DELETE, &linked.path(&of(COMPUTER_PATH)), None);
+
+    assert_eq!(made[STATE_FIELD], RUNNING);
+    assert_eq!(listed_made, json!([made]));
+    assert_eq!(stopped.status, StatusCode::OK, "{}", stopped.body);
+    assert_eq!(json_of(&stopped)[STATE_FIELD], STOPPED);
+    assert_eq!(removed.status, StatusCode::NO_CONTENT, "{}", removed.body);
+    assert_eq!(listed(&linked), json!([]));
+}
+
+#[test_case(Via::Session ; "from_a_session")]
+#[test_case(Via::CommandLine ; "from_the_command_line")]
+fn an_agent_on_the_hub_drives_a_linked_machines_computer(via: Via) {
+    let (linked, service) = computing();
+    service.fake_backend().unwrap().on_exec(
+        Command::Shell(COMMAND.to_owned()),
+        CannedExec {
+            stdout: PRINTED.as_bytes().to_vec(),
+            ..CannedExec::default()
+        },
+    );
+
+    let made = agent(
+        &linked,
+        via,
+        AgentRequest::Create {
+            name: NAME.to_owned(),
+            image: IMAGE.to_owned(),
+            cpus: None,
+            memory_mib: None,
+            disk_gib: None,
+            network: None,
+        },
+    )
+    .unwrap();
+    let ran = agent(
+        &linked,
+        via,
+        AgentRequest::Exec {
+            name: NAME.to_owned(),
+            command: COMMAND.to_owned(),
+            cwd: None,
+            env: BTreeMap::new(),
+            timeout_sec: None,
+        },
+    )
+    .unwrap();
+    let shot = agent(
+        &linked,
+        via,
+        AgentRequest::Screenshot {
+            name: NAME.to_owned(),
+            max_dimension: None,
+            fresh: true,
+        },
+    )
+    .unwrap();
+    let removed = agent(
+        &linked,
+        via,
+        AgentRequest::Remove {
+            name: NAME.to_owned(),
+            stop: true,
+        },
+    );
+
+    assert_eq!(made[NAME_FIELD], NAME);
+    let ran: ExecReply = serde_json::from_value(ran).unwrap();
+    assert_eq!(ran.stdout.text, PRINTED);
+    let shot: ScreenshotReply = serde_json::from_value(shot).unwrap();
+    assert!(shot.png.is_some_and(|png| !png.is_empty()));
+    assert!(removed.is_ok(), "{removed:?}");
+    assert_eq!(listed(&linked), json!([]));
+}
+
+#[test]
+fn a_linked_machines_computer_streams_its_terminal_and_desktop_through_the_hub() {
+    let (linked, _service) = computing();
+    created(&linked);
+
+    let opened = linked.rig.send(
+        Method::POST,
+        &linked.path(&of(COMPUTER_TERMINALS_PATH)),
+        None,
+    );
+    assert_eq!(opened.status, StatusCode::CREATED, "{}", opened.body);
+    let terminal = json_of(&opened)[ID_FIELD].to_string();
+    let at = |path: &str| linked.path(&path.replace(TERMINAL_ID_PLACEHOLDER, &terminal));
+    let ticket = linked
+        .rig
+        .send(Method::POST, &at(TERMINAL_TICKET_PATH), None);
+    assert_eq!(ticket.status, StatusCode::OK, "{}", ticket.body);
+    let mut socket = linked.rig.open_socket(
+        &at(TERMINAL_CONNECT_PATH),
+        &format!(
+            "{TERMINAL_PROTOCOL}, {TICKET_PROTOCOL_PREFIX}{}",
+            json_of(&ticket)[TICKET_FIELD].as_str().unwrap()
+        ),
+    );
+    let echoed = linked.rig.hub.block_on(echoes(&mut socket));
+
+    let ticket = linked
+        .rig
+        .send(Method::POST, &linked.path(&of(DESKTOP_TICKET_PATH)), None);
+    assert_eq!(ticket.status, StatusCode::OK, "{}", ticket.body);
+    let mut desktop = linked.rig.open_socket(
+        &linked.path(&of(DESKTOP_CONNECT_PATH)),
+        &format!(
+            "{DESKTOP_PROTOCOL}, {TICKET_PROTOCOL_PREFIX}{}",
+            json_of(&ticket)[TICKET_FIELD].as_str().unwrap()
+        ),
+    );
+    let hello = linked.rig.hub.block_on(async {
+        time::timeout(WAIT, async {
+            loop {
+                match desktop.next().await {
+                    Some(Ok(Message::Text(text))) => {
+                        return serde_json::from_str::<Value>(&text).unwrap();
+                    }
+                    Some(Ok(_)) => {}
+                    None | Some(Err(_)) => panic!("{NEVER_HELLO}"),
+                }
+            }
+        })
+        .await
+        .expect(NEVER_HELLO)
+    });
+
+    assert!(echoed, "{NEVER_ECHOED}");
+    assert_eq!(hello[TYPE_FIELD], HELLO);
+    assert_eq!(hello[PROTOCOL_FIELD], DESKTOP_STREAM_PROTOCOL);
+}
+
+/// A device signed in to the hub drives computers from the page, never as an agent, so the node
+/// refuses its agent's calls, as it refuses a call that came from no hub.
+#[test]
+fn a_node_takes_an_agents_call_only_from_its_hub_for_the_command_line() {
+    let (linked, _service) = computing();
+    let list = call(AgentRequest::List);
+
+    let from_a_device = posted_as(&linked, &linked.rig.token, &list);
+    let mut unsigned = Request::new(Body::from(serde_json::to_vec(&list).unwrap()));
+    *unsigned.method_mut() = Method::POST;
+    *unsigned.uri_mut() = AGENT_PATH.parse().unwrap();
+    unsigned.extensions_mut().insert(Caller {
+        principal: None,
+        same_origin: true,
+    });
+    let from_no_hub = linked.node.runtime.block_on(async {
+        let response = linked.node.node.http(unsigned).await;
+        let status = response.status();
+        (
+            status,
+            to_bytes(response.into_body(), usize::MAX).await.unwrap(),
+        )
+    });
+
+    assert_eq!(
+        from_a_device.status,
+        StatusCode::FORBIDDEN,
+        "{}",
+        from_a_device.body
+    );
+    assert_eq!(
+        from_no_hub.0,
+        StatusCode::UNAUTHORIZED,
+        "{}",
+        String::from_utf8_lossy(&from_no_hub.1)
+    );
+}
+
+#[test_case(Via::Session ; "from_a_session")]
+#[test_case(Via::CommandLine ; "from_the_command_line")]
+fn an_agent_is_told_a_linked_machine_is_offline(via: Via) {
+    let (linked, _service) = computing();
+    linked.open.lose();
+    linked.rig.until_online(&linked.id, false);
+
+    let page = linked
+        .rig
+        .send(Method::GET, &linked.path(COMPUTERS_PATH), None);
+    let refusal = match via {
+        Via::Session => agent(&linked, via, AgentRequest::List).unwrap_err(),
+        Via::CommandLine => {
+            let secret = linked.rig.hub.server.secret().expose();
+            posted_as(&linked, secret, &call(AgentRequest::List)).body
+        }
+    };
+
+    assert_eq!(
+        (page.status, page.body.as_str()),
+        (StatusCode::SERVICE_UNAVAILABLE, NODE_OFFLINE)
+    );
+    match via {
+        Via::Session => assert!(refusal.starts_with(LINKED_UNREACHABLE), "{refusal}"),
+        Via::CommandLine => assert_eq!(refusal, NODE_OFFLINE),
+    }
+}
