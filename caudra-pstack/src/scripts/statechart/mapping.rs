@@ -29,11 +29,11 @@ use super::model::Vars;
 const PRELUDE: &str = include_str!("mapping.js");
 /// The host call through which the run asks for its next request, with its answer to the last.
 const NEXT: &str = "next";
-const POLLS_PER_REQUEST: u64 = 1_000;
-const WALL_TIME_PER_REQUEST: Duration = Duration::from_secs(10);
+pub(super) const POLLS_PER_REQUEST: u64 = 1_000;
+pub(super) const WALL_TIME_PER_REQUEST: Duration = Duration::from_secs(10);
 const MEMORY_BYTES: usize = 1 << 30;
 const BYTES_PER_MIB: usize = 1 << 20;
-const RUN_OPTIONS: RunOptions = RunOptions {
+pub(super) const RUN_OPTIONS: RunOptions = RunOptions {
     seed: 0,
     start_unix_ms: 0,
 };
@@ -59,8 +59,16 @@ const PRIMES_OR_UNCHANGED: &str = r"[\w)\]>}]'|\bUNCHANGED\b";
 const BLOCK_COMMENT: &str = r"\(\*[\s\S]*?\*\)";
 const LINE_COMMENT: &str = r"\\\*.*";
 const TOP_LEVEL: &str = r"\n(\S)";
+const MAPPING_WORDS: ModuleWords = ModuleWords {
+    import: "a mapping cannot import; write what it needs in the mapping itself",
+    default: "export each label by its name, such as `export function state(v, facts)`, not as default",
+    from: "a mapping cannot re-export from another module",
+};
 
-static IMAGE: LazyLock<Result<Image, String>> = LazyLock::new(|| {
+static IMAGE: LazyLock<Result<Image, String>> = LazyLock::new(|| image(PRELUDE));
+
+/// The JavaScript image a module runs on, with `prelude` serving its requests.
+pub(super) fn image(prelude: &str) -> Result<Image, String> {
     let limits = Limits {
         polls: POLLS_PER_REQUEST,
         wall_time: WALL_TIME_PER_REQUEST,
@@ -69,9 +77,9 @@ static IMAGE: LazyLock<Result<Image, String>> = LazyLock::new(|| {
         ..Limits::default()
     };
     smol::block_on(Runtime::shared())
-        .and_then(|runtime| Image::prepare(&runtime, PRELUDE, limits))
+        .and_then(|runtime| Image::prepare(&runtime, prelude, limits))
         .map_err(|error| error.to_string())
-});
+}
 
 #[derive(Debug, Error)]
 pub enum MappingError {
@@ -228,10 +236,12 @@ impl Mapping {
             name: name.to_owned(),
             source: error,
         })?;
-        let body = module_body(source, &tree).map_err(|(line, message)| MappingError::Module {
-            name: name.to_owned(),
-            line,
-            message,
+        let body = module_body(source, &tree, &MAPPING_WORDS).map_err(|(line, message)| {
+            MappingError::Module {
+                name: name.to_owned(),
+                line,
+                message,
+            }
         })?;
         let image = IMAGE.as_ref().map_err(|message| runtime(message.clone()))?;
         image
@@ -412,12 +422,12 @@ impl Mapping {
     }
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(super) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// The run's next `next` call and the answer it carries, or why the run ended instead.
-fn next(progress: Progress) -> Result<(CallId, String), String> {
+pub(super) fn next(progress: Progress) -> Result<(CallId, String), String> {
     match progress.state {
         State::Pending => progress
             .calls
@@ -449,7 +459,7 @@ fn stopped(termination: &Termination) -> String {
 }
 
 /// `message`, with the line and column of the mapping where `stack` says it was thrown.
-fn located(message: &str, stack: &str) -> String {
+pub(super) fn located(message: &str, stack: &str) -> String {
     match script_position(stack) {
         Some((line, column)) => format!("{message} (line {line}, column {column})"),
         None => message.to_owned(),
@@ -457,7 +467,7 @@ fn located(message: &str, stack: &str) -> String {
 }
 
 /// Parses the mapping in the syntax guest, which stops at [`PARSE_DEADLINE`].
-fn parse(source: &str) -> Result<SyntaxTree, SyntaxError> {
+pub(super) fn parse(source: &str) -> Result<SyntaxTree, SyntaxError> {
     let runtime = SyntaxRuntime::shared()?;
     let options = ParseOptions {
         deadline: Some(Instant::now() + PARSE_DEADLINE),
@@ -467,15 +477,28 @@ fn parse(source: &str) -> Result<SyntaxTree, SyntaxError> {
     runtime.parse(Grammar::JavaScript, source.as_bytes(), &options)
 }
 
+/// How a module's refusals word what it cannot do.
+#[derive(Clone, Copy)]
+pub(super) struct ModuleWords {
+    pub(super) import: &'static str,
+    pub(super) default: &'static str,
+    pub(super) from: &'static str,
+}
+
 /// The module as the body the run executes: strict, its `export` keywords blanked so every
 /// line and column stays where it was, and a last line that serves its exports. Imports, default
 /// exports and re-exports are refused with the 1-based line they are on. A module that does not
 /// parse comes back as it is, for the syntax check to say where.
-fn module_body(source: &str, tree: &SyntaxTree) -> Result<String, (usize, &'static str)> {
-    const IMPORT: &str = "a mapping cannot import; write what it needs in the mapping itself";
-    const DEFAULT: &str =
-        "export each label by its name, such as `export function state(v, facts)`, not as default";
-    const FROM: &str = "a mapping cannot re-export from another module";
+pub(super) fn module_body(
+    source: &str,
+    tree: &SyntaxTree,
+    words: &ModuleWords,
+) -> Result<String, (usize, &'static str)> {
+    let ModuleWords {
+        import,
+        default,
+        from,
+    } = *words;
     const PATTERN: &str = "export each name on its own, not through a destructuring pattern";
     let root = tree.root_node();
     if root.has_error() {
@@ -488,17 +511,17 @@ fn module_body(source: &str, tree: &SyntaxTree) -> Result<String, (usize, &'stat
     for statement in root.named_children(&mut cursor) {
         let line = statement.start_position().row + 1;
         match statement.kind() {
-            "import_statement" => return Err((line, IMPORT)),
+            "import_statement" => return Err((line, import)),
             "export_statement" => {}
             _ => continue,
         }
         let mut children = statement.walk();
         let tokens: Vec<Node> = statement.children(&mut children).collect();
         if tokens.iter().any(|token| token.kind() == "default") {
-            return Err((line, DEFAULT));
+            return Err((line, default));
         }
         if statement.child_by_field_name("source").is_some() {
-            return Err((line, FROM));
+            return Err((line, from));
         }
         if let Some(declaration) = statement.child_by_field_name("declaration") {
             blanks.push(tokens[0].byte_range());

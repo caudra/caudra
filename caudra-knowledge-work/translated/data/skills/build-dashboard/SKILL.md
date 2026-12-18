@@ -6,7 +6,7 @@ argument-hint: "<description> [data source]"
 
 # /knowledge-work:data-build-dashboard - Build Interactive Dashboards
 
-> For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which servers are connected as `knowledge-work/caudra/tools.md` describes.
+> For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which tools are available as `knowledge-work/caudra/tools.md` describes.
 
 Build a self-contained interactive HTML dashboard with charts, filters, tables, and professional styling. Opens directly in a browser -- no server or dependencies required.
 
@@ -90,14 +90,14 @@ Generate a single self-contained HTML file using the base template below. The fi
 - Print-friendly styles
 
 **Interactivity (JavaScript):**
-- Chart.js for interactive charts (included via CDN)
+- Inline a trusted local copy of Chart.js for the examples below, including a bundled date adapter for time scales. If unavailable, draw charts with inline SVG or canvas. Do not rely on a CDN.
 - Filter dropdowns that update all charts and tables simultaneously
 - Sortable table columns
 - Hover tooltips on charts
 - Number formatting (commas, currency, percentages)
 
 **Data (embedded JSON):**
-- All data embedded directly in the HTML as JavaScript variables
+- Embed only the data the audience may see, including hidden rows. Serialize JSON and escape `<` as `\u003c` before inserting it in a script. Treat all labels and values as text.
 - No external data fetches required
 - Dashboard works completely offline
 
@@ -119,9 +119,9 @@ Use the filter and interactivity implementation patterns below for dropdown filt
 
 ### 7. Save and Open
 
-1. Save the dashboard as an HTML file with a descriptive name (e.g., `sales_dashboard.html`) with `file_write`, in the folder the user named or the project, and give the user its path. A later run rewrites the same file
-2. Publish it as a page under a matching title, as `knowledge-work/caudra/output.md` says, so the user can open it beside the chat
-3. Confirm it renders correctly: when the page is published, check it with `render.screenshot` and `view_image`
+1. Publish the dashboard with `render.html` in `code` as `knowledge-work/caudra/output.md` describes. Reuse its title for revisions.
+2. For a standalone file, write the same self-contained HTML to the agreed path and give the user its location.
+3. Check the published page with `render.screenshot` and `view_image`. Verify that the charts loaded and the totals match the data.
 4. Provide instructions for updating data or customizing
 
 ---
@@ -137,8 +137,7 @@ Every dashboard follows this structure:
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Dashboard Title</title>
-    <script src="https://cdn.jsdelivr.net/npm/chart.js@4.5.1" integrity="sha384-jb8JQMbMoBUzgWatfe6COACi2ljcDdZQ2OxczGA3bGNeWe+6DChMTBJemed7ZnvJ" crossorigin="anonymous"></script>
-    <script src="https://cdn.jsdelivr.net/npm/chartjs-adapter-date-fns@3.0.0" integrity="sha384-cVMg8E3QFwTvGCDuK+ET4PD341jF3W8nO1auiXfuZNQkzbUUiBGLsIQUE+b1mxws" crossorigin="anonymous"></script>
+    <!-- Insert the inline chart scripts here if using Chart.js. -->
     <style>
         /* Dashboard styles go here */
     </style>
@@ -537,7 +536,7 @@ function renderTable(containerId, data, columns) {
             const arrow = sortCol === col.field
                 ? (sortDir === 'asc' ? ' ▲' : ' ▼')
                 : '';
-            html += `<th onclick="sortTable('${col.field}')" style="cursor:pointer">${col.label}${arrow}</th>`;
+            html += `<th style="cursor:pointer">${escapeText(col.label)}${arrow}</th>`;
         });
         html += '</tr></thead>';
 
@@ -547,13 +546,22 @@ function renderTable(containerId, data, columns) {
             html += '<tr>';
             columns.forEach(col => {
                 const value = col.format ? formatValue(row[col.field], col.format) : row[col.field];
-                html += `<td>${value}</td>`;
+                html += `<td>${escapeText(value)}</td>`;
             });
             html += '</tr>';
         });
         html += '</tbody></table>';
 
         container.innerHTML = html;
+        container.querySelectorAll('th').forEach((header, index) => {
+            header.onclick = () => sortTable(columns[index].field);
+        });
+    }
+
+    function escapeText(value) {
+        const span = document.createElement('span');
+        span.textContent = value;
+        return span.innerHTML;
     }
 
     window.sortTable = function(field) {
@@ -918,7 +926,7 @@ function renderTablePage(data, page, pageSize = 50) {
 
 ## Tips
 
-- Dashboards are fully self-contained HTML files -- share them with anyone by sending the file
+- Anyone with the file can read the embedded data. Check the audience before sharing it.
 - For real-time dashboards, consider connecting to a BI tool instead. These dashboards are point-in-time snapshots
 - Request "dark mode" or "presentation mode" for different styling
 - You can request a specific color scheme to match your brand

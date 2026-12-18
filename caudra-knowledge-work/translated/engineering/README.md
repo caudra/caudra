@@ -19,7 +19,7 @@ Explicit workflows you invoke with a slash command:
 | `/knowledge-work:engineering-incident-response` | Run an incident response workflow — triage, communicate, mitigate, and write postmortem |
 | `/knowledge-work:engineering-deploy-checklist` | Pre-deployment checklist — verify tests, review changes, check dependencies, confirm rollback plan |
 
-All commands work with your input (paste code, describe your system, attach files or give their paths) or with data from MCP servers.
+All commands work with your input (paste code, describe your system, attach files or give their paths) or with data from the checkout and connected tools.
 
 ## Skills
 
@@ -97,11 +97,11 @@ Every command and skill works without any integrations:
 | Incident response | Describe the incident | Monitoring, Incident management, Chat |
 | Deploy checklists | Describe the deploy | CI/CD, Source control |
 
-## MCP Integrations
+## Connected tools
 
-> See [CONNECTORS.md](CONNECTORS.md) for tool categories and `knowledge-work/caudra/tools.md` to check which servers are connected.
+> See [CONNECTORS.md](CONNECTORS.md) for tool categories and `knowledge-work/caudra/tools.md` to check which tools are available.
 
-Connect your tools for a richer experience:
+Use a saved forge or Jira connection for pull requests and tickets, or an MCP server for tools such as monitoring. Specify the repository and project if you work across several.
 
 | Category | Examples | What It Enables |
 |---|---|---|

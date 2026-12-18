@@ -6,7 +6,7 @@ argument-hint: "<frequency> <period>"
 
 # /knowledge-work:finance-financial-statements
 
-> See [CONNECTORS.md](../../CONNECTORS.md) for tool categories and `knowledge-work/caudra/tools.md` to check and use connected servers.
+> See [CONNECTORS.md](../../CONNECTORS.md) for tool categories and `knowledge-work/caudra/tools.md` to check and use connected tools.
 
 **Important**: This command assists with financial statement workflows but does not provide financial advice. All statements should be reviewed by qualified financial professionals before use in reporting or filings.
 
@@ -173,6 +173,8 @@ Provide:
 3. Material variance listing with investigation flags
 4. Suggested follow-up questions for unexplained variances
 5. Offer to drill into any specific variance with `/knowledge-work:finance-variance-analysis`
+
+Use `sheet` in `code` for a workbook so subtotals and variances stay formulas. For a printable financial report, load `typst`. See `knowledge-work/caudra/output.md`.
 
 ## GAAP Presentation Requirements
 

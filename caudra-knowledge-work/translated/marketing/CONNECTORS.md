@@ -1,14 +1,14 @@
-# MCP servers
+# Connected tools
 
 ## How tool references work
 
-These skills name a kind of tool rather than a specific product. For example, the marketing automation platform might be HubSpot, Marketo, or any other marketing platform with an MCP server. See `knowledge-work/caudra/tools.md` to check what's connected or add a server.
+Match the tool to the campaign and account. A platform such as HubSpot may supply analytics and email tools with different permissions. Read access to a campaign does not authorize sending it.
 
-The skills are **tool-agnostic** — they describe workflows in terms of categories (design, SEO, email marketing, etc.) rather than specific products. Any MCP server in that category works.
+See `knowledge-work/caudra/tools.md` to check what is available and how to connect a tool.
 
-## MCP servers for marketing
+## Examples by category
 
-| Category | Example servers | Other options |
+| Category | Example tools | Other options |
 |----------|-----------------|---------------|
 | Chat | Slack | Microsoft Teams |
 | Design | Canva, Figma | Adobe Creative Cloud |

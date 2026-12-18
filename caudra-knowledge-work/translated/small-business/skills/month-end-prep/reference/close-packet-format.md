@@ -120,4 +120,4 @@ Use a clean sans-serif font (Helvetica or equivalent). No logo required. Keep
 margins ≥ 0.75 in on all sides so it prints cleanly. The currency code in the key
 figures is the business's own (`AUD` above is an example).
 
-**Generating the PDF:** Use an available document converter or PDF library as `knowledge-work/caudra/output.md` describes. If PDF generation is unavailable, the user can also print the P&L sheet to PDF.
+Load `typst` for the summary PDF and follow `knowledge-work/caudra/output.md`. The user can also print the PDF from the xlsx P&L sheet.

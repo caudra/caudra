@@ -649,6 +649,8 @@ mod tests {
             },
             Worktree {
                 size: "0",
+                head: "h2",
+                merged: true,
                 ..worktree("/wt/recent")
             },
             Worktree {
@@ -679,9 +681,12 @@ mod tests {
                  12M\t3d\tno\tclean\tdetached\t-\t2026-10-15\treview\t/wt/review\n\
                  1.0M\t3d\tno\twip:1\tno-remote\t-\t-\thold-wip\t/wt/wip\n\
                  900K\t40d\tYES\tscratch:2\tahead2\t#5/merged\t-\tsafe\t/wt/merged\n\
-                 0\t3d\tno\tclean\tdetached\t-\t2026-10-16\tverify-recent-chat\t/wt/recent\n"
+                 0\t3d\tYES\tclean\tdetached\t-\t2026-10-16\tverify-recent-chat\t/wt/recent\n"
             )
         );
+        for command in host.ran() {
+            assert!(!command.starts_with("stat ") && !command.starts_with("date "));
+        }
     }
 
     #[test]

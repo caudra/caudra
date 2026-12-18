@@ -6,7 +6,7 @@ argument-hint: "<process or task name>"
 
 # /knowledge-work:operations-runbook
 
-> See [CONNECTORS.md](../../CONNECTORS.md) for tool categories and `knowledge-work/caudra/tools.md` to check and use connected servers.
+> See [CONNECTORS.md](../../CONNECTORS.md) for tool categories and `knowledge-work/caudra/tools.md` to check and use connected tools.
 
 Create a step-by-step operational runbook for a recurring task or procedure.
 
@@ -70,15 +70,15 @@ Create a step-by-step operational runbook for a recurring task or procedure.
 | [Date] | [Person] | [Any issues or observations] |
 ```
 
-## If MCP Servers Are Connected
+## Using connected tools
 
 In Plan mode, the main agent records intended changes in the session plan and waits for Build mode before writing. A delegated task returns its draft instead.
 
-If the **knowledge base** MCP server is connected:
+If the **knowledge base** is connected:
 - Search for existing runbooks to update rather than create from scratch
 - Publish the completed runbook to your ops wiki
 
-If the **ITSM** MCP server is connected:
+If an **ITSM** tool is connected:
 - Link the runbook to related incident types and change requests
 - Auto-populate escalation contacts from on-call schedules
 

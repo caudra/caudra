@@ -6,7 +6,7 @@ argument-hint: "[sprint name or date range]"
 
 # /knowledge-work:product-management-sprint-planning
 
-> For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which servers are connected as `knowledge-work/caudra/tools.md` describes.
+> For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which tools are available as `knowledge-work/caudra/tools.md` describes.
 
 Plan a sprint by scoping work, estimating capacity, and setting clear goals.
 
@@ -29,7 +29,7 @@ Plan a sprint by scoping work, estimating capacity, and setting clear goals.
 │  ✓ Identify dependencies and risks                              │
 │  ✓ Generate sprint plan document                                │
 ├─────────────────────────────────────────────────────────────────┤
-│  SUPERCHARGED (when their MCP servers are connected)             │
+│  WITH CONNECTED TOOLS                                           │
 │  + Project tracker: Pull backlog, create sprint, assign items   │
 │  + Calendar: Account for PTO and meetings in capacity           │
 │  + Chat: Share sprint plan with the team                        │
@@ -37,6 +37,8 @@ Plan a sprint by scoping work, estimating capacity, and setting clear goals.
 ```
 
 In Plan mode, the main agent records intended changes in the session plan and waits for Build mode before writing. A delegated task returns its draft instead.
+
+Check which tracker, project and sprint the team uses. The repository's personal `board` is not a team backlog. Draft proposed assignments first. Create a sprint, assign tickets or share the plan only as authorized. Use availability totals rather than private calendar details.
 
 ## What I Need From You
 

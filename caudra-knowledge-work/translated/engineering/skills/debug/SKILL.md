@@ -6,7 +6,7 @@ argument-hint: "<error message or problem description>"
 
 # /knowledge-work:engineering-debug
 
-> See [CONNECTORS.md](../../CONNECTORS.md) for tool categories and `knowledge-work/caudra/tools.md` to check and use connected servers.
+> See [CONNECTORS.md](../../CONNECTORS.md) for tool categories and `knowledge-work/caudra/tools.md` to check and use connected tools.
 
 Run a structured debugging session to find and fix issues systematically.
 
@@ -74,21 +74,23 @@ Tell me about the problem. Any of these help:
 - [Guard to put in place]
 ```
 
-## If MCP Servers Are Connected
+## Using connected tools
+
+For a web reproduction, use `browser` in `code` when available to inspect console errors and network failures. Omit cookies, tokens and personal data from the report. If the user wants a reproduction in a Caudra computer, load `caudra-computers` before using it.
 
 In Plan mode, the main agent records intended changes in the session plan and waits for Build mode before writing. A delegated task returns its draft instead.
 
-If the **monitoring** MCP server is connected:
+If **monitoring** is connected:
 - Pull logs, error rates, and metrics around the time of the issue
 - Show recent deploys and config changes that may correlate
 
-If the **source control** MCP server is connected:
+If **source control** is connected:
 - Identify recent commits and PRs that touched affected code paths
 - Check if the issue correlates with a specific change
 
-If the **project tracker** MCP server is connected:
+If the **project tracker** is connected:
 - Search for related bug reports or known issues
-- Create a ticket for the fix once identified
+- Create a ticket for the fix once identified if requested. Confirm the project if ambiguous.
 
 ## Tips
 

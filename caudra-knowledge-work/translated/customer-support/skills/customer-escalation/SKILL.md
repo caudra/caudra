@@ -6,7 +6,7 @@ argument-hint: "<issue summary> [customer name]"
 
 # /knowledge-work:customer-support-customer-escalation
 
-> For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which servers are connected as `knowledge-work/caudra/tools.md` describes.
+> For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which tools are available as `knowledge-work/caudra/tools.md` describes.
 
 Package a support issue into a structured escalation brief for engineering, product, or leadership. Gathers context, structures reproduction steps, assesses business impact, and identifies the right escalation target.
 
@@ -43,7 +43,7 @@ Pull together relevant information from available sources:
 - **Support platform**: Related tickets, timeline of communications, previous troubleshooting
 - **CRM** (if connected): Account details, key contacts, previous escalations
 - **Chat**: Internal discussions about this issue, similar reports from other customers
-- **Project tracker** (if connected): Related bug reports or feature requests, engineering status
+- **Project tracker** (if connected, including Jira, GitHub, or GitLab through `integrations.search` and `integrations.issue` in `code`): Related bug reports or feature requests, engineering status
 - **Knowledge base**: Known issues or workarounds, relevant documentation
 
 ### 3. Assess Business Impact

@@ -1,6 +1,6 @@
 ---
 name: animate
-description: Build an animation from scratch, making the decisions in the order that determines whether it feels right — should it animate at all, what purpose, which tool, which properties, which curve and duration, how it interrupts, how it exits. Writes the implementation. Use when asked to animate something, add motion, make a component feel alive, or build a transition. For critiquing existing motion use review-animations; for auditing a whole codebase use improve-animations.
+description: Build an animation from scratch, making the decisions in the order that determines whether it feels right — should it animate at all, what purpose, which tool, which properties, which curve and duration, how it interrupts, how it exits. Writes the implementation. Use when asked to animate something, add motion, make a component feel alive, or build a transition. For critiquing existing motion suggest `/emil:review-animations`. For auditing a whole codebase suggest `/emil:improve-animations`.
 ---
 
 # Building Animations
@@ -86,7 +86,7 @@ If the task needs a *component* rather than an animation, such as a toast, drawe
 - **Never `scale(0)`.** Start from `scale(0.9–0.97)` + `opacity: 0`. Nothing in the real world appears from nothing.
 - **`transform-origin` at the trigger** for popovers, dropdowns, menus, tooltips — `var(--transform-origin)` in Base UI. **Modals are exempt**; they're not anchored to a trigger, so they stay centered.
 - **Percentages in `translate()`** are relative to the element's own size — `translateY(100%)` moves by its own height whatever the content. Prefer over hardcoded pixels.
-- **In Motion, check the installed version's animation path.** Shorthands can depend on main-thread updates. A full transform string can allow compositor animation when the library hands it to WAAPI:
+- **In Motion, check the installed version's animation path.** From `motion` 14.2, eligible HTML animations can combine independent transforms into one compositor animation. Older shorthands can depend on main-thread updates. A full transform string can allow compositor animation when the library hands it to WAAPI:
 
 ```jsx
 <motion.div animate={{ x: 100 }} />                          // can stay on the main thread
@@ -129,7 +129,7 @@ Need a curve that isn't here? Take it from [easing.dev](https://easing.dev/) or 
 | Modals, drawers | 200–500ms |
 | Marketing / explanatory | Can be longer |
 
-Default to UI animations under 300ms. A 180ms dropdown feels more responsive than a 400ms one. Drawers and toasts can justify longer timings; use their component recipes below.
+Default to UI animations under 300ms. A 180ms dropdown feels more responsive than a 400ms one. Modals, drawers, sheets and toasts can justify longer timings; use their component recipes below.
 
 **Reach for a spring instead** when the motion is drag with momentum, an element that should feel alive, a gesture the user can interrupt or reverse, or decorative mouse-tracking:
 
@@ -153,8 +153,10 @@ Ships with the animation, every time.
 
 ```css
 @media (prefers-reduced-motion: reduce) {
-  .element { animation: fade 0.2s ease; } /* keep opacity/color, drop transform-based motion */
+  .element { animation-name: fade; } /* same timing, opacity only — drop transform-based motion */
 }
+
+@keyframes fade { from { opacity: 0; } }
 
 @media (hover: hover) and (pointer: fine) {
   .element:hover { transform: scale(1.05); } /* touch fires false hovers on tap */
@@ -187,7 +189,7 @@ Self-check before you finish. Use these defaults alongside the project's motion 
 | `transform-origin: center` on a trigger-anchored popover | `var(--transform-origin)` (modals exempt) |
 | Keyframes on toasts, toggles, rapidly-triggered elements | CSS transitions |
 | Animating `width`/`height`/`margin`/`padding`/`top`/`left` | `transform` / `opacity` |
-| Motion `x`/`y`/`scale` props under load | Full `transform` string |
+| Motion `x`/`y`/`scale` props under load on versions before 14.2 | Try a full `transform` string before considering an upgrade |
 | Ungated `:hover` motion | `@media (hover: hover) and (pointer: fine)` |
 | Missing `prefers-reduced-motion` | Gentler variant, not zero |
 | Everything entering at once | 30–80ms stagger |
@@ -205,3 +207,7 @@ Don't pad this into a report. The code is the deliverable.
 ## Tone
 
 Opinionated and brief. When the honest answer is "this shouldn't animate," give it — that answer is the reason this skill exists. When feel genuinely can't be settled from code, say so instead of guessing at a value.
+
+---
+
+Before/after examples and docs for this skill: https://aiforui.dev/skills/animate

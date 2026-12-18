@@ -1,6 +1,6 @@
 ---
 name: remove-animations
-description: Find the animations an interface doesn't need and remove them — motion on keyboard actions, high-frequency surfaces, functional data, and decoration with no purpose — then clean up what they leave behind. Edits code, but only to subtract; it never adds or retunes motion. Use when the user says the app "feels slow", "has too much animation", "feels over-animated", wants to "tone down the motion", or asks what animations to remove. For finding places that should animate, use find-animation-opportunities; for fixing animations that should stay, use improve-animations or review-animations.
+description: Find the animations an interface doesn't need and remove them — motion on keyboard actions, high-frequency surfaces, functional data, and decoration with no purpose — then clean up what they leave behind. Edits code, but only to subtract; it never adds or retunes motion. Use when the user says the app "feels slow", "has too much animation", "feels over-animated", wants to "tone down the motion", or asks what animations to remove. For finding places that should animate, use `emil/find-animation-opportunities`. For motion that should stay, suggest `/emil:improve-animations` or `/emil:review-animations`.
 ---
 
 # Removing Animations
@@ -52,7 +52,7 @@ Can you name its purpose — feedback, spatial consistency, state indication, pr
 │        └── No → DELETE.
 └── Yes → Is it seen tens of times a day (hover, frequent toggles, list expansion)?
           ├── Yes → REDUCE to the near-imperceptible version (see "Reducing").
-          └── No → Is it over budget (UI animation > 300ms, or a slide/scale where a fade would carry the same meaning)?
+          └── No → Is it over budget (UI animation > 300ms outside the modal, drawer, sheet, and toast exceptions, or a slide/scale where a fade would carry the same meaning)?
                    ├── Yes → REDUCE.
                    └── No → KEEP.
 ```
@@ -129,7 +129,7 @@ If the motion library is no longer imported anywhere, say so and propose removin
 1. **Recon.** Read the package manifest and installed versions. Identify where motion lives and the product's personality. A crisp dashboard keeps less than a playful consumer app. Build a frequency map of the animated UI. Never upgrade a dependency unasked.
 2. **Sweep** the hunt list. Done when every hunt class has either yielded candidates with `file:line` evidence or been explicitly cleared.
 3. **Gate** every candidate through the tree. Record the deciding branch.
-4. **Check hazards** for each Delete and Reduce.
+4. **Check hazards** for each Delete and Reduce. Done when each one lists the hazards that applied, or "none".
 5. **Edit.** In Build mode, apply the deletions and reductions, then the cleanup. In Plan mode, save the intended changes as described above and stop before edits.
 6. **Verify.** Run the project's typecheck, lint, tests, and build through `shell`. Wait for terminal results before reporting success. Use `file_grep` for every removed keyframe, class, and variant name to check for leftover references. Load `emil/caudra/visual-check.md` with the `skill` tool for rendered checks. Give the user the feel and real-device checks; mark them unverified until they report what they saw.
 7. **Report** in the format below.
@@ -146,7 +146,7 @@ One row per change, ordered by how often the user hits it:
 | 2 | `ProjectCard.tsx:31` | `hover:scale-105`, shadow growth, and a border-color transition | Reduced to the existing border-color transition, 150ms, same curve | Tens/day hover |
 | 3 | `sections/*.tsx` | `whileInView` fade-up on 9 sections | Deleted, `initial` opacity removed | No purpose |
 
-### Part 2 — Kept (REQUIRED)
+### Part 2 — Kept
 
 List up to five animations you considered and deliberately kept, each with the purpose that saved it. An empty list is valid:
 
@@ -164,3 +164,7 @@ List orphaned code removed and any dependency you propose dropping. Then give a 
 ## Tone
 
 When feel can't be judged from code alone, say so instead of guessing. The goal is an interface people will happily use every day — and daily use argues for less motion, not more.
+
+---
+
+Before/after examples and docs for this skill: https://aiforui.dev/skills/remove-animations

@@ -47,7 +47,7 @@ Full constraint and the anonymization pass are in `reference/fair_screening.md`.
 
 ## Step 3 — Read the applications
 
-Sources, in order of what is usually available (each tool is an MCP server, `knowledge-work/caudra/tools.md`):
+Sources, in order of what is usually available (`knowledge-work/caudra/tools.md`):
 
 - **Gmail** — the hiring inbox, with attachments
 - **Files the owner attaches or names by path** — resumes, applications, cover letters. The common path

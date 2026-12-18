@@ -14,7 +14,7 @@ Every candidate gets the same prompt, so the prompt is the contract.
 
 1. State the artifact each candidate is producing.
 2. Derive the rubric, 3-6 concrete gradeable criteria for what success looks like on *this* task. It is the picker's tool in Phase D. Candidates only see the task.
-3. Pick the runners. Use the Panel rows of the **Model roles** table below, one runner per seat. Change them in `/settings` → pstack. An `inherit` seat in the Panel rows or the Cross-judge pool row means omit `model` and `thinking` for it, so that seat runs on the model Caudra gives a task with no `model`: the profile's `subagent_model`, else the user's Subagent model. If `task` rejects a value, run that seat as `inherit` and say so. If `task` has no `model` or `thinking` argument, omit both for every seat and say so. Spawn more runners when the arena covers multiple design directions. Use the same model N times when the work is generation-bound rather than judgment-sensitive. Pick each subagent's reasoning level for the job, per the Subagents section of the **poteto-mode** skill.
+3. Pick the runners. Use the Panel rows of the **Model roles** table below, one runner per seat. Change them in `/settings` → pstack. An `inherit` seat in the Panel rows or the Cross-judge pool row means omit `model` and `thinking` for it, so that seat runs on the model Caudra gives a task with no `model`: the profile's `subagent_model`, else the user's Subagent model. If `task` rejects a value, run that seat as `inherit` and say so. If `task` has no `model` or `thinking` argument, omit both for every seat and say so. Keep at least two runners. Spawn more for multiple design directions, and repeat one model when the work is generation-bound, not judgment-sensitive. Pick each subagent's reasoning level per the Subagents section of the **poteto-mode** skill.
 4. Give each candidate its own output location (a git worktree where possible, otherwise `<scratch>/arena-<slug>/candidate-<n>/`, where `<scratch>` is the scratch directory: the `Scratch directory` path in the Environment block, `$TMPDIR` in shell commands), per the **separate-before-serializing-shared-state** principle skill.
 
 ## Phase B: Fan out
@@ -25,11 +25,11 @@ If a candidate produces no output, proceed with N-1 and note the dropout.
 
 ## Phase C: Cross-judge
 
-After all Phase B candidates complete, choose one model from the Cross-judge pool row of the **Model roles** table. Pick one on a provider other than the parent's when possible. Spawn one judge `task` with `mode: "plan"` on that model. It sees the rubric and the candidates by path label, scores each criterion, and recommends a base with rationale. It runs in parallel with your reading in Phase D. Don't spawn it while candidates are still writing.
+After all Phase B candidates complete, spawn one judge `task` with `mode: "plan"` from the Cross-judge pool row of the **Model roles** table. The judge never runs on the parent's provider, so use the first entry on another provider. An `inherit` entry is the parent's model. If you do not know the parent's model, use the first entry that names a model and say that the provider check did not run. If `task` rejects a value, use the next entry on another provider, or skip the judge, and say so. While you read in Phase D, the judge scores each candidate, by path label, on each rubric criterion and recommends a base.
 
 ## Phase D: Pick a base
 
-Read every candidate end to end before picking. Score each against the rubric criterion by criterion, not on holistic feel, and compare with the cross-judge. Agreement on the base confirms the pick. Disagreement means one of you is biased or the rubric was ambiguous. Read both rationales before deciding.
+Read every candidate end to end before picking. Score each against the rubric criterion by criterion, not on holistic feel, and compare with the cross-judge when Phase C ran one. Agreement on the base confirms the pick. Disagreement means one of you is biased or the rubric was ambiguous. Read both rationales before deciding.
 
 Pick the base a future maintainer can extend most easily without breaking invariants. When two feel tied, prefer the cleaner boundary or smaller API, per the Laziness Protocol.
 
@@ -45,4 +45,4 @@ Verify the synthesized artifact like any other output, per the **prove-it-works*
 
 ## Outputs
 
-One synthesized artifact, with a short synthesis note alongside naming the base and why, the cross-judge's verdict, each graft with its source candidate, what was rejected and why, any convergence or dropouts, and the verification result.
+One synthesized artifact, with a short synthesis note alongside naming the base and why, the cross-judge's verdict or that Phase C skipped the judge, each graft with its source candidate, what was rejected and why, any convergence or dropouts, and the verification result.

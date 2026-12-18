@@ -1,14 +1,14 @@
-# MCP servers
+# Connected tools
 
 ## How tool references work
 
-These skills name a kind of tool rather than a specific product. For example, the design tool might be Figma, Sketch, or any other design tool with an MCP server. See `knowledge-work/caudra/tools.md` to check what's connected or add a server.
+Use a connected design tool for layers and tokens, or the `browser` module in `code` for a running interface. For a handoff, match the ticket to the right tracker and project. A Jira issue may be available through `integrations` without an MCP server.
 
-The skills are **tool-agnostic**. They describe workflows in terms of categories (design tool, project tracker, user feedback, etc.) rather than specific products. Any MCP server in that category works.
+See `knowledge-work/caudra/tools.md` to check what is available and how to connect a tool.
 
-## MCP servers for design
+## Examples by category
 
-| Category | Example servers | Other options |
+| Category | Example tools | Other options |
 |----------|-----------------|---------------|
 | Chat | Slack | Microsoft Teams |
 | Design tool | Figma | Sketch, Adobe XD, Framer |

@@ -8,7 +8,7 @@ with nothing connected at all.
 | A CRM (HubSpot, Monday.com, Salesforce, Zoho CRM), a payments server (PayPal, Square, Stripe), **or** a storefront (Shopify, Square) | Required — one of any of the three categories | Tickets and feedback; disputes and refunds; or order history (who bought what and when) plus fulfillment and refund patterns |
 | Support desk (Zoho Desk) | Optional | Tickets by customer, priority, and status — complaints in the customer's own words |
 | Gmail | Optional | Complaint and praise language in threads |
-| Web research (`websearch`, `webfetch`) | Always available | Publicly visible reviews on Google, Yelp, Facebook |
+| Web research (`websearch`, `webfetch`, or the `browser` module of `code` for pages that load reviews with scripts) | Always available | Publicly visible reviews on Google, Yelp, Facebook |
 | Pasted or exported reviews | Always available | The best source there is, with dates and ratings |
 
 ---

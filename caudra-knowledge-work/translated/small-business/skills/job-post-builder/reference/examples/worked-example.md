@@ -98,7 +98,7 @@ Based on `../offer-letter-template.md`. Pre-filled where data is available:
 
 1. The agent opens `https://app.docusign.com` with `browser.open` and confirms login state.
 2. Clicks "Start → Send an Envelope".
-3. Hands the tab to the user to pick `Senior-PM-Offer-Letter.docx` for upload.
+3. Uploads `Senior-PM-Offer-Letter.docx` with `browser.upload`.
 4. Asks: "What's the candidate's full name and email address?"
 5. Adds candidate as Signer; adds user as CC if requested.
 6. Sets subject: `Offer of Employment — Senior Product Manager at [Company Name]`.

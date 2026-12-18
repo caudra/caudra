@@ -6,7 +6,7 @@ argument-hint: "<research data, transcripts, or survey results>"
 
 # /knowledge-work:design-research-synthesis
 
-> For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which servers are connected as `knowledge-work/caudra/tools.md` describes.
+> For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which tools are available as `knowledge-work/caudra/tools.md` describes.
 
 Synthesize user research data into actionable insights. Load `knowledge-work/design/user-research` with the `skill` tool for research methods, interview guides, and analysis frameworks.
 
@@ -19,13 +19,17 @@ Synthesize user research data into actionable insights. Load `knowledge-work/des
 ## What I Accept
 
 - Interview transcripts or notes
-- Survey results (CSV, pasted data)
+- Survey results (CSV, Excel, pasted data)
 - Usability test recordings or notes
 - Support tickets or feedback
 - NPS/CSAT responses
 - App store reviews
 
+For project files, use `docs.read` in `code` for interview notes in Word and `sheet` for `.xlsx` survey data. Cite findings by participant code and source location. Keep identifying details out of shared summaries.
+
 ## Output
+
+Use the requested format or the Markdown summary below. Use `drawing` in `code` for an editable journey map or storyboard. Load `slide-decks` for a research presentation or `typst` for a printable report. See `knowledge-work/caudra/output.md`.
 
 ```markdown
 ## Research Synthesis: [Study Name]
@@ -71,17 +75,17 @@ Synthesize user research data into actionable insights. Load `knowledge-work/des
 [How the research was conducted, any limitations or biases to note]
 ```
 
-## If MCP Servers Are Connected
+## Using connected tools
 
-If a **user feedback** server is connected:
+If a **user feedback tool** is connected:
 - Pull support tickets, feature requests, and NPS responses to supplement research data
 - Cross-reference themes with real user complaints and requests
 
-If a **product analytics** server is connected:
+If a **product analytics tool** is connected:
 - Validate qualitative findings with usage data and behavioral metrics
 - Quantify the impact of identified pain points
 
-If a **knowledge base** server is connected:
+If a **knowledge base** is connected:
 - Search for prior research studies and findings to compare against
 - Publish the synthesis to your research repository
 

@@ -1,5 +1,5 @@
 //! `pstack` as a host module: the Rust ports of the scripts pstack's skills run, each called with
-//! the command line upstream takes. It joins a run only while the bundled pstack is on, and stays
+//! a command line as strings. It joins a run only while the bundled pstack is on, and stays
 //! out of the `code` tool's description, so a session without pstack never reads about it.
 //!
 //! Every call asks as the `code` tool, naming the script, its arguments, and the files they name.
@@ -66,14 +66,14 @@ const GH_SIGNED_OUT_HINT: &str = "Caudra: `gh` could not authenticate. Commands 
 const ARGV: &[Param] = &[Param::rest(
     ARGV_FIELD,
     Type::Str,
-    "The arguments upstream's command line takes.",
+    "Command-line arguments as strings.",
 )];
 pub static DOC: ModuleDoc = ModuleDoc {
     cues: &[],
     namespace: NAME,
     summary: "`pstack`: pstack's skill scripts, ported to Rust; work logs, plan checks, worktree audits, pull request watches, orchestration, statecharts",
-    page: "pstack: the scripts pstack's skills run, ported to Rust. Each call takes the arguments upstream's command line takes, as strings, and returns `{\"code\", \"stdout\", \"stderr\"}`: a nonzero `code` is the script's own verdict, not an error. `log`, the `orch` commands that change the store, and `statechart`'s `from-spec` and `from-chart` write files, so plan mode refuses them; `orch`'s help and read-only commands, and `statechart`'s `compare` and help, run there. Commands a script runs get the environment shell commands get.\n\
-Example: `r = await pstack.check_plan(\"plans/feature.md\")`, then `r[\"code\"] == 0`.",
+    page: "pstack: Caudra's built-in pstack commands. Each call takes command-line arguments as strings and returns `{\"code\", \"stdout\", \"stderr\"}`. Inspect `code` for the verdict. Plan mode refuses `log`, `orch` writes and chart generation. It allows read-only `orch` commands, `statechart` comparison and help. Commands a script runs get the environment shell commands get.\n\
+Example: `const r = await pstack.check_plan(\"plans/feature.md\")`, then `r[\"code\"] == 0`.",
     members: &[
         MemberDoc {
             name: "log",
@@ -89,7 +89,7 @@ Example: `r = await pstack.check_plan(\"plans/feature.md\")`, then `r[\"code\"] 
             returns: Type::Dict,
             replay_safe: true,
             read_first: false,
-            page: "`poteto-mode/scripts/check-plan.mjs`: `pstack.check_plan(plan_md)` checks a plan file's structure and verification boxes. `pstack.check_plan(\"--plan\")` checks the session plan, the one the `plan` tool writes.",
+            page: "Legacy plan check: `pstack.check_plan(plan_md)` checks a plan file's structure and verification boxes. `pstack.check_plan(\"--plan\")` checks the session plan, the one the `plan` tool writes.",
         },
         MemberDoc {
             name: "worktree_audit",
@@ -113,7 +113,7 @@ Example: `r = await pstack.check_plan(\"plans/feature.md\")`, then `r[\"code\"] 
             returns: Type::Dict,
             replay_safe: false,
             read_first: false,
-            page: "`poteto-mode/scripts/orch/orch.ts`: the orchestrate store, `pstack.orch(\"--store\", dir, \"unit\", \"add\", ...)`. `pstack.orch(\"--help\")` lists every command.",
+            page: "For existing orchestration stores, `pstack.orch(\"--store\", dir, \"unit\", \"add\", ...)`. `pstack.orch(\"--help\")` lists every command.",
         },
         MemberDoc {
             name: "statechart",
@@ -121,7 +121,7 @@ Example: `r = await pstack.check_plan(\"plans/feature.md\")`, then `r[\"code\"] 
             returns: Type::Dict,
             replay_safe: false,
             read_first: false,
-            page: "`statechart/scripts/statechart.mjs`: `pstack.statechart(\"from-spec\", \"Pay.tla\")` checks a TLA+ spec with tla-checker and writes Mermaid charts of what the user sees, labelled by the JavaScript mapping `Pay.map.mjs`, into `Pay-statechart/`; `from-chart` writes a spec from an agreed chart, and `compare` compares two charts. `pstack.statechart(\"--help\")` lists every flag.",
+            page: "`pstack.statechart(\"Pay.tla\")` checks a TLA+ spec with tla-checker and writes `chart.mmd` and `report.md` in `Pay-chart/`. Pass `--config`, `--view` or `--out` followed by a path. `from-spec` keeps the older `Pay.map.mjs` workflow, `from-chart` writes a spec from an agreed chart and `compare` compares charts. `pstack.statechart(\"--help\")` lists the options.",
         },
     ],
 };
@@ -873,9 +873,12 @@ mod tests {
     #[test]
     fn a_statechart_run_is_refused_in_plan_mode() {
         let (dir, gateway) = statechart_project(true);
-        let error = invoke(&gateway, "statechart", &[FROM_CHART, CHART]).unwrap_err();
-        assert_eq!(error.kind, ScriptErrorKind::Permission);
+        for args in [[FROM_CHART, CHART].as_slice(), &["Pay.tla"]] {
+            let error = invoke(&gateway, "statechart", args).unwrap_err();
+            assert_eq!(error.kind, ScriptErrorKind::Permission);
+        }
         assert!(!dir.path().join(SYNC_OUT).exists());
+        assert!(!dir.path().join("Pay-chart").exists());
     }
 
     #[test]

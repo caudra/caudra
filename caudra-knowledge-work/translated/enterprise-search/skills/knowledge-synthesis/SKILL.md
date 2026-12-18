@@ -48,6 +48,7 @@ The same information often appears in multiple places. Identify and merge duplic
 **How to merge:**
 - Combine into a single narrative item
 - Cite all sources where it appeared
+- For a `.cgraph` the user identifies, use `graph.find` and `graph.evidence` in `code` to trace claims to their sources. Cite the underlying evidence. A graph entry and the document it quotes count as one source, not two.
 - Use the most complete version as the primary text
 - Add unique details from each source
 

@@ -41,6 +41,8 @@ Six options, asked as multiple choice:
 
 ## The default
 
+The owner's request for this run takes precedence over a saved preference. Load `typst` for a printable proposal or letter and `slide-decks` for a presentation. See `knowledge-work/caudra/output.md` for source files and PDF delivery.
+
 **No stored preference, or "whichever fits the moment" → HTML page.**
 Every skill this file governs defaults to rendering the document as a house-
 style page and nothing else, unless the owner's stored preference says
@@ -65,9 +67,7 @@ courtesy copy; a genuine external requirement is never optional.**
 
 ## Skills this governs today
 
-- `knowledge-work/small-business/proposal-builder` — Step 5. DOCX and PDF are produced only when the
-  preference calls for them; the HTML page is the default and always
-  offered regardless.
+- In Step 5 of `knowledge-work/small-business/proposal-builder`, the preference controls the review copy. Keep the editable DOCX and customer PDF for delivery.
 - `knowledge-work/small-business/job-post-builder` — the job post and interview guide follow the
   preference (both are typically pasted or read, not filed); the offer
   letter stays a real file by default because Phase 6 routes it to

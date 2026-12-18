@@ -175,9 +175,8 @@ pub fn index() -> String {
          `{NAME}?<words>` searches every page. Load a skill when its trigger fits the task, or \
          when the user sends `/{NAME}:<area>-<skill>`.\n\n\
          ## How the skills work in Caudra\n\n\
-         - `{NAME}/{TOOLS}`: the user's tools are MCP servers reached from the `code` tool, \
-         and what to do when one is missing or a call is refused.\n\
-         - `{NAME}/{OUTPUT}`: pages, workbooks, and documents a skill hands back.\n\
+         - `{NAME}/{TOOLS}`: find integrations, apps, MCP servers and files. Handle missing access and refusals.\n\
+         - `{NAME}/{OUTPUT}`: pages, workbooks, slides and sourced reports.\n\
          - `{NAME}/{SCHEDULES}`: running a skill on a schedule.\n\
          - `{NAME}/{SCRIPTS}`: running a skill's bundled scripts.\n\n\
          ## Areas\n\n{areas}",
@@ -263,6 +262,7 @@ mod tests {
         r"(^|[^\w/-])[Cc]onnectors?($|[^\w.-])",
         PLUGIN_TERM,
         r"\bSlides\b|\bas a Page\b|\bPages\b",
+        r"slides as one page with a section per slide|each of those tools is an MCP server",
         r"prompt button",
     ];
     /// Pages that name a term on purpose: Chart.js's `plugins` option in the dashboard examples.
@@ -270,6 +270,25 @@ mod tests {
 
     fn unread(page: &str) -> bool {
         page == LICENSE || page.ends_with(LICENSE) || page.ends_with(".txt")
+    }
+
+    #[test]
+    fn shared_guides_distinguish_readers_from_writers_and_connections_from_grants() {
+        let output = load(OUTPUT).unwrap();
+        for capability in [
+            "docs.read",
+            "slide-decks",
+            ".excalidraw",
+            "typst.preview",
+            "typst.compile",
+            "graph.evidence",
+        ] {
+            assert!(output.contains(capability), "{OUTPUT}: {capability}");
+        }
+        let tools = load(TOOLS).unwrap();
+        for capability in ["integrations.list", "apps.list", "mcp.search", "refused"] {
+            assert!(tools.contains(capability), "{TOOLS}: {capability}");
+        }
     }
 
     #[test]

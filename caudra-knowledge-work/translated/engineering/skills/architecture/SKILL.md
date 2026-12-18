@@ -6,7 +6,7 @@ argument-hint: "<decision or system to design>"
 
 # /knowledge-work:engineering-architecture
 
-> See [CONNECTORS.md](../../CONNECTORS.md) for tool categories and `knowledge-work/caudra/tools.md` to check and use connected servers.
+> See [CONNECTORS.md](../../CONNECTORS.md) for tool categories and `knowledge-work/caudra/tools.md` to check and use connected tools.
 
 Create an Architecture Decision Record (ADR) or evaluate a system design.
 
@@ -25,6 +25,8 @@ Create an Architecture Decision Record (ADR) or evaluate a system design.
 Load `knowledge-work/engineering/system-design` with the `skill` tool for detailed frameworks on requirements gathering, scalability analysis, and trade-off evaluation.
 
 ## Output — ADR Format
+
+Follow the requested format. By default, write the ADR in Markdown with Mermaid for simple diagrams. Use `drawing` in `code` for an editable Excalidraw architecture diagram. For a printable ADR or RFC, load `typst`. See `knowledge-work/caudra/output.md`.
 
 ```markdown
 # ADR-[number]: [Title]
@@ -68,17 +70,17 @@ Load `knowledge-work/engineering/system-design` with the `skill` tool for detail
 2. [ ] [Follow-up]
 ```
 
-## If MCP Servers Are Connected
+## Using connected tools
 
 In Plan mode, the main agent records intended changes in the session plan and waits for Build mode before writing. A delegated task returns its draft instead.
 
-If the **knowledge base** MCP server is connected:
+If the **knowledge base** is connected:
 - Search for prior ADRs and design docs
 - Find relevant technical context
 
-If the **project tracker** MCP server is connected:
+If the **project tracker** is connected:
 - Link to related epics and tickets
-- Create implementation tasks
+- Create implementation tasks only on request, in the agreed project. Use `board` in `code` for personal cards if that is the requested destination.
 
 ## Tips
 

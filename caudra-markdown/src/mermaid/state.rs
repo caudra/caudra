@@ -381,10 +381,22 @@ impl Chart {
                     return None;
                 }
                 // The anchor box already names the composite.
-                let title = match anchor_regions.contains(&region) {
+                let owner = &self.states[self.owners[region]];
+                let mut title = match anchor_regions.contains(&region) {
                     true => String::new(),
-                    false => self.states[self.owners[region]].title(),
+                    false => owner.title(),
                 };
+                if let Some(parent) = owner.region
+                    && !populated[parent]
+                    && !anchored[self.owners[parent]]
+                {
+                    let outer = self.states[self.owners[parent]].title();
+                    title = if title.is_empty() {
+                        outer
+                    } else {
+                        format!("{outer}: {title}")
+                    };
+                }
                 Some(Subgraph { title, nodes })
             })
             .collect();

@@ -6,7 +6,7 @@ argument-hint: "<time period or campaign>"
 
 # Performance Report
 
-> For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which servers are connected as `knowledge-work/caudra/tools.md` describes.
+> For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which tools are available as `knowledge-work/caudra/tools.md` describes.
 
 Generate a marketing performance report with key metrics, trend analysis, insights, and optimization recommendations.
 
@@ -26,9 +26,8 @@ User runs `/knowledge-work:marketing-performance-report` or asks for a marketing
 2. **Time period** — the reporting window (last week, last month, last quarter, custom date range)
 
 3. **Data source**:
-   - If a marketing analytics MCP server is connected, discover what accounts and platforms are available, then pull performance data automatically
-   - If a product analytics MCP server is connected: pull performance data automatically
-   - If not connected: ask the user to provide metrics. Prompt with: "Please paste or share your performance data. I can work with spreadsheets, CSV data, dashboard screenshots described in text, or just the key numbers."
+   - For connected marketing or product analytics, identify the account, campaign and reporting period before pulling data. Ask if several match. Check for overlap before combining platforms.
+   - Otherwise use supplied metrics, CSV data, spreadsheets or dashboard screenshots. Read project `.xlsx` files with `sheet` in `code` and screenshots with `view_image`. Ask for missing metrics.
 
 4. **Comparison period** (optional) — prior period or year-over-year for trend context
 
@@ -378,10 +377,11 @@ Attribution determines which marketing touchpoints get credit for a conversion. 
 
 ## Output Formatting
 
-- Use tables for data presentation
+- Use `render.chart` for trends and `render.table` for sortable channel comparisons. For a workbook, use `sheet` and keep calculated metrics as formulas. See `knowledge-work/caudra/output.md`.
 - Bold key numbers and trends
 - Keep the executive summary concise (suitable for forwarding to leadership)
 - Include a "detailed appendix" section for granular data if the user provided a lot of metrics
+- Honor the requested format. Load `typst` for a print-ready report or `slide-decks` for a presentation.
 
 ## After the Report
 

@@ -12,12 +12,12 @@ use std::sync::Arc;
 
 use serde_json::{Map, Value as Json};
 use thiserror::Error;
-use tla_checker::ast::{State, Value};
+use tla_checker::ast::{SafetyProperty, State, Value};
 use tla_checker::checker::{
-    CheckResult, CheckerConfig, ExploredGraph, LivenessError, PrepareSpecError, check,
-    eval_error_to_diagnostic,
+    CheckResult, CheckerConfig, Counterexample, ExploredGraph, LivenessError, PrepareSpecError,
+    check, eval_error_to_diagnostic,
 };
-use tla_checker::config::parse_cfg;
+use tla_checker::config::{TlcConfig, parse_cfg};
 use tla_checker::diagnostic::Diagnostic;
 use tla_checker::load::{PrepareError, Prepared, prepare_from_path};
 use tla_checker::source::Source;
@@ -196,6 +196,329 @@ pub fn property_counterexample(spec: &Path, cfg: &Path) -> Result<Option<Behavio
             Err(ModelError::Spec(prepare_error(error, &prepared.source)))
         }
         other => Err(ModelError::Unexpected(format!("{other:?}"))),
+    }
+}
+
+/// One exploration as the `statechart SPEC.tla` command reads it: the whole graph, the config as
+/// written, and the first paths to states that break an invariant.
+pub struct Explored {
+    pub graph: ExploredGraph,
+    pub variables: Vec<Arc<str>>,
+    pub invariants: Vec<Arc<str>>,
+    pub cfg: TlcConfig,
+    /// Whether the config checks for deadlock: it does unless it says `CHECK_DEADLOCK FALSE`.
+    pub deadlock: bool,
+    /// Each invariant's count of bad states, those past a `CONSTRAINT` included.
+    pub broken: Vec<usize>,
+    /// The first paths to bad states, as many as tla-checker kept, in the order it found them.
+    /// A path can end past a `CONSTRAINT`, in a state the graph leaves out.
+    pub traces: Vec<Counterexample>,
+}
+
+impl Explored {
+    pub fn index_of(&self, state: &State) -> Option<usize> {
+        self.graph.states.get_index_of(state)
+    }
+
+    pub fn vars(&self, state: &State) -> Vars {
+        view_vars(&self.variables, state)
+    }
+
+    /// The state's name when the view gives none, as upstream's `defaultState` prints it.
+    pub fn name(&self, state: &State) -> String {
+        match state.values.as_slice() {
+            [value] => show(value),
+            values => self
+                .variables
+                .iter()
+                .zip(values)
+                .map(|(name, value)| format!("{name}={}", show(value)))
+                .collect::<Vec<_>>()
+                .join(" "),
+        }
+    }
+
+    /// The state as TLA+ writes it, for messages: `x = 1 /\ y = 2`.
+    pub fn text(&self, state: &State) -> String {
+        self.variables
+            .iter()
+            .zip(&state.values)
+            .map(|(name, value)| format!("{name} = {}", show(value)))
+            .collect::<Vec<_>>()
+            .join(" /\\ ")
+    }
+}
+
+/// A behavior that breaks a rule. `actions[i]` takes the step into `states[i + 1]` where the
+/// checker names it. With `loop_at`, the behavior repeats `states[loop_at..]` forever.
+pub struct Lasso {
+    pub states: Vec<State>,
+    pub actions: Vec<Option<Arc<str>>>,
+    pub loop_at: Option<usize>,
+}
+
+/// Explores `spec` under `cfg` and keeps everything the view chart draws and reports.
+pub fn explore_view(spec: &Path, cfg: &Path) -> Result<Explored, ModelError> {
+    let mut prepared = prepare(spec, cfg)?;
+    refuse_action_constraints(cfg)?;
+    let written = parse_cfg(&fs::read_to_string(cfg).unwrap_or_default())
+        .map_err(|message| ModelError::Spec(format!("{}: {message}", cfg.display())))?;
+    let deadlock = !prepared.checker_config.allow_deadlock;
+    prepared.spec.liveness_properties.clear();
+    prepared.spec.safety_properties.clear();
+    keep_written_invariants(&mut prepared, &written);
+    let config = CheckerConfig {
+        keep_graph: true,
+        continue_on_violation: true,
+        allow_deadlock: true,
+        check_liveness: false,
+        quiet: true,
+        max_states: MAX_STATES,
+        max_depth: usize::MAX,
+        ..prepared.checker_config
+    };
+    let stats = match check(&prepared.spec, &prepared.domains, &config) {
+        CheckResult::Ok(stats) => stats,
+        other => return Err(failure(other, &prepared.source)),
+    };
+    let invariants: Vec<Arc<str>> = prepared
+        .spec
+        .invariant_names
+        .iter()
+        .flatten()
+        .cloned()
+        .collect();
+    let broken = invariants
+        .iter()
+        .map(|invariant| {
+            stats
+                .violations_by_invariant
+                .iter()
+                .find(|(name, _)| name.as_ref() == Some(invariant))
+                .map_or(0, |(_, count)| *count)
+        })
+        .collect();
+    let graph = stats
+        .graph
+        .ok_or_else(|| ModelError::Unexpected("no graph".into()))?;
+    Ok(Explored {
+        graph,
+        variables: prepared.spec.vars.clone(),
+        invariants,
+        cfg: written,
+        deadlock,
+        broken,
+        traces: stats.violation_traces,
+    })
+}
+
+/// Keeps each `INVARIANT` of the config once. tla-checker also checks a `PROPERTY` of the form
+/// `[]P` as an invariant under the property's name, and the command checks properties on their own.
+fn keep_written_invariants(prepared: &mut Prepared, written: &TlcConfig) {
+    let spec = &mut prepared.spec;
+    let mut seen = HashSet::new();
+    let (invariants, names): (Vec<_>, Vec<_>) = spec
+        .invariants
+        .drain(..)
+        .zip(spec.invariant_names.drain(..))
+        .filter(|(_, name)| {
+            name.as_ref()
+                .is_some_and(|name| written.invariants.contains(name) && seen.insert(name.clone()))
+        })
+        .unzip();
+    spec.invariants = invariants;
+    spec.invariant_names = names;
+}
+
+/// The first deadlock tla-checker reaches under `cfg`, as the path to it. Under a `CONSTRAINT`, a
+/// state whose every step the constraint leaves out has steps, so it is no deadlock.
+pub fn first_deadlock(spec: &Path, cfg: &Path) -> Result<Option<Lasso>, ModelError> {
+    let mut prepared = prepare(spec, cfg)?;
+    prepared.spec.invariants.clear();
+    prepared.spec.invariant_names.clear();
+    prepared.spec.liveness_properties.clear();
+    prepared.spec.safety_properties.clear();
+    let config = CheckerConfig {
+        allow_deadlock: false,
+        check_liveness: false,
+        quiet: true,
+        max_states: MAX_STATES,
+        max_depth: usize::MAX,
+        ..prepared.checker_config
+    };
+    match check(&prepared.spec, &prepared.domains, &config) {
+        CheckResult::Ok(_) => Ok(None),
+        CheckResult::Deadlock(states, actions, _) => Ok(Some(Lasso {
+            states,
+            actions,
+            loop_at: None,
+        })),
+        other => Err(failure(other, &prepared.source)),
+    }
+}
+
+/// The check of one `PROPERTY`.
+pub struct PropertyCheck {
+    /// `None` when the property holds, else the behavior that breaks it.
+    pub lasso: Option<Lasso>,
+    /// A state predicate, which the checker checks only in the initial states, as TLC does.
+    pub initial_only: bool,
+}
+
+/// Checks the one `PROPERTY` of `cfg` on `spec`.
+pub fn check_property(spec: &Path, cfg: &Path) -> Result<PropertyCheck, ModelError> {
+    let prepared = prepare(spec, cfg)?;
+    let initial_only = prepared.spec.invariants.is_empty()
+        && prepared
+            .spec
+            .liveness_properties
+            .iter()
+            .all(|property| property.from_specification)
+        && !prepared.spec.safety_properties.is_empty()
+        && prepared
+            .spec
+            .safety_properties
+            .iter()
+            .all(|property| matches!(property, SafetyProperty::Init { .. }));
+    Ok(PropertyCheck {
+        lasso: property_lasso(prepared)?,
+        initial_only,
+    })
+}
+
+fn property_lasso(prepared: Prepared) -> Result<Option<Lasso>, ModelError> {
+    let config = CheckerConfig {
+        allow_deadlock: true,
+        check_liveness: true,
+        quiet: true,
+        max_states: MAX_STATES,
+        max_depth: usize::MAX,
+        ..prepared.checker_config
+    };
+    match check(&prepared.spec, &prepared.domains, &config) {
+        CheckResult::Ok(_) => Ok(None),
+        CheckResult::PropertyViolation(violation, _) => Ok(Some(Lasso {
+            states: violation.trace,
+            actions: violation.actions,
+            loop_at: None,
+        })),
+        CheckResult::InvariantViolation(counterexample, _) => Ok(Some(Lasso {
+            states: counterexample.trace,
+            actions: counterexample.actions,
+            loop_at: None,
+        })),
+        CheckResult::LivenessViolation(violation, _) => {
+            let loop_at = violation.prefix.len().checked_sub(1);
+            let back = (violation.cycle.len() > 1).then(|| violation.cycle[0].clone());
+            let states = violation
+                .prefix
+                .into_iter()
+                .chain(violation.cycle.into_iter().skip(1))
+                .chain(back)
+                .collect();
+            Ok(Some(Lasso {
+                states,
+                actions: Vec::new(),
+                loop_at,
+            }))
+        }
+        other => Err(failure(other, &prepared.source)),
+    }
+}
+
+fn failure(result: CheckResult, source: &Source) -> ModelError {
+    match result {
+        CheckResult::MaxStatesExceeded(_) => ModelError::TooManyStates,
+        CheckResult::NoInitialStates => ModelError::NoInitialStates,
+        CheckResult::InitError(error)
+        | CheckResult::NextError(error, ..)
+        | CheckResult::InvariantError(error, ..)
+        | CheckResult::LivenessError(LivenessError { error, .. }, _) => {
+            ModelError::Spec(eval_error_to_diagnostic(&error).render(source))
+        }
+        CheckResult::PrepareError(error) => ModelError::Spec(prepare_error(error, source)),
+        other => ModelError::Unexpected(format!("{other:?}")),
+    }
+}
+
+/// A state's variables as the view reads them: a sequence or a tuple is an object keyed from 1,
+/// a set an array, and a model value its name.
+fn view_vars(names: &[Arc<str>], state: &State) -> Vars {
+    names
+        .iter()
+        .zip(&state.values)
+        .map(|(name, value)| (name.to_string(), view_json(value)))
+        .collect()
+}
+
+fn view_json(value: &Value) -> Json {
+    match value {
+        Value::Tuple(items) => Json::Object(
+            items
+                .iter()
+                .enumerate()
+                .map(|(index, item)| ((index + 1).to_string(), view_json(item)))
+                .collect(),
+        ),
+        Value::Set(items) => Json::Array(items.iter().map(view_json).collect()),
+        Value::Record(fields) => Json::Object(
+            fields
+                .iter()
+                .map(|(field, value)| (field.to_string(), view_json(value)))
+                .collect(),
+        ),
+        Value::Fn(pairs) => Json::Object(
+            pairs
+                .iter()
+                .map(|(key, value)| (key_text(key), view_json(value)))
+                .collect(),
+        ),
+        other => json(other),
+    }
+}
+
+/// A value as TLC prints it.
+pub fn show(value: &Value) -> String {
+    let joined = |items: Vec<String>, separator: &str| items.join(separator);
+    match value {
+        Value::Bool(true) => "TRUE".to_owned(),
+        Value::Bool(false) => "FALSE".to_owned(),
+        Value::Int(number) => number.to_string(),
+        Value::Str(text) => Json::String(text.to_string()).to_string(),
+        Value::Model(name) => name.to_string(),
+        Value::IntSet(domain) => domain.name().to_owned(),
+        Value::Set(items) => format!("{{{}}}", joined(items.iter().map(show).collect(), ", ")),
+        Value::Tuple(items) => format!("<<{}>>", joined(items.iter().map(show).collect(), ", ")),
+        Value::Record(fields) => format!(
+            "[{}]",
+            joined(
+                fields
+                    .iter()
+                    .map(|(field, value)| format!("{field} |-> {}", show(value)))
+                    .collect(),
+                ", "
+            )
+        ),
+        Value::Fn(pairs) => {
+            let keys_count_up = pairs
+                .iter()
+                .enumerate()
+                .all(|(index, (key, _))| matches!(key, Value::Int(n) if *n == index as i64 + 1));
+            if keys_count_up {
+                format!("<<{}>>", joined(pairs.values().map(show).collect(), ", "))
+            } else {
+                format!(
+                    "({})",
+                    joined(
+                        pairs
+                            .iter()
+                            .map(|(key, value)| format!("{} :> {}", show(key), show(value)))
+                            .collect(),
+                        " @@ "
+                    )
+                )
+            }
+        }
     }
 }
 

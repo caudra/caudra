@@ -8,7 +8,7 @@ The user has asked for a **retrospective**. You are suggesting improvements to t
 
 ## Steps
 
-1. Load `mattpocock/writing-for-agents` with the `skill` tool for the writing style guide.
+1. Load `mattpocock/writing-for-agents` with the `skill` tool for the style guide to steering files.
 
 2. Use the visible conversation for the session the user specifies, defaulting to the current one. Recover missing evidence with targeted history queries, not an exhaustive search: in `code`, read `help("history")` first, use `await history.search(query, { scope: "session" })` or `scope: "project"`, then `await history.read(hit.ref, { around: 2 })` on relevant returned hits. History establishes what happened, not what files contain now; read current files before recommending changes. Search existing native memory and inspect relevant instruction files, including learned blocks, so proposals improve existing knowledge rather than duplicate it. Use learning output already available; do not require a search of every past session.
 
@@ -20,7 +20,7 @@ The user has asked for a **retrospective**. You are suggesting improvements to t
 - **Global AGENTS.md**: are there any steering instructions that should be moved to coding standards (or automated checks) instead? _Use when_ the AGENTS.md file is particularly large - in the repo OR the user's global scope.
 - **Tool economy**: did the agent make expensive tool calls that could be streamlined? Is there any custom tooling (CLI's, MCP servers) that is particularly token-inefficient? _Use when_ the agent made an expensive tool call.
 - **No-ops**: look for instructions in steering files that don't modify the agent's behavior. _Use when_ the steering files are large and unwieldy.
-- **Information access**: look for opportunities to increase the agent's access to information. Teeing dev server logs, readonly access to third-party services. _Use when_ a crucial piece of information was not available to the agent.
+- **Information access**: look for opportunities to increase the agent's access to information. Teeing dev server logs, readonly access to third-party services (a saved integration, an MCP server), a browser the agent can drive against the dev server. _Use when_ a crucial piece of information was not available to the agent.
 
 4. Present these candidates to the user, in order of severity, with evidence, the proposed destination, and any uncertainty. Use the knowledge destination rules in `writing-for-agents`; distinguish a new recommendation from something memory or continual learning already captured. Redact secrets and unnecessary personal information from examples.
 

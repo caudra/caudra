@@ -1,6 +1,4 @@
-//! Ports of the scripts pstack's skills run. Each is a CLI as upstream ships it: [`Script::run`]
-//! takes the arguments after the program name and returns the exit code and output the script
-//! prints, so a playbook's command line maps onto a call one to one.
+//! Built-in pstack commands, including the 0.15.30 plan checker and orchestration store.
 
 pub mod check_plan;
 pub mod log;
@@ -47,7 +45,7 @@ impl Script {
         Self::ALL.into_iter().find(|script| script.name() == name)
     }
 
-    /// The upstream file the port follows, relative to pstack's `skills/`.
+    /// The original source of the port, relative to pstack's `skills/`.
     pub fn upstream(self) -> &'static str {
         match self {
             Self::Log => "show-me-your-work/scripts/log.sh",
@@ -55,7 +53,7 @@ impl Script {
             Self::WorktreeAudit => "poteto-mode/scripts/worktree-audit.sh",
             Self::WatchPr => "poteto-mode/scripts/watch-pr/watch-pr",
             Self::Orch => "poteto-mode/scripts/orch/orch.ts",
-            Self::Statechart => "statechart/scripts/statechart.mjs",
+            Self::Statechart => "statechart/scripts/statechart.ts",
         }
     }
 

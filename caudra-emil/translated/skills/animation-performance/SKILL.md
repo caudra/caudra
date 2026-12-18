@@ -1,6 +1,6 @@
 ---
 name: animation-performance
-description: Keep web animations inside the frame budget — animate composite-only properties, keep motion off the main thread when the page is busy, and find the cause when an animation drops frames. Covers the layout/paint/composite pipeline, cheaper property swaps, CSS vs WAAPI vs requestAnimationFrame, Framer Motion's hardware-accelerated path, React re-rendering per frame, inherited CSS variable recalculation, blur cost, and when `will-change` actually helps. Use when an animation is janky, choppy, stutters, or drops frames; when choosing which property to animate; when deciding between CSS and JS animation on performance grounds; or when reaching for `will-change` or GPU layers. For choosing easing, duration, or whether to animate at all use animate; for reviewing motion as a whole use review-animations.
+description: Keep web animations inside the frame budget — animate composite-only properties, keep motion off the main thread when the page is busy, and find the cause when an animation drops frames. Use when an animation is janky, choppy, stutters, or drops frames; when choosing which property to animate; when deciding between CSS and JS animation on performance grounds; or when reaching for `will-change` or GPU layers. For choosing easing, duration, or whether to animate at all use `emil/animate`. For reviewing motion as a whole suggest `/emil:review-animations`.
 ---
 
 # Animation Performance
@@ -41,9 +41,9 @@ Start here. Match what the user is seeing, then read the matching section.
 | Problem | Solution |
 | --- | --- |
 | Animation stutters | Animate `transform`/`opacity`, not `width`/`height`/`top`/`margin` |
-| Shadow animation is choppy | `filter: drop-shadow()` |
+| Shadow animation is choppy | `filter: drop-shadow()` (can be composited in Chrome, measure on target browsers) |
 | Jank only during navigation or loading | Consider CSS or WAAPI on compositor-eligible properties |
-| Framer Motion `x`/`y` drops frames | Animate the full `transform` string |
+| Motion `x`/`y` drops frames | Before `motion` 14.2, try a full `transform` string |
 | Hand-rolled animation drops frames in React | Write to `ref.current.style`, not state |
 | Drag gets laggier as the list grows | Stop animating an inherited CSS variable; set `transform` directly |
 | Blur transition lags (especially Safari) | Keep animated `blur()` under 20px |
@@ -77,7 +77,7 @@ Properties enter this pipeline at different points. Cost depends on the page, br
 | Usually paint + composite | `box-shadow`, `border-radius`, `color`, `background-color` | No re-measuring, but typically a redraw every frame. |
 | Layout + paint + composite | `width`, `height`, `padding`, `margin`, `top`, `left`, `border-width` | Most expensive. One growing element can move everything around it. |
 
-`transform` and `opacity` change how an element looks, not where it sits in the document flow, so nothing needs re-measuring. Anything else in the composite tier needs testing across browsers and devices; support is uneven.
+`transform` and `opacity` change how an element looks, not where it sits in the document flow, so nothing needs re-measuring.
 
 **Swapping down a tier:**
 
@@ -85,8 +85,8 @@ Properties enter this pipeline at different points. Cost depends on the page, br
 | --- | --- |
 | `width` / `height` / `padding` to grow or shrink | `scale()` |
 | `top` / `left` / `margin` to move | `translate()` (percentages are relative to the element's own size) |
-| `display` / `visibility` swaps | `opacity` |
-| `box-shadow` | `filter: drop-shadow(…)` |
+| `display` / `visibility` swaps | `opacity`, then `visibility: hidden` once it ends so it stops taking clicks |
+| `box-shadow` | `filter: drop-shadow(…)` (check compositing on target browsers) |
 
 The last one is the one people miss. An animated shadow looks harmless but repaints the element every frame.
 
@@ -118,7 +118,7 @@ Read the installed Motion version before choosing a fix. A full transform string
 <motion.div animate={{ transform: "translateX(100px)" }} />  // can run on the compositor
 ```
 
-The `x`, `y`, `scale`, and `rotate` shorthands can use main-thread updates or CSS variables, depending on the version and animation path. Keep them by default and consider the string form when profiling identifies a busy-main-thread problem. Never upgrade the dependency unasked.
+The `x`, `y`, `scale`, and `rotate` shorthands can use main-thread updates or CSS variables, depending on the version and animation path. From `motion` 14.2, eligible HTML animations can combine these into a single transform. Layout animations, `onUpdate`, `transformTemplate`, inertia and per-frame motion values can still involve the main thread. Keep shorthands by default and consider the string form when profiling identifies a busy-main-thread problem. Never upgrade the dependency unasked.
 
 **Acceleration is progressive enhancement.** Browsers silently decline it under conditions that change between versions; Chrome, for example, historically didn't accelerate percentage-based transforms. That's not a reason to stop using `translateY(100%)`. Percentages are the right call for elements of unknown size (it's how Sonner and Vaul position toasts and drawers), and correctness beats a best-effort optimization.
 
@@ -199,11 +199,11 @@ Work down this list. It's ordered by how often each one is the cause:
 2. **Does the jank coincide with the page being busy?** Navigation, fetching, hydration, a long task. Consider CSS or WAAPI if the properties and effect can be composited.
 3. **Is React re-rendering per frame?** State updates in rAF, pointer, or scroll handlers.
 4. **Does it get worse as content grows?** An inherited CSS variable, or too many nodes animating at once.
-5. **Is a CSS variable animated at all?** Directly, or through Motion's `x`/`y`/`scale`.
+5. **Is a CSS variable animated at all?** Or Motion's `x`/`y`/`scale` on a version before 14.2?
 6. **Any animated `blur()` above 20px?**
 7. **Still shifting or stuttering?** Propose testing `will-change: transform` on the animating element.
 
-Ask the user to confirm with a recording. Have them use the DevTools Performance panel for dropped frames and long tasks, the Animations panel to slow motion down, and remote debugging on a real mid-range phone. CPU throttling on a desktop models a slow CPU, not a weak GPU or a small memory budget. Report these checks as unverified until the user answers. Load `emil/caudra/visual-check.md` with the `skill` tool for rendered checks; a still image cannot prove smoothness.
+Separate measured browser results from code inferences. Ask the user to confirm with a recording. Have them use the DevTools Performance panel for dropped frames and long tasks, the Animations panel to slow motion down, and remote debugging on a real mid-range phone. CPU throttling on a desktop models a slow CPU, not a weak GPU or a small memory budget. Report these checks as unverified until the user answers. Load `emil/caudra/visual-check.md` with the `skill` tool for rendered checks; a still image cannot prove smoothness.
 
 ### Phase 3: Report
 
@@ -221,3 +221,7 @@ Runtime check: unverified until the user reports it
 Order findings by cost: layout before paint, busy-main-thread before idle. Then stop. Apply fixes when asked.
 
 An empty findings list is valid. If the user requests fixes in Build mode, run the project's typecheck, lint, tests, and build through `shell`. Report terminal results separately from unverified smoothness and device checks.
+
+---
+
+Before/after examples and docs for this skill: https://aiforui.dev/skills/animation-performance

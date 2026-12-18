@@ -44,7 +44,7 @@ Common options:
 - **PostgreSQL/Redshift**
 - **Databricks**
 
-Use the data warehouse's MCP server (its query and schema tools) from the `code` tool, as `knowledge-work/caudra/tools.md` says. If unclear, check which servers this session has: the `# MCP servers` list, or `await mcp.search("run a SQL query")`.
+Check for query and schema tools as `knowledge-work/caudra/tools.md` describes. Confirm the warehouse, project and datasets in scope before inspecting tables. If there is no connection, work from a schema export and examples the user provides.
 
 **Step 2: Explore the schema**
 
@@ -134,6 +134,8 @@ Load `caudra-docs/skills` with the `skill` tool for the skill format. Ask the us
 **SQL Dialect Section**: See `references/sql-dialects.md` and include the appropriate dialect notes.
 
 **Reference File Template**: See `references/domain-template.md`
+
+Keep join keys and cardinalities in the Markdown references. For an editable domain map, use `drawing` in `code` to show those relationships in Excalidraw (`knowledge-work/caudra/output.md`).
 
 ### Phase 4: Package and Deliver
 

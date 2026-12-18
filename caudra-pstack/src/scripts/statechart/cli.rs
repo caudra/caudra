@@ -17,6 +17,7 @@ use super::from_chart::{ChartFile, chart_to_spec, compare_charts, drawn_back, mo
 use super::mapping::{Mapping, scaffold};
 use super::publish::{CHECKS, Inputs, Named, WorkFolder, refuse_foreign};
 use super::second::{Role, SecondModel, listed_breaks};
+use super::spec_chart::{self, SpecArgs};
 use super::text::{join_and, rule_sentences};
 use super::uncited::uncited_conditions;
 use crate::host::{Host, Output};
@@ -26,7 +27,7 @@ const FROM_CHART: &str = "from-chart";
 const COMPARE: &str = "compare";
 const HELP_FLAGS: [&str; 2] = ["-h", "--help"];
 const MAP: &str = "--map";
-const CONFIG: &str = "--config";
+pub(super) const CONFIG: &str = "--config";
 const FIXED: &str = "--fixed";
 const FIXED_CONFIG: &str = "--fixed-config";
 const AGAINST: &str = "--against";
@@ -34,7 +35,7 @@ const AGAINST_CONFIG: &str = "--against-config";
 const LABEL: &str = "--label";
 const EXPECT_BROKEN: &str = "--expect-broken";
 const TITLE: &str = "--title";
-const OUT: &str = "--out";
+pub(super) const OUT: &str = "--out";
 const MODULE: &str = "--module";
 const PNG: &str = "--png";
 const FROM_SPEC_FLAGS: [&str; 10] = [
@@ -50,8 +51,8 @@ const FROM_SPEC_FLAGS: [&str; 10] = [
     OUT,
 ];
 const FROM_CHART_FLAGS: [&str; 4] = [MODULE, EXPECT_BROKEN, TITLE, OUT];
-const SPEC_EXTENSION: &str = ".tla";
-const CFG_EXTENSION: &str = ".cfg";
+pub(super) const SPEC_EXTENSION: &str = ".tla";
+pub(super) const CFG_EXTENSION: &str = ".cfg";
 const MAP_EXTENSION: &str = ".map.mjs";
 const RHAI_EXTENSION: &str = ".rhai";
 const JAVASCRIPT_EXTENSION: &str = ".mjs";
@@ -67,16 +68,22 @@ const UNCITED_KEY: &str = "uncited";
 const CONDITION_WIDTH: usize = 90;
 const ELLIPSIS: &str = "...";
 /// The exit code of a run that cannot finish.
-const CANNOT_FINISH: i32 = 2;
+pub(super) const CANNOT_FINISH: i32 = 2;
 /// The exit code of a run whose rules or chart are not as expected.
-const NOT_AS_EXPECTED: i32 = 1;
+pub(super) const NOT_AS_EXPECTED: i32 = 1;
 
 const USAGE_FROM_SPEC: &str = "statechart from-spec SPEC.tla [--config FILE] [--fixed FIXED.tla [--fixed-config FILE] | --against AGREED.tla [--against-config FILE]] [--label TEXT] [--map FILE] [--expect-broken RULE]... [--title TEXT] [--out DIR]";
 const USAGE_FROM_CHART: &str = "statechart from-chart CHART.mmd [--module NAME] [--expect-broken RULE]... [--title TEXT] [--out DIR]";
 const USAGE_COMPARE: &str = "statechart compare EXPECTED.mmd ACTUAL.mmd";
-const USAGE_HELP: &str = "statechart [from-spec|from-chart|compare] --help";
+const USAGE_HELP: &str = "statechart [SPEC.tla|from-spec|from-chart|compare] --help";
+const USAGES: [&str; 4] = [
+    spec_chart::USAGE,
+    USAGE_FROM_SPEC,
+    USAGE_FROM_CHART,
+    USAGE_COMPARE,
+];
 const CALLING: &str = r#"Each word is one string argument of pstack.statechart in the code tool, as in
-pstack.statechart("from-spec", "Pay.tla", "--fixed", "PayFixed.tla"), which returns
+pstack.statechart("Pay.tla", "--view", "pay-view.mjs"), which returns
 {"code", "stdout", "stderr"}. It draws a Mermaid statechart of what an app's user sees, from the
 state graph of a TLA+ spec that tla-checker explores. The help calls that user the reader."#;
 
@@ -365,8 +372,17 @@ fn usage(lines: &[&str]) -> String {
 
 fn top_help() -> String {
     format!(
-        "{}\n\n{CALLING}\n\n{HELP_FROM_SPEC}\n\n{HELP_FROM_CHART}\n\n{HELP_COMPARE}\n\n{HELP_COMMON}",
-        usage(&[USAGE_FROM_SPEC, USAGE_FROM_CHART, USAGE_COMPARE, USAGE_HELP])
+        "{}\n       {USAGE_HELP}\n\n{CALLING}\n\n{}\n\n{HELP_FROM_SPEC}\n\n{HELP_FROM_CHART}\n\n{HELP_COMPARE}\n\n{HELP_COMMON}",
+        usage(&USAGES),
+        spec_chart::HELP
+    )
+}
+
+fn spec_help() -> String {
+    format!(
+        "{}\n\n{CALLING}\n\n{}",
+        usage(&[spec_chart::USAGE]),
+        spec_chart::HELP
     )
 }
 
@@ -399,25 +415,29 @@ impl Args {
 enum Parsed {
     Help(String),
     Run(Args),
+    Chart(SpecArgs),
 }
 
 fn parse(argv: &[String]) -> Result<Parsed, CannotFinish> {
+    let unknown = || CannotFinish::new(format!("{}\n{}", usage(&USAGES), more(None)));
     let Some((word, rest)) = argv.split_first() else {
-        return Err(CannotFinish::new(format!(
-            "{}\n{}",
-            usage(&[USAGE_FROM_SPEC, USAGE_FROM_CHART, USAGE_COMPARE]),
-            more(None)
-        )));
+        return Err(unknown());
     };
     if HELP_FLAGS.contains(&word.as_str()) {
         return Ok(Parsed::Help(top_help()));
     }
+    if word.ends_with(SPEC_EXTENSION) {
+        if rest.iter().any(|word| HELP_FLAGS.contains(&word.as_str())) {
+            return Ok(Parsed::Help(spec_help()));
+        }
+        return spec_chart::parse(argv)
+            .map(Parsed::Chart)
+            .map_err(|message| {
+                CannotFinish::new(format!("{message}\n\n{}", usage(&[spec_chart::USAGE])))
+            });
+    }
     let Some(command) = Command::parse(word) else {
-        return Err(CannotFinish::new(format!(
-            "{}\n{}",
-            usage(&[USAGE_FROM_SPEC, USAGE_FROM_CHART, USAGE_COMPARE]),
-            more(None)
-        )));
+        return Err(unknown());
     };
     let mut args = Args {
         command,
@@ -480,26 +500,41 @@ pub enum Touched {
     Writes(String),
 }
 
-/// Whether a run of `argv` writes files: `from-spec` and `from-chart` do; `compare`, help, and a
-/// command line that does not parse do not.
+/// Whether a run of `argv` writes files: `SPEC.tla`, `from-spec`, and `from-chart` do; `compare`,
+/// help, and a command line that does not parse do not.
 pub fn writes(argv: &[String]) -> bool {
-    matches!(parse(argv), Ok(Parsed::Run(args)) if args.command != Command::Compare)
+    match parse(argv) {
+        Ok(Parsed::Run(args)) => args.command != Command::Compare,
+        Ok(Parsed::Chart(_)) => true,
+        Ok(Parsed::Help(_)) | Err(_) => false,
+    }
 }
 
-/// The files a run of `argv` reads and the folders it writes in: the input's folder, where
-/// `from-chart` writes the spec and `from-spec` a new mapping, and the output folder.
+/// The files a run of `argv` reads and the folders it writes in. `SPEC.tla` reads the spec, its
+/// config, and its view, and writes in the output folder and the folder that holds it. The others
+/// write in the input's folder, where `from-chart` writes the spec and `from-spec` a new mapping,
+/// and in the output folder.
 pub fn touched(argv: &[String]) -> Vec<Touched> {
-    let Ok(Parsed::Run(args)) = parse(argv) else {
-        return Vec::new();
+    let args = match parse(argv) {
+        Ok(Parsed::Run(args)) => args,
+        Ok(Parsed::Chart(args)) => {
+            return args
+                .reads()
+                .into_iter()
+                .map(Touched::Reads)
+                .chain([
+                    Touched::Writes(folder_of(&args.out)),
+                    Touched::Writes(args.out),
+                ])
+                .collect();
+        }
+        Ok(Parsed::Help(_)) | Err(_) => return Vec::new(),
     };
     if args.command == Command::Compare {
         return args.inputs.into_iter().map(Touched::Reads).collect();
     }
     let input = args.input();
-    let folder = Path::new(input)
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .map_or_else(|| ".".to_owned(), |parent| parent.display().to_string());
+    let folder = folder_of(input);
     let name = match args.command {
         Command::FromChart => args
             .value(MODULE)
@@ -516,6 +551,13 @@ pub fn touched(argv: &[String]) -> Vec<Touched> {
         .collect()
 }
 
+fn folder_of(path: &str) -> String {
+    Path::new(path)
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map_or_else(|| ".".to_owned(), |parent| parent.display().to_string())
+}
+
 pub fn run(host: &dyn Host, argv: &[String]) -> Output {
     let mut report = Report::default();
     let result = match parse(argv) {
@@ -528,6 +570,7 @@ pub fn run(host: &dyn Host, argv: &[String]) -> Output {
             Command::FromChart => from_chart(host, &args, &mut report),
             Command::Compare => compare(host, &args, &mut report),
         },
+        Ok(Parsed::Chart(args)) => spec_chart::run(host, &args, &mut report),
         Err(error) => Err(error),
     };
     match result {
@@ -1459,6 +1502,8 @@ mod tests {
 
     #[test_case(&[FROM_SPEC, SYNC_SPEC], true; "from spec writes")]
     #[test_case(&[FROM_CHART, "sync.mmd"], true; "from chart writes")]
+    #[test_case(&["Pay.tla"], true; "a spec writes its chart")]
+    #[test_case(&["Pay.tla", "--help"], false; "spec help reads")]
     #[test_case(&[COMPARE, "a.mmd", "b.mmd"], false; "compare reads")]
     #[test_case(&["--help"], false; "help reads")]
     #[test_case(&[FROM_SPEC, "--help"], false; "command help reads")]
@@ -1471,6 +1516,7 @@ mod tests {
     #[test_case(&[FROM_SPEC, "Pay.tla", OUT, "/tmp/out"], &[Touched::Writes(".".into()), Touched::Writes("/tmp/out".into())]; "out names the output folder")]
     #[test_case(&[FROM_CHART, "charts/sync.mmd"], &[Touched::Writes("charts".into()), Touched::Writes("charts/Sync-statechart".into())]; "from chart names its module")]
     #[test_case(&[COMPARE, "a.mmd", "b.mmd"], &[Touched::Reads("a.mmd".into()), Touched::Reads("b.mmd".into())]; "compare reads both charts")]
+    #[test_case(&["specs/Pay.tla", "--view", "pay.mjs"], &[Touched::Reads("specs/Pay.tla".into()), Touched::Reads("specs/Pay.cfg".into()), Touched::Reads("pay.mjs".into()), Touched::Writes("specs".into()), Touched::Writes("specs/Pay-chart".into())]; "a spec reads its config and view and writes beside itself")]
     fn calls_name_what_they_touch(words: &[&str], expected: &[Touched]) {
         assert_eq!(touched(&argv(words)), expected);
     }

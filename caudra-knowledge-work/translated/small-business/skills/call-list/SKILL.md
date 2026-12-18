@@ -11,7 +11,7 @@ Parse arguments:
 
 ## Step 1 — Pipeline scan (lead-triage)
 
-Check the CRM, mail, calendar and enrichment servers per `knowledge-work/caudra/tools.md`. In Plan mode, keep proposed writes in the session plan and wait for Build mode.
+Check which CRM, mail, calendar and enrichment tools are available as `knowledge-work/caudra/tools.md` describes. In Plan mode, keep proposed writes in the session plan and wait for Build mode.
 
 Load `knowledge-work/small-business/lead-triage` with the `skill` tool for the pull and the scoring. It owns the HubSpot field list, the four-dimension model, the note-body urgency fetch, the flat-score guard, and the enrichment leg (with Apollo or Clay connected, company fit for leads that have no company on file — metered, so lead-triage asks once about the credit cost; pass that question through to the owner rather than answering it). Do not rebuild any of that here. Then pull email threads from Mail for each surviving lead (last 3 emails per contact) for the talking points.
 

@@ -6,7 +6,7 @@ argument-hint: "[inquiry-type]"
 
 # /knowledge-work:legal-legal-response -- Generate Response from Templates
 
-> See [CONNECTORS.md](../../CONNECTORS.md) for tool categories and `knowledge-work/caudra/tools.md` to check and use connected servers.
+> See [CONNECTORS.md](../../CONNECTORS.md) for tool categories and `knowledge-work/caudra/tools.md` to check and use connected tools.
 
 Generate a response to a common legal inquiry using configured templates. Customizes the response with specific details and includes escalation triggers for situations that should not use a templated response.
 
@@ -173,7 +173,7 @@ Present the draft response to the user for review before sending.
 
 ### Step 6: Template Creation (If No Template Exists)
 
-If the user wants to create a new template, walk through the Template Creation Guide (see below) and present the finished template for review. Suggest the user save the approved template to their local settings for future use.
+If the user wants to create a new template, walk through the Template Creation Guide (see below) and present the finished template for review. Suggest the user save the approved template to the project's `legal.local.md` or templates directory for future use.
 
 ## Response Categories
 
@@ -330,7 +330,7 @@ Contact {{legal_contact}} with any questions.
 
 ### Template Organization
 
-Templates should be organized by category and maintained in the team's local settings. Each template should include:
+Templates should be organized by category and maintained in the project's `legal.local.md` or templates directory. Each template should include:
 
 1. **Category**: The type of inquiry the template addresses
 2. **Template name**: A descriptive identifier
@@ -452,7 +452,7 @@ When helping users create new templates:
 
 - Always present the draft response for user review before suggesting it be sent
 - In Plan mode, the main agent records intended changes in the session plan and waits for Build mode before writing. A delegated task returns its draft instead.
-- If connected to email via MCP, offer to create a draft email with the response
+- If email is connected, offer to create a draft email with the response
 - Track response deadlines and offer to set calendar reminders
 - For regulated responses (DSRs, subpoenas), always note the applicable deadline and regulatory requirements
 - Templates should be living documents; suggest updates when the user modifies a templated response, so the template can be improved over time

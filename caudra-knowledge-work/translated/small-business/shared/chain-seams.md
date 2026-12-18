@@ -69,8 +69,9 @@ it.
 actually scheduled.
 
 - **Where hooks or apps are available** (`knowledge-work/caudra/schedules.md`),
-  set one up, and confirm with what it will do and when: *"Set. Monday 7am, and it
-  will land in this chat while Caudra has it open."*
+  set one up, and confirm with what it will do, when, and where it lands: a hook's
+  *"Set. Monday 7am, and it will land in this chat while Caudra has it open,"* or
+  an app's *"Set. Monday 7am, in a new session in the web UI."*
 - **Where they are not**, say so plainly and offer the honest substitute — a
   recurring calendar block that reminds them to run it, which takes one line and
   actually fires:

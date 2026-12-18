@@ -6,7 +6,7 @@ argument-hint: "<vendor name or proposal>"
 
 # /knowledge-work:operations-vendor-review
 
-> See [CONNECTORS.md](../../CONNECTORS.md) for tool categories and `knowledge-work/caudra/tools.md` to check and use connected servers.
+> See [CONNECTORS.md](../../CONNECTORS.md) for tool categories and `knowledge-work/caudra/tools.md` to check and use connected tools.
 
 Evaluate a vendor with structured analysis covering cost, risk, performance, and fit.
 
@@ -87,18 +87,18 @@ When comparing vendors, produce a side-by-side matrix covering: pricing, feature
 - [Leverage point 2]
 ```
 
-## If MCP Servers Are Connected
+## Using connected tools
 
-If the **knowledge base** MCP server is connected:
+If the **knowledge base** is connected:
 - Search for existing vendor evaluations, contracts, and performance reviews
 - Pull procurement policies and approval thresholds
 
-If the **procurement** MCP server is connected:
+If a **procurement** tool is connected:
 - Pull current contract terms, spend history, and renewal dates
 - Compare pricing against existing vendor agreements
 
 ## Tips
 
-1. **Attach the proposal or give its path**: I can extract pricing, terms, and SLAs from vendor documents.
+1. **Attach the proposal or give its path**: I can extract pricing, terms, and SLAs from vendor documents, reading PDFs with `pdf.text` and Word or Excel files with `docs.read` in `code`.
 2. **Compare vendors** — "Compare Vendor A vs Vendor B" gets you a side-by-side analysis.
 3. **Include current spend** — For renewals, knowing what you pay now helps evaluate price changes.

@@ -151,7 +151,7 @@ Alongside the chat answer, render the overview as a visual catalog — a page (`
 
 ### Step 5 — Server-aware routing
 
-Before recommending, check which MCP servers are connected (`knowledge-work/caudra/tools.md`). Count by product: one product is one source in its category, however it was added. Three rules, in order:
+Before recommending, check which tools are connected (`knowledge-work/caudra/tools.md`). Count by product: one product is one source in its category, however it was added. Three rules, in order:
 
 **1. Prefer what is already connected.** When a skill can run on more than
 one MCP server, the connected one wins — always. Never recommend connecting a new

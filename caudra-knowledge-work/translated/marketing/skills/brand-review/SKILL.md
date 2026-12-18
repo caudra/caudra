@@ -6,7 +6,7 @@ argument-hint: "<content to review>"
 
 # Brand Review
 
-> For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which servers are connected as `knowledge-work/caudra/tools.md` describes.
+> For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which tools are available as `knowledge-work/caudra/tools.md` describes.
 
 Review marketing content against brand voice, style guidelines, and messaging standards. Flag deviations and provide specific improvement suggestions.
 
@@ -23,7 +23,7 @@ User runs `/knowledge-work:marketing-brand-review` or asks to review, check, or 
    - Multiple pieces for batch review
 
 2. **Brand guidelines source** (determined automatically):
-   - If a brand style guide is saved in memory (a `memory` tool note, such as `brand-voice.md`), use it automatically
+   - Read the relevant `memory` note, such as `brand-voice.md`, and check that it covers this brand. For a guide in the project use `docs.read` for Word or PowerPoint, or `pdf.text` and `pdf.render` for PDF copy and layout.
    - If not configured, ask: "Do you have a brand style guide or voice guidelines I should review against? You can paste them, share a file, or describe your brand voice. Otherwise, I'll do a general review for clarity, consistency, and professionalism."
 
 ## Review Process

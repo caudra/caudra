@@ -6,7 +6,7 @@ argument-hint: "<description of what data you need>"
 
 # /knowledge-work:data-write-query - Write Optimized SQL
 
-> For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which servers are connected as `knowledge-work/caudra/tools.md` describes.
+> For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which tools are available as `knowledge-work/caudra/tools.md` describes.
 
 Write a SQL query from a natural language description, optimized for your specific SQL dialect and following best practices.
 
@@ -48,9 +48,9 @@ Remember the dialect for future queries in the same session.
 
 ### 3. Discover Schema (If Warehouse Connected)
 
-If a data warehouse MCP server is connected:
+If a data warehouse is connected:
 
-1. Search for relevant tables based on the user's description
+1. Search for relevant tables in the requested database and schema. If several projects match, ask which to use.
 2. Inspect column names, types, and relationships
 3. Check for partitioning or clustering keys that affect performance
 4. Look for pre-built views or materialized views that might simplify the query

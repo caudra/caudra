@@ -1,6 +1,6 @@
 ---
 name: prototype
-description: Build multiple genuinely different versions of a UI piece you describe, rendered behind a visual picker so you can flip through them live and promote the one that feels right. Only runs when explicitly invoked; it does not trigger on its own.
+description: Build multiple genuinely different versions of a UI piece you describe, rendered behind a visual picker so you can flip through them live and promote the one that feels right.
 disable-model-invocation: true
 ---
 
@@ -64,7 +64,7 @@ The picker's markup, styles, keyboard wiring, and placement come from [PICKER.md
 
 ### Phase 5 — Verify and hand off
 
-Run the project's typecheck, lint, tests, and build through `shell` where they apply. Check terminal results, not admission receipts. Load `emil/caudra/visual-check.md` with `skill` and follow it to inspect each variant. Without capture tooling, or in Plan mode, label visual findings **inferred from code** and give the user the exact interactions to check. Do not claim every variant renders or that the console is clean without evidence. Feel, smoothness, and real-device behaviour stay unverified until the user reports what they saw.
+Run the project's typecheck, lint, tests, and build through `shell` where they apply. Check terminal results, not admission receipts. Load `emil/caudra/visual-check.md` with `skill` and follow it to inspect each variant. Use `browser.console` in `code` to check errors on the intended tab where available. For states you could not observe, label visual findings **inferred from code** and give the user the exact interactions to check. Do not claim every variant renders or that the console is clean without evidence. Feel, smoothness, and real-device behaviour stay unverified until the user reports what they saw.
 
 Then present the set. The choice belongs to the user:
 
@@ -83,6 +83,8 @@ After the user picks, ask through `question` whether to promote it, continue exp
 
 After approval in Build mode, integrate that variant where it belongs using the project's file layout, naming, and tokens. Re-run the applicable project checks. Clean up only what this skill created, per Hard Rule 5. If the user wants another round, keep the harness and run Phase 3 again, diverging *around* the direction they gravitated to.
 
+**Completion criterion:** the winner renders and responds in its production location on the project's tokens, the project's checks pass, and the prototype surface is deleted (or kept on request) with nothing importing from it.
+
 ## Invocation Variants
 
 | Invocation | Behavior |
@@ -96,3 +98,7 @@ After approval in Build mode, integrate that variant where it belongs using the 
 ## Tone
 
 Sell each variant honestly — one line on when it wins, one on what it costs. Never pre-pick a favorite in the table; if the user asks which you'd choose, answer with a reason rooted in the product's personality and frequency of use, not aesthetics alone. If two variants converged while you built them, cut one and say so: a picker with two truly distinct directions beats one padded to three.
+
+---
+
+Before/after examples and docs for this skill: https://aiforui.dev/skills/prototype

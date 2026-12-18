@@ -19,7 +19,7 @@ Explicit workflows you invoke with a slash command:
 | `/knowledge-work:design-accessibility-review` | Run an accessibility audit — WCAG compliance, color contrast, screen reader, and keyboard navigation |
 | `/knowledge-work:design-research-synthesis` | Synthesize user research — interviews, surveys, usability tests into actionable insights |
 
-All commands work **standalone** (describe your design or attach screenshots) and get **supercharged** with MCP servers.
+Describe your design, attach screenshots, or share a live page or connected design file for inspection.
 
 ## Skills
 
@@ -86,20 +86,20 @@ Attach interview transcripts, survey results, or usability test notes, or name t
 
 ## Standalone + Supercharged
 
-Every command and skill works without any MCP servers:
+Every command and skill works without a connection:
 
 | What You Can Do | Standalone | Supercharged With |
 |-----------------|------------|-------------------|
-| Design critique | Describe or screenshot | Figma MCP (pull designs directly) |
-| Design system | Describe your system | Figma MCP (audit component library) |
-| Handoff specs | Describe or screenshot | Figma MCP (exact measurements, tokens) |
+| Design critique | Describe or screenshot | Figma or a live browser preview |
+| Design system | Describe your system | Figma (audit component library) |
+| Handoff specs | Describe or screenshot | Figma (exact measurements, tokens) |
 | UX copy | Describe the context | Knowledge base (brand voice guidelines) |
-| Accessibility | Describe or screenshot | Figma MCP, analytics for real usage data |
+| Accessibility | Describe or screenshot | Browser checks for keyboard navigation and focus |
 | Research synthesis | Paste transcripts | User feedback tools (pull raw data) |
 
-## MCP Servers
+## Connected tools
 
-> For tool categories and examples, see [CONNECTORS.md](CONNECTORS.md). Check which servers are connected as `knowledge-work/caudra/tools.md` describes.
+> For tool categories and examples, see [CONNECTORS.md](CONNECTORS.md). Check which tools are available as `knowledge-work/caudra/tools.md` describes.
 
 Connect your tools for a richer experience:
 
@@ -111,4 +111,4 @@ Connect your tools for a richer experience:
 | **Knowledge base** | Notion | Brand guidelines, design principles, research repository |
 | **Product analytics** | Amplitude, Mixpanel | Usage data for research synthesis and design decisions |
 
-See [CONNECTORS.md](CONNECTORS.md) for the full list of example servers.
+See [CONNECTORS.md](CONNECTORS.md) for more examples.

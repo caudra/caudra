@@ -37,13 +37,16 @@ mod tests {
     const REPO: &str = "r";
     const EPOCH_OBSERVED_AT: &str = "1970-01-01T00:00:00.000Z";
     const AFTER_ONE_POLL_OBSERVED_AT: &str = "1970-01-01T00:01:00.000Z";
-    const OPEN_PRS_COMMAND: &str =
-        "gh pr list --repo o/r --state open --limit 300 --json number,headRefName,baseRefName";
+    const OPEN_PRS_COMMAND: &str = "gh pr list --repo o/r --state open --limit 300 --json number,headRefName,baseRefName,isCrossRepository";
     const PR_7_VIEW: &str = r#"{"mergeable":"MERGEABLE","mergeStateStatus":"CLEAN","reviewDecision":"","headRefOid":"abc","headRefName":"feature","baseRefName":"main","state":"OPEN","mergedAt":null,"isDraft":false}"#;
     const PR_8_VIEW: &str = r#"{"mergeable":"MERGEABLE","mergeStateStatus":"BLOCKED","reviewDecision":"REVIEW_REQUIRED","headRefOid":"def","headRefName":"upstack","baseRefName":"feature","state":"OPEN","mergedAt":null,"isDraft":true}"#;
     const PASSING_CHECKS: &str = r#"[{"name":"build","state":"SUCCESS","description":"ok","link":"https://ci/1","workflow":"CI","bucket":"pass"}]"#;
     const PENDING_CHECKS: &str = r#"[{"name":"build","state":"PENDING","description":"","link":"","workflow":"CI","bucket":"pending"}]"#;
-    const OPEN_PRS: &str = r#"[{"number":7,"headRefName":"feature","baseRefName":"main"},{"number":8,"headRefName":"upstack","baseRefName":"feature"}]"#;
+    const OPEN_PRS: &str = r#"[
+        {"number":6,"headRefName":"main","baseRefName":"main","isCrossRepository":true},
+        {"number":7,"headRefName":"feature","baseRefName":"main","isCrossRepository":false},
+        {"number":8,"headRefName":"upstack","baseRefName":"feature","isCrossRepository":true}
+    ]"#;
     const NO_THREADS: &str = r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[]}}}}}"#;
     const BUGBOT_THREAD: &str = r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[{"id":"T1","isResolved":false,"comments":{"nodes":[{"body":"RUN_ID: r1\nsecond line","createdAt":"2026-01-01T00:00:00Z","path":"src/a.rs","line":12,"author":{"login":"cursor-bugbot"}}]}}]}}}}}"#;
     const COMMITS: &str = r#"{"data":{"repository":{"pullRequest":{"commits":{"nodes":[{"commit":{"oid":"old","statusCheckRollup":{"state":"SUCCESS"}}},{"commit":{"oid":"abc","statusCheckRollup":{"state":"SUCCESS"}}}]}}}}}"#;
@@ -132,6 +135,18 @@ mod tests {
     }
 
     #[test]
+    fn refuses_stack_discovery_without_a_boolean_fork_flag() {
+        let host = fake_host();
+        host.script(
+            OPEN_PRS_COMMAND,
+            Output::success(r#"[{"number":7,"headRefName":"feature","baseRefName":"main","isCrossRepository":"false"}]"#),
+        );
+        let output = watch(&host, &["--pr", "7", "--stack", "--status-only"]);
+        assert_eq!(output.code, 7);
+        assert!(output.stdout.contains("open PRs[0].isCrossRepository"));
+    }
+
+    #[test]
     fn shows_each_stack_poll_as_progress_before_the_verdict() {
         let host = scripted_stack(PASSING_CHECKS);
         let output = watch(
@@ -203,6 +218,27 @@ mod tests {
         );
         assert_eq!(host.progress_lines(), [WAITING_JSON]);
         assert_eq!(host.slept(), [Duration::from_secs(60)]);
+    }
+
+    #[test]
+    fn caps_query_backoff_at_the_deadline() {
+        let host = fake_host();
+        host.script(
+            &key(pull_request_args(&repo_context(7))),
+            Output::failure(1, "HTTP 502\n"),
+        );
+        let output = watch(&host, &["--pr", "7", "--timeout", "5"]);
+        assert_eq!(output.code, 5);
+        assert_eq!(host.slept(), [Duration::from_secs(5)]);
+    }
+
+    #[test_case(&["--pr", "7", "--timeout", "5"] ; "single")]
+    #[test_case(&["--queued-stack", "--stack-prs", "7", "--timeout", "5"] ; "queued_stack")]
+    fn caps_polling_at_the_deadline(argv: &[&str]) {
+        let host = scripted_stack(PENDING_CHECKS);
+        let output = watch(&host, argv);
+        assert_eq!(output.code, 5);
+        assert_eq!(host.slept(), [Duration::from_secs(5)]);
     }
 
     #[test]

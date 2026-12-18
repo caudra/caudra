@@ -24,7 +24,8 @@ pub const SKILL_DESCRIPTION: &str = "Emil Kowalski's design-engineering skills. 
      user wants to build or polish an animation or transition, review motion code, find where \
      motion would help, fix janky animation, remove animations, name an effect, make a web app \
      feel native on a phone, apply Apple-style fluid interfaces, use Sonner toasts, write modern \
-     Swift, stress-test a UI with worst-case data, or prototype UI variants; or sends a \
+     Swift, research UI patterns, coordinate motion, build gestures, fix layout shifts or \
+     interrupted animations, stress-test UI, prototype variants, or sends a \
      `/emil:<skill>` command. The index lists every skill.";
 /// Where the pages Caudra adds sit among the vendored ones.
 const CAUDRA_DIR: &str = "caudra";
@@ -75,8 +76,8 @@ pub fn index() -> String {
          ## Skills the user runs\n\n\
          Run one only when the user sends `/{NAME}:<skill>` or asks for it by name.\n\n{user_only}\n\
          ## Shared pages\n\n\
-         - `{NAME}/{VISUAL_CHECK}`: how the skills look at rendered UI, with screenshots from \
-         tooling the project already has and `view_image`, and what a still image cannot show.\n\
+         - `{NAME}/{VISUAL_CHECK}`: inspect rendered UI with `browser` in `code`, compare \
+         screenshots and measurements, and identify checks that need a real device.\n\
          - `{NAME}/{UI_CHEATSHEET}` and `{NAME}/{PERFORMANCE_CHEATSHEET}`: one-screen summaries \
          of the UI and animation-performance rules.\n",
         short = library.upstream().short_commit(),
@@ -102,6 +103,8 @@ mod tests {
     const USER_HEADING: &str = "## Skills the user runs";
     const ANIMATE: &str = "animate";
     const USER_ONLY: &[&str] = &[
+        "ask-emil",
+        "learn-taste",
         "prototype",
         "review-animations",
         "pick-ui-library",
@@ -123,6 +126,8 @@ mod tests {
         r"skills\.sh|npx skills",
         r"isolated worktree",
         r"browser tooling",
+        r"no browser of its own|browser\.act\(|artifact tool",
+        r"`\.\./[a-z-]+/SKILL\.md`",
         r"non-interactively",
         r"I'm ready to",
         r#"(^|[\s`"'(=:])/tmp\b"#,
@@ -192,7 +197,7 @@ mod tests {
             .map(|skill| skill.name.as_str())
             .collect();
         let loaded = Regex::new(&format!(
-            "`{NAME}/({})`",
+            "`{NAME}/(?:{SKILLS_DIR}/)?({})(?:/SKILL.md)?/?`",
             alternation(user_only.iter().copied())
         ))
         .unwrap();
@@ -222,7 +227,7 @@ mod tests {
 
     #[test]
     fn every_skill_a_page_loads_is_shipped() {
-        let loaded = Regex::new(&format!(r"`{NAME}/([a-z-]+)`")).unwrap();
+        let loaded = Regex::new(&format!(r"`{NAME}/([a-zA-Z./-]+)`")).unwrap();
         for (path, text) in library().pages() {
             for capture in loaded.captures_iter(text) {
                 let name = &capture[1];
@@ -258,8 +263,35 @@ mod tests {
     }
 
     #[test]
+    fn skill_aliases_resolve_to_the_same_page_and_gate() {
+        for skill in library().skills() {
+            let name = &skill.name;
+            assert_eq!(
+                skill.user_only,
+                USER_ONLY.contains(&name.as_str()),
+                "{name}"
+            );
+            let path = format!("{SKILLS_DIR}/{name}/SKILL.md");
+            for alias in [name.clone(), format!("{name}/SKILL.md"), path.clone()] {
+                assert_eq!(library().skill_at(&alias), Some(skill), "{alias}");
+                assert_eq!(library().page(&alias).unwrap().0, path, "{alias}");
+            }
+        }
+    }
+
+    #[test]
     fn the_visual_check_page_is_served() {
         let loaded = library().load(&format!("/{VISUAL_CHECK}")).unwrap();
-        assert!(loaded.page.is_some());
+        let check = loaded.page.unwrap();
+        for method in [
+            "status",
+            "observe",
+            "perform",
+            "screenshot",
+            "measure",
+            "handoff",
+        ] {
+            assert!(check.contains(&format!("browser.{method}(")), "{method}");
+        }
     }
 }

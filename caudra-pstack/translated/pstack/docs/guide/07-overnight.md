@@ -77,7 +77,7 @@ For a quick status instead of an audit, run [`/pstack:ketchup`](../../skills/ket
 
 ## When the night holds a queue, not a task
 
-The contract above drives one task to one finish condition. Some nights hold more, a queue of independent changes or a whole program. Three playbooks scale the same trust up.
+The contract above drives one task to one finish condition. Some nights hold more, a queue of independent changes or a whole program. Two playbooks and one skill scale the same trust up.
 
 [Autopilot-full](../../skills/poteto-mode/playbooks/autopilot-full.md) runs a queue of independent PRs to merged. Each PR gets one owner agent that carries it from build through merge, and no owner merges on its own verdict. A swarm of fresh verifiers checks the owner's code-ready head. A later rebase or minor fix gets one fresh verifier, and only new behavior or a large new diff calls the full swarm again. Only a clean verdict on the patch that merges authorizes the merge:
 
@@ -85,21 +85,21 @@ The contract above drives one task to one finish condition. Some nights hold mor
 /pstack:poteto-mode full autopilot on this queue. each item is independent. i want them merged by morning.
 ```
 
-[Autopilot-stack](../../skills/poteto-mode/playbooks/autopilot-stack.md) runs the same owner loop but ships nothing. You wake up to one linear base-branch stack with a verifier's verdict on every link, and you review and land it yourself. Pick it over Autopilot-full when the changes are coupled, or when you want your own eyes on the work before anything merges:
+[Autopilot-stack](../../skills/poteto-mode/playbooks/autopilot-stack.md) is Autopilot-full without the merge. You wake up to verified PRs, each with its verdict, and you review and land them yourself. A PR stacks only on a PR it builds on. Pick it over Autopilot-full when you want your own eyes on the work before anything merges:
 
 ```text
-/pstack:poteto-mode autopilot these five changes but stack them, don't ship. i'll land the stack in the morning.
+/pstack:poteto-mode autopilot these five changes, but don't merge. i'll land them in the morning.
 ```
 
-[Orchestrate](../../skills/poteto-mode/playbooks/orchestrate.md) is for a program that outlives any single agent: multi-day, many stacked PRs, fleets of subagents under one standing coordinator chat. The coordinator authors briefs, collects what its subagents finish, keeps the lowest unmerged PR green, and never writes code itself. It's deliberately heavy machinery. If one agent could finish the work in a session, the playbook itself routes you back to the overnight contract above:
+A whole program, such as a migration across many packages, has no playbook of its own. `/pstack:poteto-mode` routes large or cross-cutting work to [`/pstack:figure-it-out`](../../skills/figure-it-out/SKILL.md), which designs one rigorous run for it:
 
 ```text
-/pstack:poteto-mode orchestrate the store migration. own it until every package is converted and merged. i'll check in twice a day.
+/pstack:poteto-mode migrate every package to the new store. own it until each one is converted and merged. i'll check in twice a day.
 ```
 
 ## Run many projects in parallel
 
-A long-lived Caudra session gives one coordinator agent a persistent thread. The coordinator doesn't write code. It directs tasks, each working in its own git worktree, so the work never collides with your checkout or with each other. That's the shape the Orchestrate playbook expects. Start your prompts to the coordinator with `/pstack:poteto-mode`, and the tasks it starts follow the playbooks.
+Keep the goal and progress in one Caudra session. Start local workers with `task`, one worktree per writer. To hand a piece to a named agent on the hub, use `messaging.commission` in `code` after reading `help("messaging")`. Give it a revision and a clear deliverable. A linked node may have its own checkout. Check the returned patch and evidence before integrating it.
 
 A few habits help:
 

@@ -6,7 +6,7 @@ argument-hint: "<role and level>"
 
 # /knowledge-work:human-resources-draft-offer
 
-> See [CONNECTORS.md](../../CONNECTORS.md) for tool categories and `knowledge-work/caudra/tools.md` to check and use connected servers.
+> See [CONNECTORS.md](../../CONNECTORS.md) for tool categories and `knowledge-work/caudra/tools.md` to check and use connected tools.
 
 Draft a complete offer letter for a new hire.
 
@@ -64,16 +64,18 @@ We are pleased to offer you the position of [Title] at [Company]...
 - [Any flags or considerations]
 ```
 
-## If MCP Servers Are Connected
+Keep the hiring manager notes out of the candidate's letter. Follow the requested format. For a print-ready letter or PDF, load `typst` and follow `knowledge-work/caudra/output.md`.
+
+## Using connected tools
 
 In Plan mode, the main agent records intended changes in the session plan and waits for Build mode before writing. A delegated task returns its draft instead.
 
-If the **HRIS** MCP server is connected:
+If the **HRIS** is connected:
 - Pull comp band data for the level/role
 - Verify headcount approval
 - Auto-populate benefits details
 
-If the **ATS** MCP server is connected:
+If the **ATS** is connected:
 - Pull candidate details from the application
 - Update offer status in the pipeline
 

@@ -68,9 +68,9 @@ Do both of these in parallel.
 
 **A. Check existing files first.** Search Google Drive or M365 through their MCP servers
 (`knowledge-work/caudra/tools.md`), and the owner's local folders such as the Desktop with
-`file_glob` and `file_grep`, for prior JDs, offer letter templates, or interview guides.
+`file_glob`, for prior JDs, offer letter templates, or interview guides.
 Search on the role title plus terms like "job description", "JD", "offer letter",
-"interview". If found, read them — they become the
+"interview". If found, read them (a Word file with `docs.read` in `code`) — they become the
 baseline for Phases 3 through 5. Confirm the Drive or M365 is the owner's before the first
 read — account matches the `business-context.md` memory note, or the owner names the
 folder — and search by the business name, never recent files (`../../shared/tenant-scope.md`).
@@ -147,7 +147,7 @@ Either way:
   review disclaimer
 - Don't invent compensation figures. Leave them as placeholders if not provided
 
-Save as `[Role]-Offer-Letter.docx`.
+Save as `[Role]-Offer-Letter.docx`. If the owner also wants a print-ready letter, load `typst` and follow `knowledge-work/caudra/output.md`.
 
 **Then branch on the Phase 1 delivery preference:** DocuSign goes to Phase 6; Word-doc-only
 skips it and closes out.

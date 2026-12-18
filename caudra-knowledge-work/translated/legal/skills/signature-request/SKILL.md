@@ -6,7 +6,7 @@ argument-hint: "<document or contract to send>"
 
 # /knowledge-work:legal-signature-request -- E-Signature Routing
 
-> See [CONNECTORS.md](../../CONNECTORS.md) for tool categories and `knowledge-work/caudra/tools.md` to check and use connected servers.
+> See [CONNECTORS.md](../../CONNECTORS.md) for tool categories and `knowledge-work/caudra/tools.md` to check and use connected tools.
 
 Prepare a document for electronic signature — verify completeness, set signing order, and route for execution.
 
@@ -57,7 +57,7 @@ Gather signing details:
 
 In Plan mode, the main agent records intended changes in the session plan and waits for Build mode before writing. A delegated task returns its draft instead.
 
-**If the e-signature MCP server is connected:**
+**If an e-signature tool is connected:**
 - Create the signature envelope/request
 - Set signing fields and order
 - Add any required initials or date fields
@@ -65,7 +65,7 @@ In Plan mode, the main agent records intended changes in the session plan and wa
 
 **If not connected:**
 - Generate a signing instruction document
-- Provide the document formatted for wet signature or manual e-sign
+- Provide the document formatted for wet signature or manual e-sign. Load `typst` before typesetting a new PDF (`knowledge-work/caudra/output.md`). Preserve any supplied signature copy.
 - List all signers with contact information
 
 ## Output

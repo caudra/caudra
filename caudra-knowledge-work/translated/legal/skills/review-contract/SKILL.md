@@ -6,7 +6,7 @@ argument-hint: "<contract file or text>"
 
 # /knowledge-work:legal-review-contract -- Contract Review Against Playbook
 
-> See [CONNECTORS.md](../../CONNECTORS.md) for tool categories and `knowledge-work/caudra/tools.md` to check and use connected servers.
+> See [CONNECTORS.md](../../CONNECTORS.md) for tool categories and `knowledge-work/caudra/tools.md` to check and use connected tools.
 
 Review a contract against your organization's negotiation playbook. Analyze each clause, flag deviations, generate redline suggestions, and provide business impact analysis.
 
@@ -26,6 +26,7 @@ Review the contract the user supplied with the command.
 
 Accept the contract in any of these formats:
 - **File attachment or path**: PDF, DOCX, or other document format
+  Read a `.docx` with `docs.read` in `code`, which shows the counterparty's tracked changes and comments inline, and a PDF with `pdf.text`. To see what changed between two PDF versions, use `pdf.diff`.
 - **URL**: Link to a contract in your CLM, cloud storage (e.g., Box, Egnyte, SharePoint), or other document system
 - **Pasted text**: Contract text pasted directly into the conversation
 
@@ -309,7 +310,7 @@ Issues that improve the position but can be conceded strategically:
 
 In Plan mode, the main agent records intended changes in the session plan and waits for Build mode before writing. A delegated task returns its draft instead.
 
-If a Contract Lifecycle Management system is connected via MCP:
+If a Contract Lifecycle Management system is connected:
 - Recommend the appropriate approval workflow based on contract type and risk level
 - Suggest the correct routing path (e.g., standard approval, senior counsel, outside counsel)
 - Note any required approvals based on contract value or risk flags

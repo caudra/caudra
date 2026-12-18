@@ -10,18 +10,18 @@ Set `knowledge_work = true` under `[plugins.skill]` in `caudra.toml`.
 
 These skills turn the agent into a data analyst collaborator. They help you explore datasets, write optimized SQL, build visualizations, create interactive dashboards, and validate analyses before sharing with stakeholders.
 
-### With a Data Warehouse Server
+### With a connected data warehouse
 
-Connect your data warehouse's MCP server (e.g., Snowflake, Databricks, BigQuery, or any SQL-compatible database) for the best experience. The agent will:
+If the warehouse connection supports schema discovery and queries, the agent can:
 
 - Query your data warehouse directly
 - Explore schemas and table metadata
 - Run analyses end-to-end without copy-pasting
 - Iterate on queries based on results
 
-### Without a Data Warehouse Server
+### Without a connected data warehouse
 
-Without a data warehouse server, paste SQL results or attach CSV/Excel files (or name their paths) for analysis and visualization. The agent can also write SQL queries for you to run manually, and then analyze the results you provide.
+Paste SQL results or attach CSV/Excel files (or name their paths) for analysis and visualization. The agent can also write SQL queries for you to run manually, and then analyze the results you provide.
 
 ## Commands
 
@@ -104,9 +104,9 @@ Agent: [Reviews methodology] → [Checks for survivorship bias in churn analysis
 
 ## Connecting Your Data Stack
 
-> For tool categories and examples, see [CONNECTORS.md](CONNECTORS.md). Check which servers are connected as `knowledge-work/caudra/tools.md` describes.
+> For tool categories and examples, see [CONNECTORS.md](CONNECTORS.md). Check which tools are available as `knowledge-work/caudra/tools.md` describes.
 
-These skills work best when connected to your data infrastructure. Add MCP servers for:
+Examples of tools you can connect:
 
 - **Data Warehouse**: Snowflake, Databricks, BigQuery, Definite, or any SQL-compatible database
 - **Analytics/BI**: Amplitude, Looker, Tableau, or similar
@@ -115,4 +115,4 @@ These skills work best when connected to your data infrastructure. Add MCP serve
 - **Data Orchestration**: Airflow, dbt, Dagster, Prefect
 - **Data Ingestion**: Fivetran, Airbyte, Stitch
 
-Add each server to your MCP config, `~/.config/caudra/mcp.toml` or the project's `.caudra/mcp.toml`, to enable direct data access (`knowledge-work/caudra/tools.md`).
+You can inspect formulas and edit `.xlsx` workbooks in the project without a connection to Excel.

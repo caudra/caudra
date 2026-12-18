@@ -6,15 +6,15 @@ argument-hint: "<query>"
 
 # Search Command
 
-> For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which servers are connected as `knowledge-work/caudra/tools.md` describes.
+> For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which tools are available as `knowledge-work/caudra/tools.md` describes.
 
-Search across all connected MCP sources in a single query. Decompose the user's question, run parallel searches, and synthesize results.
+Search across the sources in scope for the query. Decompose the user's question, run parallel searches, and synthesize results.
 
 ## Instructions
 
 ### 1. Check Available Sources
 
-Before searching, determine which MCP servers are available. Every source is an MCP server, a namespace in the `code` tool: read the `# MCP servers` list, or call `await mcp.servers()`, and find a search tool it leaves out with `await mcp.search("<what you need>")` (`knowledge-work/caudra/tools.md`). Common sources:
+Use `knowledge-work/enterprise-search/source-management` to identify searchable sources. Respect explicit filters. If the account, workspace or project is ambiguous, ask before searching. Common sources:
 
 - **Chat** — chat platform tools
 - **Email** — email tools
@@ -23,16 +23,9 @@ Before searching, determine which MCP servers are available. Every source is an 
 - **CRM** — CRM tools
 - **Knowledge base** — knowledge base tools
 
-If no MCP servers are connected:
-```
-To search across your tools, you'll need to connect at least one source.
-Add a chat, email, cloud storage, or other server to your MCP config
-(~/.config/caudra/mcp.toml, or the project's .caudra/mcp.toml).
-/mcp shows each server's state.
+For a question about an earlier Caudra conversation, read `help("history")` in `code`. Use `history.search` with `scope: "session"` for this chat or `scope: "project"` for the current project, then `history.read` on the matching reference. Keep private history out of external queries and shared results.
 
-Supported sources: chat, email, cloud storage, project tracker, CRM, knowledge base,
-and any other service with an MCP server.
-```
+If no relevant source is available, work from supplied files or ask for an export. Say which sources you could not check.
 
 ### 2. Parse the User's Query
 
@@ -51,30 +44,30 @@ Analyze the search query to understand:
 
 ### 3. Decompose into Sub-Queries
 
-For each available source, create a targeted sub-query using that source's native search syntax. `await help("<server>")` in `code` lists a server's tools and their arguments:
+For each source in scope, use its native search syntax. In `code`, read `help` for the module or server before mapping filters:
 
 **Chat:**
-- Use the chat server's search and read tools
+- Use the chat tool's search and read operations
 - Translate filters: `from:` maps to sender, `in:` maps to channel/room, dates map to time range filters
 - Use natural language queries for semantic search when appropriate
 - Use keyword queries for exact matches
 
 **Email:**
-- Use the email server's search tools
+- Search the selected mailbox
 - Translate filters: `from:` maps to sender, dates map to time range filters
 - Map `type:` to attachment filters or subject-line searches as appropriate
 
 **Cloud storage:**
-- Use the cloud storage server's file search tools
+- Search the selected drive or folder
 - Translate to file query syntax: name contains, full text contains, modified date, file type
 - Consider both file names and content
 
 **Project tracker:**
-- Use the project tracker server's task search or typeahead tools
+- Use `integrations.search` for Jira or forge issues, or the tracker's search tools. For personal cards, use `board.list()` and `board.read` in this repository.
 - Map to task text search, assignee filters, date filters, project filters
 
 **CRM:**
-- Use the CRM server's query tools
+- Use the CRM's query tools
 - Search across Account, Contact, Opportunity, and other relevant objects
 
 **Knowledge base:**

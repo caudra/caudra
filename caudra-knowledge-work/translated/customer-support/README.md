@@ -38,11 +38,11 @@ These skills turn the agent into a customer support co-pilot. They help you:
 
 ## Data Sources
 
-> For tool categories and examples, see [CONNECTORS.md](CONNECTORS.md). Check which servers are connected as `knowledge-work/caudra/tools.md` describes.
+> For tool categories and examples, see [CONNECTORS.md](CONNECTORS.md). Check which tools are available as `knowledge-work/caudra/tools.md` describes.
 
 Connect your support platform, knowledge base, and communication tools for the best experience. Without them, provide customer context manually.
 
-**Example MCP servers:**
+**Example tools:**
 - Chat (Slack) for internal discussions and customer channel context
 - Support platform (Intercom) for ticket history and customer conversations
 - CRM (HubSpot) for account details and contact information
@@ -127,11 +127,11 @@ Agent: [Generates a structured how-to article with prerequisites,
 
 ## Configuration
 
-The skills work with whichever MCP servers you have connected. For the richest experience, add more data sources to your MCP config (`knowledge-work/caudra/tools.md`):
+The skills work with whichever tools you have connected. For the richest experience, connect more data sources (`knowledge-work/caudra/tools.md`):
 
 1. **Support platform**: Add your ticketing system for ticket history and customer context
 2. **Knowledge base**: Add your wiki for internal documentation and existing KB articles
 3. **Project tracker**: Add your issue tracker for bug reports and feature requests
 4. **CRM**: Add your CRM for account details and contact information
 
-Without these servers, the skills ask you to provide context manually and offer frameworks and templates you can fill in with your own data.
+Without these tools, the skills ask you to provide context manually and offer frameworks and templates you can fill in with your own data.

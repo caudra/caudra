@@ -69,11 +69,11 @@ If your brand style guide is saved in memory, the agent will check your content 
 
 Ask the agent to save your brand voice, style guide, and target personas with the `memory` tool, such as in a `brand-voice.md` note, for personalized output. This allows commands like `/knowledge-work:marketing-draft-content` and `/knowledge-work:marketing-brand-review` to automatically apply your brand standards without prompting each time.
 
-## MCP Integrations
+## Connected tools
 
-> For tool categories and examples, see [CONNECTORS.md](CONNECTORS.md). Check which servers are connected as `knowledge-work/caudra/tools.md` describes.
+> For tool categories and examples, see [CONNECTORS.md](CONNECTORS.md). Check which tools are available as `knowledge-work/caudra/tools.md` describes.
 
-These skills work with the following MCP servers:
+Examples of tools you can use with these skills:
 
 - **Slack** — Share drafts, reports, and briefs with your team
 - **Canva** — Create and edit design assets

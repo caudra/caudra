@@ -26,7 +26,7 @@ No tab switching. No remembering which tool has what. Ask the question, get the 
 
 ## What It Searches
 
-> For tool categories and examples, see [CONNECTORS.md](CONNECTORS.md). Check which servers are connected as `knowledge-work/caudra/tools.md` describes.
+> For tool categories and examples, see [CONNECTORS.md](CONNECTORS.md). Check which tools are available as `knowledge-work/caudra/tools.md` describes.
 
 Connect any combination of sources. The more you connect, the more complete your answers.
 
@@ -40,7 +40,7 @@ Connect any combination of sources. The more you connect, the more complete your
 | **CRM** | Accounts, contacts, opportunities |
 | **Ticketing** | Support tickets, customer issues |
 
-Each source is an MCP server. Add more servers to your MCP config to expand what the agent can search (`knowledge-work/caudra/tools.md`).
+Choose the account and project to search. Caudra can use saved Jira and forge connections, MCP tools or files you provide. For your own tasks or earlier Caudra discussions, specify the board or project history.
 
 ---
 
@@ -78,7 +78,7 @@ Three skills power the search experience:
 
 **Search Strategy** (`knowledge-work/enterprise-search/search-strategy`) — Query decomposition and source-specific translation. Breaks your natural language question into targeted searches per source, handles ambiguity, and falls back gracefully when sources are unavailable.
 
-**Source Management** (`knowledge-work/enterprise-search/source-management`) — Knows which MCP servers are available, guides you to connect new ones, manages source priority, and handles rate limits.
+**Source Management** (`knowledge-work/enterprise-search/source-management`) checks available sources, helps you connect tools, sets search priorities and handles rate limits.
 
 **Knowledge Synthesis** (`knowledge-work/enterprise-search/knowledge-synthesis`) — Combines results from multiple sources into coherent answers. Deduplicates cross-source information, attributes sources, scores confidence based on freshness and authority, and summarizes large result sets.
 
@@ -138,7 +138,7 @@ Result: "Based on message history and doc authorship,
 2. Search across everything: `/knowledge-work:enterprise-search-search [your question here]`
 3. Get a digest: `/knowledge-work:enterprise-search-digest --daily`
 
-The more sources you connect as MCP servers, the more complete your search results. Start with chat, email, and cloud storage, then add your wiki, project management tool, and CRM as needed.
+See `knowledge-work/caudra/tools.md` for setup. Choose sources relevant to the question, such as a wiki for policy or a tracker for current status.
 
 ---
 

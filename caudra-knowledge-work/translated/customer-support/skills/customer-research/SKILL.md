@@ -6,7 +6,7 @@ argument-hint: "<question or topic>"
 
 # /knowledge-work:customer-support-customer-research
 
-> For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which servers are connected as `knowledge-work/caudra/tools.md` describes.
+> For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which tools are available as `knowledge-work/caudra/tools.md` describes.
 
 Multi-source research on a customer question, product topic, or account-related inquiry. Synthesizes findings from all available sources with clear attribution and confidence scoring.
 
@@ -57,7 +57,7 @@ Search systematically through the source tiers below, adapting to what is connec
 - Third-party documentation: integration partners, complementary tools
 
 **Tier 5 — Inferred or Analogical (use when direct sources don't yield answers):**
-- Similar situations: how similar questions were handled before
+- Similar situations: how similar questions were handled before, including earlier conversations in this project (`history.search` in `code` with `scope: "project"`)
 - Analogous customers: what worked for comparable accounts
 - General best practices: industry standards and norms
 

@@ -6,7 +6,7 @@ argument-hint: "<analysis to review>"
 
 # /knowledge-work:data-validate-data - Validate Analysis Before Sharing
 
-> For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which servers are connected as `knowledge-work/caudra/tools.md` describes.
+> For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which tools are available as `knowledge-work/caudra/tools.md` describes.
 
 Review an analysis for accuracy, methodology, and potential biases before sharing with stakeholders. Generates a confidence assessment and improvement suggestions.
 
@@ -22,6 +22,8 @@ The analysis can be:
 - SQL queries and their results
 - Charts and their underlying data
 - A description of methodology and findings
+
+For project files, compare the report in `docs.read` or `pdf.text` with the source ranges in `sheet.read` in `code`. Inspect formulas and errors in `.xlsx` files. Use `pdf.render` to check chart labels and axes that text extraction misses.
 
 ## Workflow
 

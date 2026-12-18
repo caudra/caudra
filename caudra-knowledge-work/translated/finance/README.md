@@ -52,33 +52,33 @@ Set `knowledge_work = true` under `[plugins.skill]` in `caudra.toml`.
 2. Run `/knowledge-work:finance-sox-testing procure-to-pay 2024-Q4` to test procurement controls
 3. Review sample selections and document test results
 
-## MCP Integration
+## Connected tools
 
-> See [CONNECTORS.md](CONNECTORS.md) for tool categories and `knowledge-work/caudra/tools.md` to check which servers are connected.
+> See [CONNECTORS.md](CONNECTORS.md) for tool categories and `knowledge-work/caudra/tools.md` to check which tools are available.
 
-Connect the financial data sources you use through their MCP servers:
+Connect the financial data sources you use:
 
 ### ERP / Accounting System
 
-Connect your ERP (e.g., NetSuite, SAP) MCP server to pull trial balances, subledger data, and journal entries automatically.
+Connect your ERP (e.g., NetSuite, SAP) to pull trial balances, subledger data, and journal entries automatically.
 
 ### Data Warehouse
 
-Connect your data warehouse (e.g., Snowflake, BigQuery) MCP server to query financial data, run variance analysis, and pull historical comparisons.
+Connect your data warehouse (e.g., Snowflake, BigQuery) to query financial data, run variance analysis, and pull historical comparisons.
 
 ### Spreadsheets
 
-Connect spreadsheet tools (e.g., Google Sheets, Excel) for workpaper generation, reconciliation templates, and financial model updates.
+Connect spreadsheet tools (e.g., Google Sheets) for workpaper generation, reconciliation templates, and financial model updates. For `.xlsx` files in the project, the agent uses `sheet` in `code`, with no server to connect.
 
 ### Analytics / BI
 
 Connect your BI platform (e.g., Tableau, Looker) to pull dashboards, KPIs, and trend data for variance explanations.
 
-> **Note:** Connect your ERP and data warehouse MCP servers to pull financial data automatically. Without these, paste data, attach files, or give their paths for analysis.
+> **Note:** Connect your ERP and data warehouse to pull financial data automatically. Without these, paste data, attach files, or give their paths for analysis.
 
 ## Configuration
 
-Add the relevant servers to `~/.config/caudra/mcp.toml` or the project’s `.caudra/mcp.toml`. These are the kinds of tools the finance skills use:
+Add MCP servers for the relevant tools to `~/.config/caudra/mcp.toml` or the project’s `.caudra/mcp.toml`. These are the kinds of tools the finance skills use:
 
 - `erp-accounting` — ERP or accounting system for GL, subledger, and JE data
 - `data-warehouse` — Data warehouse for financial queries and historical data

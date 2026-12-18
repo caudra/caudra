@@ -1,14 +1,14 @@
-# MCP Servers
+# Connected tools
 
 ## How tool references work
 
-These skills name tools by category. For example, HRIS might mean Workday, BambooHR, or any other HRIS with an MCP server.
+Employee and candidate records are personal data. Pull only the fields the task needs, from the HRIS or ATS the user named. Read handbooks and policy files with `docs.read` or `pdf.text` in `code`, and an `.xlsx` census or comp file with `sheet`.
 
-For setup and how to check which servers are connected, see `knowledge-work/caudra/tools.md`.
+See `knowledge-work/caudra/tools.md` to check what is available and how to connect a tool.
 
-## MCP servers for these skills
+## Examples by category
 
-| Category | Example products |
+| Category | Example tools |
 |----------|------------------|
 | ATS | Greenhouse, Lever, Ashby, Workable |
 | Calendar | Google Calendar, Microsoft 365 |

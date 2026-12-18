@@ -32,8 +32,8 @@ credentials costs more than a question.
 
 Capture this in Phase 1 so the right Phase 5 and 6 path is clear before any writing starts.
 
-- **Send via DocuSign** — the skill opens DocuSign in the browser, has the user pick the
-  letter for upload, sets up the envelope, and saves a draft for review before sending.
+- **Send via DocuSign** — the skill opens DocuSign in the browser, uploads the letter, sets up
+  the envelope, and saves a draft for review before sending.
 - **Word doc only** — the skill saves the offer letter as a `.docx` and stops. The user
   handles routing themselves.
 

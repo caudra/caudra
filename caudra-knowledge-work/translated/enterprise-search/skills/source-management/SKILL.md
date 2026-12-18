@@ -1,18 +1,18 @@
 ---
 name: source-management
-description: Manages connected MCP sources for enterprise search. Detects available sources, guides users to connect new ones, handles source priority ordering, and manages rate limiting awareness.
+description: Identifies searchable sources, helps users connect tools, ranks sources by query type and handles rate limits.
 user-invocable: false
 ---
 
 # Source Management
 
-> For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which servers are connected as `knowledge-work/caudra/tools.md` describes.
+> For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which tools are available as `knowledge-work/caudra/tools.md` describes.
 
 Knows what sources are available, helps connect new ones, and manages how sources are queried.
 
 ## Checking Available Sources
 
-Determine which MCP servers are connected: read the `# MCP servers` list, or call `await mcp.servers()` in the `code` tool (`knowledge-work/caudra/tools.md`). Each source is a server, a namespace of tools in `code`:
+Match the question to the user's account, workspace and project before reading records. In `code`, check `integrations.list()` for saved Jira and forge connections and `mcp.search` for tools on MCP servers. If two connections cover the same records, use the one the user selected or ask which to use. Never retry a refused search through another connection.
 
 | Source | Key capabilities |
 |--------|-----------------|
@@ -23,7 +23,7 @@ Determine which MCP servers are connected: read the `# MCP servers` list, or cal
 | **CRM** | Query records (accounts, contacts, opportunities) |
 | **Knowledge base** | Semantic search, keyword search |
 
-If the list shows the server as connected, the source is searchable. A server that reads `needs login`, `awaiting trust`, or `failed` is not connected: tell the user what its state says.
+Verify the tool can search the requested records. Report unavailable sources separately from searches that found no matches. When the user supplies project files, use `docs.read` for Office documents, `pdf.text` for PDF pages and `sheet.read` for workbook ranges. Keep source locations for citations.
 
 ## Guiding Users to Connect Sources
 
@@ -32,29 +32,18 @@ When a user searches but has few or no sources connected:
 ```
 You currently have [N] source(s) connected: [list].
 
-To expand your search, you can add MCP servers for more sources to your MCP config
-(~/.config/caudra/mcp.toml, or the project's .caudra/mcp.toml):
+You can provide an export or connect a source that covers the missing records:
 - Chat — messages, threads, channels
 - Email — emails, conversations, attachments
 - Cloud storage — docs, sheets, slides
 - Project tracker — tasks, projects, milestones
 - CRM — accounts, contacts, opportunities
 - Knowledge base — wiki pages, knowledge base articles
-
-The more sources you connect, the more complete your search results.
 ```
 
 When a user asks about a specific tool that is not connected:
 
-```
-[Tool name] isn't currently connected. To add it:
-1. Add an [mcp.<name>] table for the [tool] MCP server to your MCP config
-   (~/.config/caudra/mcp.toml, or the project's .caudra/mcp.toml)
-2. Sign in when Caudra opens the browser (caudra mcp auth <name> signs in again)
-3. Check its state with /mcp
-
-Once connected, it will be automatically included in future searches.
-```
+For Jira or a supported forge, point them to Integrations in the web UI. For a tool available through MCP, use the setup steps in `knowledge-work/caudra/tools.md`.
 
 ## Source Priority Ordering
 
@@ -120,7 +109,7 @@ When query type is unclear:
 
 ## Rate Limiting Awareness
 
-MCP sources may have rate limits. Handle them gracefully:
+Check each service for rate limits:
 
 ### Detection
 
@@ -167,9 +156,4 @@ When reporting search results, include which sources were searched so the user k
 
 ## Adding Custom Sources
 
-The enterprise search skills work with any source that has an MCP server. As new MCP servers become available, they can be added to the user's MCP config: `~/.config/caudra/mcp.toml`, or the project's `.caudra/mcp.toml`. The search and digest skills will automatically detect and include new sources based on the connected servers.
-
-To add a new source:
-1. Add an `[mcp.<name>]` table for the server to the MCP config (load `caudra-docs/mcp` with the `skill` tool for the format)
-2. Sign in if required: Caudra opens the browser for an OAuth login, and `caudra mcp auth <name>` signs in again. A project's new server waits in `/mcp` until the user reviews it
-3. The source will be included in subsequent searches automatically
+Check the source's search and read operations, supported filters and pagination. Test with a narrow query in the chosen project. Adding a connection does not expand the scope of a scheduled digest.

@@ -32,7 +32,7 @@ Four paths. Pick from the message and context.
 
 If the owner says "update the CRM" with nothing referenced, ask which record. One question.
 
-Check the connected servers per `knowledge-work/caudra/tools.md`. In Plan mode, put intended writes in the session plan and wait for Build mode.
+Check which tools are available as `knowledge-work/caudra/tools.md` describes. In Plan mode, put intended writes in the session plan and wait for Build mode.
 
 **Which CRM.** HubSpot, Monday.com, Salesforce, and Zoho CRM are peers (`../../shared/crm-of-record.md`); whichever is connected is the CRM of record, and with two connected the owner names one. The steps below name the HubSpot call first, then the Salesforce equivalent. Salesforce has no per-object tools: every step runs `discover` → `describe` → `dispatch_readonly` for reads and `dispatch` only for an approved write, with the object and field names in `reference/salesforce-fields.md` and the flow in `../../shared/connector-call-shapes.md`.
 

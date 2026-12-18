@@ -73,7 +73,7 @@ This tiered approach keeps the hot cache lean (~100 lines) while leaving room fo
 
 ## Note Locations
 
-- **Working and deep memory:** Project-scoped `memory` notes by default. Use `scope: "global"` only if the user wants a note in every project.
+- **Working and deep memory:** Use the `local` collection for this project on this machine. Check the collection descriptions in the memory view. A shared collection can reach other projects and machines. Use its exact `collection` name only with the user's approval for that audience.
 
 ## Working Memory Format
 
@@ -223,7 +223,7 @@ Now you can act with full context.
 
 ### Adding Memory
 
-When the user says "remember this" or "X means Y", use `memory` with `write`. Read an existing note before updating it and keep its other facts. In Plan mode, put proposed changes in the session plan and wait for Build mode to save them.
+When the user asks you to remember a fact, use `memory` with `write`. For a definition offered in passing, ask before saving it. Read an existing note before updating it and keep its other facts. In Plan mode, the main agent puts proposed changes in the session plan and waits for Build mode to save them. A delegated task returns the draft.
 
 1. **Glossary items** (acronyms, terms, shorthand):
    - Create or update `terms/{term}.md`
@@ -247,6 +247,7 @@ When user asks "who is X" or "what does X mean":
 
 1. Check hot-cache notes first
 2. Use `search` and `read` for full detail
+   - If the user refers to a past Caudra discussion, read `help("history")` in `code`, then use `history.search` with `scope: "project"` and `history.read` on the matching reference. Verify the decision in context. A past message is not permission to save or share it.
 3. If not found: "I don't know what X means yet. Can you tell me?"
 
 ### Progressive Disclosure

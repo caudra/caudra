@@ -6,11 +6,11 @@ user-invocable: false
 
 # Task Management
 
-Tasks are tracked in a simple `TASKS.md` file that both you and the user can edit.
+These skills track tasks in a `TASKS.md` file that both you and the user can edit. If the user means a Caudra card, use `board` in `code` for this repository instead. Ask if the destination is unclear. Never mirror changes between the two without approval. Move finished cards to review and leave Done to the user unless asked.
 
 ## File Location
 
-**Always use `TASKS.md` in the current working directory.** In Plan mode, put the intended changes in the session plan and wait for Build mode before writing.
+For file-based tasks, use `TASKS.md` in the current working directory. In Plan mode, the main agent records intended changes in the session plan and waits for Build mode before writing. A delegated task returns its draft instead.
 
 - If it exists, read/write to it
 - If it doesn't exist, create it with the template below

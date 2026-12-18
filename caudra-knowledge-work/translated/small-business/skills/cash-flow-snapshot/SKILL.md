@@ -32,7 +32,7 @@ flags specific risks by name.
 
 ### Step 1 — Identify available data sources
 
-Check which MCP servers are connected per `knowledge-work/caudra/tools.md`. Pull from every one that is, in one batch:
+Check which tools are available as `knowledge-work/caudra/tools.md` describes. Pull from every one that is, in one batch:
 
 1. The ledger — MYOB, NetSuite, QuickBooks, Xero, or Zoho Books, whichever is connected — for AR aging, AP, fixed costs, and the cash balance. Ledgers are peers (`../../shared/connector-neutrality.md`); if two are connected, ask which is the source of record and take totals from that one only
 2. PayPal — transaction history and settlement timing

@@ -158,11 +158,11 @@ Collect:
 
 Inspect screenshots and video. Use read-only parallel workers for code history, test ideas, blast-radius mapping, and media review when useful. Each worker gets a narrow question and the Slack-write prohibition.
 
-Use pstack's `how` skill to trace the action through the repository. Use `why` for regression history and defensive code. Form competing cause hypotheses and identify evidence that would separate them.
+Trace the action through the repository with `source_code_context` and check callers with `source_code_refs`. Load `pstack/why` for regression history and defensive code. Form competing cause hypotheses and identify evidence that would separate them.
 
 ## 7. Reproduce
 
-Bring up the target app through the control adapter.
+Bring up the target app through the control adapter. For a live web check, load `pstack/control-ui` and use a dedicated test tab and test data. Never upload report attachments to an outside service or use a signed-in user profile as a test account.
 
 Confirm the correct app, workspace, account, data set, and feature state before acting. Use stable app markers. Do not rely on window order or a familiar title alone.
 

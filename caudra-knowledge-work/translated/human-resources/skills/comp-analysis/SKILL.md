@@ -6,7 +6,7 @@ argument-hint: "<role, level, or dataset>"
 
 # /knowledge-work:human-resources-comp-analysis
 
-> See [CONNECTORS.md](../../CONNECTORS.md) for tool categories and `knowledge-work/caudra/tools.md` to check and use connected servers.
+> See [CONNECTORS.md](../../CONNECTORS.md) for tool categories and `knowledge-work/caudra/tools.md` to check and use connected tools.
 
 Analyze compensation data for benchmarking, band placement, and planning. Helps benchmark compensation against market data for hiring, retention, and equity planning.
 
@@ -43,7 +43,7 @@ Attach a CSV, give its path, or paste your comp bands. I'll analyze placement, i
 - **Industry**: Tech vs. finance vs. healthcare
 
 ### Data Sources
-- **With a compensation data MCP server**: Pull verified benchmarks
+- **With a connected compensation data tool**: Pull verified benchmarks
 - **Without**: Use `websearch` and `webfetch`, public salary data, and user-provided context
 - Always note data freshness and source limitations
 
@@ -75,13 +75,13 @@ Provide percentile bands (25th, 50th, 75th, 90th) for base, equity, and total co
 - [Retention risks if applicable]
 ```
 
-## If MCP Servers Are Connected
+## Using connected tools
 
-If the **compensation data** MCP server is connected:
+If a **compensation data** tool is connected:
 - Pull verified market benchmarks by role, level, and location
 - Compare your bands against real-time market data
 
-If the **HRIS** MCP server is connected:
+If the **HRIS** is connected:
 - Pull current employee comp data for band analysis
 - Identify outliers and retention risks automatically
 

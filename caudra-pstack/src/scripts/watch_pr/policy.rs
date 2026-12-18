@@ -388,8 +388,12 @@ pub struct RunDependencies<'a> {
     pub emit: &'a mut dyn FnMut(&Verdict),
 }
 
-fn deadline_passed(started: f64, options: &PollingOptions, now: f64) -> bool {
-    options.timeout > 0.0 && now - started >= options.timeout
+fn remaining_seconds(started: f64, options: &PollingOptions, now: f64) -> f64 {
+    if options.timeout > 0.0 {
+        (options.timeout - (now - started)).max(0.0)
+    } else {
+        f64::INFINITY
+    }
 }
 
 enum StepResult {
@@ -428,13 +432,10 @@ fn poll_until_terminal(
                     consecutive_failures: failures,
                     retry_in_seconds,
                 }));
-                if deadline_passed(started, options, clock_now(dependencies.host)) {
-                    return Ok(
-                        stamp.stamp(Event::Timeout(TimeoutReason::StatusUnavailable { failure }))
-                    );
+                StepResult::Sleep {
+                    seconds: retry_in_seconds,
+                    on_deadline: Some(Event::Timeout(TimeoutReason::StatusUnavailable { failure })),
                 }
-                sleep_seconds(dependencies.host, retry_in_seconds)?;
-                continue;
             }
             Err(error) => return Err(error),
         };
@@ -444,12 +445,13 @@ fn poll_until_terminal(
                 seconds,
                 on_deadline,
             } => {
+                let remaining = remaining_seconds(started, options, clock_now(dependencies.host));
                 if let Some(event) = on_deadline
-                    && deadline_passed(started, options, clock_now(dependencies.host))
+                    && remaining <= 0.0
                 {
                     return Ok(stamp.stamp(event));
                 }
-                sleep_seconds(dependencies.host, seconds)?;
+                sleep_seconds(dependencies.host, seconds.min(remaining))?;
             }
             StepResult::Continue => {}
         }
@@ -703,7 +705,7 @@ pub fn evaluate_queue(
         });
     }
     state.frontier = Some(frontier.clone());
-    if deadline_passed(state.started_at, options, now) {
+    if remaining_seconds(state.started_at, options, now) <= 0.0 {
         return Ok(QueueEvaluation::Timeout {
             frontier,
             unmerged_count: active.len(),
@@ -1244,7 +1246,7 @@ mod tests {
         assert_eq!(kinds, ["WAITING", "WAITING", "WAITING"]);
         assert_eq!(
             host.slept(),
-            [Duration::from_secs(10), Duration::from_secs(10)]
+            [Duration::from_secs(10), Duration::from_secs(5)]
         );
     }
 }

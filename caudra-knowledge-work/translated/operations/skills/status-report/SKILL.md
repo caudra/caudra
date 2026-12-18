@@ -6,7 +6,7 @@ argument-hint: "[weekly | monthly | quarterly] [project or team]"
 
 # /knowledge-work:operations-status-report
 
-> See [CONNECTORS.md](../../CONNECTORS.md) for tool categories and `knowledge-work/caudra/tools.md` to check and use connected servers.
+> See [CONNECTORS.md](../../CONNECTORS.md) for tool categories and `knowledge-work/caudra/tools.md` to check and use connected tools.
 
 Generate a polished status report for leadership or stakeholders. Load `knowledge-work/operations/risk-assessment` with the `skill` tool for risk matrix frameworks and severity definitions.
 
@@ -17,6 +17,8 @@ Generate a polished status report for leadership or stakeholders. Load `knowledg
 ```
 
 ## Output
+
+Use the requested format or default to Markdown. Load `typst` for a printable status report or `slide-decks` for a presentation. See `knowledge-work/caudra/output.md`.
 
 ```markdown
 ## Status Report: [Project/Team] — [Period]
@@ -57,19 +59,19 @@ Generate a polished status report for leadership or stakeholders. Load `knowledg
 3. [Priority 3]
 ```
 
-## If MCP Servers Are Connected
+## Using connected tools
 
 In Plan mode, the main agent records intended changes in the session plan and waits for Build mode before writing. A delegated task returns its draft instead.
 
-If the **project tracker** MCP server is connected:
+If a **project tracker** is connected (Jira, GitHub, and GitLab can come through `integrations.search` and `integrations.issue` in `code`):
 - Pull project status, completed items, and upcoming milestones automatically
 - Identify at-risk items and overdue tasks
 
-If the **chat** MCP server is connected:
+If **chat** is connected:
 - Scan recent team discussions for decisions and blockers to include
 - Offer to post the finished report to a channel
 
-If the **calendar** MCP server is connected:
+If the **calendar** is connected:
 - Reference key meetings and decisions from the reporting period
 
 ## Tips

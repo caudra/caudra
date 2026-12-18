@@ -22,7 +22,6 @@ Ask which repository Benny works in. Setup, and every session Benny opens, works
 
 The shared pstack skills Benny uses are built in. Load each with the `skill` tool when a Benny file names it:
 
-- `pstack/how`
 - `pstack/why`
 - `pstack/tdd`
 - `pstack/unslop`

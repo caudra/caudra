@@ -1,36 +1,86 @@
 ---
 name: statechart
-description: "Draw what an app's user sees as a Mermaid statechart from a TLA+ model. States are gray if they work, red if still wrong, and green if fixed. Each bug the model checker finds is a numbered path. Use for /pstack:statechart, \"show the PM the bug\", or to turn an agreed chart into a TLA+ skeleton."
+description: "Check a TLA+ model and draw its state graph as Mermaid, with the shortest path to each broken rule, in the operator's words. Use for /pstack:statechart."
 disable-model-invocation: true
 ---
 
 # Statechart
 
-The chart shows what an app's user sees. A PM reads it to decide whether that behavior is right. Label each state with what is on the screen, such as "Paying". Label each step with what the user does or sees happen, such as "tap Pay" or "the charge goes through". Keep variable and action names out of labels. The command calls this user the reader, as in `readerActions` and reader steps.
+Draw how a TLA+ system moves between states, in the operator's words.
 
-The command is built in: run `await pstack.statechart("--help")` in the `code` tool for the commands and for how to read a chart. Each word of the command line is one string argument, as in `await pstack.statechart("from-spec", "Pay.tla", "--fixed", "PayFixed.tla")`, and the call returns `{ code, stdout, stderr }`: a nonzero `code` is the command's verdict, not an exception. It checks the spec with tla-checker, in process, so it needs no TLC, Java, or Node. `from-spec` and `from-chart` write files, so plan mode refuses them; `compare` and `--help` run there. Work in a folder under the scratch directory (the `Scratch directory` path in the Environment block, `$TMPDIR` in shell commands), outside the repo. The command writes its files next to its input. The mapping it reads, `SPEC.map.mjs`, runs in a sandbox and cannot import other modules.
+## Run
 
-## Pick the direction
+The command is built in. Call it from the `code` tool, one string argument per word:
 
-Use `from-spec` when a TLA+ model exists or the code is concrete enough to model. Use `from-chart` when there is no model and the PM should agree on the behavior before anyone writes or changes the code.
+```js
+await pstack.statechart("SPEC.tla", "--view", "view.mjs", "--out", "SPEC-chart")
+```
 
-If the code already has a TLA+ spec, start from a copy of that spec. Add the variables the user sees, and keep the spec's existing invariants. To audit the code against that spec, make the copy model what the code does, and pass the spec unchanged as `--against`. Check it with the config that its authors say it passes, and pass that config as `--against-config` unless it has the spec's file name. One mapping labels both models, so label states and steps only from variables that both have. In a code model or a new spec, tie every variable and action to code that a reviewer can open, and take its name from that code. Make each action one indivisible step in the code. Put the file and line of the code that checks each condition of an action in a comment on that condition, as in `\* pay.ts:120`.
+The full form is `SPEC.tla [--config FILE] [--view FILE] [--out DIR]`. The call returns `{ code, stdout, stderr }`, and a nonzero `code` is the verdict, not an exception: 0 when every rule holds, 1 when a rule breaks, and 2 when the command cannot finish. `await pstack.statechart("SPEC.tla", "--help")` prints the flags.
 
-## Spec to chart
+The command checks the spec with tla-checker in process, so it needs no TLC, Java, or Node. It writes files, so plan mode refuses it. Work in a folder under the scratch directory, the `Scratch directory` path in the Environment block, outside the repo. `--out DIR` must be new or empty, and defaults to `SPEC-chart` beside the spec. The command writes `chart.mmd`, `report.md`, and `RULE.out` for each broken `PROPERTY`, then prints `report.md`.
 
-1. Choose the chart's states. When the PM cares about something the screen does not show, such as a second charge while the screen still says "Paying", name the state "Paying, charged twice". Start with few states, and split a state only when the split separates two bugs.
-2. Write each rule the PM agrees to as one invariant, with the PM's sentence as its comment. Each rule names what the user sees on a screen or gets from a request, and the code that can change it. Refuse a rule that lacks one of them. For a rule that applies once everything settles, define `Settled == ~ENABLED System`, where `System` is the disjunction of the actions the user does not take. Report each broken rule as a bug. Never weaken a rule to make the chart pass.
-3. Run `from-spec`, then fill in the mapping file it writes. Put the labels in `state` and `step`, and list the user's actions in `readerActions` by action name. When two bugs end on the same screen through different code paths, add `cause` and make it name the code path. To color the states by what the PM cares about, such as "Toast shown", return that group from `group`. The legend names the groups, and states that break a rule still get a red border.
-4. If there is an open fix, model it from the code and pass that model as `--fixed`.
-5. Read each `.mmd` file the command wrote, and show it in a ```` ```mermaid ```` block, which the chat draws. Check that each numbered path reads in order. If a label reads like code, fix `state` or `step` and run the command again.
-6. Replay each bug's story against the real code, as a test or a live repro, one step per model action. Drive only entry points that a user or client reaches, and assert only what they see. A test that asserts a flag that it sets, or that searches the source text, proves nothing. When a run proves part of the story and reading the code proves the rest, say which part each proves. When the test copies code that it cannot import, give the commit and line range of the copy, and list what the copy leaves out. If a bug does not reproduce, assume the model is wrong until you show otherwise. Fix the model, not the rule.
+It refuses a config with `ACTION_CONSTRAINT`. Fold that condition into the actions it constrains.
 
-## Chart to spec
+Check `PROPERTY` without `SYMMETRY`. The command refuses that combination because merging states can change the verdict.
 
-1. Draw the chart the PM agrees to. Use one region for each thing that changes independently, such as the connection and the sync badge. Add one `%% never` line per rule, with the PM's sentence. Draw "the app closes" as an edge to the state the user sees next.
-2. Run `from-chart`. If a rule breaks, the agreed chart has a design bug. Take the bug to the PM.
-3. Add the real code's guards and variables to the spec that `from-chart` wrote, and run `from-chart` again. For each difference it prints, ask the PM whether the code is wrong or the chart needs a correction.
+## Write the spec
+
+- Write each rule the operator agrees to as an `INVARIANT`. A rule can check a screen, a result, a stored value, or a message. Add any variable a rule needs, and never weaken a rule to make it hold.
+- Write `Next` as a disjunction of actions, such as `YouPressPlay \/ YouPressStop`. Otherwise every step is named `Next`.
+- A state with no step out breaks `NoDeadlock`, even when it is a valid end state. If an `INVARIANT` or `PROPERTY` already uses the name `NoDeadlock`, the rule is named `CHECK_DEADLOCK`. Add a no-op end-state action to `Next`, such as `Done == phase \in {"paid", "failed"} /\ UNCHANGED vars`, and label it in `step()`. `CHECK_DEADLOCK FALSE` in the config turns the rule off.
+
+## Pick the chart
+
+Put the operator's state labels, arrow labels, phases, colors, and title in a `--view FILE` module. It runs in a sandbox and cannot import other modules. Its `state(vars)` export picks the chart shape:
+
+- A string draws a flat chart: `export const state = (v) => (v.paid ? "Paid" : "Paying");`
+- An array draws parent states: `export const state = (v) => v.main.split(".");`
+- An object draws one parallel region per key: `export const state = (v) => ({ Playback: v.playback, Volume: v.volume });`
+
+Label states with what the operator sees or cares about, such as "Paying" or "Lease held, write pending", without variable names. In `vars`, a TLA+ sequence is an object keyed from 1, so `v.pc[1]` is `pc[1]`. A set is an array.
+
+Export `step(action, from, to)` to label arrows from the action name and the `vars` before and after the step. Write what the operator sees happen, such as "you press play" or "the connect fails", without code or TLA+ action names. Give two actions the same label when they make the same chart transition, so they share one arrow.
+
+When a step needs a condition, append it in brackets in the operator's words, such as `you press play [while the file loads]`. In a regions chart, leave out brackets for other regions. The command adds those conditions itself, such as `[when Offline]`, and your own brackets replace them. When a value the labels leave out decides the target state, name the outcome in the label, such as "the roster read fails".
+
+The view can also export:
+
+- `group(vars)`, which returns a phase name. A chart state gets no color when its model states belong to different groups.
+- `colors`, which maps each group name to `blue`, `orange`, `purple`, `yellow`, `teal`, `tan`, or `pink`.
+- `title`, the chart heading.
+
+Make `state()`, `group()`, and `step()` depend only on their arguments. The command calls `state()` and `group()` at most once per model state and `step()` at most once per step, and reuses the answers for both the chart and `report.md`.
+
+The chart leaves out steps that stay inside one state label. Split a label when the operator must see such a step.
+
+Aim for 20 arrows or fewer. First make `state()` labels coarser. Merge values that behave alike, and drop details the operator does not need, such as an in-flight call whose return changes nothing. Keep every bug-path state and every mark. Never turn a `breaks` state into `mayBreak` or merge states that break different rules. If the chart is still too busy, return `null` from `step()` for steps the operator does not need, such as a universal reset or a duplicate arrow. When you hide steps:
+
+- Keep every chart state reachable by arrows from a start state.
+- Keep at least one outgoing arrow from every chart state that can step in the model.
+- Hide all steps behind an arrow, or none of them, so you do not narrow its condition.
+- List the hidden steps in the hand-off.
+
+## Read the report
+
+- A state gets `breaks` when every model state behind it breaks a rule, and `mayBreak` when only some do. The legend lists the broken rules per mark and merges several rules onto one mark, so say in the hand-off which state breaks which rule. In a regions chart, a state gets a mark when every combination of region states that includes it can break a rule. When a combination can break a rule and none of its states has a mark, every state in that combination gets one.
+- tla-checker explores past broken states, so the chart includes states after the bug, and an unbounded model can run until it reaches 5,000,000 states. Keep constants small or add a `CONSTRAINT`.
+- With `VIEW` or `SYMMETRY`, tla-checker keeps one representative of equivalent states. An arrow can point to that representative instead of the state the step reached, and `report.md` says so.
+- tla-checker checks rules on states past a `CONSTRAINT`, but does not explore them or check them for deadlock. The chart draws such a state only when a shortest bug path ends there, and `report.md` gives that path. tla-checker keeps at most 10 paths to broken states, so a rule broken only past the `CONSTRAINT` can be reported without a path.
+- `RULE.out` holds the counterexample of a broken `PROPERTY`. A `PROPERTY` with no `[]`, `<>`, or `~>` is checked only in the initial states.
+
+## Show the chart
+
+Show `chart.mmd` in a ```` ```mermaid ```` block, which the chat draws. The chart budget is 500 states. Above it, the command draws only the bug paths and writes no `chart.mmd` when no rule breaks. It still checks each rule, and `report.md` gives the state count and each bug path. Shrink the model to draw the whole graph.
+
+Follow `references/render.md` when the operator asks for another format.
 
 ## Hand off
 
-Give the PM the Mermaid source of each chart. Add one line per bug with the rule it breaks, its steps as the chart numbers them, whether it reproduced, and whether the open fix fixes it. With `--against`, also say whether the spec already lists it: in the configs that `stories.md` names, in the spec's notes on what the model leaves out, or not at all. Do not report that a rule holds while the command lists conditions with no file and line. Take every count you quote from `summary.json`. Attach `stories.md` and the `pstack.statechart` call that regenerates everything. Say what the model leaves out.
+Give the operator the chart, its Mermaid text, and the `pstack.statechart` call that writes the files again into a new `--out` folder. Add one line per bug with the rule, the operator's sentence for that rule, and the numbered path from `report.md`. Say what the model leaves out and which steps `--view` hides.
+
+When a TLA+ model describes code, replay each bug path against the real code as a test or a live repro, one step per action. If a bug does not occur, treat the model as wrong until you prove otherwise.
+
+## Earlier commands
+
+`from-spec`, `from-chart`, and `compare` from earlier versions of this skill still run. `from-spec` draws a chart and a numbered chart per bug from a `SPEC.map.mjs` mapping, and can compare an open fix (`--fixed`) or the spec the code must follow (`--against`). `from-chart` writes a TLA+ skeleton from a Mermaid chart the operator agreed to, and checks that the spec draws it back. `await pstack.statechart("from-spec", "--help")` and the same call for the others give their flags.

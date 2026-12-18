@@ -26,9 +26,9 @@ Two jobs live here and they share the same evidence. The public one is reviews a
 
 Default to the last 90 days. Reviews move slowly, and a 30-day window on a business with six reviews a quarter produces a report with nothing in it.
 
-Read `reference/sources.md` for the query detail and the fallbacks. Each source is an MCP server (`knowledge-work/caudra/tools.md`). Pull in one pass:
+Read `reference/sources.md` for the query detail and the fallbacks. Check which sources are available as `knowledge-work/caudra/tools.md` describes. Pull in one pass:
 
-- **Public reviews** — Google, Yelp, Facebook, and industry sites. Fetch what is visible on the web with `webfetch` when no server reads them, and accept a pasted or exported file whenever the owner has one. Exports are the better source: they carry dates and ratings the page may not.
+- **Public reviews** — Google, Yelp, Facebook, and industry sites. Fetch what is visible on the web with `webfetch` when no server reads them, or read the page with `browser.read` in `code` when its reviews load only in a browser, and accept a pasted or exported file whenever the owner has one. Exports are the better source: they carry dates and ratings the page may not.
 - **Disputes and tickets** — disputes from the payments server (PayPal, Square, or Stripe), tickets and feedback from the CRM, and tickets from a support desk (Zoho Desk). A CRM, a payments server, or a storefront (Shopify or Square — order history is who bought what and when) is the required backbone; the desk deepens it.
 - **Email** — threads carrying complaint or praise language.
 - **Shopify orders** — fulfillment and refund patterns, covered in Step 3.

@@ -91,10 +91,14 @@ def copied_files(pack: Pack, source: Path) -> dict[str, str]:
     files: dict[str, str] = {}
     for root in pack.config["roots"]:
         origin, target = root["from"], root["to"]
+        base = source / origin
+        if not base.is_dir():
+            raise FileNotFoundError(base)
         for name in root.get("files", []):
             files[join(origin, name)] = join(target, name)
         for tree in root.get("trees", []):
-            base = source / origin
+            if not (base / tree).is_dir():
+                raise FileNotFoundError(base / tree)
             for path in sorted((base / tree).rglob("*")):
                 relative = path.relative_to(base)
                 if path.is_file() and wanted(pack, relative):
@@ -159,27 +163,33 @@ def previous_manifest(pack: Pack) -> dict:
 def sync(pack: Pack, source: Path) -> int:
     previous = previous_manifest(pack)
     files = copied_files(pack, source)
-    if pack.dest.exists():
-        shutil.rmtree(pack.dest)
-    entries: dict[str, str] = {}
+    contents: dict[str, bytes] = {}
     sources: dict[str, str] = {}
     for origin_path, dest_path in files.items():
         origin = source / origin_path
-        target = pack.dest / dest_path
-        target.parent.mkdir(parents=True, exist_ok=True)
+        data = origin.read_bytes()
         if origin_path.endswith(".md"):
-            raw = origin.read_text()
-            target.write_text(rewrite_links(pack, raw, origin_path, files, source))
-            if target.read_bytes() != origin.read_bytes():
-                sources[dest_path] = sha256(origin)
-        else:
-            shutil.copyfile(origin, target)
-        entries[dest_path] = sha256(target)
+            rewritten = rewrite_links(
+                pack, data.decode(), origin_path, files, source
+            ).encode()
+            if rewritten != data:
+                sources[dest_path] = sha256_bytes(data)
+                data = rewritten
+        contents[dest_path] = data
+    entries = {name: sha256_bytes(data) for name, data in contents.items()}
 
     ported = pack.config.get("ported_scripts", {})
     scripts = {
         name: sha256(source / ported["root"] / name) for name in ported.get("files", [])
     }
+    for tree in ported.get("trees", []):
+        root = source / ported["root"]
+        if not (root / tree).is_dir():
+            raise FileNotFoundError(root / tree)
+        for path in sorted((root / tree).rglob("*.ts")):
+            relative = path.relative_to(root)
+            if not {"test", "node_modules"}.intersection(relative.parts):
+                scripts[relative.as_posix()] = sha256(path)
     version_from = pack.config.get("version_from")
     version = (
         json.loads((source / version_from).read_text())["version"]
@@ -196,12 +206,20 @@ def sync(pack: Pack, source: Path) -> int:
         manifest["sources"] = sources
     if scripts:
         manifest["ported_scripts"] = scripts
-    pack.dest.mkdir(parents=True, exist_ok=True)
+    if pack.dest.exists():
+        shutil.rmtree(pack.dest)
+    pack.dest.mkdir(parents=True)
+    for name, data in contents.items():
+        target = pack.dest / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
     pack.manifest.write_text(json.dumps(manifest, indent=2) + "\n")
     before = previous.get("ported_scripts", {})
-    changed = [
-        name for name, digest in scripts.items() if before.get(name, digest) != digest
-    ]
+    changed = sorted(
+        name
+        for name in before.keys() | scripts.keys()
+        if before.get(name) != scripts.get(name)
+    )
     print(f"{pack.name} {version}: {len(entries)} files")
     for name in changed:
         print(
@@ -254,6 +272,9 @@ def mark(pack: Pack, names: list[str]) -> int:
     entries = json.loads(pack.manifest.read_text())["files"]
     recorded = recorded_translations(pack)
     for name in names:
+        if not (pack.translated / name).is_file() and name in recorded:
+            del recorded[name]
+            continue
         if not (pack.translated / name).is_file():
             print(f"no translation at {pack.crate}/translated/{name}", file=sys.stderr)
             return 1
@@ -279,7 +300,7 @@ def main() -> int:
         "--mark",
         nargs="+",
         metavar="PATH",
-        help="record translations as made from the current upstream files, such as skills/tdd/SKILL.md",
+        help="record reviewed translations or forget deleted overlays, such as skills/tdd/SKILL.md",
     )
     args = parser.parse_args()
     pack = load_pack(args.pack)

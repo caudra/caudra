@@ -6,7 +6,7 @@ argument-hint: "[audit | document | extend] <component or system>"
 
 # /knowledge-work:design-design-system
 
-> For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which servers are connected as `knowledge-work/caudra/tools.md` describes.
+> For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which tools are available as `knowledge-work/caudra/tools.md` describes.
 
 Manage your design system — audit for consistency, document components, or design new patterns.
 
@@ -173,15 +173,15 @@ Common UI solutions combining components:
 - [Edge case to resolve]
 ```
 
-## If MCP Servers Are Connected
+## Using connected tools
 
-If a **design tool** server is connected:
+If a **design tool** is connected:
 - Audit components directly in Figma — check naming, variants, and token usage
 - Pull component properties and layer structure for documentation
 
-If a **knowledge base** server is connected:
+If a **knowledge base** is connected:
 - Search for existing component documentation and usage guidelines
-- Publish updated documentation to your wiki
+- Publish updated documentation to the agreed wiki page only when authorized
 
 ## Tips
 

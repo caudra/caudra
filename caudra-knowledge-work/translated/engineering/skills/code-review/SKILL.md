@@ -6,7 +6,7 @@ argument-hint: "<PR URL, diff, or file path>"
 
 # /knowledge-work:engineering-code-review
 
-> See [CONNECTORS.md](../../CONNECTORS.md) for tool categories and `knowledge-work/caudra/tools.md` to check and use connected servers.
+> See [CONNECTORS.md](../../CONNECTORS.md) for tool categories and `knowledge-work/caudra/tools.md` to check and use connected tools.
 
 Review code changes with a structured lens on security, performance, correctness, and maintainability.
 
@@ -98,17 +98,17 @@ If no specific file or URL is provided, ask what to review.
 [Approve / Request Changes / Needs Discussion]
 ```
 
-## If MCP Servers Are Connected
+## Using connected tools
 
-If the **source control** MCP server is connected:
-- Pull the PR diff automatically from the URL
+If **source control** is connected:
+- Match the PR URL to the host, repository and connection in `integrations.list()` in `code`. Read the diff through the forge API with `integrations.request` or a connected PR reader. If you have only a summary, ask for the diff before reviewing the change.
 - Check CI status and test results
 
-If the **project tracker** MCP server is connected:
+If the **project tracker** is connected:
 - Link findings to related tickets
 - Verify the PR addresses the stated requirements
 
-If the **knowledge base** MCP server is connected:
+If the **knowledge base** is connected:
 - Check changes against team coding standards and style guides
 
 ## Tips

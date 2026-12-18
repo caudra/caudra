@@ -6,7 +6,7 @@ argument-hint: "<NDA file or text>"
 
 # /knowledge-work:legal-triage-nda -- NDA Pre-Screening
 
-> See [CONNECTORS.md](../../CONNECTORS.md) for tool categories and `knowledge-work/caudra/tools.md` to check and use connected servers.
+> See [CONNECTORS.md](../../CONNECTORS.md) for tool categories and `knowledge-work/caudra/tools.md` to check and use connected tools.
 
 Triage the NDA the user supplied with the command.
 
@@ -26,6 +26,7 @@ Rapidly triage incoming NDAs against standard screening criteria. Classify the N
 
 Accept the NDA in any format:
 - **File attachment or path**: PDF, DOCX, or other document format
+  Read a `.docx` with `docs.read` in `code`, which shows the counterparty's tracked changes and comments inline, and a PDF with `pdf.text`.
 - **URL**: Link to the NDA in a document system
 - **Pasted text**: NDA text pasted directly
 

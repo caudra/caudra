@@ -9,7 +9,7 @@ Parse arguments:
 - `--month` (default: previous calendar month) — `YYYY-MM`
 - `--save-to` (default `files`) — `files` (Drive / OneDrive), `desktop`, or `both`
 
-Check the connected servers per `knowledge-work/caudra/tools.md`. In Plan mode, record intended writes in the session plan and wait for Build mode.
+Check which tools are available as `knowledge-work/caudra/tools.md` describes. In Plan mode, record intended writes in the session plan and wait for Build mode.
 
 **A ledger is required** — MYOB, NetSuite, QuickBooks, Xero, or Zoho Books, whichever is connected; they are peers (`../../shared/connector-neutrality.md`). If none is reachable, stop and say so. Reconciliation without a ledger is not a close. Offer the CSV path from `knowledge-work/small-business/month-end-prep` rather than producing a partial packet. If two ledgers are connected, ask which holds the books being closed and name it in the packet.
 

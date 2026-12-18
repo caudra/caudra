@@ -6,7 +6,7 @@ argument-hint: "<data source> [chart type]"
 
 # /knowledge-work:data-create-viz - Create Visualizations
 
-> For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which servers are connected as `knowledge-work/caudra/tools.md` describes.
+> For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which tools are available as `knowledge-work/caudra/tools.md` describes.
 
 Create publication-quality data visualizations using Python. Generates charts from data with best practices for clarity, accuracy, and design.
 
@@ -60,6 +60,8 @@ If the user didn't specify a chart type, recommend one based on the data and que
 Explain the recommendation briefly if the user didn't specify.
 
 ### 4. Generate the Visualization
+
+For a supported chart in the reply, use `render.chart` in `code` as in `knowledge-work/caudra/output.md`. Check the labels and values against the source. For a Python figure, a file or a plot that needs a different chart type, follow the steps below.
 
 Write Python code and run it with `shell`, using one of these libraries based on the need. Check which are installed first (`await host.environment()` in the `code` tool); install a missing one only after asking the user, into a virtual environment in the scratch directory (`$TMPDIR` in shell commands):
 

@@ -2,13 +2,13 @@
 
 ## How tool references work
 
-The sales skills are **tool-agnostic**. They name categories in plain words (the CRM, chat, email, the calendar, call transcripts) rather than specific products. Any MCP server in the category can work. See `knowledge-work/caudra/tools.md` to check what's connected or add a server.
+The sales skills are **tool-agnostic**. They name categories in plain words (the CRM, chat, email, the calendar, call transcripts) rather than specific products. Any connected tool in the category can work. A Jira Cloud project tracker can come through `integrations` in `code` without an MCP server. See `knowledge-work/caudra/tools.md` to check what is available and how to connect a tool.
 
-Every skill also works with nothing connected: attach an export, name its path, or paste notes, and the skill works from that.
+Every skill also works with nothing connected: attach an export, name its path, or paste notes, and the skill works from that. `docs.read` in `code` reads `.docx` proposals and `.pptx` decks with their speaker notes, and `sheet` reads `.xlsx` exports.
 
-## MCP servers for sales
+## Examples by category
 
-| Category | Example servers | Other options |
+| Category | Example tools | Other options |
 |----------|-----------------|---------------|
 | CRM | HubSpot, Salesforce\*, Close, Monday | Pipedrive, Attio, Zoho CRM, Copper |
 | Email | Gmail, Microsoft 365 (Outlook)\* |  |
@@ -29,4 +29,4 @@ Once connected, the skills use them the same way as any other tool in their cate
 
 ## Permissions
 
-Caudra's permission rules decide whether each server's tools run, ask the user, or are refused. The skills never go beyond those settings. See the README for recommended settings for scheduled runs.
+Caudra's permission rules decide whether each tool call runs, asks the user, or is refused. The skills never go beyond those settings. See the README for recommended settings for scheduled runs.

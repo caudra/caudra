@@ -6,7 +6,7 @@ argument-hint: "<research topic or question>"
 
 # Synthesize Research
 
-> For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which servers are connected as `knowledge-work/caudra/tools.md` describes.
+> For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which tools are available as `knowledge-work/caudra/tools.md` describes.
 
 Synthesize user research from multiple sources into structured insights and recommendations.
 
@@ -22,11 +22,11 @@ Synthesize user research from multiple sources into structured insights and reco
 
 Accept research from any combination of:
 - **Pasted text**: Interview notes, transcripts, survey responses, feedback
-- **Files the user attaches or names by path**: Research documents, spreadsheets, recordings summaries
-- **Knowledge base** (if its MCP server is connected): Search for research documents, interview notes, survey results
-- **User feedback** (if its MCP server is connected): Pull recent support tickets, feature requests, bug reports
-- **Product analytics** (if its MCP server is connected): Pull usage data, funnel metrics, behavioral data
-- **Meeting transcription** (if its MCP server is connected): Pull interview recordings, meeting summaries, and discussion notes
+- **Files the user attaches or names by path**: Research documents, spreadsheets, recording summaries. For project files use `docs.read`, `sheet.read` or `pdf.text` in `code`. Keep page or row references and replace participant names with codes in shared findings.
+- **Knowledge base** (if connected): Search for research documents, interview notes, survey results
+- **User feedback** (if connected): Pull recent support tickets, feature requests, bug reports
+- **Product analytics** (if connected): Pull usage data, funnel metrics, behavioral data
+- **Meeting transcription** (if connected): Pull interview recordings, meeting summaries, and discussion notes
 
 Ask the user what they have:
 - What type of research? (interviews, surveys, usability tests, analytics, support tickets, sales call notes)
@@ -105,7 +105,7 @@ What the research did not answer:
 
 After generating the synthesis:
 - Ask if any findings need more detail or different framing
-- Offer to generate specific artifacts: persona documents, opportunity maps, research presentations
+- Offer persona documents, opportunity maps or research presentations. Use `drawing` in `code` for editable affinity or opportunity maps. Load `slide-decks` for a presentation or `typst` for a printable research report. See `knowledge-work/caudra/output.md`.
 - Offer to create follow-up research plans for open questions
 - Offer to draft product implications (how findings should influence the roadmap)
 

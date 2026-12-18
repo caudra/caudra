@@ -1,16 +1,14 @@
-# MCP servers
+# Connected tools
 
 ## How tool references work
 
-These skills name a kind of tool rather than a specific product. For example, chat might mean Slack, Microsoft Teams, or any other chat tool with an MCP server. See `knowledge-work/caudra/tools.md` to check what's connected or add a server.
+Search the sources in scope for the question. A tracker might be Jira through `integrations` in `code`, a tool on an MCP server, or the repository's personal `board` when the user asks about cards. Label each result by category and distinguish accounts when needed.
 
-The skills are **tool-agnostic**. They describe workflows in terms of categories (chat, email, cloud storage, etc.) rather than specific products. Any MCP server in that category works.
+See `knowledge-work/caudra/tools.md` to check what is available and how to connect a tool.
 
-Search output labels each result with its category (e.g. `Chat:`, `Email:`). The label names the kind of tool, whichever server in that category answered.
+## Examples by category
 
-## MCP servers for enterprise search
-
-| Category | Example servers | Other options |
+| Category | Example tools | Other options |
 |----------|-----------------|---------------|
 | Chat | Slack | Microsoft Teams, Discord |
 | Email | Microsoft 365 | — |

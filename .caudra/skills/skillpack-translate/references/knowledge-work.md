@@ -10,8 +10,8 @@ Loading `knowledge-work/<area>` returns the area's index, which the crate builds
 
 `caudra-knowledge-work/caudra/` holds the pages Caudra adds, served as `knowledge-work/caudra/<file>`:
 
-- `tools.md`: the user's tools are MCP servers reached from the `code` tool; checking what is connected; permissions and refusals; working from files; adding a server; links; runs nobody watches.
-- `output.md`: what a skill hands back: an HTML page (`render.html` or an `.html` file), a workbook (`sheet`), a document, the short reply, and the next step.
+- `tools.md`: discover integrations, installed apps and MCP servers through `code`; checking what is connected; permissions and refusals; working from files; adding a server; links; runs nobody watches.
+- `output.md`: what a skill hands back: inline visuals, interactive pages, editable slides, workbooks, documents and sourced reports.
 - `schedules.md`: a scheduled run is a hook while its session is open, or an app with no session open.
 - `scripts.md`: running a skill's bundled scripts from the scratch directory.
 
@@ -30,10 +30,10 @@ No upstream skill sets `disable-model-invocation`. Twelve set `user-invocable: f
 | Upstream | Caudra |
 | --- | --- |
 | a `~~category` placeholder, `~~CRM`, `~~chat`, `~~knowledge base` | the category in plain words: "the CRM", "chat", "the knowledge base". Add "the user's" where the sentence needs an owner. |
-| a connector, connected tools, "through the connector" | an MCP server, "the CRM's MCP server", "through the server". "Connected" stays. A skill that calls tools names `knowledge-work/caudra/tools.md` once, where it first talks about its tools. |
+| a connector, connected tools, "through the connector" | the connected service. Check `integrations.list` for forges and Jira, `apps.list` for installed tools and `mcp.search` for MCP tools. Keep MCP-specific setup only for actual MCP tools. A skill that calls tools names `knowledge-work/caudra/tools.md` once, where it first talks about its tools. |
 | a connector's settings, "allow, ask or block per tool", "within connector permissions" | Caudra's permission rules for the server's tools (`knowledge-work/caudra/tools.md`) |
-| "Missing connector", "no connector" | no MCP server for that kind of tool |
-| `CONNECTORS.md` | keep the file and its links. Its translation explains categories as kinds of MCP server, keeps the table of example products (drop the "Placeholder" column, or say it is the plain name skills use), and replaces Cowork's setup notes with `knowledge-work/caudra/tools.md`. |
+| "Missing connector", "no connector" | no available connection of that kind. A denial is not a missing connection |
+| `CONNECTORS.md` | keep the file and its links. Its translation explains categories by the work they support, keeps the table of example products (drop the "Placeholder" column, or say it is the plain name skills use), and replaces Cowork's setup notes with `knowledge-work/caudra/tools.md`. |
 | `.mcp.json`, "the plugin pre-configures servers" | the user's MCP config: `~/.config/caudra/mcp.toml`, or the project's `.caudra/mcp.toml` |
 | connecting a tool, signing in | adding `[mcp.<name>]` to the MCP config (`caudra-docs/mcp` has the format); Caudra opens the browser for an OAuth login, `caudra mcp auth <name>` signs in again, and `/mcp` shows each server's state and reviews project servers |
 | a vendor server's own tool, `ask_account`, `search_deals` | keep its name. It is a method of the server's namespace in `code`, such as `await gong.ask_account({...})`. Do not invent a namespace: the `# MCP servers` list names it. |
@@ -52,7 +52,7 @@ No upstream skill sets `disable-model-invocation`. Twelve set `user-invocable: f
 | `${CLAUDE_PLUGIN_ROOT}/skills/x/scripts/y.py`, `python scripts/y.py` | the page `knowledge-work/<area>/x/scripts/y.py`, run as `knowledge-work/caudra/scripts.md` says |
 | an uploaded file, "upload an export" | a file the user attaches or names by its path. Keep "upload" only where the user uploads to a third-party service. |
 | an HTML artifact, "render as an artifact", "beside the chat" | a page, as `knowledge-work/caudra/output.md` says. "Artifact" may stay where it means that page. |
-| a Page, Slides, "fall back to an artifact plus export" | a page that a later run updates in place; slides are one page with a section per slide, or a `.pptx` when the user asks and the machine can make one (`knowledge-work/caudra/output.md`) |
+| a Page, Slides, "fall back to an artifact plus export" | `render.html` for a dashboard. For a deck load `slide-decks` and use `drawing`. Ask before substituting a different format for an explicit `.pptx` request. See `knowledge-work/caudra/output.md` |
 | a prompt button, "offer a follow-on skill" | the command the user sends, or a `question` whose answer loads the skill |
 | local settings, `<area>.local.md`, "configured in local settings" | a `memory` note such as `brand-voice.md`, written when the user agrees; a playbook or policy file the user keeps in the project or names by its path |
 | project instructions, "suggest adding it to the project instructions" | the project's `AGENTS.md` when the user keeps one; for a fact a later run needs, offer to save it with the `memory` tool, and save it when the user agrees |
@@ -63,6 +63,14 @@ No upstream skill sets `disable-model-invocation`. Twelve set `user-invocable: f
 | a temporary file | the scratch directory, never a hard-coded `/tmp` |
 
 Product names of third-party services (HubSpot, Gmail, Gong, QuickBooks) stay. So does Anthropic's name where upstream credits it.
+
+## Match the deliverable
+
+Honor explicit formats first. Refer to `knowledge-work/caudra/output.md` for the shared choices. Use `drawing` for editable Excalidraw maps, diagrams, models and storyboards. Load `slide-decks` for speaker notes, progressive reveals and PDF export. For polished reports, proposals, letters, RFCs or print, load `typst`, keep `.typ` beside the PDF and check compilation and previews.
+
+Use `docs` for Office text and review metadata, `pdf` for PDF inspection, `sheet` for `.xlsx` formulas, and `typst` after loading the `typst` skill for typesetting. Preserve a specific output format. `docs.convert` writes Markdown or PDF, not Office files. Read `help("render")` before inline charts, tables, SVGs or interactive pages. Read `help("image")` before generating artwork.
+
+Keep citations with claims. For a maintained `.cgraph`, distinguish `graph.propose` from review and check the queue. Use history for earlier sessions, memory collections for durable notes within their audience, and `board` for project cards when requested. A board does not replace the team's issue tracker by default.
 
 ## Changes of method
 

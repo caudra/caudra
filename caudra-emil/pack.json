@@ -46,6 +46,13 @@
       ]
     },
     {
+      "from": "skills/ask-emil",
+      "to": "skills/ask-emil",
+      "trees": [
+        "."
+      ]
+    },
+    {
       "from": "skills/ask-sonner",
       "to": "skills/ask-sonner",
       "trees": [
@@ -55,6 +62,13 @@
     {
       "from": "skills/break-ui",
       "to": "skills/break-ui",
+      "trees": [
+        "."
+      ]
+    },
+    {
+      "from": "skills/choreograph",
+      "to": "skills/choreograph",
       "trees": [
         "."
       ]
@@ -74,8 +88,36 @@
       ]
     },
     {
+      "from": "skills/fix-layout-shift",
+      "to": "skills/fix-layout-shift",
+      "trees": [
+        "."
+      ]
+    },
+    {
+      "from": "skills/gestures",
+      "to": "skills/gestures",
+      "trees": [
+        "."
+      ]
+    },
+    {
       "from": "skills/improve-animations",
       "to": "skills/improve-animations",
+      "trees": [
+        "."
+      ]
+    },
+    {
+      "from": "skills/interrupt-ui",
+      "to": "skills/interrupt-ui",
+      "trees": [
+        "."
+      ]
+    },
+    {
+      "from": "skills/learn-taste",
+      "to": "skills/learn-taste",
       "trees": [
         "."
       ]
@@ -111,6 +153,13 @@
     {
       "from": "skills/review-animations",
       "to": "skills/review-animations",
+      "trees": [
+        "."
+      ]
+    },
+    {
+      "from": "skills/ui-research",
+      "to": "skills/ui-research",
       "trees": [
         "."
       ]

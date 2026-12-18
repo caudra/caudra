@@ -9,7 +9,7 @@ Actively build and sharpen the project's domain model as you design. This is the
 
 ## File structure
 
-Most repos have a single context:
+Most repos have a single [bounded context](https://martinfowler.com/bliki/BoundedContext.html), in the DDD sense:
 
 ```
 /
@@ -40,6 +40,8 @@ If a `GLOSSARY-MAP.md` exists at the root, the repo has multiple contexts. The m
 Create files lazily: only when you have something to write. If no `GLOSSARY.md` exists, create one when the first term is resolved. If no `docs/adr/` exists, create it when the first ADR is needed.
 
 Writing these files needs Build mode. In Plan mode, the main agent reads the existing session plan with `plan` and preserves its other sections when adding resolved terms and ADR drafts. A delegated task returns drafts to its parent instead of replacing the plan. Saving a draft does not approve it or authorize publication. Re-read the current drafts before writing the authorized files in Build mode.
+
+`GLOSSARY.md`, `GLOSSARY-MAP.md`, and ADRs stay Markdown. Show a simple relationship between contexts or concepts as a Mermaid block in the reply. When the user wants a domain model or context map to keep and edit as a picture, draw it in Build mode with the `drawing` module of `code` after reading `help("drawing")`. When they want an ADR or RFC as a polished PDF to circulate or print, load the `typst` skill and typeset it from the Markdown file.
 
 ## During the session
 

@@ -3,7 +3,7 @@
 Phase 6 only, and only when the user chose DocuSign in Phase 1.
 
 Uses the `browser` module of the `code` tool to drive the DocuSign UI, so the owner touches
-DocuSign only for the login and the file pick. `help("browser")` says when the module is
+DocuSign only to log in. `help("browser")` says when the module is
 available. Each step is `browser.observe`, then `browser.perform` on the element it names.
 
 ---
@@ -37,10 +37,10 @@ browser session, and nothing is ever published. That is why this phase is writte
    comes back.
 2. Click **Start**, then **Send an Envelope**. Depending on the UI version this may be
    labelled **New** or **Use a Template**.
-3. **Upload the offer letter.** Click "Upload Documents". The browser cannot choose a file
-   on its own, so call `browser.handoff` asking the user to pick the
-   `[Role]-Offer-Letter.docx` file created in Phase 5 (give its full path), end your turn,
-   and continue when the tab comes back.
+3. **Upload the offer letter.** Click "Upload Documents" and attach the
+   `[Role]-Offer-Letter.docx` file created in Phase 5 with `browser.upload`. If no file
+   input or file dialog can be reached, call `browser.handoff` asking the user to pick the
+   file (give its full path), end your turn, and continue when the tab comes back.
 4. **Add the signer.** In Recipients, add the candidate as a signer with role "Signer".
    Ask for the candidate's name and email if not already provided.
 5. **Add the sender as a CC recipient** if the user wants a copy. Ask if unsure.

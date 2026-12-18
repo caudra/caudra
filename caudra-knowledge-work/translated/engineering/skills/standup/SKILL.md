@@ -6,7 +6,7 @@ argument-hint: "[yesterday | today | blockers]"
 
 # /knowledge-work:engineering-standup
 
-> See [CONNECTORS.md](../../CONNECTORS.md) for tool categories and `knowledge-work/caudra/tools.md` to check and use connected servers.
+> See [CONNECTORS.md](../../CONNECTORS.md) for tool categories and `knowledge-work/caudra/tools.md` to check and use connected tools.
 
 Generate a standup update by pulling together recent activity across your tools.
 
@@ -32,7 +32,7 @@ Generate a standup update by pulling together recent activity across your tools.
 ## What I Need From You
 
 **Option A: Let me pull it**
-If your tools are connected, just say `/knowledge-work:engineering-standup` and I'll gather everything automatically.
+Use `/knowledge-work:engineering-standup` and name the team or repository if you work across several.
 
 **Option B: Tell me what you did**
 "Worked on the auth migration, reviewed 3 PRs, got blocked on the API rate limiting issue."
@@ -54,17 +54,19 @@ If your tools are connected, just say `/knowledge-work:engineering-standup` and 
 - [Blocker with context and who can help]
 ```
 
-## If MCP Servers Are Connected
+## Using connected tools
 
-If the **source control** MCP server is connected:
+Match the user's account and project before collecting activity. For personal cards, check `board.list()` in `code`. Keep private notes out of the team update and distinguish planned work from merged changes.
+
+If **source control** is connected:
 - Pull recent commits and PRs (opened, reviewed, merged)
 - Summarize code changes at a high level
 
-If the **project tracker** MCP server is connected:
+If the **project tracker** is connected:
 - Pull tickets moved to "in progress" or "done"
 - Show upcoming sprint items
 
-If the **chat** MCP server is connected:
+If **chat** is connected:
 - Scan for relevant discussions and decisions
 - Flag threads needing your response
 

@@ -6,7 +6,7 @@ argument-hint: "<control area> [period]"
 
 # SOX Compliance Testing
 
-> See [CONNECTORS.md](../../CONNECTORS.md) for tool categories and `knowledge-work/caudra/tools.md` to check and use connected servers.
+> See [CONNECTORS.md](../../CONNECTORS.md) for tool categories and `knowledge-work/caudra/tools.md` to check and use connected tools.
 
 **Important**: This command assists with SOX compliance workflows but does not provide audit or legal advice. All testing workpapers and assessments should be reviewed by qualified financial professionals before use in audit documentation.
 
@@ -216,3 +216,5 @@ Provide:
 4. Results documentation template
 5. Deficiency evaluation framework (if exceptions are identified)
 6. Suggested remediation actions for any noted deficiencies
+
+When the user wants workpapers they can fill in, build them with `sheet` in `code`, one sheet per control, with the sample selection and its method on each (`knowledge-work/caudra/output.md`).

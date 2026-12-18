@@ -207,6 +207,22 @@ mod tests {
     }
 
     #[test]
+    fn each_pack_routes_deliverables_from_its_own_skills() {
+        for pack in packs() {
+            let library = (pack.library)();
+            for builtin in ["`drawing`", "`slide-decks`", "`typst`"] {
+                assert!(
+                    library.pages().iter().any(|(path, text)| {
+                        path.ends_with("/SKILL.md") && text.contains(builtin)
+                    }),
+                    "{} has no skill that points to {builtin}",
+                    library.name()
+                );
+            }
+        }
+    }
+
+    #[test]
     fn a_pack_suggests_each_skill_the_agent_may_start() {
         let addresses: Vec<String> = packs()
             .into_iter()
