@@ -3,7 +3,7 @@ import type { StateCreator } from "zustand/vanilla"
 import { scopeKey } from "@/center/model"
 import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
 import { shared } from "@/lib/share"
-import { blockersOf, covers, goneTabs, groupHolds, groupProject, ownedBy, placed, projectGroup, projectsApi, worktreeGroup, type AddOptions, type Blocker, type CloneRequest, type Folders, type Project, type SessionGroup, type Worktree } from "@/projects/api"
+import { blockersOf, covers, goneTabs, groupHolds, groupProject, ownedBy, placed, projectGroup, projectsApi, worktreeGroup, type AddOptions, type Blocker, type CloneRequest, type Folders, type FreshWorktree, type Project, type SessionGroup, type Worktree } from "@/projects/api"
 import { linkedMachines, remoteMachines, type AppState } from "@/store"
 import type { Fetch, TokenStorage } from "@/store/shell"
 
@@ -42,6 +42,7 @@ export function scopeHasProject(state: AppState, node: NodeId, project: string):
 }
 
 export interface ProjectsState {
+  freshWorktree: (node: NodeId, request: FreshWorktree) => Promise<Worktree>
   clones: Record<string, CloneJob>
   cloneProject: (request: CloneRequest, node?: NodeId) => Promise<void>
   cancelClone: (id: string) => Promise<void>
@@ -230,6 +231,13 @@ export function createProjectsSlice(
       },
       listFolders: async (path, hidden, node = SELF_NODE) => projectsApi(fetch, storage, node).folders(path, hidden),
       createFolder: async (path, node = SELF_NODE) => projectsApi(fetch, storage, node).createFolder(path),
+      freshWorktree: async (node, request) => {
+        try {
+          return await projectsApi(fetch, storage, node).freshWorktree(request)
+        } finally {
+          await refreshProjectsOf(node)
+        }
+      },
       createWorktree: async (projectId, branch, node = SELF_NODE, options) => {
         const row = refusalRow(projectId, node)
         dismissRefusal(row)

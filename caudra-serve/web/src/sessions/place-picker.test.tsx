@@ -60,7 +60,7 @@ afterEach(() => {
   mock.restore()
 })
 
-function mountPicker(nodes: LinkedNode[] = [REMOTE, NO_SESSIONS_NODE], { place, projectTree = [] }: { place?: { cwd: string }; projectTree?: Project[] | null } = {}) {
+function mountPicker(nodes: LinkedNode[] = [REMOTE, NO_SESSIONS_NODE], { place, projectTree = [] }: { place?: SessionPlace; projectTree?: Project[] | null } = {}) {
   spyOn(globalThis, "fetch").mockImplementation((() => new Promise<Response>(() => undefined)) as unknown as typeof globalThis.fetch)
   const store = createAppStore({
     fetch: (async () => Response.json([])) as unknown as typeof globalThis.fetch,
@@ -93,53 +93,34 @@ function mountPicker(nodes: LinkedNode[] = [REMOTE, NO_SESSIONS_NODE], { place, 
   return { container, store, pick }
 }
 
-function choose(container: HTMLElement, label: string, value: string) {
-  const select = container.querySelector(`select[aria-label="${label}"]`) as HTMLSelectElement
-  const setValue = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")!.set!
-  act(() => {
-    setValue.call(select, value)
-    select.dispatchEvent(new Event("change", { bubbles: true }))
-  })
-}
-
-function options(container: HTMLElement, label: string) {
-  return [...container.querySelectorAll(`select[aria-label="${label}"] option`)].map((option) => ({
-    value: (option as HTMLOptionElement).value,
-    text: option.textContent,
-    disabled: (option as HTMLOptionElement).disabled,
-  }))
-}
-
-test("the machine comes first, the hub by its name, and one that allows no new sessions is offered disabled with why", () => {
+test("places are grouped by machine, with an explanation instead of browsing on a closed machine", () => {
   const { container } = mountPicker()
-
-  expect(container.querySelector("select")?.getAttribute("aria-label")).toBe("Machine")
-  expect(options(container, "Machine")).toEqual([
-    { value: SELF_NODE, text: HUB, disabled: false },
-    { value: NODE, text: LABEL, disabled: false },
-    { value: CLOSED, text: `${CLOSED_LABEL} · ${NO_NEW_SESSIONS}`, disabled: true },
-  ])
+  const groups = [...container.querySelectorAll("section")]
+  expect(groups.map(group => group.getAttribute("aria-label"))).toEqual([HUB, LABEL, CLOSED_LABEL])
+  expect(groups[2].textContent).toContain(NO_NEW_SESSIONS)
+  expect(groups[2].querySelector("button:not(:disabled)")).toBeNull()
 })
 
-test("a linked machine offers a root it shares", async () => {
-  const { container, pick } = mountPicker()
-
-  choose(container, "Machine", NODE)
-  await act(async () => (container.querySelector("form") as HTMLFormElement).requestSubmit())
-
-  expect(pick.mock.calls).toEqual([[{ node: NODE, cwd: ROOT }]])
+test("searching for a branch and pressing Enter chooses the matching checkout", () => {
+  const { container, pick } = mountPicker([], { projectTree: [OTHER, APP] })
+  const search = container.querySelector("input")!
+  act(() => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(search, LINKED.branch)
+    search.dispatchEvent(new Event("input", { bubbles: true }))
+  })
+  act(() => { search.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })) })
+  expect(pick.mock.calls).toEqual([[{ node: SELF_NODE, cwd: LINKED.root }]])
 })
 
 test.each([
   ["listed already", [OTHER, APP]],
   ["listed late", null],
 ])("a place in a linked worktree outside its main checkout picks that worktree, its projects %s", async (_, listed) => {
-  const { container, store, pick } = mountPicker([], { place: { cwd: LINKED.root }, projectTree: listed })
+  const { container, store, pick } = mountPicker([], { place: { node: SELF_NODE, cwd: LINKED.root }, projectTree: listed })
   if (listed === null) act(() => store.setState({ projectTree: [OTHER, APP] }))
-
-  expect((container.querySelector('select[aria-label="Project"]') as HTMLSelectElement).value).toBe(APP.id)
-  expect((container.querySelector('select[aria-label="Worktree"]') as HTMLSelectElement).value).toBe(LINKED.id)
-  await act(async () => (container.querySelector("form") as HTMLFormElement).requestSubmit())
+  const selected = container.querySelector<HTMLButtonElement>('[aria-current="true"]')!
+  expect(selected.dataset.cwd).toBe(LINKED.root)
+  act(() => selected.click())
   expect(pick.mock.calls).toEqual([[{ node: SELF_NODE, cwd: LINKED.root }]])
 })
 
@@ -152,8 +133,7 @@ test("browsing a folder adds it on the chosen machine without changing layouts",
   const { container, store, pick } = mountPicker()
   const addProject = mock<AppState["addProject"]>(async () => true)
   store.setState({ addProject, listFolders: async () => ({ path: ROOT, home: ROOT, roots: null, truncated: false, parent: null, folders: [], repository: false }) })
-  choose(container, "Machine", NODE)
-  await act(async () => [...container.querySelectorAll("button")].find(button => button.textContent === "Browse folders…")!.click())
+  await act(async () => [...container.querySelectorAll<HTMLButtonElement>(`[data-node="${NODE}"] button`)].find(button => button.textContent === "Browse folders…")!.click())
   await act(async () => document.querySelector<HTMLButtonElement>('[data-testid="folder-pick"]')!.click())
   expect(addProject.mock.calls).toEqual([[ROOT, NODE, { git: false, keepLayout: true }]])
   expect(pick.mock.calls).toEqual([[{ node: NODE, cwd: ROOT }]])
@@ -163,9 +143,8 @@ test("a machine of several processes offers the roots of each that starts sessio
   const first = REMOTE.instances[0]!
   const second = { ...first, instance: "i-second", pid: 2, policy: { ...first.policy!, roots: [`${ROOT}/second`] } }
   const { container, pick } = mountPicker([{ ...REMOTE, instances: [first, second] }])
-  choose(container, "Machine", NODE)
-  expect(container.querySelector('select[aria-label="Instance"]')).toBeNull()
-  expect(options(container, "Project").map((option) => option.value)).toEqual(["", `root:${ROOT}`, `root:${ROOT}/second`])
-  await act(async () => (container.querySelector("form") as HTMLFormElement).requestSubmit())
+  const roots = [...container.querySelectorAll<HTMLButtonElement>(`[data-node="${NODE}"] [data-cwd]`)]
+  expect(roots.map(button => button.dataset.cwd)).toEqual([ROOT, `${ROOT}/second`])
+  act(() => roots[0].click())
   expect(pick.mock.calls).toEqual([[{ node: NODE, cwd: ROOT }]])
 })

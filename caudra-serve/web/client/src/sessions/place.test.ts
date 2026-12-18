@@ -38,6 +38,8 @@ test("the checkout whose sessions changed last is the latest", () => {
 
 test.each<[string, Partial<AppState>, Parameters<typeof defaultPlace>[1], ReturnType<typeof defaultPlace>]>([
   ["the place given wins", { group: GROUP }, { cwd: "/given", node: NODE }, { node: NODE, cwd: "/given" }],
+  ["an explicit machine never falls back to another", { group: GROUP }, { node: SELF_NODE }, { node: SELF_NODE, cwd: FEATURE.root }],
+  ["wait for the machine in a prompt link", {}, { node: NODE }, null],
   ["the picked row comes next", { group: GROUP }, undefined, { node: NODE, cwd: GROUP.root }],
   ["then the focused chat's directory", { activeSessionId: ACTIVE, sessions: { [ACTIVE]: { cwd: "/chat" } } as unknown as AppState["sessions"] }, undefined, { node: SELF_NODE, cwd: "/chat" }],
   ["then the latest checkout", {}, undefined, { node: SELF_NODE, cwd: FEATURE.root }],

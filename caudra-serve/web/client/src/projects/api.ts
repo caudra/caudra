@@ -281,7 +281,16 @@ export interface AddOptions {
   git?: boolean
 }
 
+export interface FreshWorktree {
+  project: string
+  source: string
+  expected_branch: string | null
+  branch?: string
+  base?: string
+}
+
 export interface ProjectsApi {
+  freshWorktree: (request: FreshWorktree) => Promise<Worktree>
   clone: (request: CloneRequest) => Promise<Project>
   cancelClone: (id: string) => Promise<void>
   list: () => Promise<Project[]>
@@ -324,6 +333,15 @@ export function projectsApi(fetch: Fetch, storage: TokenStorage, node: NodeId): 
     createFolder: async (path) => foldersSchema.parse(await post(foldersPath(node), { path })),
     remove: async (projectId) => {
       await send(projectPath(projectId, node), { method: "DELETE" })
+    },
+    freshWorktree: async ({ project, source, expected_branch, branch, base }) => {
+      const response = await send(`${projectWorktreesPath(project, node)}/fresh`, {
+        method: "POST", headers: JSON_BODY,
+        body: JSON.stringify({ source, expected_branch, branch: branch?.trim() || undefined, base: base || undefined }),
+      })
+      const created = await response.json() as Worktree
+      if (response.status !== 201 || !created.root || !created.id || created.main || created.id === source) throw new Error("Unexpected worktree response")
+      return node === SELF_NODE ? created : { ...created, node }
     },
     createWorktree: async (projectId, branch, base, upstream) => {
       const created = await post<Worktree>(projectWorktreesPath(projectId, node), { branch, ...(base ? { base } : {}), ...(upstream ? { upstream } : {}) })

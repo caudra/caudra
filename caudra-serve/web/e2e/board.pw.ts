@@ -29,6 +29,11 @@ const LINK_TIMEOUT = 15_000
 const BRANCH = "login"
 const SAVE_CHANGES = "Save changes to this card?"
 const DEVICE_TOKEN = "caudra-device-token"
+const START_IN_NEW_WORKTREE = "Start in new worktree"
+const NEW_WORKTREE = "New worktree"
+const START_AND_SEND = "Start and send"
+const FRESH_PROMPT = "Fix the login form in its own checkout."
+const UNCOMMITTED = "notes.txt"
 const exec = promisify(execFile)
 
 /** What a session started from the card `id` is asked after the card's text, on the default lanes. */
@@ -287,7 +292,7 @@ test("plan work on the board: add, edit, move and archive cards, and rename, add
   await page.getByRole("menuitem", { name: "New label…", exact: true }).click()
   const labelling = page.getByRole("dialog", { name: "Add label", exact: true })
   await labelling.getByRole("textbox", { name: "Label", exact: true }).fill(BULK_LABEL)
-  await labelling.getByRole("button", { name: "Add label", exact: true }).click()
+  await labelling.locator('button[type="submit"]').click()
   await expect(card(lane("Backlog"), EDITED)).toContainText(BULK_LABEL)
   await expect(card(lane("Backlog"), SECOND)).toContainText(BULK_LABEL)
 
@@ -461,6 +466,14 @@ function projectsRequest<T>(page: Page, init: { method?: string; body?: string }
   }, { key: DEVICE_TOKEN, init })
 }
 
+async function openWorktreeBoard(page: Page, phone: boolean, root: string) {
+  if (phone) await page.getByRole("button", { name: "Toggle Sidebar", exact: true }).click()
+  const project = (await showProjectsTab(page)).getByTestId("project-item").filter({ has: page.getByTestId("project").filter({ hasText: basename(root) }) })
+  await project.getByTestId("worktree").filter({ hasText: BRANCH }).getByRole("button").first().click({ button: "right" })
+  await page.getByRole("menuitem", { name: "Open board", exact: true }).click()
+  await expect(page.getByTestId("scope-projects")).toBeVisible({ visible: !phone })
+}
+
 test("open a linked worktree's board from the sidebar, switch repositories, and start a session in that worktree", async ({ page }, info) => {
   test.setTimeout(180_000)
   const phone = info.project.name === "phone"
@@ -477,13 +490,7 @@ test("open a linked worktree's board from the sidebar, switch repositories, and 
   await page.reload()
   await expect(page.getByTestId("prompt")).toBeVisible()
 
-  const openBoardFromSidebar = async () => {
-    if (phone) await page.getByRole("button", { name: "Toggle Sidebar", exact: true }).click()
-    const project = (await showProjectsTab(page)).getByTestId("project-item").filter({ has: page.getByTestId("project").filter({ hasText: basename(root) }) })
-    await project.getByTestId("worktree").filter({ hasText: BRANCH }).getByRole("button").first().click({ button: "right" })
-    await page.getByRole("menuitem", { name: "Open board", exact: true }).click()
-    await expect(page.getByTestId("scope-projects")).toBeVisible({ visible: !phone })
-  }
+  const openBoardFromSidebar = () => openWorktreeBoard(page, phone, root)
   const repository = page.getByRole("button", { name: /^Repository: / }).filter({ visible: true })
   const switchTo = async (name: string) => {
     await repository.click()
@@ -534,5 +541,87 @@ test("open a linked worktree's board from the sidebar, switch repositories, and 
   await expect(page.getByRole("menuitemcheckbox").filter({ has: named })).toHaveCount(1)
   await page.keyboard.press("Escape")
   await page.keyboard.press("Escape")
+  expect(errors).toEqual([])
+})
+
+test("start a card's session in a new worktree of a linked checkout that left main behind, without its uncommitted changes", async ({ page }, info) => {
+  test.setTimeout(180_000)
+  const phone = info.project.name === "phone"
+  const { runtime, root } = await fixture(`board-fresh-${info.project.name}`)
+  const git = (cwd: string, ...args: string[]) => exec("git", args, { cwd, env: runtime.env }).then(({ stdout }) => stdout.trim())
+  const linked = join(runtime.project, `board-fresh-worktrees-${info.project.name}`, BRANCH)
+  await git(root, "worktree", "add", "-q", "-b", BRANCH, linked)
+  const linkedRoot = await realpath(linked)
+  const mainRoot = await realpath(root)
+  await writeFile(join(linkedRoot, "login.ts"), "export const login = true\n")
+  await git(linkedRoot, "add", ".")
+  await git(linkedRoot, "commit", "-q", "-m", PINNED)
+  const linkedHead = await git(linkedRoot, "rev-parse", "HEAD")
+  const before = await git(root, "worktree", "list", "--porcelain")
+  await writeFile(join(linkedRoot, UNCOMMITTED), "not committed\n")
+  await writeFile(join(linkedRoot, "README.md"), "# Demo, edited\n")
+  const errors: string[] = []
+  page.on("pageerror", error => errors.push(error.message))
+  await signIn(page, runtime, root)
+  await openWorktreeBoard(page, phone, root)
+
+  const backlog = page.getByRole("region", { name: "Backlog", exact: true }).filter({ visible: true })
+  await backlog.getByRole("button", { name: "Add card to Backlog", exact: true }).click()
+  await backlog.getByRole("textbox", { name: "New card in Backlog", exact: true }).fill(FIRST)
+  await backlog.getByRole("textbox", { name: "New card in Backlog", exact: true }).press("Enter")
+  const card = backlog.getByTestId("board-card").filter({ hasText: FIRST })
+  const id = await cardId(card)
+  const starter = page.getByTestId("new-session-flow").filter({ visible: true })
+  const prompt = starter.getByTestId("starter-prompt")
+  const fresh = starter.getByRole("button", { name: NEW_WORKTREE, exact: true })
+  await card.getByRole("button", { name: `Card actions for ${FIRST}`, exact: true }).click()
+  await page.getByRole("menuitem", { name: START_IN_NEW_WORKTREE, exact: true }).click()
+  await expect(fresh).toHaveAttribute("aria-pressed", "true")
+  await prompt.fill(LONG_DESCRIPTION)
+  await expect(starter.getByTestId("new-session")).toBeInViewport()
+  await (await tabsOf(page)).locator('[data-testid="chat-tab"]:not([data-session-id])').locator("..").getByTestId("close-tab").click()
+  await closeTabList(page)
+  await expect(card).toBeVisible()
+  expect(await git(root, "worktree", "list", "--porcelain")).toBe(before)
+  await card.getByRole("button", { name: FIRST, exact: true }).click()
+  const dialog = page.getByRole("dialog", { name: "Edit card", exact: true })
+  await dialog.getByRole("textbox", { name: "Description", exact: true }).fill(DESCRIPTION)
+  await page.screenshot({ path: join(process.env.E2E_ARTIFACTS!, `${info.project.name}-card.png`), animations: "disabled" })
+  await dialog.getByRole("region", { name: "Sessions", exact: true }).getByRole("button", { name: START_IN_NEW_WORKTREE, exact: true }).click()
+  await page.getByRole("dialog", { name: SAVE_CHANGES, exact: true }).getByRole("button", { name: "Save", exact: true }).click()
+  await expect(dialog).toBeHidden()
+
+  await expect(prompt).toHaveValue(`${FIRST}\n\n${DESCRIPTION}\n\n${keepCurrent(id)}`)
+  await expect(starter.getByTestId("place-chip")).toHaveAttribute("title", linkedRoot)
+  await expect(fresh).toHaveAttribute("aria-pressed", "true")
+  await page.emulateMedia({ colorScheme: "dark" })
+  await page.screenshot({ path: join(process.env.E2E_ARTIFACTS!, `${info.project.name}-board-starter.png`), animations: "disabled" })
+  await prompt.fill(FRESH_PROMPT)
+  await fresh.click()
+  await expect(fresh).toHaveAttribute("aria-pressed", "false")
+  await fresh.click()
+  await expect(fresh).toHaveAttribute("aria-pressed", "true")
+  await expect(prompt).toHaveValue(FRESH_PROMPT)
+  const start = starter.getByTestId("new-session")
+  await expect(start).toHaveText(START_AND_SEND)
+  await start.click()
+
+  const chat = page.getByTestId("chat").filter({ visible: true })
+  await expect(chat.getByText(UNSCRIPTED_REPLY, { exact: true }).first()).toBeVisible({ timeout: REPLY_TIMEOUT })
+  await expect(chat.getByTestId("user-message")).toHaveCount(1)
+  await expect(chat.getByTestId("user-message")).toContainText(FRESH_PROMPT)
+  await expect(page.getByTestId("session-cards").filter({ visible: true })).toContainText(FIRST, { timeout: LINK_TIMEOUT })
+
+  const checkouts = async () => (await projectsRequest<ListedProject[]>(page)).find(project => project.worktrees?.some(tree => tree.root === linkedRoot))?.worktrees ?? []
+  const added = async () => (await checkouts()).filter(tree => tree.root !== mainRoot && tree.root !== linkedRoot)
+  await expect.poll(async () => (await added()).map(tree => tree.sessions.length), { timeout: LINK_TIMEOUT }).toEqual([1])
+  const { root: created, sessions } = (await added())[0]!
+  expect(sessions.map(session => session.cwd)).toEqual([created])
+  expect((await checkouts()).find(tree => tree.root === linkedRoot)?.sessions).toEqual([])
+  expect(await git(created, "rev-parse", "HEAD")).toBe(linkedHead)
+  expect(await git(created, "status", "--porcelain", "--untracked-files=all")).toBe("")
+  expect([BRANCH, "main"]).not.toContain(await git(created, "symbolic-ref", "--short", "HEAD"))
+  expect(await git(linkedRoot, "symbolic-ref", "--short", "HEAD")).toBe(BRANCH)
+  expect(await readFile(join(linkedRoot, UNCOMMITTED), "utf8")).toBe("not committed\n")
   expect(errors).toEqual([])
 })

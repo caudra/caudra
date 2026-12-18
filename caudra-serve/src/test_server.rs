@@ -89,7 +89,7 @@ const CURRENT_FIELD: &str = "current";
 const LABEL_FIELD: &str = "label";
 /// The page every build serves, with or without the web UI.
 pub(crate) const PAGE_PATH: &str = "/";
-const WORKTREES_DIRECTORY: &str = "worktrees";
+pub(crate) const WORKTREES_DIRECTORY: &str = "worktrees";
 pub(crate) const TEST_CONFIG_DIRECTORY: &str = "caudra-config";
 pub(crate) const TEST_SCRATCH_DIRECTORY: &str = "caudra-scratch";
 /// A login from a page this server served whose body never arrives, so the

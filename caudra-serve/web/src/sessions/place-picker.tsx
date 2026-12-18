@@ -1,260 +1,100 @@
-import { useContext, useEffect, useState } from "react"
+import { useRef, useState } from "react"
+import { CheckIcon, FolderIcon, FolderSearchIcon, GitBranchIcon, SearchIcon } from "lucide-react"
 import { useShallow } from "zustand/react/shallow"
-import { cn } from "cn"
 
 import { Button } from "#web/components/ui/button"
+import { Input } from "#web/components/ui/input"
+import { Sheet, SheetContent, SheetHeader, SheetTitle } from "#web/components/ui/sheet"
+import { usePhoneLayout } from "#web/hooks/use-mobile"
 import { MachineMark } from "#web/nodes/machine-mark"
 import { AddProjectPicker } from "#web/projects/add-project-picker"
-import { Input } from "#web/components/ui/input"
-import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
-import { startRoots } from "@/nodes/routing"
-import { checkoutAt, projectsApi, type Worktree } from "@/projects/api"
+import { SELF_NODE, type NodeId } from "@/lib/node"
+import { checkouts, type Project } from "@/projects/api"
 import { placeOptions, type SessionPlace } from "@/sessions/place"
-import { hubName, newSessionRefusal, projectsOf, remoteMachines, StoreContext, useApp } from "@/store"
-import { DEVICE_TOKEN } from "@/store/shell"
-import { workbenchClient } from "@/workbench/client"
+import { hubName, newSessionRefusal, remoteMachines, useApp } from "@/store"
 
-const NEW_WORKTREE = "__new__"
-/** Marks a root a node may start sessions in among the projects it lists. */
-const ROOT = "root:"
-const SELECT = "h-11 w-full min-w-0 rounded-md border bg-background px-3 text-base sm:text-sm"
-export const USE_PLACE = "Use this place"
-const CHOOSE_PLACE = "Choose a project or browse for a folder."
-const WORKTREE_FAILED = "Could not create the worktree"
-
-/** Picks where a session starts: a machine, a project and its checkout, a
- * new worktree, or any directory. Starts at `place` when given, and creates
- * a new worktree before it hands the place to `pick`. */
-export default function PlacePicker({
-  place,
-  pick,
-  onBusyChange,
-}: {
-  place?: Partial<SessionPlace> | null
+export default function PlacePicker({ place, pinned, pick, close, focus }: {
+  place?: SessionPlace | null
+  pinned?: Project
   pick: (place: SessionPlace) => void
-  onBusyChange?: (busy: boolean) => void
+  close?: () => void
+  focus?: boolean
 }) {
-  const store = useContext(StoreContext)!
   const remotes = useApp(useShallow(remoteMachines))
   const hub = useApp(hubName)
-  const [node, setNode] = useState<NodeId>(() => {
-    const initial = place?.node ?? SELF_NODE
-    const remote = remotes.find((machine) => machine.id === initial)
-    return remote !== undefined && newSessionRefusal(remote) === null ? initial : SELF_NODE
+  const local = useApp(state => state.projectTree)
+  const linked = useApp(state => state.nodeProjects)
+  const [query, setQuery] = useState("")
+  const [browsing, setBrowsing] = useState<NodeId | null>(null)
+  const search = useRef<HTMLInputElement>(null)
+  const phone = usePhoneLayout()
+  const filter = query.trim().toLowerCase()
+  const machines = [undefined, ...remotes].flatMap(machine => {
+    const node = machine?.id ?? SELF_NODE
+    if (pinned && node !== place?.node) return []
+    const label = machine?.label ?? hub
+    const refusal = machine && newSessionRefusal(machine)
+    const { projects, roots } = placeOptions(machine, machine ? linked[node] ?? null : local)
+    const rows = [
+      ...checkouts(pinned ? [pinned] : projects ?? []).map(({ label, group, project }) => ({ label, cwd: group.root, git: project.worktrees !== null })),
+      ...(pinned ? [] : roots.map(cwd => ({ label: cwd, cwd, git: false }))),
+    ].filter(row => `${label} ${row.label} ${row.cwd}`.toLowerCase().includes(filter))
+    return [{ node, label, rows, refusal }]
   })
-  const machine = remotes.find((remote) => remote.id === node)
-  const refusal = machine === undefined ? null : newSessionRefusal(machine)
-  const { projects, roots } = placeOptions(machine, useApp((state) => projectsOf(state, node)))
-  const directory = place?.cwd !== undefined && (place.node ?? SELF_NODE) === node ? place.cwd : null
-  const at = directory === null ? undefined : checkoutAt(directory, projects ?? [])
-  const initial = at?.project ?? projects?.[0]
-  /** The project and worktree the user chose, else those `directory` names
-   * once the projects are listed. */
-  const [picked, setPicked] = useState<{ project: string; worktree: string } | null>(null)
-  const projectId = picked?.project ?? initial?.id ?? ""
-  const project = projects?.find((project) => project.id === projectId)
-  const root = projectId.startsWith(ROOT) ? projectId.slice(ROOT.length) : null
-  const worktreeId = picked?.worktree ?? (at?.worktree ?? initial?.worktrees?.find((tree) => tree.main))?.id ?? ""
-  const worktree = project?.worktrees?.find((tree) => tree.id === worktreeId)
-  const [branch, setBranch] = useState("")
-  const [base, setBase] = useState("")
-  const [branches, setBranches] = useState<string[]>([])
-  const [browsing, setBrowsing] = useState(false)
-  const [busy, setBusy] = useState(false)
-  const [error, setError] = useState<string | null>(null)
-  const [created, setCreated] = useState<Worktree | null>(null)
-  useEffect(() => {
-    let disposed = false
-    setBranches([])
-    const main = project?.worktrees?.find((tree) => tree.main)
-    if (main)
-      void workbenchClient(main.id, { node: main.node, token: () => localStorage.getItem(DEVICE_TOKEN) })
-        .refs()
-        .then((result) => {
-          if (!disposed) setBranches(result.branches.map((branch) => branch.name))
-        })
-        .catch(() => undefined)
-    return () => {
-      disposed = true
-    }
-  }, [project?.id])
-  const chooseProject = (id: string) => {
-    setPicked({ project: id, worktree: projects?.find((row) => row.id === id)?.worktrees?.find((tree) => tree.main)?.id ?? "" })
-    setCreated(null)
-  }
-  const chooseNode = (chosen: NodeId) => {
-    const listed = projectsOf(store.getState(), chosen)
-    const shared = startRoots(remotes.find((remote) => remote.id === chosen))
-    const first = listed?.[0]?.id ?? (shared[0] === undefined ? "" : `${ROOT}${shared[0]}`)
-    setNode(chosen)
-    setPicked({ project: first, worktree: listed?.[0]?.worktrees?.find((tree) => tree.main)?.id ?? "" })
-    setCreated(null)
-  }
-  const placeAt = (cwd: string): SessionPlace => ({ node, cwd })
-  const working = (value: boolean) => {
-    setBusy(value)
-    onBusyChange?.(value)
-  }
-  const submit = async () => {
-    if (busy || refusal !== null) return
-    setError(null)
-    if (worktreeId !== NEW_WORKTREE || !project) {
-      const target = root ?? worktree?.root ?? project?.root
-      if (target) pick(placeAt(target))
-      else setError(CHOOSE_PLACE)
-      return
-    }
-    working(true)
-    try {
-      const tree = created ?? (await projectsApi(fetch, localStorage, nodeOf(project)).createWorktree(project.id, branch.trim(), base || undefined))
-      setCreated(tree)
-      void store.getState().refreshProjectsFor(tree.root, nodeOf(project))
-      pick(placeAt(tree.root))
-    } catch (error) {
-      setError(error instanceof Error ? error.message : WORKTREE_FAILED)
-    } finally {
-      working(false)
-    }
-  }
-  return (
-    <>
-    {browsing && <AddProjectPicker node={node} keepLayout close={() => setBrowsing(false)} selected={path => pick(placeAt(path))} />}
-    <form
-      data-testid="place-picker"
-      className="flex min-h-0 flex-col gap-4"
-      onSubmit={(event) => {
+  const body = (
+    <div data-slot="place-picker" data-testid="place-picker" className="min-w-0 overflow-hidden rounded-xl border bg-popover text-popover-foreground shadow-sm"
+      onKeyDown={event => {
+        if (event.nativeEvent.isComposing || browsing) return
+        if (event.key === "Escape") {
+          event.stopPropagation()
+          close?.()
+          return
+        }
+        if (event.key !== "ArrowDown" && event.key !== "ArrowUp" && !(event.key === "Enter" && event.target === search.current)) return
         event.preventDefault()
-        void submit()
-      }}
-    >
-      <fieldset disabled={busy} className="grid min-w-0 gap-4">
-        {remotes.length > 0 && (
-          <label className="grid min-w-0 gap-1.5 text-sm">
-            Machine
-            <span className="relative grid min-w-0">
-              <MachineMark node={node} className="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2" />
-              <select aria-label="Machine" className={cn(SELECT, "pl-8")} value={node} onChange={(event) => chooseNode(event.target.value as NodeId)}>
-                <option value={SELF_NODE}>{hub}</option>
-                {remotes.map((remote) => {
-                  const why = newSessionRefusal(remote)
-                  return (
-                    <option key={remote.id} value={remote.id} disabled={why !== null}>
-                      {why === null ? remote.label : `${remote.label} · ${why}`}
-                    </option>
-                  )
-                })}
-              </select>
-            </span>
-          </label>
-        )}
-        <label className="grid min-w-0 gap-1.5 text-sm">
-          Project
-          <select
-            aria-label="Project"
-            className={SELECT}
-            value={projectId}
-            onChange={(event) => chooseProject(event.target.value)}
-          >
-            <option value="">Choose a project</option>
-            {projects?.map((project) => (
-              <option key={project.id} value={project.id}>
-                {project.name}
-              </option>
-            ))}
-            {roots.map((root) => (
-              <option key={root} value={`${ROOT}${root}`}>
-                {root}
-              </option>
-            ))}
-          </select>
-        </label>
-        {project?.worktrees && (
-          <label className="grid min-w-0 gap-1.5 text-sm">
-            Worktree
-            <select
-              aria-label="Worktree"
-              className={SELECT}
-              value={worktreeId}
-              onChange={(event) => {
-                setPicked({ project: projectId, worktree: event.target.value })
-                setCreated(null)
-              }}
-            >
-              {project.worktrees.map((tree) => (
-                <option key={tree.id} value={tree.id}>
-                  {tree.branch ?? "Detached HEAD"}
-                  {tree.main ? " (main checkout)" : ""}
-                </option>
-              ))}
-              <option value={NEW_WORKTREE}>Create a new worktree</option>
-            </select>
-          </label>
-        )}
-        {worktreeId === NEW_WORKTREE ? (
-          <div className="grid gap-3 sm:grid-cols-2">
-            <label className="grid gap-1.5 text-sm">
-              New branch
-              <Input
-                aria-label="New branch"
-                value={branch}
-                onChange={(event) => {
-                  setBranch(event.target.value)
-                  setCreated(null)
-                }}
-                placeholder="Generated if left empty"
-                autoCapitalize="none"
-              />
-            </label>
-            <label className="grid gap-1.5 text-sm">
-              Start from
-              <select
-                aria-label="Base branch"
-                className={SELECT}
-                value={base}
-                onChange={(event) => {
-                  setBase(event.target.value)
-                  setCreated(null)
-                }}
-              >
-                <option value="">Current HEAD</option>
-                {branches.map((branch) => (
-                  <option key={branch}>{branch}</option>
-                ))}
-              </select>
-            </label>
-          </div>
-        ) : (
-          worktree && (
-            <p className="break-all text-xs text-muted-foreground">
-              Branch {worktree.branch ?? "detached HEAD"} · {worktree.root}
-            </p>
-          )
-        )}
-        <Button type="button" variant="outline" disabled={refusal !== null} onClick={() => setBrowsing(true)}>
-          Browse folders…
-        </Button>
-      </fieldset>
-      {created && (
-        <p className="break-all text-xs text-muted-foreground">Created worktree {created.root}. It stays available if starting the session fails.</p>
-      )}
-      {refusal !== null && (
-        <p role="alert" className="text-sm text-destructive" data-testid="machine-refusal">
-          {refusal}
-        </p>
-      )}
-      {error && (
-        <p role="alert" className="text-sm text-destructive">
-          {error}
-        </p>
-      )}
-      <Button
-        type="submit"
-        disabled={busy || refusal !== null || (!project && root === null)}
-        data-testid="use-place"
-      >
-        {busy ? "Creating the worktree…" : USE_PLACE}
-      </Button>
-    </form>
-    </>
+        const buttons = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>("button:not(:disabled)"))
+        const index = buttons.findIndex(button => button === event.target)
+        if (event.key === "Enter") buttons.find(button => button.dataset.cwd)?.click()
+        else if (event.key === "ArrowUp" && index <= 0) search.current?.focus()
+        else buttons[index + (event.key === "ArrowDown" ? 1 : -1)]?.focus()
+      }}>
+      {browsing && <AddProjectPicker node={browsing} keepLayout close={() => setBrowsing(null)} selected={cwd => pick({ node: browsing, cwd })} />}
+      <div className="flex items-center gap-2 border-b px-3">
+        <SearchIcon aria-hidden className="size-4 shrink-0 text-muted-foreground" />
+        <Input ref={search} autoFocus={focus && !phone} type="search" value={query} onChange={event => setQuery(event.target.value)}
+          aria-label="Search places" placeholder="Search projects, branches and folders" autoComplete="off" spellCheck={false}
+          className="h-11 border-0 px-0 shadow-none focus-visible:ring-0 dark:bg-transparent" />
+      </div>
+      <div className="max-h-[min(20rem,36dvh)] overflow-auto overscroll-contain p-1">
+        {machines.every(machine => !machine.rows.length) && <p role="status" className="px-3 py-2 text-sm text-muted-foreground">{query.trim() ? "No matching places." : "Choose a folder to start in."}</p>}
+        {machines.map(({ node, label, rows, refusal }) => (
+          <section aria-label={label} key={node} data-node={node} className="not-first:border-t">
+            {remotes.length > 0 && <div className="flex items-center gap-2 px-3 py-2 text-xs font-medium text-muted-foreground">
+              <MachineMark node={node} /> <span className="truncate">{label}</span>{refusal && <span>{refusal}</span>}
+            </div>}
+            {rows.map(({ label, cwd, git }) => {
+              const selected = node === place?.node && cwd === place.cwd
+              const Icon = git ? GitBranchIcon : FolderIcon
+              return <Button key={cwd} type="button" variant="ghost" data-cwd={cwd} aria-current={selected} title={cwd} disabled={!!refusal}
+                className="h-auto min-h-11 w-full justify-start gap-2 px-3 py-2 text-left aria-current:bg-muted" onClick={() => pick({ node, cwd })}>
+                <Icon aria-hidden className="text-muted-foreground" />
+                <span className="min-w-0 flex-1 truncate">{label}{cwd !== label && <span className="block truncate text-xs font-normal text-muted-foreground">{cwd}</span>}</span>
+                {selected && <CheckIcon aria-hidden />}
+              </Button>
+            })}
+            {!pinned && !refusal && <Button type="button" variant="ghost" className="min-h-11 w-full justify-start gap-2 px-3" onClick={() => setBrowsing(node)}>
+              <FolderSearchIcon aria-hidden />Browse folders…
+            </Button>}
+          </section>
+        ))}
+      </div>
+    </div>
   )
+  if (!phone || !focus) return body
+  return <Sheet open onOpenChange={open => { if (!open) close?.() }}>
+    <SheetContent side="bottom" aria-describedby={undefined} className="max-h-[85dvh] gap-2 px-3 pb-[max(1rem,env(safe-area-inset-bottom))]">
+      <SheetHeader className="pb-0"><SheetTitle>Choose a place</SheetTitle></SheetHeader>
+      {body}
+    </SheetContent>
+  </Sheet>
 }

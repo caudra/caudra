@@ -12,22 +12,71 @@ appId: ${APP_ID}
       id: start-session
       enabled: true
     timeout: 30000
+- assertVisible: Open chat
+- runFlow: dismiss-warning.yaml
+- tapOn:
+    id: new-session-draft
+- setClipboard: ${NEW_SESSION_PROMPT}
+- pasteText
+- assertVisible: Start and send
 - tapOn:
     id: start-session
 - extendedWaitUntil:
+    visible: ${NEW_SESSION_REPLY}
+    timeout: 30000
+- back
+- assertVisible:
+    id: sessions
+- runFlow: dismiss-warning.yaml
+- tapOn:
+    id: new-session
+- tapOn:
+    id: open-queue
+- extendedWaitUntil:
     visible:
-      id: prompt
+      id: hand-${QUEUE_CARD}
     timeout: 30000
 - tapOn:
-    id: prompt
+    id: hand-${QUEUE_CARD}
+- assertVisible:
+    id: handoff-draft
+- assertNotVisible:
+    id: fresh-destination
+- back
+- tapOn:
+    id: fresh-${QUEUE_CARD}
+- extendedWaitUntil:
+    visible:
+      id: fresh-destination
+    timeout: 30000
+- assertVisible:
+    id: handoff-draft
+- scrollUntilVisible:
+    element:
+      id: pick-details
+- tapOn:
+    id: pick-details
+- tapOn:
+    id: branch-name
+- inputText: mobile-review
+- tapOn:
+    id: details-done
+- assertVisible: mobile-review · from feature
+- tapOn:
+    id: new-session-draft
 - setClipboard: ${NEW_SESSION_PROMPT}
 - pasteText
-- hideKeyboard
-- waitForAnimationToEnd
-- runFlow: send.yaml
+- tapOn:
+    id: start-session
 - extendedWaitUntil:
     visible: ${NEW_SESSION_REPLY}
     timeout: 30000
+- back
+- assertVisible:
+    id: project-queue
+- back
+- assertVisible:
+    id: new-session-draft
 - back
 - assertVisible:
     id: sessions

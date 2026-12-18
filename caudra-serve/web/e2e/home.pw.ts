@@ -7,7 +7,7 @@ import { promisify } from "node:util"
 import { choosePlace, startSession, startSessionIn } from "./actions"
 import { appAction } from "./menus"
 import { SMOKE_PROMPT, SMOKE_REPLY } from "./model"
-import { closeTabList, expectTabCount, tabsOf } from "./tabs"
+import { closeTabList, expectTabCount, openTabActions, tabsOf } from "./tabs"
 
 const exec = promisify(execFile)
 const ALL_PROJECTS = "All projects"
@@ -72,6 +72,61 @@ async function waitForReply(page: Page, session: string) {
   await expect(chatOf(page, session)).toHaveAttribute("data-busy", "false")
 }
 
+test("the starter keeps long names and large text inside a narrow pane", async ({ page }, info) => {
+  const phone = info.project.name === "phone"
+  const { runtime, root } = await fixture(`starter-${info.project.name}-${"long-project-name-".repeat(4)}`, "Check the starter layout")
+  await signIn(page, runtime)
+  await startSession(page, root)
+  await appAction(page, "New session")
+  const starter = page.getByTestId("new-session-flow").filter({ visible: true })
+  await expect(starter.getByTestId("place-chip")).toHaveAttribute("title", root)
+  if (!phone) {
+    await openTabActions(page)
+    await page.getByRole("menuitem", { name: "Split right", exact: true }).click()
+    await expect(page.getByTestId("center-pane")).toHaveCount(2)
+  }
+  await page.setViewportSize({ width: phone ? 360 : 1060, height: 800 })
+  await page.evaluate(() => { document.documentElement.style.fontSize = "125%" })
+  await starter.getByTestId("starter-prompt").fill(`${CARD}\n`.repeat(50))
+  await starter.getByRole("button", { name: "New worktree", exact: true }).click()
+  await expect(starter.getByTestId("new-session")).toBeInViewport({ ratio: 1 })
+  await expect(starter.getByRole("button", { name: /Worktree settings/ })).toBeInViewport({ ratio: 1 })
+  expect(await starter.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true)
+  await page.screenshot({ path: join(process.env.E2E_ARTIFACTS!, `${info.project.name}-narrow-starter.png`), animations: "disabled" })
+})
+
+test("a branch collision keeps the prompt and checkout intact until the user chooses another name", async ({ page }, info) => {
+  const { runtime, root } = await fixture(`worktree-review-${info.project.name}`, "Start review")
+  const git = (...args: string[]) => exec("git", args, { cwd: root, env: runtime.env }).then(({ stdout }) => stdout)
+  const branch = "feature/checkout"
+  await git("branch", branch)
+  const before = await git("worktree", "list", "--porcelain")
+  await signIn(page, runtime)
+  const flow = await choosePlace(shownHome(page), root)
+  const prompt = flow.getByTestId("starter-prompt")
+  await prompt.fill(SMOKE_PROMPT)
+  const fresh = flow.getByRole("button", { name: "New worktree", exact: true })
+  await fresh.click()
+  const settings = flow.getByRole("button", { name: /Worktree settings/ })
+  await settings.click()
+  const dialog = page.getByRole("dialog", { name: "New worktree" })
+  await dialog.getByLabel("New branch").fill(branch)
+  await dialog.getByRole("button", { name: "Done" }).click()
+  await expect(settings).toBeVisible()
+  expect(await git("worktree", "list", "--porcelain")).toBe(before)
+  await flow.getByTestId("new-session").click()
+  await expect(flow.getByRole("alert")).toContainText(branch)
+  await expect(prompt).toHaveValue(SMOKE_PROMPT)
+  expect(await git("worktree", "list", "--porcelain")).toBe(before)
+  await settings.click()
+  await dialog.getByLabel("New branch").fill("")
+  await dialog.getByRole("button", { name: "Done" }).click()
+  await flow.getByTestId("new-session").click()
+  await page.waitForURL(url => SESSION_PATH.test(url.pathname))
+  await waitForReply(page, sessionOf(new URL(page.url()).pathname))
+  expect((await git("worktree", "list", "--porcelain")).match(/^worktree /gm)).toHaveLength(2)
+})
+
 test("Home opens first, starts a session from its prompt beside itself, can't be closed, and the palette brings it back", async ({ page }, info) => {
   const errors: string[] = []
   page.on("pageerror", (error) => errors.push(error.message))
@@ -85,7 +140,11 @@ test("Home opens first, starts a session from its prompt beside itself, can't be
   const flow = await choosePlace(home, root)
   const starter = flow.getByTestId("starter-prompt")
   await starter.fill(SMOKE_PROMPT)
-  await starter.press("Enter")
+  if (info.project.name === "phone") {
+    await starter.press("Enter")
+    await expect(starter).toHaveValue(`${SMOKE_PROMPT}\n`)
+    await flow.getByTestId("new-session").click()
+  } else await starter.press("Enter")
   await page.waitForURL((url) => SESSION_PATH.test(url.pathname))
   const session = sessionOf(new URL(page.url()).pathname)
   await expect(chatOf(page, session).getByTestId("user-message").filter({ hasText: SMOKE_PROMPT })).toBeVisible()

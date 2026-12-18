@@ -1,6 +1,6 @@
 import { useEffect, useState, type ReactNode } from "react"
 import { cn } from "cn"
-import { ChevronRightIcon, GitCommitHorizontalIcon, GitBranchIcon, GitPullRequestIcon, LinkIcon, PlayIcon, XIcon } from "lucide-react"
+import { ChevronRightIcon, GitCommitHorizontalIcon, GitBranchIcon, GitBranchPlusIcon, GitPullRequestIcon, LinkIcon, PlayIcon, XIcon } from "lucide-react"
 
 import { UNTITLED } from "@/sessions/send-to"
 import { Button } from "#web/components/ui/button"
@@ -20,6 +20,7 @@ import { useOpenInTab } from "#web/workbench/open"
 import { originTarget } from "#web/workbench/source-control/graph/origin"
 import { worktreeRefOf } from "#web/workbench/use-worktree"
 import type { Board, BoardApi, BoardCard, CardCommit, CardRef, CardSession } from "@/board/api"
+import { START_IN_NEW_WORKTREE, START_SESSION } from "./lane"
 import { activityOf, changeRequestRef, checkoutSessions, commitGroups, LINK_HOW, type Activity, type CheckoutSession, type CommitGroup } from "./model"
 import { PickList } from "./pick-list"
 import { useSettledSessions } from "./use-board"
@@ -51,7 +52,7 @@ type CardLinksProps = {
   tree: Worktree
   apply: (board: Board) => void
   /** Starts a session from the card. */
-  start: () => void
+  start: (fresh: boolean) => void
   /** Closes the card, then runs `go`, as anything opened from it shows elsewhere. */
   leave: (go: () => void) => void
 }
@@ -80,7 +81,8 @@ export function CardLinks({ card, commits, api, client, tree, apply, start, leav
 
   return <div className="space-y-4" data-testid="card-links">
     <Section title="Sessions" count={card.sessions.length} actions={<>
-      <Button type="button" size="xs" variant="outline" disabled={busy} onClick={start}><PlayIcon />Start session</Button>
+      <Button type="button" size="xs" variant="outline" disabled={busy} onClick={() => start(false)}><PlayIcon />{START_SESSION}</Button>
+      <Button type="button" size="xs" variant="outline" disabled={busy} onClick={() => start(true)}><GitBranchPlusIcon />{START_IN_NEW_WORKTREE}</Button>
       <LinkSession tree={tree} linked={card.sessions} disabled={busy} link={session => change(() => api.linkSession(card.id, session))} />
     </>}>
       {card.sessions.length === 0 ? <Empty>No linked sessions.</Empty>

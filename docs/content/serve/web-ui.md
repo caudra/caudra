@@ -305,7 +305,7 @@ Any number of chats can be open, each in its own tab, and panes can show them si
 
 | To | Do this |
 |---|---|
-| Start a session in a new tab | `New session` opens a tab that asks where to start, offering the focused chat's folder. The session you start there takes the tab. A session started from [Home](#home) opens in a new tab |
+| Start a session in a new tab | Choose `New session` to [write a prompt and choose where to run it](/docs/serve/chat/). The chat takes that tab. Starting from [Home](#home) opens the chat in a new tab |
 | Show a session | Click it in the sidebar. Its tab comes to the front. A session with no tab replaces the session in the chat you focused last |
 | Open a session in a new tab | Middle-click it, or choose `Open in new chat tab` from its menu |
 | Open a session in a new pane | `Open to the side` opens it in a new pane to the right |

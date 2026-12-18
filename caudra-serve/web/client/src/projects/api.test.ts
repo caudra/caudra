@@ -3,7 +3,7 @@ import { expect, test } from "bun:test"
 import type { CenterTab } from "@/center/model"
 import { SELF_NODE } from "@/lib/node"
 import { testNodeId } from "@/test/ids"
-import { checkoutAt, goneTabs, groupHolds, groupsHolding, projectGroup, worktreeGroup, type Project, type Worktree } from "@/projects/api"
+import { checkoutAt, goneTabs, groupHolds, groupsHolding, projectGroup, projectsApi, worktreeGroup, type Project, type Worktree } from "@/projects/api"
 
 const OTHER_NODE = testNodeId("other_node")
 const IN_APP = "s-app"
@@ -27,6 +27,21 @@ const file = (worktree: string, node = SELF_NODE): CenterTab => ({ kind: "file",
 const chat = (session: string): CenterTab => ({ kind: "chat", session, node: SELF_NODE })
 const browser = (project: string): CenterTab => ({ kind: "browser", node: SELF_NODE, project, page: "p1" })
 const TERMINAL: CenterTab = { kind: "terminal", id: 1, node: SELF_NODE }
+
+test("starting from a detached checkout asks the chosen machine for a new branch and refuses a reused checkout", async () => {
+  const created = tree("new", "/work/new", false)
+  const request = { project: APP.id, source: "login", expected_branch: null, branch: " " }
+  let status = 201
+  const api = projectsApi(async (path, init) => {
+    expect(path).toBe(`/api/n/${OTHER_NODE}/projects/app/worktrees/fresh`)
+    expect(init?.method).toBe("POST")
+    expect(JSON.parse(String(init?.body))).toEqual({ source: "login", expected_branch: null })
+    return Response.json(created, { status })
+  }, { getItem: () => null, setItem: () => {}, removeItem: () => {} }, OTHER_NODE)
+  expect(await api.freshWorktree(request)).toEqual({ ...created, node: OTHER_NODE })
+  status = 200
+  await expect(api.freshWorktree(request)).rejects.toThrow("Unexpected worktree response")
+})
 
 test.each<[string, boolean, CenterTab]>([
   ["a file in the gone project's linked worktree", true, file("login")],

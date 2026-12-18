@@ -28,6 +28,13 @@ export interface CardOrigin {
   card: string
 }
 
+export interface CardLaunch {
+  origin: CardOrigin
+  title: string
+  text: string
+  fresh: boolean
+}
+
 /** A card a started session waits to be linked to, since `at`. */
 export type PendingLink = CardOrigin & { at: number }
 
@@ -49,9 +56,9 @@ export interface BoardState {
   /** Forgets the card board tab `tab` was asked to open, once it opened it. */
   tookBoardCard: (tab: TabId) => void
   /** New session tabs opened from a card, by their tab, with the prompt they offer. */
-  cardLaunches: Record<TabId, CardOrigin & { text: string }>
-  /** Opens a new session tab in `cwd` whose session starts from `origin`'s card, offering `text` as its prompt. */
-  launchFromCard: (origin: CardOrigin, cwd: string, text: string) => void
+  cardLaunches: Record<TabId, CardLaunch>
+  /** Opens a new session tab in `cwd` whose session starts from `launch`'s card, offering its text as its prompt. */
+  launchFromCard: (launch: CardLaunch, cwd: string) => void
   /** Links the session new session tab `tab` started to its card once its node saves it. */
   launchedSession: (tab: TabId, session: string) => void
   /** Links `session`, started from `origin`'s card outside a new session tab, to the card once its node saves it. */
@@ -114,17 +121,16 @@ export function createBoardSlice(fetch: Fetch, storage: TokenStorage, notify: No
         set({ boardCardRequests: rest })
       },
       cardLaunches: {},
-      launchFromCard: (origin, cwd, text) => {
-        const tab: CenterTab = { kind: "chat-new", nonce: randomId(), node: origin.worktree.node, cwd }
-        set({ cardLaunches: { ...get().cardLaunches, [tabId(tab)]: { ...origin, text } } })
+      launchFromCard: (launch, cwd) => {
+        const tab: CenterTab = { kind: "chat-new", nonce: randomId(), node: launch.origin.worktree.node, cwd }
+        set({ cardLaunches: { ...get().cardLaunches, [tabId(tab)]: launch } })
         get().openCenterTab(tab, { focus: true })
       },
       launchedSession: (tab, session) => {
         const { [tab]: launch, ...rest } = get().cardLaunches
         if (launch === undefined) return
-        const { text: _text, ...origin } = launch
         set({ cardLaunches: rest })
-        owe(origin, session)
+        owe(launch.origin, session)
       },
       owesCardLink: owe,
       worktreeClient,

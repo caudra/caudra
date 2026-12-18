@@ -46,7 +46,8 @@ export default function IssuesDialog({ close, onCloseAutoFocus }: { close: () =>
   const { data, error } = useIntegrationRead(load, worktree !== null && !worktree.folder)
   const [busy, setBusy] = useState(false)
   return <Dialog open onOpenChange={open => { if (!open && !busy) close() }}>
-    <DialogContent showCloseButton={!busy} className="sm:max-w-4xl" onCloseAutoFocus={onCloseAutoFocus}>
+    <DialogContent showCloseButton={!busy} className="sm:max-w-4xl" onCloseAutoFocus={onCloseAutoFocus}
+      onEscapeKeyDown={event => { if (event.target instanceof Element && event.target.closest('[data-slot="place-picker"]')) event.preventDefault() }}>
       <DialogHeader><DialogTitle>Find an issue</DialogTitle><DialogDescription>Search connected services and bring an issue into a session.</DialogDescription></DialogHeader>
       <DialogBody className="space-y-4">
         {error !== null && <IntegrationFailure error={error} />}

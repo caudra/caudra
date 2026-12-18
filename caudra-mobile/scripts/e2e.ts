@@ -8,6 +8,8 @@ import { APPS_DRAFT, APPS_REPUBLISH_PROMPT, BATCH_CHILD_A_LABEL, BATCH_CHILD_B_D
 import { liveCard, textBounds, type LiveCard } from "./live-card"
 import { systemBars } from "./system-bars"
 import { CLIENT_CAPABILITIES } from "../../caudra-serve/web/client/src/acp/wire"
+import type { Board } from "../../caudra-serve/web/client/src/board/api"
+import type { Project } from "../../caudra-serve/web/client/src/projects/api"
 import { NOTES } from "../../caudra-serve/web/client/src/receipt/review"
 import { GUIDANCE_SENT } from "../../caudra-serve/web/client/src/orchestration/model"
 import { CONNECTION_NOTES } from "../../caudra-serve/web/client/src/connection/diagnosis"
@@ -235,7 +237,7 @@ async function appsFixture(origin: string, headers: Record<string, string>): Pro
 }
 
 /** The runner's session for the app to open, the token the runner signed in with, and the fixture app's run. */
-async function seed(origin: string): Promise<{ session: string; token: string; appRun: string }> {
+async function seed(origin: string) {
   const link = new URL(await pairingLink())
   const login = await fetch(`${origin}/auth/login`, {
     method: "POST", headers: { Origin: origin, "Content-Type": "application/json" },
@@ -246,6 +248,17 @@ async function seed(origin: string): Promise<{ session: string; token: string; a
   const headers = { Origin: origin, Authorization: `Bearer ${token}`, "Content-Type": "application/json" }
   const project = await fetch(`${origin}/api/n/self/projects`, { method: "POST", headers, body: JSON.stringify({ path: PROJECT }) })
   if (!project.ok) throw new Error(`Fixture project failed (${project.status}): ${await project.text()}`)
+  const tree = (await project.json() as Project).worktrees?.find(tree => tree.main)
+  if (!tree) throw new Error("The fixture project has no main checkout.")
+  const board = `${origin}/api/n/self/worktrees/${encodeURIComponent(tree.id)}/board`
+  const created = await fetch(`${board}/card/create`, { method: "POST", headers, body: JSON.stringify({ title: "Check the fixture" }) })
+  if (!created.ok) throw new Error(`Creating the queue card failed (${created.status})`)
+  const card = (await created.json() as Board).cards[0]!.id
+  const linkedCheckout = async () => {
+    const response = await fetch(board, { headers })
+    const links = (await response.json() as Board).cards.find(item => item.id === card)?.sessions
+    return links?.length === 1 && links[0]!.how === "launched" && links[0]!.cwd !== PROJECT && links[0]!.cwd
+  }
   const forge = await fetch(`${origin}/api/integrations/connections`, {
     method: "POST", headers,
     body: JSON.stringify({ integration: "github", host: "github.com", source: "token", fields: { token: "fixture-token" } }),
@@ -297,7 +310,7 @@ async function seed(origin: string): Promise<{ session: string; token: string; a
     const { sessionId } = await request<{ sessionId: string }>("session/new", { cwd: PROJECT, mcpServers: [] })
     await request("session/set_config_option", { sessionId, configId: "permissions", value: "ask" })
     await request("session/prompt", { sessionId, prompt: [{ type: "text", text: "Prepare the mobile test session." }] })
-    return { session: sessionId, token, appRun }
+    return { session: sessionId, token, appRun, card, linkedCheckout }
   } finally {
     socket.close()
   }
@@ -673,7 +686,7 @@ try {
   const server = child(BINARY, ["serve", "--port", "0", "--no-plugins"])
   server.stderr!.on("data", (chunk) => { void appendFile(join(ROOT, "server.log"), chunk) })
   const origin = await ready(server)
-  const { session, token, appRun } = await seed(origin)
+  const { session, token, appRun, card, linkedCheckout } = await seed(origin)
   const port = `tcp:${new URL(origin).port}`
   await run(ADB, ["-s", SERIAL, "reverse", "--no-rebind", port, port])
   reversed.push(port)
@@ -689,7 +702,7 @@ try {
     await freshBundle()
   }
   const values = {
-    APP_ID: APP, PAIRING_LINK: await pairingLink(), SESSION_ID: session,
+    APP_ID: APP, PAIRING_LINK: await pairingLink(), SESSION_ID: session, QUEUE_CARD: card,
     RECEIPT_CHECKS: `${NOTES.checks}: ${NOTES.stale} · ${NOTES.edits}`, RECEIPT_HEAD: receiptHead,
     RECEIPT_FILE_LABEL: `${RECEIPT_FILE} · unstaged`, HUNK_LABEL: `${NOTES.fix} for ${RECEIPT_FILE} at line 1`,
     CHAT_PROMPT: IMAGE_PROMPT, CHAT_REPLY: IMAGE_REPLY,
@@ -763,6 +776,9 @@ try {
     await openApp("/")
     await maestro("server-name")
     await maestro("new-session")
+    const checkout = await until("the queue card to link its new checkout", linkedCheckout)
+    const branch = (await run("git", ["-C", checkout, "branch", "--show-current"])).trim()
+    if (branch !== "mobile-review") throw new Error(`The card started in ${branch} instead of mobile-review`)
     await mkdir(join(PROJECT, dirname(CHART_FILE)))
     await copyFile(CHART_SOURCE, join(PROJECT, CHART_FILE))
     await maestro("markdown")

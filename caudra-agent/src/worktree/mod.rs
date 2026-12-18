@@ -331,9 +331,7 @@ fn add(
         return add_with_git(backend, request, branch, base);
     };
     let branch = match branch {
-        None if !host.names_branches() => {
-            Some(generated_branch().map_err(WorktreeError::BranchName)?)
-        }
+        None if !host.names_branches() => Some(generated()?),
         branch => branch,
     };
     match host.create(request.main_root, branch.as_deref(), base) {
@@ -361,17 +359,93 @@ fn add_with_git(
 ) -> Result<Created, WorktreeError> {
     let branch = match branch {
         Some(branch) => branch,
-        None => generated_branch().map_err(WorktreeError::BranchName)?,
+        None => generated()?,
     };
+    let path = planned_checkout_path(backend, request.main_root, &branch)?;
+    make_room(&path)?;
+    backend
+        .git_in(request.source)
+        .add_worktree(&path, &branch, base)?;
+    made_by_git(path, branch)
+}
+
+#[derive(Debug)]
+pub struct FreshWorktree {
+    pub path: PathBuf,
+    branch: String,
+    base_commit: String,
+    main_root: PathBuf,
+}
+
+impl FreshWorktree {
+    pub fn plan(
+        backend: &Backend,
+        source: &Path,
+        main_root: &Path,
+        branch: Option<&str>,
+        base: &str,
+    ) -> Result<Self, WorktreeError> {
+        let git = backend.git_in(source);
+        let base_commit = git.commit(base)?;
+        let branch = match branch {
+            Some(name) => git.branch_name(name)?,
+            None => generated()?,
+        };
+        Ok(Self {
+            path: planned_checkout_path(backend, main_root, &branch)?,
+            branch,
+            base_commit,
+            main_root: main_root.to_path_buf(),
+        })
+    }
+
+    pub fn create(self, backend: &Backend) -> Result<Created, WorktreeError> {
+        make_room(&self.path)?;
+        fs::create_dir(&self.path).map_err(|source| match source.kind() {
+            io::ErrorKind::AlreadyExists => WorktreeError::Exists(self.path.clone()),
+            _ => WorktreeError::Directory {
+                path: self.path.clone(),
+                source,
+            },
+        })?;
+        let added = backend.git_in(&self.main_root).add_worktree_on_new_branch(
+            &self.path,
+            &self.branch,
+            &self.base_commit,
+        );
+        if let Err(error) = added {
+            if let Err(left) = fs::remove_dir(&self.path)
+                && left.kind() != io::ErrorKind::NotFound
+            {
+                warn!(error = %left, path = %self.path.display(), "could not remove the directory a failed worktree creation claimed");
+            }
+            return Err(error.into());
+        }
+        made_by_git(self.path, self.branch)
+    }
+}
+
+fn generated() -> Result<String, WorktreeError> {
+    generated_branch().map_err(WorktreeError::BranchName)
+}
+
+fn planned_checkout_path(
+    backend: &Backend,
+    main_root: &Path,
+    branch: &str,
+) -> Result<PathBuf, WorktreeError> {
     let directory = checkout_directory(backend.directory.as_deref()).map_err(|source| {
         WorktreeError::Directory {
             path: PathBuf::from(WORKTREES_DIR),
             source,
         }
     })?;
-    let path = checkout_path(&directory, request.main_root, &branch);
+    Ok(checkout_path(&directory, main_root, branch))
+}
+
+fn make_room(path: &Path) -> Result<(), WorktreeError> {
     if path.exists() {
-        return Err(WorktreeError::Exists(path));
+        return Err(WorktreeError::Exists(path.to_path_buf()));
     }
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|source| WorktreeError::Directory {
@@ -379,9 +453,10 @@ fn add_with_git(
             source,
         })?;
     }
-    backend
-        .git_in(request.source)
-        .add_worktree(&path, &branch, base)?;
+    Ok(())
+}
+
+fn made_by_git(path: PathBuf, branch: String) -> Result<Created, WorktreeError> {
     Ok(Created {
         root: canonical(path)?,
         branch: Some(branch),
@@ -555,11 +630,13 @@ mod tests {
     use super::git::Git;
     use super::git::fixture::{EDITED, ORIGINAL, Repository, TRACKED, UNTRACKED, git, stashes};
     use super::{
-        Backend, Changes, CreateRequest, Removal, RemoveRequest, WorktreeError, carry_back,
-        checkout_path, counterpart, create, fast_forward_main, label, plan_close, slug,
+        Backend, Changes, CreateRequest, FreshWorktree, GENERATED_BRANCH_PREFIX, Removal,
+        RemoveRequest, WorktreeError, carry_back, checkout_path, counterpart, create,
+        fast_forward_main, label, plan_close, slug,
     };
 
     const DIRECTORY: &str = "/data/worktrees";
+    const SOURCE: &str = "source";
     const MAIN_ROOT: &str = "/work/app";
     const BRANCH: &str = "feature/login";
     const WORKTREES: &str = "worktrees";
@@ -651,6 +728,89 @@ mod tests {
         .unwrap_err();
 
         assert!(matches!(error, WorktreeError::Exists(path) if path == taken));
+    }
+
+    #[test]
+    fn a_fresh_worktree_starts_at_its_sources_commit_and_leaves_its_changes() {
+        let repository = Repository::new();
+        let source = repository.sibling(SOURCE);
+        repository
+            .git()
+            .add_worktree(&source, BRANCH, "HEAD")
+            .unwrap();
+        git(
+            &source,
+            &["commit", "--quiet", "--allow-empty", "--message", "later"],
+        );
+        repository.edit(&source);
+
+        let backend = git_backend(&repository);
+        let created = FreshWorktree::plan(&backend, &source, &repository.root, None, "HEAD")
+            .unwrap()
+            .create(&backend)
+            .unwrap();
+
+        let branch = created.branch.unwrap();
+        assert!(branch.starts_with(GENERATED_BRANCH_PREFIX), "{branch}");
+        assert!(created.root.starts_with(repository.sibling(WORKTREES)));
+        let head = Git::new(&created.root).head().unwrap();
+        assert_eq!(head, Git::new(&source).head().unwrap());
+        assert_ne!(head, repository.git().head().unwrap());
+        assert!(!Git::new(&created.root).is_dirty().unwrap());
+        assert!(Git::new(&source).is_dirty().unwrap());
+    }
+
+    #[test]
+    fn a_fresh_worktree_never_checks_out_a_branch_that_exists() {
+        let repository = Repository::new();
+        git(&repository.root, &["branch", BRANCH]);
+
+        let backend = git_backend(&repository);
+        let fresh = FreshWorktree::plan(
+            &backend,
+            &repository.root,
+            &repository.root,
+            Some(BRANCH),
+            "HEAD",
+        )
+        .unwrap();
+        let path = fresh.path.clone();
+        let error = fresh.create(&backend).unwrap_err();
+
+        assert!(
+            matches!(&error, WorktreeError::Git(error) if error.is_conflict()),
+            "{error}"
+        );
+        assert_eq!(
+            checkout::members(&checkout::discover(&repository.root).unwrap().repository).len(),
+            1
+        );
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_fresh_worktree_never_takes_a_directory_claimed_after_it_was_planned() {
+        let repository = Repository::new();
+        let backend = git_backend(&repository);
+        let fresh = FreshWorktree::plan(
+            &backend,
+            &repository.root,
+            &repository.root,
+            Some(BRANCH),
+            "HEAD",
+        )
+        .unwrap();
+        let path = fresh.path.clone();
+        fs::create_dir_all(&path).unwrap();
+
+        let error = fresh.create(&backend).unwrap_err();
+
+        assert!(
+            matches!(&error, WorktreeError::Exists(taken) if *taken == path),
+            "{error}"
+        );
+        assert!(path.is_dir());
+        assert!(!repository.git().has_branch(BRANCH).unwrap());
     }
 
     #[test_case(Changes::Stash ; "stashed")]

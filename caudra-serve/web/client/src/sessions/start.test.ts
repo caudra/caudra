@@ -5,7 +5,7 @@ import { textAttachment, type Draft } from "@/composer/draft"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import { testNodeId } from "@/test/ids"
 import type { LinkedNode } from "@/nodes/api"
-import { START_FAILED, startModels, startSession } from "@/sessions/start"
+import { preparePlace, START_FAILED, startModels, startSession, UncertainCreation } from "@/sessions/start"
 import { createAppStore, OFFLINE, type AppState } from "@/store"
 
 const STARTED = "s-started"
@@ -53,6 +53,35 @@ test("a session starts on the model chosen, sends the first prompt, and answers 
 
   expect(newSession.mock.calls).toEqual([[CWD, MODEL, SELF_NODE, "route"]])
   expect(submitDraft.mock.calls).toEqual([[STARTED, { text: PROMPT, attachments: [] }, "queue"]])
+})
+
+test("a session that finishes opening after leaving keeps the message unsent", async () => {
+  const { store, submitDraft, setDraft } = storeAnswering({ activeSessionId: STARTED })
+  const reading = startSession(store, { node: SELF_NODE, cwd: CWD }, { text: PROMPT, proceed: () => false })
+  expect(await reading).toBe(STARTED)
+  expect(submitDraft).not.toHaveBeenCalled()
+  expect(setDraft).toHaveBeenCalledWith(STARTED, { text: PROMPT, attachments: [] })
+})
+
+test("a fresh checkout uses the selected node and never starts a session by itself", async () => {
+  const { store, newSession } = storeAnswering({})
+  const source = { root: CWD, id: "linked", branch: "feature", main: false, sessions: [] }
+  const project = { root: "/main", id: "repo", name: "app", sessions: [], worktrees: [source] }
+  const node = REMOTE.id
+  const available = { ...REMOTE, online: true, instances: [{ instance: "i-node", process_kind: "headless" as const, pid: 1, app_version: "0.3.0", linked_at: 1,
+    policy: { revision: 1, paused: false, allow_new_sessions: true, max_permission_mode: "auto" as const, services: [], roots: [CWD] } }] }
+  const freshWorktree = mock<AppState["freshWorktree"]>(async () => ({ ...source, id: "fresh", root: OTHER_CWD }))
+  store.setState({ connection: "online", nodeListing: { kind: "listed", nodes: [available] }, projectTree: [project], freshWorktree })
+  const request = { source: source.id, project: project.id, expected_branch: source.branch }
+  const place = { node, cwd: `${CWD}/src` }
+  await expect(preparePlace(store, place, request)).rejects.toThrow("checkout changed")
+  expect(freshWorktree).not.toHaveBeenCalled()
+  store.setState({ nodeProjects: { [node]: [project] } })
+  expect(await preparePlace(store, place, request)).toEqual({ node, cwd: OTHER_CWD })
+  expect(freshWorktree.mock.calls).toEqual([[node, request]])
+  expect(newSession).not.toHaveBeenCalled()
+  freshWorktree.mockRejectedValueOnce(new TypeError("Network error"))
+  await expect(preparePlace(store, place, request)).rejects.toBeInstanceOf(UncertainCreation)
 })
 
 test("a first prompt that is not sent waits in the chat's composer", async () => {

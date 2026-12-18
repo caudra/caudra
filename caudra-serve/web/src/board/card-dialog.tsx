@@ -52,7 +52,7 @@ type CardDialogProps = {
   /** Shows the board a change answered. */
   apply: (board: Board) => void
   remove: (card: BoardCard) => void
-  start: (card: BoardCard) => void
+  start: (card: BoardCard, fresh: boolean) => void
   close: () => void
 }
 
@@ -182,7 +182,7 @@ export function CardDialog({ card, board, api, client, tree, apply, remove, star
             </TabsContent>
           </Tabs>
           <CardLinks card={card} commits={commits} api={api} client={client} tree={tree} apply={apply} leave={leave}
-            start={() => leave(saved => start(saved?.cards.find(item => item.id === card.id) ?? card))} />
+            start={fresh => leave(saved => start(saved?.cards.find(item => item.id === card.id) ?? card, fresh))} />
           {error && <p role="alert" className="whitespace-pre-wrap break-words text-sm text-destructive">{error}</p>}
         </DialogBody>
         <DialogFooter className="gap-2">

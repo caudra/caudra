@@ -557,9 +557,11 @@ Once a node is paired, the list of projects groups them by machine: `This machin
 
 ### New sessions on a node
 
-`New session` asks for the machine. A machine whose processes have all paused control or allow no new sessions is greyed out with the reason. The node picks which of its processes starts the session.
+In `New session`, `Choose a place` groups projects and shared roots by machine. Check the machine name when two paths match. The node picks which of its processes starts the session.
 
-- The `Project` list holds that machine's projects and shared roots. `Browse folders…` opens the folder picker on that machine.
+- `Browse folders…` opens the folder picker on that machine.
+- If `New worktree` fails for a checkout that still exists, check that the node runs a version of Caudra that supports [starting in a new worktree](/docs/serve/chat/).
+- If all of a machine's processes have paused control or refuse new sessions, the picker says why you cannot start there.
 - A TUI can create a native tab only in its current directory. It refuses another directory rather than starting a headless session.
 - A new TUI tab uses the process's current model, and selecting that model explicitly works too. A different model is refused before the tab opens, with `kind: "tui_model"` and the current model in the error data. Open the tab first, then switch models.
 - Per-tab model selection at creation and independent tab directories are not available yet.

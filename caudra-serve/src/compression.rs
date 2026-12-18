@@ -106,7 +106,7 @@ mod tests {
     };
     use crate::link::{INVITATIONS_PATH, NODES_PATH};
     use crate::pairing::DEVICE_INVITATIONS_PATH;
-    use crate::projects::{PROJECT_WORKTREES_PATH, PROJECTS_PATH};
+    use crate::projects::{FRESH_WORKTREES_PATH, PROJECT_WORKTREES_PATH, PROJECTS_PATH};
     use crate::remote_media::{MediaSource, TICKETS_PATH};
     use crate::routes::{INFO_PATH, LOGIN_CODE_FIELD, LOGIN_CODE_PATH, LOGIN_PATH};
     use crate::test_server::{RawReply, TestServer, gunzip, self_path};
@@ -248,6 +248,7 @@ mod tests {
     #[test_case(Method::POST, CHANGE_REQUEST_STATS_PATH, false ; "change_request_stats")]
     #[test_case(Method::POST, &self_path(PROJECTS_PATH), true ; "project_add")]
     #[test_case(Method::POST, &self_path(PROJECT_WORKTREES_PATH), true ; "worktree_create")]
+    #[test_case(Method::POST, &self_path(FRESH_WORKTREES_PATH), false ; "fresh_worktree_create")]
     #[test_case(Method::POST, &self_path(COMMIT_PATH), true ; "commit")]
     fn changes_are_never_compressed(method: Method, template: &str, read_compressed: bool) {
         let server = TestServer::start();

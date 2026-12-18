@@ -2,7 +2,7 @@ import { memo, useState, type DragEvent, type KeyboardEvent, type MouseEvent } f
 import { cn } from "cn"
 import {
   ArchiveIcon, ArchiveRestoreIcon, ArrowDownIcon, ArrowLeftIcon, ArrowRightIcon, ArrowRightLeftIcon, ArrowUpIcon, CheckIcon, ClipboardCopyIcon,
-  ListChecksIcon, MessageSquarePlusIcon, MessagesSquareIcon, PencilIcon, PlusIcon, SquareArrowOutUpRightIcon, Trash2Icon,
+  GitBranchPlusIcon, ListChecksIcon, MessageSquarePlusIcon, MessagesSquareIcon, PencilIcon, PlusIcon, SquareArrowOutUpRightIcon, Trash2Icon,
 } from "lucide-react"
 
 import { Button } from "#web/components/ui/button"
@@ -19,12 +19,14 @@ import { dropPlace, labelTone, stepPlace } from "./model"
 export const CARD_DRAG_TYPE = "application/x-caudra-board-card"
 export const LANE_DRAG_TYPE = "application/x-caudra-board-lane"
 export const SELECT_ALL_CARDS = "Select all cards"
+export const START_SESSION = "Start session"
+export const START_IN_NEW_WORKTREE = "Start in new worktree"
 const MENU_BUTTON = "opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100 data-[state=open]:opacity-100 pointer-coarse:opacity-100"
 
 /** What a lane and its cards can ask the board to do. */
 export interface BoardActions {
   openCard: (card: string) => void
-  startSession: (card: BoardCard) => void
+  startSession: (card: BoardCard, fresh: boolean) => void
   copyCard: (card: BoardCard) => void
   moveCard: (card: string, lane: string, place: Place) => void
   archiveCard: (card: BoardCard, archived: boolean) => void
@@ -186,9 +188,10 @@ const CardItem = memo(function CardItem({ card, lane, lanes, previous, next, act
           {archived && <span className="inline-flex items-center gap-0.5 text-xs text-muted-foreground"><ArchiveIcon aria-hidden className="size-3" />Archived</span>}
         </span>}
       </button>
-      <ActionsMenu label={`Card actions for ${card.title}`} className={cn("absolute top-1.5 right-1.5", MENU_BUTTON)} contentClassName="w-48">
+      <ActionsMenu label={`Card actions for ${card.title}`} className={cn("absolute top-1.5 right-1.5", MENU_BUTTON)} contentClassName="w-56">
         <DropdownMenuItem onSelect={() => actions.openCard(card.id)}><SquareArrowOutUpRightIcon />Open</DropdownMenuItem>
-        <DropdownMenuItem onSelect={() => actions.startSession(card)}><MessageSquarePlusIcon />Start session</DropdownMenuItem>
+        <DropdownMenuItem onSelect={() => actions.startSession(card, false)}><MessageSquarePlusIcon />{START_SESSION}</DropdownMenuItem>
+        <DropdownMenuItem onSelect={() => actions.startSession(card, true)}><GitBranchPlusIcon />{START_IN_NEW_WORKTREE}</DropdownMenuItem>
         <DropdownMenuItem onSelect={() => actions.copyCard(card)}><ClipboardCopyIcon />Copy as Markdown</DropdownMenuItem>
         <DropdownMenuSub>
           <DropdownMenuSubTrigger><ArrowRightLeftIcon />Move to lane</DropdownMenuSubTrigger>

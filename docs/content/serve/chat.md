@@ -3,19 +3,26 @@ title: "Chat"
 description: "Start sessions, follow a conversation, and read tool output in the Caudra Serve web UI."
 ---
 
-[Home](/docs/serve/web-ui/#home) and every `New session` tab start a session the same way:
+[Home](/docs/serve/web-ui/#home) and every `New session` tab let you write the first prompt before choosing where to run it. Open `New session` from the sidebar or, below 1024 pixels wide, from `Menu` at the end of the tab bar.
 
-1. Check the place that the button after `Start in` names. It is the tab's own place, else the picked sidebar row, else the focused chat's directory, else the checkout you worked in last.
-2. To choose another place, click the button and choose the machine, the project, then for a Git project an existing worktree or `Create a new worktree`. `Use this place` keeps the choice. To use another folder, choose `Browse folders…`, then select a folder or type its path to add it as a project and start there.
-3. If the model's provider has no account on the server, choose `Connect`.
-4. Write the first prompt in the box below, and press `Enter` or `New session`.
+1. Write a prompt or leave the box empty for a blank chat.
+2. Check the folder and model below the prompt. To work on a separate Git branch, turn on `New worktree`.
+3. Choose `Start and send` to send the prompt or `Open chat` to start without one. On desktop, `Enter` starts the session and `Shift+Enter` adds a line. On a phone, `Return` adds a line.
 
-The session starts on the server's default model, with the prompt as its first message.
+Caudra offers the tab's own folder first, then the selected sidebar row, the focused chat's directory, or the checkout you used last.
 
-- With the box empty, the chat opens without a prompt, so you can choose the model and modes in the composer first.
-- `Shift+Enter` adds a line.
-- A new worktree can use a named branch and a base branch. Leaving those empty generates a branch from the current `HEAD`. A worktree created successfully stays available if starting its session fails.
-- The `New session` button in the sidebar, or in `Menu` at the end of the tab bar below 1024 pixels wide, opens a `New session` tab.
+| To | Do this |
+|---|---|
+| Switch folders | Open `Choose a place` and search by machine, project, branch, or path. Select a result to use it |
+| Add a project | Choose `Browse folders…` and select a folder or type its path |
+| Change models | If the machine supports model selection, choose a model in place of the default. If the provider has no account on the server, choose `Connect` |
+
+With `New worktree` on, Caudra creates the worktree only when you start the session:
+
+- The new branch starts at the selected checkout's last commit, even with a detached `HEAD`. Uncommitted changes stay in the original checkout.
+- Caudra generates a branch name without using your prompt. In the worktree settings, use `New branch` to name it yourself or `Start from` to choose another base.
+- If the branch already exists, choose another name. If the connection drops during creation, check the list for the new worktree before retrying.
+- If Caudra creates the worktree but cannot start the session, retry in the same worktree. If the chat opens but the prompt fails to send, it stays in the composer.
 
 The session opens at `/sessions/<id>`, so a reload or a copy of the link in another tab opens the same session. The address names only the session. The page asks the server where the session runs and loads it there, so a link cannot choose the directory. When the server does not list the session, the page asks you for the project directory.
 

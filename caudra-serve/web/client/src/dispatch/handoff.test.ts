@@ -109,6 +109,17 @@ test("an issue's stamp follows what it asks, not a comment or a label", async ()
   expect(edited.stamp).not.toBe(before.stamp)
 })
 
+test("a change during worktree creation requires another review before sending", async () => {
+  const start = createHandoffs()
+  const changed = { ...SHOWN, stamp: "updated" }
+  let current = SHOWN
+  const { handoff, starts } = run(async () => current)
+  const result = await start(SOURCE, SHOWN, { ...handoff, prepare: async () => { current = changed } })
+  expect(result).toEqual({ kind: "changed", current: changed })
+  expect(starts).toEqual([])
+  expect(await start(SOURCE, changed, handoff)).toEqual({ kind: "started", session: SESSION })
+})
+
 test("a second tap while the first start is on its way starts nothing", async () => {
   const startHandoff = createHandoffs()
   const created = deferred<string>()
