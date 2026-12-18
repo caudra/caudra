@@ -599,6 +599,24 @@ caudra browser profile cookies import [<name> | --project <dir>] --from <path> -
 
 For `cookies import`, omit the name to use the project's profile. `--project` defaults to the current directory.
 
+## `caudra computer`
+
+`caudra computer` manages [computers](/docs/computers/) from a shell, on Linux with KVM.
+
+```bash
+caudra computer list [--json]
+caudra computer create <name> --image <image> [--cpus <n>] [--memory-mib <mib>] [--disk-gib <gib>] [--network public|none]
+caudra computer start <name>
+caudra computer stop <name>
+caudra computer rm [--stop] <name>
+caudra computer exec <name> -- <command>...
+caudra computer shell <name>
+caudra computer cp <source> <destination>
+caudra computer install-kernel [--yes]
+```
+
+`--node <id>` acts on the computers of a linked machine, for every command but `shell` and `install-kernel`. [Computers from a shell](/docs/computers/#from-a-shell) covers what each command prints and the limits of `cp` and `exec`.
+
 ## `caudra config`
 
 `caudra config` shows the config files and the settings they take, and upgrades their format.

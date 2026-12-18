@@ -9,7 +9,7 @@ Computers run on Linux for now, on x86-64 or ARM64 processors, and need KVM, so 
 
 ## Set up
 
-Open the **Computers** page at `/hub/computers` from the list of [server pages](/docs/serve/web-ui/#server-pages). The first time, the page asks to download the Linux kernel that computers boot, about 22 MB. Caudra downloads it once, checks it against the digest its publisher released, and keeps it for every later computer. `caudra computer install-kernel` does the same from a shell.
+Open the **Computers** page at `/hub/computers` from the list of [server pages](/docs/serve/web-ui/#server-pages). The first time, the page asks to download the Linux kernel that computers boot, about 22 MB. The kernel is microsandbox's `libkrunfw` build under GPL-2.0, which Caudra does not ship. Caudra downloads it once, checks it against the digest its publisher released, and keeps it for every later computer. `caudra computer install-kernel` does the same from a shell.
 
 When the server refuses with `computers refuse to keep files below PATH`, a directory above the server's state directory lets other accounts write in it, and one of them could swap the files below it. Remove group and world write from it with `chmod g-w,o-w PATH`, as the message says.
 
@@ -32,7 +32,7 @@ A session on the server reaches a linked machine's computers when a `computer` c
 
 Any OCI image reference works too, such as `ubuntu:24.04`. The `images` key of [`[computers]`](/docs/configuration/#computers) adds your own images to the catalog. The catalog names its images by tag rather than by digest for now, so a computer created later can start from a newer build of the same image.
 
-A new computer gets 2 virtual CPUs, 4 GiB of memory, and a 16 GiB disk unless you choose others. Its network is `public` by default, which reaches the internet but not the machine that runs it or that machine's private networks. `none` cuts it off. `[computers]` changes these defaults, and it sets how many computers may run at once (4). Starting one more fails with a message that names the running ones, so you can stop one first.
+A new computer gets 2 virtual CPUs, 4 GiB of memory, and a 16 GiB disk unless you choose others. Its network is `public` by default, which reaches the internet but not the machine that runs it or that machine's private networks. `none` cuts it off. `[computers]` changes these defaults, and its `max_running` sets how many computers may run at once on a machine, 4 by default. Starting one more fails with a message that names the running ones, so you can stop one first.
 
 ## Idle computers
 
@@ -112,6 +112,7 @@ A computer keeps the agent's commands away from your machine, and your permissio
 - A command you denied for `shell` is denied in every computer, whether `exec` runs it or the agent types it into a terminal. A denied command pattern denies every command in a computer, since Caudra cannot check a pattern there.
 - Keys that hold a control other than Tab and Enter, such as Ctrl-U or an arrow key, ask every time, because Caudra cannot read the line they leave.
 - Changing a terminal that another session opened asks every time, and reading one asks once for each session.
-- The server counts a call as a session's only when it comes from the process that has the session open, such as the terminal UI or the server itself. A call from any other process counts as from no session, even with the server's secret. It cannot use a session's screenshots, observations, or run, and a terminal it opens names no session.
+- The server counts a call as a session's only when it comes from the process that has the session open on the same machine, such as the terminal UI, `caudra -p`, an ACP client's session, or the server itself. A call from any other process counts as from no session, even with the server's secret. It cannot use a session's screenshots, observations, or run, and a terminal it opens names no session.
+- A session started with `--ephemeral` keeps its session open in a separate state directory, so its calls also count as from no session. Calls from no session share their screenshots and observations with each other.
 
 See [Permissions](/docs/permissions/) for rules and modes.
