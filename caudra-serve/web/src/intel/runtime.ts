@@ -86,7 +86,7 @@ export class IntelRuntime {
     try {
       const status = await this.client.status()
       if (this.stopped || this.attempt !== attempt) return
-      if (!status.enabled) { this.reset("disabled"); return }
+      if (!status.enabled) { this.reset("disabled", status.reason); return }
       const socket = await this.client.connect(event => {
         if (!this.stopped && this.attempt === attempt) this.receive(event)
       })

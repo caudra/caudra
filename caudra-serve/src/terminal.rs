@@ -3761,6 +3761,7 @@ mod tests {
         terminal_hello,
     };
     use crate::workbench::PROTOCOL as WORKBENCH_PROTOCOL;
+    use crate::workbench::intel::NOT_ANALYSED;
 
     const PAGE_SCHEME: &str = "http://";
     const ID_PLACEHOLDER: &str = "{id}";
@@ -4163,6 +4164,21 @@ mod tests {
             let ticket = self.ticket_at(&self_path(&format!("/worktrees/{worktree}/watch/ticket")));
             let path = self_path(&format!("/worktrees/{worktree}/watch/connect"));
             self.open_socket(&path, WORKBENCH_PROTOCOL, &ticket)
+        }
+
+        /// The worktree id the page gets for a file a program in a terminal
+        /// opens in the rig's directory, which no project lists.
+        fn loose_worktree(&self) -> String {
+            fs::write(self.dir.path().join(OPENED_FILE), "").unwrap();
+            let id = self.open(Some(&self.asks_to_open(OPENED_FILE)));
+            let mut typist = self.connect(id, 0);
+            self.type_in(&mut typist, FIRST_LINE);
+            let mut typed = Page::default();
+            self.read_until(&mut typist, &mut typed, |page| open_notice(page).is_some());
+            open_notice(&typed).unwrap()[OPEN_FIELD]["worktree"]
+                .as_str()
+                .unwrap()
+                .to_owned()
         }
 
         /// The next text frame on `client`, as JSON.
@@ -4942,16 +4958,7 @@ mod tests {
         let root = rig.dir.path();
         let nested = root.join(NESTED_DIRECTORY);
         fs::create_dir(&nested).unwrap();
-        fs::write(root.join(OPENED_FILE), "").unwrap();
-        let id = rig.open(Some(&rig.asks_to_open(OPENED_FILE)));
-        let mut typist = rig.connect(id, 0);
-        rig.type_in(&mut typist, FIRST_LINE);
-        let mut typed = Page::default();
-        rig.read_until(&mut typist, &mut typed, |page| open_notice(page).is_some());
-        let worktree = open_notice(&typed).unwrap()[OPEN_FIELD]["worktree"]
-            .as_str()
-            .unwrap()
-            .to_owned();
+        let worktree = rig.loose_worktree();
 
         let mut watch = rig.open_watch(&worktree);
         assert_eq!(rig.next_frame(&mut watch)[TYPE_FIELD], WATCH_READY);
@@ -4965,6 +4972,24 @@ mod tests {
 
         let deep = format!("{NESTED_DIRECTORY}/{NESTED_FILE}");
         assert!(!told.contains(&json!(deep)), "{told:?}");
+    }
+
+    #[test]
+    fn code_intelligence_skips_the_directory_a_program_opens_a_file_in() {
+        let rig = Rig::start();
+        let worktree = rig.loose_worktree();
+
+        let status = rig.api(
+            Method::GET,
+            &self_path(&format!("/worktrees/{worktree}/intel/status")),
+            None,
+        );
+
+        assert_eq!(status.status, StatusCode::OK, "{}", status.body);
+        assert_eq!(
+            serde_json::from_str::<Value>(&status.body).unwrap(),
+            json!({"enabled": false, "state": "unavailable", "reason": NOT_ANALYSED})
+        );
     }
 
     #[test_case(None, OPENED_FILE, OPEN_FIELD, "path", OPENED_FILE ; "where_the_terminal_started")]
