@@ -3,7 +3,7 @@
  * in `_meta.caudra.features`, the requests that drive them, and the shapes
  * the owner answers with. Anything malformed reads as absent.
  */
-import type { ContentBlock } from "@agentclientprotocol/sdk"
+import type { AvailableCommand, ContentBlock } from "@agentclientprotocol/sdk"
 import { z } from "zod"
 
 import { promptSchema } from "@/acp/composer"
@@ -71,6 +71,12 @@ export const NATIVE_QUESTION = "_caudra/question"
 export const QUESTION_RESOLVED = "_caudra/question/resolved"
 export const PERMISSION_RESOLVED = "_caudra/permission/resolved"
 export const COMPACT_PROMPT = "/compact"
+export const CONTINUE_PROMPT = "/continue"
+
+export function offersContinuation(commands: readonly AvailableCommand[] | undefined): boolean {
+  const meta = commands?.find(({ name }) => `/${name}` === CONTINUE_PROMPT)?._meta?.caudra
+  return typeof meta === "object" && meta !== null && "continuation" in meta && meta.continuation === true
+}
 
 export const QUEUE_STALE_TEXT = "The queue changed first. It now shows the latest, so try again."
 export const QUEUE_EDITING_TEXT = "That prompt is open in the TUI editor, so it was left as it was."

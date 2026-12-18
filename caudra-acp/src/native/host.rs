@@ -2102,7 +2102,7 @@ mod tests {
             thinking: ThinkingConfig::Off,
             fast: false,
             prompt: prompt.prompt.map(Box::new),
-            resume: false,
+            resume: prompt.resume,
         }
     }
 
@@ -3593,6 +3593,32 @@ mod tests {
             );
             assert_eq!(carried.as_deref(), Some(&mcp_prompt()));
         });
+    }
+
+    #[test]
+    fn a_continuation_reaches_the_session_as_a_resume() {
+        let continued = WireOperation::QueueSubmit {
+            prompt: WirePrompt {
+                resume: true,
+                ..WirePrompt::default()
+            },
+            admission: PromptAdmission::Queue,
+            plan_choice: None,
+            displayed: false,
+        };
+        let mut carried = None;
+        smol::block_on(requested(&Host::linked(true), continued, |request| {
+            if let SessionRequest::Command(SessionCommand::Queue(QueueRequest::Submit {
+                prompt: QueuePrompt::Prepared(input),
+                ..
+            })) = request
+            {
+                carried = Some((input.message, input.resume));
+            }
+        }))
+        .ok();
+
+        assert_eq!(carried, Some((String::new(), true)));
     }
 
     /// A link that drops while it holds the session's runs for a removal lets go of them, as

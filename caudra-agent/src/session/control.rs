@@ -53,6 +53,9 @@ pub const BEING_REMOVED: &str = "The worktree this session works in is being rem
 pub const OUTCOME_UNKNOWN: &str = "The connection to the session's host dropped before the host answered, so the request may or may not have run";
 /// Why a prompt with nothing to send is refused.
 pub const EMPTY_PROMPT_ERR: &str = "prompt is empty";
+pub const CONTINUE_DESCRIPTION: &str = "Resume an interrupted turn without adding a message";
+pub const CONTINUE_BUSY_ERR: &str = "session is already working";
+pub const CONTINUE_EMPTY_ERR: &str = "nothing to continue";
 /// Why a prompt or compaction is refused whose message id the conversation
 /// already holds, followed by that id.
 pub const STORED_MESSAGE_ERR: &str = "the conversation already holds a message with this id";

@@ -39,6 +39,7 @@ pub(crate) const SESSION_RETRY: &str = "_caudra/session/retry";
 pub(crate) const RETRY_BUSY: &str =
     "the session is running a turn or waiting on an answer, so it cannot retry";
 pub(crate) const RETRY_COMPACT: &str = "a retry runs a turn, so it cannot compact";
+const RETRY_CONTINUE: &str = "a retry runs a prompt again, so it cannot continue";
 
 /// Where a fork ends: before the prompt its updates name by `messageId`, or as far as `at`
 /// reaches.
@@ -183,6 +184,7 @@ impl SessionState {
             Some(blocks) => match self.submission(blocks, directive.message)? {
                 Submission::Turn(input) => Rerun::Edited(input),
                 Submission::Compact => return Err(invalid_request(RETRY_COMPACT)),
+                Submission::Continue(_) => return Err(invalid_request(RETRY_CONTINUE)),
             },
         };
         let mut pending = locked(&self.pending);
@@ -336,7 +338,7 @@ mod tests {
     use url::Url;
 
     use super::*;
-    use crate::commands::COMPACT_COMMAND;
+    use crate::commands::{COMPACT_COMMAND, CONTINUE_COMMAND};
     use crate::dispatch::SESSION_CANCEL_FENCED;
     use crate::errors::SESSION_ENDED;
     use crate::outbound::TURN_STARTED_METHOD;
@@ -469,16 +471,17 @@ mod tests {
         assert_eq!(refused["error"]["message"], RETRY_BUSY);
     }
 
-    #[test]
-    fn a_retry_in_place_of_a_compaction_is_refused() {
+    #[test_case(COMPACT_COMMAND, RETRY_COMPACT ; "compaction")]
+    #[test_case(CONTINUE_COMMAND, RETRY_CONTINUE ; "continuation")]
+    fn a_retry_in_place_of_a_session_command_is_refused(command: &str, refusal: &str) {
         let mut test = TestServer::with_session();
-        let compact = format!("/{COMPACT_COMMAND}");
-        let retry = json!({"sessionId": test.sid, "prompt": [{"type": "text", "text": compact}]});
+        let text = format!("/{command}");
+        let retry = json!({"sessionId": test.sid, "prompt": [{"type": "text", "text": text}]});
 
         test.server.handle_message(request(SESSION_RETRY, retry));
 
         let refused = test.next_message();
-        assert_eq!(refused["error"]["message"], RETRY_COMPACT);
+        assert_eq!(refused["error"]["message"], refusal);
         assert!(!test.session().busy());
     }
 

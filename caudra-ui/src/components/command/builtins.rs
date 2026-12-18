@@ -1,6 +1,7 @@
 //! Every built-in slash command with the grammar of what follows its name.
 
 use caudra_agent::agent::COMPACT_DESCRIPTION;
+use caudra_agent::session::control::CONTINUE_DESCRIPTION;
 use caudra_config::{Feature, FeatureFlags};
 
 use super::ChatScope;
@@ -438,12 +439,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
     BuiltinCommand::new("/watch", "Watch a commission's assignee read-only, or steer the commission this tab watches", Node::with(WATCH_SUBS, &[Arg::text("commission", "A commission id, com_…", None)])),
     BuiltinCommand::new("/move-to-server", "Hand this session to caudra serve and keep it open here as a remote tab", Node::args(&[Arg::words("when", "", MOVE_NOW)])),
     BuiltinCommand::new("/compact", COMPACT_DESCRIPTION, LEAF).main_only(),
-    BuiltinCommand::new(
-        "/continue",
-        "Resume an interrupted turn without adding a message",
-        LEAF,
-    )
-    .main_only(),
+    BuiltinCommand::new("/continue", CONTINUE_DESCRIPTION, LEAF).main_only(),
     BuiltinCommand::new("/new", "Start a new session", LEAF),
     BuiltinCommand::new("/help", "Show keybindings", LEAF),
     BuiltinCommand::new("/usage", "Show token usage breakdown", LEAF),

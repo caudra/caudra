@@ -9,6 +9,7 @@ use caudra_agent::McpPromptInfo;
 use caudra_agent::agent::COMPACT_DESCRIPTION;
 use caudra_agent::command::CustomCommand;
 use caudra_agent::mcp::McpHandle;
+use caudra_agent::session::control::CONTINUE_DESCRIPTION;
 use caudra_agent::tools::ToolRegistry;
 use caudra_agent::tools::native::skill::{self, SkillInventoryEntry};
 use serde_json::json;
@@ -16,11 +17,13 @@ use serde_json::json;
 use crate::translate::META_NAMESPACE;
 
 pub(crate) const COMPACT_COMMAND: &str = "compact";
+pub(crate) const CONTINUE_COMMAND: &str = "continue";
 const COMMAND_PREFIX: char = '/';
 const SKILL_HINT: &str = "optional instructions for the skill";
 const CUSTOM_HINT: &str = "arguments for the command";
 /// Marks a custom command in its `_meta.caudra`, which a client may also run as a side question.
 const META_CUSTOM: &str = "custom";
+const META_CONTINUATION: &str = "continuation";
 
 /// The slash commands one session offers, read from what its skill tool and
 /// MCP servers hold now, and the custom commands it opened with.
@@ -34,6 +37,7 @@ pub(crate) struct CommandCatalog {
 /// A prompt that names an offered command, and what it asked of it.
 pub(crate) enum Invocation<'a> {
     Compact,
+    Continue,
     Skill(&'a str),
     McpPrompt {
         prompt: &'a McpPromptInfo,
@@ -47,6 +51,7 @@ pub(crate) enum Invocation<'a> {
 
 enum Command<'a> {
     Compact,
+    Continue,
     Skill(&'a SkillInventoryEntry),
     McpPrompt(&'a McpPromptInfo),
     Custom(&'a CustomCommand),
@@ -56,6 +61,7 @@ impl Command<'_> {
     fn description(&self) -> &str {
         match self {
             Self::Compact => COMPACT_DESCRIPTION,
+            Self::Continue => CONTINUE_DESCRIPTION,
             Self::Skill(skill) => &skill.description,
             Self::McpPrompt(prompt) => &prompt.description,
             Self::Custom(command) => &command.description,
@@ -63,13 +69,20 @@ impl Command<'_> {
     }
 
     fn meta(&self) -> Option<Meta> {
-        matches!(self, Self::Custom(_))
-            .then(|| Meta::from_iter([(META_NAMESPACE.to_owned(), json!({ META_CUSTOM: true }))]))
+        let marker = match self {
+            Self::Continue => META_CONTINUATION,
+            Self::Custom(_) => META_CUSTOM,
+            Self::Compact | Self::Skill(_) | Self::McpPrompt(_) => return None,
+        };
+        Some(Meta::from_iter([(
+            META_NAMESPACE.to_owned(),
+            json!({ marker: true }),
+        )]))
     }
 
     fn hint(&self) -> Option<String> {
         match self {
-            Self::Compact => None,
+            Self::Compact | Self::Continue => None,
             Self::Skill(_) => Some(SKILL_HINT.to_owned()),
             Self::Custom(command) => command
                 .argument_hint
@@ -126,13 +139,16 @@ impl CommandCatalog {
             .iter()
             .map(|command| (Cow::Owned(custom_name(command)), Command::Custom(command)));
         let mut seen = HashSet::new();
-        [(Cow::Borrowed(COMPACT_COMMAND), Command::Compact)]
-            .into_iter()
-            .chain(skills)
-            .chain(prompts)
-            .chain(custom)
-            .filter(|(name, _)| seen.insert(name.clone()))
-            .collect()
+        [
+            (Cow::Borrowed(COMPACT_COMMAND), Command::Compact),
+            (Cow::Borrowed(CONTINUE_COMMAND), Command::Continue),
+        ]
+        .into_iter()
+        .chain(skills)
+        .chain(prompts)
+        .chain(custom)
+        .filter(|(name, _)| seen.insert(name.clone()))
+        .collect()
     }
 
     pub(crate) fn commands(&self) -> Vec<AvailableCommand> {
@@ -159,6 +175,7 @@ impl CommandCatalog {
             .find(|(offered, _)| *offered == name)?;
         Some(match command {
             Command::Compact => Invocation::Compact,
+            Command::Continue => Invocation::Continue,
             Command::Skill(skill) => Invocation::Skill(&skill.name),
             Command::McpPrompt(prompt) => Invocation::McpPrompt { prompt, args },
             Command::Custom(command) => Invocation::Custom { command, args },
@@ -255,7 +272,11 @@ mod tests {
 
     fn catalog() -> CommandCatalog {
         CommandCatalog {
-            skills: vec![skill(SKILL), skill(COMPACT_COMMAND)],
+            skills: vec![
+                skill(SKILL),
+                skill(COMPACT_COMMAND),
+                skill(CONTINUE_COMMAND),
+            ],
             prompts: vec![prompt(PROMPT), prompt(SKILL)],
             custom: Arc::from([custom_command(), shadowed()]),
         }
@@ -268,6 +289,11 @@ mod tests {
             listed,
             json!([
                 {"name": COMPACT_COMMAND, "description": COMPACT_DESCRIPTION},
+                {
+                    "name": CONTINUE_COMMAND,
+                    "description": CONTINUE_DESCRIPTION,
+                    "_meta": {META_NAMESPACE: {META_CONTINUATION: true}},
+                },
                 {"name": SKILL, "description": SKILL_DESCRIPTION, "input": {"hint": SKILL_HINT}},
                 {
                     "name": PROMPT,
@@ -285,7 +311,7 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_catalog_still_offers_compact() {
+    fn an_empty_catalog_still_offers_the_built_ins() {
         let listed = serde_json::to_value(CommandCatalog::default().commands()).unwrap();
         let names: Vec<&Value> = listed
             .as_array()
@@ -293,11 +319,13 @@ mod tests {
             .iter()
             .map(|command| &command["name"])
             .collect();
-        assert_eq!(names, [COMPACT_COMMAND]);
+        assert_eq!(names, [COMPACT_COMMAND, CONTINUE_COMMAND]);
     }
 
     #[test_case(format!("/{COMPACT_COMMAND}"), Some(COMPACT_COMMAND.to_owned()) ; "compact")]
     #[test_case(format!("/{COMPACT_COMMAND} {ARGS}"), Some(COMPACT_COMMAND.to_owned()) ; "compact_ignores_arguments")]
+    #[test_case(format!("/{CONTINUE_COMMAND}"), Some(CONTINUE_COMMAND.to_owned()) ; "continue_wins_over_a_skill")]
+    #[test_case(format!("/{CONTINUE_COMMAND} {ARGS}"), Some(CONTINUE_COMMAND.to_owned()) ; "continue_ignores_arguments")]
     #[test_case(format!("/{SKILL} {ARGS}"), Some(format!("{SKILL_KIND} {SKILL}")) ; "skill_wins_over_prompt")]
     #[test_case(format!("/{PROMPT}  {ARGS} "), Some(format!("{PROMPT_KIND} {PROMPT} {ARGS}")) ; "mcp_prompt_with_args")]
     #[test_case(format!("/{CUSTOM_COMMAND_NAME} {CUSTOM_ARGS}"), Some(format!("{CUSTOM_KIND} {CUSTOM_RENDERED}")) ; "custom_command_runs_its_text")]
@@ -309,6 +337,7 @@ mod tests {
         let catalog = catalog();
         let routed = catalog.route(&text).map(|invocation| match invocation {
             Invocation::Compact => COMPACT_COMMAND.to_owned(),
+            Invocation::Continue => CONTINUE_COMMAND.to_owned(),
             Invocation::Skill(name) => format!("{SKILL_KIND} {name}"),
             Invocation::McpPrompt { prompt, args } => {
                 format!("{PROMPT_KIND} {} {args}", prompt.display_name)

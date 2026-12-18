@@ -171,6 +171,7 @@ function worldOf(state: AppState): World {
     nodeListing: state.nodeListing,
     statuses: state.statuses,
     sessionControls: state.sessionControls,
+    commands: state.commands,
     serverFeatures: state.serverFeatures,
     shown: shownIn(state.center),
   }

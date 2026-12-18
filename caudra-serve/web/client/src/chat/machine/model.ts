@@ -1,4 +1,4 @@
-import type { ContentBlock } from "@agentclientprotocol/sdk"
+import type { AvailableCommand, ContentBlock } from "@agentclientprotocol/sdk"
 
 import type { QueuedDelivery } from "@/acp/controls"
 import type { ChatPlacement } from "@/center/model"
@@ -81,6 +81,7 @@ export interface World {
   nodeListing: NodeListing | null
   statuses: Record<string, SessionStatus>
   sessionControls: Record<string, SessionControls>
+  commands: Record<string, AvailableCommand[]>
   serverFeatures: string[]
   /** The sessions whose chats the page shows. */
   shown: readonly string[]
@@ -286,5 +287,5 @@ export function changedView(previous: ChatView, next: ChatView): Partial<ChatVie
 }
 
 export function initialWorld(): World {
-  return { connection: "connecting", nodeListing: null, statuses: {}, sessionControls: {}, serverFeatures: [], shown: [] }
+  return { connection: "connecting", nodeListing: null, statuses: {}, sessionControls: {}, commands: {}, serverFeatures: [], shown: [] }
 }

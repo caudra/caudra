@@ -137,6 +137,7 @@ impl NodeSession {
             plan,
             preamble,
             prompt,
+            resume,
         } = prompt;
         let documents = documents
             .into_iter()
@@ -167,7 +168,7 @@ impl NodeSession {
             thinking: ThinkingConfig::Off,
             fast: false,
             prompt: prompt.map(Box::new),
-            resume: false,
+            resume,
         })
     }
 

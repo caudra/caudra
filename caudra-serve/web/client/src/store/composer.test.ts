@@ -257,6 +257,35 @@ test("commands and model updates arrive through ACP", async () => {
   expect(store.getState().modelCatalog).toEqual(CATALOG)
 })
 
+test("/continue starts a turn without an optimistic message and cannot steer or queue", async () => {
+  const { store, prompts, push } = fixture()
+  await store.getState().newSession("/project")
+  const command = draft("/continue ")
+  const submit = () => store.getState().submitDraft(SESSION, command, "queue")
+  expect(submit()).toBe(false)
+  const availableCommands = [{ name: "continue", description: "Resume", _meta: { caudra: { continuation: true } } }]
+  await push("session/update", { sessionId: SESSION, update: { sessionUpdate: "available_commands_update", availableCommands } })
+  expect(store.getState().submitDraft(SESSION, draft("/continue extra"), "queue")).toBe(false)
+  expect(store.getState().submitDraft(SESSION, { ...command, attachments: [textAttachment(FIRST)] }, "queue")).toBe(false)
+  expect(submit()).toBe(true)
+  expect(store.getState().sessions[SESSION].turn).not.toBeNull()
+  expect(itemsOf(store.getState().sessions[SESSION])).toEqual([])
+  expect(submit()).toBe(false)
+  expect(store.getState().submitDraft(SESSION, command, "steer")).toBe(false)
+  await settled()
+  expect(prompts()).toHaveLength(1)
+  expect(prompts()[0].params.prompt).toEqual([{ type: "text", text: command.text }])
+})
+
+test("an older server's custom /continue still sends a user message", async () => {
+  const { store, push } = fixture()
+  await store.getState().newSession("/project")
+  const availableCommands = [{ name: "continue", description: "Custom", _meta: { caudra: { custom: true } } }]
+  await push("session/update", { sessionId: SESSION, update: { sessionUpdate: "available_commands_update", availableCommands } })
+  expect(store.getState().submitDraft(SESSION, draft("/continue"), "queue")).toBe(true)
+  expect(itemsOf(store.getState().sessions[SESSION])[0]).toMatchObject({ role: "user", text: "/continue" })
+})
+
 test("queued prompts go to ACP at once and wait in the server's queue", async () => {
   const { store, prompts, push } = fixture()
   await store.getState().newSession("/project")

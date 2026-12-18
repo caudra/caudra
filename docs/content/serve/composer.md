@@ -32,6 +32,8 @@ The composer highlights available commands at the start of a prompt and recogniz
 | `@` | A suggested file in the session directory | Adds a file chip. When the server accepts the prompt, it reads the linked file as context or attaches the PDF. File suggestions need a listed project and server support for quick open. |
 | `@` or `@server:` | An MCP resource grouped by server or limited to one server | Reads the resource immediately without approval, like an `@server:uri` mention in the TUI. |
 
+After a turn stops or finishes, send `/continue` on its own to resume the conversation without adding a user message. If the session is still working, wait for it to finish or choose `Stop` first.
+
 To search resources, open `Attach` (the paperclip at the left edge of the message box) and choose `MCP resource`. The list tells you when servers are still starting and more resources can appear.
 
 - Text appears as a quote chip, marked `(truncated)` if the server shortened it.

@@ -17,6 +17,8 @@ import {
   MENTION_REPLY,
   REPLACE_PROMPT,
   REPLACE_REPLY,
+  SMOKE_PROMPT,
+  SMOKE_REPLY,
   STEER_PROMPT,
   STEER_REPLY
 } from "./model"
@@ -65,6 +67,30 @@ async function inMessageBox(page: Page, parts: Locator[]) {
   for (const [index, next] of bounds.slice(1).entries())
     expect(bounds[index].x + bounds[index].width).toBeLessThanOrEqual(next.x + EDGE_SLACK_PX)
 }
+
+test("/continue resumes a completed conversation without adding a user message", async ({ page }) => {
+  const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
+  const { stdout } = await promisify(execFile)(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
+  await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
+  await startSession(page, runtime.project)
+  const input = page.getByTestId("prompt")
+  const chat = page.getByTestId("chat")
+  await input.fill(SMOKE_PROMPT)
+  await input.press("Enter")
+  const replies = chat.getByTestId("message-list").getByText(SMOKE_REPLY)
+  await expect(replies).toBeVisible()
+  await expect(chat).toHaveAttribute("data-busy", "false")
+  await input.fill("/contin")
+  await expect(page.getByRole("option", { name: /\/continue/ })).toBeVisible()
+  await input.press("Enter")
+  await expect(input).toHaveValue("/continue ")
+  await input.press("Enter")
+  await expect(replies).toHaveCount(2)
+  await expect(chat.getByText("/continue", { exact: true })).toHaveCount(0)
+  await page.reload()
+  await expect(replies).toHaveCount(2)
+  await expect(chat.getByText("/continue", { exact: true })).toHaveCount(0)
+})
 
 test("composer shares its server queue, favourites, file context and rewind across tabs", async ({
   page,

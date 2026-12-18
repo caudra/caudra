@@ -457,6 +457,7 @@ impl RemoteControl {
                     plan: None,
                     preamble: Vec::new(),
                     prompt: None,
+                    resume: false,
                 };
                 self.ask(
                     Ok(Op::AsideStart {
@@ -1133,6 +1134,7 @@ fn input_prompt(input: &AgentInput) -> WirePrompt {
         plan: input.plan.clone(),
         preamble: input.preamble.iter().map(Project::project).collect(),
         prompt: input.prompt.as_deref().cloned(),
+        resume: input.resume,
     }
 }
 
@@ -1155,6 +1157,7 @@ fn queued_prompt(message: QueuedMessage) -> WirePrompt {
         plan: None,
         preamble: Vec::new(),
         prompt: None,
+        resume: false,
     }
 }
 
@@ -1472,6 +1475,15 @@ mod tests {
         }
     }
 
+    fn continuation() -> AgentInput {
+        AgentInput {
+            message: String::new(),
+            documents: Vec::new(),
+            resume: true,
+            ..with_document()
+        }
+    }
+
     fn said_prompt(documents: Vec<WireDocument>) -> WirePrompt {
         WirePrompt {
             text: SAID.into(),
@@ -1484,6 +1496,7 @@ mod tests {
             plan: None,
             preamble: Vec::new(),
             prompt: None,
+            resume: false,
         }
     }
 
@@ -1524,6 +1537,22 @@ mod tests {
             displayed: false,
         } ;
         "documents"
+    )]
+    #[test_case(
+        SessionCommand::Queue(QueueRequest::Submit {
+            prompt: QueuePrompt::Prepared(Box::new(continuation())),
+            admission: PromptAdmission::Queue,
+            controller: None,
+            plan_choice: None,
+            reply: ControlReply::ignored(),
+        }).into(),
+        WireOperation::QueueSubmit {
+            prompt: WirePrompt { resume: true, ..WirePrompt::default() },
+            admission: PromptAdmission::Queue,
+            plan_choice: None,
+            displayed: false,
+        } ;
+        "continuation"
     )]
     #[test_case(
         SessionCommand::Aside(AsideRequest::Start {

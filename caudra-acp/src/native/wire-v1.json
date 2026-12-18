@@ -106,6 +106,11 @@
       "admission": "queue",
       "displayed": true
     },
+    {
+      "type": "queue_submit",
+      "prompt": { "text": "", "message_id": null, "images": [], "documents": [], "mentions": [], "commits": [], "paste_ranges": [], "resume": true },
+      "admission": "queue"
+    },
     { "type": "queue_compact", "message_id": "msg_01jc000000e008000000000001" },
     {
       "type": "queue_edit",
