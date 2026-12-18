@@ -1556,7 +1556,7 @@
       }
     },
     "microsandbox-filesystem@0.8.5": {
-      "reason": "The published crate omits license texts. The exact upstream revision's root LICENSE, the Apache License 2.0, covers its crates/filesystem member, which declares Apache-2.0 through the workspace. Preserve the text verbatim; do not infer copyright ownership from author metadata.",
+      "reason": "The published crate omits license texts. The exact upstream revision's root LICENSE, the Apache License 2.0, covers its crates/filesystem member, which declares Apache-2.0 through the workspace. Preserve the text verbatim; do not infer copyright ownership from author metadata. Its build.rs embeds the guest agent agentd that MSB_EMBED_AGENTD_PATH names, which Caudra pins to microsandbox's v0.8.5 release assets (scripts/fetch-msb-agentd.py, flake.nix), so the agent's licenses are recorded as an embedded component. GPL-3.0.txt and GCC-exception-3.1.txt are COPYING3 and COPYING.RUNTIME from gcc-mirror/gcc, byte-identical at tags releases/gcc-9.4.0 and releases/gcc-15.2.0 (Git blobs 94a9ed024d3859793618152ea559a168bbcbb5e2 and e1b3c69c179dfaff5744ea4bf853e6b0d90c9ef9). Musl-1.2.5.txt is COPYRIGHT at musl tag v1.2.5 (Git blob c1628e9ac84f927fe791124ec172fb61c760bb9b). LlvmLibunwind.txt is libunwind/LICENSE.TXT at rust-lang/llvm-project 0a5579eb649d3634a9c30ac873300cc2944fa070, the submodule of rustc 1.100.1 (Git blob 1e3120621caeb62648745a42f7a9a25d1e2731ab). MicrosandboxAgentd.txt lists the agent's crates and holds their published license texts verbatim, each distinct text once.",
       "provenance": {
         "source": "registry+https://github.com/rust-lang/crates.io-index",
         "checksum": "f18ad445676e499452cacc25c63ec438d10740d89b48e1a23995a6d219a2cd67",
@@ -1572,10 +1572,35 @@
         {
           "path": "THIRD_PARTY_LICENSES/dependencies/microsandbox-filesystem-0.8.5/LICENSE",
           "sha256": "a276ca3381fefb9cde42fccae847856085c76027557d62eee83f057eb6c53433"
+        },
+        {
+          "path": "THIRD_PARTY_LICENSES/MicrosandboxAgentd.txt",
+          "sha256": "d868074cdff404eb5f049f7b44ea8fa74680a2b5957705a269d1bf0e17afd3ff"
+        },
+        {
+          "path": "THIRD_PARTY_LICENSES/Musl-1.2.5.txt",
+          "sha256": "f9bc4423732350eb0b3f7ed7e91d530298476f8fec0c6c427a1c04ade22655af"
+        },
+        {
+          "path": "THIRD_PARTY_LICENSES/GPL-3.0.txt",
+          "sha256": "8ceb4b9ee5adedde47b31e975c1d90c73ad27b6b165a1dcd80c7c545eb65b903"
+        },
+        {
+          "path": "THIRD_PARTY_LICENSES/GCC-exception-3.1.txt",
+          "sha256": "9d6b43ce4d8de0c878bf16b54d8e7a10d9bd42b75178153e3af6a815bdc90f74"
+        },
+        {
+          "path": "THIRD_PARTY_LICENSES/LlvmLibunwind.txt",
+          "sha256": "b5efebcaca80879234098e52d1725e6d9eb8fb96a19fce625d39184b705f7b6d"
         }
       ],
       "required_files": [
-        "supplements/THIRD_PARTY_LICENSES/dependencies/microsandbox-filesystem-0.8.5/LICENSE"
+        "supplements/THIRD_PARTY_LICENSES/dependencies/microsandbox-filesystem-0.8.5/LICENSE",
+        "supplements/THIRD_PARTY_LICENSES/MicrosandboxAgentd.txt",
+        "supplements/THIRD_PARTY_LICENSES/Musl-1.2.5.txt",
+        "supplements/THIRD_PARTY_LICENSES/GPL-3.0.txt",
+        "supplements/THIRD_PARTY_LICENSES/GCC-exception-3.1.txt",
+        "supplements/THIRD_PARTY_LICENSES/LlvmLibunwind.txt"
       ],
       "review_evidence": {
         "repository": "https://github.com/superradcompany/microsandbox",
@@ -1590,7 +1615,29 @@
         "manifest_git_blob_sha1": "35f0c5e99dca3abd582a159df952cd2ec812c0fb",
         "manifest_sha256": "7a69c120c6b2fc644eedfeb4d484b627e2371fd05ffa6a6c9a2c28ced7810e94",
         "verification": "The published archive SHA-256 matches Cargo.lock. Every original packaged file, Cargo.toml.orig included, matches the crates/filesystem directory at the exact upstream revision; the rest are Cargo's generated manifest, lockfile and VCS metadata. LICENSE is the upstream legal file covering it, and no NOTICE was found in the pinned repository or published source."
-      }
+      },
+      "embedded_components": [
+        {
+          "name": "microsandbox guest agent (agentd) 0.8.5",
+          "license": "Apache-2.0 AND MIT AND (MIT OR Apache-2.0) AND BSD-2-Clause AND Unlicense AND GPL-3.0-or-later WITH GCC-exception-3.1 AND Apache-2.0 WITH LLVM-exception",
+          "revision_evidence": {
+            "package_path": "build.rs",
+            "sha256": "b82933bc3f7ea01c085d0eed9e379c3990583ef4561ef6a5cbeb9a79da7736eb"
+          },
+          "release_assets": {
+            "agentd-x86_64": "5e808aca14716a167337276f35a8b162fe583eccf96a08aad0e2d0907490c6a6",
+            "agentd-aarch64": "fb5b4f29377935ab657135eabd08f8e89ca81f9755f142d874f5b1e9c9b356df"
+          },
+          "build": "microsandbox's release workflow runs `cargo build --release --manifest-path crates/agentd/Cargo.toml --target <arch>-unknown-linux-musl` at commit 051eb600cca8c47147264ee5cb90a490ec14b395, whose Cargo.lock (sha256 0e354e49d95b85cfed8ea496ad45203652d65c4f87b2824033c646b0f3f6ecf9) resolves the same 42 third-party crates for both targets with `cargo tree -e normal,no-proc-macro`, every one shipping its license text. Both binaries record rustc 1.100.1, whose self-contained musl targets link musl 1.2.5, GCC 9.4.0 start and end objects, and LLVM libunwind.",
+          "license_files": [
+            "THIRD_PARTY_LICENSES/MicrosandboxAgentd.txt",
+            "THIRD_PARTY_LICENSES/Musl-1.2.5.txt",
+            "THIRD_PARTY_LICENSES/GPL-3.0.txt",
+            "THIRD_PARTY_LICENSES/GCC-exception-3.1.txt",
+            "THIRD_PARTY_LICENSES/LlvmLibunwind.txt"
+          ]
+        }
+      ]
     },
     "microsandbox-image@0.8.5": {
       "reason": "The published crate omits license texts. The exact upstream revision's root LICENSE, the Apache License 2.0, covers its crates/image member, which declares Apache-2.0 through the workspace. Preserve the text verbatim; do not infer copyright ownership from author metadata.",
@@ -2306,6 +2353,121 @@
           }
         }
       }
+    },
+    "msb_krun_devices@0.1.47": {
+      "reason": "The crate links its prebuilt guest init, the file `init`, through `static INIT_BINARY = include_bytes!(\"../../../../init\")` in src/virtio/fs/{linux,macos,windows}/passthrough.rs, for every target. Record that binary and the licenses of what it was built from. GPL-3.0.txt and GCC-exception-3.1.txt are COPYING3 and COPYING.RUNTIME from gcc-mirror/gcc, byte-identical at tags releases/gcc-9.4.0 and releases/gcc-15.2.0 (Git blobs 94a9ed024d3859793618152ea559a168bbcbb5e2 and e1b3c69c179dfaff5744ea4bf853e6b0d90c9ef9). Jsmn.txt copies lines 1-23 of init/jsmn.h (Git blob 30d37a24aa66baf55e528b6eff6282e2dc8d6552). Musl-1.2.6.txt is COPYRIGHT at musl tag v1.2.6 (Git blob 2f15edc7a17936b15d563363a1e9b70aa3bcbc2b).",
+      "embedded_components": [
+        {
+          "name": "libkrun guest init (init.krun)",
+          "license": "Apache-2.0 AND MIT AND GPL-3.0-or-later WITH GCC-exception-3.1",
+          "revision_evidence": {
+            "package_path": "init",
+            "sha256": "8fe5bbb0b0cbcf39618ffc91a3991ca67c9031a65169c7179b888227ee7fc2f3"
+          },
+          "upstream_git_blob_sha1": "ee405e5cda443746258fb31be347a0cabab88211",
+          "sources": {
+            "init/init.c": "855b3778c632b0ddee93b5e932dd950b11131b17",
+            "init/jsmn.h": "30d37a24aa66baf55e528b6eff6282e2dc8d6552"
+          },
+          "build": "A static-pie aarch64 ELF that libkrun's Makefile builds with BUILD_INIT=1 as `$(CC) -O2 -static -Wall -o init/init init/init.c`. Its .comment records GCC (Alpine 15.2.0) 15.2.0, and its strings name musl 1.2.6 sources, so it links musl libc 1.2.6 (MIT) and libgcc with its start and end objects (GPL-3.0-or-later WITH GCC-exception-3.1). init.c is libkrun's own code under its Apache-2.0 LICENSE and includes jsmn.h (MIT). It includes no yajl. Every target carries the same aarch64 file.",
+          "use": "Caudra never executes it. Only msb_krun's built-in passthrough FsBackend reads INIT_BINARY (src/devices/src/virtio/fs/device.rs:243), and microsandbox-runtime 0.8.5 never chooses that backend: it mounts each root through a custom backend (lib/runner/vm.rs:2221-2291), and its AgentBootstrapFs serves agentd as init.krun (lib/runner/bootstrap_fs.rs:25 and 80). The bytes are linked because the backend is reachable.",
+          "license_files": [
+            "THIRD_PARTY_LICENSES/Jsmn.txt",
+            "THIRD_PARTY_LICENSES/Musl-1.2.6.txt",
+            "THIRD_PARTY_LICENSES/GPL-3.0.txt",
+            "THIRD_PARTY_LICENSES/GCC-exception-3.1.txt"
+          ]
+        }
+      ],
+      "files": [
+        {
+          "path": "THIRD_PARTY_LICENSES/Jsmn.txt",
+          "sha256": "d3d192df444cbe8abdaf824a246e15c2dfe41943b5ddfb13daab8469172362fe"
+        },
+        {
+          "path": "THIRD_PARTY_LICENSES/Musl-1.2.6.txt",
+          "sha256": "b870108ec5e7790e9f9919064f1b9421d62d5f9b0e6c230c6adf7ea2da62e97b"
+        },
+        {
+          "path": "THIRD_PARTY_LICENSES/GPL-3.0.txt",
+          "sha256": "8ceb4b9ee5adedde47b31e975c1d90c73ad27b6b165a1dcd80c7c545eb65b903"
+        },
+        {
+          "path": "THIRD_PARTY_LICENSES/GCC-exception-3.1.txt",
+          "sha256": "9d6b43ce4d8de0c878bf16b54d8e7a10d9bd42b75178153e3af6a815bdc90f74"
+        }
+      ],
+      "required_files": [
+        "supplements/THIRD_PARTY_LICENSES/Jsmn.txt",
+        "supplements/THIRD_PARTY_LICENSES/Musl-1.2.6.txt",
+        "supplements/THIRD_PARTY_LICENSES/GPL-3.0.txt",
+        "supplements/THIRD_PARTY_LICENSES/GCC-exception-3.1.txt"
+      ]
+    },
+    "msb_krun_vmm@0.1.47": {
+      "reason": "The crate source holds libkrun's EDK2 firmware, KRUN_EFI.silent.fd, which src/builder.rs:164 includes for aarch64 targets. Edk2.txt copies edk2/License.txt (BSD-2-Clause-Patent) byte for byte at the locked revision (Git blob ee840505cb0c041145ee87fa07be69a51fa325b2).",
+      "embedded_components": [
+        {
+          "name": "EDK2 firmware (KRUN_EFI.silent.fd)",
+          "license": "BSD-2-Clause-Patent",
+          "revision_evidence": {
+            "package_path": "KRUN_EFI.silent.fd",
+            "sha256": "9ba725c245f634c86d9cc0850ddcb60b7efe05c6abb53f7ebabf9cd0b070d3de"
+          },
+          "upstream_git_blob_sha1": "6ae840f9817c79380be05eaac2657b7a0c7b7685",
+          "build": "libkrun's edk2/Sources.txt: built from commit 13e8adac8a83141b51375c799996946082e1eb43 of https://github.com/slp/edk2.",
+          "use": "EDK2_BINARY is compiled only for aarch64 and read only with msb_krun's efi feature, which microsandbox-runtime 0.8.5 does not enable (it asks for blk), so Caudra's binaries do not link it. It is recorded because the package source carries it.",
+          "license_files": [
+            "THIRD_PARTY_LICENSES/Edk2.txt"
+          ]
+        }
+      ],
+      "files": [
+        {
+          "path": "THIRD_PARTY_LICENSES/Edk2.txt",
+          "sha256": "50ce20c9cfdb0e19ee34fe0a51fc0afe961f743697b068359ab2f862b494df80"
+        }
+      ],
+      "required_files": [
+        "supplements/THIRD_PARTY_LICENSES/Edk2.txt"
+      ]
+    },
+    "sea-bae@0.2.2": {
+      "reason": "The published crate and its upstream repository, at this revision and at its latest commit, have no license file, and the README states no license. The manifest declares MIT and names David Pedersen as author. Use the canonical MIT terms already collected for siphasher 1.0.3, whose copyright template stays unfilled, and a NOTICE that records the declared license and the manifest's author without inferring copyright ownership.",
+      "provenance": {
+        "source": "registry+https://github.com/rust-lang/crates.io-index",
+        "checksum": "260bbc7148a8d6818ac5032a1b9970da1a68bdd723d45b12d59f7c1bf3565e24",
+        "declared_license": "MIT",
+        "cargo_vcs_info": {
+          "git": {
+            "sha1": "69863a9b02bbc2eed3d04fe20a5845a147e3a749"
+          },
+          "path_in_vcs": ""
+        }
+      },
+      "files": [
+        {
+          "path": "THIRD_PARTY_LICENSES/dependencies/siphasher-1.0.3/LICENSE-MIT.txt",
+          "sha256": "4790c01c0726db5d666ede1ad9b0875ed4789b89c9a38a37c7b214b707b69249"
+        },
+        {
+          "path": "THIRD_PARTY_LICENSES/dependencies/sea-bae-0.2.2/NOTICE",
+          "sha256": "c7fd11612e347b1750c4e15ab3fc940beeca92d5a3ff914e00834b246a860f14"
+        }
+      ],
+      "required_files": [
+        "supplements/THIRD_PARTY_LICENSES/dependencies/siphasher-1.0.3/LICENSE-MIT.txt",
+        "supplements/THIRD_PARTY_LICENSES/dependencies/sea-bae-0.2.2/NOTICE"
+      ],
+      "review_evidence": {
+        "repository": "https://github.com/SeaQL/sea-bae",
+        "upstream_revision": "69863a9b02bbc2eed3d04fe20a5845a147e3a749",
+        "upstream_files": [],
+        "manifest_git_blob_sha1": "857f99b2eec8432a38e57f653bbd0b44e9e76735",
+        "manifest_sha256": "7f748b7c48b37b31a27a154a3e235591d90fe5610594098814254b4698d352d3",
+        "readme_sha256": "56b7d4f3aa314ff5b4e9e96e4e976e6374049c46481672b309137a32bbd167d7",
+        "verification": "The published archive SHA-256 matches Cargo.lock and Cargo.toml.orig matches the upstream manifest blob at the exact revision. The repository at that revision and at its latest commit holds .gitignore, CHANGELOG.md, Cargo.toml, README.md, rustfmt.toml and src/, and no license or NOTICE file."
+      }
     }
   },
   "native_license_reviews": {
@@ -2635,6 +2797,53 @@
           "name": "oxc/THIRD-PARTY-LICENSE",
           "sha256": "77643247a04db72198cea3c8b73751091821b4d51b5448fd65501127a9db5111",
           "path": "THIRD_PARTY_LICENSES/OxcThirdParty.txt"
+        }
+      ]
+    },
+    "git+https://github.com/superradcompany/libkrun?rev=39d0e41dfead1cecda876799d7a2c4c8fc9cf55a#39d0e41dfead1cecda876799d7a2c4c8fc9cf55a": {
+      "reason": "A git pin of superradcompany/libkrun, the msb_krun VMM microsandbox-runtime 0.8.5 needs before a msb_krun release carries it (superradcompany/libkrun#173). The members declare Apache-2.0, or Apache-2.0 AND BSD-3-Clause for code derived from crosvm. The root LICENSE is byte-identical to Apache-2.0.txt and LibkrunThirdParty.txt copies the root THIRD-PARTY (the Chromium OS BSD-3-Clause notice) byte for byte at the locked revision (Git blobs d645695673349e3947e8e5ae42332d0ac3164cd7 and fd7894e3b4681f3a503c9104c57f195ae95592d6). No member directory holds its own legal file. Accepted manifest hashes are the original Git bytes, which the Nix vendor keeps as Cargo.toml.orig.",
+      "packages": {
+        "msb_krun@0.1.47": [
+          "701fc696e46499d34a2831954eda52650dd9b75443118dc485ffca64335f67e5"
+        ],
+        "msb_krun_arch@0.1.47": [
+          "045624435898daead17b54dae68f47b0f82ea694f7ba8d7007bad3322dde8ed5"
+        ],
+        "msb_krun_arch_gen@0.1.47": [
+          "1e422890ebf5020dcb5f93a57bf6d4daf6dab00b0d81e8157be189eb12e3df88"
+        ],
+        "msb_krun_cpuid@0.1.47": [
+          "8e32f68915dda5131420ec433f03db1d0fcd94f96d4627be90865fa5c63cc1ad"
+        ],
+        "msb_krun_devices@0.1.47": [
+          "fcc14e6831e2b161c05703023b187ce740f9a1dbd214286f2baacb21f0b9c96f"
+        ],
+        "msb_krun_kernel@0.1.47": [
+          "b9fd41d9bca364cd9e6fa0fffb8333a06692446d943d7a824eb8daee59a91594"
+        ],
+        "msb_krun_polly@0.1.47": [
+          "1ea96c3f195a526218466c9d81936235dfa12a0a6e7ff17a1bc2adec0660923d"
+        ],
+        "msb_krun_smbios@0.1.47": [
+          "00930033fb5982727fc6ae397c2534ff949adab012523e195216ec3d10b48a63"
+        ],
+        "msb_krun_utils@0.1.47": [
+          "d702feb2cbb2687ed58238519b46d9aa5bc7027a34f47c3208d3986cac06d953"
+        ],
+        "msb_krun_vmm@0.1.47": [
+          "6298e2e7d646910713828af25aaf774c1dc96693d596f3a82b67d21d625cb669"
+        ]
+      },
+      "notices": [
+        {
+          "name": "libkrun/LICENSE",
+          "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+          "path": "THIRD_PARTY_LICENSES/Apache-2.0.txt"
+        },
+        {
+          "name": "libkrun/THIRD-PARTY",
+          "sha256": "27d2a3f846e1ca85546c85117757b8a2d3f951b28cc69554e2d5ae3d9a32635c",
+          "path": "THIRD_PARTY_LICENSES/LibkrunThirdParty.txt"
         }
       ]
     }
