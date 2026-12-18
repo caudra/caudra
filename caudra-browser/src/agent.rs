@@ -252,6 +252,11 @@ pub enum AgentRequest {
         tab: Option<String>,
         expression: String,
     },
+    /// Ends the script the tab's page runs, such as a loop it is stuck in, without reloading it.
+    StopScript {
+        #[serde(default)]
+        tab: Option<String>,
+    },
     Console {
         #[serde(default)]
         tab: Option<String>,
@@ -611,6 +616,7 @@ impl AgentRequest {
             | Self::Upload { tab, .. }
             | Self::Drive { tab, .. }
             | Self::Evaluate { tab, .. }
+            | Self::StopScript { tab }
             | Self::Console { tab }
             | Self::Network { tab, .. }
             | Self::Request { tab, .. }
@@ -642,6 +648,29 @@ impl AgentRequest {
         }
     }
 
+    /// Whether the call waits for the tab's page to answer, so that a page stuck meanwhile ends
+    /// it with why. A heap snapshot and a collection stop the page themselves, and
+    /// `capture_start` and `measure` hold a stuck page paused to record it.
+    fn waits_on_the_page(&self) -> bool {
+        matches!(
+            self,
+            Self::Navigate { .. }
+                | Self::Observe { .. }
+                | Self::Html { .. }
+                | Self::Screenshot { .. }
+                | Self::Perform { .. }
+                | Self::Upload { .. }
+                | Self::Drive { .. }
+                | Self::Evaluate { .. }
+                | Self::WaitFor { .. }
+                | Self::Metrics { .. }
+                | Self::Memory { gc: false, .. }
+                | Self::Emulate { .. }
+                | Self::Route { .. }
+                | Self::Unroute { .. }
+        )
+    }
+
     /// The capture the call names, when it names one.
     pub fn capture(&self) -> Option<&str> {
         match self {
@@ -657,7 +686,8 @@ impl AgentRequest {
 }
 
 /// Runs `request` of session `session` on project `project`'s tabs of `supervisor`'s browser,
-/// starting it unless the request only asks for status or awaits a hand-back.
+/// starting it unless the request only asks for status or awaits a hand-back. A call that waits
+/// for a page stuck in script or elsewhere ends with [`BrowserError::Busy`], which says where.
 pub async fn run(
     supervisor: &Arc<Supervisor>,
     project: &str,
@@ -703,6 +733,29 @@ pub async fn run(
     {
         return Err(BrowserError::UserHolds(held));
     }
+    let watched = request
+        .waits_on_the_page()
+        .then(|| browser.resolve(project, request.tab()).ok())
+        .flatten();
+    let watcher = Arc::clone(&browser);
+    let answered = dispatch(supervisor, browser, project, session, request);
+    let Some(tab) = watched else {
+        return answered.await;
+    };
+    tokio::select! {
+        answered = answered => answered,
+        (busy, _) = watcher.stuck(&tab) => Err(busy.into()),
+    }
+}
+
+/// Runs `request` of session `session` on project `project`'s tabs of `browser`.
+async fn dispatch(
+    supervisor: &Arc<Supervisor>,
+    browser: Arc<Browser>,
+    project: &str,
+    session: Option<&str>,
+    request: AgentRequest,
+) -> Result<Value, BrowserError> {
     match request {
         AgentRequest::Status => Ok(status(supervisor, project)),
         AgentRequest::ForgetWait { tab, .. } => Ok(json!({ "tab": tab })),
@@ -834,6 +887,10 @@ pub async fn run(
                 .acting(evaluate(&browser, &admitted.tab, &expression))
                 .await;
             admitted.kept(evaluated)
+        }
+        AgentRequest::StopScript { tab } => {
+            let admitted = agents(&browser, project, session, tab.as_deref())?;
+            admitted.kept(browser.stop_script(&admitted.tab).await)
         }
         AgentRequest::Console { tab } => {
             let admitted = readable(&browser, project, session, tab.as_deref())?;
@@ -1063,7 +1120,9 @@ impl Step {
 /// answers with what the step answered, each capture as `capture_stop` answers it, the page's
 /// metrics after it, the layout, style and script work it cost, and the summary of the requests
 /// since it began. A capture whose file takes longer than [`MEASURE_STOP_SLICE`] answers
-/// `waiting`; one of a call that fails or goes first is cancelled.
+/// `waiting`; one of a call that fails or goes first is cancelled. A page that gets stuck
+/// during the step ends it: the answer says why under `busy`, and the captures, stopped while
+/// the page is held paused, record the stuck script.
 async fn measure(
     browser: &Arc<Browser>,
     admitted: &Admitted<'_>,
@@ -1086,13 +1145,30 @@ async fn measure(
             .await?;
         recording.ids.push(started.capture);
     }
-    let activity = Activity::start(browser, tab).await?;
-    let acted = match step {
-        Step::Reload => admitted.reloaded(until).await,
-        Step::Navigate(url) => admitted.navigated(&url, until).await,
-        Step::Perform(action) => admitted.performed(project, action, until).await,
-    }?;
-    if let Err(error) = performance::painted(browser, tab).await {
+    let activity = browser
+        .while_held(tab, Activity::start(browser, tab))
+        .await?;
+    let stepped = async {
+        match step {
+            Step::Reload => admitted.reloaded(until).await,
+            Step::Navigate(url) => admitted.navigated(&url, until).await,
+            Step::Perform(action) => admitted.performed(project, action, until).await,
+        }
+    };
+    let (acted, stuck) = tokio::select! {
+        acted = stepped => match acted {
+            Ok(acted) => (acted, None),
+            Err(error) => match browser.diagnose(tab).await {
+                Some(stuck) => (json!({ "error": error.to_string() }), Some(stuck)),
+                None => return Err(error),
+            },
+        },
+        stuck = browser.stuck(tab) => (json!({ "error": stuck.0.to_string() }), Some(stuck)),
+    };
+    let busy = stuck.as_ref().map(|(busy, _)| busy.clone());
+    if busy.is_none()
+        && let Err(error) = performance::painted(browser, tab).await
+    {
         tracing::debug!(%error, tab, "could not wait for the page's first paint");
     }
     let activity = activity
@@ -1109,11 +1185,15 @@ async fn measure(
         let slice = MEASURE_STOP_SLICE.saturating_sub(stopping.elapsed());
         captures.push(browser.captures().settled(id, project, slice).await?);
     }
-    let metrics = performance::metrics(browser, tab)
-        .await
-        .unwrap_or_else(|error| json!({ "error": error.to_string() }));
+    drop(stuck);
+    let metrics = match &busy {
+        Some(busy) => json!({ "error": busy.to_string() }),
+        None => performance::metrics(browser, tab)
+            .await
+            .unwrap_or_else(|error| json!({ "error": error.to_string() })),
+    };
     let network = browser.network_since(tab, since)?;
-    admitted.kept(Ok(json!({
+    let mut measured = json!({
         "tab": tab,
         "action": acted,
         "captures": captures,
@@ -1121,7 +1201,11 @@ async fn measure(
         "activity": activity,
         "network": network,
         "untrusted": true,
-    })))
+    });
+    if let Some(busy) = busy {
+        measured["busy"] = busy.described();
+    }
+    admitted.kept(Ok(measured))
 }
 
 /// Cancels the captures `measure` started when the call fails or goes before it stopped them.
@@ -1657,6 +1741,7 @@ mod tests {
     #[test_case(json!({"action": "route", "tab": "T", "url": "*/api/*", "method": "POST", "fulfill": {"status": 503, "headers": {"Retry-After": "5"}, "body": "down"}, "times": 1}), AgentRequest::Route { tab: Some("T".to_owned()), url: "*/api/*".to_owned(), method: Some("POST".to_owned()), block: false, fulfill: Some(Fulfill { status: Some(503), headers: [("Retry-After".to_owned(), "5".to_owned())].into(), body: "down".to_owned() }), delay_ms: None, times: Some(1) } ; "route_fulfill")]
     #[test_case(json!({"action": "route", "url": "*.png", "block": true}), AgentRequest::Route { tab: None, url: "*.png".to_owned(), method: None, block: true, fulfill: None, delay_ms: None, times: None } ; "route_block")]
     #[test_case(json!({"action": "unroute", "all": true}), AgentRequest::Unroute { tab: None, route: None, all: true } ; "unroute_all")]
+    #[test_case(json!({"action": "stop_script", "tab": "T"}), AgentRequest::StopScript { tab: Some("T".to_owned()) } ; "stop_script")]
     fn requests_parse_as_the_module_sends_them(value: Value, expected: AgentRequest) {
         assert_eq!(
             serde_json::from_value::<AgentRequest>(value).unwrap(),
@@ -1703,8 +1788,22 @@ mod tests {
     #[test_case(AgentRequest::Emulate { tab: None, network: None, cpu: None, cache: None, reset: true }, false ; "emulate_changes")]
     #[test_case(AgentRequest::Route { tab: None, url: "*".to_owned(), method: None, block: true, fulfill: None, delay_ms: None, times: None }, false ; "route_changes")]
     #[test_case(AgentRequest::Unroute { tab: None, route: None, all: true }, false ; "unroute_changes")]
+    #[test_case(AgentRequest::StopScript { tab: None }, false ; "stop_script_changes")]
     fn read_only_requests_are_the_reads(request: AgentRequest, read_only: bool) {
         assert_eq!(request.is_read_only(), read_only);
+    }
+
+    #[test_case(AgentRequest::Evaluate { tab: None, expression: "1".to_owned() }, true ; "evaluate_is_watched")]
+    #[test_case(AgentRequest::WaitFor { tab: None, text: None, selector: None, url: None, timeout_ms: None }, true ; "wait_for_is_watched")]
+    #[test_case(AgentRequest::Memory { tab: None, gc: false }, true ; "memory_is_watched")]
+    #[test_case(AgentRequest::Memory { tab: None, gc: true }, false ; "memory_after_a_gc_is_not")]
+    #[test_case(AgentRequest::HeapSnapshot { tab: None, gc: false }, false ; "heap_snapshot_is_not")]
+    #[test_case(AgentRequest::CaptureStart { tab: None, kind: CaptureKind::Cpu, options: CaptureOptions::default() }, false ; "capture_start_is_not")]
+    #[test_case(AgentRequest::Measure { tab: None, kinds: Vec::new(), options: CaptureOptions::default(), reload: true, navigate: None, perform: None, wait_for: None }, false ; "measure_is_not")]
+    #[test_case(AgentRequest::StopScript { tab: None }, false ; "stop_script_is_not")]
+    #[test_case(AgentRequest::Open { url: "a".to_owned(), profile: None, incognito: false, name: None, wait_for: None }, false ; "open_is_not")]
+    fn the_watchdog_watches_calls_that_wait_on_the_page(request: AgentRequest, watched: bool) {
+        assert_eq!(request.waits_on_the_page(), watched);
     }
 
     #[test_case(json!({"action": "capture_start", "kind": "cpu", "options": {"interval": 50}}) ; "an_unknown_capture_option")]

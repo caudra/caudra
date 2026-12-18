@@ -138,6 +138,7 @@ const ACTIONS: &[&str] = &[
     SCREENSHOT_ACTION,
     SAVE_ACTION,
     "evaluate",
+    "stop_script",
     "console",
     NETWORK_ACTION,
     "request",
@@ -2318,6 +2319,7 @@ mod tests {
     #[test_case(json!({"action": "request", "id": 3, "reveal": REVEAL_REASON}), ToolEffect::Mutating ; "reveal_asks")]
     #[test_case(json!({"action": "har", "url": "/api", "bodies": true}), ToolEffect::ReadOnly ; "har_reads")]
     #[test_case(json!({"action": "evaluate", "expression": "1"}), ToolEffect::Mutating ; "evaluate_changes")]
+    #[test_case(json!({"action": "stop_script"}), ToolEffect::Mutating ; "stop_script_changes")]
     #[test_case(json!({"action": "perform", "op": "click", "element": "e1", "guard": "g"}), ToolEffect::Mutating ; "perform_changes")]
     #[test_case(json!({"action": "screenshot", "path": SHOT_FILE}), ToolEffect::Mutating ; "screenshot_writes")]
     #[test_case(json!({"action": "save", "download": GUID, "path": SAVED_FILE}), ToolEffect::Mutating ; "save_writes")]

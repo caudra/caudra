@@ -24,8 +24,8 @@ const MAX_SHEETS: usize = 5_000;
 const MAX_CACHED_MAPS: NonZeroUsize = NonZeroUsize::new(8).unwrap();
 /// Bytes of maps a tab keeps past the one read last.
 const MAX_CACHED_MAP_BYTES: usize = 64 * 1024 * 1024;
-/// Bytes of scripts the page no longer uses that V8 keeps for the debugger.
-const MAX_SCRIPTS_CACHE: usize = 16 * 1024 * 1024;
+/// Bytes of scripts the page no longer uses that V8 keeps for the tab's debugger.
+pub(crate) const MAX_SCRIPTS_CACHE: usize = 16 * 1024 * 1024;
 const DATA_SCHEME: &str = "data:";
 const DOCUMENT_TYPE: &str = "Document";
 pub(crate) const RECORD_STACKS: &str = "DOM.setNodeStackTracesEnabled";
@@ -86,7 +86,7 @@ pub(crate) struct Sheet {
 }
 
 pub(crate) struct Sources {
-    /// Whether the tab's own session runs the debugger and CSS agents.
+    /// Whether the tab's own session runs the CSS agent.
     pub capturing: bool,
     /// Whether the tab records node creation stacks.
     pub stacks: bool,
@@ -258,10 +258,10 @@ impl Browser {
         }
     }
 
-    /// Turns on the debugger and CSS agents in tab `id`'s own session, once, and takes in the
-    /// scripts and stylesheets they report on the way. Chromium sends those before it answers
-    /// the enable call, so they are all here when the first call returns. A call while another
-    /// runs returns at once.
+    /// Turns on the CSS agent in tab `id`'s own session, once, and takes in the stylesheets it
+    /// reports on the way. Chromium sends those before it answers the enable call, so they are
+    /// all here when the first call returns. A call while another runs returns at once. The
+    /// tab's scripts need no call: its debugger runs from the moment the tab is adopted.
     pub(crate) async fn capture_sources(&self, id: &str) -> Result<(), BrowserError> {
         let session = self.session_of(id)?;
         let claimed = self
@@ -281,24 +281,9 @@ impl Browser {
     async fn start_capture(&self, id: &str, session: String) -> Result<(), BrowserError> {
         let (sender, mut reported) = mpsc::unbounded_channel();
         self.cdp.subscribe_with(&session, sender);
-        let session = Some(session.as_str());
         self.cdp
-            .call(
-                "Debugger.enable",
-                json!({ "maxScriptsCacheSize": MAX_SCRIPTS_CACHE }),
-                session,
-            )
+            .call("CSS.enable", json!({}), Some(session.as_str()))
             .await?;
-        self.cdp
-            .call(
-                "Debugger.setSkipAllPauses",
-                json!({ "skip": true }),
-                session,
-            )
-            .await?;
-        // A `debugger` statement may have paused the page between the two calls.
-        let _ = self.cdp.call("Debugger.resume", json!({}), session).await;
-        self.cdp.call("CSS.enable", json!({}), session).await?;
         self.with_tab(id, |tab| {
             while let Ok(event) = reported.try_recv() {
                 tab.sources.on_event(

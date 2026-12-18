@@ -24,6 +24,7 @@ use caudra_browser::agent::{
     SCHEME_REFUSED, Until, Waited,
 };
 use caudra_browser::approval::{APPROVAL_ENDED, APPROVAL_OPEN, APPROVED_NOT_RUN};
+use caudra_browser::busy::{BUSY_AFTER, Busy, PAUSE_DEADLINE, PROBE_DEADLINE};
 use caudra_browser::capture::{
     CaptureError, CaptureInfo, CaptureKind, CaptureSession, CaptureState, CapturedFile, NO_CAPTURE,
     ONE_TRACE, OVER_QUOTA, STOP_IT_FIRST, TAKEN_OVER,
@@ -605,6 +606,8 @@ const HOT_SCRIPT: &str = "function burnFor(ms) {
   return x;
 }
 window.burn = (ms) => burnFor(ms);
+window.spin = () => setTimeout(() => { for (;;) burnFor(1000); }, 50);
+window.churn = () => setTimeout(() => { (function next() { burnFor(1); Promise.resolve().then(next); })(); }, 50);
 burnFor(150);
 //# sourceMappingURL=hot.js.map
 ";
@@ -613,6 +616,16 @@ const HOT_SOURCE: &str = "src/hot.ts";
 /// Where `burnFor` starts in [`HOT_SOURCE`], from 1: [`HOT_SCRIPT_MAP`] moves each line down 10.
 const HOT_LINE: u64 = 11;
 const BURN: &str = "burn(400)";
+/// Gets the page stuck in a loop in `burnFor`, which never yields.
+const SPIN: &str = "spin()";
+/// Gets the page stuck in `burnFor` through an endless chain of microtasks.
+const CHURN: &str = "churn()";
+const STUCK: &str = "/stuck";
+/// [`HOT_PAGE`] that gets stuck in [`CHURN`] once it loads.
+const STUCK_PAGE: &str = r#"<!doctype html><title>Stuck</title><h1>Stuck page</h1><script src="/hot.js"></script><script>addEventListener('load', () => churn())</script>"#;
+const DEBUGGER_STATEMENT: &str = "(() => { debugger; return document.readyState })()";
+/// What a stuck page takes at most to map its frames, past finding it stuck.
+const MAPPING_SLACK: Duration = Duration::from_secs(4);
 const DEVTOOLS_INTERVAL_US: u32 = 1000;
 /// Pages whose paths only the trace's other tabs load, so the trace file or summary naming them
 /// shows those tabs leaked into it.
@@ -988,6 +1001,7 @@ fn page(request: &str) -> (&'static str, &'static str) {
         ORIGIN_STYLES_PATH => (CSS, ORIGIN_STYLES),
         ORIGIN_STYLES_MAP_PATH => (JSON, ORIGIN_STYLES_MAP),
         HOT => (HTML, HOT_PAGE),
+        STUCK => (HTML, STUCK_PAGE),
         HOT_SCRIPT_PATH => (JAVASCRIPT, HOT_SCRIPT),
         HOT_SCRIPT_MAP_PATH => (JSON, HOT_SCRIPT_MAP.as_str()),
         LEAKY => (HTML, LEAKY_PAGE),
@@ -6459,6 +6473,158 @@ async fn measuring_a_reload_answers_its_profile_metrics_and_requests() {
         "{}",
         measured["network"]
     );
+}
+
+async fn stop_script(lab: &Lab, tab: &str) -> Value {
+    run(
+        lab,
+        AgentRequest::StopScript {
+            tab: Some(tab.to_owned()),
+        },
+    )
+    .await
+    .unwrap()
+}
+
+/// The longest a call on a stuck page takes to say so.
+fn stuck_within() -> Duration {
+    BUSY_AFTER + PROBE_DEADLINE + PAUSE_DEADLINE + MAPPING_SLACK
+}
+
+async fn get_stuck(lab: &Lab, tab: &str, script: &str) {
+    evaluate(lab, tab, script).await;
+    eventually(|| async {
+        time::timeout(PROBE_DEADLINE, evaluate(lab, tab, LOADED))
+            .await
+            .is_err()
+            .then_some(())
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_on_a_page_stuck_in_script_names_the_function_it_runs() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, HOT).await;
+    get_stuck(&lab, &tab, SPIN).await;
+    let started = Instant::now();
+
+    let stuck = run(
+        &lab,
+        AgentRequest::Evaluate {
+            tab: Some(tab.clone()),
+            expression: LOADED.to_owned(),
+        },
+    )
+    .await;
+
+    assert!(
+        started.elapsed() < stuck_within(),
+        "{:?}",
+        started.elapsed()
+    );
+    let Err(BrowserError::Busy(Busy::InScript(frames))) = stuck else {
+        panic!("{stuck:?}");
+    };
+    assert_eq!(
+        (
+            frames[0].function.as_str(),
+            frames[0].file.as_str(),
+            frames[0].mapped
+        ),
+        (HOT_FUNCTION, HOT_SOURCE, true),
+        "{frames:?}"
+    );
+    assert_eq!(stop_script(&lab, &tab).await["answers"], json!(true));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cpu_capture_records_a_page_that_was_already_stuck() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, HOT).await;
+    get_stuck(&lab, &tab, CHURN).await;
+
+    let capture = start_cpu(&lab, &tab).await.unwrap();
+    let stopped = stop(&lab, &capture).await;
+
+    assert_eq!(stopped.state, CaptureState::Ready);
+    assert_eq!(hottest(stopped.summary.as_ref()), hot_in_its_source());
+    assert_eq!(stop_script(&lab, &tab).await["answers"], json!(true));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn measuring_a_navigation_that_gets_stuck_keeps_its_profile() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, HOT).await;
+
+    let measured = run(
+        &lab,
+        AgentRequest::Measure {
+            tab: Some(tab.clone()),
+            kinds: Vec::new(),
+            options: CaptureOptions::default(),
+            reload: false,
+            navigate: Some(format!("{}{STUCK}", lab.site)),
+            perform: None,
+            wait_for: Some(Until {
+                text: Some(NEVER_SHOWN.to_owned()),
+                timeout_ms: Some(DEADLINE.as_millis() as u64),
+                ..Until::default()
+            }),
+        },
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        measured["busy"]["frames"][0]["function"],
+        json!(HOT_FUNCTION),
+        "{measured}"
+    );
+    let [captured]: [CaptureInfo; 1] =
+        serde_json::from_value(measured["captures"].clone()).unwrap();
+    assert_eq!(captured.state, CaptureState::Ready);
+    assert_eq!(hottest(captured.summary.as_ref()), hot_in_its_source());
+    assert_eq!(stop_script(&lab, &tab).await["answers"], json!(true));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_script_frees_a_stuck_page() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, HOT).await;
+    get_stuck(&lab, &tab, SPIN).await;
+
+    let stopped = stop_script(&lab, &tab).await;
+
+    assert_eq!(stopped["answers"], json!(true), "{stopped}");
+    assert_eq!(evaluate(&lab, &tab, LOADED).await, json!(COMPLETE));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_debugger_statement_never_pauses_a_tab() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, LAB).await;
+
+    let evaluated = time::timeout(ANSWER_WITHIN, evaluate(&lab, &tab, DEBUGGER_STATEMENT)).await;
+
+    assert_eq!(evaluated, Ok(json!(COMPLETE)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_wait_on_a_page_that_answers_is_not_busy() {
+    let Some(lab) = lab() else { return };
+    open(&lab, LAB).await;
+    let long = AgentRequest::WaitFor {
+        tab: None,
+        text: Some(NEVER_SHOWN.to_owned()),
+        selector: None,
+        url: None,
+        timeout_ms: Some((BUSY_AFTER * 2).as_millis() as u64),
+    };
+
+    let missed = run(&lab, long).await.unwrap();
+
+    assert_eq!(missed["met"], false, "{missed}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

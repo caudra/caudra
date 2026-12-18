@@ -494,6 +494,17 @@ Open the toolbar badge to clear emulation or routes without taking control.
 - `browser.inspect(capture, query)` reads more of a capture, such as the callers of a function, what one long task did, or what keeps an object alive.
 - Summaries name functions, constructors, and properties, and never quote text from the page. The files themselves hold everything the browser recorded, page text and memory included.
 
+#### Stuck pages
+
+A page whose script never returns answers nothing else. A browser call that waits on such a page fails after about 6 seconds, and the error names the functions the script is in, mapped through source maps. When layout, garbage collection, or a native call blocks the page instead, the error says that and names no functions.
+
+- A `cpu` capture and `measure` still record a stuck page. Caudra pauses the page in the debugger while the profiler starts and stops. `measure` then returns its captures with a `busy` field instead of an error.
+- `browser.stop_script({ tab })` ends the script the page runs and returns whether the page answers again. The page stays loaded.
+- Caudra does not pause a page for a `trace` capture, so a trace may hold nothing from a stuck main thread.
+- Caudra never resumes a page you paused in DevTools.
+
+To pause a stuck page, Caudra turns on the debugger in every tab it opens. Breakpoints stay off, so a `debugger` statement never pauses the page. As with open DevTools, the debugger keeps up to 16 MiB of each tab's scripts in memory.
+
 Trace limits apply across projects:
 
 - Each profile allows one trace at a time, including recordings in the DevTools `Performance` panel.

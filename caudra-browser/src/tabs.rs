@@ -23,6 +23,7 @@ use tokio::time;
 
 use crate::BrowserError;
 use crate::approval::{APPROVAL_ASKED, Approval, Decision, MAX_ENDED_APPROVALS, NOT_ASKING};
+use crate::busy::{Pause, RESUME_SCRIPT};
 use crate::capture::{CaptureKind, Captures, DEFAULT_QUOTA, Spool, Subject};
 use crate::cdp::{BROWSER_SESSION, Cdp, CdpError, Event};
 use crate::child::{self, ATTACHED, AUTO_ATTACH, ChildKind, DETACH, DETACHED, RESUME};
@@ -39,7 +40,7 @@ use crate::hold::{
 use crate::launch::Launched;
 use crate::names::{self, TabNames};
 use crate::network::{self, Loaded, Mark, NetworkLog, Seen};
-use crate::origin::sources::{RECORD_STACKS, Sources};
+use crate::origin::sources::{MAX_SCRIPTS_CACHE, RECORD_STACKS, Sources};
 use crate::perform::{ACTION_STILL_RUNNING, FENCE_WAIT};
 use crate::policy::{
     self, BLOCKED_BY_CLIENT, PATTERN, Paused, REQUEST_STAGE, RequestPolicy, Verdict,
@@ -216,6 +217,10 @@ pub(crate) struct Tab {
     /// moment, so two in flight spoil each other.
     captures: Arc<AsyncMutex<()>>,
     pub sources: Sources,
+    /// The tab's debugger, which runs from adoption so that a page stuck in script can still be
+    /// paused: `Debugger.enable` waits for the main thread, `Debugger.pause` does not. Its
+    /// breakpoints stay off, so no `debugger` statement stops the page.
+    pub(crate) pause: Pause,
     /// The frames of the page below its main one, which a download names.
     frames: HashSet<String>,
     pub(crate) codrive: CoDrive,
@@ -290,6 +295,7 @@ impl Tab {
             navigations: 0,
             captures: Arc::default(),
             sources: Sources::default(),
+            pause: Pause::default(),
             frames: HashSet::new(),
             codrive: CoDrive::default(),
             blocked: 0,
@@ -2214,6 +2220,11 @@ impl Browser {
             self.cdp.call(method, params, session).await?;
         }
         for (method, params) in [
+            (
+                "Debugger.enable",
+                json!({ "maxScriptsCacheSize": MAX_SCRIPTS_CACHE }),
+            ),
+            ("Debugger.setBreakpointsActive", json!({ "active": false })),
             ("Page.setLifecycleEventsEnabled", json!({ "enabled": true })),
             (
                 "Page.setInterceptFileChooserDialog",
@@ -2299,6 +2310,7 @@ impl Browser {
         let mut fetch_favicon = None;
         let mut message = None;
         let mut stacks = None;
+        let mut resume = None;
         {
             let mut registry = locked(&self.registry);
             let Some(tab) = registry.tab_mut(id) else {
@@ -2313,6 +2325,9 @@ impl Browser {
                 return;
             }
             tab.sources.on_event(method, params);
+            if tab.pause.on_event(method, params) {
+                resume = Some(tab.session.clone());
+            }
             if method.starts_with(NETWORK_EVENTS) {
                 tab.on_network(method, params, None);
             }
@@ -2447,6 +2462,9 @@ impl Browser {
                 }
                 _ => {}
             }
+        }
+        if let Some(session) = resume {
+            self.cdp.notify(RESUME_SCRIPT, json!({}), Some(&session));
         }
         if tabs_changed {
             self.publish_tabs();
