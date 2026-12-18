@@ -6,7 +6,7 @@ argument-hint: "<question>"
 
 # /knowledge-work:data-analyze - Answer Data Questions
 
-> For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which servers are connected as `knowledge-work/caudra/tools.md` describes.
+> For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which tools are available as `knowledge-work/caudra/tools.md` describes.
 
 Answer a data question, from a quick lookup to a full analysis to a formal report.
 
@@ -31,12 +31,12 @@ Parse the user's question and determine:
 
 ### 2. Gather Data
 
-**If a data warehouse MCP server is connected:**
+**If a data warehouse is connected:**
 
 1. Explore the schema to find relevant tables and columns
 2. Write SQL query(ies) to extract the needed data
 3. Execute the query and retrieve results
-4. If the query fails, debug and retry (check column names, table references, syntax for the specific dialect)
+4. Correct SQL errors before retrying (check column names, table references, syntax for the specific dialect). Never retry a refused call.
 5. If results look unexpected, run sanity checks before proceeding
 
 **If no data warehouse is connected:**
@@ -46,7 +46,7 @@ Parse the user's question and determine:
    - Attach a CSV or Excel file, or name its path
    - Describe the schema so you can write queries for them to run
 2. If writing queries for manual execution, load `knowledge-work/data/sql-queries` with the `skill` tool for dialect-specific best practices
-3. Once data is provided, proceed with analysis
+3. For an `.xlsx` file in the project, use `sheet.open` and `sheet.read` in `code` to check the ranges, formulas and errors before analysis
 
 ### 3. Analyze
 
@@ -91,8 +91,10 @@ If any check raises concerns, investigate and note caveats.
 When a chart would communicate results more effectively than a table:
 
 - Load `knowledge-work/data/data-visualization` with the `skill` tool to select the right chart type
-- Generate a Python visualization (run with `shell`) or build it into an HTML dashboard published as a page (`knowledge-work/caudra/output.md`)
+- Use `render.chart` for a trend or `render.table` for sortable values in the reply. For a dashboard with filters, use `render.html`. See `knowledge-work/caudra/output.md` for formats and checks.
 - Follow visualization best practices for clarity and accuracy
+
+Keep the requested format. For a workbook, use `sheet`. For a printable analysis report, load `typst`. For a presentation, load `slide-decks`.
 
 ## Examples
 

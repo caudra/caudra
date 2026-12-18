@@ -6,7 +6,7 @@ argument-hint: "<policy topic — PTO, benefits, travel, expenses, etc.>"
 
 # /knowledge-work:human-resources-policy-lookup
 
-> See [CONNECTORS.md](../../CONNECTORS.md) for tool categories and `knowledge-work/caudra/tools.md` to check and use connected servers.
+> See [CONNECTORS.md](../../CONNECTORS.md) for tool categories and `knowledge-work/caudra/tools.md` to check and use connected tools.
 
 Look up and explain company policies in plain language. Answer employee questions about policies, benefits, and procedures by searching connected knowledge bases or using provided handbook content.
 
@@ -79,13 +79,15 @@ Search for policies matching the text the user sent with the command.
 [Where this information came from — document name, page, or section]
 ```
 
-## If MCP Servers Are Connected
+## Using connected tools
 
-If the **knowledge base** MCP server is connected:
+If the **knowledge base** is connected:
 - Search employee handbook and policy documents automatically
 - Cite the specific document, section, and page number
 
-If the **HRIS** MCP server is connected:
+For a handbook the user attaches or names by its path, read a PDF with `pdf.text` in `code` and a Word file with `docs.read`, and cite the page or section the same way.
+
+If the **HRIS** is connected:
 - Pull employee-specific details like PTO balance, benefits elections, and enrollment status
 
 ## Tips

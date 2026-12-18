@@ -15,7 +15,7 @@ In Plan mode, put intended writes in the session plan and wait for Build mode. A
 
 Load `knowledge-work/small-business/business-pulse` with the `skill` tool and use the **Monday preset**: full pulse, forward-looking.
 
-- **In:** nothing. The skill discovers its own MCP servers (`knowledge-work/caudra/tools.md`).
+- **In:** nothing. The skill discovers its own tools (`knowledge-work/caudra/tools.md`).
 - **Out:** cash position, sales trend, pipeline movement, watch-list items, and the risks it flagged by name. With Shopify connected, the sales trend and any fulfillment problems come from live Shopify orders, not just the ledger. With TikTok Ads connected, the pulse adds last week's ad spend and cost per result beside the sales trend, so Monday opens with whether the paid push earned its money. With Expensify or Ramp connected, it adds last week's card spend and flags expenses missing receipts. Stripe adds failed payments and new disputes, DocuSign adds contracts sitting unsigned, and RingEx Chat plays Slack's role for RingEx shops.
 - **Gate:** none. This is read-only and it is the floor of the brief — if every MCP server is dark, the pulse still returns "n/a" rows and the chain continues.
 

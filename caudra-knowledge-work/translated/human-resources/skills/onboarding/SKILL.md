@@ -6,7 +6,7 @@ argument-hint: "<new hire name and role>"
 
 # /knowledge-work:human-resources-onboarding
 
-> See [CONNECTORS.md](../../CONNECTORS.md) for tool categories and `knowledge-work/caudra/tools.md` to check and use connected servers.
+> See [CONNECTORS.md](../../CONNECTORS.md) for tool categories and `knowledge-work/caudra/tools.md` to check and use connected tools.
 
 Generate a comprehensive onboarding plan for a new team member.
 
@@ -84,19 +84,19 @@ Generate a comprehensive onboarding plan for a new team member.
 | [Tool] | [Level] | [ ] |
 ```
 
-## If MCP Servers Are Connected
+## Using connected tools
 
 In Plan mode, the main agent records intended changes in the session plan and waits for Build mode before writing. A delegated task returns its draft instead.
 
-If the **HRIS** MCP server is connected:
+If the **HRIS** is connected:
 - Pull new hire details and team org chart
 - Auto-populate tools access list based on role
 
-If the **knowledge base** MCP server is connected:
+If the **knowledge base** is connected:
 - Link to relevant onboarding docs, team wikis, and runbooks
 - Pull the team's existing onboarding checklist to customize
 
-If the **calendar** MCP server is connected:
+If the **calendar** is connected:
 - Create Day 1 calendar events and Week 1 meeting invites automatically
 
 ## Tips

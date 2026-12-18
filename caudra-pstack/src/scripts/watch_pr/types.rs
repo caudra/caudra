@@ -175,6 +175,7 @@ impl PullRequestFacts {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenPullRequest {
     pub number: PrNumber,
+    pub is_cross_repository: bool,
     pub head_ref_name: String,
     pub base_ref_name: String,
 }

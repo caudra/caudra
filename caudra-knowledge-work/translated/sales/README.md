@@ -113,7 +113,7 @@ The `/knowledge-work:sales-account-research` skill gives you a company overview,
 
 ## Works with files, better with your tools
 
-Every skill works without MCP servers:
+Every skill works with nothing connected:
 
 | What you can do | With nothing connected | With connected tools |
 |---|---|---|
@@ -127,7 +127,7 @@ Every skill works without MCP servers:
 
 With nothing connected, a skill says plainly what it used and what it could not see.
 
-## MCP servers
+## Connected tools
 
 > To check which kinds of tools the skills use and which products fit each category, see [CONNECTORS.md](CONNECTORS.md).
 
@@ -145,6 +145,6 @@ See [CONNECTORS.md](CONNECTORS.md) for more examples and `knowledge-work/caudra/
 
 ## For admins
 
-Caudra's permission rules control which MCP tools run, ask you first, or are refused. The skills never go beyond those rules. If a write tool is blocked, the skill keeps working and hands the person a checklist to apply by hand.
+Caudra's permission rules control which tool calls run, ask you first, or are refused. The skills never go beyond those rules. If a write tool is blocked, the skill keeps working and hands the person a checklist to apply by hand.
 
 For scheduled runs such as a morning briefing or a weekly deal signals digest (`knowledge-work/caudra/schedules.md`), set send, post and write tools to **ask**, so nothing goes out or changes without a person approving it.

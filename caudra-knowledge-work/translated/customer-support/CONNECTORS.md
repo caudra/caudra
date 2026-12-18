@@ -1,14 +1,14 @@
-# MCP servers
+# Connected tools
 
 ## How tool references work
 
-These skills name a kind of tool rather than a specific product. For example, the support platform might be Intercom, Zendesk, or any other support tool with an MCP server. See `knowledge-work/caudra/tools.md` to check what's connected or add a server.
+Match the support platform and workspace to the customer and ticket. A bug or feature request may live in Jira, GitHub, or GitLab, which `integrations.list()` in `code` shows without an MCP server. Read access to a ticket does not authorize replying to the customer.
 
-The skills are **tool-agnostic**. They describe workflows in terms of categories (support platform, CRM, chat, etc.) rather than specific products. Any MCP server in that category works.
+See `knowledge-work/caudra/tools.md` to check what is available and how to connect a tool.
 
-## MCP servers for customer support
+## Examples by category
 
-| Category | Example servers | Other options |
+| Category | Example tools | Other options |
 |----------|-----------------|---------------|
 | Chat | Slack | Microsoft Teams |
 | Email | Microsoft 365 | — |

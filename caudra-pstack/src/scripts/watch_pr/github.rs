@@ -22,7 +22,7 @@ pub const PR_CHECK_ROLLUP_QUERY: &str = "\nquery PrCheckRollup($owner: String!, 
 pub const PULL_REQUEST_FIELDS: &str = "mergeable,mergeStateStatus,reviewDecision,headRefOid,headRefName,baseRefName,state,mergedAt,isDraft";
 pub const CHECK_FIELDS: &str = "name,state,description,link,workflow,bucket";
 pub const CURRENT_PR_FIELDS: &str = "number,url";
-pub const OPEN_PR_FIELDS: &str = "number,headRefName,baseRefName";
+pub const OPEN_PR_FIELDS: &str = "number,headRefName,baseRefName,isCrossRepository";
 pub const CODE_REVIEW_GATE: &str = "Code Review Gate";
 const OPEN_PR_LIMIT: &str = "300";
 const FAST_PATH_CODES: [i32; 3] = [0, 1, 8];
@@ -666,6 +666,10 @@ impl GitHubReader for GhReader<'_> {
                 let path = format!("open PRs[{index}]");
                 let object = record(Some(item), &path)?;
                 Ok(OpenPullRequest {
+                    is_cross_repository: boolean(
+                        object.get("isCrossRepository"),
+                        &format!("{path}.isCrossRepository"),
+                    )?,
                     number: json_pr_number(object.get("number"), &format!("{path}.number"))?,
                     head_ref_name: string(
                         object.get("headRefName"),
@@ -854,6 +858,7 @@ pub fn resolve_context(
 pub fn order_stack(context: &PrContext, open: &[OpenPullRequest]) -> Vec<PrContext> {
     let by_head: HashMap<&str, &OpenPullRequest> = open
         .iter()
+        .filter(|pr| !pr.is_cross_repository)
         .map(|pr| (pr.head_ref_name.as_str(), pr))
         .collect();
     let mut children: HashMap<&str, Vec<&OpenPullRequest>> = HashMap::new();
@@ -895,6 +900,9 @@ fn visit_children<'p>(
     seen: &mut HashSet<PrNumber>,
     up: &mut Vec<&'p OpenPullRequest>,
 ) {
+    if parent.is_cross_repository {
+        return;
+    }
     for child in children
         .get(parent.head_ref_name.as_str())
         .into_iter()
@@ -1360,6 +1368,7 @@ mod tests {
     fn open_pr(number: PrNumber, head: &str, base: &str) -> OpenPullRequest {
         OpenPullRequest {
             number,
+            is_cross_repository: false,
             head_ref_name: head.to_owned(),
             base_ref_name: base.to_owned(),
         }
@@ -1380,6 +1389,20 @@ mod tests {
             ],
         );
         assert_eq!(numbers(&ordered), [41, 42, 43]);
+    }
+
+    #[test]
+    fn a_fork_head_cannot_parent_an_upstream_branch() {
+        let open = [
+            open_pr(41, "base-feature", "main"),
+            OpenPullRequest {
+                is_cross_repository: true,
+                ..open_pr(PR, "feature", "base-feature")
+            },
+            open_pr(43, "upstack", "feature"),
+        ];
+        assert_eq!(numbers(&order_stack(&context(PR), &open)), [41, 42]);
+        assert_eq!(numbers(&order_stack(&context(43), &open)), [43]);
     }
 
     #[test]

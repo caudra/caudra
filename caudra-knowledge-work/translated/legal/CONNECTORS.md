@@ -1,14 +1,14 @@
-# MCP Servers
+# Connected tools
 
 ## How tool references work
 
-These skills name tools by category. For example, cloud storage might mean Box, Egnyte, or any other storage provider with an MCP server.
+Contracts often arrive as Word or PDF files. `docs.read` in `code` shows a `.docx` file's tracked changes and comments, and `pdf.diff` compares two PDF versions. A matter tracker in Jira can come through `integrations` in `code` without an MCP server. Read access to a contract or matter does not authorize sending, signing, or filing anything.
 
-For setup and how to check which servers are connected, see `knowledge-work/caudra/tools.md`.
+See `knowledge-work/caudra/tools.md` to check what is available and how to connect a tool.
 
-## MCP servers for these skills
+## Examples by category
 
-| Category | Example products |
+| Category | Example tools |
 |----------|------------------|
 | Calendar | Google Calendar, Microsoft 365 |
 | Chat | Slack, Microsoft Teams |

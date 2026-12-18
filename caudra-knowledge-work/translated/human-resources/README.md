@@ -19,7 +19,7 @@ Explicit workflows you invoke with a slash command:
 | `/knowledge-work:human-resources-comp-analysis` | Analyze compensation data — benchmarking, band placement, equity refresh modeling |
 | `/knowledge-work:human-resources-people-report` | Generate headcount, attrition, diversity, or org health reports |
 
-All commands work with your input (provide context and details) or with data from MCP servers.
+All commands work with your input (provide context and details) or with data from connected tools.
 
 ## Skills
 
@@ -87,12 +87,12 @@ Every command and skill works without any integrations:
 | Onboarding checklists | Describe your process | HRIS, Knowledge base for templates |
 | Performance reviews | Manual input | HRIS for review history |
 | Policy lookup | Paste handbook content | Knowledge base |
-| Comp analysis | Attach a CSV or give its path, describe bands | Compensation data MCP |
+| Comp analysis | Attach a CSV or give its path, describe bands | Compensation data tool |
 | People reports | Attach a data file or give its path | HRIS for live data |
 
-## MCP Integrations
+## Connected tools
 
-> See [CONNECTORS.md](CONNECTORS.md) for tool categories and `knowledge-work/caudra/tools.md` to check which servers are connected.
+> See [CONNECTORS.md](CONNECTORS.md) for tool categories and `knowledge-work/caudra/tools.md` to check which tools are available.
 
 Connect your tools for a richer experience:
 
@@ -105,11 +105,11 @@ Connect your tools for a richer experience:
 | **Calendar** | Google Calendar, Microsoft 365 | Interview scheduling, onboarding calendar |
 | **Email** | Gmail, Microsoft 365 | Offer letters, candidate communications |
 
-See [CONNECTORS.md](CONNECTORS.md) for the full list of supported integrations.
+See [CONNECTORS.md](CONNECTORS.md) for the full list of tool categories.
 
 ## Settings
 
-To personalize these skills, attach a `settings.local.json` file or give the agent its path:
+To personalize these skills, ask the agent to save these details with the `memory` tool, such as in a `company-profile.md` note, or keep them in a `settings.local.json` file and give the agent its path:
 
 ```json
 {

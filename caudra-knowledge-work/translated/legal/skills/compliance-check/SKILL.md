@@ -6,7 +6,7 @@ argument-hint: "<action or initiative to check>"
 
 # /knowledge-work:legal-compliance-check -- Compliance Review
 
-> See [CONNECTORS.md](../../CONNECTORS.md) for tool categories and `knowledge-work/caudra/tools.md` to check and use connected servers.
+> See [CONNECTORS.md](../../CONNECTORS.md) for tool categories and `knowledge-work/caudra/tools.md` to check and use connected tools.
 
 Run a compliance check on a proposed action, product feature, marketing campaign, or business initiative.
 

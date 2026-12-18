@@ -2,7 +2,7 @@
 
 Everything to check on a crawl, and how to rank what comes back.
 
-This runs on any public website with no MCP server. Fetch the pages with `webfetch`, read the HTML, and record what is there.
+This runs on any public website with no MCP server. Fetch the pages with `webfetch` and `format: "html"`, read the HTML, and record what is there.
 
 ---
 

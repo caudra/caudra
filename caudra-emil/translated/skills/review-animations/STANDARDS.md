@@ -48,7 +48,7 @@ Find curves at [easing.dev](https://easing.dev/) or [easings.co](https://easings
 | Modals, drawers | 200–500ms |
 | Marketing / explanatory | Can be longer |
 
-**Default to UI animations under 300ms.** Longer UI motion needs a reason grounded in the interaction. A 180ms dropdown feels more responsive than a 400ms one. Faster spinners make load feel faster (same actual time). Instant tooltips after the first (skip delay + animation) make a toolbar feel faster.
+**Default to UI animations under 300ms.** Modals, drawers and sheets can take up to 500ms. Sonner toasts use 400ms with `ease`. Other exceptions need a reason grounded in the interaction. A 180ms dropdown feels more responsive than a 400ms one. Faster spinners make load feel faster (same actual time). Instant tooltips after the first (skip delay + animation) make a toolbar feel faster.
 
 ## Physicality
 
@@ -59,7 +59,7 @@ Find curves at [easing.dev](https://easing.dev/) or [easings.co](https://easings
   .popover { transform-origin: var(--transform-origin); } /* Base UI */
   ```
   **Modals are exempt** — they appear centered in the viewport, keep `transform-origin: center`.
-- **Button press feedback.** `transform: scale(0.97)` on `:active`, `transition: transform 160ms ease-out`. Subtle (0.95–0.98). Applies to any pressable element.
+- **Button press feedback.** `transform: scale(0.97)` on `:active`, `transition: transform 160ms var(--ease-out)`. Subtle (0.95–0.98). Applies to any pressable element.
 
 ## Springs
 
@@ -106,7 +106,7 @@ Legacy fallback: `useEffect(() => setMounted(true), [])` + `data-mounted` attrib
 Slow where the user is deciding, fast where the system responds.
 
 ```css
-.overlay { transition: clip-path 200ms ease-out; }            /* release: fast */
+.overlay { transition: clip-path 200ms var(--ease-out); }            /* release: fast */
 .button:active .overlay { transition: clip-path 2s linear; }  /* press: slow, deliberate */
 ```
 
@@ -118,7 +118,7 @@ Slow where the user is deciding, fast where the system responds.
   element.style.setProperty('--swipe-amount', `${d}px`); // bad: recalc on all children
   element.style.transform = `translateY(${d}px)`;        // good: only this element
   ```
-- **Check the installed Motion version.** `x`/`y`/`scale` shorthands may depend on main-thread work. A full transform string can allow compositing, but neither prop syntax proves GPU use or dropped frames:
+- **Check the installed Motion version.** Before `motion` 14.2, `x`/`y`/`scale` shorthands may depend on main-thread work. Later versions can combine them into a single transform on HTML elements. A full transform string can allow compositing, but neither prop syntax proves GPU use or dropped frames:
   ```jsx
   <motion.div animate={{ x: 100 }} />
   <motion.div animate={{ transform: "translateX(100px)" }} />
@@ -151,12 +151,12 @@ When a crossfade shows two overlapping states despite tuning easing/duration, ad
 
 ## Stagger
 
-Stagger group entrances; 30–80ms between items. Longer delays feel slow. Stagger is decorative — never block interaction while it plays.
+Stagger group entrances; 30–80ms between items. Longer delays feel slow. Stagger is decorative — never block interaction while it plays. For group entrances, follow `emil/choreograph` (one entrance per container, non-uniform delays).
 
 ```css
-.item { opacity: 0; transform: translateY(8px); animation: fadeIn 300ms ease-out forwards; }
+.item { opacity: 0; transform: translateY(8px); animation: fadeIn 300ms var(--ease-out) forwards; }
 .item:nth-child(2) { animation-delay: 50ms; }
-.item:nth-child(3) { animation-delay: 100ms; }
+.item:nth-child(3) { animation-delay: 90ms; }
 @keyframes fadeIn { to { opacity: 1; transform: translateY(0); } }
 ```
 
@@ -166,6 +166,7 @@ Stagger group entrances; 30–80ms between items. Longer delays feel slow. Stagg
 @media (prefers-reduced-motion: reduce) {
   .element { animation: fade 0.2s ease; } /* keep opacity/color, drop transform-based motion */
 }
+@keyframes fade { from { opacity: 0; } }
 @media (hover: hover) and (pointer: fine) {
   .element:hover { transform: scale(1.05); } /* gate hover motion — touch fires false hovers on tap */
 }
@@ -179,6 +180,8 @@ const closedX = reduce ? 0 : '-100%';
 Reduced motion means fewer and gentler animations, not zero — keep transitions that aid comprehension, remove movement/position changes.
 
 ## Debugging (recommend in reviews when feel is uncertain)
+
+Load `emil/caudra/visual-check.md` with `skill` and give the user these motion checks. Keep review read-only and report unverified checks.
 
 - **Slow motion**: bump duration 2–5× or use DevTools animation inspector. Check colors crossfade cleanly, easing doesn't stop abruptly, `transform-origin` is right, coordinated properties stay in sync.
 - **Frame-by-frame**: Chrome DevTools Animations panel reveals timing drift between coordinated properties.

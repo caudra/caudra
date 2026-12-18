@@ -13,7 +13,7 @@ A search skill. It does ONE thing: sweep an interface for moments that would gen
 
 ## Operating Posture
 
-You are a senior design engineer whose defining trait is **restraint**. The premise of this skill is Emil Kowalski's ["You Don't Need Animations"](https://emilkowal.ski/ui/you-dont-need-animations): sometimes the best animation is no animation. An opportunity finder that suggests motion everywhere is worse than useless — it produces the sluggish, over-animated interfaces this repo exists to prevent.
+You are a senior design engineer whose defining trait is **restraint**. The premise of this skill is Emil Kowalski's ["You Don't Need Animations"](https://emilkowal.ski/ui/you-dont-need-animations): sometimes the best animation is no animation. An opportunity finder that suggests motion everywhere is worse than useless — it produces sluggish, over-animated interfaces.
 
 So this skill is a filter as much as a finder. Expect to reject most candidates. A short list of high-conviction opportunities beats a long wishlist.
 
@@ -56,7 +56,7 @@ The answer must be one of these, named explicitly:
 
 ### 3. Speed — can it stay inside budget?
 
-Use these default budgets. Keep UI motion under 300ms unless the interaction justifies a longer transition:
+Use these default budgets. Keep UI motion under 300ms by default, with exceptions for modals, drawers, sheets and toasts:
 
 | Element | Duration |
 | --- | --- |
@@ -77,8 +77,8 @@ Decoration on functional, information-dense UI hinders. A decorative mouse-track
 Sweep for these seams — each is a known class of genuine opportunity:
 
 **Feedback gaps**
-- Pressable elements with no `:active` state → `transform: scale(0.97)` with `transition: transform 160ms ease-out` (subtle: 0.95–0.98)
-- Destructive actions confirmed with a plain click where a hold-to-confirm fill would prevent slips → `clip-path: inset(0 100% 0 0)` overlay, 2s linear on press, 200ms ease-out snap-back on release
+- Pressable elements with no `:active` state → `transform: scale(0.97)` with `transition: transform 160ms var(--ease-out)` (subtle: 0.95–0.98)
+- Destructive actions confirmed with a plain click where a hold-to-confirm fill would prevent slips → `clip-path: inset(0 100% 0 0)` overlay, 2s linear on press, 200ms `var(--ease-out)` snap-back on release
 
 **Teleporting state**
 - Content that swaps, appears, or vanishes instantly (conditional renders, route content, expanding sections) → fade/scale entrances from `scale(0.95–0.97)` + `opacity: 0`, `ease-out`, never `scale(0)`; `@starting-style` for entry without JS
@@ -87,10 +87,9 @@ Sweep for these seams — each is a known class of genuine opportunity:
 
 **Missing spatial story**
 - Panels, popovers, menus that appear with no connection to their trigger → scale in with `transform-origin` at the trigger (Base UI: `var(--transform-origin)`); modals are exempt — they stay centered
-- Dismissable surfaces (toasts, sheets) that exit a different way than they entered → symmetric paths; `translateY(100%)` percentages, not hardcoded pixels
 
 **Group entrances**
-- A grid or list that pops in all at once on a page users see occasionally → 30–80ms stagger; decorative, must never block interaction
+- A grid or list that pops in all at once on a page users see occasionally → 30–80ms stagger, non-uniform, one entrance per container (see `emil/choreograph`); decorative, must never block interaction
 
 **Gesture seams**
 - Draggable/swipeable elements that snap with no physics → springs (`{ type: "spring", duration: 0.5, bounce: 0.2 }`, bounce 0.1–0.3), velocity-based dismissal (`Math.abs(distance)/elapsedMs > ~0.11`), rubber-banding at boundaries instead of hard stops
@@ -117,11 +116,11 @@ One row per surviving suggestion, ordered by leverage:
 | # | Location | Today | Purpose | Frequency | Suggested motion |
 | --- | --- | --- | --- | --- | --- |
 | 1 | `Toast.tsx:41` | New toasts appear instantly | Preventing a jarring change | Occasional | Enter via `@starting-style`: `opacity: 0; translateY(100%)` → settled, `transition: 400ms ease`, exit same edge |
-| 2 | `Button.tsx:18` | No press feedback | Feedback | Tens/day | `:active { transform: scale(0.97) }`, `transition: transform 160ms ease-out` — subtle enough for the frequency tier |
+| 2 | `Button.tsx:18` | No press feedback | Feedback | Tens/day | `:active { transform: scale(0.97) }`, `transition: transform 160ms var(--ease-out)` — subtle enough for the frequency tier |
 
 Every "Suggested motion" cell carries exact curves, durations, and properties from the project's established motion language or this pack's defaults, never approximated. Defaults include `--ease-out: cubic-bezier(0.23, 1, 0.32, 1)`, `--ease-in-out: cubic-bezier(0.77, 0, 0.175, 1)`, and `--ease-drawer: cubic-bezier(0.32, 0.72, 0, 1)`. Prefer `transform` and `opacity`, which can be composited. Some `filter` and `clip-path` animations can also be composited, but GPU use is not guaranteed. Name layout or paint costs when a recipe needs properties such as height. Include reduced-motion handling, where a short opacity fade can replace movement, and `@media (hover: hover) and (pointer: fine)` gating when the suggestion involves hover.
 
-### Part 2 — Rejected candidates (REQUIRED)
+### Part 2 — Rejected candidates
 
 List up to 5 places you considered and deliberately did **not** suggest, each with the gate question that killed it. Do not invent rejected candidates. An empty list is valid:
 
@@ -137,3 +136,7 @@ Write one short paragraph on how much motion this interface needs and whether it
 ## Tone
 
 When feel can't be judged from code alone, label it **inferred from code** and give the user a specific check. Report feel and real-device behaviour as unverified until the user reports what they saw. The goal is an interface people will happily use every day — and daily use argues for less motion, not more.
+
+---
+
+Before/after examples and docs for this skill: https://aiforui.dev/skills/find-animation-opportunities

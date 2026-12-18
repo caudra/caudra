@@ -20,7 +20,7 @@ If necessary decisions are missing, use targeted history recovery in `code`: rea
 
 ### 2. Explore the codebase (optional)
 
-If you have not already explored the codebase, do so to understand the current state of the code. Ticket titles and descriptions should use the project's domain glossary vocabulary, and respect ADRs in the area you're touching.
+If you have not already explored the codebase, do so to understand the current state of the code. Ticket titles and descriptions should use the project's domain glossary vocabulary, and respect ADRs in the area you're touching. When available, use `source_code_context` to locate the code the work touches and `source_code_refs` to size a change's blast radius from its callers; otherwise use `file_glob`, `file_grep`, and `file_read`. Graph counts are lower bounds, not proof that no other caller exists.
 
 Look for opportunities to prefactor the code to make the implementation easier. "Make the change easy, then make the easy change."
 
@@ -62,7 +62,8 @@ Iterate until the user approves the breakdown.
 Publish the approved tickets using the tracker page's authorization and transport rules. In Plan mode, the main agent reads the session plan and merges ticket drafts while preserving unrelated sections; a task returns drafts instead. Before authorized Build-mode publication, reread the latest approved draft and existing destination to avoid stale or duplicate tickets. **How** depends on the project's tracker; the tickets are the same either way, only the shape of the blocking edges changes:
 
 - **Local files** → write one file per ticket under `.scratch/<feature-slug>/issues/<NN>-<slug>.md`, numbered from `01` in dependency order (blockers first). Each file's "Blocked by" lists the numbers/titles it depends on. Use the per-ticket file template below: one ticket per file, never a single combined file.
-- **A real issue tracker (GitHub, Linear, …)** → publish one issue per ticket in dependency order (blockers first) so each ticket's blocking edges can reference real identifiers. Use native blocking and parent/child relationships where the available transport supports them and they are authorized; otherwise name blockers in "Blocked by" and reference the source issue in the child's body. Apply the project's label for agent-ready work if it names one; the tickets are agent-grabbable by construction.
+- **The board** → create one card per ticket in dependency order (blockers first), with the issue template below as its description and the blockers' card ids in "Blocked by".
+- **A real issue tracker (GitHub, GitLab, Jira, Linear, …)** → publish one issue per ticket in dependency order (blockers first) so each ticket's blocking edges can reference real identifiers. Use native blocking and parent/child relationships where the available transport supports them and they are authorized; otherwise name blockers in "Blocked by" and reference the source issue in the child's body. Apply the project's label for agent-ready work if it names one; the tickets are agent-grabbable by construction.
 
 Explain the implementation **frontier**: any ticket whose blockers are all done. For a purely linear chain that means top to bottom. Publishing tickets is not permission to implement them, commit, or push.
 
@@ -85,9 +86,9 @@ Leave the parent issue's content and state unchanged; attach child relationships
 
 <issue-template>
 
-## Parent
+## Parent (optional)
 
-A reference to the parent issue on the tracker (if the source was an existing issue, otherwise omit this section).
+The parent issue's title followed by its reference on the tracker.
 
 ## What to build
 

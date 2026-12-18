@@ -9,7 +9,7 @@ pstack (cursor/plugins) is written for Cursor. The crate is `caudra-pstack`, syn
 | Cursor | Caudra |
 | --- | --- |
 | `Task`, a Task subagent | the `task` tool, a task |
-| `AskQuestion` | the `question` tool. A headless run has none, so the step says to ask in plain text then. |
+| `AskQuestion` | the `question` tool. Ask in plain text only if no answer channel is available. |
 | a todolist | `todo_write` |
 | `Shell`, `Read`, `Grep`, `Glob` | `shell`, `file_read`, `file_grep`, `file_glob` |
 | Run another pstack skill: `/name`, "invoke `/name`", "the **name** skill" | Load `pstack/<name>` with the `skill` tool and follow it. When the text tells the user to type it, write `/pstack:<name>`. Keep "the **name** skill" as a name. |
@@ -42,9 +42,9 @@ Never name a model on a page. Caudra appends a **Model roles** table to every pa
 
 | Upstream role, default, or model slug | Kind |
 | --- | --- |
-| feature, refactoring, bug-fix, perf-issue, hillclimb; how explorer; why investigators; reflect tooling; any code-writing delegate | the Code row |
+| feature, refactoring, bug-fix, perf-issue, hillclimb, other code-writing delegates | the Code row |
 | hardest tasks | the Hardest row |
-| judgment and prose; how explainer; why synthesizer; reflect judgment, divergent, synthesizer | the Judgment row |
+| judgment and prose | the Judgment row |
 | swarm workers | the Verify row |
 | arena runners, architect runners, interrogate reviewers | the Panel rows, one task per seat; the seat count sets the panel size |
 | arena cross-judge pool | the Cross-judge pool row, picking a model on a provider other than the parent's when possible |
@@ -59,7 +59,9 @@ Never name a model on a page. Caudra appends a **Model roles** table to every pa
 
 ## Scripts
 
-pstack's scripts are built into Caudra as `pstack` calls in the `code` tool. Each takes the upstream command line's arguments as strings and returns `{ code, stdout, stderr }`; a nonzero `code` is the script's verdict, not an exception. `log`, the `orch` commands that change the store, and `statechart`'s `from-spec` and `from-chart` write files, so plan mode refuses them; `orch`'s help and read-only commands, and `statechart`'s `compare` and help, run there. Commands a script runs get the shell tool's environment, so `gh` needs its token or keyring variables forwarded with `/env` or `[agent.shell_env] pass`. In a remote session the calls raise, and the step runs with `shell` instead.
+The 0.15.51 playbooks no longer run check-plan or use the orch store. Keep `pstack.check_plan` and `pstack.orch` for existing plans and stores only. Large work routes to `figure-it-out`. Caudra uses its own TLA+ implementation of statechart. Track changes in the TypeScript sources, but document only the commands Caudra actually supports. The Bun dependency bootstrap does not apply to Rust ports.
+
+pstack's scripts are built into Caudra as `pstack` calls in the `code` tool. Each takes the upstream command line's arguments as strings and returns `{ code, stdout, stderr }`; a nonzero `code` is the script's verdict, not an exception. `log`, the `orch` commands that change the store, and `statechart`'s `from-spec` and `from-chart` write files, so plan mode refuses them; `orch`'s help and read-only commands, and `statechart`'s `compare` and help, run there. Commands a script runs get the shell tool's environment, so `gh` needs its token or keyring variables forwarded with `/env` or `[agent.shell_env] pass`. Check `help()` on the active host. A refusal is final, even if another tool could run the command.
 
 | Upstream | Caudra |
 | --- | --- |
@@ -68,7 +70,7 @@ pstack's scripts are built into Caudra as `pstack` calls in the `code` tool. Eac
 | `scripts/worktree-audit.sh [-b <ref>] [repo]` | `await pstack.worktree_audit("-b", "origin/main")`. `LAST_CHAT` is the last Caudra session that worked in the worktree. |
 | `scripts/watch-pr/watch-pr <args>` | `await pstack.watch_pr("--pr", "123", "--status-only")`, same flags. A polling run streams its lines to the call's row and ends at the run's `timeoutSec`, at most 3600: raise `timeoutSec` for drive mode, or for a long wait arm a prompt hook on a `schedule` event that asks the session to check again, or install the `watch_pr` app, which messages the session only when the PR changes. |
 | `orch <command> <args>` | `await pstack.orch("--store", store, "unit", "add", ...)`. Every call passes `--store`, `init` included. |
-| `node .../statechart.mjs <command> <args>` | `await pstack.statechart("from-spec", "Pay.tla", ...)`, same commands and flags, plus `compare` for `compare-charts.mjs`. It checks with tla-checker, so TLC, Java, and `TLA2TOOLS` go. The mapping stays upstream's `SPEC.map.mjs`, run in a sandbox that refuses `import`; `--png` is gone, and a chart is shown in a ```` ```mermaid ```` block. `from-spec` and `from-chart` write, so plan mode refuses them. |
+| statechart pipeline | Check `await pstack.statechart("--help")`. Use `await pstack.statechart("Pay.tla")` for a chart and report. Keep `from-spec` for existing `SPEC.map.mjs` mappings. `from-chart` writes a spec and `compare` checks two charts. Only help and comparison run in Plan mode. Do not copy upstream runtime flags or teach Lean or Pele as built-ins. |
 | installing bun, node, Java, TLC, or a script's dependencies | drop the step |
 
 ## Paths and state
@@ -94,19 +96,25 @@ Map first. Remove a step only when Caudra has nothing like it, and then remove i
 | --- | --- |
 | `/loop until X`, the loop skill | `/goal X`, which the user sets (autopilot answers for them). Within a turn, keep working until X holds. |
 | Cursor Automations, routine wakes, `update_state`, `api2.cursor.sh/automations` webhooks | A wake of an open session is a hook: the agent loads `caudra-hooks` with the `skill` tool and arms it with `hooks.arm` in `code`, a `{ prompt }` action with a `schedule` event for a tick and a source handler for a reaction such as `message_received`. Arming asks the user unless their permission rules allow it, and `hooks.disarm("<name>")` ends it. A run with no session open, or a webhook, is an app (the `caudra-app-dev` skill), whose trigger commissions a session under `caudra serve`. Point at the `caudra-docs/hooks` and `caudra-docs/apps` pages, loaded with the `skill` tool, rather than repeating them. |
-| `SendToUser` secret requests | the user sets the variable in their environment or the global `.env` |
+| `SendToUser` secret requests | `request_secret` for a shell credential. A session secret is not an app binding. |
 | a frontier watcher or heartbeat armed through the loop skill | a prompt hook with a `schedule` event that wakes the session; without hooks, drain when a report arrives |
 | agents in other chats reporting to an orchestrator | agent messaging (`messaging.send` and `messaging.sessions()` in the `code` tool) when the user has it on; otherwise every worker is a `task` of this session |
 | Cursor cloud agents | worktree tasks, as in Subagent fields |
-| a Cursor restart | a Caudra restart; running tasks end with it, so resume their work from their reports and branches |
-| a built-in PR tool | the forge command the step gives, such as `gh pr create` |
+| a Cursor restart | after reconnecting, check session ownership and task results before resuming. Do not restart pending work. |
+| a built-in PR tool | `integrations.request` for a supported route on the selected forge. Keep `gh` where a script invokes it. |
 | Bugbot | unchanged: it is a GitHub app, and its comments are ordinary review threads |
 
 Cursor's product name: where the text means the agent host, write Caudra. Where it credits where pstack comes from (its README, the license), keep it.
 
 ## Plan mode
 
-Caudra opens sessions in Plan mode, where only the session plan changes. A step that writes a plan says: in Plan mode, write it with the `plan` tool (Caudra's session plan; Ctrl+O opens it, and autopilot can review it) and check it with `await pstack.check_plan("--plan")`; in Build mode, write the file under `.caudra/pstack/docs/` for hand-off to another session and check it by path. A playbook that builds, edits, or commits needs Build mode: the user switches with Tab, and a task's mode is capped by its caller's, so `mode: "build"` cannot lift a task out of Plan mode.
+Check the current mode. In Plan mode, only the main agent can change the session plan, with `plan`. A delegated task returns its draft. Use the playbook's checklist to review it. File writes, builds and commits require Build mode and authorization. A task cannot exceed its caller's mode.
+
+## Verification
+
+Carry explicit formats through delegation. In design and teaching skills choose Mermaid for Markdown flows or `drawing` for an editable Excalidraw map or storyboard. Load `slide-decks` for a talk and `typst` for polished reports and RFCs. Retain the checked model and its evidence alongside any presentation.
+
+Keep project tests for repeatability. Route live web checks to `pstack/control-ui` with `browser` in `code`. A shared terminal in `pstack/control-cli` requires `caudra-computers` and the right guest. Use explicit evidence, distinguish measurements from impressions and respect handoff. Verify that every page that delegates uses the current model roles and task fields.
 
 ## Benny
 

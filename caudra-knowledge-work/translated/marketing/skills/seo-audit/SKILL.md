@@ -6,7 +6,7 @@ argument-hint: "<url or topic> [audit type]"
 
 # /knowledge-work:marketing-seo-audit
 
-> For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which servers are connected as `knowledge-work/caudra/tools.md` describes.
+> For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which tools are available as `knowledge-work/caudra/tools.md` describes.
 
 Audit a website's SEO health, research keyword opportunities, identify content gaps, and benchmark against competitors. Produces a prioritized action plan a marketer can execute immediately.
 
@@ -39,16 +39,16 @@ Gather the following from the user. If not provided, ask before proceeding:
 
 Research keywords related to the user's domain, topic, or target keywords.
 
-**If an SEO MCP server is connected:**
+**If an SEO tool is connected:**
 - Pull keyword data, search volume, keyword difficulty scores, and ranking positions automatically
 - Identify keywords the site currently ranks for and where it's gaining or losing ground
 
-**If a product analytics MCP server is connected:**
+**If a product analytics tool is connected:**
 - Cross-reference keyword targets with actual organic traffic data to validate which keywords are driving visits and conversions
 
-**If no SEO MCP server is connected:**
+**If no SEO tool is connected:**
 - Use `websearch` and `webfetch` to research the keyword landscape
-- Note: "For more precise volume and difficulty data, add the MCP server of an SEO tool like Ahrefs or Semrush (`knowledge-work/caudra/tools.md`). The audit will auto-populate with ranking data."
+- Label estimates. For measured volume, difficulty or rank, ask for a dated export or a connection to a tool such as Ahrefs or Semrush.
 
 For each keyword opportunity, assess:
 - **Primary keywords** — high-intent terms directly tied to the user's product or service
@@ -109,6 +109,8 @@ For each competitor, compare:
 - **Technical advantages** — site speed differences, mobile experience, structured data usage
 
 ## Output
+
+Load `typst` for a printable audit report. For a workbook of findings, use `sheet` in `code`. See `knowledge-work/caudra/output.md`.
 
 ### Executive Summary
 

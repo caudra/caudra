@@ -6,7 +6,7 @@ argument-hint: "<context or copy to review>"
 
 # /knowledge-work:design-ux-copy
 
-> For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which servers are connected as `knowledge-work/caudra/tools.md` describes.
+> For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which tools are available as `knowledge-work/caudra/tools.md` describes.
 
 Write or review UX copy for any interface context.
 
@@ -90,13 +90,13 @@ Adapt tone to context:
 [Anything translators should know — idioms to avoid, character expansion, cultural context]
 ```
 
-## If MCP Servers Are Connected
+## Using connected tools
 
-If a **knowledge base** server is connected:
+If a **knowledge base** is connected:
 - Pull your brand voice guidelines and content style guide
 - Check for existing copy patterns and terminology standards
 
-If a **design tool** server is connected:
+If a **design tool** is connected:
 - View the screen context in Figma to understand the full user flow
 - Check character limits and layout constraints from the design
 

@@ -6,7 +6,7 @@ argument-hint: "<Figma URL or design description>"
 
 # /knowledge-work:design-design-handoff
 
-> For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which servers are connected as `knowledge-work/caudra/tools.md` describes.
+> For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which tools are available as `knowledge-work/caudra/tools.md` describes.
 
 Generate comprehensive developer handoff documentation from a design.
 
@@ -18,7 +18,7 @@ Generate comprehensive developer handoff documentation from a design.
 
 Generate handoff specs for the design the user sent with the command.
 
-If a Figma URL is provided, pull the design through Figma's MCP server. Otherwise, work from the provided description or screenshot.
+For a Figma URL, use the connected design tool. Otherwise work from the provided description or screenshot and label estimated measurements. Use Mermaid for simple flows in Markdown or `drawing` in `code` for editable flow diagrams and storyboards (`knowledge-work/caudra/output.md`).
 
 ## What to Include
 
@@ -114,15 +114,15 @@ If a Figma URL is provided, pull the design through Figma's MCP server. Otherwis
 - [Keyboard interactions]
 ```
 
-## If MCP Servers Are Connected
+## Using connected tools
 
-If a **design tool** server is connected:
+If a **design tool** is connected:
 - Pull exact measurements, tokens, and component specs from Figma
 - Export assets and generate a complete spec sheet
 
-If a **project tracker** server is connected:
+If a **project tracker** is connected:
 - Link the handoff to the implementation ticket
-- Create sub-tasks for each section of the spec
+- With authorization, create sub-tasks for each section of the spec under the confirmed ticket
 
 ## Tips
 

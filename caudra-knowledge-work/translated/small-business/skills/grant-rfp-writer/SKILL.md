@@ -44,7 +44,7 @@ Before searching or drafting anything, build the profile that every later step r
 
 What it holds: legal entity type and status, registrations (SAM.gov, UEI, CAGE, state charity registration), NAICS or NTEE codes, certifications (8(a), HUBZone, WOSB, SDVOSB, minority-owned), service area, program areas, budget size, audit status, insurance and bonding capacity, and past performance.
 
-**Past performance is the asset.** Past submissions, awarded and lost, are the single most valuable input to every future draft — the language, the outcome data, the staff bios, the boilerplate. Gather them from Drive, M365, or files the owner attaches or names by path, and index them properly. Check connected servers per `knowledge-work/caudra/tools.md`. In Plan mode, record intended writes in the session plan and wait for Build mode.
+**Past performance is the asset.** Past submissions, awarded and lost, are the single most valuable input to every future draft — the language, the outcome data, the staff bios, the boilerplate. Gather them from Drive, M365, or files the owner attaches or names by path, and index them properly. Check which tools are available as `knowledge-work/caudra/tools.md` describes. In Plan mode, record intended writes in the session plan and wait for Build mode.
 
 **Confirm whose Drive it is before the first read** (`../../shared/tenant-scope.md`). A document store attached to the session is not the organization's by default: match the account to the business name or domain in the `business-context.md` project memory note, or have the owner name the folder, and search by the organization's name — never browse recent files. No match, or no business context yet, means stop and ask; an attached file or a file path is always a complete input.
 
@@ -122,8 +122,7 @@ never a wall of markdown. Components: the filter funnel as one compact line
 row with a decision pill — go (good), watching (warn), no-bid (neutral) —
 award amount and deadline in tabular-nums; the recommended-go gets its own
 panel with the gaps-before-drafting checklist; the pipeline record is the
-closing table. Drafted application narratives (Step 5) stay documents —
-DOCX per `knowledge-work/caudra/output.md`, because they get submitted, not read on screen.
+closing table. Keep the application narrative from Step 5 in the funder's required format. Otherwise use the owner's requested format or default to DOCX. For a print-ready proposal, load `typst` and follow `knowledge-work/caudra/output.md`.
 
 **Honor the owner's stored format preference** per the rule in the shared
 style guide: `docx` or `md` means deliver the screen in that format and skip

@@ -6,7 +6,7 @@ argument-hint: "<competitor or feature area>"
 
 # Competitive Brief
 
-> For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which servers are connected as `knowledge-work/caudra/tools.md` describes.
+> For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which tools are available as `knowledge-work/caudra/tools.md` describes.
 
 Create a competitive analysis brief for one or more competitors or a feature area.
 
@@ -36,12 +36,12 @@ Ask the user:
 - Job postings (signal of strategic direction)
 - Social media and community discussions
 
-If a **knowledge base** MCP server is connected:
+If a **knowledge base** is connected:
 - Search for existing competitive analysis documents
 - Find win/loss reports or sales battle cards
 - Pull prior competitive research
 
-If a **chat** MCP server is connected:
+If a **chat tool** is connected:
 - Search for competitive mentions in sales or product channels
 - Find recent deal feedback involving competitors
 
@@ -288,6 +288,8 @@ For each significant trend:
 The right response depends on: your competitive position, your customer base, your resources, and how fast the trend is moving.
 
 ## Output Format
+
+Use `drawing` in `code` for an editable positioning map. Load `slide-decks` for a competitive presentation or `typst` for a printable brief (`knowledge-work/caudra/output.md`).
 
 Use tables for feature comparisons. Use clear headers for each section. Keep the strategic implications section concise and actionable — this is where the value is for the reader.
 

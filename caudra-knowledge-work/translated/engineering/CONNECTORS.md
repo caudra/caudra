@@ -1,12 +1,12 @@
-# MCP Servers
+# Connected tools
 
 ## How tool references work
 
-These skills name tools by category. For example, source control might mean GitHub, GitLab, or any other VCS with an MCP server.
+For a pull request, match the host and repository to a saved connection from `integrations.list()` in `code`. Use `integrations.request` for the forge API and `integrations.issue` for a linked issue. For local changes, inspect the checkout. The `board` module reads the personal board for this repository, not the team tracker.
 
-For setup and how to check which servers are connected, see `knowledge-work/caudra/tools.md`.
+See `knowledge-work/caudra/tools.md` to check what is available and how to connect a tool.
 
-## MCP servers for these skills
+## Examples by category
 
 | Category | Example products |
 |----------|------------------|

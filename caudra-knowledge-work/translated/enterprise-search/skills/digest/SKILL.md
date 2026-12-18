@@ -6,7 +6,7 @@ argument-hint: "[--daily | --weekly | --since <date>]"
 
 # Digest Command
 
-> For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which servers are connected as `knowledge-work/caudra/tools.md` describes.
+> For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which tools are available as `knowledge-work/caudra/tools.md` describes.
 
 Scan recent activity across all connected sources and generate a structured digest highlighting what matters.
 
@@ -26,7 +26,7 @@ The user may also specify a custom range:
 
 ### 2. Check Available Sources
 
-Identify which MCP servers are connected (same approach as `knowledge-work/enterprise-search/search`):
+Check sources as in `knowledge-work/enterprise-search/source-management`. Limit the digest to the selected accounts, projects and time window. For a scheduled digest, use only the sources and recipients the user approved. Keep private messages out of team summaries.
 
 - **Chat** — channels, DMs, mentions
 - **Email** — inbox, sent, threads
@@ -35,13 +35,7 @@ Identify which MCP servers are connected (same approach as `knowledge-work/enter
 - **CRM** — opportunity updates, account activity
 - **Knowledge base** — recently updated wiki pages
 
-If no sources are connected, guide the user:
-```
-To generate a digest, you'll need at least one source connected.
-Add a chat, email, cloud storage, or other server to your MCP config
-(~/.config/caudra/mcp.toml, or the project's .caudra/mcp.toml).
-/mcp shows each server's state.
-```
+If a source is unavailable, state the gap. A dated export can supply activity for the period. If nothing covers it, report missing coverage rather than no activity.
 
 ### 3. Gather Activity from Each Source
 

@@ -74,7 +74,7 @@ producing the summary. If a section heading mentions "Schedule," "Exhibit," or
 "Appendix," flag it explicitly and ensure it was read.
 ```
 
-Always read the full document. Extract the text of long PDFs per `knowledge-work/caudra/tools.md` and read it in chunks, checking that the final exhibit is included.
+Always read the full document. Read long PDFs in chunks with the `pages` option of `pdf.text` in the `code` tool, checking that the final exhibit is included.
 
 ---
 

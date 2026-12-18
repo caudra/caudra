@@ -6,7 +6,7 @@ argument-hint: "[service or release name]"
 
 # /knowledge-work:engineering-deploy-checklist
 
-> See [CONNECTORS.md](../../CONNECTORS.md) for tool categories and `knowledge-work/caudra/tools.md` to check and use connected servers.
+> See [CONNECTORS.md](../../CONNECTORS.md) for tool categories and `knowledge-work/caudra/tools.md` to check and use connected tools.
 
 Generate a pre-deployment checklist to verify readiness before shipping.
 
@@ -57,19 +57,19 @@ Tell me about your deploy and I'll customize the checklist:
 - "This includes a database migration" → adds migration-specific checks
 - "This is a breaking API change" → adds consumer notification steps
 
-## If MCP Servers Are Connected
+## Using connected tools
 
 In Plan mode, the main agent records intended changes in the session plan and waits for Build mode before writing. A delegated task returns its draft instead.
 
-If the **source control** MCP server is connected:
-- Pull the release diff and list of changes
+If **source control** is connected:
+- Pull the release diff and list of changes for the target repository and release refs. Match the forge connection in `integrations.list()` to that repository.
 - Verify all PRs are approved and merged
 
-If the **CI/CD** MCP server is connected:
+If **CI/CD** is connected:
 - Check build and test status automatically
-- Verify pipeline is green before deploy
+- Verify the pipeline passed for the exact revision being deployed. Report missing checks as unknown.
 
-If the **monitoring** MCP server is connected:
+If **monitoring** is connected:
 - Pre-fill rollback trigger thresholds from current baselines
 - Set up post-deploy metric watch
 

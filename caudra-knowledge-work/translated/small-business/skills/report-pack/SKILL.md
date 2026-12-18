@@ -43,6 +43,8 @@ Never send two separate deliverables. A pack and a pulse arriving apart is two t
 
 Publish that briefing as one HTML page per `knowledge-work/caudra/output.md` using the house style (`../../shared/artifact-style.md`) — additive to the chat summary and workbook, never a replacement. The pack's headline metrics are stat tiles with their comparisons as context lines; the grouped report rows are a table with tabular-nums; the pulse context sits in its own panel below, its watch-list items carrying status pills (warn or critical); down sources named in one quiet footer line.
 
+If the owner also wants a printable briefing, load `typst`. For a presentation, load `slide-decks`.
+
 ## Step 4 — Set the cadence, once
 
 **Offer the schedule one time, after a run the owner found useful.** Not before — a cadence offered on a pack nobody has seen yet is a subscription pitch.

@@ -28,6 +28,8 @@ Use a repeatable local harness to exercise an interactive CLI instead of poking 
 
 ## Harness Options
 
+When the CLI is in a Caudra computer and the user wants to follow along, load `caudra-computers` first. In `code`, use `computer.list` to check the machine, then `computer.open` for a shared terminal. Use `computer.screen`, `computer.send`, and `computer.resize` with its terminal ID. Read `help("computer.send")` for key encoding. Stop on takeover or denial, and close only a terminal you created for this check. Host files and shell grants do not carry into the computer.
+
 - Repo-native harness: prefer checked-in scripts because they know the app's startup, env, and prompts.
 - `tmux`: managed sessions, `capture-pane`, `send-keys`, attach/detach.
 - PTY probe: use a short Python, Node, or Expect script when tmux is unavailable.

@@ -5,7 +5,7 @@ description: Initialize the productivity system and offer the dashboard. Use whe
 
 # Start Command
 
-> For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which servers are connected as `knowledge-work/caudra/tools.md` describes.
+> For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which tools are available as `knowledge-work/caudra/tools.md` describes.
 
 Initialize the task and memory systems, then offer the task dashboard.
 
@@ -90,7 +90,7 @@ Or we can stick with what we have and add context later.
 
 **If they choose comprehensive scan:**
 
-Gather data from available MCP sources:
+Gather data only from the accounts and sources the user agreed to scan:
 - **Chat:** Recent messages, channels, DMs
 - **Email:** Sent messages, recipients
 - **Documents:** Recent docs, collaborators
@@ -103,7 +103,7 @@ Build a braindump of people, projects, and terms found. Present findings grouped
 
 ### 7. Write Memory Notes
 
-Load `knowledge-work/productivity/memory-management` with the `skill` tool. Save confirmed facts with `memory` (`write`), using project scope unless the user wants the notes in every project.
+Load `knowledge-work/productivity/memory-management` with the `skill` tool. Save confirmed facts with `memory` (`write`) in `local` by default. Use a named shared collection only if the user approves that audience.
 
 **Working memory** (spread these sections across a few short notes, ~50-80 lines total):
 ```markdown

@@ -34,7 +34,7 @@ For a call between options, give every option the work weighed, each with what i
 
 ## Visuals
 
-A visual is a picture: a screenshot, a video, a Mermaid flowchart, a chart or diagram you render to a local image file and embed as a Markdown image, or a generated image. A Markdown table is not a visual, even with before and after columns.
+A visual is an existing screenshot or video, a Mermaid flowchart, or a chart or illustration. For inline visuals, read `help("render")` in `code` and use `render.chart` or `render.svg` when available and permitted. Otherwise use Mermaid or an existing image. A Markdown table is not a visual, even with before and after columns.
 
 When something is easier to grasp as a picture than as sentences, draw it: how a design or system works, a PR stack or dependency chain with each PR's state, a before and after of a fix, or options side by side. Never draw a status list, a list of action items, or boxes with nothing connecting them. Never give a fact twice, in text or across visuals.
 

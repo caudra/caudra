@@ -6,7 +6,7 @@ argument-hint: "<report type — headcount, attrition, diversity, org health>"
 
 # /knowledge-work:human-resources-people-report
 
-> See [CONNECTORS.md](../../CONNECTORS.md) for tool categories and `knowledge-work/caudra/tools.md` to check and use connected servers.
+> See [CONNECTORS.md](../../CONNECTORS.md) for tool categories and `knowledge-work/caudra/tools.md` to check and use connected tools.
 
 Generate people analytics reports from your HR data. Analyze workforce data to surface trends, risks, and opportunities.
 
@@ -89,13 +89,15 @@ Attach a CSV, give its path, or describe your data. Helpful fields:
 [How the numbers were calculated, any caveats]
 ```
 
-## If MCP Servers Are Connected
+Draw trends with `render.chart` and sortable breakdowns with `render.table` in `code`. Load `typst` for a printable report or `slide-decks` for a presentation (`knowledge-work/caudra/output.md`). Show aggregates, not individual employees' records.
+
+## Using connected tools
 
 In Plan mode, the main agent records intended changes in the session plan and waits for Build mode before writing. A delegated task returns its draft instead.
 
-If the **HRIS** MCP server is connected:
+If the **HRIS** is connected:
 - Pull live employee data — headcount, tenure, department, level
 - Generate reports without needing a CSV file
 
-If the **chat** MCP server is connected:
+If **chat** is connected:
 - Offer to share the report summary in a relevant channel

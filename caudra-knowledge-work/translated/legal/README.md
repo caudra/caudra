@@ -73,7 +73,7 @@ Configure paths to your template files or define inline templates for common inq
 
 ### 3. Connect your tools
 
-You can connect tools through MCP servers for Slack, Box, Egnyte, Atlassian, and Microsoft 365. See [CONNECTORS.md](CONNECTORS.md) for the full list of supported categories and options.
+You can connect tools such as Slack, Box, Egnyte, Atlassian, and Microsoft 365. See [CONNECTORS.md](CONNECTORS.md) for the full list of supported categories and options.
 
 ## Commands
 
@@ -167,11 +167,11 @@ Supported inquiry types include: data subject request, discovery hold, vendor qu
 3. See existing agreements, expiration dates, and key terms at a glance
 4. Know immediately whether you need a new NDA or can proceed under existing terms
 
-## MCP Integration
+## Connected tools
 
-> See [CONNECTORS.md](CONNECTORS.md) for tool categories and `knowledge-work/caudra/tools.md` to check which servers are connected.
+> See [CONNECTORS.md](CONNECTORS.md) for tool categories and `knowledge-work/caudra/tools.md` to check which tools are available.
 
-These skills connect to your tools through MCP (Model Context Protocol) servers:
+These skills work with these kinds of tools:
 
 | Category | Examples | Purpose |
 |----------|----------|---------|
@@ -180,9 +180,9 @@ These skills connect to your tools through MCP (Model Context Protocol) servers:
 | Office suite | Microsoft 365 | Email, calendar, documents |
 | Project tracker | Atlassian (Jira/Confluence) | Matter tracking, tasks |
 
-See [CONNECTORS.md](CONNECTORS.md) for the full list of supported integrations, including CLM, CRM, e-signature, and additional options.
+See [CONNECTORS.md](CONNECTORS.md) for the full list of tool categories, including CLM, CRM, e-signature, and additional options.
 
-Configure connections in `~/.config/caudra/mcp.toml` or the project’s `.caudra/mcp.toml`. If tools are unavailable, the agent notes the gaps and suggests manual checks.
+Add MCP servers in `~/.config/caudra/mcp.toml` or the project’s `.caudra/mcp.toml`. A Jira Cloud matter tracker can instead be a connection on the web UI's Integrations page. If tools are unavailable, the agent notes the gaps and suggests manual checks.
 
 ## Customization
 

@@ -18,7 +18,7 @@ static LIBRARY: LazyLock<Library> = LazyLock::new(Library::embedded);
 /// The skill's name, and the prefix of every address.
 pub const NAME: &str = "pstack";
 pub const SKILL_DESCRIPTION: &str = "poteto's pstack: rigorous engineering skills (poteto-mode, \
-     bug fixes, plans, reviews, orchestration). Load only when the user asks for pstack, poteto, \
+     bug fixes, plans, reviews, reframe, no-prose, ketchup-video). Load only when the user asks for pstack, poteto, \
      or one of its skills, or sends a `/pstack:<skill>` command; the index lists every skill.";
 const PSTACK_ROOT: &str = "pstack";
 const TEAM_KIT_ROOT: &str = "cursor-team-kit";
@@ -313,6 +313,9 @@ mod tests {
     #[test_case("/poteto-mode/playbooks/bug-fix.md", "skills/poteto-mode/playbooks/bug-fix.md" ; "skill_relative_file")]
     #[test_case("/docs/guide", "docs/guide/README.md" ; "directory_readme")]
     #[test_case("/deslop", "skills/deslop/SKILL.md" ; "team_kit_skill")]
+    #[test_case("/no-prose", "skills/no-prose/SKILL.md" ; "no_prose")]
+    #[test_case("/reframe", "skills/reframe/SKILL.md" ; "reframe")]
+    #[test_case("/ketchup-video", "skills/ketchup-video/SKILL.md" ; "ketchup_video")]
     #[test_case("/agents/poteto-agent.md", "agents/poteto-agent.md" ; "agent")]
     fn an_address_loads_its_page(address: &str, path: &str) {
         let page = library().load(address, &roles()).unwrap();
@@ -441,12 +444,7 @@ mod tests {
         r"setup-pstack",
         r"pstack/models\.md",
     ];
-    /// Pages that name a Cursor term on purpose, and the term. The synthesizer's `gpt-4` is its
-    /// example of a fact that goes stale, not a model to run.
-    const CURSOR_TERMS_ALLOWED: &[(&str, &str)] = &[
-        ("README.md", r"\bCursor\b"),
-        ("skills/reflect/references/synthesizer.md", r"\bgpt-[0-9]"),
-    ];
+    const CURSOR_TERMS_ALLOWED: &[(&str, &str)] = &[("README.md", r"\bCursor\b")];
     const LICENSE_FILE: &str = "LICENSE";
 
     fn unread(page: &str) -> bool {

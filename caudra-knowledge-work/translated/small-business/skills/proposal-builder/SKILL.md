@@ -100,7 +100,7 @@ This is separate from the document. The customer sees the proposal; the owner se
 
 ## Step 5 — Deliver for review
 
-Present the summary and the paths to the DOCX and PDF in chat (`knowledge-work/caudra/output.md`). Follow `reference/output_template.md`.
+Load `typst` for the customer PDF and keep the editable DOCX. See `knowledge-work/caudra/output.md`. Present the summary and both paths in chat per `reference/output_template.md`.
 
 Lead with the number, the basis for it, and the open assumptions. The owner wants to check the price and the scope, in that order, and then send it.
 

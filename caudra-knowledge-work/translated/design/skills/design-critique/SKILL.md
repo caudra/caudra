@@ -6,7 +6,7 @@ argument-hint: "<Figma URL, screenshot, or description>"
 
 # /knowledge-work:design-design-critique
 
-> For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which servers are connected as `knowledge-work/caudra/tools.md` describes.
+> For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which tools are available as `knowledge-work/caudra/tools.md` describes.
 
 Get structured design feedback across multiple dimensions.
 
@@ -18,7 +18,7 @@ Get structured design feedback across multiple dimensions.
 
 Review the design the user sent with the command.
 
-If a Figma URL is provided, pull the design through Figma's MCP server. If a file is referenced, read it (`view_image` for a screenshot). Otherwise, ask the user to describe or share their design.
+For a Figma URL, use the connected design tool. For a running page, use `browser` in `code` when available to check layout at the target viewport sizes. Read screenshots with `view_image`. If placement is hard to explain, illustrate the proposed change with `render.svg` as in `knowledge-work/caudra/output.md`. If you lack the design, ask the user to describe or share it.
 
 ## What I Need From You
 
@@ -102,13 +102,13 @@ If a Figma URL is provided, pull the design through Figma's MCP server. If a fil
 3. **[Third priority]** — [Why and how]
 ```
 
-## If MCP Servers Are Connected
+## Using connected tools
 
-If a **design tool** server is connected:
+If a **design tool** is connected:
 - Pull the design directly from Figma and inspect components, tokens, and layers
 - Compare against the existing design system for consistency
 
-If a **user feedback** server is connected:
+If a **user feedback tool** is connected:
 - Cross-reference design decisions with recent user feedback and support tickets
 
 ## Tips

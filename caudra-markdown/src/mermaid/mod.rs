@@ -165,6 +165,12 @@ mod tests {
         assert!(!found.is_empty(), "no charts under {STATECHARTS}");
         for path in found {
             let source = fs::read_to_string(&path).expect("chart is readable");
+            if source.trim() == "stateDiagram-v2" {
+                let report = fs::read_to_string(path.with_file_name("report.md")).unwrap();
+                assert!(report.contains("The chart draws 0 states and 0 arrows."));
+                assert!(render(&source).is_err());
+                continue;
+            }
             let art = render(&source)
                 .unwrap_or_else(|error| panic!("{} falls back: {error}", path.display()))
                 .to_text();

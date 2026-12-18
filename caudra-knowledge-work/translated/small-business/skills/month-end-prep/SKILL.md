@@ -211,7 +211,7 @@ worked example.
 
 ### Step 8 — Export the close packet
 
-Produce two files per `knowledge-work/caudra/output.md`:
+Use `sheet` for the workbook and load `typst` for the one-page PDF. Produce both files per `knowledge-work/caudra/output.md`:
 
 **`close-packet-[YYYY-MM].xlsx`** — three sheets, four when a payroll MCP server is connected:
 - `P&L` — the ledger's P&L data, formatted

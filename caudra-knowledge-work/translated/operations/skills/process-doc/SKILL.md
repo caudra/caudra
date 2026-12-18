@@ -6,7 +6,7 @@ argument-hint: "<process name or description>"
 
 # /knowledge-work:operations-process-doc
 
-> See [CONNECTORS.md](../../CONNECTORS.md) for tool categories and `knowledge-work/caudra/tools.md` to check and use connected servers.
+> See [CONNECTORS.md](../../CONNECTORS.md) for tool categories and `knowledge-work/caudra/tools.md` to check and use connected tools.
 
 Document a business process as a complete standard operating procedure (SOP).
 
@@ -21,6 +21,8 @@ Document a business process as a complete standard operating procedure (SOP).
 Walk me through the process — describe it, paste existing docs, or just tell me the name and I'll ask the right questions. I'll produce a complete SOP.
 
 ## Output
+
+Use Mermaid for a simple flow in Markdown or `drawing` in `code` for an editable Excalidraw flowchart. See `knowledge-work/caudra/output.md`.
 
 ```markdown
 ## Process Document: [Process Name]
@@ -38,7 +40,7 @@ Walk me through the process — describe it, paste existing docs, or just tell m
 | [Step] | [Who does it] | [Who owns it] | [Who to ask] | [Who to tell] |
 
 ### Process Flow
-[ASCII flowchart or step-by-step description]
+[Flowchart or step-by-step description]
 
 ### Detailed Steps
 
@@ -65,15 +67,15 @@ Walk me through the process — describe it, paste existing docs, or just tell m
 - [Link to related process or policy]
 ```
 
-## If MCP Servers Are Connected
+## Using connected tools
 
 In Plan mode, the main agent records intended changes in the session plan and waits for Build mode before writing. A delegated task returns its draft instead.
 
-If the **knowledge base** MCP server is connected:
+If the **knowledge base** is connected:
 - Search for existing process documentation to update rather than duplicate
 - Publish the completed SOP to your wiki
 
-If the **project tracker** MCP server is connected:
+If a **project tracker** is connected:
 - Link the process to related projects and workflows
 - Create tasks for process improvement action items
 

@@ -30,4 +30,4 @@ Help manage the recruiting pipeline from sourcing through offer acceptance.
 
 In Plan mode, the main agent records intended changes in the session plan and waits for Build mode before writing. A delegated task returns its draft instead.
 
-Use the ATS MCP server (`knowledge-work/caudra/tools.md`) to pull candidate data, update statuses, and track pipeline metrics in real time.
+Use the connected ATS (`knowledge-work/caudra/tools.md`) to pull candidate data, update statuses, and track pipeline metrics in real time.

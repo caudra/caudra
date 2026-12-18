@@ -6,7 +6,7 @@ argument-hint: "<employee name or review cycle>"
 
 # /knowledge-work:human-resources-performance-review
 
-> See [CONNECTORS.md](../../CONNECTORS.md) for tool categories and `knowledge-work/caudra/tools.md` to check and use connected servers.
+> See [CONNECTORS.md](../../CONNECTORS.md) for tool categories and `knowledge-work/caudra/tools.md` to check and use connected tools.
 
 Generate performance review templates and help structure feedback.
 
@@ -131,13 +131,13 @@ If no mode is specified, ask what type of review they need.
 [Context the calibration group should know — team changes, org shifts, project impacts]
 ```
 
-## If MCP Servers Are Connected
+## Using connected tools
 
-If the **HRIS** MCP server is connected:
+If the **HRIS** is connected:
 - Pull prior review history and goal tracking data
 - Pre-populate employee details and current role information
 
-If the **project tracker** MCP server is connected:
+If a **project tracker** is connected (Jira, GitHub, and GitLab can come through `integrations.search` and `integrations.issue` in `code`):
 - Pull completed work and contributions for the review period
 - Reference specific tickets and project milestones as evidence
 

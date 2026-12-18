@@ -6,7 +6,7 @@ argument-hint: "<table or file>"
 
 # /knowledge-work:data-explore-data - Profile and Explore a Dataset
 
-> For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which servers are connected as `knowledge-work/caudra/tools.md` describes.
+> For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which tools are available as `knowledge-work/caudra/tools.md` describes.
 
 Generate a comprehensive data profile for a table or a file the user attached or named. Understand its shape, quality, and patterns before diving into analysis.
 
@@ -20,7 +20,7 @@ Generate a comprehensive data profile for a table or a file the user attached or
 
 ### 1. Access the Data
 
-**If a data warehouse MCP server is connected:**
+**If a data warehouse is connected:**
 
 1. Resolve the table name (handle schema prefixes, suggest matches if ambiguous)
 2. Query table metadata: column names, types, descriptions if available
@@ -28,7 +28,7 @@ Generate a comprehensive data profile for a table or a file the user attached or
 
 **If a file is provided (CSV, Excel, Parquet, JSON):**
 
-1. Read the file as `knowledge-work/caudra/tools.md` says (pandas through `shell` for Parquet or a large file) and load into a working dataset
+1. For `.xlsx`, inspect sheets and ranges with `sheet.open` and `sheet.read` in `code`. Keep missing values distinct from formula errors. For Parquet or a large file, use pandas through `shell` if installed.
 2. Infer column types from the data
 
 **If neither:**

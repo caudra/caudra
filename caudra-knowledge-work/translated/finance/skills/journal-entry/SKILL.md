@@ -6,7 +6,7 @@ argument-hint: "<entry type> [period]"
 
 # Journal Entry Preparation
 
-> See [CONNECTORS.md](../../CONNECTORS.md) for tool categories and `knowledge-work/caudra/tools.md` to check and use connected servers.
+> See [CONNECTORS.md](../../CONNECTORS.md) for tool categories and `knowledge-work/caudra/tools.md` to check and use connected tools.
 
 **Important**: This command assists with journal entry workflows but does not provide financial advice. All entries should be reviewed by qualified financial professionals before posting.
 
@@ -128,4 +128,4 @@ Provide:
 2. Supporting calculations
 3. Comparison to prior period entry of the same type (if available)
 4. Any items flagged for review or follow-up
-5. Instructions for posting (manual entry or upload format for the user's ERP)
+5. Instructions for posting (manual entry or upload format for the user's ERP). Build an `.xlsx` upload file with `sheet` in `code` when the ERP imports one

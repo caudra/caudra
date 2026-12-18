@@ -6,7 +6,7 @@ argument-hint: "<incident description or alert>"
 
 # /knowledge-work:engineering-incident-response
 
-> See [CONNECTORS.md](../../CONNECTORS.md) for tool categories and `knowledge-work/caudra/tools.md` to check and use connected servers.
+> See [CONNECTORS.md](../../CONNECTORS.md) for tool categories and `knowledge-work/caudra/tools.md` to check and use connected tools.
 
 Manage an incident from detection through postmortem.
 
@@ -94,6 +94,8 @@ Provide clear, factual updates at regular cadence. Include: what's happening, wh
 
 ## Output — Postmortem
 
+Keep the team's postmortem format. For an editable incident timeline, use `drawing` in `code`. For a printable report, load `typst`.
+
 ```markdown
 ## Postmortem: [Incident Title]
 **Date:** [Date] | **Duration:** [X hours] | **Severity:** SEV[X]
@@ -137,19 +139,21 @@ Provide clear, factual updates at regular cadence. Include: what's happening, wh
 [Key takeaways for the team]
 ```
 
-## If MCP Servers Are Connected
+## Using connected tools
 
 In Plan mode, the main agent records intended changes in the session plan and waits for Build mode before writing. A delegated task returns its draft instead.
 
-If the **monitoring** MCP server is connected:
+If **monitoring** is connected:
 - Pull alert details and metrics
-- Show graphs of affected metrics
+- Plot affected metrics with `render.chart` in `code` as in `knowledge-work/caudra/output.md`. Mark the incident window and time zone.
 
-If the **incident management** MCP server is connected:
+Confirm the incident, target and authorization before paging anyone or writing to incident tools or chat. Otherwise draft the update and list the proposed actions.
+
+If **incident management** is connected:
 - Create or update incident in PagerDuty/Opsgenie
 - Page on-call responders
 
-If the **chat** MCP server is connected:
+If **chat** is connected:
 - Post status updates to incident channel
 - Create war room channel
 

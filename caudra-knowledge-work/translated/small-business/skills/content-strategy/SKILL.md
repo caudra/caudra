@@ -12,7 +12,7 @@ description: >
 
 ## Quick start
 
-When an SMB owner asks "what should I post this month?" or "what's my content plan?", this skill uses the connected MCP servers (`knowledge-work/caudra/tools.md`) to build the brief:
+When an SMB owner asks "what should I post this month?" or "what's my content plan?", this skill uses the connected tools (`knowledge-work/caudra/tools.md`) to build the brief:
 
 1. **Pulls sales data** from QuickBooks or PayPal (transaction history, product/service revenue by date)
 2. **Identifies patterns** — top-selling products, slow movers, seasonal trends

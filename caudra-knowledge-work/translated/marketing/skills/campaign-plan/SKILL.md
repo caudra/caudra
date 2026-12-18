@@ -6,7 +6,7 @@ argument-hint: "<campaign objective or product>"
 
 # Campaign Plan
 
-> For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which servers are connected as `knowledge-work/caudra/tools.md` describes.
+> For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which tools are available as `knowledge-work/caudra/tools.md` describes.
 
 Generate a comprehensive marketing campaign brief with objectives, audience, messaging, channel strategy, content calendar, and success metrics.
 
@@ -94,7 +94,7 @@ Define KPIs aligned to the campaign objective:
 - How each metric will be tracked
 - Reporting cadence recommendation
 
-If a product analytics MCP server is connected, reference any available historical performance benchmarks to inform targets.
+If a product analytics tool is connected, reference any available historical performance benchmarks to inform targets.
 
 ### 8. Budget Allocation (if budget provided)
 - Breakdown by channel or activity
@@ -298,6 +298,8 @@ A common starting framework (adjust based on goals and historical data):
 | Content repurposing reach | Downstream audience from recordings |
 
 ## Output
+
+Match the requested format. Use `drawing` in `code` for an editable campaign storyboard. Load `slide-decks` for a pitch presentation or `typst` for a printable proposal. See `knowledge-work/caudra/output.md`.
 
 Present the full campaign brief with clear headings and formatting. After the brief, ask:
 

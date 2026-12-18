@@ -6,7 +6,7 @@ argument-hint: "<update description>"
 
 # Roadmap Update
 
-> For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which servers are connected as `knowledge-work/caudra/tools.md` describes.
+> For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which tools are available as `knowledge-work/caudra/tools.md` describes.
 
 Update, create, or reprioritize a product roadmap.
 
@@ -20,14 +20,14 @@ Update, create, or reprioritize a product roadmap.
 
 ### 1. Understand Current State
 
-If a **project tracker** MCP server is connected:
-- Pull current roadmap items with their statuses, assignees, and dates
+If a **project tracker** is connected:
+- Confirm the team and project if ambiguous. For Jira or forge issues, use `integrations.search` in `code` for that project. Pull current roadmap items with their statuses, assignees, and dates.
 - Identify items that are overdue, at risk, or recently completed
 - Surface any items without clear owners or dates
 
-If no project tracker MCP server is connected:
+If no project tracker is connected:
 - Ask the user to describe their current roadmap, paste it, or attach or name a file
-- Accept any format: list, table, spreadsheet, screenshot, or prose description
+- Accept any format: list, table, spreadsheet, screenshot, or prose description. Use `sheet` in `code` to read `.xlsx` milestones and dates, or `view_image` for a screenshot.
 
 ### 2. Determine the Operation
 
@@ -91,7 +91,7 @@ If this is an update to an existing roadmap, summarize what changed:
 After generating the roadmap:
 - Offer to format for a specific audience (executive summary, engineering detail, customer-facing)
 - Offer to draft communication about roadmap changes
-- If a project tracker MCP server is connected, offer to update ticket statuses
+- If a project tracker is connected, offer to update ticket statuses
 
 In Plan mode, the main agent records intended changes in the session plan and waits for Build mode before writing. A delegated task returns its draft instead.
 
@@ -256,6 +256,8 @@ Common triggers for roadmap changes:
 - Track how often the roadmap changes. Frequent changes may signal unclear strategy, not good responsiveness.
 
 ## Output Format
+
+For an editable dependency map, use `drawing` in `code`. For a roadmap presentation, load `slide-decks`. See `knowledge-work/caudra/output.md`.
 
 Use a clear, scannable format. Tables work well for roadmap items. Use text status labels: **Done**, **On Track**, **At Risk**, **Blocked**, **Not Started**.
 

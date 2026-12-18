@@ -12,7 +12,7 @@ These skills give you an AI-powered product management partner that can help wit
 
 - **Feature Specs & PRDs** — Generate structured product requirements documents from a problem statement or feature idea. Includes user stories, requirements prioritization, success metrics, and scope management.
 - **Roadmap Planning** — Create, update, and reprioritize your product roadmap. Supports Now/Next/Later, quarterly themes, and OKR-aligned formats with dependency mapping.
-- **Stakeholder Updates** — Generate status updates tailored to your audience (executives, engineering, customers). Pulls context from connected MCP servers to save you the weekly update grind.
+- **Stakeholder Updates** use connected tools to draft status reports for executives, engineers or customers.
 - **User Research Synthesis** — Turn interview notes, survey data, and support tickets into structured insights. Identifies themes, builds personas, and surfaces opportunity areas with supporting evidence.
 - **Competitive Analysis** — Research competitors and generate briefs with feature comparisons, positioning analysis, and strategic implications.
 - **Metrics Review** — Analyze product metrics, identify trends, compare against targets, and surface actionable insights.
@@ -68,7 +68,7 @@ Agent: [Generates executive summary with progress, decisions, risks, and next mi
 
 ```
 You: /knowledge-work:product-management-synthesize-research
-Agent: What research do you want to synthesize? You can paste interview notes, attach files or give their paths, or I can pull from connected MCP servers.
+Agent: What research do you want to synthesize? You can paste interview notes, attach files or give their paths, or I can pull from connected tools.
 You: [Pastes 8 interview transcripts]
 Agent: [Identifies themes, patterns, and insights across interviews]
 Agent: [Generates synthesis with key findings, personas, opportunity areas, and evidence]
@@ -98,11 +98,11 @@ Agent: [Generates brief with feature comparison, strengths/weaknesses, and strat
 
 ## Data Sources
 
-> For tool categories and examples, see [CONNECTORS.md](CONNECTORS.md). Check which servers are connected as `knowledge-work/caudra/tools.md` describes.
+> For tool categories and examples, see [CONNECTORS.md](CONNECTORS.md). Check which tools are available as `knowledge-work/caudra/tools.md` describes.
 
-Connect your project management and communication tools for the best experience. Without them, provide context manually.
+Name the team and project whose roadmap or backlog you want to use. You can use a saved Jira or forge connection, another connected tracker or an export.
 
-**Example MCP servers:**
+**Example tools:**
 - Chat (Slack) for team context and stakeholder threads
 - Project tracker (Linear, Asana, monday.com, ClickUp, Atlassian) for roadmap integration, ticket context, and status tracking
 - Knowledge base (Notion) for existing specs, research, and meeting notes

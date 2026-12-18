@@ -6,7 +6,7 @@ argument-hint: "[daily | topic <query> | incident]"
 
 # /knowledge-work:legal-brief -- Legal Team Briefing
 
-> See [CONNECTORS.md](../../CONNECTORS.md) for tool categories and `knowledge-work/caudra/tools.md` to check and use connected servers.
+> See [CONNECTORS.md](../../CONNECTORS.md) for tool categories and `knowledge-work/caudra/tools.md` to check and use connected tools.
 
 Generate contextual briefings for legal work. Supports three modes: daily brief, topic brief, and incident brief.
 

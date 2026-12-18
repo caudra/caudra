@@ -6,7 +6,7 @@ argument-hint: "<situation description>"
 
 # /knowledge-work:customer-support-draft-response
 
-> For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which servers are connected as `knowledge-work/caudra/tools.md` describes.
+> For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which tools are available as `knowledge-work/caudra/tools.md` describes.
 
 Draft a professional, customer-facing response tailored to the situation, customer relationship, and communication context.
 

@@ -6,7 +6,7 @@ argument-hint: "<Figma URL, URL, or description>"
 
 # /knowledge-work:design-accessibility-review
 
-> For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which servers are connected as `knowledge-work/caudra/tools.md` describes.
+> For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which tools are available as `knowledge-work/caudra/tools.md` describes.
 
 Audit a design or page for WCAG 2.1 AA accessibility compliance.
 
@@ -16,7 +16,7 @@ Audit a design or page for WCAG 2.1 AA accessibility compliance.
 /knowledge-work:design-accessibility-review <Figma URL, URL, or description>
 ```
 
-Audit the design or page the user sent with the command for accessibility. Read a page URL with `webfetch`, a screenshot with `view_image`, and a Figma URL through Figma's MCP server.
+Audit the design or page the user sent with the command. For a live page, use `browser` in `code` when available to inspect accessible names and roles, test keyboard navigation and check visible focus. Use `view_image` for a screenshot or a connected design tool for a Figma file. With only a screenshot, design spec or public text from `webfetch`, mark behavior you could not test as unverified.
 
 ## WCAG 2.1 AA Quick Reference
 
@@ -111,14 +111,14 @@ Audit the design or page the user sent with the command for accessibility. Read 
 3. **[Minor fix]** — Nice to have
 ```
 
-## If MCP Servers Are Connected
+## Using connected tools
 
-If a **design tool** server is connected:
+If a **design tool** is connected:
 - Inspect color values, font sizes, and touch targets directly from Figma
 - Check component ARIA roles and keyboard behavior in the design spec
 
-If a **project tracker** server is connected:
-- Create tickets for each accessibility finding with severity and WCAG criterion
+If a **project tracker** is connected:
+- If authorized, create tickets in the chosen project for each accessibility finding with severity and WCAG criterion
 - Link findings to existing accessibility remediation epics
 
 ## Tips

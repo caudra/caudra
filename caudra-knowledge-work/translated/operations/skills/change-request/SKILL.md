@@ -6,7 +6,7 @@ argument-hint: "<change description>"
 
 # /knowledge-work:operations-change-request
 
-> See [CONNECTORS.md](../../CONNECTORS.md) for tool categories and `knowledge-work/caudra/tools.md` to check and use connected servers.
+> See [CONNECTORS.md](../../CONNECTORS.md) for tool categories and `knowledge-work/caudra/tools.md` to check and use connected tools.
 
 Create a structured change request with impact analysis, risk assessment, and rollback plan.
 
@@ -100,19 +100,19 @@ Apply the assess-plan-execute-sustain framework when building the request:
 | [Name] | [Role] | Pending |
 ```
 
-## If MCP Servers Are Connected
+## Using connected tools
 
 In Plan mode, the main agent records intended changes in the session plan and waits for Build mode before writing. A delegated task returns its draft instead.
 
-If the **ITSM** MCP server is connected:
+If an **ITSM** tool is connected:
 - Create the change request ticket automatically
 - Pull change advisory board schedule and approval workflows
 
-If the **project tracker** MCP server is connected:
+If a **project tracker** is connected:
 - Link to related implementation tasks and dependencies
 - Track change progress against milestones
 
-If the **chat** MCP server is connected:
+If **chat** is connected:
 - Draft stakeholder notifications for the communication plan
 - Post change updates to the relevant team channels
 

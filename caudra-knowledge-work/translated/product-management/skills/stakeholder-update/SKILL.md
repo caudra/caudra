@@ -6,7 +6,7 @@ argument-hint: "<update type and audience>"
 
 # Stakeholder Update
 
-> For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which servers are connected as `knowledge-work/caudra/tools.md` describes.
+> For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which tools are available as `knowledge-work/caudra/tools.md` describes.
 
 Generate a stakeholder update tailored to the audience and cadence.
 
@@ -35,28 +35,30 @@ Ask who the update is for:
 - **Customers / external**: Benefits-focused, clear timelines, no internal jargon
 - **Board**: Metrics-driven, strategic, risk-focused, very concise
 
-### 3. Pull Context from Connected MCP Servers
+### 3. Gather context from connected tools
 
-If a **project tracker** MCP server is connected:
+Limit the search to the intended team, project and reporting period. Check that the audience can see the details and links you include, especially for customer updates.
+
+If a **project tracker** is connected:
 - Pull status of roadmap items and milestones
 - Identify completed items since last update
 - Surface items that are at risk or blocked
 - Pull sprint or iteration progress
 
-If a **chat** MCP server is connected:
+If a **chat tool** is connected:
 - Search for relevant team discussions and decisions
 - Find blockers or issues raised in channels
 - Identify key decisions made asynchronously
 
-If a **meeting transcription** MCP server is connected:
+If a **meeting transcription tool** is connected:
 - Pull recent meeting notes and discussion summaries
 - Find decisions and action items from relevant meetings
 
-If a **knowledge base** MCP server is connected:
+If a **knowledge base** is connected:
 - Search for recent meeting notes
 - Find decision documents or design reviews
 
-If none of these servers is connected, ask the user to provide:
+If none of these tools are connected, ask the user to provide:
 - What was accomplished since the last update
 - Current blockers or risks
 - Key decisions made or needed
@@ -80,8 +82,8 @@ Structure the update for the target audience using the templates and frameworks 
 
 After generating the update:
 - Ask if the user wants to adjust tone, detail level, or emphasis
-- Offer to format for the delivery channel (email, chat post, doc, slides)
-- If a **chat** MCP server is connected, offer to draft the message for sending
+- Offer to format for the delivery channel (email, chat post, doc, slides). Load `slide-decks` for a presentation or `typst` for a printable report. See `knowledge-work/caudra/output.md` for source files, PDF export, speaker notes and reveals.
+- If a **chat tool** is connected, offer to draft the message for sending
 
 In Plan mode, the main agent records intended changes in the session plan and waits for Build mode before writing. A delegated task returns its draft instead.
 

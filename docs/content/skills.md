@@ -142,6 +142,8 @@ Caudra ships builtin skills and skill packs. Each has an entry in the `skill` to
 | [`emil`](#emil) | No | `emil` | Design engineering |
 | [`knowledge-work`](#knowledge-work) | Yes | `knowledge_work` | Work outside code |
 
+The four skill packs follow the format you request. For example, ask for a Mermaid diagram in Markdown or an editable Excalidraw architecture map. For a talk, ask for a [slide deck](/docs/presentations/) with speaker notes and progressive reveals. For a printable proposal, the agent can deliver the [Typst source and PDF](/docs/documents/) together.
+
 ### Turn a builtin on or off
 
 Each builtin has a switch under `plugins.skill`:
@@ -266,6 +268,8 @@ The skill uses addresses the way `caudra-docs` does:
 | `pstack/poteto-mode/playbooks/bug-fix.md` | a file inside a skill |
 | `pstack?flaky test` | the 8 best pages that contain every word, ranked like a `caudra-docs` search, each with its address and a snippet |
 
+Use `/pstack:reframe` to name a problem, `/pstack:no-prose` to audit instructions, or `/pstack:ketchup-video` for a subtitled catch-up. For large changes, `poteto-mode` now routes to `figure-it-out`. Existing `pstack.orch` stores and `pstack.check_plan` remain available in `code`.
+
 Upstream wrote the skills for Cursor. Caudra translates the pages to use its tools, paths, models, and commands, so the agent follows them as written.
 
 - A page that waits on something, such as a pull request's checks, has the agent arm a [hook](/docs/hooks/) that wakes the session.
@@ -327,11 +331,11 @@ Upstream wrote the skills for Claude Code. Caudra translates them and adapts a f
 
 - Grilling asks each round through the `question` tool, with the recommended answer first and room to type your own. If the tool or its answer channel is unavailable, the agent asks in numbered plain text instead. Deferred or skipped questions stay unresolved while independent investigation can continue.
 - `tdd` adds a refactor step after each test turns green.
-- `improve-codebase-architecture` writes its report as Markdown with Mermaid diagrams, and as HTML only when you ask.
+- `improve-codebase-architecture` defaults to Markdown with Mermaid diagrams. Ask for HTML, an editable Excalidraw map or a printable Typst report when you need one.
 - In Plan mode, document drafts preserve the existing session plan. A handoff stays in the reply by default. Writing files or publishing issues needs authorized Build-mode work, and no skill commits or pushes on its own.
 - `code-review` distinguishes committed changes from staged, unstaged, and untracked work, and can use the session plan as its spec. Its Standards and Spec reviews stay separate.
 - Handoffs, retrospectives, specs, and tickets recover missing decisions from session history when needed. A handoff distinguishes running work from verified results. A retrospective recommends where reusable knowledge belongs without writing it automatically.
-- Upstream's setup skill is replaced by one page that follows your chosen tracker and available MCP or CLI connection. A git remote is only a hint to confirm. Local Markdown under `.scratch/` is an alternative, not a silent substitute for publishing to a tracker.
+- Upstream's setup skill is replaced by one page that follows your chosen tracker through [integrations](/docs/integrations/), an MCP server, or a CLI. It can also use your [board](/docs/board/) when that is where the project tracks work. A git remote is only a hint to confirm. Local Markdown under `.scratch/` is an alternative, not a silent substitute for publishing to a tracker.
 
 #### mattpocock and pstack
 
@@ -351,7 +355,7 @@ The `pr` skill's Summary section comes from [Dex Horthy](https://github.com/dexh
 
 ### emil
 
-[emil](https://github.com/emilkowalski/skills) is Emil Kowalski's design-engineering set, bundled under its MIT license. Its skills build and review animations, make a web app feel native on a phone, stress-test a UI with worst-case data, prototype variants, and cover Sonner toasts and modern Swift. Caudra ships all 16 skills and both cheatsheets.
+[emil](https://github.com/emilkowalski/skills) is Emil Kowalski's design-engineering set, bundled under its MIT license. Its skills build and review animations, make a web app feel native on a phone, stress-test a UI with worst-case data, prototype variants, and cover Sonner toasts and modern Swift. Caudra ships all 23 skills and both cheatsheets.
 
 `emil = true` adds two things:
 
@@ -360,15 +364,15 @@ The `pr` skill's Summary section comes from [Dex Horthy](https://github.com/dexh
 
 | Who starts it | Skills |
 |---|---|
-| The agent, when the work calls for it, or you | `animate`, `animate-expo`, `animation-performance`, `animation-vocabulary`, `apple-design`, `ask-sonner`, `emil-design-eng`, `find-animation-opportunities`, `mobile-native`, `remove-animations`, `write-swift` |
-| Only you, with its command | `improve-animations`, `review-animations`, `break-ui`, `prototype`, `pick-ui-library` |
+| The agent, when the work calls for it, or you | `animate`, `animate-expo`, `animation-performance`, `animation-vocabulary`, `apple-design`, `ask-sonner`, `choreograph`, `emil-design-eng`, `find-animation-opportunities`, `fix-layout-shift`, `gestures`, `interrupt-ui`, `mobile-native`, `remove-animations`, `ui-research`, `write-swift` |
+| Only you, with its command | `ask-emil`, `break-ui`, `improve-animations`, `learn-taste`, `pick-ui-library`, `prototype`, `review-animations` |
 
 Addresses work as they do for the other packs: `emil`, `emil/animate`, `emil/animate/RECIPES.md`, and `emil?spring`.
 
 Caudra translates the skills and adapts them to how it works:
 
 - Emil's curves, durations, and taste are defaults. A coherent motion style already in your project, or a choice you make, wins. Findings cite a file and line, and accessibility problems rank above polish.
-- For visual checks, emil uses a screenshot MCP server or the project's own Playwright or Storybook, and reads the images with `view_image`. Without them, it labels each finding as inferred from the code. Timing and feel need motion, so the skill tells you what to check and reports it as unverified until you answer.
+- For visual checks, emil can drive the [built-in browser](/docs/serve/browser/), inspect screenshots and measure interactions. It can also use your project's tests or Storybook. It distinguishes measurements from code inspection and tells you what still needs a real device.
 - `improve-animations` audits with parallel read-only tasks, asks which findings to plan through the `question` tool, and writes the plans into the session plan. It writes `plans/` files in the repository only when you ask. `execute` runs one plan in a separate git worktree and reviews the diff without merging it.
 - `review-animations` first names what it reviews: a commit range, or staged, unstaged, and untracked work.
 - `break-ui` and `prototype` add only dev-only fixtures, routes, or a standalone HTML file in the scratch directory, and remove what they added. In Plan mode, skills that edit code put the change into the session plan instead.
@@ -407,8 +411,9 @@ A skill's name keeps its area, because areas share skill names. `knowledge-work/
 
 Caudra translates the skills and adapts them to how it works:
 
-- A skill names a kind of tool, such as the CRM, the calendar, or the data warehouse, instead of a product. It uses the [MCP server](/docs/mcp/) of that kind you connected, works from files you give it when none is connected, and says which kinds of tool it used.
+- A skill names a kind of tool, such as the CRM, the calendar, or the data warehouse, instead of a product. It checks [integrations](/docs/integrations/), apps and [MCP servers](/docs/mcp/) for the source you use. It can also work from files you supply.
 - Your [permission rules](/docs/permissions/) decide which calls run. When one is refused, the skill turns the change into a checklist or text you can apply yourself, and never retries it through another tool.
 - Briefs, dashboards, and other pages a skill shows beside the chat go to the web UI's `Artifacts` panel through `render.html`, or into an `.html` file without it. A chart or table that answers a question shows in the reply through `render.chart` or `render.table`. Workbooks are `.xlsx` files built with `sheet`, with live formulas.
-- A skill that offers to run on a schedule, such as a Monday brief, arms a [hook](/docs/hooks/) that sends its command. The hook runs only while Caudra has the session open.
+- The skills can read [Office files and PDFs](/docs/documents/), prepare editable [slide decks](/docs/presentations/), typeset reports, and check sources in a [knowledge graph](/docs/code/#graphs).
+- A skill that offers to run on a schedule, such as a Monday brief, arms a [hook](/docs/hooks/) that sends its command. The hook runs only while Caudra has the session open. An [app trigger](/docs/apps/triggers/) can run under Serve without an open session.
 - A skill's Python scripts, such as those of `bio-research/scvi-tools`, are written to the scratch directory and run there. A missing package is installed only after you agree, into a virtual environment in the scratch directory.

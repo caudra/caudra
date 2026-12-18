@@ -6,7 +6,7 @@ argument-hint: "<competitor or market segment>"
 
 # Competitive Brief
 
-> For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which servers are connected as `knowledge-work/caudra/tools.md` describes.
+> For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which tools are available as `knowledge-work/caudra/tools.md` describes.
 
 Research competitors and generate a structured competitive analysis comparing positioning, messaging, content strategy, and market presence.
 
@@ -321,6 +321,8 @@ Questions competitors might encourage prospects to ask you, with prepared respon
 ## Output
 
 Present the full competitive brief with clear formatting. Note the date of the research so the user knows the freshness of the data.
+
+For a printable brief, load `typst`. For a presentation, load `slide-decks`. See `knowledge-work/caudra/output.md`.
 
 After the brief, ask:
 

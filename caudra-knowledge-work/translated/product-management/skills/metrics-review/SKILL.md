@@ -6,7 +6,7 @@ argument-hint: "<time period or metric focus>"
 
 # Metrics Review
 
-> For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which servers are connected as `knowledge-work/caudra/tools.md` describes.
+> For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which tools are available as `knowledge-work/caudra/tools.md` describes.
 
 Review and analyze product metrics, identify trends, and surface actionable insights.
 
@@ -20,13 +20,13 @@ Review and analyze product metrics, identify trends, and surface actionable insi
 
 ### 1. Gather Metrics Data
 
-If a **product analytics** MCP server is connected:
-- Pull key product metrics for the relevant time period
+If a **product analytics tool** is connected:
+- Pull key product metrics for the selected project, environment and time period
 - Get comparison data (previous period, same period last year, targets)
 - Pull segment breakdowns if available
 
-If no product analytics MCP server is connected, ask the user to provide:
-- The metrics and their values (paste a table, screenshot, or describe)
+If no product analytics tool is connected, ask the user to provide:
+- The metrics and their values (table, screenshot, description or workbook). Use `sheet.read` in `code` for `.xlsx` ranges and check formula errors before computing changes.
 - Comparison data (previous period, targets)
 - Any context on recent changes (launches, incidents, seasonality)
 
@@ -374,6 +374,8 @@ Set alerts for metrics that require immediate attention:
 - Set appropriate severity levels. Not everything is P0.
 
 ## Output Format
+
+For trends, use `render.chart` in `code` with comparable periods and units. For a sortable segment breakdown use `render.table`. Load `typst` for a printable metrics report or `slide-decks` for a review presentation. See `knowledge-work/caudra/output.md`.
 
 Use tables for the scorecard. Use clear status indicators. Keep the summary tight — the reader should get the essential story in 30 seconds.
 

@@ -58,7 +58,7 @@ Requirements it must meet, same as every shipped skill:
 
 - Name and folder match, lowercase with hyphens
 - Description says what it does **and** when to trigger, in third person
-- A real fallback for when no MCP server for a tool it uses is connected
+- A real fallback for when a tool it uses is not connected
 - Approval gates on anything consequential
 - Never invents a number; missing data is reported as missing
 

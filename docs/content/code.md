@@ -525,21 +525,23 @@ Each card names the file, counts its contents, and lists changes. Open project g
 
 ## pstack scripts
 
-Enabling the [pstack skill](/docs/skills/#pstack) makes its scripts available locally without Bun or Bash. Pass upstream command-line arguments as strings. Each call returns `{ code, stdout, stderr }`. A nonzero `code` is a script result the snippet can handle, such as a failed plan check.
+Enabling the [pstack skill](/docs/skills/#pstack) makes its scripts available locally without Bun or Bash. Pass command-line arguments as strings. Each call returns `{ code, stdout, stderr }`. A nonzero `code` is a script result the snippet can handle, such as a failed plan check.
 
 ```ts
 const checked = await pstack.check_plan("plans/feature.md");
 return checked.code === 0 ? "plan passes" : checked.stdout;
 ```
 
-| Call | Upstream script | Does |
+| Call | Based on | Does |
 |---|---|---|
 | `pstack.log(logfile, phase, decision, why, evidence, result)` | `log.sh` | Appends one tab-separated row to a work log, writing the header first |
-| `pstack.check_plan(plan_md)` | `check-plan.mjs` | Checks a plan's structure and its verification boxes. `pstack.check_plan("--plan")` checks the [session plan](/docs/permissions/#plan-mode) instead, the one the `plan` tool writes |
+| `pstack.check_plan(plan_md)` | `check-plan.mjs` (0.15.30) | Checks a plan's structure and its verification boxes. `pstack.check_plan("--plan")` checks the [session plan](/docs/permissions/#plan-mode) instead, the one the `plan` tool writes |
 | `pstack.worktree_audit("-b", "origin/main", repo)` | `worktree-audit.sh` | Fetches the base branch, best effort, then lists every worktree with its branch state. `LAST_CHAT` names the newest Caudra session that worked there |
 | `pstack.watch_pr("--pr", "123", "--status-only")` | `watch-pr` | Reports a pull request's checks and reviews through the GitHub CLI, `gh`. Without `--status-only` it polls until a verdict, so give the run a `timeoutSec` that covers the wait |
-| `pstack.orch("--store", dir, ...)` | `orch.ts` | Reads and writes the orchestrate store in the upstream format. Every call names its store |
-| `pstack.statechart("from-spec", "Pay.tla")` | `statechart.mjs` | Checks a TLA+ spec and draws one Mermaid chart of visible behaviour per bug in `Pay-statechart` beside the spec. `from-chart` builds and checks a TLA+ skeleton from an agreed chart. `compare` diffs charts. The JavaScript mapping `Pay.map.mjs` cannot import other modules. Output is `.mmd` only, without `--png` |
+| `pstack.orch("--store", dir, ...)` | `orch.ts` (0.15.30) | Reads and writes existing orchestration stores. Every call names its store |
+| `pstack.statechart("Pay.tla")` | `statechart.ts` | Checks a TLA+ spec with `tla-checker`. Writes `chart.mmd` and `report.md` in `Pay-chart` beside the spec. Choose a new or empty directory with `--out`. Use `--config` for a configuration file and `--view` for labels. |
+
+For existing projects, `pstack.statechart("from-spec", "Pay.tla")` still uses `Pay.map.mjs` and draws a Mermaid chart per bug in `Pay-statechart`. The JavaScript mapping cannot import modules. `from-chart` builds and checks a TLA+ skeleton from an agreed chart. `compare` diffs charts. Caudra does not run Lean or export PNGs from this command.
 
 Script options and limits:
 
@@ -561,7 +563,7 @@ Starting `code` needs no prompt by default. Caudra reviews each call separately 
 | `history` in another project, or `scope: "all"` | Asks, as [Privacy and permissions](#privacy-and-permissions) describes |
 | `decisions.decide()`, `decisions.rerank()` | Allowed |
 | `image`, `render`, `sheet`, `drawing`, `graph`, `typst`, `pdf`, `docs`, `host`, `browser` | Under the rules of the tool the call runs, such as `image_generate`. The prompt shows the call as the snippet made it |
-| `pstack.log()`, an `orch` command that changes the store, `statechart`'s `from-spec` and `from-chart` | Asks, scoped to `pstack:<script>`, naming the log file, store directory, or the input's folder and the output folder, so file rules and protected paths apply. Plan mode refuses them, because they write files |
+| `pstack.log()`, an `orch` command that changes the store, `statechart` with a `.tla` file, `from-spec` or `from-chart` | Asks, scoped to `pstack:<script>`, naming the log file, store directory, or the input and output paths, so file rules and protected paths apply. Plan mode refuses them because they write files |
 | `pstack.check_plan()`, `pstack.worktree_audit()`, `pstack.watch_pr()`, `statechart`'s help and `compare`, `orch`'s help and read-only commands such as `unit list`, `gate list`, and `frontier show` | Asks, scoped to `pstack:<script>`, naming the file or store a call reads. Plan mode allows them. `worktree_audit` still fetches the base branch |
 | `integrations.request()`, `integrations.issue()`, `integrations.search()` | Asks, scoped to `integration:<service>:<label>`, as [Agent access](/docs/integrations/#agent-access) describes. Plan mode allows reads only. `integrations.list()` never asks |
 | An app's tool, or `apps.call()` | Asks, scoped to `app:<app>.<tool>`, as [app permissions](/docs/apps/#permissions) describe |

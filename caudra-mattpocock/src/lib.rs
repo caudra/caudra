@@ -74,8 +74,9 @@ pub fn index() -> String {
          ## Skills the user runs\n\n\
          Run one only when the user sends `/{NAME}:<skill>` or asks for it by name.\n\n{user_only}\n\
          ## Shared pages\n\n\
-         - `{NAME}/{ISSUE_TRACKER}`: where `to-spec` and `to-tickets` publish and `code-review` \
-         finds a spec, and what each does in Plan mode.\n",
+         - `{NAME}/{ISSUE_TRACKER}`: where `to-spec` and `to-tickets` publish, where `code-review` \
+         finds a spec and `pr` opens a pull request, through which transport, and what each does in \
+         Plan mode.\n",
         version = upstream.version,
         short = upstream.short_commit(),
         model = entries(model),
@@ -199,6 +200,8 @@ mod tests {
     #[test]
     fn the_issue_tracker_page_is_served() {
         let loaded = library().load(&format!("/{ISSUE_TRACKER}")).unwrap();
-        assert!(loaded.page.is_some());
+        for call in ["integrations.list", "integrations.issue", "board.list"] {
+            assert!(loaded.text.contains(call), "{ISSUE_TRACKER}: {call}");
+        }
     }
 }

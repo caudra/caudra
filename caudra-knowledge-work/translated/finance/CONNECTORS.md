@@ -1,14 +1,14 @@
-# MCP Servers
+# Connected tools
 
 ## How tool references work
 
-These skills name tools by category. For example, data warehouse might mean Snowflake, BigQuery, or any other warehouse with an MCP server.
+Confirm the entity, ledger, and period before pulling numbers. Read access to the ERP does not authorize posting entries. For an `.xlsx` workbook in the project, use `sheet` in `code` to read formulas and computed values. Read PDF statements and confirmations with `pdf` in `code`, and Word files with `docs.read`.
 
-For setup and how to check which servers are connected, see `knowledge-work/caudra/tools.md`.
+See `knowledge-work/caudra/tools.md` to check what is available and how to connect a tool.
 
-## MCP servers for these skills
+## Examples by category
 
-| Category | Example products |
+| Category | Example tools |
 |----------|------------------|
 | Data warehouse | Snowflake, Databricks, BigQuery, Redshift, PostgreSQL |
 | Email | Microsoft 365 |

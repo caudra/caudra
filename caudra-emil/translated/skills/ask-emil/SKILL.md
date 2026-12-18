@@ -1,0 +1,83 @@
+---
+name: ask-emil
+description: Ask which skill or flow fits your situation. Recommend a skill from the Emil pack.
+disable-model-invocation: true
+---
+
+# Ask Emil
+
+If the user gave no situation, ask what they want to do through `question` if it has an answer channel, otherwise in plain text. A deferred, skipped or dismissed answer stays unresolved.
+
+Load `emil` with `skill` to check the index. Read a model-invocable candidate with `skill` at `emil/<name>`. For a user-only candidate, use the index description and suggest its command. Do not load it, even by its full page path. Recommend **one** skill (or one short sequence) for the user's situation, say why in a sentence, and name the skill they'd reach for next. Don't list the whole map back at them.
+
+A **flow** is a path through the skills. Most UI work travels one **main flow**, from idea to shipped. Some skills are **upkeep** you run on a codebase that already exists, some are **references** that sit underneath everything, and a few stand alone.
+
+## The main flow: idea → ship
+
+1. **Not sure what it should look or feel like?** If you don't know how good products solve it, start with **`/emil:ui-research`**: it opens the best references, measures what they do, and ends in one recommendation, or a handoff prompt for another agent if you ask for one. If you know the options but can't choose, detour through **`/emil:prototype`**. It builds several genuinely different versions behind a live picker, then promotes the one you pick into the real code. Reach for it whenever a design question is hard to settle in words.
+
+2. **Build it.** Pick the builder by what's moving:
+   - **`/emil:pick-ui-library`** first if the task needs a dependency (dropdown, dialog, toast, drawer, command menu, drag and drop, charts). Don't let the agent hand-roll a toast.
+   - **`/emil:animate`** for one animation on the web: whether to animate at all, then tool, properties, curve, duration, interruption, exit.
+   - **`/emil:choreograph`** when several elements move together: staggers, hero entrances, view swaps, an item leaving while siblings close the gap.
+   - **`/emil:gestures`** when the user's finger drives it: drag, swipe, sheets, snap points, swipe-to-dismiss.
+   - **`/emil:animate-expo`** for any of the above in React Native or Expo.
+   - **`/emil:ask-sonner`** when the work is toasts with Sonner.
+
+3. **Try to break it.** Before calling it done:
+   - **`/emil:break-ui`** feeds it worst-case data (long names, empty lists, huge counts, emoji, non-Latin text) behind a toggle and reports what broke.
+   - **`/emil:review-animations`** reviews the motion in the diff against a strict bar. It flags issues supported by evidence.
+   - **`/emil:mobile-native`** if it runs on a phone as a web app: sticky hover, the 100vh bug, inputs that zoom, safe areas.
+   - **`/emil:animation-performance`** if anything drops frames.
+   - **`/emil:fix-layout-shift`** if anything jumps while the page loads or after a click: late fonts, images, data, banners, buttons that move right before you tap them. It compares before and after measurements, with video when available.
+   - **`/emil:interrupt-ui`** if anything opens and closes: it checks for jumps, restarts and ignored clicks during an animation.
+
+4. **Learn from the session.** **`/emil:learn-taste`** closes the loop. Run it at the end, in the same session, before you clear: it proposes rules from your design corrections and waits for approval before writing them, so the next agent doesn't repeat the mistake.
+
+## Upkeep: a codebase that already exists
+
+Not feature work. Run these when you have a spare moment, or when the app "feels off".
+
+- **The motion needs work across the app** → **`/emil:improve-animations`**. It audits motion without editing source and drafts prioritized plans in the session plan. Execution is a separate request.
+- **It feels static** → **`/emil:find-animation-opportunities`**. Read-only: it proposes motion with exact values, and rejects everything that shouldn't move. Build the ones you accept with `/emil:animate`.
+- **It feels slow or over-animated** → **`/emil:remove-animations`**. Edits code, but only to subtract: motion on keyboard actions, high-frequency surfaces, decoration with no purpose.
+
+These three cover different questions. If the user isn't sure which, ask whether the problem is *bad* motion, *missing* motion, or *too much* motion.
+
+## References underneath
+
+Model-invoked skills the others lean on. Reach for them directly when the **knowledge**, not a process, is what's missing.
+
+- **`/emil:emil-design-eng`**: the core philosophy for UI polish, component interactions, and the invisible details. The fallback when no narrower skill fits.
+- **`/emil:apple-design`**: Apple's principles for interface design and fluid, physical motion, translated for the web.
+- **`/emil:animation-vocabulary`**: when the problem is the **word**. "What's it called when…" turns a vague description into the exact term to prompt with.
+
+## Standalone
+
+- **`/emil:write-swift`**: modern Swift, Swift 6 concurrency, and native iOS code. Off the web flow entirely.
+
+## Common situations
+
+| You say | Reach for |
+| --- | --- |
+| "Animate this" | `/emil:animate` |
+| "These should come in one after another" | `/emil:choreograph` |
+| "It doesn't follow my finger" | `/emil:gestures` |
+| "It stutters" / "it's janky" | `/emil:animation-performance` |
+| "Does this animation feel right?" | `/emil:review-animations` |
+| "Make the app feel better" | `/emil:improve-animations` |
+| "What could animate here?" | `/emil:find-animation-opportunities` |
+| "Too much is moving" | `/emil:remove-animations` |
+| "How do the best apps do this?" | `/emil:ui-research` |
+| "Give me a few options" | `/emil:prototype` |
+| "Which library should I use?" | `/emil:pick-ui-library` |
+| "Works in Chrome, feels wrong on my phone" | `/emil:mobile-native` |
+| "Try the worst case" | `/emil:break-ui` |
+| "The page jumps while it loads" / "the button moved as I clicked" | `/emil:fix-layout-shift` |
+| "It jumps when I click quickly" | `/emil:interrupt-ui` |
+| "What's that bouncy thing called?" | `/emil:animation-vocabulary` |
+| "Stop making that mistake" | `/emil:learn-taste` |
+
+---
+
+Before/after examples and docs for this skill: https://aiforui.dev/skills/ask-emil

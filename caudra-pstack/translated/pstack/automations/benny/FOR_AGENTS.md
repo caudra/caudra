@@ -29,7 +29,7 @@ i want two caudra automations that work together in one slack issue channel.
 - i treat utility and debug bots as evidence, not delegation or fix ownership.
 - i allow subagents to help, but they cannot post to slack or receive slack credentials.
 - i want this entire pack read from its pages under `pstack/automations/benny/`, never copied into the target repository. its `SKILL.md` files are direct automation instructions, not skills with slash commands.
-- i want shared dependencies such as `how`, `why`, `tdd`, `unslop`, and the required principle skills loaded from the built-in `pstack` skill.
+- i want shared dependencies such as `why`, `tdd`, `unslop`, and the required principle skills loaded from the built-in `pstack` skill.
 - i want each automation to tell its session to load its operational file by page address. i do not want copied excerpts or slash-skill discovery.
 - i keep user-owned configuration, feature maps, and routing maps in the target repository's `.caudra/benny/`, and secrets in my environment or the global `.env`, so pstack updates cannot overwrite them.
 - i want both automations to fail closed when channel coordinates, tracker access, the control adapter, or the feature map are missing or uncertain.

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Human-in-the-loop reproduction loop.
 # Copy this file to the scratch directory and edit the steps below.
-# The user runs it in their own terminal and follows the prompts.
+# The user runs it in their own terminal, or in a computer terminal shared
+# with the agent, and follows the prompts.
 #
 # Usage:
 #   bash hitl-loop.template.sh
@@ -10,12 +11,11 @@
 #   step "<instruction>"          → show instruction, wait for Enter
 #   capture VAR "<question>"      → show question, read response into VAR
 #
-# At the end, captured values are printed as KEY=VALUE for the user to paste
-# back to the agent.
+# At the end, captured values are printed as KEY=VALUE, which the user pastes
+# back to the agent, or the agent reads from the shared terminal.
 #
-# `capture` prints its value back to the terminal, and the user pastes it to
-# the agent, so capture observations, and leave signing in to the user as a
-# `step`.
+# `capture` prints its value back to the terminal, where the agent sees it,
+# so capture observations, and leave signing in to the user as a `step`.
 
 set -euo pipefail
 

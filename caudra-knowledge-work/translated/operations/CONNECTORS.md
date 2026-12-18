@@ -1,14 +1,14 @@
-# MCP Servers
+# Connected tools
 
 ## How tool references work
 
-These skills name tools by category. For example, ITSM might mean ServiceNow, Zendesk, or any other service management tool with an MCP server.
+Confirm the project and queue before filing or updating anything. An ITSM tool or tracker can be Jira Cloud through `integrations` in `code`, or a service such as ServiceNow or Asana through an MCP server. The repository's personal `board` holds the user's own cards, not the team's change queue.
 
-For setup and how to check which servers are connected, see `knowledge-work/caudra/tools.md`.
+See `knowledge-work/caudra/tools.md` to check what is available and how to connect a tool.
 
-## MCP servers for these skills
+## Examples by category
 
-| Category | Example products |
+| Category | Example tools |
 |----------|------------------|
 | Calendar | Google Calendar, Microsoft 365 |
 | Chat | Slack, Microsoft Teams |

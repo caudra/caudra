@@ -25,7 +25,7 @@ Compare the general ledger control account balance to the detailed subledger bal
 - Accrued liabilities (GL control vs accrual detail schedules)
 
 **Process:**
-1. Pull the GL balance for the control account as of period end. For balances and supporting reports, use the ERP's MCP server or files the user provides (`knowledge-work/caudra/tools.md`).
+1. Pull the GL balance for the control account as of period end. For balances and supporting reports, use the connected ERP or files the user provides (`knowledge-work/caudra/tools.md`).
 2. Pull subledger trial balance or detail report as of the same date
 3. Compare totals — they should match if posting is real-time
 4. Investigate any differences (timing of posting, manual entries not reflected, interface errors)
@@ -42,7 +42,7 @@ Compare the general ledger control account balance to the detailed subledger bal
 Compare the GL cash balance to the bank statement balance.
 
 **Process:**
-1. Obtain the bank statement balance as of period end
+1. Obtain the bank statement balance as of period end. Read a PDF statement with `pdf.text` in `code`, and render the page with `pdf.render` when it is a scan
 2. Pull the GL cash account balance as of the same date
 3. Identify outstanding checks (issued but not cleared at the bank)
 4. Identify deposits in transit (recorded in GL but not yet credited by bank)

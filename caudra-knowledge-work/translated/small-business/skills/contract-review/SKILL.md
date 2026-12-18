@@ -38,7 +38,7 @@ User: "Review this MSA and flag anything I should push back on."
 ## Workflow
 
 1. **Get the contract** — **Use what the user already gave you first.** If they attached a file, named its path, or pasted the text, that is the document. Go straight to step 2 without calling an MCP server (`knowledge-work/caudra/tools.md`).
-   - **Local file or paste**: For a local PDF or DOCX, extract the text with an installed converter. Read all of it, in chunks for PDFs of 10 or more pages. If the user pastes text directly, work with what's provided.
+   - **Local file or paste**: Read a PDF with `pdf.text` in the `code` tool, in chunks with its `pages` option for 10 or more pages, and a DOCX with `docs.read`. Read all of it. If the user pastes text directly, work with what's provided.
    - **Gmail or Microsoft 365** (only when nothing was handed over): Search the connected mailbox for recent emails with contract attachments (see `reference/gmail-fetch.md`, or `reference/m365-fetch.md` for Microsoft 365)
    - **Google Drive or Microsoft 365** (only when nothing was handed over, and only in a folder the owner names): search the connected file store for the document by counterparty name or agreement title — never browse recent files (see `reference/m365-fetch.md`)
    - **DocuSign** (only when nothing was handed over): Fetch the envelope by ID or search recent drafts awaiting signature (see `reference/docusign-fetch.md`)

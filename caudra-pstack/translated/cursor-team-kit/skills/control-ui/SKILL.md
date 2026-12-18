@@ -5,7 +5,14 @@ description: Build or adapt a local browser/CDP harness to drive and inspect a w
 
 # Control UI
 
-Use local browser automation to verify UI behavior with evidence. First reuse the repo's own Playwright, browser, or Electron harness if it exists; otherwise assemble a temporary local harness around the app's dev server or Chromium debug port.
+Use the project's tests for a repeatable check. For a live web repro, try the project's Chromium through `browser` in `code`. Keep the app, browser and evidence on the right machine. A loopback URL on a linked node need not reach a server on the hub.
+
+## Check a live page
+
+1. Read `help("browser")` and check `await browser.status()`. Open the test URL with `browser.open` or identify the intended tab. Pass its `tab` explicitly. Leave unrelated tabs alone.
+2. Read `browser.observe({ tab })`. Use the element and guard it returns with `browser.perform`, then observe again after the page changes. Hand login or a human check to the user with `browser.handoff`. Stop while they have control.
+3. Capture the discriminating state with `browser.screenshot` and inspect it with `view_image`. Compare the same action before and after the change. Use `browser.console`, `browser.network` or `browser.measure` for a specific error or timing claim. Redact sensitive details.
+4. If the browser is unavailable, use an existing local harness below. For a desktop app already running in a Caudra computer, load `caudra-computers` first, then use `computer.observe` and `computer.act` on that desktop. A refused action stays refused. Report what you could not verify.
 
 ## What It Is Used For
 
@@ -20,7 +27,7 @@ Use local browser automation to verify UI behavior with evidence. First reuse th
 1. Start the app locally using the repo's documented dev command.
 2. Discover existing local harnesses: Playwright tests, Cypress specs, Storybook, browser scripts, Electron launch scripts, or snapshot tools.
 3. For a web app, connect to the local URL with the existing browser tooling.
-4. For Electron/Chromium, enable a remote debugging port when supported.
+4. For a dedicated Electron test instance, use a loopback debugging port if needed. Never expose a user's browser profile.
 5. Select the correct page by stable app markers, not by tab order alone.
 6. Prefer accessibility roles, labels, and stable `data-*` selectors over coordinates.
 

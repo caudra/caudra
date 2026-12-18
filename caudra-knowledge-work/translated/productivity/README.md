@@ -79,11 +79,11 @@ No clarifying questions. No round trips.
 
 ## Data Sources
 
-> For tool categories and examples, see [CONNECTORS.md](CONNECTORS.md). Check which servers are connected as `knowledge-work/caudra/tools.md` describes.
+> For tool categories and examples, see [CONNECTORS.md](CONNECTORS.md). Check which tools are available as `knowledge-work/caudra/tools.md` describes.
 
-Connect your communication and project management tools for the best experience. Without them, manage tasks and memory manually.
+Choose the task source for this project. The local dashboard edits `TASKS.md`. It does not sync with Caudra's repository board, external trackers or memory notes.
 
-**Example MCP servers:**
+**Example tools:**
 - Chat (Slack) for team context and message scanning
 - Email and calendar (Microsoft 365) for action item discovery
 - Knowledge base (Notion) for reference documents

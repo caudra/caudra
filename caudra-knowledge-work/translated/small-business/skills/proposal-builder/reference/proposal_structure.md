@@ -100,7 +100,7 @@ Avoid the standard proposal padding: no mission statement, no "why choose us" se
 
 ## Formatting
 
-- DOCX and PDF, both, every time. The customer wants the PDF; the owner sometimes needs to edit.
+- Keep the editable DOCX for the owner. Load `typst` for the customer PDF (`knowledge-work/caudra/output.md`). Check that scope, prices and terms match in both copies.
 - Owner's logo and colors when available from the template or brand assets
 - Price table right-aligned on numbers, currency formatted as currency
 - Page numbers and the proposal number in the footer, so pages don't get separated

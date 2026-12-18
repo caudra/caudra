@@ -23,7 +23,7 @@ Owners with paid ads rarely lack dashboards. They lack a straight answer to "is 
 
 ## Step 1 — Get the performance data
 
-Read `reference/data_sources.md` for the MCP servers and column mapping. The tools are MCP servers reached from the `code` tool (`knowledge-work/caudra/tools.md`). Pull everything in one parallel batch.
+Read `reference/data_sources.md` for the MCP servers and column mapping. Check which tools are available as `knowledge-work/caudra/tools.md` describes. Pull everything in one parallel batch.
 
 - **TikTok Ads** — the native connected path: campaign, ad group, and ad level spend, impressions, clicks, leads, purchases, cost per result, read through the TikTok Ads MCP server
 - **Other ad platforms (Google Ads and the rest) — no MCP server of their own.** When the owner runs ads there, ask once whether they want the platform connected through Zapier: load `knowledge-work/small-business/build-connector` with the `skill` tool, which connects it through Zapier's MCP server. Once the connection exists, that platform reads and executes here like any other server. Until then, the CSV path below covers it fully

@@ -1,14 +1,14 @@
-# MCP servers
+# Connected tools
 
 ## How tool references work
 
-These skills name a kind of tool rather than a specific product. For example, the data warehouse might be Snowflake, BigQuery, or any other warehouse with an MCP server. See `knowledge-work/caudra/tools.md` to check what's connected or add a server.
+Check that the connected warehouse supports the operation you need, such as listing schemas or running read-only SQL. Confirm the database and schema before querying. For an Excel export in the project, use `sheet` in `code` for `.xlsx` formulas and values.
 
-The skills are **tool-agnostic**. They describe workflows in terms of categories (data warehouse, notebook, product analytics, etc.) rather than specific products. Any MCP server in that category works.
+See `knowledge-work/caudra/tools.md` to check what is available and how to connect a tool.
 
-## MCP servers for data
+## Examples by category
 
-| Category | Example servers | Other options |
+| Category | Example tools | Other options |
 |----------|-----------------|---------------|
 | Data warehouse | Snowflake, Databricks, BigQuery, Definite | Redshift, PostgreSQL, MySQL |
 | Notebook | Hex | Jupyter, Deepnote, Observable |

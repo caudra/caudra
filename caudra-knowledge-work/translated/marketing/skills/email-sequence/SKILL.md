@@ -6,7 +6,7 @@ argument-hint: "[sequence type]"
 
 # Email Sequence
 
-> For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which servers are connected as `knowledge-work/caudra/tools.md` describes.
+> For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which tools are available as `knowledge-work/caudra/tools.md` describes.
 
 Design and draft complete email sequences with full copy, timing, branching logic, and performance benchmarks for any lifecycle or campaign use case.
 
@@ -145,17 +145,17 @@ Introduction and what they will learn -- Lesson 1: foundational concept -- Lesso
 
 ## Tool Integration
 
-### If an email marketing MCP server is connected (e.g., Klaviyo, Mailchimp, Customer.io)
+### If an email marketing tool is connected (e.g., Klaviyo, Mailchimp, Customer.io)
 - Reference how to set up the sequence as a flow or automation in the platform
 - Note any platform-specific features to use (e.g., smart send time, conditional splits, A/B testing)
 - Map the branching logic to the platform's visual flow builder concepts
 
-### If a marketing automation or CRM MCP server is connected (e.g., HubSpot, Marketo)
+### If a marketing automation platform or CRM is connected (e.g., HubSpot, Marketo)
 - Reference lead scoring data to inform segmentation and exit conditions
 - Use lifecycle stage data to tailor messaging per segment
 - Note how to set enrollment triggers based on CRM properties or list membership
 
-### If no MCP server for these tools is connected
+### If neither tool is connected
 - Deliver all email content in copy-paste-ready format
 - Include a setup checklist the user can follow in any email platform:
   1. Create the automation or flow
@@ -177,7 +177,7 @@ Present the complete sequence with the following sections:
 Each email with subject line options, preview text, purpose, body copy, CTA, timing, and segment notes.
 
 ### Sequence Flow Diagram
-A text-based diagram showing the email flow, branching paths, and exit points. Use a clear format such as:
+Show the email flow, branching paths, and exit points. Use `drawing` in `code` for an editable flowchart (`knowledge-work/caudra/output.md`). In Markdown, use Mermaid or a text diagram like this:
 
 ```
 [Trigger] --> Email 1 (Day 0)

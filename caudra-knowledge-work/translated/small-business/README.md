@@ -28,7 +28,7 @@ before taking action: nothing sends, posts, or gets paid without your say-so.
 
 No tools connected yet? Every skill still works — from a CSV export, a
 pasted email, a PDF you attach or name by its path, or plain conversation.
-Connected tools (MCP servers, `knowledge-work/caudra/tools.md`) make it
+Connected tools (`knowledge-work/caudra/tools.md`) make it
 deeper, never mandatory.
 
 Added the same tool twice, say once in your global MCP config and once in
@@ -112,4 +112,4 @@ other skills together with an approval checkpoint at every step.
 
 ---
 
-**Current version:** 1.35.3 — 2026-11-30
+**Current version:** 1.35.4 — 2026-12-16

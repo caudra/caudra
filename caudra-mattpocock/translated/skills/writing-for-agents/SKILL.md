@@ -13,6 +13,7 @@ Choose the narrowest durable home before writing:
 
 - **Native memory**: project-specific gotchas, decisions and their reasons that help later sessions. Search existing notes with `memory`, then read or zoom the matches; update the existing note rather than add a duplicate. Inspect relevant learned instruction blocks and available learning output too.
 - **Session plan**: current goals, proposed steps, and unfinished work, not lasting project policy. Read it before replacing its contents and preserve unrelated sections. Only the main agent writes with `plan`; a task returns a draft for the main agent to merge. Saving a draft neither approves nor executes it.
+- **Tracker or board**: work items rather than instructions. Issues on the project's tracker hold work the team shares, and cards on the user's board hold the user's own. The [issue tracker](../../caudra/issue-tracker.md) page says how to reach each.
 - **Shared `AGENTS.md` / `CLAUDE.md`**: small, stable rules and navigation pointers useful to everyone on the project. Keep personal preferences and machine-specific facts in their appropriate user/local scope, not shared instructions.
 - **Skills**: reusable procedures the agent should discover by a clear trigger. **Docs**: maintained reference material, reached through a pointer when needed. Prefer existing homes over new files; keep repository documentation in its established structure.
 

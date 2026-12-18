@@ -6,7 +6,7 @@ argument-hint: "<content type and topic>"
 
 # Draft Content
 
-> For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which servers are connected as `knowledge-work/caudra/tools.md` describes.
+> For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which tools are available as `knowledge-work/caudra/tools.md` describes.
 
 Generate marketing content drafts tailored to a specific content type, audience, and brand voice.
 
@@ -38,7 +38,7 @@ Gather the following from the user. If not provided, ask before proceeding:
 
 ## Brand Voice
 
-- If the user has a brand voice saved in memory (a `memory` tool note, such as `brand-voice.md`), apply it automatically. Inform the user that brand voice settings are being applied.
+- Read the `memory` note for this brand, such as `brand-voice.md`, if available. Apply it and tell the user which guide you used. Ask before saving new guidance and keep it in `local` unless the user approves a shared collection.
 - If no brand voice is configured, ask: "Do you have brand voice guidelines you'd like me to follow? If not, I'll use a neutral professional tone."
 - Apply the specified or default tone consistently throughout the draft.
 
@@ -108,6 +108,8 @@ For blog posts, landing pages, and other web-facing content:
 - Note image alt text opportunities
 
 ## Output
+
+Use `drawing` in `code` for an editable storyboard. For a printable case study, load `typst`. Keep the user's requested channel and format (`knowledge-work/caudra/output.md`).
 
 Present the draft with clear formatting. After the draft, include:
 - A brief note on what brand voice and tone were applied

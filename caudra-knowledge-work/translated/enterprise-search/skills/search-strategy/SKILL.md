@@ -6,7 +6,7 @@ user-invocable: false
 
 # Search Strategy
 
-> For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which servers are connected as `knowledge-work/caudra/tools.md` describes.
+> For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which tools are available as `knowledge-work/caudra/tools.md` describes.
 
 The core intelligence behind enterprise search. Transforms a single natural language question into parallel, source-specific searches and produces ranked, deduplicated results.
 
@@ -112,6 +112,8 @@ query: "\"API migration timeline\""  (exact phrase)
 ```
 
 ### Project tracker
+
+For Jira and forge issues use `integrations.search` in `code` with the selected connection and service query syntax. Pass `repo` for GitHub and GitLab. Follow `next_cursor` with `cursor` for further pages. The task filters below are examples for trackers that support them.
 
 **Task search:**
 ```

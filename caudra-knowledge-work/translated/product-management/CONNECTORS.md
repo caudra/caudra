@@ -1,14 +1,14 @@
-# MCP servers
+# Connected tools
 
 ## How tool references work
 
-These skills name a kind of tool rather than a specific product. For example, the project tracker might be Linear, Asana, Jira, or any other tracker with an MCP server. See `knowledge-work/caudra/tools.md` to check what's connected or add a server.
+Use the tracker for the team and project the user named. Check `integrations.list()` in `code` for Jira and forge connections, or use a connected tracker such as Linear through MCP. Use `board` only for the repository's personal cards, not as evidence of team velocity.
 
-The skills are **tool-agnostic** — they describe workflows in terms of categories (project tracker, design, product analytics, etc.) rather than specific products. Any MCP server in that category works.
+See `knowledge-work/caudra/tools.md` to check what is available and how to connect a tool.
 
-## MCP servers for product management
+## Examples by category
 
-| Category | Example servers | Other options |
+| Category | Example tools | Other options |
 |----------|-----------------|---------------|
 | Calendar | Google Calendar | Microsoft 365 |
 | Chat | Slack | Microsoft Teams |

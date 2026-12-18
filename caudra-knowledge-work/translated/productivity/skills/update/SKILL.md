@@ -6,7 +6,7 @@ argument-hint: "[--comprehensive]"
 
 # Update Command
 
-> For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which servers are connected as `knowledge-work/caudra/tools.md` describes.
+> For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which tools are available as `knowledge-work/caudra/tools.md` describes.
 
 Keep your task list and memory current. Two modes:
 
@@ -28,9 +28,9 @@ Read `TASKS.md` and check project notes with the `memory` tool (`view`, then `se
 
 ### 2. Sync Tasks from External Sources
 
-Check for available task sources:
-- **Project tracker** (e.g. Asana, Linear, Jira) (if MCP available)
-- **GitHub Issues** (if in a repo): `gh issue list --assignee=@me`
+Match the user's account and project before looking up assignments. Ask if several match.
+- For Jira or forge issues, use `integrations.list()` and `integrations.search` in `code`. Scope the query to the chosen project or repository. For other trackers, use their connected search tools.
+- If the user includes personal cards, use `board.list()` in `code` for this repository. Do not copy private cards into a shared task file without approval.
 
 If no sources are available, skip to Step 3.
 
@@ -40,7 +40,7 @@ If no sources are available, skip to Step 3.
 |---------------|-----------------|--------|
 | Found, not in TASKS.md | No match | Offer to add |
 | Found, already in TASKS.md | Match by title (fuzzy) | Skip |
-| In TASKS.md, not in external | No match | Flag as potentially stale |
+| In TASKS.md, not in external | No match | Flag as potentially stale only after checking coverage and pagination |
 | Completed externally | In Active section | Offer to mark done |
 
 Present diff and let user decide what to add/complete.
@@ -86,7 +86,7 @@ Save confirmed answers with `memory` under the appropriate note names, such as `
 
 ### 6. Capture Enrichment
 
-Tasks often contain richer context than memory. Extract and update:
+Propose these additions to `local` memory. Save only what the user confirms:
 - **Links** from tasks → add to project or person notes
 - **Status changes** ("launch done") → update project status, remove completed projects from the active-projects note
 - **Relationships** ("Todd's sign-off on Maya's proposal") → cross-reference people
@@ -107,7 +107,7 @@ Everything in Default Mode, plus a deep scan of recent activity.
 
 ### Extra Step: Scan Activity Sources
 
-Gather data from available MCP sources:
+Gather data only from the sources and accounts in the agreed scan:
 - **Chat:** Search recent messages, read active channels
 - **Email:** Search sent messages
 - **Documents:** List recently touched docs

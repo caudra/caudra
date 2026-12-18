@@ -28,7 +28,7 @@ If `question` or its answer channel is unavailable, present the question in plai
 
 Read the project's domain glossary (`GLOSSARY.md`) and any ADRs in the area you're touching first.
 
-Then start a `task` with `mode: "plan"` to walk the codebase.
+Then start a new `task` call with `mode: "plan"` to walk the codebase, so it starts with only your brief.
 
 Give it the selected scope and ask it to use `source_code_context` to locate relevant modules, `file_index` before focused reads, and `source_code_refs` to examine callers, coupling, and tests at candidate seams when available; otherwise use `file_glob`, `file_grep`, and `file_read`. Counts are lower bounds, not proof that unlisted dynamic callers or tests do not exist.
 
@@ -48,6 +48,8 @@ Present the candidates in your reply, in Markdown: one `###` section per candida
 
 When the user asks for a richer, shareable report, also write a self-contained HTML file to the scratch directory as `architecture-review-<timestamp>.html`, following [HTML-REPORT.md](HTML-REPORT.md), and tell them its absolute path. Writing it needs Build mode.
 
+A request for another form gets that form, as a file written in Build mode. For an architecture map the team keeps and edits, draw it with the `drawing` module of `code` after reading `help("drawing")`. For a polished report to circulate or print, load the `typst` skill. To present the review with speaker notes, progressive reveals or a PDF export, load the `slide-decks` skill. Mermaid in the reply stays the default for the candidates' diagrams.
+
 For each candidate, give:
 
 - **Files**: which files/modules are involved
@@ -59,7 +61,7 @@ For each candidate, give:
 
 End the report with a **Top recommendation** section: which candidate you'd tackle first and why.
 
-**Use GLOSSARY.md vocabulary for the domain, and the `mattpocock/codebase-design` vocabulary for the architecture.** If `GLOSSARY.md` defines "Order," talk about "the Order intake module," not "the FooBarHandler," and not "the Order service."
+**Use GLOSSARY.md vocabulary for the domain, and the `mattpocock/codebase-design` skill's vocabulary for the architecture.** If `GLOSSARY.md` defines "Order," talk about "the Order intake module," not "the FooBarHandler," and not "the Order service."
 
 **ADR conflicts**: if a candidate contradicts an existing ADR, only surface it when the friction is real enough to warrant revisiting the ADR. Mark it clearly in the candidate (e.g. a warning callout: _"contradicts ADR-0007, but worth reopening because…"_). Don't list every theoretical refactor an ADR forbids.
 
@@ -67,9 +69,9 @@ Do NOT propose interfaces yet. After the report, ask the user with the `question
 
 ### 3. Grilling loop
 
-Once the user picks a candidate, load `mattpocock/grilling` with the `skill` tool to walk the decision tree with them: constraints, dependencies, the shape of the deepened module, what sits behind the seam, what tests survive.
+Once the user picks a candidate, load both `mattpocock/grilling` and `mattpocock/domain-modeling` with the `skill` tool. Walk the decision tree with them: constraints, dependencies, the shape of the deepened module, what sits behind the seam, what tests survive.
 
-Side effects happen inline as decisions crystallize; load `mattpocock/domain-modeling` the same way to keep the domain model current as you go:
+Side effects happen inline as decisions crystallize:
 
 - **Naming a deepened module after a concept not in `GLOSSARY.md`?** Add the term to `GLOSSARY.md`. Create the file lazily if it doesn't exist.
 - **Sharpening a fuzzy term during the conversation?** Update `GLOSSARY.md` right there.

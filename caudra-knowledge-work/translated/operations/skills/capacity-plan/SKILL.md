@@ -6,7 +6,7 @@ argument-hint: "<team or project scope>"
 
 # /knowledge-work:operations-capacity-plan
 
-> See [CONNECTORS.md](../../CONNECTORS.md) for tool categories and `knowledge-work/caudra/tools.md` to check and use connected servers.
+> See [CONNECTORS.md](../../CONNECTORS.md) for tool categories and `knowledge-work/caudra/tools.md` to check and use connected tools.
 
 Analyze team capacity and plan resource allocation.
 
@@ -96,13 +96,13 @@ Analyze team capacity and plan resource allocation.
 | Deprioritize [Y] | [What frees up] |
 ```
 
-## If MCP Servers Are Connected
+## Using connected tools
 
-If the **project tracker** MCP server is connected:
+If a **project tracker** is connected:
 - Pull current workload and ticket assignments automatically
 - Show upcoming sprint or quarter commitments per person
 
-If the **calendar** MCP server is connected:
+If the **calendar** is connected:
 - Factor in PTO, holidays, and recurring meeting load
 - Calculate actual available hours per person
 

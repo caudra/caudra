@@ -6,7 +6,7 @@ argument-hint: "<feature or problem statement>"
 
 # Write Spec
 
-> For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which servers are connected as `knowledge-work/caudra/tools.md` describes.
+> For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which tools are available as `knowledge-work/caudra/tools.md` describes.
 
 Write a feature specification or product requirements document (PRD).
 
@@ -36,23 +36,23 @@ Ask the user for the following. Be conversational — do not dump all questions 
 - **Constraints**: Technical constraints, timeline, regulatory requirements, dependencies
 - **Prior art**: Has this been attempted before? Are there existing solutions?
 
-### 3. Pull Context from Connected MCP Servers
+### 3. Gather context from connected tools
 
-If a **project tracker** MCP server is connected:
-- Search for related tickets, epics, or features
+If a **project tracker** is connected:
+- Search the relevant project for related tickets, epics or features. For a named Jira or forge issue, use `integrations.issue` in `code` with the matching connection.
 - Pull in any existing requirements or acceptance criteria
 - Identify dependencies on other work items
 
-If a **knowledge base** MCP server is connected:
+If a **knowledge base** is connected:
 - Search for related research documents, prior specs, or design docs
 - Pull in relevant user research findings
 - Find related meeting notes or decision records
 
-If a **design** MCP server is connected:
+If a **design tool** is connected:
 - Pull related mockups, wireframes, or design explorations
 - Search for design system components relevant to the feature
 
-If none of these servers is connected, work entirely from what the user provides. Do not ask the user to add MCP servers — just proceed with available information.
+If none of these tools are connected, work entirely from what the user provides. Do not ask the user to connect tools.
 
 ### 4. Generate the PRD
 
@@ -239,7 +239,9 @@ Scope creep happens when:
 
 ## Output Format
 
-Use markdown with clear headers. Keep the document scannable — busy stakeholders should be able to read just the headers and bold text to get the gist.
+Use the requested format or default to Markdown with clear headers. Keep the document scannable — busy stakeholders should be able to read just the headers and bold text to get the gist.
+
+Use Mermaid for simple flows in Markdown or `drawing` in `code` for an editable storyboard. Load `typst` for a printable spec or RFC. See `knowledge-work/caudra/output.md`.
 
 ## Tips
 

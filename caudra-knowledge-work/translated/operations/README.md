@@ -19,7 +19,7 @@ Explicit workflows you invoke with a slash command:
 | `/knowledge-work:operations-status-report` | Generate a status report — project updates, KPIs, risks, and action items for leadership |
 | `/knowledge-work:operations-runbook` | Create or update an operational runbook — step-by-step procedures for recurring tasks |
 
-All commands work with your input (provide context and details) or with data from MCP servers.
+All commands work with your input (provide context and details) or with data from connected tools.
 
 ## Skills
 
@@ -97,9 +97,9 @@ Every command and skill works without any integrations:
 | Status reports | Provide updates manually | Project tracker, Chat, Calendar |
 | Runbooks | Walk through the process | Knowledge base, ITSM |
 
-## MCP Integrations
+## Connected tools
 
-> See [CONNECTORS.md](CONNECTORS.md) for tool categories and `knowledge-work/caudra/tools.md` to check which servers are connected.
+> See [CONNECTORS.md](CONNECTORS.md) for tool categories and `knowledge-work/caudra/tools.md` to check which tools are available.
 
 Connect your tools for a richer experience:
 
@@ -112,11 +112,11 @@ Connect your tools for a richer experience:
 | **Calendar** | Google Calendar, Microsoft 365 | Meeting scheduling, deadline tracking |
 | **Email** | Gmail, Microsoft 365 | Vendor communications, approvals |
 
-See [CONNECTORS.md](CONNECTORS.md) for the full list of supported integrations.
+See [CONNECTORS.md](CONNECTORS.md) for the full list of tool categories.
 
 ## Settings
 
-To personalize these skills, attach a `settings.local.json` file or give the agent its path:
+To personalize these skills, ask the agent to save these details with the `memory` tool, such as in an `operations-profile.md` note, or keep them in a `settings.local.json` file and give the agent its path:
 
 ```json
 {
