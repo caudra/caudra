@@ -94,7 +94,7 @@ impl ServeConfig {
             max: None,
             env: None,
             choices: &[],
-            description: "Runs each new local web or mobile chat in a separate process so work continues across server restarts. Requires Linux or macOS and persistent sessions",
+            description: "Runs local web and mobile chats in separate processes so work continues across server restarts. Applies to new chats and to saved chats you resume when no process owns them. Manually stopped hosts stay stopped. Requires Linux or macOS and persistent sessions",
             ..ConfigField::GLOBAL
         },
     ];

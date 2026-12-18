@@ -13,8 +13,8 @@ export const HOST_STOPPED_CODE = -32600
 export const HOST_STOPPED_MESSAGE = "Session host stopped. Start the host to continue."
 
 export const SESSION_HOSTS = "Session hosts"
-export const SESSION_HOSTS_DETAIL = "Each new chat runs in its own host process, which keeps working while the server restarts. Restart a host to run it on this server's build."
-export const SESSION_HOSTS_OFF = "New chats run inside the server. To run each new chat in its own process, set session_holders = true under [serve] in caudra.toml."
+export const SESSION_HOSTS_DETAIL = "Hosts keep local chats running across server restarts. Automatic hosting applies to new chats and to saved chats you resume when no process owns them. Manually stopped hosts stay stopped. Restart a host to run it on this server's build."
+export const SESSION_HOSTS_OFF = "Automatic hosting is off. To host local chats you start or resume, set session_holders = true under [serve] in the global caudra.toml and restart the server."
 export const NO_SESSION_HOSTS = "No session hosts yet."
 export const SESSION_HOSTS_FAILED = "Could not list the session hosts."
 export const START_HOST = "Start host"

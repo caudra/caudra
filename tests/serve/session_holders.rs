@@ -11,7 +11,7 @@ use std::process::{self, Command, Stdio};
 use caudra_config::config_file::{CONFIG_FILE, CONFIG_VERSION};
 use caudra_config::providers::{PROVIDERS_FILE, PROVIDERS_FORMAT};
 use caudra_storage::StateDir;
-use caudra_storage::sessions::{SESSIONS_DB_LOCK_FILE, SessionDatabase};
+use caudra_storage::sessions::{SESSIONS_DB_LOCK_FILE, SessionDatabase, SessionLease};
 use futures_util::{SinkExt, StreamExt};
 use http::{Method, StatusCode};
 use serde_json::{Value, json};
@@ -35,6 +35,9 @@ const ACP_PROTOCOL: &str = "caudra.acp";
 const INITIALIZE: u64 = 1;
 const OPEN: u64 = 2;
 const TURN: u64 = 3;
+const LIST: u64 = 4;
+const OBSERVE: u64 = 5;
+const HOLDERS: &str = "[serve]\nsession_holders = true";
 const PROMPT: &str = "Tell me when the server is back.";
 const BEFORE: &str = "Still here";
 const AFTER: &str = ", same turn.";
@@ -113,11 +116,7 @@ max_output_tokens = 4096
             ),
         )
         .expect("mock provider");
-        let holders = if enabled {
-            "[serve]\nsession_holders = true"
-        } else {
-            ""
-        };
+        let holders = if enabled { HOLDERS } else { "" };
         fs::write(
             config.join(CONFIG_FILE),
             format!(
@@ -154,8 +153,24 @@ summarize_memory = false
             });
     }
 
+    fn enable(&mut self) {
+        let config = self.home.0.path().join(CONFIG_HOME).join(NAMESPACE);
+        let mut file = fs::OpenOptions::new()
+            .append(true)
+            .open(config.join(CONFIG_FILE))
+            .expect("chat config");
+        writeln!(file, "{HOLDERS}").expect("enable session holders");
+        self.restart(Restart::Replace);
+    }
+
     fn hosts(&self) -> Value {
         self.browser.json(Method::GET, HOSTS, None)
+    }
+
+    fn unhosted(&self, session: &str) {
+        let status = self.hosts();
+        let rows = status["hosts"].as_array().expect("hosts");
+        assert!(rows.iter().all(|row| row["session"] != session), "{status}");
     }
 
     fn external_reader(&self) -> fs::File {
@@ -616,4 +631,53 @@ fn new_chats_are_unmanaged_by_default() {
     let status = chats.hosts();
     assert_eq!(status["enabled"], false);
     assert_eq!(status["hosts"], json!([]));
+}
+
+#[test]
+fn loading_a_saved_unmanaged_chat_hosts_it_once() {
+    let runtime = Runtime::new().expect("runtime");
+    let mut chats = Chats::new(&provider(&runtime), false);
+    let cwd = chats.home.0.path().to_owned();
+    let session = Acp::connect(&runtime, &chats).create(&cwd);
+    chats.enable();
+    let mut history = Acp::connect(&runtime, &chats);
+    history.send(LIST, "session/list", json!({"cwd": cwd}));
+    history.result(LIST);
+    history.send(
+        OBSERVE,
+        "_caudra/session/observe",
+        json!({"sessionId": session}),
+    );
+    history.until(|frame, _| frame["id"] == OBSERVE);
+    drop(history);
+    chats.unhosted(&session);
+    let mut first = Acp::connect(&runtime, &chats);
+    let loaded = first.load(&cwd, &session);
+    assert!(loaded["result"].is_object(), "{loaded}");
+    let host = chats.running(&session, false);
+    let loaded = Acp::connect(&runtime, &chats).load(&cwd, &session);
+    assert!(loaded["result"].is_object(), "{loaded}");
+    assert_eq!(chats.running(&session, false), host);
+    drop(first);
+    chats.applied(STOP, &session);
+    let loaded = Acp::connect(&runtime, &chats).load(&cwd, &session);
+    assert!(loaded["error"].is_object(), "{loaded}");
+    assert_eq!(entry(&chats.hosts()["hosts"], &session)["state"], STOPPED);
+}
+
+#[test]
+fn loading_a_chat_another_process_holds_leaves_it_unhosted() {
+    let runtime = Runtime::new().expect("runtime");
+    let mut chats = Chats::new(&provider(&runtime), false);
+    let cwd = chats.home.0.path().to_owned();
+    let session = Acp::connect(&runtime, &chats).create(&cwd);
+    chats.enable();
+    let state = StateDir::from_path(chats.home.state());
+    let lease = SessionLease::acquire(&state, session.parse().expect("session id")).expect("lease");
+    Acp::connect(&runtime, &chats).load(&cwd, &session);
+    chats.unhosted(&session);
+    drop(lease);
+    let loaded = Acp::connect(&runtime, &chats).load(&cwd, &session);
+    assert!(loaded["result"].is_object(), "{loaded}");
+    chats.running(&session, false);
 }

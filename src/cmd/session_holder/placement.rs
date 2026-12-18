@@ -27,7 +27,7 @@ use smol::io::{AsyncBufRead, AsyncWrite, AsyncWriteExt, BufReader};
 use smol::net::unix::UnixStream;
 use tracing::warn;
 
-use super::{Holders, Record, State};
+use super::Holders;
 
 const LOCAL: usize = 0;
 const QUEUED_LINES: usize = 64;
@@ -56,30 +56,21 @@ trait Placer: Clone + Send + Sync + 'static {
     fn place(
         &self,
         session: Option<SessionId>,
+        observe: bool,
         max_line: usize,
         controller: Option<String>,
     ) -> Result<Option<StdUnixStream>>;
-
-    /// Whether a host runs `session` now, so an observer can reach it without
-    /// waking one.
-    fn runs(&self, session: SessionId) -> bool;
 }
 
 impl Placer for Holders {
     fn place(
         &self,
         session: Option<SessionId>,
+        observe: bool,
         max_line: usize,
         controller: Option<String>,
     ) -> Result<Option<StdUnixStream>> {
-        self.channel(session, max_line, controller)
-    }
-
-    fn runs(&self, session: SessionId) -> bool {
-        Record::read(&self.dir, session)
-            .ok()
-            .flatten()
-            .is_some_and(|record| record.state == State::Running)
+        self.channel(session, observe, max_line, controller)
     }
 }
 
@@ -258,27 +249,19 @@ impl<P: Placer> Router<P> {
         }
         let placing = match (method.as_str(), placed, &session) {
             (SESSION_NEW, _, _) => Some(None),
-            (SESSION_LOAD | SESSION_RESUME, None, Some(session)) => session
+            (SESSION_LOAD | SESSION_RESUME | SESSION_OBSERVE, None, Some(session)) => session
                 .parse()
                 .ok()
                 .map(|id: SessionId| Some((id, session.clone()))),
-            (SESSION_OBSERVE, None, Some(session)) => match session.parse::<SessionId>() {
-                Ok(id) if self.running(id).await => Some(Some((id, session.clone()))),
-                _ => None,
-            },
             _ => None,
         };
         match (placing, envelope.id) {
             (Some(placing), Some(id)) if self.initialize.is_some() => {
-                self.place(placing, id, line).await;
+                self.place(placing, method == SESSION_OBSERVE, id, line)
+                    .await;
             }
             _ => self.write(placed.unwrap_or(LOCAL), &line).await,
         }
-    }
-
-    async fn running(&self, session: SessionId) -> bool {
-        let placer = self.placer.clone();
-        smol::unblock(move || placer.runs(session)).await
     }
 
     /// Sends the client's answer to the host that asked.
@@ -296,11 +279,17 @@ impl<P: Placer> Router<P> {
         }
     }
 
-    async fn place(&mut self, placing: Option<(SessionId, String)>, id: Value, line: Vec<u8>) {
+    async fn place(
+        &mut self,
+        placing: Option<(SessionId, String)>,
+        observe: bool,
+        id: Value,
+        line: Vec<u8>,
+    ) {
         let placer = self.placer.clone();
         let session = placing.as_ref().map(|(session, _)| *session);
         let (max_line, controller) = (self.max_line, self.controller.clone());
-        let placed = smol::unblock(move || placer.place(session, max_line, controller))
+        let placed = smol::unblock(move || placer.place(session, observe, max_line, controller))
             .await
             .and_then(|stream| Ok(stream.map(UnixStream::try_from).transpose()?));
         let stream = match placed {
@@ -581,19 +570,19 @@ mod tests {
         fn place(
             &self,
             session: Option<SessionId>,
+            observe: bool,
             _max_line: usize,
             _controller: Option<String>,
         ) -> Result<Option<StdUnixStream>> {
+            if observe && !self.running {
+                return Ok(None);
+            }
             self.asked.lock().unwrap().push(session);
             self.channels
                 .lock()
                 .unwrap()
                 .pop_front()
                 .unwrap_or(Ok(None))
-        }
-
-        fn runs(&self, _session: SessionId) -> bool {
-            self.running
         }
     }
 

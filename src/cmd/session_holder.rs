@@ -155,8 +155,12 @@ fn owner_lock(dir: &Path, session: SessionId) -> Result<Option<File>> {
     }
 }
 
+fn operation_file(dir: &Path, session: SessionId) -> Result<File> {
+    lock_file(dir, &format!("{session}.lock"))
+}
+
 fn operation(dir: &Path, session: SessionId) -> Result<File> {
-    let file = lock_file(dir, &format!("{session}.lock"))?;
+    let file = operation_file(dir, session)?;
     file.try_lock().wrap_err(CHANGING)?;
     Ok(file)
 }
@@ -323,6 +327,7 @@ impl Holders {
     fn channel(
         &self,
         session: Option<SessionId>,
+        observe: bool,
         max_line: usize,
         controller: Option<String>,
     ) -> Result<Option<UnixStream>> {
@@ -331,18 +336,15 @@ impl Holders {
             max_line,
             controller,
         };
-        let generation = if let Some(id) = session {
-            let Some(record) = Record::read(&self.dir, id)? else {
-                return Ok(None);
-            };
-            match record.state {
-                State::Stopped => bail!(STOPPED),
-                State::Running => record.generation,
-                State::Sleeping => self.resume(id)?,
-            }
-        } else if self.enabled {
-            transport::launch(&self.dir)?
-        } else {
+        let generation = match session {
+            Some(id) if observe => Record::read(&self.dir, id)?
+                .filter(|record| record.state == State::Running)
+                .map(|record| record.generation),
+            Some(id) => self.resume(id)?,
+            None if self.enabled => Some(transport::launch(&self.dir)?),
+            None => None,
+        };
+        let Some(generation) = generation else {
             return Ok(None);
         };
         let (status, stream) = ask(&self.dir, &generation, request).wrap_err(LOST)?;
@@ -351,13 +353,26 @@ impl Holders {
         Ok(Some(stream))
     }
 
-    fn resume(&self, session: SessionId) -> Result<String> {
-        let _guard = operation(&self.dir, session)?;
-        match Record::read(&self.dir, session)? {
-            Some(record) if record.state == State::Running => Ok(record.generation),
-            Some(record) if record.state == State::Sleeping => self.start(session),
-            _ => bail!(STOPPED),
+    fn resume(&self, session: SessionId) -> Result<Option<String>> {
+        let guard = operation_file(&self.dir, session)?;
+        guard.lock()?;
+        if let Some(record) = Record::read(&self.dir, session)? {
+            return match record.state {
+                State::Stopped => bail!(STOPPED),
+                State::Running => Ok(Some(record.generation)),
+                State::Sleeping => self.start(session).map(Some),
+            };
         }
+        if !self.enabled || session_holder(&self.storage, session, LEASE_TIMEOUT)?.is_some() {
+            return Ok(None);
+        }
+        if SessionDatabase::open_read_only_briefly(&self.storage, LEASE_TIMEOUT)?
+            .local_session_cwd(session)?
+            .is_none()
+        {
+            return Ok(None);
+        }
+        self.start(session).map(Some)
     }
 
     fn start(&self, session: SessionId) -> Result<String> {

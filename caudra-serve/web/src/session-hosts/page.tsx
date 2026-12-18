@@ -1,4 +1,4 @@
-import { CpuIcon } from "lucide-react"
+import { CirclePauseIcon, CpuIcon, PlayIcon, RotateCwIcon } from "lucide-react"
 import { useEffect } from "react"
 
 import { EmptyState } from "#web/components/surfaces/empty-state"
@@ -9,6 +9,7 @@ import { StatusPill } from "#web/components/surfaces/status-pill"
 import { Button } from "#web/components/ui/button"
 import { PageHeader } from "#web/fleet/layout"
 import { useBulkHostActions } from "@/headless/session-host"
+import { useOpenSession } from "#web/router"
 import {
   hostActions,
   hostDetails,
@@ -33,8 +34,9 @@ import {
 } from "@/sessions/hosts"
 import { useApp, type AppState } from "@/store"
 
-const RUNNING_ACTIONS: readonly HostAction[] = ["stop", "restart"]
-const RESTING_ACTIONS: readonly HostAction[] = ["start"]
+const RUNNING_ACTIONS = ["stop", "restart"] as const
+const RESTING_ACTIONS = ["start"] as const
+const ICONS = { start: PlayIcon, stop: CirclePauseIcon, restart: RotateCwIcon }
 
 /** What the sidebar calls `sessionId`, or the id itself while no list showed it. */
 function sessionName(state: AppState, sessionId: string): string {
@@ -43,11 +45,14 @@ function sessionName(state: AppState, sessionId: string): string {
 
 function HostRow({ listing, host, acting, act }: { listing: SessionHosts; host: SessionHost; acting: boolean; act: (action: HostAction) => void }) {
   const name = useApp((state) => sessionName(state, host.session))
+  const openSession = useOpenSession()
   const allowed = hostActions(host)
   return (
     <ListCard
       icon={CpuIcon}
       title={name}
+      onOpen={() => openSession(host.session)}
+      wholeCard
       data-testid="session-host"
       data-session-id={host.session}
       data-state={host.state}
@@ -58,11 +63,15 @@ function HostRow({ listing, host, acting, act }: { listing: SessionHosts; host: 
         </>
       }
       meta={hostDetails(host)}
-      aside={(host.state === "running" ? RUNNING_ACTIONS : RESTING_ACTIONS).map((action) => (
-        <Button key={action} size="sm" variant="outline" className="pointer-coarse:min-h-11" disabled={acting || !allowed[action]} onClick={() => act(action)} data-testid={`host-${action}`}>
-          {HOST_ACTIONS[action]}
-        </Button>
-      ))}
+      aside={(host.state === "running" ? RUNNING_ACTIONS : RESTING_ACTIONS).map((action) => {
+        const Icon = ICONS[action]
+        return (
+          <Button key={action} size="sm" variant="outline" className="disabled:pointer-events-auto disabled:cursor-not-allowed pointer-coarse:min-h-11" disabled={acting || !allowed[action]} onClick={() => act(action)} data-testid={`host-${action}`}>
+            <Icon aria-hidden data-icon="inline-start" />
+            {HOST_ACTIONS[action]}
+          </Button>
+        )
+      })}
     />
   )
 }
@@ -115,9 +124,11 @@ export function SessionHostsPage() {
           <>
             <RefreshButton refresh={() => void refresh()} busy={acting} testId="session-hosts-refresh" />
             <Button size="sm" variant="outline" className="pointer-coarse:min-h-11" disabled={acting || !running} onClick={() => void bulk.act({ action: "restart", idle: true })} data-testid="restart-idle-hosts">
+              <RotateCwIcon aria-hidden data-icon="inline-start" />
               {RESTART_IDLE}
             </Button>
             <Button size="sm" variant="outline" className="pointer-coarse:min-h-11" disabled={acting || !running} onClick={() => void bulk.act({ action: "stop", idle: true })} data-testid="stop-idle-hosts">
+              <CirclePauseIcon aria-hidden data-icon="inline-start" />
               {STOP_IDLE}
             </Button>
           </>

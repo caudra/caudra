@@ -12,6 +12,7 @@ import { HOLD_DONE, HOLD_PROMPT, HOLD_STATUS, SMOKE_PROMPT, SMOKE_REPLY } from "
 const exec = promisify(execFile)
 const DEVICE_TOKEN = "caudra-device-token"
 const LOAD_METHOD = "session/load"
+const HOSTS_PAGE = "/hub/session-hosts"
 /** How long a reloaded page with a stopped chat is watched for a second load. */
 const RECONNECT_WINDOW_MS = 3_000
 
@@ -61,10 +62,12 @@ test("a new chat runs in a session host that the Manage page and the session men
   await expect(chat.getByText(HOLD_STATUS, { exact: true })).toBeVisible()
   await expect.poll(async () => (await hostOf(page, sessionId))?.busy).toBe(true)
 
-  await page.goto("/hub/session-hosts")
+  await page.goto(HOSTS_PAGE)
   const row = page.locator(`[data-testid="session-host"][data-session-id="${sessionId}"]`)
   await expect(row).toHaveAttribute("data-state", "running")
   await expect(row.getByTestId("host-restart")).toBeDisabled()
+  await row.getByTestId("host-restart").click({ force: true })
+  await expect(page.getByTestId("session-hosts")).toBeVisible()
   await expect(page.getByTestId("server-build")).toBeVisible()
   await page.getByTestId("restart-idle-hosts").click()
   const results = page.getByTestId("host-results")
@@ -79,7 +82,8 @@ test("a new chat runs in a session host that the Manage page and the session men
   await expect.poll(async () => (await hostOf(page, sessionId))?.generation).not.toBe(generation)
   await expect(row).toHaveAttribute("data-state", "running")
 
-  await page.goto(path)
+  await row.click({ position: { x: 8, y: 8 } })
+  await expect(page).toHaveURL(url => url.pathname === path)
   await expect(chat.getByText(HOLD_DONE, { exact: true })).toBeVisible()
   await expect(chat).toHaveAttribute("data-busy", "false")
   await input.fill(SMOKE_PROMPT)
@@ -90,6 +94,12 @@ test("a new chat runs in a session host that the Manage page and the session men
   await expect(input).toHaveValue(SMOKE_PROMPT)
   await expect(input).toHaveAttribute("placeholder", STOPPED_PLACEHOLDER)
   await expect.poll(async () => (await hostOf(page, sessionId))?.state).toBe("stopped")
+
+  await page.goto(HOSTS_PAGE)
+  await expect(row).toHaveAttribute("data-state", "stopped")
+  await row.getByRole("button").first().press("Enter")
+  await expect(page).toHaveURL(url => url.pathname === path)
+  await expect(chat.getByTestId("host-stopped")).toBeVisible()
 
   loads.length = 0
   await page.reload()

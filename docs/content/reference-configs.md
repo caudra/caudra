@@ -1540,9 +1540,10 @@ version = 14
 # Type: string[].
 # allowed_origins = []
 
-# Runs each new local web or mobile chat in a separate process so work
-# continues across server restarts. Requires Linux or macOS and persistent
-# sessions.
+# Runs local web and mobile chats in separate processes so work continues
+# across server restarts. Applies to new chats and to saved chats you resume
+# when no process owns them. Manually stopped hosts stay stopped. Requires
+# Linux or macOS and persistent sessions.
 # Type: bool.
 # session_holders = false
 

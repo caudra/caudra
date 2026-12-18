@@ -25,7 +25,7 @@ const ACTION_TIMEOUT: Duration = Duration::from_secs(120);
 const NEEDS_SERVER: &str = "No Caudra server runs. Starting or restarting a session host needs one: start it with caudra serve, then run this command again.";
 #[cfg(not(unix))]
 const NO_SERVER: &str = "No Caudra server runs. Start one with caudra serve.";
-const HOLDERS_OFF: &str = "No session host runs. To give each new web or mobile chat a host of its own, set [serve] session_holders = true in caudra.toml and restart caudra serve.";
+const HOLDERS_OFF: &str = "No session hosts are running. To host local chats you start or resume on web or mobile, set [serve] session_holders = true in the global caudra.toml and restart caudra serve.";
 const NO_HOSTS: &str = "No session host runs.";
 const NEW_HOSTS_RUN: &str = ", new hosts run";
 

@@ -574,6 +574,12 @@ const = "VERSION"
 kind = "protocol"
 
 [[tracked]]
+name = "session-holder-protocol"
+path = "src/cmd/session_holder/wire.rs"
+const = "VERSION"
+kind = "protocol"
+
+[[tracked]]
 name = "terminal-holder-protocol"
 path = "caudra-terminal-holder/src/protocol.rs"
 const = "VERSION"

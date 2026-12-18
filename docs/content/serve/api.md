@@ -144,7 +144,7 @@ These routes report on the server, rename it, and stop or restart it.
 
 | Response field | Value |
 |---|---|
-| `enabled` | Whether new local chats get their own host |
+| `enabled` | Whether Serve starts a host when you start a local chat or resume a saved local chat that no process owns |
 | `build` | The server's build ID |
 | `hosts` | An array of objects with `session`, `state`, and `busy`. Each can also include `pid`, `generation`, `build`, and `version`. The generation identifies one run of a host |
 
