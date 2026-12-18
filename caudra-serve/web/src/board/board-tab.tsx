@@ -102,9 +102,9 @@ function BoardView({ id, hosted: { client, worktree } }: { id: TabId; hosted: Ho
     const held = (lane: string) => board.cards.some(card => card.lane === lane)
     return {
       openCard: setOpened,
-      startSession: card => {
+      startSession: (card, fresh) => {
         setOpened(null)
-        launchFromCard({ worktree: worktreeRefOf(worktree), card: card.id }, worktree.root, launchDraft([card], board.lanes))
+        launchFromCard({ origin: { worktree: worktreeRefOf(worktree), card: card.id }, title: card.title, text: launchDraft([card], board.lanes), fresh }, worktree.root)
         if (phone) setPanel("chat")
       },
       copyCard: card => copy(cardMarkdown(card, board.lanes), COPIED_CARD, true, COPY_SOURCE),

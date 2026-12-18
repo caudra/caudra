@@ -2,7 +2,7 @@ import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
 import type { LinkedNode } from "@/nodes/api"
 import { startRoots } from "@/nodes/routing"
 import { checkouts, type Project } from "@/projects/api"
-import { everyProject, sessionNode, type AppState } from "@/store"
+import { everyProject, projectsOf, sessionNode, type AppState } from "@/store"
 
 /** Where a session may start on a machine: its projects, and the roots it shares that none of them covers. */
 export interface PlaceOptions {
@@ -38,8 +38,9 @@ export function latestCheckout(projects: Project[]): SessionPlace | null {
  * directory, else the checkout whose sessions changed last. */
 export function defaultPlace(state: AppState, place?: Partial<SessionPlace>): SessionPlace | null {
   if (place?.cwd !== undefined) return { node: place.node ?? SELF_NODE, cwd: place.cwd }
-  if (state.group !== null) return { node: nodeOf(state.group), cwd: state.group.root }
+  const node = place?.node
+  if (state.group !== null && (node === undefined || node === nodeOf(state.group))) return { node: nodeOf(state.group), cwd: state.group.root }
   const active = state.activeSessionId === null ? undefined : state.sessions[state.activeSessionId]
-  if (active?.cwd) return { node: sessionNode(state, state.activeSessionId), cwd: active.cwd }
-  return latestCheckout(everyProject(state))
+  if (active?.cwd && (node === undefined || node === sessionNode(state, state.activeSessionId))) return { node: sessionNode(state, state.activeSessionId), cwd: active.cwd }
+  return latestCheckout(node === undefined ? everyProject(state) : projectsOf(state, node) ?? [])
 }

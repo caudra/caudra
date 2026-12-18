@@ -50,8 +50,8 @@ export async function choosePlace(scope: Page | Locator, root: string): Promise<
   const flow = scope.getByTestId("new-session-flow").filter({ visible: true })
   await expect(flow).toBeVisible()
   const chip = flow.getByTestId("place-chip")
-  await openPlacePicker(chip)
-  await flow.getByRole("button", { name: "Browse folders…" }).click()
+  const picker = await openPlacePicker(chip)
+  await picker.getByRole("button", { name: "Browse folders…" }).first().click()
   const folders = flow.page().getByTestId("folder-picker")
   await expect(folders.getByTestId("folder-pick")).toBeEnabled()
   await folders.getByTestId("folder-path").fill(root)
@@ -63,9 +63,10 @@ export async function choosePlace(scope: Page | Locator, root: string): Promise<
 
 /** Opens the place picker of the session starter whose place chip is `chip`, unless it is open,
  * once the starter knows its places: until then the picker may still open itself. */
-export async function openPlacePicker(chip: Locator): Promise<void> {
+export async function openPlacePicker(chip: Locator): Promise<Locator> {
   await expect(chip).toHaveAttribute("aria-busy", "false")
   if ((await chip.getAttribute("aria-expanded")) !== "true") await chip.click()
+  return chip.page().getByTestId("place-picker").filter({ visible: true })
 }
 
 export async function showProjectsTab(scope: Page | Locator): Promise<Locator> {

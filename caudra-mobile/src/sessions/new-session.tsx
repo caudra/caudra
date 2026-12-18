@@ -1,8 +1,8 @@
 import type { LucideIcon } from "lucide-react-native"
-import { useContext, useEffect, useRef, useState, type ReactNode } from "react"
-import { ActivityIndicator, Pressable, ScrollView, Text, TextInput, View } from "react-native"
+import { useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react"
+import { ActivityIndicator, ScrollView, Text, TextInput, View, type TextInputInstance } from "react-native"
 import { useSafeAreaInsets } from "react-native-safe-area-context"
-import { router } from "expo-router"
+import { router, useFocusEffect } from "expo-router"
 import { useShallow } from "zustand/react/shallow"
 
 import { UNTITLED } from "@/center/model"
@@ -17,23 +17,29 @@ import { NO_PROJECTS, type Project, type Worktree } from "@/projects/api"
 import { MADE_BY, makerOf, worktreeOutline } from "@/projects/forest"
 import { attentionLabel, sessionAttention, sessionMode } from "@/sessions/organization"
 import { placeOptions } from "@/sessions/place"
-import { START_FAILED, startModels, startSession } from "@/sessions/start"
+import { placeRefusal, preparePlace, START_FAILED, startModels, startSession, UncertainCreation, type FreshWorktree } from "@/sessions/start"
 import { newSessionRefusal, projectsOf, remoteMachines, StoreContext, useApp, type AppStore, type TargetRef } from "@/store"
+import { shortRef } from "@/workbench/compare"
 import { BottomSheet, OptionRow, SheetTitle } from "~/asks/controls"
 import { useHandoff } from "~/dispatch/use-handoff"
 import { SHARE_SOURCE } from "~/intents/shared-draft"
 import { useLeaveScreen } from "~/navigation/leave-screen"
 import { queueHref } from "~/navigation/routes"
+import { DETAILS, WorktreeSheet } from "~/sessions/worktree-sheet"
 import { Button } from "~/ui/button"
 import { ChoiceRow } from "~/ui/choice-row"
-import { Icon } from "~/ui/icon"
+import { IconButton } from "~/ui/icon-button"
 import { icons } from "~/ui/icons"
 import { Notice } from "~/ui/notice"
 import { useServerName } from "~/servers/use-server-name"
 
 export const NEW_SESSION = "New session"
 export const DEFAULT_MODEL = "Default"
-export const START = "Start session"
+export const START = "Start and send"
+export const OPEN_CHAT = "Open chat"
+const STARTING = "Starting…"
+const CREATING = "Creating worktree…"
+const NEW_WORKTREE = "New worktree"
 const MACHINE = "Machine"
 const PROJECT = "Project"
 const WORKTREE = "Worktree"
@@ -46,22 +52,23 @@ const PART_SEPARATOR = ", "
 /** A worktree's indent by how many linked worktrees it sits under, the deepest lining up with the last. */
 const INDENTS = ["", "ml-4", "ml-8", "ml-12"]
 export const PROJECT_QUEUE = "Project queue"
-export const HANDOFF_NOTE = "It waits unsent in the new chat's composer, where you can edit it."
+const DRAFT_NOTE = "You can edit and send this draft in the chat."
 export const CHECKOUT_GONE = "This checkout is no longer on that machine."
 const MACHINE_GONE = "This machine is unavailable. Choose another machine."
 const PROJECT_GONE = "This project is unavailable. Choose another project."
-export const HANDOFF_INTERRUPTED = "The connection dropped before the session started. Start again."
+const CHECKOUT_CHANGED = "The checkout changed. Choose a worktree again."
+const NO_PROVIDER = "Connect a model provider on the server first."
+const MODEL_GONE = "This model is no longer available. Choose another model."
+export const HANDOFF_INTERRUPTED = "The session didn’t start. Check the destination and try again."
 const TRY_AGAIN = "Try again"
 const CHOOSE_ONE = "Choose one"
 const LOADING = "Loading…"
 const FOOTER_GAP_PX = 12
 const HANDOFF_NOTES: Partial<Record<HandoffOutcome["kind"], string>> = { busy: HANDOFF_BUSY, done: HANDOFF_DONE, interrupted: HANDOFF_INTERRUPTED }
 
-type Picking = "machine" | "project" | "worktree" | "model"
+type Picking = "machine" | "project" | "worktree" | "model" | "details"
 
-
-/** Each card or issue starts one session per app run, whichever screen starts it. */
-const startHandoff = createHandoffs()
+const handoffs = new WeakMap<AppStore, ReturnType<typeof createHandoffs>>()
 
 /** A directory a session may start in: a project's root, or a root the machine shares. */
 interface Place {
@@ -71,36 +78,13 @@ interface Place {
   project?: Project
 }
 
-function Section({ title, icon, children }: { title: string; icon: LucideIcon; children: ReactNode }) {
-  return (
-    <View className="gap-2">
-      <View className="flex-row items-center gap-2">
-        <Icon icon={icon} size="sm" className="text-muted-foreground" />
-        <Text accessibilityRole="header" className="text-sm font-medium text-muted-foreground">{title}</Text>
-      </View>
-      {children}
-    </View>
-  )
-}
-
-/** One thing the session starts with, named with its current choice. Tapping
- * it lists the choices under it, or opens a sheet where `open` is absent. */
-function Pick({ kind, title, icon, value, open, loading = false, onPress, children }: { kind: Picking; title: string; icon: LucideIcon; value: string; open?: boolean; loading?: boolean; onPress: () => void; children?: ReactNode }) {
-  const chevron = open === undefined ? icons.forward : open ? icons.up : icons.down
-  return (
-    <View>
-      <Pressable testID={`pick-${kind}`} accessibilityRole="button" accessibilityLabel={`${title}: ${value}`} accessibilityState={{ expanded: open }} onPress={onPress}
-        className="min-h-14 flex-row items-center gap-3 rounded-md px-1 py-1 active:bg-accent">
-        <Icon icon={icon} className="text-muted-foreground" />
-        <View className="min-w-0 flex-1">
-          <Text className="text-xs text-muted-foreground">{title}</Text>
-          <Text numberOfLines={1} className="text-foreground">{value}</Text>
-        </View>
-        {loading ? <ActivityIndicator testID={`${kind}-loading`} /> : <Icon icon={chevron} size="sm" className="text-muted-foreground" />}
-      </Pressable>
-      {open && <View accessibilityRole="radiogroup" accessibilityLabel={title} className="pb-2 pl-8">{children}</View>}
-    </View>
-  )
+function Pick({ kind, title, icon, value, open, onPress, children, disabled }: { kind: Picking; title: string; icon: LucideIcon; value: string; open: boolean; onPress: () => void; children: ReactNode; disabled: boolean }) {
+  return <>
+    <IconButton testID={`pick-${kind}`} label={`${title}: ${value}`} icon={icon} chipLabel={value} chevron onPress={onPress} disabled={disabled} />
+    {open && <BottomSheet testID={`${kind}-sheet`} visible onClose={onPress} header={<SheetTitle icon={icon}>{title}</SheetTitle>}>
+      <View accessibilityRole="radiogroup" accessibilityLabel={title}>{children}</View>
+    </BottomSheet>}
+  </>
 }
 
 /** The models a session may start on, the server's default first. */
@@ -140,7 +124,6 @@ function Maker({ worktree }: { worktree: Worktree }) {
   )
 }
 
-/** What a new session starts with: a draft that waits in its composer, and the machine and project to offer first. */
 export interface NewSessionStart {
   draft: Draft
   node?: NodeId
@@ -149,6 +132,7 @@ export interface NewSessionStart {
   checkout?: string
   /** A board card or an issue to start from, whose checkout is offered first. */
   handoff?: HandoffSource
+  fresh?: boolean
   /** Opened for what another app shared: it offers the project the last share's new session
    * started in first, and the session it starts leads the next share. */
   share?: true
@@ -156,47 +140,22 @@ export interface NewSessionStart {
 
 const BLANK_START: NewSessionStart = { draft: EMPTY_DRAFT }
 
-/** What waits for the new chat's composer, so the user knows it goes along. */
-function Carried({ draft }: { draft: Draft }) {
-  if (!hasPrompt(draft)) return null
-  return (
-    <Section title={MESSAGE} icon={icons.guide}>
-      <View testID="new-session-draft" className="gap-1 rounded-md border border-border px-3 py-2">
-        {draft.text !== "" && (
-          <Text numberOfLines={4} className="text-foreground">
-            {expandedText(draft).text}
-          </Text>
-        )}
-        {draft.attachments.map((item) => (
-          <Text key={item.id} numberOfLines={1} className="text-sm text-muted-foreground">
-            {item.name}
-          </Text>
-        ))}
-      </View>
-    </Section>
-  )
-}
-
-/** What a handed over card or issue asks, as read now, and why it cannot be read. */
-function HandedOver({ handoff }: { handoff: ReturnType<typeof useHandoff> }) {
+function HandedOver({ handoff, edited, card }: { handoff: ReturnType<typeof useHandoff>; edited: boolean; card: boolean }) {
   const { shown, error, changed } = handoff
   return (
-    <Section title={MESSAGE} icon={icons.guide}>
+    <View className="gap-2">
       {changed && <Notice testID="handoff-changed" tone="warning" text={HANDOFF_CHANGED} />}
       {shown !== null ? (
-        <View testID="handoff-draft" className="gap-1 rounded-md border border-border px-3 py-2">
-          <Text className="font-medium text-foreground">{shown.title}</Text>
-          <Text selectable className="text-sm text-foreground">
-            {shown.text}
-          </Text>
+        <View testID="handoff-draft" className="gap-1">
+          <Text className="text-sm font-medium text-muted-foreground">{`${card ? "From board" : "Issue"} · ${shown.title}`}</Text>
+          {changed && edited && <Text selectable className="text-sm text-foreground">{shown.text}</Text>}
         </View>
       ) : error === null ? (
         <ActivityIndicator testID="handoff-loading" />
       ) : null}
       {error !== null && <Notice testID="handoff-error" tone="danger" text={error}
         action={<Button testID="handoff-retry" icon={icons.retry} label={TRY_AGAIN} onPress={handoff.retry} />} />}
-      <Text className="text-xs text-muted-foreground">{HANDOFF_NOTE}</Text>
-    </Section>
+    </View>
   )
 }
 
@@ -208,8 +167,6 @@ function rememberShare(store: AppStore, session: TargetRef, root: string) {
   state.rememberProject({ node: session.node, root })
 }
 
-/** Picks a machine, a project, its worktree and a model, then starts a session there and leaves for its chat,
- * where `start`'s draft waits unsent. */
 export function NewSession({ start: opening = BLANK_START }: { start?: NewSessionStart }) {
   const store = useContext(StoreContext)!
   const online = useApp((state) => state.connection === "online")
@@ -221,9 +178,15 @@ export function NewSession({ start: opening = BLANK_START }: { start?: NewSessio
   const [source] = useState(opening.handoff)
   const handoff = useHandoff(source)
   const pinned = source?.kind === "card"
+  const prompt = useRef<TextInputInstance>(null)
+  const [edited, edit] = useState<string>()
+  const [initial] = useState(() => expandedText(opening.draft).text)
+  const text = edited ?? (source ? handoff.shown?.text ?? "" : initial)
+  const draftOnly = source ? !pinned : opening.share || hasPrompt(opening.draft)
+  const sends = !draftOnly && text.trim() !== ""
   const lastShare = useApp((state) => (opening.share ? state.lastProject : null))
-  const [chosenNode, setNode] = useState<NodeId>(source?.place.node ?? opening.node ?? lastShare?.node ?? SELF_NODE)
-  const node = chosenNode === lastShare?.node && !remotes.some((remote) => remote.id === chosenNode) ? SELF_NODE : chosenNode
+  const initialNode = source?.place.node ?? opening.node ?? lastShare?.node ?? SELF_NODE
+  const [node, setNode] = useState<NodeId>(initialNode)
   const machine = remotes.find((remote) => remote.id === node)
   const missingMachine = node !== SELF_NODE && machine === undefined
   const refusal = machine ? newSessionRefusal(machine) : missingMachine ? MACHINE_GONE : null
@@ -233,35 +196,53 @@ export function NewSession({ start: opening = BLANK_START }: { start?: NewSessio
     ...roots.map((root) => ({ key: `${ROOT}${root}`, label: root, cwd: root })),
   ]
   const [chosenPlace, setPlace] = useState(opening.projectId)
-  const handed = projects?.find((project) => project.worktrees?.some((tree) => tree.id === source?.place.worktree))
-  const linked = handed ?? linkedPlace(projects ?? [], opening.project ?? lastShare?.root)
-  const place = pinned
-    ? places.find((candidate) => candidate.key === handed?.id)
-    : chosenPlace !== undefined ? places.find((candidate) => candidate.key === chosenPlace)
-    : places.find((candidate) => candidate.key === linked?.id) ?? places[0]
-  const missingProject = !pinned && chosenPlace !== undefined && !place && projects !== undefined
+  const handed = source?.place.node === node ? projects?.find(project => project.worktrees?.some(tree => tree.id === source.place.worktree)) : undefined
+  const hint = node === initialNode ? opening.project ?? lastShare?.root : undefined
+  const preferred = chosenPlace ?? handed?.id ?? linkedPlace(projects ?? [], hint)?.id
+  const selected = preferred !== undefined ? places.find(candidate => candidate.key === preferred)
+    : hint !== undefined ? places.find(candidate => candidate.cwd === hint) : places[0]
+  const place = pinned && selected?.key !== handed?.id ? undefined : selected
+  const [created, setCreated] = useState<string>()
+  const missingProject = !pinned && (chosenPlace !== undefined || hint !== undefined) && !place && projects !== undefined
   const worktrees = place?.project?.worktrees ?? []
   const [chosenWorktree, setWorktree] = useState(source?.place.worktree ?? opening.checkout)
-  const worktree = worktrees.find((tree) => chosenWorktree === undefined ? tree.main : tree.id === chosenWorktree)
-  const cwd = worktree?.root ?? (chosenWorktree === undefined ? place?.cwd : undefined)
-  const checkoutGone = chosenWorktree !== undefined && worktree === undefined && projects !== undefined
+  const worktree = worktrees.find((tree) => created !== undefined ? tree.root === created : chosenWorktree === undefined ? tree.main : tree.id === chosenWorktree)
+  const cwd = place && (created ?? worktree?.root ?? (chosenWorktree === undefined ? place.cwd : undefined))
+  const checkoutGone = chosenWorktree !== undefined && worktree === undefined && projects !== undefined && (!created || !place)
+  const [fresh, setFresh] = useState<FreshWorktree | null | undefined>(opening.fresh ? undefined : null)
+  const choice = worktree && !worktree.folder && place?.project ? { project: place.key, source: worktree.id, expected_branch: worktree.branch } : undefined
+  const stale = fresh && (fresh.source !== choice?.source || fresh.project !== choice.project || fresh.expected_branch !== choice.expected_branch)
+  const [uncertain, setUncertain] = useState(false)
+  const noProvider = useApp(state => node === SELF_NODE && state.modelSetup?.ready === false)
   const catalog = useApp((state) => startModels(state, node))
   const [model, setModel] = useState<string>()
-  const [busy, setBusy] = useState(false)
+  const modelGone = model !== undefined && !catalog?.models.some(candidate => candidate.id === model)
+  const [progress, setProgress] = useState<string>()
+  const busy = progress !== undefined
   const [error, setError] = useState<string | null>(null)
   const [note, setNote] = useState<string | null>(null)
   const [picking, setPicking] = useState<Picking | null>(null)
   const insets = useSafeAreaInsets()
   const starting = useRef(false)
   const mounted = useRef(false)
-  const connections = useRef(0)
+  const generation = useRef(0)
   const leave = useLeaveScreen()
   const reachable = online && refusal === null
+
+  useFocusEffect(useCallback(() => () => { generation.current += 1 }, []))
+
+  useLayoutEffect(() => {
+    if (text && edited === undefined) prompt.current?.setSelection?.(0, 0)
+  }, [text, edited])
+
+  if (place && chosenPlace === undefined) setPlace(place.key)
+  if (worktree && chosenWorktree === undefined) setWorktree(worktree.id)
+  if (fresh === undefined && choice) setFresh(choice)
 
   useEffect(() => {
     mounted.current = true
     const unsubscribe = store.subscribe((state, previous) => {
-      if (state.connection !== previous.connection) connections.current += 1
+      if (state.connection !== previous.connection) generation.current += 1
     })
     return () => {
       mounted.current = false
@@ -273,42 +254,73 @@ export function NewSession({ start: opening = BLANK_START }: { start?: NewSessio
     if (!online) return
     void refreshNodes()
     void refreshProjects()
-  }, [online, refreshNodes, refreshProjects])
+    void store.getState().refreshSetup()
+  }, [store, online, refreshNodes, refreshProjects])
 
   useEffect(() => {
     if (reachable) void refreshModels({ node })
   }, [reachable, node, refreshModels])
 
-  function chooseNode(chosen: NodeId) {
-    setNode(chosen)
-    setPlace(undefined)
-    setWorktree(undefined)
-    setModel(undefined)
+  function choose(nextNode: NodeId, project?: string, checkout?: string) {
+    if (node !== nextNode) setModel(undefined)
+    setNode(nextNode)
+    setPlace(project)
+    setWorktree(checkout)
+    setCreated(undefined)
+    setFresh(null)
+    setUncertain(false)
     setError(null)
+    setNote(null)
     setPicking(null)
   }
 
   const toggle = (kind: Picking) => setPicking(picking === kind ? null : kind)
+  const ready = reachable && cwd !== undefined && !busy && !uncertain && fresh !== undefined && !stale && !noProvider && !modelGone
+    && (source === undefined || (handoff.shown !== null && handoff.error === null))
 
   async function start() {
-    if (!reachable || cwd === undefined || starting.current) return
+    if (!ready || !place || starting.current) return
     starting.current = true
-    setBusy(true)
+    setProgress(STARTING)
     setError(null)
     setNote(null)
-    const startHere = (text: string, attachments = opening.draft.attachments) =>
-      startSession(store, { node, cwd }, { model, placement: "route", text, attachments, sends: false })
+    const attempt = generation.current
+    const proceed = () => {
+      const state = store.getState()
+      const current = projectsOf(state, node)?.find(item => item.id === place.key)
+      if (pinned && !current?.worktrees?.some(tree => tree.id === source.place.worktree)) return false
+      if (place.project && current?.root !== place.cwd) return false
+      if (worktree && !current?.worktrees?.some(tree => tree.id === worktree.id && tree.root === cwd)) return false
+      return mounted.current && generation.current === attempt && state.connection === "online" && placeRefusal(state, node) === null
+        && !(node === SELF_NODE && state.modelSetup?.ready === false)
+        && (model === undefined || startModels(state, node)?.models.some(item => item.id === model) === true)
+    }
+    let destination = { node, cwd }
+    const prepare = fresh ? async () => {
+      setProgress(CREATING)
+      destination = await preparePlace(store, destination, fresh)
+      setCreated(destination.cwd)
+      setFresh(null)
+      setProgress(STARTING)
+    } : undefined
+    const startHere = () => {
+      if (!proceed()) throw new Error(HANDOFF_INTERRUPTED)
+      return startSession(store, destination, { model, placement: "route", text, attachments: source ? [] : opening.draft.attachments, sends, proceed })
+    }
     try {
       if (source === undefined) {
-        const session = await startHere(expandedText(opening.draft).text)
-        if (opening.share) rememberShare(store, { id: session, title: NEW_SESSION, node, cwd }, place?.cwd ?? cwd)
-        leave()
+        if (prepare) await prepare()
+        const session = await startHere()
+        if (opening.share) rememberShare(store, { id: session, title: NEW_SESSION, ...destination }, place.cwd)
+        if (mounted.current) leave()
       } else if (handoff.shown !== null) {
-        const connection = connections.current
+        const startHandoff = handoffs.get(store) ?? createHandoffs()
+        handoffs.set(store, startHandoff)
         const outcome = await startHandoff(source, handoff.shown, {
           read: handoff.read,
-          proceed: () => mounted.current && connections.current === connection,
-          start: (text) => startHere(text, []),
+          proceed,
+          prepare,
+          start: startHere,
           started: (session) => {
             if (source.kind === "card") store.getState().owesCardLink({ worktree: source.place, card: source.card }, session)
           },
@@ -319,81 +331,91 @@ export function NewSession({ start: opening = BLANK_START }: { start?: NewSessio
         } else setNote(HANDOFF_NOTES[outcome.kind] ?? null)
       }
     } catch (failure) {
+      if (failure instanceof UncertainCreation) setUncertain(true)
       setError(failure instanceof Error ? failure.message : START_FAILED)
     } finally {
       starting.current = false
-      setBusy(false)
+      setProgress(undefined)
     }
   }
 
-  const ready = reachable && cwd !== undefined && !busy && (source === undefined || handoff.shown !== null)
   const defaultName = catalog?.models.find((candidate) => candidate.id === catalog.defaultModel)?.name
   const chosenModel = catalog?.models.find((candidate) => candidate.id === model)?.name
+  const modelLabel = chosenModel ?? defaultName ?? DEFAULT_MODEL
   const loadingPlaces = projects === undefined && roots.length === 0
   return (
     <View className="flex-1">
-      <ScrollView testID="new-session-form" className="flex-1" contentContainerClassName="gap-4 p-4" keyboardShouldPersistTaps="handled">
-        {source === undefined ? <Carried draft={opening.draft} /> : <HandedOver handoff={handoff} />}
-        <View className="gap-1">
+      <ScrollView testID="new-session-form" className="flex-1" contentContainerClassName="gap-3 p-4" keyboardShouldPersistTaps="handled">
+        <TextInput ref={prompt} testID="new-session-draft" accessibilityLabel={MESSAGE} placeholder="Ask Caudra" placeholderTextColorClassName="accent-muted-foreground"
+          multiline textAlignVertical="top" value={text} onChangeText={edit} editable={!busy && (!source || handoff.shown !== null)}
+          className="min-h-32 max-h-60 rounded-xl border border-border px-3 py-2.5 text-base leading-6 text-foreground focus:border-primary" />
+        {!source && opening.draft.attachments.map(item => <Text key={item.id} className="text-sm text-muted-foreground">{item.name}</Text>)}
+        {draftOnly && <Text className="text-sm text-muted-foreground">{DRAFT_NOTE}</Text>}
+        {source && <HandedOver handoff={handoff} edited={edited !== undefined} card={pinned} />}
+        {pinned && <Text className="text-sm text-muted-foreground">{[machine?.label ?? serverName, place?.label].filter(Boolean).join(" · ")}</Text>}
+        <View className="flex-row flex-wrap items-center gap-2">
           {(remotes.length > 0 || missingMachine) && !pinned && (
-            <Pick kind="machine" title={MACHINE} icon={icons.server} value={missingMachine ? CHOOSE_ONE : machine?.label ?? serverName} open={picking === "machine"} onPress={() => toggle("machine")}>
-              <ChoiceRow testID="machine-self" label={serverName} selected={node === SELF_NODE} onPress={() => chooseNode(SELF_NODE)} />
+            <Pick kind="machine" title={MACHINE} icon={icons.server} value={missingMachine ? CHOOSE_ONE : machine?.label ?? serverName} disabled={busy} open={picking === "machine"} onPress={() => toggle("machine")}>
+              <ChoiceRow testID="machine-self" label={serverName} selected={node === SELF_NODE} onPress={() => choose(SELF_NODE)} />
               {remotes.map((remote) => {
                 const why = newSessionRefusal(remote)
                 return <ChoiceRow key={remote.id} testID={`machine-${remote.id}`} label={remote.label} detail={why ?? undefined} selected={node === remote.id}
-                  disabled={why !== null} onPress={() => chooseNode(remote.id)} />
+                  disabled={why !== null} onPress={() => choose(remote.id)} />
               })}
             </Pick>
           )}
           {refusal === null && !pinned && (
-            <Pick kind="project" title={PROJECT} icon={icons.folder} value={place?.label ?? (loadingPlaces ? LOADING : places.length ? CHOOSE_ONE : NO_PROJECTS)} loading={loadingPlaces}
+            <Pick kind="project" title={PROJECT} icon={icons.folder} value={place?.label ?? (loadingPlaces ? LOADING : places.length ? CHOOSE_ONE : NO_PROJECTS)} disabled={busy || places.length === 0}
               open={picking === "project"} onPress={() => toggle("project")}>
               {places.map((candidate) => (
                 <ChoiceRow key={candidate.key} testID={`place-${candidate.key}`} label={candidate.label} detail={candidate.project === undefined ? undefined : candidate.cwd}
-                  selected={candidate.key === place?.key}
-                  onPress={() => {
-                    setPlace(candidate.key)
-                    setWorktree(undefined)
-                    setPicking(null)
-                  }} />
+                  selected={candidate.key === place?.key} onPress={() => choose(node, candidate.key)} />
               ))}
             </Pick>
           )}
-          {(worktrees.length > 1 || (checkoutGone && worktrees.length > 0)) && place?.project !== undefined && (
-            <Pick kind="worktree" title={WORKTREE} icon={icons.changes} value={worktree === undefined ? CHOOSE_ONE : (worktree.branch ?? DETACHED)}
+          {worktrees.length > 0 && !worktree?.folder && place?.project !== undefined && (
+            <Pick kind="worktree" title={WORKTREE} icon={icons.changes} value={worktree === undefined ? created ?? CHOOSE_ONE : (worktree.branch ?? DETACHED)} disabled={busy}
               open={picking === "worktree"} onPress={() => toggle("worktree")}>
               {worktreeOutline(place.project).map(({ worktree: tree, depth }) => (
                 <View key={tree.id} className={INDENTS[Math.min(depth, INDENTS.length - 1)]}>
                   <ChoiceRow testID={`worktree-${tree.id}`} label={tree.branch ?? DETACHED} detail={tree.main ? MAIN_CHECKOUT : tree.root} selected={tree.id === worktree?.id}
-                    onPress={() => {
-                      setWorktree(tree.id)
-                      setPicking(null)
-                    }}>
+                    onPress={() => choose(node, place.key, tree.id)}>
                     <Maker worktree={tree} />
                   </ChoiceRow>
                 </View>
               ))}
             </Pick>
           )}
-          {catalog !== null && (
-            <Pick kind="model" title={MODEL} icon={icons.model} value={chosenModel ?? [DEFAULT_MODEL, defaultName].filter(Boolean).join(PART_SEPARATOR)} onPress={() => setPicking("model")} />
-          )}
+          {catalog !== null && <IconButton testID="pick-model" icon={icons.model} label={`${MODEL}: ${modelLabel}`} chipLabel={modelLabel} chevron disabled={busy} onPress={() => setPicking("model")} />}
         </View>
-        {worktree !== undefined && source === undefined && (
-          <View className="flex-row">
-            <Button testID="open-queue" icon={icons.board} label={PROJECT_QUEUE}
-              onPress={() => router.push(queueHref({ node, worktree: worktree.id }))} />
-          </View>
-        )}
-      </ScrollView>
-      <View className="gap-2 border-t border-border bg-background px-4 pt-3" style={{ paddingBottom: insets.bottom + FOOTER_GAP_PX }}>
+        {choice && <View className="flex-row flex-wrap items-center gap-2">
+          <IconButton testID="new-worktree" icon={fresh ? icons.check : icons.add} label={NEW_WORKTREE} chipLabel={NEW_WORKTREE}
+            selected={!!fresh} disabled={busy || uncertain} onPress={() => { setFresh(fresh ? null : choice); setError(null) }} />
+          {fresh && <Button testID="pick-details" tone="ghost" icon={icons.controls} label={DETAILS} disabled={busy || uncertain} onPress={() => setPicking("details")} />}
+        </View>}
+        {fresh && <Text testID="fresh-destination" className="text-sm text-foreground">
+          {`${fresh.branch?.trim() || NEW_WORKTREE} · from ${fresh.base ? shortRef(fresh.base) : fresh.expected_branch ?? DETACHED}`}
+        </Text>}
+        {created && <Text selectable testID="created-destination" className="text-sm text-foreground">{created}</Text>}
         {refusal !== null && <Notice testID="new-session-refusal" tone="danger" text={refusal} />}
         {refusal === null && missingProject && <Notice testID="project-gone" tone="danger" text={PROJECT_GONE} />}
         {refusal === null && !missingProject && checkoutGone && <Notice testID="checkout-gone" tone="danger" text={CHECKOUT_GONE} />}
+        {stale && choice && <Notice testID="checkout-changed" tone="warning" text={CHECKOUT_CHANGED} />}
+        {noProvider && <Notice testID="no-provider" tone="warning" text={NO_PROVIDER}
+          action={<Button label={TRY_AGAIN} icon={icons.retry} onPress={() => void store.getState().refreshSetup()} />} />}
+        {modelGone && <Notice testID="model-gone" tone="warning" text={MODEL_GONE}
+          action={<Button label={DEFAULT_MODEL} onPress={() => setModel(undefined)} />} />}
         {error !== null && <Notice testID="new-session-error" tone="danger" text={error} />}
         {note !== null && <Notice testID="handoff-note" text={note} />}
-        <Button testID="start-session" tone="primary" icon={icons.newSession} label={START} busy={busy} disabled={!ready} onPress={() => void start()} />
+        {worktree && !worktree.folder && !source && <View className="flex-row">
+          <Button testID="open-queue" tone="ghost" icon={icons.board} label={PROJECT_QUEUE} disabled={busy}
+            onPress={() => router.push(queueHref({ node, worktree: worktree.id }))} />
+        </View>}
+      </ScrollView>
+      <View className="border-t border-border bg-background px-4 pt-3" style={{ paddingBottom: insets.bottom + FOOTER_GAP_PX }}>
+        <Button testID="start-session" tone="primary" icon={sends ? icons.send : icons.newSession} label={progress ?? (sends ? START : OPEN_CHAT)} busy={busy} disabled={!ready && !busy} onPress={() => void start()} />
       </View>
+      {picking === "details" && fresh && <WorktreeSheet node={node} fresh={fresh} change={setFresh} close={() => setPicking(null)} />}
       {picking === "model" && catalog !== null && (
         <ModelSheet catalog={catalog} model={model} defaultName={defaultName} onClose={() => setPicking(null)}
           onPick={(chosen) => {

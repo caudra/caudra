@@ -1,9 +1,10 @@
 import { beforeEach, expect, jest, test } from "@jest/globals"
-import { act, fireEvent, render, screen } from "@testing-library/react-native"
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react-native"
 import { router } from "expo-router"
 
 import { EMPTY_DRAFT } from "@/composer/draft"
 import { pasteLabel } from "@/composer/pastes"
+import { Refused } from "@/lib/api"
 import { SELF_NODE } from "@/lib/node"
 import { testNodeId } from "@/test/ids"
 import type { LinkedNode } from "@/nodes/api"
@@ -11,8 +12,9 @@ import { NO_PROJECTS, type Project, type Worktree } from "@/projects/api"
 import { MADE_BY } from "@/projects/forest"
 import { ATTENTION_LABELS } from "@/sessions/organization"
 import { NO_NEW_SESSIONS, StoreContext, type AppState } from "@/store"
+import { workbenchClient } from "@/workbench/client"
 import { queueHref } from "~/navigation/routes"
-import { NewSession, type NewSessionStart } from "~/sessions/new-session"
+import { NewSession, OPEN_CHAT, START, type NewSessionStart } from "~/sessions/new-session"
 import { quietStore } from "~/test/quiet-store"
 
 const STARTED = "s-started"
@@ -42,7 +44,7 @@ const CLOSED: LinkedNode = {
 }
 
 const mockLeave = jest.fn()
-jest.mock("expo-router", () => ({ router: { push: jest.fn() } }))
+jest.mock("expo-router", () => ({ router: { push: jest.fn() }, useFocusEffect: () => undefined }))
 jest.mock("~/navigation/leave-screen", () => ({ useLeaveScreen: () => mockLeave }))
 jest.mock("react-native-safe-area-context", () => ({ useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 }) }))
 jest.mock("~/servers/use-server-name", () => ({ useServerName: () => "Studio" }))
@@ -95,6 +97,16 @@ test("a missing Workspace project never starts in a different project with the s
   expect(screen.getByTestId("start-session")).toBeDisabled()
 })
 
+test("a missing linked project waits for a new choice, even with another project available", async () => {
+  await renderNewSession({}, undefined, { draft: { text: PROMPT, attachments: [] }, project: DOCS.name })
+  expect(screen.getByTestId("project-gone")).toBeOnTheScreen()
+  expect(screen.getByTestId("start-session")).toBeDisabled()
+  await fireEvent.press(screen.getByTestId("pick-project"))
+  await fireEvent.press(screen.getByTestId(`place-${APP.id}`))
+  expect(screen.getByTestId("start-session")).toBeEnabled()
+  expect(screen.getByTestId("start-session")).toHaveTextContent(OPEN_CHAT)
+})
+
 test("a missing remote never starts on the local machine without a new choice", async () => {
   await renderNewSession({}, undefined, { draft: EMPTY_DRAFT, node: CLOSED.id, projectId: APP.id, checkout: FEATURE.id })
   expect(screen.getByTestId("new-session-refusal")).toBeTruthy()
@@ -127,7 +139,8 @@ test.each([
   const { store } = await renderNewSession({}, undefined, { draft })
   const submitDraft = jest.spyOn(store.getState(), "submitDraft")
 
-  expect(screen.getByTestId("new-session-draft")).toHaveTextContent(expanded)
+  expect(screen.getByTestId("new-session-draft")).toHaveDisplayValue(expanded)
+  expect(screen.getByTestId("start-session")).toHaveTextContent(OPEN_CHAT)
   await fireEvent.press(screen.getByTestId("start-session"))
 
   expect(store.getState().drafts[STARTED]).toEqual({ text: expanded, attachments: [] })
@@ -140,7 +153,107 @@ test("a link's project is offered first", async () => {
 
   await fireEvent.press(screen.getByTestId("pick-project"))
   expect(screen.getByTestId(`place-${DOCS.id}`)).toBeChecked()
-  expect(screen.queryByTestId("new-session-draft")).toBeNull()
+  expect(screen.getByTestId("new-session-draft")).toHaveDisplayValue("")
+})
+
+test("the first prompt survives toggling a fresh checkout and sends only on confirmation", async () => {
+  const submitDraft = jest.fn<AppState["submitDraft"]>(() => true)
+  const freshWorktree = jest.fn<AppState["freshWorktree"]>()
+  const { newSession } = await renderNewSession({ projectTree: [{ ...APP, worktrees: [MAIN] }], freshWorktree, submitDraft })
+  expect(screen.getByTestId("start-session")).toHaveTextContent(OPEN_CHAT)
+  await fireEvent.changeText(screen.getByTestId("new-session-draft"), PROMPT)
+  await fireEvent.press(screen.getByTestId("new-worktree"))
+  expect(screen.getByTestId("fresh-destination")).toHaveTextContent("New worktree · from main")
+  await fireEvent.press(screen.getByTestId("new-worktree"))
+  expect(screen.getByTestId("new-session-draft")).toHaveDisplayValue(PROMPT)
+  expect(newSession).not.toHaveBeenCalled()
+  expect(submitDraft).not.toHaveBeenCalled()
+  expect(screen.getByTestId("start-session")).toHaveTextContent(START)
+  await fireEvent.press(screen.getByTestId("start-session"))
+  expect(freshWorktree).not.toHaveBeenCalled()
+  expect(submitDraft).toHaveBeenCalledWith(STARTED, { text: PROMPT, attachments: [] }, "queue")
+})
+
+test("a plain folder offers no Git controls", async () => {
+  await renderNewSession({ projectTree: [{ ...DOCS, worktrees: null }] })
+  expect(screen.queryByTestId("new-worktree")).toBeNull()
+  expect(screen.queryByTestId("pick-worktree")).toBeNull()
+  expect(screen.getByTestId("start-session")).toBeEnabled()
+})
+
+test("a provider or branch change blocks creation without losing the prompt", async () => {
+  const freshWorktree = jest.fn<AppState["freshWorktree"]>()
+  const { store } = await renderNewSession({ freshWorktree })
+  await fireEvent.changeText(screen.getByTestId("new-session-draft"), PROMPT)
+  await fireEvent.press(screen.getByTestId("new-worktree"))
+  await act(() => store.setState({ modelSetup: { ready: false, provider: null, model: null, reason: null } }))
+  expect(screen.getByTestId("no-provider")).toBeOnTheScreen()
+  expect(screen.getByTestId("start-session")).toBeDisabled()
+  await act(() => store.setState({ modelSetup: null, projectTree: [{ ...APP, worktrees: [{ ...MAIN, branch: "next" }] }] }))
+  expect(screen.getByTestId("checkout-changed")).toBeOnTheScreen()
+  expect(screen.getByTestId("start-session")).toBeDisabled()
+  expect(screen.getByTestId("new-session-draft")).toHaveDisplayValue(PROMPT)
+  expect(freshWorktree).not.toHaveBeenCalled()
+})
+
+test("a share keeps attachments and remembers the chosen project and created checkout without sending", async () => {
+  const image = { kind: "image" as const, id: "photo", name: "photo.png", size: 3, mimeType: "image/png", data: "AAAA" }
+  const submitDraft = jest.fn<AppState["submitDraft"]>()
+  const { store } = await renderNewSession({ submitDraft, freshWorktree: async () => FEATURE }, undefined,
+    { share: true, draft: { text: "Review", attachments: [image] } })
+  expect(screen.getByText(image.name)).toBeOnTheScreen()
+  await fireEvent.changeText(screen.getByTestId("new-session-draft"), PROMPT)
+  await fireEvent.press(screen.getByTestId("new-worktree"))
+  await fireEvent.press(screen.getByTestId("start-session"))
+  await waitFor(() => expect(mockLeave).toHaveBeenCalled())
+  expect(submitDraft).not.toHaveBeenCalled()
+  expect(store.getState().drafts[STARTED]).toEqual({ text: PROMPT, attachments: [image] })
+  expect(store.getState().lastProject).toEqual({ node: SELF_NODE, root: MAIN.root })
+  expect(store.getState().targetSessions[STARTED]?.cwd).toBe(FEATURE.root)
+})
+
+test("details load refs only on demand and a failed launch retries in the created checkout", async () => {
+  const freshWorktree = jest.fn<AppState["freshWorktree"]>(async () => FEATURE)
+  const refs = { current: MAIN.branch, branches: [{ name: "release", target: "abc" }], remotes: [], tags: [], upstream: null, remote_names: [] }
+  const worktreeClient = jest.fn<AppState["worktreeClient"]>(({ worktree }) => workbenchClient(worktree, { node: SELF_NODE, token: () => null, fetch: async () => Response.json(refs) }))
+  const { newSession } = await renderNewSession({ freshWorktree, worktreeClient }, { chatError: REFUSED })
+  await fireEvent.press(screen.getByTestId("new-worktree"))
+  expect(worktreeClient).not.toHaveBeenCalled()
+  await fireEvent.press(screen.getByTestId("pick-details"))
+  await fireEvent.changeText(screen.getByTestId("branch-name"), "feature")
+  await fireEvent.press(await screen.findByTestId("base-refs/heads/release"))
+  await fireEvent.press(screen.getByTestId("details-done"))
+  expect(freshWorktree).not.toHaveBeenCalled()
+  expect(worktreeClient).toHaveBeenCalledWith({ node: SELF_NODE, worktree: MAIN.id })
+  await fireEvent.press(screen.getByTestId("start-session"))
+  expect(await screen.findByTestId("new-session-error")).toHaveTextContent(REFUSED)
+  expect(freshWorktree).toHaveBeenCalledWith(SELF_NODE, { project: APP.id, source: MAIN.id, expected_branch: MAIN.branch, branch: "feature", base: "refs/heads/release" })
+  expect(screen.getByTestId("created-destination")).toHaveTextContent(FEATURE.root)
+  newSession.mockResolvedValue(STARTED)
+  await fireEvent.press(screen.getByTestId("start-session"))
+  expect(newSession).toHaveBeenCalledTimes(2)
+  expect(newSession).toHaveBeenLastCalledWith(FEATURE.root, undefined, SELF_NODE, "route")
+  expect(freshWorktree).toHaveBeenCalledTimes(1)
+})
+
+test("a refused creation keeps the choice, an uncertain creation requires a checkout selection", async () => {
+  const freshWorktree = jest.fn<AppState["freshWorktree"]>().mockRejectedValueOnce(new Refused(REFUSED, 409)).mockRejectedValueOnce(new Error())
+  const { newSession } = await renderNewSession({ freshWorktree })
+  await fireEvent.changeText(screen.getByTestId("new-session-draft"), PROMPT)
+  await fireEvent.press(screen.getByTestId("new-worktree"))
+  await fireEvent.press(screen.getByTestId("start-session"))
+  expect(await screen.findByTestId("new-session-error")).toHaveTextContent(REFUSED)
+  expect(screen.getByTestId("new-worktree")).toBeSelected()
+  await fireEvent.press(screen.getByTestId("start-session"))
+  await waitFor(() => expect(screen.getByTestId("new-worktree")).toBeDisabled())
+  expect(screen.getByTestId("start-session")).toBeDisabled()
+  expect(screen.getByTestId("new-session-draft")).toHaveDisplayValue(PROMPT)
+  expect(newSession).not.toHaveBeenCalled()
+  await fireEvent.press(screen.getByTestId("pick-worktree"))
+  await fireEvent.press(screen.getByTestId("worktree-feature"))
+  await fireEvent.press(screen.getByTestId("start-session"))
+  expect(newSession).toHaveBeenCalledWith(FEATURE.root, undefined, SELF_NODE, "route")
+  expect(freshWorktree).toHaveBeenCalledTimes(2)
 })
 
 test("a start the server refuses says why and stays on the screen", async () => {

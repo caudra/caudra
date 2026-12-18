@@ -66,7 +66,7 @@ Once the browser signs in, [Home](/docs/serve/web-ui/#home) shows `Getting start
 
 1. `Add a project folder` opens a folder picker on the server's machine. The step starts out done when the server added a project.
 2. `Connect a model provider` signs in to a provider or saves a key. The step starts out done when the default model's provider already has an account or needs none.
-3. `Start your first session` moves to the prompt box. Type what you want done and press `Enter`, as [Chat](/docs/serve/chat/) describes.
+3. `Start your first session` moves to the prompt box. Type what you want done and choose `Start and send`, as [Chat](/docs/serve/chat/) describes.
 
 The list goes away once all three steps are done. `Hide` dismisses it in this browser.
 

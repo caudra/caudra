@@ -1,40 +1,31 @@
 import { lazy, Suspense, useContext, useEffect, useRef, useState, type Ref } from "react"
-import { FolderIcon } from "lucide-react"
+import { ArrowUpIcon, CheckIcon, ChevronDownIcon, FolderIcon, GitBranchPlusIcon, KanbanIcon, LoaderCircleIcon, MessageSquarePlusIcon } from "lucide-react"
 import { useShallow } from "zustand/react/shallow"
 
-import type { ChatPlacement } from "@/center/model"
-import { NEW_SESSION } from "#web/components/shell"
+import { activeTab, scopeKey, type ChatPlacement } from "@/center/model"
 import { Button } from "#web/components/ui/button"
 import { Textarea } from "#web/components/ui/textarea"
+import { ModelChoice } from "#web/composer/pickers"
+import { useCoarsePointer } from "#web/hooks/use-mobile"
 import { HubLoginDialog } from "#web/hub-provider-accounts/login-dialog"
 import { MachineMark } from "#web/nodes/machine-mark"
+import { WorktreeSettings } from "#web/sessions/worktree-settings"
 import { SELF_NODE } from "@/lib/node"
-import { placeLabel } from "@/projects/api"
+import { checkoutAt, placeLabel } from "@/projects/api"
 import { defaultPlace, type SessionPlace } from "@/sessions/place"
-import { placeRefusal, START_FAILED, startSession } from "@/sessions/start"
-import { everyProject, machineLabel, StoreContext, useApp } from "@/store"
+import { placeRefusal, preparePlace, START_FAILED, startModels, startSession, UncertainCreation, type FreshWorktree } from "@/sessions/start"
+import { machineLabel, projectsOf, StoreContext, useApp, type CardLaunch } from "@/store"
 
 const PlacePicker = lazy(() => import("#web/sessions/place-picker"))
-
 export const CHOOSE_PLACE = "Choose a place"
-const PROMPT_HINT = "What should it do? Leave empty to open the chat first."
 
-/** Starts a session in a place it offers, `place` first when given, and sends
- * what the user wrote as its first prompt, or leaves it in the chat's
- * composer unless `sends`. The chat shows as `placement` says. */
 export default function SessionStarter({
-  place,
-  placement = "tab",
-  initialText = "",
-  sends = true,
-  autoFocus = false,
-  promptRef,
-  complete,
-  onBusyChange,
+  place, placement = "tab", initialText = "", card, sends = true, autoFocus = false, promptRef, complete, onBusyChange,
 }: {
   place?: Partial<SessionPlace>
   placement?: ChatPlacement
   initialText?: string
+  card?: CardLaunch
   sends?: boolean
   autoFocus?: boolean
   promptRef?: Ref<HTMLTextAreaElement>
@@ -42,133 +33,172 @@ export default function SessionStarter({
   onBusyChange?: (busy: boolean) => void
 }) {
   const store = useContext(StoreContext)!
-  const offered = useApp(useShallow((state) => defaultPlace(state, place)))
+  const coarse = useCoarsePointer()
   const [chosen, setChosen] = useState<SessionPlace | null>(null)
-  const target = chosen ?? offered
+  const scope = useApp(state => scopeKey(state.group))
+  const [previousScope, setPreviousScope] = useState(scope)
+  const target = useApp(useShallow(state => chosen ?? defaultPlace(state, place)))
+  const node = target?.node ?? place?.node ?? SELF_NODE
+  const projects = useApp(state => projectsOf(state, node))
+  const listed = useApp(state => state.projectTree !== null || state.projectsError !== null)
+  const machine = useApp(state => machineLabel(state, node))
+  const refusal = useApp(state => placeRefusal(state, node))
+  const online = useApp(state => state.connection === "online")
+  const setup = useApp(state => state.modelSetup)
+  const missing = node === SELF_NODE && setup?.ready === false
+  const catalog = useApp(state => startModels(state, node))
+  const [model, setModel] = useState<string>()
+  const missingModel = model !== undefined && !catalog?.models.some(item => item.id === model)
+  const [text, setText] = useState(initialText)
+  const [phase, setPhase] = useState<string | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  const [uncertain, setUncertain] = useState(false)
+  const [choosing, setChoosing] = useState<"inline" | "explicit" | "closed" | null>(null)
+  const [fresh, setFresh] = useState<FreshWorktree | null | undefined>(card?.fresh ? undefined : null)
   const placeChip = useRef<HTMLButtonElement>(null)
-  const refreshSetup = useApp(state => state.refreshSetup)
-  const model = useApp(state => state.modelSetup)
-  const missing = (target?.node ?? SELF_NODE) === SELF_NODE && model?.ready === false
+  const starting = useRef(false)
+  const mounted = useRef(false)
+  const busy = phase !== null
+  const at = target && checkoutAt(target.cwd, projects ?? [])
+  const tree = at?.worktree
+  const pinned = card && projects?.find(project => project.worktrees?.some(item => item.id === card.origin.worktree.worktree))
+  const wrongProject = card && (!pinned || pinned.id !== at?.project.id || node !== card.origin.worktree.node || !tree)
+  const source = at && tree && !tree.folder ? { source: tree.id, project: at.project.id, expected_branch: tree.branch } : undefined
+  if (previousScope !== scope) {
+    setPreviousScope(scope)
+    if (!place && !text && !busy && !fresh && !error) {
+      setChosen(null)
+      setModel(undefined)
+    }
+  } else if (!chosen && target) setChosen(target)
+  if (fresh === undefined && source) setFresh(source)
+  const stale = fresh && (fresh.source !== source?.source || fresh.expected_branch !== source.expected_branch || fresh.project !== source.project)
+  if (choosing === null && listed && target === null) setChoosing("inline")
+  const picking = choosing === "inline" || choosing === "explicit"
+  const ready = online && !busy && target && !wrongProject && !refusal && !missing && !missingModel && !uncertain && !stale && fresh !== undefined
+  const sending = sends && text.trim() !== ""
+  const ActionIcon = sending ? ArrowUpIcon : MessageSquarePlusIcon
+
   useEffect(() => {
+    mounted.current = true
+    const { refreshSetup } = store.getState()
     void refreshSetup()
     window.addEventListener("focus", refreshSetup)
-    return () => window.removeEventListener("focus", refreshSetup)
-  }, [refreshSetup])
-  const listed = useApp((state) => state.projectTree !== null || state.projectsError !== null)
-  const [choosing, setChoosing] = useState<boolean | null>(null)
-  // The picker opens itself only once the places are listed and none is offered, and then stays
-  // open until the person picks or closes it, so a place that arrives later never closes it under them.
-  if (choosing === null && listed && target === null) setChoosing(true)
-  const picking = choosing === true
-  const where = useApp((state) => (target === null ? CHOOSE_PLACE : placeLabel(target.cwd, everyProject(state))))
-  const machine = useApp((state) => (target === null ? null : machineLabel(state, target.node)))
-  const refusal = useApp((state) => (target === null ? null : placeRefusal(state, target.node)))
-  const [text, setText] = useState(initialText)
-  const [busy, setBusy] = useState(false)
-  const [error, setError] = useState<string | null>(null)
-  const working = (value: boolean) => {
-    setBusy(value)
-    onBusyChange?.(value)
+    return () => {
+      mounted.current = false
+      window.removeEventListener("focus", refreshSetup)
+    }
+  }, [store])
+  useEffect(() => {
+    if (online && !refusal) void store.getState().refreshModels({ node })
+  }, [store, online, refusal, node])
+
+  function closePicker() {
+    setChoosing("closed")
+    placeChip.current?.focus()
   }
-  const submit = async () => {
-    if (busy || target === null || refusal !== null || missing) return
-    working(true)
+  function pick(picked: SessionPlace) {
+    if (picked.node !== node) setModel(undefined)
+    setChosen(picked)
+    setFresh(null)
+    setUncertain(false)
     setError(null)
+    closePicker()
+  }
+  async function submit() {
+    if (!ready || !target || starting.current) return
+    starting.current = true
+    onBusyChange?.(true)
+    setChoosing("closed")
+    setError(null)
+    let interrupted = false
+    const tab = typeof placement === "object" && "bind" in placement ? placement.bind : undefined
+    let replacement: string | undefined
+    const unsubscribe = store.subscribe(({ connection, center }, previous) => {
+      if (connection !== "online") interrupted = true
+      if (center !== previous.center && activeTab(center) !== activeTab(previous.center)) {
+        const next = center.tabs[activeTab(center)]
+        if (!replacement && next?.kind === "chat" && (!tab || !center.tabs[tab])) replacement = next.session
+        else interrupted = true
+      }
+    })
+    const proceed = (session?: string) => !interrupted && (replacement === undefined ? mounted.current : session === replacement && (!!tab || mounted.current))
     try {
-      const session = await startSession(store, target, { placement, text, sends })
+      let destination = target
+      if (fresh) {
+        setPhase("Creating worktree…")
+        destination = await preparePlace(store, target, fresh)
+        setChosen(destination)
+        setFresh(null)
+        if (!proceed()) throw new Error("Worktree created. Start again to open the chat here.")
+        if (node === SELF_NODE && store.getState().modelSetup?.ready === false) return
+        if (model && !startModels(store.getState(), node)?.models.some(item => item.id === model)) return
+      }
+      setPhase("Starting…")
+      const session = await startSession(store, destination, { placement, model, text, sends, proceed })
       setText("")
       complete?.(session)
-    } catch (error) {
-      setError(error instanceof Error ? error.message : START_FAILED)
+    } catch (failure) {
+      setUncertain(failure instanceof UncertainCreation)
+      setError(failure instanceof Error ? failure.message : START_FAILED)
     } finally {
-      working(false)
+      unsubscribe()
+      starting.current = false
+      setPhase(null)
+      onBusyChange?.(false)
     }
   }
   return (
-    <div data-testid="new-session-flow" className="grid min-w-0 gap-3">
-      <div className="flex min-w-0 flex-wrap items-center gap-2 text-sm">
-        <span className="text-muted-foreground">Start in</span>
-        <Button
-          type="button"
-          variant="outline"
-          size="sm"
-          className="min-w-0 max-w-full"
-          aria-expanded={picking}
-          aria-busy={target === null && !listed}
-          data-testid="place-chip"
-          ref={placeChip}
-          title={target?.cwd}
-          disabled={busy}
-          onClick={() => setChoosing(!picking)}
-        >
-          <FolderIcon aria-hidden />
-          <span className="truncate">{where}</span>
-          {target !== null && machine !== null && (
-            <span className="flex min-w-0 items-center gap-1 text-muted-foreground">
-              <MachineMark node={target.node} />
-              <span className="truncate">{machine}</span>
-            </span>
-          )}
-        </Button>
-      </div>
-      {picking && (
-        <div className="rounded-md border p-3">
-          <Suspense fallback={<p role="status">Loading places…</p>}>
-            <PlacePicker
-              place={target ?? place}
-              onBusyChange={working}
-              pick={(picked) => {
-                setChosen(picked)
-                setChoosing(false)
-                placeChip.current?.focus()
-              }}
-            />
-          </Suspense>
-        </div>
-      )}
-      <form
-        className="grid min-w-0 gap-3"
-        onSubmit={(event) => {
-          event.preventDefault()
-          void submit()
-        }}
-      >
-        <Textarea
-          ref={promptRef}
-          aria-label="First prompt"
-          data-testid="starter-prompt"
-          className="max-h-60"
-          placeholder={PROMPT_HINT}
-          value={text}
-          disabled={busy}
-          autoFocus={autoFocus}
-          onChange={(event) => setText(event.target.value)}
-          onKeyDown={(event) => {
-            if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing) return
+    <div data-testid="new-session-flow" className="@container grid min-w-0 gap-2">
+      {card && <div className="flex min-w-0 items-center gap-2 text-sm text-muted-foreground">
+        <KanbanIcon aria-hidden className="size-4 shrink-0" /><span className="truncate">From board · {card.title}</span>
+      </div>}
+      <form className="min-w-0 rounded-2xl border border-input bg-card p-2 text-card-foreground shadow-sm has-[textarea:focus]:border-ring has-[textarea:focus]:ring-3 has-[textarea:focus]:ring-ring/30"
+        onSubmit={event => { event.preventDefault(); void submit() }}>
+        <Textarea ref={promptRef} aria-label="First prompt" data-testid="starter-prompt" autoFocus={autoFocus}
+          className="max-h-[min(18rem,32dvh)] min-h-20 resize-none rounded-none border-0 px-2 py-1.5 text-base leading-6 shadow-none focus-visible:ring-0 md:text-base dark:bg-transparent"
+          placeholder="What would you like to work on?" value={text} readOnly={busy}
+          onChange={event => setText(event.target.value)}
+          onKeyDown={event => {
+            if (coarse || event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing) return
             event.preventDefault()
             void submit()
-          }}
-        />
-        {refusal !== null && (
-          <p role="alert" className="text-sm text-destructive" data-testid="machine-refusal">
-            {refusal}
-          </p>
-        )}
-        {error && (
-          <p role="alert" className="text-sm text-destructive">
-            {error}
-          </p>
-        )}
-        {missing && (
-          <div className="flex flex-wrap items-center gap-x-2 text-sm text-muted-foreground" data-testid="provider-notice">
-            {model.provider ? `Sign in to ${model.provider} to start a session.` : "Connect a model provider to start a session."}
-            <HubLoginDialog trigger={<Button type="button" size="sm" variant="link" className="px-0 pointer-coarse:min-h-11">Connect</Button>} />
-          </div>
-        )}
-        <Button type="submit" className="justify-self-start" disabled={busy || target === null || refusal !== null || missing} data-testid="new-session">
-          {busy ? "Starting…" : NEW_SESSION}
-        </Button>
+          }} />
+        <div className="flex min-w-0 items-center justify-between gap-2">
+          {catalog && catalog.models.length > 0 && <ModelChoice target={{ node }} catalog={catalog} value={model ?? catalog.defaultModel}
+            disabled={busy || !target} starter choose={setModel} />}
+          <Button type="submit" className="ml-auto rounded-xl px-3 pointer-coarse:min-h-11" disabled={!ready} data-testid="new-session" aria-live="polite">
+            {busy ? <LoaderCircleIcon aria-hidden className="motion-safe:animate-spin" /> : <ActionIcon aria-hidden />}
+            {phase ?? (sending ? "Start and send" : "Open chat")}
+          </Button>
+        </div>
       </form>
+      <div className="flex min-w-0 flex-wrap items-center gap-1 text-sm">
+        <Button type="button" variant="ghost" size="sm" className="min-w-0 max-w-full gap-1.5 text-muted-foreground pointer-coarse:min-h-11"
+          aria-expanded={picking} aria-busy={target === null && !listed} data-testid="place-chip" ref={placeChip}
+          title={target?.cwd} disabled={busy || (!!card && !pinned)} onClick={() => setChoosing(picking ? "closed" : "explicit")}>
+          <FolderIcon aria-hidden /><span className="truncate">{target ? placeLabel(target.cwd, projects ?? []) : CHOOSE_PLACE}</span>
+          {target && machine && <><MachineMark node={node} /><span className="truncate">{machine}</span></>}
+          <ChevronDownIcon aria-hidden />
+        </Button>
+        {source && <Button type="button" variant={fresh ? "secondary" : "ghost"} size="sm" aria-pressed={!!fresh}
+          className="gap-1.5 text-muted-foreground aria-pressed:text-foreground pointer-coarse:min-h-11" disabled={busy || uncertain}
+          onClick={() => { setFresh(fresh ? null : source); setChoosing("closed"); setError(null) }}>
+          {fresh ? <CheckIcon aria-hidden /> : <GitBranchPlusIcon aria-hidden />}New worktree
+        </Button>}
+        {fresh && !stale && <WorktreeSettings node={node} request={fresh} update={request => { setFresh(request); setError(null) }} disabled={busy || uncertain} />}
+      </div>
+      {picking && (!card || pinned) && <Suspense fallback={<p role="status">Loading places…</p>}>
+        <PlacePicker place={target} pinned={pinned} pick={pick} close={closePicker} focus={choosing === "explicit"} />
+      </Suspense>}
+      {refusal && <p role="alert" className="text-sm text-destructive" data-testid="machine-refusal">{refusal}</p>}
+      {(stale || (wrongProject && projects)) && <p role="alert" className="text-sm text-destructive">The checkout changed. Choose where to start again.</p>}
+      {error && <p role="alert" className="break-words text-sm text-destructive">{error}</p>}
+      {missingModel && <p role="alert" className="text-sm text-destructive">This model is no longer available. <Button type="button" variant="link" disabled={busy} onClick={() => setModel(undefined)}>Use default</Button></p>}
+      {missing && <div className="flex flex-wrap items-center gap-x-2 text-sm text-muted-foreground" data-testid="provider-notice">
+        {setup.provider ? `Sign in to ${setup.provider} to start a session.` : "Connect a model provider to start a session."}
+        <HubLoginDialog trigger={<Button type="button" size="sm" variant="link" className="px-0 pointer-coarse:min-h-11">Connect</Button>} />
+      </div>}
     </div>
   )
 }

@@ -12,19 +12,15 @@ function readersOf(store: AppStore): HandoffReaders {
   }
 }
 
-/** The text a session handed `source` is first asked, read as the screen opens and again after each reconnect.
- * `changed` turns on only when a start found the text changed, and `showChanged` shows that text. */
 export function useHandoff(source: HandoffSource | undefined) {
   const store = useContext(StoreContext)!
   const online = useApp((state) => state.connection === "online")
-  const [shown, setShown] = useState<Handoff | null>(null)
+  const [review, setReview] = useState<{ shown: Handoff | null; changed: boolean }>({ shown: null, changed: false })
   const [error, setError] = useState<string | null>(null)
-  const [changed, setChanged] = useState(false)
   const [attempt, setAttempt] = useState(0)
   const read = useCallback(() => readHandoff(source!, readersOf(store)), [store, source])
   const showChanged = useCallback((current: Handoff) => {
-    setShown(current)
-    setChanged(true)
+    setReview({ shown: current, changed: true })
     setError(null)
   }, [])
 
@@ -34,7 +30,10 @@ export function useHandoff(source: HandoffSource | undefined) {
     read().then(
       (next) => {
         if (!current) return
-        setShown(next)
+        setReview(({ shown, changed }) => ({
+          shown: next,
+          changed: changed || (shown !== null && (shown.stamp !== next.stamp || shown.text !== next.text)),
+        }))
         setError(null)
       },
       (failure) => current && setError(errorMessage(failure)),
@@ -44,5 +43,5 @@ export function useHandoff(source: HandoffSource | undefined) {
     }
   }, [source, online, read, attempt])
 
-  return { shown, error, changed, read, showChanged, retry: () => setAttempt((count) => count + 1) }
+  return { ...review, error, read, showChanged, retry: () => setAttempt((count) => count + 1) }
 }

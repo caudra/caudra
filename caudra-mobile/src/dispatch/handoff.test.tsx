@@ -16,7 +16,7 @@ import { StoreContext, type AppState, type AppStore } from "@/store"
 import { workbenchClient } from "@/workbench/client"
 import { ProjectQueue } from "~/dispatch/project-queue"
 import { handoffHref } from "~/navigation/routes"
-import { CHECKOUT_GONE, HANDOFF_INTERRUPTED, NewSession } from "~/sessions/new-session"
+import { CHECKOUT_GONE, HANDOFF_INTERRUPTED, NewSession, OPEN_CHAT, START } from "~/sessions/new-session"
 import { quietStore } from "~/test/quiet-store"
 
 const STARTED = "s-started"
@@ -136,12 +136,12 @@ function secondReadWaits(shown: Board) {
   return { gate, reads: () => reads, answer: () => ((reads += 1) === 2 ? gate.promise : shown) }
 }
 
-async function renderHandoff(store: AppStore, handoff: HandoffSource, started: () => Promise<string | null> = async () => STARTED) {
+async function renderHandoff(store: AppStore, handoff: HandoffSource, started: () => Promise<string | null> = async () => STARTED, fresh = false) {
   const newSession = jest.fn<AppState["newSession"]>(started)
   store.setState({ newSession })
   const view = await render(
     <StoreContext value={store}>
-      <NewSession start={{ draft: EMPTY_DRAFT, handoff }} />
+      <NewSession start={{ draft: EMPTY_DRAFT, handoff, fresh }} />
     </StoreContext>,
   )
   return { newSession, unmount: view.unmount }
@@ -161,13 +161,15 @@ async function renderQueue(state: Partial<AppState>, issues = jest.fn<AppState["
   return { store, issues }
 }
 
-test("a card from another machine starts there in its checkout, waits unsent, and owes the card a link", async () => {
+test("a card from another machine sends the reviewed prompt in its checkout and owes the card a link", async () => {
   const shown = board([card()])
   const { store, asked } = storeAnswering(() => shown)
   const { newSession } = await renderHandoff(store, CARD_SOURCE)
-  const submitDraft = jest.spyOn(store.getState(), "submitDraft")
+  const submitDraft = jest.spyOn(store.getState(), "submitDraft").mockReturnValue(true)
 
-  expect(await screen.findByTestId("handoff-draft")).toHaveTextContent(launchDraft([shown.cards[0]!], shown.lanes), { exact: false })
+  await screen.findByTestId("handoff-draft")
+  expect(screen.getByTestId("new-session-draft")).toHaveDisplayValue(launchDraft([shown.cards[0]!], shown.lanes))
+  expect(screen.getByTestId("start-session")).toHaveTextContent(START)
   expect(screen.queryByTestId("machine-self")).toBeNull()
   await fireEvent.press(screen.getByTestId("start-session"))
 
@@ -175,8 +177,7 @@ test("a card from another machine starts there in its checkout, waits unsent, an
   expect(newSession).toHaveBeenCalledTimes(1)
   expect(newSession).toHaveBeenCalledWith(REMOTE_MAIN.root, undefined, REMOTE, "route")
   expect(asked.every((path) => path.startsWith(`/api/n/${REMOTE}/worktrees/main/board`))).toBe(true)
-  expect(store.getState().drafts[STARTED]?.text).toBe(launchDraft([shown.cards[0]!], shown.lanes))
-  expect(submitDraft).not.toHaveBeenCalled()
+  expect(submitDraft).toHaveBeenCalledWith(STARTED, { text: launchDraft([shown.cards[0]!], shown.lanes), attachments: [] }, "queue")
   expect(store.getState().cardLinks[STARTED]).toMatchObject({ worktree: ON_LAPTOP, card: CARD })
 })
 
@@ -184,24 +185,27 @@ test("a card edited since it was shown is shown again and starts only on the nex
   const id = "card-edited"
   const edited = card({ id, title: "Fix the login on Android", revision: 2 })
   let reads = 0
-  const { store } = storeAnswering(() => board([(reads += 1) === 1 ? card({ id }) : edited]))
-  const { newSession } = await renderHandoff(store, cardSource(id))
+  const freshWorktree = jest.fn<AppState["freshWorktree"]>(async () => REMOTE_FEATURE)
+  const { store } = storeAnswering(() => board([(reads += 1) === 1 ? card({ id }) : edited]), { freshWorktree })
+  const { newSession } = await renderHandoff(store, cardSource(id), undefined, true)
 
   await screen.findByTestId("handoff-draft")
   await fireEvent.press(screen.getByTestId("start-session"))
 
   expect(await screen.findByTestId("handoff-changed")).toHaveTextContent(HANDOFF_CHANGED)
   expect(screen.getByTestId("handoff-draft")).toHaveTextContent(edited.title, { exact: false })
+  expect(freshWorktree).not.toHaveBeenCalled()
   expect(newSession).not.toHaveBeenCalled()
   expect(mockLeave).not.toHaveBeenCalled()
 
   await fireEvent.press(screen.getByTestId("start-session"))
   await waitFor(() => expect(mockLeave).toHaveBeenCalled())
   expect(newSession).toHaveBeenCalledTimes(1)
+  expect(freshWorktree).toHaveBeenCalledTimes(1)
   expect(store.getState().drafts[STARTED]?.text).toContain(edited.title)
 })
 
-test("a reread after a reconnect shows the new text without saying it changed", async () => {
+test("a reread after a reconnect flags changes without replacing edits", async () => {
   const id = "card-reread"
   const edited = card({ id, title: "Fix the login on iOS", revision: 2 })
   let reads = 0
@@ -209,11 +213,54 @@ test("a reread after a reconnect shows the new text without saying it changed", 
   await renderHandoff(store, cardSource(id))
 
   await screen.findByTestId("handoff-draft")
+  await fireEvent.changeText(screen.getByTestId("new-session-draft"), "My edit")
   await act(async () => store.setState({ connection: "unreachable" }))
   await act(async () => store.setState({ connection: "online" }))
 
   await waitFor(() => expect(screen.getByTestId("handoff-draft")).toHaveTextContent(edited.title, { exact: false }))
-  expect(screen.queryByTestId("handoff-changed")).toBeNull()
+  expect(screen.getByTestId("handoff-changed")).toBeOnTheScreen()
+  expect(screen.getByTestId("new-session-draft")).toHaveDisplayValue("My edit")
+})
+
+test("a card changed during creation keeps the edited prompt and the new checkout for confirmation", async () => {
+  const prompt = "Start by reproducing the login loop"
+  const revised = card({ revision: 2, description: "Only on Android" })
+  const freshWorktree = jest.fn<AppState["freshWorktree"]>(async () => REMOTE_FEATURE)
+  const submitDraft = jest.fn<AppState["submitDraft"]>(() => true)
+  const { store } = storeAnswering(() => board([freshWorktree.mock.calls.length ? revised : card()]), { freshWorktree, submitDraft })
+  const { newSession } = await renderHandoff(store, CARD_SOURCE, undefined, true)
+  await screen.findByTestId("handoff-draft")
+  expect(screen.getByTestId("new-worktree")).toBeSelected()
+  expect(freshWorktree).not.toHaveBeenCalled()
+  await fireEvent.changeText(screen.getByTestId("new-session-draft"), prompt)
+  await fireEvent.press(screen.getByTestId("start-session"))
+  expect(await screen.findByTestId("handoff-changed")).toHaveTextContent(HANDOFF_CHANGED)
+  expect(screen.getByTestId("handoff-draft")).toHaveTextContent(revised.description, { exact: false })
+  expect(screen.getByTestId("new-session-draft")).toHaveDisplayValue(prompt)
+  expect(screen.getByTestId("created-destination")).toHaveTextContent(REMOTE_FEATURE.root)
+  expect(newSession).not.toHaveBeenCalled()
+  await fireEvent.press(screen.getByTestId("start-session"))
+  await waitFor(() => expect(mockLeave).toHaveBeenCalled())
+  expect(freshWorktree).toHaveBeenCalledTimes(1)
+  expect(freshWorktree).toHaveBeenCalledWith(REMOTE, { source: REMOTE_MAIN.id, project: REMOTE_APP.id, expected_branch: REMOTE_MAIN.branch })
+  expect(newSession).toHaveBeenCalledWith(REMOTE_FEATURE.root, undefined, REMOTE, "route")
+  expect(submitDraft).toHaveBeenCalledWith(STARTED, { text: prompt, attachments: [] }, "queue")
+  expect(store.getState().cardLinks[STARTED]).toMatchObject({ worktree: ON_LAPTOP, card: CARD })
+})
+
+test("leaving during worktree creation starts no session or prompt", async () => {
+  const pending = deferred<Worktree>()
+  const freshWorktree = jest.fn<AppState["freshWorktree"]>(() => pending.promise)
+  const { store } = storeAnswering(() => board([card()]), { freshWorktree })
+  const { newSession, unmount } = await renderHandoff(store, CARD_SOURCE, undefined, true)
+  await screen.findByTestId("handoff-draft")
+  await fireEvent.press(screen.getByTestId("start-session"))
+  await waitFor(() => expect(freshWorktree).toHaveBeenCalled())
+  expect(screen.getByTestId("start-session")).toBeDisabled()
+  await unmount()
+  pending.resolve(REMOTE_FEATURE)
+  expect(await mockOutcomes.at(-1)).toEqual({ kind: "interrupted" })
+  expect(newSession).not.toHaveBeenCalled()
 })
 
 test("a second tap while the session starts starts no second one", async () => {
@@ -338,6 +385,7 @@ test("a session that starts after the screen closed still owes its card a link",
   const { store } = storeAnswering(() => board([card({ id })]))
   const started = deferred<string | null>()
   const { newSession, unmount } = await renderHandoff(store, cardSource(id), () => started.promise)
+  const submit = jest.spyOn(store.getState(), "submitDraft")
 
   await screen.findByTestId("handoff-draft")
   await fireEvent.press(screen.getByTestId("start-session"))
@@ -349,6 +397,7 @@ test("a session that starts after the screen closed still owes its card a link",
     expect(await mockOutcomes.at(-1)).toEqual({ kind: "started", session: STARTED })
   })
   expect(store.getState().cardLinks[STARTED]).toMatchObject({ card: id })
+  expect(submit).not.toHaveBeenCalled()
   expect(mockLeave).not.toHaveBeenCalled()
 })
 
@@ -385,13 +434,17 @@ test("an issue starts with its title, link and body, and owes no card a link", a
   const source: HandoffSource = { kind: "issue", place: { node: SELF_NODE, worktree: LOCAL_MAIN.id }, connection: CONNECTION, key: ISSUE.key, repo: REPO }
   const { newSession } = await renderHandoff(store, source)
 
-  expect(await screen.findByTestId("handoff-draft")).toHaveTextContent(ISSUE_URL, { exact: false })
+  const submit = jest.spyOn(store.getState(), "submitDraft")
+  await screen.findByTestId("handoff-draft")
+  expect(screen.getByTestId("new-session-draft")).toHaveDisplayValue(issueDraft(ISSUE))
+  expect(screen.getByTestId("start-session")).toHaveTextContent(OPEN_CHAT)
   await fireEvent.press(screen.getByTestId("start-session"))
 
   await waitFor(() => expect(mockLeave).toHaveBeenCalled())
   expect(issue).toHaveBeenCalledWith(CONNECTION, ISSUE.key, REPO)
   expect(newSession).toHaveBeenCalledWith(LOCAL_MAIN.root, undefined, SELF_NODE, "route")
   expect(store.getState().drafts[STARTED]?.text).toBe(issueDraft(ISSUE))
+  expect(submit).not.toHaveBeenCalled()
   expect(store.getState().cardLinks).toEqual({})
 })
 
@@ -412,6 +465,14 @@ test("the project queue lists open cards and the repository's issues, each hande
   expect(router.push).toHaveBeenLastCalledWith(handoffHref(CARD_SOURCE))
   expect(issues).toHaveBeenCalledWith(CONNECTION, { query: "", repo: REPO })
   expect(await screen.findByTestId(`hand-${ISSUE.key}`)).toBeOnTheScreen()
+})
+
+test("a queue card can preselect a fresh checkout without creating one", async () => {
+  const freshWorktree = jest.fn<AppState["freshWorktree"]>()
+  await renderQueue({ freshWorktree })
+  await fireEvent.press(await screen.findByTestId(`fresh-${CARD}`))
+  expect(router.push).toHaveBeenCalledWith(handoffHref(CARD_SOURCE, true))
+  expect(freshWorktree).not.toHaveBeenCalled()
 })
 
 test("an issue in the project queue is handed to a new session in this checkout", async () => {

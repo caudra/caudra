@@ -213,7 +213,7 @@ function CreateButton({ item }: { item: NewTabItem }) {
 function CreateStrip({ group, worktree, phone }: { group: string; worktree: WorktreeRef | undefined; phone: boolean }) {
   const { open, files } = useCreateCommands(group, undefined, worktree)
   return (
-    <section className="flex flex-wrap gap-1 border-t pt-3" aria-label={CREATE} data-testid="home-create">
+    <section className="flex flex-wrap gap-1" aria-label={CREATE} data-testid="home-create">
       {open.map((item) => <CreateButton key={item.id} item={item} />)}
       {phone ? (
         <DropdownMenu>
@@ -341,7 +341,7 @@ export default function Home({ id, shown }: { id: TabId; shown: boolean }) {
       <div className="mx-auto grid w-full max-w-6xl gap-6 p-4 md:p-6">
         <Header heading={scopeName(inputs) ?? ALL_PROJECTS} node={scopeNode} branch={checkout?.worktree.branch ?? null} actions={actions} />
         <SetupChecklist focusStarter={() => starter.current?.focus()} />
-        <section aria-label={START} className="grid min-w-0 gap-3 rounded-xl border bg-card p-4 text-card-foreground">
+        <section aria-label={START} className="grid min-w-0 gap-3">
           <SessionStarter placement="tab" promptRef={starter} />
           {group !== undefined && <CreateStrip group={group} worktree={checkout?.ref} phone={phone} />}
         </section>

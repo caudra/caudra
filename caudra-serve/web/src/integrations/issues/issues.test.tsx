@@ -154,7 +154,7 @@ test("start a session picks a place, starts there and attaches the issue to its 
     return SESSION
   })
   const path = "/workspace/project"
-  store.setState({ projectTree: [], nodeListing: { kind: "listed", nodes: [] }, newSession: create, refreshModels: async () => {},
+  store.setState({ connection: "online", followEvents: () => {}, refreshLooked: async () => {}, markLooked: () => {}, projectTree: [], nodeListing: { kind: "listed", nodes: [] }, newSession: create, refreshModels: async () => {},
     addProject: async () => true, listFolders: async () => ({ path, home: path, roots: null, truncated: false, parent: null, folders: [], repository: false }),
   })
   await click(button("Start a session"))

@@ -420,18 +420,31 @@ impl<'a> Git<'a> {
     /// Adds a checkout at `path` on `branch`, starting the branch at `base`
     /// when it does not exist yet.
     pub fn add_worktree(&self, path: &Path, branch: &str, base: &str) -> Result<(), GitError> {
-        let mut args: Vec<&OsStr> = vec!["worktree".as_ref(), "add".as_ref()];
         if self.has_branch(branch)? {
-            args.extend([path.as_os_str(), branch.as_ref()]);
+            self.worktree_add(&[path.as_os_str(), branch.as_ref()])
         } else {
-            args.extend([
-                "-b".as_ref(),
-                branch.as_ref(),
-                path.as_os_str(),
-                base.as_ref(),
-            ]);
+            self.add_worktree_on_new_branch(path, branch, base)
         }
-        self.output("worktree add", &args, TREE_TIMEOUT)
+    }
+
+    pub fn add_worktree_on_new_branch(
+        &self,
+        path: &Path,
+        branch: &str,
+        base: &str,
+    ) -> Result<(), GitError> {
+        self.worktree_add(&[
+            "-b".as_ref(),
+            branch.as_ref(),
+            path.as_os_str(),
+            base.as_ref(),
+        ])
+    }
+
+    fn worktree_add(&self, args: &[&OsStr]) -> Result<(), GitError> {
+        let mut command: Vec<&OsStr> = vec!["worktree".as_ref(), "add".as_ref()];
+        command.extend_from_slice(args);
+        self.output("worktree add", &command, TREE_TIMEOUT)
             .map(drop)
             .map_err(refusal)
     }
@@ -1256,6 +1269,22 @@ mod tests {
             .unwrap();
 
         assert_eq!(Git::new(&path).head().unwrap(), head);
+    }
+
+    #[test]
+    fn a_new_branch_worktree_refuses_a_branch_that_exists() {
+        let repository = Repository::new();
+        git(&repository.root, &["branch", BRANCH]);
+        let path = repository.sibling(TAKEN);
+
+        let error = repository
+            .git()
+            .add_worktree_on_new_branch(&path, BRANCH, &repository.git().head().unwrap())
+            .unwrap_err();
+
+        assert!(matches!(error, GitError::Refused { .. }), "{error}");
+        assert!(error.is_conflict(), "{error}");
+        assert!(!path.exists());
     }
 
     #[test]

@@ -148,7 +148,7 @@ function TabContent({ id }: { id: TabId }) {
   const { shown, focused } = useTabShown(id)
   const activity = shown ? "visible" : "hidden"
   const launched = useApp((state) => state.launchedSession)
-  const offered = useApp((state) => state.cardLaunches[id]?.text)
+  const card = useApp((state) => state.cardLaunches[id])
   if (tab === undefined) return null
   switch (tab.kind) {
     case "home":
@@ -164,7 +164,7 @@ function TabContent({ id }: { id: TabId }) {
     case "chat-new":
       return (
         <MainPane>
-          <NewChat placement={{ bind: id }} node={tab.node} cwd={tab.cwd} prompt={offered ?? tab.prompt} complete={(session) => launched(id, session)} />
+          <NewChat placement={{ bind: id }} node={tab.node} cwd={tab.cwd} prompt={tab.prompt} card={card} complete={(session) => launched(id, session)} />
         </MainPane>
       )
     case "change-request":

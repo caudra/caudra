@@ -26,11 +26,13 @@ appId: ${APP_ID}
       id: new-session-draft
     timeout: 30000
 - assertVisible: ${LINK_PROMPT}
+- assertVisible: Open chat
 - extendedWaitUntil:
     visible:
       id: start-session
       enabled: true
     timeout: 30000
+- runFlow: dismiss-warning.yaml
 - tapOn:
     id: start-session
 - extendedWaitUntil:

@@ -1,16 +1,19 @@
 import { expect, test } from "bun:test"
 
+import { CENTER_LAYOUTS_KEY } from "@/center/model"
 import { TEST_PAGE } from "@/test/page"
 import { SELF_NODE } from "@/lib/node"
 import type { ListedSession } from "@/sessions/api"
 import { createAppStore, type TokenStorage } from "@/store"
-import { CARD_LINK_TTL_MS, CARD_LINKS_KEY, type CardOrigin } from "@/store/board"
+import { CARD_LINK_TTL_MS, CARD_LINKS_KEY, type CardLaunch, type CardOrigin } from "@/store/board"
 
 const SESSION = "launched-session"
 const CARD = "card-1"
 const ORIGIN: CardOrigin = { worktree: { node: SELF_NODE, worktree: "main" }, card: CARD }
 const CWD = "/work/app"
 const DRAFT = "Work on the card"
+const TITLE = "Fix the login form"
+const LAUNCH: CardLaunch = { origin: ORIGIN, title: TITLE, text: DRAFT, fresh: true }
 const LINK_PATH = "/board/card/link"
 const UNAVAILABLE = 503
 const NOT_FOUND = 404
@@ -48,7 +51,7 @@ function store(storage: TokenStorage, answer: () => Response) {
 
 /** Starts a session from the card and saves it to the session list. */
 function launch(app: ReturnType<typeof store>["app"]) {
-  app.getState().launchFromCard(ORIGIN, CWD, DRAFT)
+  app.getState().launchFromCard(LAUNCH, CWD)
   const tab = Object.keys(app.getState().cardLaunches)[0]!
   app.getState().launchedSession(tab, SESSION)
 }
@@ -60,6 +63,22 @@ function listed(app: ReturnType<typeof store>["app"]) {
 async function settled() {
   for (let turn = 0; turn < 10; turn += 1) await Promise.resolve()
 }
+
+test("a card launch opens a new session tab in the card's checkout, keeps its card and prompt in memory, and owes the card alone its link", () => {
+  const storage = memoryStorage()
+  const { app } = store(storage, () => Response.json(BOARD))
+  app.getState().launchFromCard(LAUNCH, CWD)
+
+  const [tab, launched] = Object.entries(app.getState().cardLaunches)[0]!
+  expect(launched).toEqual(LAUNCH)
+  expect(app.getState().center.tabs[tab]).toMatchObject({ kind: "chat-new", node: SELF_NODE, cwd: CWD })
+  expect(storage.items.get(CENTER_LAYOUTS_KEY)).toContain(CWD)
+  expect([...storage.items.values()].some(value => value.includes(DRAFT) || value.includes(TITLE))).toBe(false)
+
+  app.getState().launchedSession(tab, SESSION)
+  expect(app.getState().cardLaunches).toEqual({})
+  expect(JSON.parse(storage.items.get(CARD_LINKS_KEY)!)).toEqual({ [SESSION]: { ...ORIGIN, at: expect.any(Number) } })
+})
 
 test("a launch's link outlives a reload and a failed try, and goes once the server makes it", async () => {
   const storage = memoryStorage()

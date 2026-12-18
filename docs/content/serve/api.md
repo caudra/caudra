@@ -176,7 +176,8 @@ These routes list and change the sessions, projects, worktrees, and terminals of
 | `GET /api/n/self/folders?path=…&hidden=…` | Lists subfolders for the folder browser, as [Folder browser](#folder-browser) describes |
 | `POST /api/n/self/folders` | Creates a folder, as [Folder browser](#folder-browser) describes |
 | `GET /api/n/self/projects/<id>/worktrees` | Lists the project's checkouts, the main one first |
-| `POST /api/n/self/projects/<id>/worktrees` | Creates a worktree from `{"branch": "…", "base": "…"}`, where both are optional, and returns it with `201 Created` |
+| `POST /api/n/self/projects/<id>/worktrees` | Takes `{"branch": "…", "base": "…"}`, both optional. Returns a new worktree with `201 Created` or an existing checkout with `200 OK` |
+| `POST /api/n/self/projects/<id>/worktrees/fresh` | [Creates a worktree on a new branch](#create-a-worktree-on-a-new-branch) and returns the [worktree](#project-worktree-and-session-answers) with `201 Created` |
 | `DELETE /api/n/self/projects/<id>` | Removes a project from the list, archives its sessions, closes its sessions, terminals, and browser, and answers `204 No Content` |
 | `DELETE /api/n/self/worktrees/<id>` | Removes a linked worktree and answers `204 No Content` |
 | `GET /api/n/self/projects/<id>/sessions?cursor=…&archived=…` | Lists the sessions of a project's row, as the sidebar does, a page at a time |
@@ -191,6 +192,19 @@ These routes list and change the sessions, projects, worktrees, and terminals of
 | `POST /api/n/self/terminals/<id>/open` | Resolves a path clicked in the terminal's output from `{"path": "…", "line": 42, "column": 7, "cwd": "…"}`, as [Open files from a terminal](/docs/serve/terminals/#open-files-from-a-terminal) describes. `line`, `column`, and `cwd` are optional, and a relative `path` starts at `cwd`, else at the directory the terminal started in. It answers `{"open": {…}}` with the worktree and path to open, or `{"openRefused": {"path": "…", "reason": "…"}}` |
 | `POST /api/n/self/terminals/<id>/ticket` | Returns a one-time ticket for the terminal's socket as `{"ticket": "…"}` |
 | `GET /api/n/self/terminals/<id>/connect` | Opens the terminal's socket, as [Terminals](/docs/serve/terminals/) describes. It takes the ticket instead of a bearer token |
+
+### Create a worktree on a new branch
+
+`POST /api/n/self/projects/<id>/worktrees/fresh` creates a worktree from a listed checkout without copying uncommitted changes. Send a JSON object with these fields:
+
+| Field | Value |
+|---|---|
+| `source` | Required string. The checkout's `id` from `GET /api/n/self/projects/<id>/worktrees` on the same node |
+| `expected_branch` | Required. The checkout's `branch` string from that list, or `null` for a detached `HEAD` |
+| `branch` | Optional string. A new branch name. Omit it for a generated name |
+| `base` | Optional string. A Git ref or commit. Defaults to the source checkout's `HEAD` |
+
+If the checkout disappears (`404 Not Found`) or changes branches (`409 Conflict`), list the checkouts again before retrying. An existing `branch` also returns `409 Conflict` even when no worktree uses it.
 
 ### Folder browser
 

@@ -1,9 +1,10 @@
-import { afterEach, expect, test } from "bun:test"
+import { afterEach, expect, mock, test } from "bun:test"
 import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-router"
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { CardLinks, COLLAPSED_COMMITS, commitsLabel, SHOW_FEWER, showAll } from "#web/board/card-links"
+import { START_IN_NEW_WORKTREE, START_SESSION } from "#web/board/lane"
 import { appRouter } from "#web/router"
 import type { BoardApi, BoardCard, CardCommit } from "@/board/api"
 import type { Worktree } from "@/projects/api"
@@ -30,7 +31,7 @@ function made(index: number, session: string): CardCommit {
   return { commit: index.toString(16).padStart(40, "0"), session, title: session, cwd: TREE.root }
 }
 
-async function renderLinks(commits: CardCommit[]) {
+async function renderLinks(commits: CardCommit[], start: (fresh: boolean) => void = () => undefined) {
   const store = createAppStore({
     fetch: () => new Promise(() => undefined),
     storage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
@@ -48,7 +49,7 @@ async function renderLinks(commits: CardCommit[]) {
     <RouterContextProvider router={router}>
       <StoreContext.Provider value={store}>
         <CardLinks card={CARD} commits={commits} api={{} as BoardApi} client={{} as ReturnType<typeof workbenchClient>} tree={TREE}
-          apply={() => undefined} start={() => undefined} leave={() => undefined} />
+          apply={() => undefined} start={start} leave={() => undefined} />
       </StoreContext.Provider>
     </RouterContextProvider>,
   ))
@@ -74,6 +75,18 @@ test("many commits group by session, each collapsed to its count", async () => {
 
   await act(async () => named(SHOW_FEWER)!.click())
   expect(commitButtons()).toHaveLength(COLLAPSED_COMMITS)
+})
+
+test.each([
+  [START_SESSION, false],
+  [START_IN_NEW_WORKTREE, true],
+])("%s starts from the card, in a new worktree only when asked", async (name, fresh) => {
+  const start = mock((_fresh: boolean) => undefined)
+  await renderLinks([], start)
+
+  await act(async () => named(name)!.click())
+
+  expect(start.mock.calls).toEqual([[fresh]])
 })
 
 test("a few commits show at once", async () => {

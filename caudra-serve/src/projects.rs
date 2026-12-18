@@ -27,7 +27,8 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use caudra_agent::worktree::git::{GitError, QUERY_TIMEOUT, TREE_TIMEOUT};
 use caudra_agent::worktree::{
-    self, Backend, Changes, NewWorktree, Removal, RemoveRequest, WorktreeError, counterpart, label,
+    self, Backend, Changes, Created, FreshWorktree, NewWorktree, Removal, RemoveRequest,
+    WorktreeError, counterpart, label,
 };
 use caudra_code_intel::hub as code_intel_hub;
 use caudra_config::{BrowserConfig, CodeIntelConfig};
@@ -72,6 +73,7 @@ use crate::workbench::{CaudraDirs, RemoteRef};
 pub(crate) const PROJECTS_PATH: &str = "/projects";
 pub(crate) const PROJECT_PATH: &str = "/projects/{id}";
 pub(crate) const PROJECT_WORKTREES_PATH: &str = "/projects/{id}/worktrees";
+pub(crate) const FRESH_WORKTREES_PATH: &str = "/projects/{id}/worktrees/fresh";
 pub(crate) const WORKTREE_PATH: &str = "/worktrees/{id}";
 pub(crate) const SESSION_PATH: &str = "/sessions/{id}";
 pub(crate) const FOLDERS_PATH: &str = "/folders";
@@ -123,6 +125,8 @@ const REMOTE_REFS: &str = "refs/remotes/";
 const NO_UPSTREAM: &str = "no remote branch";
 pub(crate) const TRACKS_ANOTHER: &str =
     "Check it out without an upstream, or choose another branch name";
+pub(crate) const CHOOSE_SOURCE_AGAIN: &str = "Choose where the worktree starts again";
+const DETACHED: &str = "a detached HEAD";
 pub(crate) const CLONE_PATH: &str = "/projects/clone";
 pub(crate) const CLONE_RUN_PATH: &str = "/projects/clone/{id}";
 /// A large repository over a slow link takes a while.
@@ -298,6 +302,22 @@ pub(crate) enum ProjectError {
         current: String,
         requested: String,
     },
+    #[error(
+        "{} is on {} now, not {}. {CHOOSE_SOURCE_AGAIN}",
+        root.display(),
+        branch_or_detached(.current.as_deref()),
+        branch_or_detached(.expected.as_deref())
+    )]
+    SourceMoved {
+        root: PathBuf,
+        expected: Option<String>,
+        current: Option<String>,
+    },
+    #[error(
+        "{} has no commit yet, so a worktree has nothing to start from. Commit there first",
+        .0.display()
+    )]
+    NoCommitYet(PathBuf),
     #[error("{0}")]
     BadClone(&'static str),
     #[error("{CHOOSE_DESTINATION}")]
@@ -352,6 +372,8 @@ impl ProjectError {
             | Self::TerminalStarting(_)
             | Self::CheckedOutInMain(_)
             | Self::TracksAnother { .. }
+            | Self::SourceMoved { .. }
+            | Self::NoCommitYet(_)
             | Self::CloningThere(_)
             | Self::CloneCancelled
             | Self::FolderExists(_)
@@ -503,6 +525,10 @@ fn terminals_open(count: usize) -> String {
     } else {
         format!("{count} terminals open in it. Close them first")
     }
+}
+
+fn branch_or_detached(branch: Option<&str>) -> String {
+    branch.map_or_else(|| DETACHED.to_owned(), |branch| format!("branch {branch}"))
 }
 
 /// What git that never started reads as, if it did not.
@@ -782,6 +808,17 @@ pub(crate) struct CreateWorktree {
     pub upstream: Option<String>,
 }
 
+#[derive(Deserialize)]
+pub(crate) struct CreateFreshWorktree {
+    pub source: String,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub expected_branch: Option<String>,
+    #[serde(default)]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub base: Option<String>,
+}
+
 pub(crate) async fn list(
     State(state): State<Arc<NodeState>>,
 ) -> Result<Json<Vec<Project>>, ProjectError> {
@@ -858,6 +895,17 @@ pub(crate) async fn create(
         StatusCode::CREATED
     };
     Ok((status, Json(checkout.worktree)))
+}
+
+pub(crate) async fn create_fresh(
+    State(state): State<Arc<NodeState>>,
+    Extension(lifetime): Extension<Lifetime>,
+    extract::Path(id): extract::Path<String>,
+    Json(request): Json<CreateFreshWorktree>,
+) -> Result<(StatusCode, Json<Worktree>), ProjectError> {
+    let _hold = lifetime.hold(WORKTREE_LIFETIME);
+    let worktree = change(state, move |projects| projects.create_fresh(&id, &request)).await?;
+    Ok((StatusCode::CREATED, Json(worktree)))
 }
 
 /// `POST /projects/clone`: clones a repository into a new folder under
@@ -2048,26 +2096,99 @@ impl Projects {
                 self.fast_forward(&created.root, tracked);
             }
         }
+        Ok(Checkout {
+            worktree: self.added(&repository, created)?,
+            reused: false,
+        })
+    }
+
+    pub(crate) fn create_fresh(
+        &self,
+        project_id: &str,
+        request: &CreateFreshWorktree,
+    ) -> Result<Worktree, ProjectError> {
+        let project = self.project(project_id)?;
+        let Some(repository) = &project.repository else {
+            return Err(ProjectError::NotARepository(project.root));
+        };
+        let unknown = || ProjectError::UnknownWorktree(request.source.clone());
+        let source = project
+            .worktrees
+            .iter()
+            .flatten()
+            .find(|worktree| worktree.id == request.source)
+            .ok_or_else(unknown)?;
+        #[cfg(test)]
+        self.paused(Step::Changing, &source.root);
+        let found = checkout::discover(&source.root)
+            .filter(|found| {
+                found.repository == *repository
+                    && source
+                        .root
+                        .canonicalize()
+                        .is_ok_and(|root| root == found.root)
+            })
+            .ok_or_else(unknown)?;
+        if found.branch != request.expected_branch {
+            return Err(ProjectError::SourceMoved {
+                root: source.root.clone(),
+                expected: request.expected_branch.clone(),
+                current: found.branch,
+            });
+        }
+        let branch = request
+            .branch
+            .as_deref()
+            .filter(|branch| !branch.is_empty());
+        let base = request.base.as_deref().filter(|base| !base.is_empty());
+        let fresh = FreshWorktree::plan(
+            &self.backend,
+            &source.root,
+            &project.root,
+            branch,
+            base.unwrap_or(DEFAULT_BASE),
+        )
+        .map_err(|error| match error {
+            WorktreeError::Git(GitError::NotACommit(_)) if base.is_none() => {
+                ProjectError::NoCommitYet(source.root.clone())
+            }
+            error => error.into(),
+        })?;
+        if !self.would_hold(&fresh.path) {
+            return Err(ProjectError::OutsideRoots(fresh.path));
+        }
+        let created = fresh.create(&self.backend)?;
+        self.added(repository, created)
+    }
+
+    fn would_hold(&self, path: &Path) -> bool {
+        path.ancestors()
+            .find(|ancestor| ancestor.symlink_metadata().is_ok())
+            .is_some_and(|nearest| self.within_roots(nearest))
+    }
+
+    fn added(
+        &self,
+        repository: &RepositoryKey,
+        created: Created,
+    ) -> Result<Worktree, ProjectError> {
         self.changes.projects();
         let visible = self.host.session_visibility().snapshot(&self.storage)?;
-        if let Err(error) = recorded::reconcile_repository_where(&self.storage, &repository, |id| {
+        if let Err(error) = recorded::reconcile_repository_where(&self.storage, repository, |id| {
             visible.contains(id)
         }) {
             tracing::warn!(%error, root = %created.root.display(), "could not record worktrees");
         }
         let (remote, remotes) = code_host(&created.root);
-        Ok(Checkout {
-            worktree: Worktree {
-                id: path_id(&created.root),
-                remote,
-                remotes,
-                root: created.root,
-                branch: created.branch,
-                main: false,
-                sessions: Vec::new(),
-                origin: None,
-            },
-            reused: false,
+        Ok(Worktree {
+            id: path_id(&created.root),
+            remote,
+            remotes,
+            root: created.root,
+            branch: created.branch,
+            main: false,
+            sessions: Vec::new(),
+            origin: None,
         })
     }
 
@@ -3226,9 +3347,10 @@ mod tests {
     use url::form_urlencoded;
 
     use super::{
-        CHOOSE_DESTINATION, CLONE_ID, CLONE_PATH, CLONE_RUN_PATH, CLONE_THERE, Changing,
-        CloneProject, FOLDER_NAME, FOLDERS_PATH, Failing, Folders, HOME_SHORTHAND, HeldSession,
-        HeldState, LISTING_MOVES_THEM, MAX_FOLDERS, NAMED, NO_UPSTREAM, NOT_A_DIRECTORY, NOT_EMPTY,
+        CHOOSE_DESTINATION, CHOOSE_SOURCE_AGAIN, CLONE_ID, CLONE_PATH, CLONE_RUN_PATH, CLONE_THERE,
+        Changing, CloneProject, CreateFreshWorktree, FOLDER_NAME, FOLDERS_PATH,
+        FRESH_WORKTREES_PATH, Failing, Folders, HOME_SHORTHAND, HeldSession, HeldState,
+        LISTING_MOVES_THEM, MAX_FOLDERS, NAMED, NO_UPSTREAM, NOT_A_DIRECTORY, NOT_EMPTY,
         NamedRemoteRef, PROJECT_PATH, PROJECT_WORKTREES_PATH, PROJECTS_PATH, Project, ProjectError,
         Projects, SESSION_PATH, STILL_OPEN, STILL_STOPPING, Step, Subject, TRACKS_ANOTHER,
         UPSTREAM_OPTION, WORKTREE_LIFETIME, WORKTREE_PATH, Worktree, WorktreeOrigin, clone_into,
@@ -3246,8 +3368,8 @@ mod tests {
         OpenRequest, TERMINALS_PATH, TerminalHolders, TerminalId, TerminalRefusal, Terminals,
     };
     use crate::test_server::{
-        Echo, FakeHost, Hosted, Reply, Stops, TestServer, UNFINISHED_BODY, projects_hosted_by,
-        projects_of, self_path,
+        Echo, FakeHost, Hosted, Reply, Stops, TestServer, UNFINISHED_BODY, WORKTREES_DIRECTORY,
+        projects_hosted_by, projects_of, self_path,
     };
     use crate::{DRAIN_BUDGET, Limits, RUNTIME_STOP_BUDGET, SERVE_LIMITS, ServeError, Server};
 
@@ -3409,6 +3531,8 @@ mod tests {
     const GIT_FIELD: &str = "git";
     const PATH_FIELD: &str = "path";
     const BRANCH_FIELD: &str = "branch";
+    const SOURCE_FIELD: &str = "source";
+    const EXPECTED_BRANCH_FIELD: &str = "expected_branch";
     const ID_FIELD: &str = "id";
     const ROOT_FIELD: &str = "root";
     const WORKTREES_FIELD: &str = "worktrees";
@@ -7565,6 +7689,350 @@ mod tests {
             Some(upstream) => assert!(refused.message().contains(upstream), "{refused}"),
         }
         assert!(!has_branch(&main, BRANCH));
+    }
+
+    fn fresh(source: &Path, expected: Option<&str>) -> CreateFreshWorktree {
+        CreateFreshWorktree {
+            source: path_id(source),
+            expected_branch: expected.map(str::to_owned),
+            branch: None,
+            base: None,
+        }
+    }
+
+    fn diverged(fixture: &Fixture) -> (PathBuf, PathBuf, String) {
+        let main = fixture.repository(MAIN);
+        let linked = fixture.path(LINKED);
+        add_worktree(&main, &linked);
+        git(
+            &linked,
+            &[
+                "commit",
+                "--quiet",
+                "--allow-empty",
+                "--message",
+                OTHER_TITLE,
+            ],
+        );
+        fs::write(linked.join(CHANGED), TITLE).unwrap();
+        let id = fixture.projects.add(&main).unwrap().id;
+        (main, linked, id)
+    }
+
+    #[test_case(Some(BRANCH) ; "on_a_branch")]
+    #[test_case(None ; "detached")]
+    fn a_fresh_worktree_starts_at_its_checkouts_commit_and_leaves_its_changes(
+        expected: Option<&str>,
+    ) {
+        let fixture = Fixture::new();
+        let (main, linked, id) = diverged(&fixture);
+        if expected.is_none() {
+            git(&linked, &["switch", "--quiet", "--detach"]);
+        }
+        let head = output(&linked, &["rev-parse", HEAD]);
+
+        let created = fixture
+            .projects
+            .create_fresh(&id, &fresh(&linked, expected))
+            .unwrap();
+
+        assert_ne!(created.root, linked);
+        let branch = created.branch.clone().unwrap();
+        assert!(branch.starts_with(GENERATED_BRANCH_PREFIX), "{branch}");
+        assert_eq!(output(&created.root, &["rev-parse", HEAD]), head);
+        assert_ne!(output(&main, &["rev-parse", HEAD]), head);
+        assert!(!created.root.join(CHANGED).exists());
+        assert!(linked.join(CHANGED).exists());
+        assert!(fixture.only_project().worktrees.unwrap().contains(&created));
+    }
+
+    #[test]
+    fn a_fresh_worktree_takes_the_branch_and_base_it_is_given() {
+        let fixture = Fixture::new();
+        let (main, linked, id) = diverged(&fixture);
+
+        let created = fixture
+            .projects
+            .create_fresh(
+                &id,
+                &CreateFreshWorktree {
+                    branch: Some(OTHER_BRANCH.to_owned()),
+                    base: Some(MAIN.to_owned()),
+                    ..fresh(&linked, Some(BRANCH))
+                },
+            )
+            .unwrap();
+
+        assert_eq!(created.branch.as_deref(), Some(OTHER_BRANCH));
+        assert_eq!(
+            output(&created.root, &["rev-parse", HEAD]),
+            output(&main, &["rev-parse", HEAD])
+        );
+    }
+
+    #[test_case(MAIN ; "checked_out_in_the_main_checkout")]
+    #[test_case(BRANCH ; "checked_out_in_a_linked_worktree")]
+    #[test_case(OTHER_BRANCH ; "checked_out_nowhere")]
+    fn a_fresh_worktree_never_takes_a_branch_that_exists(branch: &str) {
+        let fixture = Fixture::new();
+        let (main, _, id) = diverged(&fixture);
+        git(&main, &["branch", OTHER_BRANCH]);
+        let start = output(&main, &["rev-parse", branch]);
+        let before = fixture.only_project().worktrees.unwrap();
+
+        let refused = fixture
+            .projects
+            .create_fresh(
+                &id,
+                &CreateFreshWorktree {
+                    branch: Some(branch.to_owned()),
+                    ..fresh(&main, Some(MAIN))
+                },
+            )
+            .unwrap_err();
+
+        assert_eq!(refused.status(), StatusCode::CONFLICT, "{refused}");
+        assert_eq!(fixture.only_project().worktrees.unwrap(), before);
+        assert_eq!(output(&main, &["rev-parse", branch]), start);
+    }
+
+    #[test_case(Some(MAIN), false, "branch feature/login", "branch main" ; "on_another_branch")]
+    #[test_case(None, false, "branch feature/login", "a detached HEAD" ; "on_a_branch_since")]
+    #[test_case(Some(BRANCH), true, "a detached HEAD", "branch feature/login" ; "detached_since")]
+    fn a_checkout_that_moved_since_it_was_chosen_is_refused(
+        expected: Option<&str>,
+        detach: bool,
+        now: &str,
+        was: &str,
+    ) {
+        let fixture = Fixture::new();
+        let (_, linked, id) = diverged(&fixture);
+        if detach {
+            git(&linked, &["switch", "--quiet", "--detach"]);
+        }
+
+        let refused = fixture
+            .projects
+            .create_fresh(&id, &fresh(&linked, expected))
+            .unwrap_err();
+
+        assert_eq!(refused.status(), StatusCode::CONFLICT, "{refused}");
+        assert_eq!(
+            refused.message(),
+            format!(
+                "{} is on {now} now, not {was}. {CHOOSE_SOURCE_AGAIN}",
+                linked.display()
+            )
+        );
+        assert_eq!(fixture.only_project().worktrees.unwrap().len(), 2);
+    }
+
+    enum Unlisted {
+        OfAnotherProject,
+        OutsideTheRoots,
+        Deleted,
+    }
+
+    #[test_case(Unlisted::OfAnotherProject ; "of_another_project")]
+    #[test_case(Unlisted::OutsideTheRoots ; "outside_the_roots")]
+    #[test_case(Unlisted::Deleted ; "deleted")]
+    fn a_source_the_project_does_not_list_is_unknown(unlisted: Unlisted) {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        let linked = fixture.path(LINKED);
+        add_worktree(&main, &linked);
+        let projects = match unlisted {
+            Unlisted::OutsideTheRoots => within(&fixture, &[MAIN]),
+            Unlisted::OfAnotherProject | Unlisted::Deleted => fixture.rebuilt(),
+        };
+        let id = projects.add(&main).unwrap().id;
+        let (source, expected) = match unlisted {
+            Unlisted::OfAnotherProject => {
+                let other = fixture.repository(LIBRARY);
+                projects.add(&other).unwrap();
+                (other, MAIN)
+            }
+            Unlisted::OutsideTheRoots => (linked, BRANCH),
+            Unlisted::Deleted => {
+                fs::remove_dir_all(&linked).unwrap();
+                (linked, BRANCH)
+            }
+        };
+
+        let refused = projects
+            .create_fresh(&id, &fresh(&source, Some(expected)))
+            .unwrap_err();
+
+        assert!(
+            matches!(&refused, ProjectError::UnknownWorktree(named) if *named == path_id(&source)),
+            "{refused}"
+        );
+        assert_eq!(refused.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn a_checkout_with_no_commit_yet_is_refused_as_such() {
+        let fixture = Fixture::new();
+        let root = fixture.path(MAIN);
+        fs::create_dir(&root).unwrap();
+        git(&root, &["init", "--quiet", "--initial-branch=main"]);
+        let id = fixture.projects.add(&root).unwrap().id;
+
+        let refused = fixture
+            .projects
+            .create_fresh(&id, &fresh(&root, Some(MAIN)))
+            .unwrap_err();
+
+        assert!(
+            matches!(&refused, ProjectError::NoCommitYet(named) if *named == root),
+            "{refused}"
+        );
+        assert_eq!(refused.status(), StatusCode::CONFLICT);
+    }
+
+    #[test_case(false ; "deleted")]
+    #[test_case(true ; "replaced_by_another_repository")]
+    fn a_source_that_leaves_the_repository_after_the_listing_is_unknown(replaced: bool) {
+        let fixture = Fixture::new().pausing(move |linked| {
+            fs::remove_dir_all(linked).unwrap();
+            if replaced {
+                fs::create_dir(linked).unwrap();
+                git(linked, &["init", "--quiet", "--initial-branch", BRANCH]);
+            }
+        });
+        let (main, linked, id) = diverged(&fixture);
+        let before = output(&main, &["for-each-ref"]);
+
+        let refused = fixture
+            .projects
+            .create_fresh(&id, &fresh(&linked, Some(BRANCH)))
+            .unwrap_err();
+
+        assert!(
+            matches!(&refused, ProjectError::UnknownWorktree(named) if *named == path_id(&linked)),
+            "{refused}"
+        );
+        assert_eq!(output(&main, &["for-each-ref"]), before);
+        assert!(
+            !fixture
+                .state_dir
+                .persistent_path()
+                .join(WORKTREES_DIRECTORY)
+                .exists()
+        );
+    }
+
+    #[test_case(&[MAIN], false ; "outside_the_roots")]
+    #[test_case(&[""], true ; "inside_the_roots")]
+    fn a_fresh_worktree_goes_only_where_the_roots_reach(roots: &[&str], reached: bool) {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        let projects = within(&fixture, roots);
+        let id = projects.add(&main).unwrap().id;
+        let destination = fixture
+            .state_dir
+            .persistent_path()
+            .join(WORKTREES_DIRECTORY);
+
+        let created = projects.create_fresh(
+            &id,
+            &CreateFreshWorktree {
+                branch: Some(BRANCH.to_owned()),
+                ..fresh(&main, Some(MAIN))
+            },
+        );
+
+        match created {
+            Ok(created) => {
+                assert!(reached);
+                assert!(created.root.starts_with(&destination), "{created:?}");
+            }
+            Err(refused) => {
+                assert!(!reached, "{refused}");
+                assert!(
+                    matches!(&refused, ProjectError::OutsideRoots(path) if path.starts_with(&destination)),
+                    "{refused}"
+                );
+                assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+                assert!(!destination.exists());
+                assert!(!has_branch(&main, BRANCH));
+            }
+        }
+    }
+
+    #[test]
+    fn a_bare_repository_starts_a_fresh_worktree_from_its_listed_checkout() {
+        let fixture = Fixture::new();
+        let (bare, linked) = fixture.bare_with_worktree();
+        let id = fixture.only_project().id;
+
+        let created = fixture
+            .projects
+            .create_fresh(&id, &fresh(&linked, Some(BRANCH)))
+            .unwrap();
+
+        assert_eq!(
+            output(&created.root, &["rev-parse", HEAD]),
+            output(&linked, &["rev-parse", HEAD])
+        );
+        assert_eq!(
+            created.root.parent().and_then(Path::file_name),
+            bare.file_name()
+        );
+    }
+
+    #[test]
+    fn a_fresh_worktree_is_created_once_and_needs_the_expected_branch_over_the_api() {
+        let server = TestServer::start();
+        let fixture = Fixture::new();
+        let root = fixture.repository(MAIN);
+        let (status, body) = signed_in(
+            &server,
+            Method::POST,
+            PROJECTS_PATH,
+            Some(json!({ PATH_FIELD: root })),
+        );
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let project: Value = serde_json::from_str(&body).unwrap();
+        let id = project[ID_FIELD].as_str().unwrap();
+        let fresh_path = FRESH_WORKTREES_PATH.replace("{id}", id);
+        let source = path_id(&root);
+        let create = |expected: Option<Value>| {
+            let mut request = json!({ SOURCE_FIELD: source, BRANCH_FIELD: BRANCH });
+            if let Some(expected) = expected {
+                request[EXPECTED_BRANCH_FIELD] = expected;
+            }
+            signed_in(&server, Method::POST, &fresh_path, Some(request))
+        };
+
+        let (status, body) = create(None);
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        let (status, body) = create(Some(Value::Null));
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+
+        let (status, body) = create(Some(json!(MAIN)));
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let created: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(created[BRANCH_FIELD], BRANCH);
+        let (status, body) = signed_in(
+            &server,
+            Method::GET,
+            &PROJECT_WORKTREES_PATH.replace("{id}", id),
+            None,
+        );
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let listed: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(listed[1], created);
+
+        let (status, body) = create(Some(json!(MAIN)));
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        let (_, body) = signed_in(
+            &server,
+            Method::GET,
+            &PROJECT_WORKTREES_PATH.replace("{id}", id),
+            None,
+        );
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap(), listed);
     }
 
     #[test_case(Some(HOSTED_URL) => Some((HOSTED_HOST.to_owned(), HOSTED_PATH.to_owned())) ; "hosted")]

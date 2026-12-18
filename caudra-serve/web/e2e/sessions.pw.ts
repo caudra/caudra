@@ -79,14 +79,12 @@ test("manage conversations, search messages, fork and finish a background turn",
     await appAction(page, "New session")
     const chip = flow.getByTestId("place-chip")
     await expect(chip).toBeVisible()
-    await openPlacePicker(chip)
-    await flow
-      .getByLabel("Project", { exact: true })
-      .selectOption({ label: `sessions-${info.project.name}` })
+    const picker = await openPlacePicker(chip)
+    await picker.getByRole("searchbox", { name: "Search places" }).fill(`sessions-${info.project.name}`)
+    await picker.locator(`[data-cwd="${root}"]`).click()
   }
   const firstPath = new URL(page.url()).pathname
   await choosePlace()
-  await flow.getByTestId("use-place").click()
   await flow.getByTestId("new-session").click()
   await sessionAfter(page, firstPath)
   const second = routed()
@@ -303,16 +301,16 @@ test("manage conversations, search messages, fork and finish a background turn",
 
   const beforeWorktree = new URL(page.url()).pathname
   await choosePlace()
-  await flow
-    .getByLabel("Worktree", { exact: true })
-    .selectOption({ label: "Create a new worktree" })
-  await flow.getByLabel("New branch", { exact: true }).fill(`session-flow-${info.project.name}`)
-  await flow.getByLabel("Base branch", { exact: true }).selectOption(MAIN_BRANCH)
+  await flow.getByRole("button", { name: "New worktree", exact: true }).click()
+  await flow.getByRole("button", { name: /Worktree settings/ }).click()
+  const settings = page.getByRole("dialog", { name: "New worktree" })
+  await settings.getByLabel("New branch", { exact: true }).fill(`session-flow-${info.project.name}`)
+  await settings.getByLabel("Start from", { exact: true }).selectOption({ label: MAIN_BRANCH })
+  await settings.getByRole("button", { name: "Done" }).click()
   await page.screenshot({
     path: join(process.env.E2E_ARTIFACTS!, `${info.project.name}-sessions-new.png`),
     animations: "disabled",
   })
-  await flow.getByTestId("use-place").click()
   await expect(flow.getByTestId("place-chip")).toHaveAttribute("aria-expanded", "false")
   await flow.getByTestId("new-session").click()
   await sessionAfter(page, beforeWorktree)
@@ -332,12 +330,13 @@ test("manage conversations, search messages, fork and finish a background turn",
     await sidebar()
     await showProjectsTab(page)
     await target.click()
-    await expectSessionsTab(page)
   }
   await pickRow(projectRow)
+  await expectSessionsTab(page)
   await expect(row(inWorktree).getByTestId("session-place")).toContainText(branch)
   await expect(row(first)).toBeVisible()
   await pickRow(worktreeRow)
+  await expectSessionsTab(page)
   await expect(row(inWorktree)).toBeVisible()
   await expect(row(first)).toHaveCount(0)
 
@@ -351,7 +350,9 @@ test("manage conversations, search messages, fork and finish a background turn",
   }
   await pickRow(projectRow)
   await expect(page).toHaveURL(new RegExp(`/sessions/${inWorktree}`))
+  if (phone) await expect(page.getByRole("dialog", { name: "Sidebar", exact: true })).not.toBeVisible()
   await sidebar()
+  await expectSessionsTab(page)
   await expect(row(fork)).toBeVisible()
   const watcher = phone ? null : await page.context().newPage()
   const watched = watcher?.locator(`[data-testid="session-row"][data-session-id="${fork}"]`)

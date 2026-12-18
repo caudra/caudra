@@ -29,7 +29,7 @@ import {
   SelectTrigger,
   SelectValue
 } from "#web/components/ui/select"
-import { sessionOn } from "@/nodes/routing"
+import { sessionOn, type SocketTarget } from "@/nodes/routing"
 import { modelsOf, sessionNode, useApp } from "@/store"
 
 export const omittedNote = (count: number, groups: boolean) =>
@@ -152,13 +152,25 @@ function ModelPicker({ sessionId, option, ready }: PickerProps) {
   const node = useApp((state) => sessionNode(state, sessionId))
   const target = sessionOn(node, sessionId)
   const catalog = useApp((state) => modelsOf(state, target))
+  const setOption = useApp((state) => state.setOption)
+  if (!catalog) return <Picker sessionId={sessionId} option={option} ready={ready} />
+  return <ModelChoice target={target} catalog={catalog} value={option.currentValue} disabled={!ready}
+    choose={id => void setOption(sessionId, MODEL_OPTION, id)} />
+}
+
+export function ModelChoice({ target, catalog, value, disabled, choose, starter }: {
+  target: SocketTarget
+  catalog: ModelCatalog
+  value: string
+  disabled: boolean
+  choose: (id: string) => void
+  starter?: boolean
+}) {
   const refreshModels = useApp((state) => state.refreshModels)
   const favoriteModel = useApp((state) => state.favoriteModel)
-  const setOption = useApp((state) => state.setOption)
   const [open, setOpen] = useState(false)
   const [search, setSearch] = useState("")
-  if (!catalog) return <Picker sessionId={sessionId} option={option} ready={ready} />
-  const current = catalog.models.find((model) => model.id === option.currentValue)
+  const current = catalog.models.find((model) => model.id === value)
   const groups = providerGroups(catalog, search)
   return (
     <Dialog
@@ -172,14 +184,14 @@ function ModelPicker({ sessionId, option, ready }: PickerProps) {
       <DialogTrigger asChild>
         <Button
           type="button"
-          variant="outline"
-          className="composer-picker"
-          disabled={!ready}
+          variant={starter ? "ghost" : "outline"}
+          className={starter ? "min-w-0 max-w-52 shrink px-2 text-[0.8125rem] text-muted-foreground pointer-coarse:min-h-11" : "composer-picker"}
+          disabled={disabled}
           aria-label="Model"
-          title={current?.name ?? option.currentValue}
-          data-testid="picker-model"
+          title={current?.name ?? value}
+          data-testid={starter ? "starter-model" : "picker-model"}
         >
-          <span className="truncate">{current?.name ?? option.currentValue}</span>
+          <span className="truncate">{current?.name ?? value}</span>
           <ChevronDownIcon />
         </Button>
       </DialogTrigger>
@@ -207,10 +219,10 @@ function ModelPicker({ sessionId, option, ready }: PickerProps) {
                     <li key={model.id} className="flex min-w-0 items-center gap-1">
                       <Button
                         type="button"
-                        variant={model.id === option.currentValue ? "secondary" : "ghost"}
+                        variant={model.id === value ? "secondary" : "ghost"}
                         className="h-auto min-h-11 min-w-0 flex-1 justify-start py-2 text-left"
                         onClick={() => {
-                          void setOption(sessionId, MODEL_OPTION, model.id)
+                          choose(model.id)
                           setOpen(false)
                         }}
                       >

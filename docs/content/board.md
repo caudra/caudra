@@ -122,11 +122,13 @@ Deleting a session removes its links and keeps the cards. Open boards show the c
 
 ### Start a session from a card
 
-`Start session` drafts a prompt that asks the agent to move the card as work progresses, leaving done lanes to you.
+You can start work on a card in the board's checkout or on a new branch. Both actions open a `New session` tab for review.
 
-1. Choose `Start session` in the card menu or dialog. A `New session` tab opens in the board's worktree.
-2. Edit the prompt. The card title and description precede instructions to keep the card current by ID with the `board` module.
-3. Press `New session` to start and send. Once the server saves the session, the browser links it to the card. It keeps the pending link across reloads for a day and retries if the server is unreachable.
+1. In the card menu or dialog, choose `Start session` to keep the board's checkout or `Start in new worktree` to [create a worktree](/docs/serve/chat/) from its last commit.
+2. Review the prompt. It includes the card title and description, then asks the agent to move the card by ID with the `board` module. You decide when to move it to a done lane.
+3. You can edit the prompt and switch `New worktree` on or off. Choose `Start and send` to confirm. Closing the tab before you start creates neither a worktree nor a session.
+
+The browser links the saved session to the original card even if you edit the prompt. It keeps the pending link across reloads for a day and retries if the server is unreachable.
 
 The prompt uses the first matching lane, ignoring case, spaces, hyphens, and underscores. It excludes done lanes and omits steps without a destination.
 

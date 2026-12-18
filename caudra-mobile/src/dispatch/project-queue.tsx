@@ -23,6 +23,8 @@ export const INVALID_QUEUE_LINK = "This link does not name a checkout."
 const CARDS = "Board"
 const ISSUES = "Issues"
 const REFRESH = "Refresh"
+const START_HERE = "Start session"
+const START_FRESH = "Start in new worktree"
 
 function Section({ title, icon, children }: { title: string; icon: LucideIcon; children: ReactNode }) {
   return (
@@ -89,10 +91,10 @@ export function ProjectQueue({ place }: { place: WorktreeRef }) {
       handing.current = false
     }, []),
   )
-  function hand(source: HandoffSource) {
+  function hand(source: HandoffSource, fresh = false) {
     if (handing.current) return
     handing.current = true
-    router.push(handoffHref(source))
+    router.push(handoffHref(source, fresh))
   }
 
   return (
@@ -105,9 +107,17 @@ export function ProjectQueue({ place }: { place: WorktreeRef }) {
         ) : cards.value.cards.length === 0 ? (
           <EmptyState icon={icons.board} text={NO_CARDS} />
         ) : (
-          cards.value.cards.map((card) => (
-            <QueueRow key={card.id} id={card.id} title={card.title} detail={lane(card.lane)} onHand={() => hand({ kind: "card", place, card: card.id })} />
-          ))
+          cards.value.cards.map((card) => {
+            const source: HandoffSource = { kind: "card", place, card: card.id }
+            return <View key={card.id} className="gap-1 rounded-md border border-border p-3">
+              <Text numberOfLines={2} className="text-foreground">{card.title}</Text>
+              <Text className="text-xs text-muted-foreground">{lane(card.lane)}</Text>
+              <View className="flex-row flex-wrap gap-2 pt-1">
+                <IconButton testID={`hand-${card.id}`} icon={icons.newSession} chipLabel={START_HERE} label={`${START_HERE}: ${card.title}`} onPress={() => hand(source)} />
+                <IconButton testID={`fresh-${card.id}`} icon={icons.changes} chipLabel={START_FRESH} label={`${START_FRESH}: ${card.title}`} onPress={() => hand(source, true)} />
+              </View>
+            </View>
+          })
         )}
       </Section>
       {issuesError !== undefined && (

@@ -34,14 +34,14 @@ function mountStarter({ cwd, sends, projectTree = [APP], setup }: { cwd?: string
     newPromptId: () => crypto.randomUUID(),
     setTimeout: () => () => undefined,
   })
-  const newSession = mock(async (_cwd: string, _model?: string, _node?: NodeId, _placement?: ChatPlacement) => {
+  const newSession = mock(async (_cwd: string, _model?: string, _node?: NodeId, _placement?: ChatPlacement): Promise<string | null> => {
     store.setState({ activeSessionId: STARTED })
     return STARTED
   })
   const submitDraft = mock((_session: string, _draft: Draft, _delivery: string) => true)
   const setDraft = mock((_session: string, _draft: Draft) => undefined)
   const complete = mock((_session: string) => undefined)
-  store.setState({ nodeListing: { kind: "listed", nodes: [] }, projectTree, newSession, submitDraft, setDraft, refreshProjects: async () => undefined })
+  store.setState({ connection: "online", followEvents: () => {}, refreshLooked: async () => {}, markLooked: () => {}, nodeListing: { kind: "listed", nodes: [] }, projectTree, newSession, submitDraft, setDraft, refreshProjects: async () => undefined })
   const container = document.createElement("div")
   document.body.append(container)
   const root = createRoot(container)
@@ -82,6 +82,122 @@ test("a session starts where the tab offers, as placed, and gets what was writte
   expect(complete.mock.calls).toEqual([[STARTED]])
 })
 
+const REPO = { ...APP, worktrees: [{ id: "source", root: APP.root, branch: "feature", main: false, sessions: [] }] }
+const CREATED = { ...REPO.worktrees[0], id: "created", root: "/work/created", branch: "auto" }
+
+function toggle(container: HTMLElement) {
+  const button = container.querySelector<HTMLButtonElement>("button[aria-pressed]")!
+  act(() => button.click())
+}
+
+test("choosing a fresh worktree is reversible and a failed chat retries at the created root", async () => {
+  const { store, container, newSession, submitDraft } = mountStarter({ cwd: APP.root, projectTree: [REPO] })
+  const create = mock(async () => CREATED)
+  store.setState({ freshWorktree: create })
+  write(container, PROMPT)
+  toggle(container)
+  toggle(container)
+  expect(create).not.toHaveBeenCalled()
+  toggle(container)
+  newSession.mockResolvedValueOnce(null)
+  await start(container)
+  expect(chip(container).getAttribute("title")).toBe(CREATED.root)
+  expect(submitDraft).not.toHaveBeenCalled()
+  await start(container)
+  expect(create).toHaveBeenCalledTimes(1)
+  expect(newSession.mock.calls.map(call => call[0])).toEqual([CREATED.root, CREATED.root])
+  expect(submitDraft).toHaveBeenCalledWith(STARTED, { text: PROMPT, attachments: [] }, "queue")
+})
+
+test("if the chosen model disappears during creation, opening with the default uses the same checkout", async () => {
+  const { store, container, newSession } = mountStarter({ projectTree: [REPO] })
+  const model = { id: "custom", name: "Custom", provider: "local", contextWindow: 8192, fast: false, efforts: [] }
+  const create = mock(async () => {
+    store.setState({ modelCatalog: null })
+    return CREATED
+  })
+  act(() => store.setState({ serverFeatures: ["session/new/model"], modelCatalog: { defaultModel: "other", models: [model] }, freshWorktree: create }))
+  await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="starter-model"]')!.click())
+  await act(async () => document.querySelector<HTMLButtonElement>('ul[aria-label="Models"] button')!.click())
+  toggle(container)
+  await start(container)
+  expect(newSession).not.toHaveBeenCalled()
+  expect(container.querySelector('[role="alert"]')?.textContent).toContain("model is no longer available")
+  act(() => container.querySelector<HTMLButtonElement>('[role="alert"] button')!.click())
+  await start(container)
+  expect(create).toHaveBeenCalledTimes(1)
+  expect(newSession.mock.calls).toEqual([[CREATED.root, undefined, SELF_NODE, PLACEMENT]])
+})
+
+test("a lost creation reply does not invite a second worktree or fall back to the original", async () => {
+  const { store, container, newSession } = mountStarter({ cwd: APP.root, projectTree: [REPO] })
+  const create = mock(async () => { throw new TypeError("Network error") })
+  store.setState({ freshWorktree: create })
+  toggle(container)
+  await start(container)
+  expect(container.querySelector('[role="alert"]')?.textContent).toContain("Check the list")
+  await start(container)
+  expect(create).toHaveBeenCalledTimes(1)
+  expect(newSession).not.toHaveBeenCalled()
+})
+
+test("an interrupted start does not send after reconnecting and never creates the worktree twice", async () => {
+  const { store, container, newSession } = mountStarter({ cwd: APP.root, projectTree: [REPO] })
+  const pending = Promise.withResolvers<typeof CREATED>()
+  const create = mock(() => pending.promise)
+  store.setState({ freshWorktree: create })
+  toggle(container)
+  const form = container.querySelector("form")!
+  act(() => { form.requestSubmit(); form.requestSubmit() })
+  expect(create).toHaveBeenCalledTimes(1)
+  await act(async () => {
+    store.setState({ connection: "unreachable" })
+    store.setState({ connection: "online" })
+    pending.resolve(CREATED)
+  })
+  expect(newSession).not.toHaveBeenCalled()
+  await start(container)
+  expect(create).toHaveBeenCalledTimes(1)
+  expect(newSession.mock.calls[0][0]).toBe(CREATED.root)
+})
+
+test("a changed source branch must be reviewed before creating a worktree", async () => {
+  const { store, container, newSession } = mountStarter({ cwd: APP.root, projectTree: [REPO] })
+  const create = mock(async () => CREATED)
+  toggle(container)
+  act(() => store.setState({ freshWorktree: create, projectTree: [{ ...REPO, worktrees: [{ ...REPO.worktrees[0], branch: "other" }] }] }))
+  await start(container)
+  expect(create).not.toHaveBeenCalled()
+  expect(newSession).not.toHaveBeenCalled()
+  expect(container.querySelector('[role="alert"]')?.textContent).toContain("checkout changed")
+})
+
+test("switching tabs during a start keeps the prompt as a draft and still reports the started session", async () => {
+  const { store, container, newSession, submitDraft, setDraft, complete } = mountStarter()
+  const pending = Promise.withResolvers<string>()
+  newSession.mockImplementation(() => pending.promise)
+  write(container, PROMPT)
+  act(() => container.querySelector("form")!.requestSubmit())
+  await act(async () => {
+    store.getState().openCenterTab({ kind: "chat-new", nonce: "elsewhere" }, { focus: true })
+    pending.resolve(STARTED)
+  })
+  expect(submitDraft).not.toHaveBeenCalled()
+  expect(setDraft).toHaveBeenCalledWith(STARTED, { text: PROMPT, attachments: [] })
+  expect(complete).toHaveBeenCalledWith(STARTED)
+})
+
+test("Shift+Enter and composing Enter leave the starter open", async () => {
+  const { container, newSession } = mountStarter()
+  write(container, PROMPT)
+  const input = container.querySelector("textarea")!
+  for (const options of [{ shiftKey: true }, { isComposing: true }]) {
+    await act(async () => { input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, ...options })) })
+  }
+  expect(newSession).not.toHaveBeenCalled()
+  expect(input.value).toBe(PROMPT)
+})
+
 test("with nothing written the session starts without a prompt", async () => {
   const { container, submitDraft, setDraft, complete } = mountStarter({ cwd: APP.root })
 
@@ -117,6 +233,15 @@ test("while the places are not yet listed the picker stays closed and its chip b
   act(() => store.setState({ projectTree: [APP] }))
 
   expect([chip(container).getAttribute("aria-expanded"), chip(container).getAttribute("aria-busy"), chip(container).getAttribute("title")]).toEqual(["false", "false", APP.root])
+})
+
+test("another checkout becoming more recent does not move the offered destination", () => {
+  const { store, container } = mountStarter()
+  const other = { ...APP, id: "other", root: "/work/other" }
+  act(() => store.setState({ projectTree: [other, APP] }))
+  expect(chip(container).getAttribute("title")).toBe(APP.root)
+  act(() => store.setState({ group: { root: other.root, sessions: "other" } }))
+  expect(chip(container).getAttribute("title")).toBe(other.root)
 })
 
 test("the picker that opened for want of a place stays open when a place arrives later", () => {

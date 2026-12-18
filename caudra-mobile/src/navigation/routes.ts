@@ -48,8 +48,8 @@ export function newSessionHref(share: string) {
 }
 
 /** The new session screen, offering a session started from `source`. */
-export function handoffHref(source: HandoffSource) {
-  return { pathname: NEW_SESSION_ROUTE, params: { handoff: JSON.stringify(source) } }
+export function handoffHref(source: HandoffSource, fresh = false) {
+  return { pathname: NEW_SESSION_ROUTE, params: { handoff: JSON.stringify(source), ...(fresh ? { fresh: "1" } : {}) } }
 }
 
 /** The source a new session screen's `handoff` parameter names, or undefined when it names none well formed. */

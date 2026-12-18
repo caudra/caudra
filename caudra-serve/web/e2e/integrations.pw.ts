@@ -7,7 +7,7 @@ import { hideSidebarSheet, openManage } from "./settings"
 import { LIVE_SERVICE } from "./live"
 import { appAction } from "./menus"
 import { CHANGE_REQUEST_COMPOSED } from "./model"
-import { addToSession, startSession } from "./actions"
+import { addToSession, openPlacePicker, startSession } from "./actions"
 
 const exec = promisify(execFile)
 const TITLE = "Move the greeting into its own module"
@@ -355,8 +355,20 @@ test("connects an issue tracker, attaches an issue and switches to repository is
     await expect(video).toHaveAttribute("preload", "metadata")
     await expect.poll(() => video.evaluate(video => (video as HTMLVideoElement).readyState)).toBeGreaterThanOrEqual(1)
     expect(foreignMedia).toEqual([])
-    await page.keyboard.press("Escape")
+    await picker.getByRole("button", { name: "Start a session", exact: true }).click()
+    const starter = picker.getByTestId("new-session-flow")
+    await starter.getByTestId("starter-prompt").fill(COMMENT)
+    const chip = starter.getByTestId("place-chip")
+    const places = await openPlacePicker(chip)
+    await places.getByRole("searchbox").press("Escape")
+    await expect(chip).toHaveAttribute("aria-expanded", "false")
+    if (info.project.name === "desktop") await expect(chip).toBeFocused()
+    await starter.getByRole("button", { name: "Open chat", exact: true }).click()
     await expect(picker).not.toBeVisible()
+    const chat = page.getByTestId("chat").filter({ visible: true })
+    await expect(chat.getByTestId("attachment-chip")).toContainText("octo/hello#3")
+    await expect(chat.getByTestId("prompt")).toHaveValue(COMMENT)
+    await expect(chat.getByTestId("user-message")).toHaveCount(0)
   } finally {
     expect(errors).toEqual([])
   }

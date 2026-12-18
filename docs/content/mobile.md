@@ -118,9 +118,12 @@ To run a tool on the phone, open it under `Tools`. Enter JSON input, or leave `{
 
 `New session` starts a session on the paired server.
 
-1. Choose a project and a model.
-2. If you have several machines or worktrees, choose where to run the session. A worktree that a session added sits indented under the worktree that session worked in when it added it, with the session's name and status.
-3. Tap `Start session` to open the chat.
+1. Write a prompt or leave it empty for a blank chat. `Return` adds a line.
+2. Check the machine, project, checkout, and model. A worktree that a session added appears under its original checkout with the session's name and status.
+3. For a separate Git branch, turn on `New worktree`. Caudra generates a branch name and starts at the selected checkout's last commit. You can change the name or base. Uncommitted changes stay in the original checkout.
+4. Tap `Start and send` to send your prompt or `Open chat` to start without sending. [Shared content and prompt links](#share-to-caudra) open as drafts.
+
+Caudra creates the worktree only when you start. If the session fails to start after that, retry in the new worktree.
 
 ### Chat
 
@@ -383,12 +386,15 @@ Tap a failed check or a diff hunk to add a fix request to the session's draft. E
 `Project queue` lists the open cards on the project's [board](/docs/board/). When a connected [code host](/docs/integrations/) serves the project's repository, it also lists the open issues assigned to you there.
 
 1. In `New session`, choose a project, then tap `Project queue`.
-2. Tap `Hand to Caudra` on a card or issue. `New session` shows the machine, checkout, and message. Cards supply their text and the board instruction from [Start session](/docs/board/#sessions). Issues supply their title, link, and body.
-3. Tap `Start session`. The message goes into the new chat's composer, where you edit it before sending.
+2. On a card, tap `Start session` or `Start in new worktree`. On an issue, tap `Hand to Caudra`.
+3. Review the checkout and message in `New session`.
 
-- A card's session starts in a checkout of the card's project. If that checkout is no longer on the machine, `New session` says so and starts nothing.
-- If the card or issue changed since you opened it, `Start session` shows the new text and starts nothing until you tap it again.
-- Once the server saves the session, the app links it to its card.
+| Source | Action |
+| --- | --- |
+| Board card | Edit the [card prompt](/docs/board/#start-a-session-from-a-card), then tap `Start and send`. The app links the saved session to the card. |
+| Issue | Tap `Open chat` to put the title, link, and body in the composer. Edit the draft there before sending. |
+
+A card's session stays on its machine and in its project. If the checkout disappears, the app tells you why it cannot start the session. If the card or issue changes, review the update and confirm again. The app keeps your edits to the card prompt.
 
 ### Move a session from the computer
 

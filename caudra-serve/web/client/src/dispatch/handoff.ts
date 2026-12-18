@@ -53,7 +53,7 @@ export interface HandoffRun {
   read: () => Promise<Handoff>
   /** Whether the start may still go ahead once the text is read again. */
   proceed: () => boolean
-  /** Starts the session with `text` waiting unsent, and resolves to its id. */
+  prepare?: () => Promise<void>
   start: (text: string) => Promise<string>
   started: (session: string) => void
 }
@@ -107,10 +107,19 @@ export function createHandoffs() {
     if (starting.has(key)) return { kind: "busy" }
     starting.add(key)
     try {
-      const current = await run.read()
-      if (current.stamp !== shown.stamp || current.text !== shown.text) return { kind: "changed", current }
-      if (!run.proceed()) return { kind: "interrupted" }
-      const session = await run.start(current.text)
+      const check = (current: Handoff): HandoffOutcome | null => {
+        if (current.stamp !== shown.stamp || current.text !== shown.text) return { kind: "changed", current }
+        return run.proceed() ? null : { kind: "interrupted" }
+      }
+      const stopped = check(await run.read())
+      if (stopped) return stopped
+      if (run.prepare) {
+        await run.prepare()
+        if (!run.proceed()) return { kind: "interrupted" }
+        const changed = check(await run.read())
+        if (changed) return changed
+      }
+      const session = await run.start(shown.text)
       started.add(key)
       run.started(session)
       return { kind: "started", session }
