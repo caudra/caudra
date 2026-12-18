@@ -54,8 +54,8 @@ use crate::decisions::{
 use crate::memory::collections::{Collections, SharedStore};
 use crate::memory::store::MemoryStore;
 use crate::permissions::PassiveDecisionRevision;
-use crate::prompt::PromptId;
 use crate::prompt::profile::SystemPromptProfile;
+use crate::prompt::{HostContract, PromptId};
 use crate::tools::native::batch::{self, MAX_BATCH_SIZE};
 use crate::tools::native::memory;
 use crate::tools::native::plan::PlanTarget;
@@ -532,7 +532,7 @@ pub struct Subagent {
     /// The parent's session plan, which this child may read but never write.
     plan: Option<PlanTarget>,
     environment: Option<String>,
-    mode_notice: Option<String>,
+    mode_notice: Option<HostContract>,
     thinking: ThinkingConfig,
     fast: bool,
     mcp: Option<McpSession>,
@@ -979,7 +979,7 @@ impl Subagent {
                 instructions: None,
                 memory: None,
                 configuration: None,
-                mode_notice: self.mode_notice.clone(),
+                mode_notice: self.mode_notice,
                 history: &mut self.history,
                 system: self.system.clone(),
                 event_tx: self.sub_event_tx.clone(),
@@ -1099,7 +1099,7 @@ struct Resolved {
     /// generic session, whose caller-authored prompt never agreed to the
     /// reminder contract.
     environment: Option<String>,
-    mode_notice: Option<String>,
+    mode_notice: Option<HostContract>,
     audience: ToolAudience,
     thinking: ThinkingConfig,
     mcp_enabled: bool,
@@ -1349,15 +1349,15 @@ pub async fn open_task(ctx: &ToolContext, opts: TaskOptions) -> Result<Subagent,
             AgentMode::ReadOnly,
             PromptId::Research,
             match ctx.config.background_run {
-                true => crate::prompt::TASK_BACKGROUND_CONTRACT,
-                false => crate::prompt::TASK_PLAN_CONTRACT,
+                true => HostContract::Background,
+                false => HostContract::Plan,
             },
             ToolAudience::RESEARCH_SUB,
         ),
         SubagentTaskMode::Build => (
             AgentMode::Build,
             PromptId::General,
-            crate::prompt::TASK_BUILD_CONTRACT,
+            HostContract::Build,
             ToolAudience::GENERAL_SUB,
         ),
     };
@@ -1451,7 +1451,7 @@ pub async fn open_task(ctx: &ToolContext, opts: TaskOptions) -> Result<Subagent,
             hosted: definitions.hosted,
             mode,
             environment: Some(environment),
-            mode_notice: Some(mode_notice.to_owned()),
+            mode_notice: Some(mode_notice),
             audience,
             thinking,
             mcp_enabled: spec.mode == SubagentTaskMode::Build,
@@ -3184,20 +3184,20 @@ mod tests {
 
     /// The mode is the one thing a subagent must not be able to talk itself out
     /// of, so it arrives the same way the main agent's does.
-    #[test_case(SubagentTaskMode::Plan, false, crate::prompt::TASK_PLAN_CONTRACT ; "plan")]
-    #[test_case(SubagentTaskMode::Build, false, crate::prompt::TASK_BUILD_CONTRACT ; "build")]
-    #[test_case(SubagentTaskMode::Plan, true, crate::prompt::TASK_BACKGROUND_CONTRACT ; "background")]
+    #[test_case(SubagentTaskMode::Plan, false, HostContract::Plan ; "plan")]
+    #[test_case(SubagentTaskMode::Build, false, HostContract::Build ; "build")]
+    #[test_case(SubagentTaskMode::Plan, true, HostContract::Background ; "background")]
     fn a_task_is_told_the_mode_it_was_granted(
         mode: SubagentTaskMode,
         background: bool,
-        expected: &str,
+        expected: HostContract,
     ) {
         smol::block_on(async {
             let mut ctx = crate::tools::test_support::stub_ctx(&AgentMode::Build);
             ctx.config.background_run = background;
             let mut subagent = open_task(&ctx, task_options(Some(mode))).await.unwrap();
 
-            assert_eq!(subagent.mode_notice.as_deref(), Some(expected));
+            assert_eq!(subagent.mode_notice, Some(expected));
             assert!(!subagent.system.contains(crate::prompt::TASK_MODE_MARKER));
             subagent.close();
         });

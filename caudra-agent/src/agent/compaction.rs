@@ -26,7 +26,7 @@ use super::history::{History, is_user_turn, remove_orphaned_tool_results, repair
 use super::requirements::{
     self, REQUIREMENTS_MARKER, REQUIREMENTS_OUTPUT_TOKENS, RequirementsInput,
 };
-use super::run::{estimate_message_tokens, stranded_reminders};
+use super::run::{estimate_message_tokens, standing_kind, stranded_reminders};
 use super::side_model::{self, SideModel};
 use super::streaming::{StreamError, StreamRetry, stream_with_retry};
 use crate::cancel::CancelToken;
@@ -136,16 +136,10 @@ impl PreparedCompaction {
     pub fn refresh_reminders(&mut self, notices: Vec<Message>) {
         let mut reminders = self.history.as_slice()[self.reminders_from..].to_vec();
         for notice in notices {
-            let markers = notice.user_text().and_then(|text| {
-                crate::prompt::STANDING_KINDS
-                    .iter()
-                    .find(|markers| markers.iter().any(|marker| text.contains(marker)))
-            });
-            if let Some(markers) = markers
-                && let Some(old) = reminders.iter_mut().find(|old| {
-                    old.user_text()
-                        .is_some_and(|text| markers.iter().any(|marker| text.contains(marker)))
-                })
+            if let Some(kind) = standing_kind(&notice)
+                && let Some(old) = reminders
+                    .iter_mut()
+                    .find(|old| standing_kind(old) == Some(kind))
             {
                 *old = notice;
             } else {
@@ -1139,9 +1133,9 @@ mod tests {
 
     use caudra_providers::provider::{BoxFuture, Provider};
     use caudra_providers::{
-        Billing, CacheKey, ContentBlock, ImageMediaType, ImageSource, Message, Model, ModelPricing,
-        ProviderEvent, ReasoningSource, RequestOptions, Role, StopReason, StreamResponse,
-        TokenUsage,
+        Billing, CacheKey, ContentBlock, HarnessNotice, ImageMediaType, ImageSource, Message,
+        Model, ModelPricing, ProviderEvent, ReasoningSource, RequestOptions, Role, StopReason,
+        StreamResponse, TokenUsage,
     };
     use caudra_storage::id::SessionId;
     use caudra_storage::tool_outputs::ToolOutputRef;
@@ -1153,6 +1147,7 @@ mod tests {
     use crate::{AgentConfig, AgentMode};
 
     const KEPT_THINKING: &str = "weighing the kept turn";
+    const NOTICE_KEPT_TYPED: &str = "the plan notice stays a harness notice across compaction";
     const KEPT_SIGNATURE: &str = "signed-over-the-old-prefix";
     const KEPT_REPLY: &str = "reply two";
     /// The anchor, the summary and the kept user turn come first.
@@ -1652,16 +1647,20 @@ mod tests {
         smol::block_on(async {
             let mode = AgentMode::Plan(ACTIVE_PLAN.into());
             let reminders = [
-                crate::prompt::ENVIRONMENT_PROMPT.to_owned(),
-                crate::prompt::plan_mode_prompt(&mode, |name| available.contains(&name)).unwrap(),
+                Message::observation(crate::prompt::ENVIRONMENT_PROMPT.to_owned()),
+                Message::harness_notice(
+                    crate::prompt::plan_mode_prompt(&mode, |name| available.contains(&name))
+                        .unwrap(),
+                    HarnessNotice::PlanMode,
+                ),
             ];
-            let observations = || reminders.iter().cloned().map(Message::observation);
+            let observations = || reminders.iter().cloned();
             let previous =
                 crate::prompt::plan_mode_prompt(&AgentMode::Plan(PREVIOUS_PLAN.into()), |_| true)
                     .unwrap();
             let mut messages = vec![
                 Message::user("first".into()),
-                Message::observation(previous),
+                Message::harness_notice(previous, HarnessNotice::PlanMode),
             ];
             messages.extend(observations());
             messages.extend([assistant_text("reply one"), Message::user("second".into())]);
@@ -1691,7 +1690,7 @@ mod tests {
                     _ => None,
                 })
                 .collect();
-            let expected: Vec<_> = reminders.iter().map(String::as_str).collect();
+            let expected: Vec<_> = reminders.iter().filter_map(Message::user_text).collect();
             let restated: &[&str] = if tail_keeps_them { &[] } else { &expected };
             assert_eq!(injected, restated);
             let standing: Vec<_> = history
@@ -1702,6 +1701,15 @@ mod tests {
                 .collect();
             assert_eq!(standing, expected);
             let plan = standing.last().unwrap();
+            let last = history
+                .as_slice()
+                .iter()
+                .rfind(|message| message.is_observation());
+            assert_eq!(
+                last.and_then(Message::developer_notice),
+                Some(*plan),
+                "{NOTICE_KEPT_TYPED}"
+            );
             assert!(!plan.contains("`shell`"));
             assert!(!plan.contains(PREVIOUS_PLAN));
             assert!(!plan.contains("{plan_"));

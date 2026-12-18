@@ -18,8 +18,8 @@ use caudra_providers::provider_accounts::{
     ProviderAccountExhaustion, ProviderAccountSwitch, Reroute, RoutedProviderAccount,
 };
 use caudra_providers::{
-    AutopilotOrigin, Billing, DocumentSource, HistoryItem, HookEventOrigin, ImageSource,
-    MessageKind, PeerAudience, PeerMessageOrigin, PeerScreening, ReasoningSource,
+    AutopilotOrigin, Billing, DocumentSource, HarnessNotice, HistoryItem, HookEventOrigin,
+    ImageSource, MessageKind, PeerAudience, PeerMessageOrigin, PeerScreening, ReasoningSource,
     ResponsesReasoning, Role, StandingReminderKind, SteeringOrigin, TaskEventOrigin, TokenUsage,
 };
 use caudra_storage::autopilot::{AutopilotEnd, DecisionOutcome, DecisionPayload};
@@ -216,6 +216,7 @@ carried!(
     AutopilotOrigin,
     SteeringOrigin,
     StandingReminderKind,
+    HarnessNotice,
     ReasoningSource,
     ResponsesReasoning,
     MessageKind,

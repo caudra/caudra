@@ -1059,6 +1059,13 @@ mod peer_tests {
                 let messages = agent.history.as_slice();
                 assert!(matches!(last_announced_mode(messages), AnnouncedMode::Plan));
                 assert_eq!(
+                    messages
+                        .iter()
+                        .filter_map(Message::developer_notice)
+                        .collect::<Vec<_>>(),
+                    vec![plan.developer_notice().unwrap()]
+                );
+                assert_eq!(
                     last_announced(messages, &[crate::prompt::ENVIRONMENT_MARKER]),
                     Some(ENVIRONMENT)
                 );

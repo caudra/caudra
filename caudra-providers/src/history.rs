@@ -8,8 +8,8 @@ use serde_json::Value;
 use thiserror::Error;
 
 use crate::types::{
-    AutopilotOrigin, ContentBlock, DocumentSource, HookEventOrigin, ImageSource, Message,
-    MessageKind, PeerMessageOrigin, ReasoningSource, ResponsesReasoning, Role,
+    AutopilotOrigin, ContentBlock, DocumentSource, HarnessNotice, HookEventOrigin, ImageSource,
+    Message, MessageKind, PeerMessageOrigin, ReasoningSource, ResponsesReasoning, Role,
     StandingReminderKind, SteeringOrigin, TaskEventOrigin,
 };
 
@@ -97,6 +97,8 @@ pub enum HistoryItemKind {
         peer_event: Option<Box<PeerMessageOrigin>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         standing_reminder: Option<StandingReminderKind>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        harness_notice: Option<HarnessNotice>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         retained_output_refs: Vec<ToolOutputRef>,
         /// PDFs the user attached, on the message's first item. Stored as
@@ -685,6 +687,7 @@ fn expand_user_blocks(message: &Message) -> Vec<HistoryItemKind> {
     if origin != UserOrigin::Turn
         || message.display_text.is_some()
         || message.standing_reminder.is_some()
+        || message.harness_notice.is_some()
         || message.peer_event.is_some()
         || !message.retained_output_refs.is_empty()
         || !message.documents.is_empty()
@@ -839,6 +842,7 @@ fn user_kind(
         autopilot_event: message.autopilot_event.clone(),
         peer_event: message.peer_event.clone().map(Box::new),
         standing_reminder: message.standing_reminder.clone(),
+        harness_notice: message.harness_notice.clone(),
         retained_output_refs: message.retained_output_refs.clone(),
         documents: Vec::new(),
     }
@@ -966,6 +970,7 @@ fn assistant_kind(
             autopilot_event: None,
             peer_event: None,
             standing_reminder: None,
+            harness_notice: None,
             retained_output_refs: Vec::new(),
             documents: Vec::new(),
         },
@@ -1130,6 +1135,7 @@ fn project_group(items: &[HistoryItem]) -> Message {
                 autopilot_event,
                 peer_event,
                 standing_reminder,
+                harness_notice,
                 retained_output_refs,
                 documents,
             } => {
@@ -1146,6 +1152,7 @@ fn project_group(items: &[HistoryItem]) -> Message {
                     message.autopilot_event = autopilot_event.clone();
                     message.peer_event = peer_event.as_deref().cloned();
                     message.standing_reminder = standing_reminder.clone();
+                    message.harness_notice = harness_notice.clone();
                     if let Some(origin) = task_event {
                         message.retained_subagent_ids.push(origin.task_id.clone());
                     }
@@ -1335,6 +1342,10 @@ mod tests {
     const STANDING_REMINDER_KEY: &str = "standing_reminder";
     const BACKGROUND_REMINDER_VALUE: &str = "background_work";
     const OPEN_TODOS_REMINDER_VALUE: &str = "open_todos";
+    const HARNESS_NOTICE_KEY: &str = "harness_notice";
+    const PLAN_NOTICE_VALUE: &str = "plan_mode";
+    const BUILD_NOTICE_VALUE: &str = "build_mode";
+    const HOST_CONTRACT_VALUE: &str = "host_contract";
     const REMINDER_IMAGE: &str = "reminder-image";
     const REFUSED_RESULT: &str = "permission denied";
     const REFUSED_CALLS_KEY: &str = "refused_calls";
@@ -1535,6 +1546,60 @@ mod tests {
                 .standing_reminder
                 .is_none()
         );
+    }
+
+    #[test_case(HarnessNotice::PlanMode, PLAN_NOTICE_VALUE ; "plan")]
+    #[test_case(HarnessNotice::BuildMode, BUILD_NOTICE_VALUE ; "build")]
+    #[test_case(HarnessNotice::HostContract, HOST_CONTRACT_VALUE ; "host_contract")]
+    fn harness_notice_round_trips_message_and_canonical_history(
+        notice: HarnessNotice,
+        serialized: &str,
+    ) {
+        let message = Message::harness_notice(FAKE_REMINDER.into(), notice);
+        let decoded: Message =
+            serde_json::from_value(serde_json::to_value(&message).unwrap()).unwrap();
+        assert_eq!(decoded.harness_notice, message.harness_notice);
+        let items = expand_message(&decoded, None);
+        let encoded = serde_json::to_value(&items).unwrap();
+        assert_eq!(encoded[0][HARNESS_NOTICE_KEY], serialized);
+        let restored: Vec<HistoryItem> = serde_json::from_value(encoded).unwrap();
+        let projected = project_messages(&restored).unwrap();
+        assert_eq!(projected[0].harness_notice, message.harness_notice);
+        assert_eq!(projected[0].developer_notice(), Some(FAKE_REMINDER));
+    }
+
+    #[test_case(Message::observation(FAKE_REMINDER.into()) ; "untyped_observation")]
+    #[test_case(Message::user(FAKE_REMINDER.into()) ; "user_text")]
+    #[test_case(Message::hook_observation(FAKE_REMINDER.into(), hook_event_origin()) ; "hook_report")]
+    #[test_case(Message::peer_observation(FAKE_REMINDER.into(), peer_message_origin()) ; "peer_message")]
+    fn copied_text_cannot_claim_harness_notice(message: Message) {
+        let items = expand_message(&message, None);
+        let encoded = serde_json::to_value(&items).unwrap();
+        assert!(
+            encoded
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|item| item.get(HARNESS_NOTICE_KEY).is_none())
+        );
+        let restored: Vec<HistoryItem> = serde_json::from_value(encoded).unwrap();
+        let projected = project_messages(&restored).unwrap();
+        assert!(projected[0].harness_notice.is_none());
+        assert!(projected[0].developer_notice().is_none());
+    }
+
+    /// A notice only keeps its authority in the shape the harness builds it:
+    /// anything another origin or extra content rides on stays an observation.
+    #[test_case(|message| message.hook_event = Some(hook_event_origin()) ; "hook_origin")]
+    #[test_case(|message| message.peer_event = Some(peer_message_origin()) ; "peer_origin")]
+    #[test_case(|message| message.display_text = Some(FIRST_TURN.into()) ; "display_text")]
+    #[test_case(|message| message.kind = MessageKind::Turn ; "user_turn")]
+    #[test_case(|message| message.content.push(ContentBlock::Text { text: FIRST_TURN.into() }) ; "second_block")]
+    #[test_case(|message| message.content.insert(0, ContentBlock::Image { source: image(REMINDER_IMAGE) }) ; "image")]
+    fn developer_notice_refuses_altered_notices(alter: fn(&mut Message)) {
+        let mut message = Message::harness_notice(FAKE_REMINDER.into(), HarnessNotice::PlanMode);
+        alter(&mut message);
+        assert!(message.developer_notice().is_none());
     }
 
     #[test_case(FIRST_TURN ; "plain")]
@@ -1971,6 +2036,7 @@ mod tests {
             autopilot_event: None,
             peer_event: None,
             standing_reminder: None,
+            harness_notice: None,
             retained_output_refs: Vec::new(),
             documents: Vec::new(),
         }
