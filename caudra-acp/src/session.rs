@@ -132,6 +132,7 @@ const BETWEEN_TURNS: [u64; 4] = [
 pub(crate) enum Submission {
     Turn(Box<AgentInput>),
     Compact,
+    Continue(Box<AgentInput>),
 }
 
 /// The session's mode as its client last set it, which hook runs and
@@ -464,6 +465,13 @@ impl SessionState {
         let (preamble, prompt) = match catalog.route(&content.text) {
             None => (Vec::new(), None),
             Some(Invocation::Compact) => return Ok(Submission::Compact),
+            Some(Invocation::Continue) => {
+                let input = AgentInput {
+                    resume: true,
+                    ..self.input(String::new(), Vec::new(), message_id)
+                };
+                return Ok(Submission::Continue(Box::new(input)));
+            }
             Some(Invocation::Custom { command, args }) => {
                 rendered = Some(command.render(args));
                 (Vec::new(), None)

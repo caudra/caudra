@@ -93,6 +93,8 @@ pub struct WirePrompt {
     /// The MCP prompt the controller picked, which the host's own servers expand.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<McpPromptRef>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub resume: bool,
 }
 
 /// A PDF a controller attached, with its bytes as base64, which the host keeps for the run

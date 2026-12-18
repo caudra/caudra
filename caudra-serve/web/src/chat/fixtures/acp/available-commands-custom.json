@@ -6,6 +6,15 @@
       "description": "Summarize and compact conversation history"
     },
     {
+      "name": "continue",
+      "description": "Resume an interrupted turn without adding a message",
+      "_meta": {
+        "caudra": {
+          "continuation": true
+        }
+      }
+    },
+    {
       "name": "project:review",
       "description": "Review a file for bugs",
       "input": {

@@ -9,7 +9,7 @@ import { btwCommands, btwLine, composerCommands, sidePrompt, SUMMARIZE_COMMAND }
 const { availableCommands: listed }: { availableCommands: AvailableCommand[] } = JSON.parse(
   readFileSync(new URL("../../../src/chat/fixtures/acp/available-commands-custom.json", import.meta.url), "utf8")
 )
-const custom = listed.find(({ name }) => name !== "compact")!
+const custom = listed.find(({ name }) => name === "project:review")!
 const commands = btwCommands([BTW_TASKS_FEATURE, BTW_NEW_THREAD_FEATURE, BTW_CATCHUP_FEATURE], listed)
 
 test("composer commands preserve listed entries without duplicating the two shortcuts", () => {

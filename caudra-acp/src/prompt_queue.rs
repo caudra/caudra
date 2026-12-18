@@ -6,8 +6,9 @@ use agent_client_protocol_schema::v1::{
     AgentResponse, ContentBlock, Error as AcpError, PromptResponse, SessionId, StopReason,
 };
 use caudra_agent::session::control::{
-    ControlError, Controller, QueueAdmission, QueueAttachments, QueueLane, QueueListing,
-    QueueOutcome, QueuePrompt, QueueRequest, QueuedMode, SessionCommand,
+    CONTINUE_BUSY_ERR, CONTINUE_EMPTY_ERR, ControlError, Controller, PlanChoice, QueueAdmission,
+    QueueAttachments, QueueLane, QueueListing, QueueOutcome, QueuePrompt, QueueRequest, QueuedMode,
+    SessionCommand,
 };
 use caudra_agent::{AgentInput, PromptAdmission, QueueDelivery, QueueItemId};
 use caudra_storage::id::MessageId;
@@ -20,7 +21,7 @@ use crate::dispatch::{SESSION_PROMPT, ext_response};
 use crate::errors::{STEER_COMPACT, control_error, invalid_request, parse_params, session_ended};
 use crate::locked;
 use crate::methods::{MODE_BUILD, MODE_PLAN};
-use crate::outbound::{Caller, Outbound, QueueReach};
+use crate::outbound::{Caller, Outbound, Pending, QueueReach};
 use crate::owner::{Owner, tell};
 use crate::server::Server;
 use crate::session::{SessionState, Submission};
@@ -44,6 +45,7 @@ pub(crate) const QUEUE_GET: &str = "_caudra/queue/get";
 /// Tells every connection attached to a session what its queue holds now.
 pub(crate) const QUEUE_CHANGED: &str = "_caudra/queue/changed";
 const EDIT_INTO_COMPACT: &str = "a queued prompt cannot be edited into /compact";
+const EDIT_INTO_CONTINUE: &str = "a queued prompt cannot be edited into /continue";
 pub(crate) const STATUS_APPLIED: &str = "applied";
 pub(crate) const STATUS_NOT_APPLIED: &str = "notApplied";
 pub(crate) const STATUS_STALE: &str = "stale";
@@ -323,8 +325,12 @@ impl SessionState {
         } else {
             let parsed = match method {
                 QUEUE_EDIT => parse_params::<OwnerEdit>(raw).and_then(|edit| {
-                    let Submission::Turn(input) = self.submission(&edit.prompt, None)? else {
-                        return Err(invalid_request(EDIT_INTO_COMPACT));
+                    let input = match self.submission(&edit.prompt, None)? {
+                        Submission::Turn(input) => input,
+                        Submission::Compact => return Err(invalid_request(EDIT_INTO_COMPACT)),
+                        Submission::Continue(_) => {
+                            return Err(invalid_request(EDIT_INTO_CONTINUE));
+                        }
                     };
                     let mutation = Mutation::Edit {
                         input,
@@ -509,15 +515,10 @@ impl SessionState {
                     Delivery::Steer => PromptAdmission::Steer,
                     Delivery::Interrupt => PromptAdmission::Interrupt,
                 };
-                Box::pin(self.owner.command(move |reply| {
-                    SessionCommand::Queue(QueueRequest::Submit {
-                        prompt: QueuePrompt::Prepared(input),
-                        admission,
-                        controller: Some(controller),
-                        plan_choice,
-                        reply,
-                    })
-                }))
+                self.submit(input, admission, controller, plan_choice)
+            }
+            Submission::Continue(input) => {
+                self.submit(input, PromptAdmission::Queue, controller, plan_choice)
             }
         };
         let listing = (delivery != Delivery::Start).then(|| self.owner.handle().queue.listing());
@@ -574,6 +575,9 @@ impl SessionState {
         if pending.agent_gone {
             return Err(session_ended());
         }
+        if matches!(submission, Ok(Submission::Continue(_))) {
+            self.continuable(&pending)?;
+        }
         pending.turns.admits(delivery)?;
         let submission = submission?;
         let compact = matches!(submission, Submission::Compact);
@@ -589,6 +593,38 @@ impl SessionState {
             compact,
         ))?;
         Ok(Intake::Taken(submission, controller))
+    }
+
+    fn continuable(&self, pending: &Pending) -> Result<(), AcpError> {
+        let handle = self.owner.handle();
+        if pending.turns.busy()
+            || handle.cancels.current().is_some()
+            || handle.queue.sender().is_processing()
+        {
+            return Err(invalid_request(CONTINUE_BUSY_ERR));
+        }
+        if handle.shares().history.load().messages.is_empty() {
+            return Err(invalid_request(CONTINUE_EMPTY_ERR));
+        }
+        Ok(())
+    }
+
+    fn submit(
+        &self,
+        input: Box<AgentInput>,
+        admission: PromptAdmission,
+        controller: Controller,
+        plan_choice: Option<PlanChoice>,
+    ) -> AdmissionFuture {
+        Box::pin(self.owner.command(move |reply| {
+            SessionCommand::Queue(QueueRequest::Submit {
+                prompt: QueuePrompt::Prepared(input),
+                admission,
+                controller: Some(controller),
+                plan_choice,
+                reply,
+            })
+        }))
     }
 
     /// Takes the prompt `caller` sent out of the queue. Its removal answers
@@ -663,16 +699,16 @@ mod tests {
     use caudra_agent::session::{EnvelopeSender, SessionEvents};
     use caudra_agent::types::{AgentEvent, CompactOutcome, HOST_EVENT_RUN_ID};
     use caudra_agent::{
-        AgentMode, CommitRef, DoneReason, Envelope, ImageMediaType, ImageSource, Mention,
-        QueueChangeRefusal,
+        AgentMode, CommitRef, DoneReason, Envelope, HistorySnapshot, ImageMediaType, ImageSource,
+        Mention, QueueChangeRefusal,
     };
-    use caudra_providers::{DocumentSource, PDF_MEDIA_TYPE, ThinkingConfig};
+    use caudra_providers::{DocumentSource, Message, PDF_MEDIA_TYPE, ThinkingConfig};
 
     use test_case::test_case;
 
     use super::*;
     use crate::asks::CLIENT_PLAN_CHOICE;
-    use crate::commands::COMPACT_COMMAND;
+    use crate::commands::{COMPACT_COMMAND, CONTINUE_COMMAND};
     use crate::dispatch::INITIALIZE;
     use crate::errors::{
         DATA_DETAILS, DATA_KIND, PLAN_CHOICE_KIND, PLAN_CHOICE_NEEDED, SESSION_ENDED,
@@ -684,7 +720,7 @@ mod tests {
     use crate::test_support::{
         AgentQueue, CANCELLED, FIXTURE_MESSAGE_ID, FIXTURE_SESSION_ID, FRAME_TIMEOUT, PDF_DATA,
         PDF_QUESTION, PDF_URI, PROMPT_ID, SECOND_PROMPT_ID, TestServer, assert_turn_of, blob_block,
-        web_fixture,
+        history_items, web_fixture,
     };
     use crate::translate::META_NAMESPACE;
     use crate::turn::{
@@ -1238,6 +1274,97 @@ mod tests {
             END_TURN
         );
         assert!(owed_prompts(&test).is_empty());
+    }
+
+    fn continued(id: i64, sid: &SessionId, delivery: Option<&str>) -> Value {
+        request(
+            id,
+            SESSION_PROMPT,
+            json!({
+                "sessionId": sid,
+                "prompt": [{"type": "text", "text": format!("/{CONTINUE_COMMAND}")}],
+                "_meta": {META_NAMESPACE: {META_DELIVERY: delivery}},
+            }),
+        )
+    }
+
+    fn hold_conversation(test: &TestServer) {
+        let items = history_items(&[Message::user(RUNNING.into())]);
+        test.session()
+            .owner
+            .handle()
+            .shares()
+            .history
+            .store(Arc::new(HistorySnapshot::new(items)));
+    }
+
+    #[test]
+    fn continue_resumes_the_conversation_without_a_message() {
+        let mut test = TestServer::with_session();
+        let inputs = AgentQueue::attach(test.session_mut().headless_mut());
+        hold_conversation(&test);
+        let sid = test.sid.clone();
+
+        test.server.handle_message(continued(PROMPT_ID, &sid, None));
+
+        let input = inputs
+            .next_prompt()
+            .expect("the continuation reaches the agent");
+        assert!(input.resume);
+        assert!(input.message.is_empty());
+        assert!(input.message_id.is_some());
+        assert!(test.session().busy(), "the prompt waits on its run");
+    }
+
+    #[test_case(None ; "start")]
+    #[test_case(Some(DELIVERY_QUEUE) ; "queue")]
+    #[test_case(Some(DELIVERY_STEER) ; "steer")]
+    #[test_case(Some(DELIVERY_INTERRUPT) ; "interrupt")]
+    fn continue_is_refused_while_a_turn_runs(delivery: Option<&str>) {
+        let (mut test, inputs, _events) = running();
+        let sid = test.sid.clone();
+
+        test.server
+            .handle_message(continued(SECOND_PROMPT_ID, &sid, delivery));
+
+        let refused = test.awaited_message();
+        assert_eq!(refused["id"], SECOND_PROMPT_ID);
+        assert_eq!(refused["error"]["message"], CONTINUE_BUSY_ERR);
+        assert_eq!(inputs.prompts(), 0);
+        assert!(inputs.next_steer().is_none());
+        assert_eq!(owed_prompts(&test), [PROMPT_ID]);
+    }
+
+    #[test]
+    fn continue_is_refused_while_another_front_end_runs() {
+        let mut test = TestServer::with_session();
+        let inputs = AgentQueue::attach(test.session_mut().headless_mut());
+        hold_conversation(&test);
+        let _armed = test.session().headless().cancels.arm(TURN_RUN);
+        let sid = test.sid.clone();
+
+        test.server.handle_message(continued(PROMPT_ID, &sid, None));
+
+        assert_eq!(test.next_message()["error"]["message"], CONTINUE_BUSY_ERR);
+        assert!(inputs.next_prompt().is_none());
+    }
+
+    #[test]
+    fn continue_is_refused_with_nothing_to_resume() {
+        let mut test = TestServer::with_session();
+        let inputs = AgentQueue::attach(test.session_mut().headless_mut());
+        let sid = test.sid.clone();
+
+        test.server.handle_message(continued(PROMPT_ID, &sid, None));
+
+        let refused = test.next_message();
+        assert_eq!(
+            refused["error"]["code"],
+            i32::from(ErrorCode::InvalidRequest)
+        );
+        assert_eq!(refused["error"]["message"], CONTINUE_EMPTY_ERR);
+        assert!(inputs.next_prompt().is_none());
+        assert!(!test.session().busy());
     }
 
     /// A queued prompt edited before its turn shows its new text once a run

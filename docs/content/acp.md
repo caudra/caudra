@@ -166,6 +166,7 @@ For duplicate names, the first match wins:
 | Command | Behavior |
 | --- | --- |
 | `compact` | Summarizes the conversation like `/compact` in the TUI. Returns `end_turn` on completion or `cancelled` after `session/cancel`. |
+| `continue` | Resumes an idle conversation without a new user message. Look for `_meta.caudra.continuation: true` and send `/continue` alone. An empty or busy session refuses the request. |
 | Skill name | Loads the skill before sending the prompt. Trailing text supplies optional instructions. |
 | MCP `server:prompt` | Expands the prompt as in the TUI. Words fill arguments in order, with the last taking the remaining text. Missing required arguments return `invalid_params`. |
 | [Custom command](/docs/commands/#custom-commands) name | Sends the command text with trailing words as arguments. `_meta.caudra.custom: true` identifies commands available for [side questions](/docs/acp/sessions/#side-questions-experimental). |

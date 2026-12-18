@@ -4,7 +4,7 @@ import { z } from "zod"
 
 import { outboxRefusal } from "@/chat/outbox"
 import type { ModelCatalog } from "@/composer/catalog"
-import { COMPACT_FEATURE, COMPACT_PROMPT, QUEUE_LANES_FEATURE } from "@/acp/controls"
+import { COMPACT_FEATURE, COMPACT_PROMPT, CONTINUE_PROMPT, offersContinuation, QUEUE_LANES_FEATURE } from "@/acp/controls"
 import {
   EMPTY_DRAFT,
   MAX_TEXT_BYTES,
@@ -115,6 +115,14 @@ export interface ComposerState {
 
 /** Why `draft` cannot go to `sessionId`, or null when it can: too large, or too much already waits for the connection. */
 export function sendRefusal(state: AppState, sessionId: string, draft: Draft): string | null {
+  if (/^\/continue(?:\s|$)/.test(draft.text)) {
+    const listed = state.commands[sessionId]
+    if (offersContinuation(listed)) {
+      if (draft.text.trimEnd() !== CONTINUE_PROMPT || draft.attachments.length) return "Send /continue on its own, without text or attachments."
+      if (sendsLater(state, sessionId)) return "Reconnect before using /continue."
+      if (promptDefers(state.sessions[sessionId]?.turn != null, controlsOf(state, sessionId).queue)) return "Wait for the session to finish or stop it before using /continue."
+    } else if (!listed?.some(({ name }) => `/${name}` === CONTINUE_PROMPT)) return "This session does not support /continue."
+  }
   return draftRefusal(draft) ?? (sendsLater(state, sessionId) ? outboxRefusal(state.outbox, promptBlocks(draft)) : null)
 }
 

@@ -41,14 +41,13 @@ use crate::input_document::InputDraft;
 use crate::theme;
 
 pub(crate) use crate::agent::shared_queue::QueuedMessage;
+pub(crate) use caudra_agent::session::control::{CONTINUE_BUSY_ERR, CONTINUE_EMPTY_ERR};
 
 pub(crate) const ALREADY_SENT_ERR: &str = "Queued message was already sent";
 pub(crate) const AGENT_GUIDANCE_ERR: &str = "Only the agent can change guidance it sent";
 pub(crate) const NO_QUEUE_ERR: &str = "session cannot queue messages";
 pub(crate) const HELD_QUEUE_ERR: &str = "The queue is held";
 pub(crate) const REPLACE_BUSY_ERR: &str = "session is already stopping a run";
-pub(crate) const CONTINUE_BUSY_ERR: &str = "session is already working";
-pub(crate) const CONTINUE_EMPTY_ERR: &str = "nothing to continue";
 pub(crate) const CONTINUE_HINT: &str = "/continue resumes the turn";
 pub(crate) const PERMISSION_PUBLISH_ERR: &str = "Failed to initialize conversation permissions";
 pub(crate) const MODE_DECISION_ERR: &str =
