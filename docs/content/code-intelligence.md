@@ -106,7 +106,9 @@ Feedback limits:
 
 ## How indexing works
 
-Caudra builds one index per project or worktree on first use by an editor or agent. Single-file queries can return during the initial scan.
+Caudra builds one index per project or worktree on first use by an editor or agent. Single-file queries can return during the initial scan. Caudra stops an index once no editor or agent has used it for 10 minutes.
+
+The editor builds no index for Caudra's own folders, scratch folders, a folder that holds the temp directory, or a folder it shows only at its top level, such as your home folder. Its status shows `Disabled`, and the info panel says why.
 
 Answers across files wait briefly for the scan, then come from the last finished index. The [editor status](#check-status-and-settings) shows `Indexing` until the scan ends.
 

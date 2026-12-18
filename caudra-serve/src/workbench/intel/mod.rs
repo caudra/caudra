@@ -2,14 +2,17 @@ mod protocol;
 pub(super) mod stream;
 
 use std::collections::HashMap;
+use std::path::{Path as FsPath, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
+use std::{env, fs};
 
 use axum::extract::{MatchedPath, Path, Query, State};
 use axum::{Extension, Json};
 use caudra_code_intel::{Freshness, IndexState, IntelError, RootHandle, hub};
 use caudra_config::CodeIntelConfig;
 use caudra_files::fs::confined::{self, Root};
+use caudra_files::fs::watch::Reach;
 use http::StatusCode;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -18,7 +21,7 @@ use workcell_code_intel::{
     QueryContext, Request, Response, language_of,
 };
 
-use super::{Access, ApiError, run};
+use super::{Access, ApiError, caudra, run, watch_reach};
 use crate::auth::Principal;
 use crate::node::NodeState;
 use protocol::Reply;
@@ -38,6 +41,7 @@ const INVALID_QUERY: &str = "Provide path, line and character for a UTF-16 posit
 const QUERY_TOO_LONG: &str = "The symbol query is too long";
 const UNKNOWN_QUERY: &str = "Unknown code intelligence query";
 pub(crate) const IGNORED_PATH: &str = "Code intelligence skips files the ignore rules leave out";
+pub(crate) const NOT_ANALYSED: &str = "Code intelligence skips Caudra's own folders, scratch and temp folders, and folders shown only at their top level";
 
 #[derive(Default)]
 pub(crate) struct Intel {
@@ -101,21 +105,66 @@ async fn root(
     id: &str,
     path: Option<String>,
 ) -> Result<RootHandle, ApiError> {
+    analysed(state, id, path)
+        .await?
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, NOT_ANALYSED))
+}
+
+/// The index of worktree `id`, or `None` for a worktree code intelligence never indexes.
+async fn analysed(
+    state: &Arc<NodeState>,
+    id: &str,
+    path: Option<String>,
+) -> Result<Option<RootHandle>, ApiError> {
     state.projects.intel.enabled()?;
     let max_files = state.projects.intel.config.max_files;
+    let node = Arc::clone(state);
+    let worktree = id.to_owned();
     run(
         Arc::clone(state),
         id.to_owned(),
         Access::Read,
         move |root, _| {
+            if !indexed(&node, &worktree, root.path()) {
+                return Ok(None);
+            }
             if let Some(path) = path {
                 validate_path(&path)?;
                 analysable(root, &path)?;
             }
-            hub().root(root.path(), max_files).map_err(failure)
+            hub()
+                .root(root.path(), max_files)
+                .map(Some)
+                .map_err(failure)
         },
     )
     .await
+}
+
+/// Whether code intelligence indexes worktree `id` at `root`. It never indexes Caudra's own
+/// directories, a tree the workbench watches only at its top, or a tree that holds or lies in
+/// the scratch root or holds the temp directory, where builds and tests never stop writing.
+/// Blocks.
+fn indexed(state: &NodeState, id: &str, root: &FsPath) -> bool {
+    caudra::parse(id).is_none()
+        && watch_reach(state, id) == Reach::Tree
+        && !holds_scratch_or_temp(
+            root,
+            state.projects.caudra_dirs().scratch(),
+            &env::temp_dir(),
+        )
+}
+
+fn holds_scratch_or_temp(root: &FsPath, scratch: Option<&FsPath>, temp: &FsPath) -> bool {
+    let root = canonical(root);
+    scratch
+        .map(canonical)
+        .is_some_and(|scratch| root.starts_with(&scratch) || scratch.starts_with(&root))
+        || canonical(temp).starts_with(&root)
+}
+
+fn canonical(path: &FsPath) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// Refuses a file the ignore rules leave out, which code intelligence never reads.
@@ -143,7 +192,11 @@ pub(super) async fn status(
         run(state, id, Access::Read, |_, _| Ok(())).await?;
         return Ok(Json(json!({"enabled": false, "state": "disabled"})));
     }
-    let root = root(&state, &id, None).await?;
+    let Some(root) = analysed(&state, &id, None).await? else {
+        return Ok(Json(
+            json!({"enabled": false, "state": "unavailable", "reason": NOT_ANALYSED}),
+        ));
+    };
     Ok(Json(json!({"enabled": true, "status": root.status()})))
 }
 
@@ -319,4 +372,39 @@ fn exactness(response: &Response) -> Exactness {
         _ => None,
     }
     .unwrap_or(Exactness::Exact)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use test_case::test_case;
+
+    use super::holds_scratch_or_temp;
+
+    const SCRATCH: &str = "/caudra-intel-test/tmp/caudra";
+    const TEMP: &str = "/caudra-intel-test/tmp/caudra/session";
+
+    #[test_case("/caudra-intel-test/tmp/caudra", true; "the_scratch_root")]
+    #[test_case("/caudra-intel-test/tmp/caudra/project/src", true; "inside_scratch")]
+    #[test_case("/caudra-intel-test/tmp", true; "above_scratch_and_temp")]
+    #[test_case("/caudra-intel-test", true; "the_whole_disk")]
+    #[test_case("/caudra-intel-test/tmp/elsewhere", false; "beside_scratch")]
+    #[test_case("/caudra-intel-test/work/repo", false; "a_checkout")]
+    fn a_root_that_holds_or_lies_in_scratch_is_skipped(root: &str, skipped: bool) {
+        assert_eq!(
+            holds_scratch_or_temp(Path::new(root), Some(Path::new(SCRATCH)), Path::new(TEMP)),
+            skipped
+        );
+    }
+
+    #[test_case("/caudra-intel-test/temp", true; "the_temp_directory")]
+    #[test_case("/caudra-intel-test", true; "above_the_temp_directory")]
+    #[test_case("/caudra-intel-test/temp/project", false; "a_project_in_the_temp_directory")]
+    fn a_root_that_holds_the_temp_directory_is_skipped(root: &str, skipped: bool) {
+        assert_eq!(
+            holds_scratch_or_temp(Path::new(root), None, Path::new("/caudra-intel-test/temp")),
+            skipped
+        );
+    }
 }

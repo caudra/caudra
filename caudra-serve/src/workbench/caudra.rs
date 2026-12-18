@@ -98,6 +98,11 @@ impl CaudraDirs {
         }
     }
 
+    /// The directory every project's scratch directory sits under.
+    pub(crate) fn scratch(&self) -> Option<&Path> {
+        self.scratch.as_deref()
+    }
+
     /// Where `kind` lives for the project checked out at `worktree`, and the
     /// existing directory it may be created below.
     fn place(&self, storage: &StateDir, kind: Kind, worktree: &Path) -> Option<(PathBuf, PathBuf)> {

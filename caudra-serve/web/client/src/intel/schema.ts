@@ -48,7 +48,7 @@ export const inputSchema = z.discriminatedUnion("op", [
   z.strictObject({ op: z.literal("close"), path: z.string() }),
   z.strictObject({ op: z.literal("resync") }),
 ])
-export const enabledSchema = z.discriminatedUnion("enabled", [z.object({ enabled: z.literal(true), status: statusSchema }), z.object({ enabled: z.literal(false), state: z.literal("disabled") })])
+export const enabledSchema = z.discriminatedUnion("enabled", [z.object({ enabled: z.literal(true), status: statusSchema }), z.object({ enabled: z.literal(false), state: z.enum(["disabled", "unavailable"]), reason: z.string().optional() })])
 export type Position = z.infer<typeof positionSchema>
 export type Range = z.infer<typeof rangeSchema>
 export type Diagnostic = z.infer<typeof diagnosticSchema>

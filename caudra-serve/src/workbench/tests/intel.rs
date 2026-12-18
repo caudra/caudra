@@ -1,8 +1,8 @@
-use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::symlink;
 use std::thread;
 use std::time::Instant;
+use std::{env, fs};
 
 use caudra_code_intel::{IndexState, hub};
 use caudra_config::CodeIntelConfig;
@@ -20,8 +20,10 @@ use url::form_urlencoded;
 use workcell_code_intel::PositionEncoding;
 
 use super::{Fixture, REFUSED_SOCKET, SOCKET_DEADLINE, Socket, frame, socket, socket_request};
+use crate::node::SELF_PREFIX;
+use crate::workbench::CaudraDirs;
 use crate::workbench::intel::stream::MAX_OPEN_DOCUMENTS;
-use crate::workbench::intel::{IGNORED_PATH, MAX_DOCUMENT_BYTES};
+use crate::workbench::intel::{IGNORED_PATH, MAX_DOCUMENT_BYTES, NOT_ANALYSED};
 
 const SOURCE: &str = "main.rs";
 const DISK: &str = "fn target() {}\nfn caller() { /*\u{1f600}*/ target(); }\n";
@@ -44,11 +46,20 @@ const UNSUPPORTED: &str = "notes.txt";
 const UNSUPPORTED_CODE: &str = "unsupported";
 const CONCURRENT_QUERIES: usize = 8;
 const LAST_REVISION: u64 = 32;
+const CONFIG_DIRECTORY: &str = "caudra-config";
 
 fn fixture() -> Fixture {
     let fixture = Fixture::new();
     fs::write(fixture.root.path().join(SOURCE), DISK).unwrap();
     fixture
+}
+
+/// A worktree in the temp directory, which this node takes for its scratch root.
+fn inside_scratch() -> Fixture {
+    Fixture::configured(|projects| {
+        let temp = env::temp_dir();
+        projects.with_caudra_dirs(CaudraDirs::at(temp.join(CONFIG_DIRECTORY), temp))
+    })
 }
 
 /// Waits for the first crawl, before which only per-file queries answer.
@@ -355,6 +366,40 @@ fn intel_web_false_refuses_queries_and_tickets(_: ()) {
     assert_eq!(
         fixture.post("intel/ticket", json!({})).status,
         StatusCode::CONFLICT
+    );
+}
+
+#[test_case(Fixture::new(), Some("scratch"); "intel_caudra_scratch")]
+#[test_case(Fixture::new(), Some("plans"); "intel_caudra_plans")]
+#[test_case(inside_scratch(), None; "intel_worktree_inside_scratch")]
+fn intel_skips_caudra_and_scratch_folders(fixture: Fixture, mount: Option<&str>) {
+    let id = match mount {
+        Some(kind) => {
+            fixture.json("caudra");
+            format!("caudra.{kind}.{}", fixture.id)
+        }
+        None => fixture.id.clone(),
+    };
+    let get = |suffix: &str| {
+        fixture.server.send(
+            Method::GET,
+            &format!("{SELF_PREFIX}/worktrees/{id}/{suffix}"),
+            |request| request.bearer_auth(&fixture.token),
+        )
+    };
+
+    let status = get("intel/status");
+    let file = get(&format!("intel/file?path={SOURCE}"));
+
+    assert_eq!(status.status, StatusCode::OK, "{}", status.body);
+    assert_eq!(
+        serde_json::from_str::<Value>(&status.body).unwrap(),
+        json!({"enabled": false, "state": "unavailable", "reason": NOT_ANALYSED})
+    );
+    assert_eq!(file.status, StatusCode::NOT_FOUND, "{}", file.body);
+    assert_eq!(
+        serde_json::from_str::<Value>(&file.body).unwrap()["error"],
+        NOT_ANALYSED
     );
 }
 
