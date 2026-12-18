@@ -254,7 +254,8 @@ pub struct MemoryStore {
     scope: String,
     source: Source,
     absence: Absence,
-    journal: Mutex<MemoryJournal>,
+    read_only: bool,
+    journal: Arc<Mutex<MemoryJournal>>,
     /// Each file's size and modification time when reconcile last looked, so
     /// a turn that changed nothing on disk only lists the directory.
     seen: Mutex<HashMap<String, (u64, i64)>>,
@@ -276,7 +277,27 @@ impl MemoryStore {
             scope,
             source,
             absence,
-            journal: Mutex::new(MemoryJournal::open(state)?),
+            read_only: false,
+            journal: Arc::new(Mutex::new(MemoryJournal::open(state)?)),
+            seen: Mutex::default(),
+        })
+    }
+
+    pub(super) fn read_only(
+        state: &StateDir,
+        subdir: PathBuf,
+        journal: Arc<Mutex<MemoryJournal>>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            state: state.clone(),
+            scope: joined(&subdir),
+            source: Source::Anchored(AnchoredDir::new(
+                state.persistent_path().to_owned(),
+                subdir.join(MEMORIES_DIR),
+            )),
+            absence: Absence::Keep,
+            read_only: true,
+            journal,
             seen: Mutex::default(),
         })
     }
@@ -440,6 +461,9 @@ impl MemoryStore {
         &self,
         mut observed: impl FnMut(&MemoryFileStat, &str),
     ) -> Result<Vec<u64>, MemoryError> {
+        if self.read_only {
+            return Ok(Vec::new());
+        }
         self.finish_forgets()?;
         let mut seen = lock(&self.seen);
         let mut pending = self.journal().pending(&self.scope)?;

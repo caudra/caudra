@@ -15,7 +15,7 @@ export function leaveNeedsAsking(
   return (
     tabs.some((tab) => tab.kind === "chat" && state.drafts[tab.session] !== undefined && hasPrompt(state.drafts[tab.session]!)) ||
     (field !== null && field.value !== "" && field.closest(".xterm") === null) ||
-    tabs.some((tab) => tab.kind === "terminal")
+    tabs.some((tab) => tab.kind === "terminal" || tab.kind === "incognito")
   )
 }
 

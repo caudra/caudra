@@ -44,6 +44,7 @@ use crate::computers;
 #[cfg(target_os = "linux")]
 use crate::computers::ComputerService;
 use crate::grouped::{self, PROJECT_SESSIONS_PATH, WORKTREE_SESSIONS_PATH};
+use crate::incognito::{self, INCOGNITO_CONNECT_PATH, INCOGNITO_PATH, INCOGNITO_TICKET_PATH};
 use crate::link::{
     HubProviderAccountsStore, LinkHub, LinkingUnavailable, LiveNodePolicy, NodeLimits, PAUSED,
     PolicyAdmission, RoutingRefusal, Selection, TuiSessions,
@@ -648,6 +649,9 @@ fn services(state: Arc<NodeState>) -> Router {
             get(projects::session_directory).patch(sessions::arrange),
         )
         .route(TAKE_OVER_PATH, post(take_over::take_over))
+        .route(INCOGNITO_PATH, get(incognito::capability))
+        .route(INCOGNITO_TICKET_PATH, post(incognito::ticket))
+        .route(INCOGNITO_CONNECT_PATH, websocket::route(incognito::connect))
         .merge(serving(LinkService::Terminal, terminals))
         .merge(serving(LinkService::Workbench, workbench::socket_routes()))
         .merge(browsing(browser::socket_routes()))

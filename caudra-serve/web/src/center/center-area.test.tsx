@@ -419,3 +419,32 @@ test("news of a watched project's browser leaves the center area undrawn", async
 
   expect(drawnWith(container, CenterArea)).toBe(before)
 })
+
+function incognitoStore() {
+  const store = signedOutStore()
+  store.setState({ connection: "connecting" })
+  const id = store.getState().incognito.start({ node: SELF_NODE, cwd: DIR, sends: false })
+  store.getState().openCenterTab({ kind: "incognito", id }, { focus: true })
+  return { store, tab: tabId({ kind: "incognito", id }) }
+}
+
+test("signing out ends every incognito chat and closes its tab", async () => {
+  const { store, tab } = incognitoStore()
+  await mount(store)
+
+  await act(async () => store.setState({ connection: "signed-out" }))
+
+  expect(store.getState().incognito.getState()).toEqual({})
+  expect(store.getState().center.tabs[tab]).toBeUndefined()
+})
+
+test("closing an incognito tab gives the keyboard to the tab its pane shows next", async () => {
+  const { store, tab } = incognitoStore()
+  await mount(store)
+
+  await act(async () => document.querySelector<HTMLElement>(`[data-tab-id="${tab}"] [aria-label="Close Incognito"]`)!.click())
+  await act(async () => await new Promise<void>((resolve) => requestAnimationFrame(() => resolve())))
+
+  expect(store.getState().center.tabs[tab]).toBeUndefined()
+  expect(document.activeElement === document.querySelector(`[data-tab-id="${activeTab(store.getState().center)}"] ${TAB}`)).toBe(true)
+})

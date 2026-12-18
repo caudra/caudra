@@ -342,7 +342,7 @@ export default function Home({ id, shown }: { id: TabId; shown: boolean }) {
         <Header heading={scopeName(inputs) ?? ALL_PROJECTS} node={scopeNode} branch={checkout?.worktree.branch ?? null} actions={actions} />
         <SetupChecklist focusStarter={() => starter.current?.focus()} />
         <section aria-label={START} className="grid min-w-0 gap-3 rounded-xl border bg-card p-4 text-card-foreground">
-          <SessionStarter placement="tab" promptRef={starter} />
+          <SessionStarter placement="tab" promptRef={starter} offersIncognito />
           {group !== undefined && <CreateStrip group={group} worktree={checkout?.ref} phone={phone} />}
         </section>
         {error !== null && <Notice tone="danger" role="alert">{error}</Notice>}

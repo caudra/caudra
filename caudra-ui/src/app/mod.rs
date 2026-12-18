@@ -6616,6 +6616,8 @@ impl App {
             "/autopilot" => self.execute_autopilot(&cmd.args),
             "/continue" => self.continue_run(),
             "/new" => vec![Action::RequestNewSession],
+            crate::incognito::COMMAND if cmd.args.trim().is_empty() => vec![Action::OpenIncognito],
+            crate::incognito::COMMAND => self.flash_usage(crate::incognito::COMMAND),
             "/queue" => {
                 self.focus_active_queue();
                 vec![]

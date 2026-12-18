@@ -1,0 +1,170 @@
+use std::iter;
+use std::path::Path;
+use std::sync::Arc;
+
+use caudra_config::AgentConfig;
+use caudra_providers::RequestOptions;
+use caudra_providers::model::{Model, ModelPurpose};
+use caudra_providers::provider::{Provider, custom_default, from_model_async, signed_in_defaults};
+use caudra_storage::StateDir;
+use caudra_storage::model::read_model;
+use caudra_storage::projects::project_document_dirs;
+use caudra_storage::sessions::StoredMode;
+use caudra_storage::usage_ledger::LedgerPurpose;
+
+use super::Host;
+use crate::agent::{Instructions, build_system_prompt, load_instructions};
+use crate::context::RequestPrefix;
+use crate::memory::baseline::MemoryBaseline;
+use crate::memory::collections::Collections;
+use crate::permissions::{PermissionManager, PermissionMode};
+use crate::prompt::ResolvedSlots;
+use crate::template::env_vars_at;
+use crate::tools::execution::{configure_declared, execution_slots};
+use crate::tools::native::memory::folder_rules;
+use crate::tools::{
+    DescriptionContext, FileReadTracker, ToolAudience, ToolContext, ToolFilter, standalone_tool_ctx,
+};
+use crate::{AgentMode, CancelToken, EventSender, McpSession, PermissionsConfig};
+
+const PURPOSE: &str = LedgerPurpose::Incognito.storage_name();
+const NO_MODEL: &str = "No model is available. Sign in to a provider or choose a model.";
+const MODEL_NOT_ALLOWED: &str = "Your model policy does not allow";
+const INVALID_MODEL: &str = "Not a valid model";
+const PERMISSIONS_UNREADABLE: &str = "Cannot read the permission settings";
+const SETUP_STOPPED: &str = "The chat stopped before it started.";
+
+struct Project {
+    instructions: Instructions,
+    memory: Option<String>,
+    permissions: PermissionsConfig,
+}
+
+pub(super) async fn prepare(
+    host: Host,
+    cwd: &Path,
+    events: EventSender,
+    cancel: CancelToken,
+) -> Result<(ToolContext, RequestPrefix), String> {
+    let mut model = chosen_model(&host)?;
+    let provider: Arc<dyn Provider> = Arc::from(
+        cancel
+            .race(from_model_async(&mut model, host.timeouts))
+            .await
+            .map_err(|_| SETUP_STOPPED.to_owned())?
+            .map_err(|error| error.to_string())?,
+    );
+    let config = AgentConfig {
+        eager_tool_dispatch: false,
+        tool_json_repair: false,
+        memory_nudges: false,
+        ..host.config
+    };
+    let mut project = smol::unblock({
+        let (state, cwd, config) = (host.state.clone(), cwd.to_path_buf(), config.clone());
+        move || read_project(&state, &cwd, &config)
+    })
+    .await?;
+    project.permissions.yolo &=
+        matches!(host.max_permission_mode, None | Some(PermissionMode::Yolo));
+    let permissions = PermissionManager::new_nonpersistent(
+        project.permissions,
+        cwd.to_path_buf(),
+        host.plugin_rules,
+    );
+    let mut ctx = standalone_tool_ctx(
+        &AgentMode::ReadOnly,
+        &events,
+        cancel,
+        Arc::new(permissions),
+        FileReadTracker::fresh(),
+        None,
+        host.registry,
+    );
+    let model = Arc::new(model);
+    ctx.provider = Arc::clone(&provider);
+    ctx.chat_provider = Arc::clone(&provider);
+    ctx.model = Arc::clone(&model);
+    ctx.chat_model = Arc::clone(&model);
+    ctx.task_environment = env_vars_at(cwd);
+    ctx.loaded_instructions = project.instructions.loaded;
+    ctx.mcp = host
+        .mcp
+        .map(|handle| McpSession::new(handle).with_config_tools(&config));
+    ctx.timeouts = host.timeouts;
+    ctx.model_policy = host.model_policy;
+    ctx.opts = RequestOptions::for_purpose(PURPOSE);
+    ctx.tool_ceiling = ToolFilter::ceiling_from_config(&config, &[]);
+    ctx.config = config;
+    ctx.tool_filter = super::filter(&ctx);
+
+    let mut tools = ctx
+        .registry
+        .definitions_split_with_policy(
+            &ctx.task_environment,
+            &DescriptionContext {
+                filter: &ctx.tool_filter,
+                audience: ToolAudience::MAIN,
+                permissions: Some(&ctx.permissions),
+            },
+            model.supports_tool_examples(),
+            &ctx.profile_tool_policy,
+            false,
+        )
+        .declared;
+    configure_declared(&mut tools, &ctx.config, false, false);
+    let slots = execution_slots(&ResolvedSlots::default(), &ctx.config, false, false, &tools);
+    let system = build_system_prompt(
+        &project.instructions.text,
+        &slots,
+        &ctx.tool_filter,
+        None,
+        project.memory.as_deref(),
+    );
+    let prefix = RequestPrefix {
+        provider,
+        model: Model::clone(&model),
+        system,
+        tools,
+        opts: ctx.opts.clone(),
+        cache_key: None,
+        plan: None,
+    };
+    Ok((ctx, prefix))
+}
+
+fn chosen_model(host: &Host) -> Result<Model, String> {
+    let policy = &host.model_policy;
+    let spec = host
+        .model
+        .clone()
+        .or_else(|| read_model(&host.state, StoredMode::Build).filter(|spec| policy.allows(spec)))
+        .or_else(|| host.default_model.clone());
+    match spec {
+        Some(spec) if !policy.allows(&spec) => Err(format!("{MODEL_NOT_ALLOWED} {spec}.")),
+        Some(spec) => Model::from_spec(&spec).map_err(|error| format!("{INVALID_MODEL}: {error}")),
+        None => [ModelPurpose::Best, ModelPurpose::Fast]
+            .into_iter()
+            .find_map(|purpose| signed_in_defaults(purpose, policy).next())
+            .or_else(|| custom_default(policy))
+            .ok_or_else(|| NO_MODEL.to_owned()),
+    }
+}
+
+fn read_project(state: &StateDir, cwd: &Path, config: &AgentConfig) -> Result<Project, String> {
+    let mut permissions = caudra_config::try_load_permissions(cwd)
+        .map_err(|error| format!("{PERMISSIONS_UNREADABLE}: {error}"))?;
+    let collections = Collections::open_read_only(state, cwd, config.no_global_memory);
+    let [_, notes] = project_document_dirs(state, cwd);
+    permissions.rules.extend(folder_rules(
+        iter::once(notes).chain(collections.shared_dirs()),
+    ));
+    let memory = MemoryBaseline::adopt(collections, None, config.memory.index)
+        .view()
+        .map(str::to_owned);
+    Ok(Project {
+        instructions: load_instructions(&cwd.to_string_lossy()),
+        memory,
+        permissions,
+    })
+}

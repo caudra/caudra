@@ -22,6 +22,7 @@ import ChevronUpIcon from "lucide-react-native/icons/chevron-up"
 import CircleAlertIcon from "lucide-react-native/icons/circle-alert"
 import CircleCheckIcon from "lucide-react-native/icons/circle-check"
 import EyeIcon from "lucide-react-native/icons/eye"
+import EyeOffIcon from "lucide-react-native/icons/eye-off"
 import InfoIcon from "lucide-react-native/icons/info"
 import TriangleAlertIcon from "lucide-react-native/icons/triangle-alert"
 import CircleIcon from "lucide-react-native/icons/circle"
@@ -124,6 +125,7 @@ export const icons = {
   home: HouseIcon,
   apps: LayoutGridIcon,
   inbox: InboxIcon,
+  incognito: EyeOffIcon,
   signIn: LogInIcon,
   signOut: LogOutIcon,
   scan: ScanQrCodeIcon,

@@ -26,6 +26,7 @@ const SCRATCH_ROOT = "/tmp/caudra/app"
 const LINE = 3
 const COLUMN = 5
 const UNTITLED_TEXT = "draft"
+const INCOGNITO_TEXT = "incognito-question-7d1f"
 
 function target(worktree: string, loose: boolean): OpenTarget {
   return { worktree, root: ROOT, branch: null, loose, path: FILE, line: LINE, column: COLUMN }
@@ -398,4 +399,41 @@ test("an untitled file's text outlives a reload and leaves with its tab", () => 
 
   expect(second.getState().untitled.text(opened!.nonce)).toBe("")
   expect(storage.items.has(UNTITLED_KEY)).toBe(false)
+})
+
+function openIncognito(page: ReturnType<typeof store>): Extract<CenterTab, { kind: "incognito" }> {
+  const tab = { kind: "incognito", id: page.getState().incognito.start({ node: SELF_NODE, cwd: APP.root, text: INCOGNITO_TEXT, sends: false }) } as const
+  page.getState().openCenterTab(tab, { focus: true })
+  return tab
+}
+
+test("an incognito chat comes back with its scope while the page lives, but no stored layout or later page holds it", () => {
+  const storage = memoryStorage()
+  const page = store(storage)
+  const tab = openIncognito(page)
+
+  page.getState().pickProject(APP)
+  const elsewhere = tabsOf(page)
+  page.getState().pickProject(null)
+
+  expect(elsewhere).not.toContain(tabId(tab))
+  expect(focusedTab(page)).toBe(tabId(tab))
+  expect(storage.items.get(CENTER_LAYOUTS_KEY)).not.toContain(tabId(tab))
+  expect([...storage.items.values()].join()).not.toContain(INCOGNITO_TEXT)
+  expect(tabsOf(store(storage))).toEqual([HOME_TAB])
+})
+
+test.each([true, false])("an incognito chat closed in another scope does not come back, with storage available: %s", (available) => {
+  const storage = memoryStorage()
+  if (!available) storage.setItem = (key, value) => {
+    if (key !== CENTER_LAYOUTS_KEY) storage.items.set(key, value)
+  }
+  const page = store(storage)
+  const tab = openIncognito(page)
+  page.getState().pickProject(APP)
+
+  page.getState().incognito.close(tab.id)
+  page.getState().pickProject(null)
+
+  expect(tabsOf(page)).toEqual([HOME_TAB])
 })

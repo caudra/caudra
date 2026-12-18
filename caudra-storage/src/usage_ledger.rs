@@ -386,6 +386,7 @@ pub enum LedgerPurpose {
     Compaction,
     Title,
     Btw,
+    Incognito,
     Extract,
     ChangeRequest,
     ToolJsonRepair,
@@ -409,6 +410,7 @@ impl LedgerPurpose {
             Self::Compaction => "compaction",
             Self::Title => "title",
             Self::Btw => "btw",
+            Self::Incognito => "incognito",
             Self::Extract => "extract",
             Self::ChangeRequest => "change_request",
             Self::ToolJsonRepair => "tool_json_repair",
@@ -431,6 +433,7 @@ impl LedgerPurpose {
             "compaction" => Some(Self::Compaction),
             "title" => Some(Self::Title),
             "btw" => Some(Self::Btw),
+            "incognito" => Some(Self::Incognito),
             "extract" => Some(Self::Extract),
             "change_request" => Some(Self::ChangeRequest),
             "tool_json_repair" => Some(Self::ToolJsonRepair),
@@ -452,7 +455,7 @@ impl LedgerPurpose {
     pub const fn ledgered_at_source(self) -> bool {
         matches!(
             self,
-            Self::Decision | Self::Memory | Self::Learning | Self::App
+            Self::Decision | Self::Memory | Self::Learning | Self::App | Self::Incognito
         )
     }
 
@@ -1996,6 +1999,7 @@ mod tests {
     #[test_case(LedgerPurpose::Compaction ; "compaction")]
     #[test_case(LedgerPurpose::Title ; "title")]
     #[test_case(LedgerPurpose::Btw ; "btw")]
+    #[test_case(LedgerPurpose::Incognito ; "incognito")]
     #[test_case(LedgerPurpose::Extract ; "extract")]
     #[test_case(LedgerPurpose::ChangeRequest ; "change_request")]
     #[test_case(LedgerPurpose::ToolJsonRepair ; "tool_json_repair")]

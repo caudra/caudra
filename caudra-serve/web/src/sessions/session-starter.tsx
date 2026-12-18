@@ -1,14 +1,18 @@
-import { lazy, Suspense, useContext, useEffect, useRef, useState, type Ref } from "react"
+import { lazy, Suspense, useContext, useEffect, useId, useRef, useState, type Ref } from "react"
 import { FolderIcon } from "lucide-react"
 import { useShallow } from "zustand/react/shallow"
 
-import type { ChatPlacement } from "@/center/model"
+import type { CenterTab, ChatPlacement } from "@/center/model"
 import { NEW_SESSION } from "#web/components/shell"
 import { Button } from "#web/components/ui/button"
+import { Label } from "#web/components/ui/label"
+import { Switch } from "#web/components/ui/switch"
 import { Textarea } from "#web/components/ui/textarea"
 import { HubLoginDialog } from "#web/hub-provider-accounts/login-dialog"
+import { INCOGNITO, UNAVAILABLE, useIncognitoAvailable } from "@/incognito"
+import { IncognitoOptions } from "#web/incognito/incognito-options"
 import { MachineMark } from "#web/nodes/machine-mark"
-import { SELF_NODE } from "@/lib/node"
+import { SELF_NODE, type NodeId } from "@/lib/node"
 import { placeLabel } from "@/projects/api"
 import { defaultPlace, type SessionPlace } from "@/sessions/place"
 import { placeRefusal, START_FAILED, startSession } from "@/sessions/start"
@@ -17,6 +21,7 @@ import { everyProject, machineLabel, StoreContext, useApp } from "@/store"
 const PlacePicker = lazy(() => import("#web/sessions/place-picker"))
 
 export const CHOOSE_PLACE = "Choose a place"
+export const START_INCOGNITO = "Start incognito chat"
 const PROMPT_HINT = "What should it do? Leave empty to open the chat first."
 
 /** Starts a session in a place it offers, `place` first when given, and sends
@@ -28,6 +33,7 @@ export default function SessionStarter({
   initialText = "",
   sends = true,
   autoFocus = false,
+  offersIncognito = false,
   promptRef,
   complete,
   onBusyChange,
@@ -37,6 +43,7 @@ export default function SessionStarter({
   initialText?: string
   sends?: boolean
   autoFocus?: boolean
+  offersIncognito?: boolean
   promptRef?: Ref<HTMLTextAreaElement>
   complete?: (session: string) => void
   onBusyChange?: (busy: boolean) => void
@@ -70,8 +77,24 @@ export default function SessionStarter({
     setBusy(value)
     onBusyChange?.(value)
   }
+  const [incognito, setIncognito] = useState(false)
+  const [privateModel, setPrivateModel] = useState<{ node: NodeId; model: string } | null>(null)
+  const available = useIncognitoAvailable(offersIncognito ? target?.node : undefined)
+  const incognitoId = useId()
+  const blocked = busy || target === null || refusal !== null || missing || (incognito && available !== true)
+  const startPrivate = (where: SessionPlace) => {
+    const chosen = privateModel?.node === where.node ? { model: privateModel.model } : {}
+    const state = store.getState()
+    const tab: CenterTab = { kind: "incognito", id: state.incognito.start({ node: where.node, cwd: where.cwd, ...chosen, text, sends }) }
+    setText("")
+    setIncognito(false)
+    setPrivateModel(null)
+    if (typeof placement === "object" && "bind" in placement) state.bindOrOpenCenterTab(placement.bind, tab)
+    else state.openCenterTab(tab, { focus: true })
+  }
   const submit = async () => {
-    if (busy || target === null || refusal !== null || missing) return
+    if (blocked || target === null) return
+    if (incognito) return startPrivate(target)
     working(true)
     setError(null)
     try {
@@ -111,6 +134,37 @@ export default function SessionStarter({
           )}
         </Button>
       </div>
+      {offersIncognito && (
+        <div className="grid gap-2" data-testid="incognito-choice">
+          <div className="flex flex-wrap items-center gap-2">
+            <Switch
+              id={incognitoId}
+              checked={incognito}
+              disabled={busy || (!incognito && available !== true)}
+              aria-busy={available === null}
+              onCheckedChange={(on) => {
+                if (!on) setText("")
+                setIncognito(on)
+              }}
+              data-testid="incognito-switch"
+            />
+            <Label htmlFor={incognitoId}>{INCOGNITO}</Label>
+            {available === false && (
+              <span className="text-sm text-muted-foreground" data-testid="incognito-unavailable">
+                {UNAVAILABLE}
+              </span>
+            )}
+          </div>
+          {incognito && target !== null && (
+            <IncognitoOptions
+              node={target.node}
+              model={privateModel?.node === target.node ? privateModel.model : undefined}
+              choose={(model) => setPrivateModel(model === undefined ? null : { node: target.node, model })}
+              disabled={busy}
+            />
+          )}
+        </div>
+      )}
       {picking && (
         <div className="rounded-md border p-3">
           <Suspense fallback={<p role="status">Loading places…</p>}>
@@ -137,6 +191,8 @@ export default function SessionStarter({
           ref={promptRef}
           aria-label="First prompt"
           data-testid="starter-prompt"
+          autoComplete={incognito ? "off" : undefined}
+          spellCheck={incognito ? false : undefined}
           className="max-h-60"
           placeholder={PROMPT_HINT}
           value={text}
@@ -165,8 +221,8 @@ export default function SessionStarter({
             <HubLoginDialog trigger={<Button type="button" size="sm" variant="link" className="px-0 pointer-coarse:min-h-11">Connect</Button>} />
           </div>
         )}
-        <Button type="submit" className="justify-self-start" disabled={busy || target === null || refusal !== null || missing} data-testid="new-session">
-          {busy ? "Starting…" : NEW_SESSION}
+        <Button type="submit" className="justify-self-start" disabled={blocked} data-testid="new-session">
+          {busy ? "Starting…" : incognito ? START_INCOGNITO : NEW_SESSION}
         </Button>
       </form>
     </div>

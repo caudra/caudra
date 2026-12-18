@@ -262,6 +262,7 @@ pub(super) fn runs_in_process(action: &Action) -> bool {
     matches!(
         action,
         Action::RequestNewSession
+            | Action::OpenIncognito
             | Action::NewSession(_)
             | Action::LoadSession(_)
             | Action::ChangeWorkingDirectory(_)

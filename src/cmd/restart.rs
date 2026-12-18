@@ -60,6 +60,7 @@ const FORWARDED: &[&str] = &[
 /// already keep, which a restart onto saved sessions must not repeat.
 #[cfg(test)]
 const DROPPED: &[&str] = &[
+    "incognito",
     "print",
     "prompt",
     "images",

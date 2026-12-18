@@ -122,6 +122,8 @@ To run a tool on the phone, open it under `Tools`. Enter JSON input, or leave `{
 2. If you have several machines or worktrees, choose where to run the session. A worktree that a session added sits indented under the worktree that session worked in when it added it, with the session's name and status.
 3. Tap `Start session` to open the chat.
 
+Choose [Incognito](/docs/sessions/#incognito-sessions) for a read-only chat that stays on this device only while the app runs. Going back keeps the chat open. Discard it to clear the conversation and draft.
+
 ### Chat
 
 A chat streams replies, reasoning, and tool calls as they run.

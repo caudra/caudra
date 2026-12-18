@@ -11,6 +11,7 @@ import { EMPTY_DRAFT, hasPrompt, type Draft } from "@/composer/draft"
 import { expandedText } from "@/composer/pastes"
 import { CHOOSE_MODEL, modelDetail, NO_MATCHING_MODELS, SEARCH_MODELS } from "@/controls/model"
 import { createHandoffs, HANDOFF_BUSY, HANDOFF_CHANGED, HANDOFF_DONE, type HandoffOutcome, type HandoffSource } from "@/dispatch/handoff"
+import { INCOGNITO, UNAVAILABLE, useIncognito, useIncognitoAvailable } from "@/incognito"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import { linkedPlace } from "@/navigation/prompt-link"
 import { NO_PROJECTS, type Project, type Worktree } from "@/projects/api"
@@ -24,6 +25,7 @@ import { useHandoff } from "~/dispatch/use-handoff"
 import { SHARE_SOURCE } from "~/intents/shared-draft"
 import { useLeaveScreen } from "~/navigation/leave-screen"
 import { queueHref } from "~/navigation/routes"
+import { useIncognitoTarget } from "~/sessions/incognito"
 import { Button } from "~/ui/button"
 import { ChoiceRow } from "~/ui/choice-row"
 import { Icon } from "~/ui/icon"
@@ -32,6 +34,7 @@ import { Notice } from "~/ui/notice"
 import { useServerName } from "~/servers/use-server-name"
 
 export const NEW_SESSION = "New session"
+export const OPEN_INCOGNITO = "Open Incognito chats"
 export const DEFAULT_MODEL = "Default"
 export const START = "Start session"
 const MACHINE = "Machine"
@@ -208,9 +211,26 @@ function rememberShare(store: AppStore, session: TargetRef, root: string) {
   state.rememberProject({ node: session.node, root })
 }
 
-/** Picks a machine, a project, its worktree and a model, then starts a session there and leaves for its chat,
- * where `start`'s draft waits unsent. */
-export function NewSession({ start: opening = BLANK_START }: { start?: NewSessionStart }) {
+type OpenIncognito = (id: string) => void
+
+function OpenChats({ open }: { open: OpenIncognito }) {
+  const ids = useIncognito(useShallow(chats => Object.keys(chats)))
+  if (!ids.length) return null
+  return <Section title={OPEN_INCOGNITO} icon={icons.incognito}>
+    {ids.map((id, index) => <ResumeChat key={id} id={id} number={index + 1} open={open} />)}
+  </Section>
+}
+
+function ResumeChat({ id, number, open }: { id: string; number: number; open: OpenIncognito }) {
+  const chat = useIncognito(chats => chats[id])
+  const target = useIncognitoTarget(chat)
+  if (!chat) return null
+  const status = chat.permissions.length ? "Needs permission" : chat.running ? "Running" : undefined
+  const label = [`${INCOGNITO} ${number}`, target, status].filter(Boolean).join(PART_SEPARATOR)
+  return <Button testID="resume-incognito" label={label} onPress={() => open(id)} />
+}
+
+export function NewSession({ start: opening = BLANK_START, onIncognito }: { start?: NewSessionStart; onIncognito?: OpenIncognito }) {
   const store = useContext(StoreContext)!
   const online = useApp((state) => state.connection === "online")
   const refreshNodes = useApp((state) => state.refreshNodes)
@@ -257,6 +277,8 @@ export function NewSession({ start: opening = BLANK_START }: { start?: NewSessio
   const connections = useRef(0)
   const leave = useLeaveScreen()
   const reachable = online && refusal === null
+  const chats = useApp(state => state.incognito)
+  const available = useIncognitoAvailable(onIncognito && reachable ? node : undefined)
 
   useEffect(() => {
     mounted.current = true
@@ -333,6 +355,7 @@ export function NewSession({ start: opening = BLANK_START }: { start?: NewSessio
   return (
     <View className="flex-1">
       <ScrollView testID="new-session-form" className="flex-1" contentContainerClassName="gap-4 p-4" keyboardShouldPersistTaps="handled">
+        {onIncognito && <OpenChats open={onIncognito} />}
         {source === undefined ? <Carried draft={opening.draft} /> : <HandedOver handoff={handoff} />}
         <View className="gap-1">
           {(remotes.length > 0 || missingMachine) && !pinned && (
@@ -392,6 +415,12 @@ export function NewSession({ start: opening = BLANK_START }: { start?: NewSessio
         {refusal === null && !missingProject && checkoutGone && <Notice testID="checkout-gone" tone="danger" text={CHECKOUT_GONE} />}
         {error !== null && <Notice testID="new-session-error" tone="danger" text={error} />}
         {note !== null && <Notice testID="handoff-note" text={note} />}
+        {onIncognito && <>
+          {available === false && <Notice text={UNAVAILABLE} />}
+          <Button testID="start-incognito" icon={icons.incognito} label={INCOGNITO} disabled={!ready || !available} onPress={() => {
+            if (ready && available && cwd !== undefined) onIncognito(chats.start({ node, cwd, model }))
+          }} />
+        </>}
         <Button testID="start-session" tone="primary" icon={icons.newSession} label={START} busy={busy} disabled={!ready} onPress={() => void start()} />
       </View>
       {picking === "model" && catalog !== null && (

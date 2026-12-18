@@ -73,6 +73,7 @@ use caudra_storage::StateDir;
 use caudra_storage::history_search::{HistoryRef, HistoryStream};
 use caudra_storage::id::SessionRef;
 use caudra_storage::tool_outputs::ToolOutputStore;
+use caudra_storage::usage_ledger::LedgerPurpose;
 
 pub struct DescriptionContext<'a> {
     pub filter: &'a ToolFilter,
@@ -654,6 +655,10 @@ pub struct ToolContext {
 }
 
 impl ToolContext {
+    pub fn is_incognito(&self) -> bool {
+        self.opts.purpose == Some(LedgerPurpose::Incognito.storage_name())
+    }
+
     /// Why a call was refused before it ran, read from its own cancellation and
     /// deadline rather than from the refusal's text.
     pub fn refusal_failure(&self) -> ToolFailure {

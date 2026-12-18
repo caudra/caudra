@@ -1103,6 +1103,14 @@ fn cd_command_behavior() {
 }
 
 #[test]
+fn typed_incognito_opens_a_tab_instead_of_sending_a_prompt() {
+    let mut app = test_app();
+    let actions = type_and_submit(&mut app, crate::incognito::COMMAND);
+    assert!(matches!(actions.as_slice(), [Action::OpenIncognito]));
+    assert!(app.input_box.expanded_text().is_empty());
+}
+
+#[test]
 fn typed_slash_command_executes() {
     let mut app = test_app();
     let actions = type_and_submit(&mut app, "/help");

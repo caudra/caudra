@@ -147,16 +147,22 @@ pub(crate) mod tests {
     use std::sync::Arc;
 
     use caudra_config::{ProfileToolDefault, ProfileToolPolicy};
+    use caudra_storage::memory_journal::EntryOrigin;
+    use caudra_storage::usage_ledger::LedgerPurpose;
     use serde_json::json;
     use tempfile::{Builder, TempDir};
+    use test_case::test_case;
 
-    use super::{entries, register, skill, static_description};
+    use super::{entries, memory, register, skill, static_description};
     use crate::AgentMode;
     use crate::agent::tool_dispatch::{Emit, run};
+    use crate::permissions::PermissionMode;
     use crate::template::Vars;
     use crate::tools::registry::{Tool, ToolEffect, ToolSource};
-    use crate::tools::test_support::stub_ctx;
-    use crate::tools::{BATCH_TOOL_NAME, DescriptionContext, ToolAudience, ToolFilter};
+    use crate::tools::test_support::{stub_ctx, stub_ctx_in};
+    use crate::tools::{
+        BATCH_TOOL_NAME, DescriptionContext, MEMORY_TOOL_NAME, ToolAudience, ToolFilter,
+    };
     use crate::types::{BatchToolStatus, ToolOutput};
 
     const DUPLICATE_NAME: &str = "two native tools share a name";
@@ -168,6 +174,8 @@ pub(crate) mod tests {
         "local_document_apply_patch",
     ];
     const UNKNOWN_TOOL: &str = "unknown tool";
+    const NOTE: &str = "incognito.md";
+    const ORIGINAL: &str = "The original note.";
     #[cfg(unix)]
     const DIRECTORY_MODE: u32 = 0o700;
 
@@ -179,6 +187,60 @@ pub(crate) mod tests {
         builder
             .tempdir_in(std::env::temp_dir().canonicalize().unwrap())
             .unwrap()
+    }
+
+    #[test_case(false ; "direct")]
+    #[test_case(true ; "batch")]
+    fn incognito_yolo_allows_memory_reads_but_never_writes(batch: bool) {
+        let cwd = tempdir();
+        let store = memory::open_store(cwd.path()).unwrap();
+        store.write(NOTE, ORIGINAL, &EntryOrigin::External).unwrap();
+        let mut ctx = stub_ctx_in(cwd.path(), Vec::new());
+        ctx.mode = AgentMode::ReadOnly;
+        ctx.permissions.set_session_mode(Some(PermissionMode::Yolo));
+        ctx.opts.purpose = Some(LedgerPurpose::Incognito.storage_name());
+        ctx.tool_filter =
+            ToolFilter::reads_among(&[BATCH_TOOL_NAME, MEMORY_TOOL_NAME], &ToolFilter::All);
+        register(&ctx.registry).unwrap();
+        for (parameters, denied) in [
+            (json!({"command":"read","path":NOTE}), false),
+            (
+                json!({"command":"write","path":NOTE,"content":"changed"}),
+                true,
+            ),
+            (json!({"command":"delete","path":NOTE}), true),
+        ] {
+            let (name, input) = if batch {
+                (
+                    BATCH_TOOL_NAME,
+                    json!({"tool_calls":[{"tool":MEMORY_TOOL_NAME,"parameters":parameters}]}),
+                )
+            } else {
+                (MEMORY_TOOL_NAME, parameters)
+            };
+            let done = smol::block_on(run(
+                &ctx.registry,
+                None,
+                name.into(),
+                name,
+                &input,
+                &ctx,
+                Emit::Silent,
+            ));
+            if batch {
+                let ToolOutput::Batch { entries, .. } = &done.output else {
+                    panic!("expected batch output")
+                };
+                assert_eq!(entries[0].refused, denied);
+            } else {
+                assert_eq!(done.refused(), denied);
+            }
+            if !denied {
+                assert!(done.output.as_text().contains(ORIGINAL));
+            }
+        }
+        assert_eq!(store.journal().len(store.scope()).unwrap(), 1);
+        assert!(store.accesses().unwrap().is_empty());
     }
 
     #[test]

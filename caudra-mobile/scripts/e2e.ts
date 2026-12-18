@@ -762,6 +762,7 @@ try {
     await maestro("notification-check-shade")
     await openApp("/")
     await maestro("server-name")
+    await maestro("incognito")
     await maestro("new-session")
     await mkdir(join(PROJECT, dirname(CHART_FILE)))
     await copyFile(CHART_SOURCE, join(PROJECT, CHART_FILE))

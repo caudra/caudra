@@ -755,3 +755,9 @@ test("past the limit the layout shown longest ago goes, never the one kept now",
   expect(kept[scopeKey(rows[0]!)]).toBeUndefined()
   expect(kept[ALL_SCOPE]).toBeDefined()
 })
+
+test("a stored layout that names an incognito chat comes back without it", () => {
+  const layout = openTab(DEFAULT_LAYOUT, { kind: "incognito", id: "private" }, { focus: true })
+
+  expect(parseLayout(JSON.stringify(layout))).toEqual(DEFAULT_LAYOUT)
+})

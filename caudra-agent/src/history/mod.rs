@@ -32,15 +32,29 @@ const MILLIS_PER_SECOND: u64 = 1_000;
 #[derive(Clone)]
 pub struct HistoryStore {
     state: StateDir,
+    read_only: bool,
 }
 
 impl HistoryStore {
     pub fn new(state: StateDir) -> Self {
-        Self { state }
+        Self {
+            state,
+            read_only: false,
+        }
+    }
+
+    pub(crate) fn read_only(state: StateDir) -> Self {
+        Self {
+            state,
+            read_only: true,
+        }
     }
 
     /// Indexes what changed in `scope`, for at most [`QUERY_CATCH_UP_BUDGET`].
     pub async fn catch_up(&self, scope: HistoryScope) -> Result<CatchUp, SessionError> {
+        if self.read_only {
+            return Ok(CatchUp::default());
+        }
         let state = self.state.clone();
         smol::unblock(move || {
             SessionDatabase::open_state(&state)?

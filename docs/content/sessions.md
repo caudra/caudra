@@ -391,6 +391,22 @@ Checkouts of one git repository share memory notes and plans, and `/sessions` li
 
 See [Worktrees](/docs/worktrees/) for `/worktree` and the rules for moving back.
 
+## Incognito sessions
+
+Incognito starts a fresh, read-only chat without adding a session to your history. Run `caudra --incognito`, type `/incognito` to open a new terminal tab, or choose `Incognito` in `New session` on web or mobile.
+
+The model gets project instructions and existing memory. It can read files, look up past sessions and use read-only tools. It cannot change files, save memories or start background jobs. Each follow-up includes the completed questions and answers in this chat. No other tab supplies its conversation.
+
+In the terminal, `F6` switches tabs, `Ctrl+N` opens another incognito chat, `Esc` stops the answer, `Ctrl+Y` copies it and `Ctrl+W` discards the chat. `/model provider/model` changes the model for this tab.
+
+`/incognito` can use read-only MCP tools on servers already running for the project. Incognito does not start MCP servers. If a plugin guard needs to inspect a tool call, Caudra refuses the call without sending its input to the plugin.
+
+Switching tabs keeps the chat in memory. A disconnect stops the current answer without resending the question. Closing the chat, signing out, reloading the page or exiting the client discards the chat and its draft. There is no resume or recovery.
+
+The [usage ledger](/docs/token-economy/#lifetime-spend) counts tokens and cost under `incognito`, including the project, model and provider account. Your provider receives the messages and its retention policy applies.
+
+Use [ephemeral sessions](#ephemeral-sessions) if you need to edit files and can keep session data on disk until exit.
+
 ## Ephemeral sessions
 
 An ephemeral session leaves no session record behind. Run `caudra --ephemeral` for one, or set `storage.ephemeral = true` to make it the default.

@@ -214,7 +214,7 @@ impl RepairState {
         if !schema.is_object() && !schema.is_boolean() {
             return Err(RepairError::Schema);
         }
-        if !ctx.model_policy.allows(&ctx.model.spec()) {
+        if ctx.is_incognito() || !ctx.model_policy.allows(&ctx.model.spec()) {
             return Err(RepairError::Model);
         }
         let payload = json!({
@@ -1412,6 +1412,14 @@ mod tests {
             .repair(slot, TOOL, &schema(), ctx)
             .await
             .map(|repair| repair.effective)
+    }
+
+    #[test]
+    fn incognito_does_not_send_malformed_tool_input_to_a_repair_request() {
+        let (mut ctx, requests) = model_context(REPLY);
+        ctx.opts.purpose = Some(LedgerPurpose::Incognito.storage_name());
+        assert_eq!(smol::block_on(repair(&ctx, SLOT)), Err(RepairError::Model));
+        assert_eq!(requests.load(Ordering::SeqCst), 0);
     }
 
     #[test_case(REPLY, true; "syntax_only_reply")]

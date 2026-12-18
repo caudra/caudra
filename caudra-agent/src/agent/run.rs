@@ -1349,7 +1349,8 @@ impl<'h> Agent<'h> {
         );
         // Subagents are prompted by the machine inside the parent's window;
         // counting them would inflate prompts and busy time.
-        let top_level = self.audience.contains(ToolAudience::MAIN);
+        let top_level = self.audience.contains(ToolAudience::MAIN)
+            && self.opts.purpose != Some(LedgerPurpose::Incognito.storage_name());
         if top_level {
             // Tabs and frontends share one process, so attribution follows
             // whichever session actually runs a turn, not whoever last
@@ -2777,6 +2778,9 @@ impl<'h> Agent<'h> {
     }
 
     fn media_store(&self) -> Option<MediaStore> {
+        if self.opts.purpose == Some(LedgerPurpose::Incognito.storage_name()) {
+            return None;
+        }
         crate::media::store_for(self.tool_output_store.as_deref())
     }
 
@@ -4328,7 +4332,10 @@ impl<'h> Agent<'h> {
         message: &str,
         queued: bool,
     ) -> Option<(Arc<dyn PromptSubmitHook>, SubmittedPrompt)> {
-        if message.trim().is_empty() || !self.is_main_session() {
+        if message.trim().is_empty()
+            || !self.is_main_session()
+            || self.opts.purpose == Some(LedgerPurpose::Incognito.storage_name())
+        {
             return None;
         }
         let hook = self.permissions.prompt_submit_hook()?;

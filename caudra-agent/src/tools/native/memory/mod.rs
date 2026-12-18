@@ -510,26 +510,51 @@ impl MemoryCall {
         }
     }
 
+    fn collections(&self, ctx: &ToolContext) -> Result<Collections, ToolError> {
+        let cwd = self.cwd(ctx);
+        let state = StateDir::resolve().map_err(MemoryError::from)?;
+        if ctx.is_incognito() {
+            return Ok(Collections::try_open_read_only(
+                &state,
+                cwd,
+                ctx.config.no_global_memory,
+            )?);
+        }
+        let local = open_store(cwd).ok();
+        Ok(if ctx.config.no_global_memory {
+            Collections::local_only(local)
+        } else {
+            Collections::open(&state, cwd, local)
+        })
+    }
+
     /// What the call reads besides `place`: every collection the session
     /// sees for a search and a write, none for the rest. A run without
     /// shared memory sees only `local`.
-    fn reach(&self, ctx: &ToolContext, place: Place, store: Arc<MemoryStore>) -> Reach {
+    fn reach(&self, ctx: &ToolContext, place: Place) -> Result<Reach, ToolError> {
         let cwd = self.cwd(ctx);
-        let visible = match self.command {
-            Command::Search | Command::Write => {
-                let local = open_store(cwd).ok();
-                match StateDir::resolve() {
-                    Ok(state) if !ctx.config.no_global_memory => {
-                        Collections::open(&state, cwd, local)
-                    }
-                    _ => Collections::local_only(local),
+        let (store, visible) = if ctx.is_incognito() {
+            let visible = self.collections(ctx)?;
+            let store = match &place {
+                Place::Local => visible.local(),
+                Place::Shared(collection) => visible
+                    .shared()
+                    .find(|shared| &shared.collection == collection)
+                    .map(|shared| &shared.store),
+            }
+            .ok_or_else(|| invalid(GLOBAL_WITHHELD))?;
+            (Arc::clone(store), visible)
+        } else {
+            let store = self.store(ctx, &place)?;
+            let visible = match self.command {
+                Command::Search | Command::Write => self.collections(ctx)?,
+                Command::View | Command::Zoom | Command::Read | Command::Delete => {
+                    Collections::default()
                 }
-            }
-            Command::View | Command::Zoom | Command::Read | Command::Delete => {
-                Collections::default()
-            }
+            };
+            (store, visible)
         };
-        Reach {
+        Ok(Reach {
             place,
             store,
             visible,
@@ -537,7 +562,7 @@ impl MemoryCall {
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_default(),
-        }
+        })
     }
 
     /// The collection the call names, which the session must see, or else
@@ -549,8 +574,15 @@ impl MemoryCall {
         if ctx.config.no_global_memory {
             return Err(invalid(GLOBAL_WITHHELD));
         }
-        let state = StateDir::resolve().map_err(MemoryError::from)?;
-        let visible = visible(&state, self.cwd(ctx));
+        let visible = if ctx.is_incognito() {
+            self.collections(ctx)?
+                .shared()
+                .map(|shared| shared.collection.clone())
+                .collect()
+        } else {
+            let state = StateDir::resolve().map_err(MemoryError::from)?;
+            visible(&state, self.cwd(ctx))
+        };
         match visible
             .iter()
             .find(|collection| collection.as_str() == name)
@@ -585,9 +617,7 @@ impl MemoryCall {
         if ctx.config.no_global_memory {
             return None;
         }
-        let state = StateDir::resolve().ok()?;
-        let cwd = self.cwd(ctx);
-        let collections = Collections::open(&state, cwd, open_store(cwd).ok());
+        let collections = self.collections(ctx).ok()?;
         collections.shared().next()?;
         Some(
             iter::once(CATALOG_HEADING.to_owned())
@@ -745,8 +775,7 @@ impl ToolInvocation for MemoryCall {
         Box::pin(async move {
             let answer = match self.request().and_then(|request| {
                 let place = self.place(ctx)?;
-                let store = self.store(ctx, &place)?;
-                Ok((request, self.reach(ctx, place, store)))
+                Ok((request, self.reach(ctx, place)?))
             }) {
                 Ok((request, reach)) => {
                     let judge = judge(ctx);

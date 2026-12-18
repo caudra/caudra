@@ -206,6 +206,8 @@ Images, PDFs, HTML pages, workbooks, drawings, audio, and video open in viewers 
 
 A chat tab shows one session's conversation, with a composer and controls below it. See [Chat](/docs/serve/chat/) and [Composer and session controls](/docs/serve/composer/).
 
+For a read-only chat outside session history, choose [Incognito](/docs/sessions/#incognito-sessions) in `New session`. Closing the tab or reloading the page discards the chat.
+
 ## Session hosts
 
 A session host runs one local chat in a separate Caudra process so a turn can continue through a server restart.

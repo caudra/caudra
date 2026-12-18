@@ -23,6 +23,7 @@ const FULL = 100
 const HALF = 50
 const MAIN_GROUP = "main"
 const NEW_BROWSER_PREFIX = "browser-new:"
+const INCOGNITO_PREFIX = "incognito:"
 const UNTITLED_PREFIX = "untitled:"
 const HOME_ID = "home"
 export const UNTITLED = "Untitled"
@@ -58,6 +59,7 @@ export type CenterTab =
   | { kind: "chat"; session: string; node: NodeId }
   /** A chat yet to start, which asks where, beside `cwd` on `node` when given, offering `prompt` as its first. */
   | { kind: "chat-new"; nonce: string; node?: NodeId; cwd?: string; prompt?: string }
+  | { kind: "incognito"; id: string }
   | { kind: "change-request"; host: string; repo: string; number: number }
   | { kind: "pull-requests"; host?: string; repo?: string }
   /** An app's UI, at the revision the server runs. */
@@ -190,7 +192,7 @@ export function keepLayout(layouts: SavedLayouts, scope: SessionGroup | null, la
     .filter(([other]) => other !== key)
     .sort(([, a], [, b]) => b.used - a.used)
     .slice(0, MAX_SAVED_SCOPES - 1)
-  return Object.fromEntries([[key, { scope, layout, used }], ...others])
+  return Object.fromEntries([[key, { scope, layout: withoutIncognito(layout), used }], ...others])
 }
 
 /** Every tab some layout in `layouts` holds. */
@@ -257,6 +259,8 @@ export function tabId(tab: CenterTab): TabId {
       return chatTabId(tab.session)
     case "chat-new":
       return `${NEW_CHAT_PREFIX}${tab.nonce}`
+    case "incognito":
+      return `${INCOGNITO_PREFIX}${tab.id}`
     case "change-request":
       return `change-request:${encodeURIComponent(tab.host)}/${encodeURIComponent(tab.repo)}/${tab.number}`
     case "pull-requests":
@@ -754,6 +758,7 @@ const tabSchema = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("home") }),
   z.strictObject({ kind: z.literal("chat"), session: z.string().min(1), node: nodeIdSchema }),
   z.strictObject({ kind: z.literal("chat-new"), nonce: z.string().min(1), node: nodeIdSchema.optional(), cwd: z.string().min(1).optional(), prompt: z.string().optional() }),
+  z.strictObject({ kind: z.literal("incognito"), id: z.string().min(1) }),
   z.strictObject({ kind: z.literal("change-request"), host: z.string().min(1), repo: z.string().min(1), number: z.number().int().positive() }),
   z.strictObject({ kind: z.literal("pull-requests"), host: z.string().min(1).optional(), repo: z.string().min(1).optional() }).refine(tab => !tab.repo || !!tab.host),
   z.strictObject({ kind: z.literal("app"), app: z.string().regex(APP_NAME) }),
@@ -872,8 +877,17 @@ export function parseLayouts(text: string | null): SavedLayouts {
   return layouts
 }
 
+export function isIncognitoTab(tab: CenterTab): tab is Extract<CenterTab, { kind: "incognito" }> {
+  return tab.kind === "incognito"
+}
+
+function withoutIncognito(layout: CenterLayout): CenterLayout {
+  return reconcileTabs(layout, isIncognitoTab, [])
+}
+
 export function storedLayouts(layouts: SavedLayouts): string {
-  return JSON.stringify({ version: LAYOUTS_VERSION, sets: layouts })
+  const sets = Object.fromEntries(Object.entries(layouts).map(([key, saved]) => [key, { ...saved, layout: withoutIncognito(saved.layout) }]))
+  return JSON.stringify({ version: LAYOUTS_VERSION, sets })
 }
 
 function repairLayout(stored: unknown): CenterLayout {
@@ -899,7 +913,7 @@ function repairLayout(stored: unknown): CenterLayout {
     let pinned = 0
     stored.tabs.forEach((key, index) => {
       const tab = parsed.tabs[key]
-      if (tab === undefined || tab.kind === "browser-new") return
+      if (tab === undefined || tab.kind === "browser-new" || tab.kind === "incognito") return
       const id = tabId(tab)
       if (tabs[id] !== undefined) return
       tabs[id] = tab

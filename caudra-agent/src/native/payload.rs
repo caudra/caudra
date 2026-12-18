@@ -72,6 +72,7 @@ wire_unit_enum!(WireLedgerPurpose from LedgerPurpose {
     Browser,
     Computer,
     App,
+    Incognito,
 });
 
 wire_unit_enum!(WireGuidanceOrigin from GuidanceOrigin { User, Agent });

@@ -94,8 +94,9 @@ use caudra_agent::code::runner as code_runner;
 use caudra_agent::command::CustomCommand;
 use caudra_agent::config_watch::ConfigSource;
 use caudra_agent::decisions::{DecisionFeature, Decisions};
+use caudra_agent::incognito::Host as IncognitoHost;
 use caudra_agent::native::QueueNotice;
-use caudra_agent::permissions::PermissionManager;
+use caudra_agent::permissions::{PermissionManager, PluginRuleStore};
 use caudra_agent::prompt::profile::{
     BUILTIN_PROFILE_NAME, PromptProfileCatalog, SystemPromptProfile,
 };
@@ -190,6 +191,7 @@ use crate::components::{
     Status, SubscriptionProvider,
 };
 use crate::config_problems::ConfigProblems;
+use crate::incognito::Tabs as IncognitoTabs;
 use crate::inline_image;
 use crate::input::InputReader;
 use crate::loading_screen::{LoadPhase, LoadProgress, LoadingScreen};
@@ -224,7 +226,7 @@ const FAST_SCROLL_FACTOR: u32 = 4;
 const TOUCH_SCROLL_LINES: u32 = 1;
 /// Ends before a tab's close may give up on its stop, so a close a relocating exit joined in time
 /// means a runtime that has stopped, and the tabs the exit hands on reopen beside none.
-const AGENT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
+pub(crate) const AGENT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 const _: () = assert!(AGENT_SHUTDOWN_TIMEOUT.as_nanos() < STOP_WITHIN.as_nanos());
 /// Other processes sharing the database can hold its lock for seconds, a
 /// write waits up to five for it, and the writer runs its writes one after
@@ -442,6 +444,7 @@ pub struct EventLoopParams {
     pub docs: DocsLibrary,
     pub release_notes: ReleaseNotesSource,
     pub permissions: Arc<PermissionManager>,
+    pub plugin_rules: Arc<PluginRuleStore>,
     pub pattern_suggestion_loader: Option<PatternSuggestionLoader>,
     pub permission_authority_factory: Option<PermissionAuthorityFactory>,
     pub timeouts: Timeouts,
@@ -1440,6 +1443,7 @@ struct SpawnCtx {
     /// Prototype only: every runtime forks its own manager so session
     /// rules stay per-session.
     permissions: Arc<PermissionManager>,
+    plugin_rules: Arc<PluginRuleStore>,
     pattern_suggestion_loader: Option<PatternSuggestionLoader>,
     permission_authority_factory: Option<PermissionAuthorityFactory>,
     timeouts: Timeouts,
@@ -2153,6 +2157,7 @@ fn apply_theme(name: &str, warnings: &mut Vec<String>) {
 }
 
 pub(crate) struct EventLoop<'t> {
+    incognito: IncognitoTabs,
     linked: Option<LinkedTabs>,
     terminal: &'t mut ratatui::DefaultTerminal,
     sessions: Vec<SessionRuntime>,
@@ -2491,6 +2496,7 @@ impl<'t> EventLoop<'t> {
             docs,
             release_notes,
             permissions,
+            plugin_rules,
             pattern_suggestion_loader,
             permission_authority_factory,
             timeouts,
@@ -2601,6 +2607,7 @@ impl<'t> EventLoop<'t> {
             docs,
             release_notes,
             permissions,
+            plugin_rules,
             pattern_suggestion_loader,
             permission_authority_factory,
             timeouts,
@@ -2701,6 +2708,7 @@ impl<'t> EventLoop<'t> {
         let release_rx = ctx.status_host.as_deref().map(PeerHost::take_releases);
 
         let mut event_loop = Self {
+            incognito: IncognitoTabs::default(),
             linked,
             terminal,
             sessions: runtimes,
@@ -2822,6 +2830,16 @@ impl<'t> EventLoop<'t> {
     }
 
     fn paint(&mut self) -> io::Result<CompletedFrame<'_>> {
+        if self.incognito.focused() {
+            self.loading.close();
+            let mut paints = String::new();
+            let frame = self.terminal.draw(|frame| {
+                self.incognito.view(frame);
+                paints = inline_image::place(frame.buffer_mut());
+            })?;
+            terminal::write_image_paints(&paints)?;
+            return Ok(frame);
+        }
         let app = &mut self.sessions[self.focused].app;
         let loading = &mut self.loading;
         let started = loading.is_active().then(Instant::now);
@@ -2929,7 +2947,9 @@ impl<'t> EventLoop<'t> {
                 if let Err(e) = self.paint() {
                     break Err(e.into());
                 }
-                self.sessions[self.focused].capture_peer_review();
+                if !self.incognito.focused() {
+                    self.sessions[self.focused].capture_peer_review();
+                }
             }
             let held = owed && !painted;
             if held {
@@ -3322,6 +3342,7 @@ impl<'t> EventLoop<'t> {
         self.sync_linked_tabs();
         self.sync_auto_theme();
         let mut dirty = self.poll_appearance();
+        dirty |= Dirty::from(self.incognito.drain());
         for (i, rt) in self.sessions.iter_mut().enumerate() {
             if rt.stepping() {
                 continue;
@@ -3411,7 +3432,7 @@ impl<'t> EventLoop<'t> {
             auto.request_explicit();
             return Dirty::NO;
         }
-        if !self.input.receiver().is_empty() {
+        if self.incognito.focused() || !self.input.receiver().is_empty() {
             auto.defer();
             return Dirty::NO;
         }
@@ -3539,7 +3560,11 @@ impl<'t> EventLoop<'t> {
                 }
             }
             UiAction::OpenEditor { path, reply_tx } => {
-                let code = self.open_editor(&path);
+                let code = if self.incognito.focused() {
+                    -1
+                } else {
+                    self.open_editor(&path)
+                };
                 let _ = reply_tx.send(code);
             }
             UiAction::OpenWorkbench { path, line } => {
@@ -4614,6 +4639,9 @@ impl<'t> EventLoop<'t> {
     fn handle_input(&mut self, raw: Event) {
         let mut pending = Some(raw);
         while let Some(ev) = pending.take() {
+            if self.incognito.input(&ev) {
+                continue;
+            }
             let runtime = &self.sessions[self.focused];
             let acknowledge = (self.pane_signals.reports_status()
                 && acknowledges_pane_status(&ev)
@@ -5472,6 +5500,23 @@ impl<'t> EventLoop<'t> {
             Action::RequestNewSession | Action::ClearAndImplement(_) => {
                 unreachable!("handled by dispatch")
             }
+            Action::OpenIncognito => {
+                let source = &self.sessions[idx];
+                let mut host = IncognitoHost::new(
+                    self.ctx.storage.clone(),
+                    Arc::clone(ToolRegistry::global_arc()),
+                    self.ctx.config.clone(),
+                    Arc::clone(&self.ctx.model_policy),
+                );
+                host.timeouts = self.ctx.timeouts;
+                host.plugin_rules = Arc::clone(&self.ctx.plugin_rules);
+                host.mcp = source.mcp.handle.clone();
+                self.incognito.open(
+                    host,
+                    source.app.state.session.cwd.clone(),
+                    Some(source.app.state.model.spec()),
+                );
+            }
             Action::FocusSession(id) => {
                 let tab = self.sessions[idx].id();
                 self.focus_session(id, Asker::Tab(Some(tab)), None);
@@ -6073,6 +6118,7 @@ impl<'t> EventLoop<'t> {
     }
 
     fn shutdown(mut self, state: PaneState) -> Result<ShutdownReport> {
+        let private_runs = self.incognito.stop();
         // A step landing late would leave the session where its runtime no
         // longer is, so each one ends before the sessions close.
         for runtime in &mut self.sessions {
@@ -6156,6 +6202,7 @@ impl<'t> EventLoop<'t> {
             apps.push((app, lease, private, stopping, events));
             agent_tasks.push(task);
         }
+        agent_tasks.extend(private_runs);
         let agents_joined = crate::agent::join_all(
             agent_tasks,
             deadline.saturating_duration_since(Instant::now()),
@@ -6622,6 +6669,7 @@ mod tests {
             docs: docs_fixture::library,
             release_notes: changelog_fixture::notes,
             permissions: Arc::clone(&source.permissions),
+            plugin_rules: Arc::default(),
             pattern_suggestion_loader: None,
             permission_authority_factory: None,
             timeouts: Timeouts::default(),
@@ -6792,6 +6840,39 @@ mod tests {
         if !shut_down {
             smol::block_on(tasks.shutdown()).unwrap();
         }
+    }
+
+    #[test]
+    fn incognito_keeps_the_normal_tab_lease_and_draft_untouched() {
+        const DRAFT: &str = "unsent normal draft";
+        const PRIVATE: &str = "unsent private draft";
+        let (ctx, mut runtime) = idle_runtime();
+        let lease = Arc::clone(&runtime.lease);
+        let reload =
+            config_reload::tests::tab_roots_only(Path::new(&runtime.app.state.session.cwd));
+        runtime.app.input_box.set_input(DRAFT.into());
+        let mut terminal = undrawn_terminal();
+        let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
+        let actions = event_loop
+            .focused_app()
+            .run_cmdline(crate::incognito::COMMAND, 0)
+            .unwrap();
+        event_loop.dispatch(0, actions);
+        assert!(event_loop.incognito.focused());
+        event_loop.handle_input(Event::Paste(PRIVATE.into()));
+        event_loop.handle_input(Event::Key(key(KeyCode::F(6))));
+        assert!(!event_loop.incognito.focused());
+        assert_eq!(event_loop.focused_app().input_box.expanded_text(), DRAFT);
+        event_loop.handle_input(Event::Key(key(KeyCode::F(6))));
+        assert!(event_loop.incognito.focused());
+        event_loop.handle_input(Event::Key(KeyEvent::new(
+            KeyCode::Char('w'),
+            KeyModifiers::CONTROL,
+        )));
+        assert!(!event_loop.incognito.focused());
+        assert_eq!(event_loop.sessions.len(), 1);
+        assert!(Arc::ptr_eq(&event_loop.sessions[0].lease, &lease));
+        assert_eq!(event_loop.focused_app().input_box.expanded_text(), DRAFT);
     }
 
     /// A local `/cd` holds each tab it moves still once and moves it, background tasks and
@@ -7982,6 +8063,7 @@ mod tests {
             Box::new(|| flume::unbounded().1),
         );
         EventLoop {
+            incognito: IncognitoTabs::default(),
             linked: None,
             terminal,
             sessions,

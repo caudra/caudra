@@ -483,6 +483,15 @@ pub struct MemoryJournal {
 }
 
 impl MemoryJournal {
+    pub fn open_read_only(state_dir: &StateDir) -> Result<Self, MemoryJournalError> {
+        Ok(Self {
+            database: SessionDatabase::open_read_only(
+                &state_dir.for_class(StateClass::Persistent),
+            )?,
+            state_root: state_dir.persistent_path().to_owned(),
+        })
+    }
+
     pub fn open(state_dir: &StateDir) -> Result<Self, MemoryJournalError> {
         Ok(Self {
             database: SessionDatabase::open_state(&state_dir.for_class(StateClass::Persistent))?,

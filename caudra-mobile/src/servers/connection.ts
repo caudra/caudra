@@ -11,6 +11,7 @@ import { devicesApi } from "@/devices/api"
 import { NoAnswer, OtherServer, transportFailure, type ConnectionFailure } from "@/connection/diagnosis"
 import { signedIn, type Send } from "@/lib/api"
 import { toBase64 } from "@/lib/base64"
+import { openPrivateSocket } from "@/incognito/client"
 import { errorMessage } from "@/lib/error-message"
 import { frameScheduler } from "@/lib/frame"
 import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
@@ -322,6 +323,11 @@ export function createConnection(server: ServerRecord, { storage, notify, change
     fetch: serverFetch,
     storage,
     openSocket,
+    openIncognitoSocket: (ticket, node) => {
+      const at = ticketOrigin(ticket)
+      if (at === null) throw new OtherServer()
+      return openPrivateSocket(socketsAt(at), ticket, node)
+    },
     openTerminalSocket: openNodeTerminalSocket,
     route,
     page,
@@ -633,6 +639,7 @@ export function createConnection(server: ServerRecord, { storage, notify, change
     upgrade.stop()
     holePunch.stop()
     gate.close()
+    store.getState().incognito.interruptAll()
     store.getState().stopEvents()
     for (const socket of sockets) socket.close()
   }
@@ -713,6 +720,7 @@ export function createConnection(server: ServerRecord, { storage, notify, change
       pause()
     },
     signOut: async () => {
+      store.getState().incognito.discardAll()
       const send = await signOutVia()
       push?.bindAnswers(server.id, null)
       if (send === null) return

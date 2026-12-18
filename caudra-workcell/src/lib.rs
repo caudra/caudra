@@ -92,6 +92,8 @@ use serde_json::{Value, json};
 use smol::Timer;
 use tokio::runtime::{Builder, Runtime};
 use tokio_util::sync::CancellationToken;
+use tracing::Dispatch;
+use tracing::instrument::WithSubscriber;
 use url::Url;
 use workcell::ExecutionEnvironment;
 use workcell::ToolSpec;
@@ -355,7 +357,7 @@ impl HostInner {
         let _cancel_on_drop = cancellation.clone().drop_guard();
         let operation_cancellation = cancellation.clone();
         let operation = operation(operation_cancellation.clone());
-        let mut task = Box::pin(self.runtime.spawn(async move {
+        let run = async move {
             tokio::pin!(operation);
             let Some(deadline) = deadline else {
                 return Some(operation.await);
@@ -368,7 +370,12 @@ impl HostInner {
                     None
                 }
             }
-        }));
+        };
+        let mut task = Box::pin(if ctx.is_incognito() {
+            self.runtime.spawn(run.with_subscriber(Dispatch::none()))
+        } else {
+            self.runtime.spawn(run)
+        });
         enum Completion<T> {
             Done(Result<T, tokio::task::JoinError>),
             Cancelled,

@@ -117,6 +117,17 @@ test("clean tabs and one terminal close at once, while a file still saving and H
   expect(discard).not.toHaveBeenCalled()
 })
 
+test("closing several tabs asks before discarding a private chat", async () => {
+  const { store } = setup()
+  const id = store.getState().incognito.start({ node: SELF_NODE, cwd: "/repo", sends: false })
+  const tab = { kind: "incognito", id } as const
+  store.getState().openCenterTab(tab)
+  await close(store, tab, file(SAVED))
+  expect(document.body.textContent).toContain("discard 1 incognito chat")
+  await act(async () => button(CANCEL).click())
+  expect(store.getState().incognito.getState()[id]).toBeDefined()
+})
+
 test("closing a terminal among several tabs asks, and Cancel closes nothing", async () => {
   const { store, closeTerminal } = setup()
   const before = open(store)

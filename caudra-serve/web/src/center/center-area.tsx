@@ -8,11 +8,12 @@ import { BrowserDiscovery } from "#web/browser/discovery"
 import type { BrowserTab } from "#web/browser/page"
 import { CloseTabsDialog } from "#web/center/close-tabs"
 import { CenterContext, useCenter, type TabBarEdges } from "#web/center/context"
-import { activeTab, focusedSession, groupOf, type CenterTab, type ChatTab, type LayoutNode, type TabId } from "@/center/model"
+import { activeTab, focusedSession, groupOf, isIncognitoTab, type CenterTab, type ChatTab, type LayoutNode, type TabId } from "@/center/model"
 import { TabGroupView } from "#web/center/tab-group"
 import { ChatPane } from "#web/chat/chat-pane"
 import { MainPane, NewChat } from "#web/components/main-pane"
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "#web/components/ui/resizable"
+import { useIncognito } from "@/incognito"
 import { useIntelKeys } from "#web/intel/keys"
 import { nodeOf } from "@/lib/node"
 import { isSignedIn } from "#web/lib/server-status"
@@ -39,6 +40,7 @@ const MergePreviewTab = lazy(() => import("#web/merge/merge-tab").then((module) 
 const CompareTab = lazy(() => import("#web/workbench/source-control/compare-tab"))
 const ChangeRequestTab = lazy(() => import("#web/integrations/change-requests/tab"))
 const PullRequestsTab = lazy(() => import("#web/integrations/change-requests/search-tab"))
+const IncognitoTab = lazy(() => import("#web/incognito/incognito-tab"))
 const AppView = lazy(() => import("#web/apps/app-view").then((module) => ({ default: module.AppView })))
 const HOST_CLASS = "flex min-h-0 min-w-0 flex-1 flex-col"
 const MIN_PANE = "160px"
@@ -167,6 +169,14 @@ function TabContent({ id }: { id: TabId }) {
           <NewChat placement={{ bind: id }} node={tab.node} cwd={tab.cwd} prompt={offered ?? tab.prompt} complete={(session) => launched(id, session)} />
         </MainPane>
       )
+    case "incognito":
+      return (
+        <MainPane>
+          <Suspense fallback={<p className={LOADING}>Loading incognito chat…</p>}>
+            <IncognitoTab id={id} tab={tab} focused={focused} />
+          </Suspense>
+        </MainPane>
+      )
     case "change-request":
       return <Suspense fallback={<p className={LOADING}>Loading change request…</p>}><ChangeRequestTab id={id} tab={tab} shown={shown} /></Suspense>
     case "pull-requests":
@@ -264,6 +274,14 @@ function useChatRoute() {
   }, [session, fleet])
 }
 
+function useIncognitoReaper() {
+  const open = useIncognito(useShallow((chats) => Object.keys(chats)))
+  const shown = useApp(useShallow((state) => Object.values(state.center.tabs).filter(isIncognitoTab).map((tab) => tab.id)))
+  const reconcile = useApp((state) => state.reconcileCenterTabs)
+  useEffect(() => {
+    if (shown.some((id) => !open.includes(id))) reconcile((tab) => isIncognitoTab(tab) && !open.includes(tab.id), [])
+  }, [open, shown, reconcile])
+}
 
 /** The elements each tab's content portals into, one per tab, kept while the tab stays open. */
 function portalHosts() {
@@ -316,6 +334,7 @@ export function CenterArea({ flat = false, edges }: { flat?: boolean; edges?: Ta
   }, [online, refreshTerminals, serving])
   useEffect(() => keep(ids), [keep, ids])
   useChatRoute()
+  useIncognitoReaper()
   return (
     <CenterContext.Provider value={context}>
       <BrowserDiscovery />

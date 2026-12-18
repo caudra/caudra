@@ -154,6 +154,34 @@ pub async fn run_aside(
     history: &mut History,
     question: AsideQuestion,
 ) -> Result<DoneReason, AsideError> {
+    run_read_only(ctx, root, prefix, history, question, Conversation::Aside).await
+}
+
+pub(crate) enum Conversation {
+    Aside,
+    Incognito,
+}
+
+pub(crate) async fn run_read_only(
+    ctx: &ToolContext,
+    root: String,
+    prefix: &RequestPrefix,
+    history: &mut History,
+    question: AsideQuestion,
+    conversation: Conversation,
+) -> Result<DoneReason, AsideError> {
+    let (purpose, contract, tool_filter) = match conversation {
+        Conversation::Aside => (
+            LedgerPurpose::Btw,
+            HostContract::Aside,
+            aside_filter(ctx, &prefix.model),
+        ),
+        Conversation::Incognito => (
+            LedgerPurpose::Incognito,
+            HostContract::Incognito,
+            crate::incognito::filter(ctx),
+        ),
+    };
     let (agent_tx, agent_rx) = flume::unbounded();
     let (stop, cancel) = ctx.cancel.child();
     let answers = Arc::new(AnswerBroker::default());
@@ -161,7 +189,7 @@ pub async fn run_aside(
     let allowance = CallAllowance::default();
     let params = AgentParams {
         cache_key: prefix.cache_key.clone(),
-        tool_filter: aside_filter(ctx, &prefix.model),
+        tool_filter,
         ..AgentParams::from_context(
             ctx,
             Arc::clone(&prefix.provider),
@@ -178,7 +206,7 @@ pub async fn run_aside(
             instructions: None,
             memory: None,
             configuration: None,
-            mode_notice: Some(HostContract::Aside),
+            mode_notice: Some(contract),
             event_tx: ctx.event_tx.rebind(agent_tx),
             tools: prefix.tools.clone(),
             tools_fixed: true,
@@ -190,7 +218,7 @@ pub async fn run_aside(
     .with_job_view(ctx.job_scope().map(JobView::new))
     .with_cancel(cancel)
     .with_auto_compact(false)
-    .with_purpose(LedgerPurpose::Btw.storage_name())
+    .with_purpose(purpose.storage_name())
     .with_call_allowance(allowance.clone())
     .with_answers(answers);
     let input = AgentInput {
@@ -210,6 +238,7 @@ pub async fn run_aside(
         resume: false,
     };
     let mut watch = Watch {
+        purpose,
         budget: ASIDE_BUDGET,
         spend: SpendFiler {
             events: ctx.event_tx.clone(),
@@ -257,6 +286,7 @@ fn aside_filter(ctx: &ToolContext, model: &Model) -> ToolFilter {
 /// the run has made its tool calls, its further calls are refused; it is
 /// stopped when it goes on calling or past the token cap.
 struct Watch {
+    purpose: LedgerPurpose,
     budget: RunBudget,
     spend: SpendFiler,
     allowance: CallAllowance,
@@ -272,8 +302,8 @@ impl Watch {
             if self.allowance.is_spent() && turn.message.has_tool_calls() {
                 self.calling_after_cap += 1;
             }
-            turn.purpose = LedgerPurpose::Btw;
-            self.spend.report(turn, LedgerPurpose::Btw).await;
+            turn.purpose = self.purpose;
+            self.spend.report(turn, self.purpose).await;
         }
         if self.budget.calls_spent() {
             self.allowance.spend();
@@ -322,6 +352,8 @@ mod tests {
     use caudra_storage::id::{SessionId, SessionRef};
     use caudra_storage::media::MediaStore;
     use caudra_storage::plans::PlanFile;
+    use caudra_storage::sessions::SessionDatabase;
+    use caudra_storage::usage_ledger::UsageLedger;
     use serde_json::{Map, Value, json};
     use tempfile::TempDir;
     use test_case::test_case;
@@ -339,7 +371,9 @@ mod tests {
     use crate::code::tool_module::READ_ONLY_UNAVAILABLE;
     use crate::context::{ContextKey, ContextStore};
     use crate::decisions::Decisions;
+    use crate::incognito::{Relay, Update};
     use crate::mcp::recognised_stub_session;
+    use crate::memory::compactor::Ledger;
     use crate::permissions::{PermissionManager, PermissionMode};
     use crate::prompt::TASK_MODE_MARKER;
     use crate::tools::execution::configure_declared;
@@ -1013,6 +1047,75 @@ mod tests {
             .collect();
         assert_eq!(calls.len(), 1);
         assert_ne!(calls[0], root);
+    }
+
+    #[test_case(FILE_READ_TOOL_NAME, json!({}), true ; "project_read")]
+    #[test_case(MEMORY_TOOL_NAME, json!({COMMAND_FIELD: WRITE_ACTION, PATH_FIELD: NOTE, CONTENT_FIELD: ANSWER}), false ; "memory_write")]
+    #[test_case(FILE_WRITE_TOOL_NAME, json!({}), false ; "file_write")]
+    #[test_case(SHELL_TOOL_NAME, json!({COMMAND_FIELD: WRITING_COMMAND}), false ; "writing_shell")]
+    #[test_case(SHELL_TOOL_NAME, json!({COMMAND_FIELD: READ_ONLY_COMMAND}), true ; "reading_shell")]
+    fn incognito_keeps_only_usage(tool: &str, input: Value, runs: bool) {
+        const MARKER: &str = "incognito-storage-canary-593014";
+        const INPUT: u64 = 392;
+        let root = TempDir::new().unwrap();
+        let state = StateDir::from_path(root.path().join(STATE_DIR));
+        let fixture = Fixture::new(calling(tool, input, INPUT), PermissionMode::Yolo);
+        let (events, updates) = flume::unbounded();
+        let relay = Relay {
+            ledger: Ledger {
+                state: state.clone(),
+                cwd: PROJECT.into(),
+            },
+            rx: fixture.events,
+            events: &events,
+            decisions: flume::unbounded().1,
+        };
+        let mut history = History::default();
+        let reply = smol::block_on(relay.answer(
+            &fixture.ctx,
+            &fixture.prefix,
+            &mut history,
+            MARKER.into(),
+        ))
+        .unwrap();
+        assert_eq!(reply, ANSWER);
+        let (content, error) = result(&history);
+        assert_eq!(error, !runs, "{content}");
+        let requests = fixture.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        let sent = texts(&requests[0].messages);
+        assert!(sent.iter().any(|text| text == MARKER));
+        assert!(sent.iter().any(|text| text == crate::incognito::REMINDER));
+        assert_eq!(content.contains(RAN), runs);
+        assert_eq!(
+            updates
+                .try_iter()
+                .filter(|event| matches!(event, Update::Usage { .. }))
+                .count(),
+            2
+        );
+        let totals = UsageLedger::open(&state).unwrap().lifetime().unwrap();
+        assert_eq!(totals.by_purpose.len(), 1);
+        let spend = &totals.by_purpose[0];
+        assert_eq!(spend.label, LedgerPurpose::Incognito.storage_name());
+        assert_eq!(spend.input, INPUT);
+        assert!(
+            !SessionDatabase::open_state(&state)
+                .unwrap()
+                .has_sessions()
+                .unwrap()
+        );
+        for path in fs::read_dir(root.path().join(STATE_DIR)).unwrap() {
+            let path = path.unwrap().path();
+            if path.is_file() {
+                assert!(
+                    !fs::read(path)
+                        .unwrap()
+                        .windows(MARKER.len())
+                        .any(|bytes| bytes == MARKER.as_bytes())
+                );
+            }
+        }
     }
 
     #[test_case(FILE_READ_TOOL_NAME, json!({}), RAN ; "file_read")]

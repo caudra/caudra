@@ -37,6 +37,7 @@ mod holder;
 mod http3;
 mod hub_name;
 mod inbox;
+mod incognito;
 mod instance;
 mod integrations;
 mod interfaces;
@@ -214,6 +215,7 @@ pub use console::{
     show_starting,
 };
 pub use events::{Activity, MAX_LISTED_SUBAGENTS, StatusFeed};
+pub use incognito::IncognitoTurn;
 pub use instance::{Claim, HTTP_SCHEME, Instance, RECORD_FILE, Running, ServeRecord};
 #[cfg(unix)]
 pub use instance::{SOCKET_DIRECTORY, SOCKET_FILE};

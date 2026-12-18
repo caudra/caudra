@@ -15,19 +15,20 @@ use caudra_acp::{
     AcpHost, AcpParams, Activity, ActivityChange, ActivitySink, ConnectionPolicy,
     IdleClose as HostClose, NativeAttachment, Open, PolicySource, RemotePolicy, TabParams,
 };
+use caudra_agent::incognito::{self, Update};
 use caudra_agent::mcp::McpServerSet;
 use caudra_agent::worktree::{Backend, CLOSING_WITHIN};
 #[cfg(unix)]
 use caudra_serve::TerminalHolders;
 use caudra_serve::{
     Access, AcpConnector, AcpInput, AcpOutput, AcpStopError, Activity as StatusActivity, Claim,
-    Holders, HostClaim, HostSessions, IdleClose, Instance, LOGIN_CODE_LIFETIME, LiveNodePolicy,
-    Look, Messaging, NO_HUB_LINE, NO_SERVER_LINE, NativeJoin, NativeServing, PLAIN_HTTP,
-    PairChoice, PairingId, PairingState, Projects, READY_LINE, RUNNING_LINE, ReadyScreen, Running,
-    SIGNED_IN_LINE, STOPPED_LINE, ServeError, Server, SessionVisibility, Starting, StatusFeed,
-    VERSION, colour, erase, find_interface, grant_node, invite_node, no_interface_line,
-    no_pair_line, node_lines, pair_lines, pair_screen, pid_line, print_line, print_warning,
-    remove_node, revoke_node, sessions_may_run, settled_pairing, show_starting,
+    Holders, HostClaim, HostSessions, IdleClose, IncognitoTurn, Instance, LOGIN_CODE_LIFETIME,
+    LiveNodePolicy, Look, Messaging, NO_HUB_LINE, NO_SERVER_LINE, NativeJoin, NativeServing,
+    PLAIN_HTTP, PairChoice, PairingId, PairingState, Projects, READY_LINE, RUNNING_LINE,
+    ReadyScreen, Running, SIGNED_IN_LINE, STOPPED_LINE, ServeError, Server, SessionVisibility,
+    Starting, StatusFeed, VERSION, colour, erase, find_interface, grant_node, invite_node,
+    no_interface_line, no_pair_line, node_lines, pair_lines, pair_screen, pid_line, print_line,
+    print_warning, remove_node, revoke_node, sessions_may_run, settled_pairing, show_starting,
 };
 use caudra_storage::id::SessionId;
 use caudra_storage::sessions::OpenSession;
@@ -37,7 +38,7 @@ use color_eyre::eyre::Context;
 use futures_lite::future::Boxed;
 use smol::{Timer, future};
 
-use super::acp::{self, HostForks, Served, ServedGuards};
+use super::acp::{self, HostForks, IncognitoSetup, Served, ServedGuards};
 #[cfg(unix)]
 use super::held_terminals::{self, Stop};
 use super::restart::Relaunch;
@@ -60,6 +61,8 @@ const OTHER_VERSION: &str = "Pass --replace to serve this one instead.";
 /// before it begins, so the rest of the close fits in it.
 const ASKING_WITHIN: Duration = Duration::from_secs(2);
 const HOST_STOPPED: &str = "Caudra's session host has stopped";
+const NO_INCOGNITO: &str = "This process runs no incognito chats";
+const INCOGNITO_THREAD: &str = "caudra-incognito";
 const QUIT: &str = "q";
 const PAIR_QUIT_PROMPT: &str = "Waiting for the other device to sign in. Press Enter to quit: ";
 const PAIR_CANCELLED: &str =
@@ -85,6 +88,7 @@ pub(super) struct SharedHost {
     open_only: bool,
     /// Who the hubs' native clients are, across every link each opens.
     controllers: Arc<LinkControllers>,
+    incognito: Option<IncognitoSetup>,
 }
 
 impl SharedHost {
@@ -97,6 +101,14 @@ impl SharedHost {
             policy: None,
             open_only: false,
             controllers: Arc::default(),
+            incognito: None,
+        }
+    }
+
+    pub(super) fn with_incognito(self, incognito: IncognitoSetup) -> Self {
+        Self {
+            incognito: Some(incognito),
+            ..self
         }
     }
 
@@ -491,6 +503,22 @@ impl AcpConnector for SharedHost {
         }))
     }
 
+    fn runs_incognito(&self) -> bool {
+        self.incognito.is_some() && !self.stopping()
+    }
+
+    fn incognito(&self, turn: IncognitoTurn) -> Result<(), String> {
+        if self.stopping() {
+            return Err(HOST_STOPPED.to_owned());
+        }
+        let setup = self.incognito.clone().ok_or(NO_INCOGNITO)?;
+        thread::Builder::new()
+            .name(INCOGNITO_THREAD.to_owned())
+            .spawn(move || run_incognito(&setup, turn))
+            .map(drop)
+            .map_err(|error| error.to_string())
+    }
+
     /// Stops every session, answering its prompts and releasing its lease.
     fn shutdown(&self) -> Result<(), AcpStopError> {
         self.stopping.store(true, Ordering::SeqCst);
@@ -498,6 +526,25 @@ impl AcpConnector for SharedHost {
             return Ok(());
         };
         Ok(smol::block_on(host.shutdown())?)
+    }
+}
+
+fn run_incognito(setup: &IncognitoSetup, turn: IncognitoTurn) {
+    let IncognitoTurn {
+        request,
+        events,
+        decisions,
+        cancel,
+        max_permission_mode,
+    } = turn;
+    match setup.host(Path::new(&request.cwd), max_permission_mode) {
+        Ok((host, _runtime)) => {
+            smol::block_on(incognito::run(host, request, events, decisions, cancel));
+        }
+        Err(error) => {
+            let message = format!("{error:#}");
+            let _ = events.send(Update::Error { message });
+        }
     }
 }
 
@@ -597,11 +644,12 @@ pub fn run(
         peer_host,
         messaging,
         computers,
+        incognito,
     } = acp::prepare(None, cli, storage, setup::MODE_SERVE, started)?;
     let provider_accounts = Arc::clone(&params.provider_accounts);
     let status = StatusFeed::default();
     let host = host_running_forks(params, storage.clone(), Some(told_to(&status)), &forks);
-    let host = SharedHost::new(host);
+    let host = SharedHost::new(host).with_incognito(incognito);
     if serve.session_holders && (ephemeral_root.is_some() || !cfg!(unix)) {
         eprintln!("Session hosts require persistent state on Linux or macOS.");
     }

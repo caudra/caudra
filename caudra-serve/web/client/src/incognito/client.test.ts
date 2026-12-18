@@ -1,0 +1,144 @@
+import { expect, test } from "bun:test"
+
+import { createIncognito } from "@/incognito/client"
+import { SELF_NODE } from "@/lib/node"
+import { Listeners, type Socket } from "@/transport/socket"
+
+const PLACE = { node: SELF_NODE, cwd: "/project" }
+const SECRET = "incognito-canary-29a50bed"
+const REPLY = "A private answer"
+const TICKET = "private-turn"
+const FOLLOW_UP = "What else?"
+
+function socket() {
+  const listeners = new Listeners()
+  const sent: unknown[] = []
+  const connection: Socket = {
+    readyState: 1,
+    binaryType: "arraybuffer",
+    send: data => sent.push(JSON.parse(String(data))),
+    close: () => listeners.dispatch("close", { code: 1000, reason: "", wasClean: true }),
+    addEventListener: listeners.add.bind(listeners),
+    removeEventListener: listeners.remove.bind(listeners),
+  }
+  return {
+    connection, sent,
+    open: () => listeners.dispatch("open", {}),
+    message: (data: unknown) => listeners.dispatch("message", { data: JSON.stringify(data) }),
+  }
+}
+
+function setup(response?: (signal?: AbortSignal | null) => Promise<Response>) {
+  const paths: string[] = []
+  const writes: string[] = []
+  let opening = Promise.withResolvers<ReturnType<typeof socket>>()
+  const chats = createIncognito({
+    server: { protocol: "https:", host: "localhost" },
+    storage: { getItem: () => null, setItem: (key, value) => writes.push(key + value), removeItem: key => writes.push(key) },
+    fetch: async (path, init) => {
+      paths.push(path)
+      if (response) return response(init?.signal)
+      return Response.json(path.endsWith("/ticket") ? { ticket: TICKET } : { version: 1 })
+    },
+    openIncognitoSocket: (ticket, node) => {
+      expect(ticket).toBe(TICKET)
+      expect(node).toBe(SELF_NODE)
+      const s = socket()
+      opening.resolve(s)
+      return s.connection
+    },
+  })
+  return { chats, paths, writes, opened: async () => {
+    const s = await opening.promise
+    opening = Promise.withResolvers<ReturnType<typeof socket>>()
+    s.open()
+    return s
+  } }
+}
+
+test("an older machine cannot start a saved chat in place of a private one", async () => {
+  const { chats, paths } = setup(async () => new Response(null, { status: 404 }))
+  expect(await chats.available(SELF_NODE)).toBe(false)
+  expect(paths).toEqual(["/api/n/self/incognito"])
+})
+
+test("closing while waiting for a ticket aborts the request", () => {
+  const ticket = Promise.withResolvers<Response>()
+  let aborted = false
+  const { chats } = setup(signal => {
+    signal?.addEventListener("abort", () => { aborted = true })
+    return ticket.promise
+  })
+  const id = chats.start({ ...PLACE, text: SECRET })
+  chats.close(id)
+  ticket.resolve(Response.json({ ticket: TICKET }))
+  expect(aborted).toBe(true)
+  expect(chats.getState()).toEqual({})
+})
+
+test("oversized UTF-8 input stays in the draft and is never truncated", () => {
+  const { chats, paths } = setup()
+  const text = "ü".repeat(32 * 1024 + 1)
+  const id = chats.start({ ...PLACE, text })
+  expect(chats.getState()[id]?.error).toBeTruthy()
+  expect(chats.getState()[id]?.draft).toBe(text)
+  expect(paths).toEqual([])
+})
+
+test("only complete exchanges cross turns and they never enter storage or the public client snapshot", async () => {
+  const { chats, opened, paths, writes } = setup()
+  expect(await chats.available(SELF_NODE)).toBe(true)
+  const id = chats.start({ ...PLACE, text: SECRET })
+  const first = await opened()
+  first.message({ type: "text", text: "partial" })
+  first.message({ type: "tool", name: "file_read" })
+  first.message({ type: "permission", id: "approval", tool: "file_read", detail: "Read README" })
+  chats.decide(id, "approval", true)
+  chats.decide(id, "approval", true)
+  expect(first.sent).toEqual([{ version: 1, cwd: PLACE.cwd, question: SECRET, history: [] }, { type: "permission", id: "approval", allow: true }])
+  first.message({ type: "done", answer: REPLY })
+  chats.draft(id, FOLLOW_UP)
+  chats.send(id)
+  const second = await opened()
+  expect(second.sent).toEqual([{ version: 1, cwd: PLACE.cwd, question: FOLLOW_UP, history: [{ question: SECRET, answer: REPLY }] }])
+  expect(paths).toEqual(["/api/n/self/incognito", "/api/n/self/incognito/ticket", "/api/n/self/incognito/ticket"])
+  expect(writes).toEqual([])
+  expect(JSON.stringify(chats)).not.toContain(SECRET)
+  chats.close(id)
+  second.message({ type: "done", answer: REPLY })
+  expect(chats.getState()).toEqual({})
+})
+
+test("disconnect interrupts without replay and late frames cannot overwrite another turn", async () => {
+  const { chats, opened, paths } = setup()
+  const id = chats.start({ ...PLACE, text: SECRET })
+  const a = await opened()
+  a.message({ type: "text", text: "partial" })
+  chats.draft(id, FOLLOW_UP)
+  a.connection.close()
+  expect(chats.getState()[id]?.turns[0]?.error).toBeTruthy()
+  expect(chats.getState()[id]?.draft).toBe(FOLLOW_UP)
+  expect(paths).toHaveLength(1)
+  chats.send(id)
+  const b = await opened()
+  expect(b.sent).toEqual([{ version: 1, cwd: PLACE.cwd, history: [], question: FOLLOW_UP }])
+  a.message({ type: "done", answer: SECRET })
+  expect(chats.getState()[id]?.running).toBe(true)
+  b.message({ type: "done", answer: REPLY })
+  expect(chats.getState()[id]?.turns[1]?.answer).toBe(REPLY)
+})
+
+test("suspend keeps two drafts but sign-out clears them and pending requests", async () => {
+  const { chats, opened } = setup()
+  const one = chats.start({ ...PLACE, text: SECRET })
+  const active = await opened()
+  const two = chats.start({ ...PLACE, text: REPLY, sends: false })
+  chats.draft(one, FOLLOW_UP)
+  chats.interruptAll()
+  expect(chats.getState()[one]?.running).toBe(false)
+  expect(chats.getState()[one]?.draft).toBe(FOLLOW_UP)
+  expect(chats.getState()[two]?.draft).toBe(REPLY)
+  chats.discardAll()
+  active.message({ type: "text", text: SECRET })
+  expect(chats.getState()).toEqual({})
+})

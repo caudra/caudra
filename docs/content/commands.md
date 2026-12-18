@@ -41,6 +41,7 @@ Commands with an `Experiment` entry require that global `[experimental]` switch 
 | `/compact` |  | Summarize and compact conversation history | Main only |  |
 | `/continue` |  | Resume an interrupted turn without adding a message | Main only |  |
 | `/new` |  | Start a new session |  |  |
+| `/incognito` |  | Open a read-only chat that disappears when you close its tab | Main only |  |
 | `/help` |  | Show keybindings |  |  |
 | `/usage` |  | Show token usage breakdown |  |  |
 | `/context` | `[all]` | Inspect active context window usage |  |  |
@@ -370,6 +371,10 @@ Session controls change permissions, model settings, and transcript display.
 
 - Startup flags such as `--yolo` and `--no-plugins` persist. First-session flags such as `--prompt` and `--model` do not.
 - Caudra runs the updated binary at the original path, or the first `caudra` on `PATH` when started by name. If `--version` fails or takes over 5 seconds, sessions reopen with a warning explaining why.
+
+### Incognito chat
+
+`/incognito` opens a new [read-only tab](/docs/sessions/#incognito-sessions) in the current project. It starts without the current conversation. Closing the tab discards its messages and draft. Usage counts under `incognito`.
 
 ### Side questions with `/btw`
 

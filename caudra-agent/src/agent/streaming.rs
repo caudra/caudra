@@ -12,6 +12,7 @@ use caudra_providers::{
     ReasoningSource, RequestOptions, StopReason, StreamResponse,
 };
 use caudra_storage::log::target;
+use caudra_storage::usage_ledger::LedgerPurpose;
 use serde_json::Value;
 use tracing::{info, warn};
 
@@ -988,6 +989,9 @@ async fn stream_with_retry_inner(
                 retry.recovered(model);
                 return Ok(r);
             }
+            Err(error) if opts.purpose == Some(LedgerPurpose::Incognito.storage_name()) => {
+                return Err(error.into());
+            }
             Err(AgentError::Rerouted(reroute)) => {
                 return Err(StreamError::Reroute { reroute, forwarded });
             }
@@ -1126,6 +1130,9 @@ fn retry_schedule(now: Instant, delay: Duration) -> Option<(Instant, u64)> {
 /// No telemetry gate: the event feeds the log file through the same call, and
 /// the telemetry layer no-ops when telemetry is off.
 fn emit_api_request(model: &Model, r: &StreamResponse, opts: RequestOptions, took: Duration) {
+    if opts.purpose == Some(LedgerPurpose::Incognito.storage_name()) {
+        return;
+    }
     let usage = &r.usage;
     // A subscription's rates describe a bill that never arrives, so the spend
     // metric must not see them.
@@ -1386,6 +1393,28 @@ mod tests {
             }
             assert_eq!(retry.state.attempts(), 1);
         });
+    }
+
+    #[test]
+    fn incognito_does_not_resend_after_a_provider_error() {
+        let provider = RetryProvider {
+            calls: AtomicUsize::new(0),
+            failures: 1,
+            delay: Duration::ZERO,
+        };
+        let result = smol::block_on(stream_silent_with_retry(
+            &provider,
+            &Model::from_spec(RETRY_MODEL).unwrap(),
+            &[],
+            "",
+            &json!([]),
+            None,
+            &CancelToken::none(),
+            RequestOptions::for_purpose(LedgerPurpose::Incognito.storage_name()),
+            None,
+        ));
+        assert!(result.is_err());
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
     }
 
     #[test]
