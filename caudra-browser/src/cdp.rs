@@ -73,6 +73,19 @@ pub(crate) struct Cdp {
     closed: CancellationToken,
 }
 
+/// Forgets call `id` once its caller stops waiting, whether it timed out or was dropped, as when
+/// a busy page ends the agent's call: Chromium may still answer it, long after.
+struct Unanswered<'a> {
+    pending: &'a Mutex<HashMap<u64, Pending>>,
+    id: u64,
+}
+
+impl Drop for Unanswered<'_> {
+    fn drop(&mut self) {
+        locked(self.pending).remove(&self.id);
+    }
+}
+
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -231,18 +244,18 @@ impl Cdp {
         let id = self.id();
         let (reply, answer) = oneshot::channel();
         locked(&self.pending).insert(id, Pending::Ours(reply));
+        let _unanswered = Unanswered {
+            pending: &self.pending,
+            id,
+        };
         if self.closed.is_cancelled() {
-            locked(&self.pending).remove(&id);
             return Err(CdpError::Closed);
         }
         self.send(id, method, message(id, method, params, session));
         match time::timeout(deadline, answer).await {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => Err(CdpError::Closed),
-            Err(_) => {
-                locked(&self.pending).remove(&id);
-                Err(CdpError::Timeout(method.to_owned()))
-            }
+            Err(_) => Err(CdpError::Timeout(method.to_owned())),
         }
     }
 
@@ -518,6 +531,19 @@ mod tests {
 
         assert_eq!(reply, Err(CdpError::Timeout(CAPTURE.to_owned())));
         assert_eq!(started.elapsed(), SHORT_DEADLINE);
+        assert!(locked(&cdp.pending).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_call_its_caller_drops_is_forgotten() {
+        let (cdp, mut sent) = Cdp::new();
+        let mut call = Box::pin(cdp.call(CAPTURE, json!({}), Some(SESSION)));
+
+        assert!(time::timeout(Duration::ZERO, &mut call).await.is_err());
+        assert!(sent.recv().await.is_some());
+        assert_eq!(locked(&cdp.pending).len(), 1);
+        drop(call);
+
         assert!(locked(&cdp.pending).is_empty());
     }
 

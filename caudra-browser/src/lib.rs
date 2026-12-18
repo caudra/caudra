@@ -5,6 +5,7 @@
 
 pub mod agent;
 pub mod approval;
+pub mod busy;
 pub mod capture;
 mod cdp;
 mod child;
@@ -99,6 +100,8 @@ pub enum BrowserError {
     Page(String),
     #[error("{}", deck_export::EXPORT_BUSY)]
     ExportBusy,
+    #[error(transparent)]
+    Busy(#[from] busy::Busy),
 }
 
 fn holder_note(holder: Option<u32>) -> String {

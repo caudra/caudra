@@ -59,6 +59,9 @@ const TRACING_COMPLETE: &str = "Tracing.tracingComplete";
 /// before, and puts that code's samples on its caller, so the collection drops that code and V8
 /// optimizes it again while the profile listens.
 const COLLECT_GARBAGE: &str = "HeapProfiler.collectGarbage";
+/// How long [`COLLECT_GARBAGE`] may take before the profile starts without it: V8 collects in a
+/// task of its own, which a page that runs script, or that is held paused, never gets to.
+const COLLECT_DEADLINE: Duration = Duration::from_secs(1);
 /// What Chromium answers a `Tracing.start` while anything else traces the browser.
 const CHROMIUM_ALREADY_TRACING: &str = "Tracing has already been started";
 pub const NOT_RECORDABLE: &str =
@@ -169,7 +172,12 @@ impl Recorder {
                 json!({ "interval": interval_us }),
             )
             .await?;
-        session.call(COLLECT_GARBAGE, json!({})).await?;
+        if let Err(error) = session
+            .call_within(COLLECT_GARBAGE, json!({}), COLLECT_DEADLINE)
+            .await
+        {
+            tracing::debug!(%error, "profiling without collecting garbage first");
+        }
         session.call("Profiler.start", json!({})).await?;
         let mut recorder = Self::Cpu {
             interval_us,
@@ -256,9 +264,8 @@ impl Recorder {
                 interval_us,
                 threads,
             } => {
-                let mut stopped = session
-                    .call_within("Profiler.stop", json!({}), STOP_DEADLINE)
-                    .await?;
+                let stop = session.call_within("Profiler.stop", json!({}), STOP_DEADLINE);
+                let mut stopped = browser.while_held(tab, stop).await?;
                 let (threads, mut left_out) = threads.stop(&session).await;
                 drop(session);
                 let profile = stopped["profile"].take();
@@ -290,9 +297,9 @@ impl Recorder {
                 Ok(summary)
             }
             Self::HeapSampling { interval_bytes } => {
-                let mut stopped = session
-                    .call_within("HeapProfiler.stopSampling", json!({}), STOP_DEADLINE)
-                    .await?;
+                let stop =
+                    session.call_within("HeapProfiler.stopSampling", json!({}), STOP_DEADLINE);
+                let mut stopped = browser.while_held(tab, stop).await?;
                 drop(session);
                 let profile = stopped["profile"].take();
                 let (bytes, allocations) = task::spawn_blocking(move || {
@@ -309,7 +316,10 @@ impl Recorder {
                     places(browser, Some(tab), &frames, allocations.summary_functions()).await;
                 Ok(allocations.summary(&places, interval_bytes))
             }
-            Self::Coverage(sheets) => coverage::finish(browser, tab, session, sheets, spool).await,
+            Self::Coverage(sheets) => {
+                let finish = coverage::finish(browser, tab, session, sheets, spool);
+                browser.while_held(tab, finish).await
+            }
         }
     }
 }
@@ -318,7 +328,8 @@ impl Browser {
     /// Starts a capture of kind `kind` of tab `tab` for the agent of `session`, which records on
     /// a session of its own until the agent stops it, it is cancelled, or [`MAX_RECORDING`]
     /// passed. The tab's window renders meanwhile, so the capture holds what drawing costs.
-    /// Answers with the capture's id.
+    /// Answers with the capture's id. A page stuck in script is held paused while the capture
+    /// starts and while it stops, so the capture records the stuck script.
     pub(crate) async fn capture_start(
         self: &Arc<Self>,
         tab: &str,
@@ -335,7 +346,9 @@ impl Browser {
             {
                 tracing::debug!(%error, tab, "could not track the tab's sources");
             }
-            let recorder = Recorder::start(kind, &mut recording, options).await?;
+            let recorder = self
+                .while_held(tab, Recorder::start(kind, &mut recording, options))
+                .await?;
             Ok::<_, BrowserError>((rendered, recording, recorder))
         };
         let (rendered, recording, recorder) = match started.await {
@@ -583,7 +596,7 @@ async fn profile_places(browser: &Browser, tab: Option<&str>, tree: &Tree) -> Ve
 /// Where each of `frames` is: in its original file for those of `mapped` that tab `tab`'s
 /// source maps cover, else where it ran. Frames are mapped a script at a time, so each map is
 /// read once.
-async fn places(
+pub(crate) async fn places(
     browser: &Browser,
     tab: Option<&str>,
     frames: &[StackFrame],

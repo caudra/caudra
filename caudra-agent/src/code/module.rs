@@ -538,6 +538,7 @@ mod tests {
         "browser.screenshot",
         "browser.save",
         "browser.evaluate",
+        "browser.stop_script",
         "browser.request",
         "browser.har",
         "browser.dialog",
