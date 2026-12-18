@@ -1978,6 +1978,7 @@ mod auth_tests {
     use caudra_config::decisions::{COPILOT_ENTERPRISE_PRESET, COPILOT_PRESET};
     use caudra_config::{Effect, PermissionRule, RawConfig};
     use caudra_providers::manifest::ManifestRegistry;
+    use caudra_providers::tag_safe_literal;
     use caudra_workcell::WorkcellHost;
     use tempfile::TempDir;
     use test_case::test_case;
@@ -2502,7 +2503,8 @@ Title     default       provider/title\n"
         assert_eq!(reminder.is_some(), mode.is_planning());
         if let Some(reminder) = reminder {
             assert_eq!(reminder.contains("`plan`"), available);
-            assert!(reminder.contains(PROMPT_PLAN_PATH));
+            assert!(reminder.contains(&tag_safe_literal(PROMPT_PLAN_PATH)));
+            assert!(!reminder.contains(PROMPT_PLAN_PATH));
             assert!(!reminder.contains("{plan_"));
             assert!(!reminder.contains("`shell`"));
             assert!(!reminder.contains("`file_write`"));
