@@ -552,6 +552,28 @@ test("stopping a loaded session's host stops it at once, and opening it again as
   )
 })
 
+test("a host ending under one loaded chat loads only that chat again, over the socket it kept", () => {
+  const ended = message({ type: "HostEnded", key: SELF, channel: 1, sessionId: SESSION })
+  chatStory(
+    given(),
+    ...selfReady(),
+    ...alsoReady(OTHER),
+    ended,
+    readiness("loading"),
+    readiness("ready", OTHER),
+    staysPut(SESSION),
+    effects.ignore("RefreshProjects"),
+    ended,
+    readiness("loading"),
+    loads(SESSION),
+    effects.ignore(...LOAD_SIDE_EFFECTS),
+    readiness("ready"),
+    readiness("ready", OTHER),
+    message({ type: "HostEnded", key: SELF, channel: 1, sessionId: "ses_unknown" }),
+    effects.none()
+  )
+})
+
 test("a failed load's reason shows only while its session is open", () => {
   const failure = openFailure(DIR, BARE_INVALID)
   chatStory(

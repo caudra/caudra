@@ -11,6 +11,8 @@ export const TURN_ENDED = "_caudra/turn/ended"
 export const REQUEST_RESOLVED = "_caudra/request/resolved"
 export const REQUEST_REFUSED = "_caudra/request/refused"
 export const SESSION_CLOSED = "_caudra/session/closed"
+/** The process that ran a session ended: only that chat loads again. */
+export const SESSION_HOST_ENDED = "_caudra/session/hostEnded"
 export const SESSION_DELIVERY = "_caudra/session/delivery"
 /** Part of a session's turn was too long to route to the browser. */
 export const SESSION_UNSHOWN = "_caudra/session/unshown"

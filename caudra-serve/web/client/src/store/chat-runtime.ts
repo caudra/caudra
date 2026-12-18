@@ -313,6 +313,7 @@ export function createChatRuntime(
       delivery: (notice) => dispatch({ type: "ReceivedDelivery", ...over, notice }),
       subagent: (report) => dispatch({ type: "ReceivedSubagent", ...over, report }),
       sessionClosed: ({ sessionId, worktree }) => dispatch({ type: "SessionClosed", ...over, sessionId, worktree }),
+      hostEnded: (sessionId) => dispatch({ type: "HostEnded", ...over, sessionId }),
       unshown: (sessionId) => dispatch({ type: "Unshown", ...over, sessionId }),
       interruptionEnded: (sessionId) => dispatch({ type: "InterruptionEnded", ...over, sessionId }),
       runSeen: (sessionId, runId) => dispatch({ type: "RunSeen", ...over, sessionId, runId }),

@@ -53,6 +53,7 @@ import {
   SESSION_DELETE,
   SESSION_DELIVERY,
   SESSION_UNSHOWN,
+  SESSION_HOST_ENDED,
   STEER_DELIVERY,
   TURN_ENDED,
   TURN_STARTED,
@@ -160,6 +161,8 @@ export interface AcpEvents {
   subagent: (report: SubagentReport) => void
   /** The server closed a session because its worktree was removed. */
   sessionClosed: (notice: ClosedNotice) => void
+  /** The process that ran the session ended, while the socket stays open. */
+  hostEnded: (sessionId: string) => void
   /** Part of the session's turn could not be routed to the browser. */
   unshown: (sessionId: string) => void
   /** A run started, so what a restart cut off no longer describes the
@@ -358,6 +361,10 @@ export function connectAcp(socket: AcpSocket, events: AcpEvents): AcpChannel {
     .onNotification(SESSION_CLOSED, identity, ({ params }) => {
       const notice = closedNotice(params)
       if (notice) events.sessionClosed(notice)
+    })
+    .onNotification(SESSION_HOST_ENDED, identity, ({ params }) => {
+      const sessionId = noticedSession(params)
+      if (sessionId !== null) events.hostEnded(sessionId)
     })
     .onNotification(SESSION_UNSHOWN, identity, ({ params }) => {
       const sessionId = noticedSession(params)

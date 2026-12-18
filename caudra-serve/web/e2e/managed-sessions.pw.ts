@@ -7,6 +7,7 @@ import { promisify } from "node:util"
 import { STOPPED_PLACEHOLDER } from "../client/src/headless/composer"
 import { SESSION_HOSTS_PATH, STOP_HOST, type SessionHosts } from "../client/src/sessions/hosts"
 import { startSession } from "./actions"
+import { appAction } from "./menus"
 import { HOLD_DONE, HOLD_PROMPT, HOLD_STATUS, SMOKE_PROMPT, SMOKE_REPLY } from "./model"
 
 const exec = promisify(execFile)
@@ -114,4 +115,53 @@ test("a new chat runs in a session host that the Manage page and the session men
   await input.press("Enter")
   await expect(chat.getByText(SMOKE_REPLY, { exact: true })).toHaveCount(2)
   await expect.poll(async () => (await hostOf(page, sessionId))?.state).toBe("running")
+})
+
+test("a session host ending reloads only the chat it ran, over the socket the page kept", async ({ page }, info) => {
+  test.skip(info.project.name === "phone", "the sidebar session list is the desktop's")
+  test.setTimeout(180_000)
+  page.setDefaultTimeout(20_000)
+  const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
+  const loads: string[] = []
+  const closed: string[] = []
+  page.on("websocket", (socket) => {
+    socket.on("close", () => closed.push(socket.url()))
+    socket.on("framesent", ({ payload }) => {
+      const message = JSON.parse(payload.toString())
+      if (message.method === LOAD_METHOD) loads.push(message.params.sessionId)
+    })
+  })
+  const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
+  await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
+
+  const chats: string[] = []
+  for (const name of ["ended", "kept"]) {
+    const root = join(runtime.project, `host-${name}-${info.project.name}`)
+    await mkdir(root)
+    await writeFile(join(root, "fixture.txt"), "Hello from the managed sessions fixture.\n")
+    if (chats.length > 0) await appAction(page, "New session")
+    const sessionId = (await startSession(page, root)).split("/").at(-1)!
+    const input = page.locator(`[data-testid="chat"][data-session-id="${sessionId}"]`).getByTestId("prompt")
+    await input.fill(SMOKE_PROMPT)
+    await input.press("Enter")
+    await expect(page.locator(`[data-testid="chat"][data-session-id="${sessionId}"]`).getByText(SMOKE_REPLY, { exact: true })).toBeVisible()
+    await expect.poll(async () => (await hostOf(page, sessionId))?.state).toBe("running")
+    chats.push(sessionId)
+  }
+  const [ended, kept] = chats as [string, string]
+  const generation = (await hostOf(page, ended))?.generation
+  loads.length = 0
+  closed.length = 0
+
+  await exec(runtime.binary, ["serve", "sessions", "restart", ended], { env: runtime.env, cwd: runtime.project })
+  await expect.poll(async () => (await hostOf(page, ended))?.generation).not.toBe(generation)
+  await expect.poll(() => loads).toContain(ended)
+
+  await page.locator(`[data-testid="session-row"][data-session-id="${ended}"]`).click()
+  const chat = page.locator(`[data-testid="chat"][data-session-id="${ended}"]`)
+  await chat.getByTestId("prompt").fill(SMOKE_PROMPT)
+  await chat.getByTestId("prompt").press("Enter")
+  await expect(chat.getByText(SMOKE_REPLY, { exact: true })).toHaveCount(2)
+  expect(loads).not.toContain(kept)
+  expect(closed).toEqual([])
 })

@@ -155,8 +155,9 @@ impl Runtime {
                 }
                 if let Some(id) = session {
                     let gate = smol::block_on(self.host.holder_status(true, true));
+                    let unattached = gate.as_ref().is_none_or(|gate| gate.connections == 0);
                     if gate.is_some_and(|gate| gate.stopped)
-                        || smol::block_on(self.host.sessions()).is_empty()
+                        || (unattached && smol::block_on(self.host.sessions()).is_empty())
                     {
                         break Some((id, State::Sleeping, None));
                     }
