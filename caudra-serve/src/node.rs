@@ -138,11 +138,15 @@ pub(crate) trait Node: Send + Sync {
 
 /// What the hub learned of a request before handing it to a node: who sent
 /// it, and whether it came from a page the hub served, or from the command
-/// line with the secret. Each node route decides which of these it needs.
+/// line with the secret, and the session it proved it acts for. Each node
+/// route decides which of these it needs.
 #[derive(Clone)]
 pub(crate) struct Caller {
     pub principal: Option<Principal>,
     pub same_origin: bool,
+    /// The session whose lease the calling process holds, as the hub saw on
+    /// its own socket, or as the agent named it in process.
+    pub session: Option<SessionId>,
 }
 
 /// One ACP client: requests in on `input`, frames out on `output`, each a
@@ -854,6 +858,7 @@ mod tests {
                 on_behalf_of: None,
             })),
             same_origin: false,
+            session: None,
         });
 
         tracing::subscriber::with_default(subscriber, || {

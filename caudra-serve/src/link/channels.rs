@@ -56,7 +56,7 @@ use super::{
 };
 use crate::SERVE_LIMITS;
 use crate::acp_socket::{AcpConnector, SOCKET_LIMITS};
-use crate::auth::{HubCaller, Principal};
+use crate::auth::{HubCaller, Principal, claimed_session};
 use crate::events::{Activity, StatusFeed, saved_open};
 use crate::lifetime::Lifetime;
 use crate::node::{AcpClient, Caller, Node, SessionNames, SessionsClock};
@@ -901,6 +901,7 @@ async fn serve_http(channel: Channel, node: Arc<dyn Node>, caller: HubCaller) {
                 .headers()
                 .get(SAME_ORIGIN_HEADER)
                 .is_some_and(|value| value == SAME_ORIGIN),
+            session: claimed_session(request.headers()),
         };
         let mut request = request.map(Body::new);
         let accept = websocket::as_connect(&mut request);

@@ -581,6 +581,7 @@ async fn agent_call(reach: &Arc<dyn ComputerReach>, request: AgentRequest) -> Re
     let call = AgentCall {
         version: PROTOCOL_VERSION,
         session: Some(SESSION.to_owned()),
+        user: false,
         computer: None,
         control: None,
         lease: None,

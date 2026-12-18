@@ -908,6 +908,7 @@ async fn import(
     let caller = Caller {
         principal: Some(principal.clone()),
         same_origin: true,
+        session: None,
     };
     let reply = get_from_node(&state.nodes, caller, &import.node, &path, IMPORT_WITHIN).await;
     if reply.status() != StatusCode::OK {
@@ -1537,6 +1538,7 @@ pub(super) async fn same_names(
     let caller = Caller {
         principal: Some(principal),
         same_origin: true,
+        session: None,
     };
     let owned: BTreeMap<String, BTreeSet<(Kind, String)>> = stream::iter(holders)
         .map(|holder| {

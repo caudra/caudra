@@ -411,6 +411,14 @@ pub fn migration_lock_pids(state_dir: &StateDir) -> io::Result<Vec<u32>> {
     Ok(pids)
 }
 
+/// The processes the kernel names as holding session `id`'s lease on the persistent database now.
+/// Unlike the owner record beside the lock, which any process of the user can rewrite, no other
+/// process can pass for one of these.
+pub fn session_lease_pids(state_dir: &StateDir, id: SessionId) -> io::Result<Vec<u32>> {
+    let root = state_dir.for_class(StateClass::Persistent);
+    lock_holder_pids(&root.path().join(active_lease_name(id)))
+}
+
 #[cfg(target_os = "linux")]
 fn lock_holder_pids(path: &Path) -> io::Result<Vec<u32>> {
     let stat = match statx(
@@ -912,6 +920,7 @@ mod tests {
     use super::*;
 
     const OVERSIZED_PID: &str = "12345678901234567890";
+    const FORGED_PID: u32 = 4242;
     const CHILD_ENV: &str = "CAUDRA_SESSION_LEASE_TEST_CHILD";
     const CHILD_PATH_ENV: &str = "CAUDRA_SESSION_LEASE_TEST_PATH";
     const CHILD_ID_ENV: &str = "CAUDRA_SESSION_LEASE_TEST_ID";
@@ -957,6 +966,30 @@ mod tests {
                 pid: Some(SIDECAR_PID)
             }]
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_kernel_names_a_leases_holder_whatever_its_owner_record_says() {
+        let (_temp, state_dir) = state_dir();
+        let held = SessionId::generate();
+        let lease = SessionLease::acquire(&state_dir, held).unwrap();
+        let forged = LeaseOwner {
+            version: LEASE_OWNER_VERSION,
+            pid: FORGED_PID,
+            private: false,
+        };
+        fs::write(
+            owner_path(&lease.active_path),
+            serde_json::to_vec(&forged).unwrap(),
+        )
+        .unwrap();
+
+        let holders = session_lease_pids(&state_dir, held).unwrap();
+        let unheld = session_lease_pids(&state_dir, SessionId::generate()).unwrap();
+
+        assert_eq!(holders, [process::id()]);
+        assert!(unheld.is_empty(), "{unheld:?}");
     }
 
     fn state_dir() -> (TempDir, StateDir) {

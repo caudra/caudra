@@ -368,7 +368,15 @@ fn ask(
 ) -> Result<AgentReply, String> {
     Client::new()
         .and_then(|client| {
-            client.agent_call(record, node, AGENT_PATH, call, CALL_TIMEOUT, cancelled)
+            client.agent_call(
+                record,
+                node,
+                AGENT_PATH,
+                call,
+                call.session.as_deref(),
+                CALL_TIMEOUT,
+                cancelled,
+            )
         })
         .map_err(|error: ServeError| format!("{unreachable}: {error}"))
 }
@@ -441,6 +449,10 @@ pub(crate) async fn forwarded(nodes: &Nodes, node: &str, call: AgentCall) -> Age
     request.extensions_mut().insert(Caller {
         principal: Some(Principal::Cli),
         same_origin: true,
+        session: call
+            .session
+            .as_deref()
+            .and_then(|session| session.parse().ok()),
     });
     request
         .extensions_mut()
@@ -472,14 +484,20 @@ async fn refused(node: &str, response: Response) -> AgentReply {
 /// Makes this server's computers the ones the sessions this process hosts reach, and linked
 /// machines' the ones their calls name, through the server `app`.
 #[cfg(target_os = "linux")]
-pub(crate) fn serve_sessions(node: &Arc<NodeState>, app: &Arc<AppState>, runtime: Handle) {
-    computer::install(Arc::new(OnHub {
+pub(crate) fn serve_sessions(
+    node: &Arc<NodeState>,
+    app: &Arc<AppState>,
+    runtime: Handle,
+) -> Arc<dyn ComputerReach> {
+    let reach: Arc<dyn ComputerReach> = Arc::new(OnHub {
         here: InProcess {
             node: Arc::downgrade(node),
             runtime,
         },
         app: Arc::downgrade(app),
-    }));
+    });
+    computer::install(Arc::clone(&reach));
+    reach
 }
 
 /// Makes the computers of the `caudra node` that `node` serves the ones its sessions reach until
@@ -594,6 +612,7 @@ mod tests {
         AgentCall {
             version: PROTOCOL_VERSION,
             session: None,
+            user: false,
             computer: None,
             control: None,
             lease: None,

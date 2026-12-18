@@ -11,6 +11,9 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use caudra_connect::label::redact;
 use caudra_link::Acting;
+use caudra_storage::StateDir;
+use caudra_storage::id::SessionId;
+use caudra_storage::sessions::session_lease_pids;
 use hmac::{Hmac, KeyInit, Mac};
 use http::header::{AUTHORIZATION, HOST, ORIGIN, UPGRADE, WWW_AUTHENTICATE};
 use http::uri::Authority;
@@ -30,10 +33,11 @@ use crate::device_proof::refuse_pairing;
 use crate::devices::{DeviceId, Devices, UnsavedSignOut};
 use crate::instance::{HTTP_SCHEME, ServerUrl};
 use crate::interfaces::{PairChoice, PairInterface};
+use crate::link::SESSION_HEADER;
 use crate::node::{Caller, HUB_OWN_READS};
 use crate::route::Route;
 use crate::routes::AppState;
-use crate::{Ingress, ServeError};
+use crate::{Ingress, Peer, ServeError};
 
 pub(crate) const UNAUTHORIZED: &str = "Unauthorized: open the link `caudra serve` or `caudra serve pair` prints, or send the secret in serve.json as a bearer token\n";
 const LOGIN_REFUSED: &str = "This sign-in link was used already or has expired. Run `caudra serve`, or `caudra serve pair` for another device, for a fresh one.\n";
@@ -75,6 +79,8 @@ pub(crate) const PLAYBACK_TICKET_LIFETIME: Duration = Duration::from_secs(10 * 6
 pub(crate) const FOREIGN_ORIGIN_REFUSED: &str = "refused a request from another origin";
 const UNKNOWN_HOST_REFUSED: &str = "refused a request for a host the server does not know";
 pub(crate) const NO_CREDENTIAL_REFUSED: &str = "refused a request without a credential";
+const SESSION_NOT_HELD: &str = "the caller does not hold the session it claims";
+const SESSION_NOT_READ: &str = "could not read who holds the session a caller claims";
 pub(crate) const CLI_ONLY_REFUSED: &str = "refused a browser a command-line route";
 pub(crate) const HUB_OWN_WORK_REFUSED: &str =
     "refused a request the hub made for no one beyond reading its lists";
@@ -1100,9 +1106,51 @@ fn foreign_origin(request: &Request) -> Response {
 
 /// What the hub tells a node of the caller of `request`.
 pub(crate) fn caller(state: &AppState, request: &Request) -> Caller {
+    let principal = state.auth.principal(request.headers());
+    let session = principal
+        .as_ref()
+        .filter(|principal| matches!(principal, Principal::Cli))
+        .and_then(|_| {
+            proven_session(
+                &state.state_dir,
+                request.extensions().get(),
+                request.headers(),
+            )
+        });
     Caller {
-        principal: state.auth.principal(request.headers()),
+        principal,
         same_origin: admits_origin(state, request),
+        session,
+    }
+}
+
+/// The session `headers` claim to act for, unproven.
+pub(crate) fn claimed_session(headers: &HeaderMap) -> Option<SessionId> {
+    headers.get(SESSION_HEADER)?.to_str().ok()?.parse().ok()
+}
+
+/// The session `headers` claim, once the process at the other end of this
+/// server's own socket holds its lease. The kernel names a lease's holders,
+/// so no other process of the user can pass for one.
+pub(crate) fn proven_session(
+    state_dir: &StateDir,
+    peer: Option<&Peer>,
+    headers: &HeaderMap,
+) -> Option<SessionId> {
+    let Some(Peer::ControlSocket { pid: Some(pid) }) = peer else {
+        return None;
+    };
+    let session = claimed_session(headers)?;
+    match session_lease_pids(state_dir, session) {
+        Ok(holders) if holders.contains(pid) => Some(session),
+        Ok(_) => {
+            tracing::debug!(%session, pid, "{SESSION_NOT_HELD}");
+            None
+        }
+        Err(error) => {
+            tracing::debug!(%session, pid, %error, "{SESSION_NOT_READ}");
+            None
+        }
     }
 }
 
@@ -2578,6 +2626,7 @@ pub(crate) mod tests {
                 on_behalf_of,
             })),
             same_origin: true,
+            session: None,
         };
         let request = Request::builder()
             .method(method)

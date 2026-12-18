@@ -25,7 +25,8 @@ use super::linux::{
 };
 use crate::cli::{ComputerAction, ComputerNetworkArg};
 
-const HERE_ONLY: &str = "`--node` opens no shell and installs no kernel on a linked machine. Run commands there with `caudra computer exec --node`";
+const NO_SHELL: &str = "`--node` opens no shell on a linked machine. Run commands there with `caudra computer exec --node`, or open a terminal from the Computers page of the web UI";
+const NO_KERNEL: &str = "`--node` installs no kernel on a linked machine. Run `caudra computer install-kernel` on that machine";
 const KILLED: &str = "the command was killed for running too long or writing too much output";
 const UNREADABLE: &str = "the linked machine's answer is unreadable";
 const DATA_FIELD: &str = "data";
@@ -69,16 +70,18 @@ pub(super) fn run(action: ComputerAction, node: String) -> Result<ExitCode> {
                 write_download(&to, &path, &STANDARD.decode(data)?)?;
             }
         }
-        ComputerAction::Shell { .. } | ComputerAction::InstallKernel { .. } => bail!(HERE_ONLY),
+        ComputerAction::Shell { .. } => bail!(NO_SHELL),
+        ComputerAction::InstallKernel { .. } => bail!(NO_KERNEL),
     }
     Ok(ExitCode::SUCCESS)
 }
 
-/// `request` as a call to linked machine `node`, from no session.
+/// `request` as a call to linked machine `node`, from the user rather than a session.
 fn call(node: String, request: AgentRequest) -> AgentCall {
     AgentCall {
         version: PROTOCOL_VERSION,
         session: None,
+        user: true,
         computer: None,
         control: None,
         lease: None,
@@ -133,7 +136,8 @@ fn request(action: &ComputerAction) -> Result<AgentRequest> {
             },
             Copy::OutOf { name, path, .. } => AgentRequest::Download { name, path },
         },
-        ComputerAction::Shell { .. } | ComputerAction::InstallKernel { .. } => bail!(HERE_ONLY),
+        ComputerAction::Shell { .. } => bail!(NO_SHELL),
+        ComputerAction::InstallKernel { .. } => bail!(NO_KERNEL),
     })
 }
 
@@ -221,6 +225,7 @@ mod tests {
 
         assert_eq!(asked.node.as_deref(), Some(NODE));
         assert_eq!(asked.session, None);
+        assert!(asked.user);
         assert_eq!(asked.request, expected);
     }
 
@@ -247,9 +252,9 @@ mod tests {
         );
     }
 
-    #[test_case(ComputerAction::Shell { name: NAME.to_owned() } ; "shell")]
-    #[test_case(ComputerAction::InstallKernel { yes: true } ; "install_kernel")]
-    fn what_needs_this_machine_is_refused(action: ComputerAction) {
-        assert_eq!(request(&action).unwrap_err().to_string(), HERE_ONLY);
+    #[test_case(ComputerAction::Shell { name: NAME.to_owned() }, NO_SHELL ; "shell")]
+    #[test_case(ComputerAction::InstallKernel { yes: true }, NO_KERNEL ; "install_kernel")]
+    fn what_needs_this_machine_is_refused(action: ComputerAction, refusal: &str) {
+        assert_eq!(request(&action).unwrap_err().to_string(), refusal);
     }
 }

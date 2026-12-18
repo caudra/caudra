@@ -53,7 +53,7 @@ Each row on the page shows the computer's state, its image, and whether you or a
 - `caudra computer exec NAME -- COMMAND` runs one command and exits with its exit code, and `caudra computer shell NAME` opens a shell.
 - `caudra computer cp` copies one file of up to 16 MiB into or out of a computer. One side is `NAME:PATH` in the computer and the other a path on this machine, as in `caudra computer cp notes.txt dev:/home/ubuntu/`. A destination that ends in `/` keeps the file's name, and so does a download into a directory that exists.
 
-`--node ID` makes a command act on the computers of a [linked machine](#on-linked-machines), through the running `caudra serve` that links it. `exec` then prints the command's output once the command ends, and stops it after 10 minutes. `shell` and `install-kernel` work only on this machine, and a computer created with `--node` shows as created by an agent.
+`--node ID` makes a command act on the computers of a [linked machine](#on-linked-machines), through the running `caudra serve` that links it. `exec` then prints the command's output once the command ends, and stops it after 10 minutes. `shell` and `install-kernel` work only on this machine.
 
 ## Agents
 
@@ -111,5 +111,6 @@ A computer keeps the agent's commands away from your machine, and your permissio
 - A command you denied for `shell` is denied in every computer, whether `exec` runs it or the agent types it into a terminal. A denied command pattern denies every command in a computer, since Caudra cannot check a pattern there.
 - Keys that hold a control other than Tab and Enter, such as Ctrl-U or an arrow key, ask every time, because Caudra cannot read the line they leave.
 - Changing a terminal that another session opened asks every time, and reading one asks once for each session.
+- The server counts a call as a session's only when it comes from the process that has the session open, such as the terminal UI or the server itself. A call from any other process counts as from no session, even with the server's secret. It cannot use a session's screenshots, observations, or run, and a terminal it opens names no session.
 
 See [Permissions](/docs/permissions/) for rules and modes.

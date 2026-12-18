@@ -37,7 +37,8 @@ use crate::connect::api::{CONNECT_PATH, ConnectChange};
 #[cfg(windows)]
 use crate::instance::ServerUrl;
 use crate::link::{
-    INVITATIONS_PATH, NODES_PATH, NodeChange, NodeInvitation, NodeView, node_path, node_remove_path,
+    INVITATIONS_PATH, NODES_PATH, NodeChange, NodeInvitation, NodeView, SESSION_HEADER, node_path,
+    node_remove_path,
 };
 use crate::mail_tokens::{
     COMMAND_PATH, ChangeToken, CreateToken, CreatedToken, TOKEN_PATH, TOKENS_PATH, TokenView,
@@ -292,21 +293,31 @@ impl Client {
             .map(drop)
     }
 
-    /// Runs one agent call, posted to `path` below `node` of the process `record` names,
-    /// dropping the request once `cancelled` resolves, which ends that process's work on it.
+    /// Runs one agent call, posted to `path` below `node` of the process `record` names, for
+    /// `session` when it names the one whose lease this process holds, dropping the request once
+    /// `cancelled` resolves, which ends that process's work on it.
+    #[expect(clippy::too_many_arguments)]
     pub(crate) fn agent_call<R: DeserializeOwned>(
         &self,
         record: &impl Endpoint,
         node: &str,
         path: &str,
         call: &impl Serialize,
+        session: Option<&str>,
         timeout: Duration,
         cancelled: impl Future<Output = ()>,
     ) -> Result<R, ServeError> {
         let body = serde_json::to_vec(call).map_err(failed(record))?;
         let path = format!("{NODES_PREFIX}{node}{path}");
         let body = Body::from(body);
-        let exchanged = exchange(record, Method::POST, &path, body, MAX_AGENT_REPLY_BYTES);
+        let exchanged = exchange(
+            record,
+            Method::POST,
+            &path,
+            body,
+            session,
+            MAX_AGENT_REPLY_BYTES,
+        );
         let reply = self.runtime.block_on(async {
             tokio::select! {
                 exchanged = time::timeout(timeout, exchanged) => {
@@ -491,9 +502,12 @@ impl Client {
         timeout: Duration,
     ) -> Result<Bytes, ServeError> {
         self.runtime.block_on(async {
-            time::timeout(timeout, exchange(record, method, path, body, max_reply))
-                .await
-                .unwrap_or_else(|elapsed| Err(unreachable(record, elapsed.into())))
+            time::timeout(
+                timeout,
+                exchange(record, method, path, body, None, max_reply),
+            )
+            .await
+            .unwrap_or_else(|elapsed| Err(unreachable(record, elapsed.into())))
         })
     }
 }
@@ -510,16 +524,19 @@ async fn exchange(
     method: Method,
     path: &str,
     body: Body,
+    session: Option<&str>,
     max_reply: usize,
 ) -> Result<Bytes, ServeError> {
-    let request = Request::builder()
+    let mut request = Request::builder()
         .method(method)
         .uri(path)
         .header(HOST, LOCALHOST)
         .header(AUTHORIZATION, record.secret().bearer())
-        .header(CONTENT_TYPE, APPLICATION_JSON)
-        .body(body)
-        .map_err(failed(record))?;
+        .header(CONTENT_TYPE, APPLICATION_JSON);
+    if let Some(session) = session {
+        request = request.header(SESSION_HEADER, session);
+    }
+    let request = request.body(body).map_err(failed(record))?;
     let (mut sender, connection) = http1::handshake(TokioIo::new(connect(record).await?))
         .await
         .map_err(failed(record))?;

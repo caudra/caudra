@@ -12,6 +12,7 @@ use axum::{Extension, Json, Router};
 use caudra_docs::DocsLibrary;
 use caudra_integrations::Hub;
 use caudra_link::Acting;
+use caudra_storage::StateDir;
 use caudra_storage::id::{Node as NodeKind, canonical_id};
 use http::header::InvalidHeaderValue;
 use http::header::{
@@ -279,6 +280,8 @@ pub(crate) struct AppState {
     pub vault_quota: Arc<VaultQuota>,
     pub apps: Arc<AppFrames>,
     pub triggers: Arc<Triggers>,
+    /// Where the sessions a command-line caller proves it acts for keep their leases.
+    pub state_dir: StateDir,
 }
 
 pub(crate) fn router(state: Arc<AppState>) -> Router {
@@ -1439,6 +1442,7 @@ mod tests {
         let caller = Caller {
             principal: Some(Principal::Cli),
             same_origin: true,
+            session: None,
         };
 
         let (node, request) =
@@ -1473,6 +1477,7 @@ mod tests {
         let caller = Caller {
             principal: Some(Principal::Cli),
             same_origin: true,
+            session: None,
         };
 
         let reply = future::block_on(delivered(&nodes, class, caller, request, None));
@@ -1647,6 +1652,7 @@ mod tests {
         let caller = Caller {
             principal,
             same_origin: true,
+            session: None,
         };
         let sandbox = sandbox_of(request.uri().path());
         hardened(

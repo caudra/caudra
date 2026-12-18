@@ -1258,6 +1258,7 @@ fn a_node_answers_agent_browser_calls_on_the_socket_its_record_names() {
             SELF_NODE,
             AGENT_PATH,
             &call,
+            None,
             WAIT,
             future::pending(),
         )

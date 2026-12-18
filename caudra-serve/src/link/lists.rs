@@ -361,6 +361,7 @@ impl LinkHub {
                     on_behalf_of: None,
                 })),
                 same_origin: true,
+                session: None,
             });
             let response = node.http(request).await;
             if response.status() != StatusCode::OK {

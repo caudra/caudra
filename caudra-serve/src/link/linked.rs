@@ -43,6 +43,9 @@ pub(crate) const HUB_HEADER_PREFIX: &str = "caudra-";
 /// Present when the request came from a page the hub served.
 pub(crate) const SAME_ORIGIN_HEADER: &str = "caudra-same-origin";
 pub(crate) const SAME_ORIGIN: &str = "true";
+/// The session a caller claims to act for. The hub sets it for a node only
+/// once the claim is proven.
+pub(crate) const SESSION_HEADER: &str = "caudra-session";
 /// The `:protocol` of an HTTP/2 extended `CONNECT` the hub sends a node as
 /// an HTTP/1.1 upgrade, which the node turns back into that `CONNECT`.
 pub(crate) const PROTOCOL_HEADER: &str = "caudra-protocol";
@@ -151,6 +154,11 @@ impl Node for LinkedNode {
             request
                 .headers_mut()
                 .insert(SAME_ORIGIN_HEADER, HeaderValue::from_static(SAME_ORIGIN));
+        }
+        if let Some(session) = caller.as_ref().and_then(|caller| caller.session)
+            && let Ok(value) = HeaderValue::from_str(&session.to_string())
+        {
+            request.headers_mut().insert(SESSION_HEADER, value);
         }
         let upgrading =
             request.headers().contains_key(UPGRADE) || request.method() == Method::CONNECT;

@@ -114,6 +114,8 @@ use caudra_agent::apps::release as release_apps;
 use caudra_agent::library::LibraryRoots;
 use caudra_agent::peers::PeerHost;
 use caudra_agent::session::persist::SessionWriter;
+#[cfg(all(test, target_os = "linux"))]
+use caudra_agent::tools::native::computer::ComputerReach;
 use caudra_config::{ComputersConfig, ConnectConfig, MessagingConfig, PushConfig};
 use caudra_docs::DocsLibrary;
 use caudra_integrations::Hub;
@@ -606,6 +608,8 @@ pub struct Server {
     state: Weak<AppState>,
     #[cfg(all(test, target_os = "linux"))]
     computers: Arc<ComputerService>,
+    #[cfg(all(test, target_os = "linux"))]
+    sessions_reach: Arc<dyn ComputerReach>,
 }
 
 /// Whom a server answers besides loopback and the addresses it listens on:
@@ -1033,9 +1037,13 @@ impl Server {
             vault_quota,
             apps,
             triggers,
+            state_dir: state_dir.clone(),
         });
-        #[cfg(target_os = "linux")]
+        #[cfg(all(not(test), target_os = "linux"))]
         computer_reach::serve_sessions(&node_state, &state, runtime.handle().clone());
+        #[cfg(all(test, target_os = "linux"))]
+        let sessions_reach =
+            computer_reach::serve_sessions(&node_state, &state, runtime.handle().clone());
         drop(node_state);
         #[cfg(test)]
         let state_held = Arc::downgrade(&state);
@@ -1095,12 +1103,20 @@ impl Server {
             state: state_held,
             #[cfg(all(test, target_os = "linux"))]
             computers: computers_held,
+            #[cfg(all(test, target_os = "linux"))]
+            sessions_reach,
         })
     }
 
     #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn computers(&self) -> &Arc<ComputerService> {
         &self.computers
+    }
+
+    /// How the sessions this server hosts reach computers, trusted with the session they name.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn sessions_reach(&self) -> &Arc<dyn ComputerReach> {
+        &self.sessions_reach
     }
 
     /// What the routes serve from, while the server runs.
@@ -1539,8 +1555,11 @@ fn exclusive_address_use(socket: &Socket) -> io::Result<()> {
 #[derive(Clone)]
 pub(crate) enum Peer {
     Network(SocketAddr),
+    /// A process of this user on the state's socket, by its process ID when the kernel named one.
     #[cfg(unix)]
-    ControlSocket,
+    ControlSocket {
+        pid: Option<u32>,
+    },
 }
 
 /// An IPv4 peer of the IPv6 wildcard shows as IPv4, not in its mapped form.
@@ -1550,10 +1569,16 @@ impl From<SocketAddr> for Peer {
     }
 }
 
+/// A connection to the state's socket, from the process the kernel named at its other end.
 #[cfg(unix)]
-impl From<tokio::net::unix::SocketAddr> for Peer {
-    fn from(_: tokio::net::unix::SocketAddr) -> Self {
-        Self::ControlSocket
+pub(crate) struct ControlPeer {
+    pid: Option<u32>,
+}
+
+#[cfg(unix)]
+impl From<ControlPeer> for Peer {
+    fn from(peer: ControlPeer) -> Self {
+        Self::ControlSocket { pid: peer.pid }
     }
 }
 
@@ -1562,7 +1587,7 @@ impl Display for Peer {
         match self {
             Self::Network(addr) => addr.fmt(formatter),
             #[cfg(unix)]
-            Self::ControlSocket => formatter.write_str(CONTROL_PEER),
+            Self::ControlSocket { .. } => formatter.write_str(CONTROL_PEER),
         }
     }
 }
@@ -1617,13 +1642,19 @@ struct OwnUser(UnixListener);
 #[cfg(unix)]
 impl Listener for OwnUser {
     type Io = UnixStream;
-    type Addr = tokio::net::unix::SocketAddr;
+    type Addr = ControlPeer;
 
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
         loop {
-            let (stream, addr) = Listener::accept(&mut self.0).await;
+            let (stream, _) = Listener::accept(&mut self.0).await;
             match stream.peer_cred() {
-                Ok(peer) if peer.uid() == geteuid().as_raw() => return (stream, addr),
+                Ok(peer) if peer.uid() == geteuid().as_raw() => {
+                    let pid = peer
+                        .pid()
+                        .and_then(|pid| u32::try_from(pid).ok())
+                        .filter(|&pid| pid != 0);
+                    return (stream, ControlPeer { pid });
+                }
                 Ok(peer) => tracing::warn!(uid = peer.uid(), "refused another user's connection"),
                 Err(error) => tracing::debug!(%error, "dropped a connection with no peer"),
             }
@@ -1631,7 +1662,7 @@ impl Listener for OwnUser {
     }
 
     fn local_addr(&self) -> io::Result<Self::Addr> {
-        Listener::local_addr(&self.0)
+        Ok(ControlPeer { pid: None })
     }
 }
 

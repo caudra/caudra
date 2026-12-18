@@ -23,9 +23,11 @@ use caudra_computer::backend::{
 };
 use caudra_computer::catalog::Catalog;
 use caudra_computer::desktop::control::Owner;
-use caudra_computer::registry::{AGENT_CREATOR, Computers, CreateRequest, RegistryError};
+use caudra_computer::registry::{
+    AGENT_CREATOR, Computers, CreateRequest, RegistryError, USER_CREATOR,
+};
 use caudra_storage::id::ComputerId;
-use http::StatusCode;
+use http::{HeaderMap, StatusCode};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::runtime::Handle;
@@ -41,8 +43,10 @@ use super::{
     ComputerRefusal, ComputerService, ComputerView, created, desktop, observe, plain, removed,
     service, started, stopped, terminal_in,
 };
+use crate::Peer;
+use crate::auth::proven_session;
 use crate::lifetime::Lifetime;
-use crate::node::NodeState;
+use crate::node::{self, NodeState};
 use crate::terminal::{Inside, Printed, TerminalId, TerminalInfo};
 
 /// How long past its own timeout a command's output is awaited before it counts as out of time.
@@ -84,6 +88,9 @@ struct Versioned {
 async fn agent(
     State(state): State<Arc<NodeState>>,
     Extension(lifetime): Extension<Lifetime>,
+    caller: Option<Extension<node::Caller>>,
+    peer: Option<Extension<Peer>>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Response {
     let _hold = lifetime.hold(CALL_TIMEOUT);
@@ -97,7 +104,7 @@ async fn agent(
         Ok(_) => serde_json::from_slice::<AgentCall>(&body),
         Err(error) => Err(error),
     };
-    let call = match call {
+    let mut call = match call {
         Ok(call) => call,
         Err(error) => {
             return ComputerRefusal::Request {
@@ -107,6 +114,15 @@ async fn agent(
             .into_response();
         }
     };
+    let session = match caller {
+        Some(Extension(caller)) => caller.session,
+        None => proven_session(
+            &state.state_dir,
+            peer.as_ref().map(|Extension(peer)| peer),
+            &headers,
+        ),
+    };
+    call.session = session.map(|session| session.to_string());
     Json(reply(&state, call).await).into_response()
 }
 
@@ -168,6 +184,11 @@ async fn answer(state: &Arc<NodeState>, call: AgentCall) -> Result<Value, Comput
             disk_gib,
             network,
         } => {
+            let created_by = match (call.user, session) {
+                (true, _) => USER_CREATOR.to_owned(),
+                (false, Some(session)) => session,
+                (false, None) => AGENT_CREATOR.to_owned(),
+            };
             let request = CreateRequest {
                 name,
                 image,
@@ -176,7 +197,7 @@ async fn answer(state: &Arc<NodeState>, call: AgentCall) -> Result<Value, Comput
                 disk_gib,
                 network,
                 project: None,
-                created_by: session.unwrap_or_else(|| AGENT_CREATOR.to_owned()),
+                created_by,
             };
             json!(ComputerView::from(&created(service, request).await?))
         }
@@ -845,8 +866,8 @@ mod tests {
     use caudra_computer::registry::{AGENT_CREATOR, RegistryError};
     use caudra_config::LinkService;
     use caudra_config::computers::is_observation_id;
-    use caudra_storage::id::ComputerId;
-    use caudra_storage::sessions::PermissionMode;
+    use caudra_storage::id::{ComputerId, SessionId};
+    use caudra_storage::sessions::{PermissionMode, SessionLease};
     use futures_util::{SinkExt, StreamExt};
     use http::{Method, StatusCode};
     use serde_json::{Value, json};
@@ -870,7 +891,10 @@ mod tests {
     };
     use super::super::viewer::view;
     use super::{Capture, ComputerRefusal, NEWLINE, since};
-    use crate::link::{ChannelPolicy, LiveNodePolicy, NodePolicy, POLICY_CHANGED, PolicyAdmission};
+    use crate::computer_reach::computer_reach;
+    use crate::link::{
+        ChannelPolicy, LiveNodePolicy, NodePolicy, POLICY_CHANGED, PolicyAdmission, SESSION_HEADER,
+    };
     use crate::roots::Roots;
     use crate::terminal::{Printed, TerminalRefusal};
     use crate::test_server::{Reply, TestServer, self_path};
@@ -879,8 +903,8 @@ mod tests {
     const NAME: &str = "box";
     const OTHER_NAME: &str = "other";
     const IMAGE: &str = "docker.io/library/debian:stable";
-    const SESSION: &str = "session-1";
-    const OTHER_SESSION: &str = "session-2";
+    const SESSION: &str = "ses_01h455vb4pex5vsknk084sn02q";
+    const OTHER_SESSION: &str = "ses_01h455vb4pex5vsknk084sn02r";
     const COMMAND: &str = "cargo build";
     const HANGING: &str = "sleep infinity";
     const STDOUT: &str = "   Compiling app v0.1.0\n    Finished `dev` profile\n";
@@ -1015,6 +1039,7 @@ mod tests {
             self.sent(AgentCall {
                 version: PROTOCOL_VERSION,
                 session: session.map(str::to_owned),
+                user: false,
                 computer: computer.map(str::to_owned),
                 control,
                 lease: None,
@@ -1026,18 +1051,31 @@ mod tests {
         /// `request` of [`SESSION`]'s run call under `lease`.
         fn leased(&self, lease: u64, request: AgentRequest) -> Result<Value, String> {
             self.sent(AgentCall {
-                version: PROTOCOL_VERSION,
-                session: Some(SESSION.to_owned()),
-                computer: None,
-                control: None,
                 lease: Some(lease),
-                node: None,
-                request,
+                ..from_session(SESSION, request)
             })
         }
 
+        /// `call` as a session this server hosts sends it, trusted with the session it names.
         fn sent(&self, call: AgentCall) -> Result<Value, String> {
-            let reply = self.post(&json!(call));
+            self.server
+                .block_on(self.server.server.sessions_reach().call(call))
+                .into()
+        }
+
+        /// `call` over HTTP with the secret, claiming its session in the header, as any process
+        /// of the user could.
+        fn claimed(&self, call: AgentCall) -> Result<Value, String> {
+            let secret = self.secret();
+            let session = call.session.clone().unwrap_or_default();
+            let reply =
+                self.server
+                    .send_without_origin(Method::POST, &self_path(AGENT_PATH), |request| {
+                        request
+                            .bearer_auth(secret)
+                            .header(SESSION_HEADER, session)
+                            .json(&call)
+                    });
             assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
             serde_json::from_str::<AgentReply>(&reply.body)
                 .unwrap()
@@ -1316,6 +1354,20 @@ mod tests {
         }
     }
 
+    /// `request` as `session`'s agent sends it.
+    fn from_session(session: &str, request: AgentRequest) -> AgentCall {
+        AgentCall {
+            version: PROTOCOL_VERSION,
+            session: Some(session.to_owned()),
+            user: false,
+            computer: None,
+            control: None,
+            lease: None,
+            node: None,
+            request,
+        }
+    }
+
     fn exec(command: &str, timeout_sec: Option<u64>) -> AgentRequest {
         AgentRequest::Exec {
             name: NAME.to_owned(),
@@ -1526,6 +1578,49 @@ mod tests {
         assert_eq!(clicked, unknown);
         assert_eq!(previewed, unknown);
         assert!(desktop.inputs().is_empty());
+    }
+
+    #[test]
+    fn a_caller_that_only_claims_a_session_cannot_point_into_its_screenshot() {
+        let rig = Rig::start();
+        let desktop = rig.desktop();
+        let ours = rig.half_screenshot();
+
+        let clicked = rig.claimed(from_session(SESSION, click(&ours.screenshot_id, 0, 0)));
+
+        assert_eq!(
+            clicked,
+            Err(ShotError::Unknown(ours.screenshot_id).to_string())
+        );
+        assert!(desktop.inputs().is_empty());
+    }
+
+    /// The test process holds the lease of the session it claims, or of none, and calls over the
+    /// server's own socket as a terminal's session does.
+    #[test_case(true ; "holds_its_lease")]
+    #[test_case(false ; "holds_no_lease")]
+    fn a_terminal_names_the_session_its_caller_proves(holds: bool) {
+        let rig = Rig {
+            server: TestServer::start_claimed(),
+        };
+        rig.created(NAME);
+        let session = SessionId::generate();
+        let _lease = holds.then(|| SessionLease::acquire(&rig.server.state_dir, session).unwrap());
+        let reach = computer_reach(rig.server.state_dir.clone());
+        let open = AgentRequest::Terminal {
+            name: NAME.to_owned(),
+            terminal: None,
+        };
+
+        let opened: Result<Value, String> = rig
+            .server
+            .block_on(reach.call(from_session(&session.to_string(), open)))
+            .into();
+        let terminal = opened.unwrap()["terminal"].as_u64().unwrap();
+        let described: DescribeReply =
+            serde_json::from_value(rig.call(AgentRequest::Describe { terminal }).unwrap()).unwrap();
+
+        assert_eq!(described.opener, holds.then(|| session.to_string()));
     }
 
     #[test_case(false, true ; "a_note_on_an_unchanged_screen")]
@@ -1836,6 +1931,7 @@ mod tests {
         let call = AgentCall {
             version: PROTOCOL_VERSION,
             session: Some(SESSION.to_owned()),
+            user: false,
             computer: None,
             control: Some(ticket),
             lease: None,
@@ -2124,6 +2220,7 @@ mod tests {
         let call = AgentCall {
             version: PROTOCOL_VERSION,
             session: Some(SESSION.to_owned()),
+            user: false,
             computer: None,
             control: None,
             lease: None,
@@ -2355,20 +2452,20 @@ mod tests {
         assert_eq!(described.opener.as_deref(), Some(SESSION));
     }
 
-    #[test]
-    fn a_terminal_opened_outside_a_session_has_no_opener() {
+    #[test_case(false ; "from_no_session")]
+    #[test_case(true ; "from_a_caller_that_only_claims_one")]
+    fn a_terminal_opened_outside_a_session_has_no_opener(claims: bool) {
         let rig = Rig::start();
         rig.created(NAME);
-        let opened = rig
-            .call_as(
-                None,
-                AgentRequest::Terminal {
-                    name: NAME.to_owned(),
-                    terminal: None,
-                },
-            )
-            .unwrap();
-        let terminal = opened["terminal"].as_u64().unwrap();
+        let open = AgentRequest::Terminal {
+            name: NAME.to_owned(),
+            terminal: None,
+        };
+        let opened = match claims {
+            true => rig.claimed(from_session(SESSION, open)),
+            false => rig.call_as(None, open),
+        };
+        let terminal = opened.unwrap()["terminal"].as_u64().unwrap();
 
         let described = rig.call(AgentRequest::Describe { terminal }).unwrap();
 
@@ -3074,6 +3171,25 @@ mod tests {
     }
 
     #[test]
+    fn a_caller_that_only_claims_a_session_cannot_take_over_its_run() {
+        let (rig, _desktop, _observed) = observed_save();
+        let _viewer = rig.driven();
+        let start = AgentRequest::Drive {
+            name: NAME.to_owned(),
+            event: RunEvent::Start {
+                run: OTHER_RUN.to_owned(),
+                goal: GOAL.to_owned(),
+            },
+        };
+
+        let refused = rig.claimed(from_session(SESSION, start.clone()));
+        let taken = rig.call(start);
+
+        assert_eq!(refused, Err(DESKTOP_ANOTHER_RUN.to_owned()));
+        assert!(taken.is_ok(), "{taken:?}");
+    }
+
+    #[test]
     fn a_run_the_user_ended_from_the_viewer_sends_its_call_no_more_input() {
         let (rig, desktop, observed) = observed_save();
         let mut viewer = rig.viewer(None);
@@ -3215,6 +3331,22 @@ mod tests {
             None,
             act(&observed.observation, ElementOp::Click, None),
         );
+
+        assert_eq!(
+            refused,
+            Err(DesktopError::A11y(A11yError::Unknown(observed.observation)).to_string())
+        );
+        assert!(desktop.inputs().is_empty());
+    }
+
+    #[test]
+    fn a_caller_that_only_claims_a_session_cannot_act_on_its_observation() {
+        let (rig, desktop, observed) = observed_save();
+
+        let refused = rig.claimed(from_session(
+            SESSION,
+            act(&observed.observation, ElementOp::Click, None),
+        ));
 
         assert_eq!(
             refused,

@@ -11,7 +11,7 @@ use serde_json::Value;
 use workcell_shell::RenderedStream;
 
 /// Raised whenever a request or a reply changes shape.
-pub const PROTOCOL_VERSION: u32 = 10;
+pub const PROTOCOL_VERSION: u32 = 11;
 /// Where a terminal posts an [`AgentCall`], with the server's secret, below the prefix of the
 /// server's own node.
 pub const AGENT_PATH: &str = "/computers/agent";
@@ -51,8 +51,13 @@ pub const USER_HOLDS_FIELD: &str = "user_holds";
 pub struct AgentCall {
     pub version: u32,
     /// The session whose agent makes the call, which a computer it creates records as its creator.
-    #[serde(default)]
+    /// Never on the wire: a caller over the server's socket names it in a header, which the server
+    /// keeps only once the caller proves it holds the session.
+    #[serde(skip)]
     pub session: Option<String>,
+    /// Made by the user at the command line, which a computer it creates records as its creator.
+    #[serde(default, skip_serializing_if = "Not::not")]
+    pub user: bool,
     /// The ID of the computer the user approved the call in, which the server refuses the call
     /// for when another computer has since taken its name.
     #[serde(default)]

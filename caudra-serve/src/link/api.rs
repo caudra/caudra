@@ -431,7 +431,7 @@ pub(crate) async fn upgrade(
             upgrade_websocket(links, request, route, seen)
         }
         #[cfg(unix)]
-        Peer::ControlSocket => local::upgrade(links, request, route),
+        Peer::ControlSocket { .. } => local::upgrade(links, request, route),
     }
 }
 

@@ -2363,6 +2363,7 @@ fn call(
     AgentCall {
         version: PROTOCOL_VERSION,
         session: ctx.session_id.as_ref().map(ToString::to_string),
+        user: false,
         computer: aim.approved.cloned(),
         control,
         lease: None,

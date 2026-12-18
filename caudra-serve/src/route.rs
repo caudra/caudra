@@ -143,7 +143,7 @@ pub(crate) fn classify(
     };
     let (path, direct_via, transport) = match peer {
         #[cfg(unix)]
-        Peer::ControlSocket => (RoutePath::Local, None, RouteTransport::Unix),
+        Peer::ControlSocket { .. } => (RoutePath::Local, None, RouteTransport::Unix),
         Peer::Network(addr) => {
             let transport = match protocol {
                 RouteProtocol::Http3 => RouteTransport::Quic,
@@ -256,7 +256,7 @@ pub(crate) mod tests {
     #[test]
     fn control_socket_is_local_over_unix() {
         let route = classify(
-            &Peer::ControlSocket,
+            &Peer::ControlSocket { pid: None },
             Tailnet(false),
             Ingress::Direct,
             ConnectPath::Relayed,

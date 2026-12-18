@@ -378,6 +378,7 @@ impl Driver {
         AgentCall {
             version: PROTOCOL_VERSION,
             session: self.session.clone(),
+            user: false,
             computer: self.computer.clone(),
             control: self.control,
             lease: Some(self.lease),

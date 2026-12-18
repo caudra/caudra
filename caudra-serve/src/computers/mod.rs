@@ -57,6 +57,8 @@ use crate::node::NodeState;
 use crate::terminal::{Inside, TerminalInfo, TerminalRefusal};
 
 pub(crate) use agent::{CALL_TIMEOUT, command_line_routes, reply};
+#[cfg(test)]
+pub(crate) use codrive::DESKTOP_ANOTHER_RUN;
 #[cfg(debug_assertions)]
 pub use desktop::desktop_clipboard;
 #[cfg(debug_assertions)]

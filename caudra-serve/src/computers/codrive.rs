@@ -21,7 +21,7 @@ use tokio::sync::watch;
 use super::ComputerRefusal;
 
 pub(super) const DESKTOP_NOT_DRIVEN: &str = "no run drives this desktop";
-pub(super) const DESKTOP_ANOTHER_RUN: &str =
+pub(crate) const DESKTOP_ANOTHER_RUN: &str =
     "another run drives this desktop; wait for it to end or resume it";
 /// Why the input of a call whose lease no longer holds the desktop is refused.
 pub(super) const DESKTOP_RUN_GONE: &str = "this call no longer drives the desktop: the user ended the run or a later call took it over, so no input was sent";

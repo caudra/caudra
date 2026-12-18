@@ -8,10 +8,13 @@ use std::sync::Arc;
 use axum::body::{Body, to_bytes};
 use axum::extract::Request;
 use caudra_agent::tools::native::computer::wire::{
-    AGENT_PATH, AgentCall, AgentRequest, ExecReply, PROTOCOL_VERSION, ScreenshotReply,
+    AGENT_PATH, AgentCall, AgentReply, AgentRequest, ExecReply, PROTOCOL_VERSION, PointerButton,
+    ScreenshotReply,
 };
+use caudra_browser::codrive::RunEvent;
 use caudra_computer::backend::{Command, ImageInfo};
 use caudra_computer::catalog::{USER_LABEL, VNC_LABEL};
+use caudra_computer::desktop::shots::ShotError;
 use caudra_computer::fake::CannedExec;
 use caudra_config::computers::ComputersConfig;
 use caudra_link::control::ProcessKind;
@@ -26,10 +29,12 @@ use super::{ID_FIELD, Linked, NEVER_ECHOED, StatusStream, TICKET_FIELD, TestNode
 use crate::acp_socket::{NODE_FIELD, TICKET_PROTOCOL_PREFIX};
 use crate::computer_reach::{LINKED_UNREACHABLE, forwarded};
 use crate::computers::{
-    COMPUTER_PATH, COMPUTERS_PATH, ComputerService, DESKTOP_CONNECT_PATH, DESKTOP_PROTOCOL,
-    DESKTOP_TICKET_PATH, NAME_PLACEHOLDER, STOP_PATH, TERMINALS_PATH as COMPUTER_TERMINALS_PATH,
+    COMPUTER_PATH, COMPUTERS_PATH, ComputerService, DESKTOP_ANOTHER_RUN, DESKTOP_CONNECT_PATH,
+    DESKTOP_PROTOCOL, DESKTOP_TICKET_PATH, NAME_PLACEHOLDER, STOP_PATH,
+    TERMINALS_PATH as COMPUTER_TERMINALS_PATH,
 };
 use crate::events::COMPUTERS_EVENT;
+use crate::link::SESSION_HEADER;
 use crate::node::Caller;
 use crate::routes::NODE_OFFLINE;
 use crate::terminal::{TERMINAL_CONNECT_PATH, TERMINAL_PROTOCOL, TERMINAL_TICKET_PATH};
@@ -39,7 +44,12 @@ const NAME: &str = "dev";
 const IMAGE: &str = "docker.io/library/ubuntu:24.04";
 const IMAGE_USER: &str = "ubuntu";
 const VNC_PORT: &str = "5901";
-const SESSION: &str = "session-on-the-hub";
+const SESSION: &str = "ses_01h455vb4pex5vsknk084sn02q";
+const RUN: &str = "crn_save-notes";
+const OTHER_RUN: &str = "crn_other";
+const GOAL: &str = "save the notes";
+const TERMINAL_FIELD: &str = "terminal";
+const OPENER_FIELD: &str = "opener";
 const COMMAND: &str = "uname -n";
 const PRINTED: &str = "a linked machine's computer\n";
 const NAME_FIELD: &str = "name";
@@ -113,6 +123,7 @@ fn call(request: AgentRequest) -> AgentCall {
     AgentCall {
         version: PROTOCOL_VERSION,
         session: Some(SESSION.to_owned()),
+        user: false,
         computer: None,
         control: None,
         lease: None,
@@ -132,23 +143,65 @@ fn agent(linked: &Linked, via: Via, request: AgentRequest) -> Result<Value, Stri
                 .hub
                 .block_on(forwarded(&app.nodes, &linked.id, call))
         }
-        Via::CommandLine => {
-            let reply = posted_as(linked, linked.rig.hub.server.secret().expose(), &call);
-            assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
-            serde_json::from_str(&reply.body).unwrap()
-        }
+        Via::CommandLine => replied(&posted_as(
+            linked,
+            linked.rig.hub.server.secret().expose(),
+            &call,
+        )),
     };
     reply.into()
 }
 
+/// What the node answers `request` posted through the hub with its secret by a process that
+/// claims [`SESSION`] without holding its lease.
+fn claimed(linked: &Linked, request: AgentRequest) -> Result<Value, String> {
+    let secret = linked.rig.hub.server.secret().expose();
+    replied(&posted(linked, secret, Some(SESSION), &call(request))).into()
+}
+
+fn replied(reply: &Reply) -> AgentReply {
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    serde_json::from_str(&reply.body).unwrap()
+}
+
 /// `call` posted to the node's agent route through the hub, signed in with `bearer`.
 fn posted_as(linked: &Linked, bearer: &str, call: &AgentCall) -> Reply {
+    posted(linked, bearer, None, call)
+}
+
+/// [`posted_as`], claiming session `claim` in the header the hub sets for a node.
+fn posted(linked: &Linked, bearer: &str, claim: Option<&str>, call: &AgentCall) -> Reply {
     linked
         .rig
         .hub
         .send_without_origin(Method::POST, &linked.path(AGENT_PATH), |request| {
-            request.bearer_auth(bearer).json(call)
+            let request = request.bearer_auth(bearer).json(call);
+            match claim {
+                Some(session) => request.header(SESSION_HEADER, session),
+                None => request,
+            }
         })
+}
+
+fn create() -> AgentRequest {
+    AgentRequest::Create {
+        name: NAME.to_owned(),
+        image: IMAGE.to_owned(),
+        cpus: None,
+        memory_mib: None,
+        disk_gib: None,
+        network: None,
+    }
+}
+
+fn start(run: &str) -> AgentRequest {
+    AgentRequest::Drive {
+        name: NAME.to_owned(),
+        event: RunEvent::Start {
+            run: run.to_owned(),
+            goal: GOAL.to_owned(),
+        },
+    }
 }
 
 fn listed(linked: &Linked) -> Value {
@@ -196,19 +249,7 @@ fn an_agent_on_the_hub_drives_a_linked_machines_computer(via: Via) {
         },
     );
 
-    let made = agent(
-        &linked,
-        via,
-        AgentRequest::Create {
-            name: NAME.to_owned(),
-            image: IMAGE.to_owned(),
-            cpus: None,
-            memory_mib: None,
-            disk_gib: None,
-            network: None,
-        },
-    )
-    .unwrap();
+    let made = agent(&linked, via, create()).unwrap();
     let ran = agent(
         &linked,
         via,
@@ -321,6 +362,7 @@ fn a_node_takes_an_agents_call_only_from_its_hub_for_the_command_line() {
     unsigned.extensions_mut().insert(Caller {
         principal: None,
         same_origin: true,
+        session: None,
     });
     let from_no_hub = linked.node.runtime.block_on(async {
         let response = linked.node.node.http(unsigned).await;
@@ -371,4 +413,53 @@ fn an_agent_is_told_a_linked_machine_is_offline(via: Via) {
         Via::Session => assert!(refusal.starts_with(LINKED_UNREACHABLE), "{refusal}"),
         Via::CommandLine => assert_eq!(refusal, NODE_OFFLINE),
     }
+}
+
+/// The hub proves the session a call claims before it tells a node, and a node takes that claim
+/// only from its hub: a caller with the secret claiming the session reaches none of its terminal's
+/// attribution, screenshots or run.
+#[test]
+fn a_linked_machine_keys_an_agents_call_on_the_session_its_hub_proved() {
+    let (linked, _service) = computing();
+    agent(&linked, Via::Session, create()).unwrap();
+    let open = || AgentRequest::Terminal {
+        name: NAME.to_owned(),
+        terminal: None,
+    };
+    let opener = |opened: Result<Value, String>| {
+        let terminal = opened.unwrap()[TERMINAL_FIELD].as_u64().unwrap();
+        agent(&linked, Via::Session, AgentRequest::Describe { terminal }).unwrap()[OPENER_FIELD]
+            .clone()
+    };
+    let screenshot = AgentRequest::Screenshot {
+        name: NAME.to_owned(),
+        max_dimension: None,
+        fresh: true,
+    };
+    let shot: ScreenshotReply =
+        serde_json::from_value(agent(&linked, Via::Session, screenshot).unwrap()).unwrap();
+    let click = AgentRequest::Click {
+        name: NAME.to_owned(),
+        screenshot_id: shot.screenshot_id.clone(),
+        x: 0,
+        y: 0,
+        button: PointerButton::Left,
+        screenshot: false,
+    };
+    agent(&linked, Via::Session, start(RUN)).unwrap();
+
+    let opened_by_session = opener(agent(&linked, Via::Session, open()));
+    let opened_by_claimant = opener(claimed(&linked, open()));
+    let clicked = claimed(&linked, click);
+    let started_by_claimant = claimed(&linked, start(OTHER_RUN));
+    let started_by_session = agent(&linked, Via::Session, start(OTHER_RUN));
+
+    assert_eq!(opened_by_session, json!(SESSION));
+    assert_eq!(opened_by_claimant, Value::Null);
+    assert_eq!(
+        clicked,
+        Err(ShotError::Unknown(shot.screenshot_id).to_string())
+    );
+    assert_eq!(started_by_claimant, Err(DESKTOP_ANOTHER_RUN.to_owned()));
+    assert!(started_by_session.is_ok(), "{started_by_session:?}");
 }
