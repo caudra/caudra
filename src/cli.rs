@@ -61,6 +61,8 @@ const DEFAULT_COMMISSION_LIMIT: u32 = 20;
 /// The subcommand group whose help leaves out the session flags, which it accepts and ignores.
 const COMPUTER_COMMAND: &str = "computer";
 const COMPUTER_PATH_SEPARATOR: char = ':';
+/// The one character besides lowercase letters and digits that a computer name holds.
+const COMPUTER_NAME_SEPARATOR: char = '-';
 const MAX_COMMISSION_LIMIT: i64 = MAX_COMMISSION_PAGE as i64;
 
 #[derive(Clone, ValueEnum, Default)]
@@ -852,7 +854,9 @@ fn parse_copy_end(value: &str) -> Result<CopyEnd, String> {
         .filter(|(name, path)| {
             name.starts_with(|first: char| first.is_ascii_lowercase())
                 && name.chars().all(|character| {
-                    character.is_ascii_lowercase() || character.is_ascii_digit() || character == '-'
+                    character.is_ascii_lowercase()
+                        || character.is_ascii_digit()
+                        || character == COMPUTER_NAME_SEPARATOR
                 })
                 && !path.is_empty()
         });

@@ -5,10 +5,11 @@
 use std::io;
 use std::process::ExitCode;
 
-use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use base64::{Engine, encoded_len};
 use caudra_agent::tools::native::computer::wire::{
-    AgentCall, AgentReply, AgentRequest, ExecReply, MAX_EXEC_TIMEOUT_SECS, PROTOCOL_VERSION,
+    AgentCall, AgentReply, AgentRequest, ExecReply, MAX_EXEC_TIMEOUT_SECS, MAX_FILE_BYTES,
+    PROTOCOL_VERSION,
 };
 use caudra_computer::registry::RegistryError;
 use caudra_config::computers::ComputerNetwork;
@@ -20,8 +21,9 @@ use futures_lite::future;
 use serde_json::Value;
 
 use super::linux::{
-    Copy, DESKTOP_UNKNOWN, NO_DESKTOP, copy_ends, desktop_text, exit_code, guest_target, list_row,
-    print_table, read_upload, running_hint, started_text, write_all, write_download,
+    Copy, DESKTOP_UNKNOWN, NO_DESKTOP, TOO_LARGE_TO_COPY, copy_ends, desktop_text, exit_code,
+    guest_target, list_row, print_table, read_upload, running_hint, started_text, within_copy,
+    write_all, write_download,
 };
 use crate::cli::{ComputerAction, ComputerNetworkArg};
 
@@ -67,7 +69,7 @@ pub(super) fn run(action: ComputerAction, node: String) -> Result<ExitCode> {
                 let data = answer[DATA_FIELD]
                     .as_str()
                     .ok_or_else(|| eyre!(UNREADABLE))?;
-                write_download(&to, &path, &STANDARD.decode(data)?)?;
+                write_download(&to, &path, decoded(data, &path)?)?;
             }
         }
         ComputerAction::Shell { .. } => bail!(NO_SHELL),
@@ -86,6 +88,7 @@ fn call(node: String, request: AgentRequest) -> AgentCall {
         control: None,
         lease: None,
         node: Some(node),
+        apps: None,
         request,
     }
 }
@@ -189,6 +192,15 @@ fn started(name: &str, computer: &Value) -> String {
     started_text(name, vm, &desktop)
 }
 
+/// The file `data` holds in base64, refused as `path` past [`MAX_FILE_BYTES`], before it is
+/// decoded once its length alone tells.
+fn decoded(data: &str, path: &str) -> Result<Vec<u8>> {
+    if encoded_len(MAX_FILE_BYTES, true).is_none_or(|most| data.len() > most) {
+        bail!("{path} is larger than {MAX_FILE_BYTES} bytes, {TOO_LARGE_TO_COPY}");
+    }
+    within_copy(STANDARD.decode(data)?, &path)
+}
+
 /// Prints what the command wrote, and exits as it did.
 fn exec_ended(answer: Value) -> Result<ExitCode> {
     let ended: ExecReply = serde_json::from_value(answer).context(UNREADABLE)?;
@@ -208,12 +220,19 @@ mod tests {
     use tempfile::TempDir;
     use test_case::test_case;
 
-    use super::*;
-    use crate::cli::CopyEnd;
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD;
+    use caudra_agent::tools::native::computer::wire::{
+        AgentRequest, MAX_EXEC_TIMEOUT_SECS, MAX_FILE_BYTES,
+    };
+
+    use super::{NO_KERNEL, NO_SHELL, TOO_LARGE_TO_COPY, call, decoded, request};
+    use crate::cli::{ComputerAction, CopyEnd};
 
     const NODE: &str = "4b1d-9c2e";
     const NAME: &str = "dev";
     const GUEST_DIR: &str = "/home/ubuntu/";
+    const GUEST_FILE: &str = "/home/ubuntu/copy.txt";
     const FILE: &str = "notes.txt";
     const CONTENTS: &[u8] = b"line\n";
 
@@ -229,8 +248,9 @@ mod tests {
         assert_eq!(asked.request, expected);
     }
 
-    #[test]
-    fn a_copy_into_a_directory_sends_the_file_under_its_own_name() {
+    #[test_case(GUEST_DIR, &format!("{GUEST_DIR}{FILE}") ; "into_a_directory_under_its_own_name")]
+    #[test_case(GUEST_FILE, GUEST_FILE ; "to_the_path_it_names")]
+    fn a_copy_into_a_computer_sends_the_file(destination: &str, landed: &str) {
         let dir = TempDir::new().unwrap();
         let from = dir.path().join(FILE);
         fs::write(&from, CONTENTS).unwrap();
@@ -238,7 +258,7 @@ mod tests {
             source: CopyEnd::Here(from),
             destination: CopyEnd::Computer {
                 name: NAME.to_owned(),
-                path: GUEST_DIR.to_owned(),
+                path: destination.to_owned(),
             },
         };
 
@@ -246,10 +266,24 @@ mod tests {
             request(&action).unwrap(),
             AgentRequest::Upload {
                 name: NAME.to_owned(),
-                path: format!("{GUEST_DIR}{FILE}"),
+                path: landed.to_owned(),
                 data: STANDARD.encode(CONTENTS),
             }
         );
+    }
+
+    #[test_case(MAX_FILE_BYTES, true ; "at_the_bound")]
+    #[test_case(MAX_FILE_BYTES + 1, false ; "past_the_bound")]
+    #[test_case(MAX_FILE_BYTES + 3, false ; "a_base64_length_past_the_bound")]
+    fn a_copy_out_of_a_linked_machine_decodes_only_up_to_the_bound(size: usize, decodes: bool) {
+        let data = STANDARD.encode(vec![0; size]);
+
+        let read = decoded(&data, FILE);
+
+        match decodes {
+            true => assert_eq!(read.unwrap().len(), size),
+            false => assert!(read.unwrap_err().to_string().contains(TOO_LARGE_TO_COPY)),
+        }
     }
 
     #[test_case(ComputerAction::Shell { name: NAME.to_owned() }, NO_SHELL ; "shell")]

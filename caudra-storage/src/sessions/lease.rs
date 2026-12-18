@@ -50,11 +50,27 @@ const PROC_ROOT: &str = "/proc";
 #[cfg(target_os = "linux")]
 const PROC_FD_DIR: &str = "fd";
 #[cfg(target_os = "linux")]
+const PROC_STAT_FILE: &str = "stat";
+/// `starttime`, field 22 of `/proc/<pid>/stat`, counted from `state`, the field after the
+/// parenthesized command name.
+#[cfg(target_os = "linux")]
+const STAT_START_TIME_FIELD: usize = 19;
+#[cfg(target_os = "linux")]
+const UNREADABLE_PROCESS_STAT: &str = "unrecognized /proc stat of process";
+#[cfg(target_os = "linux")]
 const BLOCKED_LOCK_MARKER: &str = "->";
 #[cfg(target_os = "linux")]
 const INODELESS_LOCK_TARGET: &str = "<none>:0";
 #[cfg(target_os = "linux")]
 const NAMED_LOCK_KINDS: [&str; 2] = ["FLOCK", "POSIX"];
+#[cfg(target_os = "linux")]
+const FLOCK_KIND: &str = "FLOCK";
+#[cfg(target_os = "linux")]
+const EXCLUSIVE_MODE: &str = "WRITE";
+#[cfg(target_os = "linux")]
+const WHOLE_FILE: [&str; 2] = ["0", "EOF"];
+#[cfg(target_os = "linux")]
+const FOREIGN_LEASE_LOCK: &str = "a lock other than a whole-file flock sits on the session lease";
 #[cfg(target_os = "linux")]
 const UNREADABLE_LOCK_ROW: &str = "unrecognized row in /proc/locks";
 #[cfg(target_os = "linux")]
@@ -411,16 +427,57 @@ pub fn migration_lock_pids(state_dir: &StateDir) -> io::Result<Vec<u32>> {
     Ok(pids)
 }
 
-/// The processes the kernel names as holding session `id`'s lease on the persistent database now.
-/// Unlike the owner record beside the lock, which any process of the user can rewrite, no other
-/// process can pass for one of these.
+/// The processes the kernel names as holding session `id`'s lease on the persistent database now:
+/// each holds an exclusive whole-file flock on the lease file, as [`SessionLease::acquire`] takes
+/// it. Unlike the owner record beside the lock, which any process of the user can rewrite, a
+/// process can name itself here only by holding that lock. Any other lock on the file, such as a
+/// POSIX record lock, fails the read rather than standing in for the lease.
+#[cfg(target_os = "linux")]
 pub fn session_lease_pids(state_dir: &StateDir, id: SessionId) -> io::Result<Vec<u32>> {
     let root = state_dir.for_class(StateClass::Persistent);
-    lock_holder_pids(&root.path().join(active_lease_name(id)))
+    kernel_lock_pids(
+        &root.path().join(active_lease_name(id)),
+        Holders::ExclusiveFlock,
+    )
+}
+
+/// When process `pid` started, in clock ticks since boot. A process that later reuses the ID of an
+/// exited one starts later, so the ID and this time together name one process.
+#[cfg(target_os = "linux")]
+pub fn process_started(pid: u32) -> io::Result<u64> {
+    let stat = fs::read_to_string(
+        Path::new(PROC_ROOT)
+            .join(pid.to_string())
+            .join(PROC_STAT_FILE),
+    )?;
+    stat.rsplit_once(')')
+        .and_then(|(_, fields)| fields.split_whitespace().nth(STAT_START_TIME_FIELD))
+        .and_then(|ticks| ticks.parse().ok())
+        .ok_or_else(|| {
+            io::Error::new(
+                ErrorKind::InvalidData,
+                format!("{UNREADABLE_PROCESS_STAT}: {pid}"),
+            )
+        })
+}
+
+/// Which locks on a file name its holders.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Holders {
+    /// Every flock or POSIX lock.
+    AnyLock,
+    /// Only an exclusive whole-file flock. Every other lock on the file fails the read.
+    ExclusiveFlock,
 }
 
 #[cfg(target_os = "linux")]
 fn lock_holder_pids(path: &Path) -> io::Result<Vec<u32>> {
+    kernel_lock_pids(path, Holders::AnyLock)
+}
+
+#[cfg(target_os = "linux")]
+fn kernel_lock_pids(path: &Path, holders: Holders) -> io::Result<Vec<u32>> {
     let stat = match statx(
         CWD,
         path,
@@ -438,7 +495,12 @@ fn lock_holder_pids(path: &Path) -> io::Result<Vec<u32>> {
     if StatxFlags::from_bits_retain(stat.stx_mask).contains(StatxFlags::MNT_ID) {
         devices.extend(mount_device(stat.stx_mnt_id)?);
     }
-    let pids = locked_pids(&fs::read_to_string(PROC_LOCKS)?, &devices, stat.stx_ino)?;
+    let pids = locked_pids(
+        &fs::read_to_string(PROC_LOCKS)?,
+        &devices,
+        stat.stx_ino,
+        holders,
+    )?;
     let device = makedev(stat.stx_dev_major, stat.stx_dev_minor);
     for &pid in &pids {
         if !has_open(pid, device, stat.stx_ino)? {
@@ -465,7 +527,12 @@ fn mount_device(mount_id: u64) -> io::Result<Option<(u32, u32)>> {
 }
 
 #[cfg(target_os = "linux")]
-fn locked_pids(locks: &str, devices: &[(u32, u32)], inode: u64) -> io::Result<Vec<u32>> {
+fn locked_pids(
+    locks: &str,
+    devices: &[(u32, u32)],
+    inode: u64,
+    holders: Holders,
+) -> io::Result<Vec<u32>> {
     let mut pids = Vec::new();
     for line in locks.lines() {
         let fields: Vec<&str> = line.split_whitespace().collect();
@@ -491,6 +558,16 @@ fn locked_pids(locks: &str, devices: &[(u32, u32)], inode: u64) -> io::Result<Ve
         }
         if !devices.contains(&device) {
             return Err(io::Error::other(format!("{AMBIGUOUS_LOCK_DEVICE}: {line}")));
+        }
+        if holders == Holders::ExclusiveFlock {
+            if fields.get(1) != Some(&FLOCK_KIND)
+                || fields.get(at + 1..at + 3) != Some(&WHOLE_FILE[..])
+            {
+                return Err(io::Error::other(format!("{FOREIGN_LEASE_LOCK}: {line}")));
+            }
+            if at.checked_sub(2).and_then(|mode| fields.get(mode)) != Some(&EXCLUSIVE_MODE) {
+                continue;
+            }
         }
         if !fields
             .get(1)
@@ -909,6 +986,10 @@ fn cleanup_inactive_leases(
 #[cfg(test)]
 mod tests {
     use std::io::{BufRead, BufReader, Write};
+    #[cfg(target_os = "linux")]
+    use std::mem;
+    #[cfg(target_os = "linux")]
+    use std::os::fd::AsRawFd;
     use std::process::{Child, Command, Stdio};
     use std::sync::Arc;
     use std::sync::atomic::AtomicUsize;
@@ -920,11 +1001,15 @@ mod tests {
     use super::*;
 
     const OVERSIZED_PID: &str = "12345678901234567890";
+    #[cfg(target_os = "linux")]
     const FORGED_PID: u32 = 4242;
     const CHILD_ENV: &str = "CAUDRA_SESSION_LEASE_TEST_CHILD";
     const CHILD_PATH_ENV: &str = "CAUDRA_SESSION_LEASE_TEST_PATH";
     const CHILD_ID_ENV: &str = "CAUDRA_SESSION_LEASE_TEST_ID";
     const CHILD_READY: &str = "session-lease-ready";
+    const CHILD_HOLDS_LEASE: &str = "lease";
+    #[cfg(target_os = "linux")]
+    const CHILD_PLANTS_POSIX_LOCK: &str = "posix";
     const PROBE_WITHIN: Duration = Duration::from_millis(100);
     const PROBE_SLACK: Duration = Duration::from_millis(500);
     const WAITS_FOR_PROBE: &str = "an acquire racing a probe must wait for it, not fail as in use";
@@ -969,8 +1054,9 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    #[test]
-    fn the_kernel_names_a_leases_holder_whatever_its_owner_record_says() {
+    #[test_case(true ; "held")]
+    #[test_case(false ; "unheld")]
+    fn the_kernel_names_a_leases_holder_whatever_its_owner_record_says(probe_held: bool) {
         let (_temp, state_dir) = state_dir();
         let held = SessionId::generate();
         let lease = SessionLease::acquire(&state_dir, held).unwrap();
@@ -985,11 +1071,87 @@ mod tests {
         )
         .unwrap();
 
-        let holders = session_lease_pids(&state_dir, held).unwrap();
-        let unheld = session_lease_pids(&state_dir, SessionId::generate()).unwrap();
+        let probed = if probe_held {
+            held
+        } else {
+            SessionId::generate()
+        };
 
-        assert_eq!(holders, [process::id()]);
-        assert!(unheld.is_empty(), "{unheld:?}");
+        let holders = session_lease_pids(&state_dir, probed).unwrap();
+
+        let expected = if probe_held {
+            vec![process::id()]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(holders, expected);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_start_time_names_one_process_until_it_exits() {
+        let (_temp, state_dir) = state_dir();
+        let mut child = spawn_lease_holder(&state_dir, SessionId::generate());
+        let ours = process_started(process::id()).unwrap();
+        let theirs = process_started(child.id()).unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+
+        let after_exit = process_started(child.id()).ok();
+
+        assert!(theirs >= ours, "{theirs} < {ours}");
+        assert_ne!(after_exit, Some(theirs));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn posix_lock_planter_process() {
+        let Some(path) = std::env::var_os(CHILD_PATH_ENV).filter(|_| {
+            std::env::var_os(CHILD_ENV).is_some_and(|role| role == CHILD_PLANTS_POSIX_LOCK)
+        }) else {
+            return;
+        };
+        let state_dir = StateDir::from_path(PathBuf::from(path));
+        let id: SessionId = std::env::var(CHILD_ID_ENV).unwrap().parse().unwrap();
+        let lease = File::options()
+            .read(true)
+            .write(true)
+            .open(state_dir.path().join(active_lease_name(id)))
+            .unwrap();
+        // SAFETY: `flock` is plain old data, so all zeroes is a valid value.
+        let mut lock: libc::flock = unsafe { mem::zeroed() };
+        lock.l_type = libc::F_WRLCK as libc::c_short;
+        lock.l_whence = libc::SEEK_SET as libc::c_short;
+        // SAFETY: the descriptor is open for the call and `lock` outlives it.
+        let status = unsafe { libc::fcntl(lease.as_raw_fd(), libc::F_SETLK, &lock) };
+        assert_eq!(status, 0, "{}", io::Error::last_os_error());
+        println!("{CHILD_READY}");
+        std::io::stdout().flush().unwrap();
+        let mut input = String::new();
+        std::io::stdin().read_line(&mut input).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_posix_lock_on_a_lease_never_names_a_holder() {
+        let (_temp, state_dir) = state_dir();
+        let id = SessionId::generate();
+        let _lease = SessionLease::acquire(&state_dir, id).unwrap();
+        let mut planter = spawn_child(
+            "sessions::lease::tests::posix_lock_planter_process",
+            CHILD_PLANTS_POSIX_LOCK,
+            &state_dir,
+            id,
+        );
+
+        let planted = session_lease_pids(&state_dir, id);
+        drop(planter.stdin.take());
+        planter.wait().unwrap();
+        let released = session_lease_pids(&state_dir, id).unwrap();
+
+        let error = planted.unwrap_err().to_string();
+        assert!(error.starts_with(FOREIGN_LEASE_LOCK), "{error}");
+        assert_eq!(released, [process::id()]);
     }
 
     fn state_dir() -> (TempDir, StateDir) {
@@ -1284,7 +1446,7 @@ mod tests {
 
     #[test]
     fn lease_holder_process() {
-        if std::env::var_os(CHILD_ENV).is_none() {
+        if std::env::var_os(CHILD_ENV).is_none_or(|role| role != CHILD_HOLDS_LEASE) {
             return;
         }
         let state_dir =
@@ -1299,13 +1461,18 @@ mod tests {
     }
 
     fn spawn_lease_holder(state_dir: &StateDir, id: SessionId) -> Child {
+        spawn_child(
+            "sessions::lease::tests::lease_holder_process",
+            CHILD_HOLDS_LEASE,
+            state_dir,
+            id,
+        )
+    }
+
+    fn spawn_child(test: &str, role: &str, state_dir: &StateDir, id: SessionId) -> Child {
         let mut child = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "sessions::lease::tests::lease_holder_process",
-                "--nocapture",
-            ])
-            .env(CHILD_ENV, "1")
+            .args(["--exact", test, "--nocapture"])
+            .env(CHILD_ENV, role)
             .env(CHILD_PATH_ENV, state_dir.path())
             .env(CHILD_ID_ENV, id.to_string())
             .stdin(Stdio::piped())
@@ -1328,7 +1495,7 @@ mod tests {
         if ready_rx.recv_timeout(std::time::Duration::from_secs(5)) != Ok(true) {
             let _ = child.kill();
             let _ = child.wait();
-            panic!("lease holder did not become ready");
+            panic!("{test} did not become ready");
         }
         child
     }
@@ -1520,19 +1687,25 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    #[test_case("1: FLOCK  ADVISORY  READ 42 fd:01:13379349 0 EOF\n2: POSIX  ADVISORY  WRITE 43 fd:01:13379349 0 EOF", Ok(&[42, 43]) ; "flock_and_posix_holders")]
-    #[test_case("1: FLOCK  ADVISORY  WRITE 42 fd:01:13379349 0 EOF\n1: -> FLOCK  ADVISORY  WRITE 44 fd:01:13379349 0 EOF", Ok(&[42]) ; "waiter_skipped")]
-    #[test_case("1: FLOCK  ADVISORY  WRITE 42 fd:01:7 0 EOF", Ok(&[]) ; "other_inode")]
-    #[test_case("1: POSIX  ADVISORY  WRITE 42 <none>:0 0 EOF", Ok(&[]) ; "inodeless")]
-    #[test_case("1: OFDLCK ADVISORY  WRITE -1 fd:01:13379349 0 EOF", Err(UNNAMED_LOCK_KIND) ; "open_file_description_lock")]
-    #[test_case("1: FLOCK  ADVISORY  READ 0 fd:01:13379349 0 EOF", Err(UNNAMED_LOCK_PID) ; "other_pid_namespace")]
-    #[test_case("1: FLOCK  ADVISORY  READ 42 08:01:13379349 0 EOF", Err(AMBIGUOUS_LOCK_DEVICE) ; "same_inode_other_device")]
-    #[test_case("1: FLOCK", Err(UNREADABLE_LOCK_ROW) ; "unreadable_row")]
+    #[test_case("1: FLOCK  ADVISORY  READ 42 fd:01:13379349 0 EOF\n2: POSIX  ADVISORY  WRITE 43 fd:01:13379349 0 EOF", Holders::AnyLock, Ok(&[42, 43]) ; "flock_and_posix_holders")]
+    #[test_case("1: FLOCK  ADVISORY  WRITE 42 fd:01:13379349 0 EOF\n1: -> FLOCK  ADVISORY  WRITE 44 fd:01:13379349 0 EOF", Holders::AnyLock, Ok(&[42]) ; "waiter_skipped")]
+    #[test_case("1: FLOCK  ADVISORY  WRITE 42 fd:01:7 0 EOF", Holders::AnyLock, Ok(&[]) ; "other_inode")]
+    #[test_case("1: POSIX  ADVISORY  WRITE 42 <none>:0 0 EOF", Holders::AnyLock, Ok(&[]) ; "inodeless")]
+    #[test_case("1: OFDLCK ADVISORY  WRITE -1 fd:01:13379349 0 EOF", Holders::AnyLock, Err(UNNAMED_LOCK_KIND) ; "open_file_description_lock")]
+    #[test_case("1: FLOCK  ADVISORY  READ 0 fd:01:13379349 0 EOF", Holders::AnyLock, Err(UNNAMED_LOCK_PID) ; "other_pid_namespace")]
+    #[test_case("1: FLOCK  ADVISORY  READ 42 08:01:13379349 0 EOF", Holders::AnyLock, Err(AMBIGUOUS_LOCK_DEVICE) ; "same_inode_other_device")]
+    #[test_case("1: FLOCK", Holders::AnyLock, Err(UNREADABLE_LOCK_ROW) ; "unreadable_row")]
+    #[test_case("1: FLOCK  ADVISORY  WRITE 42 fd:01:13379349 0 EOF\n2: FLOCK  ADVISORY  READ 43 fd:01:13379349 0 EOF", Holders::ExclusiveFlock, Ok(&[42]) ; "lease_exclusive_flock_only")]
+    #[test_case("1: FLOCK  ADVISORY  WRITE 42 fd:01:13379349 0 EOF\n2: POSIX  ADVISORY  WRITE 43 fd:01:13379349 0 EOF", Holders::ExclusiveFlock, Err(FOREIGN_LEASE_LOCK) ; "lease_posix_refused")]
+    #[test_case("1: OFDLCK ADVISORY  WRITE -1 fd:01:13379349 0 EOF", Holders::ExclusiveFlock, Err(FOREIGN_LEASE_LOCK) ; "lease_open_file_description_refused")]
+    #[test_case("1: FLOCK  ADVISORY  WRITE 42 fd:01:13379349 0 100", Holders::ExclusiveFlock, Err(FOREIGN_LEASE_LOCK) ; "lease_partial_range_refused")]
+    #[test_case("1: FLOCK  ADVISORY  WRITE 42 fd:01:7 0 EOF\n2: POSIX  ADVISORY  WRITE 43 fd:01:7 0 EOF", Holders::ExclusiveFlock, Ok(&[]) ; "lease_other_inode")]
     fn proc_locks_rows_name_only_the_holders_of_the_lock(
         locks: &str,
+        holders: Holders,
         expected: Result<&[u32], &str>,
     ) {
-        let named = locked_pids(locks, &[LOCKED_DEVICE], LOCKED_INODE);
+        let named = locked_pids(locks, &[LOCKED_DEVICE], LOCKED_INODE, holders);
 
         match expected {
             Ok(pids) => assert_eq!(named.unwrap(), pids),

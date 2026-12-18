@@ -128,7 +128,16 @@ async fn agent(
 
 pub(crate) async fn reply(state: &Arc<NodeState>, call: AgentCall) -> AgentReply {
     let used = call.request.computer().map(str::to_owned);
+    let in_use = match (&used, service(state)) {
+        (Some(name), Ok(service)) => service
+            .computers()
+            .await
+            .ok()
+            .map(|computers| computers.in_use(name)),
+        _ => None,
+    };
     let answered = answer(state, call).await;
+    drop(in_use);
     if let Some(name) = used {
         used_now(state, &name).await;
     }
@@ -170,6 +179,7 @@ async fn answer(state: &Arc<NodeState>, call: AgentCall) -> Result<Value, Comput
     let expecting = expected.as_ref();
     let session = call.session;
     let lease = call.lease;
+    let apps = call.apps.as_deref();
     Ok(match call.request {
         AgentRequest::Images => json!(Catalog::new(&service.config().images)?.images()),
         AgentRequest::List => {
@@ -342,6 +352,7 @@ async fn answer(state: &Arc<NodeState>, call: AgentCall) -> Result<Value, Comput
                 lease,
                 session,
                 permit: permit.as_ref(),
+                apps,
             };
             desktop::answer(service, request, caller).await?
         }
@@ -356,6 +367,7 @@ async fn answer(state: &Arc<NodeState>, call: AgentCall) -> Result<Value, Comput
                 lease,
                 session,
                 permit: permit.as_ref(),
+                apps,
             };
             observe::answer(service, request, caller).await?
         }
@@ -386,6 +398,8 @@ pub(super) struct Caller<'a> {
     pub session: &'a str,
     /// The co-drive's admission of its input, `None` for a call that sends none.
     pub permit: Option<&'a Permit<'a>>,
+    /// The apps of the run that sends the input, which goes only to a window of one of them.
+    pub apps: Option<&'a [String]>,
 }
 
 /// The admission of the desktop input `request` sends under `lease`, once the run driving it
@@ -845,9 +859,10 @@ mod tests {
     use caudra_agent::tools::native::computer::wire::{
         AGENT_PATH, ActReply, ActResult, AgentCall, AgentReply, AgentRequest, ClipboardReply,
         ControlReply, DescribeReply, EDITABLE_STATE, ElementOp, ExecReply, FOCUSED_STATE,
-        HoldState, MAX_CLIPBOARD_BYTES, MAX_FILE_BYTES, MAX_KEYS_BYTES, ObserveReply,
-        PROTOCOL_VERSION, PointerButton, PreviewReply, RUN_PAUSED, ReadReply, ScreenshotReply,
-        SinceReply, TERMINAL_ROLE as WIRE_TERMINAL_ROLE, USER_HOLDS_FIELD, WaitForReply,
+        HoldState, MAX_CLIPBOARD_BYTES, MAX_FILE_BYTES, MAX_KEYS_BYTES, OUTSIDE_RUN_APPS,
+        ObserveReply, PROTOCOL_VERSION, PointerButton, PreviewReply, RUN_PAUSED, ReadReply,
+        ScreenshotReply, SinceReply, TERMINAL_ROLE as WIRE_TERMINAL_ROLE, USER_HOLDS_FIELD,
+        WaitForReply,
     };
     use caudra_browser::codrive::{RunEvent, RunStep, StepStatus};
     use caudra_computer::backend::{BackendError, Command, ImageInfo};
@@ -952,6 +967,8 @@ mod tests {
     const EDITOR_PID: u32 = 4242;
     const BROWSER_PID: u32 = 4343;
     const EDITOR_TITLE: &str = "notes.txt - Mousepad";
+    const EDITOR_APP: &str = "mousepad";
+    const BROWSER_APP: &str = "firefox";
     const BUS: &str = ":1.42";
     const SAVE_PATH: &str = "/org/a11y/atspi/accessible/7";
     const OTHER_PATH: &str = "/org/a11y/atspi/accessible/8";
@@ -1044,6 +1061,7 @@ mod tests {
                 control,
                 lease: None,
                 node: None,
+                apps: None,
                 request,
             })
         }
@@ -1364,7 +1382,16 @@ mod tests {
             control: None,
             lease: None,
             node: None,
+            apps: None,
             request,
+        }
+    }
+
+    /// `request` of [`SESSION`]'s run scoped to the editor's app.
+    fn scoped(request: AgentRequest) -> AgentCall {
+        AgentCall {
+            apps: Some(vec![EDITOR_APP.to_owned()]),
+            ..from_session(SESSION, request)
         }
     }
 
@@ -1936,6 +1963,7 @@ mod tests {
             control: Some(ticket),
             lease: None,
             node: None,
+            apps: None,
             request: AgentRequest::Clipboard {
                 name: NAME.to_owned(),
                 text: Some(CLIPBOARD_TEXT.to_owned()),
@@ -2225,6 +2253,7 @@ mod tests {
             control: None,
             lease: None,
             node: None,
+            apps: None,
             request: exec(HANGING, None),
         };
         let request = rig
@@ -2812,7 +2841,7 @@ mod tests {
                 "xid": xid, "pid": pid, "title": EDITOR_TITLE,
                 "bounds": [0, 0, FAKE_WIDTH, FAKE_HEIGHT], "transient_for": null,
             },
-            "app": "mousepad", "elements": elements, "visited": count, "kept": count,
+            "app": EDITOR_APP, "elements": elements, "visited": count, "kept": count,
             "truncated": false, "moved": false, "errors": 0, "walk_ms": 1,
         })
         .to_string()
@@ -3265,6 +3294,49 @@ mod tests {
 
         assert_eq!(acted.result, ActResult::StaleBeforeInput);
         assert!(acted.reason.is_some());
+        assert!(desktop.inputs().is_empty());
+    }
+
+    /// What the helper writes for the editor's window showing its Save button, named as
+    /// application `app`.
+    fn editor_of(app: &str) -> Vec<u8> {
+        let mut output: Value = serde_json::from_slice(&editor_with(vec![save_button()])).unwrap();
+        output["app"] = json!(app);
+        output.to_string().into_bytes()
+    }
+
+    #[test_case(EDITOR_APP, false ; "its_app")]
+    #[test_case(BROWSER_APP, true ; "another_app")]
+    fn a_runs_pointer_input_reaches_only_a_window_of_its_apps(app: &str, refused: bool) {
+        let rig = Rig::start();
+        let desktop = rig.accessible_desktop();
+        let shot = rig.half_screenshot();
+        rig.helper_writes(&editor_of(app), 0);
+
+        let reply = rig.sent(scoped(click(&shot.screenshot_id, 10, 20)));
+
+        assert_eq!(desktop.inputs().is_empty(), refused);
+        let stale = serde_json::from_value::<ActReply>(reply.unwrap())
+            .ok()
+            .filter(|acted| acted.result == ActResult::StaleBeforeInput);
+        assert_eq!(
+            stale.and_then(|acted| acted.reason).as_deref(),
+            refused.then_some(OUTSIDE_RUN_APPS)
+        );
+    }
+
+    #[test]
+    fn a_runs_act_in_a_window_another_app_now_names_sends_nothing() {
+        let (rig, desktop, observed) = observed_save();
+        rig.helper_writes(&editor_of(BROWSER_APP), 0);
+
+        let acted = rig
+            .sent(scoped(act(&observed.observation, ElementOp::Click, None)))
+            .unwrap();
+
+        let acted: ActReply = serde_json::from_value(acted).unwrap();
+        assert_eq!(acted.result, ActResult::StaleBeforeInput);
+        assert_eq!(acted.reason.as_deref(), Some(OUTSIDE_RUN_APPS));
         assert!(desktop.inputs().is_empty());
     }
 

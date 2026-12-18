@@ -59,8 +59,8 @@ const SCROLL: &str = "scroll";
 pub(super) const CLIPBOARD_NUL: &str = "clipboard text cannot hold a NUL character";
 
 /// Answers one of the desktop calls of `caller`, whose input the user taking the desktop since
-/// its control generation refuses, and the co-drive's admission checks again once it holds the
-/// desktop's input.
+/// its control generation refuses, and the co-drive's admission and the run's apps check again
+/// once it holds the desktop's input.
 pub(super) async fn answer(
     service: &ComputerService,
     request: AgentRequest,
@@ -71,6 +71,7 @@ pub(super) async fn answer(
         control,
         session,
         permit,
+        apps,
         ..
     } = caller;
     let name = match request.computer() {
@@ -129,6 +130,11 @@ pub(super) async fn answer(
             let serial = desktops.serialize(&target).await;
             if let Some(permit) = permit {
                 permit.recheck()?;
+            }
+            if let Some(reason) =
+                observe::outside_apps(computers, &name, &target, expected, apps).await
+            {
+                return Ok(json!(observe::stale(reason)));
             }
             let send = desktops.send_serialized(&serial, &target, session, act, control, max);
             let effect = match permit {

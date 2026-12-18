@@ -330,6 +330,11 @@ pub struct ImageInfo {
 pub trait ComputerBackend: Send + Sync {
     /// The name Caudra records as each computer's backend.
     fn kind(&self) -> &'static str;
+    /// The file every process running computers on this backend locks from checking
+    /// `max_running` until the computer it starts runs. `None` when only this process runs them.
+    fn capacity_lock(&self) -> Option<&Path> {
+        None
+    }
     /// Creates the computer, pulling its image when needed, and boots it.
     async fn create(&self, spec: &CreateSpec) -> Result<ComputerInfo, BackendError>;
     /// Boots a stopped computer. The registry calls it only after reading that the computer is

@@ -3,13 +3,16 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::fs::remove_file;
+use std::fs::{File, remove_file};
 use std::io::{self, ErrorKind};
 use std::net::{Ipv4Addr, TcpListener};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
+
+use async_trait::async_trait;
 
 use caudra_config::ComputersConfig;
 use caudra_config::computers::ComputerNetwork;
@@ -74,6 +77,7 @@ const LAUNCH_TIMED_OUT: &str = "its start command did not start in time";
 const NO_GREETING: &str = "its VNC server did not greet in time";
 const TOO_MUCH_OUTPUT: &str = "it wrote too much output";
 const RAN_TOO_LONG: &str = "it ran too long";
+const CAPACITY_LOCK_MODE: u32 = 0o600;
 const STREAM_FAILED: &str = "its output stream failed";
 
 #[derive(Debug, Error)]
@@ -117,6 +121,12 @@ pub enum RegistryError {
     Secret(#[from] SecretError),
     #[error("no loopback port is free for the computer's desktop: {0}")]
     DesktopPort(#[source] io::Error),
+    #[error("could not take the lock that keeps `[computers] max_running`, {path}: {source}")]
+    CapacityLock {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
 }
 
 /// What a new computer asks for. Unset fields take the `[computers]` defaults.
@@ -252,6 +262,67 @@ pub struct Computers {
     desktops: Arc<DesktopStates>,
     boots: AtomicU64,
     ready_wait: Duration,
+    activity: Arc<Activity>,
+}
+
+/// The operations under way on each computer, by name, and when the last one on each ended.
+#[derive(Default)]
+struct Activity(Mutex<HashMap<String, Use>>);
+
+#[derive(Default)]
+struct Use {
+    running: usize,
+    ended_ms: u64,
+}
+
+impl Activity {
+    fn uses(&self) -> MutexGuard<'_, HashMap<String, Use>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// When the last operation on computer `name` in this process ended, `None` while one runs.
+    fn last_ended(&self, name: &str) -> Option<u64> {
+        match self.uses().get(name) {
+            Some(Use { running: 1.., .. }) => None,
+            Some(Use { ended_ms, .. }) => Some(*ended_ms),
+            None => Some(0),
+        }
+    }
+}
+
+/// An operation on a computer under way, which keeps the idle stop from stopping it. Dropping
+/// the last one of a computer counts as using it then.
+pub struct InUse {
+    activity: Arc<Activity>,
+    name: String,
+}
+
+impl Drop for InUse {
+    fn drop(&mut self) {
+        if let Some(entry) = self.activity.uses().get_mut(&self.name) {
+            entry.running = entry.running.saturating_sub(1);
+            if entry.running == 0 {
+                entry.ended_ms = now_millis();
+            }
+        }
+    }
+}
+
+/// A command run that keeps its computer [`InUse`] until it is dropped.
+struct BusyRun {
+    run: Box<dyn ExecRun>,
+    _in_use: InUse,
+}
+
+#[async_trait]
+impl ExecRun for BusyRun {
+    async fn next(&mut self) -> Result<Option<ExecEvent>, BackendError> {
+        self.run.next().await
+    }
+
+    async fn kill(&mut self) -> Result<(), BackendError> {
+        self.run.kill().await
+    }
 }
 
 impl Computers {
@@ -273,6 +344,7 @@ impl Computers {
             desktops: Arc::default(),
             boots: AtomicU64::default(),
             ready_wait: DESKTOP_READY_WAIT,
+            activity: Arc::default(),
         };
         let missing: Vec<String> = computers
             .list()
@@ -285,6 +357,10 @@ impl Computers {
             tracing::warn!(computer = %name, "the backend no longer has this computer's VM");
         }
         Ok(Opened { computers, missing })
+    }
+
+    pub fn config(&self) -> &ComputersConfig {
+        &self.config
     }
 
     pub fn catalog(&self) -> &Catalog {
@@ -320,7 +396,7 @@ impl Computers {
         };
         let mut spec = create_spec(&request.name, &image.reference, &settings)?;
         let lifecycle = self.lifecycle.lock().await;
-        self.ensure_capacity().await?;
+        let _capacity = self.ensure_capacity().await?;
         let id = ComputerId::generate();
         let local_desktop = match self.backend.inspect_image(&image.reference).await {
             Ok(info) => ImageCapabilities::from_labels(&info.labels).vnc_port,
@@ -579,6 +655,7 @@ impl Computers {
         name: &str,
         expected: Option<&ComputerId>,
     ) -> Result<(), RegistryError> {
+        let _in_use = self.in_use(name);
         let lifecycle = self.lifecycle.lock().await;
         let record = self.expected(name, expected).await?;
         let settings = decode(&record)
@@ -598,7 +675,7 @@ impl Computers {
             },
             (true, _) => record.desktop_port,
             (false, _) => {
-                self.ensure_capacity().await?;
+                let _capacity = self.ensure_capacity().await?;
                 self.start_published(name, desktop)
                     .await?
                     .or(record.desktop_port)
@@ -656,6 +733,52 @@ impl Computers {
         self.backend.stop(name).await.map_err(gone(name))?;
         self.forget_desktop(record.id);
         Ok(())
+    }
+
+    /// Stops running computer `name` when it is still `computer`, no operation of this process
+    /// is under way on it, `busy` sees nothing else using it, and nothing used it after
+    /// `unused_since_ms`. Everything is read again under the lifecycle lock, so no start, stop
+    /// or create interleaves. Whether it stopped.
+    pub async fn stop_if_idle(
+        &self,
+        name: &str,
+        computer: ComputerId,
+        unused_since_ms: u64,
+        busy: impl FnOnce() -> bool,
+    ) -> Result<bool, RegistryError> {
+        let _lifecycle = self.lifecycle.lock().await;
+        let record = self.expected(name, Some(&computer)).await?;
+        let Some(ended_ms) = self.activity.last_ended(name) else {
+            return Ok(false);
+        };
+        if record.used_ms.max(ended_ms) > unused_since_ms
+            || busy()
+            || !self
+                .backend
+                .info(name)
+                .await
+                .map_err(gone(name))?
+                .state
+                .is_up()
+        {
+            return Ok(false);
+        }
+        self.backend.stop(name).await.map_err(gone(name))?;
+        self.forget_desktop(record.id);
+        Ok(true)
+    }
+
+    /// Marks an operation on computer `name` under way until the guard drops.
+    pub fn in_use(&self, name: &str) -> InUse {
+        self.activity
+            .uses()
+            .entry(name.to_owned())
+            .or_default()
+            .running += 1;
+        InUse {
+            activity: Arc::clone(&self.activity),
+            name: name.to_owned(),
+        }
     }
 
     /// Removes the computer and its disk, and returns the id it had. A running one is refused
@@ -803,9 +926,14 @@ impl Computers {
         mut spec: ExecSpec,
         expected: Option<&ComputerId>,
     ) -> Result<Box<dyn ExecRun>, RegistryError> {
+        let in_use = self.in_use(name);
         let _removal = self.removal.read().await;
         self.prepare(name, &mut spec.process, expected).await?;
-        self.backend.exec(name, &spec).await.map_err(gone(name))
+        let run = self.backend.exec(name, &spec).await.map_err(gone(name))?;
+        Ok(Box::new(BusyRun {
+            run,
+            _in_use: in_use,
+        }))
     }
 
     pub async fn read_file(
@@ -815,6 +943,7 @@ impl Computers {
         read: FileRead,
         expected: Option<&ComputerId>,
     ) -> Result<FileSlice, RegistryError> {
+        let _in_use = self.in_use(name);
         let _removal = self.removal.read().await;
         self.expected(name, expected).await?;
         self.backend
@@ -830,6 +959,7 @@ impl Computers {
         contents: &[u8],
         expected: Option<&ComputerId>,
     ) -> Result<(), RegistryError> {
+        let _in_use = self.in_use(name);
         let _removal = self.removal.read().await;
         self.expected(name, expected).await?;
         self.backend
@@ -845,6 +975,7 @@ impl Computers {
         mut spec: PtySpec,
         expected: Option<&ComputerId>,
     ) -> Result<PtyJob, RegistryError> {
+        let _in_use = self.in_use(name);
         let _removal = self.removal.read().await;
         self.prepare(name, &mut spec.process, expected).await?;
         self.backend
@@ -902,7 +1033,14 @@ impl Computers {
         Ok(settings)
     }
 
-    async fn ensure_capacity(&self) -> Result<(), RegistryError> {
+    /// Refuses another running computer past `[computers] max_running`. Returns the backend's
+    /// capacity lock, which the caller holds until the computer it starts runs, so a start in
+    /// another process waits to count it.
+    async fn ensure_capacity(&self) -> Result<Option<File>, RegistryError> {
+        let capacity = match self.backend.capacity_lock() {
+            Some(path) => Some(lock_capacity(path.to_owned()).await?),
+            None => None,
+        };
         let max = self.config.max_running;
         let running: Vec<String> = self
             .backend
@@ -915,7 +1053,7 @@ impl Computers {
         if running.len() >= usize::try_from(max).unwrap_or(usize::MAX) {
             return Err(RegistryError::TooManyRunning { max, running });
         }
-        Ok(())
+        Ok(capacity)
     }
 
     /// The record of computer `name`, refused when `expected` names another computer: the one
@@ -996,6 +1134,22 @@ fn create_spec(
 }
 
 /// A loopback port no process holds now.
+/// Waits for the capacity lock at `path`, off the async executor.
+async fn lock_capacity(path: PathBuf) -> Result<File, RegistryError> {
+    tokio::task::spawn_blocking(move || {
+        let locked = File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .mode(CAPACITY_LOCK_MODE)
+            .open(&path)
+            .and_then(|file| file.lock().map(|()| file));
+        locked.map_err(|source| RegistryError::CapacityLock { path, source })
+    })
+    .await
+    .map_err(|error| RegistryError::Task(error.to_string()))?
+}
+
 fn free_loopback_port() -> Result<u16, RegistryError> {
     Ok(TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .and_then(|listener| listener.local_addr())
@@ -1206,6 +1360,7 @@ fn gone(name: &str) -> impl FnOnce(BackendError) -> RegistryError + '_ {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::fs::File;
     use std::future::Future;
     use std::net::{Ipv4Addr, TcpListener as StdListener};
     use std::path::PathBuf;
@@ -1221,6 +1376,7 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use tokio::task::JoinHandle;
+    use tokio::time::timeout;
 
     use super::{
         BOOT_SHELL, Computers, CreateRequest, DETACH_ARGV0, DETACH_SCRIPT, DesktopState,
@@ -1265,6 +1421,9 @@ mod tests {
     const DESKTOP_COMMAND: &str = "/usr/local/bin/start-desktop";
     const PASSWORDS_DIR: &str = "desktop-passwords";
     const DATABASE: &str = "caudra.db";
+    const LONG_AGO_MS: u64 = 1_000;
+    const CAPACITY_LOCK: &str = "capacity.lock";
+    const CAPACITY_WAIT: Duration = Duration::from_millis(100);
     const REFUSE_SETTINGS: &str = "CREATE TRIGGER refuse_settings BEFORE UPDATE OF settings ON computers BEGIN SELECT RAISE(FAIL, 'refused'); END;";
     const UNREADABLE_SETTINGS: &str = "UPDATE computers SET settings = 'not settings';";
     const VNC_GREETING: &[u8] = b"RFB 003.008\n";
@@ -1388,6 +1547,92 @@ mod tests {
                 computers.remove(NAME, true, first).await.map(drop)
             ));
             computers.stop(NAME, Some(&second.record.id)).await.unwrap();
+        });
+    }
+
+    #[test]
+    fn a_start_waits_for_another_process_at_max_running_then_counts_its_computer() {
+        let mut fixture = Fixture::new();
+        let lock = fixture.state.path().join(CAPACITY_LOCK);
+        fixture.backend = Arc::new(FakeBackend::with_capacity_lock(lock.clone()));
+        let one = ComputersConfig {
+            max_running: 1,
+            ..ComputersConfig::default()
+        };
+        block_on(async {
+            let setup = fixture.open().await;
+            for name in [NAME, OTHER] {
+                setup.create(request(name, IMAGE)).await.unwrap();
+                setup.stop(name, None).await.unwrap();
+            }
+            let computers = fixture.open_with(one).await.computers;
+            let other_process = File::create(&lock).unwrap();
+            other_process.lock().unwrap();
+
+            let start = computers.start(NAME, None);
+            tokio::pin!(start);
+            let waited = timeout(CAPACITY_WAIT, &mut start).await.is_err();
+            fixture.backend.start(OTHER).await.unwrap();
+            drop(other_process);
+            let started = start.await;
+
+            assert!(waited);
+            assert!(matches!(
+                started,
+                Err(RegistryError::TooManyRunning { max: 1, .. })
+            ));
+        });
+    }
+
+    /// What happened to a running computer since a listing found it unused since [`LONG_AGO_MS`].
+    enum SinceListed {
+        Nothing,
+        ExecUnderWay,
+        TerminalOpened,
+        BusyElsewhere,
+    }
+
+    #[test_case(SinceListed::Nothing, true ; "nothing")]
+    #[test_case(SinceListed::ExecUnderWay, false ; "an_exec_under_way")]
+    #[test_case(SinceListed::TerminalOpened, false ; "a_terminal_opened")]
+    #[test_case(SinceListed::BusyElsewhere, false ; "a_use_the_caller_sees")]
+    fn the_idle_stop_reads_again_what_used_the_computer(since: SinceListed, stops: bool) {
+        let fixture = Fixture::new();
+        block_on(async {
+            let computers = fixture.open().await;
+            let created = computers.create(request(NAME, IMAGE)).await.unwrap();
+            let unused_long = format!("UPDATE computers SET used_ms = {LONG_AGO_MS};");
+            fixture.database(&unused_long);
+            let run = match since {
+                SinceListed::ExecUnderWay => {
+                    let run = computers.exec(NAME, exec_spec(shell(SHELL)), None).await;
+                    fixture.database(&unused_long);
+                    Some(run.unwrap())
+                }
+                SinceListed::TerminalOpened => {
+                    computers.start_pty(NAME, pty_spec(), None).await.unwrap();
+                    None
+                }
+                SinceListed::Nothing | SinceListed::BusyElsewhere => None,
+            };
+            let busy = matches!(since, SinceListed::BusyElsewhere);
+
+            let stopped = computers
+                .stop_if_idle(NAME, created.record.id, LONG_AGO_MS, || busy)
+                .await
+                .unwrap();
+
+            drop(run);
+            assert_eq!(stopped, stops);
+            assert_eq!(
+                computers
+                    .get(NAME)
+                    .await
+                    .unwrap()
+                    .state
+                    .map(ComputerState::is_up),
+                Some(!stops)
+            );
         });
     }
 

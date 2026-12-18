@@ -23,9 +23,11 @@ use axum::extract::Request;
 #[cfg(target_os = "linux")]
 use axum::response::Response;
 #[cfg(target_os = "linux")]
+use caudra_agent::tools::native::computer;
+#[cfg(target_os = "linux")]
 use caudra_agent::tools::native::computer::wire::AGENT_PATH;
 use caudra_agent::tools::native::computer::wire::{AgentCall, AgentReply};
-use caudra_agent::tools::native::computer::{self, Answer, ComputerReach};
+use caudra_agent::tools::native::computer::{Answer, ComputerReach};
 use caudra_storage::StateDir;
 #[cfg(target_os = "linux")]
 use http::header::CONTENT_TYPE;
@@ -87,6 +89,9 @@ const JSON: &str = "application/json";
 /// The longest id of a linked machine a call may name.
 #[cfg(target_os = "linux")]
 const MAX_NODE_ID_BYTES: usize = 128;
+/// The bytes besides ASCII letters and digits that a node id holds.
+#[cfg(target_os = "linux")]
+const NODE_ID_PUNCTUATION: &[u8] = b"-_";
 /// How long what the server's record said answers [`ComputerReach::unavailable`] before a
 /// thread reads it again.
 #[cfg(target_os = "linux")]
@@ -389,9 +394,9 @@ fn named_node(call: &AgentCall) -> Result<Option<&str>, AgentReply> {
         Some(node)
             if node.len() <= MAX_NODE_ID_BYTES
                 && !node.is_empty()
-                && node
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_') =>
+                && node.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric() || NODE_ID_PUNCTUATION.contains(&byte)
+                }) =>
         {
             Ok(Some(node))
         }
@@ -617,6 +622,7 @@ mod tests {
             control: None,
             lease: None,
             node: node.map(str::to_owned),
+            apps: None,
             request: AgentRequest::List,
         }
     }

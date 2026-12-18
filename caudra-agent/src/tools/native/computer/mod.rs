@@ -194,6 +194,7 @@ const IMAGE_MODES: &[&str] = &["auto", "off"];
 const RUN_MARGIN: Duration = Duration::from_secs(10);
 const RUN_GESTURE: &str = "drive the desktop toward";
 const RESUME_GESTURE: &str = "resume driving the desktop in run";
+const APPS_SCOPE: &str = "only in";
 const OPS: &[&str] = &["click", "double_click", "right_click", "type"];
 const VIEWS: &[&str] = &[TERMINAL_ACTION, DESKTOP_ACTION];
 const BUTTONS: &[&str] = &["left", "middle", "right"];
@@ -233,6 +234,8 @@ const EXIT_CODE_FIELD: &str = "exit_code";
 const OUTPUT_FIELD: &str = "output";
 const ISOLATION: &str = "isolated VM";
 const NO_HOST_FOLDERS: &str = "no host folders";
+const ON_MACHINE: &str = "on linked machine";
+const NODE_SEPARATOR: char = '/';
 const ANOTHER_SESSIONS: &str = "opened by another session";
 
 static ACTION_PARAM: ParamSchema = ParamSchema::Enum {
@@ -435,7 +438,7 @@ static APP_PARAM: ParamSchema = ParamSchema::Primitive {
 };
 static APPS_PARAM: ParamSchema = ParamSchema::Array {
     items: &APP_PARAM,
-    description: "Applications a run may act in. A step in another application's window stops for guidance before any input.",
+    description: "Applications a run may act in. A step in another application's window stops for guidance before any input. On resume, the run keeps only the apps both calls name.",
 };
 static RESUME_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::String,
@@ -794,23 +797,40 @@ struct Placed {
     network: String,
     #[serde(default)]
     control: Option<u64>,
+    /// The linked machine that runs it, by the hub's id for it; the session's own when `None`.
+    #[serde(skip)]
+    node: Option<String>,
 }
 
 impl Placed {
-    /// The line a prompt shows under the call: which computer, booted from what, and what it
-    /// can reach.
+    /// The line a prompt shows under the call: which computer on which machine, booted from
+    /// what, and what it can reach.
     fn place(&self) -> String {
+        let machine = self
+            .node
+            .as_deref()
+            .map(|node| format!(" {ON_MACHINE} `{node}`"))
+            .unwrap_or_default();
         format!(
-            "In computer `{}` ({} · {ISOLATION} · network: {} · {NO_HOST_FOLDERS})",
+            "In computer `{}`{machine} ({} · {ISOLATION} · network: {} · {NO_HOST_FOLDERS})",
             self.name,
             self.image_id.as_deref().unwrap_or(&self.image),
             self.network
         )
     }
 
+    /// What grants name the computer by: its ID, behind the linked machine's on another machine,
+    /// so a grant never reaches a computer another machine reports under the same ID.
+    fn granted(&self) -> String {
+        match &self.node {
+            Some(node) => format!("{node}{NODE_SEPARATOR}{}", self.id),
+            None => self.id.clone(),
+        }
+    }
+
     fn attributes(&self, action: ComputerAction) -> BTreeMap<String, String> {
         BTreeMap::from([
-            (COMPUTER_ATTRIBUTE.to_owned(), self.id.clone()),
+            (COMPUTER_ATTRIBUTE.to_owned(), self.granted()),
             (
                 COMPUTER_ACTION_ATTRIBUTE.to_owned(),
                 action.as_str().to_owned(),
@@ -1345,7 +1365,7 @@ impl ToolInvocation for ComputerCall {
                         let placed = self.placed(ctx, name).await?;
                         metadata(
                             name.clone(),
-                            BTreeMap::from([(COMPUTER_ATTRIBUTE.to_owned(), placed.id.clone())]),
+                            BTreeMap::from([(COMPUTER_ATTRIBUTE.to_owned(), placed.granted())]),
                         )
                         .with_place(placed.place())
                     }
@@ -1356,7 +1376,7 @@ impl ToolInvocation for ComputerCall {
                         let placed = self.placed(ctx, name).await?;
                         metadata(
                             name.clone(),
-                            BTreeMap::from([(COMPUTER_ATTRIBUTE.to_owned(), placed.id.clone())]),
+                            BTreeMap::from([(COMPUTER_ATTRIBUTE.to_owned(), placed.granted())]),
                         )
                         .with_place(placed.place())
                     }
@@ -2216,11 +2236,16 @@ fn gesture(request: &AgentRequest) -> String {
 }
 
 /// What a run's prompt names: the goal it drives the desktop toward, or the run it resumes.
+/// A run scoped to apps names them after it.
 fn run_gesture(spec: &RunSpec) -> String {
-    match (&spec.goal, &spec.resume) {
+    let gesture = match (&spec.goal, &spec.resume) {
         (_, Some(run)) => format!("{RESUME_GESTURE} {run}"),
         (Some(goal), None) => format!("{RUN_GESTURE} {goal}"),
         (None, None) => RUN_GESTURE.to_owned(),
+    };
+    match &spec.apps {
+        Some(apps) => format!("{gesture} · {APPS_SCOPE} {}", apps.join(", ")),
+        None => gesture,
     }
 }
 
@@ -2322,7 +2347,10 @@ impl ComputerCall {
             &self.aim(),
         )
         .await;
-        let placed: Placed = read_answer(answer)?;
+        let placed = Placed {
+            node: self.node.clone(),
+            ..read_answer(answer)?
+        };
         let _ = self.approved.set(placed.id.clone());
         if let Some(control) = placed.control {
             let _ = self.control.set(control);
@@ -2334,7 +2362,10 @@ impl ComputerCall {
     async fn described(&self, ctx: &ToolContext, terminal: u64) -> Result<Described, ToolError> {
         let answer = ask(ctx, AgentRequest::Describe { terminal }, &self.aim()).await;
         let reply: DescribeReply = read_answer(answer)?;
-        let computer: Placed = read_answer(Ok(reply.computer))?;
+        let computer = Placed {
+            node: self.node.clone(),
+            ..read_answer(Ok(reply.computer))?
+        };
         let session = ctx.session_id.as_ref().map(ToString::to_string);
         let _ = self.approved.set(computer.id.clone());
         Ok(Described {
@@ -2382,6 +2413,7 @@ fn call(
         control,
         lease: None,
         node: aim.node.map(str::to_owned),
+        apps: None,
         request,
     }
 }
@@ -2648,17 +2680,18 @@ mod tests {
     };
     use super::{
         ANOTHER_SESSIONS, ComputerTool, DOWNLOAD_ACTION, EXEC_ACTION, GUEST_WORKDIR,
-        JPEG_EXTENSION, MARKS_SUFFIX, NAME, OBSERVE_DESKTOP, PNG_EXTENSION, PRIVATE_DIR_MODE,
-        Pending, READ_CLIPBOARD, RUN_ACTION, SCREENSHOT_FILE_MODE, SCREENSHOT_ONLY_NOTE,
-        SHARED_SCREENSHOTS_DIR, TAKE_SCREENSHOT, UNAVAILABLE, UNCHANGED_NOTE, UNREADABLE_ANSWER,
-        UNTRUSTED_NOTE, UPLOAD_ACTION, permission_contract, read_approved, screenshots_dir,
-        unavailable, write_approved,
+        JPEG_EXTENSION, MARKS_SUFFIX, NAME, NODE_FIELD, OBSERVE_DESKTOP, PNG_EXTENSION,
+        PRIVATE_DIR_MODE, Pending, READ_CLIPBOARD, RUN_ACTION, Request, SCREENSHOT_FILE_MODE,
+        SCREENSHOT_ONLY_NOTE, SHARED_SCREENSHOTS_DIR, TAKE_SCREENSHOT, UNAVAILABLE, UNCHANGED_NOTE,
+        UNREADABLE_ANSWER, UNTRUSTED_NOTE, UPLOAD_ACTION, header, permission_contract,
+        read_approved, screenshots_dir, unavailable, write_approved,
     };
     use crate::agent::tool_dispatch::{self, Emit};
     use crate::code::app_tabs::{AppTabHost, Opening};
     use crate::code::hosted::HostedCall;
     use crate::code::js::JsRunner;
     use crate::code::runner::install as install_runner;
+    use crate::computer_run::RunSpec;
     use crate::permissions::PermissionRisk;
     use crate::permissions::{
         COMPUTER_ACTION_ATTRIBUTE, COMPUTER_ATTRIBUTE, COMPUTER_CWD_ATTRIBUTE, COMPUTER_OPTION,
@@ -2682,6 +2715,8 @@ mod tests {
 
     const NO_SERVER: &str = "no server runs";
     const BOX: &str = "box";
+    const MOUSEPAD: &str = "mousepad";
+    const XTERM: &str = "xterm";
     const CARGO_BUILD: &str = "cargo build";
     const PIPED_BUILD: &str = "cargo build 2>&1 | tail";
     const CARGO_OK: &str = "cargo: ok";
@@ -2703,6 +2738,8 @@ mod tests {
     const IMAGE_ID: &str = "desktop-ubuntu";
     const PLACE: &str =
         "In computer `box` (desktop-ubuntu · isolated VM · network: public · no host folders)";
+    const LINKED_NODE: &str = "laptop-node";
+    const PLACE_ON_LINKED_NODE: &str = "In computer `box` on linked machine `laptop-node` (desktop-ubuntu · isolated VM · network: public · no host folders)";
     const TERMINAL: u64 = 3;
     const OTHER_SESSION: &str = "another-session";
     const LISTING: &str = "ls -la";
@@ -2988,6 +3025,19 @@ mod tests {
         let scopes = smol::block_on(call.permission_scopes(&ctx)).unwrap();
 
         assert_eq!(scopes.scopes, [expected]);
+    }
+
+    #[test_case(None, "run box drive the desktop toward save the note" ; "in_any_app")]
+    #[test_case(Some(&[MOUSEPAD, XTERM]), "run box drive the desktop toward save the note · only in mousepad, xterm" ; "scoped_to_apps")]
+    fn a_run_header_names_the_apps_it_acts_in(apps: Option<&[&str]>, expected: &str) {
+        let spec = RunSpec {
+            name: BOX.to_owned(),
+            goal: Some(RUN_GOAL.to_owned()),
+            apps: apps.map(|apps| apps.iter().map(|app| (*app).to_owned()).collect()),
+            ..RunSpec::default()
+        };
+
+        assert_eq!(header(&Request::Run { spec, once: false }), expected);
     }
 
     #[test_case(json!({"action": "list"}) ; "list")]
@@ -3420,6 +3470,23 @@ mod tests {
             ComputerAction::Exec.as_str()
         );
         assert_eq!(resource.attributes[COMPUTER_CWD_ATTRIBUTE], GUEST_WORKDIR);
+    }
+
+    #[test]
+    fn a_command_on_a_linked_machine_names_it_and_asks_under_its_id_too() {
+        let mut input = exec_of(LISTING);
+        input[NODE_FIELD] = json!(LINKED_NODE);
+
+        let intent = asked_in(COMPUTER_ID, input);
+
+        let [resource] = intent.resources.as_slice() else {
+            panic!("one command, one resource: {:?}", intent.resources);
+        };
+        assert_eq!(intent.place.as_deref(), Some(PLACE_ON_LINKED_NODE));
+        assert_eq!(
+            resource.attributes[COMPUTER_ATTRIBUTE],
+            format!("{LINKED_NODE}/{COMPUTER_ID}")
+        );
     }
 
     #[test]

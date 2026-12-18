@@ -123,6 +123,8 @@ use caudra_integrations::connection::Http;
 use caudra_integrations::transport::Transport;
 use caudra_link::control::ProcessKind;
 use caudra_storage::private_file::PrivateFileError;
+#[cfg(target_os = "linux")]
+use caudra_storage::sessions::process_started;
 use caudra_storage::{StateDir, StorageError};
 pub use client::Client as ServeClient;
 use http::StatusCode;
@@ -344,6 +346,8 @@ const LISTEN_BACKLOG: i32 = 1024;
 /// How the sign-in line names a browser that came over the control socket.
 #[cfg(unix)]
 const CONTROL_PEER: &str = "this machine's control socket";
+#[cfg(target_os = "linux")]
+const PEER_NOT_TIMED: &str = "could not read when the process on the control socket started";
 pub(crate) const SERVE_LIMITS: Limits = Limits {
     lifetime: CONNECTION_LIFETIME,
     connections: MAX_CONNECTIONS,
@@ -1555,11 +1559,9 @@ fn exclusive_address_use(socket: &Socket) -> io::Result<()> {
 #[derive(Clone)]
 pub(crate) enum Peer {
     Network(SocketAddr),
-    /// A process of this user on the state's socket, by its process ID when the kernel named one.
+    /// A process of this user on the state's socket.
     #[cfg(unix)]
-    ControlSocket {
-        pid: Option<u32>,
-    },
+    ControlSocket(ControlPeer),
 }
 
 /// An IPv4 peer of the IPv6 wildcard shows as IPv4, not in its mapped form.
@@ -1569,16 +1571,51 @@ impl From<SocketAddr> for Peer {
     }
 }
 
-/// A connection to the state's socket, from the process the kernel named at its other end.
+/// A connection to the state's socket, from the process the kernel named at its other end when it
+/// connected.
 #[cfg(unix)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct ControlPeer {
-    pid: Option<u32>,
+    #[cfg(target_os = "linux")]
+    pub(crate) process: Option<PeerProcess>,
+}
+
+/// A process by its ID and the time it started, which no later process reusing the ID shares. A
+/// Unix socket keeps the credentials of the process that connected for its whole life, even after
+/// that process exits and a child that inherited the socket writes to it.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+pub(crate) struct PeerProcess {
+    pub(crate) pid: u32,
+    pub(crate) started: u64,
+}
+
+#[cfg(unix)]
+impl ControlPeer {
+    #[cfg(target_os = "linux")]
+    fn of(pid: Option<i32>) -> Self {
+        let process = pid
+            .and_then(|pid| u32::try_from(pid).ok())
+            .filter(|&pid| pid != 0)
+            .and_then(|pid| {
+                let started = process_started(pid)
+                    .inspect_err(|error| tracing::debug!(pid, %error, "{PEER_NOT_TIMED}"))
+                    .ok()?;
+                Some(PeerProcess { pid, started })
+            });
+        Self { process }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn of(_pid: Option<i32>) -> Self {
+        Self::default()
+    }
 }
 
 #[cfg(unix)]
 impl From<ControlPeer> for Peer {
     fn from(peer: ControlPeer) -> Self {
-        Self::ControlSocket { pid: peer.pid }
+        Self::ControlSocket(peer)
     }
 }
 
@@ -1649,11 +1686,7 @@ impl Listener for OwnUser {
             let (stream, _) = Listener::accept(&mut self.0).await;
             match stream.peer_cred() {
                 Ok(peer) if peer.uid() == geteuid().as_raw() => {
-                    let pid = peer
-                        .pid()
-                        .and_then(|pid| u32::try_from(pid).ok())
-                        .filter(|&pid| pid != 0);
-                    return (stream, ControlPeer { pid });
+                    return (stream, ControlPeer::of(peer.pid()));
                 }
                 Ok(peer) => tracing::warn!(uid = peer.uid(), "refused another user's connection"),
                 Err(error) => tracing::debug!(%error, "dropped a connection with no peer"),
@@ -1662,7 +1695,7 @@ impl Listener for OwnUser {
     }
 
     fn local_addr(&self) -> io::Result<Self::Addr> {
-        Ok(ControlPeer { pid: None })
+        Ok(ControlPeer::default())
     }
 }
 

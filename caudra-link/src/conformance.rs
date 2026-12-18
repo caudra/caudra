@@ -109,6 +109,7 @@ const PROJECT_ID_BYTES: usize = 64;
 const MANY_PROJECTS: usize = 1_000;
 const PROCESS_ID: u32 = 3141;
 const PID_FIELD: &str = "pid";
+const COMPUTERS_FIELD: &str = "computers";
 const POLICY_FIELD: &str = "policy";
 const LINK_DISABLED_REASON: &str = "linking turned off in the TUI";
 const LINK_DISABLED_WIRE: &str = "\"link_disabled\"";
@@ -1183,7 +1184,7 @@ fn a_peer_from_before_computers_reads_changed_without_them() {
 #[test]
 fn changed_from_a_peer_before_computers_counts_none() {
     let mut wire: Value = serde_json::from_slice(&changed(1, &[]).encode().unwrap()).unwrap();
-    wire.as_object_mut().unwrap().remove("computers");
+    wire.as_object_mut().unwrap().remove(COMPUTERS_FIELD);
 
     let Message::Changed { computers, .. } =
         Message::decode(&serde_json::to_vec(&wire).unwrap()).unwrap()

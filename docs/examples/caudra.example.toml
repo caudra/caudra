@@ -1698,14 +1698,14 @@ version = 14
 # Type: u32, at least 1.
 # disk_gib = 16
 
-# Computers that may run at once on this machine. Caudra refuses to start one
-# more until another stops.
+# Computers that may run at once on this machine. Caudra refuses to create or
+# start one more until another stops.
 # Type: u32, at least 1.
 # max_running = 4
 
-# Minutes a running computer may sit idle before `caudra serve` stops it: no
-# terminal open in it, no desktop viewer, and no command, run or agent call.
-# `0` never stops one.
+# Minutes a running computer may sit idle before `caudra serve` or
+# `caudra node` stops it: no terminal open in it, no desktop viewer, and no
+# command, run or agent call. `0` never stops one.
 # Type: u32.
 # idle_stop_minutes = 60
 

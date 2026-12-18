@@ -11,7 +11,7 @@ use serde_json::Value;
 use workcell_shell::RenderedStream;
 
 /// Raised whenever a request or a reply changes shape.
-pub const PROTOCOL_VERSION: u32 = 12;
+pub const PROTOCOL_VERSION: u32 = 13;
 /// Where a terminal posts an [`AgentCall`], with the server's secret, below the prefix of the
 /// server's own node.
 pub const AGENT_PATH: &str = "/computers/agent";
@@ -44,6 +44,8 @@ pub const FOCUSED_STATE: &str = "focused";
 pub const EDITABLE_STATE: &str = "editable";
 pub const MULTI_LINE_STATE: &str = "multi_line";
 pub const TERMINAL_ROLE: &str = "terminal";
+/// Why the desktop sent none of a run's input: the active window belongs to none of its apps.
+pub const OUTSIDE_RUN_APPS: &str = "the active window belongs to none of the run's apps";
 /// The field of a `get` answer that says the user holds the desktop now.
 pub const USER_HOLDS_FIELD: &str = "user_holds";
 
@@ -74,7 +76,18 @@ pub struct AgentCall {
     /// server the call reaches when `None`. The hub clears it once it forwards the call there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node: Option<String>,
+    /// The apps the run that sends this input is scoped to, which the desktop checks the active
+    /// window against while it holds the input, and sends nothing outside of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apps: Option<Vec<String>>,
     pub request: AgentRequest,
+}
+
+/// Whether the active window of app `app` is one a run scoped to `apps` may send input to.
+pub fn in_apps(apps: Option<&[String]>, app: Option<&str>) -> bool {
+    apps.is_none_or(|apps| {
+        app.is_some_and(|app| apps.iter().any(|allowed| allowed.eq_ignore_ascii_case(app)))
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

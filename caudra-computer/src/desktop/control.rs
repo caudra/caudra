@@ -352,16 +352,17 @@ impl Controls {
         self.holds.subscribe()
     }
 
-    /// Tells the watchers of [`Self::holds`] the pending holds, once they changed.
+    /// Tells the watchers of [`Self::holds`] the pending holds, once they changed. The snapshot
+    /// is read under the channel's lock, so a later change never loses to an earlier snapshot.
     fn holds_changed(&self) {
-        let pending: HashMap<ComputerId, Hold> = lock(&self.desks)
-            .iter()
-            .filter_map(|(computer, desk)| {
-                let hold = desk.control.borrow().hold.clone()?;
-                Some((*computer, hold))
-            })
-            .collect();
         self.holds.send_if_modified(|told| {
+            let pending: HashMap<ComputerId, Hold> = lock(&self.desks)
+                .iter()
+                .filter_map(|(computer, desk)| {
+                    let hold = desk.control.borrow().hold.clone()?;
+                    Some((*computer, hold))
+                })
+                .collect();
             let changed = *told != pending;
             *told = pending;
             changed

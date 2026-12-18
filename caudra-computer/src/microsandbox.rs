@@ -35,6 +35,7 @@ use crate::runtime::kernel::{self, KernelError, KernelOffer, KernelStatus};
 pub const BACKEND_KIND: &str = "microsandbox";
 /// Never created: naming it keeps `~/.microsandbox/config.json` and `MSB_CONFIG_PATH` out.
 const CONFIG_FILE: &str = "config.json";
+const CAPACITY_LOCK_FILE: &str = "caudra-capacity.lock";
 const MIB_PER_GIB: u32 = 1024;
 /// Where the SDK publishes a port unless told otherwise.
 const PUBLISHED_HOST: &str = "127.0.0.1";
@@ -52,6 +53,8 @@ const PATH_SUBSTITUTION: &str = " permits path substitution";
 const ANCESTOR: &str = "ancestor ";
 const GROUP_OR_WORLD_WRITE: u32 = 0o022;
 const PERMISSION_BITS: u32 = 0o7777;
+/// The sticky bit with world write: a directory every account shares, as `/tmp` is.
+const SHARED_DIRECTORY: u32 = 0o1002;
 
 #[derive(Debug, Error)]
 pub enum OpenError {
@@ -75,11 +78,23 @@ pub enum OpenError {
 /// could swap what lies below it.
 #[derive(Debug, Error, PartialEq, Eq)]
 #[error(
-    "computers refuse to keep files below {path}, whose mode {mode:04o} lets other accounts write in it. Remove group and world write, for example with `chmod g-w,o-w {path}`"
+    "computers refuse to keep files below {path}, whose mode {mode:04o} lets other accounts write in it. {}",
+    fix(.path, *.mode)
 )]
 pub struct ExposedDirectory {
     pub path: String,
     pub mode: u32,
+}
+
+/// How to protect the computers' files below `path`: a shared directory such as `/tmp`, sticky
+/// and open to everyone by design, stays so, and Caudra's data directory moves out of it.
+fn fix(path: &str, mode: u32) -> String {
+    match mode & SHARED_DIRECTORY == SHARED_DIRECTORY {
+        true => format!(
+            "{path} is meant for every account to share, so point XDG_DATA_HOME at a directory only you can write"
+        ),
+        false => format!("Remove group and world write, for example with `chmod g-w,o-w {path}`"),
+    }
 }
 
 impl ExposedDirectory {
@@ -99,6 +114,7 @@ impl ExposedDirectory {
 pub struct MicrosandboxBackend {
     context: LocalContext,
     sandboxes: Sandboxes,
+    capacity_lock: PathBuf,
 }
 
 impl MicrosandboxBackend {
@@ -114,6 +130,7 @@ impl MicrosandboxBackend {
         if let KernelStatus::Missing(offer) = kernel::status(&home)? {
             return Err(OpenError::KernelMissing(offer));
         }
+        let capacity_lock = home.join(CAPACITY_LOCK_FILE);
         let context = LocalContext::builder()
             .home(&home)
             .config_path(home.join(CONFIG_FILE))
@@ -125,7 +142,11 @@ impl MicrosandboxBackend {
                 },
             )?;
         let sandboxes = context.sandboxes();
-        Ok(Self { context, sandboxes })
+        Ok(Self {
+            context,
+            sandboxes,
+            capacity_lock,
+        })
     }
 
     async fn sandbox(&self, name: &str) -> Result<Sandbox, BackendError> {
@@ -147,6 +168,10 @@ impl MicrosandboxBackend {
 impl ComputerBackend for MicrosandboxBackend {
     fn kind(&self) -> &'static str {
         BACKEND_KIND
+    }
+
+    fn capacity_lock(&self) -> Option<&Path> {
+        Some(&self.capacity_lock)
     }
 
     async fn create(&self, spec: &CreateSpec) -> Result<ComputerInfo, BackendError> {
@@ -654,6 +679,8 @@ mod tests {
     const SHARED_MODE: u32 = 0o777;
     const PRIVATE_MODE: u32 = 0o755;
     const FIX: &str = "chmod g-w,o-w";
+    const STICKY_SHARED_MODE: u32 = 0o1777;
+    const MOVE: &str = "point XDG_DATA_HOME at";
 
     #[test_case("ubuntu:24.04", "docker.io/library/ubuntu:24.04"; "docker_hub_short_name")]
     #[test_case("ghcr.io/caudra/computer-dev-ubuntu:latest", "ghcr.io/caudra/computer-dev-ubuntu:latest"; "registry_reference")]
@@ -661,14 +688,15 @@ mod tests {
         assert_eq!(stored_reference(reference), expected);
     }
 
-    #[test_case("catalog ancestor {} permits path substitution; use a storage root protected from other accounts", SHARED_MODE, true ; "the_catalog")]
-    #[test_case("secret store ancestor `{}` permits path substitution; use a storage root protected from other accounts", SHARED_MODE, true ; "the_secret_store")]
-    #[test_case("catalog ancestor {} permits path substitution", PRIVATE_MODE, false ; "a_directory_refused_for_its_owner")]
-    #[test_case("catalog directory {} changed", SHARED_MODE, false ; "another_refusal")]
+    #[test_case("catalog ancestor {} permits path substitution; use a storage root protected from other accounts", SHARED_MODE, Some(FIX) ; "the_catalog")]
+    #[test_case("secret store ancestor `{}` permits path substitution; use a storage root protected from other accounts", SHARED_MODE, Some(FIX) ; "the_secret_store")]
+    #[test_case("catalog ancestor {} permits path substitution", STICKY_SHARED_MODE, Some(MOVE) ; "a_directory_shared_like_tmp")]
+    #[test_case("catalog ancestor {} permits path substitution", PRIVATE_MODE, None ; "a_directory_refused_for_its_owner")]
+    #[test_case("catalog directory {} changed", SHARED_MODE, None ; "another_refusal")]
     fn a_refused_ancestor_is_named_with_its_mode_and_the_fix(
         template: &str,
         mode: u32,
-        named: bool,
+        fix: Option<&str>,
     ) {
         let home = TempDir::new().unwrap();
         let shared = home.path().join("shared");
@@ -678,12 +706,12 @@ mod tests {
 
         let exposed = ExposedDirectory::named_in(&template.replace("{}", &path));
 
-        assert_eq!(exposed.is_some(), named, "{exposed:?}");
-        if let Some(exposed) = exposed {
+        assert_eq!(exposed.is_some(), fix.is_some(), "{exposed:?}");
+        if let (Some(exposed), Some(fix)) = (exposed, fix) {
             assert_eq!((exposed.path.as_str(), exposed.mode), (path.as_str(), mode));
             let message = exposed.to_string();
             assert!(message.contains(&format!("{mode:04o}")), "{message}");
-            assert!(message.contains(&format!("{FIX} {path}")), "{message}");
+            assert!(message.contains(fix), "{message}");
         }
     }
 }

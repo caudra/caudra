@@ -38,7 +38,7 @@ use super::drive::{
     TAKEN_OVER, TIME_LIMIT, UNCHANGED_LIMIT,
 };
 use super::grid::{self, GRID_IMAGE, MAX_LEVELS, Region};
-use super::{Driver, NO_ENGINE, Run, RunSpec};
+use super::{ANOTHER_COMPUTER, Driver, NO_ENGINE, Run, RunSpec};
 use crate::decisions::Decisions;
 use crate::engine_run::{ACT_CONFIDENCE, Clock, Compose, Composed, GIVEN, NOT_WAITING_FOR_TEXT};
 use crate::tools::native::computer::wire::{
@@ -95,6 +95,7 @@ const KEPT_PNG: &str = "iVBORw0KGgo=";
 const MOUSEPAD: &str = "mousepad";
 const MOUSEPAD_TITLE_CASE: &str = "Mousepad";
 const OTHER_APP: &str = "firefox";
+const LINKED_NODE: &str = "laptop-node";
 const DELAYED_FEEDBACK: &str = "delayed_feedback";
 
 #[derive(Debug, Deserialize)]
@@ -230,6 +231,8 @@ struct Desk {
     observed: usize,
     replies: VecDeque<Value>,
     inputs: Vec<AgentRequest>,
+    /// The apps each input was sent scoped to.
+    scopes: Vec<Option<Vec<String>>>,
     events: Vec<RunEvent>,
     /// The control generation the desktop answers.
     control: Option<u64>,
@@ -372,6 +375,7 @@ impl ComputerReach for Reach {
         assert_eq!(call.lease, Some(LEASE), "{:?}", call.request);
         if call.request.sends_input() {
             assert_eq!(call.control, desk.approved, "{:?}", call.request);
+            desk.scopes.push(call.apps);
             if let Some(stalled) = desk.stalled.take() {
                 desk.inputs.push(call.request);
                 let _ = stalled.send(());
@@ -802,6 +806,11 @@ fn a_scoped_run_acts_in_a_window_of_its_apps(names: &[&str]) {
 
     assert_eq!(result["status"], scenario.status, "{result}");
     assert_eq!(sent(&harness).len(), scenario.sent.len());
+    let scopes = &harness.desk().scopes;
+    assert!(
+        scopes.iter().all(|scope| *scope == apps(names)),
+        "{scopes:?}"
+    );
 }
 
 #[test]
@@ -814,18 +823,42 @@ fn a_step_outside_the_runs_apps_stops_for_guidance_before_any_input() {
     assert_eq!(held["reason"], OUTSIDE_APPS);
     assert!(harness.desk().inputs.is_empty());
     assert!(harness.requests.lock().unwrap().is_empty());
+}
 
+#[test]
+fn a_run_resumes_only_on_the_machine_it_started_on() {
+    let scenario = scenario(DELAYED_FEEDBACK);
+    let (mut harness, held) = replayed_with(&scenario, scoped(&scenario, &[OTHER_APP]));
+    harness.driver.node = Some(LINKED_NODE.to_owned());
+
+    let refused = smol::block_on(harness.driver.call(
+        RunSpec {
+            name: NAME.to_owned(),
+            resume: held["run"].as_str().map(str::to_owned),
+            ..RunSpec::default()
+        },
+        false,
+    ));
+
+    assert_eq!(refused, Err(ANOTHER_COMPUTER.to_owned()));
+}
+
+#[test]
+fn a_resume_naming_other_apps_never_widens_the_runs() {
+    let scenario = scenario(DELAYED_FEEDBACK);
+    let (harness, held) = replayed_with(&scenario, scoped(&scenario, &[OTHER_APP]));
     harness.desk().observed = 0;
     harness.answer(&scenario.answers);
+
     let resumed = harness.call(RunSpec {
         name: NAME.to_owned(),
         resume: held["run"].as_str().map(str::to_owned),
-        apps: apps(&[MOUSEPAD]),
+        apps: apps(&[MOUSEPAD, OTHER_APP]),
         ..RunSpec::default()
     });
 
-    assert_eq!(resumed["status"], scenario.status, "{resumed}");
-    assert_eq!(sent(&harness).len(), scenario.sent.len());
+    assert_eq!(resumed["reason"], OUTSIDE_APPS, "{resumed}");
+    assert!(harness.desk().inputs.is_empty());
 }
 
 #[test]

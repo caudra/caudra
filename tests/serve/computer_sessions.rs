@@ -131,6 +131,7 @@ fn claimed(browser: &Browser, secret: &str, session: &str, request: AgentRequest
         control: None,
         lease: None,
         node: None,
+        apps: None,
         request,
     };
     let request = Request::builder()

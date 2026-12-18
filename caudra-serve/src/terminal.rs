@@ -41,7 +41,9 @@ use axum::{Extension, Json};
 use caudra_computer::backend::{PtyJob, PtySpec as ComputerPtySpec};
 use caudra_config::LinkService;
 use caudra_files::fs::watch::Reach;
-use caudra_storage::id::{ComputerId, SessionId};
+#[cfg(target_os = "linux")]
+use caudra_storage::id::ComputerId;
+use caudra_storage::id::SessionId;
 use caudra_storage::paths::{NAMESPACE_ENV, active_app_dir_name};
 #[cfg(unix)]
 use caudra_terminal_holder::session::{SystemTable, signal_session};
@@ -987,8 +989,10 @@ pub(crate) struct Terminal {
 #[derive(Clone)]
 pub(crate) struct Inside {
     pub name: String,
+    #[cfg(target_os = "linux")]
     pub id: ComputerId,
     /// The session whose agent opened the terminal, `None` for one a person opened.
+    #[cfg(target_os = "linux")]
     pub opener: Option<String>,
 }
 

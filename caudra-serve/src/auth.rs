@@ -13,7 +13,8 @@ use caudra_connect::label::redact;
 use caudra_link::Acting;
 use caudra_storage::StateDir;
 use caudra_storage::id::SessionId;
-use caudra_storage::sessions::session_lease_pids;
+#[cfg(target_os = "linux")]
+use caudra_storage::sessions::{process_started, session_lease_pids};
 use hmac::{Hmac, KeyInit, Mac};
 use http::header::{AUTHORIZATION, HOST, ORIGIN, UPGRADE, WWW_AUTHENTICATE};
 use http::uri::Authority;
@@ -37,6 +38,8 @@ use crate::link::SESSION_HEADER;
 use crate::node::{Caller, HUB_OWN_READS};
 use crate::route::Route;
 use crate::routes::AppState;
+#[cfg(target_os = "linux")]
+use crate::{ControlPeer, PeerProcess};
 use crate::{Ingress, Peer, ServeError};
 
 pub(crate) const UNAUTHORIZED: &str = "Unauthorized: open the link `caudra serve` or `caudra serve pair` prints, or send the secret in serve.json as a bearer token\n";
@@ -79,8 +82,12 @@ pub(crate) const PLAYBACK_TICKET_LIFETIME: Duration = Duration::from_secs(10 * 6
 pub(crate) const FOREIGN_ORIGIN_REFUSED: &str = "refused a request from another origin";
 const UNKNOWN_HOST_REFUSED: &str = "refused a request for a host the server does not know";
 pub(crate) const NO_CREDENTIAL_REFUSED: &str = "refused a request without a credential";
+#[cfg(target_os = "linux")]
 const SESSION_NOT_HELD: &str = "the caller does not hold the session it claims";
+#[cfg(target_os = "linux")]
 const SESSION_NOT_READ: &str = "could not read who holds the session a caller claims";
+#[cfg(target_os = "linux")]
+const SESSION_PEER_GONE: &str = "the process that connected has exited, and another now has its ID";
 pub(crate) const CLI_ONLY_REFUSED: &str = "refused a browser a command-line route";
 pub(crate) const HUB_OWN_WORK_REFUSED: &str =
     "refused a request the hub made for no one beyond reading its lists";
@@ -1129,20 +1136,36 @@ pub(crate) fn claimed_session(headers: &HeaderMap) -> Option<SessionId> {
     headers.get(SESSION_HEADER)?.to_str().ok()?.parse().ok()
 }
 
-/// The session `headers` claim, once the process at the other end of this
-/// server's own socket holds its lease. The kernel names a lease's holders,
-/// so no other process of the user can pass for one.
+/// The session `headers` claim, once the process at the other end of this server's own socket holds
+/// its lease. Each request reads the lease's holders from the kernel afresh, then checks that the
+/// process with the connecting ID is still the one that connected, so a process that reused the ID
+/// of an exited one cannot pass for it.
+///
+/// This separates sessions from each other and from processes that only hold the server's secret.
+/// It is no boundary against a process of the same user that can rewrite the state directory or
+/// trace another process.
+#[cfg(target_os = "linux")]
 pub(crate) fn proven_session(
     state_dir: &StateDir,
     peer: Option<&Peer>,
     headers: &HeaderMap,
 ) -> Option<SessionId> {
-    let Some(Peer::ControlSocket { pid: Some(pid) }) = peer else {
+    let Some(Peer::ControlSocket(ControlPeer {
+        process: Some(PeerProcess { pid, started }),
+    })) = peer
+    else {
         return None;
     };
     let session = claimed_session(headers)?;
     match session_lease_pids(state_dir, session) {
-        Ok(holders) if holders.contains(pid) => Some(session),
+        Ok(holders) if holders.contains(pid) => {
+            if process_started(*pid).ok() == Some(*started) {
+                Some(session)
+            } else {
+                tracing::debug!(%session, pid, "{SESSION_PEER_GONE}");
+                None
+            }
+        }
         Ok(_) => {
             tracing::debug!(%session, pid, "{SESSION_NOT_HELD}");
             None
@@ -1152,6 +1175,16 @@ pub(crate) fn proven_session(
             None
         }
     }
+}
+
+/// No session is proven where the kernel does not name a lock's holders.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn proven_session(
+    _state_dir: &StateDir,
+    _peer: Option<&Peer>,
+    _headers: &HeaderMap,
+) -> Option<SessionId> {
+    None
 }
 
 /// The template of the route a request matched, never its path, which may carry a ticket or a
@@ -1228,6 +1261,7 @@ pub(crate) async fn require_cli(request: Request, next: Next) -> Response {
 }
 
 /// [`require_cli`], or a hub over its link acting for its own command line.
+#[cfg(any(test, target_os = "linux"))]
 pub(crate) async fn require_command_line(request: Request, next: Next) -> Response {
     if request
         .extensions()

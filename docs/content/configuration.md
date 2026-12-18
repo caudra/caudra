@@ -1175,8 +1175,8 @@ allowed_origins = ["https://box.tailnet.ts.net"]
 | `cpus` | u32 | `2` | 1 | Virtual CPUs a new computer gets when its request names none |
 | `memory_mib` | u32 | `4096` | 256 | Memory in MiB a new computer gets when its request names none |
 | `disk_gib` | u32 | `16` | 1 | Size in GiB of a new computer's writable disk when its request names none. Where the file system cannot share blocks between files, each computer's disk is a full copy |
-| `max_running` | u32 | `4` | 1 | Computers that may run at once on this machine. Caudra refuses to start one more until another stops |
-| `idle_stop_minutes` | u32 | `60` | - | Minutes a running computer may sit idle before `caudra serve` stops it: no terminal open in it, no desktop viewer, and no command, run or agent call. `0` never stops one |
+| `max_running` | u32 | `4` | 1 | Computers that may run at once on this machine. Caudra refuses to create or start one more until another stops |
+| `idle_stop_minutes` | u32 | `60` | - | Minutes a running computer may sit idle before `caudra serve` or `caudra node` stops it: no terminal open in it, no desktop viewer, and no command, run or agent call. `0` never stops one |
 | `network` | string | `public` | - | What a new computer may reach when its request says nothing: `public` reaches the internet but not this machine or its private networks, `none` reaches nothing |
 | `images` | table | `[]` | - | Images the catalog offers beside Caudra's own, each a `[[computers.images]]` table with `id`, `ref` (an OCI image reference), and optional `title` and `description` |
 | `driver` | string | `auto` | - | Reserved for driving a computer's desktop. It has no effect yet |

@@ -65,9 +65,8 @@ pub use desktop::desktop_clipboard;
 pub use observe::desktop_element_call;
 pub(crate) use service::ComputerService;
 use service::RuntimeStatus;
-pub(crate) use unavailable::COMPUTERS_PATH;
+pub(crate) use unavailable::{COMPUTERS_PATH, DESKTOP_TICKET_PATH};
 use unavailable::{ErrorReply, REASON_UNAVAILABLE, UNAVAILABLE_MESSAGE};
-pub(crate) use viewer::DESKTOP_TICKET_PATH;
 #[cfg(test)]
 pub(crate) use viewer::{DESKTOP_CONNECT_PATH, DESKTOP_PROTOCOL};
 
@@ -301,6 +300,7 @@ fn registry_status(error: &RegistryError) -> (StatusCode, &'static str) {
         | RegistryError::Settings { .. }
         | RegistryError::Secret(_)
         | RegistryError::DesktopPort(_)
+        | RegistryError::CapacityLock { .. }
         | RegistryError::Task(_) => (StatusCode::INTERNAL_SERVER_ERROR, REASON_FAILED),
     }
 }
@@ -458,7 +458,7 @@ pub(crate) fn routes() -> Router<Arc<NodeState>> {
         .route(STOP_PATH, post(stop))
         .route(LOGS_PATH, get(logs))
         .route(TERMINALS_PATH, post(open_terminal))
-        .route(viewer::DESKTOP_TICKET_PATH, post(viewer::ticket))
+        .route(DESKTOP_TICKET_PATH, post(viewer::ticket))
         .route(viewer::DESKTOP_CONNECT_PATH, get(viewer::connect))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
 }

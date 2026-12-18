@@ -12,7 +12,8 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use caudra_agent::tools::native::computer::wire::{
     ActReply, ActResult, AgentRequest, DEFAULT_WAIT_SECS, ElementOp, ElementReply, FoundReply,
-    MAX_WAIT_SECS, MIN_WAIT_SECS, MarksReply, ObserveReply, PreviewReply, WaitForReply,
+    MAX_WAIT_SECS, MIN_WAIT_SECS, MarksReply, OUTSIDE_RUN_APPS, ObserveReply, PreviewReply,
+    WaitForReply, in_apps,
 };
 use caudra_browser::codrive::RunControl;
 use caudra_browser::marks;
@@ -117,6 +118,7 @@ pub async fn desktop_element_call(
         lease: None,
         session,
         permit: None,
+        apps: None,
     };
     answered(computers, desktops, None, request, caller)
         .await
@@ -136,6 +138,7 @@ async fn answered(
         lease,
         session,
         permit,
+        apps,
     } = caller;
     let Some(name) = request.computer().map(str::to_owned) else {
         return Err(not_an_element_call(&request));
@@ -195,6 +198,7 @@ async fn answered(
                 session,
                 ticket: control,
                 permit,
+                apps,
             };
             Ok(json!(act(&helper, sending, asked, max).await?))
         }
@@ -293,6 +297,29 @@ impl Helper<'_> {
             None => Err(A11yError::Helper(HELPER_NO_CODE.to_owned())),
         };
         Ok(tree?)
+    }
+}
+
+/// Why a run scoped to `apps` may send no input to computer `name` now: the active window, read
+/// afresh, belongs to none of them, or cannot be read. `None` once it may, or with no `apps`.
+pub(super) async fn outside_apps(
+    computers: Arc<Computers>,
+    name: &str,
+    target: &DesktopTarget,
+    expected: Option<ComputerId>,
+    apps: Option<&[String]>,
+) -> Option<String> {
+    apps?;
+    let helper = Helper {
+        computers,
+        name,
+        target,
+        expected,
+    };
+    match helper.tree().await {
+        Ok(tree) if in_apps(apps, tree.app.as_deref()) => None,
+        Ok(_) => Some(OUTSIDE_RUN_APPS.to_owned()),
+        Err(refusal) => Some(refusal.to_string()),
     }
 }
 
@@ -442,6 +469,9 @@ async fn act(
     {
         return Ok(stale(why.to_string()));
     }
+    if !in_apps(sending.apps, fresh.app.as_deref()) {
+        return Ok(stale(OUTSIDE_RUN_APPS.to_owned()));
+    }
     let Some((click, action)) = click else {
         if !a11y::focused(&guard, observation.window, &fresh) {
             return Ok(stale(NOT_FOCUSED.to_owned()));
@@ -475,12 +505,12 @@ async fn act(
     let Some(keys) = keys else {
         return Ok(sent(effect, clicked));
     };
-    let focused = helper
-        .tree()
-        .await
-        .is_ok_and(|now| a11y::focused(&guard, observation.window, &now));
-    if !focused {
+    let now = helper.tree().await.ok();
+    let Some(now) = now.filter(|now| a11y::focused(&guard, observation.window, now)) else {
         return Ok(unknown(FOCUS_MISSED.to_owned(), effect, clicked));
+    };
+    if !in_apps(sending.apps, now.app.as_deref()) {
+        return Ok(unknown(OUTSIDE_RUN_APPS.to_owned(), effect, clicked));
     }
     let typed = keys.len();
     match sending
@@ -495,8 +525,9 @@ async fn act(
     }
 }
 
-/// How one `act` sends its input: as agent `session`, under control generation `ticket`, and
-/// under the co-drive's `permit`, which each send uses up unless the desktop refused it unsent.
+/// How one `act` sends its input: as agent `session`, under control generation `ticket`, under
+/// the co-drive's `permit`, which each send uses up unless the desktop refused it unsent, and
+/// only into a window of the run's `apps`.
 #[derive(Clone, Copy)]
 struct Sending<'a> {
     desktops: &'a Desktops,
@@ -504,6 +535,7 @@ struct Sending<'a> {
     session: &'a str,
     ticket: Option<u64>,
     permit: Option<&'a Permit<'a>>,
+    apps: Option<&'a [String]>,
 }
 
 impl Sending<'_> {
@@ -528,7 +560,7 @@ impl Sending<'_> {
     }
 }
 
-fn stale(reason: String) -> ActReply {
+pub(super) fn stale(reason: String) -> ActReply {
     ActReply {
         result: ActResult::StaleBeforeInput,
         reason: Some(reason),

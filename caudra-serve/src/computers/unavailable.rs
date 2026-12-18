@@ -4,6 +4,8 @@
 use serde::Serialize;
 
 pub(crate) const COMPUTERS_PATH: &str = "/computers";
+/// The desktop ticket route of a computer, which a hub on any system mints for a linked node.
+pub(crate) const DESKTOP_TICKET_PATH: &str = "/computers/{name}/desktop/ticket";
 pub(crate) const UNAVAILABLE_MESSAGE: &str = "this server runs no computers";
 pub(crate) const REASON_UNAVAILABLE: &str = "unavailable";
 

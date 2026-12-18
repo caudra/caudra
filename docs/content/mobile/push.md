@@ -27,7 +27,7 @@ Session alerts cover the server and its [linked processes](/docs/serve/nodes/). 
 - `Waits for your answer`
 - `Plan ready for review`
 - `Waits for you in the browser`, from the [built-in browser](/docs/serve/browser/#co-drive-a-run)
-- `Waits for you on a computer`, from a [computer](/docs/computers/#agents) run or handoff
+- `Waits for you on a computer`, from a [computer](/docs/computers/#agents) run or handoff on the server's own machine
 - `Finished its turn`
 - `Stopped with an error`
 

@@ -179,6 +179,8 @@ pub(crate) mod tests {
     use test_case::test_case;
 
     use super::*;
+    #[cfg(unix)]
+    use crate::ControlPeer;
 
     const SINCE: u64 = 1_700_000_000_000;
     const LOOPBACK_V4: &str = "127.0.0.1:50000";
@@ -256,7 +258,7 @@ pub(crate) mod tests {
     #[test]
     fn control_socket_is_local_over_unix() {
         let route = classify(
-            &Peer::ControlSocket { pid: None },
+            &Peer::ControlSocket(ControlPeer::default()),
             Tailnet(false),
             Ingress::Direct,
             ConnectPath::Relayed,

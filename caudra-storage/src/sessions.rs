@@ -74,12 +74,14 @@ pub use database::{
 };
 #[cfg(debug_assertions)]
 pub use lease::hold_lease_catalog;
+#[cfg(target_os = "linux")]
+pub use lease::{process_started, session_lease_pids};
 pub use lease::{
     HeldSession, INSTANCES_LOCK_FILE, InstanceHold, InstanceLock, NodeLock, OpenSession, ServeLock,
     SessionLease, hold_instance, is_leased_here, leased_here, migration_lock_pids, node_lock_held,
     node_lock_pid, open_instances, own_sessions, private_sessions, private_sessions_within,
-    serve_lock_held, session_holder, session_holders, session_lease_pids, try_instance_lock,
-    try_node_lock, try_serve_lock,
+    serve_lock_held, session_holder, session_holders, try_instance_lock, try_node_lock,
+    try_serve_lock,
 };
 pub use prompts::{SessionName, SessionPreview};
 pub use types::PermissionMode;

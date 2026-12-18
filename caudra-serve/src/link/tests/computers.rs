@@ -128,6 +128,7 @@ fn call(request: AgentRequest) -> AgentCall {
         control: None,
         lease: None,
         node: None,
+        apps: None,
         request,
     }
 }

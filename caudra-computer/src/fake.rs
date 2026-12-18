@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::mem;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -64,6 +64,7 @@ pub struct FakeBackend {
     inner: Mutex<FakeState>,
     execs: AtomicUsize,
     kills: Arc<AtomicUsize>,
+    capacity_lock: Option<PathBuf>,
 }
 
 #[derive(Default)]
@@ -100,6 +101,15 @@ impl FakeComputer {
 impl FakeBackend {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A backend whose registries lock `path` around their capacity checks, as those of
+    /// separate processes do.
+    pub fn with_capacity_lock(path: PathBuf) -> Self {
+        Self {
+            capacity_lock: Some(path),
+            ..Self::default()
+        }
     }
 
     pub fn on_exec(&self, command: Command, output: CannedExec) {
@@ -209,6 +219,10 @@ impl FakeBackend {
 impl ComputerBackend for FakeBackend {
     fn kind(&self) -> &'static str {
         BACKEND_KIND
+    }
+
+    fn capacity_lock(&self) -> Option<&Path> {
+        self.capacity_lock.as_deref()
     }
 
     async fn create(&self, spec: &CreateSpec) -> Result<ComputerInfo, BackendError> {

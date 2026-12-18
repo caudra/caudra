@@ -17,6 +17,7 @@ use caudra_computer::desktop::control::Hold;
 use caudra_storage::id::ComputerId;
 use http::StatusCode;
 use serde::Serialize;
+use tokio::spawn;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
@@ -119,7 +120,7 @@ impl CoDrives {
     ) -> watch::Receiver<Vec<Waiting>> {
         let mut runs = self.waits();
         let (told, waits) = watch::channel(Vec::new());
-        tokio::spawn(async move {
+        spawn(async move {
             loop {
                 let mut waiting = runs.borrow_and_update().clone();
                 waiting.extend(
@@ -280,6 +281,13 @@ impl CoDrives {
     ) -> Result<(), String> {
         self.change(computer, |desk| change(&mut desk.codrive))
             .map_err(|refusal| refused(refusal).to_string())
+    }
+
+    /// Whether a run drives `computer`'s desktop, waiting on its agent's decisions or not.
+    pub(super) fn driven(&self, computer: ComputerId) -> bool {
+        self.desks()
+            .get(&computer)
+            .is_some_and(|desk| desk.holder.is_some())
     }
 
     /// What `computer`'s viewers show of its run, as it changes.

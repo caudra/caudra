@@ -31,9 +31,12 @@ pub(super) fn run(action: ComputerAction, node: Option<String>, cli: &Cli) -> Re
 #[cfg(target_os = "linux")]
 mod linux {
     use std::env;
-    use std::fs;
+    use std::fmt::Display;
+    use std::fs::{self, OpenOptions};
     use std::future::Future;
     use std::io::{self, BufRead, IsTerminal, Read, Write};
+    use std::iter;
+    use std::os::unix::fs::OpenOptionsExt;
     use std::path::{Path, PathBuf};
     use std::process::ExitCode;
     use std::sync::Arc;
@@ -60,6 +63,7 @@ mod linux {
     use caudra_storage::projects::local_project_id;
     use color_eyre::Result;
     use color_eyre::eyre::{Context, bail};
+    use libc::O_NONBLOCK;
     use rustix::termios::{self, OptionalActions, Termios};
     use serde::Serialize;
     use tokio::runtime::Runtime;
@@ -95,9 +99,14 @@ mod linux {
     const DESKTOP_READY: &str = "ready";
     const DESKTOP_FAILED: &str = "failed";
     const ONE_SIDE_IN_A_COMPUTER: &str = "one side of `caudra computer cp` is NAME:PATH in a computer, and the other a path on this machine";
-    /// How often a command or shell this process runs in a computer marks it used, which keeps a
-    /// server's idle stop off it.
-    const IN_USE_EVERY: Duration = Duration::from_secs(60);
+    /// The shortest time between marks of a computer used while this process runs work in it.
+    const MIN_IN_USE_EVERY: Duration = Duration::from_secs(5);
+    /// A server's idle stop waits at least this many marks before it stops a computer in use.
+    const MARKS_PER_IDLE_STOP: u32 = 3;
+    const SECONDS_PER_MINUTE: u64 = 60;
+    pub(super) const NOT_A_REGULAR_FILE: &str =
+        "is not a regular file, so `caudra computer cp` does not copy it";
+    pub(super) const TOO_LARGE_TO_COPY: &str = "the most a copy moves";
 
     #[derive(Serialize)]
     struct ListRow<'a> {
@@ -242,7 +251,7 @@ mod linux {
                         max_size: Some(MAX_FILE_BYTES as u64),
                     };
                     let slice = runtime.block_on(computers.read_file(&name, &path, read, None))?;
-                    write_download(&to, &path, &slice.bytes)?;
+                    write_download(&to, &path, Vec::from(slice.bytes))?;
                 }
             },
             ComputerAction::InstallKernel { yes } => runtime.block_on(install_kernel(yes))?,
@@ -269,11 +278,14 @@ mod linux {
         format!("Started {name}: {vm}, {desktop}.")
     }
 
-    /// `work` on computer `name`, which it marks used each [`IN_USE_EVERY`] until `work` ends.
+    /// `work` on computer `name`, which it marks used now and then [`MARKS_PER_IDLE_STOP`] times
+    /// within each `[computers] idle_stop_minutes`, until `work` ends. A server's idle stop
+    /// reads the marks, as this process runs its own registry.
     async fn in_use<T>(computers: &Computers, name: &str, work: impl Future<Output = T>) -> T {
+        let mut every = time::interval(in_use_every(computers.config().idle_stop_minutes));
         let marking = async {
             loop {
-                time::sleep(IN_USE_EVERY).await;
+                every.tick().await;
                 if let Err(error) = computers.touch(name).await {
                     tracing::debug!(computer = %name, %error, "could not mark the computer used");
                 }
@@ -284,6 +296,11 @@ mod linux {
             done = work => done,
             () = marking => unreachable!("marking a computer used never ends"),
         }
+    }
+
+    fn in_use_every(idle_stop_minutes: u32) -> Duration {
+        let idle_stop = Duration::from_secs(u64::from(idle_stop_minutes) * SECONDS_PER_MINUTE);
+        (idle_stop / MARKS_PER_IDLE_STOP).max(MIN_IN_USE_EVERY)
     }
 
     /// A copy into a computer or out of one.
@@ -312,18 +329,31 @@ mod linux {
         }
     }
 
-    /// The file at `from`, refused past [`MAX_FILE_BYTES`] before it is read.
+    /// The regular file at `from`, read through one handle and refused once it holds more than
+    /// [`MAX_FILE_BYTES`], however its size changes while it is read.
     pub(super) fn read_upload(from: &Path) -> Result<Vec<u8>> {
-        let size = fs::metadata(from)
-            .with_context(|| format!("read {}", from.display()))?
-            .len();
-        if size > MAX_FILE_BYTES as u64 {
-            bail!(
-                "{} is {size} bytes, more than the {MAX_FILE_BYTES} a copy moves",
-                from.display()
-            );
+        let reading = || format!("read {}", from.display());
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(O_NONBLOCK)
+            .open(from)
+            .with_context(reading)?;
+        if !file.metadata().with_context(reading)?.is_file() {
+            bail!("{} {NOT_A_REGULAR_FILE}", from.display());
         }
-        fs::read(from).with_context(|| format!("read {}", from.display()))
+        let mut contents = Vec::new();
+        file.take(MAX_FILE_BYTES as u64 + 1)
+            .read_to_end(&mut contents)
+            .with_context(reading)?;
+        within_copy(contents, &from.display())
+    }
+
+    /// `contents`, refused past [`MAX_FILE_BYTES`] as the file `named`.
+    pub(super) fn within_copy(contents: Vec<u8>, named: &dyn Display) -> Result<Vec<u8>> {
+        if contents.len() > MAX_FILE_BYTES {
+            bail!("{named} is larger than {MAX_FILE_BYTES} bytes, {TOO_LARGE_TO_COPY}");
+        }
+        Ok(contents)
     }
 
     /// Where a copy into a computer lands: in directory `path` when it ends in `/`, under the
@@ -337,7 +367,8 @@ mod linux {
 
     /// Writes a file copied out of a computer from `path` to `to`, or into directory `to` under
     /// the file's own name.
-    pub(super) fn write_download(to: &Path, path: &str, contents: &[u8]) -> Result<()> {
+    pub(super) fn write_download(to: &Path, path: &str, contents: Vec<u8>) -> Result<()> {
+        let contents = within_copy(contents, &path)?;
         let target = match Path::new(path).file_name() {
             Some(file) if to.is_dir() => to.join(file),
             _ => to.to_owned(),
@@ -459,7 +490,7 @@ mod linux {
             })
             .collect();
         let headings = LIST_HEADINGS.map(str::to_owned);
-        for row in std::iter::once(&headings).chain(rows) {
+        for row in iter::once(&headings).chain(rows) {
             let line: Vec<String> = row
                 .iter()
                 .zip(&widths)
@@ -604,6 +635,90 @@ mod linux {
             {
                 tracing::warn!(%error, "the terminal mode was not put back");
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::fs::{self, File};
+        use std::path::{Path, PathBuf};
+        use std::process::Command;
+        use std::time::Duration;
+
+        use caudra_agent::tools::native::computer::wire::MAX_FILE_BYTES;
+        use tempfile::TempDir;
+        use test_case::test_case;
+
+        use super::{
+            MIN_IN_USE_EVERY, NOT_A_REGULAR_FILE, TOO_LARGE_TO_COPY, in_use_every, read_upload,
+            write_download,
+        };
+
+        const DEV_ZERO: &str = "/dev/zero";
+        const MKFIFO: &str = "mkfifo";
+        const FIFO: &str = "fifo";
+        const FILE: &str = "notes.txt";
+        const GUEST_PATH: &str = "/home/ubuntu/notes.txt";
+
+        /// What a copy finds instead of a regular file.
+        enum Found {
+            Fifo,
+            Directory,
+            Device(&'static str),
+        }
+
+        fn made(found: Found, dir: &Path) -> PathBuf {
+            match found {
+                Found::Fifo => {
+                    let fifo = dir.join(FIFO);
+                    assert!(Command::new(MKFIFO).arg(&fifo).status().unwrap().success());
+                    fifo
+                }
+                Found::Directory => dir.to_owned(),
+                Found::Device(path) => PathBuf::from(path),
+            }
+        }
+
+        #[test_case(Found::Fifo ; "a_fifo")]
+        #[test_case(Found::Device(DEV_ZERO) ; "an_endless_device")]
+        #[test_case(Found::Directory ; "a_directory")]
+        fn a_copy_refuses_what_is_not_a_regular_file(found: Found) {
+            let dir = TempDir::new().unwrap();
+            let from = made(found, dir.path());
+
+            let refused = read_upload(&from).unwrap_err().to_string();
+
+            assert!(refused.ends_with(NOT_A_REGULAR_FILE), "{refused}");
+        }
+
+        #[test_case(MAX_FILE_BYTES, true ; "at_the_bound")]
+        #[test_case(MAX_FILE_BYTES + 1, false ; "past_the_bound")]
+        fn a_copy_moves_a_file_only_up_to_the_bound(size: usize, copied: bool) {
+            let dir = TempDir::new().unwrap();
+            let from = dir.path().join(FILE);
+            File::create(&from).unwrap().set_len(size as u64).unwrap();
+
+            let read = read_upload(&from);
+            let written = write_download(dir.path(), GUEST_PATH, vec![0; size]);
+
+            assert_eq!(read.is_ok(), copied);
+            assert_eq!(written.is_ok(), copied);
+            for refusal in [read.err(), written.err()].into_iter().flatten() {
+                assert!(refusal.to_string().contains(TOO_LARGE_TO_COPY), "{refusal}");
+            }
+            if copied {
+                assert_eq!(
+                    fs::metadata(dir.path().join(FILE)).unwrap().len(),
+                    size as u64
+                );
+            }
+        }
+
+        #[test_case(0, MIN_IN_USE_EVERY ; "idle_stop_off")]
+        #[test_case(1, Duration::from_secs(20) ; "one_minute")]
+        #[test_case(60, Duration::from_secs(20 * 60) ; "an_hour")]
+        fn work_marks_a_computer_used_three_times_per_idle_stop(minutes: u32, every: Duration) {
+            assert_eq!(in_use_every(minutes), every);
         }
     }
 }

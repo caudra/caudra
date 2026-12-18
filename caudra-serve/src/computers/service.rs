@@ -41,9 +41,9 @@ use tokio::task::JoinError;
 use tokio::time::{self, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 
+use super::ComputerRefusal;
 use super::codrive::CoDrives;
 use super::streams::Streams;
-use super::{ComputerRefusal, stopped};
 use crate::link::spawn_blocking;
 use crate::node::{NodeChanges, SessionNames};
 use crate::terminal::Terminals;
@@ -436,9 +436,11 @@ impl ComputerService {
         }
     }
 
-    /// Stops the running computers that no viewer watches, that `busy` does not hold, and that
-    /// nothing used for `[computers] idle_stop_minutes` before `now_ms`, and names them. Stops
-    /// none with 0 minutes, or before something opened the computers.
+    /// Stops the running computers that no viewer watches, that no run drives, that `busy`
+    /// does not hold, and that nothing used for `[computers] idle_stop_minutes` before `now_ms`,
+    /// and names them. Stops none with 0 minutes. Opens the computers when some are recorded,
+    /// so those left running when the server last stopped stop too, but never installs the
+    /// kernel.
     async fn stop_idle_at(
         self: &Arc<Self>,
         now_ms: u64,
@@ -448,7 +450,7 @@ impl ComputerService {
         if minutes == 0 {
             return Vec::new();
         }
-        let Some(computers) = self.opened.lock().await.clone() else {
+        let Some(computers) = self.recorded().await else {
             return Vec::new();
         };
         let listed = match computers.list().await {
@@ -458,29 +460,76 @@ impl ComputerService {
                 return Vec::new();
             }
         };
-        let idle_ms = u64::from(minutes) * MILLIS_PER_MINUTE;
+        let unused_since_ms = now_ms.saturating_sub(u64::from(minutes) * MILLIS_PER_MINUTE);
         let mut idle_stopped = Vec::new();
         for computer in listed {
             let id = computer.record.id;
             if !computer.state.is_some_and(ComputerState::is_up)
-                || now_ms.saturating_sub(computer.record.used_ms) < idle_ms
-                || busy(id)
-                || self.streams.viewed(id)
+                || computer.record.used_ms > unused_since_ms
             {
                 continue;
             }
             let name = computer.record.name;
-            match stopped(self, name.clone(), Some(id)).await {
-                Ok(_) => {
+            let in_use = || busy(id) || self.streams.viewed(id) || self.codrives.driven(id);
+            match computers
+                .stop_if_idle(&name, id, unused_since_ms, in_use)
+                .await
+            {
+                Ok(true) => {
                     tracing::info!(computer = %name, idle_minutes = minutes, "stopped an idle computer");
+                    self.desktops.close(id);
+                    self.codrives.forget(id);
                     idle_stopped.push(name);
                 }
+                Ok(false) => {}
                 Err(error) => {
                     tracing::warn!(computer = %name, %error, "an idle computer did not stop");
                 }
             }
         }
+        if !idle_stopped.is_empty() {
+            Arc::clone(self).relist();
+        }
         idle_stopped
+    }
+
+    /// The registry, opened when it is not yet and some computer is recorded. `None` while the
+    /// kernel is missing, which only an explicit install changes.
+    async fn recorded(&self) -> Option<Arc<Computers>> {
+        if let Some(computers) = self.opened.lock().await.clone() {
+            return Some(computers);
+        }
+        let state_dir = self.state_dir.clone();
+        let recorded = async {
+            let records = spawn_blocking(move || ComputerStore::open(&state_dir)?.list()).await??;
+            Ok::<_, ComputerRefusal>(!records.is_empty())
+        };
+        match recorded.await {
+            Ok(true) => {}
+            Ok(false) => return None,
+            Err(error) => {
+                tracing::debug!(%error, "could not read the recorded computers");
+                return None;
+            }
+        }
+        match self.computers().await {
+            Ok(computers) => Some(computers),
+            Err(ComputerRefusal::RuntimeMissing) => None,
+            Err(error) => {
+                tracing::debug!(%error, "could not open the computers to stop idle ones");
+                None
+            }
+        }
+    }
+
+    /// Lists the computers in a task of its own, which tells the change a stop made.
+    fn relist(self: Arc<Self>) {
+        tokio::spawn(async move {
+            if let Err(error) = self.list().await {
+                tracing::debug!(%error, "could not list the computers after a change");
+                self.changes.computers();
+            }
+        });
     }
 
     pub(crate) async fn runtime(&self) -> Result<RuntimeStatus, ComputerRefusal> {
@@ -668,6 +717,15 @@ mod tests {
         }
     }
 
+    fn request() -> CreateRequest {
+        CreateRequest {
+            name: NAME.to_owned(),
+            image: IMAGE.to_owned(),
+            created_by: USER_CREATOR.to_owned(),
+            ..CreateRequest::default()
+        }
+    }
+
     fn run<F: Future>(future: F) -> F::Output {
         Builder::new_current_thread()
             .enable_all()
@@ -785,15 +843,7 @@ mod tests {
 
         let (idle_stopped, after) = run(async {
             let created = service
-                .mutate(|computers| async move {
-                    let request = CreateRequest {
-                        name: NAME.to_owned(),
-                        image: IMAGE.to_owned(),
-                        created_by: USER_CREATOR.to_owned(),
-                        ..CreateRequest::default()
-                    };
-                    Ok(computers.create(request).await?)
-                })
+                .mutate(|computers| async move { Ok(computers.create(request()).await?) })
                 .await
                 .unwrap();
             let now = created.record.used_ms + u64::from(minutes_unused) * MILLIS_PER_MINUTE;
@@ -810,5 +860,47 @@ mod tests {
                 .collect::<Vec<_>>()
         );
         assert_eq!(after.is_some_and(ComputerState::is_up), !stops);
+    }
+
+    #[test]
+    fn a_computer_left_running_stops_once_idle_after_a_restart() {
+        let state = TempDir::new().unwrap();
+        let config = ComputersConfig {
+            idle_stop_minutes: IDLE_MINUTES,
+            ..ComputersConfig::default()
+        };
+        let service = |backend: Option<Arc<FakeBackend>>| {
+            let mut service = ComputerService::new(
+                StateDir::from_path(state.path().to_owned()),
+                config.clone(),
+                NodeChanges::default(),
+                CancellationToken::new(),
+            );
+            if let Some(backend) = backend {
+                service.fake = Some(Arc::new(FakeKernel {
+                    backend,
+                    desktops: Arc::default(),
+                    installed: AtomicBool::new(true),
+                    fails: false,
+                }));
+            }
+            Arc::new(service)
+        };
+        let before = service(None);
+
+        let (idle_stopped, after) = run(async {
+            let created = before
+                .mutate(|computers| async move { Ok(computers.create(request()).await?) })
+                .await
+                .unwrap();
+            let restarted = service(before.fake_backend().cloned());
+            let now = created.record.used_ms + u64::from(IDLE_MINUTES) * MILLIS_PER_MINUTE;
+            let idle_stopped = restarted.stop_idle_at(now, |_| false).await;
+            let after = restarted.computers().await.unwrap().get(NAME).await;
+            (idle_stopped, after.unwrap().state)
+        });
+
+        assert_eq!(idle_stopped, [NAME]);
+        assert_eq!(after.map(ComputerState::is_up), Some(false));
     }
 }

@@ -586,6 +586,7 @@ async fn agent_call(reach: &Arc<dyn ComputerReach>, request: AgentRequest) -> Re
         control: None,
         lease: None,
         node: None,
+        apps: None,
         request,
     };
     Result::<Value, String>::from(reach.call(call).await).map_err(|error| eyre!(error))

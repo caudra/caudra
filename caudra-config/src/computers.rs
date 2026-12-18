@@ -75,12 +75,12 @@ pub struct ComputersConfig {
     #[config(
         default = DEFAULT_MAX_RUNNING,
         min = 1,
-        desc = "Computers that may run at once on this machine. Caudra refuses to start one more until another stops"
+        desc = "Computers that may run at once on this machine. Caudra refuses to create or start one more until another stops"
     )]
     pub max_running: u32,
     #[config(
         default = DEFAULT_IDLE_STOP_MINUTES,
-        desc = "Minutes a running computer may sit idle before `caudra serve` stops it: no terminal open in it, no desktop viewer, and no command, run or agent call. `0` never stops one"
+        desc = "Minutes a running computer may sit idle before `caudra serve` or `caudra node` stops it: no terminal open in it, no desktop viewer, and no command, run or agent call. `0` never stops one"
     )]
     pub idle_stop_minutes: u32,
     #[config(
