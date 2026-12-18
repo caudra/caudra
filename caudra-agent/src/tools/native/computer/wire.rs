@@ -2,6 +2,7 @@
 //! agent speaks it without linking the computers' runtime.
 
 use std::collections::BTreeMap;
+use std::ops::Not;
 
 use caudra_browser::codrive::{RunControl, RunEvent};
 use caudra_config::computers::ComputerNetwork;
@@ -41,7 +42,10 @@ pub const RUN_PAUSED: &str =
 /// The states and role of an element an observation lists, as the image's helper names them.
 pub const FOCUSED_STATE: &str = "focused";
 pub const EDITABLE_STATE: &str = "editable";
+pub const MULTI_LINE_STATE: &str = "multi_line";
 pub const TERMINAL_ROLE: &str = "terminal";
+/// The field of a `get` answer that says the user holds the desktop now.
+pub const USER_HOLDS_FIELD: &str = "user_holds";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentCall {
@@ -57,6 +61,10 @@ pub struct AgentCall {
     /// refuses its input once the user took the desktop since.
     #[serde(default)]
     pub control: Option<u64>,
+    /// The call of a run that makes it, new for each call, which a desktop driven by a later
+    /// call of the run, or by none, refuses the input and drive events of.
+    #[serde(default)]
+    pub lease: Option<u64>,
     pub request: AgentRequest,
 }
 
@@ -263,7 +271,7 @@ pub enum AgentRequest {
         observation: String,
         element: String,
         op: ElementOp,
-        /// For `type`, the text typed once the element is clicked.
+        /// For `type`, the text typed once the element is clicked; for `key`, the combos pressed.
         #[serde(default)]
         text: Option<String>,
         /// Answers a screenshot of the screen once the input settled.
@@ -361,9 +369,29 @@ pub enum ElementOp {
     /// Types the call's text into the element without a click, once it is found to hold the
     /// keyboard focus. Only a run sends it.
     TypeFocused,
+    /// Presses the call's key combos without a click, once the element is found to hold the
+    /// keyboard focus. Only a run sends it.
+    Key,
 }
 
 impl AgentRequest {
+    /// Whether the request sends input to a desktop: a pointer, key or text event, an `act`, or
+    /// a clipboard write.
+    pub fn sends_input(&self) -> bool {
+        matches!(
+            self,
+            Self::Click { .. }
+                | Self::DoubleClick { .. }
+                | Self::Move { .. }
+                | Self::Drag { .. }
+                | Self::Scroll { .. }
+                | Self::Type { .. }
+                | Self::Key { .. }
+                | Self::Act { .. }
+                | Self::Clipboard { text: Some(_), .. }
+        )
+    }
+
     /// The computer the request acts on, `None` for one about all of them or a terminal, which
     /// the server knows the computer of.
     pub fn computer(&self) -> Option<&str> {
@@ -623,9 +651,16 @@ pub struct ElementReply {
     pub center: [u32; 2],
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub states: Vec<String>,
+    /// Whether it belongs to a panel or the desktop rather than the active window.
+    #[serde(default, skip_serializing_if = "Not::not")]
+    pub shell: bool,
     /// A terminal's text, its newest characters.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    /// For an element that takes text, the server's identity of it, the same across
+    /// observations while the element lives. Absent when the element could not be told apart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field: Option<String>,
 }
 
 /// An image in base64, a PNG or a JPEG as `mime` says.

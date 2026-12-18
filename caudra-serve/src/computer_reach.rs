@@ -266,6 +266,7 @@ mod tests {
             session: None,
             computer: None,
             control: None,
+            lease: None,
             request: AgentRequest::List,
         }))
     }

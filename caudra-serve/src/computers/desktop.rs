@@ -26,7 +26,7 @@ use serde_json::{Value, json};
 use tokio::pin;
 use tokio::time::{self, Instant};
 
-use super::agent::{Running, started_run};
+use super::agent::{Caller, Running, started_run};
 use super::observe;
 use super::{ComputerRefusal, ComputerService};
 
@@ -58,15 +58,21 @@ const DRAG: &str = "drag";
 const SCROLL: &str = "scroll";
 pub(super) const CLIPBOARD_NUL: &str = "clipboard text cannot hold a NUL character";
 
-/// Answers one of the desktop calls of agent `session`, whose input the user taking the desktop
-/// since `control` refuses.
+/// Answers one of the desktop calls of `caller`, whose input the user taking the desktop since
+/// its control generation refuses, and the co-drive's admission checks again once it holds the
+/// desktop's input.
 pub(super) async fn answer(
     service: &ComputerService,
     request: AgentRequest,
-    expected: Option<ComputerId>,
-    control: Option<u64>,
-    session: &str,
+    caller: Caller<'_>,
 ) -> Result<Value, ComputerRefusal> {
+    let Caller {
+        expected,
+        control,
+        session,
+        permit,
+        ..
+    } = caller;
     let name = match request.computer() {
         Some(name) => name.to_owned(),
         None => return Err(not_a_desktop_call(&request)),
@@ -94,6 +100,10 @@ pub(super) async fn answer(
             }))
         }
         AgentRequest::Clipboard { text, .. } => {
+            if let Some(permit) = permit {
+                permit.recheck()?;
+                permit.mark_sent();
+            }
             let claim = desktops
                 .controls()
                 .claim(target.computer, control)
@@ -116,7 +126,16 @@ pub(super) async fn answer(
             let (act, screenshot) = act(desktops, &target, session, &request)?;
             let sent = act.inputs.len();
             let max = screenshot.then_some(DEFAULT_MAX_DIMENSION);
-            let effect = desktops.send(&target, session, act, control, max).await?;
+            let serial = desktops.serialize(&target).await;
+            if let Some(permit) = permit {
+                permit.recheck()?;
+            }
+            let send = desktops.send_serialized(&serial, &target, session, act, control, max);
+            let effect = match permit {
+                Some(permit) => permit.sending(send).await,
+                None => send.await,
+            }
+            .map_err(|failure| failure.error)?;
             Ok(json!(input_reply(effect, sent)))
         }
     }

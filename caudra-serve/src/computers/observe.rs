@@ -35,7 +35,8 @@ use serde_json::{Value, json};
 use tokio::task::spawn_blocking;
 use tokio::time::{self, Instant};
 
-use super::codrive::CoDrives;
+use super::agent::Caller;
+use super::codrive::{CoDrives, Permit};
 use super::desktop::{bounded_run, input_reply, on_display, screenshot_reply};
 use super::{ComputerRefusal, ComputerService};
 
@@ -61,6 +62,7 @@ const HELPER_NO_CODE: &str = "it ended without an exit code";
 const NO_IMAGE_TO_MARK: &str = "the screenshot came without an image to draw on";
 pub(super) const TYPE_NEEDS_TEXT: &str = "act with op type needs text to type";
 pub(super) const TEXT_NEEDS_TYPE: &str = "act takes text only with op type";
+pub(super) const KEY_NEEDS_COMBOS: &str = "act with op key needs the combos to press";
 pub(super) const ELEMENT_DISABLED: &str =
     "the element is disabled, so it takes no input. Observe again once it is enabled.";
 pub(super) const NOT_EDITABLE: &str =
@@ -81,14 +83,13 @@ pub(super) const WAIT_TOOK_CONTROL: &str =
     "the user took control of the desktop, so the wait stopped";
 pub(super) const WAIT_CUT: &str = "the window's elements were still cut short when the wait ran out, so one match could not be told from several. Observe a narrower window or use a screenshot.";
 
-/// Answers `observe`, `act` and `wait_for` of agent `session`, whose input the user taking the
-/// desktop since `control` refuses.
+/// Answers `observe`, `act` and `wait_for` of `caller`, whose input the user taking the desktop
+/// since its control generation refuses, and the co-drive's admission checks again once it holds
+/// the desktop's input.
 pub(super) async fn answer(
     service: &ComputerService,
     request: AgentRequest,
-    expected: Option<ComputerId>,
-    control: Option<u64>,
-    session: &str,
+    caller: Caller<'_>,
 ) -> Result<Value, ComputerRefusal> {
     let computers = service.computers().await?;
     answered(
@@ -96,9 +97,7 @@ pub(super) async fn answer(
         service.desktops(),
         Some(service.codrives()),
         request,
-        expected,
-        control,
-        session,
+        caller,
     )
     .await
 }
@@ -112,7 +111,14 @@ pub async fn desktop_element_call(
     session: &str,
     request: AgentRequest,
 ) -> Result<Value, String> {
-    answered(computers, desktops, None, request, None, None, session)
+    let caller = Caller {
+        expected: None,
+        control: None,
+        lease: None,
+        session,
+        permit: None,
+    };
+    answered(computers, desktops, None, request, caller)
         .await
         .map_err(|error| error.to_string())
 }
@@ -122,10 +128,15 @@ async fn answered(
     desktops: &Desktops,
     codrives: Option<&CoDrives>,
     request: AgentRequest,
-    expected: Option<ComputerId>,
-    control: Option<u64>,
-    session: &str,
+    caller: Caller<'_>,
 ) -> Result<Value, ComputerRefusal> {
+    let Caller {
+        expected,
+        control,
+        lease,
+        session,
+        permit,
+    } = caller;
     let Some(name) = request.computer().map(str::to_owned) else {
         return Err(not_an_element_call(&request));
     };
@@ -160,7 +171,7 @@ async fn answered(
                 true => Some(marked(desktops, &observed).await),
                 false => None,
             };
-            let run = run.and_then(|reader| codrives?.control(target.computer, &reader));
+            let run = run.and_then(|reader| codrives?.control(target.computer, &reader, lease));
             Ok(json!(observed_reply(observed, &tree, reason, marked, run)))
         }
         AgentRequest::Act {
@@ -178,9 +189,14 @@ async fn answered(
                 text: text.as_deref(),
             };
             let max = screenshot.then_some(DEFAULT_MAX_DIMENSION);
-            Ok(json!(
-                act(desktops, &helper, session, asked, control, max).await?
-            ))
+            let sending = Sending {
+                desktops,
+                target: &target,
+                session,
+                ticket: control,
+                permit,
+            };
+            Ok(json!(act(&helper, sending, asked, max).await?))
         }
         AgentRequest::WaitFor {
             role,
@@ -311,7 +327,9 @@ fn observed_reply(
             label: shown.label,
             center: [shown.center.0, shown.center.1],
             states: shown.states.into_iter().map(str::to_owned).collect(),
+            shell: shown.shell,
             text: shown.text,
+            field: shown.field,
         })
         .collect();
     ObserveReply {
@@ -377,16 +395,18 @@ struct Planned {
 /// center still looks as the observation's screenshot showed it. Anything else refuses it
 /// before any input, as `stale_before_input`; nothing ever falls back to a click elsewhere.
 /// The desktop's input stays held from reading the element again until the last key, and
-/// `type` types only once the click gave the element the focus. `type_focused` sends no click,
-/// and types only when the fresh read finds the element holding the focus already.
+/// `type` types only once the click gave the element the focus, and only into an element the
+/// fresh read finds editable. `type_focused` and `key` send no click, and type or press only
+/// when the fresh read finds the element holding the focus already.
 async fn act(
-    desktops: &Desktops,
     helper: &Helper<'_>,
-    session: &str,
+    sending: Sending<'_>,
     asked: Asked<'_>,
-    control: Option<u64>,
     screenshot: Option<u32>,
 ) -> Result<ActReply, ComputerRefusal> {
+    let Sending {
+        desktops, session, ..
+    } = sending;
     let observation = match desktops.observation(helper.target, session, asked.observation) {
         Ok(observation) => observation,
         Err(error @ DesktopError::A11y(A11yError::Expired(_) | A11yError::Superseded(_))) => {
@@ -396,8 +416,14 @@ async fn act(
     };
     let guard = observation.guard(asked.element)?.clone();
     let Planned { click, keys } = planned(asked.op, asked.text, &guard)?;
-    let ticket = control.or(Some(observation.control));
+    let sending = Sending {
+        ticket: sending.ticket.or(Some(observation.control)),
+        ..sending
+    };
     let serial = desktops.serialize(helper.target).await;
+    if let Some(permit) = sending.permit {
+        permit.recheck()?;
+    }
     let aim = match desktops.aim(helper.target, session, &observation.screenshot) {
         Ok(aim) => aim,
         Err(error @ DesktopError::Shot(_)) => return Ok(stale(error.to_string())),
@@ -407,16 +433,14 @@ async fn act(
         Ok(fresh) => fresh,
         Err(error) => return Ok(stale(error.to_string())),
     };
-    if let Err(why) = a11y::resolve(&guard, observation.window, &fresh) {
+    if let Err(why) =
+        a11y::resolve(&guard, observation.window, &fresh).and_then(|()| match types(asked.op) {
+            true => a11y::writable(&guard, observation.window, &fresh),
+            false => Ok(()),
+        })
+    {
         return Ok(stale(why.to_string()));
     }
-    let sending = Sending {
-        desktops,
-        serial: &serial,
-        target: helper.target,
-        session,
-        ticket,
-    };
     let Some((click, action)) = click else {
         if !a11y::focused(&guard, observation.window, &fresh) {
             return Ok(stale(NOT_FOCUSED.to_owned()));
@@ -429,7 +453,7 @@ async fn act(
             targets: vec![guard.center],
             cursor: None,
         };
-        return match sending.send(act, screenshot).await {
+        return match sending.send(&serial, act, screenshot).await {
             Ok(effect) => Ok(sent(effect, typed)),
             Err(failure) => first_send_failed(failure),
         };
@@ -443,7 +467,7 @@ async fn act(
         cursor: Some(AgentCursor { x, y, action }),
     };
     let click_screenshot = screenshot.filter(|_| keys.is_none());
-    let effect = match sending.send(act, click_screenshot).await {
+    let effect = match sending.send(&serial, act, click_screenshot).await {
         Ok(effect) => effect,
         Err(failure) => return first_send_failed(failure),
     };
@@ -458,7 +482,10 @@ async fn act(
         return Ok(unknown(FOCUS_MISSED.to_owned(), effect, clicked));
     }
     let typed = keys.len();
-    match sending.send(Act::untargeted(keys), screenshot).await {
+    match sending
+        .send(&serial, Act::untargeted(keys), screenshot)
+        .await
+    {
         Ok(typing) => Ok(sent(both(effect, typing), clicked + typed)),
         Err(failure) => {
             let reason = format!("{TYPING_STOPPED} {}", failure_reason(&failure));
@@ -467,27 +494,36 @@ async fn act(
     }
 }
 
-/// One `act`'s sends while it holds the desktop's input.
+/// How one `act` sends its input: as agent `session`, under control generation `ticket`, and
+/// under the co-drive's `permit`, which each send uses up unless the desktop refused it unsent.
+#[derive(Clone, Copy)]
 struct Sending<'a> {
     desktops: &'a Desktops,
-    serial: &'a Serial,
     target: &'a DesktopTarget,
     session: &'a str,
     ticket: Option<u64>,
+    permit: Option<&'a Permit<'a>>,
 }
 
 impl Sending<'_> {
-    async fn send(&self, act: Act, screenshot: Option<u32>) -> Result<Effect, SendFailure> {
-        self.desktops
-            .send_serialized(
-                self.serial,
-                self.target,
-                self.session,
-                act,
-                self.ticket,
-                screenshot,
-            )
-            .await
+    async fn send(
+        &self,
+        serial: &Serial,
+        act: Act,
+        screenshot: Option<u32>,
+    ) -> Result<Effect, SendFailure> {
+        let send = self.desktops.send_serialized(
+            serial,
+            self.target,
+            self.session,
+            act,
+            self.ticket,
+            screenshot,
+        );
+        match self.permit {
+            Some(permit) => permit.sending(send).await,
+            None => send.await,
+        }
     }
 }
 
@@ -589,6 +625,11 @@ fn planned(op: ElementOp, text: Option<&str>, guard: &Guard) -> Result<Planned, 
     let typed = |text: &str| keys::typed(text).map_err(DesktopError::from);
     let planned = match (op, text) {
         (ElementOp::Type | ElementOp::TypeFocused, None) => return Err(refused(TYPE_NEEDS_TEXT)),
+        (ElementOp::Key, None) => return Err(refused(KEY_NEEDS_COMBOS)),
+        (ElementOp::Key, Some(combos)) => Planned {
+            click: None,
+            keys: Some(keys::combos(combos).map_err(DesktopError::from)?),
+        },
         (ElementOp::Type, Some(text)) => Planned {
             click: Some((input::click(at, Button::Left, 1), CLICK)),
             keys: Some(typed(text)?),
@@ -607,10 +648,14 @@ fn planned(op: ElementOp, text: Option<&str>, guard: &Guard) -> Result<Planned, 
     if guard.has(DISABLED) {
         return Err(refused(ELEMENT_DISABLED));
     }
-    if planned.keys.is_some() && !(guard.has(EDITABLE) || guard.role == TERMINAL_ROLE) {
+    if types(op) && !(guard.has(EDITABLE) || guard.role == TERMINAL_ROLE) {
         return Err(refused(NOT_EDITABLE));
     }
     Ok(planned)
+}
+
+fn types(op: ElementOp) -> bool {
+    matches!(op, ElementOp::Type | ElementOp::TypeFocused)
 }
 
 /// What `wait_for` waits for: an element of `role` named `label` whose center is on a screen of
@@ -797,6 +842,7 @@ mod tests {
             bounds,
             covered: false,
             layer: 0,
+            shell: false,
             text: None,
         }
     }

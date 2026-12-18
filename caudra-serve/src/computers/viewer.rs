@@ -275,73 +275,78 @@ pub(super) async fn view<S: AsyncRead + AsyncWrite + Unpin>(
         return;
     }
     let mut run = service.codrives().watch(computer);
-    if !told_run(&mut sink, &mut run).await {
-        return;
-    }
+    let told = told_run(&mut sink, &mut run).await;
     let mut viewer = Viewer::default();
     let mut poll = interval(POLL);
     poll.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut stats = interval(STATS_INTERVAL);
-    loop {
-        tokio::select! {
-            biased;
-            reason = revocation.as_mut() => return close(&mut sink, reason).await,
-            message = messages.next() => {
-                let Some(Ok(message)) = message else { return };
-                let Message::Text(text) = message else {
-                    if matches!(message, Message::Close(_)) { return }
-                    continue;
-                };
-                let answer = match serde_json::from_str::<Incoming>(&text) {
-                    Ok(message) => viewer.take(message, service, stream, computer).await,
-                    Err(error) => Some(Outgoing::Error { message: error.to_string() }),
-                };
-                if let Some(answer) = answer
-                    && !tell(&mut sink, &answer).await
-                {
-                    return;
+    if told {
+        'viewing: loop {
+            tokio::select! {
+                biased;
+                reason = revocation.as_mut() => {
+                    close(&mut sink, reason).await;
+                    break 'viewing;
                 }
-            }
-            changed = run.changed() => {
-                if changed.is_err() || !told_run(&mut sink, &mut run).await {
-                    return;
-                }
-            }
-            changed = control.changed() => {
-                if changed.is_err()
-                    || control.borrow().closed != closed
-                    || !told_control(&mut sink, &mut control, service).await
-                {
-                    return;
-                }
-            }
-            _ = poll.tick() => {
-                let Ok(tick) = stream.latest() else { return };
-                let Some(tick) = tick else { continue };
-                if let Some(cursor) = viewer.cursor_change(&tick, stream, service.desktops())
-                    && !tell(&mut sink, &cursor).await
-                {
-                    return;
-                }
-                if !viewer.ladder.open() {
-                    continue;
-                }
-                for frame in viewer.next_frames(&tick, stream, service.desktops()).await {
-                    if !send(&mut sink, Message::Binary(frame.into()), SEND_TIMEOUT).await {
-                        return;
+                message = messages.next() => {
+                    let Some(Ok(message)) = message else { break 'viewing };
+                    let Message::Text(text) = message else {
+                        if matches!(message, Message::Close(_)) { break 'viewing }
+                        continue;
+                    };
+                    let answer = match serde_json::from_str::<Incoming>(&text) {
+                        Ok(message) => viewer.take(message, service, stream, computer).await,
+                        Err(error) => Some(Outgoing::Error { message: error.to_string() }),
+                    };
+                    if let Some(answer) = answer
+                        && !tell(&mut sink, &answer).await
+                    {
+                        break 'viewing;
                     }
                 }
-            }
-            _ = stats.tick() => {
-                if let Some((stats, _)) = viewer.ladder.tick() {
-                    let Ok(text) = serde_json::to_string(&stats) else { return };
-                    if !send(&mut sink, Message::Text(text.into()), SEND_TIMEOUT).await {
-                        return;
+                changed = run.changed() => {
+                    if changed.is_err() || !told_run(&mut sink, &mut run).await {
+                        break 'viewing;
+                    }
+                }
+                changed = control.changed() => {
+                    if changed.is_err()
+                        || control.borrow().closed != closed
+                        || !told_control(&mut sink, &mut control, service).await
+                    {
+                        break 'viewing;
+                    }
+                }
+                _ = poll.tick() => {
+                    let Ok(tick) = stream.latest() else { break 'viewing };
+                    let Some(tick) = tick else { continue };
+                    if let Some(cursor) = viewer.cursor_change(&tick, stream, service.desktops())
+                        && !tell(&mut sink, &cursor).await
+                    {
+                        break 'viewing;
+                    }
+                    if !viewer.ladder.open() {
+                        continue;
+                    }
+                    for frame in viewer.next_frames(&tick, stream, service.desktops()).await {
+                        if !send(&mut sink, Message::Binary(frame.into()), SEND_TIMEOUT).await {
+                            break 'viewing;
+                        }
+                    }
+                }
+                _ = stats.tick() => {
+                    if let Some((stats, _)) = viewer.ladder.tick() {
+                        let Ok(text) = serde_json::to_string(&stats) else { break 'viewing };
+                        if !send(&mut sink, Message::Text(text.into()), SEND_TIMEOUT).await {
+                            break 'viewing;
+                        }
                     }
                 }
             }
         }
     }
+    drop(run);
+    service.codrives().unwatched(computer);
 }
 
 async fn revoked(policy: Option<&ChannelPolicy>) -> String {
@@ -475,6 +480,7 @@ impl Viewer {
             ClientMessage::Pause => co_drive(service, computer, CoDrive::pause),
             ClientMessage::Resume => co_drive(service, computer, CoDrive::resume),
             ClientMessage::Step => co_drive(service, computer, CoDrive::step),
+            ClientMessage::EndRun => co_drive(service, computer, CoDrive::release),
             ClientMessage::TakeControl => {
                 controls.take_over(computer);
                 sent(desktops, stream, computer, Vec::new(), false).await

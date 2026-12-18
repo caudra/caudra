@@ -13,6 +13,7 @@ use caudra_providers::TokenUsage;
 use caudra_storage::speed_samples::{
     EndpointKind, SAMPLE_UNSTREAMED, SampleOutcome, SpeedEndpoint, SpeedSample,
 };
+use caudra_storage::usage_ledger::LedgerPurpose;
 use futures_lite::future;
 use jiff::Timestamp;
 use smol::Task;
@@ -166,19 +167,21 @@ pub(super) struct MeteredCall {
     service: Decisions,
     model: String,
     cwd: String,
+    purpose: LedgerPurpose,
     meter: Arc<Collected>,
     deadlines: Deadlines,
     task: Option<Task<Result<DecisionResponse, DecisionError>>>,
 }
 
 impl MeteredCall {
-    /// `hold` rides on the request's task and drops with it.
+    /// `hold` rides on the request's task and drops with it. Its spend is filed under the
+    /// project directory and purpose of `filed`.
     pub(super) fn start(
         service: &Decisions,
         engine: Arc<dyn DecisionEngine>,
         request: DecisionRequest,
         deadlines: Deadlines,
-        cwd: String,
+        (cwd, purpose): (String, LedgerPurpose),
         hold: Hold,
     ) -> Self {
         let meter = Arc::new(Collected {
@@ -206,6 +209,7 @@ impl MeteredCall {
             service: service.clone(),
             model,
             cwd,
+            purpose,
             meter,
             deadlines,
             task: Some(task),
@@ -231,7 +235,7 @@ impl MeteredCall {
 
     pub(super) async fn book(&self) {
         self.service
-            .book(&self.model, &self.cwd, self.meter.take())
+            .book(&self.model, &self.cwd, self.purpose, self.meter.take())
             .await;
     }
 }
@@ -241,6 +245,7 @@ impl Drop for MeteredCall {
         let service = self.service.clone();
         let model = mem::take(&mut self.model);
         let cwd = mem::take(&mut self.cwd);
+        let purpose = self.purpose;
         let meter = Arc::clone(&self.meter);
         if self.task.is_some() {
             self.deadlines.abandon();
@@ -255,7 +260,7 @@ impl Drop for MeteredCall {
             if let Some((task, _slot)) = lingering {
                 let _ = task.await;
             }
-            service.book(&model, &cwd, meter.take()).await;
+            service.book(&model, &cwd, purpose, meter.take()).await;
         })
         .detach();
     }

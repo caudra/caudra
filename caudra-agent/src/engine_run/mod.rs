@@ -36,6 +36,8 @@ const MAX_INPUT_NAME_CHARS: usize = 64;
 const GOAL_CHARS: usize = 2_000;
 const GUIDANCE_CHARS: usize = 500;
 const SHOWN_STEPS: usize = 10;
+/// The guidance texts a run keeps and a decision reads, the newest.
+const MAX_GUIDANCE: usize = 8;
 const ELLIPSIS: char = '…';
 pub(crate) const GOAL_REQUIRED: &str = "a run needs a `goal`, or `resume` with a run id";
 pub(crate) const UNKNOWN_RUN: &str =
@@ -82,6 +84,9 @@ pub(crate) struct Cost {
     pub decisions: usize,
     pub decision_input_tokens: u64,
     pub decision_output_tokens: u64,
+    /// What priced decisions cost, `None` when none was priced.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decision_usd: Option<f64>,
     pub text_calls: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text_usd: Option<f64>,
@@ -259,9 +264,21 @@ pub(crate) fn brief(
     steps: &[Step],
     extra: Option<&str>,
 ) -> String {
+    let mut head = intro(goal, guidance, inputs);
+    head.push_str(&history(steps));
+    if let Some(extra) = extra {
+        head.push_str(extra);
+        head.push('\n');
+    }
+    head
+}
+
+/// The goal, the newest [`MAX_GUIDANCE`] guidance texts, and the inputs by id: what the agent
+/// and the user told a run, each cut to its bound.
+pub(crate) fn intro(goal: &str, guidance: &[String], inputs: &BTreeMap<String, String>) -> String {
     let mut head = String::new();
     let _ = writeln!(head, "Goal: {}", clip(goal, GOAL_CHARS));
-    for guidance in guidance {
+    for guidance in &guidance[guidance.len().saturating_sub(MAX_GUIDANCE)..] {
         let _ = writeln!(head, "Guidance: {}", clip(guidance, GUIDANCE_CHARS));
     }
     if !inputs.is_empty() {
@@ -272,17 +289,26 @@ pub(crate) fn brief(
             .collect();
         let _ = writeln!(head, "Inputs the agent gave, by id: {}", named.join(", "));
     }
+    head
+}
+
+/// The newest [`SHOWN_STEPS`] steps, empty when there are none.
+pub(crate) fn history(steps: &[Step]) -> String {
+    let mut shown = String::new();
     if !steps.is_empty() {
-        head.push_str("Steps so far, newest last:\n");
+        shown.push_str("Steps so far, newest last:\n");
         for step in &steps[steps.len().saturating_sub(SHOWN_STEPS)..] {
-            let _ = writeln!(head, "{}", history_line(step));
+            let _ = writeln!(shown, "{}", history_line(step));
         }
     }
-    if let Some(extra) = extra {
-        head.push_str(extra);
-        head.push('\n');
-    }
-    head
+    shown
+}
+
+/// Adds `text` to a run's guidance, dropping the oldest past [`MAX_GUIDANCE`].
+pub(crate) fn guide(guidance: &mut Vec<String>, text: String) {
+    guidance.push(text);
+    let over = guidance.len().saturating_sub(MAX_GUIDANCE);
+    guidance.drain(..over);
 }
 
 /// The id an input goes by in a decision: its keys are the caller's, never sent as choices.
@@ -331,10 +357,12 @@ pub(crate) fn decision_image(id: &str, jpeg: bool, data: &str) -> Option<Decisio
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use caudra_storage::id::{BrowserRun, BrowserRunId};
     use test_case::test_case;
 
-    use super::*;
+    use super::{HeldRuns, MAX_GUIDANCE, MAX_SESSION_HELD_RUNS, UNKNOWN_RUN, brief, guide, intro};
 
     const QUOTA_GOAL: &str = "Fill the quota form";
     const GOAL: &str = "Sign up for the newsletter";
@@ -346,6 +374,8 @@ mod tests {
     const SESSION: &str = "shapes";
     const SHAPE: &str = "run ids look like brn_sign-in-staging";
     const LONGEST: usize = 24;
+    const STEERED: &str = "use the work address";
+    const OLDEST_STEER: &str = "try the other form";
 
     type Runs = HeldRuns<BrowserRun, usize>;
 
@@ -407,6 +437,23 @@ mod tests {
             .unwrap();
 
         assert!(refusal.ends_with(SHAPE), "{refusal}");
+    }
+
+    #[test]
+    fn a_run_keeps_and_reads_only_its_newest_guidance() {
+        let mut guidance = Vec::new();
+        for index in 0..=MAX_GUIDANCE {
+            guide(&mut guidance, format!("{STEERED} {index}"));
+        }
+        let mut read = guidance.clone();
+        read.insert(0, OLDEST_STEER.to_owned());
+
+        let intro = intro(GOAL, &read, &BTreeMap::new());
+
+        assert_eq!(guidance.len(), MAX_GUIDANCE);
+        assert_eq!(guidance[0], format!("{STEERED} 1"));
+        assert_eq!(intro.matches("Guidance: ").count(), MAX_GUIDANCE);
+        assert!(!intro.contains(OLDEST_STEER));
     }
 
     #[test]

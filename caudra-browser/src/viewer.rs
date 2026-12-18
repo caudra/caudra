@@ -30,6 +30,8 @@ use crate::wire::{
 };
 
 const MAX_STREAM_DPR: f64 = 2.0;
+/// A tab's run stops through the agent alone: only a desktop's viewer ends its run.
+const END_RUN_ON_DESKTOP: &str = "only a computer's desktop viewer ends the run that drives it";
 const DEFAULT_WIDTH: u32 = 1280;
 const DEFAULT_HEIGHT: u32 = 800;
 const MIN_SIDE: u32 = 200;
@@ -214,6 +216,7 @@ fn ordered(message: &ClientMessage) -> bool {
             | ClientMessage::Pause
             | ClientMessage::Resume
             | ClientMessage::Step
+            | ClientMessage::EndRun
             | ClientMessage::DomRegions { .. }
             | ClientMessage::DomSnapshot
             | ClientMessage::DomGrab { .. }
@@ -650,6 +653,7 @@ pub(crate) async fn control(
         ClientMessage::Pause => steer(browser, session, CoDrive::pause)?,
         ClientMessage::Resume => steer(browser, session, CoDrive::resume)?,
         ClientMessage::Step => steer(browser, session, CoDrive::step)?,
+        ClientMessage::EndRun => return Err(BrowserError::Refused(END_RUN_ON_DESKTOP.to_owned())),
         ClientMessage::InsertText { text } | ClientMessage::Paste { text } => {
             if claim_input(browser, session).await.is_some()
                 && let Some(session) = session

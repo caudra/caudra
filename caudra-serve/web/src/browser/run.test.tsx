@@ -113,6 +113,17 @@ test("a driven desktop names the desktop in its run bar", async () => {
   expect(document.querySelector(".browser-run-chip")!.textContent).toBe(DESKTOP_DRIVING)
 })
 
+test("only a run bar that may end the run offers End", async () => {
+  await render(<RunBar driving={DRIVEN} send={send} unavailable={null} />)
+  const tabs = button("End")
+  await render(<RunBar driving={DRIVEN} send={send} unavailable={null} endable />)
+
+  await press("End")
+
+  expect(tabs).toBeUndefined()
+  expect(sent).toEqual([{ type: "endRun" }])
+})
+
 test("a step over a desktop takes the box the desktop gives it", async () => {
   await render(<RunStepView step={STEP} size={PAGE} fit={{ width: FITTED }} />)
 

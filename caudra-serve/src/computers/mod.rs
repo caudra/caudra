@@ -553,6 +553,7 @@ async fn stopped(
         })
         .await?;
     service.desktops().close(computer.record.id);
+    service.codrives().forget(computer.record.id);
     Ok(computer)
 }
 
@@ -569,6 +570,7 @@ async fn removed(
         })
         .await?;
     service.desktops().close(computer);
+    service.codrives().forget(computer);
     Ok(())
 }
 

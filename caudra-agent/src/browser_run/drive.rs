@@ -1,5 +1,6 @@
 //! One call of a run: observe, decide, act, until the goal is met or the run must stop.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use caudra_browser::agent::{AgentError, AgentRequest};
@@ -16,7 +17,8 @@ use super::table;
 use super::{DISAMBIGUATE_CONFIDENCE, Driver, Ending, Field, Run, op_name};
 use crate::decisions::{DecisionContext, DecisionFeature, Decisions};
 use crate::engine_run::{
-    self, ACT_CONFIDENCE, COMPOSED, Composed, GIVEN, Images, Need, Step, choice, clip, input_id,
+    self, ACT_CONFIDENCE, COMPOSED, Composed, GIVEN, Images, Need, Step, choice, clip, guide,
+    input_id, intro,
 };
 
 const STATE_FIELD: &str = "browser";
@@ -312,7 +314,7 @@ impl<'a> Drive<'a> {
         }
         if let Some(control) = &mut observation.run {
             for steer in control.steer.drain(..) {
-                self.run.guidance.push(steer.clone());
+                guide(&mut self.run.guidance, steer.clone());
                 self.steered = Some(steer);
             }
         }
@@ -377,8 +379,10 @@ impl<'a> Drive<'a> {
         };
         match outcome.result {
             Ok(response) => {
-                self.run.cost.decision_input_tokens += response.usage.input_tokens;
-                self.run.cost.decision_output_tokens += response.usage.output_tokens;
+                if !response.cache_hit {
+                    self.run.cost.decision_input_tokens += response.usage.input_tokens;
+                    self.run.cost.decision_output_tokens += response.usage.output_tokens;
+                }
                 Ok(response)
             }
             Err(DecisionError::Http {
@@ -717,10 +721,7 @@ fn field_key(element: &Element) -> String {
 }
 
 fn field_prompt(run: &Run, element: &Element) -> String {
-    let mut prompt = format!("Goal: {}\n", run.goal);
-    for guidance in &run.guidance {
-        prompt.push_str(&format!("Guidance: {guidance}\n"));
-    }
+    let mut prompt = intro(&run.goal, &run.guidance, &BTreeMap::new());
     prompt.push_str(&format!(
         "Field, from the page: {} \"{}\" near \"{}\"\n",
         element.role,

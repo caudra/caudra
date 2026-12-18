@@ -131,6 +131,9 @@ const HOME_PREFIX: &str = "~/";
 const HTTPS_SCHEME: &str = "https://";
 pub const COMPUTER_OPTION: &str = "allow_in_computer";
 const IN_COMPUTER_SUFFIX: &str = " in this computer";
+/// Joins the scopes of a grant that covers more than one kind of call, as a run's input and
+/// desktop reads.
+const SCOPE_JOINER: &str = ", and also ";
 const IMPORTED_PATTERN_CONTEXT: &str = "Historical execution context and tool identity are unverified. Analysis assumes standard Bash startup, no aliases, functions, traps or command-not-found hook, default shell options and standard builtins, standard directory variables, empty CDPATH, disabled lastpipe, and logical PWD matching the initial cwd. The session's current stored cwd approximates its historical project; paths are interpreted lexically without filesystem resolution. These assumptions do not verify the historical environment.";
 
 /// What a call does in a computer, which its resources carry as [`COMPUTER_ACTION_ATTRIBUTE`].
@@ -1040,7 +1043,8 @@ fn command_pattern_constraints(
 /// What a call in a computer can be remembered as: the call itself this once, its command
 /// patterns for this session, or every call of its kind in this computer for this session or for
 /// good, which for commands and keys asks the user to confirm. Desktop input, which can type any
-/// command, is remembered for this session at most. Each grant names the computer by
+/// command, is remembered for this session at most. A grant of a call that both acts and reads,
+/// as a run, names every scope it covers. Each grant names the computer by
 /// its ID and the action, so it reaches no other computer, no other kind of call, and none of this
 /// machine's commands. A read of another session's terminal is remembered for the session, for
 /// that terminal only, so it asks once.
@@ -1133,10 +1137,21 @@ fn add_computer_options(
             .collect(),
         _ => reusable.to_vec(),
     };
+    let mut actions: Vec<ComputerAction> = Vec::new();
+    for kind in resources.iter().filter_map(ComputerAction::of) {
+        if !actions.contains(&kind) {
+            actions.push(kind);
+        }
+    }
+    let scope = actions
+        .iter()
+        .map(|kind| kind.scope())
+        .collect::<Vec<_>>()
+        .join(SCOPE_JOINER);
     options.push(grant(
         COMPUTER_OPTION,
-        action.scope().to_owned(),
-        format!("Allow {}. It reaches no other computer.", action.scope()),
+        scope.clone(),
+        format!("Allow {scope}. It reaches no other computer."),
         constraints,
         lifetimes,
         commands.then(|| BROAD_SHELL_PHRASE.to_owned()),

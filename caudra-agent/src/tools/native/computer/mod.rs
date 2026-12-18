@@ -421,7 +421,7 @@ static MAX_SECONDS_PARAM: ParamSchema = ParamSchema::Primitive {
 };
 static MAX_USD_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::Number,
-    description: "Most US dollars a run spends on the text model that writes field text.",
+    description: "Most US dollars a run spends on priced decisions and on the model that writes field text.",
 };
 static IMAGES_PARAM: ParamSchema = ParamSchema::Enum {
     variants: IMAGE_MODES,
@@ -1550,6 +1550,7 @@ async fn drive(
         name: spec.name.clone(),
         computer: approved.cloned(),
         control,
+        lease: fastrand::u64(..),
         directory: ctx.permissions.project_cwd(),
         decisions: ctx.permissions.decisions(),
         composer: Arc::new(SideComposer {
@@ -2350,6 +2351,7 @@ fn call(
         session: ctx.session_id.as_ref().map(ToString::to_string),
         computer: approved.cloned(),
         control,
+        lease: None,
         request,
     }
 }
@@ -2727,6 +2729,7 @@ mod tests {
     const MODE_BITS: u32 = 0o777;
     const SHARED_MODE: u32 = 0o755;
     const ANY_COMMAND: &str = "any command";
+    const CLIPBOARD_READS: &str = "clipboard reads";
     const SCREENSHOT_CALLED_AS: &str = "computer.screenshot";
     const CLICK_CALLED_AS: &str = "computer.click";
     const CLICK_EVENTS: usize = 3;
@@ -4255,6 +4258,40 @@ mod tests {
             .find(|option| option.id == COMPUTER_OPTION)
             .unwrap();
         assert!(grant.label.contains(ANY_COMMAND), "{}", grant.label);
+        assert!(!grant.label.contains(CLIPBOARD_READS), "{}", grant.label);
+    }
+
+    #[test]
+    fn a_run_grant_says_it_reads_the_desktop_too_and_reaches_both() {
+        let manager = manager_with(Vec::new(), false);
+
+        let (prompt, ran) = enforced(
+            &manager,
+            &asked_in(COMPUTER_ID, run_of()),
+            allow(COMPUTER_OPTION, PermissionLifetime::Conversation),
+        );
+
+        let options = prompt.unwrap().options;
+        let grant = options
+            .iter()
+            .find(|option| option.id == COMPUTER_OPTION)
+            .unwrap();
+        assert!(ran);
+        assert!(grant.label.contains(ANY_COMMAND), "{}", grant.label);
+        assert!(grant.label.contains(CLIPBOARD_READS), "{}", grant.label);
+        assert!(grant.description.contains(CLIPBOARD_READS));
+        assert!(runs_unasked(
+            &manager,
+            &asked_in(COMPUTER_ID, click_of(SHOT))
+        ));
+        assert!(runs_unasked(
+            &manager,
+            &asked_in(COMPUTER_ID, screenshot_of())
+        ));
+        assert!(!runs_unasked(
+            &manager,
+            &asked_in(REUSED_ID, screenshot_of())
+        ));
     }
 
     fn screenshot_of() -> Value {
@@ -5374,7 +5411,9 @@ mod tests {
                 label: SAVE_LABEL.to_owned(),
                 center: BUTTON_CENTER,
                 states: Vec::new(),
+                shell: false,
                 text: None,
+                field: None,
             }],
             truncated: false,
             screenshot_only: false,

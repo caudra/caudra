@@ -36,6 +36,35 @@
       "what": "the desktop after the editor closed, which meets the goal",
       "operation": "done",
       "met": true
+    },
+    "applications": {
+      "what": "the Applications menu open: the target is its Accessories item",
+      "operation": "click"
+    },
+    "accessories": {
+      "what": "the Accessories submenu open: the target is its Mousepad item",
+      "operation": "click"
+    },
+    "untitled": {
+      "what": "an empty Mousepad document holding the focus, which takes the content typed",
+      "operation": "type"
+    },
+    "typed": {
+      "what": "the document holds hello and is unsaved, which Ctrl+S saves",
+      "operation": "save"
+    },
+    "save_as": {
+      "what": "the Save As dialog with its name field empty, which takes the path typed",
+      "operation": "type"
+    },
+    "named": {
+      "what": "the Save As dialog with the path typed, which Enter confirms",
+      "operation": "enter"
+    },
+    "saved": {
+      "what": "Mousepad showing hello saved as ~/hello.txt, which meets the goal",
+      "operation": "done",
+      "met": true
     }
   },
   "screens": {
@@ -44,6 +73,50 @@
     "e17800883c80512f": "desktop",
     "ef417fb7b72669d9": "desktop",
     "f4ddf11dc973ee53": "editor",
-    "de869062cc5873ad": "menu"
+    "de869062cc5873ad": "menu",
+    "3fd992f0c221a475": "desktop",
+    "e4a72338e9c9d6a8": "desktop",
+    "db1959104b3fac78": "desktop",
+    "9b3ea241ff407867": "applications",
+    "c4aa542b772ee862": "applications",
+    "58980e6f52064c29": "applications",
+    "a6d3f5146eec1231": "accessories",
+    "bfa8254045c61078": "accessories",
+    "661d9bd4fa5ef9f7": "accessories",
+    "be3e195fff4cf878": "untitled",
+    "42f9363d895d48f5": "untitled",
+    "e818746d4e2dd0d1": "untitled",
+    "bee7f31ab3f281f1": "untitled",
+    "41239855380013d9": "untitled",
+    "270d5fa04fffc2e1": "typed",
+    "d51c570c8e67ef87": "typed",
+    "323b983a4a323260": "typed",
+    "9dee53de5d459298": "save_as",
+    "4375487c98f8dfd0": "save_as",
+    "52e8525d58649031": "save_as",
+    "82bc7eb121f092e6": "save_as",
+    "9df8828249fad2a4": "named",
+    "3ca06fffd21f1921": "named",
+    "6482b6c22e9f7f8b": "named",
+    "8776094cc4ab863e": "saved",
+    "970b97d3c7db7a22": "saved",
+    "bc766f7f304a04ef": "saved",
+    "3c956da2e26f755c": "saved",
+    "8ab2b21162f310fa": "saved",
+    "f1a69634cdd29ef1": "saved",
+    "a81f411733f31824": "editor",
+    "07bbfe3042481b1c": "editor",
+    "9a5d132b777b6bdd": "editor",
+    "e8ce7e6e311b41e1": "editor",
+    "00dfe95fea3b1b9f": "editor",
+    "a6206b48a39df6eb": "menu",
+    "14e3fdecb578fe3e": "menu",
+    "10c89766c97c293f": "menu",
+    "0b907abd949072ce": "closed",
+    "3b320e6c933cd764": "closed",
+    "50d1854f63268383": "closed",
+    "f0ef50da6b18a0a5": "closed",
+    "f2702f6cbd53b2d8": "closed",
+    "5a1870897a87c6b1": "closed"
   }
 }

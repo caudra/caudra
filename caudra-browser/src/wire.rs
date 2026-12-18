@@ -804,6 +804,8 @@ pub enum ClientMessage {
     Resume,
     /// Lets one step of the run through, then pauses it.
     Step,
+    /// Ends the run that drives a computer's desktop: its next look finds it no longer drives it.
+    EndRun,
     Ping {
         t: f64,
     },
@@ -1123,6 +1125,7 @@ mod tests {
     #[test_case(json!({"type": "ack", "seq": 3}), ClientMessage::Ack { seq: 3 } ; "ack")]
     #[test_case(json!({"type": "mouse", "event": "mousePressed", "x": 1.0, "y": 2.0, "button": "left", "clickCount": 1}), ClientMessage::Mouse { event: MouseEvent::Pressed, x: 1.0, y: 2.0, button: MouseButton::Left, buttons: 0, click_count: 1, modifiers: 0 } ; "mouse")]
     #[test_case(json!({"type": "takeControl"}), ClientMessage::TakeControl ; "unit")]
+    #[test_case(json!({"type": "endRun"}), ClientMessage::EndRun ; "end_run")]
     #[test_case(json!({"type": "steer", "text": "use the work address"}), ClientMessage::Steer { text: "use the work address".to_owned() } ; "steer")]
     #[test_case(json!({"type": "screenshot", "area": {"kind": "full"}}), ClientMessage::Screenshot { area: ShotArea::Full } ; "screenshot_full_page")]
     #[test_case(json!({"type": "screenshot", "area": {"kind": "region", "x": 1.0, "y": 2.0, "width": 30.0, "height": 40.0}}), ClientMessage::Screenshot { area: ShotArea::Region { x: 1.0, y: 2.0, width: 30.0, height: 40.0 } } ; "screenshot_region")]

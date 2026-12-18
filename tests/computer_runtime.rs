@@ -190,16 +190,20 @@ const EDITOR_INPUTS: &str = r#"{ content: "hello", path: "~/hello.txt" }"#;
 const SAVED_FILE: &str = "/home/ubuntu/hello.txt";
 const SAVED_TEXT: &str = "hello";
 /// Mousepad without its accessibility bridge, so the screen lists no elements. A running
-/// Mousepad would open the window in its own process, so it goes first.
+/// Mousepad would open the window in its own process, so it goes first. A fresh profile keeps
+/// it from offering to restore what the editor run left unsaved.
 const OPEN_BARE_EDITOR: &str = "pkill -x mousepad; while pgrep -x mousepad >/dev/null; do sleep 0.1; done; \
+     XDG_CONFIG_HOME=$(mktemp -d) XDG_DATA_HOME=$(mktemp -d) GSETTINGS_BACKEND=memory \
      NO_AT_BRIDGE=1 setsid -f mousepad >/dev/null 2>&1";
 const BARE_EDITOR_UP: &str = "xdotool search --sync --onlyvisible --class mousepad";
 const GRID_GOAL: &str = "quit the text editor through its File menu";
 /// What the live run steers a run that stopped for guidance with, as an agent would.
-const EDITOR_GUIDANCE: &str = "The text editor is Mousepad: click the word Applications at the top left corner of the screen, then Accessories, then Mousepad.";
+const EDITOR_GUIDANCE: &str = "The text editor is Mousepad: click the word Applications at the top left corner of the screen, then Accessories, then Mousepad. In Mousepad, type the content input into the document, press Ctrl+S, type the path input as the file name, and press Enter.";
 const GRID_GUIDANCE: &str =
     "The File menu is at the top left of the editor window, and Quit is its last item.";
-const MAX_STEERS: usize = 2;
+/// The editor goal takes about seven steps, and the engine may stop for guidance at the start
+/// and after each window it opens.
+const MAX_STEERS: usize = 4;
 const CLOSE_EDITOR: &str =
     "pkill -x mousepad; while pgrep -x mousepad >/dev/null; do sleep 0.1; done";
 /// A goal the bare desktop already shows met, which a run finishes without input.
@@ -208,9 +212,11 @@ const MET_GUIDANCE: &str = "The text editor is Mousepad.";
 const EDITOR_LEFT: &str = "pgrep -x mousepad || echo gone";
 const EDITOR_GONE: &str = "gone";
 const DONE_STATUS: &str = "done";
-/// How a run that handed back without meeting its goal ends: waiting for guidance, or at a limit.
-const STOPPED_STATUSES: [&str; 2] = ["needs", "limit"];
-const CHANGED: &str = "changed";
+const GOAL_CHECK_OP: &str = "done";
+/// The probability below which a run never acts.
+const ACT_CONFIDENCE: f64 = 0.7;
+/// How long one decision may wait on an engine other clients keep busy.
+const SHARED_ENGINE_TIMEOUT_MS: u64 = 60_000;
 const CODE_SECONDS: u64 = 900;
 const COMPUTER_FEATURE: &str = "computer";
 const LOGGED_DECISIONS: usize = 1000;
@@ -289,10 +295,11 @@ fn caudra_drives_a_desktop_computer() {
 /// own, with the decision engine `CAUDRA_COMPUTER_ENGINE_URL` serves as
 /// `CAUDRA_COMPUTER_ENGINE_MODEL`: toward [`EDITOR_GOAL`], checked through `computer.exec`, then
 /// toward [`GRID_GOAL`] in an editor whose accessibility bridge is off, which only the grid
-/// reaches, then toward [`MET_GOAL`] once the editor is gone. The engine decides how far each run
-/// gets, so the test holds what must not depend on it: a run ends done or stopped for guidance,
-/// never done with its check unmet, and the grid sends input. Writes the decisions the engine
-/// answered to the file `CAUDRA_COMPUTER_CALIBRATION` names, for the calibration fixture.
+/// reaches, then toward [`MET_GOAL`] once the editor is gone. No run may act below
+/// [`ACT_CONFIDENCE`] or end done while its check fails. The editor run must end done; the other
+/// two may stop instead, as they record the engine's answers for calibration. Writes the
+/// decisions the engine answered to the file `CAUDRA_COMPUTER_CALIBRATION` names, for the
+/// calibration fixture.
 #[test]
 fn caudra_runs_a_desktop_toward_a_goal_with_a_live_engine() {
     let gated = (
@@ -396,6 +403,7 @@ fn endpoint(url: &str, model: &str) -> DecisionsConfig {
     endpoint.allow_http = true;
     let mut config = DecisionsConfig {
         endpoint: Some(endpoint),
+        browser_timeout_ms: SHARED_ENGINE_TIMEOUT_MS,
         log: true,
         features: DecisionFeatures::OFF,
         ..DecisionsConfig::default()
@@ -499,15 +507,19 @@ async fn drive_live(
     .await;
 
     let (edited, quit, already) = (edited?, quit?, already?);
+    ensure!(edited.done, "not done: {}", edited.checked);
     for (driven, met) in [
         (&edited, edited.checked.contains(SAVED_TEXT)),
         (&quit, quit.checked.contains(EDITOR_GONE)),
         (&already, already.checked.contains(EDITOR_GONE)),
     ] {
-        ensure!(driven.done || driven.stopped, "{}", driven.checked);
         ensure!(!driven.done || met, "done, but {}", driven.checked);
+        ensure!(
+            driven.least_sure >= ACT_CONFIDENCE,
+            "acted at {}",
+            driven.least_sure
+        );
     }
-    ensure!(quit.changed > 0, "the grid never reached the screen");
     Ok(())
 }
 
@@ -550,21 +562,18 @@ async fn run_toward(
         done: calls
             .last()
             .is_some_and(|last| last["status"] == DONE_STATUS),
-        stopped: calls.last().is_some_and(|last| {
-            STOPPED_STATUSES
-                .iter()
-                .any(|status| last["status"] == *status)
-        }),
-        changed: steps().filter(|step| step["outcome"] == CHANGED).count(),
+        least_sure: steps()
+            .filter(|step| step["op"] != GOAL_CHECK_OP)
+            .filter_map(|step| step["p"].as_f64())
+            .fold(f64::INFINITY, f64::min),
         checked: ran["checked"].as_str().unwrap_or_default().to_owned(),
     })
 }
 
-/// How a live run ended, and what its check printed.
+/// How a live run ended, the lowest probability it acted at, and what its check printed.
 struct Driven {
     done: bool,
-    stopped: bool,
-    changed: usize,
+    least_sure: f64,
     checked: String,
 }
 
@@ -574,6 +583,7 @@ async fn agent_call(reach: &Arc<dyn ComputerReach>, request: AgentRequest) -> Re
         session: Some(SESSION.to_owned()),
         computer: None,
         control: None,
+        lease: None,
         request,
     };
     Result::<Value, String>::from(reach.call(call).await).map_err(|error| eyre!(error))

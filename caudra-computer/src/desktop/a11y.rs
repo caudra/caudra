@@ -12,6 +12,7 @@ use caudra_storage::id::ComputerId;
 use serde::Deserialize;
 use serde_json::Error as JsonError;
 use serde_json::error::Category;
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use super::input::Point;
@@ -19,7 +20,7 @@ use super::screen::Geometry;
 use super::shots::SHOT_LIFETIME;
 
 /// The output version of the helper that Caudra reads.
-pub const HELPER_VERSION: u32 = 2;
+pub const HELPER_VERSION: u32 = 3;
 /// The most output the helper may write, past which it is killed.
 pub const MAX_HELPER_BYTES: usize = 1024 * 1024;
 /// How long the helper may run, past which it is killed.
@@ -43,6 +44,8 @@ const MAX_OBSERVATIONS_PER_COMPUTER: usize = 32;
 const MAX_SUPERSEDED: usize = 64;
 /// The hexadecimal digits of the helper's fingerprint of an element's full name.
 const FINGERPRINT_DIGITS: usize = 32;
+/// The bytes of a field identity's digest the agent is shown.
+const FIELD_BYTES: usize = 16;
 const MALFORMED_SYNTAX: &str = "it is not JSON";
 const MALFORMED_EOF: &str = "it ended early";
 const MALFORMED_DATA: &str = "its JSON does not have the shape Caudra reads";
@@ -54,9 +57,11 @@ pub const TERMINAL_ROLE: &str = "terminal";
 pub const DISABLED: &str = "disabled";
 pub const EDITABLE: &str = "editable";
 pub const FOCUSED: &str = "focused";
+/// A text field that holds more than one line.
+pub const MULTI_LINE: &str = "multi_line";
 /// The states shown to the agent, as the helper names them.
-const SHOWN_STATES: [&str; 6] = [
-    "focused", "checked", "selected", "expanded", "editable", "pressed",
+const SHOWN_STATES: [&str; 7] = [
+    FOCUSED, "checked", "selected", "expanded", EDITABLE, "pressed", MULTI_LINE,
 ];
 /// The states an element needs both of to take input.
 const ENABLED_STATES: [&str; 2] = ["enabled", "sensitive"];
@@ -109,6 +114,8 @@ pub enum Stale {
     Covered,
     #[error("the element no longer takes input")]
     Disabled,
+    #[error("the element no longer takes text: it is neither editable nor a terminal")]
+    ReadOnly,
     #[error("the windows moved or changed while the elements were read")]
     Moving,
     #[error(
@@ -164,6 +171,8 @@ pub struct Element {
     pub covered: bool,
     /// Where its window stands in the stacking order, the topmost highest.
     pub layer: i64,
+    /// Whether it belongs to a panel or the desktop rather than the active window.
+    pub shell: bool,
     /// A terminal's text, its newest characters.
     pub text: Option<String>,
 }
@@ -233,6 +242,8 @@ struct RawElement {
     _actions: Vec<String>,
     covered: bool,
     layer: i64,
+    /// Whether it belongs to a panel or the desktop rather than the active window.
+    shell: bool,
     #[serde(default)]
     text: Option<String>,
 }
@@ -252,7 +263,9 @@ pub fn parse(output: &[u8]) -> Result<Tree, A11yError> {
     if version != HELPER_VERSION {
         return Err(A11yError::Version(version));
     }
-    let raw: RawTree = serde_json::from_slice(output).map_err(malformed)?;
+    let mut raw: RawTree = serde_json::from_slice(output).map_err(malformed)?;
+    raw.elements
+        .sort_by_key(|element| (element.shell, Reverse(element.layer)));
     let mut truncated = raw.truncated || raw.elements.len() > MAX_ELEMENTS;
     let mut elements: Vec<Element> = raw
         .elements
@@ -267,7 +280,6 @@ pub fn parse(output: &[u8]) -> Result<Tree, A11yError> {
     let parsed = elements.len();
     elements.retain(|element| claims[&element.native] == 1);
     truncated |= elements.len() < parsed;
-    elements.sort_by_key(|element| Reverse(element.layer));
     if raw.moved {
         elements.clear();
     }
@@ -332,6 +344,7 @@ fn element(raw: RawElement) -> Option<Element> {
         bounds,
         covered: raw.covered,
         layer: raw.layer,
+        shell: raw.shell,
         text,
     })
 }
@@ -465,7 +478,12 @@ pub struct Shown {
     /// Left, top, width and height.
     pub area: [u32; 4],
     pub states: Vec<&'static str>,
+    /// Whether it belongs to a panel or the desktop rather than the active window.
+    pub shell: bool,
     pub text: Option<String>,
+    /// For an element that takes text, an identity that stays the same across observations
+    /// while the element lives. `None` when the tree holds the element more than once.
+    pub field: Option<String>,
 }
 
 /// What `act` checks an element against before input: who it was and in which top-level, the
@@ -494,6 +512,11 @@ impl Guard {
 pub fn project(tree: &Tree, geometry: &Geometry, shot: (u32, u32)) -> (Vec<Shown>, Vec<Guard>) {
     let mut shown = Vec::new();
     let mut guards = Vec::new();
+    let mut copies: HashMap<&Native, usize> = HashMap::new();
+    for element in &tree.elements {
+        *copies.entry(&element.native).or_default() += 1;
+    }
+    let window = tree.window.as_ref().map(|window| window.xid);
     for element in tree.elements.iter().filter(|element| !element.covered) {
         let (x, y) = element.bounds.center();
         let (Ok(x), Ok(y)) = (u16::try_from(x), u16::try_from(y)) else {
@@ -513,7 +536,11 @@ pub fn project(tree: &Tree, geometry: &Geometry, shot: (u32, u32)) -> (Vec<Shown
             ),
             area: area(&element.bounds, geometry, shot),
             states: element.states.clone(),
+            shell: element.shell,
             text: element.text.clone(),
+            field: window
+                .filter(|_| takes_text(element) && copies[&element.native] == 1)
+                .map(|window| field_identity(window, element)),
         });
         guards.push(Guard {
             id,
@@ -579,6 +606,41 @@ pub fn focused(guard: &Guard, window: Option<u64>, fresh: &Tree) -> bool {
     found(guard, window, fresh).is_ok_and(|element| {
         element.toplevel == guard.toplevel && element.states.contains(&FOCUSED)
     })
+}
+
+/// Checks that `guard`'s element, observed in window `window`, takes text in `fresh`: it is
+/// editable there, or a terminal.
+pub fn writable(guard: &Guard, window: Option<u64>, fresh: &Tree) -> Result<(), Stale> {
+    match takes_text(found(guard, window, fresh)?) {
+        true => Ok(()),
+        false => Err(Stale::ReadOnly),
+    }
+}
+
+fn takes_text(element: &Element) -> bool {
+    element.states.contains(&EDITABLE) || element.role == TERMINAL_ROLE
+}
+
+/// The identity of text-taking `element` of window `window` that stays the same across
+/// observations while the element lives: a digest of its identity on the bus, which tells the
+/// agent nothing of the bus itself.
+fn field_identity(window: u64, element: &Element) -> String {
+    let window = window.to_string();
+    let mut digest = Sha256::new();
+    for part in [
+        &window,
+        &element.toplevel.bus,
+        &element.toplevel.path,
+        &element.native.bus,
+        &element.native.path,
+    ] {
+        digest.update(part.as_bytes());
+        digest.update([0]);
+    }
+    digest.finalize()[..FIELD_BYTES]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 fn found<'a>(guard: &Guard, window: Option<u64>, fresh: &'a Tree) -> Result<&'a Element, Stale> {
@@ -769,13 +831,14 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        A11yError, DISABLED, FOCUSED, Geometry, Guard, HELPER_VERSION, KEPT_OBSERVATIONS,
+        A11yError, DISABLED, EDITABLE, FOCUSED, Geometry, Guard, HELPER_VERSION, KEPT_OBSERVATIONS,
         MALFORMED_DATA, MAX_COORDINATE, MAX_ELEMENTS, MAX_HELPER_BYTES, MAX_LABEL_CHARS,
         MAX_OBSERVATIONS_PER_COMPUTER, MAX_TEXT_CHARS, Made, Observations, SHOT_LIFETIME, Stale,
-        TERMINAL_ROLE, Tree, Window, focused, parse, project, resolve,
+        TERMINAL_ROLE, Tree, Window, focused, parse, project, resolve, writable,
     };
 
     const BUS: &str = ":1.12";
+    const TEXT_ROLE: &str = "text";
     const PATH: &str = "/org/a11y/atspi/accessible/39";
     const WINDOW: u64 = 27_262_979;
     const OTHER_WINDOW: u64 = 29_360_131;
@@ -789,6 +852,8 @@ mod tests {
     const OTHER_TOPLEVEL: &str = "/org/a11y/atspi/accessible/2";
     const FINGERPRINT: &str = "0123456789abcdef0123456789abcdef";
     const OTHER_FINGERPRINT: &str = "fedcba9876543210fedcba9876543210";
+    const PANEL_LABEL: &str = "Applications";
+    const PANEL_LAYER: i64 = 9;
     /// The run driver's replayed desktop frames, each with the helper output it was read from.
     const RUN_FIXTURES: &str = include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -800,7 +865,7 @@ mod tests {
             "bus": BUS, "path": path, "toplevel": [BUS, TOPLEVEL], "role": "push button",
             "name": name, "fingerprint": FINGERPRINT,
             "states": ["enabled", "sensitive", "focusable"], "bounds": bounds,
-            "actions": ["click"], "covered": false, "layer": 3,
+            "actions": ["click"], "covered": false, "layer": 3, "shell": false,
         })
     }
 
@@ -853,7 +918,7 @@ mod tests {
     }
 
     #[test_case(b"not json" ; "not_json")]
-    #[test_case(b"{\"version\":2}" ; "missing_fields")]
+    #[test_case(b"{\"version\":3}" ; "missing_fields")]
     #[test_case(b"[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]" ; "deep")]
     fn malformed_output_is_refused(output: &[u8]) {
         assert!(matches!(parse(output), Err(A11yError::Malformed(_))));
@@ -1018,6 +1083,23 @@ mod tests {
     }
 
     #[test]
+    fn a_panel_above_the_active_window_comes_after_it_and_is_shown_as_a_panel() {
+        let mut panel = raw_element("/panel", PANEL_LABEL, [0, 0, 10, 10]);
+        panel["layer"] = json!(PANEL_LAYER);
+        panel["shell"] = json!(true);
+        let window = raw_element(PATH, "OK", [20, 20, 10, 10]);
+
+        let tree = parsed(vec![panel, window]);
+        let (shown, _) = project(&tree, &geometry(), (u32::from(WIDTH), u32::from(HEIGHT)));
+
+        let listed: Vec<(&str, bool)> = shown
+            .iter()
+            .map(|shown| (shown.label.as_str(), shown.shell))
+            .collect();
+        assert_eq!(listed, [("OK", false), (PANEL_LABEL, true)]);
+    }
+
+    #[test]
     fn centers_count_in_the_screenshot_pixels() {
         let tree = parsed(vec![raw_element(PATH, "OK", [600, 380, 80, 40])]);
         let (shown, guards) = project(&tree, &geometry(), (640, 400));
@@ -1062,6 +1144,7 @@ mod tests {
             Stale::Moved => now["bounds"] = json!([10, 60, 80, 30]),
             Stale::Covered => now["covered"] = json!(true),
             Stale::Disabled => now["states"] = json!(["enabled"]),
+            Stale::ReadOnly => {}
             Stale::Moving => value["moved"] = json!(true),
             Stale::Cut => value["truncated"] = json!(true),
         }
@@ -1111,6 +1194,30 @@ mod tests {
         let fresh = parsed(vec![now, raw_element("/other", "Other", [0, 0, 5, 5])]);
         assert_eq!(
             focused(&guard_of(&observed), Some(WINDOW), &fresh),
+            expected
+        );
+    }
+
+    #[test_case(&[EDITABLE], TEXT_ROLE, Ok(()) ; "a_field_still_editable")]
+    #[test_case(&[], TERMINAL_ROLE, Ok(()) ; "a_terminal")]
+    #[test_case(&[], TEXT_ROLE, Err(Stale::ReadOnly) ; "a_field_made_read_only")]
+    fn text_goes_only_to_an_element_that_takes_it_now(
+        states: &[&str],
+        role: &str,
+        expected: Result<(), Stale>,
+    ) {
+        let field = |states: &[&str]| {
+            let mut element = raw_element(PATH, "Text", [10, 20, 80, 30]);
+            let mut raw_states = vec!["enabled", "sensitive"];
+            raw_states.extend(states);
+            element["states"] = json!(raw_states);
+            element["role"] = json!(role);
+            element
+        };
+        let observed = parsed(vec![field(&[EDITABLE])]);
+        let fresh = parsed(vec![field(states)]);
+        assert_eq!(
+            writable(&guard_of(&observed), Some(WINDOW), &fresh),
             expected
         );
     }
@@ -1251,6 +1358,7 @@ mod tests {
                         "center": [element.center.0, element.center.1],
                         "states": element.states,
                         "text": element.text,
+                        "field": element.field,
                     })
                 })
                 .collect();
@@ -1266,6 +1374,7 @@ mod tests {
                         "center": element["center"],
                         "states": element.get("states").cloned().unwrap_or(json!([])),
                         "text": element["text"],
+                        "field": element["field"],
                     })
                 })
                 .collect();

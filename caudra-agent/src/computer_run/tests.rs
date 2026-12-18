@@ -2,12 +2,14 @@
 //! the elements the server shows of it, which `caudra-computer` checks against each other, and
 //! each scenario scripts the engine's answers, the desktop's replies, and the inputs it expects.
 
+use std::array;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::Cursor;
+use std::mem;
 use std::path::Path;
 use std::slice;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -23,6 +25,7 @@ use caudra_decision::{
     DecisionResponse, NoulAnswer, QuestionType, Usage,
 };
 use caudra_storage::StateDir;
+use futures_lite::future;
 use image::{ImageFormat, Rgba, RgbaImage};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -30,16 +33,17 @@ use test_case::test_case;
 
 use super::ask;
 use super::drive::{
-    EFFECT_UNKNOWN, HOLD_POLL, NO_EVIDENCE, NO_FOCUSED_FIELD, NOT_CONFIRMED, PAUSED, SCREEN_ONLY,
-    SENSITIVE_FIELD, TAKEN_OVER, TIME_LIMIT, UNCHANGED_LIMIT,
+    EFFECT_UNKNOWN, EFFECT_UNSEEN, FIELD_UNTOLD, HOLD_POLL, NO_EVIDENCE, NO_FOCUSED_ELEMENT,
+    NOT_CONFIRMED, PAUSED, RUN_ENDED, SCREEN_ONLY, SENSITIVE_FIELD, SPEND_LIMIT, TAKEN_OVER,
+    TIME_LIMIT, UNCHANGED_LIMIT,
 };
-use super::grid::{GRID_IMAGE, Region};
+use super::grid::{self, GRID_IMAGE, Region};
 use super::{Driver, NO_ENGINE, Run, RunSpec};
 use crate::decisions::Decisions;
 use crate::engine_run::{ACT_CONFIDENCE, Clock, Compose, Composed, GIVEN, NOT_WAITING_FOR_TEXT};
 use crate::tools::native::computer::wire::{
-    AgentCall, AgentReply, AgentRequest, ElementReply, MarksReply, ObserveReply, RUN_PAUSED,
-    ScreenshotReply,
+    AgentCall, AgentReply, AgentRequest, ElementReply, MULTI_LINE_STATE, MarksReply, ObserveReply,
+    RUN_PAUSED, ScreenshotReply, TERMINAL_ROLE, USER_HOLDS_FIELD,
 };
 use crate::tools::native::computer::{Answer as Reply, ComputerReach};
 
@@ -60,10 +64,34 @@ const NO_ANSWER: &str = "the script has no answer left";
 const STEER: &str = "press save";
 const SECRET: &str = "s3cret";
 const CONTROL: u64 = 7;
+const LEASE: u64 = 41;
 const SCREEN_IMAGE: &str = "screen";
 /// A desktop twice the screenshot's size, so a step's target scales into it.
 const LARGE_DESKTOP: (u32, u32) = (2560, 1600);
 const SHADE_STEP: u8 = 40;
+/// The panel's clock ticking over, inside the top strip a run's look leaves out.
+const CLOCK_TICK: [u32; 4] = [1160, 4, 60, 18];
+const LOST_REPLY: &str = "the connection to the server closed";
+const CLICK_SAVE: [&str; 2] = [CLICK_TARGET, "e2"];
+const CLICK_TEXT: [&str; 2] = [CLICK_TARGET, "e1"];
+const CLICK_TARGET: &str = "click_target";
+const EDITOR: &str = "editor";
+const MARKS_FAILED: &str = "the elements could not be marked";
+const SAVED: &str = "saved";
+const FIRST_FIELD: &str = "e1";
+const PASSWORD_ROLE: &str = "password text";
+const PROMPT: &str = "$ ";
+const LISTED: &str = "$ ls\nnotes.txt\n$ ";
+const COMMANDS: [&str; 2] = ["ls", "pwd"];
+/// The `get` calls a run makes before it hears the goal is met: one before the step's decision
+/// and one before the goal check's.
+const GETS_BEFORE_THE_VERDICT: usize = 2;
+/// Two steps and two goal checks, the second of which asks what the first asked.
+const CACHED_RUN_DECISIONS: usize = 4;
+const FIRST_SHOT: &str = "shot-a";
+const SECOND_SHOT: &str = "shot-b";
+const UNKNOWN_SHOT: &str = "shot-z";
+const KEPT_PNG: &str = "iVBORw0KGgo=";
 
 #[derive(Debug, Deserialize)]
 struct Fixtures {
@@ -117,7 +145,6 @@ fn scenario(name: &str) -> Scenario {
 fn reason(name: &str) -> &'static str {
     match name {
         "UNCHANGED_LIMIT" => UNCHANGED_LIMIT,
-        "NO_FOCUSED_FIELD" => NO_FOCUSED_FIELD,
         "NO_EVIDENCE" => NO_EVIDENCE,
         "SCREEN_ONLY" => SCREEN_ONLY,
         "TAKEN_OVER" => TAKEN_OVER,
@@ -132,7 +159,9 @@ pub(crate) fn element(id: &str, role: &str, label: &str, states: &[&str]) -> Ele
         label: label.to_owned(),
         center: [10, 20],
         states: states.iter().map(|state| (*state).to_owned()).collect(),
+        shell: false,
         text: None,
+        field: None,
     }
 }
 
@@ -166,8 +195,20 @@ pub(crate) fn screen_png(width: u32, height: u32) -> Vec<u8> {
 }
 
 fn shaded_png(width: u32, height: u32, shade: u8) -> Vec<u8> {
+    painted_png(width, height, shade, None)
+}
+
+/// A `shade` screenshot with box `painted`, as `[x, y, width, height]`, in white.
+fn painted_png(width: u32, height: u32, shade: u8, painted: Option<[u32; 4]>) -> Vec<u8> {
     let value = shade.wrapping_mul(SHADE_STEP);
-    let image = RgbaImage::from_pixel(width, height, Rgba([value, value, value, 255]));
+    let mut image = RgbaImage::from_pixel(width, height, Rgba([value, value, value, 255]));
+    if let Some([x, y, box_width, box_height]) = painted {
+        for py in y..y + box_height {
+            for px in x..x + box_width {
+                image.put_pixel(px, py, Rgba([u8::MAX; 4]));
+            }
+        }
+    }
     let mut png = Vec::new();
     image
         .write_to(&mut Cursor::new(&mut png), ImageFormat::Png)
@@ -194,6 +235,21 @@ struct Desk {
     steer: Vec<String>,
     size: (u32, u32),
     pngs: HashMap<u8, String>,
+    /// The control generation the run was approved at, which every input must carry.
+    approved: Option<u64>,
+    /// Told once an input went out whose reply never comes back, as when the call is cancelled.
+    stalled: Option<flume::Sender<()>>,
+    /// The control generation the desktop moves to once the next input reaches it, as when the
+    /// user takes it while the input goes out.
+    taken: Option<u64>,
+    /// Whether the user holds the desktop, at the generation it answers.
+    held: bool,
+    /// The `get` calls the desktop answers before the user holds it.
+    gets_before_hold: Option<usize>,
+    /// The observations the desktop answers before the user ends the run from its viewer.
+    looks_before_end: Option<usize>,
+    /// Whether marking the elements on the screenshot fails.
+    unmarked: bool,
 }
 
 impl Desk {
@@ -216,7 +272,15 @@ impl Desk {
         let control = RunControl {
             paused: self.paused > 0,
             step: false,
-            steer: std::mem::take(&mut self.steer),
+            steer: mem::take(&mut self.steer),
+        };
+        let ended = match &mut self.looks_before_end {
+            Some(0) => true,
+            Some(looks) => {
+                *looks -= 1;
+                false
+            }
+            None => false,
         };
         self.paused = self
             .paused
@@ -235,12 +299,12 @@ impl Desk {
                 height: RECORDED.shot[1],
                 screenshot_id: format!("shot-{}", self.observed),
             },
-            marks: marks.then(|| MarksReply {
+            marks: (marks && !self.unmarked).then(|| MarksReply {
                 mime: PNG.to_owned(),
                 data: png,
             }),
-            marks_error: None,
-            run: Some(control),
+            marks_error: self.unmarked.then(|| MARKS_FAILED.to_owned()),
+            run: (!ended).then_some(control),
         }
     }
 
@@ -256,17 +320,30 @@ impl Desk {
                 self.events.push(event);
                 Ok(json!({}))
             }
-            AgentRequest::Get { .. } => Ok(json!({ "id": COMPUTER_ID, "control": self.control })),
+            AgentRequest::Get { .. } => {
+                match self.gets_before_hold {
+                    Some(0) => self.held = true,
+                    Some(gets) => self.gets_before_hold = Some(gets - 1),
+                    None => {}
+                }
+                Ok(json!({
+                "id": COMPUTER_ID,
+                "control": self.control,
+                    USER_HOLDS_FIELD: self.held,
+                }))
+            }
             request @ (AgentRequest::Act { .. }
             | AgentRequest::Click { .. }
-            | AgentRequest::DoubleClick { .. }
-            | AgentRequest::Key { .. }) => {
+            | AgentRequest::DoubleClick { .. }) => {
                 if self.hold > 0 {
                     self.hold -= 1;
                     return Err(RUN_PAUSED.to_owned());
                 }
                 let act = matches!(request, AgentRequest::Act { .. });
                 self.inputs.push(request);
+                if let Some(taken) = self.taken.take() {
+                    self.control = Some(taken);
+                }
                 let reply = self.replies.pop_front().unwrap_or_else(|| match act {
                     true => json!({ "result": "changed" }),
                     false => json!({ "sent": 1, "changed": true }),
@@ -285,7 +362,17 @@ struct Reach(Mutex<Desk>);
 
 impl ComputerReach for Reach {
     fn call(&self, call: AgentCall) -> Reply {
-        let reply = match self.0.lock().unwrap().reply(call.request) {
+        let mut desk = self.0.lock().unwrap();
+        assert_eq!(call.lease, Some(LEASE), "{:?}", call.request);
+        if call.request.sends_input() {
+            assert_eq!(call.control, desk.approved, "{:?}", call.request);
+            if let Some(stalled) = desk.stalled.take() {
+                desk.inputs.push(call.request);
+                let _ = stalled.send(());
+                return Box::pin(future::pending());
+            }
+        }
+        let reply = match desk.reply(call.request) {
             Ok(value) => AgentReply::Ok(value),
             Err(message) => AgentReply::Error(message),
         };
@@ -399,11 +486,20 @@ impl Clock for Instantly {
     }
 }
 
-/// Writes `text` for every field, and counts the calls.
+/// The side model: it writes its texts in turn, then nothing, and counts the calls.
 #[derive(Default)]
 struct Writer {
-    text: Option<String>,
+    texts: Mutex<VecDeque<String>>,
     calls: AtomicUsize,
+}
+
+impl Writer {
+    fn writing(texts: &[&str]) -> Self {
+        Self {
+            texts: Mutex::new(texts.iter().map(|text| (*text).to_owned()).collect()),
+            calls: AtomicUsize::new(0),
+        }
+    }
 }
 
 #[async_trait]
@@ -411,7 +507,7 @@ impl Compose for Writer {
     async fn compose(&self, _prompt: &str) -> Result<Composed, String> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         Ok(Composed {
-            text: self.text.clone(),
+            text: self.texts.lock().unwrap().pop_front(),
             usd: None,
         })
     }
@@ -427,7 +523,7 @@ struct Harness {
 }
 
 impl Harness {
-    fn desk(&self) -> std::sync::MutexGuard<'_, Desk> {
+    fn desk(&self) -> MutexGuard<'_, Desk> {
         self.reach.0.lock().unwrap()
     }
 
@@ -449,13 +545,17 @@ fn harness(desk: Desk, sees: bool, answers: &[Value], control: Option<u64>) -> H
         requests: Arc::clone(&requests),
     };
     let queue = Arc::new(Mutex::new(VecDeque::new()));
-    let reach = Arc::new(Reach(Mutex::new(desk)));
+    let reach = Arc::new(Reach(Mutex::new(Desk {
+        approved: control,
+        ..desk
+    })));
     let clock = Arc::new(Instantly::default());
     let driver = Driver {
         reach: Arc::clone(&reach) as Arc<dyn ComputerReach>,
         name: NAME.to_owned(),
         computer: Some(COMPUTER_ID.to_owned()),
         control,
+        lease: LEASE,
         directory: root.path().to_path_buf(),
         decisions: Some(decisions(root.path(), engine, &queue)),
         composer: Arc::new(Writer::default()),
@@ -544,7 +644,8 @@ fn replayed(scenario: &Scenario) -> (Harness, Value) {
             .collect::<Vec<_>>(),
     );
     desk.replies = scenario.replies.iter().cloned().collect();
-    desk.control = scenario.taken.or(scenario.control);
+    desk.control = scenario.control;
+    desk.taken = scenario.taken;
     let harness = harness(desk, scenario.sees, &scenario.answers, scenario.control);
     let result = harness.call(spec(scenario.inputs.clone()));
     (harness, result)
@@ -564,8 +665,8 @@ fn sent(harness: &Harness) -> Vec<Value> {
 #[test_case("uncertain_delivery" ; "uncertain_delivery")]
 #[test_case("duplicate_actions" ; "duplicate_actions")]
 #[test_case("grid_fallback" ; "grid_fallback")]
-#[test_case("typing_into_the_focused_field" ; "typing_into_the_focused_field")]
-#[test_case("no_focused_field" ; "no_focused_field")]
+#[test_case("typing_into_the_field_that_holds_the_focus" ; "typing_into_the_field_that_holds_the_focus")]
+#[test_case("typing_into_a_field_without_the_focus_clicks_it_first" ; "typing_into_a_field_without_the_focus_clicks_it_first")]
 #[test_case("done_without_evidence" ; "done_without_evidence")]
 #[test_case("screen_only_to_a_blind_engine" ; "screen_only_to_a_blind_engine")]
 #[test_case("takeover_mid_run" ; "takeover_mid_run")]
@@ -629,7 +730,7 @@ fn an_uncertain_input_holds_every_input_back_until_the_screen_changes() {
 
 #[test]
 fn a_run_without_an_engine_is_refused() {
-    let mut harness = harness(desk(&["editor"]), false, &[], None);
+    let mut harness = harness(desk(&[EDITOR]), false, &[], None);
     harness.driver.decisions = None;
 
     let refused = smol::block_on(harness.driver.call(spec(BTreeMap::new()), false));
@@ -641,14 +742,16 @@ fn a_run_without_an_engine_is_refused() {
 #[test]
 fn a_run_taken_over_waits_for_the_user_then_resumes_with_guidance() {
     let scenario = scenario("takeover_mid_run");
-    let (harness, held) = replayed(&scenario);
+    let (mut harness, held) = replayed(&scenario);
     let waiting = harness.desk().events.iter().find_map(|event| match event {
         RunEvent::End { waiting, .. } => Some(waiting.clone()),
         _ => None,
     });
     assert_eq!(waiting, Some(Some(TAKEN_OVER.to_owned())));
-    harness.desk().observe = vec!["saved".to_owned()];
+    harness.desk().observe = vec![SAVED.to_owned()];
     harness.desk().observed = 0;
+    harness.desk().approved = scenario.taken;
+    harness.driver.control = scenario.taken;
     harness.answer(&[
         json!({ "picks": [["operation", "done", 0.9]] }),
         json!({ "met": SURE }),
@@ -670,10 +773,10 @@ fn a_run_taken_over_waits_for_the_user_then_resumes_with_guidance() {
 
 #[test]
 fn a_paused_run_waits_for_the_user_then_acts() {
-    let mut paused = desk(&["editor", "saved"]);
+    let mut paused = desk(&[EDITOR, SAVED]);
     paused.paused = 2;
     let answers = [
-        json!({ "picks": [["operation", "key", SURE], ["key_target", "save", SURE]] }),
+        saving(),
         json!({ "picks": [["operation", "done", 0.9]] }),
         json!({ "met": SURE }),
     ];
@@ -687,15 +790,62 @@ fn a_paused_run_waits_for_the_user_then_acts() {
 }
 
 #[test]
+fn a_desktop_the_user_holds_is_never_shown_to_the_engine() {
+    let mut held = desk(&[EDITOR]);
+    held.control = Some(CONTROL);
+    held.held = true;
+    let harness = harness(held, true, &[], Some(CONTROL));
+
+    let result = harness.call(spec(BTreeMap::new()));
+
+    assert_eq!(result["needs"], "user", "{result}");
+    assert_eq!(result["reason"], TAKEN_OVER);
+    assert!(harness.requests.lock().unwrap().is_empty());
+    assert!(harness.desk().inputs.is_empty());
+}
+
+#[test]
+fn a_run_the_user_ended_from_the_viewer_stops_without_another_input() {
+    let mut ended = desk(&[EDITOR, SAVED]);
+    ended.looks_before_end = Some(1);
+    let answers = [saving()];
+    let harness = harness(ended, false, &answers, None);
+
+    let result = harness.call(spec(BTreeMap::new()));
+
+    assert_eq!(result["needs"], "user", "{result}");
+    assert_eq!(result["reason"], RUN_ENDED);
+    assert_eq!(harness.desk().inputs.len(), 1);
+}
+
+#[test]
+fn a_run_the_user_takes_while_the_goal_is_judged_does_not_end_done() {
+    let mut judged = desk(&[SAVED]);
+    judged.control = Some(CONTROL);
+    judged.gets_before_hold = Some(GETS_BEFORE_THE_VERDICT);
+    let answers = [
+        json!({ "picks": [["operation", "done", 0.9]] }),
+        json!({ "met": SURE }),
+    ];
+    let harness = harness(judged, false, &answers, Some(CONTROL));
+
+    let result = harness.call(spec(BTreeMap::new()));
+
+    assert_eq!(result["needs"], "user", "{result}");
+    assert_eq!(result["reason"], TAKEN_OVER);
+    assert_eq!(harness.requests.lock().unwrap().len(), answers.len());
+}
+
+#[test]
 fn the_goal_check_judges_the_screen_without_the_steps_so_far() {
     let answers = [
-        json!({ "picks": [["operation", "key", SURE], ["key_target", "save", SURE]] }),
+        saving(),
         json!({ "picks": [["operation", "done", 0.9]] }),
         json!({ "met": 0.5 }),
         json!({ "picks": [["operation", "done", 0.9]] }),
         json!({ "met": SURE }),
     ];
-    let frames = ["editor", "saved", "saved", "saved", "typed"];
+    let frames = [EDITOR, SAVED, SAVED, SAVED, "typed"];
     let harness = harness(desk(&frames), false, &answers, None);
 
     let result = harness.call(spec(BTreeMap::new()));
@@ -722,7 +872,7 @@ fn the_goal_check_judges_the_screen_without_the_steps_so_far() {
 
 #[test]
 fn a_pause_that_never_ends_stops_for_the_user_without_input() {
-    let mut paused = desk(&["editor"]);
+    let mut paused = desk(&[EDITOR]);
     paused.paused = usize::MAX;
     let harness = harness(paused, false, &[], None);
 
@@ -735,10 +885,10 @@ fn a_pause_that_never_ends_stops_for_the_user_without_input() {
 
 #[test]
 fn an_input_the_pause_held_back_is_tried_again() {
-    let mut held = desk(&["editor", "editor", "saved"]);
+    let mut held = desk(&[EDITOR, EDITOR, SAVED]);
     held.hold = 1;
     let answers = [
-        json!({ "picks": [["operation", "key", SURE], ["key_target", "save", SURE]] }),
+        saving(),
         json!({ "picks": [["operation", "done", 0.9]] }),
         json!({ "met": SURE }),
     ];
@@ -752,7 +902,7 @@ fn an_input_the_pause_held_back_is_tried_again() {
 
 #[test]
 fn the_time_limit_stops_a_run_before_it_decides() {
-    let harness = harness(desk(&["editor"]), false, &[], None);
+    let harness = harness(desk(&[EDITOR]), false, &[], None);
 
     let result = harness.call(RunSpec {
         max_seconds: Some(0),
@@ -764,8 +914,46 @@ fn the_time_limit_stops_a_run_before_it_decides() {
 }
 
 #[test]
+fn a_run_with_nothing_to_spend_writes_no_text() {
+    let mut harness = harness(desk(&[EDITOR]), false, &[typing(FIRST_FIELD)], None);
+    let writer = Arc::new(Writer::writing(&COMMANDS));
+    harness.driver.composer = Arc::clone(&writer) as Arc<dyn Compose>;
+
+    let result = harness.call(RunSpec {
+        max_usd: Some(0.0),
+        ..spec(BTreeMap::new())
+    });
+
+    assert_eq!(result["status"], "limit", "{result}");
+    assert_eq!(result["reason"], SPEND_LIMIT);
+    assert_eq!(writer.calls.load(Ordering::SeqCst), 0);
+    assert!(harness.desk().inputs.is_empty());
+}
+
+#[test]
+fn a_decision_the_cache_answers_counts_but_costs_nothing() {
+    let answers = [
+        json!({ "picks": [["operation", "done", 0.9]] }),
+        json!({ "met": HALF }),
+        json!({ "picks": [["operation", "done", 0.9]] }),
+    ];
+    let frames = [SAVED; CACHED_RUN_DECISIONS];
+    let harness = harness(desk(&frames), false, &answers, None);
+
+    let result = harness.call(RunSpec {
+        max_decisions: Some(CACHED_RUN_DECISIONS),
+        ..spec(BTreeMap::new())
+    });
+
+    let cost = &result["cost"];
+    assert_eq!(cost["decisions"], CACHED_RUN_DECISIONS, "{result}");
+    assert_eq!(harness.requests.lock().unwrap().len(), answers.len());
+    assert_eq!(cost["decision_input_tokens"], answers.len());
+}
+
+#[test]
 fn what_the_user_steers_with_reaches_the_next_decision() {
-    let mut steered = desk(&["editor"]);
+    let mut steered = desk(&[EDITOR]);
     steered.steer = vec![STEER.to_owned()];
     let harness = harness(
         steered,
@@ -787,10 +975,10 @@ fn what_the_user_steers_with_reaches_the_next_decision() {
 
 #[test]
 fn viewers_see_the_target_in_desktop_pixels() {
-    let mut large = desk(&["editor", "saved"]);
+    let mut large = desk(&[EDITOR, SAVED]);
     large.size = LARGE_DESKTOP;
     let answers = [
-        json!({ "picks": [["operation", "click", SURE], ["click_target", "e2", SURE]] }),
+        clicking(CLICK_SAVE),
         json!({ "picks": [["operation", "done", 0.9]] }),
         json!({ "met": SURE }),
     ];
@@ -813,11 +1001,8 @@ fn viewers_see_the_target_in_desktop_pixels() {
 
 #[test]
 fn an_endpoint_that_refuses_images_is_asked_with_text_only() {
-    let answers = [
-        json!({ "http": 400 }),
-        json!({ "picks": [["operation", "key", SURE], ["key_target", "save", SURE]] }),
-    ];
-    let harness = harness(desk(&["editor"]), true, &answers, None);
+    let answers = [json!({ "http": 400 }), saving()];
+    let harness = harness(desk(&[EDITOR]), true, &answers, None);
 
     harness.call(RunSpec {
         max_steps: Some(1),
@@ -833,7 +1018,7 @@ fn an_endpoint_that_refuses_images_is_asked_with_text_only() {
 fn a_password_field_takes_only_the_text_the_caller_resumes_with() {
     let mut password = RECORDED.frames["unfocused"].clone();
     password.elements[0] = ElementReply {
-        role: "password text".to_owned(),
+        role: PASSWORD_ROLE.to_owned(),
         label: "Password".to_owned(),
         ..password.elements[0].clone()
     };
@@ -866,6 +1051,117 @@ fn a_password_field_takes_only_the_text_the_caller_resumes_with() {
 }
 
 #[test]
+fn a_field_the_desktop_cannot_tell_apart_takes_no_text_given_for_it() {
+    let mut untold = RECORDED.frames["unfocused"].clone();
+    untold.elements[0] = ElementReply {
+        role: PASSWORD_ROLE.to_owned(),
+        field: None,
+        ..untold.elements[0].clone()
+    };
+    let mut locked = desk(&["untold"]);
+    locked.frames.insert("untold".to_owned(), untold);
+    let harness = harness(locked, false, &[typing(FIRST_FIELD)], None);
+
+    let held = harness.call(spec(BTreeMap::new()));
+
+    assert_eq!(held["needs"], "guidance", "{held}");
+    assert_eq!(held["reason"], FIELD_UNTOLD);
+    assert!(harness.desk().inputs.is_empty());
+}
+
+/// The editor's frame with its first element changed by `change`, shaded `shade`.
+fn reshaped(shade: u8, change: impl FnOnce(&mut ElementReply)) -> Frame {
+    let mut frame = RECORDED.frames[EDITOR].clone();
+    frame.shade = shade;
+    change(&mut frame.elements[0]);
+    frame
+}
+
+fn typing(target: &str) -> Value {
+    json!({ "picks": [["operation", "type", SURE], ["type_target", target, SURE]] })
+}
+
+fn typed_texts(harness: &Harness) -> Vec<String> {
+    sent(harness)
+        .iter()
+        .filter_map(|input| input["text"].as_str().map(str::to_owned))
+        .collect()
+}
+
+#[test]
+fn a_second_command_typed_into_a_terminal_is_written_anew() {
+    let terminal = |shade, shown: &str| {
+        reshaped(shade, |element| {
+            element.role = TERMINAL_ROLE.to_owned();
+            element.states.clear();
+            element.text = Some(shown.to_owned());
+        })
+    };
+    let mut shell = desk(&["prompt", "listed"]);
+    shell
+        .frames
+        .insert("prompt".to_owned(), terminal(1, PROMPT));
+    shell
+        .frames
+        .insert("listed".to_owned(), terminal(2, LISTED));
+    let mut harness = harness(
+        shell,
+        false,
+        &[typing(FIRST_FIELD), typing(FIRST_FIELD)],
+        None,
+    );
+    let writer = Arc::new(Writer::writing(&COMMANDS));
+    harness.driver.composer = Arc::clone(&writer) as Arc<dyn Compose>;
+
+    harness.call(spec(BTreeMap::new()));
+
+    assert_eq!(typed_texts(&harness), COMMANDS);
+    assert_eq!(writer.calls.load(Ordering::SeqCst), COMMANDS.len());
+}
+
+#[test]
+fn text_written_for_a_one_line_field_is_typed_again_only_after_a_refusal() {
+    let entry = |shade, shown: Option<&str>| {
+        reshaped(shade, |element| {
+            element.states.retain(|state| state != MULTI_LINE_STATE);
+            element.text = shown.map(str::to_owned);
+        })
+    };
+    let mut form = desk(&["entry", "entry", "filled"]);
+    form.frames.insert("entry".to_owned(), entry(1, None));
+    form.frames
+        .insert("filled".to_owned(), entry(2, Some(COMMANDS[0])));
+    form.replies = VecDeque::from([json!({ "result": "stale_before_input" })]);
+    let answers = [
+        typing(FIRST_FIELD),
+        typing(FIRST_FIELD),
+        typing(FIRST_FIELD),
+    ];
+    let mut harness = harness(form, false, &answers, None);
+    let writer = Arc::new(Writer::writing(&COMMANDS));
+    harness.driver.composer = Arc::clone(&writer) as Arc<dyn Compose>;
+
+    harness.call(spec(BTreeMap::new()));
+
+    assert_eq!(
+        typed_texts(&harness),
+        [COMMANDS[0], COMMANDS[0], COMMANDS[1]]
+    );
+    assert_eq!(writer.calls.load(Ordering::SeqCst), COMMANDS.len());
+}
+
+#[test]
+fn a_key_goes_only_to_an_element_holding_the_focus() {
+    let answers = [saving()];
+    let harness = harness(desk(&["unfocused"]), false, &answers, None);
+
+    let held = harness.call(spec(BTreeMap::new()));
+
+    assert_eq!(held["reason"], NO_FOCUSED_ELEMENT, "{held}");
+    assert!(harness.desk().inputs.is_empty());
+}
+
+#[test]
 fn text_for_a_run_not_waiting_for_any_is_refused() {
     let (harness, held) = replayed(&scenario("takeover_mid_run"));
 
@@ -882,11 +1178,34 @@ fn text_for_a_run_not_waiting_for_any_is_refused() {
     assert_eq!(refused, Err(NOT_WAITING_FOR_TEXT.to_owned()));
 }
 
+#[test_case(Some(FIRST_SHOT), Some(KEPT_PNG) ; "unchanged_since_the_kept_one")]
+#[test_case(Some(UNKNOWN_SHOT), None ; "unchanged_since_one_the_run_never_saw")]
+fn a_screenshot_left_out_as_unchanged_takes_the_png_the_run_kept(
+    since: Option<&str>,
+    png: Option<&str>,
+) {
+    let mut run = run();
+    let mut first = observation(Vec::new()).screenshot;
+    first.screenshot_id = FIRST_SHOT.to_owned();
+    first.png = Some(KEPT_PNG.to_owned());
+    run.keep_shot(&mut first);
+    let mut second = observation(Vec::new()).screenshot;
+    second.screenshot_id = SECOND_SHOT.to_owned();
+    second.unchanged_since = since.map(str::to_owned);
+    let mut third = second.clone();
+    third.unchanged_since = Some(SECOND_SHOT.to_owned());
+
+    run.keep_shot(&mut second);
+    run.keep_shot(&mut third);
+
+    assert_eq!(second.png.as_deref(), png);
+    assert_eq!(third.png.as_deref(), png);
+}
+
 #[test]
 fn a_step_call_sends_one_input_at_most() {
-    let answers =
-        [json!({ "picks": [["operation", "click", SURE], ["click_target", "e2", SURE]] })];
-    let harness = harness(desk(&["editor", "saved"]), false, &answers, Some(CONTROL));
+    let answers = [clicking(CLICK_SAVE)];
+    let harness = harness(desk(&[EDITOR, SAVED]), false, &answers, Some(CONTROL));
 
     let result = smol::block_on(harness.driver.call(spec(BTreeMap::new()), true)).unwrap();
 
@@ -895,13 +1214,13 @@ fn a_step_call_sends_one_input_at_most() {
 }
 
 /// What a calibration row answered: which question set, on which screenshot, and for a grid
-/// level, the cells it descended through.
+/// level, the block of cells each level before it narrowed to.
 #[derive(Debug, Deserialize)]
 struct Calibrated {
     set: Asked,
     screen: String,
     #[serde(default)]
-    cells: Vec<usize>,
+    path: Vec<Vec<usize>>,
     answers: BTreeMap<String, Calibration>,
 }
 
@@ -960,20 +1279,34 @@ fn scored(row: &Calibrated, reference: &CalibrationReference) -> (bool, f64) {
         }
         (Asked::Step, Calibration::Choice { choice, p }) => (*choice == truth.operation, p[choice]),
         (Asked::Grid, Calibration::Choice { choice, p }) => {
-            let [x, y, width, height] = truth.target.unwrap();
-            let center = (x + width / 2, y + height / 2);
+            let target = truth.target.unwrap();
             let region = row
-                .cells
+                .path
                 .iter()
-                .fold(Region::SCREEN, |region, index| region.cell(*index));
-            let expected = (0..ask::CELLS)
-                .find(|index| {
-                    region
-                        .cell(*index)
-                        .holds(center, reference.width, reference.height)
+                .fold(Region::SCREEN, |region, cells| region.block(cells).unwrap());
+            let weights: [f64; ask::CELLS] =
+                array::from_fn(|index| p.get(&ask::cell_key(index)).copied().unwrap_or_default());
+            if let Some(block) = grid::sure_block(&weights) {
+                let held = region.block(&block).unwrap().overlaps(
+                    target,
+                    reference.width,
+                    reference.height,
+                );
+                return (held, block.iter().map(|index| weights[*index]).sum());
+            }
+            let expected: Vec<String> = (0..ask::CELLS)
+                .filter(|index| {
+                    region.cell(*index).is_some_and(|cell| {
+                        cell.overlaps(target, reference.width, reference.height)
+                    })
                 })
-                .map_or_else(|| ask::NONE.to_owned(), ask::cell_key);
-            (*choice == expected, p[choice])
+                .map(ask::cell_key)
+                .collect();
+            let right = match expected.is_empty() {
+                true => *choice == ask::NONE,
+                false => expected.contains(choice),
+            };
+            (right, p[choice])
         }
         (set, answer) => panic!("a {set:?} row answered {answer:?}"),
     }
@@ -1007,4 +1340,190 @@ fn no_recorded_engine_answer_that_misses_the_reference_reaches_the_act_threshold
         confident_misses.is_empty(),
         "lines {confident_misses:?} miss the reference at or above {ACT_CONFIDENCE}"
     );
+}
+
+/// The engine's answer that presses Ctrl+S.
+fn saving() -> Value {
+    json!({ "picks": [["operation", "save", SURE]] })
+}
+
+/// The engine's answer that clicks `target`, as a pick of its target question.
+fn clicking([question, element]: [&str; 2]) -> Value {
+    json!({ "picks": [["operation", "click", SURE], [question, element, SURE]] })
+}
+
+fn resumed(harness: &Harness, once: bool) -> Value {
+    let run = harness
+        .desk()
+        .events
+        .iter()
+        .find_map(|event| match event {
+            RunEvent::Start { run, .. } => Some(run.clone()),
+            _ => None,
+        })
+        .unwrap();
+    smol::block_on(harness.driver.call(
+        RunSpec {
+            name: NAME.to_owned(),
+            resume: Some(run),
+            guidance: Some(STEER.to_owned()),
+            ..RunSpec::default()
+        },
+        once,
+    ))
+    .unwrap()
+}
+
+#[test_case(true ; "a_step")]
+#[test_case(false ; "a_run")]
+fn an_input_of_unknown_effect_holds_back_every_later_call_on_the_same_screen(once: bool) {
+    let mut unknown = desk(&[EDITOR]);
+    unknown.replies = [json!({ "result": "sent_effect_unknown" })].into();
+    let harness = harness(unknown, false, &[clicking(CLICK_SAVE)], None);
+
+    let first = smol::block_on(harness.driver.call(spec(BTreeMap::new()), once)).unwrap();
+    let later = resumed(&harness, once);
+
+    let outcome = first["steps"][0]["outcome"].as_str().unwrap();
+    assert!(outcome.starts_with(EFFECT_UNKNOWN), "{outcome}");
+    assert_eq!(later["reason"], EFFECT_UNSEEN, "{later}");
+    assert_eq!(harness.desk().inputs.len(), 1);
+}
+
+#[test]
+fn a_reply_lost_after_the_input_went_out_counts_as_of_unknown_effect() {
+    let mut lost = desk(&[EDITOR]);
+    lost.replies = [json!({ "error": LOST_REPLY })].into();
+    let harness = harness(lost, false, &[clicking(CLICK_SAVE)], None);
+
+    let result = harness.call(spec(BTreeMap::new()));
+
+    let outcome = result["steps"][0]["outcome"].as_str().unwrap();
+    assert!(outcome.starts_with(EFFECT_UNKNOWN), "{outcome}");
+    assert_eq!(result["reason"], EFFECT_UNSEEN, "{result}");
+    assert_eq!(harness.desk().inputs.len(), 1);
+}
+
+#[test]
+fn an_action_sent_once_on_a_screen_is_not_sent_again_after_another() {
+    let mut unchanged = desk(&[EDITOR]);
+    unchanged.replies = [
+        json!({ "result": "unchanged" }),
+        json!({ "result": "unchanged" }),
+    ]
+    .into();
+    let answers = [
+        clicking(CLICK_SAVE),
+        clicking(CLICK_TEXT),
+        clicking(CLICK_SAVE),
+        clicking(CLICK_SAVE),
+    ];
+    let harness = harness(unchanged, false, &answers, None);
+
+    let result = harness.call(spec(BTreeMap::new()));
+
+    assert_eq!(result["reason"], UNCHANGED_LIMIT, "{result}");
+    assert_eq!(harness.desk().inputs.len(), 2);
+}
+
+#[test]
+fn a_ticking_clock_does_not_show_an_input_of_unknown_effect_took() {
+    let mut ticking = desk(&["bare", "bare_done"]);
+    let [width, height] = RECORDED.shot;
+    let (bare, ticked) = (&RECORDED.frames["bare"], &RECORDED.frames["bare_done"]);
+    ticking.pngs.insert(
+        bare.shade,
+        STANDARD.encode(painted_png(width, height, bare.shade, None)),
+    );
+    ticking.pngs.insert(
+        ticked.shade,
+        STANDARD.encode(painted_png(width, height, bare.shade, Some(CLOCK_TICK))),
+    );
+    ticking.replies = [json!({ "sent": 2, "settled": false })].into();
+    let answers = [
+        json!({ "picks": [["operation", "click", SURE]] }),
+        json!({ "picks": [["cell", "c5", SURE]] }),
+        json!({ "picks": [["cell", "c5", SURE]] }),
+        json!({ "picks": [["cell", "c5", SURE]] }),
+    ];
+    let harness = harness(ticking, true, &answers, None);
+
+    let result = harness.call(spec(BTreeMap::new()));
+
+    assert_eq!(result["reason"], EFFECT_UNSEEN, "{result}");
+    assert_eq!(harness.desk().inputs.len(), 1);
+}
+
+#[test]
+fn a_screen_whose_marks_failed_is_still_narrowed_on_its_screenshot() {
+    let mut unmarked = desk(&["bare", "bare_done"]);
+    unmarked.unmarked = true;
+    unmarked.replies = [json!({ "sent": 2, "changed": true })].into();
+    let answers = [
+        json!({ "picks": [["operation", "click", SURE]] }),
+        json!({ "picks": [["cell", "c5", SURE]] }),
+        json!({ "picks": [["cell", "c5", SURE]] }),
+        json!({ "picks": [["cell", "c5", SURE]] }),
+    ];
+    let harness = harness(unmarked, true, &answers, None);
+
+    let result = harness.call(RunSpec {
+        max_steps: Some(1),
+        ..spec(BTreeMap::new())
+    });
+
+    assert_ne!(result["reason"], SCREEN_ONLY, "{result}");
+    assert!(matches!(
+        harness.desk().inputs[..],
+        [AgentRequest::Click { .. }]
+    ));
+    assert_eq!(
+        harness.requests.lock().unwrap()[0].images[0].id,
+        SCREEN_IMAGE
+    );
+}
+
+#[test]
+fn the_goal_check_sees_the_screenshot_of_a_screen_that_lists_elements() {
+    let answers = [
+        json!({ "picks": [["operation", "done", SURE]] }),
+        json!({ "met": SURE }),
+    ];
+    let harness = harness(desk(&[SAVED]), true, &answers, None);
+
+    let result = harness.call(spec(BTreeMap::new()));
+
+    assert_eq!(result["status"], "done", "{result}");
+    let requests = harness.requests.lock().unwrap();
+    let check = requests
+        .iter()
+        .find(|request| request.questions.contains_key(ask::GOAL_MET))
+        .unwrap();
+    let images: Vec<&str> = check.images.iter().map(|image| image.id.as_str()).collect();
+    assert_eq!(images, [SCREEN_IMAGE]);
+}
+
+#[test]
+fn a_call_cancelled_while_its_input_goes_out_leaves_the_run_holding_input_back() {
+    let (stalled, input_went_out) = flume::bounded(1);
+    let mut stalling = desk(&[EDITOR]);
+    stalling.stalled = Some(stalled);
+    let harness = harness(stalling, false, &[clicking(CLICK_SAVE)], None);
+
+    let cancelled = future::block_on(future::or(
+        async {
+            harness
+                .driver
+                .call(spec(BTreeMap::new()), false)
+                .await
+                .unwrap();
+            false
+        },
+        async { input_went_out.recv_async().await.is_ok() },
+    ));
+    let resumed = resumed(&harness, false);
+
+    assert!(cancelled);
+    assert_eq!(resumed["reason"], EFFECT_UNSEEN, "{resumed}");
+    assert_eq!(harness.desk().inputs.len(), 1);
 }

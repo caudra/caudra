@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 use crate::decisions::{DecisionFeature, Decisions};
 use crate::engine_run::{
     Clock, Compose, Cost, GOAL_REQUIRED, HeldRuns, Images, NOT_WAITING_FOR_TEXT, Need, Status,
-    Step, bounded, engine,
+    Step, bounded, engine, guide,
 };
 use crate::tools::native::browser::BrowserReach;
 
@@ -136,7 +136,9 @@ impl Run {
             self.supplied = Some((field, text));
         }
         self.inputs.extend(spec.inputs);
-        self.guidance.extend(spec.guidance);
+        if let Some(text) = spec.guidance {
+            guide(&mut self.guidance, text);
+        }
         if let Some(max_steps) = spec.max_steps {
             self.max_steps = max_steps;
         }

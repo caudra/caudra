@@ -1,5 +1,5 @@
 import { useState, type CSSProperties, type FormEvent } from "react"
-import { PauseIcon, PlayIcon, StepForwardIcon } from "lucide-react"
+import { PauseIcon, PlayIcon, SquareIcon, StepForwardIcon } from "lucide-react"
 import { Notice } from "#web/components/surfaces/notice"
 import { Button } from "#web/components/ui/button"
 import { Input } from "#web/components/ui/input"
@@ -14,17 +14,20 @@ const MAX_STEER_CHARS = 500
 const PERCENT = 100
 
 /** What the user does with the run that drives the tab or desktop: pause it, let one step through,
- * resume it, or tell it what to do next. `chip` says who drives what. */
+ * resume it, or tell it what to do next. `chip` says who drives what, and `endable` offers ending
+ * the run, which only a desktop takes. */
 export function RunBar({
   driving,
   send,
   unavailable,
-  chip = DRIVING
+  chip = DRIVING,
+  endable = false
 }: {
   driving: Driving
   send: (message: ClientMessage) => void
   unavailable: string | null
   chip?: string
+  endable?: boolean
 }) {
   const [text, setText] = useState("")
   const steer = (event: FormEvent) => {
@@ -63,6 +66,12 @@ export function RunBar({
           <StepForwardIcon />
           <span className="browser-label">Step</span>
         </Control>
+        {endable && (
+          <Control unavailable={unavailable} onClick={() => send({ type: "endRun" })}>
+            <SquareIcon />
+            <span className="browser-label">End</span>
+          </Control>
+        )}
         <form className="browser-run-steer" onSubmit={steer}>
           <Input
             aria-label={STEER}

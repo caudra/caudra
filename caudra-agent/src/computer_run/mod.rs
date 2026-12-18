@@ -7,25 +7,30 @@
 mod ask;
 mod drive;
 mod grid;
+mod guard;
 mod table;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::mem;
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
 use caudra_browser::codrive::RunEvent;
 use caudra_storage::id::{ComputerRun, ComputerRunId};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use self::guard::Guards;
 use crate::decisions::{DecisionFeature, Decisions};
 use crate::engine_run::{
     Clock, Compose, Cost, GOAL_REQUIRED, HeldRuns, Images, NOT_WAITING_FOR_TEXT, Need, Status,
-    Step, bounded, engine,
+    Step, bounded, engine, guide,
 };
 use crate::tools::native::computer::ComputerReach;
-use crate::tools::native::computer::wire::{AgentCall, AgentRequest, PROTOCOL_VERSION};
+use crate::tools::native::computer::wire::{
+    AgentCall, AgentRequest, PROTOCOL_VERSION, ScreenshotReply,
+};
 
 const DEFAULT_MAX_STEPS: usize = 30;
 /// A pointer action on a screen without elements takes a decision per grid level besides its
@@ -89,15 +94,27 @@ pub(crate) struct Run {
     images: Images,
     /// The endpoint refused this run's images once, so it gets text only.
     text_only: bool,
-    /// What the side model wrote for fields, by their key.
+    /// What the side model wrote for single-line fields, by the server's field identity, until
+    /// it was typed with a known effect.
     composed: HashMap<String, String>,
-    /// The key of the field the run stopped for text on.
+    /// The server's identity of the field the run stopped for text on.
     pending: Option<String>,
     /// The text the caller resumed with, which only the field it stopped on takes, once.
     supplied: Option<(String, String)>,
     /// Inputs typed into password fields, which no other field may take.
     secret_inputs: HashSet<String>,
+    guards: Guards,
+    /// The newest screenshot the desktop sent, which it leaves out of an observation of the
+    /// same screen.
+    shot: Option<Shot>,
     cost: Cost,
+}
+
+/// A screenshot as base64 PNG, and the IDs of the observations that showed it.
+#[derive(Debug, Clone, Default)]
+struct Shot {
+    ids: HashSet<String>,
+    png: String,
 }
 
 impl Run {
@@ -117,6 +134,25 @@ impl Run {
         }
     }
 
+    /// Keeps `screenshot` when it comes with its PNG, and gives it the kept one when the desktop
+    /// left it out as unchanged since a screenshot the run holds.
+    pub(super) fn keep_shot(&mut self, screenshot: &mut ScreenshotReply) {
+        let id = screenshot.screenshot_id.clone();
+        match (&screenshot.png, &screenshot.unchanged_since, &mut self.shot) {
+            (Some(png), _, kept) => {
+                *kept = Some(Shot {
+                    ids: HashSet::from([id]),
+                    png: png.clone(),
+                });
+            }
+            (None, Some(since), Some(kept)) if kept.ids.contains(since) => {
+                screenshot.png = Some(kept.png.clone());
+                kept.ids.insert(id);
+            }
+            _ => {}
+        }
+    }
+
     /// Takes what a resuming call adds: text for the field it stopped on, more inputs, guidance,
     /// and new caps.
     fn resume(&mut self, spec: RunSpec) -> Result<(), String> {
@@ -125,12 +161,17 @@ impl Run {
             .keys()
             .filter(|name| !self.inputs.contains_key(*name));
         bounded(&spec.inputs, self.inputs.len() + added.count())?;
+        if spec.text.is_some() || spec.guidance.is_some() || !spec.inputs.is_empty() {
+            self.guards.unchanged = 0;
+        }
         if let Some(text) = spec.text {
             let field = self.pending.take().ok_or(NOT_WAITING_FOR_TEXT.to_owned())?;
             self.supplied = Some((field, text));
         }
         self.inputs.extend(spec.inputs);
-        self.guidance.extend(spec.guidance);
+        if let Some(text) = spec.guidance {
+            guide(&mut self.guidance, text);
+        }
         let caps = [
             (&mut self.max_steps, spec.max_steps),
             (&mut self.max_decisions, spec.max_decisions),
@@ -217,7 +258,8 @@ fn hold(id: ComputerRunId, session: Option<String>, run: Run) {
 }
 
 /// A run one call holds while it works on it. Dropped before [`Lease::release`], as when the
-/// call is cancelled, it ends the run's drive of the desktop and holds the run for resuming.
+/// call is cancelled, it ends the run's drive of the desktop and holds the run for resuming. Its
+/// end carries the call's lease, so a resumed call the desktop heard of first keeps driving it.
 struct Lease<'a> {
     driver: &'a Driver,
     id: ComputerRunId,
@@ -236,7 +278,7 @@ impl Drop for Lease<'_> {
         if self.released {
             return;
         }
-        let run = std::mem::take(self.run);
+        let run = mem::take(self.run);
         let ended = self
             .driver
             .reach
@@ -256,6 +298,9 @@ pub(crate) struct Driver {
     /// The desktop's control generation when the run was approved, which the server refuses its
     /// input for once the user took the desktop since.
     pub control: Option<u64>,
+    /// This call's own mark, which the desktop takes the run's drive events and input with
+    /// only while no later call drives it.
+    pub lease: u64,
     /// The project directory, which decisions are logged under.
     pub directory: PathBuf,
     pub decisions: Option<Decisions>,
@@ -333,6 +378,7 @@ impl Driver {
             session: self.session.clone(),
             computer: self.computer.clone(),
             control: self.control,
+            lease: Some(self.lease),
             request,
         }
     }
@@ -383,27 +429,38 @@ impl Driver {
     }
 }
 
+/// What one call of a run returns.
+#[derive(Serialize)]
+struct Outcome<'a> {
+    status: Status,
+    run: String,
+    computer: &'a str,
+    steps: &'a [Step],
+    cost: &'a Cost,
+    untrusted: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    needs: Option<Need>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    field: Option<&'a Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    observation: Option<&'a Value>,
+}
+
 fn result(id: &ComputerRunId, name: &str, run: &Run, first: usize, ending: &Ending) -> Value {
-    let mut value = json!({
-        "status": ending.status,
-        "run": id.to_string(),
-        "computer": name,
-        "steps": run.steps[first..],
-        "cost": run.cost,
-        "untrusted": true,
-    });
-    let extra = [
-        ("needs", ending.need.map(|need| json!(need))),
-        ("reason", ending.reason.as_ref().map(|reason| json!(reason))),
-        ("field", ending.field.clone()),
-        ("observation", ending.observation.clone()),
-    ];
-    for (key, extra) in extra {
-        if let Some(extra) = extra {
-            value[key] = extra;
-        }
-    }
-    value
+    json!(Outcome {
+        status: ending.status,
+        run: id.to_string(),
+        computer: name,
+        steps: &run.steps[first..],
+        cost: &run.cost,
+        untrusted: true,
+        needs: ending.need,
+        reason: ending.reason.as_deref(),
+        field: ending.field.as_ref(),
+        observation: ending.observation.as_ref(),
+    })
 }
 
 #[cfg(test)]

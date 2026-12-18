@@ -13,15 +13,16 @@ use axum::{Extension, Json, Router};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use caudra_agent::tools::native::computer::wire::{
-    AGENT_PATH, ActResult, AgentCall, AgentReply, AgentRequest, DEFAULT_EXEC_TIMEOUT_SECS,
-    DEFAULT_READ_BYTES, DescribeReply, ExecReply, MAX_EXEC_TIMEOUT_SECS, MAX_FILE_BYTES,
-    MAX_READ_BYTES, MAX_SINCE_BYTES, MIN_EXEC_TIMEOUT_SECS, PROTOCOL_VERSION, ReadReply,
-    SinceReply,
+    AGENT_PATH, AgentCall, AgentReply, AgentRequest, DEFAULT_EXEC_TIMEOUT_SECS, DEFAULT_READ_BYTES,
+    DescribeReply, ExecReply, MAX_EXEC_TIMEOUT_SECS, MAX_FILE_BYTES, MAX_READ_BYTES,
+    MAX_SINCE_BYTES, MIN_EXEC_TIMEOUT_SECS, PROTOCOL_VERSION, ReadReply, SinceReply,
+    USER_HOLDS_FIELD,
 };
 use caudra_computer::backend::{
     BackendError, Command, ExecEvent, ExecRun, ExecSpec, FileRead, ProcessSpec,
 };
 use caudra_computer::catalog::Catalog;
+use caudra_computer::desktop::control::Owner;
 use caudra_computer::registry::{AGENT_CREATOR, Computers, CreateRequest, RegistryError};
 use caudra_storage::id::ComputerId;
 use http::StatusCode;
@@ -35,6 +36,7 @@ use workcell_output_filter::{
 };
 use workcell_shell::{OUTPUT_LIMIT_BYTES, OutputCapture, ShellStream, StreamDecoder};
 
+use super::codrive::Permit;
 use super::{
     ComputerRefusal, ComputerService, ComputerView, created, desktop, observe, plain, removed,
     service, started, stopped, terminal_in,
@@ -60,8 +62,6 @@ const EXEC_LOST: &str = "the command's start ended without an answer";
 const CONTROL_FIELD: &str = "control";
 /// How long killing a command may take before the server gives up on it.
 const KILL_BUDGET: Duration = Duration::from_secs(10);
-/// The field of an `act` answer saying whether its input went out.
-const RESULT_FIELD: &str = "result";
 
 /// The routes only the command line's secret opens. A session's agent sends the secret it read
 /// from the server's record, as `caudra computer` does, so the server answers its calls as it
@@ -136,6 +136,7 @@ async fn answer(state: &Arc<NodeState>, call: AgentCall) -> Result<Value, Comput
     }
     let expecting = expected.as_ref();
     let session = call.session;
+    let lease = call.lease;
     Ok(match call.request {
         AgentRequest::Images => json!(Catalog::new(&service.config().images)?.images()),
         AgentRequest::List => {
@@ -168,11 +169,10 @@ async fn answer(state: &Arc<NodeState>, call: AgentCall) -> Result<Value, Comput
                 return Err(RegistryError::Replaced(name).into());
             }
             let mut view = json!(ComputerView::from(&computer));
-            view[CONTROL_FIELD] = service
-                .desktops()
-                .controls()
-                .generation(computer.record.id)
-                .into();
+            let control = service.desktops().controls().watch(computer.record.id);
+            let control = control.borrow();
+            view[CONTROL_FIELD] = control.generation.into();
+            view[USER_HOLDS_FIELD] = (control.owner == Owner::User).into();
             view
         }
         AgentRequest::Start { name } => match started(service, name.clone(), expected).await? {
@@ -281,7 +281,9 @@ async fn answer(state: &Arc<NodeState>, call: AgentCall) -> Result<Value, Comput
         }
         AgentRequest::Drive { name, event } => {
             let target = service.computers().await?.desktop(&name, expecting).await?;
-            service.codrives().on_run(target.computer, session, event)?;
+            service
+                .codrives()
+                .on_run(target.computer, session, lease, event)?;
             json!({ "computer": name })
         }
         request @ (AgentRequest::Screenshot { .. }
@@ -295,19 +297,29 @@ async fn answer(state: &Arc<NodeState>, call: AgentCall) -> Result<Value, Comput
         | AgentRequest::Clipboard { .. }
         | AgentRequest::Desktop { .. }) => {
             let session = session.as_deref().unwrap_or_default();
-            let admitted = admitted(service, &request, expecting).await?;
-            let answer = desktop::answer(service, request, expected, call.control, session).await?;
-            stepped(service, admitted, &answer);
-            answer
+            let permit = admitted(service, &request, expecting, lease).await?;
+            let caller = Caller {
+                expected,
+                control: call.control,
+                lease,
+                session,
+                permit: permit.as_ref(),
+            };
+            desktop::answer(service, request, caller).await?
         }
         request @ (AgentRequest::Observe { .. }
         | AgentRequest::Act { .. }
         | AgentRequest::WaitFor { .. }) => {
             let session = session.as_deref().unwrap_or_default();
-            let admitted = admitted(service, &request, expecting).await?;
-            let answer = observe::answer(service, request, expected, call.control, session).await?;
-            stepped(service, admitted, &answer);
-            answer
+            let permit = admitted(service, &request, expecting, lease).await?;
+            let caller = Caller {
+                expected,
+                control: call.control,
+                lease,
+                session,
+                permit: permit.as_ref(),
+            };
+            observe::answer(service, request, caller).await?
         }
         AgentRequest::Preview { request } => {
             let session = session.as_deref().unwrap_or_default();
@@ -324,26 +336,30 @@ async fn answer(state: &Arc<NodeState>, call: AgentCall) -> Result<Value, Comput
     })
 }
 
-/// The computer whose desktop input `request` sends, once the run driving it is not held
-/// paused. `None` for a call that sends no input.
-async fn admitted(
-    service: &ComputerService,
+/// What one desktop call of a session asks besides its request.
+pub(super) struct Caller<'a> {
+    /// The computer the user approved the call in.
+    pub expected: Option<ComputerId>,
+    /// The control generation the call was approved at, whose input the user taking the desktop
+    /// since refuses.
+    pub control: Option<u64>,
+    /// The lease of the run call that sends it.
+    pub lease: Option<u64>,
+    pub session: &'a str,
+    /// The co-drive's admission of its input, `None` for a call that sends none.
+    pub permit: Option<&'a Permit<'a>>,
+}
+
+/// The admission of the desktop input `request` sends under `lease`, once the run driving it
+/// is not held paused and still drives it under that lease. `None` for a call that sends no
+/// input.
+async fn admitted<'a>(
+    service: &'a ComputerService,
     request: &AgentRequest,
     expected: Option<&ComputerId>,
-) -> Result<Option<ComputerId>, ComputerRefusal> {
-    let sends_input = matches!(
-        request,
-        AgentRequest::Click { .. }
-            | AgentRequest::DoubleClick { .. }
-            | AgentRequest::Move { .. }
-            | AgentRequest::Drag { .. }
-            | AgentRequest::Scroll { .. }
-            | AgentRequest::Type { .. }
-            | AgentRequest::Key { .. }
-            | AgentRequest::Act { .. }
-            | AgentRequest::Clipboard { text: Some(_), .. }
-    );
-    let Some(name) = request.computer().filter(|_| sends_input) else {
+    lease: Option<u64>,
+) -> Result<Option<Permit<'a>>, ComputerRefusal> {
+    let Some(name) = request.computer().filter(|_| request.sends_input()) else {
         return Ok(None);
     };
     let computer = service
@@ -352,17 +368,7 @@ async fn admitted(
         .desktop(name, expected)
         .await?
         .computer;
-    service.codrives().admit(computer)?;
-    Ok(Some(computer))
-}
-
-/// Uses up the step the user let through once input went out, which an `act` refused before
-/// any input did not send.
-fn stepped(service: &ComputerService, admitted: Option<ComputerId>, answer: &Value) {
-    let refused_before_input = answer[RESULT_FIELD] == json!(ActResult::StaleBeforeInput);
-    if let Some(computer) = admitted.filter(|_| !refused_before_input) {
-        service.codrives().stepped(computer);
-    }
+    Ok(Some(service.codrives().admit(computer, lease)?))
 }
 
 /// Refuses a call on `terminal` that the user approved in the computer `approved` when the
@@ -803,7 +809,7 @@ mod tests {
         ControlReply, DescribeReply, EDITABLE_STATE, ElementOp, ExecReply, FOCUSED_STATE,
         HoldState, MAX_CLIPBOARD_BYTES, MAX_FILE_BYTES, MAX_KEYS_BYTES, ObserveReply,
         PROTOCOL_VERSION, PointerButton, PreviewReply, RUN_PAUSED, ReadReply, ScreenshotReply,
-        SinceReply, TERMINAL_ROLE as WIRE_TERMINAL_ROLE, WaitForReply,
+        SinceReply, TERMINAL_ROLE as WIRE_TERMINAL_ROLE, USER_HOLDS_FIELD, WaitForReply,
     };
     use caudra_browser::codrive::{RunEvent, RunStep, StepStatus};
     use caudra_computer::backend::{BackendError, Command, ImageInfo};
@@ -838,7 +844,7 @@ mod tests {
     use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role};
     use workcell_shell::{OUTPUT_LIMIT_BYTES, OutputCapture, ShellStream};
 
-    use super::super::codrive::DESKTOP_ANOTHER_RUN;
+    use super::super::codrive::{DESKTOP_ANOTHER_RUN, DESKTOP_RUN_GONE};
     use super::super::desktop::{
         CLIPBOARD_NUL, GET_CLIPBOARD, SET_CLIPBOARD, WITHDRAWN_TOOK_CONTROL, WITHDRAWN_USER_HOLDS,
     };
@@ -908,6 +914,7 @@ mod tests {
     const OTHER_PATH: &str = "/org/a11y/atspi/accessible/8";
     const BUTTON_ROLE: &str = "push button";
     const SAVE: &str = "Save";
+    const SAVE_KEYS: &str = "ctrl+s";
     const CANCEL: &str = "Cancel";
     const SAVE_BOUNDS: [i64; 4] = [100, 200, 80, 30];
     const MOVED_BOUNDS: [i64; 4] = [300, 200, 80, 30];
@@ -932,6 +939,8 @@ mod tests {
     const WAIT_SECS: u64 = 1;
     const RUN: &str = "crn_save-notes";
     const OTHER_RUN: &str = "crn_other";
+    /// The lease of a run's call.
+    const LEASE: u64 = 41;
     const GOAL: &str = "save the notes";
     const STEER: &str = "use the File menu";
     const RUN_MESSAGE: &str = "run";
@@ -984,13 +993,29 @@ mod tests {
             control: Option<u64>,
             request: AgentRequest,
         ) -> Result<Value, String> {
-            let call = AgentCall {
+            self.sent(AgentCall {
                 version: PROTOCOL_VERSION,
                 session: session.map(str::to_owned),
                 computer: computer.map(str::to_owned),
                 control,
+                lease: None,
                 request,
-            };
+            })
+        }
+
+        /// `request` of [`SESSION`]'s run call under `lease`.
+        fn leased(&self, lease: u64, request: AgentRequest) -> Result<Value, String> {
+            self.sent(AgentCall {
+                version: PROTOCOL_VERSION,
+                session: Some(SESSION.to_owned()),
+                computer: None,
+                control: None,
+                lease: Some(lease),
+                request,
+            })
+        }
+
+        fn sent(&self, call: AgentCall) -> Result<Value, String> {
             let reply = self.post(&json!(call));
             assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
             serde_json::from_str::<AgentReply>(&reply.body)
@@ -1359,6 +1384,25 @@ mod tests {
             Err(ShotError::Stale(shot.screenshot_id).to_string())
         );
         assert!(desktop.inputs().is_empty());
+    }
+
+    #[test]
+    fn get_says_whether_the_user_holds_the_desktop() {
+        let rig = Rig::start();
+        rig.desktop();
+        let (id, _) = rig.checked();
+        let holds = || {
+            rig.call(AgentRequest::Get {
+                name: NAME.to_owned(),
+            })
+            .unwrap()[USER_HOLDS_FIELD]
+                .as_bool()
+        };
+
+        let before = holds();
+        rig.controls().take_over(id);
+
+        assert_eq!((before, holds()), (Some(false), Some(true)));
     }
 
     #[test]
@@ -1773,6 +1817,7 @@ mod tests {
             session: Some(SESSION.to_owned()),
             computer: None,
             control: Some(ticket),
+            lease: None,
             request: AgentRequest::Clipboard {
                 name: NAME.to_owned(),
                 text: Some(CLIPBOARD_TEXT.to_owned()),
@@ -2056,6 +2101,7 @@ mod tests {
             session: Some(SESSION.to_owned()),
             computer: None,
             control: None,
+            lease: None,
             request: exec(HANGING, None),
         };
         let request = rig
@@ -2614,7 +2660,7 @@ mod tests {
         json!({
             "bus": BUS, "path": path, "toplevel": [BUS, TOPLEVEL_PATH], "role": BUTTON_ROLE,
             "name": name, "fingerprint": fingerprint(name), "states": ENABLED,
-            "bounds": bounds, "actions": ["click"], "covered": covered, "layer": 1,
+            "bounds": bounds, "actions": ["click"], "covered": covered, "layer": 1, "shell": false,
         })
     }
 
@@ -2842,15 +2888,42 @@ mod tests {
     }
 
     #[test]
-    fn typing_into_a_field_without_the_focus_is_refused_before_any_input() {
-        let (rig, desktop, observed) = observed_with(field(false));
+    fn a_key_goes_to_the_focused_element_without_a_click() {
+        let (rig, desktop, observed) = observed_with(field(true));
 
         let acted = rig
-            .act(&observed.observation, ElementOp::TypeFocused, Some(TYPED))
+            .act(&observed.observation, ElementOp::Key, Some(SAVE_KEYS))
             .unwrap();
+
+        let expected = keys::combos(SAVE_KEYS).unwrap();
+        assert_eq!(acted.result, ActResult::Changed);
+        assert_eq!(desktop.inputs(), expected);
+    }
+
+    #[test_case(ElementOp::TypeFocused, TYPED ; "typing")]
+    #[test_case(ElementOp::Key, SAVE_KEYS ; "a_key")]
+    fn input_for_a_field_without_the_focus_is_refused_before_any_input(op: ElementOp, text: &str) {
+        let (rig, desktop, observed) = observed_with(field(false));
+
+        let acted = rig.act(&observed.observation, op, Some(text)).unwrap();
 
         assert_eq!(acted.result, ActResult::StaleBeforeInput);
         assert_eq!(acted.reason.as_deref(), Some(NOT_FOCUSED));
+        assert!(desktop.inputs().is_empty());
+    }
+
+    #[test_case(ElementOp::Type ; "type")]
+    #[test_case(ElementOp::TypeFocused ; "type_focused")]
+    fn typing_into_a_field_made_read_only_since_it_was_observed_sends_nothing(op: ElementOp) {
+        let (rig, desktop, observed) = observed_with(field(true));
+        let mut read_only = field(true);
+        read_only["states"] = json!([ENABLED[0], ENABLED[1], FOCUSED]);
+        rig.helper_writes(&editor_with(vec![read_only]), 0);
+
+        let acted = rig.act(&observed.observation, op, Some(TYPED)).unwrap();
+
+        assert_eq!(acted.result, ActResult::StaleBeforeInput);
+        assert_eq!(acted.reason, Some(Stale::ReadOnly.to_string()));
         assert!(desktop.inputs().is_empty());
     }
 
@@ -2960,12 +3033,48 @@ mod tests {
         let (rig, _desktop, _observed) = observed_save();
         let _viewer = rig.driven();
 
-        let refused = rig.drive(RunEvent::Start {
-            run: OTHER_RUN.to_owned(),
-            goal: GOAL.to_owned(),
-        });
+        let refused = rig.call_as(
+            Some(OTHER_SESSION),
+            AgentRequest::Drive {
+                name: NAME.to_owned(),
+                event: RunEvent::Start {
+                    run: OTHER_RUN.to_owned(),
+                    goal: GOAL.to_owned(),
+                },
+            },
+        );
 
         assert_eq!(refused, Err(DESKTOP_ANOTHER_RUN.to_owned()));
+    }
+
+    #[test]
+    fn a_run_the_user_ended_from_the_viewer_sends_its_call_no_more_input() {
+        let (rig, desktop, observed) = observed_save();
+        let mut viewer = rig.viewer(None);
+        let start = AgentRequest::Drive {
+            name: NAME.to_owned(),
+            event: RunEvent::Start {
+                run: RUN.to_owned(),
+                goal: GOAL.to_owned(),
+            },
+        };
+        rig.leased(LEASE, start).unwrap();
+        let observe = AgentRequest::Observe {
+            name: NAME.to_owned(),
+            max_dimension: None,
+            marks: false,
+            run: Some(RUN.to_owned()),
+        };
+        let driving = rig.leased(LEASE, observe.clone()).unwrap();
+
+        rig.say(&mut viewer, json!({"type": "endRun"}));
+        let acted = rig.leased(LEASE, act(&observed.observation, ElementOp::Click, None));
+        let after = rig.leased(LEASE, observe).unwrap();
+
+        assert!(!driving["run"].is_null());
+        assert_eq!(acted, Err(DESKTOP_RUN_GONE.to_owned()));
+        assert!(after["run"].is_null());
+        assert!(desktop.inputs().is_empty());
     }
 
     #[test]

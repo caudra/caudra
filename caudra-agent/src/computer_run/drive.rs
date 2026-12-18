@@ -2,8 +2,8 @@
 //! sends one input at most, never the same one again on a screen that has not changed since,
 //! and none at all after an input whose effect is unknown until the screen changes.
 
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
+use std::collections::BTreeMap;
+use std::fmt::Write;
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -12,19 +12,23 @@ use caudra_browser::codrive::{Likely, MAX_LIKELY, RunEvent, RunStep, StepStatus}
 use caudra_browser::marks::JPEG;
 use caudra_decision::{DecisionError, DecisionImage, DecisionResponse, QuestionSet};
 use caudra_storage::id::ComputerRunId;
+use futures_lite::future;
+use serde::Serialize;
 use serde_json::{Value, json};
 
 use super::ask::{self, Action, Op, Plan, Target, ValueFrom};
-use super::grid::{self, LEVELS, Region};
+use super::grid::{self, MAX_LEVELS, Region};
+use super::guard::{Look, Uncertain};
 use super::table::{self, Asking};
 use super::{Driver, Ending, Run};
 use crate::decisions::{DecisionContext, DecisionFeature, Decisions};
 use crate::engine_run::{
-    self, ACT_CONFIDENCE, COMPOSED, Composed, GIVEN, Images, Need, Step, choice, clip, input_id,
+    self, ACT_CONFIDENCE, COMPOSED, Composed, GIVEN, Images, Need, Step, choice, clip, guide,
+    input_id, intro,
 };
 use crate::tools::native::computer::wire::{
     ActReply, ActResult, AgentRequest, ElementOp, ElementReply, FOCUSED_STATE, InputReply,
-    ObserveReply, PointerButton, RUN_PAUSED,
+    MULTI_LINE_STATE, ObserveReply, PointerButton, RUN_PAUSED, TERMINAL_ROLE, USER_HOLDS_FIELD,
 };
 
 const STATE_FIELD: &str = "computer";
@@ -54,23 +58,32 @@ const QUOTE_CHARS: usize = 200;
 /// The role the image's helper gives a password field, whose text never shows.
 const PASSWORD_ROLE: &str = "password text";
 const DONE_OP: &str = "done";
-const FOCUSED_TARGET: &str = "the focused field";
 const SCREEN_TARGET: &str = "the screen";
 const WAITED: &str = "waited for the screen";
 const CHANGED: &str = "changed";
 const UNCHANGED: &str = "unchanged";
 pub(super) const EFFECT_UNKNOWN: &str = "sent, its effect unknown";
+const FAILED: &str = "failed";
+/// What the desktop's refusals say when they turned an input away before sending any of it.
+const NOTHING_SENT: [&str; 4] = [
+    RUN_PAUSED,
+    "no input was sent",
+    "so it was not made",
+    "so it was not sent again",
+];
+pub(super) const EFFECT_UNSEEN: &str = "an input went out, but the screen has not shown what it did; look at the desktop and resume with `guidance`";
 pub(super) const STEP_LIMIT: &str = "the run took its most steps; resume it to go on";
 pub(super) const DECISION_LIMIT: &str = "the run made its most decisions; resume it to go on";
 pub(super) const UNCHANGED_LIMIT: &str =
     "the screen stayed the same for the most observations in a row; resume with `guidance`";
 pub(super) const TIME_LIMIT: &str = "the run used its time for this call; resume it to go on";
 pub(super) const SPEND_LIMIT: &str =
-    "the run spent its most on text; resume it with a higher `max_usd`";
+    "the run reached its `max_usd` on decisions and text; resume it with a higher `max_usd`";
 pub(super) const ENGINE_BLOCKED: &str =
     "the decision engine judged the goal out of reach from this screen";
 pub(super) const PAUSED: &str =
     "the user paused the run; resume it once they let it go on, or ask them to";
+pub(super) const RUN_ENDED: &str = "the run no longer drives the desktop: the user ended it from the desktop's viewer, or a later call took it over";
 pub(super) const TAKEN_OVER: &str =
     "the user took the desktop over; resume the run once they hand it back";
 const STALE_TOO_OFTEN: &str = "the window kept changing under each action";
@@ -84,15 +97,17 @@ const UNSURE_INPUT: &str =
     "the engine could not tell which input fills this field; resume with `text`";
 pub(super) const SECRET_INPUT: &str =
     "an input typed into a password field goes into no other field; resume with `text`";
-pub(super) const NO_FOCUSED_FIELD: &str = "no field that takes text holds the keyboard focus, so nothing was typed; resume with `guidance`";
+pub(super) const NO_FOCUSED_ELEMENT: &str = "no listed element holds the keyboard focus, so the key was not pressed; resume with `guidance`";
+pub(super) const FIELD_UNTOLD: &str = "the desktop could not tell this field apart from another, so text given for it could land elsewhere; resume with `guidance`";
 pub(super) const SCREEN_ONLY: &str = "the window lists no elements and the decision engine does not see the screen; drive it with screenshot and the pointer calls";
 pub(super) const NO_EVIDENCE: &str = "the engine judged the goal met, but a fresh look shows neither elements nor an image the engine sees to confirm it; check the desktop yourself";
 pub(super) const GRID_UNSURE: &str =
     "the engine could not tell where on the screen to act; resume with `guidance`";
+const COMPOSE_OUT_OF_TIME: &str = "it ran out of the call's time";
 const NO_SCREENSHOT: &str = "the observation came without a screenshot to narrow a point on";
 pub(super) const NOT_CONFIRMED: &str = "the screen does not show the goal met yet";
 const CONFIRMED: &str = "the screen shows the goal met";
-const GRID_NOTE: &str = "Image grid shows part of the screen split into nine numbered boxes. Name the box that holds the center of what the action should land on.";
+const GRID_NOTE: &str = "Image grid shows part of the screen split into nine numbered boxes, with the screen around them dimmed for context. Name the box that holds the center of what the action should land on.";
 
 /// Why a step did not take an action: the run goes on with a fresh observation, or ends.
 pub(super) enum Halt {
@@ -104,6 +119,22 @@ impl From<Ending> for Halt {
     fn from(ending: Ending) -> Self {
         Self::End(Box::new(ending))
     }
+}
+
+/// The field a run stops for text for, as the caller is shown it.
+#[derive(Serialize)]
+struct FieldShown<'a> {
+    element: &'a str,
+    role: &'a str,
+    label: String,
+    window: Option<String>,
+    sensitive: bool,
+}
+
+/// The input a step sends: the look it goes out on, and the action's signature.
+struct Sent {
+    look: Look,
+    signature: String,
 }
 
 /// What one step did.
@@ -145,14 +176,6 @@ pub(super) struct Drive<'a> {
     waited: Duration,
     /// When this call must stop taking steps.
     until: Option<Instant>,
-    /// The fingerprint of the newest observation.
-    last: Option<u64>,
-    /// Observations in a row that looked as the one before.
-    unchanged: usize,
-    /// The newest input, by its signature, and the observation it went out on.
-    sent: Option<(u64, String)>,
-    /// The observation an input of unknown effect went out on, which takes no input.
-    uncertain: Option<u64>,
     /// How long the next wait for the screen lasts.
     settle: Duration,
     context: DecisionContext,
@@ -184,10 +207,6 @@ impl<'a> Drive<'a> {
             steered: None,
             waited: Duration::ZERO,
             until,
-            last: None,
-            unchanged: 0,
-            sent: None,
-            uncertain: None,
             settle: FIRST_SETTLE,
             context: DecisionContext {
                 project: Some(driver.directory.to_string_lossy().into_owned()),
@@ -244,27 +263,48 @@ impl<'a> Drive<'a> {
     }
 
     /// The limit this call reached besides its steps and decisions: its time or its spend.
+    /// Spend nothing priced is spend of none, which reaches no `max_usd`, even of 0.
     fn spent(&self) -> Option<&'static str> {
-        if self.until.is_some_and(|until| Instant::now() >= until) {
+        if self.left().is_err() {
             return Some(TIME_LIMIT);
         }
-        let over = |max: f64| self.run.cost.text_usd.is_some_and(|usd| usd >= max);
+        let usd = self.spent_usd();
         self.run
             .max_usd
-            .filter(|max| over(*max))
+            .filter(|max| usd > 0.0 && usd >= *max)
             .map(|_| SPEND_LIMIT)
+    }
+
+    /// What the run spent on priced decisions and on text, in US dollars.
+    fn spent_usd(&self) -> f64 {
+        let cost = &self.run.cost;
+        cost.text_usd.unwrap_or_default() + cost.decision_usd.unwrap_or_default()
+    }
+
+    /// The time this call has left, `None` without a limit, and the time limit once it ran out.
+    fn left(&self) -> Result<Option<Duration>, Halt> {
+        let Some(until) = self.until else {
+            return Ok(None);
+        };
+        match until.checked_duration_since(Instant::now()) {
+            Some(left) if !left.is_zero() => Ok(Some(left)),
+            _ => Err(Ending::limit(TIME_LIMIT).into()),
+        }
     }
 
     async fn step(&mut self) -> Result<Took, Halt> {
         let screen = self.screen();
         let observation = self.ready(screen).await?;
-        let print = fingerprint(&observation, self.last);
-        self.notice(print)?;
-        if self.uncertain == Some(print) {
-            self.wait_for_change().await;
-            return Ok(Took::Settled);
+        self.still_driving().await?;
+        let look = Look::of(&observation, self.run.guards.last.as_ref());
+        self.notice(look.clone())?;
+        if let Some(uncertain) = &self.run.guards.uncertain {
+            if !uncertain.shown_by(&look) {
+                self.wait_for_change().await;
+                return Ok(Took::Settled);
+            }
+            self.run.guards.uncertain = None;
         }
-        self.uncertain = None;
         let pictured = pictured(&observation, screen);
         if observation.elements.is_empty() && !pictured {
             return Err(Ending::agent(bare(&observation), SCREEN_ONLY).into());
@@ -304,12 +344,12 @@ impl<'a> Drive<'a> {
             return Ok(Took::Step);
         }
         let signature = signature(&observation, &action);
-        if self.sent.as_ref() == Some(&(print, signature.clone())) {
+        if self.run.guards.sent.contains(&signature) {
             self.wait_for_change().await;
             return Ok(Took::Settled);
         }
         let took = self
-            .act(&observation, top, action, (print, signature))
+            .act(&observation, top, action, Sent { look, signature })
             .await?;
         if took == Took::Step {
             self.steered = None;
@@ -317,19 +357,20 @@ impl<'a> Drive<'a> {
         Ok(took)
     }
 
-    /// Counts an observation that looks as the one before, up to the run's most.
-    fn notice(&mut self, print: u64) -> Result<(), Halt> {
-        let same = self.last == Some(print);
-        self.last = Some(print);
-        if !same {
-            self.unchanged = 0;
+    /// Counts a look that shows the desktop as the one before, up to the run's most. An input
+    /// of unknown effect that no look has shown yet stops the run for guidance there instead.
+    fn notice(&mut self, look: Look) -> Result<(), Halt> {
+        let guards = &mut self.run.guards;
+        if !guards.notice(look) {
             self.settle = FIRST_SETTLE;
             return Ok(());
         }
-        self.unchanged += 1;
-        match self.unchanged > self.run.max_unchanged {
-            true => Err(Ending::limit(UNCHANGED_LIMIT).into()),
-            false => Ok(()),
+        if guards.unchanged <= self.run.max_unchanged {
+            return Ok(());
+        }
+        match guards.uncertain.is_some() {
+            true => Err(Ending::needs(Need::Guidance, EFFECT_UNSEEN).into()),
+            false => Err(Ending::limit(UNCHANGED_LIMIT).into()),
         }
     }
 
@@ -345,6 +386,7 @@ impl<'a> Drive<'a> {
         let mut observation = self.observe(screen).await?;
         let mut held_back = false;
         while paused(&observation) {
+            self.left()?;
             if self.waited >= HOLD_WAIT {
                 return Err(Ending::needs(Need::User, PAUSED).into());
             }
@@ -431,7 +473,8 @@ impl<'a> Drive<'a> {
             && self.decisions.capabilities().images
     }
 
-    /// A fresh look at the desktop, with what the user told the run since the last.
+    /// A fresh look at the desktop, with what the user told the run since the last. A look
+    /// that carries no run control means this call no longer drives the desktop.
     async fn observe(&mut self, marks: bool) -> Result<ObserveReply, Halt> {
         let request = AgentRequest::Observe {
             name: self.driver.name.clone(),
@@ -442,11 +485,13 @@ impl<'a> Drive<'a> {
         let observed = self.driver.ask(request).await.map_err(Ending::blocked)?;
         let mut observation: ObserveReply =
             serde_json::from_value(observed).map_err(|error| Ending::blocked(error.to_string()))?;
-        if let Some(control) = &mut observation.run {
-            for steer in control.steer.drain(..) {
-                self.run.guidance.push(steer.clone());
-                self.steered = Some(steer);
-            }
+        self.run.keep_shot(&mut observation.screenshot);
+        let Some(control) = &mut observation.run else {
+            return Err(Ending::needs(Need::User, RUN_ENDED).into());
+        };
+        for steer in control.steer.drain(..) {
+            guide(&mut self.run.guidance, steer.clone());
+            self.steered = Some(steer);
         }
         Ok(observation)
     }
@@ -471,8 +516,9 @@ impl<'a> Drive<'a> {
         Ok((plan, asked.ranked(&response)))
     }
 
-    /// Asks the engine, counting the decision. An endpoint that refuses the images gets text
-    /// only from then on, and the step starts over.
+    /// Asks the engine within the time this call has left, counting the decision, and its
+    /// tokens and price unless the cache answered it. An endpoint that refuses the images gets
+    /// text only from then on, and the step starts over.
     async fn decide(
         &mut self,
         text: String,
@@ -480,6 +526,7 @@ impl<'a> Drive<'a> {
         questions: &QuestionSet,
         observation: &ObserveReply,
     ) -> Result<DecisionResponse, Halt> {
+        let left = self.left()?;
         if self.made >= self.run.max_decisions {
             return Err(Ending::limit(DECISION_LIMIT).into());
         }
@@ -487,14 +534,18 @@ impl<'a> Drive<'a> {
         self.run.cost.decisions += 1;
         let pictured = !images.is_empty();
         let state = json!({ STATE_FIELD: text });
+        let timeout_ms = left.map_or(u64::MAX, |left| {
+            u64::try_from(left.as_millis()).unwrap_or(u64::MAX)
+        });
         let Some(outcome) = self
             .decisions
-            .evaluate_with_images(
+            .evaluate_images_within(
                 DecisionFeature::Computer,
                 &state,
                 images,
                 questions,
                 &self.context,
+                timeout_ms,
             )
             .await
         else {
@@ -502,10 +553,17 @@ impl<'a> Drive<'a> {
         };
         match outcome.result {
             Ok(response) => {
-                self.run.cost.decision_input_tokens += response.usage.input_tokens;
-                self.run.cost.decision_output_tokens += response.usage.output_tokens;
+                if !response.cache_hit {
+                    let cost = &mut self.run.cost;
+                    cost.decision_input_tokens += response.usage.input_tokens;
+                    cost.decision_output_tokens += response.usage.output_tokens;
+                    if let Some(usd) = self.decisions.priced_usd(&response).await {
+                        *self.run.cost.decision_usd.get_or_insert(0.0) += usd;
+                    }
+                }
                 Ok(response)
             }
+            Err(_) if self.left().is_err() => Err(Ending::limit(TIME_LIMIT).into()),
             Err(DecisionError::Http {
                 status: BAD_REQUEST,
                 ..
@@ -522,22 +580,29 @@ impl<'a> Drive<'a> {
     }
 
     /// Ends the run once a fresh look at the desktop shows the goal met, and refuses to end it
-    /// on a look that gives the engine nothing to judge.
+    /// on a look that gives the engine nothing to judge. The look comes without boxes, as the
+    /// question names no element.
     async fn confirm(&mut self) -> Result<Took, Halt> {
         let screen = self.screen();
-        let observation = self.observe(screen).await?;
-        let pictured = pictured(&observation, screen);
-        if observation.elements.is_empty() && !pictured {
+        let observation = self.observe(false).await?;
+        self.still_driving().await?;
+        let images: Vec<DecisionImage> = plain_image(&observation)
+            .filter(|_| screen)
+            .into_iter()
+            .collect();
+        let table = table::render(self.run, &observation, !images.is_empty(), Asking::Goal);
+        if table.shown.is_empty() && images.is_empty() {
             return Err(Ending::agent(bare(&observation), NO_EVIDENCE).into());
         }
         let questions = ask::goal_met().map_err(|error| Ending::blocked(error.to_string()))?;
-        let table = table::render(self.run, &observation, pictured, Asking::Goal);
-        let images = screen_image(&observation, pictured);
         let response = self
             .decide(table.text, images, &questions, &observation)
             .await?;
         let met = ask::met(&response).map_err(|why| Ending::needs(Need::Guidance, why))?;
         let confirmed = met >= ACT_CONFIDENCE;
+        if confirmed {
+            self.still_driving().await?;
+        }
         self.record(Step {
             n: 0,
             op: DONE_OP.to_owned(),
@@ -555,27 +620,27 @@ impl<'a> Drive<'a> {
         Ok(Took::Step)
     }
 
-    /// Sends `action`'s one input. `sent` is the observation's fingerprint and the action's
-    /// signature, which the next step does not send again while the screen looks the same.
+    /// Sends `action`'s one input. `sent` is the look it goes out on and the action's signature,
+    /// which the run does not send again while the screen looks the same. Until the desktop
+    /// answers what the input did, the run counts it as of unknown effect, so a call cancelled
+    /// in between leaves the run holding every other input back.
     async fn act(
         &mut self,
         observation: &ObserveReply,
         top: Vec<Action>,
         action: Action,
-        sent: (u64, String),
+        sent: Sent,
     ) -> Result<Took, Halt> {
         let name = self.driver.name.clone();
         let mut source = None;
         let mut element = None;
+        let mut point = None;
         let request = match (action.op, &action.target) {
-            (Op::Type, Target::Element(_) | Target::Focused) => {
-                let (found, op) = match &action.target {
-                    Target::Focused => (
-                        focused(observation)
-                            .ok_or(Ending::needs(Need::Guidance, NO_FOCUSED_FIELD))?,
-                        ElementOp::TypeFocused,
-                    ),
-                    _ => (self.element(observation, &action)?, ElementOp::Type),
+            (Op::Type, Target::Element(_)) => {
+                let found = self.element(observation, &action)?;
+                let op = match holds_focus(found) {
+                    true => ElementOp::TypeFocused,
+                    false => ElementOp::Type,
                 };
                 let (text, from) = self
                     .text_for(observation, found, action.value.clone())
@@ -590,57 +655,79 @@ impl<'a> Drive<'a> {
                 act_request(name, observation, found, element_op(op), None)
             }
             (op, Target::Screen) if op.points() => {
-                let point = self.locate(observation, op).await?;
-                self.show(
-                    observation,
-                    Some(&action),
-                    Some(point),
-                    &top,
-                    StepStatus::Acting,
-                )
-                .await;
-                pointer(name, op, point, &observation.screenshot.screenshot_id)
+                let located = self.locate(observation, op).await?;
+                point = Some(located);
+                self.show(observation, Some(&action), point, &top, StepStatus::Acting)
+                    .await;
+                pointer(name, op, located, &observation.screenshot.screenshot_id)
             }
-            (Op::Key, Target::Key(combo)) => AgentRequest::Key {
-                name,
-                keys: (*combo).to_owned(),
-                screenshot: false,
-            },
+            (Op::Key, Target::Key(combo)) => {
+                let found = holding_focus(observation)
+                    .ok_or(Ending::needs(Need::Guidance, NO_FOCUSED_ELEMENT))?;
+                element = Some(found);
+                let combo = Some((*combo).to_owned());
+                act_request(name, observation, found, ElementOp::Key, combo)
+            }
             _ => return Err(Ending::needs(Need::Guidance, choice::MALFORMED).into()),
         };
+        self.left()?;
         let n = self.run.steps.len() + 1;
         (self.driver.progress)(progress_line(n, &action));
-        let pre_input = matches!(request, AgentRequest::Act { .. });
-        let (outcome, took) = match self.driver.ask(request).await {
+        let point = point.or_else(|| element.map(|element| (element.center[0], element.center[1])));
+        let screenshot = &observation.screenshot;
+        self.run.guards.uncertain = Some(Uncertain {
+            look: sent.look,
+            point,
+            size: (screenshot.width, screenshot.height),
+        });
+        let (outcome, took, delivered) = match self.driver.ask(request).await {
             Ok(reply) => match effect(reply) {
-                Effect::Stale => return Ok(Took::Stale),
-                Effect::Known(outcome) => (outcome, Took::Step),
+                Effect::Stale => {
+                    self.run.guards.uncertain = None;
+                    return Ok(Took::Stale);
+                }
+                Effect::Known(outcome) => {
+                    self.run.guards.uncertain = None;
+                    (outcome, Took::Step, true)
+                }
                 Effect::Unknown(reason) => {
-                    self.uncertain = Some(sent.0);
-                    if self.taken().await {
-                        return Err(Ending::needs(Need::User, TAKEN_OVER).into());
-                    }
-                    (format!("{EFFECT_UNKNOWN}: {reason}"), Took::Step)
+                    (format!("{EFFECT_UNKNOWN}: {reason}"), Took::Step, true)
                 }
             },
-            Err(message) if message.contains(RUN_PAUSED) => return Ok(Took::Held),
-            Err(message) => {
+            Err(message) if refused_before_input(&message) => {
+                self.run.guards.uncertain = None;
+                if message.contains(RUN_PAUSED) {
+                    return Ok(Took::Held);
+                }
                 if self.taken().await {
                     return Err(Ending::needs(Need::User, TAKEN_OVER).into());
                 }
-                if !pre_input {
-                    self.uncertain = Some(sent.0);
-                }
                 (
-                    format!("failed: {}", clip(&message, ERROR_CHARS)),
+                    format!("{FAILED}: {}", clip(&message, ERROR_CHARS)),
                     Took::Failed,
+                    false,
                 )
             }
+            Err(message) => (
+                format!("{EFFECT_UNKNOWN}: {}", clip(&message, ERROR_CHARS)),
+                Took::Failed,
+                true,
+            ),
         };
-        if source.as_deref() == Some(GIVEN) {
-            self.run.supplied = None;
+        let uncertain = self.run.guards.uncertain.is_some();
+        if delivered {
+            self.run.guards.sent.insert(sent.signature);
+            match source.as_deref() {
+                Some(GIVEN) => self.run.supplied = None,
+                Some(COMPOSED) if !uncertain => {
+                    let field = element.and_then(|element| element.field.as_ref());
+                    if let Some(field) = field {
+                        self.run.composed.remove(field);
+                    }
+                }
+                _ => {}
+            }
         }
-        self.sent = Some(sent);
         self.record(Step {
             n,
             op: action.op.name().to_owned(),
@@ -650,6 +737,9 @@ impl<'a> Drive<'a> {
             p: Some(action.p),
             outcome,
         });
+        if uncertain && self.taken().await {
+            return Err(Ending::needs(Need::User, TAKEN_OVER).into());
+        }
         Ok(took)
     }
 
@@ -665,23 +755,34 @@ impl<'a> Drive<'a> {
             .ok_or_else(|| Ending::needs(Need::Guidance, choice::MALFORMED).into())
     }
 
-    /// Whether the user took the desktop since the run was approved.
-    async fn taken(&self) -> bool {
-        let Some(control) = self.driver.control else {
-            return false;
-        };
-        let request = AgentRequest::Get {
-            name: self.driver.name.clone(),
-        };
-        match self.driver.ask(request).await {
-            Ok(computer) => computer[CONTROL_FIELD]
-                .as_u64()
-                .is_some_and(|now| now != control),
-            Err(_) => false,
+    /// Stops the run for the user once they took or hold the desktop, before the engine sees
+    /// a screen that is theirs or the run counts the goal met on it.
+    async fn still_driving(&self) -> Result<(), Halt> {
+        match self.taken().await {
+            true => Err(Ending::needs(Need::User, TAKEN_OVER).into()),
+            false => Ok(()),
         }
     }
 
-    /// The point of the screenshot that `op` lands on, narrowed through [`LEVELS`] grid levels.
+    /// Whether the user took the desktop since the run was approved, or holds it now.
+    async fn taken(&self) -> bool {
+        let request = AgentRequest::Get {
+            name: self.driver.name.clone(),
+        };
+        let Ok(computer) = self.driver.ask(request).await else {
+            return false;
+        };
+        let moved = self.driver.control.is_some_and(|control| {
+            computer[CONTROL_FIELD]
+                .as_u64()
+                .is_some_and(|now| now != control)
+        });
+        moved || computer[USER_HOLDS_FIELD].as_bool() == Some(true)
+    }
+
+    /// The point of the screenshot that `op` lands on, narrowed level by level, at most
+    /// [`MAX_LEVELS`], to the smallest block of cells the engine is sure of until that block is
+    /// small enough to click.
     async fn locate(&mut self, observation: &ObserveReply, op: Op) -> Result<(u32, u32), Halt> {
         let png = observation
             .screenshot
@@ -689,23 +790,36 @@ impl<'a> Drive<'a> {
             .as_deref()
             .and_then(|png| STANDARD.decode(png).ok())
             .ok_or_else(|| Ending::agent(bare(observation), NO_SCREENSHOT))?;
+        let (width, height) = (observation.screenshot.width, observation.screenshot.height);
         let questions = ask::cell(op).map_err(|error| Ending::blocked(error.to_string()))?;
         let mut region = Region::SCREEN;
-        for level in 1..=LEVELS {
+        let mut path: Vec<String> = Vec::new();
+        let mut level = 1;
+        loop {
             let picture = grid::picture(&png, region).map_err(Ending::blocked)?;
-            let note = format!("{GRID_NOTE} Level {level} of {LEVELS}.");
+            let mut note = format!("{GRID_NOTE} Level {level}.");
+            if !path.is_empty() {
+                let _ = write!(note, " The boxes show {}.", path.join(", then "));
+            }
             let table = table::render(self.run, observation, false, Asking::Grid(&note));
             let response = self
                 .decide(table.text, vec![picture], &questions, observation)
                 .await?;
-            match ask::chosen_cell(&response, &questions) {
-                Ok(Some(index)) => region = region.cell(index),
-                Ok(None) => return Err(self.lost(GRID_UNSURE.to_owned()).into()),
-                Err(why) => return Err(Ending::needs(Need::Guidance, why).into()),
+            let weights = ask::cell_weights(&response, &questions)
+                .map_err(|why| Ending::needs(Need::Guidance, why))?;
+            let Some(cells) = grid::sure_block(&weights) else {
+                return Err(self.lost(GRID_UNSURE.to_owned()).into());
+            };
+            let block = region
+                .block(&cells)
+                .ok_or_else(|| Halt::from(Ending::needs(Need::Guidance, choice::MALFORMED)))?;
+            if level == MAX_LEVELS || block.clickable(width, height) {
+                return Ok(region.aim(&weights, block, width, height));
             }
+            path.push(grid::named(level, &cells));
+            region = block;
+            level += 1;
         }
-        let screenshot = &observation.screenshot;
-        Ok(region.center(screenshot.width, screenshot.height))
     }
 
     fn record(&mut self, mut step: Step) {
@@ -722,14 +836,15 @@ impl<'a> Drive<'a> {
         element: &ElementReply,
         from: Option<ValueFrom>,
     ) -> Result<(String, String), Halt> {
-        let key = field_key(observation, element);
-        if let Some((bound, text)) = &self.run.supplied
-            && *bound == key
+        let field = element.field.as_ref();
+        if let (Some((bound, text)), Some(field)) = (&self.run.supplied, field)
+            && bound == field
         {
             return Ok((text.clone(), GIVEN.to_owned()));
         }
         let sensitive = sensitive(element);
-        if let Some(text) = self.run.composed.get(&key).filter(|_| !sensitive) {
+        let kept = field.filter(|_| keeps_text(element));
+        if let Some(text) = kept.and_then(|field| self.run.composed.get(field)) {
             return Ok((text.clone(), COMPOSED.to_owned()));
         }
         match from {
@@ -754,66 +869,96 @@ impl<'a> Drive<'a> {
             Some(ValueFrom::Unsure(_)) => {
                 Err(self.needs_text(observation, element, UNSURE_INPUT).into())
             }
-            Some(ValueFrom::Compose) | None => self.compose(observation, element, key).await,
+            Some(ValueFrom::Compose) | None => {
+                let kept = kept.cloned();
+                self.compose(observation, element, kept).await
+            }
         }
     }
 
+    /// Has the side model write `element`'s text within the time this call has left, kept for
+    /// field `kept` to type again after a refusal. A run at its `max_usd` writes none.
     async fn compose(
         &mut self,
         observation: &ObserveReply,
         element: &ElementReply,
-        key: String,
+        kept: Option<String>,
     ) -> Result<(String, String), Halt> {
         if sensitive(element) {
             return Err(self
                 .needs_text(observation, element, SENSITIVE_FIELD)
                 .into());
         }
+        if self.run.max_usd.is_some_and(|max| self.spent_usd() >= max) {
+            return Err(Ending::limit(SPEND_LIMIT).into());
+        }
+        let left = self.left()?;
         self.run.cost.text_calls += 1;
-        let composed = self
-            .driver
-            .composer
-            .compose(&field_prompt(self.run, observation, element))
-            .await;
+        let prompt = field_prompt(self.run, observation, element);
+        let composing = self.driver.composer.compose(&prompt);
+        let composed = match left {
+            Some(left) => {
+                future::or(composing, async {
+                    self.driver.clock.sleep(left).await;
+                    Err(COMPOSE_OUT_OF_TIME.to_owned())
+                })
+                .await
+            }
+            None => composing.await,
+        };
         match composed {
             Ok(Composed { text, usd }) => {
                 if let Some(usd) = usd {
                     *self.run.cost.text_usd.get_or_insert(0.0) += usd;
                 }
+                self.left()?;
                 match text {
                     Some(text) => {
-                        self.run.composed.insert(key, text.clone());
+                        if let Some(field) = kept {
+                            self.run.composed.insert(field, text.clone());
+                        }
                         Ok((text, COMPOSED.to_owned()))
                     }
                     None => Err(self.needs_text(observation, element, NO_TEXT).into()),
                 }
             }
-            Err(error) => Err(self
-                .needs_text(
-                    observation,
-                    element,
-                    format!("the text model failed: {error}; resume with `text`"),
-                )
-                .into()),
+            Err(error) => {
+                self.left()?;
+                Err(self
+                    .needs_text(
+                        observation,
+                        element,
+                        format!("the text model failed: {error}; resume with `text`"),
+                    )
+                    .into())
+            }
         }
     }
 
-    /// Stops for text for `element`, which a resume with `text` fills there only.
+    /// Stops for text for `element`, which a resume with `text` fills there only. A field the
+    /// server could not tell apart takes no text, which could land in another.
     fn needs_text(
         &mut self,
         observation: &ObserveReply,
         element: &ElementReply,
         reason: impl Into<String>,
     ) -> Ending {
-        self.run.pending = Some(field_key(observation, element));
+        let Some(field) = element.field.clone() else {
+            return Ending::needs(Need::Guidance, FIELD_UNTOLD);
+        };
+        self.run.pending = Some(field);
+        let shown = FieldShown {
+            element: &element.id,
+            role: &element.role,
+            label: clip(&element.label, FIELD_CHARS),
+            window: observation
+                .window
+                .as_deref()
+                .map(|window| clip(window, FIELD_CHARS)),
+            sensitive: sensitive(element),
+        };
         Ending {
-            field: Some(json!({
-                "element": element.id,
-                "role": element.role,
-                "label": clip(&element.label, FIELD_CHARS),
-                "window": observation.window.as_deref().map(|window| clip(window, FIELD_CHARS)),
-                "sensitive": sensitive(element),
-            })),
+            field: Some(json!(shown)),
             ..Ending::needs(Need::Text, reason)
         }
     }
@@ -823,12 +968,18 @@ fn find<'a>(observation: &'a ObserveReply, id: &str) -> Option<&'a ElementReply>
     observation.elements.iter().find(|element| element.id == id)
 }
 
-/// The listed element that holds the keyboard focus and takes text, which only a focused
-/// `type` types into.
-fn focused(observation: &ObserveReply) -> Option<&ElementReply> {
-    observation.elements.iter().find(|element| {
-        element.states.iter().any(|state| state == FOCUSED_STATE) && ask::takes_text(element)
-    })
+/// Whether `element` holds the keyboard focus, so text goes in without a click that would move
+/// its caret.
+fn holds_focus(element: &ElementReply) -> bool {
+    element.states.iter().any(|state| state == FOCUSED_STATE)
+}
+
+/// The listed element that holds the keyboard focus, which a key goes to.
+fn holding_focus(observation: &ObserveReply) -> Option<&ElementReply> {
+    observation
+        .elements
+        .iter()
+        .find(|element| holds_focus(element))
 }
 
 fn sensitive(element: &ElementReply) -> bool {
@@ -848,37 +999,35 @@ fn bare(observation: &ObserveReply) -> Value {
     json!(bare)
 }
 
+/// The screen as the engine sees it: the screenshot with its elements marked, or the plain
+/// screenshot when it lists no elements to mark, as when marking them failed.
 fn screen_image(observation: &ObserveReply, screen: bool) -> Vec<DecisionImage> {
-    observation
-        .marks
-        .as_ref()
-        .filter(|_| screen)
-        .and_then(|marks| engine_run::decision_image(SCREEN_IMAGE, marks.mime == JPEG, &marks.data))
-        .into_iter()
-        .collect()
+    if !screen {
+        return Vec::new();
+    }
+    let marked = observation.marks.as_ref().and_then(|marks| {
+        engine_run::decision_image(SCREEN_IMAGE, marks.mime == JPEG, &marks.data)
+    });
+    let plain = || {
+        observation
+            .elements
+            .is_empty()
+            .then(|| plain_image(observation))
+            .flatten()
+    };
+    marked.or_else(plain).into_iter().collect()
 }
 
-/// What tells one look at the desktop from another: the window and its elements when it lists
-/// any, else the screenshot. A screenshot the server left out as unchanged looks as `last` did.
-fn fingerprint(observation: &ObserveReply, last: Option<u64>) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    if observation.elements.is_empty() {
-        match (&observation.screenshot.png, last) {
-            (Some(png), _) => png.hash(&mut hasher),
-            (None, Some(last)) => return last,
-            (None, None) => observation.screenshot.unchanged_since.hash(&mut hasher),
-        }
-        return hasher.finish();
-    }
-    observation.window.hash(&mut hasher);
-    for element in &observation.elements {
-        element.role.hash(&mut hasher);
-        element.label.hash(&mut hasher);
-        element.center.hash(&mut hasher);
-        element.states.hash(&mut hasher);
-        element.text.hash(&mut hasher);
-    }
-    hasher.finish()
+/// The screenshot as it is, without boxes.
+fn plain_image(observation: &ObserveReply) -> Option<DecisionImage> {
+    let png = observation.screenshot.png.as_deref()?;
+    engine_run::decision_image(SCREEN_IMAGE, false, png)
+}
+
+/// Whether the desktop refused an input with `message` before any of it went out. Anything
+/// else, such as a reply lost on the way back, leaves what reached the desktop unknown.
+fn refused_before_input(message: &str) -> bool {
+    NOTHING_SENT.iter().any(|said| message.contains(said))
 }
 
 /// What tells one action from another across observations, which number their elements anew.
@@ -891,28 +1040,24 @@ fn signature(observation: &ObserveReply, action: &Action) -> String {
             )
         }),
         Target::Screen => SCREEN_TARGET.to_owned(),
-        Target::Focused => FOCUSED_TARGET.to_owned(),
         Target::Key(combo) => (*combo).to_owned(),
         Target::Nothing => String::new(),
     };
     format!("{}\u{1f}{target}", action.op.name())
 }
 
-/// A field by what tells it apart on the desktop, so text written for it fits it again later.
-fn field_key(observation: &ObserveReply, element: &ElementReply) -> String {
-    format!(
-        "{}\u{1f}{}\u{1f}{}",
-        observation.window.as_deref().unwrap_or_default(),
-        element.role,
-        element.label
-    )
+/// Whether text written for `element` may be typed into it again: never into a terminal or a
+/// multi-line field, where the same text twice runs or writes it twice, nor a sensitive one.
+fn keeps_text(element: &ElementReply) -> bool {
+    element.role != TERMINAL_ROLE
+        && !sensitive(element)
+        && !element.states.iter().any(|state| state == MULTI_LINE_STATE)
 }
 
+/// What the side model reads to write `element`'s text: the goal and the newest guidance, each
+/// cut to its bound, and the field.
 fn field_prompt(run: &Run, observation: &ObserveReply, element: &ElementReply) -> String {
-    let mut prompt = format!("Goal: {}\n", run.goal);
-    for guidance in &run.guidance {
-        prompt.push_str(&format!("Guidance: {guidance}\n"));
-    }
+    let mut prompt = intro(&run.goal, &run.guidance, &BTreeMap::new());
     prompt.push_str(&format!(
         "Field, from the desktop: {} \"{}\" in window \"{}\"\n",
         element.role,
@@ -1023,7 +1168,6 @@ fn target_name(target: &Target) -> &str {
     match target {
         Target::Element(id) => id,
         Target::Screen => SCREEN_TARGET,
-        Target::Focused => FOCUSED_TARGET,
         Target::Key(combo) => combo,
         Target::Nothing => "",
     }

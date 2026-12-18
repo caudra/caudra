@@ -185,7 +185,7 @@ export function DesktopView({ node, name }: { node: NodeId; name: string }) {
           {error}
         </Notice>
       )}
-      {driving && <RunBar driving={driving} send={send} unavailable={unavailable} chip={DESKTOP_DRIVING} />}
+      {driving && <RunBar driving={driving} send={send} unavailable={unavailable} chip={DESKTOP_DRIVING} endable />}
       {driven && asked && <TakeOverBar send={send} unavailable={unavailable} dismiss={() => setAsked(false)} ask={ASK_TAKE_OVER_DESKTOP} />}
       {control?.hold && <HoldBar hold={control.hold} send={send} unavailable={unavailable} held={DESKTOP} />}
       {control?.owner === "user" && !control.hold && (

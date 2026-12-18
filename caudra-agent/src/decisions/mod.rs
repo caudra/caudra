@@ -936,6 +936,22 @@ impl Decisions {
         context: &DecisionContext,
     ) -> Option<DecisionOutcome> {
         let timeout_ms = feature.timeout_ms(self.config());
+        self.evaluate_images_within(feature, state, images, questions, context, timeout_ms)
+            .await
+    }
+
+    /// [`Self::evaluate_with_images`] answered within `timeout_ms` at most, for a caller with
+    /// less time left than the feature's own timeout.
+    pub async fn evaluate_images_within(
+        &self,
+        feature: DecisionFeature,
+        state: &Value,
+        images: Vec<DecisionImage>,
+        questions: &QuestionSet,
+        context: &DecisionContext,
+        timeout_ms: u64,
+    ) -> Option<DecisionOutcome> {
+        let timeout_ms = timeout_ms.min(feature.timeout_ms(self.config()));
         let input = DecisionInput { state, images };
         self.evaluate_admitted(feature, input, questions, context, timeout_ms, None)
             .await
@@ -1044,8 +1060,9 @@ impl Decisions {
         admission: Option<Admission>,
     ) -> (DecisionOutcome, Option<Settled>) {
         let started = Instant::now();
+        let purpose = self.filed_under(&feature);
         let (result, settled) = self
-            .call(&request, started, timeout_ms, context, admission)
+            .call(&request, started, timeout_ms, context, purpose, admission)
             .await;
         let latency_ms = elapsed_ms(started);
         {
@@ -1111,6 +1128,7 @@ impl Decisions {
         started: Instant,
         timeout_ms: u64,
         context: &DecisionContext,
+        purpose: LedgerPurpose,
         admission: Option<Admission>,
     ) -> (Result<DecisionResponse, DecisionError>, Option<Settled>) {
         let (deadline, engine) = match self.ready(request, started, timeout_ms) {
@@ -1127,7 +1145,7 @@ impl Decisions {
             engine,
             request.clone(),
             deadlines,
-            ledger_cwd(context),
+            (ledger_cwd(context), purpose),
             hold,
         );
         let Some(reply) = call.reply(deadline).await else {
@@ -1312,10 +1330,46 @@ impl Decisions {
         Ok(())
     }
 
-    /// Books each billed reply of a call for `model` in the usage ledger, and in the
-    /// spend the session's agent counts next. Each reply is priced at the time it
-    /// arrived.
-    async fn book(&self, model: &str, cwd: &str, billed: Vec<(Billed, Timestamp)>) {
+    /// What the usage ledger files a call of `feature` under: a session's browser and computer
+    /// runs apart from its other decisions.
+    fn filed_under(&self, feature: &DecisionFeature) -> LedgerPurpose {
+        match (self.0.purpose, feature) {
+            (LedgerPurpose::Decision, DecisionFeature::Browser) => LedgerPurpose::Browser,
+            (LedgerPurpose::Decision, DecisionFeature::Computer) => LedgerPurpose::Computer,
+            (purpose, _) => purpose,
+        }
+    }
+
+    /// What `response` cost at the endpoint's price now, `None` when no price is known. A reply
+    /// the cache answered cost nothing.
+    pub async fn priced_usd(&self, response: &DecisionResponse) -> Option<f64> {
+        if response.cache_hit {
+            return Some(0.0);
+        }
+        let protocol = self.endpoint()?.protocol.clone();
+        let usage = token_usage(&response.usage);
+        let models = [response.model.clone(), self.model().to_owned()];
+        // Pricing reads the model catalog, which its first reader builds.
+        smol::unblock(move || {
+            decision_cost(
+                &protocol,
+                &[&models[0], &models[1]],
+                &usage,
+                Timestamp::now(),
+            )
+        })
+        .await
+    }
+
+    /// Books each billed reply of a call for `model` in the usage ledger under `purpose`, and in
+    /// the spend the session's agent counts next. Each reply is priced at the time it arrived.
+    async fn book(
+        &self,
+        model: &str,
+        cwd: &str,
+        purpose: LedgerPurpose,
+        billed: Vec<(Billed, Timestamp)>,
+    ) {
         if billed.is_empty() {
             return;
         }
@@ -1342,7 +1396,7 @@ impl Decisions {
                 provider_account: String::new(),
                 model: model.into(),
                 cwd: cwd.into(),
-                purpose: self.0.purpose,
+                purpose,
                 input: usage.input,
                 output: usage.output,
                 cache_creation: usage.cache_creation,
@@ -3302,7 +3356,10 @@ mod tests {
                             images: Vec::new(),
                         },
                         Deadlines::new(answer, answer + DECISION_LINGER),
-                        ledger_cwd(&DecisionContext::default()),
+                        (
+                            ledger_cwd(&DecisionContext::default()),
+                            LedgerPurpose::Decision,
+                        ),
                         admission::hold(None).0,
                     );
                     gate.entered.recv_async().await.unwrap();
@@ -3413,6 +3470,7 @@ mod tests {
                 .book(
                     &model,
                     "",
+                    service.filed_under(&DecisionFeature::Code),
                     vec![(billed(&model, GATED_INPUT_TOKENS), Timestamp::now())],
                 )
                 .await;
@@ -3434,6 +3492,34 @@ mod tests {
             assert_eq!(bucket.cost, spent.cost.unwrap_or_default());
             assert!(!bucket.subscription);
         });
+    }
+
+    #[test_case(false, DecisionFeature::Computer, LedgerPurpose::Computer ; "a_sessions_computer_run")]
+    #[test_case(false, DecisionFeature::Browser, LedgerPurpose::Browser ; "a_sessions_browser_run")]
+    #[test_case(false, DecisionFeature::Code, LedgerPurpose::Decision ; "a_sessions_code_decision")]
+    #[test_case(true, DecisionFeature::Computer, LedgerPurpose::App ; "an_apps_call")]
+    fn a_call_is_filed_under_what_made_it(
+        apps: bool,
+        feature: DecisionFeature,
+        filed: LedgerPurpose,
+    ) {
+        let root = tempfile::tempdir().unwrap();
+        let state_dir = StateDir::from_path(root.path().into());
+        let service = Decisions::with_engine(
+            DecisionsConfig::default(),
+            &state_dir,
+            FakeEngine {
+                requests: Arc::default(),
+                behavior: Behavior::Answer(0.0),
+            },
+        )
+        .unwrap();
+        let service = match apps {
+            true => service.for_apps(),
+            false => service,
+        };
+
+        assert_eq!(service.filed_under(&feature), filed);
     }
 
     #[test]
@@ -3464,6 +3550,7 @@ mod tests {
                 .book(
                     &model,
                     "",
+                    service.filed_under(&DecisionFeature::Code),
                     vec![(billed(&model, GATED_INPUT_TOKENS), Timestamp::now())],
                 )
                 .await;
