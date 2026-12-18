@@ -142,8 +142,11 @@ A new session or subagent can share the project's tools and system prompt even w
 | Provider or endpoint | Cache behavior |
 | --- | --- |
 | OpenAI API, GPT-5.6 and later | An explicit breakpoint lets later conversations in the project reuse the prefix. Cache writes cost more than plain input and count as cache creation in `/usage`. |
-| Earlier OpenAI models or ChatGPT sign-in | Implicit caching through the last message. A different first turn misses the shared prefix. |
+| ChatGPT sign-in, GPT-6.2 and GPT-6.3 | Caudra puts the system prompt in the first developer message so later requests can reuse it. Top-level `instructions` would count as uncached input on every request. |
+| Earlier OpenAI models or other ChatGPT models | Implicit caching through the last message. A different first turn can miss the shared prefix. |
 | Custom Responses endpoint | Set `supports_cache_breakpoints = true` for the model in `providers.toml` only if the server documents support. Strict endpoints reject unknown fields. |
+
+For supported models on the metered OpenAI API, [provider debug logging](/docs/logging/#level) requests a cache comparison with the previous completed response. Look for `OpenAI prompt cache diagnostics` in the log. A `cache_hit` can still include uncached input. Use `/usage` for the share of tokens that received the cached rate. Caudra skips comparisons with ChatGPT sign-in because the endpoint returned `unavailable`.
 
 ## Cache warming
 

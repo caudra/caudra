@@ -20,6 +20,7 @@ use crate::cancel::CancelTrigger;
 use crate::commits::CommitRef;
 use crate::context::RequestPrefix;
 use crate::mentions::Mention;
+use crate::prompt::HostContract;
 use crate::tools::profile_policy::PLAN_TOOL_NAME;
 use crate::tools::{
     BATCH_TOOL_NAME, FILE_GLOB_TOOL_NAME, FILE_GREP_TOOL_NAME, FILE_INDEX_TOOL_NAME,
@@ -177,7 +178,7 @@ pub async fn run_aside(
             instructions: None,
             memory: None,
             configuration: None,
-            mode_notice: Some(ASIDE_REMINDER.to_owned()),
+            mode_notice: Some(HostContract::Aside),
             event_tx: ctx.event_tx.rebind(agent_tx),
             tools: prefix.tools.clone(),
             tools_fixed: true,
@@ -189,6 +190,7 @@ pub async fn run_aside(
     .with_job_view(ctx.job_scope().map(JobView::new))
     .with_cancel(cancel)
     .with_auto_compact(false)
+    .with_purpose(LedgerPurpose::Btw.storage_name())
     .with_call_allowance(allowance.clone())
     .with_answers(answers);
     let input = AgentInput {

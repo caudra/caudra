@@ -1,4 +1,5 @@
 pub mod auth;
+mod diagnostics;
 mod platform;
 pub(crate) mod responses;
 

@@ -3,8 +3,8 @@
 use std::collections::BTreeMap;
 
 use caudra_providers::{
-    AutopilotOrigin, ContentBlock, DocumentSource, HookEventOrigin, ImageSource, Message,
-    MessageKind, PeerMessageOrigin, ReasoningSource, ResponsesReasoning, Role,
+    AutopilotOrigin, ContentBlock, DocumentSource, HarnessNotice, HookEventOrigin, ImageSource,
+    Message, MessageKind, PeerMessageOrigin, ReasoningSource, ResponsesReasoning, Role,
     StandingReminderKind, SteeringOrigin, TaskEventOrigin,
 };
 use caudra_storage::tool_outputs::ToolOutputRef;
@@ -157,6 +157,8 @@ wire_struct!(
     autopilot_event: Option<AutopilotOrigin>,
     peer_event: Option<PeerMessageOrigin>,
     standing_reminder: Option<StandingReminderKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    harness_notice: Option<HarnessNotice>,
     reasoning_source: Option<ReasoningSource>,
     tool_result_image_owners: Vec<String>,
     refused_tool_calls: BTreeMap<String, Vec<usize>>,

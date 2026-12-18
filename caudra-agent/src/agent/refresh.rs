@@ -7,13 +7,13 @@ use caudra_providers::provider::Provider;
 use caudra_providers::{Message, Model, RequestOptions};
 use serde_json::Value;
 
-use super::run::{mode_switch_notice_with_tools, relocation_notice};
+use super::run::{host_contract_notice, mode_switch_notice_with_tools, relocation_notice};
 use super::{History, LoadedInstructions, favorites, standing_notice};
 use crate::mcp::McpSession;
 use crate::mcp::code::catalog;
 use crate::memory::collections::SharedStore;
 use crate::memory::store::MemoryStore;
-use crate::prompt;
+use crate::prompt::{self, HostContract};
 use crate::template::Vars;
 use crate::tools::native::plan::PlanTarget;
 use crate::tools::{CODE_TOOL_NAME, ToolFilter};
@@ -56,7 +56,7 @@ pub struct StandingState<'a> {
     pub instructions: Option<&'a str>,
     pub memory: Option<&'a str>,
     pub configuration: Option<&'a str>,
-    pub mode_notice: Option<&'a str>,
+    pub mode_notice: Option<HostContract>,
     pub mode: &'a AgentMode,
     pub autopilot: Option<bool>,
     pub favorites: bool,
@@ -116,11 +116,7 @@ impl StandingState<'_> {
             history,
             self.autopilot.unwrap_or(false),
         ));
-        notices.extend(standing_notice(
-            history,
-            prompt::TASK_MODE_MARKER,
-            self.mode_notice,
-        ));
+        notices.extend(host_contract_notice(history, self.mode_notice));
         notices.extend(favorites::notice(
             history,
             listed.filter(|_| self.favorites),

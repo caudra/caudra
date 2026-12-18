@@ -165,7 +165,9 @@ Edits take effect on your next message. To preserve the prompt cache, Caudra sen
 
 ## What Caudra writes on your behalf
 
-Caudra sends reminders under your role in `<system-reminder>` tags. They keep the cached system prompt stable and usually appear only when something changes.
+Caudra appends `<system-reminder>` messages to keep the cached system prompt stable. They usually appear only when something changes.
+
+With ChatGPT sign-in on GPT-6.2 and GPT-6.3, Caudra sends its own mode changes and task restrictions as developer messages. Other reminders use your role, including updates from project files, memory, and other agents. On other providers, all reminders use your role.
 
 | Reminder | When it arrives |
 | --- | --- |

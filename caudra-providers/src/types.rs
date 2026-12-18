@@ -976,6 +976,18 @@ pub enum StandingReminderKind {
     OpenTodos,
 }
 
+/// A directive the harness renders from its own mode and contract state,
+/// never from text it received. Only these may reach a provider with more
+/// authority than an observation, so the set stays closed: a new kind of
+/// external data never belongs here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HarnessNotice {
+    PlanMode,
+    BuildMode,
+    HostContract,
+}
+
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct Message {
     pub role: Role,
@@ -1003,6 +1015,10 @@ pub struct Message {
     pub peer_event: Option<PeerMessageOrigin>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub standing_reminder: Option<StandingReminderKind>,
+    /// Set only by [`Message::harness_notice`]. Text that merely looks like a
+    /// notice, such as one written before this existed, stays an observation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_notice: Option<HarnessNotice>,
     /// Host-only producer identity used to gate provider-private replay.
     #[serde(skip)]
     pub reasoning_source: Option<ReasoningSource>,
@@ -1079,6 +1095,41 @@ impl Message {
             standing_reminder: Some(kind),
             ..Self::observation(text)
         }
+    }
+
+    /// `text` must be rendered from the harness's own state alone: a notice
+    /// carries more authority than the observation it would otherwise be.
+    pub fn harness_notice(text: String, notice: HarnessNotice) -> Self {
+        Self {
+            harness_notice: Some(notice),
+            ..Self::observation(text)
+        }
+    }
+
+    /// The text of a harness notice in the shape [`Message::harness_notice`]
+    /// builds, for a provider that gives notices native authority. Anything
+    /// else, including text that only reads like a notice, is `None` and stays
+    /// on the observation path.
+    pub fn developer_notice(&self) -> Option<&str> {
+        let [ContentBlock::Text { text }] = self.content.as_slice() else {
+            return None;
+        };
+        let plain = self.role == Role::User
+            && self.kind == MessageKind::Observation
+            && self.harness_notice.is_some()
+            && self.display_text.is_none()
+            && self.steering.is_none()
+            && self.task_event.is_none()
+            && self.hook_event.is_none()
+            && self.autopilot_event.is_none()
+            && self.peer_event.is_none()
+            && self.standing_reminder.is_none()
+            && self.documents.is_empty()
+            && self.retained_output_refs.is_empty()
+            && self.retained_subagent_ids.is_empty()
+            && !self.is_compaction_summary
+            && !self.padding;
+        plain.then_some(text.as_str())
     }
 
     pub fn task_observation(text: String, origin: TaskEventOrigin) -> Self {

@@ -20,6 +20,7 @@ use crate::{
 };
 
 use super::auth;
+use super::diagnostics::Diagnostics;
 use super::responses::apply_prompt_cache_key;
 use crate::providers::oauth::ProviderAccountStore;
 use crate::providers::openai_compat::{OpenAiCompatConfig, OpenAiCompatProvider};
@@ -175,6 +176,7 @@ struct CodexUsageWindow {
 
 pub struct OpenAi {
     compat: OpenAiCompatProvider,
+    diagnostics: Diagnostics,
     auth_state: Mutex<AuthState>,
     auth_update: async_lock::Mutex<()>,
     rejected_auth_credentials: Mutex<HashSet<String>>,
@@ -197,6 +199,7 @@ impl OpenAi {
         Ok(Self {
             resolved_base_url: resolve_openai_base_url(),
             compat,
+            diagnostics: Diagnostics::default(),
             auth_state: Mutex::new(AuthState {
                 resolved: Arc::new(Mutex::new(resolved)),
                 oauth_tokens,
@@ -213,6 +216,7 @@ impl OpenAi {
         Self {
             resolved_base_url: resolve_openai_base_url(),
             compat: OpenAiCompatProvider::new(&CONFIG, timeouts),
+            diagnostics: Diagnostics::default(),
             auth_state: Mutex::new(AuthState {
                 resolved: auth,
                 oauth_tokens: None,
@@ -481,7 +485,15 @@ impl OpenAi {
         if uses_responses(model) {
             return Ok(WireRequest::post(
                 super::responses::responses_url(auth)?,
-                responses_body(oauth, model, messages, system, tools, opts, cache_key),
+                responses_body(
+                    SystemPlacement::for_request(auth, oauth, model),
+                    model,
+                    messages,
+                    system,
+                    tools,
+                    opts,
+                    cache_key,
+                ),
             ));
         }
         let mut body = self.compat.build_body(model, messages, system, tools);
@@ -492,11 +504,30 @@ impl OpenAi {
     }
 }
 
-/// The Codex backend a login talks to answers `prompt_cache_breakpoint`
-/// with `not supported on this model` for every 5.6 model, so only the
-/// metered API gets the breakpoint.
+enum SystemPlacement {
+    Instructions,
+    Developer,
+    Breakpoint,
+}
+
+impl SystemPlacement {
+    fn for_request(auth: &ResolvedAuth, oauth: bool, model: &Model) -> Self {
+        if !oauth && supports_explicit_cache(&model.id) {
+            Self::Breakpoint
+        } else if oauth
+            && auth.base_url.as_deref() == Some(auth::CODING_PLAN_BASE_URL)
+            && model.exact_entry().is_some()
+            && (model.id.starts_with("gpt-6.2-") || model.id.starts_with("gpt-6.3-"))
+        {
+            Self::Developer
+        } else {
+            Self::Instructions
+        }
+    }
+}
+
 fn responses_body(
-    oauth: bool,
+    placement: SystemPlacement,
     model: &Model,
     messages: &[Message],
     system: &str,
@@ -504,9 +535,15 @@ fn responses_body(
     opts: &RequestOptions,
     cache_key: Option<&CacheKey>,
 ) -> Value {
-    let mut body = super::responses::build_body(model, messages, system, tools);
-    if supports_explicit_cache(&model.id) && !oauth {
-        super::responses::apply_system_breakpoint(&mut body);
+    let input =
+        super::responses::project_input(messages, matches!(placement, SystemPlacement::Developer));
+    let mut body = super::responses::body_with_input(model, input, system, tools);
+    match placement {
+        SystemPlacement::Instructions => {}
+        SystemPlacement::Developer => {
+            super::responses::prepend_system_message(&mut body);
+        }
+        SystemPlacement::Breakpoint => super::responses::apply_system_breakpoint(&mut body),
     }
     super::responses::apply_responses_reasoning(&mut body, &opts.thinking, model);
     apply_prompt_cache_key(&mut body, cache_key);
@@ -658,21 +695,33 @@ impl Provider for OpenAi {
                 let wire = self.request(
                     oauth, &auth, model, messages, system, tools, &opts, cache_key,
                 );
+                let purpose = opts.purpose;
                 async move {
-                    let wire = wire?;
+                    let mut wire = wire?;
                     if !responses {
                         return self
                             .compat
                             .do_stream(model, &[], &wire, &attempt_tx, &auth)
                             .await;
                     }
-                    super::responses::do_stream(
+                    let comparison = if !oauth
+                        && auth.base_url.as_deref() == Some(CONFIG.base_url)
+                        && supports_explicit_cache(&model.id)
+                        && model.exact_entry().is_some()
+                    {
+                        self.diagnostics
+                            .begin(&auth, &wire.url, cache_key, purpose, &mut wire.body)
+                    } else {
+                        None
+                    };
+                    super::responses::stream_with_diagnostics(
                         self.compat.client(),
                         model,
                         &wire,
                         &attempt_tx,
                         &with_codex_affinity(auth, cache_key),
                         stream_timeout,
+                        comparison,
                     )
                     .await
                 }
@@ -818,12 +867,12 @@ mod tests {
 
     use super::super::responses::{self, RESPONSES_PATH};
     use super::*;
-    use crate::ThinkingConfig;
     use crate::model::ModelError;
     use crate::model_data::edit_model;
     use crate::providers::Timeouts;
     use crate::providers::openai_compat::CHAT_COMPLETIONS_PATH;
     use crate::providers::test_support::CREDENTIAL_IN_URL;
+    use crate::{HarnessNotice, ThinkingConfig};
 
     const TEST_ACCESS: &str = "test-access";
     const TEST_REFRESH: &str = "test-refresh";
@@ -914,9 +963,16 @@ mod tests {
         assert_eq!(supports_explicit_cache(model_id), expected);
     }
 
-    /// Verified live: the Codex backend 400s on the field for every 5.6 model,
-    /// so a login keeps `instructions` while an API key gets the marked
-    /// developer message.
+    fn with_astra_models() {
+        edit_model(CONFIG.slug, "gpt-6.1-terra", |entry| {
+            entry
+                .prefixes
+                .extend(["gpt-6.2-astra".to_owned(), "gpt-6.3-astra".to_owned()]);
+        });
+    }
+
+    #[test_case("openai/gpt-6.3-astra", false, true)]
+    #[test_case("openai/gpt-6.2-astra", false, true)]
     #[test_case("openai/gpt-5.6-sol", false, true ; "api_key_marks_a_5_6_model")]
     #[test_case("openai/gpt-6.1-terra", false, true ; "api_key_marks_terra")]
     #[test_case("openai/gpt-6.1-terra", true, false ; "login_keeps_instructions_on_terra")]
@@ -929,6 +985,7 @@ mod tests {
         oauth: bool,
         marked: bool,
     ) {
+        with_astra_models();
         let provider = provider_with_login(oauth);
         let model = Model::from_spec(spec).unwrap();
 
@@ -951,6 +1008,75 @@ mod tests {
             wire.body["input"][0]["content"][0][responses::CACHE_BREAKPOINT_FIELD].is_object(),
             marked
         );
+    }
+
+    #[test_case("openai/gpt-6.2-astra")]
+    #[test_case("openai/gpt-6.3-astra")]
+    fn codex_caches_the_whole_system_prompt_without_a_breakpoint(spec: &str) {
+        with_astra_models();
+        let provider = provider_with_login(true).with_system_prefix(Some(SYSTEM_PROMPT.into()));
+        let model = Model::from_spec(spec).unwrap();
+        let messages = [
+            Message::user("hello".into()),
+            Message::observation("notice".into()),
+        ];
+        let build = |history: &[Message]| {
+            provider
+                .wire_request(
+                    &model,
+                    history,
+                    SYSTEM_PROMPT,
+                    &Value::Null,
+                    &RequestOptions::default(),
+                    None,
+                )
+                .unwrap()
+                .body
+        };
+        let body = build(&messages);
+        assert!(body.get(responses::INSTRUCTIONS_FIELD).is_none());
+        assert_eq!(body["store"], false);
+        let input = body["input"].as_array().unwrap();
+        assert_eq!(
+            input[0],
+            json!({
+                "type": "message", "role": responses::DEVELOPER_ROLE,
+                "content": [{"type": "input_text", "text": format!("{SYSTEM_PROMPT}\n\n{SYSTEM_PROMPT}")}]
+            })
+        );
+        assert_eq!(
+            &input[1..],
+            responses::convert_input(&messages).as_array().unwrap()
+        );
+        assert_eq!(build(&messages[..1])["input"], json!(&input[..2]));
+
+        let notices = [Message::harness_notice(
+            "build".into(),
+            HarnessNotice::BuildMode,
+        )];
+        let login = build(&notices);
+        assert_eq!(login["input"][1]["role"], responses::DEVELOPER_ROLE);
+        provider.install_resolved_auth(ResolvedAuth::bearer(TEST_ACCESS), None);
+        let metered = build(&notices);
+        assert!(metered["input"][0]["content"][0][responses::CACHE_BREAKPOINT_FIELD].is_object());
+        assert_eq!(metered["input"][1]["role"], "user");
+        provider.install_oauth_tokens(&oauth_tokens());
+        assert_eq!(build(&notices), login);
+    }
+
+    #[test_case("openai/gpt-6.2-astra", TEST_BASE_URL)]
+    #[test_case("openai/gpt-6.1-terra", auth::CODING_PLAN_BASE_URL)]
+    fn codex_keeps_instructions_on_other_endpoints_and_older_models(spec: &str, base: &str) {
+        with_astra_models();
+        let model = Model::from_spec(spec).unwrap();
+        let auth = ResolvedAuth {
+            base_url: Some(base.into()),
+            ..ResolvedAuth::bearer(TEST_ACCESS)
+        };
+        assert!(matches!(
+            SystemPlacement::for_request(&auth, true, &model),
+            SystemPlacement::Instructions
+        ));
     }
 
     fn provider_with_login(oauth: bool) -> OpenAi {

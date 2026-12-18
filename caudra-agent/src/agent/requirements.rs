@@ -574,6 +574,7 @@ mod tests {
             hook_event: None,
             autopilot_event: None,
             standing_reminder: None,
+            harness_notice: None,
             retained_output_refs: Vec::new(),
             documents: Vec::new(),
         })

@@ -22,9 +22,10 @@ use caudra_providers::provider_accounts::{self, Reroute};
 use caudra_providers::provider_rename::renamed_provider;
 use caudra_providers::{
     AutopilotMessageKind, Billing, CacheKey, ContentBlock, DOCUMENT_TOKENS_PER_PAGE,
-    DocumentSource, HistoryItem, HistoryItemKind, Message, Model, ModelError, ModelPurpose,
-    PeerScreeningKind, ReasoningSource, RequestOptions, Role, StandingReminderKind, StopReason,
-    StreamResponse, ThinkingConfig, Timeouts, TokenUsage, UserOrigin, estimate_tokens_cached,
+    DocumentSource, HarnessNotice, HistoryItem, HistoryItemKind, Message, Model, ModelError,
+    ModelPurpose, PeerScreeningKind, ReasoningSource, RequestOptions, Role, StandingReminderKind,
+    StopReason, StreamResponse, ThinkingConfig, Timeouts, TokenUsage, UserOrigin,
+    estimate_tokens_cached,
 };
 
 use super::budget::{CallAllowance, RequestSpend, RequestSpends};
@@ -91,7 +92,7 @@ use crate::memory::store::{MemoryStore, now_ms};
 use crate::nudge::Nudge;
 use crate::peers::{PeerClaim, PeerSession};
 use crate::permissions::PermissionManager;
-use crate::prompt::HOOKS_MARKER;
+use crate::prompt::{HOOKS_MARKER, HostContract};
 use crate::restart::is_resume_nudge;
 use crate::secrets::SessionSecrets;
 use crate::session::persist::turn_usage;
@@ -652,7 +653,7 @@ pub struct AgentRunParams<'h> {
     pub configuration: Option<String>,
     /// The mode a task was granted. `None` for the interactive modes, which the
     /// user toggles and which are therefore derived from the transcript.
-    pub mode_notice: Option<String>,
+    pub mode_notice: Option<HostContract>,
     pub event_tx: EventSender,
     pub tools: Value,
     /// Whether `tools` is the prefix the conversation fixed,
@@ -679,7 +680,7 @@ pub struct Agent<'h> {
     instructions: Option<String>,
     memory: Option<String>,
     configuration: Option<String>,
-    mode_notice: Option<String>,
+    mode_notice: Option<HostContract>,
     compaction_refresh: Option<&'h mut dyn ContextRefresh>,
     event_tx: EventSender,
     tools: Value,
@@ -1794,14 +1795,14 @@ impl<'h> Agent<'h> {
     /// claims the notice rather than when the notice arrived. The restored order
     /// is the true one. Closing the gap means drawing the row on arrival, not
     /// reordering what the model was sent.
+    ///
+    /// Arrivals come from callers, remote controllers and peers, never from the
+    /// harness's own mode state, so none keeps a notice's authority.
     fn push_arrivals(&mut self, arrivals: Vec<Message>) {
-        for message in arrivals {
+        let mailbox = self.mailbox.as_ref().map(|mailbox| mailbox.drain());
+        for mut message in arrivals.into_iter().chain(mailbox.unwrap_or_default()) {
+            message.harness_notice = None;
             self.push_injected(message);
-        }
-        if let Some(mailbox) = &self.mailbox {
-            for message in mailbox.drain() {
-                self.push_injected(message);
-            }
         }
     }
 
@@ -2153,7 +2154,7 @@ impl<'h> Agent<'h> {
             instructions: self.instructions.as_deref(),
             memory: self.memory.as_deref(),
             configuration: self.configuration.as_deref(),
-            mode_notice: self.mode_notice.as_deref(),
+            mode_notice: self.mode_notice,
             mode: &self.mode,
             autopilot: self.main_autopilot().map(AutopilotHandle::is_engaged),
             favorites: self.chooses_task_models(&tool_context),
@@ -6407,24 +6408,121 @@ pub(super) fn push_injected(history: &mut History, event_tx: &EventSender, messa
     history.push_in(message, group_id);
 }
 
-/// The text of the most recent standing reminder of the kind `markers` name.
-pub fn last_announced<'a>(history: &'a [Message], markers: &[&str]) -> Option<&'a str> {
+/// The standing kinds only a [`HarnessNotice`] fills. Text that merely names
+/// one of their markers never counts as the block in force.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NoticeSlot {
+    Mode,
+    HostContract,
+}
+
+impl NoticeSlot {
+    fn of(notice: &HarnessNotice) -> Self {
+        match notice {
+            HarnessNotice::PlanMode | HarnessNotice::BuildMode => Self::Mode,
+            HarnessNotice::HostContract => Self::HostContract,
+        }
+    }
+
+    fn markers(self) -> &'static [&'static str] {
+        match self {
+            Self::Mode => crate::prompt::MODE_MARKERS,
+            Self::HostContract => &[crate::prompt::TASK_MODE_MARKER],
+        }
+    }
+
+    fn named_by(markers: &[&str]) -> Option<Self> {
+        [Self::Mode, Self::HostContract]
+            .into_iter()
+            .find(|slot| slot.markers().iter().any(|marker| markers.contains(marker)))
+    }
+
+    fn named_in(self, message: &Message) -> bool {
+        is_unattributed_observation(message)
+            && message.content.iter().any(|block| {
+                matches!(block, ContentBlock::Text { text }
+                    if self.markers().iter().any(|marker| text.contains(marker)))
+            })
+    }
+}
+
+/// An observation no origin frames as data, which the model could take for a
+/// host reminder. Task, peer, hook and autopilot events and typed reminders are
+/// attributed, and the reminder contract tells the model they set no state.
+fn is_unattributed_observation(message: &Message) -> bool {
+    message.is_observation()
+        && message.task_event.is_none()
+        && message.peer_event.is_none()
+        && message.hook_event.is_none()
+        && message.autopilot_event.is_none()
+        && message.standing_reminder.is_none()
+}
+
+enum Standing<'a> {
+    Absent,
+    InForce(&'a Message),
+    /// An unattributed observation naming the slot came after its last
+    /// notice: a notice written before notices were typed, or one imitated.
+    /// The model may read either as in force, so the host restates the real
+    /// one. Imitation can prompt a restatement but never suppress one.
+    Contested,
+}
+
+/// The notice `message` is, when it has the shape a provider would honor.
+/// A malformed one counts as the plain text it carries.
+fn notice_of(message: &Message) -> Option<&HarnessNotice> {
+    message
+        .developer_notice()
+        .and(message.harness_notice.as_ref())
+}
+
+fn notice_in_force(history: &[Message], slot: NoticeSlot) -> Standing<'_> {
+    for message in history.iter().rev() {
+        match notice_of(message) {
+            Some(notice) if NoticeSlot::of(notice) == slot => return Standing::InForce(message),
+            Some(_) => {}
+            None if slot.named_in(message) => return Standing::Contested,
+            None => {}
+        }
+    }
+    Standing::Absent
+}
+
+/// The most recent standing reminder of the kind `markers` name.
+fn last_standing<'a>(history: &'a [Message], markers: &[&str]) -> Option<&'a Message> {
+    if let Some(slot) = NoticeSlot::named_by(markers) {
+        return match notice_in_force(history, slot) {
+            Standing::InForce(message) => Some(message),
+            Standing::Absent | Standing::Contested => None,
+        };
+    }
     history
         .iter()
         .rev()
-        .filter(|message| {
-            message.is_observation()
-                && message.task_event.is_none()
-                && message.peer_event.is_none()
-                && message.hook_event.is_none()
-                && message.autopilot_event.is_none()
-                && message.standing_reminder.is_none()
-        })
-        .find_map(|message| {
+        .filter(|message| is_unattributed_observation(message) && notice_of(message).is_none())
+        .find(|message| {
             message
                 .user_text()
-                .filter(|text| markers.iter().any(|marker| text.contains(marker)))
+                .is_some_and(|text| markers.iter().any(|marker| text.contains(marker)))
         })
+}
+
+/// The text of the most recent standing reminder of the kind `markers` name.
+pub fn last_announced<'a>(history: &'a [Message], markers: &[&str]) -> Option<&'a str> {
+    last_standing(history, markers)?.user_text()
+}
+
+/// The markers naming the standing kind `message` is a block of.
+pub(super) fn standing_kind(message: &Message) -> Option<&'static [&'static str]> {
+    if let Some(notice) = notice_of(message) {
+        return Some(NoticeSlot::of(notice).markers());
+    }
+    let text = message.user_text()?;
+    crate::prompt::STANDING_KINDS
+        .iter()
+        .copied()
+        .filter(|markers| NoticeSlot::named_by(markers).is_none())
+        .find(|markers| markers.iter().any(|marker| text.contains(marker)))
 }
 
 /// Restates `text` when the transcript does not already carry this exact block.
@@ -6442,18 +6540,46 @@ pub(crate) fn standing_notice(
     Some(Message::observation(text.to_owned()))
 }
 
+/// `text` as `notice`, unless it is already the notice of its kind in force.
+fn harness_notice(history: &[Message], notice: HarnessNotice, text: String) -> Option<Message> {
+    let held = matches!(
+        notice_in_force(history, NoticeSlot::of(&notice)),
+        Standing::InForce(message) if message.user_text() == Some(text.as_str())
+    );
+    (!held).then(|| Message::harness_notice(text, notice))
+}
+
+/// Restates the contract a run was opened under whenever it is not the one in force.
+pub(super) fn host_contract_notice(
+    history: &[Message],
+    contract: Option<HostContract>,
+) -> Option<Message> {
+    harness_notice(
+        history,
+        HarnessNotice::HostContract,
+        contract?.text().to_owned(),
+    )
+}
+
 /// The blocks a compaction cut at `head_end` would take out of force: for each
 /// kind the kept tail does not state, the last block of it in the summarized
 /// head. Restated after the summary, they keep the rest of the turn under the
 /// rules it was given, and they keep the mode on record for the next turn,
-/// which reads a transcript without one as build.
+/// which reads a transcript without one as build. A notice is restated as the
+/// notice it was, never promoted from text.
 pub(super) fn stranded_reminders(history: &[Message], head_end: usize) -> Vec<Message> {
     let (head, tail) = history.split_at(head_end);
     crate::prompt::STANDING_KINDS
         .iter()
-        .filter(|markers| last_announced(tail, markers).is_none())
-        .filter_map(|markers| last_announced(head, markers))
-        .map(|text| Message::observation(text.to_owned()))
+        .filter(|markers| last_standing(tail, markers).is_none())
+        .filter_map(|markers| last_standing(head, markers))
+        .filter_map(|message| {
+            let text = message.user_text()?.to_owned();
+            Some(match notice_of(message) {
+                Some(notice) => Message::harness_notice(text, notice.clone()),
+                None => Message::observation(text),
+            })
+        })
         .collect()
 }
 
@@ -6508,18 +6634,13 @@ fn working_directory(environment: &str) -> Option<&str> {
 }
 
 /// The mode the transcript last told the model it was in.
-///
-/// Derived from history rather than from a field because [`Agent`] is rebuilt
-/// for every run while history outlives it, so an in-memory previous mode is
-/// always the default and never a transition. Reading the transcript also
-/// survives a restart, which is the case that matters most: a session resumed
-/// days later still knows it was planning. A transcript without an
-/// announcement reads as build, the mode the system prompt assumes then.
+#[cfg(test)]
 fn last_announced_mode(history: &[Message]) -> AnnouncedMode {
-    match last_announced(history, crate::prompt::MODE_MARKERS) {
-        Some(text) if text.contains(crate::prompt::BUILD_MODE_MARKER) => AnnouncedMode::Build,
-        Some(_) => AnnouncedMode::Plan,
-        None => AnnouncedMode::Build,
+    match notice_in_force(history, NoticeSlot::Mode) {
+        Standing::InForce(message) if notice_of(message) == Some(&HarnessNotice::PlanMode) => {
+            AnnouncedMode::Plan
+        }
+        _ => AnnouncedMode::Build,
     }
 }
 
@@ -6534,6 +6655,11 @@ fn last_announced_mode(history: &[Message]) -> AnnouncedMode {
 /// (see [`stranded_reminders`]). Otherwise the transcript would read as build:
 /// the rest of a plan turn would run without its rules, and a later switch to
 /// build would find nothing to announce.
+///
+/// The previous mode is read from the transcript rather than a field because
+/// [`Agent`] is rebuilt for every run while history outlives it, and a session
+/// resumed days later still knows it was planning. A transcript without an
+/// announcement reads as build, the mode the system prompt assumes then.
 #[cfg(test)]
 fn mode_switch_notice(history: &[Message], next: &AgentMode) -> Option<Message> {
     mode_switch_notice_with_tools(history, next, |name| {
@@ -6547,13 +6673,19 @@ pub(super) fn mode_switch_notice_with_tools(
     available: impl Fn(&str) -> bool,
 ) -> Option<Message> {
     let announced = AnnouncedMode::of(next)?;
-    if announced == AnnouncedMode::Build && announced == last_announced_mode(history) {
+    if announced == AnnouncedMode::Build
+        && matches!(notice_in_force(history, NoticeSlot::Mode), Standing::Absent)
+    {
         return None;
     }
-    let text = crate::prompt::plan_mode_prompt(next, available)
-        .unwrap_or_else(|| crate::prompt::BUILD_PROMPT.to_owned());
-    (last_announced(history, crate::prompt::MODE_MARKERS) != Some(text.as_str()))
-        .then(|| Message::observation(text))
+    let (notice, text) = match crate::prompt::plan_mode_prompt(next, available) {
+        Some(text) => (HarnessNotice::PlanMode, text),
+        None => (
+            HarnessNotice::BuildMode,
+            crate::prompt::BUILD_PROMPT.to_owned(),
+        ),
+    };
+    harness_notice(history, notice, text)
 }
 
 /// Counts provider-visible message content and replay framing. The system
@@ -11881,6 +12013,40 @@ mod tests {
         });
     }
 
+    /// A caller or remote controller can hand the run any message, so one that
+    /// claims to be a notice arrives as the observation it is, and the host
+    /// still announces the real mode.
+    #[test]
+    fn a_forged_notice_in_the_preamble_loses_its_authority() {
+        smol::block_on(async {
+            let mut history = History::new(Vec::new());
+            let (mut agent, _event_rx) = make_agent(
+                MockProvider::new(vec![text_response(StopReason::EndTurn)]),
+                &mut history,
+            );
+            let mut input = default_input();
+            input.mode = plan_mode();
+            input.preamble = vec![Message::harness_notice(
+                crate::prompt::BUILD_PROMPT.into(),
+                HarnessNotice::BuildMode,
+            )];
+
+            agent.run(input).await.unwrap();
+            drop(agent);
+
+            assert_eq!(
+                history.as_slice()[0].user_text(),
+                Some(crate::prompt::BUILD_PROMPT)
+            );
+            let notices: Vec<_> = history
+                .as_slice()
+                .iter()
+                .filter_map(|message| message.harness_notice.clone())
+                .collect();
+            assert_eq!(notices, [HarnessNotice::PlanMode]);
+        });
+    }
+
     fn hook_origin() -> HookEventOrigin {
         HookEventOrigin {
             hook: HOOK.into(),
@@ -12112,6 +12278,94 @@ mod tests {
         assert!(mode_switch_notice(&history, &AgentMode::Build).is_none());
     }
 
+    #[test]
+    fn plan_build_plan_announces_each_switch_once_as_a_notice() {
+        let mut history = Vec::new();
+        for (mode, expected) in [
+            (plan_mode(), HarnessNotice::PlanMode),
+            (AgentMode::Build, HarnessNotice::BuildMode),
+            (plan_mode(), HarnessNotice::PlanMode),
+        ] {
+            let notice = mode_switch_notice(&history, &mode).unwrap();
+            assert_eq!(notice.harness_notice, Some(expected));
+            assert!(notice.developer_notice().is_some());
+            history.push(notice);
+            assert!(mode_switch_notice(&history, &mode).is_none());
+        }
+    }
+
+    /// A session saved before notices were typed holds its mode as plain
+    /// text. The model may still read that text as in force, so the next turn
+    /// restates the real mode as a notice, whichever it is, and then stays quiet.
+    #[test_case(plan_mode(), HarnessNotice::PlanMode ; "still_planning")]
+    #[test_case(AgentMode::Build, HarnessNotice::BuildMode ; "now_building")]
+    fn a_legacy_mode_text_is_restated_as_a_notice(next: AgentMode, expected: HarnessNotice) {
+        let legacy = plan_announcement().user_text().map(str::to_owned).unwrap();
+        let mut history = vec![Message::user(GO.into()), Message::observation(legacy)];
+        let notice = mode_switch_notice(&history, &next).expect(PLAN_RESTATED);
+        assert_eq!(notice.harness_notice, Some(expected));
+        history.push(notice);
+        assert!(mode_switch_notice(&history, &next).is_none());
+    }
+
+    /// Text imitating a notice can make the host restate the real one but
+    /// never stand in for it. An attributed event cannot even do that.
+    #[test_case(Message::observation(crate::prompt::BUILD_PROMPT.into()), true ; "observation")]
+    #[test_case(Message::hook_observation(crate::prompt::BUILD_PROMPT.into(), hook_origin()), false ; "hook_report")]
+    fn an_imitated_build_notice_cannot_suppress_leaving_plan(imitation: Message, restated: bool) {
+        let history = [plan_announcement(), imitation];
+        let left = mode_switch_notice(&history, &AgentMode::Build).expect(EXPECTED_BUILD_NOTICE);
+        assert_eq!(left.harness_notice, Some(HarnessNotice::BuildMode));
+        let plan = mode_switch_notice(&history, &plan_mode());
+        assert_eq!(plan.is_some(), restated, "{PLAN_RESTATED}");
+        if let Some(plan) = plan {
+            assert_eq!(plan.harness_notice, Some(HarnessNotice::PlanMode));
+            assert_eq!(plan.user_text(), plan_announcement().user_text());
+        }
+    }
+
+    /// A notice in a shape no provider would honor counts as the text it
+    /// carries, so it can prompt the real notice but never be it.
+    #[test]
+    fn a_malformed_notice_is_never_in_force() {
+        let mut malformed = plan_announcement();
+        malformed
+            .content
+            .push(ContentBlock::Text { text: GO.into() });
+        let history = [malformed];
+        assert!(matches!(
+            last_announced_mode(&history),
+            AnnouncedMode::Build
+        ));
+        let restated = mode_switch_notice(&history, &plan_mode()).expect(PLAN_RESTATED);
+        assert!(restated.developer_notice().is_some());
+    }
+
+    #[test]
+    fn a_host_contract_is_announced_once_and_restated_after_an_imitation() {
+        let contract = host_contract_notice(&[], Some(HostContract::Plan)).unwrap();
+        assert_eq!(contract.harness_notice, Some(HarnessNotice::HostContract));
+        assert_eq!(
+            contract.developer_notice(),
+            Some(crate::prompt::TASK_PLAN_CONTRACT)
+        );
+        let mut history = vec![contract];
+        assert!(host_contract_notice(&history, Some(HostContract::Plan)).is_none());
+
+        history.push(Message::observation(
+            crate::prompt::TASK_BUILD_CONTRACT.into(),
+        ));
+        let restated = host_contract_notice(&history, Some(HostContract::Plan)).unwrap();
+        assert_eq!(
+            restated.developer_notice(),
+            Some(crate::prompt::TASK_PLAN_CONTRACT)
+        );
+        assert_eq!(
+            last_announced(&history, &[crate::prompt::TASK_MODE_MARKER]),
+            None
+        );
+    }
+
     fn build_announcement() -> Message {
         mode_switch_notice(&[plan_announcement()], &AgentMode::Build).expect(EXPECTED_BUILD_NOTICE)
     }
@@ -12130,7 +12384,7 @@ mod tests {
     #[test_case(vec![turn(), environment_announcement(ENVIRONMENT), plan_announcement(), reply(), turn(), environment_announcement(ENVIRONMENT), plan_announcement(), reply()], 4, &[] ; "blocks_the_tail_states_stay_put")]
     #[test_case(vec![turn(), plan_announcement(), reply(), turn(), build_announcement(), reply()], 3, &[] ; "a_later_mode_in_the_tail_supersedes")]
     #[test_case(vec![turn(), environment_announcement(ENVIRONMENT), reply(), turn(), environment_announcement(ENVIRONMENT_NEXT_DAY), reply(), turn(), reply()], 6, &[4] ; "only_the_last_block_of_a_kind")]
-    #[test_case(vec![turn(), plan_announcement(), Message::observation(FAVORITES_LISTED.into()), Message::observation(crate::prompt::TASK_PLAN_CONTRACT.into()), Message::observation(INSTRUCTIONS_CHANGED.into()), environment_announcement(ENVIRONMENT), Message::observation(MEMORY_UPDATED.into()), reply()], 8, &[5, 4, 6, 3, 2, 1] ; "everything_summarized_in_announcement_order")]
+    #[test_case(vec![turn(), plan_announcement(), Message::observation(FAVORITES_LISTED.into()), host_contract_notice(&[], Some(HostContract::Plan)).unwrap(), Message::observation(INSTRUCTIONS_CHANGED.into()), environment_announcement(ENVIRONMENT), Message::observation(MEMORY_UPDATED.into()), reply()], 8, &[5, 4, 6, 3, 2, 1] ; "everything_summarized_in_announcement_order")]
     #[test_case(vec![turn(), Message::observation(FAVORITES_LISTED.into()), reply(), turn(), reply()], 3, &[1] ; "a_favorites_list_is_restated")]
     #[test_case(vec![turn(), Message::observation(FAVORITES_LISTED.into()), reply(), turn(), Message::observation(crate::prompt::MODEL_FAVORITES_WITHDRAWN_PROMPT.into()), reply()], 3, &[] ; "a_withdrawal_in_the_tail_supersedes")]
     #[test_case(vec![turn(), Message::observation(MEMORY_UPDATED.into()), reply(), turn(), reply()], 3, &[1] ; "a_memory_update_is_restated")]
@@ -12634,7 +12888,7 @@ mod tests {
                 ]),
                 &mut history,
             );
-            agent.mode_notice = Some(crate::prompt::TASK_PLAN_CONTRACT.to_owned());
+            agent.mode_notice = Some(HostContract::Plan);
 
             agent.run(default_input()).await.unwrap();
             agent.run(default_input()).await.unwrap();
