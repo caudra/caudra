@@ -114,6 +114,23 @@ test("a program names its tab, reports progress, copies, and rings a hidden tab"
   expect(errors).toEqual([])
 })
 
+test("Ctrl+D in a shell closes its tab on every page", async ({ page, context }, info) => {
+  test.skip(info.project.name !== "desktop", "one viewport covers a shell that exits")
+  await signIn(page)
+  await openTerminal(page)
+  await run(page, `echo ${DONE}`)
+  await expect(page.locator(".xterm-rows")).toContainText(DONE)
+  const other = await context.newPage()
+  await other.goto("/")
+  await expect(other.getByTestId("terminal-tab")).toHaveCount(1)
+
+  await page.keyboard.press("Control+D")
+
+  await expect(page.getByTestId("terminal-tab")).toHaveCount(0)
+  await expect(other.getByTestId("terminal-tab")).toHaveCount(0)
+  await other.close()
+})
+
 test("a reload shows the terminal again without copying what it copied before", async ({ page, context }, info) => {
   test.skip(info.project.name !== "desktop", "one viewport covers the replay")
   await context.grantPermissions(["clipboard-read", "clipboard-write"])

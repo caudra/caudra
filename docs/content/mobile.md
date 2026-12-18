@@ -420,7 +420,7 @@ The app opens shells on the server and its linked machines. The shell keeps runn
 | Home screen | Tap the terminal button at the top. Choose a machine if you have linked machines | Choose a directory |
 | An open terminal | Tap the title, then `New terminal` | The current directory on the same machine |
 
-The header shows the program's title or, if unset, its directory. Tap the title to switch terminals or choose `All terminals` to return to the list. `End` stops the shell. A progress bar appears at the top when the program reports progress.
+The header shows the program's title or, if unset, its directory. Tap the title to switch terminals or choose `All terminals` to return to the list. `End` stops the shell. When a login shell exits, as after `exit`, the terminal closes and the app goes back. A progress bar appears at the top when the program reports progress.
 
 - `Keep screen on` keeps the display on while the terminal is open in the foreground.
 - `Full screen` hides the header and system bars. Use the top corner buttons to switch terminals, keep the screen on, or exit full screen. `Back` leaves full screen for this terminal only. `Exit full screen` turns it off for future terminals too.

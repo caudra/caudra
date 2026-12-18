@@ -246,6 +246,8 @@ export function createTerminalsSlice(deps: TerminalDeps): StateCreator<AppState,
     const links = new Set<TerminalLink>()
     /** By [`terminalKey`], the terminals that keep the keyboard where it is the next time they come to the front. */
     const keyboardHeld = new Set<string>()
+    /** By [`terminalKey`], the exited login shells being closed. */
+    const closing = new Set<string>()
     if (metrics !== null) exposeTerminalMetrics(globalThis, metrics, () => performance.now())
     function measured(id: number, node: NodeId): TerminalMetrics | undefined {
       if (metrics === null) return undefined
@@ -267,6 +269,19 @@ export function createTerminalsSlice(deps: TerminalDeps): StateCreator<AppState,
           isTerminal(terminal, id, node) ? { ...terminal, exited: true } : terminal
         ),
       })
+      closeLoggedOut()
+    }
+
+    /** Closes each login shell that exited, as Ctrl+D or `exit` leaves it, which closes its tab on every page. A
+     * terminal that ran a command stays, so its last output can still be read. */
+    function closeLoggedOut() {
+      for (const terminal of shownTerminals(get())) {
+        const node = nodeOf(terminal)
+        const key = terminalKey(terminal.id, node)
+        if (!terminal.exited || terminal.command !== null || closing.has(key)) continue
+        closing.add(key)
+        void get().closeTerminal(terminal.id, node).finally(() => closing.delete(key))
+      }
     }
 
     /** Gives each terminal shown a tab, in the layout shown when its scope
@@ -307,6 +322,7 @@ export function createTerminalsSlice(deps: TerminalDeps): StateCreator<AppState,
       const listed = lists.flatMap((list) => (list.status === "fulfilled" ? list.value : []))
       set({ terminals: [...get().terminals.filter((terminal) => !answered.includes(nodeOf(terminal))), ...listed] })
       reconcile(answered)
+      closeLoggedOut()
     }
 
     function hearTerminals(node: NodeId, listed: TerminalInfo[]) {
@@ -316,6 +332,7 @@ export function createTerminalsSlice(deps: TerminalDeps): StateCreator<AppState,
         ...(node === SELF_NODE ? { terminalError: null } : {}),
       })
       reconcile([node])
+      closeLoggedOut()
     }
 
     return {

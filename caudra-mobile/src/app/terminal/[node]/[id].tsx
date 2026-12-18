@@ -95,6 +95,17 @@ function TerminalScreen({ server, storage, node, id }: { server: string; storage
   useVolumeLatches(opened > 0 && shown, screen)
   const backSendsEscape = useBackSendsEscape(shown, (data) => link.current?.input(data) !== undefined)
   const tap = useKeyTap()
+  const seen = useRef<string | null>(null)
+  const ending = useRef(false)
+
+  // Goes back once the terminal it showed closes, as a login shell that exits does. End goes back itself.
+  useEffect(() => {
+    if (info !== undefined) seen.current = key
+    else if (seen.current === key && focused && !ending.current) {
+      seen.current = null
+      router.back()
+    }
+  }, [info, key, focused])
 
   useEffect(() => {
     if (!online) return
@@ -163,7 +174,10 @@ function TerminalScreen({ server, storage, node, id }: { server: string; storage
                 label={END}
                 icon={icons.stop}
                 tint={tintColor}
-                onPress={() => void closeTerminal(id, node).then(() => router.back())}
+                onPress={() => {
+                  ending.current = true
+                  void closeTerminal(id, node).then(() => router.back())
+                }}
               />
             </View>
           ),

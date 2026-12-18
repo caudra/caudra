@@ -2,7 +2,8 @@ appId: ${APP_ID}
 ---
 # Runs in the chat controls.yaml left idle: opens a shell in the session's directory from the session controls, types into
 # it, pastes with the Paste key, and finds the same screen after the app went to the background. It then ends that
-# shell from the Terminals screen, and a second shell exits. Test builds mirror the shown rows for Maestro to read.
+# shell from the Terminals screen, and a second shell exits, which closes it and goes back to the chat. Test builds
+# mirror the shown rows for Maestro to read.
 - tapOn:
     id: chat-controls
 - tapOn:
@@ -71,9 +72,9 @@ appId: ${APP_ID}
 - inputText: "exit"
 - pressKey: Enter
 - extendedWaitUntil:
-    visible: "The shell exited."
+    visible:
+      id: chat
     timeout: 30000
-- runFlow: terminal-leave.yaml
 - extendedWaitUntil:
     visible:
       id: prompt

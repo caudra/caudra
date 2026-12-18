@@ -95,8 +95,6 @@ test("an agent creates a computer, types in its terminal, and shows the terminal
     await page.getByTestId("terminal-screen").filter({ visible: true }).click()
     await page.keyboard.type("exit")
     await page.keyboard.press("Enter")
-    await expect(terminalTab).toHaveAttribute("data-exited", "true")
-    await page.getByTestId("close-terminal").filter({ visible: true }).click()
     await expectTabCount(page, (scope) => scope.locator(tabSelector), 0)
 
     await page.goto(COMPUTERS_PAGE)
@@ -227,8 +225,6 @@ async function createAndUse(page: Page, name: string, terminalTab: string) {
   await expect(page.locator(".xterm-rows")).toContainText(TYPED)
   await page.keyboard.type("exit")
   await page.keyboard.press("Enter")
-  await expect(tab).toHaveAttribute("data-exited", "true")
-  await page.getByTestId("close-terminal").filter({ visible: true }).click()
   await expectTabCount(page, (scope) => scope.locator(terminalTab), 0)
 
   await page.goto(COMPUTERS_PAGE)

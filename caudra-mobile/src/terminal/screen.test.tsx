@@ -493,6 +493,24 @@ test.each([
   expect(jest.mocked(SecureStore.deleteItemAsync).mock.calls).toEqual(gone ? [[LAST_SCREEN_KEY]] : [])
 })
 
+test("a shell that exits and closes takes its screen back once, and so does End", async () => {
+  const shell: TerminalInfo = { id: ID, node: NODE, cwd: CWD, command: null, exited: false }
+  const view = await open([shell])
+  await act(async () => store.setState({ terminals: [] }))
+  await act(async () => store.setState({ terminals: [] }))
+  const closed = jest.mocked(router.back).mock.calls.length
+
+  const closeTerminal = async () => {
+    store.setState({ terminals: [] })
+    return null
+  }
+  await act(async () => store.setState({ terminals: [shell], closeTerminal }))
+  await fireEvent.press(view.getByTestId("terminal-end"))
+  await act(async () => {})
+
+  expect([closed, jest.mocked(router.back).mock.calls.length]).toEqual([1, 2])
+})
+
 test("chosen volume keys hold Ctrl and Fn on the open screen, and go back to the system as the screen leaves sight", async () => {
   terminalPreferences().setState({ volumeKeys: true })
   await mount()

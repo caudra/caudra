@@ -210,6 +210,33 @@ test("a file clicked in a terminal's output that does not open says why", async 
   expect(Object.values(store.getState().center.tabs).some((tab) => tab.kind === "file")).toBe(false)
 })
 
+test("a login shell that exits closes once, taking its tab, while a command that exited stays to be read", async () => {
+  const command: TerminalInfo = { ...terminal(SHOWN), command: "make" }
+  const { store, requests } = rig([terminal(1), command])
+  store.getState().hearTerminals(SELF_NODE, [terminal(1), command])
+  const exited = [terminal(1, true), { ...command, exited: true }]
+
+  store.getState().hearTerminals(SELF_NODE, exited)
+  store.getState().hearTerminals(SELF_NODE, exited)
+  await new Promise((resolve) => setTimeout(resolve, 0))
+
+  expect(requests.filter(({ method }) => method === "DELETE")).toEqual([{ method: "DELETE", path: terminalPath(1), body: null }])
+  expect(store.getState().terminals).toEqual([{ ...command, exited: true }])
+  expect(store.getState().center.groups.main!.tabs).toEqual([HOME_TAB, tabOf(SHOWN)])
+})
+
+test("a login shell the server no longer runs as it resizes closes its tab", async () => {
+  const { store } = rig([])
+  store.getState().hearTerminals(SELF_NODE, [terminal(GONE)])
+
+  store.getState().resizeTerminal(GONE, SIZE)
+  await new Promise((resolve) => setTimeout(resolve, 0))
+
+  expect(store.getState().terminals).toEqual([])
+  expect(store.getState().center.tabs[tabOf(GONE)]).toBeUndefined()
+  expect(store.getState().terminalError).toBeNull()
+})
+
 test("closing a terminal the server already let go of still drops its tab", async () => {
   const { store } = rig([])
   store.setState({ terminals: [terminal(GONE)] })

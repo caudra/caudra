@@ -40,7 +40,7 @@ appId: ${APP_ID}
       id: switch-terminal-menu
     timeout: 10000
 - waitForAnimationToEnd
-# Earlier flows leave an exited shell in the list, so the row to choose is the running one not shown.
+# The row to choose is the running one not shown.
 - tapOn:
     id: switch-terminal-.+/[0-9]+
     selected: false

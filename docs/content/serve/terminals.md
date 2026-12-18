@@ -88,7 +88,8 @@ Switching to a terminal's tab puts the keyboard in the terminal. Coming back to 
 | Reload or open the server in another browser tab | The last 2 MiB of output, with alternate screen, mouse reporting, and bracketed paste restored as set. Clipboard writes, bells, notifications, and query responses do not repeat. |
 | Connection lost | The terminal reconnects and resumes where it left off. |
 | Output falls more than 2 MiB behind | The latest 2 MiB replace older output. Partial pictures never appear as text. |
-| Shell exits | The tab says `Exited` and keeps the last screen until you close it. |
+| Login shell exits, as after `Ctrl+D` or `exit` | The terminal closes, and its tab closes in every browser and in the phone app. |
+| Command exits, such as `caudra --session <id>` | The tab says `Exited` and keeps the last screen until you close it. |
 | Click `×` | The terminal closes and its programs [stop](#close-and-keep-terminals). |
 
 ## Terminals on a touch screen
@@ -194,7 +195,7 @@ The next server using the same [state directory](/docs/configuration/#directory-
 Exceptions and limits:
 
 - Under systemd, terminals survive a [login service](/docs/serve/#start-at-login) restart or stop unless `systemd-run` is missing or fails. The server logs a warning in that case.
-- If a shell exits while the server is down, restart the server within 24 hours to see its `Exited` tab. Requests to [open files](#open-files-from-a-terminal) while the server is down do not carry over.
+- If a command exits while the server is down, restart the server within 24 hours to see its `Exited` tab. A login shell that exits closes once the server is back. Requests to [open files](#open-files-from-a-terminal) while the server is down do not carry over.
 - If Caudra cannot start a terminal holder, the terminal ends with the server. If Caudra cannot connect to a new holder, the terminal never opens.
 - Only one server or node at a time can keep terminals running per state directory. A second `caudra node` logs a warning and its terminals end when it stops.
 - On Windows, stopping the server closes every terminal.
