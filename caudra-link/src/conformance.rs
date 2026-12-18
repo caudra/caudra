@@ -1560,6 +1560,8 @@ fn hub_lending_messages() -> Vec<(Message, &'static str)> {
                 provider_account: LEASED_PROVIDER_ACCOUNT.into(),
                 observed_at_ms: NOW_MS,
                 windows: vec![QuotaWindowReading {
+                    config_name: None,
+                    model_scope: None,
                     label: LEASED_WINDOW.into(),
                     used_percent: LEASED_USED_PERCENT,
                     resets_at_ms: Some(NOW_MS),

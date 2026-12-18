@@ -11,6 +11,7 @@ import {
   emit,
   keyOf,
   openChannel,
+  parked,
   patchSession,
   sessionKey,
   setConnection,
@@ -177,7 +178,7 @@ function socketOpened(ctx: Ctx, msg: Extract<Msg, { type: "SocketOpened" }>) {
   let sessions = ctx.m.sessions
   for (const sessionId in sessions) {
     const session = sessions[sessionId]!
-    if (sessionKey(ctx.m, sessionId) === msg.key && session.readiness !== "closed" && !ctx.m.tooBig[sessionId]) {
+    if (sessionKey(ctx.m, sessionId) === msg.key && !parked(session) && !ctx.m.tooBig[sessionId]) {
       sessions = { ...sessions, [sessionId]: { ...session, readiness: "loading" } }
     }
   }

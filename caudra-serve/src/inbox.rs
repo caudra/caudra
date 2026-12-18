@@ -26,7 +26,7 @@ use caudra_agent::peers::hub::{InboxRefusal, WorkReview};
 use caudra_agent::peers::mail::SenderNode;
 use caudra_storage::agents::{AgentError, AgentRegistry};
 use caudra_storage::id::{AgentId, SessionId};
-use caudra_storage::mail::{InboxCursor, InboxEntry, InboxKind, InboxQuery};
+use caudra_storage::mail::{InboxCursor, InboxEntry, InboxKind, InboxQuery, MailQueue};
 use caudra_storage::messages::{
     ListedCommission, MAX_COMMISSION_PAGE, MessageSender, WorkItem, WorkState,
 };
@@ -34,7 +34,7 @@ use caudra_terminal_host::status::{BlockKind, PaneState};
 use futures_util::stream::{self, StreamExt};
 use http::StatusCode;
 use http::header::CONNECTION;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Value, json};
 
 use crate::auth::{Principal, unauthorized};
@@ -45,6 +45,7 @@ use crate::mail_ingress::{MailError, MailIngress, service};
 use crate::routes::AppState;
 
 pub(crate) const INBOX_PATH: &str = "/api/inbox";
+pub(crate) const INBOX_SUMMARY_PATH: &str = "/api/inbox/summary";
 pub(crate) const INBOX_EVENTS_PATH: &str = "/api/inbox/events";
 pub(crate) const REVIEW_PATH: &str = "/api/inbox/{row}/review";
 pub(crate) const DECISION_PATH: &str = "/api/inbox/{row}/decision";
@@ -52,8 +53,11 @@ pub(crate) const WORK_REVIEW_PATH: &str = "/api/inbox/work/{work}";
 /// Every browser tab follows the inbox once.
 pub(crate) const MAX_INBOX_STREAMS: usize = 32;
 const DEFAULT_PAGE: usize = 50;
+/// The ledger returns totals alongside a page of at least one row.
+const MIN_PAGE: usize = 1;
+const BLOCKED: &str = "blocked";
 /// The paused work items the first page lists.
-const MAX_PAUSED_WORK: usize = 100;
+pub(crate) const MAX_PAUSED_WORK: usize = 100;
 /// The characters of a message's text the list shows.
 const PREVIEW_CHARS: usize = 280;
 const KINDS_SEPARATOR: char = ',';
@@ -186,6 +190,30 @@ pub struct InboxList {
     pub more: Unlisted,
 }
 
+#[derive(Serialize)]
+struct InboxSummary {
+    held: usize,
+    commission: usize,
+    commission_failed: usize,
+    work_review: usize,
+    approvals: Vec<Approval>,
+}
+
+#[derive(Serialize)]
+struct Approval {
+    node: String,
+    session: SessionId,
+    #[serde(serialize_with = "block_name")]
+    block: Option<BlockKind>,
+}
+
+fn block_name<S: Serializer>(block: &Option<BlockKind>, serializer: S) -> Result<S::Ok, S::Error> {
+    match block {
+        Some(kind) => kind.serialize(serializer),
+        None => serializer.serialize_str(BLOCKED),
+    }
+}
+
 /// How many items of each capped kind wait beyond those the list holds.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[cfg_attr(test, derive(Deserialize))]
@@ -225,10 +253,39 @@ pub struct DecisionReply {
 pub(crate) fn routes() -> Router<Arc<AppState>> {
     Router::new()
         .route(INBOX_PATH, get(list))
+        .route(INBOX_SUMMARY_PATH, get(summary))
         .route(INBOX_EVENTS_PATH, get(events))
         .route(REVIEW_PATH, get(review))
         .route(DECISION_PATH, post(decide))
         .route(WORK_REVIEW_PATH, post(review_work))
+}
+
+async fn summary(State(state): State<Arc<AppState>>) -> Result<Json<InboxSummary>, MailError> {
+    let mail = service(&state)?;
+    let links = linked(&state)?;
+    let awaiting = mail.router.awaiting_approval(MIN_PAGE).await;
+    let (_, commission) = awaiting.map_err(MailError::internal)?;
+    let failed = mail.router.failed_commissions(MIN_PAGE).await;
+    let (_, commission_failed) = failed.map_err(MailError::internal)?;
+    let paused = mail.router.paused_work(MIN_PAGE).await;
+    let (_, work_review) = paused.map_err(MailError::internal)?;
+    tokio::task::spawn_blocking(move || {
+        let held = MailQueue::open(&mail.state)
+            .and_then(|queue| queue.held())
+            .map_err(MailError::internal)?;
+        let registry = AgentRegistry::open(&mail.state).map_err(MailError::internal)?;
+        let approvals = waiting(&registry, &links, |_, _, approval| Ok(approval))
+            .map_err(MailError::internal)?;
+        Ok(Json(InboxSummary {
+            held,
+            commission,
+            commission_failed,
+            work_review,
+            approvals,
+        }))
+    })
+    .await
+    .map_err(MailError::internal)?
 }
 
 async fn list(
@@ -287,7 +344,26 @@ fn listed(
     let registry = AgentRegistry::open(&mail.state).map_err(MailError::internal)?;
     let mut aliases = Aliases::new(&registry);
     let mut items = if approvals {
-        waiting(&mut aliases, links).map_err(MailError::internal)?
+        waiting(&registry, links, |agent, created_ms, approval| {
+            Ok(InboxItem {
+                kind: ItemKind::Approval,
+                row: None,
+                alias: aliases.of(agent)?,
+                agent: Some(agent),
+                sender: None,
+                reason: None,
+                created_ms,
+                expires_ms: None,
+                finished_ms: None,
+                attempts: 0,
+                session: Some(approval.session),
+                node: Some(approval.node),
+                block: approval.block,
+                commission: None,
+                work: None,
+            })
+        })
+        .map_err(MailError::internal)?
     } else {
         Vec::new()
     };
@@ -376,10 +452,14 @@ impl<'a> Aliases<'a> {
 }
 
 /// The persistent agents whose conversation waits for the owner.
-fn waiting(aliases: &mut Aliases, links: &LinkHub) -> Result<Vec<InboxItem>, AgentError> {
+fn waiting<T>(
+    registry: &AgentRegistry,
+    links: &LinkHub,
+    mut project: impl FnMut(AgentId, u64, Approval) -> Result<T, AgentError>,
+) -> Result<Vec<T>, AgentError> {
     let mut items = Vec::new();
-    for agent in aliases.registry.persistent_agents()? {
-        let Some(conversation) = aliases.registry.conversation(&agent.id)? else {
+    for agent in registry.persistent_agents()? {
+        let Some(conversation) = registry.conversation(&agent.id)? else {
             continue;
         };
         let Some(PaneState::Blocked(block)) =
@@ -387,23 +467,12 @@ fn waiting(aliases: &mut Aliases, links: &LinkHub) -> Result<Vec<InboxItem>, Age
         else {
             continue;
         };
-        items.push(InboxItem {
-            kind: ItemKind::Approval,
-            row: None,
-            alias: aliases.of(agent.id)?,
-            agent: Some(agent.id),
-            sender: None,
-            reason: None,
-            created_ms: conversation.bound_ms,
-            expires_ms: None,
-            finished_ms: None,
-            attempts: 0,
-            session: Some(conversation.session),
-            node: Some(agent.node),
+        let approval = Approval {
+            node: agent.node,
+            session: conversation.session,
             block,
-            commission: None,
-            work: None,
-        });
+        };
+        items.push(project(agent.id, conversation.bound_ms, approval)?);
     }
     Ok(items)
 }

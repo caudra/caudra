@@ -1365,6 +1365,7 @@ impl MessagesPanel {
                     | ToolOutput::Image { .. }
                     | ToolOutput::SavedImage { .. }
                     | ToolOutput::HtmlRender { .. }
+                    | ToolOutput::SvgRender { .. }
             )
         ) || msg
             .role

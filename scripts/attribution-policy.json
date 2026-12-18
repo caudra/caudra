@@ -1072,6 +1072,80 @@
         "manifest_sha256": "f4d839a0543fac286eb3be3b6c56cb75bb5910f3cb8a98f44a448ff36a8e50ec",
         "verification": "The published archive SHA-256 matches Cargo.lock. All three original packaged files, Cargo.toml.orig, src/lib.rs and tests/test_oid.rs, match the impl directory at the exact upstream revision, the asn1-rs-0.6.0 release commit; the remaining two are Cargo's generated manifest and VCS metadata. The original manifest does not inherit from an upstream workspace. The root LICENSE-APACHE and LICENSE-MIT are the only upstream legal files at that revision, and no NOTICE was found in the pinned repository or published source. Upstream commit 8750624225a91258e1f771558765b3dafc2c6830, after this release, added impl/LICENSE-APACHE and impl/LICENSE-MIT as symlinks to these root files."
       }
+    },
+    "fast-glob@1.1.2": {
+      "reason": "The published crate omits its license text. The exact upstream revision's root LICENSE, the MIT License, covers it; the crate declares MIT. Preserve the text verbatim, including its copyright notice; do not infer copyright ownership from author metadata.",
+      "provenance": {
+        "source": "registry+https://github.com/rust-lang/crates.io-index",
+        "checksum": "2a044ed96eb57253e806d08b74260638af189687e583f04947a5e11e75e0b0d1",
+        "declared_license": "MIT",
+        "cargo_vcs_info": {
+          "git": {
+            "sha1": "cd1157ebe949c07c2e08ccf7b96f753dfc08e7bd"
+          },
+          "path_in_vcs": ""
+        }
+      },
+      "files": [
+        {
+          "path": "THIRD_PARTY_LICENSES/dependencies/fast-glob-1.1.2/LICENSE",
+          "sha256": "7fb47d7306f9a3ba25b44e7b9a94a300548a46709ed27753e28deac8e868b1cd"
+        }
+      ],
+      "required_files": [
+        "supplements/THIRD_PARTY_LICENSES/dependencies/fast-glob-1.1.2/LICENSE"
+      ],
+      "review_evidence": {
+        "repository": "https://github.com/oxc-project/fast-glob",
+        "upstream_revision": "cd1157ebe949c07c2e08ccf7b96f753dfc08e7bd",
+        "upstream_files": [
+          {
+            "upstream_path": "LICENSE",
+            "git_blob_sha1": "018ad31fc7f1bf39ae025de5cec95425f9f26988",
+            "sha256": "7fb47d7306f9a3ba25b44e7b9a94a300548a46709ed27753e28deac8e868b1cd"
+          }
+        ],
+        "manifest_git_blob_sha1": "628ad01f11ea8bb21df852334437bd226fe7e485",
+        "manifest_sha256": "4bdc6f9f4c71c3e643b66247437b26101ad5304fd899127901df0430115362cb",
+        "verification": "The published archive SHA-256 matches Cargo.lock. Its original files, Cargo.toml.orig, Cargo.lock, README.md and src/lib.rs, match the exact upstream revision; the rest are Cargo's generated manifest and VCS metadata. The root LICENSE is the only upstream legal file; no NOTICE was found in the pinned repository or published source."
+      }
+    },
+    "nodejs-built-in-modules@1.0.0": {
+      "reason": "The published crate omits its license text. The exact upstream revision's root LICENSE, the MIT License, covers it; the crate declares MIT. Preserve the text verbatim, including its copyright notice; do not infer copyright ownership from author metadata.",
+      "provenance": {
+        "source": "registry+https://github.com/rust-lang/crates.io-index",
+        "checksum": "a5eb86a92577833b75522336f210c49d9ebd7dd55a44d80a92e68c668a75f27c",
+        "declared_license": "MIT",
+        "cargo_vcs_info": {
+          "git": {
+            "sha1": "9117efa38fe088325e8a1036a8ddea7f3546c1ac"
+          },
+          "path_in_vcs": ""
+        }
+      },
+      "files": [
+        {
+          "path": "THIRD_PARTY_LICENSES/dependencies/nodejs-built-in-modules-1.0.0/LICENSE",
+          "sha256": "20538257cfb1812d48164a7d11c0008a66b33c01b4debdfa0ec2a104fe00f028"
+        }
+      ],
+      "required_files": [
+        "supplements/THIRD_PARTY_LICENSES/dependencies/nodejs-built-in-modules-1.0.0/LICENSE"
+      ],
+      "review_evidence": {
+        "repository": "https://github.com/oxc-project/nodejs-built-in-modules",
+        "upstream_revision": "9117efa38fe088325e8a1036a8ddea7f3546c1ac",
+        "upstream_files": [
+          {
+            "upstream_path": "LICENSE",
+            "git_blob_sha1": "82c6921ed2b308179d7cad08d22c9a5e2cf3fe4c",
+            "sha256": "20538257cfb1812d48164a7d11c0008a66b33c01b4debdfa0ec2a104fe00f028"
+          }
+        ],
+        "manifest_git_blob_sha1": "893d316f84bb2880c8e9c71575844d5be0d82373",
+        "manifest_sha256": "a6afead2eae3f8ebba6e7e3c8468d66cc12ccd7ecbe2d3364b4b3642176f4704",
+        "verification": "The published archive SHA-256 matches Cargo.lock. Its original files, Cargo.toml.orig, README.md and src/lib.rs, match the exact upstream revision; the rest are Cargo's generated manifest, lockfile and VCS metadata. The original manifest declares its own workspace and inherits nothing. The root LICENSE is the only upstream legal file; no NOTICE was found in the pinned repository or published source."
+      }
     }
   },
   "native_license_reviews": {
@@ -1234,6 +1308,91 @@
           "name": "h3/LICENSE",
           "sha256": "a0d039cdafe68f363893abddb5e4d50dbe6f8b56611e2650aaab4237103285f1",
           "path": "THIRD_PARTY_LICENSES/H3.txt"
+        }
+      ]
+    },
+    "git+https://github.com/oxc-project/oxc?rev=63228730a6f9ce14b871cd6cc2c70e90c5aa0c56#63228730a6f9ce14b871cd6cc2c70e90c5aa0c56": {
+      "reason": "A git pin of oxc-project/oxc for oxc_formatter, which lays out code snippets for reading. oxc_formatter on crates.io stopped in 2023, so every oxc crate it takes types from comes from the same revision. All members declare MIT through the workspace manifest. Oxc.txt copies the root LICENSE and OxcThirdParty.txt the root THIRD-PARTY-LICENSE (Biome, Prettier and others the formatter derives from) byte for byte at the locked revision. Accepted manifest hashes are the original Git bytes and Cargo 1.100.1 vendor-normalized bytes.",
+      "packages": {
+        "oxc_allocator@0.163.0": [
+          "6c98db28af14f3bfded4f1362ddfbeee22539bd95d88cdbd91bfedc6348f82f3",
+          "3737bb70d84559eac4d4d6d933a4c32b4f7c2de3144cf0dd9075739c15f86c8e"
+        ],
+        "oxc_ast@0.163.0": [
+          "de973d63f2b97a0967ca088b26620142f6d3c0d3cb421907de3d28b4e9a3593a",
+          "bb31aafa89c5d82ded8c473a7275d88b6e3f1ce0a81bf2068643db9e34b8504a"
+        ],
+        "oxc_ast_macros@0.163.0": [
+          "144251cd29bfac8db1b29a54d8334d16c05ce7a128a72ceab2bd0cb651db5e65",
+          "8fa5060fb3f56077d7bd390cf007a7868908db6c99416999db2d23fecf90e68c"
+        ],
+        "oxc_ast_visit@0.163.0": [
+          "71f6a7ed6541839ad7f7c411d66655f94feed42e4c2f524e332a691e65258640",
+          "e5d6a6cf4287a6bb64289a52c5ab138343e7b7d15423ed1bd10ca8d8f7a5bc75"
+        ],
+        "oxc_data_structures@0.163.0": [
+          "439d5e4c9cf4470f4c6b203b86da430bb2d31704e3802bb55917d39440602a98",
+          "4e725ab35c56163c9ab475721a24c061fe6bae34c70bedef9377a3453b49d532"
+        ],
+        "oxc_diagnostics@0.163.0": [
+          "2f92bd4a447c6aa82c3619f888d9a4a876ed0bd5eb80bb4bb95b7ca5e1c59715",
+          "8f8a849e5fcac09a72acbb4ab53e935b22c379328d0a06ba0b080b70184aaf30"
+        ],
+        "oxc_ecmascript@0.163.0": [
+          "1832c5c04999a63449c53f630fdec83aae0b4ce70fdff8a01548d12685880ea2",
+          "13ec2e723d3601db0545a22af01a776f28fd17804b06f17456dfe5e03e12a179"
+        ],
+        "oxc_estree@0.163.0": [
+          "0e2fd7f26aa2df3514def8fbd1fba9cd17fe6ae6cbe58addbdac3cdb40d7adb7",
+          "7f9ea1c2d99c7e4dbebd911dcada520e02919564bd68799f8c2c7bc05226c550"
+        ],
+        "oxc_formatter@0.83.0": [
+          "430eb303db6566d493f6e8edf252440a21443d50e019e9eed4ce9634d31997a7",
+          "4cd76ca6e4128e896a355d3787cee8b99dd7992eab82b2c69a483d2d3bd453d0"
+        ],
+        "oxc_formatter_core@0.83.0": [
+          "de55b9c6eafdfa76810d00a5ba9a06448ac4657b8e42f4cf6f10750cc23ea4d0",
+          "fdfb21d984bd466ec92d412354190a972c8fed6cd5d60ba3ad49cf08b5fcbb27"
+        ],
+        "oxc_formatter_tests@0.62.0": [
+          "bbd45932d7a27365d53dccbca71f5a934145a3c8aad41e0f3acdbf194508ca48",
+          "e3a191da9f4654f02d245ab500d29a2539be16c0c741afa545ea118bcfa9ed2e"
+        ],
+        "oxc_jsdoc@0.163.0": [
+          "640e39bb62d6f1b531136efd73304edde1ba85cf1965a8e4f442d0873c63388f",
+          "7bb1a0b87d985fe70a596733f9c74c6188986ec77998a04dcfcfa364c07d9adf"
+        ],
+        "oxc_parser@0.163.0": [
+          "e8ce0b8cb970f728acb28ecd4d8e0031b354940af090c799a2d19b340750fdb5",
+          "20e54337db6c7b5bec2544aa94bcbab498a60beb8ab2a7088ca7b8e5f092df5c"
+        ],
+        "oxc_regular_expression@0.163.0": [
+          "62b93bf36c40ba818e29427ce2e77f0515789ca285b785c56da54283c5a1a428",
+          "afb9548eb3a6806ffe890afb64ed37506faae503b8d82af72d2dc6818dd5bcf6"
+        ],
+        "oxc_span@0.163.0": [
+          "42b87d848ff55a6e5fd70c4b30210c1f8a8a85ecefaa0e4671edf846b31f6a99",
+          "34a64b3282843ee1242f94b0994413cee7107c3ac8bdb86beab16f4a043352f2"
+        ],
+        "oxc_str@0.163.0": [
+          "49b94e52aff21e5edaba66b4831ec258533614a12e60e7fe34210fe2de2b869e",
+          "2f47548ad65698d5d4655354bd94314e1e9c3b5198b8e90df1e07409a05ae1c8"
+        ],
+        "oxc_syntax@0.163.0": [
+          "1212c9f907f3827dd21149ac7fd3765e3433e79451d1710efd0fb705eef81d55",
+          "5d6d3cec39a45dcc0ea152dfa5499c1c92f74317040bcd8487f62a1b36643ee2"
+        ]
+      },
+      "notices": [
+        {
+          "name": "oxc/LICENSE",
+          "sha256": "95ced5ecf1133fbf41d409b5555c86c344f83f3b019926057ddbc07cfdcc27b3",
+          "path": "THIRD_PARTY_LICENSES/Oxc.txt"
+        },
+        {
+          "name": "oxc/THIRD-PARTY-LICENSE",
+          "sha256": "77643247a04db72198cea3c8b73751091821b4d51b5448fd65501127a9db5111",
+          "path": "THIRD_PARTY_LICENSES/OxcThirdParty.txt"
         }
       ]
     }

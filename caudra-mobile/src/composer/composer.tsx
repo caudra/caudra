@@ -1,12 +1,13 @@
 import type { AvailableCommand } from "@agentclientprotocol/sdk"
 import type { LucideIcon } from "lucide-react-native"
-import { useContext, useMemo, useRef, useState, type Ref } from "react"
-import { Pressable, ScrollView, Text, TextInput, View, type TextInputInstance } from "react-native"
+import { memo, useContext, useMemo, useRef, useState, type Ref } from "react"
+import { Image, Pressable, ScrollView, Text, TextInput, View, type TextInputInstance } from "react-native"
 
 import { PDF_FEATURE } from "@/acp/composer"
 import { composerCommands, openSidePrompt, sidePrompt } from "@/btw/commands"
 import { BTW_STILL_ANSWERING, btwRunning, EMPTY_THREAD } from "@/btw/reducer"
 import { ASK } from "@/btw/words"
+import { noteCount, REVIEW_PASSAGES } from "@/chat/review"
 import type { ChatSession } from "@/chat/types"
 import { draftRefusal, EMPTY_DRAFT, hasPrompt, type Attachment, type Draft } from "@/composer/draft"
 import { inspectLabel, tokensLabel } from "@/composer/inspect"
@@ -22,6 +23,7 @@ import { errorMessage } from "@/lib/error-message"
 import type { ListedSession } from "@/sessions/api"
 import { controlsOf, sendRefusal, sendsLater, sessionFeatures, StoreContext, useApp } from "@/store"
 import { InterruptedBanner } from "~/chat/interrupted-banner"
+import { OpenSheet } from "~/chat/sheets"
 import { AttachmentSheet, attachmentIcon } from "~/composer/attachment-sheet"
 import { ClosedNote, HeldNote } from "~/composer/held-note"
 import { HeldPrompts } from "~/composer/held-prompts"
@@ -37,7 +39,7 @@ import { IconButton } from "~/ui/icon-button"
 import { icons } from "~/ui/icons"
 
 const PROMPT_PLACEHOLDER = "Ask Caudra"
-const DEFER_PLACEHOLDER = "Add a follow-up. Next waits for this run, Guide joins it."
+const DEFER_PLACEHOLDER = "Guide this run or queue the next"
 const STOP_LABEL = "Stop"
 const MAX_INPUT_LINES_CLASS = "max-h-40"
 const NO_COMMANDS: AvailableCommand[] = []
@@ -46,16 +48,28 @@ const ATTACH = "Attach"
 const CHIP_BODY = "min-h-11 shrink flex-row items-center gap-2 rounded-l-md pl-3"
 const SOURCE_ICONS: Record<PickSource, LucideIcon> = { Camera: icons.camera, Photos: icons.photos, File: icons.file }
 
-function ChipLabel({ sessionId, attachment }: { sessionId: string; attachment: Attachment }) {
-  const tokens = useAttachmentTokens(sessionId, attachment)
-  return <>
-    <Icon icon={attachmentIcon(attachment)} size="sm" className="text-muted-foreground" />
-    <Text numberOfLines={1} className="shrink text-sm text-foreground">{attachment.name}</Text>
-    {tokens !== null && <Text testID="attachment-tokens" className="shrink-0 text-xs text-muted-foreground">{tokensLabel(tokens)}</Text>}
-  </>
+function PendingReview({ sessionId }: { sessionId: string }) {
+  const open = useContext(OpenSheet)
+  const count = useApp((state) => state.reviewNotes[sessionId]?.length ?? 0)
+  if (!count) return null
+  const label = noteCount(count, true)
+  return <View className="flex-row">
+    <IconButton testID="pending-review" icon={icons.note} label={`${REVIEW_PASSAGES}, ${label}`} chipLabel={label} onPress={() => open({ kind: "review", sessionId })} />
+  </View>
 }
 
-export function ComposerButton({ label, icon, hint, onPress, disabled, tone, testID }: { label: string; icon: LucideIcon; hint?: string; onPress: () => void; disabled: boolean; tone: "primary" | "outline"; testID: string }) {
+const ChipLabel = memo(function ChipLabel({ sessionId, attachment }: { sessionId: string; attachment: Attachment }) {
+  const tokens = useAttachmentTokens(sessionId, attachment)
+  return <>
+    {attachment.kind === "image" ? (
+      <Image testID="attachment-preview" accessible={false} resizeMethod="resize" source={{ uri: `data:${attachment.mimeType};base64,${attachment.data}` }} className="size-9 rounded-md" />
+    ) : <Icon icon={attachmentIcon(attachment)} size="sm" className="text-muted-foreground" />}
+    <Text numberOfLines={1} ellipsizeMode="middle" className="shrink text-sm text-foreground">{attachment.name}</Text>
+    {tokens !== null && <Text testID="attachment-tokens" className="shrink-0 text-xs text-muted-foreground">{tokensLabel(tokens)}</Text>}
+  </>
+})
+
+export function ComposerButton({ label, icon, hint, onPress, disabled, tone, testID, iconOnly }: { label: string; icon: LucideIcon; hint?: string; onPress: () => void; disabled: boolean; tone: "primary" | "outline"; testID: string; iconOnly?: boolean }) {
   const primary = tone === "primary"
   const foreground = primary ? "text-primary-foreground" : "text-foreground"
   return (
@@ -67,10 +81,10 @@ export function ComposerButton({ label, icon, hint, onPress, disabled, tone, tes
       accessibilityState={{ disabled }}
       disabled={disabled}
       onPress={onPress}
-      className={`min-h-11 flex-row items-center justify-center gap-1.5 rounded-md px-4 ${primary ? "bg-primary" : "border border-border"} ${disabled ? "opacity-50" : ""}`}
+      className={`min-h-11 flex-row items-center justify-center gap-1.5 rounded-full ${iconOnly ? "w-11" : "max-w-full px-3"} ${primary ? "bg-primary" : "border border-border"} ${disabled ? "opacity-40" : "active:opacity-70"}`}
     >
-      <Icon icon={icon} size="sm" className={foreground} />
-      <Text className={`text-sm font-medium ${foreground}`}>{label}</Text>
+      <Icon icon={icon} size={iconOnly ? undefined : "sm"} className={foreground} />
+      {!iconOnly && <Text className={`shrink text-sm font-medium ${foreground}`}>{label}</Text>}
     </Pressable>
   )
 }
@@ -111,6 +125,7 @@ export function Composer({ session, ready, ref }: { session: ChatSession; ready:
   const features = useApp((state) => sessionFeatures(state, session.id))
   const aside = useMemo(() => sidePrompt(features, expandedText(draft).text), [features, draft])
   const sendable = (ready || (!aside && later)) && !reading && hasPrompt(draft)
+  const steering = defers && !aside && locked === null && !queueEdit
   const listedCommands = useApp((state) => state.commands[session.id] ?? NO_COMMANDS)
   const commands = useMemo(() => composerCommands(features, listedCommands), [features, listedCommands])
   const listed = useApp((state) => state.listed ?? NO_SESSIONS)
@@ -189,57 +204,76 @@ export function Composer({ session, ready, ref }: { session: ChatSession; ready:
   }
 
   return (
-    <View testID="composer" className="gap-2 border-t border-border bg-background px-3 py-2">
+    <View testID="composer" className="gap-1 bg-background px-2 py-1">
       {session.readiness === "held" && session.blockedBy !== null && <HeldNote session={session} holder={session.blockedBy} />}
       {session.readiness === "closed" && session.closedFor !== null && <ClosedNote sessionId={session.id} worktree={session.closedFor} />}
       {session.interrupted !== null && <InterruptedBanner interrupted={session.interrupted} />}
       <HeldPrompts sessionId={session.id} />
       <PromptQueue sessionId={session.id} busy={saving || reading} />
+      <PendingReview sessionId={session.id} />
       {queueEdit && <Text accessibilityLiveRegion="polite" className="text-xs text-muted-foreground">{editGone ? EDIT_GONE : EDITING_QUEUED}</Text>}
-      {draft.attachments.length > 0 && (
-        <ScrollView horizontal keyboardShouldPersistTaps="handled" className="grow-0">
-          {draft.attachments.map((item) => (
-            <View key={item.id} testID="attachment-chip" className="mr-2 max-w-64 flex-row items-center rounded-md bg-muted">
-              {item.kind === "image" ? <View className={CHIP_BODY}><ChipLabel sessionId={session.id} attachment={item} /></View> : (
-                <Pressable accessibilityRole="button" accessibilityLabel={inspectLabel(item)} onPress={() => setInspecting(item.id)} className={`${CHIP_BODY} active:bg-accent`}>
-                  <ChipLabel sessionId={session.id} attachment={item} />
-                </Pressable>
-              )}
-              <IconButton icon={icons.close} size="sm" label={`Remove ${item.name}`} disabled={locked !== null || saving} onPress={() => remove(item.id)} />
-            </View>
-          ))}
-        </ScrollView>
-      )}
       {trigger && !saving && (
         <SuggestionList items={suggestions()} choose={choose} empty={filesError ?? (trigger.kind === "command" ? "No matching commands." : "No matching files or sessions.")} />
       )}
-      <ComposerToolbar session={session} ready={ready} settings={locked === null} />
-      <TextInput
-        ref={ref}
-        selection={selection}
-        placeholderTextColorClassName="accent-muted-foreground"
-        testID="prompt"
-        accessibilityLabel="Message"
-        multiline
-        editable={locked === null && !saving}
-        value={draft.text}
-        onChangeText={(text) => {
-          const change = textChange(draft, text, selected.current, lost.current)
-          lost.current = change.lost
-          setSelection(change.caret === null ? undefined : { start: change.caret, end: change.caret })
-          setDraft(session.id, change.draft)
-          setCursor(change.caret ?? text.length)
-        }}
-        onSelectionChange={({ nativeEvent: { selection } }) => {
-          selected.current = selection
-          setSelection(undefined)
-          setCursor(selection.start === selection.end ? selection.end : null)
-        }}
-        onBlur={() => setCursor(null)}
-        placeholder={locked ?? (defers ? DEFER_PLACEHOLDER : PROMPT_PLACEHOLDER)}
-        className={`min-h-11 rounded-md border border-border px-3 py-2 text-base text-foreground ${MAX_INPUT_LINES_CLASS}`}
-      />
-      <PasteChips draft={draft} disabled={locked !== null || saving} open={(chip) => setEditing({ sessionId: session.id, chip })} />
+      <View testID="composer-editor" className="gap-1 rounded-3xl border border-border bg-background p-1">
+        {draft.attachments.length > 0 && (
+          <ScrollView horizontal keyboardShouldPersistTaps="handled" className="grow-0">
+            {draft.attachments.map((item) => (
+              <View key={item.id} testID="attachment-chip" className="mr-2 max-w-64 flex-row items-center rounded-xl bg-muted">
+                {item.kind === "image" ? <View className={CHIP_BODY}><ChipLabel sessionId={session.id} attachment={item} /></View> : (
+                  <Pressable accessibilityRole="button" accessibilityLabel={inspectLabel(item)} onPress={() => setInspecting(item.id)} className={`${CHIP_BODY} active:bg-accent`}>
+                    <ChipLabel sessionId={session.id} attachment={item} />
+                  </Pressable>
+                )}
+                <IconButton icon={icons.close} size="sm" label={`Remove ${item.name}`} disabled={locked !== null || saving} onPress={() => remove(item.id)} />
+              </View>
+            ))}
+          </ScrollView>
+        )}
+        <PasteChips draft={draft} disabled={locked !== null || saving} open={(chip) => setEditing({ sessionId: session.id, chip })} />
+        <View className="flex-row flex-wrap items-end">
+          {locked === null && <IconButton testID="attach" icon={icons.attach} label={ATTACH} disabled={reading || saving} onPress={() => setChoosing(true)} />}
+          <TextInput
+            ref={ref}
+            selection={selection}
+            placeholderTextColorClassName="accent-muted-foreground"
+            testID="prompt"
+            accessibilityLabel="Message"
+            multiline
+            editable={locked === null && !saving}
+            value={draft.text}
+            onChangeText={(text) => {
+              const change = textChange(draft, text, selected.current, lost.current)
+              lost.current = change.lost
+              setSelection(change.caret === null ? undefined : { start: change.caret, end: change.caret })
+              setDraft(session.id, change.draft)
+              setCursor(change.caret ?? text.length)
+            }}
+            onSelectionChange={({ nativeEvent: { selection } }) => {
+              selected.current = selection
+              setSelection(undefined)
+              setCursor(selection.start === selection.end ? selection.end : null)
+            }}
+            onBlur={() => setCursor(null)}
+            placeholder={locked ?? (defers ? DEFER_PLACEHOLDER : PROMPT_PLACEHOLDER)}
+            className={`min-h-11 min-w-0 flex-1 px-2 py-2.5 text-base leading-6 text-foreground ${MAX_INPUT_LINES_CLASS}`}
+          />
+          {running && locked === null && <IconButton testID="stop" icon={icons.stop} label={STOP_LABEL} onPress={() => stop(session.id)} disabled={!ready} />}
+          <View className={`flex-row flex-wrap items-center justify-end gap-2 ${steering || queueEdit ? "w-full" : ""}`}>
+            {queueEdit ? <>
+              <ComposerButton testID="queue-edit-cancel" icon={icons.deny} label={EDIT_CANCEL} disabled={saving || reading} tone="outline" onPress={() => store.getState().cancelQueueEdit(session.id)} />
+              <ComposerButton testID="queue-edit-save" icon={editGone ? icons.send : icons.check} label={editGone ? EDIT_SEND : EDIT_SAVE} disabled={!ready || !sendable || saving} tone="primary" onPress={() => send("next")} />
+            </> : <>
+              {steering && (
+                <ComposerButton testID="guide" icon={icons.guide} label={MENU_LABELS.guide} hint={SEND_TIPS.guide} onPress={() => send("guide")} disabled={!ready || !sendable} tone="outline" />
+              )}
+              <ComposerButton testID="send" iconOnly={!aside && !defers} icon={aside ? icons.question : defers ? icons.next : icons.send} label={aside ? ASK : defers ? NEXT_LABEL : SEND_LABEL}
+                hint={!aside && defers ? SEND_TIPS.next : undefined} onPress={() => send("next")} disabled={!sendable} tone="primary" />
+            </>}
+          </View>
+        </View>
+        <ComposerToolbar session={session} ready={ready} settings={locked === null} />
+      </View>
       {choosing && <ActionMenu title={ATTACH} testID="attach-menu" visible onClose={() => setChoosing(false)}
         actions={PICK_SOURCES.map((source) => ({ icon: SOURCE_ICONS[source], title: source, onPress: () => void attach(source) }))} />}
       {inspected && <AttachmentSheet key={inspected.id} sessionId={session.id} attachment={inspected} locked={locked !== null || saving} save={(attachment) => store.getState().updateAttachment(session.id, attachment)}
@@ -248,21 +282,6 @@ export function Composer({ session, ready, ref }: { session: ChatSession; ready:
           setInspecting(null)
         }} onClose={() => setInspecting(null)} />}
       {editing && editedPaste && <PasteEditor key={`${editing.sessionId}:${editing.chip.start}:${editing.chip.id}`} target={editing} paste={editedPaste} onClose={() => setEditing(null)} />}
-      <View className="flex-row flex-wrap items-center gap-1">
-        {locked === null && <IconButton testID="attach" icon={icons.attach} label={ATTACH} disabled={reading || saving} onPress={() => setChoosing(true)} />}
-        <View className="flex-1" />
-        {running && locked === null && <IconButton testID="stop" icon={icons.stop} label={STOP_LABEL} onPress={() => stop(session.id)} disabled={!ready} />}
-        {queueEdit ? <>
-          <ComposerButton testID="queue-edit-cancel" icon={icons.deny} label={EDIT_CANCEL} disabled={saving || reading} tone="outline" onPress={() => store.getState().cancelQueueEdit(session.id)} />
-          <ComposerButton testID="queue-edit-save" icon={editGone ? icons.send : icons.check} label={editGone ? EDIT_SEND : EDIT_SAVE} disabled={!ready || !sendable || saving} tone="primary" onPress={() => send("next")} />
-        </> : <>
-          {defers && !aside && locked === null && (
-            <ComposerButton testID="guide" icon={icons.guide} label={MENU_LABELS.guide} hint={SEND_TIPS.guide} onPress={() => send("guide")} disabled={!ready || !sendable} tone="outline" />
-          )}
-          <ComposerButton testID="send" icon={aside ? icons.question : defers ? icons.next : icons.send} label={aside ? ASK : defers ? NEXT_LABEL : SEND_LABEL}
-            hint={!aside && defers ? SEND_TIPS.next : undefined} onPress={() => send("next")} disabled={!sendable} tone="primary" />
-        </>}
-      </View>
     </View>
   )
 }

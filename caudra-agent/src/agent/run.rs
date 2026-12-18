@@ -8189,6 +8189,10 @@ mod tests {
     #[test_case(BOARD_TASK, Ok("board"); "namespace_word_is_a_cue")]
     #[test_case("use board.list then generate an image", Err(Skip::Named); "explicit_namespace")]
     #[test_case("render an html page of these results", Ok("render"); "rank_by_word_overlap")]
+    #[test_case("Why does this struct use 16 bytes?", Ok("render"); "implicit_layout")]
+    #[test_case("Which bits hold the exponent?", Ok("render"); "implicit_bit_field")]
+    #[test_case("Why does a ray bend entering glass?", Ok("render"); "implicit_optics")]
+    #[test_case("How did p95 latency change over 12 weeks?", Ok("render"); "implicit_trend")]
     #[test_case("render a chart of image.png and src/messaging.rs", Ok("render"); "filenames_do_not_suppress")]
     #[test_case("@lead the build is green", Ok("messaging"); "peer_mention")]
     #[test_case("fix the failing test in src/lib.rs", Err(Skip::Unmatched); "ordinary_test_fix")]
@@ -8211,6 +8215,18 @@ mod tests {
         assert_eq!(
             candidates.map(|candidates| candidates[0].name.clone()),
             expected.map(str::to_owned)
+        );
+    }
+
+    #[test_case("Create an editable diagram of this flow")]
+    #[test_case("Write a Mermaid flowchart")]
+    #[test_case("Migrate the accounts table to SQL")]
+    #[test_case("How many bytes does a u64 use?")]
+    fn no_render_suggestion(task: &str) {
+        assert!(
+            !shortlisted_modules(task)
+                .iter()
+                .any(|name| name == "render")
         );
     }
 

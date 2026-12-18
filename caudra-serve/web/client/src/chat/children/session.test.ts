@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test"
 import { readFileSync } from "node:fs"
 
 import type { SubagentReport } from "@/acp/meta"
-import { emptySession, guidanceQueuedText, itemsOf, reduce } from "@/chat/reducer"
+import { emptySession, itemsOf, reduce, unreadGuidanceText } from "@/chat/reducer"
 import { turnFacts } from "@/chat/turn/facts"
 import type { ChatEvent, ChatSession, Subagent } from "@/chat/types"
 import type { Task, TranscriptPage } from "@/orchestration/model"
@@ -128,13 +128,24 @@ describe("a parent's children", () => {
     expect(session.subagents[0].queuedGuidance).toBeUndefined()
   })
 
-  test("the notice of queued guidance names the child by its label", () => {
+  test("only confirmed unread guidance adds a notice, once and by child label", () => {
     const session = after([
       spawned(),
       { type: "structured", notification: { sessionId: PARENT, runId: null, event: { type: "task_guidance_queued", task_id: CHILD, id: 1, text: FIRST_GUIDANCE, interrupt: false, superseded: null } } },
     ])
 
-    expect(itemsOf(session).some((item) => item.type === "notice" && item.text === guidanceQueuedText(LABEL))).toBe(true)
+    expect(itemsOf(session)).toEqual([])
+    const finished = after([spawned({ state: "completed" })], session)
+    expect(itemsOf(finished)).toEqual([])
+    const unread = { type: "guidance-unread", taskId: CHILD } as const
+    const page = wholePage({ position: "end", have: [] })
+    if (page.type !== "child-page") throw new Error("Expected a child page")
+    const replay = { ...page, page: { ...page.page, finished: true, unreadGuidance: true } }
+    const expected = [{ type: "notice", text: unreadGuidanceText(LABEL) }]
+    const past = { ...replay, read: { ...page.read, run: { taskId: CHILD, invocationId: page.page.invocationId } } }
+    expect(itemsOf(reduce(finished, [past], null))).toEqual([])
+    expect(itemsOf(reduce(finished, [replay], null))).toMatchObject(expected)
+    expect(itemsOf(reduce(finished, [unread, replay, unread], NOW))).toMatchObject(expected)
   })
 
   test("a stop shows until the child ends or the stop is refused, and never once it ended", () => {

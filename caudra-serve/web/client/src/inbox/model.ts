@@ -1,4 +1,4 @@
-import type { CommissionAction, CommissionState, CommissionView, Decision, InboxItem, InboxSender, ItemKind, WorkAction } from "@/inbox/api"
+import type { CommissionAction, CommissionState, CommissionView, Decision, InboxItem, InboxSender, InboxSummary, ItemKind, WorkAction } from "@/inbox/api"
 
 /** The kinds the inbox shows, in its order, each under its heading. */
 export const SECTIONS: { kind: ItemKind; title: string }[] = [
@@ -11,6 +11,10 @@ export const SECTIONS: { kind: ItemKind; title: string }[] = [
   { kind: "expired", title: "Expired" },
   { kind: "dead_lettered", title: "Undeliverable" },
 ]
+
+/** The kinds the owner acts on, which the hub's summary counts in full, in the inbox's order. */
+export const ACTION_KINDS = ["approval", "commission", "commission_failed", "work_review", "held"] as const satisfies readonly ItemKind[]
+export type ActionKind = (typeof ACTION_KINDS)[number]
 
 export const NO_COMMISSIONS = "No agent has commissioned another yet."
 export const EMPTY_INBOX = "Nothing waits on you."
@@ -131,6 +135,16 @@ export function sections(items: InboxItem[], more: Partial<Record<ItemKind, numb
     const count = more[section.kind] ?? 0
     return { ...section, items: items.filter((item) => item.kind === section.kind), unlisted: count > 0 ? `${count} more` : null }
   }).filter((section) => section.items.length > 0)
+}
+
+/** How many items of `kind` wait in all, as the hub's summary counts them. */
+export function summaryCount(summary: InboxSummary, kind: ActionKind): number {
+  return kind === "approval" ? summary.approvals.length : summary[kind]
+}
+
+/** Whether the owner acts on items of `kind`, so the hub's summary counts them. */
+export function isActionKind(kind: ItemKind): kind is ActionKind {
+  return (ACTION_KINDS as readonly ItemKind[]).includes(kind)
 }
 
 /** The identity of an item across lists. */

@@ -1,4 +1,4 @@
-import { useContext, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react"
+import { useContext, useEffect, useEffectEvent, useLayoutEffect, useRef, useState, type ReactNode } from "react"
 import {
   CheckIcon,
   CodeIcon,
@@ -12,7 +12,7 @@ import {
 
 import { usePanel } from "#web/router"
 import { FollowOutput } from "#web/chat/follow-output"
-import { useMediaTarget } from "./context"
+import { useMediaSession, useMediaTarget } from "./context"
 import { frameTicket, mediaError, mediaRequest, UNAVAILABLE } from "./client"
 import { CLEARED_ARTIFACT_CHOICE } from "@/media/artifacts"
 import { previewLink, type HtmlMedia, type StoredSource } from "@/media/model"
@@ -30,17 +30,19 @@ type StoredPage = HtmlMedia & { source: StoredSource }
 export default function HtmlPreview({
   item,
   panel = false,
+  inlineActions,
   ...shown
-}: Omit<PageFrameProps, "item" | "panel"> & { item: HtmlMedia; panel?: boolean }) {
+}: Omit<PageFrameProps, "item" | "panel"> & { item: HtmlMedia; panel?: boolean; inlineActions?: ReactNode }) {
   const { source } = item
   return source.type === "media"
-    ? <StoredHtmlPreview item={{ ...item, source }} panel={panel} />
+    ? <StoredHtmlPreview item={{ ...item, source }} panel={panel} inlineActions={inlineActions} />
     : <PageFrame {...shown} item={{ ...item, source }} panel={panel} />
 }
 
-function StoredHtmlPreview({ item, panel }: { item: StoredPage; panel: boolean }) {
+function StoredHtmlPreview({ item, panel, inlineActions }: { item: StoredPage; panel: boolean; inlineActions?: ReactNode }) {
   const { setPanel, sessionId } = usePanel()
   const target = useMediaTarget(sessionId)
+  const session = useMediaSession()
   const node = item.source.node ?? target.node
   const frame = useRef<HTMLIFrameElement>(null)
   const box = useRef<HTMLDivElement>(null)
@@ -83,7 +85,7 @@ function StoredHtmlPreview({ item, panel }: { item: StoredPage; panel: boolean }
     manualHeight.current = false
     setHeight(FRAME_DEFAULT_HEIGHT)
     if (box.current) box.current.style.height = `${FRAME_DEFAULT_HEIGHT}px`
-    void frameTicket(hash, controller.signal, mediaRequest, node)
+    void frameTicket(hash, controller.signal, mediaRequest, node, session)
       .then((url) => {
         if (!controller.signal.aborted) setState({ status: "ready", url })
       })
@@ -91,7 +93,7 @@ function StoredHtmlPreview({ item, panel }: { item: StoredPage; panel: boolean }
         if (!controller.signal.aborted) setState({ status: "failed", message: mediaError(error) })
       })
     return () => controller.abort()
-  }, [hash, generation, node])
+  }, [hash, generation, node, session])
   const askAgainIfUnavailable = useEffectEvent(() => {
     if (state.status === "failed" && state.message === UNAVAILABLE) setGeneration((value) => value + 1)
   })
@@ -134,9 +136,9 @@ function StoredHtmlPreview({ item, panel }: { item: StoredPage; panel: boolean }
       <div className="media-toolbar">
         <span className="media-html-title min-w-0 flex-1 truncate text-sm" title={item.title}>
           {item.title}
-          <span className="block text-xs text-muted-foreground">
+          {!inlineActions && <span className="block text-xs text-muted-foreground">
             {item.source.bytes.toLocaleString()} bytes
-          </span>
+          </span>}
         </span>
         <button
           className="media-action"
@@ -145,6 +147,7 @@ function StoredHtmlPreview({ item, panel }: { item: StoredPage; panel: boolean }
         >
           <RefreshCwIcon className="size-4" />
         </button>
+        {inlineActions ?? <>
         <button
           className="media-action"
           aria-label="View source"
@@ -188,6 +191,7 @@ function StoredHtmlPreview({ item, panel }: { item: StoredPage; panel: boolean }
             <PanelRightIcon className="size-4" />
           </button>
         )}
+        </>}
         {interacting && (
           <button
             className="media-action media-frame-release"

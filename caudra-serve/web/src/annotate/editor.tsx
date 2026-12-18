@@ -137,6 +137,7 @@ export default function AnnotateEditor(props: EditorProps) {
       <DialogContent
         className="annotate-dialog"
         showCloseButton={false}
+        foldable={false}
         aria-describedby={undefined}
         onOpenAutoFocus={(event) => {
           event.preventDefault()

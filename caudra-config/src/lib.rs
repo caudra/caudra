@@ -6039,6 +6039,7 @@ mod tests {
 
     #[test_case(""; "empty_table")]
     #[test_case(ALLOWED_HOSTS_ENTRY; "hosts")]
+    #[test_case("session_holders = true"; "session_holders")]
     fn project_layers_cannot_hold_serve(options: &str) {
         let mut raw = RawConfig::default();
         raw.merge(toml::from_str(&format!("{SERVE_TABLE}\n{options}")).unwrap());

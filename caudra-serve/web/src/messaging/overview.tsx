@@ -11,7 +11,8 @@ import { recipients as listRecipients, type Recipient } from "#web/messaging/mem
 import type { MessagingProps } from "#web/messaging/model"
 import { stateOf } from "#web/messaging/participants"
 import { relativeTime } from "@/apps/text"
-import type { ItemKind } from "@/inbox/api"
+import type { InboxSummary, ItemKind } from "@/inbox/api"
+import { summaryCount, type ActionKind } from "@/inbox/model"
 import { useApp } from "@/store"
 import type { InboxListing } from "@/store/inbox"
 import type { Activity, Machine, Participant, Snapshot } from "@/store/messaging"
@@ -21,6 +22,7 @@ export const NOTHING_WAITS = "Nothing waits on you."
 export const TO_REVIEW = "To review"
 export const UNREAD_REPLIES = "Unread replies"
 export const NOT_DELIVERED = "Not delivered"
+export const FAILED_COMMISSIONS = "Failed commissions"
 export const RECENT_TRAFFIC = "Recent traffic"
 export const ALL_ACTIVITY = "All activity"
 export const NO_TRAFFIC = "No messages yet. What agents send shows here."
@@ -66,22 +68,41 @@ const PROBLEM_LABELS: Record<(typeof PROBLEM_STATUSES)[number], string> = {
   failed: "Failed work",
 }
 /** The inbox kinds the owner decides. */
-const DECISION_KINDS: ItemKind[] = ["approval", "commission", "held", "work_review"]
-/** The inbox kinds that say mail or a commission did not get through. */
-const PROBLEM_KINDS: ItemKind[] = ["queue_problem", "expired", "dead_lettered", "commission_failed"]
+const DECISION_KINDS: ActionKind[] = ["approval", "commission", "held", "work_review"]
+const FAILED_KINDS: ActionKind[] = ["commission_failed"]
+/** The inbox kinds that record mail the hub could not deliver, which no decision clears. */
+const PROBLEM_KINDS: ItemKind[] = ["queue_problem", "expired", "dead_lettered"]
 const KIND_ICONS: Record<string, LucideIcon> = { direct: MailIcon, topic: HashIcon, broadcast: RadioIcon }
 const KIND_LABELS: Record<string, string> = { direct: "direct", topic: "topic", broadcast: "everyone" }
 
-export type InboxCounts = { decisions: number; problems: number; partial: boolean }
+/** A count, and whether more pages wait unread beyond it. */
+export type Tally = { count: number; partial: boolean }
+/** What waits on the owner's decision, the failed commissions the owner dismisses, and the mail the hub could not
+ * deliver, each null while unknown. */
+export type InboxCounts = Record<"decisions" | "failed" | "problems", Tally | null>
 
-/** What the inbox holds for the owner to decide and what did not get through, as far as it was read; null until it
- * lists, or while the hub routes no mail. `partial` says more pages wait unread. */
-export function inboxCounts(listing: InboxListing | null): InboxCounts | null {
-  if (listing?.kind !== "listed") return null
-  const unlisted: Partial<Record<ItemKind, number>> = listing.more
-  const count = (kinds: ItemKind[]) => listing.items.filter((item) => kinds.includes(item.kind)).length + kinds.reduce((sum, kind) => sum + (unlisted[kind] ?? 0), 0)
-  return { decisions: count(DECISION_KINDS), problems: count(PROBLEM_KINDS), partial: listing.next !== null }
+/** The owner's actions as the hub's summary counts them in full, or else as far as the inbox was read, and the
+ * delivery history as far as the inbox was read. */
+export function inboxCounts(listing: InboxListing | null, summary: InboxSummary | null): InboxCounts {
+  const listed = listing?.kind === "listed" ? listing : null
+  const read = (kinds: ItemKind[]): Tally | null => {
+    if (listed === null) return null
+    const unlisted: Partial<Record<ItemKind, number>> = listed.more
+    const count = listed.items.filter((item) => kinds.includes(item.kind)).length + kinds.reduce((sum, kind) => sum + (unlisted[kind] ?? 0), 0)
+    return { count, partial: listed.next !== null }
+  }
+  const counted = (kinds: ActionKind[]): Tally | null => (summary === null ? read(kinds) : { count: kinds.reduce((sum, kind) => sum + summaryCount(summary, kind), 0), partial: false })
+  return { decisions: counted(DECISION_KINDS), failed: counted(FAILED_KINDS), problems: read(PROBLEM_KINDS) }
 }
+
+/** Everything the owner acts on: decisions and failed commissions together. */
+export function actionTally({ decisions, failed }: InboxCounts): Tally | null {
+  if (decisions === null || failed === null) return decisions ?? failed
+  return { count: decisions.count + failed.count, partial: decisions.partial || failed.partial }
+}
+
+/** `tally` as a badge, or null when nothing is counted. */
+export const tallyText = (tally: Tally | null) => (tally && tally.count > 0 ? countText(tally.count, tally.partial) : null)
 
 /** `count`, with a plus while more pages wait unread. */
 export const countText = (count: number, partial = false) => `${count}${partial ? "+" : ""}`
@@ -148,15 +169,19 @@ function Row({ icon: Icon, label, detail, count, tone = "muted", aside, onOpen, 
 }
 
 function NeedsYou({ unread, messages, go }: { unread: number; messages: Activity[] } & Pick<MessagingProps, "go">) {
-  const counts = inboxCounts(useApp((state) => state.inboxListing))
+  const counts = inboxCounts(useApp((state) => state.inboxListing), useApp((state) => state.inboxSummary))
+  const [decisions, failed, undelivered] = [counts.decisions, counts.failed, counts.problems].map(tallyText)
   const problems = problemCounts(messages)
   const rows = [
-    counts !== null && counts.decisions > 0 && (
-      <Row key="review" icon={InboxIcon} tone="warn" label={TO_REVIEW} detail="Held messages, approvals, commissions and paused work" count={countText(counts.decisions, counts.partial)} onOpen={() => go({ view: "inbox" })} testId="overview-review" />
+    decisions && (
+      <Row key="review" icon={InboxIcon} tone="warn" label={TO_REVIEW} detail="Held messages, approvals, commissions and paused work" count={decisions} onOpen={() => go({ view: "inbox" })} testId="overview-review" />
+    ),
+    failed && (
+      <Row key="failed" icon={CircleAlertIcon} tone="error" label={FAILED_COMMISSIONS} detail="Failed or declined, until you dismiss them" count={failed} onOpen={() => go({ view: "inbox", kind: "commission_failed" })} testId="overview-failed" />
     ),
     unread > 0 && <Row key="unread" icon={MailIcon} tone="warn" label={UNREAD_REPLIES} detail="Private replies to what you sent" count={countText(unread)} onOpen={() => go({ view: "inbox", box: "messages" })} testId="overview-unread" />,
-    counts !== null && counts.problems > 0 && (
-      <Row key="undelivered" icon={CircleAlertIcon} tone="error" label={NOT_DELIVERED} detail="Mail the hub could not deliver, and failed commissions" count={countText(counts.problems, counts.partial)} onOpen={() => go({ view: "inbox" })} testId="overview-undelivered" />
+    undelivered && (
+      <Row key="undelivered" icon={CircleAlertIcon} tone="error" label={NOT_DELIVERED} detail="Delivery history: mail the hub could not deliver" count={undelivered} onOpen={() => go({ view: "inbox" })} testId="overview-undelivered" />
     ),
     ...problems.map(([status, count]) => (
       <Row key={status} icon={ActivityIcon} tone="error" label={PROBLEM_LABELS[status]} detail="In recent traffic" count={countText(count)} onOpen={() => go({ view: "activity", status })} testId={`overview-status-${status}`} />

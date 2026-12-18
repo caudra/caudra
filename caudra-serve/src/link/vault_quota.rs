@@ -203,6 +203,8 @@ impl VaultQuota {
                     windows: windows
                         .iter()
                         .map(|window| QuotaWindowReading {
+                            config_name: window.kind.config_name().map(str::to_owned),
+                            model_scope: window.kind.model_scope().map(str::to_owned),
                             label: window.kind.label(),
                             used_percent: FULL_PERCENT - window.left_percent(now_ms),
                             resets_at_ms: window.resets_at,

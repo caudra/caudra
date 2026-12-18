@@ -39,6 +39,12 @@ test("the history keeps thoughts, calls and replies in order, leaving out prompt
   expect(phaseOf(shown, history.keys[0], false)?.target).toBe(TITLE)
 })
 
+test("agent guidance is a finished step even at the start of a page", () => {
+  const shown = conversation([text("user_message_chunk", "guide", "[Guidance from the agent that started this task]\n\nCheck the tests.")])
+  expect(steps(shown)).toEqual([[PHASE_WORDS.guidance.done, false]])
+  expect(phaseOf(shown, historyOf(shown).keys[0], false)?.target).toBe("Check the tests.")
+})
+
 test("a second chunk of a message keeps the history the same", () => {
   const first = conversation(prompted)
   const second = conversation([text("agent_message_chunk", "reply", " All three.")], first)

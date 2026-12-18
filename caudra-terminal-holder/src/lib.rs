@@ -53,6 +53,10 @@ pub use scope::{Manager, Scope};
 #[cfg(unix)]
 pub use spec::Spec;
 #[cfg(unix)]
+pub fn same_user(stream: &std::os::unix::net::UnixStream) -> std::io::Result<bool> {
+    Ok(sys::peer_uid(stream)? == sys::effective_uid())
+}
+#[cfg(unix)]
 pub use zygote::{ZYGOTE_COMMAND, Zygote, zygote_main};
 
 #[cfg(all(unix, debug_assertions))]

@@ -3,11 +3,11 @@ import { readFileSync } from "node:fs"
 
 import { btwAskSchema } from "@/acp/btw"
 import type { AskedQuestion } from "@/acp/controls"
-import { clarification, clarifiedTask, suggestable } from "#web/chat/clarify"
+import { clarification, clarifiedTask, suggestable } from "@/chat/clarify"
 import type { QuestionAsk } from "@/chat/question"
 import type { Ask } from "@/chat/types"
 
-const fixture = (name: string) => btwAskSchema.parse(JSON.parse(readFileSync(new URL(`fixtures/acp/${name}`, import.meta.url), "utf8")))
+const fixture = (name: string) => btwAskSchema.parse(JSON.parse(readFileSync(new URL(`../../../src/chat/fixtures/acp/${name}`, import.meta.url), "utf8")))
 const FIXTURE = fixture("btw-clarify.json")
 const SUGGEST = fixture("btw-suggest.json")
 const REGION: AskedQuestion = {

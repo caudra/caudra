@@ -75,6 +75,8 @@ const RESTART_BUDGET: Duration = Duration::from_secs(60);
 /// removal that finds no host, or a host that answers as it stops, hears the
 /// host is stopping, never that it has nothing open.
 pub(super) struct SharedHost {
+    #[cfg(unix)]
+    holders: Option<super::session_holder::Holders>,
     host: Mutex<Option<AcpHost>>,
     stopping: Arc<AtomicBool>,
     /// What every client is held to, when each one is a hub's.
@@ -88,6 +90,8 @@ pub(super) struct SharedHost {
 impl SharedHost {
     pub(super) fn new(host: AcpHost) -> Self {
         Self {
+            #[cfg(unix)]
+            holders: None,
             host: Mutex::new(Some(host)),
             stopping: Arc::default(),
             policy: None,
@@ -170,7 +174,11 @@ impl HostSessions for SharedHost {
     /// and counts an answer that comes once the stop began as none.
     fn open_sessions(&self) -> Option<Vec<OpenSession>> {
         let asked = self.host().as_ref().map(AcpHost::sessions);
-        let open = smol::block_on(asked?);
+        let mut open = smol::block_on(asked?);
+        #[cfg(unix)]
+        if let Some(holders) = &self.holders {
+            open.extend(holders.open().ok()?);
+        }
         (!self.stopping()).then_some(open)
     }
 
@@ -196,11 +204,31 @@ impl HostSessions for SharedHost {
         }
         let asked = self.host().as_ref().map(|host| host.claim(root));
         let claim = smol::block_on(asked?)?;
+        #[cfg(unix)]
+        let removal = self
+            .holders
+            .as_ref()
+            .map(|hosts| hosts.claim(root))
+            .transpose()
+            .ok()?;
         let stopping = Arc::clone(&self.stopping);
         Some(HostClaim::new(move |sessions, destination| {
             if stopping.load(Ordering::SeqCst) {
                 return IdleClose::Stopping;
             }
+            #[cfg(unix)]
+            let local;
+            #[cfg(unix)]
+            let sessions = match &removal {
+                Some(removal) => match removal.release(sessions) {
+                    Ok(ids) => {
+                        local = ids;
+                        local.as_slice()
+                    }
+                    Err(reason) => return reason,
+                },
+                None => sessions,
+            };
             let agree_by = Instant::now() + CLOSING_WITHIN.saturating_sub(ASKING_WITHIN);
             closed_within(
                 claim.close_idle(sessions, destination, agree_by),
@@ -281,7 +309,89 @@ fn holders(activity: Vec<(SessionId, Activity)>) -> Holders {
     holders
 }
 
+pub(super) fn mobile(attachment: NativeAttachment) -> caudra_serve::MobileSession {
+    let reads = attachment.reads;
+    let question = attachment
+        .events
+        .snapshot
+        .state
+        .pending_asks
+        .iter()
+        .find_map(|ask| match &ask.envelope.event {
+            caudra_agent::AgentEvent::Question(q) if reads.answers.is_pending(&q.request_id) => {
+                Some((**q).clone())
+            }
+            _ => None,
+        });
+    caudra_serve::MobileSession {
+        permissions: reads.permissions,
+        answers: reads.answers,
+        history: reads.shares.history,
+        question,
+    }
+}
+
 impl AcpConnector for SharedHost {
+    #[cfg(unix)]
+    fn held_mobile(
+        &self,
+        session: SessionId,
+        request: serde_json::Value,
+    ) -> Option<serde_json::Value> {
+        if self.policy.is_some() || self.stopping() {
+            return None;
+        }
+        self.holders.as_ref()?.mobile(session, request)
+    }
+
+    #[cfg(unix)]
+    fn held_media(
+        &self,
+        hash: &caudra_storage::media::MediaHash,
+        served: caudra_agent::session::live_media::Served,
+        shown_in: Option<SessionId>,
+    ) -> Option<Vec<SessionId>> {
+        if self.policy.is_some() || self.stopping() {
+            return None;
+        }
+        self.holders.as_ref()?.media(hash, served, shown_in)
+    }
+
+    fn session_hosts(
+        &self,
+        request: Option<caudra_serve::HostRequest>,
+    ) -> Result<serde_json::Value, String> {
+        #[cfg(unix)]
+        if let Some(holders) = &self.holders {
+            return holders.controls(request);
+        }
+        if request.is_some() {
+            return Err("Session hosts are disabled".into());
+        }
+        Ok(serde_json::json!({"enabled":false,"hosts":[],"build":""}))
+    }
+
+    #[cfg(unix)]
+    fn interactive(
+        &self,
+        input: AcpInput,
+        output: AcpOutput,
+        max_line: usize,
+        controller: Option<String>,
+    ) -> Option<u64> {
+        if let Some(holders) = &self.holders {
+            return super::session_holder::connect(
+                holders.clone(),
+                self.host().as_ref()?,
+                input,
+                output,
+                max_line,
+                controller,
+            );
+        }
+        self.connect(input, output, max_line, controller)
+    }
+
     fn connect(
         &self,
         input: AcpInput,
@@ -302,30 +412,7 @@ impl AcpConnector for SharedHost {
             .as_ref()
             .filter(|_| self.policy.is_none() && !self.stopping())
             .map(|host| host.open_native(Open::Running { session }, TabParams::default()));
-        Box::pin(async move {
-            let attachment = joining?.await.ok()?;
-            let reads = attachment.reads;
-            let question = attachment
-                .events
-                .snapshot
-                .state
-                .pending_asks
-                .iter()
-                .find_map(|ask| match &ask.envelope.event {
-                    caudra_agent::AgentEvent::Question(q)
-                        if reads.answers.is_pending(&q.request_id) =>
-                    {
-                        Some((**q).clone())
-                    }
-                    _ => None,
-                });
-            Some(caudra_serve::MobileSession {
-                permissions: reads.permissions,
-                answers: reads.answers,
-                history: reads.shares.history,
-                question,
-            })
-        })
+        Box::pin(async move { Some(mobile(joining?.await.ok()?)) })
     }
 
     fn mcp_servers(&self) -> Boxed<Vec<McpServerSet>> {
@@ -380,6 +467,14 @@ impl AcpConnector for SharedHost {
         if self.stopping() {
             return None;
         }
+        #[cfg(unix)]
+        if let Some(join) = self
+            .holders
+            .as_ref()
+            .and_then(|h| h.native(session, &controller, read_only))
+        {
+            return Some(join);
+        }
         let joining = self
             .host()
             .as_ref()?
@@ -415,7 +510,7 @@ fn host_running_forks(
     forks: &HostForks,
 ) -> AcpHost {
     let host = caudra_acp::host(params, storage, activity);
-    let _ = forks.set(host.fork_runner());
+    let _ = forks.set(Arc::new(host.fork_runner()));
     host
 }
 
@@ -463,6 +558,15 @@ pub fn run(
     let instance = match Instance::claim(&storage, CLAIM_BUDGET)? {
         Claim::Won(instance) => instance,
         Claim::Running(running) if replace => {
+            #[cfg(unix)]
+            if caudra_storage::sessions::SessionDatabase::migration_required(&storage)? {
+                let mut locks = caudra_storage::sessions::migration_lock_pids(&storage)?;
+                locks.retain(|pid| *pid != running.record.pid);
+                color_eyre::eyre::ensure!(
+                    locks.is_empty(),
+                    "Cannot replace Serve: database migration blocked by PIDs {locks:?}. Use `caudra serve restart` to check the session hosts first."
+                );
+            }
             Instance::replace(&storage, &running.record, STOP_BUDGET)?
         }
         Claim::Running(running) => return Ok(report_running(&running, opens).into()),
@@ -497,7 +601,36 @@ pub fn run(
     let provider_accounts = Arc::clone(&params.provider_accounts);
     let status = StatusFeed::default();
     let host = host_running_forks(params, storage.clone(), Some(told_to(&status)), &forks);
-    let host = Arc::new(SharedHost::new(host));
+    let host = SharedHost::new(host);
+    if serve.session_holders && (ephemeral_root.is_some() || !cfg!(unix)) {
+        eprintln!("Session hosts require persistent state on Linux or macOS.");
+    }
+    #[cfg(unix)]
+    let holder_storage = storage.clone();
+    #[cfg(unix)]
+    let host = SharedHost {
+        holders: if ephemeral_root.is_none() {
+            super::session_holder::Holders::adopt(&storage, serve.session_holders, status.clone())?
+        } else {
+            None
+        },
+        ..host
+    };
+    let host = Arc::new(host);
+    let restarts = relaunch.as_ref().map(|binary| {
+        let persistent = ephemeral_root.is_none().then(|| storage.clone());
+        #[cfg(unix)]
+        let hosts = host.holders.clone();
+        #[cfg(unix)]
+        let state = storage.clone();
+        binary.restarts(persistent, move |consent| {
+            #[cfg(unix)]
+            return super::session_holder::prepare_migration(&state, hosts.as_ref(), consent)
+                .map_err(|error| format!("{error:#}"));
+            #[cfg(not(unix))]
+            { let _ = consent; Err("Cannot verify the database locks. Stop other Caudra processes and restart manually.".into()) }
+        })
+    });
     #[cfg(unix)]
     let terminal_holders = TerminalHolders::of_server(&storage);
     let projects = Projects::new(
@@ -528,7 +661,7 @@ pub fn run(
         },
         push,
         memory: true,
-        restarts: relaunch.as_ref().map(Relaunch::restarts),
+        restarts,
         computers,
     };
     let server = instance.serve(
@@ -569,6 +702,8 @@ pub fn run(
     #[cfg(unix)]
     drop(keys);
     #[cfg(unix)]
+    super::session_holder::settle(&holder_storage, Stop::of(&cause));
+    #[cfg(unix)]
     if let Some(holders) = terminal_holders {
         held_terminals::settle(holders.dir(), Stop::of(&cause));
     }
@@ -586,13 +721,33 @@ pub fn run(
 }
 
 /// Restarts the running server in place and waits for it to answer again.
-pub fn restart() -> Result<ExitCode> {
+pub fn restart(migrate: bool) -> Result<ExitCode> {
     let storage = StateDir::resolve().context("resolve data directory")?;
     let Some(running) = Instance::probe(&storage, CLAIM_BUDGET)? else {
         eprintln!("{NOT_RUNNING}");
         return Ok(ExitCode::FAILURE);
     };
-    match Instance::restart(&storage, &running, RESTART_BUDGET) {
+    let mut result = if migrate {
+        Instance::restart_with_migration(&storage, &running, RESTART_BUDGET)
+    } else {
+        Instance::restart(&storage, &running, RESTART_BUDGET)
+    };
+    #[cfg(unix)]
+    if !migrate
+        && let Err(ServeError::Refused { said, .. }) = &result
+        && said.starts_with(super::session_holder::MIGRATION_OFFER)
+        && super::prompt::interactive()
+    {
+        eprintln!("{said}");
+        let answer = smol::block_on(super::prompt::ask(
+            "Save and stop idle hosts, upgrade the database and reopen them? [y/N] ",
+        ));
+        if !answer.is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "y" | "yes")) {
+            return Ok(ExitCode::FAILURE);
+        }
+        result = Instance::restart_with_migration(&storage, &running, RESTART_BUDGET);
+    }
+    match result {
         Ok(restarted) => {
             println!(
                 "Caudra server restarted: {} on Caudra {}",

@@ -16,7 +16,7 @@ import { FoldScope } from "~/chat/services"
 import { useListFollow } from "~/chat/list-follow"
 import { TurnFooter } from "~/chat/turn-footer"
 import { FindBar, TurnPicker } from "~/chat/navigation"
-import { FoldViewport, PinnedBar, usePinnedFold } from "~/chat/pinned-fold"
+import { FoldViewport, PinnedBars, usePinnedFolds, type OpenFold } from "~/chat/pinned-fold"
 import { Icon } from "~/ui/icon"
 import { IconButton } from "~/ui/icon-button"
 import { icons } from "~/ui/icons"
@@ -33,6 +33,12 @@ const REVEAL_FADE_MS = 1600
 
 const rowKey = (row: TimelineRow) => row.key
 const rowSize = (row: TimelineRow) => row.size
+
+function rowSpacing({ kind }: TimelineRow) {
+  if (kind === "prompt" || kind === "reply") return "py-2"
+  if (kind === "tool" || kind === "work-group" || kind === "thinking") return ""
+  return "py-1.5"
+}
 
 /** The row a reveal landed on, until its highlight fades or the reader scrolls, and how to let it go. */
 const RevealedRow = createContext<{ key: string | null; settle: () => void }>({ key: null, settle: () => undefined })
@@ -149,7 +155,7 @@ export const MessageList = memo(function MessageList({ sessionId, running, sourc
   const list = useRef<LegendListRef>(null)
   const follow = useListFollow(list, transcript, rows.length, rows.at(-1)?.key)
   const contentTop = useCallback(() => list.current?.getNativeScrollRef()?.getInnerViewRef()?.getBoundingClientRect().top, [])
-  const { registry, pinned } = usePinnedFold(contentTop, follow.offset)
+  const registry = usePinnedFolds(contentTop, follow.offset)
   const [selected, select] = useState<string | null>(null)
   const active = closeFind ? selected : null
   const foldScope = useContext(FoldScope)
@@ -166,19 +172,19 @@ export const MessageList = memo(function MessageList({ sessionId, running, sourc
   )
   const revealing = useRowReveal(rows, reveal, onRevealed, lastRowOf, land, onStartReached, loadingEarlier)
   const renderRow = useCallback(({ item }: { item: TimelineRow }) => (
-    <View testID={`timeline-${item.key}`} accessibilityState={{ selected: item.key === active }} className={`px-4 py-1.5 ${item.key === active ? "bg-accent border-l-2 border-primary" : ""}`}>
+    <View testID={`timeline-${item.key}`} accessibilityState={{ selected: item.key === active }} className={`px-4 ${rowSpacing(item)} ${item.key === active ? "bg-accent border-l-2 border-primary" : ""}`}>
       <TimelineItem row={item} />
       {footers && item.footer !== null && <TurnFooter messageId={item.footer} />}
       <RevealMark rowKey={item.key} />
     </View>
   ), [active, footers])
   const unseen = unseenLabel(follow.state)
-  function showPinnedHeader() {
+  function showFold(fold: OpenFold, covered: number) {
     const origin = contentTop()
-    if (!pinned || origin === undefined) return
+    if (origin === undefined) return
     follow.release()
-    const top = pinned.header.getBoundingClientRect().top - origin
-    void list.current?.scrollToOffset({ offset: Math.max(0, top - LIST_TOP_PX), animated: false })
+    const top = fold.header.getBoundingClientRect().top - origin
+    void list.current?.scrollToOffset({ offset: Math.max(0, top - covered - LIST_TOP_PX), animated: false })
   }
   return (
     <TranscriptContext value={transcript}>
@@ -218,8 +224,8 @@ export const MessageList = memo(function MessageList({ sessionId, running, sourc
                 style={LIST_STYLE}
                 contentContainerStyle={CONTENT_STYLE}
               />
-              <View pointerEvents="box-none" className="absolute inset-x-0 top-0 flex-row justify-end">
-                {pinned && <PinnedBar fold={pinned} go={showPinnedHeader} />}
+              <View pointerEvents="box-none" className="absolute inset-x-0 top-0 flex-row items-start justify-end">
+                <PinnedBars registry={registry} go={showFold} />
                 <TurnPicker rows={rows} transcript={transcript} go={follow.go} />
               </View>
               <RevealStatus seeking={revealing.seeking} lost={revealing.lost} dismiss={revealing.dismiss} />

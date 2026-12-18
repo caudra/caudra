@@ -21,6 +21,7 @@ export const OUTPUT_SCHEMA = "Output schema"
 /** What a child's Details call each phase that is not a call, as the TUI's
  * history does: while it is the one the child is in, then once it is done. */
 export const PHASE_WORDS = {
+  guidance: { now: "Guidance delivered", done: "Guidance delivered" },
   thought: { now: THINKING_LABEL, done: THOUGHT_LABEL },
   reply: { now: "Responding", done: "Responded" },
   compaction: { now: "Compacting", done: "Compacted" },

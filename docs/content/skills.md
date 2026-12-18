@@ -409,6 +409,6 @@ Caudra translates the skills and adapts them to how it works:
 
 - A skill names a kind of tool, such as the CRM, the calendar, or the data warehouse, instead of a product. It uses the [MCP server](/docs/mcp/) of that kind you connected, works from files you give it when none is connected, and says which kinds of tool it used.
 - Your [permission rules](/docs/permissions/) decide which calls run. When one is refused, the skill turns the change into a checklist or text you can apply yourself, and never retries it through another tool.
-- Briefs, dashboards, and other pages a skill shows beside the chat go to the web UI's `Artifacts` panel through `render.html`, or into an `.html` file without it. Workbooks are `.xlsx` files built with `sheet`, with live formulas.
+- Briefs, dashboards, and other pages a skill shows beside the chat go to the web UI's `Artifacts` panel through `render.html`, or into an `.html` file without it. A chart or table that answers a question shows in the reply through `render.chart` or `render.table`. Workbooks are `.xlsx` files built with `sheet`, with live formulas.
 - A skill that offers to run on a schedule, such as a Monday brief, arms a [hook](/docs/hooks/) that sends its command. The hook runs only while Caudra has the session open.
 - A skill's Python scripts, such as those of `bio-research/scvi-tools`, are written to the scratch directory and run there. A missing package is installed only after you agree, into a virtual environment in the scratch directory.

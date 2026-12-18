@@ -373,6 +373,16 @@ test.each<[string, AppState["backgroundChild"], string]>([
   expect(screen.getByText(expected)).toBeOnTheScreen()
 })
 
+test.each([true, false])("the child sheet requests keyboard focus only for Guide (focusGuide=%s)", async focusGuide => {
+  const sheet: ChatSheet = { kind: "child", subagentId: CHILD.id, focusGuide }
+  await render(
+    <StoreContext value={storeWith()}>
+      <ChatSheets sessionId={SESSION} sheet={sheet} open={jest.fn()} close={jest.fn()} onFullScreen={jest.fn()} />
+    </StoreContext>
+  )
+  expect(screen.getByLabelText(GUIDE_FIELD)).toHaveProp("autoFocus", focusGuide)
+})
+
 test("a session without the background feature offers guidance but no move", async () => {
   await renderSheet(storeWith())
   expect(screen.getByLabelText(GUIDE_FIELD)).toBeEnabled()

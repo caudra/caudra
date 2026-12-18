@@ -21,12 +21,13 @@ use caudra_agent::peers::{
 use caudra_config::{InboundPolicy, LinkService, MessagingConfig};
 use caudra_storage::StateDir;
 use caudra_storage::agents::{AgentDefinition, AgentRegistry, WakeLimits};
-use caudra_storage::id::{AgentId, CommissionId, SessionRef};
+use caudra_storage::id::{AgentId, CommissionId, SessionId, SessionRef};
 use caudra_storage::messages::{
     Approval, CommissionState, GroupPolicy, MAX_GUIDANCE_BYTES, MessageAudience, MessageLog,
     MessageSender, NewMessage, WorkState, Worker,
 };
 use caudra_storage::sessions::{OpenSession, PermissionMode};
+use caudra_terminal_host::status::{BlockKind, PaneState};
 use futures_lite::future::{self, block_on};
 use futures_lite::io::{AsyncBufReadExt, AsyncWriteExt};
 use http::{Method, StatusCode};
@@ -38,7 +39,8 @@ use test_case::test_case;
 use super::headless::{StopOnDrop, parts, run_claimed, state_dir};
 use super::mail::{Machine, REQUEST, TEXT, listing, messaging, routing_mail};
 use super::{
-    HUB_LABEL, INSTANCES_FIELD, PAUSED_FIELD, POLICY_FIELD, Rig, StatusStream, eventually,
+    HUB_LABEL, INSTANCES_FIELD, Linked, PAUSED_FIELD, POLICY_FIELD, Rig, Showing, StatusStream,
+    TestNode, eventually, now_ms,
 };
 use crate::access::{Refusal, Scope};
 use crate::agents::{
@@ -50,20 +52,24 @@ use crate::commissions::{
     CommissionView, DISMISS_PATH, Decision, GUIDE_PATH, Guidance, Guided, REASON_REQUIRED,
     REJECT_PATH, TEXT_REQUIRED, TOO_LARGE, WRONG_STATE, WatchPlace,
 };
+use crate::events::Activity;
 use crate::inbox::{
-    DECISION_PATH, DecisionRequest, INBOX_EVENT, INBOX_EVENTS_PATH, INBOX_PATH, ITEM_NOT_FOUND,
-    InboxItem, InboxList, ItemKind, REVIEW_PATH, ReviewReply, STALE_REVIEW, Unlisted,
-    WORK_REVIEW_PATH, WorkReviewReply, WorkReviewRequest,
+    DECISION_PATH, DecisionRequest, INBOX_EVENT, INBOX_EVENTS_PATH, INBOX_PATH, INBOX_SUMMARY_PATH,
+    ITEM_NOT_FOUND, InboxItem, InboxList, ItemKind, MAX_PAUSED_WORK, REVIEW_PATH, ReviewReply,
+    STALE_REVIEW, Unlisted, WORK_REVIEW_PATH, WorkReviewReply, WorkReviewRequest,
 };
 use crate::link::routing::CONTROL_PAUSED;
 use crate::link::wake::{NODE_REVOKED, NODE_STOPPED};
 use crate::link::{LinkStore, LiveNodePolicy, NodeParts, node_path, pair_hub};
+use crate::mail_ingress::UNAVAILABLE;
 use crate::mail_tokens::{
     MailPause, PAUSE_PATH as MAIL_PAUSE_PATH, RESUME_PATH as MAIL_RESUME_PATH,
 };
 use crate::node_instance::NodeClaim;
 use crate::test_server::{Reply, TestServer, private_dir};
-use crate::{AcpConnector, AcpInput, AcpOutput, AcpStopError, HostClaim, HostSessions, IdleClose};
+use crate::{
+    Access, AcpConnector, AcpInput, AcpOutput, AcpStopError, HostClaim, HostSessions, IdleClose,
+};
 
 const ALIAS: &str = "peer_deployer";
 const OTHER_ALIAS: &str = "peer_reviewer";
@@ -108,6 +114,7 @@ const WORK_MEMBER: &str = "member-session";
 const WORK_PLACEHOLDER: &str = "{work}";
 const UNKNOWN_WORK: &str = "work-unknown";
 const NEVER_LISTED_WORK: &str = "the inbox never listed the paused work";
+const NEVER_LISTED_APPROVAL: &str = "the inbox never listed the blocked conversation";
 const NO_LOCATOR: &str = "a claimed commission must show where it runs";
 const TOKEN_KEY: &str = "\"token\"";
 
@@ -415,6 +422,19 @@ fn listed_inbox(rig: &Rig) -> InboxList {
     serde_json::from_str(&reply.body).unwrap()
 }
 
+fn inbox_summary(rig: &Rig) -> Value {
+    let reply = rig.send(Method::GET, INBOX_SUMMARY_PATH, None);
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    serde_json::from_str(&reply.body).unwrap()
+}
+
+fn totals(held: usize, commission: usize, commission_failed: usize, work_review: usize) -> Value {
+    json!({
+        "held": held, "commission": commission, "commission_failed": commission_failed,
+        "work_review": work_review, "approvals": []
+    })
+}
+
 /// The held mail the inbox lists, once it does.
 fn held_item(rig: &Rig) -> InboxItem {
     let mut held = None;
@@ -626,6 +646,70 @@ fn mail_for_an_agent_whose_node_paused_remote_control_stays_queued() {
 }
 
 #[test]
+fn the_inbox_summary_requires_a_credential() {
+    let rig = routing_mail(None);
+    let reply = rig
+        .hub
+        .send(Method::GET, INBOX_SUMMARY_PATH, |request| request);
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{}", reply.body);
+}
+
+#[test]
+fn the_inbox_summary_refuses_unavailable_messaging_instead_of_reporting_zero() {
+    let rig = Rig::around(TestServer::start_with_access(Access {
+        idle: true,
+        ..Access::default()
+    }));
+    let reply = rig.send(Method::GET, INBOX_SUMMARY_PATH, None);
+    assert_eq!(
+        reply.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        reply.body
+    );
+    assert_eq!(reason(&reply), UNAVAILABLE);
+}
+
+#[test_case(Some(BlockKind::Secret), "secret"; "named_block")]
+#[test_case(None, "blocked"; "unspecified_block")]
+fn the_inbox_summary_only_names_blocked_agent_conversations(
+    block: Option<BlockKind>,
+    expected: &str,
+) {
+    let session = SessionId::generate();
+    let showing = Arc::new(Showing::default());
+    for id in [session, SessionId::generate()] {
+        showing.tell(
+            id,
+            Activity::new(PaneState::Blocked(block), Vec::new(), Vec::new()),
+        );
+    }
+    let linked = Linked::start_with(TestNode::showing(showing));
+    let rig = &linked.rig;
+    let agent = create(
+        rig,
+        Some(ALIAS),
+        Some(linked.id.clone()),
+        definition(rig.hub.state_dir.persistent_path()),
+    );
+    AgentRegistry::open(&rig.hub.state_dir)
+        .unwrap()
+        .bind_conversation(&agent.agent.id, &session, None, now_ms())
+        .unwrap();
+    eventually(NEVER_LISTED_APPROVAL, || {
+        listed_inbox(rig).items.iter().any(|item| {
+            item.kind == ItemKind::Approval
+                && item.session == Some(session)
+                && item.node.as_ref() == Some(&linked.id)
+        })
+    });
+
+    let mut summary = totals(0, 0, 0, 0);
+    summary["approvals"] = json!([{"node": linked.id, "session": session, "block": expected}]);
+    assert_eq!(inbox_summary(rig), summary);
+}
+
+#[test]
 fn the_inbox_lists_held_mail_whose_decision_goes_to_its_holder() {
     let rig = routing_mail(None);
     let machine = AgentMachine::paired(&rig);
@@ -646,6 +730,7 @@ fn the_inbox_lists_held_mail_whose_decision_goes_to_its_holder() {
     let review: ReviewReply = serde_json::from_str(&review.body).unwrap();
 
     let stale = decide(&rig, row, review.review.token, STALE_REVISION);
+    assert_eq!(inbox_summary(&rig), totals(1, 0, 0, 0));
     let decided = decide(&rig, row, review.review.token, &review.revision);
 
     inbox_version(&mut versions, &rig, opened + 1);
@@ -665,11 +750,12 @@ fn the_inbox_lists_held_mail_whose_decision_goes_to_its_holder() {
             .iter()
             .all(|item| item.kind != ItemKind::Held)
     });
+    assert_eq!(inbox_summary(&rig), totals(0, 0, 0, 0));
 }
 
 /// Queues work on the hub's history that a member claimed and screening
 /// paused, as a node's member reports it.
-fn paused_work(rig: &Rig) {
+fn paused_work(rig: &Rig, count: usize) {
     let now = u64::try_from(Timestamp::now().as_millisecond()).unwrap();
     let retention = history_retention(&MessagingConfig::default());
     let mut log = MessageLog::open(&rig.hub.state_dir, &retention, now).unwrap();
@@ -680,48 +766,59 @@ fn paused_work(rig: &Rig) {
         now,
     )
     .unwrap();
-    let message = NewMessage {
-        message_id: WORK_PUBLISHER.to_owned(),
-        audience: MessageAudience::Topic(WORK_TOPIC.to_owned()),
-        sender: MessageSender {
-            route: WORK_PUBLISHER.to_owned(),
-            session: WORK_PUBLISHER.to_owned(),
-            name: WORK_PUBLISHER.to_owned(),
-            handle: None,
-            cwd: None,
-            mode: BUILD_MODE.to_owned(),
-            permission: ASK_CEILING.to_owned(),
-            external: true,
-            hook: None,
-            node: None,
-            token: None,
-            node_label: None,
-            hold: false,
-        },
-        text: TEXT.to_owned(),
-        reply_to: None,
-        created_ms: now,
-        thread: None,
-    };
-    log.record_publication(&message, &[], usize::MAX).unwrap();
     let worker = Worker {
         session: WORK_MEMBER.to_owned(),
         route: WORK_MEMBER.to_owned(),
         name: None,
         handle: None,
     };
-    let claimed = log
-        .claim_work(&worker, &[WORK_GROUP.to_owned()], now, |_| true)
-        .unwrap()
+    for index in 0..count {
+        let message = NewMessage {
+            message_id: format!("{WORK_PUBLISHER}-{index}"),
+            audience: MessageAudience::Topic(WORK_TOPIC.to_owned()),
+            sender: MessageSender {
+                route: WORK_PUBLISHER.to_owned(),
+                session: WORK_PUBLISHER.to_owned(),
+                name: WORK_PUBLISHER.to_owned(),
+                handle: None,
+                cwd: None,
+                mode: BUILD_MODE.to_owned(),
+                permission: ASK_CEILING.to_owned(),
+                external: true,
+                hook: None,
+                node: None,
+                token: None,
+                node_label: None,
+                hold: false,
+            },
+            text: TEXT.to_owned(),
+            reply_to: None,
+            created_ms: now,
+            thread: None,
+        };
+        log.record_publication(&message, &[], usize::MAX).unwrap();
+        let claimed = log
+            .claim_work(&worker, &[WORK_GROUP.to_owned()], now, |_| true)
+            .unwrap()
+            .unwrap();
+        log.pause_work(
+            &claimed.work.name,
+            &claimed.token,
+            true,
+            HELD_SCREENED_WORK,
+            now,
+        )
         .unwrap();
-    log.pause_work(
-        &claimed.work.name,
-        &claimed.token,
-        true,
-        HELD_SCREENED_WORK,
-        now,
-    )
-    .unwrap();
+    }
+}
+
+#[test]
+fn the_inbox_summary_counts_paused_work_beyond_the_list_cap_without_previews() {
+    let rig = routing_mail(None);
+    let count = MAX_PAUSED_WORK + 1;
+    paused_work(&rig, count);
+    assert_eq!(listed_inbox(&rig).more.work_review, 1);
+    assert_eq!(inbox_summary(&rig), totals(0, 0, 0, count));
 }
 
 fn paused_item(rig: &Rig) -> Option<InboxItem> {
@@ -749,7 +846,7 @@ fn the_inbox_lists_paused_group_work_its_owner_retries_or_cancels(
     let rig = routing_mail(None);
     let mut versions = StatusStream::at(&rig, INBOX_EVENTS_PATH);
     let opened = inbox_version(&mut versions, &rig, 0);
-    paused_work(&rig);
+    paused_work(&rig, 1);
     let mut item = None;
     eventually(NEVER_LISTED_WORK, || {
         item = paused_item(&rig);
@@ -787,6 +884,7 @@ fn the_inbox_lists_paused_group_work_its_owner_retries_or_cancels(
     assert_eq!(reason(&again), STALE_REVIEW);
     inbox_version(&mut versions, &rig, opened + 1);
     assert_eq!(paused_item(&rig), None);
+    assert_eq!(inbox_summary(&rig), totals(0, 0, 0, 0));
 }
 
 #[test]
@@ -1302,6 +1400,7 @@ fn a_rejected_commission_needs_a_reason_and_mails_its_requester() {
 fn a_declined_commission_waits_in_the_inbox_until_the_owner_dismisses_it() {
     let commissioning = Commissioning::new();
     let waiting = commissioning.request();
+    assert_eq!(inbox_summary(&commissioning.rig), totals(0, 1, 0, 0));
     let (id, revision) = (waiting.commission.id, waiting.commission.revision);
     commissioning.decide(APPROVE_PATH, id, revision, None);
     let woken = commissioning.host.session();
@@ -1314,6 +1413,7 @@ fn a_declined_commission_waits_in_the_inbox_until_the_owner_dismisses_it() {
     block_on(woken.decline_commission(id, DECLINE_REASON)).unwrap();
 
     let failed = commissioning.failed().unwrap();
+    assert_eq!(inbox_summary(&commissioning.rig), totals(0, 0, 1, 0));
     let unknown = commissioning.dismiss(UNKNOWN_COMMISSION);
     let dismissed = commissioning.dismiss(&id.to_string());
     let again = commissioning.dismiss(&id.to_string());
@@ -1344,6 +1444,7 @@ fn a_declined_commission_waits_in_the_inbox_until_the_owner_dismisses_it() {
         "{listed:?}"
     );
     assert_eq!(listed.more, Unlisted::default());
+    assert_eq!(inbox_summary(&commissioning.rig), totals(0, 0, 0, 0));
 }
 
 #[test]

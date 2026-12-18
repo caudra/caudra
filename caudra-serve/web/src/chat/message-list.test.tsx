@@ -249,9 +249,10 @@ describe("what a change to the transcript draws again", () => {
       { type: "turn-ended", promptId: "p1", stopReason: "end_turn", error: null },
     ]
     const { container } = shown(reduce({ ...emptySession(SESSION, DIR), readiness: "ready" }, events))
-    const slot = container.querySelector(WORK_GROUP)!.querySelector(".tool-header .tool-state")
+    const slot = container.querySelector(WORK_GROUP)!.querySelector(":scope > .tool-header .tool-mark > .tool-icon + .tool-state")
 
     expect(slot?.getAttribute("aria-label")).toBe(ALL_ABANDONED)
+    expect(slot?.querySelector(".lucide-minus")).not.toBeNull()
     expect(slot?.hasAttribute("data-abandoned")).toBe(true)
   })
 

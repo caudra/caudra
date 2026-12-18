@@ -316,7 +316,12 @@ export function createChatRuntime(
       goalState: ({ sessionId, ...state }) => dispatch({ type: "GoalStateChanged", ...over, sessionId, state }),
       runtime: (sessionId, event) => get().receiveRuntime(sessionId, event),
       ownerQueue: (sessionId, queue) => get().receiveOwnerQueue(sessionId, queue),
-      taskQueue: (changed) => get().receiveTaskQueue(changed),
+      taskQueue: (changed) => {
+        get().receiveTaskQueue(changed)
+        if (changed.ended && changed.withdrawn?.length) {
+          dispatch({ type: "GuidanceUnread", ...over, sessionId: changed.sessionId, taskId: changed.taskId })
+        }
+      },
       questionResolved: (resolved) => dispatch({ type: "QuestionResolved", ...over, resolved }),
       permissionResolved: (resolved) => dispatch({ type: "PermissionResolved", ...over, resolved }),
       boundary: ({ sessionId, runId, cwd }) => dispatch({ type: "BoundaryCrossed", ...over, sessionId, runId: runId ?? null, ...(cwd === undefined ? {} : { cwd }) }),

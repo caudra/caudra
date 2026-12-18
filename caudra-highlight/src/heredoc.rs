@@ -81,13 +81,18 @@ impl Embedding {
 impl Heredoc {
     /// Whether `line` is the delimiter, after the leading tabs `<<-` strips.
     pub(crate) fn closed_by(&self, line: &str) -> bool {
-        let line = line.trim_end_matches(LINE_ENDINGS);
-        let line = match self.strip_tabs {
-            true => line.trim_start_matches('\t'),
-            false => line,
-        };
-        line == self.delimiter
+        closes(&self.delimiter, self.strip_tabs, line)
     }
+}
+
+/// Whether `line` is `delimiter`, after the leading tabs `<<-` strips.
+pub(crate) fn closes(delimiter: &str, strip_tabs: bool, line: &str) -> bool {
+    let line = line.trim_end_matches(LINE_ENDINGS);
+    let line = match strip_tabs {
+        true => line.trim_start_matches('\t'),
+        false => line,
+    };
+    line == delimiter
 }
 
 struct Opening {
@@ -157,7 +162,7 @@ fn opening(command: &str, rest: &str) -> Option<Opening> {
 
 /// The delimiter word with its quotes and escapes removed, which is the line
 /// that ends the body.
-fn delimiter(rest: &str) -> String {
+pub(crate) fn delimiter(rest: &str) -> String {
     let mut delimiter = String::new();
     let mut quote = None;
     for character in rest.trim_start_matches(BLANKS).chars() {

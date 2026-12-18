@@ -111,7 +111,9 @@ pub fn run(
         store,
         parts,
         claim,
-        relaunch.as_ref().map(Relaunch::restarts),
+        relaunch
+            .as_ref()
+            .map(|binary| binary.restarts(None, |_| Ok(()))),
     ) {
         Ok(node) => node,
         Err(error) => return Ok(failed(&error).into()),

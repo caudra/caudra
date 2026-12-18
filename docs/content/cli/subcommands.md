@@ -303,7 +303,8 @@ caudra serve nodes revoke <id>
 
 | Command | Action |
 |---------|--------|
-| `restart` | [Restart](/docs/serve/#restarting) the running server from its possibly updated binary. Print the new process ID and version |
+| `restart [--migrate]` | [Restart](/docs/serve/#restarting) the server and print its new process ID and version. If a [database migration](/docs/serve/#database-migration-on-restart) needs to stop idle hosts, confirm in the terminal or pass `--migrate` to consent in advance |
+| `sessions` | [List, start, stop, or restart local session hosts](#caudra-serve-sessions) |
 | `pair` | Print a device sign-in link. In a terminal, wait for sign-in. `--interface <NAME\|IP>` selects one interface without asking, such as `tailscale0` or `100.64.0.2`. Incompatible with `--node` |
 | `pair --node` | Print a command that pairs another Caudra process with the server |
 | `nodes list` | List the paired processes with the scopes the server grants each |
@@ -311,7 +312,7 @@ caudra serve nodes revoke <id>
 | `nodes remove <ID>` | Disconnect and forget the process until it pairs again |
 | `nodes revoke <ID>` | Disconnect and permanently refuse the process, even with a new invitation |
 | `install` | Replace the running server with a [login service](/docs/serve/#start-at-login), after asking. `--yes` skips the question. `--bind <IP>` and `--port <PORT>` after `install` set the service address |
-| `uninstall` | Stop and remove the login service. On Linux and macOS, ask whether to keep the server's [terminals](/docs/serve/terminals/) running |
+| `uninstall` | Stop and remove the login service. On Linux and macOS, ask separately whether to keep [terminals](/docs/serve/terminals/) and [session hosts](/docs/serve/#stopping) running |
 
 - In a terminal on Linux and macOS, the [keys](/docs/serve/#start-the-server) `o`, `p`, `r`, and `q` open a fresh link, sign in another device, restart, and stop.
 - While a server runs, another `caudra serve` prints a fresh sign-in link for that server and its process ID, opens the link on a desktop, and exits with code 0, or 2 when the two versions differ.
@@ -327,6 +328,19 @@ The login service runs with `--no-startup-link`. Run `caudra serve` for a sign-i
 
 - The installer copies `PATH` and, when set, `CAUDRA_NAMESPACE`, `XDG_STATE_HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, and `XDG_CACHE_HOME` into the service.
 - The service does not read shell startup files. Keep API keys in [Caudra secrets](/docs/secrets/) or use `caudra auth login`.
+
+### `caudra serve sessions`
+
+`caudra serve sessions` manages [session hosts](/docs/serve/#session-hosts) in this state directory on Linux and macOS. You can list and stop hosts without a running server. Start and restart require Serve.
+
+| Command | Action |
+|---|---|
+| `list` | Show local session hosts and their builds |
+| `start <ID>` | Start a host for a saved local session that no process owns |
+| `stop <ID>` | Save an idle session and stop its host until you start it again |
+| `restart <ID>` | Reload an idle session in a new host with the current binary |
+| `stop --idle` | Stop all idle hosts and report busy ones |
+| `restart --idle` | Restart all idle hosts and report busy ones |
 
 ## `caudra open`
 

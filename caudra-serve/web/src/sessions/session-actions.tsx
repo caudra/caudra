@@ -29,6 +29,7 @@ import { MESSAGING_PATH } from "#web/messaging/search"
 import type { ListedSession } from "@/sessions/api"
 import { useRevealInChat } from "#web/sessions/reveal"
 import { deleteItemLabel, DeleteSessionsDialog, HELD_IN_TERMINAL, useAnyHeldInTerminal } from "#web/sessions/delete-sessions"
+import { HostMenuItems } from "#web/sessions/host-menu-items"
 import { SelectionContext } from "#web/sessions/selection"
 import {
   actionFailed,
@@ -229,6 +230,7 @@ export default function SessionMenu({
               Fork
             </DropdownMenu.Item>
           )}
+          <HostMenuItems session={session} itemClass={MENU_ITEM} />
           <DropdownMenu.Separator className="my-1 h-px bg-border" />
           <DropdownMenu.Item
             className={MENU_ITEM}

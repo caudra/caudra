@@ -3,13 +3,15 @@ import { act, fireEvent, render, screen } from "@testing-library/react-native"
 
 import { BTW_FEATURE } from "@/acp/btw"
 import { FORK_FEATURE } from "@/acp/composer"
-import { BTW_CATCHUP_FEATURE, BTW_SUMMARIZE_FEATURE, REVERT_AT_FEATURE, REVERT_FEATURE } from "@/acp/controls"
+import { BTW_CATCHUP_FEATURE, BTW_SUGGEST_FEATURE, BTW_SUMMARIZE_FEATURE, BTW_TASKS_FEATURE, REVERT_AT_FEATURE, REVERT_FEATURE } from "@/acp/controls"
 import { SUMMARIZE_COMMAND } from "@/btw/commands"
 import { CATCHUP_QUESTION } from "@/btw/reducer"
-import { ASK, NEW_THREAD } from "@/btw/words"
+import { ASK, NEW_THREAD, NO_SUGGESTION, NOTHING_TO_SUMMARIZE, RESULT_ACTIONS, SUMMARY_ACTIONS } from "@/btw/words"
 import { CITE_LABEL, CITE_REPLY } from "@/chat/cite-words"
 import { emptySession } from "@/chat/reducer"
+import type { Ask } from "@/chat/types"
 import { StoreContext, type AppState } from "@/store"
+import { ABOUT_PLAN } from "@/store/btw"
 import { BtwSheet } from "~/chat/btw-sheet"
 import { Composer } from "~/composer/composer"
 import { nativeNotifier } from "~/servers/notifier"
@@ -24,6 +26,14 @@ const FEATURES = [BTW_FEATURE, BTW_CATCHUP_FEATURE]
 const SUMMARIZE = `/${SUMMARIZE_COMMAND.name}`
 const notice = { sessionId: SESSION, asideId: ASIDE }
 const SESSION_ACTIONS = /^row-(edit|retry|forkBefore|fork|revert|undo)$/
+const TASK = "task-1"
+const LABELS = ["eu", "us"]
+const WAITING: Ask = {
+  kind: "question", requestId: 7, nativeId: "region", message: "", source: null, subagentId: TASK,
+  questions: [{ question: "Which region?", header: "Region", multiple: false, optional: false, default: [], options: LABELS.map(label => ({ label, description: "" })) }],
+}
+const ABOUT = { requestId: WAITING.requestId, context: "Which region?", taskId: TASK, questions: [{ labels: LABELS, multiple: false, typed: false }] }
+const SUGGESTION = { answers: [{ question: 1, pick: ["eu"] }] }
 
 jest.mock("react-native-safe-area-context", () => require("react-native-safe-area-context/jest/mock").default)
 jest.mock("@legendapp/list/react-native", () => ({ LegendList: require("react-native").FlatList }))
@@ -113,12 +123,114 @@ test("choosing /catchup asks for a summary without sending a main prompt", async
   expect(submitDraft).not.toHaveBeenCalled()
 })
 
-test("the sheet has nowhere to use a summary, so /summarize asks as typed", async () => {
+test("the side palette completes /summarize and keeps it when there is nothing to summarize", async () => {
   const { store, btwAsk } = await chat([...FEATURES, BTW_SUMMARIZE_FEATURE])
+  const error = jest.spyOn(nativeNotifier, "error").mockImplementation(() => {})
   await act(() => store.getState().setBtwOpen(SESSION))
+  await fireEvent.changeText(screen.getByTestId("btw-input"), "/su")
+  await fireEvent.press(screen.getByRole("button", { name: SUMMARIZE }))
+  await fireEvent.press(screen.getByRole("button", { name: ASK }))
+  expect(screen.getByTestId("btw-input")).toHaveDisplayValue(`${SUMMARIZE} `)
+  expect(error).toHaveBeenCalledWith(NOTHING_TO_SUMMARIZE)
+  expect(btwAsk).not.toHaveBeenCalled()
+  error.mockRestore()
+})
+
+test("closing while answering keeps the follow-up draft and the current task's history", async () => {
+  const { store, btwAsk } = await chat([...FEATURES, BTW_TASKS_FEATURE])
+  const followUp = "Why?"
+  await act(async () => {
+    store.getState().setBtwOpen(SESSION)
+    await store.getState().askBtw(SESSION, QUESTION, TASK)
+  })
+  await fireEvent.changeText(screen.getByTestId("btw-input"), followUp)
+  expect(screen.getByTestId("btw-busy")).toBeOnTheScreen()
+  expect(screen.queryByRole("button", { name: NEW_THREAD })).toBeNull()
+  await fireEvent.press(screen.getByRole("button", { name: "Close" }))
+  await act(() => {
+    store.getState().receiveBtw(SESSION, { type: "ended", ended: { ...notice, taskId: TASK, outcome: "answered", answer: ANSWER } })
+    store.getState().setBtwOpen(SESSION)
+  })
+  expect(screen.getByTestId("btw-input")).toHaveDisplayValue(followUp)
+  expect(screen.getByTestId("agent-message")).toHaveTextContent(ANSWER)
+  btwAsk.mockResolvedValueOnce({ asideId: "follow-up" })
+  await fireEvent.press(screen.getByRole("button", { name: ASK }))
+  expect(btwAsk).toHaveBeenLastCalledWith(SESSION, followUp, false, TASK, undefined, undefined)
+  expect(screen.getAllByTestId("btw-exchange")).toHaveLength(2)
+})
+
+test.each(["chat", "plan"] as const)("using a %s summary appends to the main draft without sending either draft", async origin => {
+  const { store, btwAsk, submitDraft } = await chat([...FEATURES, BTW_SUMMARIZE_FEATURE])
+  const main = "Keep this draft"
+  await fireEvent.changeText(screen.getByTestId("prompt"), main)
+  await act(() => {
+    if (origin === "plan") store.setState({
+      sessions: { [SESSION]: { ...store.getState().sessions[SESSION], turn: null } },
+      statuses: { [SESSION]: { session: SESSION, state: { blocked: "plan" }, holder: "server", subagents: [], more: 0 } },
+    })
+    store.getState().setBtwOpen(SESSION, origin === "plan" ? ABOUT_PLAN : undefined)
+    store.getState().receiveBtw(SESSION, { type: "ended", ended: { ...notice, asideId: "earlier", outcome: "answered", answer: ANSWER } })
+  })
+  await fireEvent.changeText(screen.getByTestId("btw-input"), QUESTION)
+  await fireEvent.press(screen.getByRole("button", { name: SUMMARY_ACTIONS[origin] }))
+  expect(btwAsk).toHaveBeenCalledWith(SESSION, "", false, undefined, undefined, { summarize: { target: origin } })
+  await act(() => store.getState().receiveBtw(SESSION, { type: "ended", ended: { ...notice, outcome: "answered", answer: ANSWER } }))
+  await fireEvent.press(screen.getByRole("button", { name: RESULT_ACTIONS[origin] }))
+  expect(screen.queryByTestId("btw-sheet")).toBeNull()
+  expect(screen.getByTestId("prompt")).toHaveDisplayValue(`${main}\n\n${ANSWER}`)
+  expect(submitDraft).not.toHaveBeenCalled()
+  await act(() => store.getState().setBtwOpen(SESSION, origin === "plan" ? ABOUT_PLAN : undefined))
+  expect(screen.getByTestId("btw-input")).toHaveDisplayValue(QUESTION)
+  expect(screen.queryByTestId("btw-use")).toBeNull()
+})
+
+async function form() {
+  const { store, btwAsk } = await chat([...FEATURES, BTW_TASKS_FEATURE, BTW_SUGGEST_FEATURE, BTW_SUMMARIZE_FEATURE])
+  await act(() => {
+    store.setState({ sessions: { [SESSION]: { ...store.getState().sessions[SESSION], asks: [WAITING] } } })
+    store.getState().setBtwOpen(SESSION, ABOUT)
+  })
+  return { store, btwAsk }
+}
+
+test("clarifications use the form's task and literal text, and applying suggestions leaves the form open", async () => {
+  const { store, btwAsk } = await form()
+  await fireEvent.changeText(screen.getByTestId("btw-input"), "/catchup")
+  expect(screen.queryByRole("button", { name: "/catchup" })).toBeNull()
+  await fireEvent.press(screen.getByRole("button", { name: ASK }))
+  expect(btwAsk).toHaveBeenCalledWith(SESSION, "/catchup", false, TASK, ABOUT.context, undefined)
+  await act(() => store.getState().receiveBtw(SESSION, { type: "ended", ended: { ...notice, outcome: "answered", answer: ANSWER } }))
+  btwAsk.mockResolvedValueOnce({ asideId: "suggestion" })
+  await fireEvent.press(screen.getByRole("button", { name: SUMMARY_ACTIONS.question }))
+  expect(btwAsk).toHaveBeenLastCalledWith(SESSION, "", false, TASK, ABOUT.context, { suggest: ABOUT.questions })
+  await act(() => store.getState().receiveBtw(SESSION, { type: "ended", ended: { ...notice, asideId: "suggestion", outcome: "answered", suggestion: SUGGESTION } }))
+  await fireEvent.press(screen.getByRole("button", { name: RESULT_ACTIONS.question }))
+  expect(store.getState().askDrafts[SESSION]?.[String(WAITING.requestId)]?.answers).toEqual([{ picked: ["eu"], typed: "" }])
+  expect(store.getState().sessions[SESSION].asks).toEqual([WAITING])
+  expect(screen.queryByTestId("btw-sheet")).toBeNull()
+})
+
+test("a mismatched suggestion explains why it cannot fill the waiting form", async () => {
+  const { store } = await form()
   await fireEvent.changeText(screen.getByTestId("btw-input"), SUMMARIZE)
   await fireEvent.press(screen.getByRole("button", { name: ASK }))
-  expect(btwAsk).toHaveBeenCalledWith(SESSION, SUMMARIZE, false, undefined, undefined, undefined)
+  await act(() => store.getState().receiveBtw(SESSION, { type: "ended", ended: { ...notice, outcome: "answered", answer: ANSWER } }))
+  expect(screen.getByTestId("btw-unmatched")).toHaveTextContent(NO_SUGGESTION)
+  expect(screen.queryByTestId("btw-use")).toBeNull()
+})
+
+test("switching to a new form never carries over the previous request's suggestion or draft", async () => {
+  const { store } = await form()
+  await fireEvent.changeText(screen.getByTestId("btw-input"), QUESTION)
+  await fireEvent.press(screen.getByTestId("btw-summarize"))
+  await act(() => {
+    const next = { ...WAITING, requestId: 8 }
+    store.setState({ sessions: { [SESSION]: { ...store.getState().sessions[SESSION], asks: [next] } } })
+    store.getState().setBtwOpen(SESSION, { ...ABOUT, requestId: next.requestId })
+    store.getState().receiveBtw(SESSION, { type: "ended", ended: { ...notice, outcome: "answered", suggestion: SUGGESTION } })
+  })
+  expect(screen.getByTestId("btw-input")).toHaveDisplayValue("")
+  expect(screen.queryByTestId("btw-use")).toBeNull()
 })
 
 test("New thread starts the next catch-up fresh, and Forget clears and closes the thread", async () => {

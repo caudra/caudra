@@ -3,6 +3,8 @@ import { act, fireEvent, render, screen } from "@testing-library/react-native"
 import { Alert, type AlertButton } from "react-native"
 
 import { IMPLEMENT_PLAN_FEATURE, PLAN_READY_TEXTS } from "@/acp/controls"
+import { BTW_FEATURE } from "@/acp/btw"
+import { btwOrigin } from "@/store/btw"
 import { CANCEL_LABEL } from "@/controls/model"
 import type { PaneState } from "@/events/stream"
 import { StoreContext, type AppState, type AppStore } from "@/store"
@@ -43,8 +45,20 @@ function answerAlert(text: string) {
   return jest.spyOn(Alert, "alert").mockImplementation((_title, _message, buttons?: AlertButton[]) => buttons?.find((button) => button.text === text)?.onPress?.())
 }
 
+test("asking about the plan keeps it open without starting implementation", async () => {
+  const { store, implement } = await shown([IMPLEMENT_PLAN_FEATURE, BTW_FEATURE])
+  await fireEvent.press(screen.getByText(PLAN_READY_TEXTS.title))
+  expect(screen.queryByTestId("plan-implement")).toBeNull()
+  await fireEvent.press(screen.getByTestId("plan-ask"))
+  expect(store.getState().btwOpen).toBe(SESSION)
+  expect(btwOrigin(store.getState(), SESSION)).toBe("plan")
+  expect(implement).not.toHaveBeenCalled()
+  expect(screen.getByTestId("plan-ready")).toBeOnTheScreen()
+})
+
 test("a finished plan offers the three choices, each with its hint", async () => {
   await shown([IMPLEMENT_PLAN_FEATURE])
+  expect(screen.queryByTestId("plan-ask")).toBeNull()
 
   const card = screen.getByTestId("plan-ready")
   expect(card).toHaveTextContent(PLAN_READY_TEXTS.title, { exact: false })

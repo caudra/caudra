@@ -1629,6 +1629,74 @@ mod tests {
         sid
     }
 
+    #[test_case(true; "publish before success")]
+    #[test_case(false; "publication failed")]
+    fn a_session_holder_keeps_its_one_lease_until_stopped(published: bool) {
+        isolated(|| {
+            let models = Models::default();
+            let (send, received) = flume::unbounded();
+            let host = Host {
+                host: crate::session_holder(
+                    params(SELECTED_SPEC, &models),
+                    StateDir::resolve().unwrap(),
+                    None,
+                    Arc::new(move |open| {
+                        send.send(open).unwrap();
+                        if published {
+                            Ok(())
+                        } else {
+                            Err(START_FAILED.into())
+                        }
+                    }),
+                ),
+                models,
+                projects: Arc::new(TempDir::new().unwrap()),
+            };
+            let mut client = host.connect();
+            let (cwd, _script) = client.project(PROJECT);
+            let new = json!({"cwd": cwd, "mcpServers": []});
+            let id = client.request(methods::SESSION_NEW, new.clone());
+            let response = client.response(id);
+            let open = received.try_recv().unwrap();
+            let sid = json!(open.id.to_string());
+            if !published {
+                assert!(response["error"].is_object());
+                host.shutdown();
+                assert!(lease_is_free(&sid));
+                return;
+            }
+            assert_eq!(response["result"]["sessionId"], sid);
+            let id = client.request(methods::SESSION_NEW, new);
+            assert!(client.response(id)["error"].is_object());
+            let id = client.request(methods::SESSION_CLOSE, json!({"sessionId": sid}));
+            assert!(client.response(id)["result"].is_object());
+            let status = smol::block_on(host.host.holder_status(true, true)).unwrap();
+            assert_eq!(status.viewers, 0);
+            assert!(!status.stopped);
+            let resumed = client.reopen(methods::SESSION_RESUME, &sid, &cwd);
+            assert!(resumed.last().unwrap()["result"].is_object());
+            assert!(received.is_empty());
+            let _ = client.hang_up();
+            assert!(!lease_is_free(&sid));
+            assert!(
+                smol::block_on(host.host.holder_status(true, false))
+                    .unwrap()
+                    .stopped
+            );
+            assert!(smol::block_on(host.host.holder_status(false, false)).is_none());
+            let reopened = host.host.open_native(
+                Open::Load {
+                    session: open.id,
+                    cwd,
+                },
+                TabParams::default(),
+            );
+            assert!(smol::block_on(reopened).is_err());
+            host.shutdown();
+            assert!(lease_is_free(&sid));
+        });
+    }
+
     #[test]
     fn initialize_advertises_what_clients_build_on() {
         isolated(|| {

@@ -1,7 +1,9 @@
 use std::collections::HashSet;
 use std::convert::Infallible;
 use std::fs::{self, File, OpenOptions};
-use std::io::{ErrorKind, Read};
+use std::io::{self, ErrorKind, Read};
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::MetadataExt;
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -10,6 +12,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "linux")]
+use rustix::fs::{AtFlags, CWD, FileType, StatxFlags, makedev, statx};
 use serde::{Deserialize, Serialize};
 
 use crate::id::SessionId;
@@ -35,6 +39,47 @@ const LEASE_OWNER_VERSION: u32 = 1;
 const MAX_OWNER_BYTES: u64 = 256;
 const UNKNOWN_OWNER_VERSION: &str = "unsupported session lease owner version";
 const READER_LOCK_WITHIN: Duration = Duration::from_secs(2);
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const NOT_A_LOCK_FILE: &str = "the database migration lock is not a regular file";
+#[cfg(target_os = "linux")]
+const PROC_LOCKS: &str = "/proc/locks";
+#[cfg(target_os = "linux")]
+const PROC_MOUNTINFO: &str = "/proc/self/mountinfo";
+#[cfg(target_os = "linux")]
+const PROC_ROOT: &str = "/proc";
+#[cfg(target_os = "linux")]
+const PROC_FD_DIR: &str = "fd";
+#[cfg(target_os = "linux")]
+const BLOCKED_LOCK_MARKER: &str = "->";
+#[cfg(target_os = "linux")]
+const INODELESS_LOCK_TARGET: &str = "<none>:0";
+#[cfg(target_os = "linux")]
+const NAMED_LOCK_KINDS: [&str; 2] = ["FLOCK", "POSIX"];
+#[cfg(target_os = "linux")]
+const UNREADABLE_LOCK_ROW: &str = "unrecognized row in /proc/locks";
+#[cfg(target_os = "linux")]
+const UNNAMED_LOCK_KIND: &str =
+    "the database migration lock is held by a lock that names no process";
+#[cfg(target_os = "linux")]
+const UNNAMED_LOCK_PID: &str =
+    "the database migration lock is held by a process outside this PID namespace";
+#[cfg(target_os = "linux")]
+const AMBIGUOUS_LOCK_DEVICE: &str =
+    "a lock on another device shares the database migration lock's inode";
+#[cfg(target_os = "linux")]
+const UNCONFIRMED_LOCK_HOLDER: &str =
+    "the process named as holding the database migration lock does not have it open";
+#[cfg(target_os = "macos")]
+const LSOF: &str = "/usr/sbin/lsof";
+#[cfg(target_os = "macos")]
+const LSOF_PID_LISTING: [&str; 6] = ["-w", "-n", "-P", "-F", "p", "--"];
+#[cfg(target_os = "macos")]
+const LSOF_PID_FIELD: char = 'p';
+#[cfg(target_os = "macos")]
+const LSOF_FAILED: &str = "lsof could not list the database migration lock's holders";
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+const UNSUPPORTED_LOCK_HOLDERS: &str =
+    "naming the database migration lock's holders is not supported on this platform";
 
 type LeaseKey = (PathBuf, SessionId);
 type TryLock = fn(&Path, u32) -> Result<Option<File>, StorageError>;
@@ -357,6 +402,173 @@ fn lock_held(path: &Path) -> Result<bool, StorageError> {
         Err(StorageError::Io(error)) if error.kind() == ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error),
     }
+}
+
+pub fn migration_lock_pids(state_dir: &StateDir) -> io::Result<Vec<u32>> {
+    let mut pids = lock_holder_pids(&state_dir.persistent_path().join(SESSIONS_DB_LOCK_FILE))?;
+    pids.sort_unstable();
+    pids.dedup();
+    Ok(pids)
+}
+
+#[cfg(target_os = "linux")]
+fn lock_holder_pids(path: &Path) -> io::Result<Vec<u32>> {
+    let stat = match statx(
+        CWD,
+        path,
+        AtFlags::SYMLINK_NOFOLLOW,
+        StatxFlags::TYPE | StatxFlags::INO | StatxFlags::MNT_ID,
+    ) {
+        Ok(stat) => stat,
+        Err(rustix::io::Errno::NOENT) => return Ok(Vec::new()),
+        Err(errno) => return Err(errno.into()),
+    };
+    if FileType::from_raw_mode(stat.stx_mode.into()) != FileType::RegularFile {
+        return Err(io::Error::new(ErrorKind::InvalidData, NOT_A_LOCK_FILE));
+    }
+    let mut devices = vec![(stat.stx_dev_major, stat.stx_dev_minor)];
+    if StatxFlags::from_bits_retain(stat.stx_mask).contains(StatxFlags::MNT_ID) {
+        devices.extend(mount_device(stat.stx_mnt_id)?);
+    }
+    let pids = locked_pids(&fs::read_to_string(PROC_LOCKS)?, &devices, stat.stx_ino)?;
+    let device = makedev(stat.stx_dev_major, stat.stx_dev_minor);
+    for &pid in &pids {
+        if !has_open(pid, device, stat.stx_ino)? {
+            return Err(io::Error::other(format!(
+                "{UNCONFIRMED_LOCK_HOLDER}: {pid}"
+            )));
+        }
+    }
+    Ok(pids)
+}
+
+#[cfg(target_os = "linux")]
+fn mount_device(mount_id: u64) -> io::Result<Option<(u32, u32)>> {
+    Ok(fs::read_to_string(PROC_MOUNTINFO)?
+        .lines()
+        .find_map(|line| {
+            let mut fields = line.split_whitespace();
+            if fields.next()?.parse::<u64>().ok()? != mount_id {
+                return None;
+            }
+            let (major, minor) = fields.nth(1)?.split_once(':')?;
+            Some((major.parse().ok()?, minor.parse().ok()?))
+        }))
+}
+
+#[cfg(target_os = "linux")]
+fn locked_pids(locks: &str, devices: &[(u32, u32)], inode: u64) -> io::Result<Vec<u32>> {
+    let mut pids = Vec::new();
+    for line in locks.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.is_empty()
+            || fields.contains(&BLOCKED_LOCK_MARKER)
+            || fields.contains(&INODELESS_LOCK_TARGET)
+        {
+            continue;
+        }
+        let unreadable = || {
+            io::Error::new(
+                ErrorKind::InvalidData,
+                format!("{UNREADABLE_LOCK_ROW}: {line}"),
+            )
+        };
+        let (at, (device, locked_inode)) = fields
+            .iter()
+            .enumerate()
+            .find_map(|(at, field)| Some((at, lock_target(field)?)))
+            .ok_or_else(unreadable)?;
+        if locked_inode != inode {
+            continue;
+        }
+        if !devices.contains(&device) {
+            return Err(io::Error::other(format!("{AMBIGUOUS_LOCK_DEVICE}: {line}")));
+        }
+        if !fields
+            .get(1)
+            .is_some_and(|kind| NAMED_LOCK_KINDS.contains(kind))
+        {
+            return Err(io::Error::other(format!("{UNNAMED_LOCK_KIND}: {line}")));
+        }
+        let pid: i64 = at
+            .checked_sub(1)
+            .and_then(|at| fields[at].parse().ok())
+            .ok_or_else(unreadable)?;
+        match u32::try_from(pid) {
+            Ok(pid) if pid != 0 => pids.push(pid),
+            _ => return Err(io::Error::other(format!("{UNNAMED_LOCK_PID}: {line}"))),
+        }
+    }
+    Ok(pids)
+}
+
+#[cfg(target_os = "linux")]
+fn lock_target(field: &str) -> Option<((u32, u32), u64)> {
+    let mut parts = field.split(':');
+    let major = u32::from_str_radix(parts.next()?, 16).ok()?;
+    let minor = u32::from_str_radix(parts.next()?, 16).ok()?;
+    let inode = parts.next()?.parse().ok()?;
+    parts.next().is_none().then_some(((major, minor), inode))
+}
+
+#[cfg(target_os = "linux")]
+fn has_open(pid: u32, device: u64, inode: u64) -> io::Result<bool> {
+    let descriptors = Path::new(PROC_ROOT).join(pid.to_string()).join(PROC_FD_DIR);
+    let entries = fs::read_dir(descriptors).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("{UNCONFIRMED_LOCK_HOLDER}: {pid}: {error}"),
+        )
+    })?;
+    for entry in entries {
+        if let Ok(target) = fs::metadata(entry?.path())
+            && target.dev() == device
+            && target.ino() == inode
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(target_os = "macos")]
+fn lock_holder_pids(path: &Path) -> io::Result<Vec<u32>> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => {}
+        Ok(_) => return Err(io::Error::new(ErrorKind::InvalidData, NOT_A_LOCK_FILE)),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    }
+    let output = process::Command::new(LSOF)
+        .args(LSOF_PID_LISTING)
+        .arg(path)
+        .stdin(process::Stdio::null())
+        .output()?;
+    let none_open = output.status.code() == Some(1) && output.stdout.is_empty();
+    if !output.stderr.is_empty() || !(output.status.success() || none_open) {
+        return Err(io::Error::other(format!(
+            "{LSOF_FAILED}: {}, {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| line.strip_prefix(LSOF_PID_FIELD))
+        .map(|pid| {
+            pid.parse().map_err(|_| {
+                io::Error::new(ErrorKind::InvalidData, format!("{LSOF_FAILED}: {pid}"))
+            })
+        })
+        .collect()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn lock_holder_pids(_path: &Path) -> io::Result<Vec<u32>> {
+    Err(io::Error::new(
+        ErrorKind::Unsupported,
+        UNSUPPORTED_LOCK_HOLDERS,
+    ))
 }
 
 /// The sessions open right now on the persistent database, to name what
@@ -689,7 +901,7 @@ fn cleanup_inactive_leases(
 #[cfg(test)]
 mod tests {
     use std::io::{BufRead, BufReader, Write};
-    use std::process::{Command, Stdio};
+    use std::process::{Child, Command, Stdio};
     use std::sync::Arc;
     use std::sync::atomic::AtomicUsize;
     use std::time::Instant;
@@ -707,6 +919,10 @@ mod tests {
     const PROBE_WITHIN: Duration = Duration::from_millis(100);
     const PROBE_SLACK: Duration = Duration::from_millis(500);
     const WAITS_FOR_PROBE: &str = "an acquire racing a probe must wait for it, not fail as in use";
+    #[cfg(target_os = "linux")]
+    const LOCKED_DEVICE: (u32, u32) = (0xfd, 0x01);
+    #[cfg(target_os = "linux")]
+    const LOCKED_INODE: u64 = 13_379_349;
 
     #[test]
     fn single_and_listed_holders_read_the_atomic_owner_record() {
@@ -1049,10 +1265,7 @@ mod tests {
         std::io::stdin().read_line(&mut input).unwrap();
     }
 
-    #[test]
-    fn killed_process_releases_lease() {
-        let (_temp, state_dir) = state_dir();
-        let id = SessionId::generate();
+    fn spawn_lease_holder(state_dir: &StateDir, id: SessionId) -> Child {
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -1084,6 +1297,14 @@ mod tests {
             let _ = child.wait();
             panic!("lease holder did not become ready");
         }
+        child
+    }
+
+    #[test]
+    fn killed_process_releases_lease() {
+        let (_temp, state_dir) = state_dir();
+        let id = SessionId::generate();
+        let mut child = spawn_lease_holder(&state_dir, id);
 
         assert!(matches!(
             SessionLease::acquire(&state_dir, id),
@@ -1213,6 +1434,98 @@ mod tests {
         });
 
         assert!(waited.is_ok(), "{waited:?}");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn migration_lock_pids_is_empty_while_nothing_holds_the_lock() {
+        let (_temp, state_dir) = state_dir();
+        let before = migration_lock_pids(&state_dir).unwrap();
+        drop(SessionLease::acquire(&state_dir, SessionId::generate()).unwrap());
+
+        assert_eq!(
+            (before, migration_lock_pids(&state_dir).unwrap()),
+            (vec![], vec![])
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn migration_lock_pids_names_shared_and_exclusive_holders_in_every_process() {
+        let (_temp, state_dir) = state_dir();
+        let mut child = spawn_lease_holder(&state_dir, SessionId::generate());
+        let lease = SessionLease::acquire(&state_dir, SessionId::generate()).unwrap();
+        let shared = migration_lock_pids(&state_dir);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        drop(lease);
+        let instance = try_instance_lock(&state_dir).unwrap().unwrap();
+        let exclusive = migration_lock_pids(&state_dir);
+        drop(instance);
+        let mut both = vec![process::id(), child.id()];
+        both.sort_unstable();
+
+        assert_eq!(shared.unwrap(), both);
+        assert_eq!(exclusive.unwrap(), [process::id()]);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn an_ephemeral_run_reads_the_persistent_migration_lock() {
+        let (_persistent_temp, persistent) = state_dir();
+        let volatile = TempDir::new().unwrap();
+        let ephemeral = StateDir::split(
+            volatile.path().to_path_buf(),
+            persistent.path().to_path_buf(),
+        );
+        let _volatile_lease = SessionLease::acquire(&ephemeral, SessionId::generate()).unwrap();
+        let volatile_only = migration_lock_pids(&ephemeral).unwrap();
+        let _persistent_lease = SessionLease::acquire(&persistent, SessionId::generate()).unwrap();
+
+        assert!(volatile_only.is_empty());
+        assert_eq!(migration_lock_pids(&ephemeral).unwrap(), [process::id()]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test_case("1: FLOCK  ADVISORY  READ 42 fd:01:13379349 0 EOF\n2: POSIX  ADVISORY  WRITE 43 fd:01:13379349 0 EOF", Ok(&[42, 43]) ; "flock_and_posix_holders")]
+    #[test_case("1: FLOCK  ADVISORY  WRITE 42 fd:01:13379349 0 EOF\n1: -> FLOCK  ADVISORY  WRITE 44 fd:01:13379349 0 EOF", Ok(&[42]) ; "waiter_skipped")]
+    #[test_case("1: FLOCK  ADVISORY  WRITE 42 fd:01:7 0 EOF", Ok(&[]) ; "other_inode")]
+    #[test_case("1: POSIX  ADVISORY  WRITE 42 <none>:0 0 EOF", Ok(&[]) ; "inodeless")]
+    #[test_case("1: OFDLCK ADVISORY  WRITE -1 fd:01:13379349 0 EOF", Err(UNNAMED_LOCK_KIND) ; "open_file_description_lock")]
+    #[test_case("1: FLOCK  ADVISORY  READ 0 fd:01:13379349 0 EOF", Err(UNNAMED_LOCK_PID) ; "other_pid_namespace")]
+    #[test_case("1: FLOCK  ADVISORY  READ 42 08:01:13379349 0 EOF", Err(AMBIGUOUS_LOCK_DEVICE) ; "same_inode_other_device")]
+    #[test_case("1: FLOCK", Err(UNREADABLE_LOCK_ROW) ; "unreadable_row")]
+    fn proc_locks_rows_name_only_the_holders_of_the_lock(
+        locks: &str,
+        expected: Result<&[u32], &str>,
+    ) {
+        let named = locked_pids(locks, &[LOCKED_DEVICE], LOCKED_INODE);
+
+        match expected {
+            Ok(pids) => assert_eq!(named.unwrap(), pids),
+            Err(reason) => {
+                let error = named.unwrap_err().to_string();
+                assert!(error.starts_with(reason), "{error}");
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_named_holder_counts_only_while_it_has_the_lock_open() {
+        let temp = TempDir::new().unwrap();
+        let file = File::create(temp.path().join(SESSIONS_DB_LOCK_FILE)).unwrap();
+        let metadata = file.metadata().unwrap();
+        let while_open = has_open(process::id(), metadata.dev(), metadata.ino()).unwrap();
+        drop(file);
+
+        assert_eq!(
+            (
+                while_open,
+                has_open(process::id(), metadata.dev(), metadata.ino()).unwrap()
+            ),
+            (true, false)
+        );
     }
 
     #[test]

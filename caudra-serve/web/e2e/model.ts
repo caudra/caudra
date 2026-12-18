@@ -177,6 +177,7 @@ export const CITE_FOLLOWUP_REPLY = "The quoted context reached the model."
 export const MEDIA_PROMPT = "Exercise the browser media viewers."
 export const MEDIA_REPLY = "The media preview is ready."
 export const MEDIA_FIXTURE = "media-fixture.png"
+export const TUI_IMAGE_PROMPT = "View the fixture and wait for the linked browser."
 export const MEDIA_CHILD_PROMPT = "Start a background child that looks at the chart."
 export const MEDIA_CHILD_STARTED = "The chart child is looking in the background."
 export const MEDIA_CHILD_TASK = "Look at the chart for the browser lightbox check."
@@ -189,6 +190,17 @@ const viewFixture = { tool: { name: "view_image", arguments: { path: MEDIA_FIXTU
 export const PREVIEWS_PROMPT = "Write the shared preview fixtures."
 export const PREVIEWS_REPLY = "The shared preview files are ready."
 export const ARTIFACTS_PROMPT = "Draft the release dashboard, then revise it."
+export const VISUALS_PROMPT = "Why did p95 change between builds?"
+export const VISUALS_REPLY = "The second build finished sooner."
+export const SCROLL_VISUALS = "Compare the measurements across runs."
+const scrollVisuals = `for (let run = 1; run <= 12; run++) {
+  await render.table({title:'Measurements '+run,rows:[{run,ms:100},{run,ms:20}],search:true})
+}`
+export const VISUAL_SVG = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 160"><title>Build stages</title><style>rect{fill:#174ea6}@media(prefers-color-scheme:dark){rect{fill:#8ab4f8}}</style><rect x="10" y="10" width="420" height="50"/><rect x="10" y="90" width="220" height="50"/></svg>'
+const visuals = `const rows = [{build:'first',ms:100},{build:'second',ms:20}]
+await render.chart({title:'Timing',type:'bar',rows,x:'build',y:'ms'})
+await render.table({title:'Measurements',rows,pageSize:1})
+await render.svg(${JSON.stringify(VISUAL_SVG)}, {title:'Stages'})`
 export const ARTIFACTS_REPLY = "The release dashboard has two versions."
 export const ARTIFACTS_TITLE = "Release dashboard"
 export const artifactPage = (version: number) => `<!doctype html><html><body><h1 id="version">Dashboard version ${version}</h1></body></html>`
@@ -610,6 +622,16 @@ export const SCENARIOS: Scenario[] = [{
     { tool: { name: "code", arguments: { code: `return await render.html(${JSON.stringify(PREVIEW_HTML)}, { title: "Themed build report" })` } } },
     { text: PREVIEWS_REPLY },
   ] },
+  { prompt: SCROLL_VISUALS, turns: [
+    { tool: { name: "code", arguments: { code: 'return await help("render")' } } },
+    { tool: { name: "code", arguments: { code: scrollVisuals } } },
+    { text: VISUALS_REPLY },
+  ] },
+  { prompt: VISUALS_PROMPT, turns: [
+    { tool: { name: "code", arguments: { code: 'return await help("render")' } } },
+    { tool: { name: "code", arguments: { code: visuals } } },
+    { text: VISUALS_REPLY },
+  ] },
   { prompt: ARTIFACTS_PROMPT, turns: [
     { tool: { name: "code", arguments: { code: 'return await help("render")' } } },
     ...[1, 2].map((version) => ({ tool: { name: "code", arguments: artifactCall(version) } })),
@@ -673,6 +695,7 @@ export const SCENARIOS: Scenario[] = [{
     { tool: draftedDrawingCall(`return ${COLOUR_BOX}`) },
     { text: DRAWING_STOP_REPLY },
   ] },
+  { prompt: TUI_IMAGE_PROMPT, turns: [viewFixture, { text: HOLD_STATUS, hold: true }] },
   { prompt: MEDIA_PROMPT, turns: [
     viewFixture,
     { tool: { name: "code", arguments: { code: 'return await help("render")' } } },

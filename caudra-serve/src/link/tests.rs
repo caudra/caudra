@@ -2887,6 +2887,7 @@ mod over_the_socket {
     use caudra_agent::code::output::{CodeCall, CodeCallStatus, CodeProgressEvent, HostedResult};
     use caudra_agent::peers::hub::WakeRequest;
     use caudra_agent::session::live_media::LiveMedia;
+    use caudra_agent::types::RenderDisplay;
     use caudra_agent::{AgentEvent, Envelope, StoredSession, ToolOutput};
     use caudra_link::identity::random_id;
     use caudra_link::transport::{Transport, UnixTransport};
@@ -3235,6 +3236,7 @@ mod over_the_socket {
                             bytes: media.bytes,
                             media,
                             title: None,
+                            display: RenderDisplay::Artifact,
                         }),
                         ..HostedResult::default()
                     })),

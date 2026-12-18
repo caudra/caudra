@@ -36,7 +36,7 @@ On a screen 1024 pixels wide or more, the sidebar, the center tabs, and the righ
 |---|---|
 | `Server node` | `Server settings` and `Models` of the server's own machine |
 | `Across nodes` | [`Nodes`](/docs/serve/nodes/), `Usage`, and the [`Provider accounts`](#provider-accounts-dialog) dialog |
-| `Hub` | `Providers`, `MCP servers`, `Env & secrets`, `Skills & prompts`, `Memory`, `Projects`, [`Devices`](/docs/serve/sign-in/#devices), `Integrations`, `caudra connect`, [`Webhooks`](/docs/serve/sign-in/#webhooks) while the hub's mail is available, and `Restart server…` |
+| `Hub` | `Providers`, `MCP servers`, `Env & secrets`, `Skills & prompts`, `Memory`, `Projects`, [`Devices`](/docs/serve/sign-in/#devices), [`Session hosts`](/docs/serve/#session-hosts), `Integrations`, `caudra connect`, [`Webhooks`](/docs/serve/sign-in/#webhooks) while the hub's mail is available, and `Restart server…` |
 | `This browser` | `Notifications` and `Preferences` |
 | `Workspace` | `Messaging`, `Apps`, and `Computers` |
 
@@ -98,6 +98,8 @@ To install the web UI as an app, choose `Install` or `Add to Home Screen` in the
 ## Accessibility and appearance
 
 `Tab` reaches every control, and the focused control always shows an outline. Dialogs and sheets return focus to the control that opened them.
+
+Select a dialog or sheet title to fold it and read the page behind it. The page stays inactive until you close the dialog or sheet. Select the title again to return to the form with your entries intact.
 
 | Where | Keys |
 |---|---|

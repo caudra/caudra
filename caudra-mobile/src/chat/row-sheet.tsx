@@ -10,6 +10,8 @@ import { CITE_LABEL, CITE_PROMPT, CITE_REPLY, CITED_OUT_OF_VIEW, QUOTE_ELSEWHERE
 import { closeOpenBlocks } from "@/chat/copy-markdown"
 import type { CountFact } from "@/chat/count-facts"
 import { messageDetails } from "@/chat/message-details"
+import { REVIEW_PASSAGES } from "@/chat/review"
+import { reviewSources } from "@/chat/review-sources"
 import { OPEN_OUTPUT } from "@/chat/shell-view"
 import {
   canFork,
@@ -184,6 +186,7 @@ function ToolLinks({ item, close }: { item: ToolItem; close: () => void }) {
 function ItemSheet({ itemKey, label, onClose }: { itemKey: string; label: string; onClose: () => void }) {
   const store = useContext(StoreContext)!
   const transcript = useContext(TranscriptContext)
+  const open = useContext(OpenSheet)
   const scope = useContext(RowScopeContext)
   const item = useItem(itemKey)
   const live = useStreaming(itemKey)
@@ -235,6 +238,10 @@ function ItemSheet({ itemKey, label, onClose }: { itemKey: string; label: string
       return null
     })
   const quoted = row.type === "message" ? { label: prompt ? CITE_PROMPT : CITE_REPLY, text: row.text, source: { kind: "selection" as const } } : null
+  const review = () => {
+    onClose()
+    open({ kind: "review", sessionId, sources: reviewSources(row, sessionId) })
+  }
   const cite = () => {
     if (quoted === null || !store.getState().addContext(sessionId, quoted)) return
     onClose()
@@ -271,6 +278,7 @@ function ItemSheet({ itemKey, label, onClose }: { itemKey: string; label: string
         <FactList facts={facts} notes={notes} />
         <View className="gap-2">
           <CopyButtons copies={itemCopies(row)} close={onClose} />
+          {!nested && !side && <SheetButton testID="row-review" icon={icons.note} label={REVIEW_PASSAGES} disabled={busy} onPress={review} />}
           {actions.includes("cite") && <SheetButton testID="row-cite" icon={icons.note} label={CITE_LABEL} disabled={busy} onPress={cite} />}
           {actions.includes("cite") && <SheetButton testID="row-quote-elsewhere" icon={icons.quote} label={QUOTE_ELSEWHERE} disabled={busy} onPress={() => setStep("quote")} />}
           {row.type === "tool" && <ToolLinks item={row} close={onClose} />}

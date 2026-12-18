@@ -5844,7 +5844,7 @@ mod tests {
     use crate::tools::TODOWRITE_TOOL_NAME;
     use crate::tools::native::plan::{self, PlanTarget, PlanWriteResult};
 
-    use crate::types::{TodoPriority, TodoStatus};
+    use crate::types::{RenderDisplay, TodoPriority, TodoStatus};
     use crate::worktree::git::fixture::{Repository, git};
     use crate::{GoalResult, GoalVerdict, PromptAdmission, SubagentHistoryError};
 
@@ -7068,6 +7068,7 @@ mod tests {
                     },
                     title: None,
                     bytes: 1,
+                    display: RenderDisplay::Artifact,
                 }),
                 ..HostedResult::default()
             })),

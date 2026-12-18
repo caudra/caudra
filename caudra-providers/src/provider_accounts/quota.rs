@@ -75,6 +75,13 @@ impl WindowKind {
         }
     }
 
+    pub fn model_scope(&self) -> Option<&str> {
+        match self {
+            Self::WeeklyScoped(scope) => Some(scope),
+            _ => None,
+        }
+    }
+
     /// A scoped window only limits the models it names.
     pub fn applies_to(&self, model_id: &str) -> bool {
         match self {

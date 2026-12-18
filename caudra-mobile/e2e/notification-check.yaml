@@ -4,6 +4,8 @@ appId: ${APP_ID}
 # come back. FCM on the emulator can take most of a minute.
 - tapOn:
     id: settings
+- tapOn:
+    id: settings-this-server
 - scrollUntilVisible:
     element:
       id: push-check-.*

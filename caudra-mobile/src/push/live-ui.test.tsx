@@ -5,11 +5,11 @@ import { createStore } from "zustand/vanilla"
 
 import { signedIn } from "@/lib/api"
 import type { Fetch, TokenStorage } from "@/store"
-import SettingsScreen from "~/app/settings"
 import { FOLLOW, FollowAction, UNPIN } from "~/push/follow-action"
 import { followPath } from "~/push/live"
 import { createPushManager, PushProvider } from "~/push/provider"
 import type { Registry, RegistryState } from "~/servers/registry"
+import { NotificationSettings } from "~/settings/notifications"
 import { push } from "../../modules/push"
 
 const SERVER = "server-1"
@@ -103,7 +103,7 @@ test("Follow stays hidden while this server's notifications are off", async () =
 })
 
 test("Settings keep the live progress choices on the phone and link to Android's live update settings while blocked", async () => {
-  await renderWithPush(<SettingsScreen />)
+  await renderWithPush(<NotificationSettings />)
   expect(screen.getByTestId("live-follow-turns")).toHaveProp("value", true)
 
   await fireEvent(screen.getByTestId("live-counts-only"), "valueChange", true)

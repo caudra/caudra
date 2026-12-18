@@ -4,7 +4,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::iter;
 use std::num::NonZeroUsize;
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -32,6 +32,7 @@ use super::{
     ToolProgress, code_card, environment_card, is_collapsible, json_text, json_tree, mcp_card,
     memory_card, peer_card, task_card,
 };
+use caudra_agent::code::CODE_LANGUAGE;
 use caudra_agent::code::output::CodeOutput;
 use caudra_agent::tools::native::html_render;
 use caudra_agent::tools::timeout_annotation;
@@ -140,9 +141,15 @@ const MOVE_NOTE_GAP: usize = 2;
 /// Parts a card's source blocks by the blank row drawn between them, so a
 /// selection spanning both copies the gap it saw rather than closing it.
 const BLOCK_GAP: &str = "\n\n";
+/// The script languages a card lays out for reading as shell commands.
+const SHELL_LANGUAGES: [&str; 4] = ["bash", "sh", "zsh", "shellscript"];
 /// One level under the heading a copied tool card opens with, so a batch's
 /// children read as its sections rather than as cards of their own.
 const CHILD_HEADING_LEVEL: &str = "###";
+const HTML_PREVIEW_LINK: &str = "Open sandboxed preview";
+const SVG_PREVIEW_LINK: &str = "Open SVG";
+const PREVIEW_UNAVAILABLE: &str = "Preview unavailable.";
+const PREVIEW_PATH_UNOPENABLE: &str = "The preview path cannot be opened";
 
 /// The columns `indent_all` puts back in front of every row of a child's
 /// body, which is what that body's width is narrowed by before it is built.
@@ -982,6 +989,36 @@ fn render_unified_patch(
         }
     }
     lines
+}
+
+/// A published render's title and size, then a link to its local copy, or why there is none.
+fn render_card(
+    title: &str,
+    bytes: u64,
+    preview: Result<PathBuf, String>,
+    link: &str,
+    width: u16,
+) -> (Vec<Line<'static>>, LinkMap) {
+    let (mut lines, _) = plain_body(&format!("{title}\n{bytes} bytes"), width);
+    let mut links = LinkMap::none_for(&lines);
+    let url = preview.and_then(|path| {
+        Url::from_file_path(path).map_err(|()| PREVIEW_PATH_UNOPENABLE.to_owned())
+    });
+    match url {
+        Ok(url) => {
+            lines.push(Line::from(Span::styled(
+                link.to_owned(),
+                theme::current().tool_dim.add_modifier(Modifier::UNDERLINED),
+            )));
+            links.rows.push(vec![Some(Arc::from(url.as_str()))]);
+        }
+        Err(error) => {
+            let (notice, _) = plain_body(&format!("{PREVIEW_UNAVAILABLE} {error}"), width);
+            links.rows.extend(LinkMap::none_for(&notice).rows);
+            lines.extend(notice);
+        }
+    }
+    (lines, links)
 }
 
 /// The live list lives in the bottom panel; this is the transcript copy, so a
@@ -3611,7 +3648,8 @@ pub(crate) fn rests_open(policy: &CardPolicy, entry: &BatchToolEntry) -> bool {
             Some(
                 ToolOutput::Image { .. }
                 | ToolOutput::SavedImage { .. }
-                | ToolOutput::HtmlRender { .. },
+                | ToolOutput::HtmlRender { .. }
+                | ToolOutput::SvgRender { .. },
             ) => entry.status == BatchToolStatus::Success,
             _ => false,
         }
@@ -4198,6 +4236,7 @@ impl ScrollSpan {
 
 /// A card's script, numbered, from the top of the card. Drawn plain when
 /// `highlight` is off, with the region a highlight job repaints it through.
+/// A shell command is laid out for reading, and copies as written.
 ///
 /// A card that draws its script at all draws the whole of it. The script is
 /// the record of what ran, it cannot be reconstructed from the output, and it
@@ -4212,15 +4251,16 @@ fn push_script(
     highlights: &mut Vec<HighlightRegion>,
     trace: &mut SourceTrace,
 ) {
-    let code_lines: Vec<String> = code
-        .trim_end_matches('\n')
-        .lines()
-        .map(String::from)
-        .collect();
+    let laid_out = laid_out(language, code);
+    let code_lines = script_lines(laid_out.as_deref().unwrap_or(code));
     let total = code_lines.len();
     let hl = highlight.then(|| caudra_highlight::Highlighter::for_token(language));
     let script = render_code(hl, 1, &code_lines, total, total, limits.width);
-    trace.record(lines.len(), script.source.named(language));
+    let source = match laid_out {
+        Some(_) => as_written(script.source, code),
+        None => script.source,
+    };
+    trace.record(lines.len(), source.named(language));
     lines.extend(script.lines);
     if !highlight && !lines.is_empty() {
         highlights.push(HighlightRegion::new(
@@ -4229,6 +4269,47 @@ fn push_script(
             limits,
         ));
     }
+}
+
+/// `code` laid out for reading, when it is a shell command or a snippet that
+/// reads better so.
+pub(crate) fn laid_out(language: &str, code: &str) -> Option<String> {
+    if language == CODE_LANGUAGE {
+        return caudra_format::format_snippet(code);
+    }
+    SHELL_LANGUAGES
+        .iter()
+        .any(|shell| shell.eq_ignore_ascii_case(language))
+        .then(|| caudra_highlight::format_shell(code))
+        .flatten()
+}
+
+fn script_lines(code: &str) -> Vec<String> {
+    code.trim_end_matches('\n')
+        .lines()
+        .map(String::from)
+        .collect()
+}
+
+/// `source` with every code row standing for `written` whole, for code drawn
+/// laid out: its rows no longer line up with what was written, and a copy
+/// must give back the command as it ran.
+fn as_written(mut source: BodySource, written: &str) -> BodySource {
+    let text = script_lines(written).join("\n");
+    let whole = 0..text.len() as u32;
+    for row in source.rows.iter_mut().filter(|row| row.line.is_some()) {
+        row.line = Some(whole.clone());
+        for span in &mut row.spans {
+            if let SpanSource::Range(origin) = span {
+                *origin = Source::atomic(whole.clone());
+            }
+        }
+    }
+    for block in &mut source.code {
+        block.source = whole.clone();
+    }
+    source.text = text;
+    source
 }
 
 pub fn render_tool_content(
@@ -4391,34 +4472,32 @@ pub fn render_tool_content(
             media,
             title,
             bytes,
+            ..
         }) => {
-            let (mut lines, _) = plain_body(
-                &format!(
-                    "{}\n{bytes} bytes",
-                    title.as_deref().unwrap_or(html_render::DEFAULT_TITLE)
-                ),
+            let (lines, links) = render_card(
+                title.as_deref().unwrap_or(html_render::DEFAULT_TITLE),
+                *bytes,
+                html_render::local_preview(media),
+                HTML_PREVIEW_LINK,
                 limits.width,
             );
-            output_links = LinkMap::none_for(&lines);
-            let link = html_render::local_preview(media).and_then(|path| {
-                Url::from_file_path(path)
-                    .map_err(|()| "The preview path cannot be opened".to_owned())
-            });
-            match link {
-                Ok(url) => {
-                    lines.push(Line::from(Span::styled(
-                        "Open sandboxed preview",
-                        theme::current().tool_dim.add_modifier(Modifier::UNDERLINED),
-                    )));
-                    output_links.rows.push(vec![Some(Arc::from(url.as_str()))]);
-                }
-                Err(error) => {
-                    let (notice, _) =
-                        plain_body(&format!("Preview unavailable. {error}"), limits.width);
-                    output_links.rows.extend(LinkMap::none_for(&notice).rows);
-                    lines.extend(notice);
-                }
-            }
+            output_links = links;
+            (lines, false)
+        }
+        Some(ToolOutput::SvgRender {
+            media,
+            title,
+            bytes,
+            ..
+        }) => {
+            let (lines, links) = render_card(
+                title.as_deref().unwrap_or(html_render::SVG_TITLE),
+                *bytes,
+                html_render::local_svg_preview(media),
+                SVG_PREVIEW_LINK,
+                limits.width,
+            );
+            output_links = links;
             (lines, false)
         }
         Some(ToolOutput::Answers(sheet)) => render_answers(sheet, limits.bounded_budget()),
@@ -4789,7 +4868,6 @@ mod tests {
     use crate::markdown::{EXPAND_AFFORDANCE, TRUNCATION_PREFIX};
     use crate::provenance::Provenance;
     use caudra_agent::agent::subagent::STRUCTURED_OUTPUT_TOOL;
-    use caudra_agent::code::CODE_LANGUAGE;
     use caudra_agent::code::output::{CodeCall, CodeCallStatus, CodeOutput, HostedResult};
     use caudra_agent::tools::native::peers::{LIST_NAME, READ_NAME};
     use caudra_agent::tools::profile_policy::PLAN_TOOL_NAME;
@@ -4798,7 +4876,7 @@ mod tests {
         FILE_READ_TOOL_NAME, MEMORY_TOOL_NAME, SKILL_TOOL_NAME, TASK_TOOL_NAME,
         TOOL_OUTPUT_TOOL_NAME, ToolEffect, VIEW_IMAGE_TOOL_NAME,
     };
-    use caudra_agent::types::{Answer, Answerer, QuestionOption};
+    use caudra_agent::types::{Answer, Answerer, QuestionOption, RenderDisplay};
     use caudra_agent::{
         ActivityChild, EnvironmentFact, GrepLine, GrepMatchGroup, ShellOutput, SubagentActivity,
         TextOutput,
@@ -4829,6 +4907,7 @@ mod tests {
     const LANDING_CARD: &str = "landing";
     const HTML_PREVIEW_TITLE: &str = "Preview title";
     const HTML_PREVIEW_BYTES: u64 = 27;
+    const SVG_VIEW_BOX: [f64; 4] = [0.0, 0.0, 320.0, 180.0];
     const TASK_CONTROL_TOOL: &str = "task_control";
     const HISTORY_ROW_FOLDS: &str = "a history row rests folded";
     const HISTORY_ROW_OPENS_WHOLE: &str = "a click opens a history row whole";
@@ -4861,6 +4940,27 @@ mod tests {
         diffs.request(LANDING_CARD, &requests);
         diffs.finish_next();
         diffs.landed();
+    }
+
+    const CRAMMED_SNIPPET: &str = "const n = await count({ open: true }); return n";
+    const LAID_OUT_SNIPPET: [&str; 2] = ["const n = await count({ open: true });", "return n;"];
+
+    #[test]
+    fn a_snippet_is_laid_out_and_copied_as_written() {
+        let input = ToolInput::Code {
+            language: CODE_LANGUAGE.into(),
+            code: CRAMMED_SNIPPET.into(),
+        };
+        let content = render_tool_content(Some(&input), None, false, RenderLimits::default());
+        let rows: Vec<_> = content.lines.iter().map(line_text).collect();
+        assert!(
+            rows.iter()
+                .zip(LAID_OUT_SNIPPET)
+                .all(|(row, line)| row.ends_with(line)),
+            "{rows:?}"
+        );
+        assert_eq!(rows.len(), LAID_OUT_SNIPPET.len(), "{rows:?}");
+        assert_eq!(content.source.unwrap().text, CRAMMED_SNIPPET);
     }
 
     fn assert_rhai_code_content(input: Option<&ToolInput>, output: Option<&ToolOutput>) {
@@ -4898,19 +4998,38 @@ mod tests {
         }
     }
 
-    #[test_case((); "html_preview_card")]
-    fn html_render_card_has_a_title_size_and_open_state(_: ()) {
-        let media = StoredMedia {
-            sha256: MediaHash::of(b"missing HTML preview fixture"),
+    fn missing_render() -> StoredMedia {
+        StoredMedia {
+            sha256: MediaHash::of(b"missing render fixture"),
             bytes: HTML_PREVIEW_BYTES,
             width: None,
             height: None,
-        };
-        let output = ToolOutput::HtmlRender {
-            media,
+        }
+    }
+
+    fn html_page() -> ToolOutput {
+        ToolOutput::HtmlRender {
+            media: missing_render(),
             title: Some(HTML_PREVIEW_TITLE.into()),
             bytes: HTML_PREVIEW_BYTES,
-        };
+            display: RenderDisplay::Artifact,
+        }
+    }
+
+    fn svg_drawing() -> ToolOutput {
+        ToolOutput::SvgRender {
+            media: missing_render(),
+            title: Some(HTML_PREVIEW_TITLE.into()),
+            bytes: HTML_PREVIEW_BYTES,
+            display: RenderDisplay::Inline,
+            view_box: SVG_VIEW_BOX,
+        }
+    }
+
+    #[test_case(html_page; "html_preview_card")]
+    #[test_case(svg_drawing; "svg_preview_card")]
+    fn render_card_has_a_title_size_and_open_state(output: fn() -> ToolOutput) {
+        let output = output();
         let content = render_tool_content(
             None,
             Some(&output),
@@ -4928,7 +5047,7 @@ mod tests {
             .join("\n");
         assert!(text.contains(HTML_PREVIEW_TITLE));
         assert!(text.contains(&format!("{HTML_PREVIEW_BYTES} bytes")));
-        assert!(text.contains("Preview unavailable."));
+        assert!(text.contains(PREVIEW_UNAVAILABLE));
         let entry = BatchToolEntry {
             effect: ToolEffect::Isolated,
             output: Some(output),

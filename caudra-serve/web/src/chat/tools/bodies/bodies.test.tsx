@@ -238,7 +238,7 @@ describe("bodies", () => {
     expect(captions.filter((caption) => caption?.startsWith(`${STDERR} cut`))).toEqual([])
   })
 
-  test("a snippet shows its source, each host call as a row, what it printed and the value it returned as a tree", async () => {
+  test("a snippet shows its source, calls and prints before disclosing the return tree and its controls", async () => {
     const container = body("code")
     await act(async () => {})
     const rows = [...container.querySelectorAll<HTMLElement>('[data-testid="nested-call"]')]
@@ -248,7 +248,19 @@ describe("bodies", () => {
     expect(rows[2].textContent).toContain("Refused")
     expect(container.textContent).toContain(PRINTED)
     expect(container.textContent).toContain(RETURNED)
+    const summary = [...container.querySelectorAll("button")].find(button => button.textContent?.startsWith(RETURNED))!
+    expect(summary.textContent).toContain("3 keys")
+    expect(summary.textContent).toContain("files, open, first")
+    expect(container.querySelector('[data-testid="json-tree"]')).toBeNull()
+    await act(async () => summary.click())
+    expect(container.querySelector('[role="tree"]')).not.toBeNull()
+    expect(container.textContent).not.toContain("Wheel capture in tool windows")
+    expect(container.querySelector('[aria-label="JSON controls"]')).toBeNull()
+    act(() => button(container, "Tools").click())
+    act(() => button(container, "Expand all").click())
     expect(container.querySelector('[data-testid="json-tree"]')?.textContent).toContain('"Wheel capture in tool windows"')
+    act(() => summary.click())
+    expect(container.querySelector('[role="tree"]')).toBeNull()
   })
 
   test("a host call opens to its own output through the same body as any call", () => {
@@ -260,11 +272,15 @@ describe("bodies", () => {
     expect(issues.querySelector('[data-card-kind="Mcp"]')?.textContent).toContain("2 open issues")
   })
 
-  test("each JSON print gets a tree between verbatim text runs, and an empty return stays text", async () => {
+  test("printed JSON opens independently between verbatim text runs, and an empty return stays text", async () => {
     const { Code } = fixture("code").output as Extract<ToolOutput, { Code: unknown }>
     const stdout = 'hello\n[1]\n42\n{"done":true}\nbye'
     const container = mount(<OutputBody output={{ Code: { ...Code, calls: [], stdout, result: "{}" } }} scope="prints" />)
-    await act(async () => {})
+    const prints = [...container.querySelectorAll("button")].filter(button => button.textContent?.startsWith("JSON"))
+    expect(prints.map(print => print.textContent)).toEqual(["JSON1 item", "JSON1 keydone"])
+    await act(async () => prints[0].click())
+    expect(container.querySelectorAll('[role="tree"]').length).toBe(1)
+    await act(async () => prints[1].click())
     expect([...container.querySelectorAll('.tool-text, [role="tree"]')].map((node) => node.textContent)).toEqual(["hello\n", "[[0]: 1]", "42\n", '{"done": true}', "bye", "{}"])
   })
 
@@ -297,6 +313,14 @@ describe("bodies", () => {
     expect(caption.className).toBe("tool-caption")
     expect(caption.textContent).toBe("shot.png · 1440×420 · 66 KB, downscaled from 2880×840")
     expect(caption.querySelector("[title]")?.getAttribute("title")).toBe(`${path}\n${text}`)
+  })
+
+  test("a render screenshot shows its size without linking to a scratch file", () => {
+    const path = "/tmp/scratch/renders/draft.png"
+    const output = { SavedImage: { path, text: `Saved a 800x600 screenshot of the page to ${path}` } }
+    const card = mount(<OutputBody output={output} scope="screenshot" />)
+    expect(card.textContent).toBe("800 × 600 px")
+    expect(card.querySelector("img, figure, a")).toBeNull()
   })
 
   test("a saved image keeps the tool's text in its caption's title and shows its notes beneath", () => {

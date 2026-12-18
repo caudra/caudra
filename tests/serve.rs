@@ -6,6 +6,9 @@
 #[cfg(all(test, caudra_dev_dylib))]
 extern crate dev_dylib;
 
+#[path = "serve/session_holders.rs"]
+mod session_holders;
+
 use std::env;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -337,9 +340,13 @@ impl Server {
     }
 
     fn signal(&self, signal: libc::c_int) {
+        assert!(self.try_signal(signal));
+    }
+
+    fn try_signal(&self, signal: libc::c_int) -> bool {
         let pid = libc::pid_t::try_from(self.child.id()).expect("pid fits");
         // SAFETY: `pid` is this test's own child, not yet reaped.
-        assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
+        unsafe { libc::kill(pid, signal) == 0 }
     }
 
     fn stop(&mut self, signal: libc::c_int) -> (ExitStatus, Vec<String>) {
@@ -579,6 +586,40 @@ impl Home {
         let browser = Browser::signed_in(&login, token);
         (server, browser)
     }
+
+    fn restart(
+        &self,
+        restart: Restart,
+        server: &mut Server,
+        browser: &mut Browser,
+        command: impl Fn(&[&str]) -> Command,
+    ) {
+        let token = Some(browser.token.as_str());
+        match restart {
+            Restart::Replace => {
+                let replacing = self.started(command(&SERVE_REPLACING), token);
+                exit_status(&mut server.child);
+                (*server, *browser) = replacing;
+            }
+            Restart::Kill => {
+                server.signal(libc::SIGKILL);
+                exit_status(&mut server.child);
+                (*server, *browser) = self.started(command(&SERVE_ANY_PORT), token);
+            }
+            Restart::InPlace => {
+                let restarted = Self::output(command(&SERVE_RESTART));
+                let stdout = String::from_utf8_lossy(&restarted.stdout);
+                assert!(
+                    restarted.status.success(),
+                    "{stdout}{}",
+                    String::from_utf8_lossy(&restarted.stderr)
+                );
+                assert!(stdout.contains(&pid_line(server.child.id())), "{stdout}");
+                while server.next_line() != READY_LINE {}
+                *browser = Browser::signed_in(&server.next_link(), token);
+            }
+        }
+    }
 }
 
 /// Closes every holder left in a home's directory as the test ends, passed
@@ -664,15 +705,20 @@ impl Browser {
         assert!(status.is_success(), "{status}: {body}");
     }
 
-    /// A raw socket to terminal `id` that replays its output from the start.
-    fn connect(&self, runtime: &Runtime, id: u64) -> TerminalSocket {
-        let ticket = self.json(Method::POST, &format!("{TERMINALS_PATH}/{id}/ticket"), None);
+    fn socket(
+        &self,
+        runtime: &Runtime,
+        ticket_path: &str,
+        path: &str,
+        protocol: &str,
+    ) -> WebSocketStream<SocketStream> {
+        let ticket = self.json(Method::POST, ticket_path, None);
         let protocols = format!(
-            "{TERMINAL_PROTOCOL}, {TICKET_PROTOCOL_PREFIX}{}",
+            "{protocol}, {TICKET_PROTOCOL_PREFIX}{}",
             ticket[TICKET_FIELD].as_str().expect("a ticket")
         );
         let address = self.origin.strip_prefix(HTTP_SCHEME).expect("http origin");
-        let mut request = format!("{WEBSOCKET_SCHEME}{address}{TERMINALS_PATH}/{id}/connect")
+        let mut request = format!("{WEBSOCKET_SCHEME}{address}{path}")
             .into_client_request()
             .expect("socket request");
         let headers = request.headers_mut();
@@ -685,9 +731,20 @@ impl Browser {
             let stream = SocketStream::connect(address)
                 .await
                 .expect("connect to caudra serve");
-            let (mut socket, _) = client_async(request, stream)
-                .await
-                .expect("terminal socket");
+            let (socket, _) = client_async(request, stream).await.expect("websocket");
+            socket
+        })
+    }
+
+    /// A raw socket to terminal `id` that replays its output from the start.
+    fn connect(&self, runtime: &Runtime, id: u64) -> TerminalSocket {
+        let mut socket = self.socket(
+            runtime,
+            &format!("{TERMINALS_PATH}/{id}/ticket"),
+            &format!("{TERMINALS_PATH}/{id}/connect"),
+            TERMINAL_PROTOCOL,
+        );
+        runtime.block_on(async {
             let hello = json!({ "hello": {
                 "client": TERMINAL_CLIENT, "seq": FIRST_INPUT, "cursor": 0, "mode": RAW_MODE
             } });
@@ -760,7 +817,7 @@ fn a_terminal_outlives_a_restart_of_its_server(restart: Restart) {
     let runtime = Runtime::new().expect("runtime");
     let home = Home::in_short_dir();
     let _holders = HoldersClosed(home.holders());
-    let (mut first, browser) = home.started(home.serve(), None);
+    let (mut server, mut browser) = home.started(home.serve(), None);
     let kept = browser.open_terminal(home.0.path());
     let closed = browser.open_terminal(home.0.path());
     browser.close_terminal(closed);
@@ -768,31 +825,7 @@ fn a_terminal_outlives_a_restart_of_its_server(restart: Restart) {
         .connect(&runtime, kept)
         .until_printed(&runtime, STARTED_MARKER);
 
-    let (_second, browser) = match restart {
-        Restart::Replace => {
-            let replacing = home.started(home.caudra(&SERVE_REPLACING), Some(&browser.token));
-            exit_status(&mut first.child);
-            replacing
-        }
-        Restart::Kill => {
-            first.stop(libc::SIGKILL);
-            home.started(home.serve(), Some(&browser.token))
-        }
-        Restart::InPlace => {
-            let restarted = Home::output(home.caudra(&SERVE_RESTART));
-            let stdout = String::from_utf8_lossy(&restarted.stdout);
-            assert!(
-                restarted.status.success(),
-                "{stdout}{}",
-                String::from_utf8_lossy(&restarted.stderr)
-            );
-            assert!(stdout.contains(&pid_line(first.child.id())), "{stdout}");
-            while first.next_line() != READY_LINE {}
-            let login = first.next_link();
-            let browser = Browser::signed_in(&login, Some(&browser.token));
-            (first, browser)
-        }
-    };
+    home.restart(restart, &mut server, &mut browser, |args| home.caudra(args));
 
     let listed = browser.terminals();
     let [terminal] = &listed[..] else {

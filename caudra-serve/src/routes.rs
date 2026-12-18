@@ -322,6 +322,7 @@ pub(crate) fn router(state: Arc<AppState>) -> Router {
         .merge(addresses::routes())
         .merge(hub_name::routes())
         .merge(apps::api_routes())
+        .merge(crate::session_hosts::routes())
         .merge(command_line)
         .route_layer(middleware::from_fn_with_state(
             Arc::clone(&state),

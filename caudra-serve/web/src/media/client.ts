@@ -3,7 +3,7 @@ import type { z } from "zod"
 import { Refused, signedIn, type Send } from "@/lib/api"
 import { fromBase64 } from "@/lib/base64"
 import { clip } from "@/lib/clip"
-import { framePath, type NodeId } from "@/lib/node"
+import { framePath, SELF_NODE, type NodeId } from "@/lib/node"
 import { SignedOut } from "@/store/shell"
 import {
   downloadTicketSchema,
@@ -70,17 +70,25 @@ export function mediaError(error: unknown): string {
   return error instanceof Error ? clip(error.message, MAX_ERROR_CHARS) : "Could not load this media."
 }
 
+function sessionHint(path: string, session?: string, node?: NodeId) {
+  if (!session) return path
+  const query = new URLSearchParams({ [SESSION_FIELD]: session })
+  if (node && node !== SELF_NODE) query.set("session", session)
+  return `${path}${path.includes("?") ? "&" : "?"}${query}`
+}
+
 export async function frameTicket(
   hash: string,
   signal: AbortSignal,
   send: Send = mediaRequest,
-  node?: NodeId
+  node?: NodeId,
+  session?: string
 ): Promise<string> {
-  const response = await send(frameTicketUrl(hash, node), { method: "POST", signal })
+  const response = await send(sessionHint(frameTicketUrl(hash, node), session, node), { method: "POST", signal })
   const { url } = frameTicketSchema.parse(await response.json())
   if (!url.startsWith(`${framePath(mediaUrl(hash, node))}/frame?`))
     throw new Error("The preview ticket belongs to another media item.")
-  return url
+  return sessionHint(url, session)
 }
 
 async function sourceTicket<T extends { url: string }>(
@@ -90,7 +98,8 @@ async function sourceTicket<T extends { url: string }>(
   signal: AbortSignal | undefined,
   tree: MediaWorktree | null,
   send: Send,
-  node?: NodeId
+  node?: NodeId,
+  session?: string
 ): Promise<T> {
   if (source.type === "revision") throw new Error(NO_REVISION_TICKET)
   const sourcePath = new URL(sourceUrl(source, tree, node), location.origin)
@@ -98,7 +107,7 @@ async function sourceTicket<T extends { url: string }>(
     source.type === "media" ? sourcePath.pathname : sourcePath.pathname.replace(/\/read$/, "")
   const path = sourcePath.searchParams.get("path")
   const version = kind === "play" && source.type === "file" ? source.version : undefined
-  const response = await send(`${base}/${kind}-ticket`, {
+  const response = await send(sessionHint(`${base}/${kind}-ticket`, session, source.node ?? tree?.node ?? node), {
     method: "POST",
     signal,
     ...(source.type === "file" && {
@@ -167,9 +176,12 @@ export async function svgFrameTicket(
   signal: AbortSignal,
   tree: MediaWorktree | null = null,
   send: Send = mediaRequest,
-  node?: NodeId
+  node?: NodeId,
+  session?: string
 ) {
-  return (await sourceTicket(source, "svg-frame", svgFrameTicketSchema, signal, tree, send, node)).url
+  const shownIn = source.type === "media" ? session : undefined
+  const ticket = await sourceTicket(source, "svg-frame", svgFrameTicketSchema, signal, tree, send, node, shownIn)
+  return sessionHint(ticket.url, shownIn)
 }
 
 /** Fetches the image `source` names, or null when the server says the copy
@@ -193,8 +205,7 @@ export async function fetchImage(
     return { blob, etag: null }
   }
   let url = sourceUrl(source, tree, node)
-  if (source.type === "media" && session)
-    url += `${url.includes("?") ? "&" : "?"}${new URLSearchParams({ [SESSION_FIELD]: session })}`
+  if (source.type === "media") url = sessionHint(url, session, source.node ?? tree?.node ?? node)
   let response: Response
   try {
     response = await mediaRequest(url, { signal, ...(etag !== null && { headers: { "If-None-Match": etag } }) })

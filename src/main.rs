@@ -20,7 +20,6 @@ mod setup;
 mod startup;
 mod update;
 
-#[cfg(unix)]
 use std::env;
 use std::io::{self, IsTerminal};
 #[cfg(unix)]
@@ -73,6 +72,9 @@ static GLOBAL: MiMalloc = MiMalloc;
 fn main() -> ExitCode {
     #[cfg(target_os = "linux")]
     if let Some(code) = caudra_computer::runtime::dispatch_runtime() {
+        return code;
+    }
+    if let Some(code) = cmd::migration_probe() {
         return code;
     }
     #[cfg(debug_assertions)]
@@ -142,7 +144,10 @@ fn run() -> Finish {
     #[cfg(unix)]
     broken_pipe::install_quiet_hook();
     let startup = Startup::load();
-    let cli = match Cli::parse_validated() {
+    let session_holder = cmd::session_holder_args(env::args_os());
+    let runs_session_holder = session_holder.is_some();
+    let args = session_holder.unwrap_or_else(|| env::args_os().collect());
+    let cli = match Cli::parse_validated(args) {
         Ok(cli) => cli,
         Err(err) => return report_parse_error(&err).into(),
     };
@@ -154,7 +159,11 @@ fn run() -> Finish {
     progress::install();
     caudra_serve::follow_provider_account_renames();
     let mut held = HeldToExit::default();
-    let result = cmd::dispatch(cli, startup, &mut held);
+    let result = if runs_session_holder {
+        cmd::dispatch_session_holder(cli, startup)
+    } else {
+        cmd::dispatch(cli, startup, &mut held)
+    };
     caudra_storage::deferred::flush_all(DEFERRED_FLUSH_TIMEOUT);
     // Detached export tasks die with the process, so drain them once every
     // command has released its resources.

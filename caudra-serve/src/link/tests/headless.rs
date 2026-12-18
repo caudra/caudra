@@ -1959,7 +1959,10 @@ fn dialing(state: &TempDir, restarts: Option<Restarts>) -> HeadlessNode {
 /// Restarts once `check`, standing in for the binary's, passes.
 fn restarting(check: Result<(), &'static str>) -> Restarts {
     Restarts {
-        check: Arc::new(move || check.map_err(str::to_owned)),
+        check: Arc::new(move |migrate| {
+            assert!(!migrate);
+            check.map_err(str::to_owned)
+        }),
     }
 }
 
@@ -2016,7 +2019,7 @@ fn a_node_restarts_when_another_process_asks_only_if_it_can(
     let record = read_node_record(&state_dir(&state)).unwrap().unwrap();
     let (_stop, ended) = waited(node);
 
-    let asked = Client::new().unwrap().restart(&record, WAIT);
+    let asked = Client::new().unwrap().restart(&record, false, WAIT);
 
     let said = match asked {
         Ok(()) => None,

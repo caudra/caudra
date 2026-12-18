@@ -28,8 +28,8 @@ const CHUNK_ROLES = {
 
 export const EMPTY_TRANSCRIPT: Transcript = { entities: {}, turns: NO_TURNS, openCalls: [], revision: 0 }
 
-export function guidanceQueuedText(label: string): string {
-  return `Guidance queued for ${label}.`
+export function unreadGuidanceText(label: string): string {
+  return `${label} ended before reading the guidance.`
 }
 
 export function emptySession(id: string, cwd: string | null, node: NodeId = SELF_NODE): ChatSession {
@@ -311,11 +311,6 @@ function structured(draft: Draft, notification: StructuredNotification) {
       applyTool(draft, rowId, { structured: { output }, ...defined({ childTails: tails, childLines: lines }) }, false)
       return
     }
-    case "task_guidance_queued": {
-      const label = draft.session.subagents.find((row) => row.id === event.task_id)?.label || event.task_id
-      put(draft, { type: "notice", key: `guidance:${event.task_id}:${event.id}`, text: guidanceQueuedText(label) })
-      return
-    }
     case "notice":
       put(draft, { type: "notice", key: `notice:${event.slot ?? notification.eventId}`, text: event.text, tone: event.tone, observation: event.observation })
       return
@@ -572,6 +567,14 @@ function apply(draft: Draft, event: Exclude<ChatEvent, { type: "reset" }>) {
       session.closedFor = event.worktree
       session.interrupted = null
       return
+    case "child-page":
+    case "guidance-unread": {
+      const taskId = event.type === "child-page" ? event.subagentId : event.taskId
+      if (event.type === "child-page" && (!event.page.unreadGuidance || event.page.taskId !== taskId || event.read.run)) return
+      const label = session.subagents.find((row) => row.id === taskId)?.label || taskId
+      put(draft, { type: "notice", key: `guidance-unread:${taskId}`, text: unreadGuidanceText(label), tone: "warning" })
+      return
+    }
     case "notice":
       notice(draft, event.text, event.ended)
       return

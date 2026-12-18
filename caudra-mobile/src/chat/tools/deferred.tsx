@@ -76,7 +76,7 @@ export function DeferredBody({ id, deferred, show }: { id: string; deferred: Def
       {parsed.success ? (
         <ExitInHeader value={false}>
           {show?.({ output: parsed.data }) ?? <OutputView output={parsed.data} depth={0} />}
-          <MediaList items={outputMedia(parsed.data)} />
+          <MediaList items={outputMedia(parsed.data).filter((item) => !deferred.renders || !("render" in item))} />
         </ExitInHeader>
       ) : previewed.success ? (
         (show?.({ preview: previewed.data }) ?? <TextBlock text={previewed.data.body ?? previewed.data.preview ?? PREVIEW_LOADED} />)

@@ -960,7 +960,7 @@ test("a page that holds none of the project's sessions still offers the next one
   expect(markup).not.toContain(NO_SESSIONS)
 })
 
-test("a session that waits on the user or works lists under any picked row, and one no list showed is asked for once", async () => {
+test("Action required follows the picked project while global waits are still learned once", async () => {
   const { answer } = groupedUnderApp(1)
   let everywhere = NEWEST_FIRST
   const listSessions = mock(async (_cursor?: string) => onePage(everywhere))
@@ -979,7 +979,6 @@ test("a session that waits on the user or works lists under any picked row, and 
   const container = mount(store, <SessionList />)
 
   expect(sectionsOf(container)).toEqual([
-    ["needs", ["s3"]],
     ["working", ["s1"]],
     ["recent", ["g0"]],
   ])
@@ -991,7 +990,8 @@ test("a session that waits on the user or works lists under any picked row, and 
   act(() => store.setState({ statuses: { ...store.getState().statuses, fresh: statusOf("fresh", { blocked: "question" }) } }))
   await landed()
 
-  expect(sectionsOf(container)[0]).toEqual(["needs", ["s3", "fresh"]])
+  expect(sectionsOf(container)[0]).toEqual(["working", ["s1"]])
+  expect(store.getState().known.fresh?.cwd).toBe(DOCS)
   expect(listSessions).toHaveBeenCalledTimes(2)
 })
 

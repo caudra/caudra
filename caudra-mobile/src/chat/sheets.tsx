@@ -1,6 +1,7 @@
 import { createContext } from "react"
 
 import type { CallSite } from "@/chat/reveal"
+import type { ReviewSource } from "@/chat/review"
 import type { ShellTarget } from "@/chat/side-view"
 import type { Task } from "@/orchestration/model"
 
@@ -18,9 +19,10 @@ export type ChatSheet =
   | { kind: "activity" }
   | { kind: "background"; at?: BackgroundAt }
   | { kind: "todos" }
-  | { kind: "child"; subagentId: string; task?: Task }
+  | { kind: "child"; subagentId: string; task?: Task; focusGuide?: boolean }
   | { kind: "shell"; shell: ShellTarget }
   | { kind: "prompt"; key: string }
+  | { kind: "review"; sessionId: string; sources?: ReviewSource[] }
 
 /** Opens a sheet over the chat the rows belong to. */
 export const OpenSheet = createContext<(sheet: ChatSheet) => void>(() => undefined)

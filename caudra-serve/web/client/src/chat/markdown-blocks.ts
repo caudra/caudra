@@ -42,6 +42,12 @@ export function wholeDocument(text: string): boolean {
   return DOCUMENT_SYNTAX.test(text)
 }
 
+export function fenceClosed(source: string): boolean {
+  let fence: string | null = null
+  for (const line of source.split("\n")) fence = fenceAfter(fence, line)
+  return fence === null
+}
+
 /** Delay an ambiguous boundary until its next line is complete. Otherwise a
  * chunk ending in `1` could freeze a list before the following `. item`. */
 export function markdownBlocks(text: string): string[] {
@@ -119,8 +125,10 @@ export function streamingText(text: string): string {
   let offset = 0
   for (const line of text.split("\n")) {
     if (fence === null) opened = offset
-    fence = fenceAfter(fence, line)
+    const after = fenceAfter(fence, line)
     offset += line.length + 1
+    if (fence !== null && after === null && !text.slice(offset).trimStart()) return text
+    fence = after
   }
   if (fence === null) return autoCloseMarkdown(text, STREAMING_REPAIR)
   return fence.startsWith("$") ? autoCloseMarkdown(text.slice(0, opened), STREAMING_REPAIR) : text

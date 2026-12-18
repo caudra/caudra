@@ -146,6 +146,8 @@
           "sha256-Dmz2HcEkIdypr3HVG4SlSwTu+e00psQVB9SUoCsXZ7Q=";
         "git+https://github.com/superradcompany/libkrun?rev=39d0e41dfead1cecda876799d7a2c4c8fc9cf55a#39d0e41dfead1cecda876799d7a2c4c8fc9cf55a" =
           "sha256-jPerucCEfQoAhgjXsoGAJV6qYilH7OGNxGqEUGcK6yo=";
+        "git+https://github.com/oxc-project/oxc?rev=63228730a6f9ce14b871cd6cc2c70e90c5aa0c56#63228730a6f9ce14b871cd6cc2c70e90c5aa0c56" =
+          "sha256-t/eaEqp9fPfPw85nKCN4VB11rokVZ3AWA7F4fkrrEoI=";
       };
 
       missingGitDepHashes = builtins.filter (s: !(builtins.hasAttr s gitDepHashes)) gitDepSources;

@@ -206,6 +206,42 @@ Images, PDFs, HTML pages, workbooks, drawings, audio, and video open in viewers 
 
 A chat tab shows one session's conversation, with a composer and controls below it. See [Chat](/docs/serve/chat/) and [Composer and session controls](/docs/serve/composer/).
 
+## Session hosts
+
+A session host runs one local chat in a separate Caudra process so a turn can continue through a server restart.
+
+On Linux or macOS, set this in the global `caudra.toml` and [restart the server](#restarting):
+
+```toml
+[serve]
+session_holders = true
+```
+
+The default is `false`. With the setting on, each new local chat in the web UI or mobile app gets its own host. It opens no terminal. Serve warns if you use `--ephemeral` or an unsupported platform.
+
+- Existing chats stay where they run. To move a saved local session to a host, choose `Start host` in its web session menu once no other process owns it.
+- Turning the setting off leaves existing hosts in place. The setting does not affect linked nodes, TUIs, standalone ACP sessions, apps, automations, or subagents.
+- If a host fails to start, Serve reports the error instead of starting the chat inside the server.
+
+### Stop and start a session host
+
+Closing a chat tab disconnects that viewer, and `Stop` in the composer cancels the current turn. Both leave the host running.
+
+| How the host stops | How to resume the saved session |
+|---|---|
+| After 30 continuous minutes without viewers or pending work, even while Serve is down | Open the chat. Listing sessions or reading history and status leaves the host asleep |
+| `Stop host` in the web session menu or `Stop idle hosts` on the `Session hosts` page | Choose `Start host`. Restoring a tab keeps your draft and leaves the host stopped |
+
+### Update session hosts
+
+Running hosts keep their original build when you restart Serve unless the update requires a [database migration](#database-migration-on-restart). In `Settings` > `Manage` > `Session hosts`, compare each host's build with the server's, even when the version numbers match.
+
+1. Choose `Restart idle hosts`, or choose `Restart host` in one session's menu. Each restarted host loads the same saved session ID with the current binary.
+2. Check the results. Stop and restart refuse a busy host. Bulk actions list the hosts they skipped. A running turn, queued work, a background task, an active goal, or a pending question or approval keeps a host busy.
+3. Wait for the work to finish or cancel it, then retry. If replacement failed after the old host exited, choose `Start host`.
+
+You can also manage hosts with [`caudra serve sessions`](/docs/cli/subcommands/#caudra-serve-sessions) or the [session hosts API](/docs/serve/api/#session-hosts).
+
 ## Projects and worktrees
 
 The sidebar lists projects and their Git worktrees. The `Files` and `Changes` panels browse, edit, diff, and commit their files. See [Projects and worktrees](/docs/serve/projects/), [Files](/docs/serve/files/), and [Source control](/docs/serve/changes/).
@@ -232,7 +268,7 @@ The web UI and the app use an HTTP API under `/api`, which other clients can cal
 
 ## Stopping
 
-Several keys, signals, and an API call stop the server the same way.
+You can stop the server with a key, a signal, or an API call.
 
 | Stop with | Linux and macOS | Windows |
 |---|---|---|
@@ -242,7 +278,12 @@ Several keys, signals, and an API call stop the server the same way.
 | `SIGHUP`, which closing the terminal sends | Yes | Closing the console window stops it |
 | `POST /api/shutdown` | Yes | Yes |
 
-The server stops accepting connections and gives open requests up to one second to finish. It closes the chat and terminal sockets, closes the [terminals](/docs/serve/terminals/) that end with it, and stops the sessions. If the terminal is open, it prints `Caudra server stopped`.
+The server stops accepting connections and gives open requests up to one second to finish. It closes the chat and terminal sockets, closes the [terminals](/docs/serve/terminals/) that end with it, and stops sessions running inside the server. If the terminal is open, it prints `Caudra server stopped`.
+
+[Session hosts](#session-hosts) run separately:
+
+- With `q`, `Ctrl+C`, or `caudra serve uninstall`, Serve asks whether to keep session hosts running separately from the terminal question. It shows how many are busy. Press `Enter` to keep them. Answering `n` or stopping this way without a foreground prompt shuts down the hosts and cancels busy work.
+- `SIGTERM`, `SIGHUP`, `POST /api/shutdown`, `--replace`, and a server crash leave hosts running. The next server in the same state directory reconnects to them.
 
 A worktree that is still being created or removed holds up the stop:
 
@@ -280,12 +321,23 @@ A restart stops the server as [Stopping](#stopping) describes, prints `Caudra se
 | `Restart server…` | In the web UI, under `Settings` > `Manage` or in the command palette. It asks first, then calls [`POST /api/restart`](/docs/serve/api/) |
 
 - The restart runs the binary at the path `caudra serve` started from, or the first `caudra` on `PATH` when you started it by name. A binary that you rebuilt or updated there takes over.
-- The new server takes the [terminals](/docs/serve/terminals/) back, and pages reconnect once it answers.
+- The new server reconnects to [terminals](/docs/serve/terminals/) and [session hosts](#session-hosts). Pages reconnect once it answers.
 - `caudra serve restart` waits up to 60 seconds for the new server to answer, then prints its process ID and version. It exits with an error when no server runs, the server refuses, or no new server answers in time.
 - A restart continues even if the terminal that ran `caudra serve restart` closes.
 - `Ctrl+C`, `q`, `SIGTERM`, `SIGHUP`, and `POST /api/shutdown` never restart.
 - A stop that ends with an error still restarts, after printing the error.
 - On Linux and macOS the process ID stays the same. On Windows the old process starts the new one, waits for it, and exits with its exit code.
+
+### Database migration on restart
+
+Before Serve stops, the new binary checks the session database without writing to it. If no migration is needed, the restart leaves all session hosts running.
+
+A migration needs exclusive access to the database:
+
+- If a session host is busy or another process holds the database open, Serve refuses to restart. Finish the work or close the processes it lists, then retry.
+- If idle hosts need to stop, confirm in `caudra serve restart` or choose `Stop hosts and migrate` in the web dialog. The `r` key prints the command to run. For scripts, use `caudra serve restart --migrate` or [`POST /api/restart?migrate=true`](/docs/serve/api/#server). Confirmation cannot override a busy host or another process's lock.
+
+After confirmation, Caudra saves and stops the idle hosts, migrates the database, and reopens the same session IDs. If Serve is already down, `caudra serve sessions list` and `caudra serve sessions stop --idle` still work.
 
 ### Refused restarts
 

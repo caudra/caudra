@@ -30,7 +30,7 @@ import {
   UNFOLD_ASK,
 } from "@/chat/ask-words"
 import { askAbout, askAction, ASK_KEYS, attend, type AskAction } from "#web/chat/attention"
-import { clarification } from "#web/chat/clarify"
+import { clarification } from "@/chat/clarify"
 import { SHOWN_LINES } from "@/chat/budget"
 import { askedBy } from "#web/chat/attention"
 import { AttentionSeat } from "#web/chat/attention-seat"

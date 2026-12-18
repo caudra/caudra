@@ -15,7 +15,7 @@ export const INTERACTIVE = [
 ].join(", ")
 /** What a dialog's focus trap reaches first when it opens: its first control that takes the Tab key. */
 const FIRST_FOCUS = [
-  "input:not([type=hidden]):not(:disabled)", "textarea:not(:disabled)", "select:not(:disabled)", "button:not(:disabled)",
+  "input:not([type=hidden]):not(:disabled)", "textarea:not(:disabled)", "select:not(:disabled)", 'button:not(:disabled):not([tabindex="-1"])',
   '[tabindex]:not([tabindex="-1"])', '[contenteditable]:not([contenteditable="false"])',
 ].join(", ")
 const KEYLESS_INPUTS = new Set(["button", "checkbox", "color", "file", "hidden", "image", "radio", "range", "reset", "submit"])

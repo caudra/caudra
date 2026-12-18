@@ -268,9 +268,10 @@ export interface Transcript {
 }
 
 /** Whether a session takes prompts: only once what it shows is current.
- * One another process holds takes none, and one
- * the server closed takes none until it is opened again. */
-export type Readiness = "loading" | "ready" | "held" | "failed" | "closed"
+ * One another process holds takes none, one the server closed takes none
+ * until it is opened again, and one whose host was stopped none until it
+ * starts again. */
+export type Readiness = "loading" | "ready" | "held" | "failed" | "closed" | "stopped"
 
 /** The process that holds a session open, which names its pid only where
  * the platform says, and whether the server can ask it to let go. */
@@ -392,6 +393,7 @@ export type ChatEvent =
   /** The session's replay is in, so what it shows is current. */
   | { type: "ready" }
   | { type: "notice"; text: string; ended?: NoticeItem["ended"] }
+  | { type: "guidance-unread"; taskId: string }
   /** A load says which mode stays in force while a switch waits. */
   | { type: "mode-in-force"; mode: string | null }
   /** The load says whether what a restart cut off is still open, and what

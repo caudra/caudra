@@ -5,7 +5,7 @@ import { createRoot } from "react-dom/client"
 import { MODE_OPTION, MODEL_OPTION, PERMISSIONS_OPTION } from "@/acp/wire"
 import type { SelectOption } from "@/controls/model"
 import { createAppStore, StoreContext } from "@/store"
-import { Pickers, pickerTip, raisedOption } from "#web/composer/pickers"
+import { Pickers, pickerTip, providerGroups, raisedOption } from "#web/composer/pickers"
 
 const MODES = [{ value: "build", name: "Build" }, { value: "plan", name: "Plan" }]
 const EXTENDED_MODES = [...MODES, { value: "__proto__", name: "Review" }]
@@ -14,6 +14,19 @@ const RUNS_EVERY_CALL = "Runs every call without asking."
 const MODELS = [{ group: "openai", name: "OpenAI", options: [{ value: "gpt-a", name: "a" }, { value: "gpt-b", name: "b" }] }]
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
+
+test("the picker keeps favorites first and groups search results by provider", () => {
+  const model = { provider: "one", providerName: "First", id: "a", name: "A", contextWindow: 8192, fast: false, efforts: [] }
+  const second = { ...model, id: "b", provider: "two", providerName: undefined }
+  const other = { ...model, id: "c" }
+  const favorite = { ...model, id: "d", favorite: true }
+  const catalog = { defaultModel: model.id, models: [model, second, other, favorite] }
+  const groups = (query: string) => providerGroups(catalog, query).map(({ name, models }) => [name, models.map(({ id }) => id)])
+  expect(groups("")).toEqual([["Favorites", ["d"]], ["First", ["a", "c"]], ["two", ["b"]]])
+  expect(groups("first")).toEqual([["Favorites", ["d"]], ["First", ["a", "c"]]])
+  expect(groups("two")).toEqual([["two", ["b"]]])
+  expect(groups("none")).toEqual([])
+})
 
 function option(id: string, currentValue: string, options: SelectOption["options"]): SelectOption {
   return { id, name: id, type: "select", currentValue, options } as SelectOption

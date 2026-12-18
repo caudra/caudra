@@ -154,7 +154,7 @@ Replies and tool output show as Markdown:
 
 ### Media
 
-Attached images and image tool results open from thumbnails. Stored PDF attachments open from document chips. `render.html` results show live sandboxed pages. Stored media can open in the `Artifacts` panel, and stays available after a page reload while a session references it.
+Attached images and image tool results open from thumbnails. Stored PDF attachments open from document chips. SVG illustrations, charts, and tables from the `render` module show just before the reply, as [Inline visuals](/docs/serve/previews/#inline-visuals) describes. `render.html` results show live sandboxed pages. Stored media can open in the `Artifacts` panel, and stays available after a page reload while a session references it.
 
 ### Tool calls
 
@@ -245,7 +245,7 @@ When a `question` form asks more than one question:
 
 ### Finished plans
 
-When the agent writes a plan in Plan mode and its turn ends, a `Plan complete` card above the message box offers the choices of the TUI's form.
+When the agent finishes a plan in Plan mode, `Plan complete` appears above the message box with the same choices as the TUI. Select the title to hide or show the choices without answering.
 
 | Choice | Effect |
 |---|---|
@@ -256,7 +256,7 @@ When the agent writes a plan in Plan mode and its turn ends, a `Plan complete` c
 
 - The session stays in `Needs you` until you send a prompt, switch it out of Plan, implement the plan, revert it, or move it to another directory or prompt profile.
 - When the server cannot start the new session, the session stays in Plan with its plan waiting.
-- The server forgets a waiting plan when it restarts.
+- A server restart loses a waiting plan in a session running inside the server.
 
 ### Todo list
 
@@ -360,13 +360,18 @@ Prompts and replies render Markdown:
 
 - Code blocks show syntax colours, the language in a corner, and buttons that wrap long lines and copy the code. With a mouse, the buttons appear when you point at the block or focus it. `Wrap lines` also applies to shell output, editors and diffs. The browser remembers the setting.
 - A shell call numbers the lines of its command and output when there is more than one. Selecting and copying leave the numbers out.
+- A shell command shows one statement to a line, and long `&&` chains and pipelines break after each operator. A `code` snippet is laid out the way Prettier lays out TypeScript. `Format code` on a command or snippet switches every one back to how the model wrote it, and the browser remembers the choice. Copying gives the text as written.
 - Math between `$…$`, `$$…$$`, or `\(…\)`, or in a `\[…\]` that starts a line, renders locally with KaTeX. A price such as `$5` stays text.
 - [Pele](https://pele.run) draws Mermaid diagrams in the page's light or dark theme. It draws every Mermaid diagram type with the diagram's own styles and configuration, and leaves out links and images. A diagram over 16 KiB or 500 edges, or one Pele cannot read, stays as source.
 - No renderer loads scripts or fonts from another server.
 
-Select a reasoning row to read it. The row shows its title and duration, or `Thinking` with a running clock while the model reasons. Live reasoning and command output follow the newest lines.
+Reasoning opens by default. Select its title to fold or reopen it. The row shows `Thinking` with a running clock while the model reasons, then a title and duration when available.
 
-Click or tap inside the window to scroll. Scroll up to pause, then scroll to the end or select `Resume` to follow new output again.
+Live reasoning shows up to 10 lines. It follows the newest lines like live command output. Click or tap inside the window and scroll up to pause. Scroll to the end or select `Resume` to follow new output again.
+
+When reasoning ends, the last lines stay visible. Select `Show full reasoning` to read a longer passage in the conversation, then `Show less` to return to the preview.
+
+Each tool icon shows the call's status in its lower corner. A check mark means the call succeeded.
 
 Large structured tool results load their first page when you expand the card. `Load next page` fetches more. The browser limits a deferred result to 32 MiB. While you scroll through an open card, its header stays at the top of the timeline, and the headers of cards inside it stack below.
 
@@ -423,7 +428,7 @@ Other tool output details:
 
 ## Connection
 
-Sessions run on the server. A turn continues if you close or reload the tab and ends if the server stops.
+A turn continues if you close or reload the tab. By default, local sessions run inside the server and stop with it. [Session hosts](/docs/serve/#session-hosts) let turns continue across server restarts.
 
 If the page loses its connection, it reports that it is reconnecting and keeps retrying. On reconnect, it reloads the sessions it shows. A session waiting for worktree removal reloads after it moves.
 
@@ -435,7 +440,7 @@ If the page loses its connection, it reports that it is reconnecting and keeps r
 
 ### Resumed after a restart
 
-When a session that was working opens again after the server stopped or crashed, its work picks back up as [Resuming after a restart](/docs/sessions/#resuming-after-a-restart) describes. The first page to open the session shows a notice above the prompt box. The notice says what was cut off, the turn or how many tasks, and whether the tasks restarted.
+When a server stop or crash interrupts a session, [Resuming after a restart](/docs/sessions/#resuming-after-a-restart) describes how work picks back up. The first page to open the session shows a notice above the prompt box. The notice says what was cut off, the turn or how many tasks, and whether the tasks restarted.
 
 | Notice | When | Your next prompt |
 |---|---|---|

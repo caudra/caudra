@@ -5,7 +5,7 @@ import { toast } from "sonner"
 import { BTW_FEATURE } from "@/acp/btw"
 import { IMPLEMENT_PLAN_FEATURE, PLAN_READY_TEXTS } from "@/acp/controls"
 import { Button } from "#web/components/ui/button"
-import { Card, CardAction, CardFooter, CardHeader, CardTitle } from "#web/components/ui/card"
+import { Card, CardFooter, CardHeader } from "#web/components/ui/card"
 import "#web/chat/attention-seat.css"
 import { moveKeyboardTo } from "#web/lib/soft-keyboard"
 import { sessionAttention } from "@/sessions/organization"
@@ -63,26 +63,20 @@ export function PlanReady({ sessionId }: { sessionId: string }) {
   ]
   return (
     <Card ref={card} size="sm" className="attention-card" data-tone="plan" data-testid="plan-ready">
-      <CardHeader>
-        <CardTitle className="flex items-center gap-2">
-          <ClipboardListIcon aria-hidden className="size-4" />
-          {PLAN_READY_TEXTS.title}
-        </CardTitle>
-        <CardAction>
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon-xs"
-            className="pointer-coarse:size-11"
-            aria-label={folded ? PLAN_READY_TEXTS.unfold : PLAN_READY_TEXTS.fold}
-            aria-expanded={!folded}
-            aria-controls={choicesId}
-            onClick={() => setFolded(!folded)}
-            data-testid="plan-fold"
-          >
-            {folded ? <ChevronUpIcon /> : <ChevronDownIcon />}
-          </Button>
-        </CardAction>
+      <CardHeader className="flex">
+        <button
+          type="button"
+          className="attention-fold rounded-md text-left font-medium hover:bg-accent focus-visible:-outline-offset-2 focus-visible:outline-2 focus-visible:outline-ring pointer-coarse:min-h-11"
+          aria-label={folded ? PLAN_READY_TEXTS.unfold : PLAN_READY_TEXTS.fold}
+          aria-expanded={!folded}
+          aria-controls={choicesId}
+          onClick={() => setFolded(!folded)}
+          data-testid="plan-fold"
+        >
+          <ClipboardListIcon aria-hidden />
+          <span>{PLAN_READY_TEXTS.title}</span>
+          {folded ? <ChevronUpIcon /> : <ChevronDownIcon />}
+        </button>
       </CardHeader>
       <CardFooter id={choicesId} hidden={folded} className="flex flex-col items-stretch gap-2">
         {choices.map(({ label, hint, choose, testId }, index) => (

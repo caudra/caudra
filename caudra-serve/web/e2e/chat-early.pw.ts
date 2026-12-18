@@ -61,11 +61,12 @@ const SUBPIXEL = 0.5
 /** How far apart the middles of two facts on one footer line may sit, for subpixel rounding. */
 const LINE_SLACK_PX = 1
 const MIN_TOUCH_TARGET = 44
+const MARK_REM = 1.25
 const EXITED_WORD = "Exit 1"
 /** State words a phone line always shows whole. */
 const SHORT_STATE_WORDS: ReadonlySet<string> = new Set([PROVENANCE_LABELS.abandoned, EXITED_WORD])
 /** A line with room for a row's verb, target floor and the state word's first word, never for the whole word. */
-const SQUEEZED_LINE = "15.5rem"
+const SQUEEZED_LINE = "14.5rem"
 
 interface EarlyWindow extends Window {
   earlySocket: WebSocket
@@ -158,6 +159,29 @@ async function stop(page: Page) {
   await page.getByTestId("stop").click()
 }
 
+async function footprint(row: Locator) {
+  const box = await row.locator(".tool-toggle").first().evaluate((toggle) => {
+    const rect = (selector: string) => toggle.querySelector(selector)!.getBoundingClientRect()
+    const mark = rect(".tool-mark")
+    const icon = rect(".tool-mark > .tool-icon")
+    const badge = rect(".tool-mark > .tool-state")
+    const verb = rect(".tool-verb")
+    const line = toggle.getBoundingClientRect()
+    return {
+      size: mark.width / parseFloat(getComputedStyle(document.documentElement).fontSize),
+      corner: badge.left > icon.left && badge.left < icon.right && badge.right > icon.right && badge.top > icon.top && badge.top < icon.bottom && badge.bottom > icon.bottom,
+      inside: badge.right <= mark.right && badge.bottom <= mark.bottom && mark.bottom <= line.bottom && mark.right <= verb.left,
+      offset: verb.left - line.left,
+      height: line.height,
+      touch: matchMedia("(pointer: coarse)").matches,
+    }
+  })
+  expect(box.size).toBeCloseTo(MARK_REM)
+  expect(box).toMatchObject({ corner: true, inside: true })
+  if (box.touch) expect(box.height).toBeGreaterThanOrEqual(MIN_TOUCH_TARGET)
+  return box.offset
+}
+
 test("an early call shows its chip, then reads as adopted, revised or abandoned, and a reload shows the same rows with the turn's cost", async ({ page }, info) => {
   await start(page)
 
@@ -166,6 +190,8 @@ test("an early call shows its chip, then reads as adopted, revised or abandoned,
   await expect(adopted.locator(".tool-chip")).toHaveText(PROVENANCE_LABELS.early)
   await expect(adopted.locator(".tool-chip")).toHaveAttribute("title", EARLY_NOTE)
   await expect(adopted).toHaveAttribute("data-status", "running")
+  await expect(adopted.locator(".tool-state .tool-spinner")).toBeVisible()
+  const running = await footprint(adopted)
 
   await heard(page, lines(FIRST_EARLY_START + 1, ABANDONED_AT))
   const abandoned = callRow(page, "cargo clippy")
@@ -181,6 +207,7 @@ test("an early call shows its chip, then reads as adopted, revised or abandoned,
   await heard(page, lines(ABANDONED_AT + 1, ADOPTED_AT))
   await expect(adopted.locator(".tool-chip")).toHaveCount(0)
   await expect(adopted).toHaveAttribute("data-provenance", "adopted")
+  expect(await footprint(adopted)).toEqual(running)
   await expect((await opened(adopted)).getByTestId("tool-provenance")).toHaveCount(0)
   await expect(await openDetails(page, adopted)).toContainText(STARTED_LABELS.adopted)
   await page.keyboard.press("Escape")
@@ -309,6 +336,7 @@ async function measured(row: Locator, width = ""): Promise<Line> {
  * within its line: the whole word wherever the line is `wide`, and short words everywhere. */
 async function fits(row: Locator, qualifier: string, wide: boolean) {
   await expect(row.locator(".tool-qualifier").first()).toHaveText(qualifier)
+  await footprint(row)
   const line = await measured(row)
   expect(line.icon).toBeGreaterThan(0)
   expect(line.target).toBeGreaterThan(0)

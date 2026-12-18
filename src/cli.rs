@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::net::{IpAddr, Ipv4Addr};
 use std::num::NonZeroU32;
 use std::path::PathBuf;
@@ -318,8 +319,8 @@ pub struct Cli {
 }
 
 impl Cli {
-    pub fn parse_validated() -> Result<Self, CliError> {
-        Self::try_parse()?.validate()
+    pub fn parse_validated(args: impl IntoIterator<Item = OsString>) -> Result<Self, CliError> {
+        Self::try_parse_from(args)?.validate()
     }
 
     pub fn validate(self) -> Result<Self, CliError> {
@@ -906,6 +907,10 @@ impl Command {
                 | Self::Logs { .. }
                 | Self::Config { .. }
                 | Self::Open { .. }
+                | Self::Serve {
+                    action: Some(ServeAction::Sessions { .. }),
+                    ..
+                }
         )
     }
 
@@ -1615,7 +1620,13 @@ pub enum ServeAction {
     Uninstall,
     /// Restart the running server in place, on the binary it started from,
     /// such as a newer build at the same path
-    Restart,
+    Restart {
+        #[arg(
+            long,
+            help = "If the database needs an upgrade, save and stop idle session hosts and reopen them after the upgrade"
+        )]
+        migrate: bool,
+    },
     /// Print a one-time link that signs another device in to the running server
     Pair {
         /// Print a one-time `caudra link` command that pairs another Caudra
@@ -1632,6 +1643,44 @@ pub enum ServeAction {
     Nodes {
         #[command(subcommand)]
         action: NodesAction,
+    },
+    /// List, start, stop, or restart the processes that run new local chats
+    /// when [serve] session_holders is on
+    Sessions {
+        #[command(subcommand)]
+        action: SessionsAction,
+    },
+}
+
+#[derive(Subcommand, Debug, PartialEq, Eq)]
+pub enum SessionsAction {
+    /// List each session host with its state and build. Works without a
+    /// running server
+    List,
+    /// Start a stopped session's host. Needs a running server
+    Start {
+        /// The session's id
+        id: SessionId,
+    },
+    /// Save and stop an idle session's host, which then stays stopped until
+    /// started. Works without a running server
+    Stop {
+        /// The session's id
+        #[arg(required_unless_present = "idle", conflicts_with = "idle")]
+        id: Option<SessionId>,
+        /// Stop every idle host and list the busy ones it skipped
+        #[arg(long)]
+        idle: bool,
+    },
+    /// Save an idle session's host and start it again on the current build.
+    /// Needs a running server
+    Restart {
+        /// The session's id
+        #[arg(required_unless_present = "idle", conflicts_with = "idle")]
+        id: Option<SessionId>,
+        /// Restart every idle host and list the busy ones it skipped
+        #[arg(long)]
+        idle: bool,
     },
 }
 
@@ -2537,7 +2586,8 @@ mod tests {
     #[test_case(&["caudra", "serve", "pair", "--interface", "tailscale0"], ServeAction::Pair { node: false, interface: Some("tailscale0".to_owned()) } ; "pair_device_at_an_interface")]
     #[test_case(&["caudra", "serve", "pair", "--node"], ServeAction::Pair { node: true, interface: None } ; "pair_node")]
     #[test_case(&["caudra", "serve", "nodes", "list"], ServeAction::Nodes { action: NodesAction::List } ; "list_nodes")]
-    #[test_case(&["caudra", "serve", "restart"], ServeAction::Restart ; "restart")]
+    #[test_case(&["caudra", "serve", "restart"], ServeAction::Restart { migrate:false } ; "restart")]
+    #[test_case(&["caudra", "serve", "restart", "--migrate"], ServeAction::Restart { migrate:true } ; "restart_and_migrate")]
     #[test_case(
         &["caudra", "serve", "nodes", "remove", NODE_ID],
         ServeAction::Nodes { action: NodesAction::Remove { id: NODE_ID.to_owned() } } ;

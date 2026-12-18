@@ -101,6 +101,8 @@ test("guidance waiting for a subagent is reordered, edited and deleted in its tr
     await expect.poll(() => sentOf("remove").length).toBe(1)
     await closeConversation(view)
     await expect(card).toHaveAttribute("data-standing", GUIDANCE_QUEUED)
+    const warning = page.getByText(`${TASK_QUEUE_CHILD_LABEL} ended before reading the guidance.`, { exact: true })
+    await expect(warning).toHaveCount(0)
 
     await request.post(`${runtime.modelOrigin}${SLOTS_PATH}`, { data: { [TASK_ID_SLOT]: taskId } })
     await page.getByTestId("prompt").fill(TASK_QUEUE_AGENT_PROMPT)
@@ -128,6 +130,7 @@ test("guidance waiting for a subagent is reordered, edited and deleted in its tr
     await shoot(page, info, SHOTS, "03-unread", view)
     await closeConversation(view)
     await expect(card.getByTestId("guidance-came-back")).toHaveText(GUIDANCE_CAME_BACK)
+    await expect(warning).toBeVisible()
 
     // A reloaded page lists an ended background child on the Tasks panel, which opens its conversation.
     await page.reload()

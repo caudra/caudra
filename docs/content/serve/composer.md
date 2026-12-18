@@ -19,7 +19,7 @@ The composer grows as you type and stays above the phone keyboard. `Attach` sits
 
 While offline, sent messages wait above the composer. Choose `Edit` to return one to the composer or `Cancel` to discard it. When the chat reconnects, it sends waiting messages in order, and a [retry](/docs/acp/prompts/#prompts-cancellation-and-steering) cannot run a prompt twice.
 
-The model picker lists starred models under `Favorites` above the rest of the catalog. Select a star to add or remove a favorite without selecting the model. Changes from the TUI and other clients update the picker.
+The model picker lists starred models under `Favorites`, then groups the rest by provider. The provider name stays at the top as you scroll. Select a star to add or remove a favorite without selecting the model. Changes from the TUI and other clients update the picker.
 
 ### Commands and mentions
 

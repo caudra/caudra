@@ -51,6 +51,18 @@ const LAN_ADDRESS = Object.values(networkInterfaces()).flat().find((entry) => en
 /** The terminal sockets, which Vite matches before the rest of `/api`. */
 const TERMINAL_SOCKETS = "^/api/n/[^/]+/terminals/\\d+/connect$"
 const links: { close: () => Promise<void> }[] = []
+/** The spec that runs new chats in session hosts, which only it turns on. */
+const MANAGED_SPEC = "managed-sessions"
+const MANAGED = process.argv.slice(2).some((arg) => arg.includes(MANAGED_SPEC))
+/** Long enough for the server to stop its session hosts after Ctrl+C. */
+const MANAGED_STOP_MS = 30_000
+const STOP_MS = 5_000
+/** Ctrl+C with no terminal to ask stops the server's session hosts with it, where SIGTERM leaves them running. */
+const STOP_SIGNAL: NodeJS.Signals = MANAGED ? "SIGINT" : "SIGTERM"
+const serveSection = [
+  ...(LAN_ADDRESS ? [`allowed_hosts = ["${LAN_ADDRESS}"]`] : []),
+  ...(MANAGED ? ["session_holders = true"] : []),
+]
 
 /** The server's origin for the page's terminal sockets: the server's own, or
  * a slow link to it when the environment asks for one. */
@@ -111,8 +123,8 @@ async function cleanup() {
   await Promise.all([...children].map(async (process) => {
     if (!process.pid || process.exitCode !== null || process.signalCode !== null) return
     const exited = once(process, "exit")
-    process.kill("SIGTERM")
-    const force = setTimeout(() => process.kill("SIGKILL"), 5000)
+    process.kill(STOP_SIGNAL)
+    const force = setTimeout(() => process.kill("SIGKILL"), MANAGED ? MANAGED_STOP_MS : STOP_MS)
     await exited
     clearTimeout(force)
   }))
@@ -130,7 +142,7 @@ for (const signal of ["SIGTERM", "SIGINT"] as const) process.once(signal, () => 
 
 try {
   await writeFile(join(config, "providers.toml"), `version = 1\n[scripted]\nprotocol = "openai"\nbase_url = "http://127.0.0.1:${model.port}/v1"\napi_key = "local-test-only"\ndiscover_models = false\n[[scripted.models]]\nid = "scripted"\ncontext_window = 128000\nmax_output_tokens = 4096\nsupports_thinking = true\nsupports_vision = true\n`)
-  await writeFile(join(config, "caudra.toml"), `version = 11\n[provider]\ndefault_model = "scripted/scripted"\nallowed_models = ["scripted/*"]\n[models]\nrefresh = false\n[telemetry]\nenabled = false\n[browser]\nexecutable = ${JSON.stringify(process.env.CAUDRA_E2E_BROWSER_EXECUTABLE ?? chromium.executablePath())}\nallow_unsandboxed = true\n${LAN_ADDRESS ? `[serve]\nallowed_hosts = ["${LAN_ADDRESS}"]\n` : ""}`)
+  await writeFile(join(config, "caudra.toml"), `version = 11\n[provider]\ndefault_model = "scripted/scripted"\nallowed_models = ["scripted/*"]\n[models]\nrefresh = false\n[telemetry]\nenabled = false\n[browser]\nexecutable = ${JSON.stringify(process.env.CAUDRA_E2E_BROWSER_EXECUTABLE ?? chromium.executablePath())}\nallow_unsandboxed = true\n${serveSection.length > 0 ? `[serve]\n${serveSection.join("\n")}\n` : ""}`)
   const server = child([BINARY, "serve", "--port", "0", "--yolo"], { env, cwd: env.HOME! })
   server.stderr!.on("data", (chunk) => { void appendFile(join(ROOT, "server.log"), chunk) })
   const login = await printedLink(server)

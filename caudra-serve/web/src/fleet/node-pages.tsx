@@ -2,6 +2,7 @@ import { lazy, Suspense, useEffect, useId, useMemo, useRef, useState, type React
 import { Link, Outlet, useNavigate, useParams } from "@tanstack/react-router"
 import { BrainIcon, ChartColumnIcon, CpuIcon, KeyRoundIcon, LibraryBigIcon, MessagesSquareIcon, NetworkIcon, SearchIcon, ServerCogIcon, ServerIcon, SettingsIcon, Share2Icon, VariableIcon, type LucideIcon } from "lucide-react"
 
+import { AttentionMark } from "#web/attention/context"
 import { BulkApply } from "#web/bulk/bulk-apply"
 import { BulkReceipt } from "#web/bulk/receipt"
 import { EmptyState } from "#web/components/surfaces/empty-state"
@@ -163,11 +164,12 @@ function NodePicker({ current, section }: { current: NodeId; section: NodeSectio
         <SelectValue className="min-w-0 truncate" />
       </SelectTrigger>
       <SelectContent>
-        <SelectItem value={SELF_NODE}><MachineMark node={SELF_NODE} />{hub}</SelectItem>
+        <SelectItem value={SELF_NODE}><MachineMark node={SELF_NODE} />{hub}<AttentionMark path={`node:${SELF_NODE}`} compact /></SelectItem>
         {paired.map((node) => (
           <SelectItem key={node.id} value={node.id}>
             <MachineMark node={node.id} />
             {node.label}
+            <AttentionMark path={`node:${node.id}`} compact />
           </SelectItem>
         ))}
       </SelectContent>
@@ -212,6 +214,7 @@ export function NodePage({ children = <Outlet /> }: { children?: ReactNode }) {
               return (
                 <Link key={shown} to={sectionPath(shown)} params={{ node: id }} className={SECTION_LINK} data-testid={`node-section-${shown}`}>
                   <Icon aria-hidden className="hidden size-4 @[60rem]:block" />{NODE_SECTION_LABELS[shown]}
+                  {shown === "providers" && <AttentionMark path={`node:${id}:providers`} compact />}
                 </Link>
               )
             })}

@@ -1,6 +1,6 @@
 import type { ChatItem } from "@/chat/types"
 import type { Turn } from "@/chat/turns"
-import { HTML_TITLE, itemMedia, mediaKey, type MediaItem, type PreviewKind } from "./model"
+import { HTML_TITLE, isInline, itemMedia, mediaKey, type MediaItem, type PreviewKind } from "./model"
 
 /** One version of an artifact: the media an item of the transcript showed. */
 export interface ArtifactVersion {
@@ -68,6 +68,7 @@ export const ARTIFACTS_PANEL = "preview"
 export const CLEARED_ARTIFACT_CHOICE: Record<keyof ArtifactChoice, undefined> = { artifact: undefined, media: undefined, origin: undefined }
 const CLOSED_PANEL = "chat"
 const PAGE_PREFIX = "page:"
+const SVG_PREFIX = "svg:"
 const SHEET_PREFIX = "sheet:"
 const DRAWING_PREFIX = "drawing:"
 const MEDIA_PREFIX = "media:"
@@ -105,8 +106,11 @@ export function artifactId(item: MediaItem): string | null {
   const source = item.source
   if (source?.type === "media" && item.kind === "sheet" && item.path) return `${SHEET_PREFIX}${item.path}`
   if (source?.type === "media" && item.kind === "drawing" && item.path) return `${DRAWING_PREFIX}${item.path}`
-  if (source?.type === "media")
-    return item.kind === "html" && item.title !== HTML_TITLE ? `${PAGE_PREFIX}${item.title}` : `${MEDIA_PREFIX}${source.sha256}`
+  if (source?.type === "media") {
+    if (item.kind === "svg" && item.render?.title) return `${SVG_PREFIX}${item.title}`
+    if (item.kind === "html" && (item.render?.title || item.title !== HTML_TITLE)) return `${PAGE_PREFIX}${item.title}`
+    return `${MEDIA_PREFIX}${source.sha256}`
+  }
   if (source?.type === "file") return `${FILE_PREFIX}${mediaKey(item)}`
   return null
 }
@@ -169,16 +173,30 @@ export function watchArtifacts(
   ready: boolean,
   turn: Turn | null,
   entities: Readonly<Record<string, ChatItem>>
-): { watch: ArtifactWatch; fresh: MediaItem[] } {
-  const shown = new Map<string, MediaItem>()
+): { watch: ArtifactWatch; fresh: MediaItem[]; choice?: ArtifactChoice } {
+  const shown = new Map<string, { media: MediaItem; scope: string }>()
+  const latest = new Map<string, MediaItem>()
   for (const key of turn?.items ?? []) {
     const entry = entities[key]
-    if (entry?.type === "tool") for (const { media } of itemMedia(entry)) if (artifactId(media) !== null) shown.set(mediaKey(media), media)
+    if (entry?.type !== "tool") continue
+    for (const publication of itemMedia(entry)) {
+      const { media } = publication
+      const id = artifactId(media)
+      if (id === null) continue
+      latest.set(id, media)
+      if (!isInline(media)) shown.set(mediaKey(media), publication)
+    }
   }
   const next = { session, ready, turn: turn?.id ?? null, seen: new Set(shown.keys()) }
   const known = watch?.session === session && watch.ready && ready ? (watch.turn === next.turn ? watch.seen : new Set<string>()) : null
   if (known === null) return { watch: next, fresh: [] }
-  return { watch: next, fresh: [...shown].filter(([key]) => !known.has(key)).map(([, item]) => item) }
+  const fresh = [...shown].filter(([key]) => !known.has(key)).map(([, item]) => item)
+  const last = fresh.at(-1)
+  if (!last) return { watch: next, fresh: [] }
+  const id = artifactId(last.media)!
+  // An inline revision later in the same update must not replace the deliverable on open.
+  const choice = latest.get(id) === last.media ? { ...CLEARED_ARTIFACT_CHOICE, artifact: id } : shownChoice(last.media, last.scope)
+  return { watch: next, fresh: fresh.map(({ media }) => media), choice }
 }
 
 export function autoOpens({ enabled, phone, panel, busy, dismissed }: AutoOpen): boolean {

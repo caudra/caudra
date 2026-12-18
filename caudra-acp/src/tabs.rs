@@ -20,6 +20,7 @@ use crate::errors::{internal, invalid_request, request_cancelled};
 use crate::fork::{NO_HANDOFF, OwnerFork, fork_response};
 use crate::lifecycle::{LeaseRelease, StartContext};
 use crate::methods;
+use crate::native::HostIntents;
 use crate::outbound::{Caller, ConnectionId, Outbound};
 use crate::ownership::{NewSession, NewSessionError, OwnerModel, SessionOwnership, admit_new};
 use crate::policy::NEW_SESSIONS_OFF;
@@ -403,15 +404,16 @@ impl Server {
         .detach();
     }
 
-    /// Forks a tab's published session into a tab the front end opens.
-    pub(crate) fn fork_tab(
+    /// The owner opens the destination, either as a tab or on a separate host.
+    pub(crate) fn fork_with_owner(
         &self,
         caller: Caller,
         request: ForkSessionRequest,
         at: Option<HistoryAnchor>,
     ) {
         let channel = match &self.ownership {
-            SessionOwnership::Tabs(Some(channel)) => channel.clone(),
+            SessionOwnership::Tabs(Some(channel)) => Some(channel.clone()),
+            SessionOwnership::Holder(_) => None,
             _ => return self.respond(caller, Err(invalid_request(NO_HANDOFF))),
         };
         let state = match self
@@ -423,6 +425,13 @@ impl Server {
             Ok(state) => state,
             Err(error) => return self.respond(caller, Err(error)),
         };
+        let intents = channel.is_none().then(|| {
+            let policy = self
+                .connections
+                .get(&caller.connection)
+                .and_then(|connection| connection.policy_source.clone());
+            self.node_intents(state).under(policy)
+        });
         self.fork_to_owner(
             state,
             caller,
@@ -431,9 +440,17 @@ impl Server {
             move |receipt, _policy| {
                 let expected = receipt.session.id;
                 Box::pin(async move {
-                    let opened = (channel.open)(TabOpen::Fork(Box::new(receipt)))
-                        .await
-                        .map_err(NewSessionError::into_acp)?;
+                    let opened = if let Some(channel) = channel {
+                        (channel.open)(TabOpen::Fork(Box::new(receipt)))
+                            .await
+                            .map_err(NewSessionError::into_acp)?
+                    } else {
+                        intents
+                            .ok_or_else(|| invalid_request(NO_HANDOFF))?
+                            .adopt_fork(receipt)
+                            .await
+                            .map_err(|error| internal(&error))?
+                    };
                     if opened != expected {
                         return Err(internal(WRONG_SESSION));
                     }
@@ -484,9 +501,14 @@ impl Server {
                     if !self.forks_from(&parent, &outbound) {
                         return Err(request_cancelled());
                     }
-                    let client = self.client_profile(caller.connection);
-                    let state = self.opened_tab(&caller, &sid)?;
-                    Ok(fork_response(state, &parent, &outbound, offer, &client))
+                    let meta = if self.serves_tabs() {
+                        let client = self.client_profile(caller.connection);
+                        let state = self.opened_tab(&caller, &sid)?;
+                        methods::session_meta(state, None, &client)
+                    } else {
+                        Default::default()
+                    };
+                    Ok(fork_response(sid, &parent, &outbound, offer, meta))
                 });
                 self.respond(caller, result);
             }

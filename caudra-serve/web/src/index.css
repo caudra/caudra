@@ -131,6 +131,25 @@ button, [role="button"] { touch-action: manipulation; }
   *, *::before, *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0s !important; transition-delay: 0s !important; scroll-behavior: auto !important; }
 }
 
+@layer base {
+  :is([data-fold="folded"], [data-fold="folded"] :has([data-fold-toggle])) > :not([data-fold-toggle], [data-fold-keep], :has([data-fold-toggle])) {
+    display: none !important;
+  }
+  [data-fold="folded"]:is([data-slot="dialog-content"], [data-slot="alert-dialog-content"], [data-slot="sheet-content"]) {
+    height: auto !important;
+    min-height: 0 !important;
+  }
+  [data-slot="sheet-content"][data-fold="folded"]:is([data-side="left"], [data-side="right"]) {
+    bottom: auto !important;
+    border-bottom-width: 1px;
+  }
+  :is([data-slot="dialog-overlay"], [data-slot="alert-dialog-overlay"], [data-slot="sheet-overlay"])[data-fold="folded"] {
+    -webkit-backdrop-filter: none !important;
+    backdrop-filter: none !important;
+    background-color: rgb(0 0 0 / 0.04) !important;
+  }
+}
+
 /* Set by useAppliedEffects where a blur would be painted on the CPU every frame. */
 [data-reduced-effects] :is([data-slot="dialog-overlay"], [data-slot="alert-dialog-overlay"], [data-slot="sheet-overlay"]) {
   -webkit-backdrop-filter: none;

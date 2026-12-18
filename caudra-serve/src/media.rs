@@ -17,6 +17,7 @@ use caudra_agent::session::live_media::{self, Served};
 use caudra_agent::session::persist::SessionWriter;
 use caudra_agent::session::shown_media::{saved_session_shows, saved_sessions_show};
 use caudra_browser::render::FRAME_CSP;
+pub(crate) use caudra_browser::render::SVG_FRAME_CSP;
 use caudra_storage::StateDir;
 use caudra_storage::id::SessionId;
 use caudra_storage::media::{MediaHash, MediaStore};
@@ -58,8 +59,6 @@ pub(crate) const SUMMARY_PATH: &str = "/media/{sha256}/summary";
 const HASH_SEGMENT: &str = "{sha256}";
 const INSTANCE_FIELD: &str = "instance";
 pub(crate) const CSP: &str = "sandbox; default-src 'none'; base-uri 'none'; form-action 'none'";
-pub(crate) const SVG_FRAME_CSP: &str =
-    "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:";
 pub(crate) const PLAYBACK_CACHE: &str = "private, no-store";
 const BYTE_RANGES: &str = "bytes";
 const PLAYABLE_TYPES: [&str; 2] = ["audio/", "video/"];
@@ -126,6 +125,13 @@ enum Delivery {
 }
 
 impl Delivery {
+    fn served(self) -> Served {
+        match self {
+            Self::Html => Served::Page,
+            Self::Download | Self::Play | Self::Svg => Served::File,
+        }
+    }
+
     /// Where the node whose frames sit under `prefix` serves `hash` this way.
     fn path(self, prefix: &str, hash: &MediaHash) -> String {
         let route = match self {
@@ -236,8 +242,9 @@ pub(crate) async fn frame_ticket(
     Path(hash): Path<String>,
     Extension(holder): Extension<Principal>,
     Query(selection): Query<Selection>,
+    Query(media): Query<MediaQuery>,
 ) -> Result<Json<FrameTicketReply>, Refusal> {
-    let scope = published(&state, &hash, Delivery::Html).await?;
+    let scope = published(&state, &hash, Delivery::Html, media.session()).await?;
     Ok(Json(frame_ticket_reply(
         &state.auth,
         scope,
@@ -251,8 +258,9 @@ pub(crate) async fn svg_frame_ticket(
     Path(hash): Path<String>,
     Extension(holder): Extension<Principal>,
     Query(selection): Query<Selection>,
+    Query(media): Query<MediaQuery>,
 ) -> Result<Json<FrameTicketReply>, Refusal> {
-    let scope = published(&state, &hash, Delivery::Svg).await?;
+    let scope = published(&state, &hash, Delivery::Svg, media.session()).await?;
     Ok(Json(frame_ticket_reply(
         &state.auth,
         scope,
@@ -267,10 +275,11 @@ async fn published(
     state: &Arc<NodeState>,
     hash: &str,
     delivery: Delivery,
+    shown_in: Option<SessionId>,
 ) -> Result<String, Refusal> {
     let hash: MediaHash = hash.parse().map_err(|_| StatusCode::NOT_FOUND)?;
     let scope = delivery.path(&state.frame_prefix, &hash);
-    open(Arc::clone(state), hash, delivery, None).await?;
+    open(Arc::clone(state), hash, delivery, shown_in).await?;
     Ok(scope)
 }
 
@@ -293,8 +302,9 @@ pub(crate) async fn frame(
     State(state): State<Arc<NodeState>>,
     Path(hash): Path<String>,
     Query(query): Query<TicketQuery>,
+    Query(media): Query<MediaQuery>,
 ) -> Result<Response, Refusal> {
-    let (body, size) = framed(state, &hash, &query, Delivery::Html).await?;
+    let (body, size) = framed(state, &hash, &query, Delivery::Html, media.session()).await?;
     Ok(document(body, size, HTML_KIND, FRAME_CSP)?)
 }
 
@@ -302,8 +312,9 @@ pub(crate) async fn svg_frame(
     State(state): State<Arc<NodeState>>,
     Path(hash): Path<String>,
     Query(query): Query<TicketQuery>,
+    Query(media): Query<MediaQuery>,
 ) -> Result<Response, Refusal> {
-    let (body, size) = framed(state, &hash, &query, Delivery::Svg).await?;
+    let (body, size) = framed(state, &hash, &query, Delivery::Svg, media.session()).await?;
     Ok(svg_document(body, size)?)
 }
 
@@ -313,6 +324,7 @@ async fn framed(
     hash: &str,
     query: &TicketQuery,
     delivery: Delivery,
+    shown_in: Option<SessionId>,
 ) -> Result<(Body, u64), Refusal> {
     let hash: MediaHash = hash.parse().map_err(|_| StatusCode::NOT_FOUND)?;
     state
@@ -323,7 +335,7 @@ async fn framed(
             Instant::now(),
         )
         .ok_or(StatusCode::UNAUTHORIZED)?;
-    let MediaFile { file, size, .. } = open(state, hash, delivery, None).await?;
+    let MediaFile { file, size, .. } = open(state, hash, delivery, shown_in).await?;
     let body = Body::from_stream(ReaderStream::new(
         tokio::fs::File::from_std(file).take(size),
     ));
@@ -349,7 +361,7 @@ pub(crate) async fn play_ticket(
     Extension(holder): Extension<Principal>,
     Query(selection): Query<Selection>,
 ) -> Result<Json<PlayTicketReply>, Refusal> {
-    let scope = published(&state, &hash, Delivery::Play).await?;
+    let scope = published(&state, &hash, Delivery::Play, None).await?;
     Ok(Json(play_ticket_reply(
         &state.auth,
         scope,
@@ -597,9 +609,22 @@ async fn open(
     delivery: Delivery,
     shown_in: Option<SessionId>,
 ) -> Result<MediaFile, Refusal> {
-    let named = || stored_reference(&state, &hash, delivery, shown_in);
-    if !(named().await? || (queued_saves_written(&state.state_dir).await && named().await?)) {
-        return Err(StatusCode::NOT_FOUND.into());
+    let served = delivery.served();
+    let named = |held| stored_reference(&state, &hash, served, shown_in, held);
+    if !named(Vec::new()).await? {
+        let _admitted = QUEUED_SAVES_ADMISSION
+            .try_acquire()
+            .map_err(|_| StatusCode::NOT_FOUND)?;
+        let host = Arc::clone(&state.host);
+        let target = hash.clone();
+        let (written, held) = tokio::join!(
+            queued_saves_written(&state.state_dir),
+            spawn_blocking(move || host.held_media(&target, served, shown_in)),
+        );
+        let held = held.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        if !(written || held.is_some()) || !named(held.unwrap_or_default()).await? {
+            return Err(StatusCode::NOT_FOUND.into());
+        }
     }
     spawn_blocking(move || -> Result<MediaFile, Refusal> {
         let mut file =
@@ -627,14 +652,15 @@ async fn open(
 async fn stored_reference(
     state: &Arc<NodeState>,
     hash: &MediaHash,
-    delivery: Delivery,
+    served: Served,
     shown_in: Option<SessionId>,
+    held: Vec<SessionId>,
 ) -> Result<bool, StatusCode> {
     let (state, hash) = (Arc::clone(state), hash.clone());
     spawn_blocking(move || {
         let database =
             SessionDatabase::open_read_only(&state.state_dir).map_err(|_| StatusCode::NOT_FOUND)?;
-        referenced(&state, &database, &hash, delivery, shown_in)
+        referenced(&state, &database, &hash, served, shown_in, held)
     })
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
@@ -647,20 +673,18 @@ fn referenced(
     state: &NodeState,
     database: &SessionDatabase,
     hash: &MediaHash,
-    delivery: Delivery,
+    served: Served,
     shown_in: Option<SessionId>,
+    held: Vec<SessionId>,
 ) -> Result<bool, StatusCode> {
     let visible = state
         .host
         .session_visibility()
         .snapshot(&state.state_dir)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let served = match delivery {
-        Delivery::Html => Served::Page,
-        Delivery::Download | Delivery::Play | Delivery::Svg => Served::File,
-    };
     let granted = live_media::publishers(&state.state_dir, hash, served)
         .into_iter()
+        .chain(held)
         .filter(|session| visible.contains(*session));
     if !database
         .saved_among(granted)
@@ -680,11 +704,8 @@ fn referenced(
 
 /// Waits up to [`QUEUED_SAVES_WAIT`] for the saves this process's sessions queued so far to
 /// reach disk, on the notice every waiter for the writer's next pass shares. False when none
-/// run here, the writer did not answer in time, or [`QUEUED_SAVES_WAITERS`] already wait.
+/// run here or the writer did not answer in time.
 async fn queued_saves_written(state_dir: &StateDir) -> bool {
-    let Ok(_admitted) = QUEUED_SAVES_ADMISSION.try_acquire() else {
-        return false;
-    };
     let Some(notice) = SessionWriter::running(state_dir).map(|writer| writer.pass_notice()) else {
         return false;
     };
@@ -798,6 +819,7 @@ mod tests {
     use caudra_agent::session::live_media::LiveMedia;
     use caudra_agent::session::persist::SessionWriter;
     use caudra_agent::tools::native::html_render;
+    use caudra_agent::types::RenderDisplay;
     use caudra_agent::{AgentEvent, Envelope, History, StoredSession, ToolDoneEvent, ToolOutput};
     use caudra_providers::{ContentBlock, Message, Role};
     use caudra_storage::id::SessionId;
@@ -836,6 +858,7 @@ mod tests {
     const VIDEO: &[u8] = b"\0\0\0\x18ftypmp42\0\0\0\0mp42isom";
     const AUDIO: &[u8] = b"OggS\0\x02\0\0\0\0\0\0\0\0";
     const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
+    const VIEW_BOX: [f64; 4] = [0.0, 0.0, 4.0, 4.0];
     const SECRET: &[u8] = b"a file only a hidden session holds";
     const REWOUND_PAGE_OPENED: &str = "a page only a rewound turn rendered must not open";
     const UNDONE_REWIND_CLOSED: &str = "undoing the rewind must open its turn's page again";
@@ -919,6 +942,7 @@ mod tests {
                 bytes: media.bytes,
                 media,
                 title: None,
+                display: RenderDisplay::Artifact,
             }),
         );
         path
@@ -1292,6 +1316,7 @@ mod tests {
                 bytes: media.bytes,
                 media,
                 title: None,
+                display: RenderDisplay::Artifact,
             },
         );
         if let Some(host) = &host {
@@ -1423,6 +1448,36 @@ mod tests {
         );
 
         assert_eq!(reply.status, status);
+    }
+
+    #[test_case(HTML, FRAME_TICKET; "html")]
+    #[test_case(SVG, SVG_FRAME_TICKET; "svg")]
+    fn frame_requests_can_skip_listing_all_sessions(body: &str, minting: &str) {
+        let server = TestServer::start();
+        let media = MediaStore::new(&server.state_dir)
+            .put(body.as_bytes())
+            .unwrap();
+        let path = format!("{SELF_PREFIX}{PREFIX}{}", media.sha256);
+        let id = save(&server, rendered(media));
+        let hint = format!("{SESSION_FIELD}={id}");
+
+        rusqlite::Connection::open(server.state_dir.path().join(SESSIONS_DB_FILE))
+            .unwrap()
+            .execute_batch(
+                "PRAGMA ignore_check_constraints = ON;
+                 INSERT INTO sessions (id, format_version, title, cwd, model, created_at,
+                     updated_at, token_usage, metadata)
+                 SELECT x'', format_version, title, cwd, model, created_at, updated_at,
+                     token_usage, metadata FROM sessions;",
+            )
+            .unwrap();
+
+        let minting = format!("{minting}?{hint}");
+        let url = ticket(&server, &path, &minting, &server.device_token());
+        assert!(!url.contains(&format!("{SESSION_FIELD}=")));
+        let reply = server.send(Method::GET, &format!("{url}&{hint}"), |request| request);
+        assert_eq!(reply.status, StatusCode::OK);
+        assert_eq!(reply.body, body);
     }
 
     #[test_case("bytes=0-3", StatusCode::PARTIAL_CONTENT, "<!do"; "closed")]
@@ -1575,6 +1630,7 @@ mod tests {
                 bytes: media.bytes,
                 media,
                 title: None,
+                display: RenderDisplay::Artifact,
             },
         );
         let token = server.device_token();
@@ -1735,6 +1791,7 @@ mod tests {
                 bytes: media.bytes,
                 media,
                 title: None,
+                display: RenderDisplay::Artifact,
             })
         }
     }
@@ -1965,6 +2022,7 @@ mod tests {
             bytes: media.bytes,
             media,
             title: None,
+            display: RenderDisplay::Artifact,
         }
     }
 
@@ -2177,6 +2235,29 @@ mod tests {
             request.bearer_auth(server.device_token())
         });
         assert_eq!(reply.status, StatusCode::NOT_FOUND);
+    }
+
+    /// A published SVG is a file, so not even bytes that read as HTML open it as a page.
+    #[test_case(STYLED_SVG.as_bytes(), SVG_FRAME_TICKET, StatusCode::OK; "as_an_svg_frame")]
+    #[test_case(HTML.as_bytes(), FRAME_TICKET, StatusCode::NOT_FOUND; "never_as_an_html_frame")]
+    fn a_published_svg_opens_only_as_an_svg_frame(bytes: &[u8], minting: &str, status: StatusCode) {
+        let server = TestServer::start();
+        let media = MediaStore::new(&server.state_dir).put(bytes).unwrap();
+        let path = html_render::url(&media);
+        save(
+            &server,
+            ToolOutput::SvgRender {
+                bytes: media.bytes,
+                media,
+                title: None,
+                display: RenderDisplay::Inline,
+                view_box: VIEW_BOX,
+            },
+        );
+        let reply = server.send(Method::POST, &format!("{path}/{minting}"), |request| {
+            request.bearer_auth(server.device_token())
+        });
+        assert_eq!(reply.status, status);
     }
 
     #[test_case(HTML.as_bytes(), FRAME_TICKET, "/frame?", "/svg-frame?"; "html_frame_ticket_opens_no_svg_frame")]

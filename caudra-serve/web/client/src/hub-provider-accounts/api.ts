@@ -25,6 +25,8 @@ export const loginFinishPath = (id: string) => `${loginPath(id)}/finish`
 const kindSchema = z.enum(["subscription", "api_key", "keyless"])
 
 const windowSchema = z.object({
+  config_name: z.string().nullish(),
+  model_scope: z.string().nullish(),
   label: z.string(),
   used_percent: z.number(),
   /** Unix milliseconds. */
@@ -43,7 +45,7 @@ const readingSchema = z.object({
 const noteSchema = z.object({ label: z.string(), detail: z.string() })
 
 /** The hub's own share-left thresholds for the provider, which colour a reading's bars. */
-const thresholds = { switch_below: z.number(), prefer_below: z.number() }
+const thresholds = { switch_below: z.number(), prefer_below: z.number(), windows: z.array(z.string()).nullish() }
 
 /** What the hub read itself of a subscription it stores. `reading` while a read is under way. */
 const hubReadingSchema = z.discriminatedUnion("state", [

@@ -75,9 +75,8 @@ const WEB_ABOUT: &str = "How `webfetch` and `websearch` reach the web: the \
      both send. A redirect may lead \
      to a listed target only from another one. Only the global caudra.toml may hold this table, \
      and a change applies at once.";
-const SERVE_ABOUT: &str = "More names and page origins `caudra serve` answers, besides \
-     localhost and the addresses it listens on. Only the global caudra.toml may hold this table, \
-     and a change applies when the server starts.";
+const SERVE_ABOUT: &str = "Browser access and local session hosts for `caudra serve`. Only the \
+     global caudra.toml may hold this table, and a change applies when the server starts.";
 const LINK_ABOUT: &str = "Which hubs a process links to from here: `caudra node` on a \
      machine of its own, or the TUI. What those hubs may do here is the machine's link limits, \
      which `caudra link limits` shows. Only the global caudra.toml may hold this table, and a \
@@ -329,7 +328,7 @@ mod tests {
                 &config.telemetry,
                 &config.worktrees,
                 &config.hooks,
-                (&config.web, &config.websearch),
+                (&config.web, &config.websearch, &config.serve),
                 &config.decisions,
                 &config.plugins,
             )
@@ -395,6 +394,13 @@ mod tests {
             .unwrap();
         assert!(config.decisions.endpoint.is_none());
         assert_eq!(config.decisions.features, Default::default());
+    }
+
+    #[test]
+    fn serve_reference_defaults_to_no_session_hosts() {
+        let live = document().render(Render::Live { defaults: true });
+        let example: Value = toml::from_str(&live).unwrap();
+        assert_eq!(example["serve"]["session_holders"].as_bool(), Some(false));
     }
 
     #[test]

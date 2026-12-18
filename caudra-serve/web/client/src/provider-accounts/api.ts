@@ -24,6 +24,8 @@ export const switchingPath = (node: NodeId) => `${nodePrefix(node)}${SWITCHING_P
 const time = z.iso.datetime()
 
 const windowSchema = z.object({
+  config_name: z.string().nullish(),
+  model_scope: z.string().nullish(),
   /** Such as `5h`, `weekly`, or `weekly opus`. */
   label: z.string(),
   /** 0 to 100, and 0 once the window has reset. */

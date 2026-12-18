@@ -6,7 +6,7 @@ import { createRoot, type Root } from "react-dom/client"
 import { COMPUTERS_TITLE } from "@/computers/text"
 import { EFFECTS_KEY, REDUCED_EFFECTS, setEffects, useAppliedEffects } from "#web/components/effects"
 import { MESSAGING } from "#web/messaging/search"
-import { destinations, NOTIFICATIONS, RESTART_SERVER, RESTARTING, SERVER_SETTINGS, SettingsMenu, settingsActions, SETTINGS } from "#web/components/settings-menu"
+import { destinations, MIGRATE_TITLE, NOTIFICATIONS, RESTART_SERVER, RESTARTING, SERVER_SETTINGS, SettingsMenu, settingsActions, SETTINGS } from "#web/components/settings-menu"
 import type { Shell } from "#web/components/shell"
 import { Shortcuts } from "#web/components/shortcuts"
 import { setTheme, THEME_KEY, useAppliedTheme } from "#web/components/theme"
@@ -15,10 +15,11 @@ import { TooltipProvider } from "#web/components/ui/tooltip"
 import { appRouter } from "#web/router"
 import { MANAGE, PREFERENCES } from "#web/fleet/navigation"
 import { CONNECT_INTERFACE } from "@/lib/pair-interface"
+import { SESSION_HOSTS } from "@/sessions/hosts"
 import { until } from "#web/test/owner-agent"
 import { toastsFromNow } from "#web/test/toasts"
 import { createAppStore, StoreContext, type AppStore, type ServerInfo, type WebhookListing } from "@/store"
-import { RESTART_PATH } from "@/store/shell"
+import { MIGRATING_RESTART_PATH, MIGRATION_REQUIRED, RESTART_PATH } from "@/store/shell"
 
 const DEVICES = "Devices"
 const PROVIDER_ACCOUNTS = "Provider accounts"
@@ -36,7 +37,14 @@ const SERVER_VERSION = '[data-testid="server-version"]'
 const RELEASE_NOTES = "release-notes"
 const RELEASE_SECTION = "v0-2-0-preview-17"
 const CONFIRM_RESTART = '[data-testid="confirm-restart-server"]'
+const CONFIRM_MIGRATION = '[data-testid="confirm-migrate-restart"]'
+const CANCEL = "Cancel"
 const BINARY_FAILS = "Not restarting: /usr/bin/caudra --version failed (exit status: 1)."
+const HOST_BUSY = "Not restarting: the session host for ~/work/api is busy."
+const MIGRATION_REASON = `${MIGRATION_REQUIRED} Save and stop 2 idle session host(s) and reopen them after the upgrade. To confirm, run \`caudra serve restart --migrate\`.`
+const MIGRATION_NOT_FIRST = `Not restarting: another caudra process holds the database. ${MIGRATION_REQUIRED}`
+const PLAIN_RESTART = `POST ${RESTART_PATH}`
+const MIGRATING_RESTART = `POST ${MIGRATING_RESTART_PATH}`
 const ACCEPTED = 202
 const CONFLICT = 409
 const INFO: ServerInfo = { version: "0.2.0-preview.17", pid: 42, started_at: "2026-11-11T00:00:00Z", ephemeral: false }
@@ -297,14 +305,16 @@ test("offline disables remote actions but preferences still apply locally", asyn
 
 test("the palette opens Devices, Nodes and Restart server only while the server answers, and sets the theme and effects", () => {
   const shell: Shell = { openPalette: mock(), newSession: mock(), openHelp: mock(), openDevices: mock(), openProviderAccounts: mock(), openNodes: mock(), openSettings: mock(), openIntegrations: mock(), openApps: mock(), openConnect: mock(), openPush: mock(), openMessaging: mock(), openWebhooks: mock(), openInbox: mock(), openIssues: mock(), askRestart: mock() }
-  const actions = (online: boolean, webhooks = false) => settingsActions(shell, online, destinations(shell, webhooks, mock()), mock())
-  const labels = (online: boolean, webhooks = false) => actions(online, webhooks).map((action) => action.label)
+  const actions = (online: boolean, webhooks = false, hosts = false) => settingsActions(shell, online, destinations(shell, { webhooks, hosts }, mock()), mock())
+  const labels = (online: boolean, webhooks = false, hosts = false) => actions(online, webhooks, hosts).map((action) => action.label)
   const page = ["Theme: Light", "Theme: Dark", "Theme: System", "Effects: Auto", "Effects: Full", "Effects: Reduced"]
   const run = (label: string) => actions(false).find((action) => action.label === label)!.run()
 
   expect(labels(true)).toEqual(expect.arrayContaining(["Open Devices", "Open Provider accounts", "Open Nodes", `Open ${SERVER_SETTINGS}`, "Open Integrations", "Open Apps", `Open ${CONNECT_INTERFACE}`, `Open ${NOTIFICATIONS}`, "Open Inbox", `Open ${MESSAGING}`, RESTART_SERVER, ...page]))
   expect(labels(true)).not.toContain("Open Webhooks")
   expect(labels(true, true)).toContain("Open Webhooks")
+  expect(labels(true)).not.toContain(`Open ${SESSION_HOSTS}`)
+  expect(labels(true, false, true)).toContain(`Open ${SESSION_HOSTS}`)
   expect(labels(false, true)).toEqual(["Open Preferences", ...page])
   actions(true).find((action) => action.label === "Open Nodes")!.run()
   actions(true).find((action) => action.label === `Open ${SERVER_SETTINGS}`)!.run()
@@ -318,26 +328,79 @@ test("the palette opens Devices, Nodes and Restart server only while the server 
   expect(localStorage.getItem(EFFECTS_KEY)).toBe("reduced")
 })
 
-test.each([
-  [ACCEPTED, "", RESTARTING],
-  [CONFLICT, BINARY_FAILS, BINARY_FAILS],
-])("Restart server asks first, then asks the server to restart, which answers %p", async (status, body, shown) => {
-  const restarts: (string | undefined)[] = []
+/** Answers each restart request with the next of `answers`, and records its method and path. */
+async function mountRestarts(answers: [number, string][]) {
+  const restarts: string[] = []
   const fetch = (input: RequestInfo | URL, init?: RequestInit) => {
-    if (String(input) !== RESTART_PATH) return new Promise<Response>(() => undefined)
-    restarts.push(init?.method)
+    const path = String(input)
+    if (path !== RESTART_PATH && path !== MIGRATING_RESTART_PATH) return new Promise<Response>(() => undefined)
+    restarts.push(`${init?.method} ${path}`)
+    const [status, body] = answers.shift()!
     return Promise.resolve(new Response(body || null, { status }))
   }
   await mount("online", null, null, fetch)
   await openMenu()
-
   await manage(RESTART_SERVER)
   await settle()
+  return restarts
+}
+
+const migration = () =>
+  [...document.querySelectorAll<HTMLElement>('[role="alertdialog"]')].find((dialog) => dialog.querySelector("h2")?.textContent === MIGRATE_TITLE)
+
+const toastTitles = (toasts: ReturnType<typeof toastsFromNow>) => toasts().map((entry) => "title" in entry && entry.title)
+
+async function confirmMigration(restarts: string[]) {
+  await act(async () => document.querySelector<HTMLElement>(CONFIRM_RESTART)!.click())
+  await until(() => migration() !== undefined)
+  expect(restarts).toEqual([PLAIN_RESTART])
+  expect(migration()!.textContent).toContain(MIGRATION_REASON)
+}
+
+test.each([
+  [ACCEPTED, "", RESTARTING],
+  [CONFLICT, BINARY_FAILS, BINARY_FAILS],
+  [CONFLICT, HOST_BUSY, HOST_BUSY],
+  [CONFLICT, MIGRATION_NOT_FIRST, MIGRATION_NOT_FIRST],
+])("Restart server asks first, then asks the server to restart, which answers %p", async (status, body, shown) => {
+  const restarts = await mountRestarts([[status, body]])
   expect(restarts).toEqual([])
   const toasts = toastsFromNow()
   await act(async () => document.querySelector<HTMLElement>(CONFIRM_RESTART)!.click())
   await until(() => toasts().length > 0)
 
-  expect(restarts).toEqual(["POST"])
-  expect(toasts().map((entry) => "title" in entry && entry.title)).toEqual([shown])
+  expect(restarts).toEqual([PLAIN_RESTART])
+  expect(toastTitles(toasts)).toEqual([shown])
+  expect(migration()).toBeUndefined()
+})
+
+test.each([
+  [ACCEPTED, "", RESTARTING],
+  [CONFLICT, HOST_BUSY, HOST_BUSY],
+])("a restart that needs a migration shows the server's reason and migrates once confirmed, which answers %p", async (status, body, shown) => {
+  const restarts = await mountRestarts([[CONFLICT, MIGRATION_REASON], [status, body]])
+  const toasts = toastsFromNow()
+  await confirmMigration(restarts)
+  expect(toasts()).toEqual([])
+
+  await act(async () => document.querySelector<HTMLElement>(CONFIRM_MIGRATION)!.click())
+  await until(() => toasts().length > 0)
+
+  expect(restarts).toEqual([PLAIN_RESTART, MIGRATING_RESTART])
+  expect(toastTitles(toasts)).toEqual([shown])
+  await settle()
+  expect(migration()).toBeUndefined()
+})
+
+test("cancelling the migration stops nothing and asks nothing more", async () => {
+  const restarts = await mountRestarts([[CONFLICT, MIGRATION_REASON]])
+  const toasts = toastsFromNow()
+  await confirmMigration(restarts)
+
+  await click([...migration()!.querySelectorAll("button")].find((button) => button.textContent === CANCEL)!)
+  await settle()
+
+  expect(migration()).toBeUndefined()
+  expect(restarts).toEqual([PLAIN_RESTART])
+  expect(toasts()).toEqual([])
 })

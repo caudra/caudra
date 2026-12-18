@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { detectType, load, render } from "pele/lazy"
 
-import { diagramNode } from "#web/chat/mermaid"
+import { diagramNode, settledLines } from "#web/chat/mermaid"
 
 const STYLED = 'flowchart LR\n  A[Draft] --> B[Done]\n  classDef hot fill:#ff0000\n  class A hot'
 const HOT_FILL = "#ff0000"
@@ -27,5 +27,16 @@ describe("diagram SVG from Pele", () => {
 
   test("text that is no diagram has no type to load", () => {
     expect(detectType("just some words")).toBeNull()
+  })
+})
+
+describe("a diagram still being written", () => {
+  test.each([
+    ["flowchart LR", ""],
+    ["flowchart LR\n  A --> B", ""],
+    ["flowchart LR\n  A --> B\n  B --> C", "flowchart LR\n  A --> B"],
+    ["flowchart LR\n  A --> B\n  B --> C\n", "flowchart LR\n  A --> B\n  B --> C"],
+  ])("draws only its finished lines: %p", (text, drawable) => {
+    expect(settledLines(text)).toBe(drawable)
   })
 })

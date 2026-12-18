@@ -1,0 +1,154 @@
+import { PROVIDER } from "../client/src/provider-accounts/fixture"
+import { expect, test, type Page } from "@playwright/test"
+import { execFile } from "node:child_process"
+import { join } from "node:path"
+import { promisify } from "node:util"
+import { expectSessionsTab, showProjectsTab, startSession } from "./actions"
+import { runtime, signIn } from "./linked-machine"
+import { ASK_REGION, WEB_ASK_NOTE_PROMPT, WEB_ASK_REPLY } from "./model"
+import { hideSidebarSheet } from "./settings"
+
+const exec = promisify(execFile)
+const FIRST = "attention-api"
+const SECOND = "attention-web"
+const SUMMARY = "/api/inbox/summary"
+const ACCOUNTS = "/api/n/self/manage/provider-accounts"
+
+async function ask(page: Page, root: string) {
+  const path = await startSession(page, root)
+  await page.getByTestId("prompt").filter({ visible: true }).fill(WEB_ASK_NOTE_PROMPT)
+  await page.getByTestId("send").filter({ visible: true }).click()
+  await expect(page.getByTestId("attention-seat").getByText(ASK_REGION.question).filter({ visible: true })).toBeVisible()
+  return path.split("/").at(-1)!
+}
+
+async function answer(page: Page) {
+  const seat = page.getByTestId("attention-seat").filter({ visible: true })
+  await seat.getByRole("radio").first().check()
+  await seat.getByRole("button", { name: "Answer", exact: true }).click()
+  await expect(page.getByText(WEB_ASK_REPLY, { exact: true }).filter({ visible: true })).toBeVisible()
+}
+
+test("Needs you counts across projects and keeps updating while collapsed", async ({ page }, info) => {
+  test.skip(info.project.name !== "desktop", "uses the persistent sidebar beside chat")
+  const hub = await runtime()
+  for (const name of [FIRST, SECOND]) {
+    const cwd = join(hub.project, name)
+    await exec("git", ["init", "-b", "main", cwd], { env: hub.env })
+    await exec("git", [
+      "-c", "user.name=Attention", "-c", "user.email=test@example.invalid",
+      "commit", "--allow-empty", "--no-gpg-sign", "-m", "Root",
+    ], { cwd, env: hub.env })
+  }
+  let held = 2
+  const resets = new Date(Date.now() + 60 * 60_000)
+  await page.clock.install()
+  await page.route((url) => url.pathname === SUMMARY, async (route) => {
+    const response = await route.fetch()
+    await route.fulfill({ response, json: { ...await response.json(), held } })
+  })
+  await page.route((url) => url.pathname === ACCOUNTS, (route) => {
+    const account = {
+      ...PROVIDER.accounts[0]!, observed_at: new Date().toISOString(), reading_age_secs: 0,
+      windows: [{ label: "5h", used_percent: 92, resets_at: resets.toISOString() }], left_percent: 8,
+    }
+    return route.fulfill({ json: { providers: [{ ...PROVIDER, accounts: [account] }] } })
+  })
+  await signIn(page, hub)
+  const first = await ask(page, join(hub.project, FIRST))
+  await page.getByTestId("sidebar-buttons").getByRole("button", { name: "New session", exact: true }).click()
+  const second = await ask(page, join(hub.project, SECOND))
+
+  const section = page.getByTestId("needs-you")
+  const toggle = section.getByTestId("needs-you-toggle")
+  const count = section.getByTestId("needs-you-count")
+  const waiting = section.getByTestId("needs-you-group-session:waiting")
+  const overview = page.getByTestId("needs-you-overview")
+  const local = page.locator('[data-section="needs"]')
+  const row = local.getByTestId("session-row")
+  await expect(section).toHaveCount(1)
+  await expect(toggle).toHaveAttribute("aria-expanded", "true")
+  await expect(count).toHaveText("5")
+  await expect(waiting).toContainText("2 sessions")
+  await expect(section.getByTestId("needs-you-group-held")).toContainText("2")
+  await expect(section.getByTestId("needs-you-group-quota:anthropic")).toContainText("8% left")
+  await expect(local).toHaveAccessibleName("Action required")
+  await expect(local.locator(`[data-session-id="${second}"]`)).toBeVisible()
+  await waiting.click()
+  await expect(overview).toContainText(FIRST)
+  await expect(overview).toContainText(SECOND)
+  await expect(overview).not.toContainText("8% left")
+  await page.keyboard.press("Escape")
+  await expect(overview).toBeHidden()
+
+  const search = page.getByTestId("session-search")
+  await search.fill("absentattentionneedle")
+  await search.press("Enter")
+  await expect(page.getByTestId("clear-search")).toBeVisible()
+  await expect(local).toBeHidden()
+  await expect(waiting).toContainText("2 sessions")
+  await expect(count).toHaveText("5")
+  await page.getByTestId("clear-search").click()
+
+  await toggle.click()
+  const tree = await showProjectsTab(page)
+  await expect(waiting).toBeHidden()
+  await expect(count).toHaveText("5")
+  await tree.getByTestId("project").filter({ hasText: FIRST }).click()
+  await expectSessionsTab(page)
+  await expect(row).toHaveAttribute("data-session-id", first)
+  await row.click()
+  await expect(page).toHaveURL((url) => url.pathname.endsWith(`/sessions/${first}`))
+  await answer(page)
+  await expect(count).toHaveText("4")
+  await expect(toggle).toHaveAttribute("aria-expanded", "false")
+  await section.getByTestId("needs-you-open").click()
+  await expect(overview).toBeVisible()
+  await expect(overview).toContainText(SECOND)
+  await expect(overview).toContainText("8% left")
+  await page.keyboard.press("Escape")
+  await expect(overview).toBeHidden()
+  await expect(toggle).toHaveAttribute("aria-expanded", "false")
+  await toggle.click()
+  await waiting.click()
+  await expect(page).toHaveURL((url) => url.pathname.endsWith(`/sessions/${second}`))
+  await answer(page)
+  await expect(count).toHaveText("3")
+  await expect(waiting).toBeHidden()
+  await section.getByTestId("needs-you-group-held").click()
+  await expect(page.getByTestId("inbox-all-reviews")).toBeVisible()
+  await page.keyboard.press("Escape")
+  await expect(count).toHaveText("3")
+  for (held of [1, 0]) {
+    for (const hidden of [true, false]) {
+      await page.evaluate(value => {
+        Object.defineProperty(document, "hidden", { configurable: true, value })
+        document.dispatchEvent(new Event("visibilitychange"))
+      }, hidden)
+    }
+    await expect(count).toHaveText(String(held + 1))
+  }
+  await section.getByTestId("needs-you-group-quota:anthropic").click()
+  await expect(page.locator("[data-quota-focus]")).toContainText("work")
+  await expect(page.getByTestId("attention-nodes")).toContainText("8% left")
+  await page.clock.fastForward("01:01:00")
+  await expect(page.getByTestId("attention-nodes")).toHaveCount(0)
+  await page.getByTestId("leave-fleet").click()
+  await expect(section).toHaveCount(0)
+})
+
+test("the last answer removes Needs you from the sidebar or phone drawer", async ({ page }, info) => {
+  const hub = await runtime()
+  await signIn(page, hub)
+  await ask(page, hub.project)
+  const phone = info.project.name === "phone"
+  const drawer = page.getByTestId("drawer-toggle").filter({ visible: true })
+  if (phone) await drawer.click()
+  const section = page.getByTestId("needs-you")
+  await expect(section.getByTestId("needs-you-count")).toHaveText("1")
+  if (phone) await hideSidebarSheet(page)
+  await answer(page)
+  if (phone) await drawer.click()
+  await expectSessionsTab(page)
+  await expect(section).toHaveCount(0)
+})

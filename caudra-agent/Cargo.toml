@@ -77,6 +77,8 @@ sha2 = { workspace = true }
 ironcalc = { workspace = true }
 bitcode = { workspace = true }
 quick-xml = { workspace = true }
+roxmltree = { workspace = true }
+cssparser = { workspace = true }
 rayon = { workspace = true }
 zip = { workspace = true }
 serde_yaml = { workspace = true }

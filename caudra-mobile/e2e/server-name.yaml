@@ -1,20 +1,18 @@
 appId: ${APP_ID}
 ---
-# Starts on the sessions list. Names the paired server on the phone, checks the home title and the card's addresses,
+# Starts on the sessions list. Names the paired server on the phone, checks the home title and the addresses on its Settings page,
 # then goes back to the server's name. Then renames the server for every device from Linked machines, checks the
 # home title, and goes back to the host name.
 - tapOn:
     id: settings
+- tapOn:
+    id: settings-this-server
 - scrollUntilVisible:
     element:
       id: server-address-.*-0
-- tapOn:
-    id: settings-server-more-.*
-- extendedWaitUntil:
-    visible:
+- scrollUntilVisible:
+    element:
       id: settings-rename-.*
-    timeout: 10000
-- waitForAnimationToEnd
 - tapOn:
     id: settings-rename-.*
 - tapOn:
@@ -30,21 +28,17 @@ appId: ${APP_ID}
     timeout: 10000
 - assertVisible: ${SERVER_LABEL}
 - back
+- back
 - assertVisible:
     id: server-switcher
     text: .*${SERVER_LABEL}.*
 - tapOn:
     id: settings
+- tapOn:
+    id: settings-this-server
 - scrollUntilVisible:
     element:
-      id: settings-server-more-.*
-- tapOn:
-    id: settings-server-more-.*
-- extendedWaitUntil:
-    visible:
       id: settings-rename-.*
-    timeout: 10000
-- waitForAnimationToEnd
 - tapOn:
     id: settings-rename-.*
 - tapOn:
@@ -55,16 +49,14 @@ appId: ${APP_ID}
     timeout: 10000
 - assertNotVisible: ${SERVER_LABEL}
 - back
+- back
 - assertVisible:
     id: sessions
 - tapOn:
     id: settings
-# Settings keeps where it was scrolled to, and Devices sits at its top.
 - scrollUntilVisible:
     element:
       id: settings-devices-.*
-    direction: UP
-    direction: UP
 - tapOn:
     id: settings-devices-.*
 - scrollUntilVisible:
@@ -97,7 +89,6 @@ appId: ${APP_ID}
 - scrollUntilVisible:
     element:
       id: settings-devices-.*
-    direction: UP
 - tapOn:
     id: settings-devices-.*
 - scrollUntilVisible:

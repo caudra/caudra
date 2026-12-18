@@ -12,6 +12,7 @@ import {
   type TaskQueueItem,
 } from "@/acp/controls"
 import { MOVE_CHAIN_LIMIT } from "@/composer/lanes"
+import { itemsOf, unreadGuidanceText } from "@/chat/reducer"
 import { RETURNED_SEPARATOR, rowIdOf } from "@/composer/task-lanes"
 import { controlsOf, returnedOf, shownTaskQueue, taskWaiting, type AppStore, type TokenStorage } from "@/store"
 import { listing, opened, OwnerAgent, REVISION, SESSION, until } from "#web/test/owner-agent"
@@ -147,6 +148,7 @@ test("guidance the task gave back waits for its message box, joined, and goes on
   changed(agent, held([], REVISION + 2), { ended: true, withdrawn: [{ id: "g2", text: RETURNED[1] }] })
   await until(() => returnedOf(store.getState(), SESSION, TASK)?.length === 2)
 
+  await until(() => itemsOf(store.getState().sessions[SESSION]).some(item => item.type === "notice" && item.text === unreadGuidanceText(TASK)))
   expect(store.getState().takeReturnedGuidance(SESSION, TASK)).toBe(RETURNED.join(RETURNED_SEPARATOR))
   expect(store.getState().takeReturnedGuidance(SESSION, TASK)).toBeNull()
 })

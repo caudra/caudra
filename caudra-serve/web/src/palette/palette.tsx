@@ -256,6 +256,7 @@ export default function Palette({
       }}
     >
       <DialogContent
+        foldable={false}
         onCloseAutoFocus={(event) => {
           if (!(trigger.current instanceof HTMLElement)) return
           event.preventDefault()

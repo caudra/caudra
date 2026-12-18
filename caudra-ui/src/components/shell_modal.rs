@@ -34,7 +34,7 @@ use crate::components::keybindings::{Bind, key};
 use crate::components::list_picker::{ListPicker, PickerAction, PickerItem};
 use crate::components::modal::Modal;
 use crate::components::scrollbar::{Scrollbar, ScrollbarMouse};
-use crate::components::task_card::{self, fact, literal_body, literal_code, status_style};
+use crate::components::task_card::{self, fact, literal_body, literal_command, status_style};
 use crate::components::tooltip::Tip;
 use crate::components::{
     HISTORY_HINTS, Hint, HintBar, ModalScroll, Overlay, escape_terminal_controls, format_elapsed,
@@ -396,7 +396,7 @@ impl CommandRows {
     fn rows(&mut self, command: &str, width: u16) -> &[Line<'static>] {
         let key = (width, theme::generation());
         if self.key != Some(key) {
-            self.lines = literal_code(command, SHELL_LANGUAGE, width);
+            self.lines = literal_command(command, width);
             self.key = Some(key);
         }
         &self.lines

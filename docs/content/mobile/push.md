@@ -114,7 +114,7 @@ To silence one session, tap `Controls` in its chat's header, then `Notifications
 
 A snoozed or muted session sends no alerts, including permission requests and questions, and stays on the home screen with a muted bell icon. Alerts held back are not sent when the snooze or mute ends, but a session that waits for you still shows under `Needs you`.
 
-To set `Quiet hours`, such as 22:00 to 07:00, choose `Quiet hours and finished turns` in a server's `⋮` menu in `Settings`. Finished turns and errors wait during quiet hours, and arrive as one summary alert when quiet hours end. Quiet hours follow the phone's time zone. When you travel, the app moves them to the new zone the next time it connects.
+To set `Quiet hours`, such as 22:00 to 07:00, open `Settings`, tap the server, then choose `Quiet hours and finished turns`. Finished turns and errors wait during quiet hours, and arrive as one summary alert when quiet hours end. Quiet hours follow the phone's time zone. When you travel, the app moves them to the new zone the next time it connects.
 
 `Finished turns` picks how the phone shows a session that finishes its turn:
 
@@ -138,7 +138,7 @@ With notifications on, a turn you start on the phone gets a progress card that u
 - Tap `Follow` in another session's header to show its card.
 - `Unpin` in the header or on the card stops updates, as does swiping the card away. Otherwise the card closes when the turn and its background work finish.
 
-On Android 16, Android can promote the card to a Live Update with a status bar chip. Earlier versions show an ongoing notification. `Live progress` in `Settings` holds these controls:
+On Android 16, Android can promote the card to a Live Update with a status bar chip. Earlier versions show an ongoing notification. `Live progress` under `Settings` > `Notifications` holds these controls:
 
 | Control | What it does |
 | --- | --- |

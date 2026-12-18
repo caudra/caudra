@@ -19,7 +19,8 @@ import { ToggleGroup, ToggleGroupItem } from "#web/components/ui/toggle-group"
 import { Tooltip, TooltipContent, TooltipTrigger } from "#web/components/ui/tooltip"
 import { releaseNotesPlace } from "@/docs/address"
 import { useDocsNavigation } from "#web/docs/navigation"
-import { FLEET, FLEET_PAGES, HUB, MANAGE, NOTIFICATIONS, PREFERENCES, SettingsNavigation, THIS_BROWSER, WORKSPACE, type FleetAddress, type SettingsPanel } from "#web/fleet/navigation"
+import { AttentionMark } from "#web/attention/context"
+import { FLEET, FLEET_PAGES, HUB, MANAGE, NOTIFICATIONS, PREFERENCES, SettingsNavigation, shownFleetPages, THIS_BROWSER, WORKSPACE, type FleetAddress, type SettingsPanel } from "#web/fleet/navigation"
 import { SHELL_KEYS } from "#web/lib/keybindings"
 import { serverVersion } from "#web/lib/server-status"
 import { useArtifactsAutoOpen } from "#web/media/auto-open-setting"
@@ -27,7 +28,8 @@ import { MESSAGING } from "#web/messaging/search"
 import { matchesAction } from "#web/palette/match"
 import type { PaletteAction } from "#web/palette/palette"
 import { SELF_NODE } from "@/lib/node"
-import { hubName, useApp, webhooksOn } from "@/store"
+import { hubName, sessionHostsOn, useApp, webhooksOn } from "@/store"
+import { MigrationRequired } from "@/store/shell"
 
 export { NOTIFICATIONS }
 export const SETTINGS = "Settings"
@@ -36,6 +38,9 @@ export const OPEN_ARTIFACTS = "Open new artifacts beside the chat"
 export const RESTART_SERVER = "Restart server…"
 export const RESTARTING = "Restarting the server. This page reconnects once it is back."
 const RESTART_DETAIL = "Sessions stop and resume when it is back. Terminals keep running."
+export const MIGRATE_TITLE = "Migrate the database?"
+const MIGRATE_AND_RESTART = "Stop hosts and migrate"
+const MIGRATE_DETAIL = "Caudra saves and stops every session host, migrates the database, then restarts the server and the hosts."
 const RELEASE_NOTES = "Release notes"
 const SEARCH = "Search settings"
 const SERVER = "Server node"
@@ -43,7 +48,13 @@ const SERVER = "Server node"
 type Destination = PaletteAction & { group: string; icon: LucideIcon }
 type DestinationPath = FleetAddress | "/nodes/$node/models"
 
-export function destinations(shell: Shell, webhooks: boolean, navigate: (to: DestinationPath) => void): Destination[] {
+/** What the server offers beyond every server's pages: webhooks, and session hosts. */
+export interface Offered {
+  webhooks: boolean
+  hosts: boolean
+}
+
+export function destinations(shell: Shell, { webhooks, hosts }: Offered, navigate: (to: DestinationPath) => void): Destination[] {
   const open: Partial<Record<typeof FLEET_PAGES[number]["id"], () => void>> = {
     nodes: shell.openNodes, devices: shell.openDevices, integrations: shell.openIntegrations,
     apps: shell.openApps, messaging: () => shell.openMessaging(), connect: shell.openConnect, push: shell.openPush,
@@ -51,7 +62,7 @@ export function destinations(shell: Shell, webhooks: boolean, navigate: (to: Des
   return [
     { id: "server-settings", label: SERVER_SETTINGS, group: SERVER, icon: SlidersHorizontalIcon, aliases: "global caudra.toml config node settings", run: shell.openSettings },
     { id: "models", label: "Models", group: SERVER, icon: GaugeIcon, aliases: "node models", run: () => navigate("/nodes/$node/models") },
-    ...FLEET_PAGES.map(({ id, to, label, icon, group, aliases }) => ({
+    ...shownFleetPages(hosts).map(({ id, to, label, icon, group, aliases }) => ({
       id, label, icon, group, aliases, run: open[id] ?? (() => navigate(to)),
     })),
     { id: "provider-accounts", label: "Provider accounts", group: FLEET, icon: GaugeIcon, aliases: "quotas limits", run: shell.openProviderAccounts },
@@ -63,8 +74,9 @@ export function destinations(shell: Shell, webhooks: boolean, navigate: (to: Des
 export function useDestinations() {
   const shell = useShell()
   const webhooks = useApp(webhooksOn)
+  const hosts = useApp(sessionHostsOn)
   const router = useRouter()
-  return destinations(shell, webhooks, (to) => {
+  return destinations(shell, { webhooks, hosts }, (to) => {
     if (to === "/nodes/$node/models") void router.navigate({ to, params: { node: SELF_NODE } })
     else void router.navigate({ to })
   })
@@ -159,14 +171,14 @@ function Manage({ close }: { close: () => void }) {
             if (!matches.length) return null
             return (
               <section key={group}>
-                <h3 className="px-2 text-xs font-medium text-muted-foreground">{group}</h3>
+                <h3 className="px-2 text-xs font-medium text-muted-foreground">{group} <AttentionMark path={`group:${group}`} /></h3>
                 <div className="mt-1 grid grid-cols-1 sm:grid-cols-2">
                   {matches.map(({ id, label, icon: Icon, run }) => (
                     <Button key={id} variant="ghost" disabled={!online && id !== "preferences"} className="justify-start font-normal pointer-coarse:min-h-11" data-testid={id === "restart-server" ? id : `open-${id}`} onClick={() => {
                       if (id !== "preferences") close()
                       run()
                     }}>
-                      <Icon />{label}
+                      <Icon /><span className="truncate">{label}</span><AttentionMark path={id} />
                     </Button>
                   ))}
                 </div>
@@ -224,7 +236,7 @@ export function SettingsMenu({ iconOnly = false }: { iconOnly?: boolean }) {
           <TooltipTrigger asChild>
             <DropdownMenuTrigger asChild>
               <Button variant="ghost" size="icon-sm" aria-label={SETTINGS} data-testid="settings">
-                <SettingsIcon />
+                <SettingsIcon /><AttentionMark path="settings" compact />
               </Button>
             </DropdownMenuTrigger>
           </TooltipTrigger>
@@ -238,7 +250,7 @@ export function SettingsMenu({ iconOnly = false }: { iconOnly?: boolean }) {
             className="h-10 min-w-0 flex-1 justify-start rounded-none px-3 font-normal pointer-coarse:min-h-11"
             data-testid="settings"
           >
-            <SettingsIcon />
+            <SettingsIcon /><AttentionMark path="settings" compact />
             {SETTINGS}
           </Button>
         </DropdownMenuTrigger>
@@ -255,13 +267,13 @@ export function SettingsMenu({ iconOnly = false }: { iconOnly?: boolean }) {
       >
         <DropdownMenuLabel>{WORKSPACE}</DropdownMenuLabel>
         <DropdownMenuItem disabled={!online} onSelect={opens(openInbox)} data-testid="open-inbox">
-          <InboxIcon />Inbox…
+          <InboxIcon />Inbox…<AttentionMark path="inbox" />
         </DropdownMenuItem>
         <DropdownMenuItem disabled={!online} onSelect={opens(() => openMessaging())} data-testid="open-messaging">
-          <MessagesSquareIcon />{MESSAGING}
+          <MessagesSquareIcon />{MESSAGING}<AttentionMark path="messaging" />
         </DropdownMenuItem>
         <DropdownMenuItem disabled={!online} onSelect={opens(openApps)} data-testid="open-apps">
-          <BlocksIcon />Apps
+          <BlocksIcon />Apps<AttentionMark path="apps" />
         </DropdownMenuItem>
         <DropdownMenuItem disabled={!online} onSelect={showComputers} data-testid="open-computers">
           <MonitorIcon />{COMPUTERS_TITLE}
@@ -271,7 +283,7 @@ export function SettingsMenu({ iconOnly = false }: { iconOnly?: boolean }) {
           <PaletteIcon />{PREFERENCES}<DropdownMenuShortcut>{THIS_BROWSER}</DropdownMenuShortcut>
         </DropdownMenuItem>
         <DropdownMenuItem disabled={!online} onSelect={opens(() => show("manage"))} data-testid="open-manage">
-          <SlidersHorizontalIcon />{MANAGE}<DropdownMenuShortcut>{online ? "Hub & nodes" : "Offline"}</DropdownMenuShortcut>
+          <SlidersHorizontalIcon />{MANAGE}<AttentionMark path="manage" /><DropdownMenuShortcut className="truncate">{online ? "Hub & nodes" : "Offline"}</DropdownMenuShortcut>
         </DropdownMenuItem>
         <DropdownMenuSeparator />
         <DropdownMenuItem onSelect={opens(openHelp)}>
@@ -288,28 +300,43 @@ export function SettingsMenu({ iconOnly = false }: { iconOnly?: boolean }) {
   )
 }
 
-/** Asks before the server restarts, and says what it answered. */
+/** Asks before the server restarts, and says what it answered. A restart
+ * that needs a database migration asks again before it stops the idle
+ * session hosts. */
 export function RestartServerDialog({ open, onOpenChange, onCloseAutoFocus }: { open: boolean; onOpenChange: (open: boolean) => void; onCloseAutoFocus?: (event: Event) => void }) {
   const restartServer = useApp((state) => state.restartServer)
-  const restart = async () => {
+  const [migration, setMigration] = useState<string | null>(null)
+  const restart = async (migrate: boolean) => {
     try {
-      await restartServer()
+      await restartServer(migrate)
       toast.success(RESTARTING)
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : String(error))
+      if (error instanceof MigrationRequired) setMigration(error.message)
+      else toast.error(error instanceof Error ? error.message : String(error))
     }
   }
   return (
-    <ConfirmAction
-      open={open}
-      onOpenChange={onOpenChange}
-      onCloseAutoFocus={onCloseAutoFocus}
-      title="Restart the server?"
-      detail={RESTART_DETAIL}
-      confirm="Restart"
-      destructive={false}
-      onConfirm={() => void restart()}
-      testId="confirm-restart-server"
-    />
+    <>
+      <ConfirmAction
+        open={open}
+        onOpenChange={onOpenChange}
+        onCloseAutoFocus={onCloseAutoFocus}
+        title="Restart the server?"
+        detail={RESTART_DETAIL}
+        confirm="Restart"
+        destructive={false}
+        onConfirm={() => void restart(false)}
+        testId="confirm-restart-server"
+      />
+      <ConfirmAction
+        open={migration !== null}
+        onOpenChange={(opened) => { if (!opened) setMigration(null) }}
+        title={MIGRATE_TITLE}
+        detail={<><span className="block whitespace-pre-wrap">{migration}</span><span className="mt-2 block">{MIGRATE_DETAIL}</span></>}
+        confirm={MIGRATE_AND_RESTART}
+        onConfirm={() => void restart(true)}
+        testId="confirm-migrate-restart"
+      />
+    </>
   )
 }

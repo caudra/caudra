@@ -361,7 +361,7 @@ fn stored_window(window: &QuotaWindow, source: Option<QuotaSource>) -> StoredQuo
 }
 
 /// A kind this build does not know is dropped rather than misread.
-fn quota_window(stored: &StoredQuotaWindow) -> Option<QuotaWindow> {
+pub fn quota_window(stored: &StoredQuotaWindow) -> Option<QuotaWindow> {
     let kind = match (stored.kind.as_str(), stored.scope.clone()) {
         (KIND_FIVE_HOUR, _) => WindowKind::FiveHour,
         (KIND_WEEKLY, _) => WindowKind::Weekly,

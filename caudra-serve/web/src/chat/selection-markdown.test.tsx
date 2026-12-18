@@ -5,6 +5,7 @@ import { createRoot, type Root } from "react-dom/client"
 import { SECTION_BREAK } from "@/chat/copy-markdown"
 import { CodeBlock } from "#web/chat/code-block"
 import { Markdown } from "#web/chat/markdown"
+import { SHOW_REASONING, Thinking } from "#web/chat/thinking"
 import { Text } from "#web/chat/tools/bodies/kit"
 import { copyAsMarkdown, MESSAGE_LIST, selectionMarkdown, THOUGHT_TITLE } from "#web/chat/selection-markdown"
 
@@ -124,6 +125,21 @@ describe("copying one reply", () => {
 })
 
 describe("copying several rows", () => {
+  test("copying an open thought leaves out the preview control", async () => {
+    const list = await mount(
+      <>
+        <Row kind="thinking" index={0}>
+          <Thinking item={{ type: "message", role: "thought", key: "thought", text: THOUGHT.repeat(300) }} />
+        </Row>
+        <Reply index={1} text={REPLY} />
+      </>
+    )
+    expect(list.textContent).toContain(SHOW_REASONING)
+    const copied = selectionMarkdown(whole(list), list)
+    expect(copied).toContain(THOUGHT)
+    expect(copied).not.toContain(SHOW_REASONING)
+  })
+
   test("each row is a section under its heading, collapsed rows only their line", async () => {
     const list = await mount(
       <>

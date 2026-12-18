@@ -130,6 +130,7 @@ members = [
   "caudra-emil",
   "caudra-engine",
   "caudra-files",
+  "caudra-format",
   "caudra-grab",
   "caudra-graph",
   "caudra-graph-index",
@@ -235,6 +236,7 @@ caudra-ui = { path = "caudra-ui" }
 caudra-lua = { path = "caudra-lua" }
 caudra-config-macro = { path = "caudra-config-macro" }
 caudra-lua-macro = { path = "caudra-lua-macro" }
+caudra-format = { path = "caudra-format" }
 caudra-grab = { path = "caudra-grab" }
 caudra-h3 = { path = "caudra-h3" }
 caudra-highlight = { path = "caudra-highlight" }
@@ -289,6 +291,7 @@ bs58 = "0.5"
 uuid = { version = "1", default-features = false, features = ["std", "v7"] }
 ratatui = { version = "0.30", features = ["unstable-rendered-line-info"] }
 crossterm = { version = "0.29", features = ["osc52"] }
+cssparser = "0.38.0"
 color-eyre = { version = "0.6", default-features = false, features = ["track-caller"] }
 termini = "1"
 thiserror = "2"
@@ -386,6 +389,11 @@ include_dir = "0.7"
 mlua = { version = "0.12", features = ["luau", "async", "send", "serde", "macros"] }
 # The fork carries optional `mcp`/`cli` features, the disjunctive-action label fix and `keep_graph` until upstream takes them.
 tla-checker = { git = "https://github.com/tensorninja/tla-rs", rev = "807f334a2825cd6f225fc9a61870d1ab6e4acd86", default-features = false }
+# A git pin: oxc_formatter on crates.io stopped in 2023, and the oxc crates it takes types from must come from the same revision.
+oxc_allocator = { git = "https://github.com/oxc-project/oxc", rev = "63228730a6f9ce14b871cd6cc2c70e90c5aa0c56" }
+oxc_formatter = { git = "https://github.com/oxc-project/oxc", rev = "63228730a6f9ce14b871cd6cc2c70e90c5aa0c56" }
+oxc_formatter_core = { git = "https://github.com/oxc-project/oxc", rev = "63228730a6f9ce14b871cd6cc2c70e90c5aa0c56" }
+oxc_span = { git = "https://github.com/oxc-project/oxc", rev = "63228730a6f9ce14b871cd6cc2c70e90c5aa0c56" }
 notify = { version = "=9.0.0", default-features = false, features = ["flume", "macos_fsevent"] }
 serde_yaml = { package = "yaml_serde", version = "0.10.7" }
 shell-words = "1"

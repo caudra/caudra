@@ -229,7 +229,7 @@
     margin: -0.5rem -0.5rem -0.5rem 0.25rem;
   }
   .chat-reply > .row-details {
-    margin: -0.5rem 0 -0.75rem 0.25rem;
+    margin: -0.5rem 0 0 0.25rem;
   }
   :is(.chat-prompt, .chat-reply) > .markdown-frame {
     display: block;

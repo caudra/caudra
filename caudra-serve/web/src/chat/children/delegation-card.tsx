@@ -1,5 +1,5 @@
-import { ArrowUpRightIcon, BotIcon, BracesIcon, BrainIcon, SquareIcon, type LucideIcon } from "lucide-react"
-import { memo, useContext, useMemo, useState, type ComponentProps, type ReactNode } from "react"
+import { ArrowUpRightIcon, BotIcon, BracesIcon, BrainIcon, ChevronRightIcon, SquareIcon, type LucideIcon } from "lucide-react"
+import { createContext, memo, useContext, useMemo, useReducer, useState, type ComponentProps, type ReactNode } from "react"
 
 import { formatElapsed } from "@/chat/clock"
 import { Clock } from "#web/chat/clock-leaf"
@@ -13,7 +13,7 @@ import { ChatRowMenu } from "#web/chat/row-menu"
 import { COPY_SKIP } from "#web/chat/selection-markdown"
 import { CHILD_MENU, childMenuLabel, useChildMenu } from "#web/chat/subagent-card"
 import { measureHeader, STICKY_HEADER, STICKY_SCOPE } from "#web/chat/sticky"
-import { Qualifier, StateSlot } from "#web/chat/tools/header"
+import { callBadge, Qualifier, StateSlot } from "#web/chat/tools/header"
 import { useHeldHeight } from "#web/chat/tools/held-height"
 import { EARLY_NOTE, headerOf, PROVENANCE_LABELS, STATE_LABELS, toolDetails, type HeaderParts } from "@/chat/tools/model"
 import { innerCalls, nestedHeader, parsedOutput, rowCalls, type NestedCall } from "@/chat/tools/nested"
@@ -52,6 +52,7 @@ const ACTIVITY = "Activity"
 const RESULTS = "Results"
 const TABS = [ACTIVITY, BRIEF, CHILD_DETAILS, RESULTS]
 const NO_CALLS: readonly NestedCall[] = []
+const ReleaseHeight = createContext<() => void>(() => {})
 
 /** A line of facts about a child or a task, leaving out the ones it does not know. */
 export function Facts({ facts }: { facts: readonly (string | undefined)[] }) {
@@ -85,25 +86,26 @@ export function ChildTime({ subagent }: { subagent: Subagent }) {
   return <span className="tool-clock">{subagent.state === "working" || subagent.durationMs === undefined ? "" : formatElapsed(subagent.durationMs)}</span>
 }
 
-/** The slot that draws how the child stands, then the icon every child
- * shares. A child stopping draws the stop glyph, not the spinner it ran under. */
 export function StandingIcons({ standing }: { standing: Standing }) {
-  return (
-    <>
-      <StateSlot execution={standing.execution} label={standing.word} problem={standing.tone === "warning"} icon={standing.execution === "cancelling" ? SquareIcon : undefined} />
-      <BotIcon className="tool-icon" aria-hidden />
-    </>
-  )
+  const { execution, word, tone } = standing
+  return <StateSlot icon={BotIcon} kind={SUBAGENT} state={{ execution, label: word, problem: tone === "warning", override: execution === "cancelling" ? SquareIcon : undefined }} />
 }
 
 /** One step of a child as a line of its card, a call's header in `parts`,
  * with what goes under it. A `stateless` step draws no state. */
-function StepRow({ parts, icon: Icon, stateless = false, children }: { parts: HeaderParts; icon: LucideIcon; stateless?: boolean; children?: ReactNode }) {
+function StepRow({ parts, icon, stateless = false, children, calls, place }: { parts: HeaderParts; icon: LucideIcon; stateless?: boolean; children?: ReactNode; calls: readonly NestedCall[]; place: StepPlace }) {
+  const [open, setOpen] = useState(false)
+  const release = useContext(ReleaseHeight)
+  const foldable = calls.length > 0
+  const Header = foldable ? "button" : "div"
+  const failed = calls.filter(call => call.execution === "failed").length
+  const running = stateless ? 0 : calls.filter(call => call.execution === "running").length
   return (
     <li data-testid="delegation-step" data-status={parts.execution} data-displaced={stateless || undefined}>
-      <div className="tool-header delegation-step" data-tone={parts.tone ?? undefined}>
-        {stateless ? <span className="tool-state" aria-hidden /> : <StateSlot execution={parts.execution} label={parts.state} problem={parts.problem !== null} abandoned={parts.abandoned} />}
-        <Icon className="tool-icon" aria-hidden />
+      <Header className="tool-header delegation-step" data-tone={parts.tone ?? undefined}
+        type={foldable ? "button" : undefined} aria-expanded={foldable ? open : undefined}
+        onClick={foldable ? () => { if (open) release(); setOpen(!open) } : undefined}>
+        <StateSlot icon={icon} state={stateless ? undefined : callBadge(parts)} />
         <span className="tool-verb">{parts.verb}</span>
         <span className={cn("tool-target", parts.literal && "font-mono")} title={parts.target}>{parts.target}</span>
         {parts.qualifier && <Qualifier text={parts.qualifier} hidden={parts.qualifier === parts.state} />}
@@ -112,7 +114,14 @@ function StepRow({ parts, icon: Icon, stateless = false, children }: { parts: He
             {PROVENANCE_LABELS[chip]}
           </span>
         ))}
-      </div>
+        {foldable && <>
+          <span className="shrink-0 text-muted-foreground">{calls.length} {calls.length === 1 ? "call" : "calls"}</span>
+          {running > 0 && <span className="shrink-0">{running} running</span>}
+          {failed > 0 && <span className="shrink-0 text-destructive">{failed} failed</span>}
+          <ChevronRightIcon aria-hidden className={cn("size-3.5 shrink-0", open && "rotate-90")} />
+        </>}
+      </Header>
+      {open && <NestedSteps calls={calls} place={place} />}
       {children}
     </li>
   )
@@ -124,8 +133,7 @@ function PhaseLine({ phase }: { phase: Phase }) {
   return (
     <li data-testid="delegation-step" data-phase={phase.kind} data-now={phase.now || undefined}>
       <div className="tool-header delegation-step">
-        {phase.now ? <StateSlot execution="running" label={STATE_LABELS.running} /> : <span className="tool-state" aria-hidden />}
-        {phase.kind === "thought" ? <BrainIcon className="tool-icon" aria-hidden /> : <span className="tool-icon" aria-hidden />}
+        <StateSlot icon={phase.kind === "thought" ? BrainIcon : undefined} state={phase.now ? { execution: "running", label: STATE_LABELS.running } : undefined} />
         <span className="tool-verb">{phase.verb}</span>
         <span className="tool-target" title={phase.target}>{phase.target}</span>
       </div>
@@ -163,7 +171,7 @@ function NestedSteps({ calls, place }: { calls: readonly NestedCall[]; place: St
   if (calls.length === 0) return null
   return (
     <ol className="delegation-steps" data-calls>
-      {calls.map((call, index) => <NestedStep key={index} call={call} place={place} />)}
+      {calls.map((call, index) => <NestedStep key={call.ranBy?.id ?? index} call={call} place={place} />)}
     </ol>
   )
 }
@@ -173,8 +181,7 @@ const NestedStep = memo(function NestedStep({ call, place }: { call: NestedCall;
   const parts = useMemo(() => nestedHeader(call, parsedOutput(call.output)), [call])
   const calls = useMemo(() => innerCalls(call), [call])
   return (
-    <StepRow parts={parts} icon={toolIcons[toolEntry(null, call.tool).icon]}>
-      <NestedSteps calls={calls} place={place} />
+    <StepRow parts={parts} icon={toolIcons[toolEntry(null, call.tool).icon]} calls={calls} place={place}>
       {call.tool === DELEGATING_TOOL && call.ranBy && <DelegatedSteps place={place} callId={call.ranBy.id} />}
     </StepRow>
   )
@@ -190,8 +197,7 @@ function CallStep({ item, current, place }: { item: ToolItem; current: boolean; 
   const runs = runsCalls(call)
   const calls = useMemo(() => (runs ? rowCalls(item) : NO_CALLS), [runs, item])
   return (
-    <StepRow parts={shown} icon={toolIcons[toolEntry(call.structured?.card?.family, call.toolName).icon]} stateless={displaced}>
-      <NestedSteps calls={calls} place={place} />
+    <StepRow parts={shown} icon={toolIcons[toolEntry(call.structured?.card?.family, call.toolName).icon]} stateless={displaced} calls={calls} place={place}>
       {call.toolName === DELEGATING_TOOL && <DelegatedSteps place={place} callId={item.id} />}
     </StepRow>
   )
@@ -384,7 +390,8 @@ export const DelegationCard = memo(function DelegationCard({ subagentId, item }:
   const [inspection, setInspection] = useState<string>()
   const tab = inspection ?? (working ? ACTIVITY : RESULTS)
   const count = useParent((session) => historyOf(session?.childConversations[subagentId]?.shown).keys.length)
-  const held = useHeldHeight(working, count)
+  const [collapses, release] = useReducer(value => value + 1, 0)
+  const held = useHeldHeight(working, count + collapses)
   const label = subagent?.label || subagentId
   const details = item ? toolDetails(item.call, item.id) : { facts: [] }
   const menu = useRowDetailsKey(details, !!item)
@@ -397,10 +404,10 @@ export const DelegationCard = memo(function DelegationCard({ subagentId, item }:
   return (
     <ChildFrame {...(item ? menu.row : {})} data-testid="delegation-card" data-tool={item?.call.toolName ?? undefined} data-status={item?.call.execution} data-state={subagent?.state ?? "working"} data-standing={standing.word} data-child={subagentId} aria-current={shown || undefined} tone={standing.tone} head={
       <>
-        <BotIcon className="tool-icon" role="img" aria-label={SUBAGENT} />
+        <StandingIcons standing={standing} />
         {parent ? <OpenConversation sessionId={parent.sessionId} subagentId={subagentId} label={label} /> : <span className="delegation-label">{label}</span>}
         <div className="delegation-standing">
-          <StatusPill size="sm" tone={standingTone(standing, subagent?.state ?? "working")} live={standing.execution === "running"} label={standing.word} data-testid="delegation-status" />
+          <StatusPill size="sm" tone={standingTone(standing, subagent?.state ?? "working")} aria-hidden label={standing.word} data-testid="delegation-status" />
           {subagent && <ChildTime subagent={subagent} />}
         </div>
         {item ? (
@@ -424,7 +431,7 @@ export const DelegationCard = memo(function DelegationCard({ subagentId, item }:
           {TABS.map((name) => <TabsTrigger key={name} value={name}>{name}</TabsTrigger>)}
         </TabsList>
         <TabsContent value={ACTIVITY}>
-          {count > 0 ? <div ref={held}><Steps subagentId={subagentId} depth={0} /></div> : <p className="delegation-empty">{working ? "No steps yet." : "No steps recorded."}</p>}
+          {count > 0 ? <div ref={held}><ReleaseHeight value={release}><Steps subagentId={subagentId} depth={0} /></ReleaseHeight></div> : <p className="delegation-empty">{working ? "No steps yet." : "No steps recorded."}</p>}
         </TabsContent>
         <TabsContent value={BRIEF}>
           {subagent?.prompt ? <Markdown text={subagent.prompt} /> : <p className="delegation-empty">No brief available.</p>}

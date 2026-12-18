@@ -4,7 +4,7 @@ import { appendFile, chmod, copyFile, mkdir, mkdtemp, readdir, readFile, realpat
 import { homedir, tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
 
-import { BATCH_CHILD_A_LABEL, BATCH_CHILD_B_DONE, BATCH_CHILD_B_LABEL, BATCH_CHILDREN_PROMPT, BATCH_CHILDREN_REPLY, BTW_ANSWER, BTW_QUESTION, CHILD_A_LABEL, CHILD_A_STARTED, CHILD_A_WAIT, CHILD_B_DONE, CHILD_B_LABEL, CHILD_B_STARTED, CHILD_B_WAIT, CHILD_GUIDE, CHILD_GUIDED_REPLY, CHILDREN_PROMPT, CHILDREN_REPLY, DECISION_PROMPT, DECISION_REPLY, DIFF_AFTER, DIFF_BEFORE, DIFF_PROMPT, DIFF_REPLY, HANDOFF_DONE, HANDOFF_PROMPT, HANDOFF_STATUS, HOLD_DONE, HOLD_PROMPT, HOLD_STATUS, IMAGE_PROMPT, IMAGE_REPLY, LIVE_AGAIN_PROMPT, LIVE_DONE, LIVE_FIRST, LIVE_PROMPT, NODE_PROMPT, NODE_REPLY, PLAN_READY_DONE, PLAN_READY_PROMPT, PHONE_MARKDOWN_PROMPT, PLAN_READY_REPLY, QUEUE_HOLD_DONE, QUEUE_HOLD_PROMPT, QUEUE_HOLD_STATUS, QUEUE_PROMPT, QUEUE_REPLY, RESUME_DONE, RESUME_PROMPT, RESUME_STATUS, scriptedModel, SHELL_CHILD_DONE, SHELL_CHILD_LABEL, SHELL_CHILD_OUTPUT, SHELL_CHILD_PROMPT, SHELL_CHILD_REPLY, SHELL_MOVE_PROMPT, SHELL_MOVE_REPLY, SHELL_MOVE_STARTED, SHELL_VIEW_FIRST, SHELL_VIEW_PROMPT, SHELL_VIEW_REPLY, SHELL_VIEW_SECOND, SMOKE_PROMPT, SMOKE_REPLY, TWO_LINE_FIRST, TWO_LINE_PROMPT, TWO_LINE_REPLY, TWO_LINE_SECOND, UPGRADE_PROMPT, UPGRADE_REPLY, W8B_REPLY } from "../../caudra-serve/web/e2e/model"
+import { APPS_DRAFT, APPS_REPUBLISH_PROMPT, BATCH_CHILD_A_LABEL, BATCH_CHILD_B_DONE, BATCH_CHILD_B_LABEL, BATCH_CHILDREN_PROMPT, BATCH_CHILDREN_REPLY, BTW_ANSWER, BTW_QUESTION, CHILD_A_LABEL, CHILD_A_STARTED, CHILD_A_WAIT, CHILD_B_DONE, CHILD_B_LABEL, CHILD_B_STARTED, CHILD_B_WAIT, CHILD_GUIDE, CHILD_GUIDED_REPLY, CHILDREN_PROMPT, CHILDREN_REPLY, DECISION_PROMPT, DECISION_REPLY, DIFF_AFTER, DIFF_BEFORE, DIFF_PROMPT, DIFF_REPLY, HANDOFF_DONE, HANDOFF_PROMPT, HANDOFF_STATUS, HOLD_DONE, HOLD_PROMPT, HOLD_STATUS, IMAGE_PROMPT, IMAGE_REPLY, LIVE_AGAIN_PROMPT, LIVE_DONE, LIVE_FIRST, LIVE_PROMPT, NODE_PROMPT, NODE_REPLY, PLAN_READY_DONE, PLAN_READY_PROMPT, PHONE_MARKDOWN_PROMPT, PLAN_READY_REPLY, QUEUE_HOLD_DONE, QUEUE_HOLD_PROMPT, QUEUE_HOLD_STATUS, QUEUE_PROMPT, QUEUE_REPLY, RESUME_DONE, RESUME_PROMPT, RESUME_STATUS, scriptedModel, SHELL_CHILD_DONE, SHELL_CHILD_LABEL, SHELL_CHILD_OUTPUT, SHELL_CHILD_PROMPT, SHELL_CHILD_REPLY, SHELL_MOVE_PROMPT, SHELL_MOVE_REPLY, SHELL_MOVE_STARTED, SHELL_VIEW_FIRST, SHELL_VIEW_PROMPT, SHELL_VIEW_REPLY, SHELL_VIEW_SECOND, SMOKE_PROMPT, SMOKE_REPLY, TWO_LINE_FIRST, TWO_LINE_PROMPT, TWO_LINE_REPLY, TWO_LINE_SECOND, UPGRADE_PROMPT, UPGRADE_REPLY, W8B_REPLY } from "../../caudra-serve/web/e2e/model"
 import { liveCard, textBounds, type LiveCard } from "./live-card"
 import { systemBars } from "./system-bars"
 import { CLIENT_CAPABILITIES } from "../../caudra-serve/web/client/src/acp/wire"
@@ -46,6 +46,27 @@ const CHART_SOURCE = join(MOBILE, "assets/icon.png")
 /** The scripted model's decision endpoint in providers.toml, which decisions.yaml's new session screens with. */
 const DECISIONS_ENDPOINT = "fixture"
 const DECISIONS_OFF = "off"
+const TALLY_APP = "tally_phone"
+const LEDGER_APP = "ledger_phone"
+const FIXTURE_APPS = [
+  { name: TALLY_APP, description: "Counts the presses of one button.", ui: true },
+  { name: LEDGER_APP, description: "Adds up the expenses of one trip.", ui: false },
+]
+const APPS_SEARCH = "ledger"
+const APPS_MISS = "zzz"
+const READ_TOOL = "count"
+const APP_UI_SOURCE = `import { Button, Stack, Text, useTool } from "@caudra/app-ui";
+
+export default function Tally() {
+  const { data } = useTool<number>("count");
+  return <Stack gap={2} className="p-4">
+    <Text>Count: {data ?? "…"}</Text>
+    <Button onClick={() => window.caudra.call("bump").catch(() => {})}>Add one</Button>
+  </Stack>;
+}
+`
+const PERMISSION_REQUEST = "session/request_permission"
+const ALLOW_ONCE = "allow_once"
 /** "1" when the image must promote the live card to a status bar chip, "0" when it must not; unset only reports it. */
 const PROMOTED = process.env.MOBILE_LIVE_PROMOTED
 const LIVE_WAIT_MS = 60_000
@@ -166,8 +187,55 @@ async function prepareReceipt() {
   return head
 }
 
-/** The runner's session for the app to open, and the token the runner signed in with. */
-async function seed(origin: string): Promise<{ session: string; token: string }> {
+function appSource(name: string, description: string): string {
+  return `export const meta = {
+  name: ${JSON.stringify(name)},
+  description: ${JSON.stringify(description)},
+  tools: {
+    ${READ_TOOL}: { description: "Reads the count.", input: { type: "object", additionalProperties: false }, read_only: true },
+    bump: { description: "Adds one to the count.", input: { type: "object", additionalProperties: false }, destructive: true },
+  },
+};
+
+export async function ${READ_TOOL}(_input: {}, ctx: AppContext) {
+  return (await ctx.state.get<number>("count")) ?? 0;
+}
+
+export async function bump(_input: {}, ctx: AppContext) {
+  const next = ((await ctx.state.get<number>("count")) ?? 0) + 1;
+  await ctx.state.put("count", next);
+  return next;
+}
+`
+}
+
+async function writeAppDraft(app: (typeof FIXTURE_APPS)[number]) {
+  const draft = join(PROJECT, APPS_DRAFT)
+  await rm(draft, { recursive: true, force: true })
+  await mkdir(app.ui ? join(draft, "ui") : draft, { recursive: true })
+  await writeFile(join(draft, "app.ts"), appSource(app.name, app.description))
+  if (app.ui) await writeFile(join(draft, "ui", "index.tsx"), APP_UI_SOURCE)
+}
+
+async function appsFixture(origin: string, headers: Record<string, string>): Promise<string> {
+  const listed = await fetch(`${origin}/api/apps`, { headers })
+  if (!listed.ok) throw new Error(`The apps list failed (${listed.status}); artifacts: ${ROOT}`)
+  const { apps } = await listed.json() as { apps: { name: string; revision: string }[] }
+  const missing = FIXTURE_APPS.filter((app) => !apps.some((listedApp) => listedApp.name === app.name))
+  if (missing.length > 0) throw new Error(`The fixture apps ${missing.map((app) => app.name).join(", ")} were not published; see ${ROOT}/model.jsonl`)
+  const tally = apps.find((app) => app.name === TALLY_APP)!
+  const call = await fetch(`${origin}/api/apps/${TALLY_APP}/call`, { method: "POST", headers, body: JSON.stringify({ revision: tally.revision, tool: READ_TOOL, input: {} }) })
+  const called = await call.text()
+  if (!call.ok || !(JSON.parse(called) as { ok: boolean }).ok) throw new Error(`The fixture app call failed (${call.status}): ${called}`)
+  const runs = await fetch(`${origin}/api/apps/${TALLY_APP}/runs`, { headers })
+  if (!runs.ok) throw new Error(`The fixture app runs failed (${runs.status}): ${await runs.text()}`)
+  const [run] = (await runs.json() as { runs: { run: string }[] }).runs
+  if (!run) throw new Error(`The fixture app call left no run; artifacts: ${ROOT}`)
+  return run.run
+}
+
+/** The runner's session for the app to open, the token the runner signed in with, and the fixture app's run. */
+async function seed(origin: string): Promise<{ session: string; token: string; appRun: string }> {
   const link = new URL(await pairingLink())
   const login = await fetch(`${origin}/auth/login`, {
     method: "POST", headers: { Origin: origin, "Content-Type": "application/json" },
@@ -208,13 +276,28 @@ async function seed(origin: string): Promise<{ session: string; token: string }>
     socket.addEventListener("message", receive)
     socket.send(JSON.stringify({ jsonrpc: "2.0", id, method, params }))
   })
+  let publisher: string | undefined
+  socket.addEventListener("message", (event: MessageEvent) => {
+    const message = JSON.parse(String(event.data))
+    if (message.method !== PERMISSION_REQUEST || message.params?.sessionId !== publisher) return
+    const allow = (message.params.options as { optionId: string; kind: string }[]).find((option) => option.kind === ALLOW_ONCE)
+    const outcome = allow ? { outcome: "selected", optionId: allow.optionId } : { outcome: "cancelled" }
+    socket.send(JSON.stringify({ jsonrpc: "2.0", id: message.id, result: { outcome } }))
+  })
   try {
     // A session keeps the child-work tier of the client that opened it, so the runner opens it as the app would.
     await request("initialize", { protocolVersion: 1, clientCapabilities: CLIENT_CAPABILITIES })
+    publisher = (await request<{ sessionId: string }>("session/new", { cwd: PROJECT, mcpServers: [] })).sessionId
+    for (const app of FIXTURE_APPS) {
+      await writeAppDraft(app)
+      await request("session/prompt", { sessionId: publisher, prompt: [{ type: "text", text: APPS_REPUBLISH_PROMPT }] })
+    }
+    await rm(join(PROJECT, APPS_DRAFT), { recursive: true, force: true })
+    const appRun = await appsFixture(origin, headers)
     const { sessionId } = await request<{ sessionId: string }>("session/new", { cwd: PROJECT, mcpServers: [] })
     await request("session/set_config_option", { sessionId, configId: "permissions", value: "ask" })
     await request("session/prompt", { sessionId, prompt: [{ type: "text", text: "Prepare the mobile test session." }] })
-    return { session: sessionId, token }
+    return { session: sessionId, token, appRun }
   } finally {
     socket.close()
   }
@@ -590,7 +673,7 @@ try {
   const server = child(BINARY, ["serve", "--port", "0", "--no-plugins"])
   server.stderr!.on("data", (chunk) => { void appendFile(join(ROOT, "server.log"), chunk) })
   const origin = await ready(server)
-  const { session, token } = await seed(origin)
+  const { session, token, appRun } = await seed(origin)
   const port = `tcp:${new URL(origin).port}`
   await run(ADB, ["-s", SERIAL, "reverse", "--no-rebind", port, port])
   reversed.push(port)
@@ -619,6 +702,7 @@ try {
     QUEUE_HOLD_PROMPT, QUEUE_HOLD_STATUS, QUEUE_HOLD_DONE, QUEUE_DRAFT, QUEUE_PROMPT, QUEUE_REPLY, DIFF_PROMPT, DIFF_BEFORE, DIFF_AFTER, DIFF_REPLY,
     DECISION_PROMPT, DECISION_REPLY, MARKDOWN_PROMPT: PHONE_MARKDOWN_PROMPT, MARKDOWN_REPLY: W8B_REPLY,
     HOLD_PROMPT, HOLD_STATUS, HOLD_DONE, RESUME_PROMPT, RESUME_STATUS, RESUME_DONE, HANDOFF_PROMPT, HANDOFF_STATUS, HANDOFF_DONE, UPGRADE_PROMPT, UPGRADE_REPLY, UNREACHABLE_NOTE: CONNECTION_NOTES.unreachable, LIVE_FIRST, LIVE_DONE, NEW_SESSION_PROMPT: SMOKE_PROMPT, NEW_SESSION_REPLY: SMOKE_REPLY, MODEL_ORIGIN: `http://127.0.0.1:${model.port}`,
+    APPS_TALLY: TALLY_APP, APPS_LEDGER: LEDGER_APP, APPS_SEARCH, APPS_MISS, APPS_READ_TOOL: READ_TOOL, APPS_RUN: appRun,
     SHARE_TEXT, LINK_PROMPT, SERVER_LABEL, HUB_LABEL, PROMPT_LINK: `${SCHEME}://new?prompt=${encodeURIComponent(LINK_PROMPT)}`,
   }
   console.log(`Mobile e2e on ${SERIAL}; artifacts: ${ROOT}`)

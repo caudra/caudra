@@ -81,6 +81,21 @@ function entities(...items: ChatItem[]): Record<string, ChatItem> {
 }
 
 describe("sessionArtifacts", () => {
+  test("nested SVG publications group separately from pages, untitled renders and ordinary SVGs", () => {
+    const svg = (sha256: string, title: string | null = REPORT): ToolOutput => ({
+      SvgRender: { title, display: "inline", media: { sha256, bytes: 1 }, bytes: 1, view_box: [0, 0, 20, 10] }
+    })
+    const entry = tool(ROW, batch([snippet([svg(FIRST), svg(SECOND), svg(THIRD, null)])]))
+    const ordinary = tool("file", { SavedImage: { text: REPORT, path: "test.svg", media: { sha256: FOURTH, bytes: 1 } } })
+    const artifacts = sessionArtifacts([page("1", FIRST), entry, ordinary])
+    expect(artifacts.map(({ id }) => id)).toEqual([`media:${FOURTH}`, `svg:${REPORT}`, `media:${THIRD}`, `page:${REPORT}`])
+    const [first, second] = itemMedia(entry)
+    expect(first.scope).toBe(nestedScope(nestedScope(ROW, 0), 0))
+    expect(selectArtifact(artifacts, shownChoice(first.media, first.scope))).toMatchObject({ version: 0, pinned: true })
+    expect(selectArtifact(artifacts, shownChoice(second.media, second.scope))).toMatchObject({ version: 1, pinned: true })
+    expect(artifactFileName(first.media)).toBe(`${REPORT}.svg`)
+  })
+
   test("pages titled alike are versions of one page, oldest first", () => {
     const artifacts = sessionArtifacts([page("1", FIRST), page("2", SECOND, NOTES), page("3", THIRD)])
     expect(artifacts.map((artifact) => [artifact.title, artifact.versions.map((version) => version.hash)])).toEqual([

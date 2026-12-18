@@ -26,6 +26,7 @@ import {
 } from "#web/sessions/session-row"
 import { RECENT_SHELF, SHELF_CLOSED, SHELF_KEY, SHELF_OPEN } from "#web/sessions/shelves"
 import { useOrganized } from "@/sessions/use-organized"
+import { inScope } from "#web/home/model"
 import { useApp } from "@/store"
 
 const ArchivedRows = lazy(() => import("#web/sessions/archived"))
@@ -33,7 +34,7 @@ const ArchivedRows = lazy(() => import("#web/sessions/archived"))
 export const NO_SESSIONS = "No sessions yet."
 export const SHOW_MORE = "Show more"
 export const SEARCH_LABEL = "Search"
-export const NEEDS_YOU = "Needs you"
+export const NEEDS_YOU = "Action required"
 export const PINNED = "Pinned"
 export const RECENT = "Recent"
 export const WORKING = "Working"
@@ -319,7 +320,7 @@ function moveFocus(event: KeyboardEvent<HTMLElement>) {
 /** The listed sessions in their sections. Arrow keys move between the
  * rows, and rows picked with Shift or Mod archive together. */
 function OrganizedSessions() {
-  const organized = useOrganized()
+  const organized = useOrganized(inScope)
   const reorder = useApp((state) => state.reorderPin)
   const archive = useApp((state) => state.archiveSessions)
   const seeSessions = useApp((state) => state.seeSessions)

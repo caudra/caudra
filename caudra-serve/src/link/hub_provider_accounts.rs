@@ -25,7 +25,9 @@ use axum::{Extension, Json, Router};
 use caudra_agent::mcp::file::McpFileError;
 use caudra_agent::named_endpoints::{EndpointLending, install_endpoint_lending};
 use caudra_config::named_endpoint::ModelClass as EndpointClass;
-use caudra_config::providers::{ProvidersConfig, ProvidersFile, ProvidersFileError};
+use caudra_config::providers::{
+    ProvidersConfig, ProvidersFile, ProvidersFileError, QuotaWindowName,
+};
 use caudra_link::LinkError;
 use caudra_link::control::{
     HubEndpoint, HubMcpServer, HubProvider, HubProviderAccount, HubProviderAccountKind as WireKind,
@@ -2446,9 +2448,10 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
 
 /// The share of quota left below which the hub's switching prefers another
 /// account of the provider, and below which it leaves one.
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[cfg_attr(test, derive(Deserialize, PartialEq))]
 pub(crate) struct Thresholds {
+    pub windows: Option<Vec<QuotaWindowName>>,
     pub switch_below: u8,
     pub prefer_below: u8,
 }
@@ -2469,6 +2472,7 @@ fn thresholds(config: &ProvidersConfig, provider: &str) -> Thresholds {
         .and_then(|definition| definition.switching.clone())
         .unwrap_or_default();
     Thresholds {
+        windows: switching.windows,
         switch_below: switching.switch_below,
         prefer_below: switching.prefer_below,
     }

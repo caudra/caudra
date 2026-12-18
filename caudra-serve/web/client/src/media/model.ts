@@ -1,10 +1,10 @@
 import type { ContentBlock } from "@agentclientprotocol/sdk"
 import { z } from "zod"
 
-import { toolOutputSchema, type ToolOutput } from "@/acp/structured"
+import { toolOutputSchema, type DeferredOutput, type ToolOutput } from "@/acp/structured"
 import { nestedScope } from "@/chat/child-calls"
 import type { ChatItem } from "@/chat/types"
-import { documentSchema, mediaHashSchema, storedMediaSchema, type DrawingCamera, type DrawingOutput, type SheetPreview, type StoredMedia } from "./schema"
+import { documentSchema, mediaHashSchema, storedMediaSchema, type DrawingCamera, type DrawingOutput, type HtmlRender, type SheetPreview, type StoredMedia, type SvgRender } from "./schema"
 import { nodePrefix, type NodeId } from "@/lib/node"
 import { baseName, resolvePath } from "@/lib/paths"
 import type { DiffTarget } from "@/workbench/schema"
@@ -39,12 +39,14 @@ export type ImageSource =
   | RevisionSource
 export type ImageMedia = { kind: "image"; title: string; source: ImageSource }
 export type PdfMedia = { kind: "pdf"; title: string; source: MediaSource | null; pages: number }
-export type HtmlMedia = { kind: "html"; title: string; source: MediaSource }
+export type HtmlMedia = { kind: "html"; title: string; source: MediaSource; render?: HtmlRender }
 export type FileMedia = {
   kind: "csv" | "tsv" | "svg" | "markdown" | "audio" | "video"
   title: string
   source: MediaSource
+  render?: SvgRender
 }
+export type InlineMedia = (HtmlMedia & { render: HtmlRender & { display: "inline" } }) | (FileMedia & { kind: "svg"; render: SvgRender })
 /** An `.xlsx` workbook: a worktree file, or a version a `sheet` call stored, which also names the
  * workbook's absolute `path` and the top left of the sheet the call worked on. */
 export type SheetMedia = { kind: "sheet"; title: string; source: MediaSource; path?: string; preview?: SheetPreview }
@@ -190,13 +192,26 @@ export function mediaKey(item: MediaItem): string {
   }
 }
 
-export function outputMedia(output: ToolOutput): MediaItem[] {
+export function isInline(item: MediaItem): item is InlineMedia {
+  if (item.kind === "html") return item.render?.display === "inline"
+  return item.kind === "svg" && !!item.render && item.render.display !== "artifact"
+}
+
+export function renderScreenshot(image: { text: string; media?: StoredMedia }): string | null {
+  if (image.media) return null
+  const size = /^Saved a (\d+)x(\d+) screenshot of the page to /.exec(image.text)
+  return size ? `${size[1]} × ${size[2]} px` : null
+}
+
+export function outputMedia(output: ToolOutput | DeferredOutput): MediaItem[] {
   return shownMedia(output, "").map(({ media }) => media)
 }
 
 /** The media `output` shows, its own under `scope` and those of each call a batch or snippet ran
  * under that call's nested scope. */
-function shownMedia(output: ToolOutput, scope: string, depth = 0): ShownMedia[] {
+function shownMedia(output: ToolOutput | DeferredOutput, scope: string, depth = 0): ShownMedia[] {
+  if ("deferred" in output)
+    return (output.renders ?? []).flatMap((render) => shownMedia(render.output, render.path.reduce(nestedScope, scope)))
   if (depth > 8) return []
   const children =
     "Code" in output
@@ -226,6 +241,7 @@ function ownMedia(output: ToolOutput): MediaItem[] {
     return item ? [item] : []
   }
   if ("SavedImage" in output) {
+    if (renderScreenshot(output.SavedImage)) return []
     const { media, path, text } = output.SavedImage
     return [
       {
@@ -235,14 +251,14 @@ function ownMedia(output: ToolOutput): MediaItem[] {
       }
     ]
   }
-  if ("HtmlRender" in output)
-    return [
-      {
-        kind: "html",
-        title: output.HtmlRender.title || HTML_TITLE,
-        source: { type: "media", ...output.HtmlRender.media }
-      }
-    ]
+  if ("HtmlRender" in output) {
+    const render = output.HtmlRender
+    return [{ kind: "html", title: render.title || HTML_TITLE, source: { type: "media", ...render.media }, render }]
+  }
+  if ("SvgRender" in output) {
+    const render = output.SvgRender
+    return [{ kind: "svg", title: render.title || "SVG", source: { type: "media", ...render.media }, render }]
+  }
   if ("Sheet" in output) {
     const { path, media, preview } = output.Sheet
     return [{ kind: "sheet", title: baseName(path), source: { type: "media", ...media }, path, preview }]
@@ -311,7 +327,7 @@ export function itemMedia(item: ChatItem): readonly ShownMedia[] {
   const output = item.type === "tool" ? item.call.structured?.output : undefined
   const own = item.type === "message" ? (item.media ?? []) : documentMedia(item.call.structured?.documents)
   const shown = [
-    ...(output && !("deferred" in output) ? shownMedia(output, item.key) : []),
+    ...(output ? shownMedia(output, item.key) : []),
     ...own.map((media) => ({ media, scope: item.key }))
   ]
   ITEM_MEDIA.set(item, shown)

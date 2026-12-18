@@ -158,9 +158,9 @@ export default function AttachmentInspectorDialog({ sessionId, attachment, save,
         }}
       >
         <DialogHeader>
-          <DialogTitle className="flex min-w-0 items-center gap-2">
-            <Icon aria-hidden className="size-4 shrink-0 text-muted-foreground" />
-            <span className="truncate">{attachment.name}</span>
+          <DialogTitle className="min-w-0 wrap-anywhere">
+            <Icon aria-hidden className="me-2 inline size-4 align-[-0.125em] text-muted-foreground" />
+            {attachment.name}
           </DialogTitle>
           <DialogDescription className="break-words">{meta}</DialogDescription>
         </DialogHeader>

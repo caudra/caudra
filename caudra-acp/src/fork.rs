@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use agent_client_protocol_schema::v1::{
-    AgentResponse, Error as AcpError, ForkSessionRequest, ForkSessionResponse, SessionId,
+    AgentResponse, Error as AcpError, ForkSessionRequest, ForkSessionResponse, Meta, SessionId,
 };
 use caudra_agent::session::anchor::HistoryAnchor;
 use caudra_agent::session::control::{ForkInto, ForkedSession, SessionCommand};
@@ -10,9 +10,7 @@ use caudra_storage::media::MediaStore;
 use flume::Sender;
 use serde_json::{Value, json};
 
-use crate::asks::ClientProfile;
 use crate::errors::{control_error, invalid_params, invalid_request, unknown_session};
-use crate::methods;
 use crate::outbound::{Caller, Outbound};
 use crate::policy::{ConnectionPolicy, NEW_SESSIONS_OFF, capped_mode};
 use crate::server::{Incoming, Server, SessionSlot};
@@ -136,18 +134,14 @@ impl Server {
                 receipt.session.meta.permission_mode =
                     Some(capped_mode(mode, &policy.max_permission_mode));
             }
-            smol::spawn(async move {
-                let draft = receipt.draft.as_ref().map(|draft| {
-                    prompt_blocks(&draft.text, &[], &draft.images, &[], &media, Some(&root))
-                });
-                let offer =
-                    json!({"draft": draft, "warning": receipt.warning, "loadRequired": true});
-                let result = open(receipt, policy).await.map(|opened| (opened, offer));
-                if let Some(events) = events.upgrade() {
-                    let _ = events.send(settled(caller, parent, outbound, result));
-                }
-            })
-            .detach();
+            let draft = receipt.draft.as_ref().map(|draft| {
+                prompt_blocks(&draft.text, &[], &draft.images, &[], &media, Some(&root))
+            });
+            let offer = json!({"draft": draft, "warning": receipt.warning, "loadRequired": true});
+            let result = open(receipt, policy).await.map(|opened| (opened, offer));
+            if let Some(events) = events.upgrade() {
+                let _ = events.send(settled(caller, parent, outbound, result));
+            }
         });
     }
 
@@ -157,17 +151,15 @@ impl Server {
     }
 }
 
-/// Answers a fork with the session `state` its owner opened, offering what the caller needs to
+/// Answers a fork with the session its owner opened, offering what the caller needs to
 /// carry on there, and tells the parent's clients of it.
 pub(crate) fn fork_response(
-    state: &SessionState,
+    sid: SessionId,
     parent: &SessionId,
     outbound: &Outbound,
     offer: Value,
-    client: &ClientProfile,
+    mut meta: Meta,
 ) -> AgentResponse {
-    let sid = state.id();
-    let mut meta = methods::session_meta(state, None, client);
     meta.entry(META_NAMESPACE.to_owned())
         .or_insert_with(|| json!({}))["fork"] = offer.clone();
     outbound.notify_ext(

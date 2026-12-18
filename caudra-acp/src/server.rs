@@ -58,6 +58,7 @@ use crate::errors::{
     request_cancelled, source_settling, still_stopping,
 };
 use crate::fork::WriteFork;
+use crate::holder::HolderStatus;
 use crate::lifecycle::{
     CloseOf, CloseOutcome, Closed, FailedRuntime, Incarnation, LeaseRelease, LiveFork, STOP_WITHIN,
     StartContext, StartOutcome, StartRequest, Started, close_session, close_unrun,
@@ -206,6 +207,11 @@ pub(crate) enum Incoming {
     StillStopping(CloseOf),
     /// Asks which sessions the host has open or is starting.
     Sessions(Sender<Vec<OpenSession>>),
+    HolderStatus {
+        stop: bool,
+        unattended: bool,
+        reply: Sender<HolderStatus>,
+    },
     /// Asks for the MCP servers the running sessions hold, each set once.
     McpServers(Sender<Vec<McpServerSet>>),
     /// Asks what each of `sessions` the host has open is doing.
@@ -380,6 +386,7 @@ pub(crate) enum Hosting {
 /// Why the loop stopped before its input ran out.
 pub(crate) enum Stop {
     OutputClosed(io::Error),
+    Holder(Sender<HolderStatus>, HolderStatus),
     Shutdown,
 }
 
@@ -589,7 +596,7 @@ pub(crate) async fn serve_on(
         Some(Stop::OutputClosed(error)) => {
             warn!(%error, "ACP client stopped reading; shutting down");
         }
-        Some(Stop::Shutdown) | None => {
+        Some(Stop::Shutdown | Stop::Holder(..)) | None => {
             writer.await;
             reader.await.context("read stdin")?;
         }
@@ -956,6 +963,23 @@ impl AcpHost {
         async move { answer.recv_async().await.unwrap_or_default() }
     }
 
+    /// Checks and optionally stops a session holder in one loop iteration.
+    /// Unattended stops require 30 continuous minutes idle without viewers.
+    /// Returns `None` for other hosts or once the loop has exited.
+    pub fn holder_status(
+        &self,
+        stop: bool,
+        unattended: bool,
+    ) -> impl Future<Output = Option<HolderStatus>> + Send + use<> {
+        let (reply, answer) = flume::bounded(1);
+        let _ = self.events.send(Incoming::HolderStatus {
+            stop,
+            unattended,
+            reply,
+        });
+        async move { answer.recv_async().await.ok() }
+    }
+
     /// The MCP servers the running sessions hold, each set once with the
     /// sessions that share it, so a writer of the files they started from
     /// can have them read the files again. Empty once the host stopped.
@@ -1217,6 +1241,13 @@ impl Server {
         self.begin_stopping();
         self.settle_in_flight(&inbox).await;
         drop(inbox);
+        // A caller can issue its next request as soon as it hears the stop.
+        // Between the last drain and disconnect flume would keep that request
+        // and its reply sender queued for the lifetime of the host.
+        if let Some(Stop::Holder(reply, status)) = stop {
+            let _ = reply.send(status);
+            stop = Some(Stop::Shutdown);
+        }
         let writer = SessionWriter::running(&self.storage);
         let failures = self.close_all().await;
         self.hang_up().await;
@@ -1426,6 +1457,19 @@ impl Server {
             }
             Incoming::Closed(outcome) => self.settle_close(*outcome),
             Incoming::StillStopping(of) => self.settle_still_stopping(of),
+            Incoming::HolderStatus {
+                stop,
+                unattended,
+                reply,
+            } => {
+                if let Some(status) = self.check_holder(stop, unattended, Instant::now()) {
+                    if status.stopped {
+                        return ControlFlow::Break(Stop::Holder(reply, status));
+                    }
+                    let _ = reply.send(status);
+                }
+                return ControlFlow::Continue(());
+            }
             Incoming::Sessions(reply) => self.answer_sessions(&reply),
             Incoming::McpServers(reply) => {
                 let _ = reply.send(self.mcp_servers());
@@ -1455,6 +1499,9 @@ impl Server {
                 let _ = reply.send(self.close_unclaimed(session, opener));
             }
             Incoming::Shutdown => return ControlFlow::Break(Stop::Shutdown),
+        }
+        if matches!(self.ownership, SessionOwnership::Holder(_)) {
+            self.check_holder(false, false, Instant::now());
         }
         ControlFlow::Continue(())
     }
@@ -1507,7 +1554,7 @@ impl Server {
                 None => Err(internal(SHUTTING_DOWN)),
                 Some(_) if self.runs(&sid) => Err(invalid_request(ALREADY_OPEN)),
                 Some(events) => self
-                    .admit_start(request.cwd())
+                    .admit_start(&sid, &request)
                     .map(|()| (events, sid, session, request)),
             }
         });
@@ -1860,6 +1907,25 @@ impl Server {
             info,
             updates,
         } = started;
+        let held = matches!(self.ownership, SessionOwnership::Holder(_));
+        if let SessionOwnership::Holder(holder) = &mut self.ownership
+            && let Some(publish) = holder.publish.take()
+            && let Err(error) = publish(OpenSession {
+                id: state.owner.session().id(),
+                cwd: Some(state.cwd.clone()),
+            })
+        {
+            if let Some(reply) = native {
+                let _ = reply.send(Err(internal(&error)));
+            } else {
+                self.respond(caller, Err(internal(&error)));
+            }
+            if let Some(events) = self.events.upgrade() {
+                return self.close_quietly(session.clone(), state, events);
+            }
+            smol::spawn(close_unrun(state)).detach();
+            return;
+        }
         if native.is_none() {
             if self
                 .connections
@@ -1912,7 +1978,10 @@ impl Server {
             attachment.is_none_or(|attachment| native.send(Ok(attachment)).is_err())
         });
         state.start_pump(self.events.clone(), initial_cost);
-        if deserted && let Some(events) = self.events.upgrade() {
+        if deserted
+            && !held
+            && let Some(events) = self.events.upgrade()
+        {
             warn!(%session, "closing a session whose native client left while it started");
             return self.close_quietly(session.clone(), state, events);
         }
@@ -2265,6 +2334,9 @@ impl Server {
     /// connection ever attached to it. One `opener` is still starting
     /// closes so once started. Whether it closed now.
     fn close_unclaimed(&mut self, session: SessionId, opener: ConnectionId) -> bool {
+        if matches!(self.ownership, SessionOwnership::Holder(_)) {
+            return false;
+        }
         let unclaimed = match self.sessions.get_mut(&session) {
             Some(SessionSlot::Starting {
                 opener: starting_for,
@@ -2498,6 +2570,7 @@ mod tests {
         BEING_REMOVED, DATA_DETAILS, SHUTTING_DOWN, SOURCE_SETTLING, START_FAILED, STILL_STOPPING,
         TRY_AGAIN_ERROR_CODE, internal,
     };
+    use crate::holder::Holder;
     use crate::lifecycle::{
         CloseOf, CloseOutcome, FailedRuntime, Incarnation, STOP_WITHIN, StartOutcome, StartStep,
         Started, close_session,
@@ -3706,6 +3779,30 @@ mod tests {
             ),
             "{REPLACED_SLOT_SETTLED}"
         );
+    }
+
+    #[test]
+    fn a_holder_acknowledges_stop_only_after_disconnect() {
+        let TestServer {
+            server: Connected { mut server, .. },
+            ..
+        } = TestServer::initialized();
+        server.ownership = SessionOwnership::Holder(Holder::new(Arc::new(|_| Ok(()))));
+        let (events, inbox) = flume::unbounded();
+        server.events = events.downgrade();
+        let (reply, answer) = flume::bounded(1);
+        let before_disconnect = answer.clone();
+        server.drained = Some(Box::new(move || assert!(before_disconnect.is_empty())));
+        events
+            .send(Incoming::HolderStatus {
+                stop: true,
+                unattended: false,
+                reply,
+            })
+            .unwrap();
+        smol::block_on(server.serve(inbox));
+        assert!(answer.try_recv().unwrap().stopped);
+        assert!(events.is_disconnected());
     }
 
     /// A runtime that would not stop, whose outcome reaches the stopping

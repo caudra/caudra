@@ -106,12 +106,19 @@ describe("the list a conversation shows", () => {
   const BATCH_CALL = "batch-1"
   const batchEntry = (status: "Success" | "Error") => ({ tool: TODO_TOOL, effect: "isolated", summary: "", status, output: { TodoList: SECOND } }) as const
   const batchStarted = says({ sessionUpdate: "tool_call", toolCallId: BATCH_CALL, title: "Batching 1 tool", status: "in_progress", _meta: { caudra: { toolName: "batch" } } })
-  const batchProgress = (status: "Success" | "Error"): ChatEvent => ({
+  const batchProgress = (status: "Success" | "Error", index = 0): ChatEvent => ({
     type: "structured",
-    notification: { sessionId: PARENT, runId: 1, event: { type: "batch_progress", id: BATCH_CALL, index: 0, entry: batchEntry(status) } },
+    notification: { sessionId: PARENT, runId: 1, event: { type: "batch_progress", id: BATCH_CALL, index, entry: batchEntry(status) } },
   })
   const batchSaved = (status: "Success" | "Error"): ChatEvent =>
     says({ sessionUpdate: "tool_call", toolCallId: BATCH_CALL, title: "Batching 1 tool", status: "completed", _meta: { caudra: { toolName: "batch", output: { Batch: { entries: [batchEntry(status)], text: "" } } } } })
+
+  test("out-of-order batch progress keeps the last successful list across missing entries", () => {
+    const live = session([prompt("u1"), written(FIRST_CALL, FIRST), batchStarted, batchProgress("Error", 2)])
+    expect(todosOf(live, null)).toEqual(FIRST)
+    const updated = reduce(live, [batchProgress("Success", 0)], NOW)
+    expect(todosOf(updated, null)).toEqual(SECOND)
+  })
 
   test.each([
     ["Success", SECOND],

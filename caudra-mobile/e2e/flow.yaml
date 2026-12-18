@@ -1,6 +1,7 @@
 appId: ${APP_ID}
 ---
 - runFlow: full-screen-off.yaml
+- runFlow: destinations.yaml
 - runFlow: receipt.yaml
 - runFlow: chat.yaml
 - runFlow: copy.yaml

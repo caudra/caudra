@@ -3,15 +3,17 @@ import { baseName } from "@/lib/paths"
 
 export const HELD_PLACEHOLDER = "Open in another process. Take it over or close it there to continue."
 export const CLOSED_PLACEHOLDER = "Closed. Reopen it to go on."
+export const STOPPED_PLACEHOLDER = "Session host stopped. Start it to continue."
 export const REOPEN = "Reopen"
 export const SEND_FAILED = "The message could not be sent. Check the connection and try again."
 const COMPACT_COMMAND = "/compact"
 const COMPACT_WAITS = "/compact cannot wait in this session's queue. Send it once the run ends."
 
-/** Why the composer takes no text, or null while it does: the session is held elsewhere or closed. */
+const LOCKED: Partial<Record<Readiness, string>> = { held: HELD_PLACEHOLDER, closed: CLOSED_PLACEHOLDER, stopped: STOPPED_PLACEHOLDER }
+
+/** Why the composer takes no text, or null while it does: the session is held elsewhere, closed, or its host stopped. */
 export function lockedText(readiness: Readiness): string | null {
-  if (readiness === "held") return HELD_PLACEHOLDER
-  return readiness === "closed" ? CLOSED_PLACEHOLDER : null
+  return LOCKED[readiness] ?? null
 }
 
 export function closedNotice(worktree: string): string {

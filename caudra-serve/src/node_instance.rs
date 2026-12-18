@@ -236,7 +236,7 @@ mod local {
         let Some(running) = read_node_record(state_dir)? else {
             return Ok(None);
         };
-        match Client::new()?.restart(&running, REQUEST_TIMEOUT.min(budget)) {
+        match Client::new()?.restart(&running, false, REQUEST_TIMEOUT.min(budget)) {
             Ok(()) => {}
             Err(ServeError::Unreachable { .. }) => return Ok(None),
             Err(error) => return Err(error.into()),

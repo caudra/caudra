@@ -219,12 +219,13 @@ test("a stored image never asks again", async () => {
   expect(fetch).toHaveBeenCalledTimes(1)
 })
 
-test("a stored image names the root session that shows it", async () => {
+test.each([undefined, NODE])("a stored image on %s names its root session and routes to its linked owner", async (node) => {
   const fetch = serve(png("one", FIRST_TAG))
 
-  await readImage(STORED, { session: SESSION }, undefined, imageStore())
+  await readImage(STORED, { node, session: SESSION }, undefined, imageStore())
   const url = new URL(String(fetch.mock.calls[0][0]), location.origin)
   expect(url.searchParams.get(SESSION_FIELD)).toBe(SESSION)
+  expect(url.searchParams.get("session")).toBe(node ? SESSION : null)
 })
 
 test("inline bytes are keyed by a hash, never by the bytes themselves", () => {

@@ -6,6 +6,8 @@ import type { NodeProviderAccounts } from "@/provider-accounts/fleet"
 import { providerAccountName, providerAccountStates, LEND_ONLY, LEND_ONLY_DETAIL, listedAge, NO_PROVIDER_ACCOUNTS, NODE_NO_PROVIDER_ACCOUNTS, readingAge, sessionUsage, type Thresholds } from "@/provider-accounts/usage"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import { QuotaWindowRow } from "#web/provider-accounts/quota-bar"
+import { AttentionMark } from "#web/attention/context"
+import { FOCUSED_RING, useQuotaFocusAccount, useQuotaFocusPool } from "#web/attention/quota-focus"
 import { DetailList, DetailRow, DetailSection } from "#web/components/surfaces/details"
 import { EmptyState } from "#web/components/surfaces/empty-state"
 import { ListCard } from "#web/components/surfaces/list-card"
@@ -27,44 +29,53 @@ const STATE_PILLS: Record<ProviderAccount["state"], { tone: PillTone; icon: Luci
   hub_unreachable: { tone: "warn", icon: CircleOffIcon },
 }
 
-function ProviderAccountCard({ providerAccount, thresholds }: { providerAccount: ProviderAccount; thresholds: Thresholds }) {
+function ProviderAccountCard({ node, provider, providerAccount, thresholds }: { node: NodeId; provider: string; providerAccount: ProviderAccount; thresholds: Thresholds }) {
   const { tone, icon } = STATE_PILLS[providerAccount.state]
+  const name = providerAccountName(providerAccount)
+  const focus = useQuotaFocusAccount(provider, name)
   return (
     <ListCard
       icon={KeyRoundIcon}
-      title={providerAccountName(providerAccount)}
+      title={name}
       pills={
         <>
           <StatusPill size="sm" tone={tone} icon={icon} label={providerAccountStates[providerAccount.state]} />
+          <AttentionMark path={`account:${node}:${provider}:${name}`} />
           {providerAccount.pinned && <StatusPill size="sm" icon={PinIcon} label="Pinned" />}
           {providerAccount.lend_only && <StatusPill size="sm" label={LEND_ONLY} title={LEND_ONLY_DETAIL} />}
         </>
       }
       meta={[providerAccount.plan, readingAge(providerAccount.reading_age_secs)].filter(Boolean).join(" · ")}
+      className={cn(focus.focused && FOCUSED_RING)}
+      {...focus.attributes}
     >
+      {focus.note && <div className="mt-2">{focus.note}</div>}
       {providerAccount.windows.map((window) => (
         <div key={window.label} className="mt-2">
-          <QuotaWindowRow providerAccount={providerAccountName(providerAccount)} label={window.label} used={window.used_percent} resetsAt={window.resets_at} thresholds={thresholds} />
+          <QuotaWindowRow providerAccount={name} label={window.label} used={window.used_percent} resetsAt={window.resets_at} thresholds={thresholds} limiting={focus.window === window.label} />
         </div>
       ))}
     </ListCard>
   )
 }
 
-function ProvidersList({ providers }: { providers: ProviderAccountPool[] }) {
-  return providers.map((provider) => (
-    <section key={provider.provider} aria-label={provider.name} className="flex flex-col gap-2">
-      <h4 className="flex items-center gap-2 font-medium">
+function ProviderAccountsGroup({ node, provider }: { node: NodeId; provider: ProviderAccountPool }) {
+  const focus = useQuotaFocusPool(provider.provider)
+  return (
+    <section aria-label={provider.name} className={cn("flex flex-col gap-2 rounded-lg", focus.focused && FOCUSED_RING)} {...focus.attributes}>
+      <h4 className="flex flex-wrap items-center gap-2 font-medium">
         {provider.name}
         {provider.auto && <StatusPill size="sm" label="Auto" />}
+        <AttentionMark path={`pool:${node}:${provider.provider}`} />
       </h4>
+      {focus.note}
       <ul className="flex flex-col gap-2">
         {provider.accounts.map((providerAccount) => (
-          <ProviderAccountCard key={providerAccount.name} providerAccount={providerAccount} thresholds={provider} />
+          <ProviderAccountCard key={providerAccount.name} node={node} provider={provider.provider} providerAccount={providerAccount} thresholds={provider} />
         ))}
       </ul>
     </section>
-  ))
+  )
 }
 
 /** One machine's accounts, under its name once the server lists more than its own. `onOpen` shows the machine's own page. */
@@ -76,7 +87,7 @@ export function MachineProviderAccounts({ row, named, onOpen }: { row: NodeProvi
       {problem && <Notice tone={problem.failed ? "danger" : "info"} role={problem.failed ? "alert" : "status"}>{problem.text}</Notice>}
       {problem && providerAccounts && readAt !== null && <p className="text-xs text-muted-foreground">{listedAge(readAt)}</p>}
       {providerAccounts?.providers.length === 0 && <EmptyState icon={KeyRoundIcon}>{own ? NO_PROVIDER_ACCOUNTS : NODE_NO_PROVIDER_ACCOUNTS}</EmptyState>}
-      {providerAccounts && <ProvidersList providers={providerAccounts.providers} />}
+      {providerAccounts?.providers.map((provider) => <ProviderAccountsGroup key={provider.provider} node={row.node} provider={provider} />)}
     </>
   )
   if (!named) return content
@@ -88,6 +99,7 @@ export function MachineProviderAccounts({ row, named, onOpen }: { row: NodeProvi
         {onOpen ? (
           <button type="button" className="min-w-0 text-left break-words underline-offset-2 hover:underline pointer-coarse:min-h-11" onClick={() => onOpen(row.node)} data-testid="open-machine-provider-accounts">{row.label}</button>
         ) : row.label}
+        <AttentionMark path={`node:${row.node}`} compact />
       </h3>
       {content}
     </section>

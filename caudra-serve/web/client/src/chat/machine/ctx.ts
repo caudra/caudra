@@ -42,6 +42,12 @@ export function openChannel(m: Pick<ChatModel, "links">, key: string): number | 
   return link?.open ? link.channel : null
 }
 
+/** Whether no reconnect loads the session: the server closed it until it is
+ * opened again, or its host was stopped until it starts again. */
+export function parked({ readiness }: Pick<ChatSession, "readiness">): boolean {
+  return readiness === "closed" || readiness === "stopped"
+}
+
 /** Whether `channel` is still the open channel to `key`. */
 export function live(m: Pick<ChatModel, "links">, key: string, channel: number): boolean {
   return openChannel(m, key) === channel

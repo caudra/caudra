@@ -39,7 +39,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use super::answers::Choice;
+use super::answers::{Choice, MobileRequest};
 use axum::body::Bytes;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, Query, State};
@@ -50,6 +50,7 @@ use caudra_storage::id::{Node, SessionId, canonical_id};
 use http::StatusCode;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use serde_json::value::RawValue;
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
@@ -299,10 +300,18 @@ async fn answer(
     if let Err(reason) = device(principal) {
         return reason.into_response();
     }
-    let Some(session) = state.host.mobile_session(session).await else {
-        return StatusCode::CONFLICT.into_response();
-    };
-    match tokio::task::spawn_blocking(move || session.answer(answer)).await {
+    let live = state.host.mobile_session(session).await;
+    match tokio::task::spawn_blocking(move || match live {
+        Some(live) => live.answer(answer),
+        None => {
+            serde_json::to_value(MobileRequest::Answer(answer))
+                .ok()
+                .and_then(|request| state.host.held_mobile(session, request))
+                == Some(Value::Bool(true))
+        }
+    })
+    .await
+    {
         Ok(true) => StatusCode::NO_CONTENT,
         Ok(false) => StatusCode::CONFLICT,
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR,

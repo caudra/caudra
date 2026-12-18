@@ -117,7 +117,7 @@ pub(crate) const SERVED_ELSEWHERE: &str =
     "This machine's browser runs in `caudra serve`. Link that server to the hub to use it.";
 #[cfg(unix)]
 pub(crate) const RUN_BY_NODE: &str = "This machine's browser runs in `caudra node`.";
-/// The largest agent call is `render.screenshot` of a page at the `render.html` limit, where JSON
+/// The largest agent call is `render.screenshot` of HTML or SVG at the render limit, where JSON
 /// escapes a control character to six bytes, a drawing export of the largest deck in base64, or
 /// an upload of the most files it takes in base64, whichever is largest; the rest of the call fits
 /// in the headroom.
@@ -627,6 +627,18 @@ pub(crate) fn serve_sessions(browsers: Arc<Browsers>, runtime: Handle) {
     browser::install(Arc::new(InProcess { browsers, runtime }));
 }
 
+/// A session holder keeps using Serve across settings reloads, even when only a node runs.
+#[cfg(unix)]
+pub fn serve_holder_browser(state_dir: StateDir, executable: Option<PathBuf>, cache: PathBuf) {
+    let reach: Arc<dyn BrowserReach> = Arc::new(OverSocket {
+        state_dir,
+        places: Browsers::places(executable, &cache),
+        serve_only: true,
+    });
+    keep_linked(Arc::clone(&reach), CancellationToken::new());
+    browser::install(reach);
+}
+
 /// Makes the browsers of the `caudra serve` of `state_dir` the ones the sessions a linked
 /// process hosts reach while one runs, else those of its `caudra node` unless `node_here` says
 /// this process is that node, and `browsers` while neither runs. A settings reload keeps it
@@ -653,7 +665,11 @@ pub(crate) fn linked_reach(
     let places = browsers.own_places();
     Arc::new(Linked {
         here: InProcess { browsers, runtime },
-        served: OverSocket { state_dir, places },
+        served: OverSocket {
+            state_dir,
+            places,
+            serve_only: false,
+        },
         node_here,
     })
 }

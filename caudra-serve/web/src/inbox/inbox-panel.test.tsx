@@ -19,9 +19,10 @@ import {
   type HeldReview,
   type InboxItem,
   type InboxPage,
+  type InboxSummary,
   type Unlisted,
 } from "@/inbox/api"
-import { InboxList, NEEDS_APPROVAL } from "#web/inbox/inbox-panel"
+import { ALL_REVIEWS, InboxList, NEEDS_APPROVAL, QUEUE_EMPTY } from "#web/inbox/inbox-panel"
 import { COMMISSION_DECIDED, COMMISSION_DISMISSED, EMPTY_INBOX, MESSAGING_UNAVAILABLE, NO_PAUSED_WORK, SECTIONS, threadContext, WEBHOOK_LABEL, WORK_REVIEWED } from "@/inbox/model"
 import { GUIDANCE_QUEUED } from "#web/watch/commission-guide"
 import { createAppStore, DEVICE_TOKEN, StoreContext, type AppStore } from "@/store"
@@ -531,4 +532,55 @@ test.each([
 
   expect([...document.querySelectorAll<HTMLElement>(ITEM)].map((item) => item.dataset.kind)).toEqual(kinds)
   expect(document.body.textContent?.includes(NO_PAUSED_WORK)).toBe(kinds.length === 0)
+})
+
+const HELD_WAITING = 3
+const SUMMARY: InboxSummary = { held: HELD_WAITING, commission: 1, commission_failed: 0, work_review: 0, approvals: [] }
+const HELD_QUEUE = `${INBOX_PATH}?kinds=held`
+const LATER_HELD: InboxItem = { ...HELD, row: ROW - 1 }
+
+test("a queue shortcut counts what waits in all and opens that kind alone, paged by the hub, with a way back", async () => {
+  const hub = fakeHub({ [INBOX_PATH]: page([AWAITING], NEXT), [HELD_QUEUE]: page([HELD], NEXT), [`${INBOX_PATH}?before=${NEXT}&kinds=held`]: page([LATER_HELD]) })
+  const store = hubStore(hub.fetch)
+  mount(store, <InboxList />)
+  await act(() => store.getState().refreshInbox())
+  act(() => store.setState({ inboxSummary: SUMMARY }))
+  expect([...document.querySelectorAll('[data-testid^="inbox-queue-"]')].map((shortcut) => shortcut.getAttribute("aria-label"))).toEqual(["Commissions to approve: 1", `Held for review: ${HELD_WAITING}`])
+
+  await click(byTestId("inbox-queue-held"))
+  expect([...document.querySelectorAll<HTMLElement>(ITEM)].map((item) => item.dataset.kind)).toEqual(["held"])
+  expect(document.querySelector(COMMISSION_ITEM)).toBeNull()
+  expect(byTestId("inbox-filter-everything")).toBeNull()
+
+  await click(byTestId("inbox-more"))
+  expect(document.querySelectorAll(ITEM)).toHaveLength(2)
+  expect(hub.asked.some((asked) => asked.path === `${INBOX_PATH}?before=${NEXT}`)).toBe(false)
+
+  await click(byTestId("inbox-all-reviews"))
+  expect(byTestId("inbox-all-reviews")).toBeNull()
+  expect(document.querySelector(COMMISSION_ITEM)).not.toBeNull()
+})
+
+test("the sheet opens on the queue it is given, and an empty one says so", async () => {
+  const store = hubStore(fakeHub({ [HELD_QUEUE]: page([]) }).fetch)
+  mount(store, <InboxList initialKind="held" />)
+  await act(async () => undefined)
+
+  expect(byTestId("inbox-all-reviews")?.textContent).toBe(ALL_REVIEWS)
+  expect(document.body.textContent).toContain(QUEUE_EMPTY)
+})
+
+test("a decision in a queue reads that queue again", async () => {
+  const pages: Record<string, InboxPage> = { [HELD_QUEUE]: page([HELD]) }
+  const hub = fakeHub(pages)
+  const store = hubStore(hub.fetch)
+  mount(store, <InboxList initialKind="held" />)
+  await act(async () => undefined)
+  await click(byTestId("review-held"))
+  pages[HELD_QUEUE] = page([])
+
+  await click(byTestId("approve-held"))
+
+  expect(hub.asked.filter((asked) => asked.path === HELD_QUEUE)).toHaveLength(2)
+  expect(document.querySelector(ITEM)).toBeNull()
 })

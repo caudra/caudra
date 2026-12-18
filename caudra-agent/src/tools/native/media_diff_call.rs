@@ -444,7 +444,7 @@ mod tests {
     use crate::tools::native::sheet::SheetTool;
     use crate::tools::registry::Tool;
     use crate::tools::test_support::stub_ctx_in;
-    use crate::types::{AgentEvent, Envelope, ToolDoneEvent};
+    use crate::types::{AgentEvent, Envelope, RenderDisplay, ToolDoneEvent};
     #[cfg(unix)]
     use caudra_files::scm::repo::NOT_UTF8_SOURCE;
 
@@ -504,6 +504,7 @@ mod tests {
                 },
                 title: None,
                 bytes: 1,
+                display: RenderDisplay::Artifact,
             };
             let done = ToolDoneEvent {
                 output,

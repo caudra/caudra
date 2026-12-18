@@ -23,6 +23,7 @@ use hyper_util::rt::TokioIo;
 use rustix::process::geteuid;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 #[cfg(windows)]
 use tokio::net::TcpStream;
 #[cfg(unix)]
@@ -45,6 +46,7 @@ use crate::node::SELF_PREFIX;
 use crate::pairing::{PAIRING_WAIT, pairing_path};
 use crate::restart::RESTART_PATH;
 use crate::routes::{INFO_PATH, LOGIN_CODE_PATH, LoginCodeReply, SHUTDOWN_PATH};
+use crate::session_hosts::{HostRequest, SESSION_HOSTS_PATH};
 use crate::take_over::{TAKE_OVER_PATH, TakeOverRequest};
 use crate::{ServeError, ServeRecord};
 
@@ -281,16 +283,13 @@ impl Client {
     pub(crate) fn restart(
         &self,
         record: &impl Endpoint,
+        migrate: bool,
         timeout: Duration,
     ) -> Result<(), ServeError> {
-        self.post(
-            record,
-            RESTART_PATH,
-            Body::empty(),
-            MAX_REPLY_BYTES,
-            timeout,
-        )
-        .map(drop)
+        let consent = migrate.then(|| format!("{RESTART_PATH}?migrate=true"));
+        let path = consent.as_deref().unwrap_or(RESTART_PATH);
+        self.post(record, path, Body::empty(), MAX_REPLY_BYTES, timeout)
+            .map(drop)
     }
 
     /// Runs one agent call, posted to `path` below the server's own node, in the process
@@ -337,6 +336,22 @@ impl Client {
             timeout,
         )
         .map(drop)
+    }
+
+    /// Lists the session hosts with no `request`, else acts on them as it
+    /// says.
+    pub fn session_hosts(
+        &self,
+        record: &ServeRecord,
+        request: Option<&HostRequest>,
+        timeout: Duration,
+    ) -> Result<Value, ServeError> {
+        let method = if request.is_some() {
+            Method::POST
+        } else {
+            Method::GET
+        };
+        self.json(record, method, SESSION_HOSTS_PATH, request, timeout)
     }
 
     pub fn mail_command(

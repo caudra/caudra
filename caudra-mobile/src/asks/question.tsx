@@ -5,6 +5,7 @@ import { QUESTION_ACCEPTED_REPLY, QUESTION_DECLINED_REPLY, questionReply, secret
 import {
   ADD_NOTE,
   answeredCountText,
+  ASK_ABOUT,
   BACK,
   DECLINE,
   DONE,
@@ -39,7 +40,7 @@ import {
   type QuestionAsk,
   type QuestionDraft,
 } from "@/chat/question"
-import { dismissAction, laterAction, useStopFromAsk, type Answer, type AskSeat } from "@/headless/asks"
+import { dismissAction, laterAction, useAskAbout, useStopFromAsk, type Answer, type AskSeat } from "@/headless/asks"
 import { useQuestionDraft } from "@/headless/question-form"
 import { SheetContent, Buttons, ErrorText, OptionRow, SheetButton, type SheetScroll } from "~/asks/controls"
 import { icons } from "~/ui/icons"
@@ -137,6 +138,7 @@ function FormQuestions({ ask, answer, seat }: { ask: QuestionAsk; answer: Answer
     if (y !== undefined) scroll.current?.scrollTo({ y, animated: true })
   }
   const stop = useStopFromAsk(seat.sessionId, ask)
+  const about = useAskAbout(seat.sessionId, ask)
   const noted = takesNote(ask)
   const note = noted ? draft.note : ""
   const later = laterAction(ask, answer, seat)
@@ -169,6 +171,7 @@ function FormQuestions({ ask, answer, seat }: { ask: QuestionAsk; answer: Answer
             <SheetButton testID="ask-answer" icon={icons.send} label={SUBMIT} tone="primary" onPress={send} />
           ))}
         {ask.source !== null && <SheetButton label={DECLINE} onPress={() => answer(ask.requestId, { reply: QUESTION_DECLINED_REPLY })} />}
+        {about !== null && <SheetButton testID="ask-about" icon={icons.question} label={ASK_ABOUT} onPress={about} />}
         {later !== null && <SheetButton testID="ask-later" label={later.label} onPress={later.run} />}
         <SheetButton label={dismiss.label} onPress={dismiss.run} />
       </Buttons>

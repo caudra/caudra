@@ -31,6 +31,8 @@ use tokio::time;
 use tokio_util::sync::CancellationToken;
 
 use super::dial::{Backoff, Hub, HubEnd, LinkStore, Tried, dial, dial_paired};
+#[cfg(unix)]
+use super::headless::local_socket;
 use super::headless::{NodeError, chosen};
 use super::hello;
 use super::limits::{LimitDefaults, NodeLimits, closed_policy};
@@ -362,6 +364,18 @@ pub struct MailLink {
 }
 
 impl MailLink {
+    /// A session holder belongs to this server. Never select a paired hub,
+    /// even if Serve is down when the holder starts.
+    #[cfg(unix)]
+    pub fn for_session_holder(state_dir: &StateDir, host: &PeerHost) -> Option<Self> {
+        let started = Instant::now();
+        let store = LinkStore::open(state_dir.persistent_path())
+            .inspect_err(|error| tracing::warn!(%error, "messaging could not open the link store"))
+            .ok()?;
+        let hub = Hub::Local(local_socket(state_dir));
+        Self::connect(Arc::new(store), hub, host, started)
+    }
+
     /// Links `host` to the hub that holds this machine's mail, as `link`
     /// chooses it, and waits at most [`FIRST_TRY_WAIT`] for the first try.
     /// `None`, logged, while no hub holds the mail.
@@ -378,6 +392,10 @@ impl MailLink {
                 return None;
             }
         };
+        Self::connect(store, hub, host, started)
+    }
+
+    fn connect(store: Arc<LinkStore>, hub: Hub, host: &PeerHost, started: Instant) -> Option<Self> {
         let runtime = Builder::new_multi_thread()
             .worker_threads(MAIL_WORKERS)
             .thread_name(MAIL_THREAD)

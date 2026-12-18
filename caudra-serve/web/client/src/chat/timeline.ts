@@ -4,6 +4,7 @@ import { toolEntry } from "@/chat/tools/registry"
 import { workSummary } from "@/chat/tools/summary"
 import { lastTurn, PROMPT_KEY, turnKeys, type Turn } from "@/chat/turns"
 import type { ChatItem, Transcript } from "@/chat/types"
+import { isInline, itemMedia, type InlineMedia } from "@/media/model"
 
 export type SingleKind =
   | "prompt"
@@ -31,10 +32,10 @@ interface RowBase {
 /** A run of calls, or of quiet notices, drawn as one row. */
 type GroupKind = "work-group" | "notice-group"
 
-/** A row names its items by key and holds nothing they say, so it stays the
- * same row while they change. */
+/** Messages stay keyed while their text streams. A visual names the exact publication it shows. */
 export type TimelineRow =
   | (RowBase & { kind: SingleKind; id: string })
+  | (RowBase & { kind: "visual"; id: string; media: InlineMedia })
   | (RowBase & { kind: "work-group"; ids: readonly string[] })
   | (RowBase & { kind: "notice-group"; ids: readonly string[] })
 
@@ -83,6 +84,7 @@ function sizeOf(item: ChatItem): string {
 
 /** The items a row shows, one or a group's. */
 export function rowIds(row: TimelineRow): readonly string[] {
+  if (row.kind === "visual") return []
   return "ids" in row ? row.ids : [row.id]
 }
 
@@ -115,6 +117,7 @@ export function endsTimeline(transcript: Pick<Transcript, "entities" | "turns">,
 
 function sameRow(old: TimelineRow, next: TimelineRow): boolean {
   if (old.kind !== next.kind || old.size !== next.size || old.footer !== next.footer) return false
+  if (old.kind === "visual" && next.kind === "visual") return old.media === next.media
   if (!("ids" in old) || !("ids" in next)) return true
   return old.ids.length === next.ids.length && old.ids.every((id, index) => id === next.ids[index])
 }
@@ -122,6 +125,8 @@ function sameRow(old: TimelineRow, next: TimelineRow): boolean {
 function deriveTurn(cached: TurnRows | undefined, turn: Turn, rev: number, entities: Transcript["entities"], showDecisions: boolean): TurnRows {
   let grouping = cached?.groups ?? {}
   const made: TimelineRow[] = []
+  const visuals = new Map<string, TimelineRow>()
+  let answer = -1
   let pending: string[] = []
   let pendingGroup: string | null = null
   const flush = () => {
@@ -138,6 +143,15 @@ function deriveTurn(cached: TurnRows | undefined, turn: Turn, rev: number, entit
   for (const key of turnKeys(turn)) {
     const item = entities[key]
     if (item === undefined || !shown(item, showDecisions)) continue
+    if (item.type === "tool") {
+      answer = -1
+      for (const { media, scope } of itemMedia(item)) {
+        if (!isInline(media)) continue
+        const revision = media.render.title ? `${media.kind}:${media.title}` : `scope:${scope}`
+        visuals.delete(revision)
+        visuals.set(revision, { kind: "visual", key: `visual:${scope}`, turn: turn.id, size: `visual:${media.kind}`, footer: null, id: scope, media })
+      }
+    }
     if (!(key in grouping)) {
       if (grouping === cached?.groups) grouping = { ...grouping }
       const kind = groupOf(item)
@@ -153,9 +167,11 @@ function deriveTurn(cached: TurnRows | undefined, turn: Turn, rev: number, entit
       continue
     }
     flush()
+    if (kindOf(item) === "reply") answer = made.length
     made.push({ kind: kindOf(item), key, turn: turn.id, size: sizeOf(item), footer: null, id: key })
   }
   flush()
+  if (visuals.size) made.splice(answer < 0 ? made.length : answer, 0, ...visuals.values())
   const footer = turn.prompt === null ? null : promptMessageId(turn.prompt)
   if (footer !== null && made.length > 0) made[made.length - 1] = { ...made[made.length - 1], footer }
   const old = cached?.rows ?? []
@@ -215,6 +231,7 @@ function itemText(item: ChatItem | undefined): string {
 
 /** What a search of the conversation reads in a row. */
 export function rowText(row: TimelineRow, entities: Transcript["entities"]): string {
+  if (row.kind === "visual") return row.media.title
   if (row.kind === "notice-group") return row.ids.map((id) => itemText(entities[id])).join(" ")
   if (row.kind !== "work-group") return itemText(entities[row.id])
   const tools = row.ids.flatMap((id) => {

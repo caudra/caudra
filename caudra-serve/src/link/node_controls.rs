@@ -72,7 +72,13 @@ impl NodeControls {
     }
 
     fn restart_for(&self, source: &str) -> Result<(), String> {
-        restart_in_place(self.restarts.as_ref(), &self.stop, &self.cause, source)
+        restart_in_place(
+            self.restarts.as_ref(),
+            &self.stop,
+            &self.cause,
+            source,
+            false,
+        )
     }
 
     /// What this user's other Caudra processes ask of the node on its

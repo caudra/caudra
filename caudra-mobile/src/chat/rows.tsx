@@ -1,13 +1,14 @@
 import type { LucideIcon } from "lucide-react-native"
 import { createContext, memo, useContext, useRef, useState } from "react"
-import { ActivityIndicator, Pressable, Text, View } from "react-native"
+import { Pressable, Text, View } from "react-native"
 
 import { ABOUT_FORM, aboutTask, askedFrom, NEW_THREAD } from "@/btw/words"
 import { brief } from "@/chat/budget"
+import { runsCalls } from "@/chat/child-calls"
 import { DELEGATING_TOOL } from "@/chat/children/standing"
 import { formatElapsed } from "@/chat/clock"
 import { headerDecisions, loudDecisions } from "@/chat/decisions"
-import { noticeStackSummary, observationParts } from "@/chat/observation"
+import { NOTICES_NOUN, observationParts } from "@/chat/observation"
 import { isSecretAsk } from "@/chat/question"
 import { liveReasoningSummary, reasoningSummary, thoughtHeader } from "@/chat/reasoning-summary"
 import { boxedHeader, boxesOutput } from "@/chat/output-box"
@@ -20,7 +21,7 @@ import { toolEntry } from "@/chat/tools/registry"
 import { workSummary } from "@/chat/tools/summary"
 import { useItem, useMessageText, useShownItem, useTools, useTranscript } from "@/chat/transcript"
 import type { Ask, AsidePrompt, ChatItem, NoticeItem, RequestId, ToolCallState } from "@/chat/types"
-import { documentMedia, outputMedia, type MediaItem } from "@/media/model"
+import { documentMedia, isInline, outputMedia, type MediaItem } from "@/media/model"
 import { NoticeLine, PromptText } from "~/chat/row-details"
 import { Markdown } from "~/markdown/markdown"
 import { Clock } from "~/chat/clock"
@@ -29,12 +30,12 @@ import { MediaList } from "~/chat/media"
 import { OpenOutputButton, useOpenOutput } from "~/chat/open-output"
 import { useFoldKey } from "~/chat/services"
 import { RowActions } from "~/chat/row-sheet"
-import { OpenSheet } from "~/chat/sheets"
+import { OpenSheet, RowScopeContext } from "~/chat/sheets"
 import { ToolBody } from "~/chat/tools/body"
 import { DeferredBody } from "~/chat/tools/deferred"
 import { Delegated } from "~/chat/tools/delegated"
 import { BodyButton } from "~/chat/tools/kit"
-import { Fold, ToolLine } from "~/chat/tools/line"
+import { ActivityIcon, Fold, ToolLine } from "~/chat/tools/line"
 import { useOutputBox } from "~/chat/tools/output-box"
 import { Icon } from "~/ui/icon"
 import { icons, toolIcons } from "~/ui/icons"
@@ -55,11 +56,11 @@ const BACKGROUND_TASK = "Background task"
 export const EVENT_DETAILS = "Additional event details"
 export const LOAD_DETAILS = "Load details"
 const TIME_SEPARATOR = " · "
-const STACK_SEPARATOR = "·"
-const TITLE_BREAK = "\n"
 /** How many layers peek out under a folded stack of notices at most. */
 const MAX_STACK_LAYERS = 2
 const NO_MEDIA: MediaItem[] = []
+const AGENT_NAME = "Caudra"
+const CHILD_NAME = "Subagent"
 
 /** Opens the sheet that answers the ask `requestId`. */
 export const AttendAsk = createContext<(requestId: RequestId) => void>(() => undefined)
@@ -71,6 +72,20 @@ function messageOf(item: ChatItem | undefined) {
 const MessageText = memo(function MessageText({ id }: { id: string }) {
   return <Markdown text={useMessageText(id)} streaming={useStreaming(id)} />
 })
+
+function ReplyHeading({ id }: { id: string }) {
+  const scope = useContext(RowScopeContext)
+  const live = useStreaming(id)
+  const model = useTranscript((transcript) => messageOf(transcript.entities[id])?.model)
+  if (!scope) return null
+  return (
+    <View className="flex-row items-center gap-2">
+      <ActivityIcon icon={icons.chats} running={live} />
+      <Text accessibilityRole="header" className="text-sm font-semibold text-foreground">{scope.nested ? CHILD_NAME : AGENT_NAME}</Text>
+      {model && <Text numberOfLines={1} ellipsizeMode="middle" className="shrink text-xs text-muted-foreground">{model}</Text>}
+    </View>
+  )
+}
 
 /** The line that parts a side conversation from the one before it. */
 function ThreadBreak() {
@@ -105,9 +120,10 @@ const MessageRow = memo(function MessageRow({ id, prompt }: { id: string; prompt
           testID={aside ? "btw-exchange" : prompt ? "user-message" : "agent-message"}
           accessible={false}
           onLongPress={open}
-          className={prompt ? `max-w-[90%] gap-2 self-end rounded-2xl bg-muted px-3 py-2 ${aside?.unseen ? "opacity-70" : ""}` : "gap-2"}
+          className={prompt ? `max-w-[92%] gap-2 self-end rounded-2xl rounded-br-md bg-foreground/10 px-4 py-3 ${aside?.unseen ? "opacity-70" : ""}` : "gap-1.5"}
         >
           {aside && <AsideFacts aside={aside} />}
+          {!prompt && <ReplyHeading id={id} />}
           {prompt ? <PromptText id={id} /> : <MessageText id={id} />}
           <MediaList items={media} />
           <DecisionChips decisions={decisions} />
@@ -124,16 +140,14 @@ const ThinkingRow = memo(function ThinkingRow({ id }: { id: string }) {
   const [open, setOpen] = useState(false)
   if (item === undefined) return null
   const { title, body } = live ? liveReasoningSummary(item.text) : reasoningSummary(item.text)
-  const time = !live && item.durationMs !== undefined ? `${TIME_SEPARATOR}${formatElapsed(item.durationMs)}` : ""
   const header = thoughtHeader(title, live)
   const line = (
     <View className="min-w-0 flex-1 flex-row items-center gap-2">
-      {live && <ActivityIndicator size="small" />}
-      <Icon icon={icons.thinking} size="sm" className="text-muted-foreground" />
+      <ActivityIcon icon={icons.thinking} running={live} />
       <Text numberOfLines={1} className="min-w-0 flex-1 text-sm text-muted-foreground">
         {header}
-        {time}
       </Text>
+      {!live && item.durationMs !== undefined && <Text className="text-xs text-muted-foreground">{formatElapsed(item.durationMs)}</Text>}
       {live && <Clock since={since.current} prefix={TIME_SEPARATOR} testID="thought-clock" />}
     </View>
   )
@@ -142,7 +156,7 @@ const ThinkingRow = memo(function ThinkingRow({ id }: { id: string }) {
       {(actions) => (
         <View testID="thought">
           <Fold line={line} open={open} toggle={body === "" ? null : () => setOpen(!open)} onLongPress={actions}>
-            <View className="pl-5 opacity-75">
+            <View className="mb-2 ml-2 border-l-2 border-border pl-3">
               <Markdown text={body} streaming={live} />
             </View>
           </Fold>
@@ -154,7 +168,7 @@ const ThinkingRow = memo(function ThinkingRow({ id }: { id: string }) {
 
 function settledMedia(call: ToolCallState): MediaItem[] {
   const output = call.structured?.output
-  return [...(output === undefined || "deferred" in output ? NO_MEDIA : outputMedia(output)), ...documentMedia(call.structured?.documents)]
+  return [...(output ? outputMedia(output).filter((item) => !isInline(item)) : NO_MEDIA), ...documentMedia(call.structured?.documents)]
 }
 
 /** A call in its tier: a line that opens on request, or open from the time
@@ -175,13 +189,13 @@ export const ToolRow = memo(function ToolRow({ id }: { id: string }) {
   return (
     <RowActions target={{ kind: "item", key: id }} label={rowName(parts)}>
       {(actions) => (
-        <View testID="tool-row" className="gap-2">
+        <View testID="tool-row" className={open && !runsCalls(tool.call) ? "mb-1 gap-1 rounded-xl border border-border bg-muted/50 px-2 pb-2" : "gap-1"}>
           <Fold line={<ToolLine parts={parts} icon={icon} />} open={open} toggle={() => setOpen(!open)} onLongPress={actions} action={openOutput && <OpenOutputButton onPress={openOutput} />}>
             <ToolBody item={tool} box={box} qualifier={header.qualifier} />
             <OpenFileAction call={tool.call} />
           </Fold>
           <DecisionChips decisions={headerDecisions(tool)} />
-          {tool.call.toolName === DELEGATING_TOOL && <Delegated callId={tool.id} />}
+          {tool.call.toolName === DELEGATING_TOOL && <Delegated callId={tool.id} input={tool.call.rawInput} />}
           <MediaList items={settledMedia(tool.call)} />
         </View>
       )}
@@ -203,8 +217,8 @@ const WorkGroupRow = memo(function WorkGroupRow({ row }: { row: GroupRow }) {
   const single = ids.length === 1
   const line = (
     <View className="min-w-0 flex-1 flex-row items-center gap-2">
-      {summary.open > 0 && <ActivityIndicator size="small" />}
-      <Text numberOfLines={1} className="min-w-0 flex-1 text-sm text-muted-foreground">
+      <ActivityIcon icon={icons.grouping} running={summary.open > 0} />
+      <Text numberOfLines={2} className="min-w-0 flex-1 text-sm font-medium text-muted-foreground">
         {summary.text}
       </Text>
     </View>
@@ -212,7 +226,7 @@ const WorkGroupRow = memo(function WorkGroupRow({ row }: { row: GroupRow }) {
   return (
     <View testID={single ? undefined : "work-group"}>
       <Fold line={line} open={single || open} toggle={single ? null : () => setOpen(!open)} headless={single}>
-        <View className={single ? undefined : "gap-1 pl-4"}>
+        <View className={single ? undefined : "border-l border-border pl-1"}>
           {ids.map((id) => (
             <ToolRow key={id} id={id} />
           ))}
@@ -227,34 +241,27 @@ const WorkGroupRow = memo(function WorkGroupRow({ row }: { row: GroupRow }) {
  * the web's is, which opens to each. A run of one is that notice alone. */
 const NoticeStackRow = memo(function NoticeStackRow({ row }: { row: NoticeGroupRow }) {
   const [open, setOpen] = useOpen(useFoldKey(row.key), false)
-  const joined = useTranscript((transcript) =>
-    row.ids
-      .map((id) => {
-        const item = transcript.entities[id]
-        return item?.type === "notice" ? observationParts(item.text).title : ""
-      })
-      .join(TITLE_BREAK)
-  )
   if (row.ids.length === 1) return <EventRow id={row.ids[0]} />
-  const summary = noticeStackSummary(joined.split(TITLE_BREAK))
   const layers = Math.min(row.ids.length - 1, MAX_STACK_LAYERS)
   const line = (
-    <View className="min-h-11 min-w-0 flex-1 flex-row items-center gap-2 rounded-md border border-border bg-muted px-3">
-      <Icon icon={icons.notice.observation} size="sm" className="text-muted-foreground" />
-      <Text className="text-sm font-medium text-foreground">{`${summary.count} ${STACK_SEPARATOR}`}</Text>
-      <Text numberOfLines={1} className="min-w-0 flex-1 text-sm text-muted-foreground">{summary.titles}</Text>
-      {summary.more > 0 && <Text className="text-sm text-muted-foreground">{`+${summary.more}`}</Text>}
+    <View className="min-w-0 shrink flex-row items-center gap-2">
+      <Icon icon={icons.grouping} size="sm" className="text-muted-foreground" />
+      <Text className="shrink text-sm font-medium text-muted-foreground">{`${row.ids.length} ${NOTICES_NOUN}`}</Text>
     </View>
   )
   return (
-    <View testID="notice-group">
-      <Fold line={line} open={open} toggle={() => setOpen(!open)}>
-        <View className="gap-1 pl-4">
-          {row.ids.map((id) => (
-            <EventRow key={id} id={id} />
-          ))}
-        </View>
-      </Fold>
+    <View testID="notice-group" className={open ? "min-w-0" : "max-w-full self-start"}>
+      <View className={open ? undefined : "rounded-md border border-border bg-muted px-2"}>
+        <Fold line={line} open={open} toggle={() => setOpen(!open)}>
+          <View className="gap-1">
+            {row.ids.map((id) => (
+              <View key={id} className="min-w-0 rounded-md border border-border bg-muted/30 px-2">
+                <EventRow id={id} />
+              </View>
+            ))}
+          </View>
+        </Fold>
+      </View>
       {!open && (
         <View pointerEvents="none" testID="notice-stack-layers">
           <View className="mx-2 h-1 rounded-b-md border border-t-0 border-border bg-muted" />
@@ -270,20 +277,29 @@ function NoticeRow({ item }: { item: NoticeItem }) {
   const color = NOTICE_COLORS[item.ended === "error" ? "error" : (item.tone ?? "info")]
   if (item.observation) {
     const { title, body } = observationParts(item.text)
-    const line = <Text testID="notice" className={`min-w-0 flex-1 text-sm ${color}`}>{title}</Text>
-    return body ? (
-      <Fold line={line} open={open} toggle={() => setOpen(!open)}>
-        <Text selectable className="pl-5 text-sm text-muted-foreground">{body}</Text>
-      </Fold>
-    ) : line
+    const line = (
+      <NoticeLine item={item}>
+        <Text testID="notice" numberOfLines={body && !open ? 2 : undefined} className={`text-sm ${color}`}>{title}</Text>
+      </NoticeLine>
+    )
+    return (
+      <>
+        {body ? (
+          <Fold line={<View className="min-w-0 flex-1">{line}</View>} open={open} toggle={() => setOpen(!open)}>
+            <Text selectable className="border-t border-border py-2 text-sm text-muted-foreground">{body}</Text>
+          </Fold>
+        ) : <View className="py-2">{line}</View>}
+        <DecisionChips decisions={item.decisions} />
+      </>
+    )
   }
   return (
-    <View className="gap-1">
-      <Text testID="notice" className={`text-sm ${color}`}>
-        {item.text}
-      </Text>
-      <DecisionChips decisions={item.decisions} />
-    </View>
+    <NoticeLine item={item}>
+      <View className="gap-1">
+        <Text testID="notice" className={`text-sm ${color}`}>{item.text}</Text>
+        <DecisionChips decisions={item.decisions} />
+      </View>
+    </NoticeLine>
   )
 }
 
@@ -349,7 +365,7 @@ const EventRow = memo(function EventRow({ id }: { id: string }) {
     case "decision":
       return <DecisionChips decisions={item.decisions} />
     case "notice":
-      return <NoticeLine item={item}><NoticeRow item={item} /></NoticeLine>
+      return <NoticeRow item={item} />
     case "compaction":
       return (
         <View className="items-center gap-1">
@@ -381,6 +397,8 @@ const EventRow = memo(function EventRow({ id }: { id: string }) {
 
 export const TimelineItem = memo(function TimelineItem({ row }: { row: TimelineRow }) {
   switch (row.kind) {
+    case "visual":
+      return <MediaList items={[row.media]} />
     case "work-group":
       return <WorkGroupRow row={row} />
     case "notice-group":

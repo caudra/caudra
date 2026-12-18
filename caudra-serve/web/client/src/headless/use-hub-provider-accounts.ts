@@ -1,12 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react"
 
-import type { ProviderAccounts } from "@/provider-accounts/api"
 import { canSetLendOnly, NOT_SAVED_HERE } from "@/provider-accounts/pool"
 import type { HubSide } from "@/headless/use-hub-assignments"
 import { Refused } from "@/lib/api"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import type { ModelClass, ModelsReply } from "@/models/api"
-import { noticeOf, type Assignment, type EndpointAssignment, type FleetHubEndpoint, type FleetReply, type HubProviderAccountsClient, type HubProviderAccountsReply, type HubModelsReply, type ListedHubProviderAccount, type ListedHubEndpoint, type Login, type LoginAnswer, type LoginChoice, type LoginMethod, type NewProvider } from "@/hub-provider-accounts/api"
+import { noticeOf, type Assignment, type EndpointAssignment, type FleetHubEndpoint, type HubProviderAccountsClient, type HubProviderAccountsReply, type HubModelsReply, type ListedHubProviderAccount, type ListedHubEndpoint, type Login, type LoginAnswer, type LoginChoice, type LoginMethod, type NewProvider } from "@/hub-provider-accounts/api"
 import { useApp } from "@/store"
 
 const STALE_STATUS = 412
@@ -35,19 +34,20 @@ const keyOf = (providerAccount: Assignable) => `${providerAccount.kind === "keyl
  * of the list clears. */
 export function useFleetHubProviderAccounts(pollMs = READING_POLL_MS) {
   const client = useApp((state) => state.hubProviderAccountsClient)
-  const [reply, setReply] = useState<FleetReply | null>(null)
+  const fleet = useApp(state => state.quotaFleet)
+  const reply = useApp(state => state.quotaHub?.value ?? null)
   const [failure, setFailure] = useState<string | null>(null)
   const [refreshFailure, setRefreshFailure] = useState<string | null>(null)
   const [asking, setAsking] = useState(false)
   const [generation, setGeneration] = useState(0)
   useEffect(() => {
     const cancel = new AbortController()
-    client.fleet(cancel.signal).then(
-      (read) => { if (!cancel.signal.aborted) { setReply(read); setFailure(null) } },
+    fleet(cancel.signal, generation > 0).then(
+      () => { if (!cancel.signal.aborted) setFailure(null) },
       (error: unknown) => { if (!cancel.signal.aborted) setFailure(messageOf(error)) },
     )
     return () => cancel.abort()
-  }, [client, generation])
+  }, [fleet, generation])
   const reload = useCallback(() => setGeneration((current) => current + 1), [])
   const polling = reply !== null && failure === null && (reply.refreshing || reply.provider_accounts.some((providerAccount) => providerAccount.hub_reading?.reading))
   useEffect(() => {
@@ -80,20 +80,19 @@ export function useFleetHubProviderAccounts(pollMs = READING_POLL_MS) {
  * does not hold, or before the list is read. `reload` reads the list again, and `failure` is why the last read
  * failed, while the list read before it stays. */
 export function useHubOwnProviderAccounts(onChanged: () => void) {
-  const client = useApp((state) => state.providerAccountsClient)
+  const list = useApp(state => state.quotaList)
   const writer = useApp((state) => state.providerAccountsWriter)
-  const [own, setOwn] = useState<ProviderAccounts | null>(null)
+  const own = useApp(state => state.quotaNodes[SELF_NODE]?.value ?? null)
   const [failure, setFailure] = useState<string | null>(null)
   const load = useCallback(async (signal?: AbortSignal) => {
     try {
-      const read = await client.list(SELF_NODE, signal)
+      await list(SELF_NODE, signal, !signal)
       if (signal?.aborted) return
-      setOwn(read)
       setFailure(null)
     } catch (error) {
       if (!signal?.aborted) setFailure(messageOf(error))
     }
-  }, [client])
+  }, [list])
   useEffect(() => {
     const cancel = new AbortController()
     void load(cancel.signal)

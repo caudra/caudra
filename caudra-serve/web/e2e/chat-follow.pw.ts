@@ -272,6 +272,21 @@ test("a phone drag back to the bottom resumes following", async ({ page }, info)
   await page.getByTestId("stop").click()
 })
 
+test("Mermaid previews a growing diagram and stays drawn while the same reply streams", async ({ page }) => {
+  await start(page)
+  const diagram = page.getByTestId("mermaid").getByRole("img", { name: "Diagram", exact: true })
+  await say(page, "```mermaid\nflowchart LR\n A --> B\n B --")
+  await expect(diagram).toBeVisible()
+  await expect(diagram.locator('[data-id="B"]')).toBeAttached()
+  await say(page, "> C\n```")
+  await expect(diagram.locator('[data-id="C"]')).toBeAttached()
+  await say(page, "\n\nThe next paragraph is still streaming")
+  await expect(page.getByText("The next paragraph is still streaming")).toBeVisible()
+  await expect(diagram.locator('[data-id="C"]')).toBeAttached()
+  await expect(page.getByTestId("stop")).toBeVisible()
+  await page.getByTestId("stop").click()
+})
+
 test("streaming follows, releases across late media sizes, resumes, and saved text never fades", async ({ page }) => {
   await start(page)
   await say(page, "![Earlier image](missing.png)\n\n```mermaid\nflowchart LR\n A --> B\n```", "earlier-media")

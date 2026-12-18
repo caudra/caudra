@@ -1,14 +1,14 @@
 import { execFile } from "node:child_process"
-import { readFile } from "node:fs/promises"
+import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
 import { expect, test, type Page } from "@playwright/test"
 
 import { lastLogged, loggedSince } from "./actions"
 import { trayRows } from "./queue"
-import { heldBy, startTui, watchLinkStatuses } from "./tui"
+import { heldBy, startTui, watchLinkStatuses, type Tui } from "./tui"
 import { targetKey } from "../client/src/nodes/routing"
-import { HOLD_PROMPT, HOLD_STATUS, IMAGE_PROMPT, IMAGE_REPLY, NODE_NOTE, NODE_NOTE_TEXT, NODE_PROMPT, NODE_REPLY } from "./model"
+import { HOLD_PROMPT, HOLD_STATUS, IMAGE_PROMPT, IMAGE_REPLY, MEDIA_FIXTURE, NODE_NOTE, NODE_NOTE_TEXT, NODE_PROMPT, NODE_REPLY, TUI_IMAGE_PROMPT } from "./model"
 
 const exec = promisify(execFile)
 const DEVICE_TOKEN = "caudra-device-token"
@@ -188,6 +188,42 @@ test("a same-state TUI accepts linked control, hides private tabs, and offers Mo
   } finally {
     await tui.stop()
     await info.attach("native-tui", { body: tui.screen() + "\n" + tui.stderr(), contentType: "text/plain" })
+  }
+})
+
+test("a linked TUI shows its viewed image before the turn ends", async ({ page }, info) => {
+  test.skip(process.platform !== "linux", "The native PTY fixture requires Linux")
+  const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
+  await watchLinkStatuses(page)
+  const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
+  await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
+  await expect(page.getByTestId("new-session-flow")).toBeVisible()
+  const root = join(runtime.project, `image-tui-${info.project.name}`)
+  await mkdir(root, { recursive: true })
+  const image = await page.evaluate(() => document.createElement("canvas").toDataURL().split(",")[1])
+  await writeFile(join(root, MEDIA_FIXTURE), Buffer.from(image, "base64"))
+  const active: Tui[] = []
+  const start = async (name: string, prompt: string) => {
+    const tui = await startTui(runtime, root, join(process.env.E2E_ARTIFACTS!, `${name}-${info.project.name}`), ["--prompt", prompt])
+    active.push(tui)
+    await expect.poll(tui.stderr, { timeout: TUI_TIMEOUT }).toMatch(/PTY_PID=\d+/)
+    const pid = Number(tui.stderr().match(/PTY_PID=(\d+)/)![1])
+    await expect.poll(() => heldBy(page, pid), { timeout: TUI_TIMEOUT }).toMatchObject({ holder: "terminal" })
+    return (await heldBy(page, pid))!
+  }
+  try {
+    const first = await start("first-config", IMAGE_PROMPT)
+    const second = await start("image-config", TUI_IMAGE_PROMPT)
+    expect(second.node).toBe(first.node)
+    await page.goto(`/sessions/${second.session}`)
+    await expect(page.getByText(HOLD_STATUS, { exact: true })).toBeVisible()
+    const call = page.locator('[data-tool="view_image"]')
+    const toggle = call.locator(".tool-toggle")
+    if (await toggle.getAttribute("aria-expanded") === "false") await toggle.click()
+    await expect(call.locator("img")).toBeVisible()
+  } finally {
+    await fetch(`${runtime.modelOrigin}/release`, { method: "POST" })
+    await Promise.all(active.map((tui) => tui.stop()))
   }
 })
 

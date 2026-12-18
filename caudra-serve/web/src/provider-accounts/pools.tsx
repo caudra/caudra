@@ -44,6 +44,8 @@ import { APPLY_TO_OTHERS } from "@/bulk/words"
 import { useProviderAccountsEditor, type ProviderAccountsEditor } from "@/headless/use-provider-accounts-editor"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import { QuotaWindowRow } from "#web/provider-accounts/quota-bar"
+import { AttentionMark } from "#web/attention/context"
+import { FOCUSED_RING, useQuotaFocusAccount, useQuotaFocusPool } from "#web/attention/quota-focus"
 import { BulkApply } from "#web/bulk/bulk-apply"
 import { ReorderList } from "#web/provider-accounts/reorder-list"
 import { RenameProviderAccountDialog } from "#web/provider-accounts/rename-dialog"
@@ -129,8 +131,9 @@ function PoolCard({ node, provider, editor, definition, renamed }: { node: NodeI
   const byName = new Map(provider.accounts.map((providerAccount) => [providerAccount.name, providerAccount]))
   const pinned = draft.selection !== AUTO
   const useHere = editor.saving ? undefined : editor.useHere
+  const focus = useQuotaFocusPool(provider.provider)
   const row = (providerAccount: ProviderAccount, note?: string) => (
-    <ProviderAccountRow providerAccount={providerAccount} thresholds={thresholds} draft={draft} edit={edit} note={note}
+    <ProviderAccountRow node={node} provider={provider.provider} providerAccount={providerAccount} thresholds={thresholds} draft={draft} edit={edit} note={note}
       hub={node === SELF_NODE && providerAccount.hub_provider_account === undefined} useHere={useHere && ((on) => useHere(provider.provider, providerAccount.name, on))}
       rename={editor.rename && providerAccount.orderable === true ? () => setRenaming(providerAccount.name) : undefined} />
   )
@@ -144,9 +147,9 @@ function PoolCard({ node, provider, editor, definition, renamed }: { node: NodeI
     return providerAccount ? providerAccountName(providerAccount) : selection
   }
   return (
-    <Card role="region" aria-label={provider.name} data-testid="provider-pool" data-provider={provider.provider} className="gap-4">
+    <Card role="region" aria-label={provider.name} data-testid="provider-pool" data-provider={provider.provider} className={cn("gap-4", focus.focused && FOCUSED_RING)} {...focus.attributes}>
       <CardHeader>
-        <CardTitle className="text-base">{provider.name}</CardTitle>
+        <CardTitle className="flex flex-wrap items-center gap-2 text-base">{provider.name}<AttentionMark path={`pool:${node}:${provider.provider}`} /></CardTitle>
         {definition && <div className="col-start-1 flex min-w-0 flex-col text-xs text-muted-foreground">{definition.details}</div>}
         {provider.auto && <CardDescription className="text-xs">{NEXT_UP_DETAIL}</CardDescription>}
         <CardAction className="flex flex-wrap items-center justify-end gap-2">
@@ -159,6 +162,7 @@ function PoolCard({ node, provider, editor, definition, renamed }: { node: NodeI
         </CardAction>
       </CardHeader>
       <CardContent className="flex flex-col gap-5">
+        {focus.note}
         {provider.locked_by && (
           <Notice tone="warning" data-testid="locked-by">
             {lockedText(provider.locked_by, selectionName(effectiveSelection(provider)), selectionName(storedSelection(provider)))}
@@ -279,17 +283,19 @@ function Threshold({ id, label, value, invalid, onChange }: { id: string; label:
 
 /** One account: its state, plan and reading, its windows against the thresholds being edited, the switch that lets
  * a saved key take over, and `rename` for one the node can rename. */
-function ProviderAccountRow({ providerAccount, thresholds, draft, edit, note, hub, useHere, rename }: { providerAccount: ProviderAccount; thresholds: { switch_below: number; prefer_below: number }; draft: PoolDraft; edit: (change: Partial<PoolDraft>) => void; note?: string; hub: boolean; useHere?: (on: boolean) => void; rename?: () => void }) {
+function ProviderAccountRow({ node, provider, providerAccount, thresholds, draft, edit, note, hub, useHere, rename }: { node: NodeId; provider: string; providerAccount: ProviderAccount; thresholds: { switch_below: number; prefer_below: number }; draft: PoolDraft; edit: (change: Partial<PoolDraft>) => void; note?: string; hub: boolean; useHere?: (on: boolean) => void; rename?: () => void }) {
   const name = providerAccountName(providerAccount)
   const switchId = useId()
+  const focus = useQuotaFocusAccount(provider, name)
   const fallback = draft.fallback[providerAccount.name]
   const saved = canSetLendOnly(providerAccount)
   const reason = providerAccount.lend_only ? LEND_ONLY_ORDER : note
   return (
-    <div className={cn("flex flex-col gap-1.5 rounded-xl border bg-card px-3 py-2", providerAccount.lend_only && "text-muted-foreground opacity-70")} data-testid="pool-provider-account">
+    <div className={cn("flex flex-col gap-1.5 rounded-xl border bg-card px-3 py-2", providerAccount.lend_only && "text-muted-foreground opacity-70", focus.focused && FOCUSED_RING)} data-testid="pool-provider-account" {...focus.attributes}>
       <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
         <span className="font-medium break-words">{name}</span>
         <StatusPill size="sm" tone={STATE_TONES[providerAccount.state]} label={providerAccountStates[providerAccount.state]} />
+        <AttentionMark path={`account:${node}:${provider}:${name}`} />
         {draft.selection === pinOf(providerAccount) && <StatusPill size="sm" icon={PinIcon} label={PINNED} />}
         {providerAccount.kind === "api_key" && <Badge variant="outline" className="text-muted-foreground">Key</Badge>}
         {providerAccount.lend_only && <StatusPill size="sm" label={LEND_ONLY} data-testid="pool-lend-only" />}
@@ -306,8 +312,9 @@ function ProviderAccountRow({ providerAccount, thresholds, draft, edit, note, hu
         <Label htmlFor={`${switchId}-hub`}>{USE_ON_HUB}</Label>
         {!saved && <span id={`${switchId}-fixed`} className="text-xs text-muted-foreground">{NOT_SAVED_HERE}</span>}
       </div>}
+      {focus.note}
       {providerAccount.windows.map((window) => (
-        <QuotaWindowRow key={window.label} providerAccount={name} label={window.label} used={window.used_percent} resetsAt={window.resets_at} thresholds={thresholds} ticks />
+        <QuotaWindowRow key={window.label} providerAccount={name} label={window.label} used={window.used_percent} resetsAt={window.resets_at} thresholds={thresholds} ticks limiting={focus.window === window.label} />
       ))}
       {fallback !== undefined && (
         <div className="flex items-start gap-2 pt-1">

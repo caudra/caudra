@@ -22,7 +22,7 @@ function homeProjects(state: HomeState): Project[] {
 }
 
 /** Whether the picked row lists `session`, as every session is while none is picked. */
-function inScope(state: HomeState, session: { node?: NodeId; cwd: string }): boolean {
+export function inScope(state: HomeState, session: { node?: NodeId; cwd: string }): boolean {
   const { group } = state
   return group === null || (nodeOf(group) === nodeOf(session) && groupHolds(group, session.cwd, projectsOf(state, nodeOf(group)) ?? []))
 }

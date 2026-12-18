@@ -1,4 +1,4 @@
-import { BanIcon, ClockIcon, HandIcon, HandshakeIcon, InboxIcon, MailWarningIcon, MailXIcon, MessagesSquareIcon, NavigationIcon, ShieldAlertIcon, UsersIcon, XIcon, type LucideIcon } from "lucide-react"
+import { ArrowLeftIcon, BanIcon, ClockIcon, HandIcon, HandshakeIcon, InboxIcon, MailWarningIcon, MailXIcon, MessagesSquareIcon, NavigationIcon, ShieldAlertIcon, UsersIcon, XIcon, type LucideIcon } from "lucide-react"
 import { useEffect, useState, type ComponentProps } from "react"
 
 import { DetailList, DetailRow } from "#web/components/surfaces/details"
@@ -15,15 +15,19 @@ import { ToggleGroup, ToggleGroupItem } from "#web/components/ui/toggle-group"
 import type { PanelSheet } from "#web/devices/devices-panel"
 import { formatTime } from "@/devices/text"
 import { useFocusReturn } from "#web/hooks/use-focus-return"
-import { InboxRefused, SCREENING_LABELS, STALE_REVIEW, type CommissionAction, type CommissionState, type CommissionView, type Decision, type HeldReview, type InboxItem, type ItemKind, type PausedWork, type WorkAction } from "@/inbox/api"
-import { awaitsApproval, cancellable, COMMISSION_DECIDED, COMMISSION_DISMISSED, EMPTY_INBOX, guidable, HELD_DECIDED, itemKey, latestNote, MESSAGING_UNAVAILABLE, NO_COMMISSIONS, NO_PAUSED_WORK, WORK_REVIEWED, parties, recipient, sections, senderKind, senderName, STATE_LABELS, threadContext, watchable, why } from "@/inbox/model"
-import { failureText, useApp, type AppState } from "@/store"
+import { InboxRefused, SCREENING_LABELS, STALE_REVIEW, type CommissionAction, type CommissionState, type CommissionView, type Decision, type HeldReview, type InboxItem, type InboxSummary, type ItemKind, type PausedWork, type WorkAction } from "@/inbox/api"
+import { awaitsApproval, cancellable, COMMISSION_DECIDED, COMMISSION_DISMISSED, EMPTY_INBOX, guidable, HELD_DECIDED, isActionKind, itemKey, latestNote, MESSAGING_UNAVAILABLE, NO_COMMISSIONS, NO_PAUSED_WORK, WORK_REVIEWED, parties, recipient, SECTIONS, sections, senderKind, senderName, STATE_LABELS, summaryCount, threadContext, watchable, why } from "@/inbox/model"
+import { failureText, useApp } from "@/store"
+import { blockedSessions } from "@/store/inbox"
 import { CommissionGuide } from "#web/watch/commission-guide"
 import { relativeTime } from "#web/workbench/source-control/graph/format"
 
 export const INBOX_DETAIL = "What's waiting for you."
 export const NEEDS_APPROVAL = "Needs approval"
 export const OPEN_IN_MESSAGING = "Open in Messaging"
+export const ALL_REVIEWS = "All reviews"
+export const QUEUE_EMPTY = "Nothing of this kind waits on you now."
+const QUEUES = "Review queues"
 const REVIEW_COMMISSION_DETAIL = "Approve to let the assignee take it on, or reject it with a reason."
 const ASKING: Record<Exclude<CommissionAction, "approve">, { title: string; detail: string; confirm: string }> = {
   reject: { title: "Reject commission", detail: "The request is declined, and its requester reads your reason.", confirm: "Reject" },
@@ -51,15 +55,6 @@ const ITEM_ICONS: Record<ItemKind, LucideIcon> = {
 type InboxFilter = "everything" | "commissions" | "work"
 const FILTERS: Record<InboxFilter, string> = { everything: "All", commissions: "Commissions", work: "Paused" }
 const isFilter = (value: string): value is InboxFilter => Object.hasOwn(FILTERS, value)
-
-/** The sessions that wait for their owner now, as one key that changes when they do. */
-function blockedSessions(state: AppState): string {
-  return Object.values(state.statuses)
-    .filter((status) => typeof status.state === "object" && status.state !== null)
-    .map((status) => status.session)
-    .sort()
-    .join(" ")
-}
 
 function Age({ ms, now }: { ms: number; now: number }) {
   return <span title={formatTime(ms)}>{relativeTime(ms / 1000, now)}</span>
@@ -342,18 +337,45 @@ function ItemCard({ item, now, busy, onReview, onWork }: { item: InboxItem; now:
   )
 }
 
-export function InboxList() {
+/** A way into each queue the owner acts on that holds anything, with how many wait in it in all, so one past the
+ * inbox's first page is still a click away. */
+function QueueShortcuts({ summary, onOpen }: { summary: InboxSummary | null; onOpen: (kind: ItemKind) => void }) {
+  if (summary === null) return null
+  const queues = SECTIONS.flatMap(({ kind, title }) => {
+    const count = isActionKind(kind) ? summaryCount(summary, kind) : 0
+    return count > 0 ? [{ kind, title, count }] : []
+  })
+  if (queues.length === 0) return null
+  return (
+    <nav aria-label={QUEUES} className="flex flex-wrap gap-2" data-testid="inbox-queues">
+      {queues.map(({ kind, title, count }) => (
+        <Button key={kind} variant="outline" size="sm" className="pointer-coarse:min-h-11" aria-label={`${title}: ${count}`} onClick={() => onOpen(kind)} data-testid={`inbox-queue-${kind}`}>
+          {title}
+          <span className="text-muted-foreground tabular-nums">{count}</span>
+        </Button>
+      ))}
+    </nav>
+  )
+}
+
+/** The Inbox sheet's review, opening on `initialKind`'s own queue when it names one. */
+export function InboxList({ initialKind }: { initialKind?: ItemKind }) {
+  const [kind, setKind] = useState<ItemKind | null>(initialKind ?? null)
   return (
     <SheetBody className="flex flex-col gap-4">
-      <InboxReview />
+      <InboxReview kind={kind} onKind={setKind} />
     </SheetBody>
   )
 }
 
 /** What waits on the owner's decision, with its filters, pages and the dialogs that decide it, for the Inbox sheet and
- * the Messaging page alike. */
-export function InboxReview() {
-  const listing = useApp((state) => state.inboxListing)
+ * the Messaging page alike. With a `kind` it shows only that kind's own queue, paged by the hub, and a way back to all
+ * of them. */
+export function InboxReview({ kind, onKind }: { kind: ItemKind | null; onKind: (kind: ItemKind | null) => void }) {
+  const general = useApp((state) => state.inboxListing)
+  const queue = useApp((state) => (kind === null ? null : (state.inboxQueues[kind] ?? null)))
+  const summary = useApp((state) => state.inboxSummary)
+  const moreQueue = useApp((state) => state.moreInboxQueue)
   const commissions = useApp((state) => state.commissionListing)
   const error = useApp((state) => state.inboxError)
   const more = useApp((state) => state.moreInbox)
@@ -365,11 +387,18 @@ export function InboxReview() {
   const refresh = useApp((state) => state.refresh)
   const [reviewing, setReviewing] = useState<InboxItem | null>(null)
   const [reviewingCommission, setReviewingCommission] = useState<CommissionView | null>(null)
-  const [filter, setFilter] = useState<InboxFilter>("everything")
+  const [chosen, setFilter] = useState<InboxFilter>("everything")
   const [asked, setAsked] = useState<Asked | null>(null)
   const [busy, setBusy] = useState(false)
   const [said, setSaid] = useState<string | null>(null)
   const now = Date.now()
+  useFollowedInbox(kind !== null, kind ?? undefined)
+  const listing = kind === null ? general : queue
+  const filter = kind === null ? chosen : "everything"
+  const focus = (next: ItemKind | null) => {
+    setSaid(null)
+    onKind(next)
+  }
   const choose = (value: string) => {
     if (!isFilter(value)) return
     setFilter(value)
@@ -409,10 +438,17 @@ export function InboxReview() {
       onDismiss={dismissible ? (failed) => void run(() => dismissCommission(failed), COMMISSION_DISMISSED) : undefined}
     />
   )
-  const shown = listing?.kind === "listed" ? sections(listing.items, listing.more).filter((section) => filter === "everything" || section.kind === "work_review") : []
+  const matches = (section: ItemKind) => (kind === null ? filter === "everything" || section === "work_review" : section === kind)
+  const shown = listing?.kind === "listed" ? sections(listing.items, listing.more).filter((section) => matches(section.kind)) : []
   return (
     <>
-      {listing?.kind === "listed" && (
+      {kind !== null && (
+        <Button variant="ghost" size="sm" className="self-start pointer-coarse:min-h-11" onClick={() => focus(null)} data-testid="inbox-all-reviews">
+          <ArrowLeftIcon />
+          {ALL_REVIEWS}
+        </Button>
+      )}
+      {kind === null && listing?.kind === "listed" && (
         <ToggleGroup type="single" aria-label="Show" variant="outline" spacing={0} value={filter} onValueChange={choose} className="self-start">
           {Object.entries(FILTERS).map(([value, label]) => (
             <ToggleGroupItem key={value} value={value} className="px-3 text-muted-foreground data-[state=on]:bg-foreground/15 data-[state=on]:text-foreground" data-testid={`inbox-filter-${value}`}>
@@ -421,6 +457,7 @@ export function InboxReview() {
           ))}
         </ToggleGroup>
       )}
+      {kind === null && filter === "everything" && <QueueShortcuts summary={summary} onOpen={focus} />}
       {error && <Notice tone="danger" role="alert" data-testid="inbox-error">{error}</Notice>}
       {said && (
         <p role="status" className="text-sm" data-testid="commission-said">
@@ -428,7 +465,7 @@ export function InboxReview() {
         </p>
       )}
       {listing?.kind === "unavailable" && <EmptyState icon={InboxIcon}>{MESSAGING_UNAVAILABLE}</EmptyState>}
-      {filter === "everything" && listing?.kind === "listed" && listing.items.length === 0 && <EmptyState icon={InboxIcon}>{EMPTY_INBOX}</EmptyState>}
+      {filter === "everything" && listing?.kind === "listed" && shown.length === 0 && <EmptyState icon={InboxIcon}>{kind === null ? EMPTY_INBOX : QUEUE_EMPTY}</EmptyState>}
       {filter === "work" && listing?.kind === "listed" && shown.length === 0 && <EmptyState icon={UsersIcon}>{NO_PAUSED_WORK}</EmptyState>}
       {filter !== "commissions" &&
         shown.map((section) => (
@@ -447,7 +484,7 @@ export function InboxReview() {
           </section>
         ))}
       {filter === "everything" && listing?.kind === "listed" && listing.next !== null && (
-        <Button size="sm" variant="outline" className="self-start" onClick={() => void more()} data-testid="inbox-more">
+        <Button size="sm" variant="outline" className="self-start" onClick={() => void (kind === null ? more() : moreQueue(kind))} data-testid="inbox-more">
           Show more
         </Button>
       )}
@@ -469,22 +506,24 @@ export function InboxReview() {
   )
 }
 
-/** Reads the inbox while `open`, as it opens, as the hub says it changed, and as a session starts or stops waiting. */
-export function useFollowedInbox(open: boolean) {
+/** Reads the inbox, or only `kind`'s queue, while `open`: as it opens, as the hub says it changed, and as a session
+ * starts or stops waiting. */
+export function useFollowedInbox(open: boolean, kind?: ItemKind) {
   const refresh = useApp((state) => state.refreshInbox)
+  const refreshQueue = useApp((state) => state.refreshInboxQueue)
   const follow = useApp((state) => state.followInbox)
   const blocked = useApp(blockedSessions)
   useEffect(() => {
-    if (open) return follow()
-  }, [open, follow])
+    if (open) return follow(kind)
+  }, [open, follow, kind])
   useEffect(() => {
-    if (open) void refresh()
-  }, [open, refresh, blocked])
+    if (open) void (kind === undefined ? refresh() : refreshQueue(kind))
+  }, [open, refresh, refreshQueue, kind, blocked])
 }
 
 /** The mail waiting on the hub's owner, read fresh as it opens and again as the hub says it changed. The Messaging page
  * shows the same beside the owner's conversations, which `openMessaging` goes to. */
-export function InboxPanel({ open, onOpenChange, onCloseAutoFocus, openMessaging }: PanelSheet & { openMessaging: () => void }) {
+export function InboxPanel({ open, onOpenChange, onCloseAutoFocus, openMessaging, initialKind }: PanelSheet & { openMessaging: () => void; initialKind?: ItemKind }) {
   useFollowedInbox(open)
   const listed = useApp((state) => state.inboxListing?.kind === "listed")
   const action = listed && (
@@ -497,7 +536,7 @@ export function InboxPanel({ open, onOpenChange, onCloseAutoFocus, openMessaging
     <Sheet open={open} onOpenChange={onOpenChange}>
       <SheetContent className="sm:max-w-lg" onCloseAutoFocus={onCloseAutoFocus}>
         <PanelHeader title="Inbox" description={INBOX_DETAIL} actions={action} />
-        <InboxList />
+        <InboxList key={initialKind} initialKind={initialKind} />
       </SheetContent>
     </Sheet>
   )

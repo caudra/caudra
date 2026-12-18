@@ -49,6 +49,8 @@ import GlobeIcon from "lucide-react-native/icons/globe"
 import HandIcon from "lucide-react-native/icons/hand"
 import HistoryIcon from "lucide-react-native/icons/rotate-ccw-clock"
 import HourglassIcon from "lucide-react-native/icons/hourglass"
+import HouseIcon from "lucide-react-native/icons/house"
+import LayoutGridIcon from "lucide-react-native/icons/layout-grid"
 import ImageIcon from "lucide-react-native/icons/image"
 import ImagePlusIcon from "lucide-react-native/icons/image-plus"
 import InboxIcon from "lucide-react-native/icons/inbox"
@@ -119,6 +121,8 @@ import type { Attention } from "@/sessions/organization"
 import type { LucideIcon } from "lucide-react-native"
 
 export const icons = {
+  home: HouseIcon,
+  apps: LayoutGridIcon,
   inbox: InboxIcon,
   signIn: LogInIcon,
   signOut: LogOutIcon,

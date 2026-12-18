@@ -6,7 +6,7 @@ import { formatElapsed } from "@/chat/clock"
 import { emptySession, itemsOf, reduce } from "@/chat/reducer"
 import { THINKING_LABEL, THOUGHT_LABEL, thoughtHeader } from "@/chat/reasoning-summary"
 import { ConversationRunning } from "@/chat/streaming"
-import { LIVE_REASONING, Thinking } from "#web/chat/thinking"
+import { LIVE_REASONING, SHOW_REASONING, SHOW_LESS, Thinking } from "#web/chat/thinking"
 import { TranscriptContext } from "@/chat/transcript"
 import type { ChatEvent, ChatSession, MessageItem } from "@/chat/types"
 import { liveTranscript } from "@/test/transcript"
@@ -72,7 +72,8 @@ function drawn(...events: ChatEvent[]) {
     host,
     body: () => host.querySelector('[data-testid="thought"] .thought-body > :first-child')?.textContent ?? "",
     paragraphs: () => [...host.querySelectorAll('[data-testid="thought"] .thought-body p')].map((paragraph) => paragraph.textContent),
-    expand: () => act(() => host.querySelector<HTMLButtonElement>("button.thought-line")!.click()),
+    toggle: () => act(() => host.querySelector<HTMLButtonElement>("button.thought-line")!.click()),
+    more: () => host.querySelector<HTMLButtonElement>(".thought-more"),
     send: (...more: ChatEvent[]) => {
       session = reduce(session, more)
       transcript.set(session)
@@ -84,7 +85,7 @@ function drawn(...events: ChatEvent[]) {
 test("a thought that opens on a bold line is titled by it, and shows only the rest", () => {
   const card = drawn(thought(`**${TITLE}**\n\n${BODY}`), ENDED)
   expect(card.header()).toBe(thoughtHeader(TITLE, false))
-  card.expand()
+  expect(card.more()).toBeNull()
   expect(card.body()).toBe(BODY)
 })
 
@@ -93,7 +94,6 @@ test("an Anthropic thought names nothing and is all body", () => {
   expect(card.header()).toBe(THINKING_LABEL)
   card.send(ENDED)
   expect(card.header()).toBe(THOUGHT_LABEL)
-  card.expand()
   expect(card.paragraphs()).toEqual(ANTHROPIC_PARAGRAPHS)
 })
 
@@ -102,35 +102,46 @@ test.each([
   ["settled", [thought(MARKDOWN_THOUGHT), ENDED]],
 ])("a %s thought draws its Markdown as a reply does", (_, events) => {
   const card = drawn(...events)
-  card.expand()
   const body = card.host.querySelector(".thought-body .markdown")!
   expect(body.querySelector("strong")?.textContent).toBe(STRONG)
   expect(body.querySelector("code")?.textContent).toBe(CODE)
   expect([...body.querySelectorAll("li")].map((item) => item.textContent)).toEqual(ITEMS)
 })
 
-test("a thought that settles while open closes, and opens again to all of it", () => {
+test("folding a live thought keeps it shut through updates and settlement", () => {
   const card = drawn(thought(ANTHROPIC_THOUGHT))
-  card.expand()
   expect(card.host.querySelector(`[role="group"][aria-label="${LIVE_REASONING}"] .markdown`)).not.toBeNull()
-  card.send(ENDED)
+  card.toggle()
+  card.send(thought(MORE), ENDED)
   expect(card.host.querySelector(".thought-body")).toBeNull()
-  card.expand()
+  card.toggle()
   expect(card.host.querySelector(`[role="group"][aria-label="${LIVE_REASONING}"]`)).toBeNull()
-  expect(card.paragraphs()).toEqual(ANTHROPIC_PARAGRAPHS)
+  expect(card.paragraphs()).toEqual([...ANTHROPIC_PARAGRAPHS, MORE.trim()])
 })
 
-test("a huge thought left closed draws no Markdown", () => {
+test("a huge thought mounts only its tail by default and nothing when folded", () => {
   const card = drawn(thought(HUGE_THOUGHT), ENDED)
+  expect(card.body().length).toBeLessThan(HUGE_THOUGHT.length)
+  expect(card.more()?.textContent).toBe(SHOW_REASONING)
+  card.toggle()
   expect(card.host.querySelector(".markdown")).toBeNull()
+})
+
+test("the full reasoning and its preview can be read in turn", () => {
+  const card = drawn(thought(ANTHROPIC_THOUGHT + MORE.repeat(150)), ENDED)
+  expect(card.body()).not.toContain(ANTHROPIC_PARAGRAPHS[0])
+  act(() => card.more()!.click())
+  expect(card.more()?.textContent).toBe(SHOW_LESS)
+  expect(card.body()).toContain(ANTHROPIC_PARAGRAPHS[0])
+  act(() => card.more()!.click())
+  expect(card.body()).not.toContain(ANTHROPIC_PARAGRAPHS[0])
 })
 
 test("a live title whose fence closes over several chunks never shows its markup and never blinks", () => {
   const card = drawn()
   const seen: { header: string | null; body: string }[] = []
-  for (const [index, chunk] of TITLED_CHUNKS.entries()) {
+  for (const chunk of TITLED_CHUNKS) {
     card.send(thought(chunk))
-    if (index === 0) card.expand()
     seen.push({ header: card.header(), body: card.body() })
   }
   const titled = seen.findIndex(({ header }) => header !== THINKING_LABEL)
@@ -176,7 +187,6 @@ test("a thought the server never timed, as a reload replays it, shows no time on
 
 test("an open live thought keeps its end in view as it grows, past a request's usage", () => {
   const card = drawn(thought(ANTHROPIC_THOUGHT))
-  card.expand()
   const window = card.host.querySelector<HTMLElement>(`[role="group"][aria-label="${LIVE_REASONING}"]`)!
   Object.defineProperty(window, "scrollHeight", { configurable: true, get: () => REASONING_PX })
 
@@ -198,7 +208,6 @@ test("an open live thought keeps its end in view when its Markdown grows later, 
   }
   try {
     const card = drawn(thought(ANTHROPIC_THOUGHT))
-    card.expand()
     const window = card.host.querySelector<HTMLElement>(`[role="group"][aria-label="${LIVE_REASONING}"]`)!
     let height = REASONING_PX
     Object.defineProperty(window, "scrollHeight", { configurable: true, get: () => height })
@@ -213,6 +222,11 @@ test("an open live thought keeps its end in view when its Markdown grows later, 
     window.scrollTop = 0
     grow()
     expect(window.scrollTop).toBe(0)
+    card.send(thought(MORE), ENDED)
+    expect(card.body()).not.toContain(MORE.trim())
+    expect(window.isConnected).toBe(true)
+    act(() => card.host.querySelector<HTMLButtonElement>(".tool-window-control button")!.click())
+    expect(card.body()).toContain(MORE.trim())
   } finally {
     globalThis.ResizeObserver = NativeObserver
   }

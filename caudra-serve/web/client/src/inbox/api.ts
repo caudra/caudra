@@ -5,6 +5,7 @@ import { DEVICE_TOKEN, type Fetch, type TokenStorage } from "@/store/shell"
 
 export const INBOX_PATH = "/api/inbox"
 export const INBOX_EVENTS_PATH = "/api/inbox/events"
+export const INBOX_SUMMARY_PATH = "/api/inbox/summary"
 export const INBOX_EVENT = "inbox"
 export const COMMISSIONS_PATH = "/api/commissions"
 /** A hub may lack an inbox or fail to start its mail router. */
@@ -153,6 +154,17 @@ const listSchema = z.object({
   more: unlistedSchema.default({ commission: 0, commission_failed: 0, work_review: 0 }),
 })
 
+const tally = z.number().int().nonnegative()
+
+/** How many of each kind the owner acts on wait in all, and the approvals Inbox can open, by node and session. */
+const summarySchema = z.object({
+  held: tally,
+  commission: tally,
+  commission_failed: tally,
+  work_review: tally,
+  approvals: z.array(z.object({ node: z.string(), session: z.string(), block: z.string() })),
+})
+
 const screeningKindSchema = z.enum(["not_screened", "would_flag", "flagged", "incomplete"])
 
 /** What content screening on the holding machine made of the message, for its owner. */
@@ -191,6 +203,7 @@ export type InboxSender = z.infer<typeof senderSchema>
 export type InboxItem = z.infer<typeof itemSchema>
 export type InboxPage = z.infer<typeof listSchema>
 export type Unlisted = z.infer<typeof unlistedSchema>
+export type InboxSummary = z.infer<typeof summarySchema>
 export type HeldReview = z.infer<typeof reviewSchema>
 export type ScreeningKind = z.infer<typeof screeningKindSchema>
 export type Decision = "approve" | "reject"
@@ -226,7 +239,9 @@ export class InboxRefused extends Error {
 }
 
 export interface InboxApi {
-  list: (before?: number) => Promise<InboxPage>
+  /** The page before `before`, of only `kind` when it names one. */
+  list: (before?: number, kind?: ItemKind) => Promise<InboxPage>
+  summary: (signal?: AbortSignal) => Promise<InboxSummary>
   review: (row: number) => Promise<HeldReview>
   decide: (row: number, review: Pick<HeldReview, "token" | "revision">, decision: Decision) => Promise<Decided>
   commissions: (before?: string) => Promise<CommissionPage>
@@ -282,10 +297,14 @@ export function inboxApi(fetch: Fetch, storage: TokenStorage): InboxApi {
     }
   }
   return {
-    list: async (before) => {
-      const query = before === undefined ? "" : `?before=${before}`
-      return listSchema.parse(await (await send(`${INBOX_PATH}${query}`, undefined, true)).json())
+    list: async (before, kind) => {
+      const query = new URLSearchParams()
+      if (before !== undefined) query.set("before", String(before))
+      if (kind !== undefined) query.set("kinds", kind)
+      const search = query.toString()
+      return listSchema.parse(await (await send(search === "" ? INBOX_PATH : `${INBOX_PATH}?${search}`, undefined, true)).json())
     },
+    summary: async (signal) => summarySchema.parse(await (await send(INBOX_SUMMARY_PATH, { signal }, true)).json()),
     review: async (row) => reviewSchema.parse(await (await send(itemPath(row, "review"))).json()),
     decide: async (row, review, decision) => {
       const body = JSON.stringify({ decision, token: review.token, revision: review.revision })

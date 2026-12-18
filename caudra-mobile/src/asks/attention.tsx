@@ -1,8 +1,9 @@
-import { useContext, useMemo, useState, type ReactNode } from "react"
+import { useContext, useEffect, useMemo, useState, type ReactNode } from "react"
 import { Alert, Text, View } from "react-native"
 import { useIsFocused } from "expo-router"
 
 import { APPROVAL_NEEDED, askPosition, asideText, DEFERRED_QUESTION, NEXT_ASK, PREVIOUS_ASK, QUESTION, SEAT_LABEL, SECRET_REQUESTED, SHOW_ASIDE } from "@/chat/ask-words"
+import type { Drafts } from "@/chat/form"
 import { askDraftKey, isDeferred, isSecretAsk } from "@/chat/question"
 import type { Ask, RequestId } from "@/chat/types"
 import { safePreview, type Answer, type AskSeat } from "@/headless/asks"
@@ -18,8 +19,11 @@ import { icons } from "~/ui/icons"
 
 const ANSWER_ASKS = "Answer"
 const NONE_CLOSED: ReadonlySet<RequestId> = new Set()
+const NO_FORM_DRAFTS: ReadonlyMap<RequestId, Drafts> = new Map()
 
-function AskCard({ ask, seat }: { ask: Ask; seat: AskSeat }) {
+type FormKeep = { kept: Drafts | undefined; keep: (drafts: Drafts) => void }
+
+function AskCard({ ask, seat, form }: { ask: Ask; seat: AskSeat; form: FormKeep }) {
   const store = useContext(StoreContext)
   const child = askingChild(ask)
   const name = useApp((state) => state.sessions[seat.sessionId]?.subagents.find((row) => row.id === child)?.label)
@@ -36,7 +40,7 @@ function AskCard({ ask, seat }: { ask: Ask; seat: AskSeat }) {
     case "permission":
       return <PermissionCard ask={ask} answer={answer} asker={name || child || ask.childSessionId || "the root agent"} />
     case "form":
-      return <FormCard ask={ask} answer={answer} />
+      return <FormCard ask={ask} answer={answer} seat={seat} {...form} />
     case "question":
       if (!safePreview(ask.questions)) return <SheetContent><Text className="text-foreground">Review this question on the computer.</Text></SheetContent>
       return <QuestionCard ask={ask} answer={answer} seat={seat} />
@@ -68,6 +72,16 @@ function Stepper({ index, total, step }: { index: number; total: number; step: (
 export function AttentionSeat({ sessionId, asks: open, writable, children }: { sessionId: string; asks: readonly Ask[]; writable: boolean; children: ReactNode }) {
   const drafts = useApp((state) => state.askDrafts[sessionId])
   const editAsk = useApp((state) => state.editAsk)
+  const asking = useApp((state) => state.btwOpen === sessionId)
+  const [formDrafts, setFormDrafts] = useState<ReadonlyMap<RequestId, Drafts>>(NO_FORM_DRAFTS)
+  useEffect(() => {
+    if (!formDrafts.size) return
+    const kept = new Map(formDrafts)
+    for (const id of kept.keys()) {
+      if (!open.some((ask) => ask.kind === "form" && ask.requestId === id)) kept.delete(id)
+    }
+    if (kept.size !== formDrafts.size) setFormDrafts(kept)
+  }, [open, formDrafts])
   const [picked, setPicked] = useState<RequestId | null>(null)
   const [closed, setClosed] = useState(NONE_CLOSED)
   const focused = useIsFocused()
@@ -76,8 +90,9 @@ export function AttentionSeat({ sessionId, asks: open, writable, children }: { s
   const setAside = (ask: Ask, on: boolean) => editAsk(sessionId, askDraftKey(ask), { aside: on })
   const waitingAside = open.length - asks.length
   const deferred = open.filter(isDeferred)
-  const index = Math.max(0, asks.findIndex((ask) => ask.requestId === picked))
-  const ask = asks[index] as Ask | undefined
+  const shown = asking ? asks.filter((each) => each.kind === "permission") : asks
+  const index = Math.max(0, shown.findIndex((ask) => ask.requestId === picked))
+  const ask = shown[index] as Ask | undefined
   const following = ask === undefined ? -1 : deferred.indexOf(ask)
   const next =
     following < 0 || deferred.length < 2
@@ -88,15 +103,15 @@ export function AttentionSeat({ sessionId, asks: open, writable, children }: { s
           setPicked(target.requestId)
         }
   const seat: AskSeat = { sessionId, next, putAside: () => deferred.forEach((each) => setAside(each, true)) }
-  const visible = focused && writable && asks.some((each) => !closed.has(each.requestId))
+  const visible = focused && writable && shown.some((each) => !closed.has(each.requestId))
   const attend = (requestId: RequestId) => {
     const at = open.find((each) => each.requestId === requestId)
     if (at !== undefined && aside(at)) setAside(at, false)
     setPicked(requestId)
     setClosed(NONE_CLOSED)
   }
-  const close = () => setClosed(new Set(asks.map((each) => each.requestId)))
-  const step = (by: number) => setPicked(asks[(index + by + asks.length) % asks.length].requestId)
+  const close = () => setClosed(new Set(shown.map((each) => each.requestId)))
+  const step = (by: number) => setPicked(shown[(index + by + shown.length) % shown.length].requestId)
   return (
     <AttendAsk value={attend}>
       {children}
@@ -113,10 +128,13 @@ export function AttentionSeat({ sessionId, asks: open, writable, children }: { s
       <SheetFrame testID="attention-seat" visible={visible} onClose={close} header={ask &&
         <View className="flex-row flex-wrap items-center justify-between">
           <SheetTitle icon={ask.kind === "permission" ? icons.permission : isSecretAsk(ask) ? icons.secret : icons.question}>{heading(ask)}</SheetTitle>
-          {asks.length > 1 && <Stepper index={index} total={asks.length} step={step} />}
+          {shown.length > 1 && <Stepper index={index} total={shown.length} step={step} />}
         </View>
       }>
-        {ask && <AskCard key={String(ask.requestId)} ask={ask} seat={seat} />}
+        {ask && <AskCard key={String(ask.requestId)} ask={ask} seat={seat} form={{
+          kept: formDrafts.get(ask.requestId),
+          keep: (drafts) => setFormDrafts((current) => new Map(current).set(ask.requestId, drafts)),
+        }} />}
       </SheetFrame>
     </AttendAsk>
   )

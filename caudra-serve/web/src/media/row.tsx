@@ -2,24 +2,30 @@ import {
   lazy,
   Suspense,
   useCallback,
+  useContext,
   useEffect,
   useLayoutEffect,
   useRef,
   useState,
   useSyncExternalStore
 } from "react"
-import { FileTextIcon, ImageIcon } from "lucide-react"
+import { ExpandIcon, FileTextIcon, ImageIcon } from "lucide-react"
 
-import { useNear } from "#web/chat/near"
+import { RecentVisuals, useNear } from "#web/chat/near"
 import { COPY_MARKDOWN } from "#web/chat/selection-markdown"
+import { useShowPanel } from "#web/router"
+import { ARTIFACTS_PANEL, artifactFileName, shownChoice } from "@/media/artifacts"
 import { parseImageCaption } from "./caption"
 import { LOADING_IMAGE, mediaError } from "./client"
 import { useMedia, useMediaSession, useMediaTarget, useMediaWorktree, useMediaWorktreeKey } from "./context"
+import { Download } from "./download"
 import { imageKey, images, readImage } from "./image-store"
-import { MEDIA_CAPABILITIES, type ImageMedia, type MediaItem } from "@/media/model"
+import { MEDIA_CAPABILITIES, mediaKey, type ImageMedia, type InlineMedia, type MediaItem } from "@/media/model"
 
 const HtmlPreview = lazy(() => import("./html-preview"))
+const SvgPreview = lazy(() => import("./svg-preview"))
 const DEFAULT_ASPECT = 4 / 3
+const VISUAL_MARGIN = "120px"
 export const OPEN_IMAGE = "Open image: "
 
 /** The width over height an image's box keeps before and after it loads. */
@@ -82,6 +88,35 @@ export function ImageThumbnail({ item }: { item: ImageMedia }) {
         )}
       </button>
     </span>
+  )
+}
+
+export function InlineVisual({ item, scope, rowKey }: { item: InlineMedia; scope: string; rowKey: string }) {
+  const { ref, near } = useNear(VISUAL_MARGIN)
+  const recent = useContext(RecentVisuals)
+  const retain = recent?.retain
+  const show = useShowPanel()
+  const mounted = near || recent?.keys.includes(rowKey)
+  useEffect(() => {
+    if (near) retain?.(rowKey)
+  }, [near, retain, rowKey])
+  const actions = (
+    <>
+      <Download source={item.source} title={artifactFileName(item)} />
+      <button className="media-action" aria-label="Expand" title="Expand" onClick={() => show(ARTIFACTS_PANEL, shownChoice(item, scope))}>
+        <ExpandIcon className="size-4" />
+      </button>
+    </>
+  )
+  const placeholder = <p className="media-placeholder min-h-64" role="status">{item.title}</p>
+  return (
+    <div ref={ref} className="my-2 min-w-0 overflow-hidden rounded-lg border" data-testid="inline-visual">
+      {mounted ? (
+        <Suspense fallback={placeholder} key={mediaKey(item)}>
+          {item.kind === "svg" ? <SvgPreview item={item} inlineActions={actions} /> : <HtmlPreview item={item} inlineActions={actions} />}
+        </Suspense>
+      ) : placeholder}
+    </div>
   )
 }
 

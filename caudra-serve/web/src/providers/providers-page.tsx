@@ -12,6 +12,8 @@ import { NodeHubProviderAccounts } from "#web/hub-provider-accounts/node-assignm
 import { MachineProviderAccounts } from "#web/provider-accounts/panel"
 import { ProviderAccountPools, type PoolCardSlot, type PoolDefinition } from "#web/provider-accounts/pools"
 import { RenameProviderDialog } from "#web/providers/rename-provider-dialog"
+import { QuotaFocusScope, type QuotaFound } from "#web/attention/quota-focus"
+import { providerAccountName } from "@/provider-accounts/usage"
 import { useFleetProviderAccounts } from "@/headless/use-provider-accounts"
 import { useProviders, type ProviderManager } from "@/headless/use-providers"
 import type { ProviderAccounts } from "@/provider-accounts/api"
@@ -191,34 +193,49 @@ export function ProvidersPage({ node }: { node: NodeId }) {
       </section>
     })}
   </>
+  const listing = changeable ?? row?.providerAccounts ?? null
+  const find = (provider: string, account: string): QuotaFound | null => {
+    if (listing) return findAccount(listing, provider, account)
+    if (nodes === null || (row !== undefined && row.problem === null)) return null
+    return "unread"
+  }
   return <section aria-label={PROVIDERS} className="flex flex-col gap-4" data-testid="node-providers">
     <ResourceHeader description={NODE_PROVIDERS_DETAIL}>
       <RefreshButton busy={busy} refresh={() => { void refresh(); if (!manager.busy) void manager.reload() }} testId="node-providers-refresh" />
       {data?.writable && <Button size="sm" className="pointer-coarse:min-h-11" disabled={manager.busy || manager.stale} onClick={() => open({ type: "add" })}><PlusIcon />{P.add}</Button>}
     </ResourceHeader>
-    {data && !data.writable && <Notice tone="info">Provider definitions are read-only on this node.</Notice>}
-    {usage.error && <Notice tone="warning" role="alert">{usage.error}</Notice>}
-    {pageProblem && !renaming && <Problem manager={manager} />}
-    {manager.unsupported && <p className="text-sm text-muted-foreground">{P.unsupported}</p>}
-    {!data && !manager.unsupported && !manager.error && <p role="status" className="text-muted-foreground">{P.loading}</p>}
-    {unread && changeable && <Notice tone="warning" data-testid="provider-accounts-not-read-again">{PROVIDER_ACCOUNTS_NOT_READ_AGAIN}</Notice>}
-    {!changeable && (row ? <MachineProviderAccounts row={row} named={false} /> : <p role="status" className="text-muted-foreground" data-testid="node-provider-accounts-status">{status}</p>)}
-    <ProviderAccountPools node={node} providerAccounts={changeable} reload={reload} renamed={() => void manager.reload()}>{providers}</ProviderAccountPools>
-    {node !== SELF_NODE && !revoked && <NodeHubProviderAccounts node={node} />}
-    {dialogs}
+    <QuotaFocusScope scope={node} find={find} refresh={() => void refresh()}>
+      {data && !data.writable && <Notice tone="info">Provider definitions are read-only on this node.</Notice>}
+      {usage.error && <Notice tone="warning" role="alert">{usage.error}</Notice>}
+      {pageProblem && !renaming && <Problem manager={manager} />}
+      {manager.unsupported && <p className="text-sm text-muted-foreground">{P.unsupported}</p>}
+      {!data && !manager.unsupported && !manager.error && <p role="status" className="text-muted-foreground">{P.loading}</p>}
+      {unread && changeable && <Notice tone="warning" data-testid="provider-accounts-not-read-again">{PROVIDER_ACCOUNTS_NOT_READ_AGAIN}</Notice>}
+      {!changeable && (row ? <MachineProviderAccounts row={row} named={false} /> : <p role="status" className="text-muted-foreground" data-testid="node-provider-accounts-status">{status}</p>)}
+      <ProviderAccountPools node={node} providerAccounts={changeable} reload={reload} renamed={() => void manager.reload()}>{providers}</ProviderAccountPools>
+      {node !== SELF_NODE && !revoked && <NodeHubProviderAccounts node={node} />}
+      {dialogs}
+    </QuotaFocusScope>
   </section>
+}
+
+/** Whether `listing` shows `account` of `provider`, by the name it lists, or only the provider. */
+function findAccount(listing: ProviderAccounts, provider: string, account: string): QuotaFound {
+  const pool = listing.providers.find((listed) => listed.provider === provider)
+  if (!pool) return "missing"
+  return pool.accounts.some((listed) => providerAccountName(listed) === account) ? "account" : "provider"
 }
 
 /** On the hub's own page, who uses each custom provider's accounts: the hub's accounts that `own` lists, and the
  * nodes the hub lends them to, read once `active` and again at each new `revision` of the definitions. */
 function useHubUsage(active: boolean, revision: string | undefined, own: ProviderAccounts | null) {
-  const fleet = useApp((s) => s.hubProviderAccountsClient)
+  const fleet = useApp((s) => s.quotaFleet)
   const [lent, setLent] = useState<FleetHubProviderAccount[] | null>(null)
   const [error, setError] = useState<string | null>(null)
   useEffect(() => {
     if (!active) return
     const cancel = new AbortController()
-    fleet.fleet(cancel.signal).then(
+    fleet(cancel.signal).then(
       (read) => { if (!cancel.signal.aborted) { setLent(read.provider_accounts); setError(null) } },
       (cause) => { if (!cancel.signal.aborted) setError(errorMessage(cause)) },
     )

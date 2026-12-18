@@ -9,7 +9,7 @@ import { ARTIFACTS_PANEL, shownChoice } from "@/media/artifacts"
 import { CallChanges } from "#web/media/call-changes"
 import { captionLine, savedImageNote } from "#web/media/caption"
 import { useMedia } from "#web/media/context"
-import { drawingMedia, outputMedia, type MediaItem } from "@/media/model"
+import { drawingMedia, outputMedia, renderScreenshot, type MediaItem } from "@/media/model"
 import { MediaRow } from "#web/media/row"
 import { previewRange } from "@/media/sheet"
 import { SheetGrid } from "#web/media/sheet-grid"
@@ -85,6 +85,8 @@ export function ImageBody({ value, input }: BodyProps<OutputOf<"Image">>) {
 }
 
 export function SavedImageBody({ value }: BodyProps<OutputOf<"SavedImage">>) {
+  const dimensions = renderScreenshot(value)
+  if (dimensions) return <span className="tool-caption" title={value.path}>{dimensions}</span>
   const item = outputMedia({ SavedImage: value })[0]
   return (
     <>
@@ -98,8 +100,22 @@ export function SavedImageBody({ value }: BodyProps<OutputOf<"SavedImage">>) {
   )
 }
 
-export function HtmlBody({ value }: BodyProps<OutputOf<"HtmlRender">>) {
-  return <MediaRow item={outputMedia({ HtmlRender: value })[0]} />
+function RenderLink({ item, scope }: { item: MediaItem; scope: string }) {
+  return (
+    <div className="flex flex-wrap items-center gap-2">
+      <span className="min-w-0 truncate" title={item.title}>{item.title}</span>
+      <OpenInArtifacts item={item} scope={scope} />
+    </div>
+  )
+}
+
+export function HtmlBody({ value, scope }: BodyProps<OutputOf<"HtmlRender">>) {
+  const [item] = outputMedia({ HtmlRender: value })
+  return value.display === "inline" ? <RenderLink item={item} scope={scope} /> : <MediaRow item={item} />
+}
+
+export function SvgBody({ value, scope }: BodyProps<OutputOf<"SvgRender">>) {
+  return <RenderLink item={outputMedia({ SvgRender: value })[0]} scope={scope} />
 }
 
 /** A workbook as a `sheet` call left it: the top left of the sheet it named, the call's note, and

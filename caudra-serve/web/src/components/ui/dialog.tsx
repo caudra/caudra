@@ -4,6 +4,7 @@ import { Dialog as DialogPrimitive } from "radix-ui"
 
 import { StickyScope } from "#web/components/surfaces/sticky"
 import { Button } from "#web/components/ui/button"
+import { FoldScope, passOverFold, titleText, useFold } from "#web/components/ui/fold"
 import { useEscapeFallback } from "#web/components/ui/escape"
 import { keepKeyboardDown } from "#web/lib/soft-keyboard"
 import { XIcon } from "lucide-react"
@@ -52,38 +53,43 @@ function DialogContent({
   className,
   children,
   showCloseButton = true,
+  foldable = true,
   onOpenAutoFocus,
   onEscapeKeyDown,
   onKeyDown,
   ...props
 }: ComponentProps<typeof DialogPrimitive.Content> & {
   showCloseButton?: boolean
+  foldable?: boolean
 }) {
   const { close, onEscapeKeyDown: escapeKeyDown, onKeyDown: escapeKey } = useEscapeFallback(onEscapeKeyDown)
+  const { fold, state, withholds } = useFold(foldable)
   return (
     <DialogPortal>
-      <DialogOverlay />
+      <DialogOverlay data-fold={state} />
       <DialogPrimitive.Content
         data-slot="dialog-content"
+        data-fold={state}
         className={cn(
           "fixed top-1/2 left-1/2 z-50 flex max-h-[calc(100dvh-2rem)] w-full max-w-[calc(100%-2rem)] -translate-x-1/2 -translate-y-1/2 flex-col gap-4 overflow-hidden rounded-xl bg-popover p-4 text-sm text-popover-foreground ring-1 ring-foreground/10 duration-100 outline-none sm:max-w-sm data-open:animate-in data-open:fade-in-0 data-open:zoom-in-95 data-closed:animate-out data-closed:fade-out-0 data-closed:zoom-out-95",
           className
         )}
         {...props}
         onOpenAutoFocus={(event) => {
+          passOverFold(event)
           onOpenAutoFocus?.(event)
           keepKeyboardDown(event)
         }}
         onEscapeKeyDown={escapeKeyDown}
         onKeyDown={(event) => {
-          onKeyDown?.(event)
+          if (!withholds(event)) onKeyDown?.(event)
           escapeKey(event)
         }}
       >
-        {children}
+        <FoldScope fold={fold}>{children}</FoldScope>
         <DialogPrimitive.Close ref={close} hidden tabIndex={-1} />
         {showCloseButton && (
-          <DialogPrimitive.Close data-slot="dialog-close" asChild>
+          <DialogPrimitive.Close data-slot="dialog-close" data-fold-keep="" asChild>
             <Button
               variant="ghost"
               className="absolute top-2 right-2"
@@ -160,17 +166,22 @@ function DialogFooter({
 
 function DialogTitle({
   className,
+  asChild,
+  children,
   ...props
 }: ComponentProps<typeof DialogPrimitive.Title>) {
   return (
     <DialogPrimitive.Title
       data-slot="dialog-title"
       className={cn(
-        "font-heading text-base leading-none font-medium",
+        "font-heading text-base leading-snug font-medium wrap-break-word",
         className
       )}
+      asChild={asChild}
       {...props}
-    />
+    >
+      {titleText(children, { asChild, className })}
+    </DialogPrimitive.Title>
   )
 }
 

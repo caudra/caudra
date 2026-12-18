@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react"
 
+import type { ItemKind } from "@/inbox/api"
 import { useApp } from "@/store"
 import { MESSAGING, type Snapshot, type Trace } from "@/store/messaging"
 
@@ -12,6 +13,8 @@ export type MessagingSearch = {
   topic?: string
   seq?: number
   box?: "messages" | "review"
+  /** The one review kind Inbox shows, by its own queue. */
+  kind?: ItemKind
   status?: string
   group?: string
 }
