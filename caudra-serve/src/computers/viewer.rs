@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::Extension;
-use axum::extract::{Path, Request, State};
+use axum::extract::{Path, Query, Request, State};
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -47,7 +47,7 @@ use tokio_tungstenite::tungstenite::{Error as SocketError, Message};
 
 use super::codrive::RunView;
 use super::streams::{Stream, Tick, codec};
-use super::{ComputerRefusal, ComputerService, GUEST_ROOT, desktop, service};
+use super::{ComputerRefusal, ComputerService, GUEST_ROOT, TargetQuery, desktop, service};
 use crate::acp_socket::{Handshake, TOO_MANY_SOCKETS, accept_held, send};
 use crate::auth::Principal;
 use crate::link::{ChannelPolicy, PolicyAdmission};
@@ -237,6 +237,7 @@ pub(super) async fn ticket(
 pub(super) async fn connect(
     State(state): State<Arc<NodeState>>,
     Path(name): Path<String>,
+    Query(target): Query<TargetQuery>,
     Extension(holder): Extension<Principal>,
     mut request: Request,
 ) -> Response {
@@ -248,7 +249,7 @@ pub(super) async fn connect(
         Ok(service) => Arc::clone(service),
         Err(refusal) => return refusal.into_response(),
     };
-    let target = match desktop_of(&service, &name).await {
+    let target = match desktop_of(&service, &name, target).await {
         Ok(target) => target,
         Err(refusal) => return refusal.into_response(),
     };
@@ -287,8 +288,13 @@ pub(super) async fn connect(
 async fn desktop_of(
     service: &ComputerService,
     name: &str,
+    target: TargetQuery,
 ) -> Result<DesktopTarget, ComputerRefusal> {
-    Ok(service.computers().await?.desktop(name, None).await?)
+    Ok(service
+        .computers()
+        .await?
+        .desktop_at(name, target.id.as_ref(), target.boot)
+        .await?)
 }
 
 fn config() -> WebSocketConfig {
@@ -533,7 +539,7 @@ pub(super) async fn view<S: AsyncRead + AsyncWrite + Unpin>(
                             Some(clipboard_refused(request.id(), CLIPBOARD_BUSY.to_owned()))
                         }
                         Ok(Incoming::Clipboard(request)) => {
-                            clipboard = Some(Box::pin(clipboard_call(service, computer, request)));
+                            clipboard = Some(Box::pin(clipboard_call(service, computer, stream.boot, request)));
                             None
                         }
                         Ok(Incoming::Viewer(ViewerMessage::Desktop(DesktopMessage::Resolution {
@@ -544,7 +550,7 @@ pub(super) async fn view<S: AsyncRead + AsyncWrite + Unpin>(
                             let asked = Resolution { size: (width, height), generation };
                             match resizing {
                                 Some(_) => next_size = Some(asked),
-                                None => resizing = Some(resized(service, computer, asked)),
+                                None => resizing = Some(resized(service, computer, stream.boot, asked)),
                             }
                             None
                         }
@@ -579,7 +585,7 @@ pub(super) async fn view<S: AsyncRead + AsyncWrite + Unpin>(
                     }
                 }
                 Some(answer) = OptionFuture::from(resizing.as_mut()) => {
-                    resizing = next_size.take().map(|asked| resized(service, computer, asked));
+                    resizing = next_size.take().map(|asked| resized(service, computer, stream.boot, asked));
                     if let Some(answer) = answer
                         && !tell(&mut sink, &answer).await
                     {
@@ -676,6 +682,7 @@ impl ClipboardRequest {
 async fn clipboard_call(
     service: &ComputerService,
     computer: ComputerId,
+    boot: Option<u64>,
     request: ClipboardRequest,
 ) -> Outgoing<'static> {
     let (id, generation, text) = match request {
@@ -686,7 +693,7 @@ async fn clipboard_call(
             text,
         } => (id, generation, Some(text)),
     };
-    match desktop::user_clipboard(service, computer, generation, text).await {
+    match desktop::user_clipboard(service, computer, boot, generation, text).await {
         Ok(reply) => Outgoing::ClipboardResult {
             id,
             text: reply.text,
@@ -716,10 +723,11 @@ struct Resolution {
 fn resized(
     service: &ComputerService,
     computer: ComputerId,
+    boot: Option<u64>,
     asked: Resolution,
 ) -> BoxFuture<'_, Option<Outgoing<'static>>> {
     Box::pin(async move {
-        desktop::user_resize(service, computer, asked.generation, asked.size)
+        desktop::user_resize(service, computer, boot, asked.generation, asked.size)
             .await
             .err()
             .map(|refusal| Outgoing::Error {
@@ -904,7 +912,7 @@ impl Viewer {
         desktops: &Desktops,
     ) -> Option<Outgoing<'static>> {
         let now = desktops
-            .viewed(&tick.target)
+            .open(&tick.target)
             .and_then(|desktop| desktop.cursor());
         let unchanged = match (&now, &self.cursor) {
             (Some(now), Some(told)) => Arc::ptr_eq(now, told),
@@ -1372,6 +1380,8 @@ mod tests {
                 session: Some(SESSION.to_owned()),
                 user: false,
                 computer: None,
+                boot: None,
+                review: None,
                 control: None,
                 lease: None,
                 node: None,

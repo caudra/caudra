@@ -1,7 +1,9 @@
 import type { StateCreator } from "zustand/vanilla"
 
 import { activeTab, chatTabId, type GroupId } from "@/center/model"
-import { computerRefusal, computersApi, type Computer, type ComputerImage, type ComputerRefusal, type ComputersApi, type CreateComputer, type ImageArchive, type Resize, type RuntimeStatus, type SizeChange, type SizePlan } from "@/computers/api"
+import { computerRefusal, computersApi, type Computer, type ComputerImage, type ComputerRefusal, type ComputersApi, type CreateComputer, type Fence, type ImageArchive, type LaunchAction, type Resize, type RuntimeStatus, type SizeChange, type SizePlan, type TaskOutput, type TemplateAction, type TemplateAnswer, type TemplateCatalog } from "@/computers/api"
+import type { LaunchedTask } from "@/computers/launches"
+import { fenceOf, kindOf } from "@/computers/templates"
 import { nodeOf, type NodeId } from "@/lib/node"
 import type { AppState } from "@/store"
 import type { Fetch, TokenStorage } from "@/store/shell"
@@ -21,9 +23,13 @@ export interface NodeComputers {
   images: ComputerImage[] | null
   /** Why the image catalog did not read, while it does not. */
   imagesError: ComputerRefusal | null
+  /** What the node said of its templates, once read while someone watched them. */
+  templates: TemplateCatalog | null
+  /** Why the last read of its templates failed, while it does. */
+  templatesError: ComputerRefusal | null
 }
 
-export const NO_COMPUTERS: NodeComputers = { listing: null, error: null, runtime: null, runtimeError: null, images: null, imagesError: null }
+export const NO_COMPUTERS: NodeComputers = { listing: null, error: null, runtime: null, runtimeError: null, images: null, imagesError: null, templates: null, templatesError: null }
 
 export interface ComputersState {
   /** By node, for those the page read. */
@@ -50,24 +56,49 @@ export interface ComputersState {
   cancelComputerCreate: (node: NodeId, name: string) => Promise<ComputerRefusal | null>
   /** Reads what an image archive on `node`'s machine holds. */
   inspectComputerArchive: (node: NodeId, archive: string) => Promise<ImageArchive | ComputerRefusal>
-  startComputer: (node: NodeId, name: string) => Promise<ComputerRefusal | null>
-  stopComputer: (node: NodeId, name: string) => Promise<ComputerRefusal | null>
+  startComputer: (node: NodeId, target: ComputerTarget) => Promise<ComputerRefusal | null>
+  stopComputer: (node: NodeId, target: ComputerTarget) => Promise<ComputerRefusal | null>
   /** Removes a computer and its disk, stopping it first when `stop`. */
-  removeComputer: (node: NodeId, name: string, stop: boolean) => Promise<ComputerRefusal | null>
+  removeComputer: (node: NodeId, target: ComputerTarget, stop: boolean) => Promise<ComputerRefusal | null>
   /** Dismisses failed create `id`, which touches no computer. */
   dismissFailedCreate: (node: NodeId, id: string) => Promise<ComputerRefusal | null>
   /** Starts a shell in the computer and shows it in a focused terminal tab, in pane `group` when given. */
   openComputerTerminal: (node: NodeId, name: string, group?: GroupId) => Promise<TerminalInfo | ComputerRefusal>
+  /** Starts a root shell in the running draft `name` of a template, as listed, and shows it as
+   * [`openComputerTerminal`] does. Refused unless the node answered templates in this page's protocol. */
+  openAdminTerminal: (node: NodeId, name: string) => Promise<TerminalInfo | ComputerRefusal>
+  /** Keeps `node`'s templates read with its computers while the caller watches them. Answers the end of the watch. */
+  watchTemplates: (node: NodeId) => () => void
+  /** Changes `node`'s templates, then reads its computers and templates again either way. */
+  changeTemplates: (node: NodeId, action: TemplateAction) => Promise<TemplateAnswer | ComputerRefusal>
+  /** By node, the tasks the page started, until dismissed. */
+  computerTasks: Record<NodeId, LaunchedTask[]>
+  /** By node, the IDs of the computers this page is copying now. */
+  copyingComputers: Record<NodeId, string[]>
+  /** Starts or copies a computer, or settles a copy that did not finish, then reads the computers again either way. A
+   * task it starts stays listed until dismissed. */
+  launchComputer: (node: NodeId, action: LaunchAction) => Promise<Computer | null | ComputerRefusal>
+  /** The output so far of the task computer `id` runs, cancelling it first when `cancel`. */
+  readComputerTask: (node: NodeId, id: string, cancel: boolean) => Promise<TaskOutput | ComputerRefusal>
+  dismissComputerTask: (node: NodeId, id: string) => void
+  exportComputerFile: (node: NodeId, computer: Computer, path: string) => Promise<Uint8Array | ComputerRefusal>
   /** What changing computer `id`'s size would do, changing nothing. */
   planComputerSize: (node: NodeId, name: string, id: string, change: SizeChange) => Promise<SizePlan | ComputerRefusal>
   /** Answers once the node recorded the size the computer then has, and reads the computers again either way. */
   resizeComputer: (node: NodeId, name: string, resize: Resize) => Promise<Computer | ComputerRefusal>
 }
 
-/** The parts of `NodeComputers` that answers land in, each in the order its requests began. */
-type Part = "listing" | "runtime"
+/** The computer an action is for: the one the person reviewed, fenced to its ID and boot as they saw them, or a name,
+ * fenced to the computer the node last listed under it. */
+export type ComputerTarget = string | Pick<Computer, "name" | "id" | "lifecycle">
 
-const UNMARKED: Record<Part, number> = { listing: 0, runtime: 0 }
+/** The parts of `NodeComputers` that answers land in, each in the order its requests began. */
+type Part = "listing" | "runtime" | "templates"
+
+const UNMARKED: Record<Part, number> = { listing: 0, runtime: 0, templates: 0 }
+export const NOT_A_DRAFT = "Only a running template draft opens an admin terminal."
+export const NO_ADMIN = "This machine's Caudra can't open an admin terminal. Update it to use templates."
+export const NOT_LISTED = "This computer is no longer listed."
 
 /** What the page read of `node`'s computers, nothing before it read them. */
 export function nodeComputers(state: Pick<ComputersState, "computers">, node: NodeId): NodeComputers {
@@ -135,6 +166,7 @@ export function createComputersSlice(fetch: Fetch, storage: TokenStorage): State
     /** The clock each node had told when a read of it last succeeded, null for a read before any clock. */
     const synced = new Map<NodeId, number | null>()
     const watchers = new Map<NodeId, number>()
+    const templateWatchers = new Map<NodeId, number>()
 
     function tick(node: NodeId): number {
       const next = (ticks.get(node) ?? 0) + 1
@@ -168,6 +200,8 @@ export function createComputersSlice(fetch: Fetch, storage: TokenStorage): State
       const [listed, ran] = await Promise.all([
         api(node).list().then((listing) => land(node, "listing", begun, () => ({ listing, error: null })), failed("listing", (error) => ({ error }))),
         api(node).runtime().then((runtime) => land(node, "runtime", begun, () => ({ runtime, runtimeError: null })), failed("runtime", (runtimeError) => ({ runtimeError }))),
+        (templateWatchers.get(node) ?? 0) > 0 &&
+          api(node).templates().then((templates) => land(node, "templates", begun, () => ({ templates, templatesError: null })), failed("templates", (templatesError) => ({ templatesError }))),
       ])
       if (listed && ran) synced.set(node, clock)
     }
@@ -204,6 +238,23 @@ export function createComputersSlice(fetch: Fetch, storage: TokenStorage): State
 
     const changed = (node: NodeId, call: () => Promise<Computer>) => act(node, "listing", call, (computer, { listing }) => ({ listing: placed(listing, computer) }))
 
+    /** The name `target` names and the fence an action on it sends. */
+    const resolve = (node: NodeId, target: ComputerTarget): { name: string; fence: Fence | undefined } => {
+      if (typeof target !== "string") return { name: target.name, fence: fenceOf(target) }
+      const listed = nodeComputers(get(), node).listing?.find((computer) => computer.name === target)
+      return { name: target, fence: listed && fenceOf(listed) }
+    }
+
+    async function showTerminal(open: () => Promise<TerminalInfo>, group?: GroupId): Promise<TerminalInfo | ComputerRefusal> {
+      try {
+        const terminal = await open()
+        get().showStartedTerminal(terminal, group)
+        return terminal
+      } catch (error) {
+        return computerRefusal(error)
+      }
+    }
+
     return {
       computers: {},
       computersApi: api,
@@ -220,7 +271,7 @@ export function createComputersSlice(fetch: Fetch, storage: TokenStorage): State
         heard.set(node, clock)
         if (known === clock || synced.get(node) === clock) return
         const now = tick(node)
-        landed.set(node, { listing: now, runtime: now })
+        landed.set(node, { listing: now, runtime: now, templates: now })
         if ((watchers.get(node) ?? 0) > 0) void refreshComputers(node)
       },
       forgetComputerClocks: () => {
@@ -251,23 +302,75 @@ export function createComputersSlice(fetch: Fetch, storage: TokenStorage): State
           return computerRefusal(error)
         }
       },
-      startComputer: async (node, name) => refusalOf(await changed(node, () => api(node).start(name))),
-      stopComputer: async (node, name) => refusalOf(await changed(node, () => api(node).stop(name))),
-      removeComputer: async (node, name, stop) =>
-        refusalOf(
-          await act(node, "listing", () => api(node).remove(name, stop), (_, { listing }) => ({ listing: listing?.filter((computer) => computer.name !== name) ?? null })),
-        ),
+      startComputer: async (node, target) => {
+        const { name, fence } = resolve(node, target)
+        return refusalOf(await changed(node, () => api(node).start(name, fence)))
+      },
+      stopComputer: async (node, target) => {
+        const { name, fence } = resolve(node, target)
+        return refusalOf(await changed(node, () => api(node).stop(name, fence)))
+      },
+      removeComputer: async (node, target, stop) => {
+        const { name, fence } = resolve(node, target)
+        return refusalOf(
+          await act(node, "listing", () => api(node).remove(name, stop, fence), (_, { listing }) => ({ listing: listing?.filter((computer) => computer.name !== name) ?? null })),
+        )
+      },
       dismissFailedCreate: async (node, id) =>
         refusalOf(
           await act(node, "runtime", () => api(node).dismissFailed(id), (_, { runtime }) => ({
             runtime: runtime && { ...runtime, failed: runtime.failed.filter((failed) => failed.id !== id) },
           })),
         ),
-      openComputerTerminal: async (node, name, group) => {
+      openComputerTerminal: (node, name, group) => showTerminal(() => api(node).openTerminal(name), group),
+      openAdminTerminal: async (node, name) => {
+        const { listing, templates } = nodeComputers(get(), node)
+        if (templates?.state !== "ready") return { error: NO_ADMIN, reason: null }
+        const draft = listing?.find((computer) => computer.name === name)
+        const admin = draft && kindOf(draft) === "draft" && draft.state === "running" ? fenceOf(draft) : undefined
+        if (!admin) return { error: NOT_A_DRAFT, reason: null }
+        return showTerminal(() => api(node).openTerminal(name, admin))
+      },
+      watchTemplates: (node) => {
+        templateWatchers.set(node, (templateWatchers.get(node) ?? 0) + 1)
+        const before = running.get(node)
+        const unwatch = get().watchComputers(node)
+        if (nodeComputers(get(), node).templates === null && running.get(node) === before) void refreshComputers(node)
+        return () => {
+          templateWatchers.set(node, (templateWatchers.get(node) ?? 1) - 1)
+          unwatch()
+        }
+      },
+      changeTemplates: (node, action) => act(node, "templates", () => api(node).templateAction(action), () => ({})),
+      computerTasks: {},
+      copyingComputers: {},
+      launchComputer: async (node, action) => {
+        const source = action.action === "clone" || action.action === "retry_clone" ? action.source : null
+        const copying = (change: (ids: string[]) => string[]) => {
+          if (source !== null) set({ copyingComputers: { ...get().copyingComputers, [node]: change(get().copyingComputers[node] ?? []) } })
+        }
+        copying((ids) => [...ids, source ?? ""])
+        const answer = await act(node, "listing", () => api(node).launch(action), (computer, { listing }) => (computer ? { listing: placed(listing, computer) } : {}))
+        copying((ids) => ids.filter((id) => id !== source))
+        if (action.action === "run" && answer !== null && !isComputerRefusal(answer)) {
+          const task: LaunchedTask = { id: answer.id, name: answer.name, command: action.command.at(-1) ?? "", deadline: answer.lifecycle?.deadline_ms ?? null }
+          set({ computerTasks: { ...get().computerTasks, [node]: [task, ...(get().computerTasks[node] ?? [])] } })
+        }
+        return answer
+      },
+      readComputerTask: async (node, id, cancel) => {
         try {
-          const terminal = await api(node).openTerminal(name)
-          get().showStartedTerminal(terminal, group)
-          return terminal
+          return await api(node).task(id, cancel)
+        } catch (error) {
+          return computerRefusal(error)
+        }
+      },
+      dismissComputerTask: (node, id) => set({ computerTasks: { ...get().computerTasks, [node]: (get().computerTasks[node] ?? []).filter((task) => task.id !== id) } }),
+      exportComputerFile: async (node, computer, path) => {
+        const fence = fenceOf(computer)
+        if (!fence) return { error: NOT_LISTED, reason: null }
+        try {
+          return await api(node).exportFile(computer.name, fence, path)
         } catch (error) {
           return computerRefusal(error)
         }

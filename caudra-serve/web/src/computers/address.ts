@@ -8,13 +8,41 @@ import { onFleetPage, useLeaveFleet, useShowPanel, type AppRouter } from "#web/r
 
 export const COMPUTERS_PATH = "/hub/computers"
 
-/** What the Computers page's address keeps: whether the New computer dialog is open. */
+export const TEMPLATES_TAB = "templates"
+export const FIREWALLS_TAB = "firewalls"
+const TABS = [TEMPLATES_TAB, FIREWALLS_TAB] as const
+
+/** What the Computers page's address keeps: whether it shows templates or firewalls, and whether the dialog that makes a
+ * new computer or template, or the sheet that starts a disposable computer, is open. */
 export interface ComputersSearch {
   create?: true
+  disposable?: true
+  tab?: (typeof TABS)[number]
+}
+
+function flag(value: unknown): boolean {
+  return value === true || value === "true"
 }
 
 export function computersSearch(search: Record<string, unknown>): ComputersSearch {
-  return search.create === true || search.create === "true" ? { create: true } : {}
+  const tab = TABS.find((candidate) => candidate === search.tab)
+  return {
+    ...(flag(search.create) ? { create: true } : {}),
+    ...(flag(search.disposable) ? { disposable: true } : {}),
+    ...(tab ? { tab } : {}),
+  }
+}
+
+/** Shows template `template` of `node`, from a component that may render outside the router, where it does nothing. */
+export function useOpenTemplate(): (node: NodeId, template: string) => void {
+  const router = useRouter({ warn: false }) as AppRouter | undefined
+  return (node, template) => void router?.navigate({ to: "/hub/computers/$node/templates/$template", params: { node, template } })
+}
+
+/** Shows the Templates tab, from a component that may render outside the router, where it does nothing. */
+export function useShowTemplates(): () => void {
+  const router = useRouter({ warn: false }) as AppRouter | undefined
+  return () => void router?.navigate({ to: COMPUTERS_PATH, search: { tab: TEMPLATES_TAB } })
 }
 
 /** Shows the Computers page with the New computer dialog open, from a component that may render outside the router, as
@@ -22,6 +50,13 @@ export function computersSearch(search: Record<string, unknown>): ComputersSearc
 export function useNewComputer(): () => void {
   const router = useRouter({ warn: false }) as AppRouter | undefined
   return () => void router?.navigate({ to: COMPUTERS_PATH, search: { create: true } })
+}
+
+/** Shows the Computers page with the Start disposable sheet open, from a component that may render outside the router,
+ * where it does nothing. */
+export function useStartDisposable(): () => void {
+  const router = useRouter({ warn: false }) as AppRouter | undefined
+  return () => void router?.navigate({ to: COMPUTERS_PATH, search: { disposable: true } })
 }
 
 /** Shows the Computers page, from a component that may render outside the router, where it does nothing. */
@@ -51,6 +86,19 @@ export function useOpenComputerDesktop(): (node: NodeId, name: string) => void {
   return (node, name) => {
     open({ kind: "computer", node, name }, { focus: true })
     show()
+  }
+}
+
+/** Opens a root shell in draft `name` in a focused tab, shown as [`useShowCenterTab`] shows it, and answers why it did
+ * not open. */
+export function useOpenAdminTerminal(): (node: NodeId, name: string) => Promise<string | null> {
+  const open = useApp((state) => state.openAdminTerminal)
+  const show = useShowCenterTab()
+  return async (node, name) => {
+    const opened = await open(node, name)
+    if (isComputerRefusal(opened)) return opened.error
+    show()
+    return null
   }
 }
 

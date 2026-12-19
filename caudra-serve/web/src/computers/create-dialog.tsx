@@ -1,4 +1,4 @@
-import { useEffect, useId, useState, type FormEvent } from "react"
+import { useEffect, useId, useState, type FormEvent, type ReactNode } from "react"
 import { PlusIcon } from "lucide-react"
 import { cn } from "cn"
 
@@ -8,7 +8,7 @@ import { isComputerRefusal, machineLabel, nodeComputers, useApp } from "@/store"
 import { ServerText } from "#web/components/server-text"
 import { Notice } from "#web/components/surfaces/notice"
 import { Button } from "#web/components/ui/button"
-import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, DialogForm, DialogHeader, DialogTitle } from "#web/components/ui/dialog"
+import { DialogBody, DialogFooter, DialogForm } from "#web/components/ui/dialog"
 import { Input } from "#web/components/ui/input"
 import { Select, SelectContent, SelectItem, SelectSeparator, SelectTrigger, SelectValue } from "#web/components/ui/select"
 import { Field } from "#web/env/env-sections"
@@ -124,25 +124,47 @@ function useInspection(node: NodeId, path: string, enabled: boolean) {
   return { inspection: inspection?.path === trimmed ? inspection : null, now: () => setAsked(trimmed) }
 }
 
-/** Creates a computer on one of `machines`, the first unless the person picks another, from a catalog image, an image
- * archive on that machine, or any OCI reference. Closes once the machine accepts the create, which goes on in the list,
- * and stays open on why the machine refused it. */
-export function CreateComputerDialog({ machines, close }: { machines: NodeId[]; close: () => void }) {
+/** Where a new computer or template runs, among `machines`, shown only when there is more than one. */
+export function MachineSelect({ machines, node, pick, disabled, testId }: { machines: NodeId[]; node: NodeId; pick: (node: NodeId) => void; disabled: boolean; testId: string }) {
   const id = useId()
-  const [picked, setPicked] = useState<NodeId | null>(null)
-  const node = picked !== null && machines.includes(picked) ? picked : machines[0]!
+  if (machines.length < 2) return null
+  return (
+    <div className="flex flex-col gap-1 text-sm">
+      <span id={`${id}-machine`} className="font-medium">{MACHINE}</span>
+      <Select value={node} disabled={disabled} onValueChange={(value) => { const machine = machines.find((candidate) => candidate === value); if (machine) pick(machine) }}>
+        <SelectTrigger aria-labelledby={`${id}-machine`} className="w-full pointer-coarse:min-h-11" data-testid={testId}><SelectValue /></SelectTrigger>
+        <SelectContent>
+          {machines.map((machine) => <SelectItem key={machine} value={machine}><MachineOption node={machine} /></SelectItem>)}
+        </SelectContent>
+      </Select>
+    </div>
+  )
+}
+
+/** Creates a computer on `node` from a catalog image, an image archive on that machine, or any OCI reference, with
+ * `before` above its fields. Leaves once the machine accepts the create, which goes on in the list, and stays on why the
+ * machine refused it. */
+export function ImageForm({ node, name, setName, busy, setBusy, before, leave }: {
+  node: NodeId
+  name: string
+  setName: (name: string) => void
+  busy: boolean
+  setBusy: (busy: boolean) => void
+  before: (busy: boolean) => ReactNode
+  leave: () => void
+}) {
+  const id = useId()
   const images = useApp((state) => nodeComputers(state, node).images)
+  const network = useApp((state) => nodeComputers(state, node).runtime?.default_network)
   const imagesError = useApp((state) => nodeComputers(state, node).imagesError)
   const readImages = useApp((state) => state.readComputerImages)
   const create = useApp((state) => state.createComputer)
   const [chosen, setChosen] = useState<string | null>(null)
   const [reference, setReference] = useState("")
   const [archivePath, setArchivePath] = useState("")
-  const [name, setName] = useState("")
   const [cpus, setCpus] = useState("")
   const [memory, setMemory] = useState("")
   const [disk, setDisk] = useState("")
-  const [busy, setBusy] = useState(false)
   const [failure, setFailure] = useState<string | null>(null)
   useEffect(() => void readImages(node), [readImages, node])
   const image = chosen ?? (images !== null && images.length > 0 ? preferred(images) : images === null && imagesError === null ? "" : OTHER)
@@ -161,6 +183,7 @@ export function CreateComputerDialog({ machines, close }: { machines: NodeId[]; 
     const request: CreateComputer = {
       name: name.trim(),
       image: source,
+      ...(network && { network }),
       ...(fromArchive && { archive: archivePath.trim() }),
       ...(sizes.cpus && { cpus: sizes.cpus }),
       ...(sizes.memory && { memory_mib: sizes.memory * MIB_PER_GIB }),
@@ -171,7 +194,7 @@ export function CreateComputerDialog({ machines, close }: { machines: NodeId[]; 
     const outcome = await create(node, request)
     setBusy(false)
     if (isComputerRefusal(outcome)) setFailure(outcome.error)
-    else close()
+    else leave()
   }
   const sizeField = (label: string, value: string, change: (next: string) => void, field: keyof typeof sizes, testId: string) => (
     <Field id={`${id}-${field}`} label={label} problem={sizes[field] === null ? WHOLE_NUMBER : null}>
@@ -182,89 +205,74 @@ export function CreateComputerDialog({ machines, close }: { machines: NodeId[]; 
   const archiveRead = archive && archiveImage(archive) !== undefined ? archiveSummary(archivePath.trim(), archive, images) : null
   const checking = fromArchive && archivePath.trim() !== "" && inspection === null
   return (
-    <Dialog open onOpenChange={(open) => { if (!open && !busy) close() }}>
-      <DialogContent className="sm:max-w-lg" data-testid="computer-create-dialog">
-        <DialogHeader>
-          <DialogTitle>{NEW_COMPUTER}</DialogTitle>
-          <DialogDescription>{NEW_COMPUTER_DETAIL}</DialogDescription>
-        </DialogHeader>
-        <DialogForm onSubmit={(event) => void submit(event)} noValidate>
-          <DialogBody className="flex flex-col gap-3">
-            {machines.length > 1 && (
-              <div className="flex flex-col gap-1 text-sm">
-                <span id={`${id}-machine`} className="font-medium">{MACHINE}</span>
-                <Select value={node} disabled={busy} onValueChange={(value) => { setPicked(machines.find((machine) => machine === value) ?? null); setChosen(null) }}>
-                  <SelectTrigger aria-labelledby={`${id}-machine`} className="w-full pointer-coarse:min-h-11" data-testid="computer-create-machine"><SelectValue /></SelectTrigger>
-                  <SelectContent>
-                    {machines.map((machine) => <SelectItem key={machine} value={machine}><MachineOption node={machine} /></SelectItem>)}
-                  </SelectContent>
-                </Select>
-              </div>
-            )}
-            <div className="flex flex-col gap-1 text-sm">
-              <span id={`${id}-image`} className="font-medium">{IMAGE}</span>
-              <Select value={image} disabled={busy} onValueChange={setChosen}>
-                <SelectTrigger aria-labelledby={`${id}-image`} className="w-full pointer-coarse:min-h-11" data-testid="computer-create-image"><SelectValue /></SelectTrigger>
-                <SelectContent>
-                  {images?.map((option) => (
-                    <SelectItem key={option.id} value={option.id} className="pointer-coarse:min-h-11" data-testid="computer-create-image-option" data-availability={option.availability}>
-                      <span className={cn("min-w-0 truncate", option.availability === "unavailable" && "text-muted-foreground")}>{option.title ?? option.id}</span>
-                      <span className="ml-auto pl-3 text-xs text-muted-foreground tabular-nums">{availabilityText(option)}</span>
-                    </SelectItem>
-                  ))}
-                  {images !== null && images.length > 0 && <SelectSeparator />}
-                  <SelectItem value={ARCHIVE} className="pointer-coarse:min-h-11">{LOAD_ARCHIVE}</SelectItem>
-                  <SelectItem value={OTHER} className="pointer-coarse:min-h-11">{OTHER_IMAGE}</SelectItem>
-                </SelectContent>
-              </Select>
-              {listed && (unavailable
-                ? <span className="text-xs text-muted-foreground break-words" data-testid="computer-create-unavailable"><ServerText message={unavailableHint(listed)} /></span>
-                : <span className="text-xs text-muted-foreground">{listed.description}</span>)}
-            </div>
-            {imagesError && images === null && <FailedRead refusal={imagesError} retry={() => void readImages(node)} data-testid="computer-images-failed" />}
-            {fromArchive && (
-              <Field id={`${id}-archive`} label={ARCHIVE_PATH} hint={checking ? CHECKING_ARCHIVE : (archiveRead ?? ARCHIVE_PATH_HINT)} problem={archiveProblem}>
-                <Input
-                  id={`${id}-archive`}
-                  value={archivePath}
-                  disabled={busy}
-                  placeholder="/path/to/image.tar"
-                  autoComplete="off"
-                  autoCapitalize="none"
-                  spellCheck={false}
-                  aria-invalid={archiveProblem !== null}
-                  aria-describedby={`${id}-archive-hint`}
-                  onChange={(event) => setArchivePath(event.target.value)}
-                  onBlur={now}
-                  className="font-mono pointer-coarse:min-h-11"
-                  data-testid="computer-create-archive"
-                />
-              </Field>
-            )}
-            {custom && (
-              <Field id={`${id}-reference`} label={IMAGE_REFERENCE} hint={IMAGE_REFERENCE_HINT} problem={null}>
-                <Input id={`${id}-reference`} value={reference} disabled={busy} autoComplete="off" autoCapitalize="none" spellCheck={false} onChange={(event) => setReference(event.target.value)} className="font-mono pointer-coarse:min-h-11" data-testid="computer-create-reference" />
-              </Field>
-            )}
-            <Field id={`${id}-name`} label={NAME} hint={NAME_HINT} problem={null}>
-              <Input id={`${id}-name`} autoFocus value={name} disabled={busy} autoComplete="off" autoCapitalize="none" spellCheck={false} onChange={(event) => setName(event.target.value)} className="font-mono pointer-coarse:min-h-11" data-testid="computer-create-name" />
-            </Field>
-            <div className="grid grid-cols-3 gap-2">
-              {sizeField(CPUS, cpus, setCpus, "cpus", "computer-create-cpus")}
-              {sizeField(MEMORY, memory, setMemory, "memory", "computer-create-memory")}
-              {sizeField(DISK, disk, setDisk, "disk", "computer-create-disk")}
-            </div>
-            {failure && <Notice tone="danger" role="alert" data-testid="computer-create-failed"><ServerText message={sentence(failure)} /></Notice>}
-          </DialogBody>
-          <DialogFooter>
-            <Button type="button" variant="outline" disabled={busy} onClick={close} className="pointer-coarse:min-h-11">{CANCEL}</Button>
-            <Button type="submit" disabled={!ready} className="pointer-coarse:min-h-11" data-testid="computer-create-submit">
-              <PlusIcon aria-hidden />
-              {busy ? CREATING : CREATE}
-            </Button>
-          </DialogFooter>
-        </DialogForm>
-      </DialogContent>
-    </Dialog>
+    <DialogForm onSubmit={(event) => void submit(event)} noValidate>
+      <DialogBody className="flex flex-col gap-3">
+        {before(busy)}
+        <div className="flex flex-col gap-1 text-sm">
+          <span id={`${id}-image`} className="font-medium">{IMAGE}</span>
+          <Select value={image} disabled={busy} onValueChange={setChosen}>
+            <SelectTrigger aria-labelledby={`${id}-image`} className="w-full pointer-coarse:min-h-11" data-testid="computer-create-image"><SelectValue /></SelectTrigger>
+            <SelectContent>
+              {images?.map((option) => (
+                <SelectItem key={option.id} value={option.id} className="pointer-coarse:min-h-11" data-testid="computer-create-image-option" data-availability={option.availability}>
+                  <span className={cn("min-w-0 truncate", option.availability === "unavailable" && "text-muted-foreground")}>{option.title ?? option.id}</span>
+                  <span className="ml-auto pl-3 text-xs text-muted-foreground tabular-nums">{availabilityText(option)}</span>
+                </SelectItem>
+              ))}
+              {images !== null && images.length > 0 && <SelectSeparator />}
+              <SelectItem value={ARCHIVE} className="pointer-coarse:min-h-11">{LOAD_ARCHIVE}</SelectItem>
+              <SelectItem value={OTHER} className="pointer-coarse:min-h-11">{OTHER_IMAGE}</SelectItem>
+            </SelectContent>
+          </Select>
+          {listed && (unavailable
+            ? <span className="text-xs text-muted-foreground break-words" data-testid="computer-create-unavailable"><ServerText message={unavailableHint(listed)} /></span>
+            : <span className="text-xs text-muted-foreground">{listed.description}</span>)}
+        </div>
+        {imagesError && images === null && <FailedRead refusal={imagesError} retry={() => void readImages(node)} data-testid="computer-images-failed" />}
+        {fromArchive && (
+          <Field id={`${id}-archive`} label={ARCHIVE_PATH} hint={checking ? CHECKING_ARCHIVE : (archiveRead ?? ARCHIVE_PATH_HINT)} problem={archiveProblem}>
+            <Input
+              id={`${id}-archive`}
+              value={archivePath}
+              disabled={busy}
+              placeholder="/path/to/image.tar"
+              autoComplete="off"
+              autoCapitalize="none"
+              spellCheck={false}
+              aria-invalid={archiveProblem !== null}
+              aria-describedby={`${id}-archive-hint`}
+              onChange={(event) => setArchivePath(event.target.value)}
+              onBlur={now}
+              className="font-mono pointer-coarse:min-h-11"
+              data-testid="computer-create-archive"
+            />
+          </Field>
+        )}
+        {custom && (
+          <Field id={`${id}-reference`} label={IMAGE_REFERENCE} hint={IMAGE_REFERENCE_HINT} problem={null}>
+            <Input id={`${id}-reference`} value={reference} disabled={busy} autoComplete="off" autoCapitalize="none" spellCheck={false} onChange={(event) => setReference(event.target.value)} className="font-mono pointer-coarse:min-h-11" data-testid="computer-create-reference" />
+          </Field>
+        )}
+        <Field id={`${id}-name`} label={NAME} hint={NAME_HINT} problem={null}>
+          <Input id={`${id}-name`} autoFocus value={name} disabled={busy} autoComplete="off" autoCapitalize="none" spellCheck={false} onChange={(event) => setName(event.target.value)} className="font-mono pointer-coarse:min-h-11" data-testid="computer-create-name" />
+        </Field>
+        <div className="grid grid-cols-3 gap-2">
+          {sizeField(CPUS, cpus, setCpus, "cpus", "computer-create-cpus")}
+          {sizeField(MEMORY, memory, setMemory, "memory", "computer-create-memory")}
+          {sizeField(DISK, disk, setDisk, "disk", "computer-create-disk")}
+        </div>
+        <p className="text-xs text-muted-foreground" data-testid="computer-create-summary">
+          This computer keeps its system and home after a stop. {network === "public" ? "It can reach the public internet." : network === "none" ? "It has no network device." : "It uses this machine's default network settings."}
+        </p>
+        {failure && <Notice tone="danger" role="alert" data-testid="computer-create-failed"><ServerText message={sentence(failure)} /></Notice>}
+      </DialogBody>
+      <DialogFooter>
+        <Button type="button" variant="outline" disabled={busy} onClick={leave} className="pointer-coarse:min-h-11">{CANCEL}</Button>
+        <Button type="submit" disabled={!ready} className="pointer-coarse:min-h-11" data-testid="computer-create-submit">
+          <PlusIcon aria-hidden />
+          {busy ? CREATING : CREATE}
+        </Button>
+      </DialogFooter>
+    </DialogForm>
   )
 }

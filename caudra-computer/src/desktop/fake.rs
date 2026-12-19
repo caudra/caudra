@@ -211,9 +211,11 @@ impl Desktop for FakeDesktop {
             if *check.aimed() != *lock(&self.geometry) {
                 return Err(DesktopError::ScreenChanged);
             }
-            let shown = self.looks.load(Ordering::Relaxed).is_multiple_of(2);
-            if check.changed(&self.draw(shown)) {
-                return Err(DesktopError::TargetChanged(check.id));
+            if !check.regions.is_empty() {
+                let shown = self.looks.load(Ordering::Relaxed).is_multiple_of(2);
+                if check.changed(&self.draw(shown)) {
+                    return Err(DesktopError::TargetChanged(check.id));
+                }
             }
         }
         if self.unsettle.swap(false, Ordering::Relaxed) {

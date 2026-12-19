@@ -612,10 +612,65 @@ caudra computer rm [--stop] <name>
 caudra computer exec <name> -- <command>...
 caudra computer shell <name>
 caudra computer cp <source> <destination>
+caudra computer set <name> [--cpus <n>] [--memory-mib <mib>] [--disk-gib <gib>] [--dry-run | --restart | --next-start]
+caudra computer image load <archive> [--tag <image>]
 caudra computer install-kernel [--yes]
 ```
 
-`--node <id>` acts on the computers of a linked machine, for every command but `shell` and `install-kernel`. [Computers from a shell](/docs/computers/#from-a-shell) covers what each command prints and the limits of `cp` and `exec`.
+`--node <id>` acts on a linked machine through the running server. Run `shell`, `set`, `image load` and `install-kernel` on the machine itself. [Computers from a shell](/docs/computers/#from-a-shell) covers output and file limits.
+
+### Computer templates
+
+`caudra computer template` manages [templates](/docs/computers/#publish-a-template) on one machine. Use `bases` for the local digest. Run `list` again before each change to read the current revision and system ID.
+
+```bash
+caudra computer template bases
+caudra computer template draft <name> --image <image> --digest <sha256>
+caudra computer stop <name>
+caudra computer template list
+caudra computer template seal <template> --revision <n>
+caudra computer template preview <template> --revision <n> --system <id>
+caudra computer template publish <template> --revision <n> --system <id> --notes <text> --confirm
+caudra computer template link <name> --template <template> --version <n> [--pin]
+caudra computer template pin <computer> --revision <n> --version <n>
+caudra computer template follow <computer> --revision <n>
+caudra computer template revert <template> --revision <n> --version <n>
+caudra computer template retire <template> --revision <n> --system <id>
+```
+
+`pin` and `follow` take the linked computer ID and its revision from `caudra computer list --json`. A linked computer keeps only `/home` when it restarts.
+
+### Disposables and clones
+
+`disposable` starts a [temporary computer](/docs/computers/#start-a-disposable). `run` ties its lifetime to a foreground program. Both default to 60 minutes offline. Use `--minutes` for 1 to 1440 minutes and `--policy` to change the starting firewall. Either command accepts a template and version or a local image and digest.
+
+```bash
+caudra computer disposable --template <id> --version <n> [--minutes <n>]
+caudra computer run --image <image> --digest <sha256> -- <program> [args]...
+caudra computer export <name> <absolute-path> <destination> [--overwrite]
+caudra computer keep <name> <copy> --confirm
+caudra computer discard <name> --confirm
+caudra computer clone <name> <copy> [--stop] --confirm
+caudra computer retry-clone <source-id> --revision <n> --confirm
+caudra computer discard-clone <source-id> --revision <n> --confirm
+```
+
+`keep` and `clone` [copy private files and credentials](/docs/computers/#save-files-or-keep-a-copy). `discard-clone` abandons the copy and resets a linked source or deletes a disposable source.
+
+### Computer firewalls
+
+`caudra computer firewall list` shows the computer ID, boot number and firewall revision to use for a [firewall change](/docs/computers/#change-a-firewall). A policy is `offline`, `internet` or a JSON object.
+
+```bash
+policy='{"version":1,"mode":"restricted","rules":[{"destination":"example.org","protocol":"tcp","port":443}]}'
+caudra computer firewall review --policy "$policy"
+caudra computer firewall check example.org --port 443 --policy "$policy"
+caudra computer firewall list
+caudra computer firewall apply <id> --boot <n> --revision <n> --policy "$policy" --confirm
+caudra computer firewall block <id> --boot <n> --revision <n>
+```
+
+`create-profile` saves a named policy. `attach` assigns it to a computer. `update-profile` requires a `--target ID:BOOT:REVISION` for each computer using the profile. Check every result before retrying. `delete-profile` removes an unused profile.
 
 ## `caudra config`
 

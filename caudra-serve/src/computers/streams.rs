@@ -21,6 +21,7 @@ use super::service::lock;
 
 /// How often a stream looks for a changed screen.
 const POLL: Duration = Duration::from_millis(60);
+const RECHECK_BOOT: Duration = Duration::from_secs(2);
 /// The viewers one computer's desktop streams to at once.
 pub(super) const MAX_VIEWERS: usize = 4;
 /// The pixels a computer's viewers are sent each second, all of them together.
@@ -46,11 +47,17 @@ impl Streams {
     ) -> Option<Arc<Stream>> {
         let mut streams = lock(&self.0);
         if let Some(stream) = streams.get(&target.computer).and_then(Weak::upgrade) {
-            return (Arc::strong_count(&stream) <= MAX_VIEWERS).then_some(stream);
+            if stream.boot > target.boot() {
+                return None;
+            }
+            if stream.boot == target.boot() && stream.latest().is_ok() {
+                return (Arc::strong_count(&stream) <= MAX_VIEWERS).then_some(stream);
+            }
         }
         streams.retain(|_, stream| stream.strong_count() > 0);
         let (ticks, watched) = watch::channel(None);
         let stream = Arc::new(Stream {
+            boot: target.boot(),
             ticks: watched,
             budget: Mutex::new(PixelBudget::new(OUTGOING_PIXELS_PER_SECOND, Instant::now())),
         });
@@ -74,6 +81,7 @@ impl Streams {
 }
 
 pub(super) struct Stream {
+    pub(super) boot: Option<u64>,
     ticks: watch::Receiver<Option<Arc<Tick>>>,
     budget: Mutex<PixelBudget>,
 }
@@ -159,21 +167,26 @@ async fn run(
     poll.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut number = 0;
     let mut damage = 0;
+    let mut checked = Instant::now();
     while stream.strong_count() > 0 {
         poll.tick().await;
-        let desktop = match desktops.viewed(&target) {
-            Some(desktop) => desktop,
-            None => match service.computers().await {
-                Ok(computers) => match computers.desktop(&name, None).await {
-                    Ok(moved) if moved != target => {
-                        target = moved;
-                        continue;
-                    }
-                    Ok(_) => desktops.session(&target),
-                    Err(_) => return,
-                },
-                Err(_) => return,
-            },
+        let desktop = if let Some(desktop) = desktops.open(&target)
+            && checked.elapsed() < RECHECK_BOOT
+        {
+            desktop
+        } else {
+            let Ok(computers) = service.computers().await else {
+                return;
+            };
+            let Ok(current) = computers
+                .desktop_at(&name, Some(&target.computer), target.boot())
+                .await
+            else {
+                return;
+            };
+            target = current;
+            checked = Instant::now();
+            desktops.session(&target)
         };
         let Some(frame) = desktop.picture().await else {
             continue;

@@ -33,6 +33,7 @@ import { createCenterSlice, type CenterState } from "@/store/center"
 import { createChangesSlice, type ChangesState } from "@/store/changes"
 import { createCompareSlice, type CompareState } from "@/store/compare"
 import { createComputersSlice, type ComputersState } from "@/store/computers"
+import { createFirewallsSlice, type FirewallsState } from "@/store/firewalls"
 import { createComposerSlice, type ComposerState } from "@/store/composer"
 import { createControlsSlice, type ControlsState } from "@/store/controls"
 import { createConnectSlice, type ConnectState, type PageLocation } from "@/store/connect"
@@ -73,6 +74,7 @@ export * from "@/store/center"
 export * from "@/store/changes"
 export * from "@/store/compare"
 export * from "@/store/computers"
+export * from "@/store/firewalls"
 export * from "@/store/composer"
 export * from "@/store/controls"
 export * from "@/store/devices"
@@ -110,6 +112,7 @@ export type AppState = ShellState &
   ChangesState &
   CompareState &
   ComputersState &
+  FirewallsState &
   ComposerState &
   ControlsState &
   ConnectState &
@@ -209,6 +212,7 @@ export function createAppStore(storeDeps: StoreDeps): AppStore {
     ...createChangesSlice()(...slice),
     ...createCompareSlice(...slice),
     ...createComputersSlice(deps.fetch, deps.storage)(...slice),
+    ...createFirewallsSlice(deps.fetch, deps.storage)(...slice),
     ...createChatSlice(deps)(...slice),
     ...createComposerSlice(deps.fetch, deps.storage, notify)(...slice),
     ...createControlsSlice()(...slice),

@@ -991,6 +991,8 @@ pub(crate) struct Inside {
     pub name: String,
     #[cfg(target_os = "linux")]
     pub id: ComputerId,
+    #[cfg(target_os = "linux")]
+    pub boot: u64,
     /// The session whose agent opened the terminal, `None` for one a person opened.
     #[cfg(target_os = "linux")]
     pub opener: Option<String>,

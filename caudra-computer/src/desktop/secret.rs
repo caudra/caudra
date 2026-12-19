@@ -61,7 +61,10 @@ pub fn password_path(directory: &Path, computer: ComputerId) -> Result<PathBuf, 
 
 /// Writes a new random password for `computer`'s desktop and returns its file.
 pub fn create(directory: &Path, computer: ComputerId) -> Result<PathBuf, SecretError> {
-    let path = password_path(directory, computer)?;
+    create_at(password_path(directory, computer)?)
+}
+
+pub(crate) fn create_at(path: PathBuf) -> Result<PathBuf, SecretError> {
     caudra_storage::atomic_write_permissions(&path, &generate()?, PASSWORD_MODE).map_err(
         |source| SecretError::Write {
             path: path.clone(),
@@ -82,7 +85,10 @@ pub fn read(path: &Path) -> io::Result<Zeroizing<String>> {
 
 /// Forgets `computer`'s password, which is gone already when its desktop never had one.
 pub fn remove(directory: &Path, computer: ComputerId) -> Result<(), SecretError> {
-    let path = password_path(directory, computer)?;
+    remove_at(password_path(directory, computer)?)
+}
+
+pub(crate) fn remove_at(path: PathBuf) -> Result<(), SecretError> {
     match remove_file(&path) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => Err(SecretError::Write {
             path,

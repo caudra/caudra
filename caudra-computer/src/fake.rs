@@ -2,6 +2,8 @@
 //! output a test gave them, terminals echo their input until an `exit` line or a stop ends them,
 //! and files live in a map.
 
+mod templates;
+
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::iter;
 use std::mem;
@@ -12,22 +14,29 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use caudra_config::computers::ComputerNetwork;
 use tokio::sync::Notify;
 use tokio::sync::mpsc::{Receiver, Sender, channel};
 use tokio::time::sleep;
 
+use self::templates::FakeCapture;
+pub use self::templates::{
+    NO_NETWORK_DEVICE, POLICY_REFUSED, POLICY_UNCONFIRMED, PolicyFailure, UNMANAGED_NETWORK,
+};
 use crate::archive;
 use crate::backend::{
-    BackendError, Cancel, Command, ComputerBackend, ComputerInfo, ComputerState, CreateSpec,
-    ExecEvent, ExecRun, ExecSpec, FileRead, FileSlice, ImageInfo, JobSummary, LogTail,
-    PtyAttachment, PtyEvent, PtyJob, PtySize, PtySpec, PublishedPort, Resize, ResizeEffect,
-    ResizePlan, Size, SizeField,
+    BackendError, Cancel, Capture, Command, ComputerBackend, ComputerInfo, ComputerState,
+    CreateSpec, ExecEvent, ExecRun, ExecSpec, FileRead, FileSlice, FreshSpec, ImageInfo,
+    JobSummary, LogTail, PtyAttachment, PtyEvent, PtyJob, PtySize, PtySpec, PublishedPort, Resize,
+    ResizeEffect, ResizePlan, Size, SizeField,
 };
 use crate::catalog::TITLE_LABEL;
+use crate::firewall::Policy;
 use crate::machine::Machine;
 use crate::progress::{Layers, Meter, Moved, Phase, Progress, Report};
 
 pub const BACKEND_KIND: &str = "fake";
+const PREPARE_HOME: &str = include_str!("../../computer-images/prepare-home.sh");
 pub const UNKNOWN_COMMAND_EXIT: i32 = 127;
 pub const UNKNOWN_COMMAND_STDERR: &str = "fake backend: no output was set for this command\n";
 pub const FAILED_CREATE: &str = "fake backend: create failed as the test asked";
@@ -97,6 +106,10 @@ pub struct FakeBackend {
 #[derive(Default)]
 struct FakeState {
     computers: BTreeMap<String, FakeComputer>,
+    captures: HashMap<String, FakeCapture>,
+    homes: HashMap<String, BTreeMap<String, FakeFile>>,
+    launches: Vec<FreshSpec>,
+    next_capture: u64,
     commands: HashMap<Command, CannedExec>,
     images: HashMap<String, ImageInfo>,
     /// Images a create pulls, which no inspect finds before that.
@@ -104,6 +117,7 @@ struct FakeState {
     /// Every create asked for, in order, the failed ones too.
     creates: Vec<CreateSpec>,
     fail_next_create: bool,
+    full_on_copy: bool,
     held_create: Option<(Progress, Arc<Notify>)>,
     /// What the next save of a size tells once it waits, and what lets it go on.
     held_save: Option<(Arc<Notify>, Arc<Notify>)>,
@@ -115,6 +129,7 @@ struct FakeState {
     failing_starts: usize,
     /// A change of size the next failed start saves, as another process would meanwhile.
     resize_on_failed_start: Option<Resize>,
+    policy_failure: Option<PolicyFailure>,
     next_job: u64,
 }
 
@@ -124,6 +139,10 @@ struct FakeComputer {
     spec: CreateSpec,
     /// The size it booted with while it runs.
     booted: Option<Size>,
+    home: Option<String>,
+    expires: Option<Instant>,
+    policy: Option<Policy>,
+    enforced: Option<Policy>,
     files: BTreeMap<String, FakeFile>,
     jobs: BTreeMap<String, Arc<FakeJob>>,
 }
@@ -158,12 +177,14 @@ impl FakeComputer {
         }
         self.state = ComputerState::Running;
         self.booted = Some(self.size());
+        self.enforced = self.policy.clone();
         Ok(())
     }
 
     fn halt(&mut self) {
         self.state = ComputerState::Stopped;
         self.booted = None;
+        self.enforced = None;
         self.end_jobs();
     }
 
@@ -244,6 +265,10 @@ impl FakeBackend {
         self.state().fail_next_create = true;
     }
 
+    pub fn fill_disk_on_copy(&self) {
+        self.state().full_on_copy = true;
+    }
+
     /// Makes the next create report `progress`, then wait until the answer is notified.
     pub fn hold_next_create(&self, progress: Progress) -> Arc<Notify> {
         let release = Arc::new(Notify::new());
@@ -285,9 +310,7 @@ impl FakeBackend {
 
     /// Drops a computer as if the backend lost it.
     pub fn forget(&self, name: &str) {
-        if let Some(mut computer) = self.state().computers.remove(name) {
-            computer.end_jobs();
-        }
+        self.state().forget(name);
     }
 
     /// Puts `file` at `path` in a running computer.
@@ -330,7 +353,17 @@ impl FakeBackend {
     }
 
     fn state(&self) -> MutexGuard<'_, FakeState> {
-        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+        let mut state = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        for computer in state.computers.values_mut() {
+            if computer
+                .expires
+                .is_some_and(|deadline| deadline <= Instant::now())
+            {
+                computer.halt();
+                computer.expires = None;
+            }
+        }
+        state
     }
 
     fn with_running<T>(
@@ -367,6 +400,84 @@ impl FakeBackend {
 impl ComputerBackend for FakeBackend {
     fn kind(&self) -> &'static str {
         BACKEND_KIND
+    }
+
+    fn supports_templates(&self) -> bool {
+        true
+    }
+
+    async fn capture(&self, name: &str, group: &str) -> Result<Capture, BackendError> {
+        self.state().capture(name, group)
+    }
+
+    async fn recover_capture(
+        &self,
+        name: &str,
+        group: &str,
+    ) -> Result<Option<Capture>, BackendError> {
+        self.state().recover_capture(name, group)
+    }
+
+    async fn validate_capture(&self, capture: &Capture) -> Result<(), BackendError> {
+        self.state().checked_capture(capture).map(drop)
+    }
+
+    async fn remove_capture(&self, capture: &Capture) -> Result<(), BackendError> {
+        self.state().remove_capture(capture)
+    }
+
+    async fn create_home(&self, id: &str, disk_gib: u32) -> Result<(), BackendError> {
+        if disk_gib == 0 {
+            return Err(BackendError::Invalid(
+                "a home disk needs at least 1 GiB".into(),
+            ));
+        }
+        self.state().install_home(id, BTreeMap::new())
+    }
+
+    async fn copy_home(&self, source: &str, target: &str) -> Result<(), BackendError> {
+        self.state().copy_home(source, target)
+    }
+
+    async fn verify_home(&self, name: &str, home: &str) -> Result<(), BackendError> {
+        self.with_computer(name, |computer| {
+            if computer.home.as_deref() != Some(home) {
+                return Err(BackendError::Invalid(
+                    "the private home disk does not match the computer".into(),
+                ));
+            }
+            Ok(())
+        })
+    }
+
+    async fn remove_home(&self, id: &str) -> Result<(), BackendError> {
+        self.state().remove_home(id)
+    }
+
+    async fn launch(&self, spec: &FreshSpec) -> Result<ComputerInfo, BackendError> {
+        self.state().launch(spec)
+    }
+
+    fn supports_firewall(&self) -> bool {
+        true
+    }
+
+    async fn replace_policy(
+        &self,
+        name: &str,
+        policy: &Policy,
+        desktop: Option<&PublishedPort>,
+    ) -> Result<(), BackendError> {
+        self.state().replace_policy(name, policy, desktop)
+    }
+
+    async fn verify_policy(
+        &self,
+        name: &str,
+        policy: &Policy,
+        desktop: Option<&PublishedPort>,
+    ) -> Result<(), BackendError> {
+        self.state().verify_policy(name, policy, desktop)
     }
 
     fn machine(&self) -> Option<Machine> {
@@ -423,9 +534,14 @@ impl ComputerBackend for FakeBackend {
         if let Some(image) = state.remote_images.remove(&spec.image) {
             state.images.insert(spec.image.clone(), image);
         }
+        let policy = (spec.network == ComputerNetwork::Public).then(Policy::internet);
         let mut computer = FakeComputer {
             state: ComputerState::Running,
             booted: None,
+            home: None,
+            expires: None,
+            policy: policy.clone(),
+            enforced: policy,
             spec: spec.clone(),
             files,
             jobs: BTreeMap::new(),
@@ -549,7 +665,7 @@ impl ComputerBackend for FakeBackend {
                 Err(BackendError::StillRunning(name.to_owned()))
             }
             Some(_) => {
-                state.computers.remove(name);
+                state.forget(name);
                 Ok(())
             }
         }
@@ -569,13 +685,42 @@ impl ComputerBackend for FakeBackend {
     }
 
     async fn exec(&self, name: &str, spec: &ExecSpec) -> Result<Box<dyn ExecRun>, BackendError> {
-        self.with_running(name, |_| Ok(()))?;
-        spec.command.program_and_args()?;
+        let private_home = self.with_running(name, |computer| Ok(computer.home.is_some()))?;
+        let (program, args) = spec.command.program_and_args()?;
         let output = self
             .state()
             .commands
             .get(&spec.command)
             .cloned()
+            .or_else(|| {
+                (matches!(
+                    (program, args.as_slice()),
+                    (
+                        "/bin/sh",
+                        [
+                            "-ec",
+                            crate::registry::CONTROL_SCRIPT,
+                            "caudra-control",
+                            "first" | "later",
+                            _
+                        ]
+                    )
+                ) || private_home
+                    && matches!(
+                        (program, args.as_slice()),
+                        (
+                            "/bin/sh",
+                            [
+                                "-ec",
+                                PREPARE_HOME,
+                                "caudra-home",
+                                "new" | "existing",
+                                "draft" | "computer"
+                            ]
+                        )
+                    ))
+                .then(CannedExec::default)
+            })
             .unwrap_or_else(|| CannedExec {
                 stderr: UNKNOWN_COMMAND_STDERR.as_bytes().to_vec(),
                 code: UNKNOWN_COMMAND_EXIT,

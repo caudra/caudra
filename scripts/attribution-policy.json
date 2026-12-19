@@ -1556,18 +1556,7 @@
       }
     },
     "microsandbox-filesystem@0.8.5": {
-      "reason": "The published crate omits license texts. The exact upstream revision's root LICENSE, the Apache License 2.0, covers its crates/filesystem member, which declares Apache-2.0 through the workspace. Preserve the text verbatim; do not infer copyright ownership from author metadata. Its build.rs embeds the guest agent agentd that MSB_EMBED_AGENTD_PATH names, which Caudra pins to microsandbox's v0.8.5 release assets (scripts/fetch-msb-agentd.py, flake.nix), so the agent's licenses are recorded as an embedded component. GPL-3.0.txt and GCC-exception-3.1.txt are COPYING3 and COPYING.RUNTIME from gcc-mirror/gcc, byte-identical at tags releases/gcc-9.4.0 and releases/gcc-15.2.0 (Git blobs 94a9ed024d3859793618152ea559a168bbcbb5e2 and e1b3c69c179dfaff5744ea4bf853e6b0d90c9ef9). Musl-1.2.5.txt is COPYRIGHT at musl tag v1.2.5 (Git blob c1628e9ac84f927fe791124ec172fb61c760bb9b). LlvmLibunwind.txt is libunwind/LICENSE.TXT at rust-lang/llvm-project 0a5579eb649d3634a9c30ac873300cc2944fa070, the submodule of rustc 1.100.1 (Git blob 1e3120621caeb62648745a42f7a9a25d1e2731ab). MicrosandboxAgentd.txt lists the agent's crates and holds their published license texts verbatim, each distinct text once.",
-      "provenance": {
-        "source": "registry+https://github.com/rust-lang/crates.io-index",
-        "checksum": "f18ad445676e499452cacc25c63ec438d10740d89b48e1a23995a6d219a2cd67",
-        "declared_license": "Apache-2.0",
-        "cargo_vcs_info": {
-          "git": {
-            "sha1": "051eb600cca8c47147264ee5cb90a490ec14b395"
-          },
-          "path_in_vcs": "crates/filesystem"
-        }
-      },
+      "reason": "The pinned Git revision retains the 0.8.5 manifest and build.rs. Its build.rs embeds the guest agent agentd that MSB_EMBED_AGENTD_PATH names, which Caudra pins to microsandbox's v0.8.5 release assets (scripts/fetch-msb-agentd.py, flake.nix), so the agent's licenses are recorded as an embedded component. GPL-3.0.txt and GCC-exception-3.1.txt are COPYING3 and COPYING.RUNTIME from gcc-mirror/gcc, byte-identical at tags releases/gcc-9.4.0 and releases/gcc-15.2.0 (Git blobs 94a9ed024d3859793618152ea559a168bbcbb5e2 and e1b3c69c179dfaff5744ea4bf853e6b0d90c9ef9). Musl-1.2.5.txt is COPYRIGHT at musl tag v1.2.5 (Git blob c1628e9ac84f927fe791124ec172fb61c760bb9b). LlvmLibunwind.txt is libunwind/LICENSE.TXT at rust-lang/llvm-project 0a5579eb649d3634a9c30ac873300cc2944fa070, the submodule of rustc 1.100.1 (Git blob 1e3120621caeb62648745a42f7a9a25d1e2731ab). MicrosandboxAgentd.txt lists the agent's crates and holds their published license texts verbatim, each distinct text once.",
       "files": [
         {
           "path": "THIRD_PARTY_LICENSES/dependencies/microsandbox-filesystem-0.8.5/LICENSE",
@@ -1604,7 +1593,7 @@
       ],
       "review_evidence": {
         "repository": "https://github.com/superradcompany/microsandbox",
-        "upstream_revision": "051eb600cca8c47147264ee5cb90a490ec14b395",
+        "upstream_revision": "b9932fce56ab061cce5c7e5e22d5bfb5add164a3",
         "upstream_files": [
           {
             "upstream_path": "LICENSE",
@@ -1614,7 +1603,7 @@
         ],
         "manifest_git_blob_sha1": "35f0c5e99dca3abd582a159df952cd2ec812c0fb",
         "manifest_sha256": "7a69c120c6b2fc644eedfeb4d484b627e2371fd05ffa6a6c9a2c28ced7810e94",
-        "verification": "The published archive SHA-256 matches Cargo.lock. Every original packaged file, Cargo.toml.orig included, matches the crates/filesystem directory at the exact upstream revision; the rest are Cargo's generated manifest, lockfile and VCS metadata. LICENSE is the upstream legal file covering it, and no NOTICE was found in the pinned repository or published source."
+        "verification": "The manifest, build.rs and root LICENSE match the 0.8.5 release. The Git pin changes guest file handling but not the embedded guest binary."
       },
       "embedded_components": [
         {
@@ -2844,6 +2833,63 @@
           "name": "libkrun/THIRD-PARTY",
           "sha256": "27d2a3f846e1ca85546c85117757b8a2d3f951b28cc69554e2d5ae3d9a32635c",
           "path": "THIRD_PARTY_LICENSES/LibkrunThirdParty.txt"
+        }
+      ]
+    },
+    "git+https://github.com/superradcompany/microsandbox?rev=b9932fce56ab061cce5c7e5e22d5bfb5add164a3#b9932fce56ab061cce5c7e5e22d5bfb5add164a3": {
+      "reason": "Microsandbox PR 2301, pinned to b9932fce56ab061cce5c7e5e22d5bfb5add164a3. All members declare Apache-2.0 under the root LICENSE. The manifest hashes are from this commit; the Nix vendor retains those bytes in Cargo.toml.orig. The guest agent remains the 0.8.5 release build.",
+      "packages": {
+        "microsandbox@0.8.5": [
+          "e9c925d9edd45e0f70a81c255c11776d262674c80ca6f7584fd9a391e92a3162"
+        ],
+        "microsandbox-agent-client@0.8.5": [
+          "1cbaddf90802e6a162a0e2dede4570f474ef9ec71b2d75bede83e5ed2d4a9209"
+        ],
+        "microsandbox-control-client@0.8.5": [
+          "7fa190ff54ab2bd04c4d19dfac2abe591902d05cd9d8f7078e0983f88e99f102"
+        ],
+        "microsandbox-db@0.8.5": [
+          "424b44e537d00926ca88cb550555a825fc9696049ce6905f011d2f2e957724eb"
+        ],
+        "microsandbox-filesystem@0.8.5": [
+          "7a69c120c6b2fc644eedfeb4d484b627e2371fd05ffa6a6c9a2c28ced7810e94"
+        ],
+        "microsandbox-image@0.8.5": [
+          "ca672af41b527c212c1b8cbeecd68686925210a11d8953b95e6c305fc2c894eb"
+        ],
+        "microsandbox-metrics@0.8.5": [
+          "99bacbe17bf1ddfddde8af3eaf0f918a34ee9ac7204d16e2d07983ca457c1498"
+        ],
+        "microsandbox-migration@0.8.5": [
+          "429ecad7d20688158f85529c72919a58fe894e570244070bd227f85bb6b47ad3"
+        ],
+        "microsandbox-protocol@0.8.5": [
+          "d9306a2fb67c58f02a396a99c164e603caebc206c57309a45ac7e9b6bb2240a9"
+        ],
+        "microsandbox-protocol-client@0.8.5": [
+          "357f49452365f95f0d6b8e8fa65264c7413273d1326a714ca9ec5a24f8b62c16"
+        ],
+        "microsandbox-runtime@0.8.5": [
+          "246c150787a90221d494c66c5d648d88d0cd3de3d93f1e505fa45331533463cf"
+        ],
+        "microsandbox-types@0.8.5": [
+          "4d8c223a8059799aa4231df278c8d457b51caa6206644046a427b2056c57669e"
+        ],
+        "microsandbox-types-macros@0.8.5": [
+          "9ef7f1c441c6239e7ac8fd8a145a7eb17cb48c34c3b72b73d6514067c25db316"
+        ],
+        "microsandbox-utils@0.8.5": [
+          "f4245ccf0a2faf08e335ca184824299b7227ba3541dc0c41aa34e467e132e791"
+        ],
+        "microsandbox-vsock@0.8.5": [
+          "6bdc58fce692a5906687220050b1bd33c9df9cd24939be10caa0084e79ba3261"
+        ]
+      },
+      "notices": [
+        {
+          "name": "microsandbox/LICENSE",
+          "sha256": "a276ca3381fefb9cde42fccae847856085c76027557d62eee83f057eb6c53433",
+          "path": "THIRD_PARTY_LICENSES/dependencies/microsandbox-0.8.5/LICENSE"
         }
       ]
     }

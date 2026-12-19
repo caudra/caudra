@@ -1,5 +1,5 @@
 import { useContext, type ReactNode } from "react"
-import { FilePlusIcon, GlobeIcon, MessageSquarePlusIcon, MonitorIcon, PlusIcon, SquareTerminalIcon } from "lucide-react"
+import { FilePlusIcon, GlobeIcon, MessageSquarePlusIcon, MonitorIcon, PlusIcon, SquareTerminalIcon, TimerIcon } from "lucide-react"
 import { toast } from "sonner"
 import { useShallow } from "zustand/react/shallow"
 
@@ -15,7 +15,8 @@ import { newTerminalDirectory, newTerminalNode } from "#web/lib/session-director
 import { checkouts } from "@/projects/api"
 import { usePanel } from "#web/router"
 import { everyProject, machineLabel, newTerminalRefusal, nodeComputers, StoreContext, useApp } from "@/store"
-import { useNewComputer, useOpenComputerTerminal } from "#web/computers/address"
+import { START_DISPOSABLE_ITEM } from "@/computers/launches"
+import { useNewComputer, useOpenComputerTerminal, useStartDisposable } from "#web/computers/address"
 import { useWatchComputers } from "@/headless/use-computers"
 import { NEW_FILE_KINDS, NEW_FILE_TYPES, newFileName, type NewFileKind } from "@/workbench/new-file"
 
@@ -49,7 +50,7 @@ export interface OpenPlace {
 /** What a New menu offers: a tab it opens at once, or `places` to pick from
  * first, each greyed out with the reason its machine refuses when `refuses`. */
 export interface NewTabItem {
-  id: "new-chat" | "new-file" | "new-terminal" | "new-browser-tab" | "new-computer" | "computer-desktop" | "computer-terminal" | (typeof NEW_FILE_IDS)[NewFileKind]
+  id: "new-chat" | "new-file" | "new-terminal" | "new-browser-tab" | "new-computer" | "start-disposable" | "computer-desktop" | "computer-terminal" | (typeof NEW_FILE_IDS)[NewFileKind]
   label: string
   /** The shorter name Home's buttons show. */
   short: string
@@ -237,6 +238,7 @@ function useComputerItems(group: GroupId, opened: () => void, shown: boolean): N
   const openTab = useApp((state) => state.openCenterTab)
   const online = useApp((state) => state.connection === "online")
   const newComputer = useNewComputer()
+  const startDisposable = useStartDisposable()
   const openTerminal = useOpenComputerTerminal()
   if (!listed) return null
   return [
@@ -250,6 +252,18 @@ function useComputerItems(group: GroupId, opened: () => void, shown: boolean): N
       run: () => {
         opened()
         newComputer()
+      },
+    },
+    {
+      id: "start-disposable",
+      label: START_DISPOSABLE_ITEM,
+      short: START_DISPOSABLE_ITEM,
+      icon: <TimerIcon />,
+      disabled: !online,
+      note: null,
+      run: () => {
+        opened()
+        startDisposable()
       },
     },
     {

@@ -23,7 +23,7 @@ A session on the server reaches a linked machine's computers when a `computer` c
 
 ## Create a computer
 
-**New computer** asks for a name and an image. A name is lowercase letters, digits, and hyphens, starting with a letter. The catalog offers two images:
+In `New computer`, choose a machine and an image or [template](#publish-a-template). Names start with a lowercase letter and can also contain digits and hyphens. The catalog offers two images:
 
 | Image | What it holds | Processors |
 |---|---|---|
@@ -36,7 +36,103 @@ Any OCI image reference works too, such as `ubuntu:24.04`. The `images` key of [
 
 The new computer shows in the list as soon as the machine accepts it, with a progress bar, the bytes done, the speed, and the time left while its image downloads, unpacks, and starts. Every web page shows the same progress, and it survives a reload. **Cancel** stops the create and forgets the computer. A create that fails stays in the list with its reason, **Try again** with the same settings, and **Remove**. A download that stopped, whether cancelled, failed, or interrupted, picks up where it stopped the next time you create from the same image. `caudra computer create` and `image load` print the same progress in a terminal, and Ctrl-C during `create` cancels it as **Cancel** does.
 
-A new computer gets 2 virtual CPUs, 4 GiB of memory, and a 16 GiB disk unless you choose others. Its network is `public` by default, which reaches the internet but not the machine that runs it or that machine's private networks. `none` cuts it off. `[computers]` changes these defaults, and its `max_running` sets how many computers may run at once on a machine, 4 by default. Creating or starting one more fails with a message that names the running ones, so you can stop one first.
+An independent computer created from an image gets 2 virtual CPUs, 4 GiB of memory, a 16 GiB disk and `public` internet access by default. [`[computers]`](/docs/configuration/#computers) changes these defaults. Its `max_running` limits how many computers can run on one machine, 4 by default. Drafts, previews and disposables count too. At the limit, Caudra names the running computers so you can stop one first.
+
+## Choose what survives a stop
+
+Each computer owns its files. The choice you make at creation determines which ones you get back.
+
+| Choice | System after a stop | Files in `/home` | Template updates |
+|---|---|---|---|
+| Independent | Kept | Kept | None |
+| Linked to a template | Replaced at each start | Kept in a private home | Follows the current version unless pinned |
+| Disposable | Deleted | Deleted | Uses one version for this launch |
+| Clone | Independent copy | Independent copy | None |
+
+Existing computers stay independent. A linked computer loses changes outside `/home` even on an idle stop or a restart for a size change. Install software for repeated use in the template. Files in the linked computer's home can still change how that software runs.
+
+## Publish a template
+
+A template gives computers on one machine a common starting system without sharing a home.
+
+```mermaid
+stateDiagram-v2
+  Draft --> Sealed: Stop and seal
+  Sealed --> Tested: Start a preview
+  Tested --> Published: Publish version
+  Sealed --> Draft: Resume editing
+  Tested --> Draft: Resume editing
+  Published --> Draft: Prepare another version
+```
+
+1. In `Templates`, choose `New template`. Use a local `dev-ubuntu` or `desktop-ubuntu` image you trust. Check its digest against your source. A matching local tag alone does not establish who built it.
+2. Open `Admin terminal` in the draft to install packages as root. The draft starts offline. Give it [network access](#change-a-firewall) if needed. Its computers do not inherit that access.
+3. Keep secrets out of the system, including package credentials and private keys. Caudra excludes `/home` and uses temporary storage for `/root`, `/run`, `/tmp`, `/var/tmp` and `/var/log` in the draft. It cannot find all secrets you install elsewhere. Deleting a file does not guarantee its contents are gone from disk.
+4. Choose `Stop and seal`, or `Seal` if the draft is stopped. This ends work in the draft. Choose `Try in a preview` and test the software in the disposable computer that opens.
+5. To fix a problem, start the draft again. This invalidates the candidate. Otherwise choose `Publish…`, review followers and add notes. `Publish version` publishes the sealed system you tested, without changes you made in the preview.
+
+The draft can stay stopped. Keep its base image on the machine. A missing image or incompatible version prevents a start rather than switching the computer to another version. You cannot turn a personal computer into a template or base one template on another.
+
+### Choose the next system version
+
+`Follow new versions` gives a linked computer the current version the next time it starts. `Stay on this version` pins it. To switch all followers back, select an older version and choose `Make current`. Running computers keep their system until they stop. Neither action restores older files in `/home`.
+
+Before deleting a version, check which computers and later versions still need it. Stop computers using that system and move their pins first. If another version depends on it, remove that dependency first. `Finish deleting` retries an interrupted deletion.
+
+## Start a disposable
+
+`Start disposable` opens a fresh computer without asking for a command or starting an agent.
+
+1. Choose a machine, a local base image or a published version, and `Desktop` or `Terminal`.
+2. Check the [firewall](#change-a-firewall) and expiration before you start. The defaults are `Offline` and one hour. A saved shortcut starts a new computer each time.
+3. Close the tab to disconnect. Reopen the computer from `Computers` before it expires. Idle stop does not apply.
+4. [Save your work](#save-files-or-keep-a-copy) before you choose `Discard` or the timer runs out.
+
+Expiration still stops the guest if the server exits. Cleanup can wait until the machine next runs Caudra. Discard removes the guest disks, not exported files, chat history or data already sent elsewhere. It is not a secure erase.
+
+### Run a command once
+
+`Run a command` starts a disposable and discards it when the foreground program exits, you cancel it or its deadline arrives. Choose an interactive desktop instead for programs that launch another process and exit. Closing the page does not cancel the task.
+
+The task shows the last 64 KiB of output. Save files or keep a copy while the task is still running. In a shell, `caudra computer run` returns the program's exit code. Press Ctrl-C to cancel.
+
+## Save files or keep a copy
+
+`Save files…` downloads the regular files you select, up to 16 MiB each. Check the downloads before you discard the computer. From a shell, `caudra computer export NAME /home/ubuntu/result ./result` refuses to replace an existing file unless you pass `--overwrite`.
+
+`Clone…` copies a computer's disks, including credentials and unwanted software. The copy needs its own storage. It starts offline with a new identity and no running jobs, desktop connections, published ports or agent grants from the original.
+
+For a running source, `Stop and clone` stops work before the copy. A linked source loses its system changes after the copy succeeds. On a disposable, choose `Keep a copy…` to save the system and home together. If the copy fails, free space and retry before the original deadline. Discarding the pending copy also discards the disposable or resets the linked system.
+
+## Change a firewall
+
+Open the network label on a computer to change what it can reach. The machine running the computer enforces the rules. Your shared terminals and desktop still work in `Offline` mode.
+
+| Mode | Outbound access |
+|---|---|
+| `Offline` | None, including DNS |
+| `Restricted` | Only the public destinations and services you add. Starts empty. |
+| `Internet` | Public TCP and UDP services, with DNS through the machine's resolver |
+
+For example, to allow HTTPS to one host, add its exact name and TCP port `443`. Include subdomains only if you need them. You can also specify a public IP address or CIDR range. `Check a destination` evaluates the rules without connecting. It does not show past traffic.
+
+Review changes before applying them. On a running computer, a confirmed change closes connections the new rules forbid. `Block internet now` switches just that computer to `Offline` and detaches it from any shared profile. A stopped computer uses its saved policy on the next start.
+
+To share rules, open `Firewalls` and choose `New profile`. Editing an individual computer affects only that computer. For a profile edit, review every affected computer and check each result. Some changes can succeed while others fail.
+
+### When Caudra cannot confirm a firewall
+
+An unreachable machine has not confirmed a block. Reconnect and check the computer again. If the firewall is unknown, block access before granting more. Caudra tries to block traffic or stop the computer if it cannot verify a change.
+
+After updating Caudra, stop and start computers still running the older runtime before changing their firewalls. `--network none` disables the network device. A firewall cannot add one. To change network access later, use a computer with a network device.
+
+### Firewall limits
+
+The firewall blocks private networks, cloud metadata and the machine's own addresses. It controls DNS requests and blocks a name that resolves to a private address. Bear these limits in mind:
+
+- A hostname rule permits connections to addresses learned through DNS. Other sites on the same address can be reachable too.
+- Rules do not inspect URLs or decrypt traffic. A permitted service can receive data or carry encrypted DNS requests.
+- A destination check cannot predict which addresses a name will resolve to. The firewall checks the machine's own addresses when the computer connects.
 
 ## Change the size of a computer
 
@@ -52,6 +148,7 @@ When every change takes effect now, **Apply now** makes it. Otherwise **Save for
 Limits and edge cases:
 
 - A disk only grows. For a smaller disk, create a new computer.
+- The system disk and private home count together toward `max_disk_gib`. The disk setting changes the system disk. A disposable accepts only changes it can apply while running.
 - By default, each computer can have up to 64 CPUs, 256 GiB of memory, and a 4096 GiB disk. Set `max_cpus`, `max_memory_mib`, and `max_disk_gib` in [`[computers]`](/docs/configuration/#computers) to change these limits. The dialog warns when the machine lacks capacity for the new size alongside its other running computers.
 - A computer created with an older Caudra changes CPUs and memory only through a restart. After that restart, it changes them while it runs.
 - When someone changed the size on another page or device after you opened the dialog, saving is refused and the dialog shows both sizes. **Review** starts again from theirs.
@@ -59,9 +156,9 @@ Limits and edge cases:
 
 ## Idle computers
 
-`caudra serve`, or `caudra node` on a linked machine, stops a running computer after 60 minutes of idle time and keeps its disk. A computer is idle while no terminal is open in it, nobody watches its desktop, and no command, run, or agent call uses it. A `caudra computer exec` or `shell` counts as use while it runs. `idle_stop_minutes` in [`[computers]`](/docs/configuration/#computers) sets the time, and `0` keeps computers running until you stop them.
+`caudra serve`, or `caudra node` on a linked machine, stops a computer after 60 minutes of idle time unless it is disposable. [What survives a stop](#choose-what-survives-a-stop) depends on the computer. A computer is idle while no terminal is open in it, nobody watches its desktop, and no command, run, or agent call uses it. A `caudra computer exec` or `shell` counts as use while it runs. `idle_stop_minutes` in [`[computers]`](/docs/configuration/#computers) sets the time. Set it to `0` to disable idle stop.
 
-Each row on the page shows the computer's state, its image, and whether you or an agent created it. **Open desktop**, **Open terminal**, **Stop**, and **Start** act on it, and **Change size…** and **Remove** are in the row's menu. **Open desktop** shows once a running computer's desktop is up. Stopping keeps the disk, and removing deletes it. Select a row for the computer's details, which list its terminals, its desktop on an image that has one, the end of its logs, and what it was created with.
+Each row shows the computer's state, image and creator. `Open desktop` appears when the desktop is ready. `Open terminal`, `Stop` and `Start` act on the computer. The row menu offers `Change size…` and `Remove`. Removing a computer deletes its disks. Select a row to see its terminals, desktop, recent logs and original settings.
 
 ## Terminals
 
@@ -80,6 +177,8 @@ Each row on the page shows the computer's state, its image, and whether you or a
 `--node ID` makes a command act on the computers of a [linked machine](#on-linked-machines), through the running `caudra serve` that links it. `exec` then prints the command's output once the command ends, and stops it after 10 minutes. `shell`, `set`, and `install-kernel` work only on this machine.
 
 ## Agents
+
+The agent can use `computer.images({ published: true })` to find published versions. With approval, `computer.create` can pin a linked computer to a version or start a disposable for that session. Both start offline. Only you can edit a draft, publish a version, clone disks, keep a disposable or widen its firewall.
 
 The agent drives computers with the `computer` module of [`code`](/docs/code/#modules). `exec` runs a command to its end and returns its output, filtered as `shell` output is. `terminal` opens a shell the agent types into with `send` and reads with `since` or `screen`. `read`, `write`, `upload`, and `download` move files in and out. `await help("computer")` returns every call with its signature.
 

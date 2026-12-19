@@ -5,6 +5,7 @@ import { computerPath, computersPath, UNAVAILABLE, type Computer, type RuntimeSt
 import { nodeIdSchema, SELF_NODE } from "@/lib/node"
 import { TEST_PAGE } from "@/test/page"
 import { createAppStore, nodeComputers, terminalTab, type TokenStorage } from "@/store"
+import { NO_ADMIN, NOT_A_DRAFT, type ComputerTarget } from "@/store/computers"
 
 const NAME = "dev"
 const OTHER = "web-test"
@@ -151,6 +152,20 @@ test("start, stop and remove place what the node answered in the listing", async
 
   expect(nodeComputers(app.getState(), SELF_NODE).listing).toEqual([computer(NAME, STOPPED)])
   expect(sent.filter(({ method }) => method !== "GET").map(({ path, method }) => `${method} ${path}`)).toEqual([`POST ${computerPath(NAME)}/stop`, `DELETE ${computerPath(OTHER)}?stop=true`])
+})
+
+test.each(["start", "stop", "remove"] as const)("a %s of the computer the person reviewed names its ID and boot, never the one listed under its name since", async (action) => {
+  const own = (id: string, boot: number): Computer => ({ ...computer(NAME), id, lifecycle: { kind: "independent", template: null, pinned: null, system: null, boot, revision: 1, pending: null, deadline_ms: null } })
+  const reviewed = own(`cmp_${NAME}`, 1)
+  const { app, sent } = store((path) => (path === LIST ? Response.json([own("cmp_replaced", 4)]) : path === RUNTIME ? Response.json(INSTALLED) : undefined))
+  await app.getState().refreshComputers(SELF_NODE)
+  const { startComputer, stopComputer, removeComputer } = app.getState()
+  const run = (target: ComputerTarget) => (action === "start" ? startComputer(SELF_NODE, target) : action === "stop" ? stopComputer(SELF_NODE, target) : removeComputer(SELF_NODE, target, true))
+  void run(reviewed)
+  void run(NAME)
+  await settle()
+  const at = action === "remove" ? `${computerPath(NAME)}?stop=true&` : `${computerPath(NAME)}/${action}?`
+  expect(sent.filter(({ method }) => method !== "GET").map(({ path }) => path)).toEqual([`${at}id=cmp_${NAME}&boot=1`, `${at}id=cmp_replaced&boot=4`])
 })
 
 test("a create sends only the sizes given, and a refusal answers its reason", async () => {
@@ -344,4 +359,67 @@ test("a bare 404 on the computers is a server that runs none, and on one compute
   await settle()
   expect(nodeComputers(app.getState(), SELF_NODE).error?.reason).toBe(UNAVAILABLE)
   expect((await app.getState().stopComputer(SELF_NODE, NAME))?.reason).toBeNull()
+})
+
+const TEMPLATES = `${LIST}/_templates`
+const DRAFT = "web-dev"
+const READY_TEMPLATES = { protocol: 1, supported: true, templates: [{ id: `cmp_${DRAFT}`, name: DRAFT, current: null, revision: 2, created_ms: 1, systems: [] }] }
+
+function draft(state: Computer["state"] = RUNNING): Computer {
+  return { ...computer(DRAFT, state), lifecycle: { kind: "draft", template: `cmp_${DRAFT}`, pinned: null, system: null, boot: 5, revision: 1, pending: null, deadline_ms: null } }
+}
+
+test("templates are read with the computers only while watched, once per watch", async () => {
+  const { app, sent } = store((path) => (path === LIST ? Response.json([draft()]) : path === RUNTIME ? Response.json(INSTALLED) : path === TEMPLATES ? Response.json(READY_TEMPLATES) : undefined))
+  await app.getState().refreshComputers(SELF_NODE)
+  expect(sent.some(({ path }) => path === TEMPLATES)).toBe(false)
+
+  const unwatch = app.getState().watchTemplates(SELF_NODE)
+  await settle()
+  expect(sent.filter(({ path }) => path === TEMPLATES)).toHaveLength(1)
+  expect(nodeComputers(app.getState(), SELF_NODE).templates).toEqual({ state: "ready", templates: READY_TEMPLATES.templates, launches: false })
+  unwatch()
+  await app.getState().refreshComputers(SELF_NODE)
+  expect(sent.filter(({ path }) => path === TEMPLATES)).toHaveLength(1)
+})
+
+test("an admin terminal opens only in a running draft of a node that answered templates, fenced by its boot", async () => {
+  let templates: Response = new Response(null, { status: 404 })
+  const { app, sent } = store((path) => {
+    if (path === LIST) return Response.json([draft(), computer(NAME)])
+    if (path === RUNTIME) return Response.json(INSTALLED)
+    if (path === TEMPLATES) return templates
+    if (path.endsWith("/terminals")) return Response.json({ id: TERMINAL_ID, cwd: "/root", command: null, exited: false, computer: DRAFT }, { status: 201 })
+    return undefined
+  })
+  const unwatch = app.getState().watchTemplates(SELF_NODE)
+  await settle()
+  expect(nodeComputers(app.getState(), SELF_NODE).templates).toEqual({ state: "outdated" })
+  expect(await app.getState().openAdminTerminal(SELF_NODE, DRAFT)).toEqual({ error: NO_ADMIN, reason: null })
+
+  templates = Response.json(READY_TEMPLATES)
+  await app.getState().refreshComputers(SELF_NODE)
+  expect(await app.getState().openAdminTerminal(SELF_NODE, NAME)).toEqual({ error: NOT_A_DRAFT, reason: null })
+  expect(await app.getState().openAdminTerminal(SELF_NODE, DRAFT)).toMatchObject({ id: TERMINAL_ID })
+  expect(sent.filter(({ path }) => path.endsWith("/terminals")).map(({ body }) => body)).toEqual([{ admin: true, id: `cmp_${DRAFT}`, boot: 5 }])
+  unwatch()
+})
+
+test("stopping a draft names its boot, and a template change reads the computers and templates again", async () => {
+  const { app, sent } = store((path) => {
+    if (path === LIST) return Response.json([draft()])
+    if (path === RUNTIME) return Response.json(INSTALLED)
+    if (path === TEMPLATES) return Response.json(READY_TEMPLATES)
+    if (path.includes("/stop")) return Response.json(draft(STOPPED))
+    return undefined
+  })
+  const unwatch = app.getState().watchTemplates(SELF_NODE)
+  await settle()
+  expect(await app.getState().stopComputer(SELF_NODE, DRAFT)).toBeNull()
+  expect(sent.find(({ method }) => method === "POST")?.path).toBe(`${computerPath(DRAFT)}/stop?id=cmp_${DRAFT}&boot=5`)
+  const before = sent.filter(({ path, method }) => path === TEMPLATES && method === "GET").length
+  await app.getState().changeTemplates(SELF_NODE, { action: "seal", template: `cmp_${DRAFT}`, revision: 2 })
+  await settle()
+  expect(sent.filter(({ path, method }) => path === TEMPLATES && method === "GET").length).toBe(before + 1)
+  unwatch()
 })

@@ -1,0 +1,332 @@
+[package]
+edition = "2024"
+name = "microsandbox-network"
+version = "0.8.5"
+authors = ["Super Rad Company <development@superrad.company>"]
+build = false
+autolib = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+description = "Networking types and smoltcp engine for the microsandbox project."
+readme = false
+license = "Apache-2.0"
+repository = "https://github.com/superradcompany/microsandbox"
+
+[package.metadata.caudra]
+revision = "b9932fce56ab061cce5c7e5e22d5bfb5add164a3"
+notice = "Caudra adapted this manifest for standalone builds and modified the network engine to revoke DNS bindings, reject stale replies, and refuse guest dials to host-local destinations."
+
+[features]
+default = ["engine"]
+engine = [
+    "intercept-identity",
+    "dep:base64",
+    "dep:bytes",
+    "dep:core-foundation",
+    "dep:crossbeam-queue",
+    "dep:futures",
+    "dep:hickory-net",
+    "dep:httlib-hpack",
+    "dep:httparse",
+    "dep:if-addrs",
+    "dep:libc",
+    "dep:lru",
+    "dep:msb_krun",
+    "dep:msb_krun_utils",
+    "dep:parking_lot",
+    "dep:pem",
+    "dep:percent-encoding",
+    "dep:resolv-conf",
+    "dep:rustls",
+    "dep:rustls-native-certs",
+    "dep:rustls-pki-types",
+    "dep:rustls-platform-verifier",
+    "dep:serde_json",
+    "dep:sha1",
+    "dep:socket2",
+    "dep:smoltcp",
+    "dep:system-configuration",
+    "dep:time",
+    "dep:tokio",
+    "dep:tokio-rustls",
+    "dep:tokio-socks",
+    "dep:windows-sys",
+]
+intercept-identity = [
+    "dep:rcgen",
+    "dep:rustls",
+    "dep:sha2",
+    "dep:hex",
+    "dep:x509-parser",
+]
+
+[lib]
+name = "microsandbox_network"
+path = "lib/lib.rs"
+doctest = false
+
+[[test]]
+name = "module_paths"
+path = "tests/module_paths.rs"
+
+[[test]]
+name = "published_ports_activation"
+path = "tests/published_ports_activation.rs"
+
+[[test]]
+name = "published_ports_startup"
+path = "tests/published_ports_startup.rs"
+
+[[test]]
+name = "secret_deny_response"
+path = "tests/secret_deny_response.rs"
+
+[[test]]
+name = "secret_violation_logs"
+path = "tests/secret_violation_logs.rs"
+
+[dependencies.base64]
+version = "0.22"
+optional = true
+
+[dependencies.bytes]
+version = "1.9"
+optional = true
+
+[dependencies.crossbeam-queue]
+version = "0.3"
+optional = true
+
+[dependencies.futures]
+version = "0.3"
+optional = true
+
+[dependencies.hex]
+version = "0.4"
+optional = true
+
+[dependencies.hickory-net]
+version = "0.26.3"
+features = ["tls-ring"]
+optional = true
+
+[dependencies.hickory-proto]
+version = "0.26.3"
+
+[dependencies.httlib-hpack]
+version = "0.1.3"
+optional = true
+
+[dependencies.httparse]
+version = "1"
+optional = true
+
+[dependencies.if-addrs]
+version = "0.15"
+optional = true
+
+[dependencies.ipnetwork]
+version = "0.21.0"
+features = ["serde"]
+
+[dependencies.libc]
+version = "0.2"
+optional = true
+
+[dependencies.lru]
+version = "0.19.0"
+optional = true
+
+[dependencies.microsandbox-protocol]
+git = "https://github.com/superradcompany/microsandbox"
+rev = "b9932fce56ab061cce5c7e5e22d5bfb5add164a3"
+
+[dependencies.microsandbox-types]
+git = "https://github.com/superradcompany/microsandbox"
+rev = "b9932fce56ab061cce5c7e5e22d5bfb5add164a3"
+
+[dependencies.microsandbox-utils]
+git = "https://github.com/superradcompany/microsandbox"
+rev = "b9932fce56ab061cce5c7e5e22d5bfb5add164a3"
+
+[dependencies.msb_krun]
+version = "=0.1.47"
+features = ["net"]
+optional = true
+
+[dependencies.msb_krun_utils]
+version = "=0.1.47"
+optional = true
+
+[dependencies.parking_lot]
+version = "0.13"
+optional = true
+
+[dependencies.pem]
+version = "3"
+optional = true
+
+[dependencies.percent-encoding]
+version = "2"
+optional = true
+
+[dependencies.rcgen]
+version = "0.14"
+features = ["x509-parser"]
+optional = true
+
+[dependencies.resolv-conf]
+version = "0.7"
+optional = true
+
+[dependencies.rustls]
+version = "0.23"
+features = [
+    "logging",
+    "ring",
+    "std",
+    "tls12",
+]
+optional = true
+default-features = false
+
+[dependencies.rustls-native-certs]
+version = "0.8"
+optional = true
+
+[dependencies.rustls-pki-types]
+version = "1.9"
+optional = true
+
+[dependencies.serde]
+version = "1.0"
+features = ["derive"]
+
+[dependencies.serde_json]
+version = "1.0.157"
+optional = true
+
+[dependencies.sha1]
+version = "0.11"
+optional = true
+
+[dependencies.sha2]
+version = "0.11.0"
+optional = true
+
+[dependencies.smoltcp]
+version = "=0.14.0"
+features = [
+    "alloc",
+    "async",
+    "medium-ethernet",
+    "proto-ipv4",
+    "proto-ipv6",
+    "socket-dns",
+    "socket-icmp",
+    "socket-tcp",
+    "socket-tcp-pause-synack",
+    "socket-udp",
+]
+optional = true
+default-features = false
+package = "msb_smoltcp"
+
+[dependencies.socket2]
+version = "0.6"
+optional = true
+
+[dependencies.thiserror]
+version = "2.0"
+
+[dependencies.time]
+version = "0.3"
+optional = true
+
+[dependencies.tokio]
+version = "1.53.3"
+features = [
+    "fs",
+    "io-util",
+    "io-std",
+    "macros",
+    "net",
+    "process",
+    "rt",
+    "rt-multi-thread",
+    "signal",
+    "sync",
+    "time",
+]
+optional = true
+
+[dependencies.tokio-rustls]
+version = "0.26"
+optional = true
+
+[dependencies.tokio-socks]
+version = "0.5.3"
+optional = true
+
+[dependencies.tracing]
+version = "0.1"
+
+[dependencies.x509-parser]
+version = "0.18"
+optional = true
+
+[dependencies.zeroize]
+version = "1.8"
+features = [
+    "derive",
+    "serde",
+]
+
+[dev-dependencies.serde_json]
+version = "1.0.157"
+
+[dev-dependencies.tempfile]
+version = "3.15"
+
+[dev-dependencies.tokio]
+version = "1.53.3"
+features = [
+    "fs",
+    "io-util",
+    "io-std",
+    "macros",
+    "net",
+    "process",
+    "rt",
+    "rt-multi-thread",
+    "signal",
+    "sync",
+    "time",
+    "test-util",
+]
+
+[target.'cfg(target_os = "macos")'.dependencies.core-foundation]
+version = "0.9"
+optional = true
+
+[target.'cfg(target_os = "macos")'.dependencies.system-configuration]
+version = "0.7"
+optional = true
+
+[target.'cfg(target_os = "windows")'.dependencies.rustls-platform-verifier]
+version = "0.7"
+optional = true
+
+[target.'cfg(target_os = "windows")'.dependencies.windows-sys]
+version = "0.61.2"
+features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_Dns",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_Networking_WinSock",
+    "Win32_System_IO",
+    "Win32_System_LibraryLoader",
+]
+optional = true

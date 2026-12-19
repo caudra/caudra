@@ -88,6 +88,7 @@ const appsRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/ap
 const appRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/apps/$name", validateSearch: appSearch, component: lazyRouteComponent(() => import("#web/apps/manage/app-detail"), "AppDetailRoute") })
 const computersRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/computers", validateSearch: computersSearch, component: lazyRouteComponent(() => import("#web/computers/computers-page"), "ComputersPage") })
 const computerRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/computers/$node/$name", component: lazyRouteComponent(() => import("#web/computers/computer-detail"), "ComputerDetailRoute") })
+const templateRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/computers/$node/templates/$template", component: lazyRouteComponent(() => import("#web/computers/template-page"), "TemplateRoute") })
 /** An app's UI on a page of its own, which the workspace stays behind as it does for a fleet page. */
 const appPageRoute = createRoute({ getParentRoute: () => rootRoute, path: "/app/$name", component: lazyRouteComponent(() => import("#web/apps/app-page"), "AppPage") })
 const routeTree = rootRoute.addChildren([
@@ -115,6 +116,7 @@ const routeTree = rootRoute.addChildren([
     appRoute,
     computersRoute,
     computerRoute,
+    templateRoute,
   ]),
 ])
 /** The workspace address each router showed last, which a fleet page leaves the workspace at. */

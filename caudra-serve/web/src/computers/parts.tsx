@@ -1,14 +1,16 @@
 import { useState, type ComponentProps, type ReactNode } from "react"
 import { cn } from "cn"
-import { DownloadIcon, LoaderCircleIcon, MonitorIcon, PlayIcon, RotateCcwIcon, ScalingIcon, SquareIcon, SquareTerminalIcon, Trash2Icon, XIcon, type LucideIcon } from "lucide-react"
+import { CopyIcon, DownloadIcon, FileDownIcon, LayersIcon, LoaderCircleIcon, MonitorIcon, PencilRulerIcon, PinIcon, PinOffIcon, PlayIcon, RotateCcwIcon, ScalingIcon, ShieldIcon, SquareIcon, SquareTerminalIcon, Trash2Icon, XIcon, type LucideIcon } from "lucide-react"
 import { toast } from "sonner"
 
 import type { Computer, ComputerImage, ComputerRefusal, FailedCreate, RuntimeStatus } from "@/computers/api"
 import { CHANGE_SIZE, nextStartText } from "@/computers/size"
-import { canStart, COMPUTER_STATE, imageText, isRunning, isUp } from "@/computers/text"
+import { CLONE, DISCARD_DISPOSABLE_DETAIL, KEEP_COPY, SAVE_FILES } from "@/computers/launches"
+import { ADMIN_TERMINAL, DISCARD, DISCARD_DETAIL, DISCARD_PREVIEW, discardTitle, EDIT_TEMPLATE, followLabel, isPreview, kindOf, OPEN_TEMPLATE, pinLabel, pinText, removeDraftDetail, runningVersion } from "@/computers/templates"
+import { canStart, COMPUTER_STATE, imageText, isRunning, isUp, stopTitle } from "@/computers/text"
 import { useComputerLogs } from "@/headless/use-computers"
 import type { NodeId } from "@/lib/node"
-import { useApp } from "@/store"
+import { isComputerRefusal, useApp } from "@/store"
 import { ServerText } from "#web/components/server-text"
 import { ConfirmAction } from "#web/components/surfaces/confirm-action"
 import { EmptyState } from "#web/components/surfaces/empty-state"
@@ -19,8 +21,10 @@ import { StatusPill } from "#web/components/surfaces/status-pill"
 import { TransferProgress } from "#web/components/surfaces/transfer-progress"
 import { Button } from "#web/components/ui/button"
 import { ResourceActions } from "#web/hub-provider-accounts/providers-page"
-import { useOpenComputerDesktop, useOpenComputerTerminal } from "./address"
+import { useOpenAdminTerminal, useOpenComputerDesktop, useOpenComputerTerminal, useOpenTemplate } from "./address"
+import { KeepDialogs, type KeepDialog } from "./copy-dialog"
 import { creationSteps, creationTitle, creationTransfer, STARTING_DESKTOP, transferOf } from "./creation"
+import { useStopConfirm, useTemplateOf, useTemplatesReady } from "./lifecycle"
 
 export const START = "Start"
 export const STOP = "Stop"
@@ -84,7 +88,7 @@ function said(refusal: { error: string } | string | null) {
   if (refusal !== null) toast.error(typeof refusal === "string" ? refusal : refusal.error)
 }
 
-type Action = "desktop" | "terminal" | "start" | "stop" | "remove" | "cancel" | "retry"
+type Action = "desktop" | "terminal" | "start" | "stop" | "remove" | "cancel" | "retry" | "pin"
 
 /** An action's button, which spins while its action runs and is disabled while any does. */
 function ActionButton({ action, busy, icon: Icon, label, className, ...props }: { action: Action; busy: Action | null; icon: LucideIcon; label: string } & ComponentProps<typeof Button>) {
@@ -105,6 +109,7 @@ const ACTION_TEST_IDS: Record<Action, string> = {
   remove: "computer-remove",
   cancel: "computer-cancel",
   retry: "computer-retry",
+  pin: "computer-pin",
 }
 
 /** Runs one action at a time, toasting what refused it, and tells which runs. */
@@ -128,17 +133,31 @@ function desktopOpens(computer: Pick<Computer, "state" | "capabilities" | "deskt
 
 /** Start or stop, a terminal while it runs, and remove after asking, which stops one that is up first. A row shows its
  * desktop too and keeps changing its size and remove in its menu, and a page header puts remove first and the terminal
- * last. Answers once the computer is gone through `removed`. */
-export function ComputerActions({ node, computer, layout, removed, changeSize }: { node: NodeId; computer: Computer; layout: "row" | "header"; removed?: () => void; changeSize?: () => void }) {
+ * last. A computer from a template says what a stop resets, a preview has no stop and is discarded, a draft leads to its
+ * template and admin terminal, and a linked computer pins or follows. While a confirmation is open, it shows and acts on
+ * the computer as it was listed when the confirmation opened, so confirming never reaches a later boot or another
+ * computer that took the name. Answers once the computer is gone through `removed`. */
+export function ComputerActions({ node, computer: listed, layout, removed, changeSize }: { node: NodeId; computer: Computer; layout: "row" | "header"; removed?: () => void; changeSize?: () => void }) {
+  const [asking, setAsking] = useState<{ confirm: "remove" | "reset"; reviewed: Computer } | null>(null)
+  const computer = asking?.reviewed ?? listed
+  const ask = (confirm: "remove" | "reset" | null) => setAsking(confirm && { confirm, reviewed: listed })
   const start = useApp((state) => state.startComputer)
   const stop = useApp((state) => state.stopComputer)
   const remove = useApp((state) => state.removeComputer)
+  const changeTemplates = useApp((state) => state.changeTemplates)
   const openTerminal = useOpenComputerTerminal()
+  const openAdminTerminal = useOpenAdminTerminal()
   const openDesktop = useOpenComputerDesktop()
+  const openTemplate = useOpenTemplate()
   const cancel = useApp((state) => state.cancelComputerCreate)
+  const template = useTemplateOf(node, computer)
+  const adminReady = useTemplatesReady(node)
+  const stopConfirm = useStopConfirm(node, computer)
   const { busy, run } = useActions()
-  const [asking, setAsking] = useState(false)
+  const [keeping, setKeeping] = useState<KeepDialog | null>(null)
   const up = isUp(computer)
+  const kind = kindOf(computer)
+  const { lifecycle } = computer
   if (computer.state === "creating") {
     return (
       <ResourceActions>
@@ -147,37 +166,76 @@ export function ComputerActions({ node, computer, layout, removed, changeSize }:
     )
   }
   const removing = async () => {
-    const refusal = await remove(node, computer.name, up)
+    const refusal = await remove(node, computer, up)
     if (refusal === null) removed?.()
     return refusal
   }
+  const disposable = kind === "disposable"
+  const preview = isPreview(computer, template)
+  const keeps = disposable && !preview && up
+  const clones = lifecycle !== null && lifecycle !== undefined && !disposable && kind !== "draft"
+  const removeLabel = disposable ? DISCARD_PREVIEW : REMOVE
   const confirm = (asker?: ReactNode) => (
     <ConfirmAction
-      title={removeTitle(computer.name)}
-      detail={removeDetail(up)}
-      confirm={up ? STOP_AND_REMOVE : REMOVE}
-      open={asking}
-      onOpenChange={setAsking}
+      title={disposable ? discardTitle(computer.name) : removeTitle(computer.name)}
+      detail={preview ? DISCARD_DETAIL : disposable ? DISCARD_DISPOSABLE_DETAIL : kind === "draft" ? removeDraftDetail(template?.name ?? computer.name) : removeDetail(up)}
+      confirm={disposable ? DISCARD : up ? STOP_AND_REMOVE : REMOVE}
+      open={asking?.confirm === "remove"}
+      onOpenChange={(open) => ask(open ? "remove" : null)}
       onConfirm={() => void run("remove", removing)}
       testId="computer-remove-confirm"
     >
       {asker}
     </ConfirmAction>
   )
+  const reset = kind === "linked" && stopConfirm && (
+    <ConfirmAction
+      title={stopTitle(computer.name)}
+      detail={stopConfirm.detail}
+      confirm={stopConfirm.confirm}
+      open={asking?.confirm === "reset"}
+      onOpenChange={(open) => ask(open ? "reset" : null)}
+      onConfirm={() => void run("stop", () => stop(node, computer))}
+      testId="computer-reset-confirm"
+    />
+  )
+  const stopping = () => (kind === "linked" ? ask("reset") : void run("stop", () => stop(node, computer)))
+  const pin = async (version: number | null) => {
+    if (!lifecycle || !template) return null
+    const answer = await changeTemplates(node, { action: "pin", id: computer.id, revision: lifecycle.revision, version })
+    if (isComputerRefusal(answer)) return answer
+    toast.success(pinText(computer.name, version, template.name))
+    return null
+  }
+  const pinVersion = lifecycle ? (runningVersion(lifecycle, template) ?? template?.current ?? null) : null
   const terminal = (variant: ComponentProps<typeof Button>["variant"]) =>
     isRunning(computer) && <ActionButton action="terminal" busy={busy} icon={SquareTerminalIcon} label={OPEN_TERMINAL} variant={variant} onClick={() => void run("terminal", () => openTerminal(node, computer.name))} />
   const power = (
     <>
-      {canStart(computer) && <ActionButton action="start" busy={busy} icon={PlayIcon} label={START} variant="outline" onClick={() => void run("start", () => start(node, computer.name))} />}
-      {up && <ActionButton action="stop" busy={busy} icon={SquareIcon} label={STOP} variant="outline" onClick={() => void run("stop", () => stop(node, computer.name))} />}
+      {canStart(computer) && <ActionButton action="start" busy={busy} icon={PlayIcon} label={START} variant="outline" onClick={() => void run("start", () => start(node, computer))} />}
+      {up && !disposable && <ActionButton action="stop" busy={busy} icon={SquareIcon} label={STOP} variant="outline" onClick={stopping} />}
     </>
   )
+  const keepActions = [
+    ...(keeps ? [{ label: SAVE_FILES, icon: FileDownIcon, movesFocus: true, onSelect: () => setKeeping("save"), testId: "computer-save-files" }] : []),
+    ...(keeps ? [{ label: KEEP_COPY, icon: CopyIcon, movesFocus: true, onSelect: () => setKeeping("keep"), testId: "computer-keep" }] : []),
+    ...(clones ? [{ label: CLONE, icon: CopyIcon, movesFocus: true, onSelect: () => setKeeping("clone"), testId: "computer-clone" }] : []),
+  ]
+  const keepDialogs = <KeepDialogs node={node} computer={computer} open={keeping} close={() => setKeeping(null)} />
   if (layout === "header") {
     return (
       <div className="flex flex-wrap items-center justify-end gap-2">
-        {confirm(<ActionButton action="remove" busy={busy} icon={Trash2Icon} label={REMOVE} variant="ghost" className="text-destructive" />)}
+        {confirm(<ActionButton action="remove" busy={busy} icon={Trash2Icon} label={removeLabel} variant="ghost" className="text-destructive" />)}
+        {keepActions.map(({ label, icon: Icon, onSelect, testId }) => (
+          <Button key={label} size="sm" variant="outline" disabled={busy !== null} className="pointer-coarse:min-h-11" onClick={onSelect} data-testid={testId}>
+            <Icon aria-hidden />
+            {label}
+          </Button>
+        ))}
         {power}
         {terminal("default")}
+        {reset}
+        {keepDialogs}
       </div>
     )
   }
@@ -187,10 +245,23 @@ export function ComputerActions({ node, computer, layout, removed, changeSize }:
       {terminal("outline")}
       {power}
       <RowMenu label={actionsFor(computer.name)} testId="computer-menu" actions={[
+        ...(template ? [{ label: kind === "draft" ? EDIT_TEMPLATE : OPEN_TEMPLATE, icon: kind === "draft" ? PencilRulerIcon : LayersIcon, onSelect: () => openTemplate(node, template.id), testId: "computer-open-template" }] : []),
+        ...(kind === "draft" && adminReady && isRunning(computer)
+          ? [{ label: ADMIN_TERMINAL, icon: ShieldIcon, disabled: busy !== null, onSelect: () => void run("terminal", () => openAdminTerminal(node, computer.name)), testId: "computer-admin-terminal" }]
+          : []),
+        ...(lifecycle?.kind === "linked" && template && lifecycle.pinned !== null
+          ? [{ label: followLabel(template.name), icon: PinOffIcon, disabled: busy !== null, onSelect: () => void run("pin", () => pin(null)), testId: "computer-follow" }]
+          : []),
+        ...(lifecycle?.kind === "linked" && template && lifecycle.pinned === null && pinVersion !== null
+          ? [{ label: pinLabel(pinVersion), icon: PinIcon, disabled: busy !== null, onSelect: () => void run("pin", () => pin(pinVersion)), testId: "computer-pin" }]
+          : []),
+        ...keepActions,
         ...(changeSize ? [{ label: CHANGE_SIZE, icon: ScalingIcon, movesFocus: true, onSelect: changeSize, testId: "computer-change-size" }] : []),
-        { label: REMOVE, icon: Trash2Icon, destructive: true, movesFocus: true, disabled: busy !== null, onSelect: () => setAsking(true), testId: "computer-remove" },
+        { label: removeLabel, icon: Trash2Icon, destructive: true, movesFocus: true, disabled: busy !== null, onSelect: () => ask("remove"), testId: "computer-remove" },
       ]} />
       {confirm()}
+      {reset}
+      {keepDialogs}
     </ResourceActions>
   )
 }

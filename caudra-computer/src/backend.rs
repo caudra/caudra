@@ -10,10 +10,12 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bytes::Bytes;
 use caudra_config::computers::ComputerNetwork;
+use microsandbox_image::Reference;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::watch;
 
+use crate::firewall::Policy;
 use crate::machine::{self, Machine};
 use crate::progress::Report;
 
@@ -28,6 +30,11 @@ const SHELL_SCRIPT_FLAG: &str = "-c";
 /// How many bytes a UTF-8 character continues for after its first.
 const MAX_UTF8_CONTINUATION: usize = 3;
 const MIB_PER_GIB: u32 = 1024;
+const MAX_DISK_ID: usize = 64;
+const SHA256_HEX: usize = 64;
+const NO_TEMPLATES: &str = "this computer runtime does not support templates or copies";
+const NO_FIREWALL: &str = "this computer runtime cannot change a computer's firewall";
+const INVALID_PIN: &str = "a draft needs an image pinned to its SHA-256 digest";
 
 #[derive(Debug, Error)]
 pub enum BackendError {
@@ -148,8 +155,8 @@ impl Cancel {
 }
 
 impl Canceller {
-    pub fn cancel(&self) {
-        self.0.send_replace(true);
+    pub fn cancel(&self) -> bool {
+        !self.0.send_replace(true)
     }
 }
 
@@ -192,6 +199,7 @@ pub struct ComputerInfo {
 
 /// A computer's CPUs, memory and disk.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Size {
     pub cpus: u32,
     pub memory_mib: u32,
@@ -467,10 +475,174 @@ pub struct ImageInfo {
     pub command: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Capture {
+    pub group: String,
+    pub digest: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FreshSource {
+    Draft { image: String },
+    Capture(Capture),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FreshSpec {
+    pub name: String,
+    pub source: FreshSource,
+    pub size: Size,
+    pub home: Option<String>,
+    pub desktop: Option<PublishedPort>,
+    pub max_duration: Option<Duration>,
+    pub policy: Policy,
+}
+
+pub fn pinned_image(reference: &str, digest: &str) -> Result<String, BackendError> {
+    let parsed = reference
+        .parse::<Reference>()
+        .map_err(|_| BackendError::Invalid(INVALID_PIN.into()))?;
+    if parsed.digest().is_some_and(|pin| pin != digest)
+        || !digest.strip_prefix("sha256:").is_some_and(|hex| {
+            hex.len() == SHA256_HEX
+                && hex
+                    .bytes()
+                    .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+        })
+    {
+        return Err(BackendError::Invalid(INVALID_PIN.into()));
+    }
+    Ok(Reference::with_digest(
+        parsed.registry().into(),
+        parsed.repository().into(),
+        digest.into(),
+    )
+    .whole())
+}
+
+pub(crate) fn disk_id(id: &str) -> Result<(), BackendError> {
+    if id.len() > MAX_DISK_ID
+        || !id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+        || !id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        return Err(BackendError::Invalid(
+            "invalid private disk or capture ID".into(),
+        ));
+    }
+    Ok(())
+}
+
+impl FreshSpec {
+    pub(crate) fn validate(&self) -> Result<u8, BackendError> {
+        if self.size.cpus == 0
+            || self.size.memory_mib == 0
+            || self.size.disk_gib == 0
+            || self.size.disk_gib.checked_mul(MIB_PER_GIB).is_none()
+        {
+            return Err(BackendError::Invalid("invalid computer size".into()));
+        }
+        if self
+            .max_duration
+            .is_some_and(|limit| limit.is_zero() || limit.subsec_nanos() != 0)
+        {
+            return Err(BackendError::Invalid(
+                "set the lifetime to a positive number of whole seconds".into(),
+            ));
+        }
+        if self
+            .desktop
+            .as_ref()
+            .is_some_and(|port| port.host == 0 || port.guest == 0)
+        {
+            return Err(BackendError::Invalid("desktop ports cannot be zero".into()));
+        }
+        if let Some(home) = &self.home {
+            disk_id(home)?;
+        }
+        if let FreshSource::Draft { image } = &self.source {
+            if self.home.is_none() {
+                return Err(BackendError::Invalid(
+                    "a draft needs a private home disk".into(),
+                ));
+            }
+            let (_, digest) = image
+                .rsplit_once('@')
+                .ok_or_else(|| BackendError::Invalid(INVALID_PIN.into()))?;
+            pinned_image(image, digest)?;
+        }
+        guest_cpus(self.size.cpus)
+    }
+}
+
+pub(crate) fn guest_cpus(cpus: u32) -> Result<u8, BackendError> {
+    u8::try_from(cpus)
+        .map_err(|_| BackendError::Invalid(format!("a computer has at most {} CPUs", u8::MAX)))
+}
+
+fn unsupported() -> BackendError {
+    BackendError::Invalid(NO_TEMPLATES.into())
+}
+
 #[async_trait]
 pub trait ComputerBackend: Send + Sync {
     /// The name Caudra records as each computer's backend.
     fn kind(&self) -> &'static str;
+    fn supports_templates(&self) -> bool {
+        false
+    }
+    async fn capture(&self, _name: &str, _group: &str) -> Result<Capture, BackendError> {
+        Err(unsupported())
+    }
+    async fn recover_capture(
+        &self,
+        _name: &str,
+        _group: &str,
+    ) -> Result<Option<Capture>, BackendError> {
+        Err(unsupported())
+    }
+    async fn validate_capture(&self, _capture: &Capture) -> Result<(), BackendError> {
+        Err(unsupported())
+    }
+    async fn remove_capture(&self, _capture: &Capture) -> Result<(), BackendError> {
+        Err(unsupported())
+    }
+    async fn create_home(&self, _id: &str, _disk_gib: u32) -> Result<(), BackendError> {
+        Err(unsupported())
+    }
+    async fn copy_home(&self, _source: &str, _target: &str) -> Result<(), BackendError> {
+        Err(unsupported())
+    }
+    async fn verify_home(&self, _name: &str, _home: &str) -> Result<(), BackendError> {
+        Err(unsupported())
+    }
+    async fn remove_home(&self, _id: &str) -> Result<(), BackendError> {
+        Err(unsupported())
+    }
+    async fn launch(&self, _spec: &FreshSpec) -> Result<ComputerInfo, BackendError> {
+        Err(unsupported())
+    }
+    fn supports_firewall(&self) -> bool {
+        false
+    }
+    async fn replace_policy(
+        &self,
+        _name: &str,
+        _policy: &Policy,
+        _desktop: Option<&PublishedPort>,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::Invalid(NO_FIREWALL.into()))
+    }
+    async fn verify_policy(
+        &self,
+        _name: &str,
+        _policy: &Policy,
+        _desktop: Option<&PublishedPort>,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::Invalid(NO_FIREWALL.into()))
+    }
     /// The file every process running computers on this backend locks from checking
     /// `max_running` until the computer it starts runs. `None` when only this process runs them.
     fn capacity_lock(&self) -> Option<&Path> {
@@ -559,11 +731,22 @@ mod tests {
     use bytes::Bytes;
     use test_case::test_case;
 
-    use super::{LogTail, Size};
+    use super::{LogTail, Size, pinned_image};
 
     const ASCII: &[u8] = b"abc";
     /// Three bytes, as `é` takes two.
     const ACCENTED: &[u8] = "xé".as_bytes();
+    const DIGEST: &str = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    #[test_case("ubuntu:24.04", "docker.io/library/ubuntu"; "normalized")]
+    #[test_case("localhost:5000/base:v1", "localhost:5000/base"; "registry_port")]
+    fn draft_pin_keeps_the_repository_not_the_tag(image: &str, repository: &str) {
+        let pinned = pinned_image(image, DIGEST).unwrap();
+        assert_eq!(pinned, format!("{repository}@{DIGEST}"));
+        assert_eq!(pinned_image(&pinned, DIGEST).unwrap(), pinned);
+        assert!(pinned_image(&pinned, &DIGEST.replace('f', "b")).is_err());
+        assert!(pinned_image(image, "sha256:deadbeef").is_err());
+    }
 
     #[test_case(Size { cpus: 1, memory_mib: 2048, disk_gib: 16 }, "1 CPU, 2 GiB memory, 16 GiB disk"; "whole_gib")]
     #[test_case(Size { cpus: 4, memory_mib: 1536, disk_gib: 64 }, "4 CPUs, 1536 MiB memory, 64 GiB disk"; "memory_in_mib")]

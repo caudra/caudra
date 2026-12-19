@@ -11,6 +11,8 @@ pub mod desktop;
 #[cfg(all(target_os = "linux", debug_assertions))]
 pub mod fake;
 #[cfg(target_os = "linux")]
+pub mod firewall;
+#[cfg(target_os = "linux")]
 pub mod machine;
 #[cfg(target_os = "linux")]
 pub mod microsandbox;

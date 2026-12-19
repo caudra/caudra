@@ -67,6 +67,10 @@ Images with a desktop, such as `desktop-ubuntu`, take desktop calls. On other im
 
 - Tell the user in the chat why you need a change before you call `create`, `start`, `stop` or `remove`.
 - Call `computer.list()` first and use a computer that fits rather than creating another.
+- Check `computer.get(name)` before a restart. `review.network` describes the firewall. `review.version` names the running template version and `review.next_version` tells you which version will boot next. Only `/home` survives a linked restart.
+- For a linked computer, choose a published version from `computer.images({ published: true })`. Use its `id` and `version` on the same machine: `computer.create("work", id, { kind: "linked", version, cpus: 2, memory_mib: 4096, disk_gib: 16, home_gib: 8, network: "offline" })`.
+- For a disposable, use the same options with `kind: "disposable"`, the name `"auto"` and a lifetime such as `minutes: 30`. Use the name the call returns. You can also choose an image from `computer.images()` with a `local_digest` and pass its `id` and `digest: image.local_digest` instead of a template ID and version. Only this session and the user can use the computer. Copy results out before `review.deadline_ms` (Unix milliseconds). Removal or expiry deletes everything, including `/home`.
+- If a launch fails, check the source again. Do not switch to a different version, an independent computer or a networked image without asking the user.
 - Remove only a computer the user asked you to remove, or one you created for this task once they agree.
 
 ## Which calls ask

@@ -49,7 +49,19 @@ const SELF_PREFIX: &str = "/api/n/self";
 const SESSION_HEADER: &str = "caudra-session";
 const BOX: &str = "box";
 /// Clicks into its own screenshot, so the run fails unless the server keyed both on one session.
-const SNIPPET: &str = r#"await computer.create("box", "desktop-ubuntu");
+const SNIPPET: &str = r#"const images = await computer.images();
+const base = images.find(image => image.id === "desktop-ubuntu");
+if (!base || typeof base.local_digest !== "string") throw new Error("missing local image");
+if ((await computer.images({ published: true })).length) throw new Error("unexpected template");
+const guest = await computer.create("auto", "desktop-ubuntu", {
+  kind: "disposable", digest: base.local_digest, minutes: 5, network: "offline",
+  cpus: 2, memory_mib: 4096, disk_gib: 16, home_gib: 4
+});
+const name = String(guest.name);
+const current = await computer.get(name);
+if (current.id !== guest.id || !(await computer.list()).some(row => row.id === guest.id)) throw new Error("missing disposable");
+await computer.remove(name, {stop: true});
+await computer.create("box", "desktop-ubuntu");
 const shot = await computer.screenshot("box");
 await computer.click("box", shot.screenshot_id, 1, 1);
 return "proven:" + shot.screenshot_id;"#;
@@ -128,6 +140,8 @@ fn claimed(browser: &Browser, secret: &str, session: &str, request: AgentRequest
         session: None,
         user: false,
         computer: None,
+        boot: None,
+        review: None,
         control: None,
         lease: None,
         node: None,

@@ -3199,11 +3199,19 @@ Example: `await computer.create(\"box\", \"ubuntu\")`, then `const run = await c
     members: &[
         MemberDoc {
             name: "images",
-            params: &[COMPUTER_NODE],
+            params: &[
+                COMPUTER_NODE,
+                Param::optional(
+                    "published",
+                    Type::Bool,
+                    Fallback::Null,
+                    "List published template versions instead of catalog images.",
+                ),
+            ],
             returns: Type::List(&Type::Dict),
             replay_safe: true,
             read_first: false,
-            page: "Returns the images a computer may boot from, each `{ id, ref, title, description, desktop }`.",
+            page: "Returns catalog images. Only images with a `local_digest` can boot a disposable. `images({ published: true })` returns published template versions as `{ id, name, version, system, current }`. Pass `id` and `version` to `create` on the same machine.",
         },
         MemberDoc {
             name: "list",
@@ -3211,7 +3219,7 @@ Example: `await computer.create(\"box\", \"ubuntu\")`, then `const run = await c
             returns: Type::List(&Type::Dict),
             replay_safe: true,
             read_first: false,
-            page: "Returns every computer, each `{ name, image, state, cpus, memory_mib, disk_gib, network, created_by }`. `state` is `starting`, `running`, `paused`, `stopped`, `crashed` or `missing`.",
+            page: "Returns accessible computers, including this session's disposables. Check `lifecycle.kind` and `lifecycle.boot`. The `review` includes the template, version, next_version, digest, home_gib, deadline_ms and effective network. Use `review.network` for firewall status. The top-level `network` describes the device (`none`, `public` or `managed`).",
         },
         MemberDoc {
             name: "create",
@@ -3220,23 +3228,53 @@ Example: `await computer.create(\"box\", \"ubuntu\")`, then `const run = await c
                 Param::required(
                     "image",
                     Type::Str,
-                    "An image id from `images`, or an OCI reference.",
+                    "An image ID, OCI reference or published template ID.",
                 ),
                 Param::optional("cpus", Type::Int, Fallback::Null, "Virtual CPUs."),
                 Param::optional("memory_mib", Type::Int, Fallback::Null, "Memory in MiB."),
                 Param::optional("disk_gib", Type::Int, Fallback::Null, "Disk in GiB."),
                 Param::optional(
                     "network",
-                    Type::OneOf(&["public", "none"]),
+                    Type::OneOf(&["public", "none", "offline"]),
                     Fallback::Null,
-                    "`none` cuts the computer off the network.",
+                    "Use `offline` for linked and disposable computers. Independent computers take `public` or `none`.",
                 ),
                 COMPUTER_NODE,
+                Param::optional(
+                    "kind",
+                    Type::OneOf(&["linked", "disposable"]),
+                    Fallback::Null,
+                    "Omit for an independent computer.",
+                ),
+                Param::optional(
+                    "version",
+                    Type::Int,
+                    Fallback::Null,
+                    "Published template version to pin.",
+                ),
+                Param::optional(
+                    "digest",
+                    Type::Str,
+                    Fallback::Null,
+                    "For an image disposable, its local_digest instead of a version.",
+                ),
+                Param::optional(
+                    "home_gib",
+                    Type::Int,
+                    Fallback::Null,
+                    "Private /home in GiB.",
+                ),
+                Param::optional(
+                    "minutes",
+                    Type::Int,
+                    Fallback::Null,
+                    "Disposable lifetime in minutes.",
+                ),
             ],
             returns: Type::Dict,
             replay_safe: false,
             read_first: false,
-            page: "Creates and boots a computer, after the user agrees. Returns it as `list` does. A name is lowercase letters, digits and dashes.",
+            page: "Creates and boots a computer after approval. For a linked or disposable computer, supply cpus, memory_mib, disk_gib, home_gib and network: 'offline'. Use a published template ID and version. Only /home survives a linked restart. For a disposable, use the name 'auto', set minutes and read the returned name. All files expire. A disposable can also use an image ID and digest. Never retry a failed private launch as an independent computer.",
         },
         MemberDoc {
             name: "get",

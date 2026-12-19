@@ -19,10 +19,13 @@ use caudra_agent::peers::{parse_group, parse_handle, parse_handle_address};
 use caudra_config::browser::FilterList;
 use caudra_config::connect::{LOCATION_CHOICES, LocationChoice};
 use caudra_config::files::{self, ConfigFile};
-use caudra_config::{Feature, LinkService, is_disableable_tool, valid_tool_names};
+use caudra_config::{ComputersConfig, Feature, LinkService, is_disableable_tool, valid_tool_names};
 use caudra_providers::provider_accounts::parse_provider_account_override;
 use caudra_serve::{BUILD_PORT, LOCALHOST, NodeLabel};
-use caudra_storage::id::{AgentId, CommissionId, MailTokenId, SessionId, SubscriptionId};
+use caudra_storage::computers::FirewallProfileId;
+use caudra_storage::id::{
+    AgentId, CommissionId, ComputerId, MailTokenId, SessionId, SubscriptionId,
+};
 use caudra_storage::mail_events::EventKind;
 use caudra_storage::mail_ingress::TokenPolicy;
 use caudra_storage::messages::{
@@ -64,8 +67,12 @@ const DEFAULT_COMMISSION_LIMIT: u32 = 20;
 /// The subcommand group whose help leaves out the session flags, which it accepts and ignores.
 const COMPUTER_COMMAND: &str = "computer";
 const COMPUTER_PATH_SEPARATOR: char = ':';
+const INVALID_FIREWALL_TARGET: &str = "Use ID:BOOT:REVISION from `computer firewall list`.";
+const INVALID_FIREWALL_PROFILE: &str = "Use a profile ID from `computer firewall list`.";
 /// The one character besides lowercase letters and digits that a computer name holds.
 const COMPUTER_NAME_SEPARATOR: char = '-';
+const DEFAULT_HOME_GIB: u32 = 8;
+const DEFAULT_DISPOSABLE_MINUTES: u32 = 60;
 const MAX_COMMISSION_LIMIT: i64 = MAX_COMMISSION_PAGE as i64;
 
 #[derive(Clone, ValueEnum, Default)]
@@ -819,9 +826,26 @@ pub enum ComputerAction {
         #[arg(long, value_enum)]
         network: Option<ComputerNetworkArg>,
     },
-    /// Start a stopped computer, and say whether its desktop is up
+    /// Edit and publish systems, then link computers that keep only /home between starts
+    Template {
+        /// Print the result as JSON
+        #[arg(long, global = true)]
+        json: bool,
+        #[command(subcommand)]
+        action: TemplateCommand,
+    },
+    #[command(about = "Check and change internet access for computers and shared profiles")]
+    Firewall {
+        #[arg(long, global = true, help = "Print the result as JSON")]
+        json: bool,
+        #[command(subcommand)]
+        action: FirewallCommand,
+    },
+    #[command(flatten)]
+    Launch(LaunchCommand),
+    /// Start a stopped computer. Linked computers boot a fresh system with their own /home
     Start { name: String },
-    /// Stop a computer, keeping its disk
+    /// Stop a computer. Linked computers lose all changes outside /home
     Stop { name: String },
     /// Change a computer's CPUs, memory or disk, and say when each change takes effect. A
     /// running computer takes what it can now; asks before restarting for the rest. Not with
@@ -837,7 +861,7 @@ pub enum ComputerAction {
         /// Disk size in GiB. A disk only grows
         #[arg(long)]
         disk_gib: Option<u32>,
-        /// Restart a running computer now for what it cannot take while it runs
+        /// Restart now. A linked computer loses all changes outside /home
         #[arg(long, conflicts_with = "next_start")]
         restart: bool,
         /// Save what a running computer cannot take while it runs for its next start
@@ -847,7 +871,7 @@ pub enum ComputerAction {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Remove a computer and its disk
+    /// Remove a computer and its disks, including its private /home
     Rm {
         name: String,
         /// Stop the computer first if it runs
@@ -882,6 +906,367 @@ pub enum ComputerAction {
         #[command(subcommand)]
         action: ComputerImageAction,
     },
+}
+
+#[derive(Subcommand, Debug, PartialEq, Eq)]
+pub enum FirewallCommand {
+    #[command(about = "Show profiles and each computer's status, ID, boot and firewall revision")]
+    List,
+    #[command(about = "Show the effective policy and flag duplicate or redundant rules")]
+    Review(FirewallPolicy),
+    #[command(
+        about = "Check a hostname or IP address against a policy without opening a connection"
+    )]
+    Check {
+        destination: String,
+        #[arg(long, value_enum, default_value = "tcp")]
+        protocol: FirewallProtocol,
+        #[arg(long, value_parser = value_parser!(u16).range(1..))]
+        port: u16,
+        #[command(flatten)]
+        input: FirewallPolicy,
+    },
+    #[command(about = "Replace one computer's policy and detach it from any shared profile")]
+    Apply {
+        #[command(flatten)]
+        target: FirewallComputer,
+        #[command(flatten)]
+        input: FirewallPolicy,
+        #[arg(
+            long,
+            required = true,
+            help = "Allow the connections in the reviewed policy"
+        )]
+        confirm: bool,
+    },
+    #[command(about = "Block internet access now and detach this computer from any shared profile")]
+    Block(FirewallComputer),
+    #[command(about = "Save a shared profile without changing any computers")]
+    CreateProfile {
+        name: String,
+        #[command(flatten)]
+        input: FirewallPolicy,
+    },
+    #[command(about = "Apply a shared profile and follow future changes to it")]
+    Attach {
+        #[command(flatten)]
+        target: FirewallComputer,
+        #[command(flatten)]
+        profile: FirewallProfileArgs,
+        #[arg(
+            long,
+            required = true,
+            help = "Allow the profile to change this computer's internet access"
+        )]
+        confirm: bool,
+    },
+    #[command(about = "Replace a profile's policy for every computer that uses it")]
+    UpdateProfile {
+        #[command(flatten)]
+        profile: FirewallProfileArgs,
+        #[arg(
+            long = "target",
+            value_name = "ID:BOOT:REVISION",
+            value_parser = parse_firewall_target,
+            help = "Repeat for every computer using the profile in `computer firewall list`. Omit only for an unused profile"
+        )]
+        targets: Vec<FirewallComputer>,
+        #[command(flatten)]
+        input: FirewallPolicy,
+        #[arg(
+            long,
+            required = true,
+            help = "Apply the policy to all reviewed computers"
+        )]
+        confirm: bool,
+    },
+    #[command(about = "Delete an unused firewall profile")]
+    DeleteProfile {
+        #[command(flatten)]
+        profile: FirewallProfileArgs,
+        #[arg(long, required = true, help = "Delete the reviewed profile")]
+        confirm: bool,
+    },
+}
+
+#[derive(Debug, PartialEq, Eq, Clone, ValueEnum)]
+pub enum FirewallProtocol {
+    Tcp,
+    Udp,
+}
+
+#[derive(Args, Debug, PartialEq, Eq)]
+pub struct FirewallPolicy {
+    #[arg(
+        long,
+        help = r#"Use offline, internet or JSON such as '{"version":1,"mode":"restricted","rules":[{"destination":"example.org","protocol":"tcp","port":443}]}'"#
+    )]
+    pub policy: String,
+}
+
+#[derive(Args, Clone, Debug, PartialEq, Eq)]
+pub struct FirewallComputer {
+    #[arg(help = "Computer ID from `computer firewall list`")]
+    pub id: ComputerId,
+    #[arg(long, help = "Boot number from the same listing")]
+    pub boot: u64,
+    #[arg(long, help = "Firewall revision from the same listing")]
+    pub revision: u64,
+}
+
+#[derive(Args, Debug, PartialEq, Eq)]
+pub struct FirewallProfileArgs {
+    #[arg(long, value_parser = parse_firewall_profile, help = "Profile ID from `computer firewall list`")]
+    pub profile: FirewallProfileId,
+    #[arg(long, value_parser = value_parser!(u64).range(1..), help = "Profile revision from the same listing")]
+    pub profile_revision: u64,
+}
+
+fn parse_firewall_profile(value: &str) -> Result<FirewallProfileId, &'static str> {
+    serde_json::from_str::<FirewallProfileId>(value)
+        .ok()
+        .filter(|id| id.get() > 0)
+        .ok_or(INVALID_FIREWALL_PROFILE)
+}
+
+fn parse_firewall_target(value: &str) -> Result<FirewallComputer, &'static str> {
+    let (id, rest) = value.split_once(':').ok_or(INVALID_FIREWALL_TARGET)?;
+    let (boot, revision) = rest.split_once(':').ok_or(INVALID_FIREWALL_TARGET)?;
+    Ok(FirewallComputer {
+        id: id.parse().map_err(|_| INVALID_FIREWALL_TARGET)?,
+        boot: boot.parse().map_err(|_| INVALID_FIREWALL_TARGET)?,
+        revision: revision.parse().map_err(|_| INVALID_FIREWALL_TARGET)?,
+    })
+}
+
+#[derive(Subcommand, Debug, PartialEq, Eq)]
+pub enum LaunchCommand {
+    #[command(
+        about = "Copy a computer's disks, including credentials and installed software, to an independent offline computer"
+    )]
+    Clone {
+        source: String,
+        name: String,
+        #[arg(
+            long,
+            help = "Stop a running source first. A linked source then loses changes outside /home"
+        )]
+        stop: bool,
+        #[arg(long, required = true, help = "Confirm the copy of private data")]
+        confirm: bool,
+    },
+    #[command(
+        about = "Finish a pending copy, including private data. Use the source ID and revision from `computer list`"
+    )]
+    RetryClone(CloneRecovery),
+    #[command(
+        about = "Abandon a pending copy. This resets a linked system or discards the source disposable"
+    )]
+    DiscardClone(CloneRecovery),
+    #[command(about = "Start a fresh disposable. Discard or expiry deletes all its files")]
+    Disposable(DisposableArgs),
+    #[command(about = "Run a foreground program. Discard its computer on exit or expiry")]
+    Run {
+        #[command(flatten)]
+        launch: DisposableArgs,
+        #[arg(
+            last = true,
+            required = true,
+            help = "Program and arguments, after `--`"
+        )]
+        command: Vec<String>,
+    },
+    #[command(
+        about = "Stop a disposable and keep an independent offline copy of its disks, including credentials"
+    )]
+    Keep {
+        source: String,
+        name: String,
+        #[arg(
+            long,
+            required = true,
+            help = "Confirm the copy of private data and discard the original after success"
+        )]
+        confirm: bool,
+    },
+    #[command(about = "Stop a disposable and delete all its files")]
+    Discard {
+        name: String,
+        #[arg(long, required = true, help = "Confirm deletion of the disposable")]
+        confirm: bool,
+    },
+    #[command(about = "Save one regular file of up to 16 MiB on this machine")]
+    Export {
+        name: String,
+        #[arg(help = "Absolute file path in the computer")]
+        path: String,
+        #[arg(help = "Local file path, not a directory")]
+        destination: PathBuf,
+        #[arg(long, help = "Replace an existing destination file")]
+        overwrite: bool,
+    },
+}
+
+#[derive(Args, Debug, PartialEq, Eq)]
+pub struct CloneRecovery {
+    #[arg(help = "Source computer ID from `computer list`")]
+    pub source: ComputerId,
+    #[arg(long, help = "Source lifecycle revision from that list")]
+    pub revision: u64,
+    #[arg(
+        long,
+        required = true,
+        help = "Confirm the operation on the pending copy"
+    )]
+    pub confirm: bool,
+}
+
+#[derive(Args, Debug, PartialEq, Eq)]
+#[command(group(ArgGroup::new("base").required(true).args(["image", "template"])))]
+pub struct DisposableArgs {
+    #[arg(
+        long,
+        requires = "digest",
+        help = "Local image ID from `computer template bases`"
+    )]
+    pub image: Option<String>,
+    #[arg(
+        long,
+        requires = "image",
+        help = "The trusted image's full sha256 digest"
+    )]
+    pub digest: Option<String>,
+    #[arg(
+        long,
+        requires = "version",
+        help = "Template ID from `computer template list`"
+    )]
+    pub template: Option<ComputerId>,
+    #[arg(long, requires = "template", value_parser = value_parser!(u32).range(1..), help = "Published version number")]
+    pub version: Option<u32>,
+    #[arg(long, default_value_t = DEFAULT_DISPOSABLE_MINUTES, value_parser = value_parser!(u32).range(1..), help = "Maximum lifetime in minutes, up to 1440")]
+    pub minutes: u32,
+    #[arg(
+        long,
+        default_value = "offline",
+        help = "Start with offline, internet or a firewall policy in JSON"
+    )]
+    pub policy: String,
+    #[command(flatten)]
+    pub size: TemplateSize,
+}
+
+#[derive(Subcommand, Debug, PartialEq, Eq)]
+pub enum TemplateCommand {
+    /// List local base images and the digests to check before creating a draft
+    Bases,
+    /// Show template IDs, revisions, sealed systems, published versions and their users
+    List,
+    /// Start a private, offline draft. Edit it with `caudra computer shell NAME` or
+    /// `caudra computer exec NAME -- sudo -n COMMAND`. Stop it before sealing
+    Draft {
+        name: String,
+        /// Base image ID from `caudra computer template bases`
+        #[arg(long)]
+        image: String,
+        /// The trusted base's full sha256 digest
+        #[arg(long)]
+        digest: String,
+        #[command(flatten)]
+        size: TemplateSize,
+    },
+    /// Start an offline computer. Each start resets everything outside its private /home
+    Link {
+        name: String,
+        /// Template ID from `caudra computer template list`
+        #[arg(long)]
+        template: ComputerId,
+        /// Current published version, or any published version with --pin
+        #[arg(long, value_parser = value_parser!(u32).range(1..))]
+        version: u32,
+        /// Keep using this version instead of following the template on each start
+        #[arg(long)]
+        pin: bool,
+        #[command(flatten)]
+        size: TemplateSize,
+    },
+    /// Capture a stopped draft without /home. Starting the draft again invalidates the candidate
+    Seal(TemplateRevision),
+    /// Boot a sealed system with a temporary home. Discard it with `caudra computer rm --stop NAME`
+    Preview(TemplateSystem),
+    /// Publish the exact system you previewed. Running and pinned computers keep their version
+    Publish {
+        #[command(flatten)]
+        candidate: TemplateSystem,
+        /// What changed in this version
+        #[arg(long)]
+        notes: String,
+        /// Confirm the system can be shared, including any secrets outside /home.
+        /// Followers switch on their next start
+        #[arg(long, required = true)]
+        confirm: bool,
+    },
+    /// Switch followers to an earlier version on their next start. This does not revert /home
+    Revert {
+        #[command(flatten)]
+        target: TemplateRevision,
+        #[arg(long, value_parser = value_parser!(u32).range(1..))]
+        version: u32,
+    },
+    /// Delete an unreferenced system and its stored disk
+    Retire(TemplateSystem),
+    /// Use one published version on each new start. Only /home persists
+    Pin {
+        #[command(flatten)]
+        target: LinkedRevision,
+        #[arg(long, value_parser = value_parser!(u32).range(1..))]
+        version: u32,
+    },
+    /// Follow the template's current version on each new start. Only /home persists
+    Follow(LinkedRevision),
+}
+
+#[derive(Args, Debug, PartialEq, Eq)]
+pub struct TemplateSize {
+    /// Virtual CPUs
+    #[arg(long, default_value_t = ComputersConfig::default().cpus)]
+    pub cpus: u32,
+    /// Memory in MiB
+    #[arg(long, default_value_t = ComputersConfig::default().memory_mib)]
+    pub memory_mib: u32,
+    /// System disk in GiB, excluding /home
+    #[arg(long, default_value_t = ComputersConfig::default().disk_gib)]
+    pub disk_gib: u32,
+    /// Private /home disk in GiB
+    #[arg(long, default_value_t = DEFAULT_HOME_GIB)]
+    pub home_gib: u32,
+}
+
+#[derive(Args, Debug, PartialEq, Eq)]
+pub struct TemplateRevision {
+    /// Template ID from `caudra computer template list`
+    pub template: ComputerId,
+    /// Template revision from that list
+    #[arg(long)]
+    pub revision: u64,
+}
+
+#[derive(Args, Debug, PartialEq, Eq)]
+pub struct TemplateSystem {
+    #[command(flatten)]
+    pub target: TemplateRevision,
+    /// Sealed system ID, not a version number
+    #[arg(long, value_parser = value_parser!(i64).range(1..))]
+    pub system: i64,
+}
+
+#[derive(Args, Debug, PartialEq, Eq)]
+pub struct LinkedRevision {
+    /// Linked computer ID from `caudra computer list`
+    pub id: ComputerId,
+    /// Computer lifecycle revision from that list, not the template revision
+    #[arg(long)]
+    pub revision: u64,
 }
 
 #[derive(Subcommand, Debug, PartialEq, Eq)]
@@ -2633,6 +3018,7 @@ mod tests {
     const ATTACHED_SESSION: &str = "ses_01m232df0he19brhpvqh0g0vnj";
     const PROFILE: &str = "work";
     const COMPUTER: &str = "web-test";
+    const TEMPLATE_ID: &str = "pc_01m232df0he19brhpvqh0g0vnj";
     const COMPUTER_IMAGE: &str = "dev-ubuntu";
     const LINKED_NODE: &str = "4b1d-9c2e";
     const START_SUBCOMMAND: &str = "start";
@@ -2923,6 +3309,12 @@ mod tests {
     #[test_case(&["caudra", "computer", "exec", COMPUTER, "ls"] ; "exec_without_the_separator")]
     #[test_case(&["caudra", "computer", "create", COMPUTER] ; "create_without_an_image")]
     #[test_case(&["caudra", "computer", "create", COMPUTER, "--image", COMPUTER_IMAGE, "--network", "private"] ; "unknown_network")]
+    #[test_case(&["caudra", "computer", "template", "draft", COMPUTER, "--image", COMPUTER_IMAGE] ; "draft_without_digest")]
+    #[test_case(&["caudra", "computer", "template", "link", COMPUTER, "--template", TEMPLATE_ID] ; "link_without_reviewed_version")]
+    #[test_case(&["caudra", "computer", "template", "seal", TEMPLATE_ID] ; "seal_without_revision")]
+    #[test_case(&["caudra", "computer", "template", "preview", TEMPLATE_ID, "--revision", "4", "--system", "0"] ; "invalid_system")]
+    #[test_case(&["caudra", "computer", "template", "publish", TEMPLATE_ID, "--revision", "4", "--system", "1", "--notes", "test"] ; "publish_without_confirmation")]
+    #[test_case(&["caudra", "computer", "template", "pin", COMPUTER, "--revision", "2", "--version", "1"] ; "pin_by_reusable_name")]
     fn bad_computer_commands_are_refused(args: &[&str]) {
         assert!(Cli::try_parse_from(args).is_err());
     }

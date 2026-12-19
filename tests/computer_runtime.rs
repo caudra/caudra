@@ -7,6 +7,9 @@
 
 #![cfg(all(target_os = "linux", debug_assertions))]
 
+#[path = "computer_runtime/templates.rs"]
+mod templates;
+
 use std::env;
 use std::fs::{DirBuilder, File};
 use std::future::Future;
@@ -1011,6 +1014,8 @@ async fn session_call(
         session: Some(session.to_owned()),
         user: false,
         computer: None,
+        boot: None,
+        review: None,
         control: None,
         lease: None,
         node: None,

@@ -49,6 +49,7 @@ import {
   yoursText,
   type SizeDraft,
 } from "@/computers/size"
+import { kindOf } from "@/computers/templates"
 import { isUp, quoted } from "@/computers/text"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import { isComputerRefusal, machineLabel, nodeComputers, nodeOffline, useApp } from "@/store"
@@ -222,14 +223,14 @@ function SizeDialog({ node, computer, close }: { node: NodeId; computer: Compute
   }, [plan, node, computer.name, computer.id, change, key, empty, valid, offline, blocked, running, computer.revision])
 
   const shown = planned?.key === key && planned.plan.running === running && planned.plan.revision === base.revision && planRefusal === null ? planned.plan : null
-  const actions = sizeActions(running, shown)
+  const actions = sizeActions(running, shown, kindOf(computer))
   const lines = diffLines(base.size, change, shown)
   const warnings = shown ? machineWarnings(machine, shown, { ...base.size, ...change }) : []
   const conflicts = shown?.conflicts ?? []
   const theirs = outcome?.kind === "changed" ? outcome.theirs : busy === null && computer.revision > base.revision ? baseOf(computer) : null
   const reviewing = theirs !== null
   const editable = busy === null && !offline && !outdated
-  const ready = editable && !empty && valid && blocked === null && shown !== null && conflicts.length === 0 && !reviewing
+  const ready = editable && !empty && valid && blocked === null && shown !== null && conflicts.length === 0 && !reviewing && actions.unavailable === undefined
   const dirty = !empty || !valid
 
   const leave = () => {
@@ -354,6 +355,7 @@ function SizeDialog({ node, computer, close }: { node: NodeId; computer: Compute
                 </ul>
               )}
               {conflicts.map((conflict) => <Notice key={conflict} tone="danger" data-testid="computer-size-conflict"><ServerText message={sentence(conflict)} /></Notice>)}
+              {actions.unavailable && <Notice tone="warning" data-testid="computer-size-live-only">{actions.unavailable}</Notice>}
               {warnings.map((warning) => <Notice key={warning} tone="warning" data-testid="computer-size-machine">{warning}</Notice>)}
               {planRefusal && !outdated && <Notice tone="danger" role="alert"><ServerText message={sentence(planRefusal.error)} /></Notice>}
             </DialogBody>

@@ -15,6 +15,12 @@ export function useWatchComputers(node: NodeId, watching = true) {
   useEffect(() => (watching ? watch(node) : undefined), [watch, node, watching])
 }
 
+/** Keeps `node`'s templates read with its computers while `watching`. */
+export function useWatchTemplates(node: NodeId, watching = true) {
+  const watch = useApp((state) => state.watchTemplates)
+  useEffect(() => (watching ? watch(node) : undefined), [watch, node, watching])
+}
+
 /** What the page read of `node`'s computers, kept read while the hook is mounted and `watching`, and its image catalog,
  * read as it starts watching. */
 export function useNodeComputers(node: NodeId, watching = true): NodeComputers {

@@ -9,7 +9,13 @@ use color_eyre::eyre::bail;
 use crate::cli::{Cli, ComputerAction};
 
 #[cfg(target_os = "linux")]
+mod firewall;
+#[cfg(target_os = "linux")]
+mod launches;
+#[cfg(target_os = "linux")]
 mod linked;
+#[cfg(target_os = "linux")]
+mod templates;
 
 #[cfg(not(target_os = "linux"))]
 const LINUX_ONLY: &str = "computers need Linux for now";
@@ -58,15 +64,17 @@ mod linux {
     use caudra_computer::name;
     use caudra_computer::progress::{Phase, Progress};
     use caudra_computer::registry::{
-        Computer, Computers, CreateRequest, DesktopState, Opened, RegistryError, ResizePolicy,
-        SizePlan, USER_CREATOR,
+        Computer, Computers, CreateRequest, DesktopState, LifecycleView, NetworkDevice, Opened,
+        RegistryError, ResizePolicy, SizePlan, USER_CREATOR,
     };
     use caudra_computer::runtime::home;
     use caudra_computer::runtime::kernel::{self, KernelOffer, KernelStatus};
     use caudra_config::ComputersConfig;
     use caudra_config::computers::ComputerNetwork;
     use caudra_storage::StateDir;
-    use caudra_storage::computers::ComputerStore;
+    use caudra_storage::auth::now_millis;
+    use caudra_storage::computers::{ComputerKind, ComputerStore};
+    use caudra_storage::id::ComputerId;
     use caudra_storage::projects::local_project_id;
     use color_eyre::Result;
     use color_eyre::eyre::{Context, bail};
@@ -79,6 +87,7 @@ mod linux {
     use tokio::sync::mpsc;
     use tokio::time;
 
+    use super::{firewall, launches, templates};
     use crate::cli::{Cli, ComputerAction, ComputerImageAction, ComputerNetworkArg, CopyEnd};
     use crate::progress::{BAR_REFRESH, style};
 
@@ -110,9 +119,9 @@ mod linux {
     /// A guest exit code that fits no process exit status.
     const UNREPRESENTABLE_EXIT: u8 = 1;
     /// How a shell reports a command that SIGINT ended: 128 plus the signal's number.
-    const INTERRUPTED_EXIT: u8 = 130;
+    pub(super) const INTERRUPTED_EXIT: u8 = 130;
     const MISSING_STATE: &str = "missing";
-    const LIST_HEADINGS: [&str; 5] = ["NAME", "STATE", "IMAGE", "CPUS", "MEMORY"];
+    const LIST_HEADINGS: [&str; 6] = ["NAME", "STATE", "IMAGE", "CPUS", "MEMORY", "SYSTEM"];
     const NO_COMPUTERS: &str = "No computers yet. Create one with `caudra computer create`.";
     pub(super) const NO_DESKTOP: &str = "no desktop";
     pub(super) const DESKTOP_UNKNOWN: &str = "unknown";
@@ -134,15 +143,19 @@ mod linux {
     const UNMEASURED_PROGRESS: &str = "  {spinner} {msg:<11} {prefix}";
 
     #[derive(Serialize)]
-    struct ListRow<'a> {
+    pub(super) struct ListRow<'a> {
+        id: ComputerId,
         name: &'a str,
         state: &'a str,
         image: &'a str,
         image_id: Option<&'a str>,
+        image_digest: Option<&'a str>,
         cpus: u32,
         memory_mib: u32,
         disk_gib: u32,
-        network: ComputerNetwork,
+        home_gib: Option<u32>,
+        lifecycle: LifecycleView,
+        network: NetworkDevice,
         desktop: bool,
         project: Option<&'a str>,
         created_by: &'a str,
@@ -153,14 +166,18 @@ mod linux {
     impl<'a> From<&'a Computer> for ListRow<'a> {
         fn from(computer: &'a Computer) -> Self {
             Self {
+                id: computer.record.id,
                 name: &computer.record.name,
                 state: computer.state.map_or(MISSING_STATE, |state| state.as_str()),
                 image: &computer.record.image_ref,
                 image_id: computer.settings.image_id.as_deref(),
+                image_digest: computer.record.image_digest.as_deref(),
                 cpus: computer.size().cpus,
                 memory_mib: computer.size().memory_mib,
                 disk_gib: computer.size().disk_gib,
-                network: computer.settings.network,
+                home_gib: computer.settings.home_gib,
+                lifecycle: LifecycleView::from(&computer.lifecycle),
+                network: computer.network_device(),
                 desktop: computer.settings.capabilities.has_desktop(),
                 project: computer.record.project.as_deref(),
                 created_by: &computer.record.created_by,
@@ -197,6 +214,17 @@ mod linux {
         action: ComputerAction,
     ) -> Result<ExitCode> {
         match action {
+            ComputerAction::Launch(action) => {
+                return runtime.block_on(launches::Host::Local(computers).run(action));
+            }
+            ComputerAction::Firewall { action, json } => {
+                let request = firewall::request(&action)?;
+                let answer = runtime.block_on(computers.firewall_action(request))?;
+                return firewall::print(&action, &answer, json);
+            }
+            ComputerAction::Template { action, json } => {
+                runtime.block_on(templates::local(computers, &action, json))?;
+            }
             ComputerAction::List { json } => {
                 let list = runtime.block_on(computers.list())?;
                 print_list(&list, json)?;
@@ -248,10 +276,18 @@ mod linux {
                     created => println!("Created {}.", created?.record.name),
                 }
             }
-            ComputerAction::Start { name } => {
+            ComputerAction::Start { ref name } => {
                 let started = runtime.block_on(async {
-                    computers.start(&name, None).await?;
-                    computers.get(&name).await
+                    let computer = computers.get(name).await?;
+                    templates::warn(&action, computer.lifecycle.kind);
+                    computers
+                        .start_at(
+                            name,
+                            Some(&computer.record.id),
+                            Some(computer.lifecycle.boot),
+                        )
+                        .await?;
+                    computers.get(name).await
                 })?;
                 let vm = started.state.map_or(MISSING_STATE, |state| state.as_str());
                 let desktop = match &started.desktop {
@@ -263,10 +299,16 @@ mod linux {
                         desktop_text(DESKTOP_FAILED, Some(reason))
                     }
                 };
-                println!("{}", started_text(&name, vm, &desktop));
+                println!("{}", started_text(name, vm, &desktop));
             }
-            ComputerAction::Stop { name } => {
-                runtime.block_on(computers.stop(&name, None))?;
+            ComputerAction::Stop { ref name } => {
+                let computer = runtime.block_on(computers.get(name))?;
+                templates::warn(&action, computer.lifecycle.kind);
+                runtime.block_on(computers.stop_at(
+                    name,
+                    Some(&computer.record.id),
+                    Some(computer.lifecycle.boot),
+                ))?;
                 println!("Stopped {name}.");
             }
             ComputerAction::Set {
@@ -300,6 +342,16 @@ mod linux {
                     println!("{name} already has {}.", plan.size);
                     return Ok(ExitCode::SUCCESS);
                 }
+                if plan.running
+                    && (restart
+                        || plan
+                            .effects
+                            .iter()
+                            .any(|(_, effect)| *effect != ResizeEffect::Now))
+                    && runtime.block_on(computers.lifecycle(plan.id))?.kind == ComputerKind::Linked
+                {
+                    eprintln!("{}", templates::RESET);
+                }
                 if dry_run {
                     return Ok(ExitCode::SUCCESS);
                 }
@@ -320,9 +372,16 @@ mod linux {
                 ))?;
                 println!("{}", resized_text(&name, policy, plan.running, &resized));
             }
-            ComputerAction::Rm { name, stop } => {
-                match runtime.block_on(computers.remove(&name, stop, None)) {
-                    Err(RegistryError::Running(_)) => bail!(running_hint(&name)),
+            ComputerAction::Rm { ref name, stop } => {
+                let computer = runtime.block_on(computers.get(name))?;
+                templates::warn(&action, computer.lifecycle.kind);
+                match runtime.block_on(computers.remove_at(
+                    name,
+                    stop,
+                    Some(&computer.record.id),
+                    Some(computer.lifecycle.boot),
+                )) {
+                    Err(RegistryError::Running(_)) => bail!(running_hint(name, None)),
                     removed => removed?,
                 };
                 println!("Removed {name}.");
@@ -361,10 +420,19 @@ mod linux {
     }
 
     /// What `caudra computer rm` says of a running computer it left alone.
-    pub(super) fn running_hint(name: &str) -> String {
+    pub(super) fn running_hint(name: &str, node: Option<&str>) -> String {
+        let computer = computer_command(node);
         format!(
-            "computer `{name}` is running. Stop and remove it with `caudra computer rm --stop {name}`"
+            "computer `{name}` is running. Stop and remove it with `{computer} rm --stop {name}`"
         )
+    }
+
+    pub(super) fn computer_command(node: Option<&str>) -> String {
+        let mut command = vec!["caudra", "computer"];
+        if let Some(node) = node {
+            command.extend(["--node", node]);
+        }
+        shell_words::join(command)
     }
 
     /// How a desktop in `state` reads after a start, with why it failed.
@@ -595,6 +663,16 @@ mod linux {
         let store = ComputerStore::open(state).context("open the computer records")?;
         let Opened { computers, missing } =
             Computers::open(store, Arc::new(backend), config).await?;
+        for computer in computers.list().await? {
+            if computer.lifecycle.kind == ComputerKind::Disposable
+                && let Err(error) = computers.reconcile_private(&computer, now_millis()).await
+            {
+                eprintln!(
+                    "warning: could not clean up {}: {error}",
+                    computer.record.name
+                );
+            }
+        }
         for name in missing {
             eprintln!(
                 "warning: computer {name} has no VM anymore; remove it with `caudra computer rm {name}`"
@@ -782,7 +860,7 @@ mod linux {
             }
             return Ok(());
         }
-        let rows: Vec<[String; 5]> = computers
+        let rows: Vec<_> = computers
             .iter()
             .map(|computer| {
                 let row = ListRow::from(computer);
@@ -792,6 +870,7 @@ mod linux {
                     row.image_id.unwrap_or(row.image),
                     row.cpus,
                     row.memory_mib,
+                    launches::system(row.id, &row.lifecycle),
                 )
             })
             .collect();
@@ -804,17 +883,19 @@ mod linux {
         image: &str,
         cpus: u32,
         memory_mib: u32,
-    ) -> [String; 5] {
+        system: String,
+    ) -> [String; 6] {
         [
             name.to_owned(),
             state.to_owned(),
             image.to_owned(),
             cpus.to_string(),
             format!("{memory_mib} MiB"),
+            system,
         ]
     }
 
-    pub(super) fn print_table(rows: &[[String; 5]]) -> Result<()> {
+    pub(super) fn print_table(rows: &[[String; 6]]) -> Result<()> {
         let mut out = io::stdout().lock();
         if rows.is_empty() {
             writeln!(out, "{NO_COMPUTERS}")?;
@@ -980,30 +1061,39 @@ mod linux {
 
     #[cfg(test)]
     mod tests {
+        use std::ffi::OsString;
         use std::fs::{self, File};
         use std::path::{Path, PathBuf};
-        use std::process::Command;
+        use std::process::{Command, ExitCode};
         use std::sync::Arc;
         use std::time::Duration;
 
         use caudra_agent::tools::native::computer::wire::MAX_FILE_BYTES;
-        use caudra_computer::backend::{ComputerBackend, Resize, ResizeEffect, Size, SizeField};
-        use caudra_computer::fake::FakeBackend;
+        use caudra_computer::backend::{
+            Command as GuestCommand, ComputerBackend, ImageInfo, Resize, ResizeEffect, Size,
+            SizeField,
+        };
+        use caudra_computer::catalog::USER_LABEL;
+        use caudra_computer::fake::{CannedExec, FakeBackend};
         use caudra_computer::progress::{Phase, Progress};
         use caudra_computer::registry::{
             Computers, CreateRequest, RegistryError, ResizePolicy, SizePlan, USER_CREATOR,
         };
         use caudra_config::ComputersConfig;
         use caudra_storage::StateDir;
-        use caudra_storage::computers::ComputerStore;
+        use caudra_storage::computers::{ComputerKind, ComputerStore};
         use caudra_storage::id::ComputerId;
+        use color_eyre::Result;
         use tempfile::TempDir;
         use test_case::test_case;
+        use tokio::runtime::{Builder, Runtime};
 
         use super::{
             MIN_IN_USE_EVERY, NOT_A_REGULAR_FILE, TOO_LARGE_TO_COPY, choice,
-            create_unless_interrupted, in_use_every, pace, plan_lines, read_upload, write_download,
+            create_unless_interrupted, dispatch, in_use_every, pace, plan_lines, read_upload,
+            write_download,
         };
+        use crate::cli::{Cli, Command as CliCommand};
 
         const DEV_ZERO: &str = "/dev/zero";
         const MKFIFO: &str = "mkfifo";
@@ -1019,6 +1109,198 @@ mod linux {
             disk_gib: 64,
         };
         const NEEDS_A_FLAG: &str = "Pass --restart to restart it now";
+        const BASE: &str = "dev-ubuntu";
+        const DIGEST: &str =
+            "sha256:0000000000000000000000000000000000000000000000000000000000000000";
+        const CHILD: &str = "linked";
+        const NOT_COMPUTER: &str = "expected a local computer command";
+        const SAVED: &str = "saved";
+        const PROGRAM: &str = "test-job";
+        const JOB_STATUS: u8 = 42;
+
+        fn with_base(
+            state: &TempDir,
+            runtime: &Runtime,
+            fake: &Arc<FakeBackend>,
+        ) -> (Computers, String) {
+            let store = ComputerStore::open(&StateDir::from_path(state.path().into())).unwrap();
+            let computers = runtime
+                .block_on(Computers::open(
+                    store,
+                    fake.clone(),
+                    ComputersConfig::default(),
+                ))
+                .unwrap()
+                .computers;
+            let image = computers
+                .catalog()
+                .images()
+                .iter()
+                .find(|image| image.id == BASE)
+                .unwrap();
+            let digest = image.digest.as_deref().unwrap_or(DIGEST).to_owned();
+            fake.add_image(
+                &image.pull_reference(),
+                ImageInfo {
+                    digest: Some(digest.to_owned()),
+                    labels: [(USER_LABEL.to_owned(), "ubuntu".to_owned())].into(),
+                    ..ImageInfo::default()
+                },
+            );
+            (computers, digest)
+        }
+
+        fn local(runtime: &Runtime, computers: &Computers, args: &[&str]) -> Result<ExitCode> {
+            let args = ["caudra", "computer"]
+                .into_iter()
+                .chain(args.iter().copied())
+                .map(OsString::from);
+            let Some(CliCommand::Computer { node: None, action }) =
+                Cli::parse_validated(args).unwrap().command
+            else {
+                panic!("{NOT_COMPUTER}");
+            };
+            dispatch(runtime, computers, action)
+        }
+
+        #[test]
+        fn a_local_run_returns_the_guest_status_and_discards_the_computer() {
+            let state = TempDir::new().unwrap();
+            let fake = Arc::new(FakeBackend::new());
+            let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+            let (computers, digest) = with_base(&state, &runtime, &fake);
+            fake.on_exec(
+                GuestCommand::Argv(vec![PROGRAM.to_owned()]),
+                CannedExec {
+                    code: i32::from(JOB_STATUS),
+                    ..CannedExec::default()
+                },
+            );
+            let exit = local(
+                &runtime,
+                &computers,
+                &["run", "--image", BASE, "--digest", &digest, "--", PROGRAM],
+            )
+            .unwrap();
+            assert_eq!(exit, ExitCode::from(JOB_STATUS));
+            assert!(runtime.block_on(computers.list()).unwrap().is_empty());
+        }
+
+        #[test_case(true; "keep")]
+        #[test_case(false; "discard")]
+        fn a_local_disposable_can_export_before_it_ends(keep: bool) {
+            let state = TempDir::new().unwrap();
+            let fake = Arc::new(FakeBackend::new());
+            let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+            let (computers, digest) = with_base(&state, &runtime, &fake);
+            let run = |args: &[&str]| local(&runtime, &computers, args).map(|_| ());
+            run(&["disposable", "--image", BASE, "--digest", &digest]).unwrap();
+            let name = runtime
+                .block_on(computers.list())
+                .unwrap()
+                .pop()
+                .unwrap()
+                .record
+                .name;
+            runtime
+                .block_on(computers.write_file(&name, GUEST_PATH, FILE.as_bytes(), None))
+                .unwrap();
+            let destination = state.path().join(FILE);
+            let path = destination.to_str().unwrap();
+            run(&["export", &name, GUEST_PATH, path]).unwrap();
+            assert_eq!(fs::read_to_string(path).unwrap(), FILE);
+            if keep {
+                run(&["keep", &name, SAVED, "--confirm"]).unwrap();
+                assert!(run(&["discard", SAVED, "--confirm"]).is_err());
+                assert_eq!(
+                    runtime
+                        .block_on(computers.get(SAVED))
+                        .unwrap()
+                        .lifecycle
+                        .kind,
+                    ComputerKind::Independent
+                );
+            } else {
+                run(&["discard", &name, "--confirm"]).unwrap();
+            }
+            assert!(runtime.block_on(computers.get(&name)).is_err());
+        }
+
+        #[test]
+        fn a_local_template_needs_a_preview_before_a_child_can_pin_it() {
+            let state = TempDir::new().unwrap();
+            let fake = Arc::new(FakeBackend::new());
+            let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+            let (computers, digest) = with_base(&state, &runtime, &fake);
+            let run = |args: &[&str]| local(&runtime, &computers, args).map(|_| ());
+            run(&[
+                "template", "draft", NAME, "--image", BASE, "--digest", &digest,
+            ])
+            .unwrap();
+            let id = runtime.block_on(computers.get(NAME)).unwrap().record.id;
+            let template = id.to_string();
+            let revision = || {
+                runtime
+                    .block_on(computers.template(id))
+                    .unwrap()
+                    .revision
+                    .to_string()
+            };
+            run(&["stop", NAME]).unwrap();
+            run(&["template", "seal", &template, "--revision", &revision()]).unwrap();
+            let system = runtime.block_on(computers.systems(id)).unwrap()[0].id;
+            let system_id = system.to_string();
+            let publish = || {
+                run(&[
+                    "template",
+                    "publish",
+                    &template,
+                    "--system",
+                    &system_id,
+                    "--revision",
+                    &revision(),
+                    "--notes",
+                    "first",
+                    "--confirm",
+                ])
+            };
+            assert!(publish().is_err());
+            run(&[
+                "template",
+                "preview",
+                &template,
+                "--system",
+                &system_id,
+                "--revision",
+                &revision(),
+            ])
+            .unwrap();
+            let preview = runtime
+                .block_on(computers.list())
+                .unwrap()
+                .into_iter()
+                .find(|computer| computer.lifecycle.kind == ComputerKind::Disposable)
+                .unwrap();
+            run(&["rm", "--stop", &preview.record.name]).unwrap();
+            publish().unwrap();
+            run(&[
+                "template",
+                "link",
+                CHILD,
+                "--template",
+                &template,
+                "--version",
+                "1",
+                "--pin",
+                "--home-gib",
+                "5",
+            ])
+            .unwrap();
+            let child = runtime.block_on(computers.get(CHILD)).unwrap();
+            assert_eq!(child.lifecycle.system, Some(system));
+            assert_eq!(child.lifecycle.pinned, Some(1));
+            assert_eq!(child.settings.home_gib, Some(5));
+        }
 
         fn plan(running: bool, effects: &[ResizeEffect]) -> SizePlan {
             SizePlan {

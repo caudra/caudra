@@ -1,0 +1,229 @@
+use std::sync::Arc;
+
+use caudra_config::computers::ComputerNetwork;
+use caudra_storage::computers::{ComputerStore, FirewallSource};
+use serde_json::from_value;
+use test_case::test_case;
+
+use super::{CAPACITY_LOCK, Fixture, IMAGE, NAME, OTHER, block_on, request};
+use crate::fake::{FakeBackend, PolicyFailure};
+use crate::firewall::Policy;
+use crate::registry::{Computer, Computers, FirewallAction, FirewallTarget, RegistryError};
+
+const PROFILE: &str = "packages";
+const LIVE: &str = "live";
+const UNKNOWN: &str = "unknown";
+const INITIAL: u64 = 1;
+
+fn target(computer: &Computer, revision: u64) -> FirewallTarget {
+    FirewallTarget {
+        id: computer.record.id,
+        boot: computer.lifecycle.boot,
+        revision,
+    }
+}
+
+async fn online(computers: &Computers, name: &str) -> Computer {
+    let mut request = request(name, IMAGE);
+    request.network = Some(ComputerNetwork::Public);
+    let computer = computers.create(request).await.unwrap();
+    let view = computers.network_view(&computer).await.unwrap();
+    assert_eq!(view["status"], LIVE);
+    assert_eq!(view["revision"], INITIAL);
+    computer
+}
+
+#[test]
+fn a_firewall_change_cannot_cross_reviewed_dispatch() {
+    let mut fixture = Fixture::new();
+    fixture.backend = Arc::new(FakeBackend::with_capacity_lock(
+        fixture.state.path().join(CAPACITY_LOCK),
+    ));
+    block_on(async {
+        let computers = fixture.open().await;
+        let editor = fixture.open().await;
+        let computer = online(&computers, NAME).await;
+        let block = || FirewallAction::Block {
+            target: target(&computer, INITIAL),
+        };
+        let dispatch = computers.reviewed_access(&computer, INITIAL).await.unwrap();
+        assert!(matches!(
+            editor.firewall_action(block()).await,
+            Err(RegistryError::Busy(_))
+        ));
+        drop(dispatch);
+        editor.firewall_action(block()).await.unwrap();
+        assert!(computers.reviewed_access(&computer, INITIAL).await.is_err());
+        computers
+            .reviewed_access(&computer, INITIAL + 1)
+            .await
+            .unwrap();
+    });
+}
+
+#[test_case(PolicyFailure::Unconfirmed; "lost_acknowledgement")]
+#[test_case(PolicyFailure::SavedOnly; "only_the_saved_policy_changed")]
+#[test_case(PolicyFailure::Refused; "runtime_refused")]
+fn unconfirmed_updates_fall_back_to_a_verified_block(failure: PolicyFailure) {
+    let fixture = Fixture::new();
+    block_on(async {
+        let computers = fixture.open().await;
+        let computer = online(&computers, NAME).await;
+        fixture.backend.fail_next_policy(failure);
+        let answer = computers
+            .firewall_action(FirewallAction::Apply {
+                target: target(&computer, INITIAL),
+                policy: Policy::internet(),
+            })
+            .await
+            .unwrap();
+        let result = &answer["computers"][0];
+        assert!(result["error"].is_string());
+        assert_eq!(result["status"], LIVE);
+        assert_eq!(
+            result["policy"],
+            serde_json::to_value(Policy::offline()).unwrap()
+        );
+        assert_eq!(
+            fixture.backend.enforced_policy(NAME),
+            Some(Policy::offline())
+        );
+        assert_eq!(fixture.backend.saved_policy(NAME), Some(Policy::offline()));
+    });
+}
+
+#[test]
+fn interrupted_grant_never_widens_access_after_a_restart() {
+    let fixture = Fixture::new();
+    block_on(async {
+        let computers = fixture.open().await;
+        let computer = online(&computers, NAME).await;
+        let id = computer.record.id;
+        let offline = FirewallAction::Block {
+            target: target(&computer, INITIAL),
+        };
+        computers.firewall_action(offline).await.unwrap();
+        let source = FirewallSource::Own(Policy::internet().to_json().unwrap());
+        let revision = ComputerStore::open(&fixture.state)
+            .unwrap()
+            .set_firewall(id, INITIAL + 1, &source)
+            .unwrap();
+        let reopened = fixture.open().await;
+        let list = reopened
+            .firewall_action(FirewallAction::List)
+            .await
+            .unwrap();
+        assert_eq!(list["computers"][0]["status"], UNKNOWN);
+        let expand = FirewallAction::Apply {
+            target: target(&computer, revision),
+            policy: Policy::internet(),
+        };
+        assert!(reopened.firewall_action(expand).await.is_err());
+        assert!(reopened.reconcile_firewall(&computer).await.unwrap());
+        reopened.stop(NAME, Some(&id)).await.unwrap();
+        reopened.start(NAME, Some(&id)).await.unwrap();
+        assert_eq!(
+            fixture.backend.enforced_policy(NAME),
+            Some(Policy::offline())
+        );
+        let stale = FirewallAction::Apply {
+            target: target(&computer, revision + 1),
+            policy: Policy::internet(),
+        };
+        assert!(reopened.firewall_action(stale).await.is_err());
+    });
+}
+
+#[test]
+fn one_of_two_editors_wins_but_a_device_disabled_computer_stays_disabled() {
+    let fixture = Fixture::new();
+    block_on(async {
+        let computers = fixture.open().await;
+        let computer = online(&computers, NAME).await;
+        let first = computers.firewall_action(FirewallAction::Block {
+            target: target(&computer, INITIAL),
+        });
+        let second = computers.firewall_action(FirewallAction::Apply {
+            target: target(&computer, INITIAL),
+            policy: Policy::internet(),
+        });
+        let (first, second) = tokio::join!(first, second);
+        assert_ne!(first.is_ok(), second.is_ok());
+        let mut request = request(OTHER, IMAGE);
+        request.network = Some(ComputerNetwork::None);
+        let disabled = computers.create(request).await.unwrap();
+        let enable = FirewallAction::Apply {
+            target: target(&disabled, 0),
+            policy: Policy::internet(),
+        };
+        assert!(computers.firewall_action(enable).await.is_err());
+        assert_eq!(fixture.backend.enforced_policy(OTHER), None);
+    });
+}
+
+#[test]
+fn shared_edits_check_every_target_and_report_partial_failure() {
+    let fixture = Fixture::new();
+    block_on(async {
+        let computers = fixture.open().await;
+        let created = computers
+            .firewall_action(FirewallAction::CreateProfile {
+                name: PROFILE.to_owned(),
+                policy: Policy::offline(),
+            })
+            .await
+            .unwrap();
+        let profile = from_value(created["id"].clone()).unwrap();
+        let revision = created["revision"].as_u64().unwrap();
+        let mut targets = Vec::new();
+        for name in [NAME, OTHER] {
+            let computer = online(&computers, name).await;
+            computers
+                .firewall_action(FirewallAction::Attach {
+                    target: target(&computer, INITIAL),
+                    profile,
+                    revision,
+                })
+                .await
+                .unwrap();
+            targets.push(target(&computer, INITIAL + 1));
+        }
+        let shared = |targets| FirewallAction::UpdateProfile {
+            profile,
+            revision,
+            targets,
+            policy: Policy::internet(),
+        };
+        assert!(
+            computers
+                .firewall_action(shared(targets[..1].to_vec()))
+                .await
+                .is_err()
+        );
+        fixture.backend.fail_next_policy(PolicyFailure::Unconfirmed);
+        let answer = computers.firewall_action(shared(targets)).await.unwrap();
+        let results = answer["computers"].as_array().unwrap();
+        assert_eq!(results.len(), 2);
+        assert_eq!(
+            results
+                .iter()
+                .filter(|row| row["error"].is_string())
+                .count(),
+            1
+        );
+        for row in results {
+            let expected = if row["error"].is_string() {
+                Policy::offline()
+            } else {
+                Policy::internet()
+            };
+            assert_eq!(
+                fixture
+                    .backend
+                    .enforced_policy(row["name"].as_str().unwrap()),
+                Some(expected)
+            );
+            assert_eq!(row["status"], LIVE);
+        }
+    });
+}

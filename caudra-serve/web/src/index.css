@@ -106,7 +106,7 @@ button, [role="button"] { touch-action: manipulation; }
 
 @media (max-width: 767px), (pointer: coarse) {
   :root { --close-reserve: 3rem; }
-  button, [role="button"], [role="combobox"], input { min-height: 44px; }
+  button, [role="button"], [role="combobox"], input:not([type="radio"]) { min-height: 44px; }
   button, [role="button"] { min-width: 44px; }
   [data-dense] :is(button, [role="button"]) { min-height: 0; min-width: 0; }
   :is([data-slot="switch"], [data-slot="checkbox"]) { min-height: 0; min-width: 0; }
