@@ -112,6 +112,7 @@ dev-dylib = { workspace = true }
 [workspace]
 exclude = [
   "vendor/crossterm",
+  "vendor/microsandbox-network",
   "workcell/crates/js-guest",
   "workcell/crates/output-filter/evals",
   "workcell/crates/syntax-guest",
@@ -469,11 +470,11 @@ typst-svg = "=0.15.1"
 # 0.7 makes `Config` fields private. `parallel` starts a rayon pool, and the default `embedded` brings Tokio.
 grafeo = { version = "=0.6.3", default-features = false, features = ["gql", "vector-index", "text-index", "hybrid-search", "algos", "spill"] }
 # One microsandbox release: the SDK checks that its runtime (the `caudra` binary) reports this version.
-microsandbox = { version = "=0.8.5", default-features = false, features = ["local", "net"] }
-microsandbox-runtime = { version = "=0.8.5", default-features = false, features = ["runner", "net", "embed-binaries"] }
-microsandbox-filesystem = { version = "=0.8.5", default-features = false, features = ["embed-binaries"] }
-microsandbox-image = "=0.8.5"
-microsandbox-utils = "=0.8.5"
+microsandbox = { git = "https://github.com/superradcompany/microsandbox", rev = "b9932fce56ab061cce5c7e5e22d5bfb5add164a3", default-features = false, features = ["local", "net"] }
+microsandbox-runtime = { git = "https://github.com/superradcompany/microsandbox", rev = "b9932fce56ab061cce5c7e5e22d5bfb5add164a3", default-features = false, features = ["runner", "net", "embed-binaries"] }
+microsandbox-filesystem = { git = "https://github.com/superradcompany/microsandbox", rev = "b9932fce56ab061cce5c7e5e22d5bfb5add164a3", default-features = false, features = ["embed-binaries"] }
+microsandbox-image = { git = "https://github.com/superradcompany/microsandbox", rev = "b9932fce56ab061cce5c7e5e22d5bfb5add164a3" }
+microsandbox-utils = { git = "https://github.com/superradcompany/microsandbox", rev = "b9932fce56ab061cce5c7e5e22d5bfb5add164a3" }
 oci-client = "0.18"
 
 [workspace.lints.rust]
@@ -557,3 +558,6 @@ crossterm = { path = "vendor/crossterm" }
 # (superradcompany/libkrun#173) and the microsandbox crates require that release.
 msb_krun = { git = "https://github.com/superradcompany/libkrun", rev = "39d0e41dfead1cecda876799d7a2c4c8fc9cf55a" }
 msb_krun_utils = { git = "https://github.com/superradcompany/libkrun", rev = "39d0e41dfead1cecda876799d7a2c4c8fc9cf55a" }
+
+[patch."https://github.com/superradcompany/microsandbox"]
+microsandbox-network = { path = "vendor/microsandbox-network" }

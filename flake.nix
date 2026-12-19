@@ -71,7 +71,7 @@
           filter =
             path: type:
             (craneLib.filterCargoSources path type)
-            || (builtins.match ".*/vendor/crossterm/.*" path != null)
+            || (builtins.match ".*/vendor/(crossterm|microsandbox-network)/.*" path != null)
             || (builtins.match ".*/caudra-lua/(lua|example|tests/lua)/.*" path != null)
             || (builtins.match ".*/prompts/.*" path != null)
             || (builtins.match ".*/themes/.*" path != null)
@@ -107,6 +107,8 @@
           extraDummyScript = ''
             rm -rf "$out/vendor/crossterm"
             cp -r ${./vendor/crossterm} "$out/vendor/crossterm"
+            rm -rf "$out/vendor/microsandbox-network"
+            cp -r ${./vendor/microsandbox-network} "$out/vendor/microsandbox-network"
           '';
         };
 
@@ -146,6 +148,8 @@
           "sha256-Dmz2HcEkIdypr3HVG4SlSwTu+e00psQVB9SUoCsXZ7Q=";
         "git+https://github.com/superradcompany/libkrun?rev=39d0e41dfead1cecda876799d7a2c4c8fc9cf55a#39d0e41dfead1cecda876799d7a2c4c8fc9cf55a" =
           "sha256-jPerucCEfQoAhgjXsoGAJV6qYilH7OGNxGqEUGcK6yo=";
+        "git+https://github.com/superradcompany/microsandbox?rev=b9932fce56ab061cce5c7e5e22d5bfb5add164a3#b9932fce56ab061cce5c7e5e22d5bfb5add164a3" =
+          "sha256-FfdhNHlaLuzYDntUO5FSeiJZwXDtxyGPIDVgdBvvCe4=";
         "git+https://github.com/oxc-project/oxc?rev=63228730a6f9ce14b871cd6cc2c70e90c5aa0c56#63228730a6f9ce14b871cd6cc2c70e90c5aa0c56" =
           "sha256-t/eaEqp9fPfPw85nKCN4VB11rokVZ3AWA7F4fkrrEoI=";
       };
@@ -524,6 +528,7 @@
             in
             pkgs.runCommandLocal "check-dummy-src" { } ''
               diff -r ${./vendor/crossterm} ${dummySrc}/vendor/crossterm
+              diff -r ${./vendor/microsandbox-network} ${dummySrc}/vendor/microsandbox-network
               touch $out
             '';
           git-dep-hashes =
