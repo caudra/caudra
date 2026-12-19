@@ -7,6 +7,9 @@
 
 #![cfg(all(target_os = "linux", debug_assertions))]
 
+#[path = "computer_runtime/templates.rs"]
+mod templates;
+
 use std::env;
 use std::fs::{DirBuilder, File};
 use std::future::Future;
