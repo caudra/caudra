@@ -25,13 +25,14 @@ export const HOME_DISK = "/home (GiB)"
 export const OFFLINE_START = "It starts with no network access."
 export const DRAFT_PILL = "Template draft"
 export const PREVIEW_PILL = "Preview"
+export const DISPOSABLE_PILL = "Disposable"
 export const DRAFT = "Draft"
 export const CANDIDATES = "Candidates"
 export const VERSIONS = "Versions"
 export const LINKED_COMPUTERS = "Linked computers"
 export const PREVIEWS = "Previews"
 export const NO_CANDIDATES = "Nothing sealed since the last version. Stop the draft and seal it to try your changes."
-export const NO_VERSION_PILL = "No version yet"
+export const NO_VERSION_PILL = "No current version"
 export const NO_VERSIONS = "No published version yet. Computers can link to the template once you publish one."
 export const NO_LINKED = "No computers link to this template."
 export const DRAFT_MISSING = "The draft computer is missing, so the template can't be edited."
@@ -160,8 +161,16 @@ export function computersOf(template: Template, listing: Computer[]) {
   return {
     draft: listing.find((computer) => computer.id === template.id),
     linked: listing.filter((computer) => computer.lifecycle?.kind === "linked" && computer.lifecycle.template === template.id),
-    previews: listing.filter((computer) => computer.lifecycle?.kind === "disposable" && computer.lifecycle.system !== null && systems.has(computer.lifecycle.system)),
+    previews: listing.filter((computer) => isPreview(computer, template) && computer.lifecycle?.system != null && systems.has(computer.lifecycle.system)),
   }
+}
+
+/** Whether disposable `computer` tries a sealed candidate of `template`, as a preview does, rather than starting from a
+ * published version or an image. */
+export function isPreview(computer: Pick<Computer, "lifecycle">, template: Template | undefined): boolean {
+  const { lifecycle } = computer
+  if (lifecycle?.kind !== "disposable" || lifecycle.system === null) return false
+  return template?.systems.find((system) => system.id === lifecycle.system)?.version == null
 }
 
 /** The version a linked computer runs now, while it runs one. */
@@ -182,7 +191,7 @@ export function kindPill(computer: Pick<Computer, "id" | "lifecycle">, template:
     case "draft":
       return { label: DRAFT_PILL, tone: "busy" }
     case "disposable":
-      return { label: PREVIEW_PILL, tone: "busy" }
+      return { label: isPreview(computer, template) ? PREVIEW_PILL : DISPOSABLE_PILL, tone: "busy" }
     case "linked": {
       if (lifecycle.pinned !== null) return { label: `Pinned to ${versionText(lifecycle.pinned)}`, tone: "muted" }
       const running = runningVersion(lifecycle, template)
@@ -206,8 +215,10 @@ export function sourceText(computer: Pick<Computer, "id" | "lifecycle">, templat
       return version === null ? `Linked to ${name}` : `${name} ${versionText(version)}`
     }
     case "disposable": {
+      if (lifecycle.system === null) return null
       const system = template?.systems.find((candidate) => candidate.id === lifecycle.system)
-      return system?.version ? `Preview of ${name} ${versionText(system.version)}` : `Preview of ${name}`
+      if (!isPreview(computer, template)) return system?.version ? `${name} ${versionText(system.version)}` : name
+      return `Preview of ${name}`
     }
     default:
       return null

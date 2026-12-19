@@ -4,7 +4,7 @@ import { toast } from "sonner"
 
 import type { Computer, Template } from "@/computers/api"
 import { isRunning, STOP, STOP_DETAIL } from "@/computers/text"
-import { ADMIN_TERMINAL, ADMIN_TERMINAL_DETAIL, DISCARD, DISCARD_DETAIL, DISCARD_PREVIEW, discardTitle, EDIT_TEMPLATE, editingText, endsAt, endsSoon, kindOf, kindPill, leftText, nextVersion, resetDetail, sourceText, STOP_AND_RESET, templateOf, templatesOf } from "@/computers/templates"
+import { ADMIN_TERMINAL, ADMIN_TERMINAL_DETAIL, DISCARD, DISCARD_DETAIL, DISCARD_PREVIEW, discardTitle, EDIT_TEMPLATE, editingText, endsAt, endsSoon, isPreview, kindOf, kindPill, leftText, nextVersion, resetDetail, sourceText, STOP_AND_RESET, templateOf, templatesOf } from "@/computers/templates"
 import { useWatchTemplates } from "@/headless/use-computers"
 import type { NodeId } from "@/lib/node"
 import { nodeComputers, useApp } from "@/store"
@@ -138,12 +138,13 @@ function PreviewNotice({ node, computer, deadline }: { node: NodeId; computer: C
 }
 
 /** The line a desktop shows under its header for a computer from a template: what a draft edits, or when a preview
- * ends. Nothing for any other computer. */
+ * ends. Nothing for any other computer, a disposable one included. */
 export function DesktopLifecycle({ node, computer }: { node: NodeId; computer: Computer }) {
   const kind = kindOf(computer)
   useWatchTemplates(node, kind !== "independent")
+  const template = useTemplateOf(node, computer)
   const deadline = computer.lifecycle?.deadline_ms ?? null
   if (kind === "draft") return <div className="desktop-lifecycle"><DraftNotice node={node} computer={computer} /></div>
-  if (kind === "disposable" && deadline !== null) return <div className="desktop-lifecycle"><PreviewNotice node={node} computer={computer} deadline={deadline} /></div>
+  if (isPreview(computer, template) && deadline !== null) return <div className="desktop-lifecycle"><PreviewNotice node={node} computer={computer} deadline={deadline} /></div>
   return null
 }

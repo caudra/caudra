@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 
-import { computerRefusal, computersApi, computersPath, OUTDATED } from "@/computers/api"
+import { computerRefusal, computersApi, computersPath, LAUNCH_PROTOCOL, OUTDATED } from "@/computers/api"
 import type { TokenStorage } from "@/store/shell"
 import { testNodeId } from "@/test/ids"
 
@@ -77,7 +77,37 @@ test.each([400, 404, 405])("a node that answers %i for templates is too old for 
 test("templates in another protocol are read as an outdated node, never guessed at", async () => {
   expect(await node({ protocol: 2, supported: true, templates: [TEMPLATE] }).templates()).toEqual({ state: "outdated" })
   expect(await node({ protocol: 1, supported: false, templates: [] }).templates()).toEqual({ state: "unsupported" })
-  expect(await node({ protocol: 1, supported: true, templates: [TEMPLATE] }).templates()).toEqual({ state: "ready", templates: [TEMPLATE] })
+  expect(await node({ protocol: 1, supported: true, templates: [TEMPLATE] }).templates()).toEqual({ state: "ready", templates: [TEMPLATE], launches: false })
+})
+
+test.each([
+  [undefined, false],
+  [LAUNCH_PROTOCOL, true],
+  [LAUNCH_PROTOCOL + 1, false],
+])("a node naming launch protocol %p starts disposables and clones: %p", async (launches, supported) => {
+  expect(await node({ protocol: 1, supported: true, launches, templates: [] }).templates()).toEqual({ state: "ready", templates: [], launches: supported })
+})
+
+test("launches name their protocol with the action's fields flat, and an export decodes the file", async () => {
+  const sent: unknown[] = []
+  const api = computersApi(async (_, init) => {
+    const body = JSON.parse(String(init?.body)) as { action: string }
+    sent.push(body)
+    if (body.action === "export") return Response.json({ data: btoa("hi\n") })
+    if (body.action === "job") return Response.json({ output: "done", offset: 0, data: "", truncated: false, finished: true, code: 0, error: null })
+    return Response.json(body.action === "discard_clone" ? {} : { computer: COMPUTER })
+  }, STORAGE, LINKED)
+  const request = { source: { kind: "template", template: TEMPLATE.id, version: 2 }, size: { cpus: 2, memory_mib: 4096, disk_gib: 16 }, home_gib: 8, minutes: 60 } as const
+  expect(await api.launch({ action: "start", ...request })).toMatchObject({ name: COMPUTER.name })
+  expect(await api.launch({ action: "discard_clone", source: COMPUTER.id, revision: 3 })).toBeNull()
+  expect(await api.task(COMPUTER.id, false)).toMatchObject({ finished: true, code: 0 })
+  expect(new TextDecoder().decode(await api.exportFile(COMPUTER.name, { id: COMPUTER.id, boot: 2 }, "/home/ubuntu/a.txt"))).toBe("hi\n")
+  expect(sent).toEqual([
+    { protocol: LAUNCH_PROTOCOL, action: "start", ...request },
+    { protocol: LAUNCH_PROTOCOL, action: "discard_clone", source: COMPUTER.id, revision: 3 },
+    { protocol: LAUNCH_PROTOCOL, action: "job", id: COMPUTER.id },
+    { protocol: LAUNCH_PROTOCOL, action: "export", name: COMPUTER.name, id: COMPUTER.id, boot: 2, path: "/home/ubuntu/a.txt" },
+  ])
 })
 
 test("template changes name the protocol, and fenced actions and admin terminals name the computer and its boot", async () => {

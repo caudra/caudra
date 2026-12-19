@@ -1,14 +1,17 @@
 import { useState } from "react"
 import { useNavigate } from "@tanstack/react-router"
-import { MonitorIcon } from "lucide-react"
+import { LoaderCircleIcon, MonitorIcon } from "lucide-react"
 
 import type { Computer, ComputerImage } from "@/computers/api"
+import { COPYING } from "@/computers/launches"
 import { keepsText, kindOf, sourceText } from "@/computers/templates"
 import { creatorText, imageText, resourcesText } from "@/computers/text"
 import type { NodeId } from "@/lib/node"
+import { useApp } from "@/store"
 import { When } from "#web/apps/manage/parts"
 import { ListCard } from "#web/components/surfaces/list-card"
 import { StatusPill } from "#web/components/surfaces/status-pill"
+import { PendingCopyNotice } from "./copy-dialog"
 import { KindPills, useTemplateOf } from "./lifecycle"
 import { ComputerActions, ComputerStatePill, CreationProgress, NextStartPill } from "./parts"
 import { ChangeSizeDialog } from "./size-dialog"
@@ -29,6 +32,7 @@ export function ComputerCard({ node, computer, images, reachable }: { node: Node
   const template = useTemplateOf(node, computer)
   const source = sourceText(computer, template)
   const keeps = keepsText(kindOf(computer))
+  const copying = useApp((state) => (state.copyingComputers[node] ?? []).includes(computer.id))
   return (
     <ListCard
       icon={MonitorIcon}
@@ -41,6 +45,7 @@ export function ComputerCard({ node, computer, images, reachable }: { node: Node
           {computer.capabilities.desktop && <StatusPill size="sm" label={DESKTOP} />}
           <NextStartPill computer={computer} />
           <KindPills node={node} computer={computer} />
+          {copying && <StatusPill size="sm" tone="busy" icon={LoaderCircleIcon} spin label={COPYING} data-testid="computer-copying" />}
           {reachable && <ComputerActions node={node} computer={computer} layout="row" changeSize={() => setSizing(true)} />}
         </>
       }
@@ -58,6 +63,7 @@ export function ComputerCard({ node, computer, images, reachable }: { node: Node
       data-computer={computer.name}
     >
       {reachable && <CreationProgress computer={computer} image={imageText(computer, images)} className="mt-2" />}
+      {reachable && <PendingCopyNotice node={node} computer={computer} className="mt-2" />}
       {sizing && <ChangeSizeDialog node={node} name={computer.name} close={() => setSizing(false)} />}
     </ListCard>
   )

@@ -1,8 +1,9 @@
 import { useRouter, useRouterState } from "@tanstack/react-router"
-import { MonitorIcon, PlusIcon } from "lucide-react"
+import { MonitorIcon, PlusIcon, TimerIcon } from "lucide-react"
 import { useShallow } from "zustand/react/shallow"
 
 import { UNAVAILABLE, type Computer, type ComputerImage, type FailedCreate } from "@/computers/api"
+import { START_DISPOSABLE, type LaunchedTask } from "@/computers/launches"
 import { COMPUTERS_TAB, kindOf, NEW_TEMPLATE, TEMPLATES } from "@/computers/templates"
 import { COMPUTERS_TITLE } from "@/computers/text"
 import { docsAddress } from "@/docs/address"
@@ -24,6 +25,8 @@ import { NEW_COMPUTER } from "./create-dialog"
 import { CreateComputerDialog } from "./new-computer-dialog"
 import { FailedCreateCard, FailedRead, RuntimeCard } from "./parts"
 import { NewTemplateDialog } from "./template-dialogs"
+import { StartDisposableSheet } from "./start-disposable"
+import { TaskCard } from "./task-card"
 import { TemplatesTab } from "./templates-tab"
 
 export { DESKTOP, OFFLINE, OFFLINE_LISTED, OFFLINE_UNLISTED } from "./computer-card"
@@ -44,10 +47,23 @@ function HowComputersWork() {
   )
 }
 
+const NO_TASKS: LaunchedTask[] = []
+
+/** The tasks this page started on `node`, then those it lists that run one, which a reload left unnamed. */
+function tasksOf(started: LaunchedTask[], listing: Computer[]): LaunchedTask[] {
+  const listed = listing
+    .filter((computer) => computer.lifecycle?.task && !started.some((task) => task.id === computer.id))
+    .map((computer): LaunchedTask => ({ id: computer.id, name: computer.name, command: "", deadline: computer.lifecycle?.deadline_ms ?? null }))
+  return [...started, ...listed]
+}
+
 function ComputerList({ node, listing, failed = [], images, reachable }: { node: NodeId; listing: Computer[]; failed?: FailedCreate[]; images: ComputerImage[] | null; reachable: boolean }) {
+  const started = useApp((state) => state.computerTasks[node] ?? NO_TASKS)
+  const tasks = reachable ? tasksOf(started, listing) : []
   return (
     <ul className="flex flex-col gap-2" data-testid="computers">
-      {listing.map((computer) => <ComputerCard key={computer.name} node={node} computer={computer} images={images} reachable={reachable} />)}
+      {tasks.map((task) => <TaskCard key={task.id} node={node} task={task} computer={listing.find((computer) => computer.id === task.id)} />)}
+      {listing.filter((computer) => !tasks.some((task) => task.id === computer.id)).map((computer) => <ComputerCard key={computer.name} node={node} computer={computer} images={images} reachable={reachable} />)}
       {failed.map((create) => <FailedCreateCard key={create.name} node={node} failed={create} images={images} />)}
     </ul>
   )
@@ -61,6 +77,7 @@ function MachineComputers({ node, offline, unavailable }: { node: NodeId; offlin
   const retry = () => void refresh(node)
   const installed = runtime?.installed ?? false
   const failed = runtime?.failed ?? []
+  const hasTasks = useApp((state) => (state.computerTasks[node] ?? NO_TASKS).length > 0)
   if (offline) {
     return (
       <>
@@ -76,8 +93,8 @@ function MachineComputers({ node, offline, unavailable }: { node: NodeId; offlin
       {runtimeError && <FailedRead refusal={runtimeError} retry={retry} data-testid="computers-runtime-failed" />}
       {runtime && <RuntimeCard node={node} runtime={runtime} />}
       {listing === null && !error && <p role="status" className="text-sm text-muted-foreground">{LOADING_COMPUTERS}</p>}
-      {listing?.length === 0 && failed.length === 0 && installed && <EmptyState icon={MonitorIcon} action={<HowComputersWork />} data-testid="computers-empty">{NO_COMPUTERS}</EmptyState>}
-      {listing && listing.length + failed.length > 0 && <ComputerList node={node} listing={listing} failed={failed} images={images} reachable />}
+      {listing?.length === 0 && failed.length === 0 && !hasTasks && installed && <EmptyState icon={MonitorIcon} action={<HowComputersWork />} data-testid="computers-empty">{NO_COMPUTERS}</EmptyState>}
+      {listing && (listing.length + failed.length > 0 || hasTasks) && <ComputerList node={node} listing={listing} failed={failed} images={images} reachable />}
     </>
   )
 }
@@ -128,6 +145,7 @@ export function ComputersPage() {
   const templates = search.tab === TEMPLATES_TAB
   const show = (next: ComputersSearch) => void router.navigate({ to: COMPUTERS_PATH, search: next, replace: true })
   const showCreate = (open: boolean) => show({ ...(templates && { tab: TEMPLATES_TAB }), ...(open && { create: true }) })
+  const showDisposable = (open: boolean) => show(open ? { disposable: true } : {})
   const grouped = machines.length > 1
   const makeable = templates ? templatableNow : creatableNow
   return (
@@ -138,10 +156,18 @@ export function ComputersPage() {
         description={COMPUTERS_DETAIL}
         actions={
           (grouped || serverRuns) && (
-            <Button size="sm" className="pointer-coarse:min-h-11" disabled={makeable.length === 0} onClick={() => showCreate(true)} data-testid={templates ? "template-new" : "computer-new"}>
-              <PlusIcon aria-hidden />
-              {templates ? NEW_TEMPLATE : NEW_COMPUTER}
-            </Button>
+            <>
+              {!templates && (
+                <Button size="sm" variant="outline" className="pointer-coarse:min-h-11" disabled={creatableNow.length === 0} onClick={() => showDisposable(true)} data-testid="disposable-new">
+                  <TimerIcon aria-hidden />
+                  {START_DISPOSABLE}
+                </Button>
+              )}
+              <Button size="sm" className="pointer-coarse:min-h-11" disabled={makeable.length === 0} onClick={() => showCreate(true)} data-testid={templates ? "template-new" : "computer-new"}>
+                <PlusIcon aria-hidden />
+                {templates ? NEW_TEMPLATE : NEW_COMPUTER}
+              </Button>
+            </>
           )
         }
       />
@@ -160,6 +186,7 @@ export function ComputersPage() {
         <MachineComputers node={SELF_NODE} offline={false} unavailable={NO_SERVICE} />
       )}
       {search.create && !templates && creatableNow.length > 0 && <CreateComputerDialog machines={creatableNow} close={() => showCreate(false)} />}
+      {search.disposable && !templates && creatableNow.length > 0 && <StartDisposableSheet machines={creatableNow} close={() => showDisposable(false)} />}
       {search.create && templates && templatableNow.length > 0 && <NewTemplateDialog machines={templatableNow} close={() => showCreate(false)} created={openTemplate} />}
     </>
   )

@@ -11,15 +11,21 @@ export const COMPUTERS_PATH = "/hub/computers"
 export const TEMPLATES_TAB = "templates"
 
 /** What the Computers page's address keeps: whether it shows templates, and whether the dialog that makes a new computer
- * or template is open. */
+ * or template, or the sheet that starts a disposable computer, is open. */
 export interface ComputersSearch {
   create?: true
+  disposable?: true
   tab?: typeof TEMPLATES_TAB
+}
+
+function flag(value: unknown): boolean {
+  return value === true || value === "true"
 }
 
 export function computersSearch(search: Record<string, unknown>): ComputersSearch {
   return {
-    ...(search.create === true || search.create === "true" ? { create: true } : {}),
+    ...(flag(search.create) ? { create: true } : {}),
+    ...(flag(search.disposable) ? { disposable: true } : {}),
     ...(search.tab === TEMPLATES_TAB ? { tab: TEMPLATES_TAB } : {}),
   }
 }
@@ -41,6 +47,13 @@ export function useShowTemplates(): () => void {
 export function useNewComputer(): () => void {
   const router = useRouter({ warn: false }) as AppRouter | undefined
   return () => void router?.navigate({ to: COMPUTERS_PATH, search: { create: true } })
+}
+
+/** Shows the Computers page with the Start disposable sheet open, from a component that may render outside the router,
+ * where it does nothing. */
+export function useStartDisposable(): () => void {
+  const router = useRouter({ warn: false }) as AppRouter | undefined
+  return () => void router?.navigate({ to: COMPUTERS_PATH, search: { disposable: true } })
 }
 
 /** Shows the Computers page, from a component that may render outside the router, where it does nothing. */

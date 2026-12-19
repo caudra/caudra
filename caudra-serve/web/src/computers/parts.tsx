@@ -1,11 +1,12 @@
 import { useState, type ComponentProps, type ReactNode } from "react"
 import { cn } from "cn"
-import { DownloadIcon, LayersIcon, LoaderCircleIcon, MonitorIcon, PencilRulerIcon, PinIcon, PinOffIcon, PlayIcon, RotateCcwIcon, ScalingIcon, ShieldIcon, SquareIcon, SquareTerminalIcon, Trash2Icon, XIcon, type LucideIcon } from "lucide-react"
+import { CopyIcon, DownloadIcon, FileDownIcon, LayersIcon, LoaderCircleIcon, MonitorIcon, PencilRulerIcon, PinIcon, PinOffIcon, PlayIcon, RotateCcwIcon, ScalingIcon, ShieldIcon, SquareIcon, SquareTerminalIcon, Trash2Icon, XIcon, type LucideIcon } from "lucide-react"
 import { toast } from "sonner"
 
 import type { Computer, ComputerImage, ComputerRefusal, FailedCreate, RuntimeStatus } from "@/computers/api"
 import { CHANGE_SIZE, nextStartText } from "@/computers/size"
-import { ADMIN_TERMINAL, DISCARD, DISCARD_DETAIL, DISCARD_PREVIEW, discardTitle, EDIT_TEMPLATE, followLabel, kindOf, OPEN_TEMPLATE, pinLabel, pinText, removeDraftDetail, runningVersion } from "@/computers/templates"
+import { CLONE, DISCARD_DISPOSABLE_DETAIL, KEEP_COPY, SAVE_FILES } from "@/computers/launches"
+import { ADMIN_TERMINAL, DISCARD, DISCARD_DETAIL, DISCARD_PREVIEW, discardTitle, EDIT_TEMPLATE, followLabel, isPreview, kindOf, OPEN_TEMPLATE, pinLabel, pinText, removeDraftDetail, runningVersion } from "@/computers/templates"
 import { canStart, COMPUTER_STATE, imageText, isRunning, isUp, stopTitle } from "@/computers/text"
 import { useComputerLogs } from "@/headless/use-computers"
 import type { NodeId } from "@/lib/node"
@@ -21,6 +22,7 @@ import { TransferProgress } from "#web/components/surfaces/transfer-progress"
 import { Button } from "#web/components/ui/button"
 import { ResourceActions } from "#web/hub-provider-accounts/providers-page"
 import { useOpenAdminTerminal, useOpenComputerDesktop, useOpenComputerTerminal, useOpenTemplate } from "./address"
+import { KeepDialogs, type KeepDialog } from "./copy-dialog"
 import { creationSteps, creationTitle, creationTransfer, STARTING_DESKTOP, transferOf } from "./creation"
 import { useStopConfirm, useTemplateOf, useTemplatesReady } from "./lifecycle"
 
@@ -149,6 +151,7 @@ export function ComputerActions({ node, computer, layout, removed, changeSize }:
   const stopConfirm = useStopConfirm(node, computer)
   const { busy, run } = useActions()
   const [asking, setAsking] = useState<"remove" | "reset" | null>(null)
+  const [keeping, setKeeping] = useState<KeepDialog | null>(null)
   const up = isUp(computer)
   const kind = kindOf(computer)
   const { lifecycle } = computer
@@ -165,11 +168,14 @@ export function ComputerActions({ node, computer, layout, removed, changeSize }:
     return refusal
   }
   const disposable = kind === "disposable"
+  const preview = isPreview(computer, template)
+  const keeps = disposable && !preview && up
+  const clones = lifecycle !== null && lifecycle !== undefined && !disposable && kind !== "draft"
   const removeLabel = disposable ? DISCARD_PREVIEW : REMOVE
   const confirm = (asker?: ReactNode) => (
     <ConfirmAction
       title={disposable ? discardTitle(computer.name) : removeTitle(computer.name)}
-      detail={disposable ? DISCARD_DETAIL : kind === "draft" ? removeDraftDetail(template?.name ?? computer.name) : removeDetail(up)}
+      detail={preview ? DISCARD_DETAIL : disposable ? DISCARD_DISPOSABLE_DETAIL : kind === "draft" ? removeDraftDetail(template?.name ?? computer.name) : removeDetail(up)}
       confirm={disposable ? DISCARD : up ? STOP_AND_REMOVE : REMOVE}
       open={asking === "remove"}
       onOpenChange={(open) => setAsking(open ? "remove" : null)}
@@ -207,13 +213,26 @@ export function ComputerActions({ node, computer, layout, removed, changeSize }:
       {up && !disposable && <ActionButton action="stop" busy={busy} icon={SquareIcon} label={STOP} variant="outline" onClick={stopping} />}
     </>
   )
+  const keepActions = [
+    ...(keeps ? [{ label: SAVE_FILES, icon: FileDownIcon, movesFocus: true, onSelect: () => setKeeping("save"), testId: "computer-save-files" }] : []),
+    ...(keeps ? [{ label: KEEP_COPY, icon: CopyIcon, movesFocus: true, onSelect: () => setKeeping("keep"), testId: "computer-keep" }] : []),
+    ...(clones ? [{ label: CLONE, icon: CopyIcon, movesFocus: true, onSelect: () => setKeeping("clone"), testId: "computer-clone" }] : []),
+  ]
+  const keepDialogs = <KeepDialogs node={node} computer={computer} open={keeping} close={() => setKeeping(null)} />
   if (layout === "header") {
     return (
       <div className="flex flex-wrap items-center justify-end gap-2">
         {confirm(<ActionButton action="remove" busy={busy} icon={Trash2Icon} label={removeLabel} variant="ghost" className="text-destructive" />)}
+        {keepActions.map(({ label, icon: Icon, onSelect, testId }) => (
+          <Button key={label} size="sm" variant="outline" disabled={busy !== null} className="pointer-coarse:min-h-11" onClick={onSelect} data-testid={testId}>
+            <Icon aria-hidden />
+            {label}
+          </Button>
+        ))}
         {power}
         {terminal("default")}
         {reset}
+        {keepDialogs}
       </div>
     )
   }
@@ -233,11 +252,13 @@ export function ComputerActions({ node, computer, layout, removed, changeSize }:
         ...(lifecycle?.kind === "linked" && template && lifecycle.pinned === null && pinVersion !== null
           ? [{ label: pinLabel(pinVersion), icon: PinIcon, disabled: busy !== null, onSelect: () => void run("pin", () => pin(pinVersion)), testId: "computer-pin" }]
           : []),
+        ...keepActions,
         ...(changeSize ? [{ label: CHANGE_SIZE, icon: ScalingIcon, movesFocus: true, onSelect: changeSize, testId: "computer-change-size" }] : []),
         { label: removeLabel, icon: Trash2Icon, destructive: true, movesFocus: true, disabled: busy !== null, onSelect: () => setAsking("remove"), testId: "computer-remove" },
       ]} />
       {confirm()}
       {reset}
+      {keepDialogs}
     </ResourceActions>
   )
 }

@@ -39,6 +39,7 @@ import {
   versionsOf,
   versionText,
 } from "@/computers/templates"
+import { INDEPENDENT, INDEPENDENT_DETAIL, launchesOf } from "@/computers/launches"
 import type { NodeId } from "@/lib/node"
 import { isComputerRefusal, nodeComputers, useApp } from "@/store"
 import { ServerText } from "#web/components/server-text"
@@ -83,7 +84,7 @@ export function refusalText(refusal: ComputerRefusal): string {
 }
 
 /** A size as typed, each a whole number of CPUs or GiB. */
-interface SizeDraft {
+export interface SizeDraft {
   cpus: string
   memory: string
   disk: string
@@ -100,25 +101,25 @@ function whole(text: string): number | null {
 }
 
 /** The size `draft` asks for, null while a field holds no whole number above zero. */
-function sizeOf(draft: SizeDraft): TemplateSize | null {
+export function sizeOf(draft: SizeDraft): TemplateSize | null {
   const [cpus, memory, disk, home] = [whole(draft.cpus), whole(draft.memory), whole(draft.disk), whole(draft.home)]
   if (cpus === null || memory === null || disk === null || home === null) return null
   return { size: { cpus, memory_mib: memory * MIB_PER_GIB, disk_gib: disk }, home_gib: home }
 }
 
-/** The size of `computer` as typed, its memory in whole GiB, else the defaults. */
+/** `size` as typed, its memory in whole GiB. */
+export function typedSize({ size, home_gib }: TemplateSize): SizeDraft {
+  return { cpus: String(size.cpus), memory: String(Math.max(1, Math.round(size.memory_mib / MIB_PER_GIB))), disk: String(size.disk_gib), home: String(home_gib) }
+}
+
+/** The size of `computer` as typed, else the defaults. */
 function draftOf(computer: Computer | undefined): SizeDraft {
   if (!computer) return { cpus: String(TEMPLATE_DEFAULTS.cpus), memory: String(TEMPLATE_DEFAULTS.memory_gib), disk: String(TEMPLATE_DEFAULTS.disk_gib), home: String(TEMPLATE_DEFAULTS.home_gib) }
-  return {
-    cpus: String(computer.cpus),
-    memory: String(Math.max(1, Math.round(computer.memory_mib / MIB_PER_GIB))),
-    disk: String(computer.disk_gib),
-    home: String(computer.home_gib ?? TEMPLATE_DEFAULTS.home_gib),
-  }
+  return typedSize({ size: computer, home_gib: computer.home_gib ?? TEMPLATE_DEFAULTS.home_gib })
 }
 
 /** The CPUs, memory, system disk and `/home` disk, each required. */
-function SizeFields({ draft, change, disabled }: { draft: SizeDraft; change: (draft: SizeDraft) => void; disabled: boolean }) {
+export function SizeFields({ draft, change, disabled }: { draft: SizeDraft; change: (draft: SizeDraft) => void; disabled: boolean }) {
   const id = useId()
   return (
     <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
@@ -145,7 +146,7 @@ function SizeFields({ draft, change, disabled }: { draft: SizeDraft; change: (dr
 }
 
 /** One of `choices` as radio cards under `label`, each telling what it means. */
-function ChoiceCards<T extends string>({ label, choices, value, choose, disabled }: { label: string; choices: { value: T; label: string; detail: string }[]; value: T; choose: (value: T) => void; disabled: boolean }) {
+export function ChoiceCards<T extends string>({ label, choices, value, choose, disabled }: { label: string; choices: { value: T; label: string; detail: string }[]; value: T; choose: (value: T) => void; disabled: boolean }) {
   const id = useId()
   return (
     <div className="flex flex-col gap-1 text-sm">
@@ -303,7 +304,9 @@ export function LinkedForm({ node, template, draft, version: initial, name, setN
   const change = useApp((state) => state.changeTemplates)
   const versions = versionsOf(template)
   const [version, setVersion] = useState(initial ?? template.current ?? versions[0]?.version ?? null)
-  const [follow, setFollow] = useState<"follow" | "pin">(initial === undefined || initial === template.current ? "follow" : "pin")
+  const launch = useApp((state) => state.launchComputer)
+  const launches = useApp((state) => launchesOf(nodeComputers(state, node).templates))
+  const [follow, setFollow] = useState<"follow" | "pin" | "independent">(initial === undefined || initial === template.current ? "follow" : "pin")
   const [size, setSize] = useState(() => draftOf(draft))
   const asked = sizeOf(size)
   const { busy, failure, run } = useStarting((answer) => {
@@ -314,6 +317,13 @@ export function LinkedForm({ node, template, draft, version: initial, name, setN
   const submit = (event: FormEvent) => {
     event.preventDefault()
     if (!ready) return
+    if (follow === "independent") {
+      void run(async () => {
+        const answer = await launch(node, { action: "independent", name: name.trim(), template: template.id, version, ...asked })
+        return isComputerRefusal(answer) ? answer : { computer: answer ?? undefined }
+      })
+      return
+    }
     void run(() => change(node, { action: "link", name: name.trim(), template: template.id, version, follow: follow === "follow", ...asked }))
   }
   return (
@@ -342,6 +352,7 @@ export function LinkedForm({ node, template, draft, version: initial, name, setN
           choices={[
             { value: "follow", label: FOLLOW, detail: FOLLOW_DETAIL },
             { value: "pin", label: PIN, detail: PIN_DETAIL },
+            ...(launches ? [{ value: "independent" as const, label: INDEPENDENT, detail: INDEPENDENT_DETAIL }] : []),
           ]}
         />
         <Field id={`${id}-name`} label={NAME} hint={NAME_HINT} problem={null}>

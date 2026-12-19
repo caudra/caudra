@@ -242,8 +242,8 @@ test("a candidate deleted while its publish dialog is open can no longer be publ
 
 test("stopping a linked computer warns that its system resets, and a preview offers no stop, only Discard", async () => {
   const linked = computer(LINKED, lifecycle("linked", { system: 1 }))
-  const preview = computer(PREVIEW, lifecycle("disposable", { system: 1, deadline_ms: Date.now() + 30 * 60_000 }))
-  const { sent } = await mount("template", [computer(DRAFT, lifecycle("draft"), "stopped"), linked, preview], { protocol: 1, supported: true, templates: [template([system(1, "published", 1, [LINKED, PREVIEW])])] }, (path) => (path.includes("/stop") ? Response.json({ ...linked, state: "stopped" }) : undefined))
+  const preview = computer(PREVIEW, lifecycle("disposable", { system: 2, deadline_ms: Date.now() + 30 * 60_000 }))
+  const { sent } = await mount("template", [computer(DRAFT, lifecycle("draft"), "stopped"), linked, preview], { protocol: 1, supported: true, templates: [template([system(1, "published", 1, [LINKED]), system(2, "tested", null, [PREVIEW])])] }, (path) => (path.includes("/stop") ? Response.json({ ...linked, state: "stopped" }) : undefined))
   const linkedRow = document.querySelector<HTMLElement>(`[data-computer="${LINKED}"]`)!
   await act(async () => testId("computer-stop", linkedRow)!.click())
   const confirm = testId("computer-reset-confirm")!

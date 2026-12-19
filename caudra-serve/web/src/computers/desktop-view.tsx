@@ -108,6 +108,7 @@ import type { AppRouter } from "#web/router"
 import { addToLabel, AddToSessionMenu, sendOrPick, useSessionPickerDialog } from "#web/sessions/send-to-session"
 import { useSendTo } from "#web/sessions/use-send-to"
 import { useOpenComputerDesktop, useOpenComputerTerminal } from "./address"
+import { DisposableEnding, DisposableStatus, useDisposableDeadline } from "./disposable-status"
 import { DesktopLifecycle, useStopConfirm } from "./lifecycle"
 import { OPEN_TERMINAL, START } from "./parts"
 import { ConnectionBadge, HeaderMenu, Identity, MoreMenu, Toggle, type MenuSection } from "./desktop-header"
@@ -212,6 +213,7 @@ export function DesktopView({ node, name, place = "tab" }: { node: NodeId; name:
   const [shot, setShot] = useState<ImageAttachment | null>(null)
   const [stopping, setStopping] = useState(false)
   const stopConfirm = useStopConfirm(node, computer)
+  const disposable = useDisposableDeadline(node, computer)
   const [starting, setStarting] = useState(false)
 
   const sendTo = useSendTo({ kind: "other", key: `computer:${node}:${name}` }, control?.hold ? [{ id: control.hold.session, reason: WAITS_FOR_DESKTOP }] : [], STAY)
@@ -501,10 +503,12 @@ export function DesktopView({ node, name, place = "tab" }: { node: NodeId; name:
           {desktopTools && (
             <Toggle label={FULL_SCREEN} icon={fullscreen ? MinimizeIcon : MaximizeIcon} pressed={fullscreen} toggle={() => void toggleFullscreen()} testId="desktop-full-screen" />
           )}
+          {computer && disposable !== null && <DisposableStatus node={node} computer={computer} deadline={disposable} />}
           <MoreMenu sections={moreSections} onOpenChange={menuOpened} />
         </div>
       </div>
       {computer && <DesktopLifecycle node={node} computer={computer} />}
+      {computer && disposable !== null && <DisposableEnding node={node} computer={computer} deadline={disposable} />}
       {connectable && (showStrip ? compact ? <CompactStrip {...stripProps} /> : <ControlStrip {...stripProps} /> : <div className="desktop-strip" aria-hidden />)}
       <div
         ref={viewport}

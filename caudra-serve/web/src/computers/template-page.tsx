@@ -1,9 +1,10 @@
 import { useState, type ReactNode } from "react"
 import { Link, useNavigate, useParams } from "@tanstack/react-router"
-import { ArrowLeftIcon, FlaskConicalIcon, HistoryIcon, LayersIcon, LoaderCircleIcon, PackageCheckIcon, PlusIcon, RotateCcwIcon, Trash2Icon, UploadIcon } from "lucide-react"
+import { ArrowLeftIcon, FlaskConicalIcon, HistoryIcon, LayersIcon, LoaderCircleIcon, PackageCheckIcon, PlusIcon, RotateCcwIcon, TimerIcon, Trash2Icon, UploadIcon } from "lucide-react"
 import { toast } from "sonner"
 
 import type { Computer, Template, TemplateSystem } from "@/computers/api"
+import { launchesOf, sourceKey, START_DISPOSABLE, START_DISPOSABLE_ITEM } from "@/computers/launches"
 import {
   ALL_TEMPLATES,
   blockedBy,
@@ -71,6 +72,7 @@ import { COMPUTERS_PATH, TEMPLATES_TAB, useOpenComputerDesktop } from "./address
 import { ComputerCard, OFFLINE_LISTED, OFFLINE_UNLISTED } from "./computer-card"
 import { DraftNotice } from "./lifecycle"
 import { FailedRead, sentence } from "./parts"
+import { StartDisposableSheet } from "./start-disposable"
 import { LinkedComputerDialog, PublishDialog, refusalText } from "./template-dialogs"
 
 export const SEALED = "Sealed"
@@ -221,7 +223,7 @@ function CandidateRow({ node, template, system, publish }: { node: NodeId; templ
 
 /** A published version: whether computers start from it now, who needs it, and making it current, starting a computer
  * from it, or deleting it once nothing needs it. */
-function VersionRow({ node, template, system, others, link }: { node: NodeId; template: Template; system: TemplateSystem & { version: number }; others: number; link: (version: number) => void }) {
+function VersionRow({ node, template, system, others, link, dispose }: { node: NodeId; template: Template; system: TemplateSystem & { version: number }; others: number; link: (version: number) => void; dispose?: (version: number) => void }) {
   const { busy, run } = useChange(node)
   const [asking, setAsking] = useState<"current" | "delete" | null>(null)
   const current = template.current === system.version
@@ -236,6 +238,7 @@ function VersionRow({ node, template, system, others, link }: { node: NodeId; te
           <ResourceActions>
             <RowMenu label={`Actions for ${versionText(system.version)}`} testId="template-version-menu" actions={[
               { label: NEW_LINKED, icon: PlusIcon, movesFocus: true, onSelect: () => link(system.version), testId: "template-version-link" },
+              ...(dispose ? [{ label: START_DISPOSABLE_ITEM, icon: TimerIcon, movesFocus: true, onSelect: () => dispose(system.version), testId: "template-version-disposable" }] : []),
               ...(current ? [] : [{ label: `${MAKE_CURRENT}…`, icon: HistoryIcon, movesFocus: true, disabled: busy !== null, onSelect: () => setAsking("current"), testId: "template-make-current" }]),
               { label: DELETE_VERSION, icon: Trash2Icon, destructive: true, movesFocus: true, disabled: busy !== null || used, onSelect: () => setAsking("delete"), testId: "template-delete-version" },
             ]} />
@@ -311,6 +314,8 @@ function TemplateView({ node, template, listing }: { node: NodeId; template: Tem
   const machine = useApp((state) => machineLabel(state, node))
   const [linking, setLinking] = useState<number | null | undefined>(undefined)
   const [publishing, setPublishing] = useState<number | null>(null)
+  const [disposing, setDisposing] = useState<number | null>(null)
+  const launches = useApp((state) => launchesOf(nodeComputers(state, node).templates))
   const { draft, linked, previews } = computersOf(template, listing)
   const candidates = candidatesOf(template)
   const versions = versionsOf(template)
@@ -323,10 +328,18 @@ function TemplateView({ node, template, listing }: { node: NodeId; template: Tem
         topic="computers"
         description={description}
         actions={
-          <Button size="sm" disabled={versions.length === 0} title={versions.length === 0 ? NO_VERSIONS : undefined} className="pointer-coarse:min-h-11" onClick={() => setLinking(null)} data-testid="template-link">
-            <PlusIcon aria-hidden />
-            {NEW_LINKED}
-          </Button>
+          <>
+            {launches && (
+              <Button size="sm" variant="outline" disabled={versions.length === 0} title={versions.length === 0 ? NO_VERSIONS : undefined} className="pointer-coarse:min-h-11" onClick={() => setDisposing(template.current ?? versions[0]?.version ?? null)} data-testid="template-disposable">
+                <TimerIcon aria-hidden />
+                {START_DISPOSABLE}
+              </Button>
+            )}
+            <Button size="sm" disabled={versions.length === 0} title={versions.length === 0 ? NO_VERSIONS : undefined} className="pointer-coarse:min-h-11" onClick={() => setLinking(null)} data-testid="template-link">
+              <PlusIcon aria-hidden />
+              {NEW_LINKED}
+            </Button>
+          </>
         }
       />
       <DraftSection node={node} template={template} draft={draft} />
@@ -345,7 +358,7 @@ function TemplateView({ node, template, listing }: { node: NodeId; template: Tem
       <Section title={VERSIONS} count={versions.length} testId="template-versions">
         {versions.length === 0 ? <EmptyState compact>{NO_VERSIONS}</EmptyState> : (
           <ul className="flex flex-col gap-2">
-            {versions.map((system) => <VersionRow key={system.id} node={node} template={template} system={system} others={versions.length - 1} link={setLinking} />)}
+            {versions.map((system) => <VersionRow key={system.id} node={node} template={template} system={system} others={versions.length - 1} link={setLinking} dispose={launches ? setDisposing : undefined} />)}
           </ul>
         )}
       </Section>
@@ -360,6 +373,7 @@ function TemplateView({ node, template, listing }: { node: NodeId; template: Tem
         )}
       </Section>
       {linking !== undefined && <LinkedComputerDialog node={node} template={template} draft={draft} version={linking ?? undefined} close={() => setLinking(undefined)} />}
+      {disposing !== null && <StartDisposableSheet machines={[node]} start={{ node, source: sourceKey({ kind: "template", template: template.id, version: disposing }) }} close={() => setDisposing(null)} />}
       {publishing !== null && <PublishDialog node={node} template={template} system={publishing} linked={linked} close={() => setPublishing(null)} />}
     </>
   )

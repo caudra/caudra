@@ -12,6 +12,7 @@ const NOT_FOUND = 404
 /** What an older node answers for the templates route, which it reads as a computer's name. */
 const NO_TEMPLATE_ROUTE = new Set([400, NOT_FOUND, 405])
 const TEMPLATES = "_templates"
+const LAUNCHES = "_launches"
 /** The refusal reason for a node whose Caudra predates a requested feature. */
 export const OUTDATED = "outdated"
 const NO_SIZE_ROUTES = "this machine's Caudra cannot change a computer's size"
@@ -85,8 +86,12 @@ const lifecycleSchema = z.object({
   revision: z.number(),
   /** The operation that did not finish yet. */
   pending: z.string().nullable(),
-  /** When a preview ends. */
+  /** When a disposable computer ends. */
   deadline_ms: z.number().nullable(),
+  /** Whether a disposable computer runs one foreground task and ends with it. */
+  task: z.boolean().optional(),
+  /** The copy that did not finish, which retrying or discarding settles. */
+  pending_clone: z.object({ clone: z.string(), name: z.string() }).nullish(),
 })
 
 const computerSchema = z.object({
@@ -205,7 +210,28 @@ const templateSchema = z.object({
   created_ms: z.number(),
   systems: z.array(systemSchema),
 })
-const templatesSchema = z.object({ protocol: z.literal(TEMPLATE_PROTOCOL), supported: z.boolean(), templates: z.array(templateSchema) })
+const templatesSchema = z.object({
+  protocol: z.literal(TEMPLATE_PROTOCOL),
+  supported: z.boolean(),
+  /** The launch protocol the node speaks, absent on one that starts no disposable or clone. */
+  launches: z.number().optional(),
+  templates: z.array(templateSchema),
+})
+/** The launch protocol this page speaks: `PROTOCOL` in `caudra-serve/src/computers/launches.rs`. */
+export const LAUNCH_PROTOCOL = 1
+const launchAnswerSchema = z.object({ computer: computerSchema.optional() })
+/** A foreground task's output so far: `Job::view` in `caudra-serve/src/computers/launches.rs`. */
+const taskSchema = z.object({
+  /** The end of what it wrote, without terminal control sequences. */
+  output: z.string(),
+  truncated: z.boolean(),
+  finished: z.boolean(),
+  /** Its exit status, once it exited. */
+  code: z.number().nullable(),
+  /** Why it ended without an exit status. */
+  error: z.string().nullable(),
+})
+const exportSchema = z.object({ data: z.string() })
 const templateAnswerSchema = z.object({
   computer: computerSchema.optional(),
   system: z.number().optional(),
@@ -236,8 +262,11 @@ export type SystemState = TemplateSystem["state"]
 export type Template = z.infer<typeof templateSchema>
 export type TemplateAnswer = z.infer<typeof templateAnswerSchema>
 
-/** What a node says of templates: its Caudra predates them, its runtime cannot make them, or the ones it has. */
-export type TemplateCatalog = { state: "outdated" } | { state: "unsupported" } | { state: "ready"; templates: Template[] }
+export type TaskOutput = z.infer<typeof taskSchema>
+
+/** What a node says of templates: its Caudra predates them, its runtime cannot make them, or the ones it has, and whether
+ * it starts disposables and clones in this page's launch protocol. */
+export type TemplateCatalog = { state: "outdated" } | { state: "unsupported" } | { state: "ready"; templates: Template[]; launches: boolean }
 
 /** The computer and boot an action was asked for, which the node refuses once it booted again or another took the name. */
 export interface Fence {
@@ -262,6 +291,23 @@ export type TemplateAction =
   | { action: "retire"; template: string; revision: number; system: number }
   | { action: "revert"; template: string; revision: number; version: number }
   | { action: "pin"; id: string; revision: number; version: number | null }
+
+/** Where a disposable computer starts from: a published template version, or a base image on the machine. */
+export type DisposableSource = { kind: "template"; template: string; version: number } | { kind: "image"; image: string; digest: string }
+
+/** A disposable computer's source, size and lifetime in minutes. */
+export type DisposableRequest = { source: DisposableSource; minutes: number } & TemplateSize
+
+/** A launch on a node: a disposable computer, one that runs `command` and ends with it, a computer that starts once from a
+ * template version and keeps its whole disk, or a copy of computer `source` made at its `boot` and lifecycle `revision`.
+ * A copy that did not finish is retried or discarded from the source's `revision`. */
+export type LaunchAction =
+  | ({ action: "start" } & DisposableRequest)
+  | { action: "run"; request: DisposableRequest; command: string[] }
+  | ({ action: "independent"; name: string; template: string; version: number } & TemplateSize)
+  | { action: "clone"; source: string; boot: number; revision: number; name: string; stop: boolean }
+  | { action: "retry_clone"; source: string; revision: number }
+  | { action: "discard_clone"; source: string; revision: number }
 
 /** The fields of a computer's size that change, the others left out. */
 export type SizeChange = Partial<ComputerSize>
@@ -328,6 +374,12 @@ export interface ComputersApi {
   /** The node's templates, `outdated` when its Caudra answers none in this page's protocol. */
   templates: () => Promise<TemplateCatalog>
   templateAction: (action: TemplateAction) => Promise<TemplateAnswer>
+  /** Answers the computer a launch started or copied, null for a discarded copy. */
+  launch: (action: LaunchAction) => Promise<Computer | null>
+  /** The output so far of the task disposable computer `id` runs, cancelling it first when `cancel`. */
+  task: (id: string, cancel: boolean) => Promise<TaskOutput>
+  /** The bytes of the regular file at absolute `path` in computer `name` at boot `fence`. */
+  exportFile: (name: string, fence: Fence, path: string) => Promise<Uint8Array>
 }
 
 export function computersPath(node: NodeId = SELF_NODE): string {
@@ -383,7 +435,11 @@ async function templateCatalog(answer: Promise<unknown>): Promise<TemplateCatalo
   }
   const parsed = templatesSchema.safeParse(body)
   if (!parsed.success) return { state: "outdated" }
-  return parsed.data.supported ? { state: "ready", templates: parsed.data.templates } : { state: "unsupported" }
+  return parsed.data.supported ? { state: "ready", templates: parsed.data.templates, launches: parsed.data.launches === LAUNCH_PROTOCOL } : { state: "unsupported" }
+}
+
+function decoded(base64: string): Uint8Array {
+  return Uint8Array.from(atob(base64), (character) => character.charCodeAt(0))
 }
 
 /** `node`'s computer routes, as the signed-in browser. */
@@ -392,6 +448,7 @@ export function computersApi(fetch: Fetch, storage: TokenStorage, node: NodeId):
   const base = computersPath(node)
   const read = async (path: string, init: RequestInit = {}) => (await signed(path, init)).json()
   const post = (path: string, body?: unknown) => read(path, { method: POST, ...(body === undefined ? {} : { headers: JSON_HEADERS, body: JSON.stringify(body) }) })
+  const launch = (body: object) => post(`${base}/${LAUNCHES}`, { protocol: LAUNCH_PROTOCOL, ...body })
   return {
     list: async () => z.array(computerSchema).parse(await route(read(base))),
     images: async () => z.array(imageSchema).parse(await route(read(`${base}/images`))),
@@ -421,5 +478,8 @@ export function computersApi(fetch: Fetch, storage: TokenStorage, node: NodeId):
       computerSchema.parse(await route(post(`${computerPath(name, node)}/size`, { id, revision, policy, ...change }), NO_SIZE_ROUTES)),
     templates: () => templateCatalog(read(`${base}/${TEMPLATES}`)),
     templateAction: async (action) => templateAnswerSchema.parse(await post(`${base}/${TEMPLATES}`, { protocol: TEMPLATE_PROTOCOL, ...action })),
+    launch: async (action) => launchAnswerSchema.parse(await launch(action)).computer ?? null,
+    task: async (id, cancel) => taskSchema.parse(await launch({ action: cancel ? "cancel" : "job", id })),
+    exportFile: async (name, fence, path) => decoded(exportSchema.parse(await launch({ action: "export", name, ...fence, path })).data),
   }
 }

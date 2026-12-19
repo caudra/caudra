@@ -24,6 +24,7 @@ import { PageHeader } from "#web/fleet/layout"
 import { INLINE_MARK } from "#web/hub-provider-accounts/manage-nodes"
 import { MachineMark } from "#web/nodes/machine-mark"
 import { COMPUTERS_PATH, useShowCenterTab } from "./address"
+import { PendingCopyNotice } from "./copy-dialog"
 import { DraftNotice, KindPills, useTemplateOf } from "./lifecycle"
 import { ComputerActions, ComputerLogs, ComputerStatePill, CreationProgress, FailedCreateCard, FailedRead, NextStartPill } from "./parts"
 import { ChangeSizeDialog } from "./size-dialog"
@@ -199,6 +200,7 @@ export function ComputerDetailPage({ node, name }: { node: NodeId; name: string 
             </span>
           </div>
           <DraftNotice node={node} computer={computer} />
+          <PendingCopyNotice node={node} computer={computer} />
           {sizing && <ChangeSizeDialog node={node} name={computer.name} close={() => setSizing(false)} />}
           <CreationProgress computer={computer} image={imageText(computer, images)} className="rounded-xl border bg-card p-4" />
           {computer.state === "creating" ? (

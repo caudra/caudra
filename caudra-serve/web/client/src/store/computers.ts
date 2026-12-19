@@ -1,8 +1,9 @@
 import type { StateCreator } from "zustand/vanilla"
 
 import { activeTab, chatTabId, type GroupId } from "@/center/model"
-import { computerRefusal, computersApi, type Computer, type ComputerImage, type ComputerRefusal, type ComputersApi, type CreateComputer, type Fence, type ImageArchive, type Resize, type RuntimeStatus, type SizeChange, type SizePlan, type TemplateAction, type TemplateAnswer, type TemplateCatalog } from "@/computers/api"
-import { fenceOf, kindOf } from "@/computers/templates"
+import { computerRefusal, computersApi, type Computer, type ComputerImage, type ComputerRefusal, type ComputersApi, type CreateComputer, type Fence, type ImageArchive, type LaunchAction, type Resize, type RuntimeStatus, type SizeChange, type SizePlan, type TaskOutput, type TemplateAction, type TemplateAnswer, type TemplateCatalog } from "@/computers/api"
+import type { LaunchedTask } from "@/computers/launches"
+import { fenceOf, kindOf, viewerFenceOf } from "@/computers/templates"
 import { nodeOf, type NodeId } from "@/lib/node"
 import type { AppState } from "@/store"
 import type { Fetch, TokenStorage } from "@/store/shell"
@@ -70,6 +71,17 @@ export interface ComputersState {
   watchTemplates: (node: NodeId) => () => void
   /** Changes `node`'s templates, then reads its computers and templates again either way. */
   changeTemplates: (node: NodeId, action: TemplateAction) => Promise<TemplateAnswer | ComputerRefusal>
+  /** By node, the tasks the page started, until dismissed. */
+  computerTasks: Record<NodeId, LaunchedTask[]>
+  /** By node, the IDs of the computers this page is copying now. */
+  copyingComputers: Record<NodeId, string[]>
+  /** Starts or copies a computer, or settles a copy that did not finish, then reads the computers again either way. A
+   * task it starts stays listed until dismissed. */
+  launchComputer: (node: NodeId, action: LaunchAction) => Promise<Computer | null | ComputerRefusal>
+  /** The output so far of the task computer `id` runs, cancelling it first when `cancel`. */
+  readComputerTask: (node: NodeId, id: string, cancel: boolean) => Promise<TaskOutput | ComputerRefusal>
+  dismissComputerTask: (node: NodeId, id: string) => void
+  exportComputerFile: (node: NodeId, computer: Computer, path: string) => Promise<Uint8Array | ComputerRefusal>
   /** What changing computer `id`'s size would do, changing nothing. */
   planComputerSize: (node: NodeId, name: string, id: string, change: SizeChange) => Promise<SizePlan | ComputerRefusal>
   /** Answers once the node recorded the size the computer then has, and reads the computers again either way. */
@@ -82,6 +94,7 @@ type Part = "listing" | "runtime" | "templates"
 const UNMARKED: Record<Part, number> = { listing: 0, runtime: 0, templates: 0 }
 export const NOT_A_DRAFT = "Only a running template draft opens an admin terminal."
 export const NO_ADMIN = "This machine's Caudra can't open an admin terminal. Update it to use templates."
+export const NOT_LISTED = "This computer is no longer listed."
 
 /** What the page read of `node`'s computers, nothing before it read them. */
 export function nodeComputers(state: Pick<ComputersState, "computers">, node: NodeId): NodeComputers {
@@ -316,6 +329,39 @@ export function createComputersSlice(fetch: Fetch, storage: TokenStorage): State
         }
       },
       changeTemplates: (node, action) => act(node, "templates", () => api(node).templateAction(action), () => ({})),
+      computerTasks: {},
+      copyingComputers: {},
+      launchComputer: async (node, action) => {
+        const source = action.action === "clone" || action.action === "retry_clone" ? action.source : null
+        const copying = (change: (ids: string[]) => string[]) => {
+          if (source !== null) set({ copyingComputers: { ...get().copyingComputers, [node]: change(get().copyingComputers[node] ?? []) } })
+        }
+        copying((ids) => [...ids, source ?? ""])
+        const answer = await act(node, "listing", () => api(node).launch(action), (computer, { listing }) => (computer ? { listing: placed(listing, computer) } : {}))
+        copying((ids) => ids.filter((id) => id !== source))
+        if (action.action === "run" && answer !== null && !isComputerRefusal(answer)) {
+          const task: LaunchedTask = { id: answer.id, name: answer.name, command: action.command.at(-1) ?? "", deadline: answer.lifecycle?.deadline_ms ?? null }
+          set({ computerTasks: { ...get().computerTasks, [node]: [task, ...(get().computerTasks[node] ?? [])] } })
+        }
+        return answer
+      },
+      readComputerTask: async (node, id, cancel) => {
+        try {
+          return await api(node).task(id, cancel)
+        } catch (error) {
+          return computerRefusal(error)
+        }
+      },
+      dismissComputerTask: (node, id) => set({ computerTasks: { ...get().computerTasks, [node]: (get().computerTasks[node] ?? []).filter((task) => task.id !== id) } }),
+      exportComputerFile: async (node, computer, path) => {
+        const fence = viewerFenceOf(computer)
+        if (!fence) return { error: NOT_LISTED, reason: null }
+        try {
+          return await api(node).exportFile(computer.name, fence, path)
+        } catch (error) {
+          return computerRefusal(error)
+        }
+      },
       planComputerSize: async (node, name, id, change) => {
         try {
           return await api(node).planSize(name, id, change)
