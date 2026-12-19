@@ -1014,6 +1014,7 @@ async fn session_call(
         session: Some(session.to_owned()),
         user: false,
         computer: None,
+        boot: None,
         control: None,
         lease: None,
         node: None,

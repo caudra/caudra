@@ -24,8 +24,10 @@ use caudra_computer::backend::{
 use caudra_computer::desktop::DesktopError;
 use caudra_computer::desktop::control::{Fence, Owner};
 use caudra_computer::registry::{
-    AGENT_CREATOR, Computers, CreateRequest, RegistryError, USER_CREATOR,
+    AGENT_CREATOR, Computer, Computers, CreateRequest, RegistryError, USER_CREATOR,
 };
+use caudra_storage::auth::now_millis;
+use caudra_storage::computers::{ComputerKind, Lifecycle};
 use caudra_storage::id::ComputerId;
 use http::{HeaderMap, StatusCode};
 use serde::Deserialize;
@@ -41,7 +43,7 @@ use workcell_shell::{OUTPUT_LIMIT_BYTES, OutputCapture, ShellStream, StreamDecod
 use super::codrive::Permit;
 use super::{
     ComputerRefusal, ComputerService, ComputerView, created, desktop, observe, plain, removed,
-    service, started, stopped, terminal_in,
+    service, started, stopped, templates, terminal_in,
 };
 use crate::Peer;
 use crate::auth::proven_session;
@@ -61,6 +63,12 @@ const MAX_CONTINUATION_BYTES: usize = 3;
 const NEWLINE: u8 = b'\n';
 const TERMINAL_LOST: &str = "the terminal's start ended without an answer";
 const EXEC_LOST: &str = "the command's start ended without an answer";
+const PRIVATE_COMPUTER: &str = "only the owner can use this computer";
+const USER_TEMPLATES: &str = "only a person can manage computer templates";
+const STALE_BOOT: &str = "the computer restarted. Check it again before retrying";
+const NEEDS_BOOT: &str =
+    "a linked computer needs approval for this boot. Update the caller and try again";
+const NOT_READY: &str = "the computer has expired or is changing state";
 /// The field of a `get` answer holding the desktop's control generation, which the agent's
 /// input calls carry back.
 const CONTROL_FIELD: &str = "control";
@@ -138,7 +146,9 @@ pub(crate) async fn reply(state: &Arc<NodeState>, call: AgentCall) -> AgentReply
     };
     let answered = answer(state, call).await;
     drop(in_use);
-    if let Some(name) = used {
+    if let Some(name) = used
+        && answered.is_ok()
+    {
         used_now(state, &name).await;
     }
     match answered {
@@ -162,6 +172,14 @@ async fn used_now(state: &NodeState, name: &str) {
     }
 }
 
+fn accessible(lifecycle: &Lifecycle, user: bool, session: Option<&str>) -> bool {
+    user || match lifecycle.kind {
+        ComputerKind::Draft => false,
+        ComputerKind::Disposable => session.is_some() && session == lifecycle.launch.by.as_deref(),
+        ComputerKind::Independent | ComputerKind::Linked => true,
+    }
+}
+
 async fn answer(state: &Arc<NodeState>, call: AgentCall) -> Result<Value, ComputerRefusal> {
     let service = service(state)?;
     let expected = call
@@ -173,17 +191,63 @@ async fn answer(state: &Arc<NodeState>, call: AgentCall) -> Result<Value, Comput
             status: StatusCode::UNPROCESSABLE_ENTITY,
             message: error.to_string(),
         })?;
-    if let (Some(expected), Some(terminal)) = (expected, call.request.terminal()) {
-        unreplaced(state, terminal, expected)?;
-    }
+    let inside = call
+        .request
+        .terminal()
+        .map(|id| state.terminals.placed(TerminalId::from(id)))
+        .transpose()?
+        .map(|placed| placed.computer);
+    let name = inside
+        .as_ref()
+        .map(|inside| inside.name.as_str())
+        .or_else(|| call.request.computer());
+    let target = if let Some(name) = name
+        && !matches!(call.request, AgentRequest::Create { .. })
+    {
+        let computer = service.computers().await?.get(name).await?;
+        check_target(&computer, &call, expected, inside.as_ref())?;
+        Some(computer)
+    } else {
+        None
+    };
+    let expected = target.as_ref().map(|computer| computer.record.id);
+    let boot = target.as_ref().map(|computer| computer.lifecycle.boot);
     let expecting = expected.as_ref();
     let session = call.session;
     let lease = call.lease;
     let apps = call.apps.as_deref();
     Ok(match call.request {
+        AgentRequest::Get { name } => {
+            let computer = target.ok_or(RegistryError::Replaced(name))?;
+            let mut view = json!(ComputerView::from(&computer));
+            let control = service.desktops().controls().watch(computer.record.id);
+            let control = control.borrow();
+            view[CONTROL_FIELD] = control.generation.into();
+            view[USER_HOLDS_FIELD] = (control.owner == Owner::User).into();
+            view
+        }
+        AgentRequest::Describe { .. } => {
+            let computer =
+                target.ok_or_else(|| RegistryError::Invalid(TERMINAL_LOST.to_owned()))?;
+            json!(DescribeReply {
+                computer: json!(ComputerView::from(&computer)),
+                opener: inside.and_then(|terminal| terminal.opener),
+            })
+        }
         AgentRequest::Images => json!(service.images().await?),
+        AgentRequest::Templates { request } => {
+            if !call.user {
+                return Err(ComputerRefusal::Request {
+                    status: StatusCode::FORBIDDEN,
+                    message: USER_TEMPLATES.to_owned(),
+                });
+            }
+            templates::request(service, request).await?
+        }
         AgentRequest::List => {
-            let listed = service.list().await?;
+            let mut listed = service.list().await?;
+            listed
+                .retain(|computer| accessible(&computer.lifecycle, call.user, session.as_deref()));
             json!(listed.iter().map(ComputerView::from).collect::<Vec<_>>())
         }
         AgentRequest::Create {
@@ -212,27 +276,23 @@ async fn answer(state: &Arc<NodeState>, call: AgentCall) -> Result<Value, Comput
             };
             json!(ComputerView::from(&created(service, request).await?))
         }
-        AgentRequest::Get { name } => {
-            let computer = service.computers().await?.get(&name).await?;
-            if expected.is_some_and(|expected| computer.record.id != expected) {
+        AgentRequest::Start { name } => match started(service, name.clone(), expected, boot).await?
+        {
+            Some(computer) if Some(computer.record.id) != expected => {
                 return Err(RegistryError::Replaced(name).into());
             }
-            let mut view = json!(ComputerView::from(&computer));
-            let control = service.desktops().controls().watch(computer.record.id);
-            let control = control.borrow();
-            view[CONTROL_FIELD] = control.generation.into();
-            view[USER_HOLDS_FIELD] = (control.owner == Owner::User).into();
-            view
-        }
-        AgentRequest::Start { name } => match started(service, name.clone(), expected).await? {
             Some(computer) => json!(ComputerView::from(&computer)),
             None => json!({ "started": name }),
         },
         AgentRequest::Stop { name } => {
-            json!(ComputerView::from(&stopped(service, name, expected).await?))
+            let computer = stopped(service, name.clone(), expected, boot).await?;
+            if Some(computer.record.id) != expected {
+                return Err(RegistryError::Replaced(name).into());
+            }
+            json!(ComputerView::from(&computer))
         }
         AgentRequest::Remove { name, stop } => {
-            removed(service, name.clone(), stop, expected).await?;
+            removed(service, name.clone(), stop, expected, boot).await?;
             json!({ "removed": name })
         }
         AgentRequest::Exec {
@@ -245,39 +305,39 @@ async fn answer(state: &Arc<NodeState>, call: AgentCall) -> Result<Value, Comput
             let timeout = exec_timeout(timeout_sec)?;
             let computers = service.computers().await?;
             let spec = exec_spec(command, cwd, env, timeout);
-            json!(exec(computers, name, spec, expected).await?)
+            json!(exec(computers, name, spec, expected, boot).await?)
         }
         AgentRequest::Read {
             name,
             path,
             offset,
             length,
-        } => json!(read_page(service, &name, &path, offset, length, expecting).await?),
+        } => json!(read_page(service, &name, &path, offset, length, expecting, boot).await?),
         AgentRequest::Write { name, path, text } => {
-            write(service, &name, &path, text.as_bytes(), expecting).await?;
+            write(service, &name, &path, text.as_bytes(), expecting, boot).await?;
             json!({ "path": path, "bytes": text.len() })
         }
         AgentRequest::Upload { name, path, data } => {
             let bytes = STANDARD.decode(data)?;
-            write(service, &name, &path, &bytes, expecting).await?;
+            write(service, &name, &path, &bytes, expecting, boot).await?;
             json!({ "path": path, "bytes": bytes.len() })
         }
         AgentRequest::Download { name, path } => {
-            let bytes = read_whole(service, &name, &path, expecting).await?;
+            let bytes = read_whole(service, &name, &path, expecting, boot).await?;
             json!({ "data": STANDARD.encode(&bytes), "bytes": bytes.len() })
         }
         AgentRequest::Terminal { name, terminal } => {
             let id = match terminal {
                 Some(id) => TerminalId::from(id),
                 None => {
-                    delivered_terminal(state, name.clone(), expected, session)
+                    delivered_terminal(state, name.clone(), expected, session, boot)
                         .await?
                         .id
                 }
             };
             let placed = state.terminals.placed(id)?;
             if let Some(asked) = terminal {
-                attachable(service, &placed.computer, asked, &name).await?;
+                attachable(&placed.computer, asked, &name)?;
             }
             json!({ "terminal": id, "cols": placed.cols, "rows": placed.rows })
         }
@@ -316,20 +376,12 @@ async fn answer(state: &Arc<NodeState>, call: AgentCall) -> Result<Value, Comput
             Arc::clone(&state.terminals).close_in_computer(id).await?;
             json!({ "closed": terminal })
         }
-        AgentRequest::Describe { terminal } => {
-            let id = TerminalId::from(terminal);
-            let inside = state.terminals.placed(id)?.computer;
-            let computer = service.computers().await?.get(&inside.name).await?;
-            if computer.record.id != inside.id {
-                return Err(RegistryError::Replaced(inside.name).into());
-            }
-            json!(DescribeReply {
-                computer: json!(ComputerView::from(&computer)),
-                opener: inside.opener,
-            })
-        }
         AgentRequest::Drive { name, event } => {
-            let target = service.computers().await?.desktop(&name, expecting).await?;
+            let target = service
+                .computers()
+                .await?
+                .desktop_at(&name, expecting, boot)
+                .await?;
             service
                 .codrives()
                 .on_run(target.computer, session, lease, event)?;
@@ -346,9 +398,10 @@ async fn answer(state: &Arc<NodeState>, call: AgentCall) -> Result<Value, Comput
         | AgentRequest::Clipboard { .. }
         | AgentRequest::Desktop { .. }) => {
             let session = session.as_deref().unwrap_or_default();
-            let permit = admitted(service, &request, expecting, lease).await?;
+            let permit = admitted(service, &request, expecting, boot, lease).await?;
             let caller = Caller {
                 expected,
+                boot,
                 control: call.control,
                 lease,
                 session,
@@ -361,9 +414,10 @@ async fn answer(state: &Arc<NodeState>, call: AgentCall) -> Result<Value, Comput
         | AgentRequest::Act { .. }
         | AgentRequest::WaitFor { .. }) => {
             let session = session.as_deref().unwrap_or_default();
-            let permit = admitted(service, &request, expecting, lease).await?;
+            let permit = admitted(service, &request, expecting, boot, lease).await?;
             let caller = Caller {
                 expected,
+                boot,
                 control: call.control,
                 lease,
                 session,
@@ -374,15 +428,15 @@ async fn answer(state: &Arc<NodeState>, call: AgentCall) -> Result<Value, Comput
         }
         AgentRequest::Preview { request } => {
             let session = session.as_deref().unwrap_or_default();
-            desktop::preview(service, *request, expected, session).await?
+            desktop::preview(service, *request, expected, boot, session).await?
         }
         AgentRequest::AwaitControl { name, control } => {
-            desktop::await_control(service, &name, expected, control).await?
+            desktop::await_control(service, &name, expected, boot, control).await?
         }
         request @ (AgentRequest::Handoff { .. }
         | AgentRequest::AwaitHandBack { .. }
         | AgentRequest::ForgetWait { .. }) => {
-            desktop::hold(service, request, expected, session).await?
+            desktop::hold(service, request, expected, boot, session).await?
         }
     })
 }
@@ -391,6 +445,7 @@ async fn answer(state: &Arc<NodeState>, call: AgentCall) -> Result<Value, Comput
 pub(super) struct Caller<'a> {
     /// The computer the user approved the call in.
     pub expected: Option<ComputerId>,
+    pub boot: Option<u64>,
     /// The control generation the call was approved at, whose input the user taking the desktop
     /// since refuses.
     pub control: Option<u64>,
@@ -410,6 +465,7 @@ async fn admitted<'a>(
     service: &'a ComputerService,
     request: &AgentRequest,
     expected: Option<&ComputerId>,
+    boot: Option<u64>,
     lease: Option<u64>,
 ) -> Result<Option<Permit<'a>>, ComputerRefusal> {
     let Some(name) = request.computer().filter(|_| request.sends_input()) else {
@@ -418,34 +474,67 @@ async fn admitted<'a>(
     let computer = service
         .computers()
         .await?
-        .desktop(name, expected)
+        .desktop_at(name, expected, boot)
         .await?
         .computer;
     Ok(Some(service.codrives().admit(computer, lease)?))
 }
 
-/// Refuses a call on `terminal` that the user approved in the computer `approved` when the
-/// terminal runs in another: the one it opened in, which the terminal keeps the ID of.
-fn unreplaced(
-    state: &Arc<NodeState>,
-    terminal: u64,
-    approved: ComputerId,
+fn check_target(
+    computer: &Computer,
+    call: &AgentCall,
+    expected: Option<ComputerId>,
+    inside: Option<&Inside>,
 ) -> Result<(), ComputerRefusal> {
-    let inside = state.terminals.placed(TerminalId::from(terminal))?.computer;
-    match inside.id == approved {
-        true => Ok(()),
-        false => Err(RegistryError::Replaced(inside.name).into()),
+    let lifecycle = &computer.lifecycle;
+    if !accessible(lifecycle, call.user, call.session.as_deref()) {
+        return Err(ComputerRefusal::Request {
+            status: StatusCode::FORBIDDEN,
+            message: PRIVATE_COMPUTER.to_owned(),
+        });
     }
+    if lifecycle.kind == ComputerKind::Linked
+        && (expected.is_none() || call.boot.is_none())
+        && !matches!(
+            call.request,
+            AgentRequest::Get { .. } | AgentRequest::Describe { .. }
+        )
+    {
+        return Err(ComputerRefusal::Request {
+            status: StatusCode::CONFLICT,
+            message: NEEDS_BOOT.to_owned(),
+        });
+    }
+    if expected.is_some_and(|id| id != computer.record.id)
+        || inside.is_some_and(|terminal| terminal.id != computer.record.id)
+    {
+        return Err(RegistryError::Replaced(computer.record.name.clone()).into());
+    }
+    if call.boot.is_some_and(|boot| boot != lifecycle.boot)
+        || inside.is_some_and(|terminal| terminal.boot != lifecycle.boot)
+    {
+        return Err(ComputerRefusal::Request {
+            status: StatusCode::CONFLICT,
+            message: STALE_BOOT.to_owned(),
+        });
+    }
+    if lifecycle.pending.is_some()
+        || lifecycle
+            .launch
+            .deadline_ms
+            .is_some_and(|deadline| deadline <= now_millis())
+    {
+        return Err(ComputerRefusal::Request {
+            status: StatusCode::CONFLICT,
+            message: NOT_READY.to_owned(),
+        });
+    }
+    Ok(())
 }
 
 /// Refuses attaching to `terminal` under `computer`, a name or an ID, unless the computer that
 /// answers to it now is the one the terminal runs in.
-async fn attachable(
-    service: &ComputerService,
-    inside: &Inside,
-    terminal: u64,
-    computer: &str,
-) -> Result<(), ComputerRefusal> {
+fn attachable(inside: &Inside, terminal: u64, computer: &str) -> Result<(), ComputerRefusal> {
     if computer
         .parse::<ComputerId>()
         .is_ok_and(|id| id == inside.id)
@@ -458,10 +547,7 @@ async fn attachable(
             computer: inside.name.clone(),
         });
     }
-    match service.computers().await?.get(computer).await?.record.id == inside.id {
-        true => Ok(()),
-        false => Err(RegistryError::Replaced(inside.name.clone()).into()),
-    }
+    Ok(())
 }
 
 /// Opens a terminal in computer `name`, closing it again when the call that asked was dropped
@@ -471,11 +557,12 @@ async fn delivered_terminal(
     name: String,
     expected: Option<ComputerId>,
     opener: Option<String>,
+    boot: Option<u64>,
 ) -> Result<TerminalInfo, ComputerRefusal> {
     let (deliver, delivered) = oneshot::channel();
     let opening = Arc::clone(state);
     tokio::spawn(async move {
-        let opened = terminal_in(Arc::clone(&opening), name, expected, opener).await;
+        let opened = terminal_in(Arc::clone(&opening), name, expected, opener, boot, false).await;
         if let Err(Ok(undelivered)) = deliver.send(opened) {
             let terminals = Arc::clone(&opening.terminals);
             let id = undelivered.id;
@@ -499,6 +586,7 @@ async fn read_page(
     offset: Option<u64>,
     length: Option<usize>,
     expected: Option<&ComputerId>,
+    boot: Option<u64>,
 ) -> Result<ReadReply, ComputerRefusal> {
     let offset = offset.unwrap_or_default();
     let length = length
@@ -512,7 +600,7 @@ async fn read_page(
     let slice = service
         .computers()
         .await?
-        .read_file(name, path, read, expected)
+        .read_file_at(name, path, read, expected, boot)
         .await?;
     let skipped = match offset {
         0 => 0,
@@ -549,6 +637,7 @@ async fn read_whole(
     name: &str,
     path: &str,
     expected: Option<&ComputerId>,
+    boot: Option<u64>,
 ) -> Result<Bytes, ComputerRefusal> {
     let read = FileRead {
         offset: 0,
@@ -558,7 +647,7 @@ async fn read_whole(
     let bytes = service
         .computers()
         .await?
-        .read_file(name, path, read, expected)
+        .read_file_at(name, path, read, expected, boot)
         .await?
         .bytes;
     bounded(path, bytes.len())?;
@@ -571,12 +660,13 @@ async fn write(
     path: &str,
     contents: &[u8],
     expected: Option<&ComputerId>,
+    boot: Option<u64>,
 ) -> Result<(), ComputerRefusal> {
     bounded(path, contents.len())?;
     Ok(service
         .computers()
         .await?
-        .write_file(name, path, contents, expected)
+        .write_file_at(name, path, contents, expected, boot)
         .await?)
 }
 
@@ -621,11 +711,12 @@ async fn exec(
     name: String,
     spec: ExecSpec,
     expected: Option<ComputerId>,
+    boot: Option<u64>,
 ) -> Result<ExecReply, ComputerRefusal> {
     let timeout = spec.timeout.unwrap_or_default();
     let started = Instant::now();
     let mut run = Running(Some(
-        started_run(computers, name, spec, expected, None).await?,
+        started_run(computers, name, spec, expected, boot, None).await?,
     ));
     let deadline = started + timeout + EXEC_GRACE;
     let mut capture = Capture::default();
@@ -668,6 +759,7 @@ pub(super) async fn started_run(
     name: String,
     spec: ExecSpec,
     expected: Option<ComputerId>,
+    boot: Option<u64>,
     fence: Option<Fence>,
 ) -> Result<Box<dyn ExecRun>, ComputerRefusal> {
     let fell = |fence: &Option<Fence>| fence.as_ref().is_some_and(Fence::lost);
@@ -677,7 +769,9 @@ pub(super) async fn started_run(
         if fell(&dispatch) {
             return;
         }
-        let run = computers.exec(&name, spec, expected.as_ref()).await;
+        let run = computers
+            .exec_at(&name, spec, expected.as_ref(), boot)
+            .await;
         if let Err(Ok(undelivered)) = deliver.send(run) {
             terminate(undelivered).await;
         }
@@ -919,7 +1013,7 @@ mod tests {
         FOCUS_MISSED, NOT_EDITABLE, NOT_FOCUSED, TYPE_NEEDS_TEXT, helper_command,
     };
     use super::super::viewer::view;
-    use super::{Capture, ComputerRefusal, NEWLINE, since};
+    use super::{Capture, ComputerRefusal, NEWLINE, STALE_BOOT, USER_TEMPLATES, since};
     use crate::computer_reach::computer_reach;
     use crate::link::{
         ChannelPolicy, LiveNodePolicy, NodePolicy, POLICY_CHANGED, PolicyAdmission, SESSION_HEADER,
@@ -1076,6 +1170,7 @@ mod tests {
                 session: session.map(str::to_owned),
                 user: false,
                 computer: computer.map(str::to_owned),
+                boot: None,
                 control,
                 lease: None,
                 node: None,
@@ -1406,6 +1501,7 @@ mod tests {
             session: Some(session.to_owned()),
             user: false,
             computer: None,
+            boot: None,
             control: None,
             lease: None,
             node: None,
@@ -1988,6 +2084,7 @@ mod tests {
             session: Some(SESSION.to_owned()),
             user: false,
             computer: None,
+            boot: None,
             control: Some(ticket),
             lease: None,
             node: None,
@@ -2279,6 +2376,7 @@ mod tests {
             session: Some(SESSION.to_owned()),
             user: false,
             computer: None,
+            boot: None,
             control: None,
             lease: None,
             node: None,
@@ -2528,6 +2626,74 @@ mod tests {
         let described = rig.call(AgentRequest::Describe { terminal }).unwrap();
 
         assert_eq!(described["opener"], Value::Null);
+    }
+
+    #[test]
+    fn a_session_cannot_manage_templates() {
+        let rig = Rig::start();
+        let refused = rig.call(AgentRequest::Templates {
+            request: json!({"protocol":1, "action":"list"}),
+        });
+        assert_eq!(refused, Err(USER_TEMPLATES.to_owned()));
+    }
+
+    #[test]
+    fn approvals_from_before_a_restart_cannot_read_or_change_the_new_guest() {
+        let rig = Rig::start();
+        let before = rig.created(NAME);
+        let id = before["id"].as_str().unwrap();
+        let boot = before["lifecycle"]["boot"].as_u64().unwrap();
+        rig.call(AgentRequest::Stop {
+            name: NAME.to_owned(),
+        })
+        .unwrap();
+        let after = rig
+            .call(AgentRequest::Start {
+                name: NAME.to_owned(),
+            })
+            .unwrap();
+        assert_eq!(after["id"], id);
+        assert_ne!(after["lifecycle"]["boot"], boot);
+        let terminal = rig.terminal(NAME);
+        for request in [
+            AgentRequest::Get {
+                name: NAME.to_owned(),
+            },
+            exec(COMMAND, None),
+            AgentRequest::Write {
+                name: NAME.to_owned(),
+                path: FILE.to_owned(),
+                text: COMMAND.to_owned(),
+            },
+            AgentRequest::Terminal {
+                name: NAME.to_owned(),
+                terminal: None,
+            },
+            AgentRequest::Terminal {
+                name: id.to_owned(),
+                terminal: Some(terminal),
+            },
+            AgentRequest::Describe { terminal },
+            AgentRequest::Send {
+                terminal,
+                keys: COMMAND.to_owned(),
+            },
+            AgentRequest::Stop {
+                name: NAME.to_owned(),
+            },
+            AgentRequest::Remove {
+                name: NAME.to_owned(),
+                stop: true,
+            },
+        ] {
+            let refused = rig.sent(AgentCall {
+                computer: Some(id.to_owned()),
+                boot: Some(boot),
+                ..from_session(SESSION, request)
+            });
+            assert_eq!(refused, Err(STALE_BOOT.to_owned()));
+        }
+        rig.call(AgentRequest::Describe { terminal }).unwrap();
     }
 
     #[test]

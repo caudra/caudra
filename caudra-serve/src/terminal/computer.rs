@@ -288,6 +288,7 @@ mod tests {
             let inside = Inside {
                 name: NAME.to_owned(),
                 id: ComputerId::generate(),
+                boot: 0,
                 opener: None,
             };
             let terminal = start(TerminalId(1), inside, CWD.into(), job, node).unwrap();

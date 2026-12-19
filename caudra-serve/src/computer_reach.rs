@@ -619,6 +619,7 @@ mod tests {
             session: None,
             user: false,
             computer: None,
+            boot: None,
             control: None,
             lease: None,
             node: node.map(str::to_owned),

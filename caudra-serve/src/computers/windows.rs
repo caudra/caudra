@@ -38,7 +38,7 @@ struct InFlight {
 /// The listings that run, one per computer.
 #[derive(Default)]
 pub(crate) struct WindowReads {
-    flights: Mutex<HashMap<ComputerId, InFlight>>,
+    flights: Mutex<HashMap<(ComputerId, Option<u64>), InFlight>>,
 }
 
 /// The computer whose windows are listed: computer `name`, its desktop `target`, and the
@@ -48,6 +48,7 @@ pub(super) struct Listed {
     pub name: String,
     pub target: DesktopTarget,
     pub expected: Option<ComputerId>,
+    pub boot: Option<u64>,
 }
 
 impl WindowReads {
@@ -60,7 +61,7 @@ impl WindowReads {
             .a11y
             .clone()
             .filter(|_| listed.target.windows)?;
-        let computer = listed.target.computer;
+        let computer = (listed.target.computer, listed.boot);
         let reads = Arc::clone(self);
         Some(AbortOnDropHandle::new(tokio::spawn(async move {
             reads
@@ -72,7 +73,7 @@ impl WindowReads {
     /// Wait out a read that predates the caller's screen capture, but never use its result.
     async fn read<F>(
         &self,
-        computer: ComputerId,
+        computer: (ComputerId, Option<u64>),
         requested: Instant,
         run: impl FnOnce(Instant) -> F,
     ) -> Listing
@@ -114,6 +115,7 @@ async fn list(listed: Listed, program: String, at: Instant) -> Listing {
         name,
         target,
         expected,
+        boot,
     } = listed;
     let command = helper_command(program, &[WINDOWS_FLAG]);
     let spec = on_display(&target, command, WINDOWS_TIMEOUT);
@@ -122,9 +124,9 @@ async fn list(listed: Listed, program: String, at: Instant) -> Listing {
         &name,
         spec,
         expected,
+        boot,
         None,
         MAX_WINDOWS_BYTES,
-        WINDOWS_TIMEOUT,
     )
     .await
     .map_err(|refusal| WindowsError::Helper(refusal.to_string()))?;
@@ -226,7 +228,7 @@ mod tests {
     #[tokio::test]
     async fn a_post_input_capture_waits_for_a_new_listing() {
         let reads = WindowReads::default();
-        let computer = ComputerId::generate();
+        let computer = (ComputerId::generate(), None);
         let (finish, wait) = oneshot::channel();
         let mut first = pin!(reads.read(computer, Instant::now(), |_| async move {
             wait.await.expect("listing released");

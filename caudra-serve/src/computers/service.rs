@@ -33,7 +33,7 @@ use caudra_computer::runtime::kernel::{self, KernelError, KernelOffer, KernelSta
 use caudra_config::ComputersConfig;
 use caudra_storage::StateDir;
 use caudra_storage::auth::now_millis;
-use caudra_storage::computers::{ComputerStore, ComputerStoreError};
+use caudra_storage::computers::{ComputerKind, ComputerStore, ComputerStoreError, Template};
 use caudra_storage::id::{ComputerId, SessionId};
 use caudra_storage::sessions::SessionName;
 use serde::Serialize;
@@ -71,6 +71,9 @@ const FAKE_PULL_STEP: Duration = Duration::from_millis(250);
 const FAKE_VNC_PORT: &str = "5901";
 #[cfg(debug_assertions)]
 const FAKE_USER: &str = "ubuntu";
+#[cfg(debug_assertions)]
+const FAKE_DESKTOP_DIGEST: &str =
+    "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 /// How often the computers are listed again while an event stream is open, to tell what
 /// changed elsewhere: a computer that crashed, or one `caudra computer` started or removed.
 const RECONCILE_EVERY: Duration = Duration::from_secs(15);
@@ -129,6 +132,8 @@ pub(crate) struct ImageView {
     #[serde(flatten)]
     image: CatalogImage,
     availability: Availability,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    local_digest: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
@@ -225,6 +230,7 @@ fn fake_backend(config: &ComputersConfig) -> FakeBackend {
             for image in catalog.images().iter().filter(|image| image.desktop) {
                 let info = ImageInfo {
                     labels: labels.clone(),
+                    digest: Some(FAKE_DESKTOP_DIGEST.to_owned()),
                     ..ImageInfo::default()
                 };
                 backend.add_image(&image.pull_reference(), info);
@@ -240,6 +246,7 @@ fn fake_backend(config: &ComputersConfig) -> FakeBackend {
 struct Seen {
     generation: u64,
     computers: Vec<Computer>,
+    templates: Vec<Template>,
 }
 
 pub(crate) struct ComputerService {
@@ -412,7 +419,15 @@ impl ComputerService {
         };
         let listing = self.next_listing();
         let listed = computers.list().await?;
-        self.observe(listing, &listed);
+        let templates = if listed
+            .iter()
+            .any(|computer| computer.lifecycle.kind == ComputerKind::Draft)
+        {
+            computers.templates().await?
+        } else {
+            Vec::new()
+        };
+        self.observe(listing, &listed, templates);
         Ok(listed)
     }
 
@@ -447,20 +462,25 @@ impl ComputerService {
     }
 
     /// Keeps what `listing` found unless a later listing was kept already, and tells a change.
-    fn observe(&self, listing: u64, listed: &[Computer]) {
+    fn observe(&self, listing: u64, listed: &[Computer], templates: Vec<Template>) {
         let mut seen = lock(&self.seen);
         if listing < seen.generation {
             return;
         }
         seen.generation = listing;
-        self.desktops.retain(|computer| {
+        self.desktops.retain(|target| {
             listed.iter().any(|listed| {
-                listed.record.id == computer && listed.state.is_some_and(ComputerState::is_up)
+                listed.record.id == target.computer
+                    && target
+                        .boot()
+                        .is_none_or(|boot| listed.lifecycle.boot == boot)
+                    && listed.state.is_some_and(ComputerState::is_up)
             })
         });
         let settled = settled(listed);
-        if seen.computers != settled {
+        if seen.computers != settled || seen.templates != templates {
             seen.computers = settled;
+            seen.templates = templates;
             self.changes.computers();
         }
     }
@@ -480,14 +500,12 @@ impl ComputerService {
                 open = opened(&mut watched) => if !open { return },
                 () = self.stop.cancelled() => return,
             }
-            let Some(computers) = self.opened.lock().await.clone() else {
+            if self.opened.lock().await.is_none() {
                 continue;
-            };
-            let listing = self.next_listing();
+            }
             tokio::select! {
-                listed = computers.list() => match listed {
-                    Ok(listed) => self.observe(listing, &listed),
-                    Err(error) => tracing::debug!(%error, "could not list the computers"),
+                listed = self.list() => if let Err(error) = listed {
+                    tracing::debug!(%error, "could not list the computers");
                 },
                 () = self.stop.cancelled() => return,
             }
@@ -521,9 +539,6 @@ impl ComputerService {
         busy: impl Fn(ComputerId) -> bool,
     ) -> Vec<String> {
         let minutes = self.config.idle_stop_minutes;
-        if minutes == 0 {
-            return Vec::new();
-        }
         let Some(computers) = self.recorded().await else {
             return Vec::new();
         };
@@ -536,9 +551,24 @@ impl ComputerService {
         };
         let unused_since_ms = now_ms.saturating_sub(u64::from(minutes) * MILLIS_PER_MINUTE);
         let mut idle_stopped = Vec::new();
+        let mut recovered = false;
         for computer in listed {
             let id = computer.record.id;
-            if !computer.state.is_some_and(ComputerState::is_up)
+            match computers.reconcile_private(&computer, now_ms).await {
+                Ok(true) => {
+                    self.desktops.close(id);
+                    self.codrives.forget(id);
+                    recovered = true;
+                    continue;
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::warn!(computer = %id, %error, "computer cleanup will retry");
+                    continue;
+                }
+            }
+            if minutes == 0
+                || !computer.state.is_some_and(ComputerState::is_up)
                 || computer.record.used_ms > unused_since_ms
             {
                 continue;
@@ -561,7 +591,7 @@ impl ComputerService {
                 }
             }
         }
-        if !idle_stopped.is_empty() {
+        if recovered || !idle_stopped.is_empty() {
             Arc::clone(self).relist();
         }
         idle_stopped
@@ -709,6 +739,10 @@ impl ComputerService {
             views.push(ImageView {
                 image: image.clone(),
                 availability,
+                local_digest: match &computers {
+                    Some(computers) => computers.template_digest(image).await,
+                    None => None,
+                },
             });
         }
         Ok(views)

@@ -128,6 +128,7 @@ fn claimed(browser: &Browser, secret: &str, session: &str, request: AgentRequest
         session: None,
         user: false,
         computer: None,
+        boot: None,
         control: None,
         lease: None,
         node: None,

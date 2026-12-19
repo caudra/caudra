@@ -2,6 +2,8 @@
 //! output a test gave them, terminals echo their input until an `exit` line or a stop ends them,
 //! and files live in a map.
 
+mod templates;
+
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::iter;
 use std::mem;
@@ -16,18 +18,20 @@ use tokio::sync::Notify;
 use tokio::sync::mpsc::{Receiver, Sender, channel};
 use tokio::time::sleep;
 
+use self::templates::FakeCapture;
 use crate::archive;
 use crate::backend::{
-    BackendError, Cancel, Command, ComputerBackend, ComputerInfo, ComputerState, CreateSpec,
-    ExecEvent, ExecRun, ExecSpec, FileRead, FileSlice, ImageInfo, JobSummary, LogTail,
-    PtyAttachment, PtyEvent, PtyJob, PtySize, PtySpec, PublishedPort, Resize, ResizeEffect,
-    ResizePlan, Size, SizeField,
+    BackendError, Cancel, Capture, Command, ComputerBackend, ComputerInfo, ComputerState,
+    CreateSpec, ExecEvent, ExecRun, ExecSpec, FileRead, FileSlice, FreshSpec, ImageInfo,
+    JobSummary, LogTail, PtyAttachment, PtyEvent, PtyJob, PtySize, PtySpec, PublishedPort, Resize,
+    ResizeEffect, ResizePlan, Size, SizeField,
 };
 use crate::catalog::TITLE_LABEL;
 use crate::machine::Machine;
 use crate::progress::{Layers, Meter, Moved, Phase, Progress, Report};
 
 pub const BACKEND_KIND: &str = "fake";
+const PREPARE_HOME: &str = include_str!("../../computer-images/prepare-home.sh");
 pub const UNKNOWN_COMMAND_EXIT: i32 = 127;
 pub const UNKNOWN_COMMAND_STDERR: &str = "fake backend: no output was set for this command\n";
 pub const FAILED_CREATE: &str = "fake backend: create failed as the test asked";
@@ -97,6 +101,10 @@ pub struct FakeBackend {
 #[derive(Default)]
 struct FakeState {
     computers: BTreeMap<String, FakeComputer>,
+    captures: HashMap<String, FakeCapture>,
+    homes: HashMap<String, BTreeMap<String, FakeFile>>,
+    launches: Vec<FreshSpec>,
+    next_capture: u64,
     commands: HashMap<Command, CannedExec>,
     images: HashMap<String, ImageInfo>,
     /// Images a create pulls, which no inspect finds before that.
@@ -124,6 +132,8 @@ struct FakeComputer {
     spec: CreateSpec,
     /// The size it booted with while it runs.
     booted: Option<Size>,
+    home: Option<String>,
+    expires: Option<Instant>,
     files: BTreeMap<String, FakeFile>,
     jobs: BTreeMap<String, Arc<FakeJob>>,
 }
@@ -285,9 +295,7 @@ impl FakeBackend {
 
     /// Drops a computer as if the backend lost it.
     pub fn forget(&self, name: &str) {
-        if let Some(mut computer) = self.state().computers.remove(name) {
-            computer.end_jobs();
-        }
+        self.state().forget(name);
     }
 
     /// Puts `file` at `path` in a running computer.
@@ -330,7 +338,17 @@ impl FakeBackend {
     }
 
     fn state(&self) -> MutexGuard<'_, FakeState> {
-        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+        let mut state = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        for computer in state.computers.values_mut() {
+            if computer
+                .expires
+                .is_some_and(|deadline| deadline <= Instant::now())
+            {
+                computer.halt();
+                computer.expires = None;
+            }
+        }
+        state
     }
 
     fn with_running<T>(
@@ -367,6 +385,62 @@ impl FakeBackend {
 impl ComputerBackend for FakeBackend {
     fn kind(&self) -> &'static str {
         BACKEND_KIND
+    }
+
+    fn supports_templates(&self) -> bool {
+        true
+    }
+
+    async fn capture(&self, name: &str, group: &str) -> Result<Capture, BackendError> {
+        self.state().capture(name, group)
+    }
+
+    async fn recover_capture(
+        &self,
+        name: &str,
+        group: &str,
+    ) -> Result<Option<Capture>, BackendError> {
+        self.state().recover_capture(name, group)
+    }
+
+    async fn validate_capture(&self, capture: &Capture) -> Result<(), BackendError> {
+        self.state().checked_capture(capture).map(drop)
+    }
+
+    async fn remove_capture(&self, capture: &Capture) -> Result<(), BackendError> {
+        self.state().remove_capture(capture)
+    }
+
+    async fn create_home(&self, id: &str, disk_gib: u32) -> Result<(), BackendError> {
+        if disk_gib == 0 {
+            return Err(BackendError::Invalid(
+                "a home disk needs at least 1 GiB".into(),
+            ));
+        }
+        self.state().install_home(id, BTreeMap::new())
+    }
+
+    async fn copy_home(&self, source: &str, target: &str) -> Result<(), BackendError> {
+        self.state().copy_home(source, target)
+    }
+
+    async fn verify_home(&self, name: &str, home: &str) -> Result<(), BackendError> {
+        self.with_computer(name, |computer| {
+            if computer.home.as_deref() != Some(home) {
+                return Err(BackendError::Invalid(
+                    "the private home disk does not match the computer".into(),
+                ));
+            }
+            Ok(())
+        })
+    }
+
+    async fn remove_home(&self, id: &str) -> Result<(), BackendError> {
+        self.state().remove_home(id)
+    }
+
+    async fn launch(&self, spec: &FreshSpec) -> Result<ComputerInfo, BackendError> {
+        self.state().launch(spec)
     }
 
     fn machine(&self) -> Option<Machine> {
@@ -426,6 +500,8 @@ impl ComputerBackend for FakeBackend {
         let mut computer = FakeComputer {
             state: ComputerState::Running,
             booted: None,
+            home: None,
+            expires: None,
             spec: spec.clone(),
             files,
             jobs: BTreeMap::new(),
@@ -549,7 +625,7 @@ impl ComputerBackend for FakeBackend {
                 Err(BackendError::StillRunning(name.to_owned()))
             }
             Some(_) => {
-                state.computers.remove(name);
+                state.forget(name);
                 Ok(())
             }
         }
@@ -569,13 +645,24 @@ impl ComputerBackend for FakeBackend {
     }
 
     async fn exec(&self, name: &str, spec: &ExecSpec) -> Result<Box<dyn ExecRun>, BackendError> {
-        self.with_running(name, |_| Ok(()))?;
-        spec.command.program_and_args()?;
+        let private_home = self.with_running(name, |computer| Ok(computer.home.is_some()))?;
+        let (program, args) = spec.command.program_and_args()?;
         let output = self
             .state()
             .commands
             .get(&spec.command)
             .cloned()
+            .or_else(|| {
+                (private_home
+                    && matches!(
+                        (program, args.as_slice()),
+                        (
+                            "/bin/sh",
+                            ["-ec", PREPARE_HOME, "caudra-home", "new" | "existing"]
+                        )
+                    ))
+                .then(CannedExec::default)
+            })
             .unwrap_or_else(|| CannedExec {
                 stderr: UNKNOWN_COMMAND_STDERR.as_bytes().to_vec(),
                 code: UNKNOWN_COMMAND_EXIT,

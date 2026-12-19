@@ -18,7 +18,9 @@ use async_trait::async_trait;
 use caudra_config::ComputersConfig;
 use caudra_config::computers::ComputerNetwork;
 use caudra_storage::auth::now_millis;
-use caudra_storage::computers::{ComputerRecord, ComputerStore, ComputerStoreError};
+use caudra_storage::computers::{
+    ComputerKind, ComputerRecord, ComputerStore, ComputerStoreError, Lifecycle, LifecycleError,
+};
 use caudra_storage::id::ComputerId;
 use microsandbox_image::Reference;
 use serde::{Deserialize, Serialize};
@@ -40,6 +42,15 @@ use crate::desktop::{DesktopError, DesktopTarget, rfb};
 use crate::machine::Machine;
 use crate::name::{self, NameError};
 use crate::progress::{Phase, Progress};
+
+mod guest;
+mod templates;
+
+pub use templates::actions::{
+    LifecycleView, SystemView, TEMPLATE_PROTOCOL, TemplateAction, TemplateResult, TemplateView,
+};
+use templates::runtime;
+pub use templates::{DraftRequest, LinkedRequest};
 
 /// `created_by` for a computer a person made rather than a session.
 pub const USER_CREATOR: &str = "user";
@@ -88,6 +99,8 @@ const RAN_TOO_LONG: &str = "it ran too long";
 const CAPACITY_LOCK_MODE: u32 = 0o600;
 const STREAM_FAILED: &str = "its output stream failed";
 const NOTHING_TO_CHANGE: &str = "the new size is the computer's size already";
+const LIVE_ONLY: &str = "a disposable cannot restart. Choose a size it can use while running";
+const RESET_REQUIRED: &str = "save the size for the next start, then stop and start the computer. Stopping resets everything outside /home";
 
 #[derive(Debug, Error)]
 pub enum RegistryError {
@@ -95,6 +108,8 @@ pub enum RegistryError {
     Name(#[from] NameError),
     #[error(transparent)]
     Store(#[from] ComputerStoreError),
+    #[error(transparent)]
+    Lifecycle(Box<LifecycleError>),
     #[error(transparent)]
     Backend(#[from] BackendError),
     #[error(transparent)]
@@ -178,6 +193,15 @@ pub enum RegistryError {
     ChangedWhileRestarting { name: String, size: Size },
 }
 
+impl From<LifecycleError> for RegistryError {
+    fn from(error: LifecycleError) -> Self {
+        match error {
+            LifecycleError::Store(error) => Self::Store(error),
+            other => Self::Lifecycle(Box::new(other)),
+        }
+    }
+}
+
 /// When a change of size reaches a running computer.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -228,6 +252,8 @@ pub struct ComputerSettings {
     pub cpus: u32,
     pub memory_mib: u32,
     pub disk_gib: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_gib: Option<u32>,
     pub network: ComputerNetwork,
     #[serde(default)]
     pub capabilities: ImageCapabilities,
@@ -259,6 +285,7 @@ impl ComputerSettings {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Computer {
     pub record: ComputerRecord,
+    pub lifecycle: Lifecycle,
     pub settings: ComputerSettings,
     /// `None` when the backend no longer has the computer's VM.
     pub state: Option<ComputerState>,
@@ -384,7 +411,9 @@ type DesktopStates = watch::Sender<HashMap<ComputerId, (u64, DesktopState)>>;
 #[derive(Clone)]
 pub struct Readiness {
     states: Arc<DesktopStates>,
-    boot: u64,
+    token: Option<u64>,
+    store: Arc<Mutex<ComputerStore>>,
+    pub(crate) boot: u64,
 }
 
 impl Readiness {
@@ -392,18 +421,31 @@ impl Readiness {
     pub fn lost(&self, computer: ComputerId, error: &DesktopError) {
         self.states
             .send_if_modified(|states| match states.get_mut(&computer) {
-                Some((boot, state)) if *boot == self.boot && *state == DesktopState::Ready => {
+                Some((token, state))
+                    if Some(*token) == self.token && *state == DesktopState::Ready =>
+                {
                     *state = DesktopState::Failed(error.to_string());
                     true
                 }
                 _ => false,
             });
     }
+
+    pub(crate) async fn current(&self, computer: ComputerId) -> bool {
+        let store = Arc::clone(&self.store);
+        let boot = self.boot;
+        tokio::task::spawn_blocking(move || {
+            let store = store.lock().unwrap_or_else(PoisonError::into_inner);
+            matches!(store.lifecycle(computer), Ok(Some(state)) if state.boot == boot && state.pending.is_none() && state.launch.deadline_ms.is_none_or(|end| end > now_millis()))
+        }).await.unwrap_or(false)
+    }
 }
 
 impl PartialEq for Readiness {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.states, &other.states) && self.boot == other.boot
+        Arc::ptr_eq(&self.states, &other.states)
+            && self.boot == other.boot
+            && self.token == other.token
     }
 }
 
@@ -507,13 +549,15 @@ struct BusyRun {
 
 struct OperationLock {
     _held: File,
-    path: PathBuf,
+    unlink: Option<PathBuf>,
 }
 
 impl Drop for OperationLock {
     fn drop(&mut self) {
-        if let Err(error) = remove_file(&self.path) {
-            tracing::warn!(%error, path = %self.path.display(), "could not remove the computer lock file");
+        if let Some(path) = &self.unlink
+            && let Err(error) = remove_file(path)
+        {
+            tracing::warn!(%error, path = %path.display(), "could not remove the computer lock file");
         }
     }
 }
@@ -662,6 +706,7 @@ impl Computers {
             cpus: request.cpus.unwrap_or(self.config.cpus),
             memory_mib: request.memory_mib.unwrap_or(self.config.memory_mib),
             disk_gib: request.disk_gib.unwrap_or(self.config.disk_gib),
+            home_gib: None,
             network: request.network.unwrap_or(self.config.network),
             capabilities: ImageCapabilities::default(),
             desktop_command: Vec::new(),
@@ -755,10 +800,7 @@ impl Computers {
 
     /// Cancels the create of computer `name` under way in this process, and says whether one was.
     pub fn cancel_create(&self, name: &str) -> bool {
-        self.cancels()
-            .get(name)
-            .inspect(|canceller| canceller.cancel())
-            .is_some()
+        self.cancels().get(name).is_some_and(Canceller::cancel)
     }
 
     fn cancels(&self) -> MutexGuard<'_, HashMap<String, Canceller>> {
@@ -936,6 +978,7 @@ impl Computers {
     async fn move_desktop_port(
         &self,
         name: &str,
+        target: &str,
         from: u16,
         guest: u16,
     ) -> Result<u16, RegistryError> {
@@ -944,7 +987,7 @@ impl Computers {
         self.with_store(move |store| store.set_desktop_port(&owned, Some(to)))
             .await?;
         let published = PublishedPort { host: from, guest };
-        if let Err(error) = self.backend.move_port(name, published, to).await {
+        if let Err(error) = self.backend.move_port(target, published, to).await {
             let owned = name.to_owned();
             if let Err(restore) = self
                 .with_store(move |store| store.set_desktop_port(&owned, Some(from)))
@@ -1032,7 +1075,6 @@ impl Computers {
 
     /// How computer `computer`'s desktop stands, once it is no longer starting. `None` when this
     /// process booted no desktop on it, or the computer stopped.
-    #[cfg(debug_assertions)]
     pub async fn settled_desktop(&self, computer: ComputerId) -> Option<DesktopState> {
         let mut states = self.desktops.subscribe();
         let settled = states
@@ -1088,10 +1130,23 @@ impl Computers {
         name: &str,
         expected: Option<&ComputerId>,
     ) -> Result<(), RegistryError> {
+        self.start_at(name, expected, None).await
+    }
+
+    pub async fn start_at(
+        &self,
+        name: &str,
+        expected: Option<&ComputerId>,
+        boot: Option<u64>,
+    ) -> Result<(), RegistryError> {
         self.not_creating(name)?;
         let _in_use = self.in_use(name);
         let lifecycle = self.lifecycle.lock().await;
         let (record, _lease) = self.lease(name, expected).await?;
+        let state = self.at_boot(record.id, boot).await?;
+        if state.kind != ComputerKind::Independent {
+            return self.start_private(&record, &state).await;
+        }
         let settings = decode(&record)
             .inspect_err(|error| {
                 tracing::warn!(computer = %name, %error, "the computer's desktop is not started");
@@ -1110,7 +1165,7 @@ impl Computers {
             (true, _) => record.desktop_port,
             (false, _) => {
                 let _capacity = self.ensure_capacity().await?;
-                self.start_published(name, desktop)
+                self.start_independent(&record, desktop)
                     .await?
                     .or(record.desktop_port)
             }
@@ -1131,24 +1186,25 @@ impl Computers {
     async fn start_published(
         &self,
         name: &str,
+        target: &str,
         desktop: Option<(u16, u16)>,
     ) -> Result<Option<u16>, RegistryError> {
         let Some((guest, mut port)) = desktop else {
-            self.backend.start(name).await.map_err(gone(name))?;
+            self.backend.start(target).await.map_err(gone(name))?;
             return Ok(None);
         };
         let mut moved = None;
         let mut moves = 0;
         if port_taken(port) {
-            port = self.move_desktop_port(name, port, guest).await?;
+            port = self.move_desktop_port(name, target, port, guest).await?;
             moved = Some(port);
             moves += 1;
         }
         loop {
-            match self.backend.start(name).await {
+            match self.backend.start(target).await {
                 Err(BackendError::AddressInUse) if moves < PORT_MOVES => {
                     tracing::warn!(computer = %name, port, "the computer's desktop port was taken at boot");
-                    port = self.move_desktop_port(name, port, guest).await?;
+                    port = self.move_desktop_port(name, target, port, guest).await?;
                     moved = Some(port);
                     moves += 1;
                 }
@@ -1162,9 +1218,30 @@ impl Computers {
         name: &str,
         expected: Option<&ComputerId>,
     ) -> Result<(), RegistryError> {
+        self.stop_at(name, expected, None).await
+    }
+
+    async fn at_boot(&self, id: ComputerId, boot: Option<u64>) -> Result<Lifecycle, RegistryError> {
+        let state = self.lifecycle(id).await?;
+        if boot.is_some_and(|expected| state.boot != expected) {
+            return Err(LifecycleError::Changed("computer boot").into());
+        }
+        Ok(state)
+    }
+
+    pub async fn stop_at(
+        &self,
+        name: &str,
+        expected: Option<&ComputerId>,
+        boot: Option<u64>,
+    ) -> Result<(), RegistryError> {
         self.not_creating(name)?;
         let _lifecycle = self.lifecycle.lock().await;
         let (record, _lease) = self.lease(name, expected).await?;
+        let state = self.at_boot(record.id, boot).await?;
+        if state.kind != ComputerKind::Independent {
+            return self.stop_private(&record, &state).await;
+        }
         self.backend.stop(name).await.map_err(gone(name))?;
         self.forget_desktop(record.id);
         Ok(())
@@ -1189,11 +1266,14 @@ impl Computers {
         let Some(ended_ms) = self.activity.last_ended(name) else {
             return Ok(false);
         };
-        if record.used_ms.max(ended_ms) > unused_since_ms
+        let state = self.lifecycle(computer).await?;
+        if state.kind == ComputerKind::Disposable
+            || state.pending.is_some()
+            || record.used_ms.max(ended_ms) > unused_since_ms
             || busy()
             || !self
                 .backend
-                .info(name)
+                .info(&runtime(&record, &state))
                 .await
                 .map_err(gone(name))?
                 .state
@@ -1201,8 +1281,12 @@ impl Computers {
         {
             return Ok(false);
         }
-        self.backend.stop(name).await.map_err(gone(name))?;
-        self.forget_desktop(record.id);
+        if state.kind == ComputerKind::Independent {
+            self.backend.stop(name).await.map_err(gone(name))?;
+            self.forget_desktop(record.id);
+        } else {
+            self.stop_private(&record, &state).await?;
+        }
         Ok(true)
     }
 
@@ -1227,10 +1311,24 @@ impl Computers {
         stop_first: bool,
         expected: Option<&ComputerId>,
     ) -> Result<ComputerId, RegistryError> {
+        self.remove_at(name, stop_first, expected, None).await
+    }
+
+    pub async fn remove_at(
+        &self,
+        name: &str,
+        stop_first: bool,
+        expected: Option<&ComputerId>,
+        boot: Option<u64>,
+    ) -> Result<ComputerId, RegistryError> {
         self.not_creating(name)?;
         let _lifecycle = self.lifecycle.lock().await;
         let _removal = self.removal.write().await;
         let (record, _lease) = self.lease(name, expected).await?;
+        let state = self.at_boot(record.id, boot).await?;
+        if state.kind != ComputerKind::Independent {
+            return self.remove_private(&record, &state, stop_first).await;
+        }
         match self.backend.info(name).await {
             Ok(info) if info.state.is_up() && !stop_first => {
                 return Err(RegistryError::Running(name.to_owned()));
@@ -1266,7 +1364,17 @@ impl Computers {
         name: &str,
         expected: Option<&ComputerId>,
     ) -> Result<DesktopTarget, RegistryError> {
+        self.desktop_at(name, expected, None).await
+    }
+
+    pub async fn desktop_at(
+        &self,
+        name: &str,
+        expected: Option<&ComputerId>,
+        boot: Option<u64>,
+    ) -> Result<DesktopTarget, RegistryError> {
         let record = self.expected(name, expected).await?;
+        let state = self.ready_at(&record, boot).await?;
         let settings = decode(&record)?;
         let guest_port = settings
             .capabilities
@@ -1277,7 +1385,7 @@ impl Computers {
             .ok_or_else(|| RegistryError::DesktopUnpublished(name.to_owned()))?;
         if !self
             .backend
-            .info(name)
+            .info(&runtime(&record, &state))
             .await
             .map_err(gone(name))?
             .state
@@ -1285,28 +1393,41 @@ impl Computers {
         {
             return Err(BackendError::NotRunning(name.to_owned()).into());
         }
+        let password_file = if settings.home_gib.is_some() {
+            self.boot_secret(record.id, state.boot)?
+        } else {
+            secret::password_path(&self.secrets_dir()?, record.id)?
+        };
         Ok(DesktopTarget {
             computer: record.id,
             port,
             guest_port,
-            password_file: secret::password_path(&self.secrets_dir()?, record.id)?,
+            password_file,
             home: settings.home(),
             a11y: settings.capabilities.a11y.clone(),
             windows: settings.capabilities.windows,
-            readiness: self
-                .desktops
-                .borrow()
-                .get(&record.id)
-                .map(|(boot, _)| Readiness {
-                    states: Arc::clone(&self.desktops),
-                    boot: *boot,
-                }),
+            readiness: Some(Readiness {
+                states: Arc::clone(&self.desktops),
+                token: self
+                    .desktops
+                    .borrow()
+                    .get(&record.id)
+                    .map(|(token, _)| *token),
+                store: Arc::clone(&self.store),
+                boot: state.boot,
+            }),
         })
     }
 
     /// Every computer, oldest first, with what the backend says of it now.
     pub async fn list(&self) -> Result<Vec<Computer>, RegistryError> {
         let records = self.with_store(|store| store.list()).await?;
+        let mut states: HashMap<_, _> = self
+            .with_store(|store| store.lifecycles())
+            .await?
+            .into_iter()
+            .map(|state| (state.computer, state))
+            .collect();
         let mut infos: HashMap<String, ComputerInfo> = self
             .backend
             .list()
@@ -1316,35 +1437,42 @@ impl Computers {
             .collect();
         records
             .into_iter()
-            .map(|record| {
-                let info = infos.remove(&record.name);
-                self.computer(record, info)
+            .filter_map(|record| {
+                let state = states.remove(&record.id)?;
+                let info = infos.remove(&runtime(&record, &state));
+                Some(self.computer(record, state, info))
             })
             .collect()
     }
 
     pub async fn get(&self, name: &str) -> Result<Computer, RegistryError> {
         let record = self.record(name).await?;
-        let info = match self.backend.info(name).await {
+        let state = self.lifecycle(record.id).await?;
+        let info = match self.backend.info(&runtime(&record, &state)).await {
             Ok(info) => Some(info),
             Err(BackendError::NotFound(_)) => None,
             Err(error) => return Err(error.into()),
         };
-        self.computer(record, info)
+        self.computer(record, state, info)
     }
 
     fn computer(
         &self,
         record: ComputerRecord,
+        lifecycle: Lifecycle,
         info: Option<ComputerInfo>,
     ) -> Result<Computer, RegistryError> {
-        let state = info.as_ref().map(|info| info.state);
+        let state = match (&info, lifecycle.kind) {
+            (None, ComputerKind::Linked) => Some(ComputerState::Stopped),
+            _ => info.as_ref().map(|info| info.state),
+        };
         let desktop = state
             .is_some_and(ComputerState::is_up)
             .then(|| self.desktop_state(record.id))
             .flatten();
         Ok(Computer {
             settings: decode(&record)?,
+            lifecycle,
             progress: self.creates.borrow().get(&record.id).cloned(),
             record,
             state,
@@ -1369,24 +1497,46 @@ impl Computers {
     ) -> Result<SizePlan, RegistryError> {
         let record = self.expected(name, expected).await?;
         let settings = decode(&record)?;
-        let info = self.backend.info(name).await.map_err(gone(name))?;
+        let state = self.ready(&record).await?;
+        let target = runtime(&record, &state);
+        let running = self.running_for_size(&target, &state).await?;
         let mut plan = SizePlan {
             id: record.id,
             size: settings.size(),
             revision: settings.revision,
-            running: info.state.is_up(),
+            running,
             effects: Vec::new(),
             conflicts: Vec::new(),
         };
-        match changes(name, &settings.size(), resize, &self.config) {
+        match self.size_changes(name, &settings, resize) {
+            Ok(resize) if state.kind == ComputerKind::Linked && !running => {
+                for (field, value) in [
+                    (SizeField::Cpus, resize.cpus),
+                    (SizeField::MemoryMib, resize.memory_mib),
+                    (SizeField::DiskGib, resize.disk_gib),
+                ] {
+                    if value.is_some() {
+                        plan.effects.push((field, ResizeEffect::NextStart));
+                    }
+                }
+            }
             Ok(resize) => {
                 let planned = self
                     .backend
-                    .plan_resize(name, &resize)
+                    .plan_resize(&target, &resize)
                     .await
                     .map_err(gone(name))?;
                 plan.effects = planned.effects;
                 plan.conflicts = planned.conflicts;
+                if state.kind == ComputerKind::Disposable
+                    && (!running
+                        || plan
+                            .effects
+                            .iter()
+                            .any(|(_, effect)| *effect != ResizeEffect::Now))
+                {
+                    plan.conflicts.push(LIVE_ONLY.to_owned());
+                }
             }
             Err(RegistryError::Invalid(conflict)) if conflict != NOTHING_TO_CHANGE => {
                 plan.conflicts.push(conflict);
@@ -1395,6 +1545,32 @@ impl Computers {
             Err(error) => return Err(error),
         }
         Ok(plan)
+    }
+
+    fn size_changes(
+        &self,
+        name: &str,
+        settings: &ComputerSettings,
+        resize: Resize,
+    ) -> Result<Resize, RegistryError> {
+        let size = settings.size();
+        let resize = changes(name, &size, resize, &self.config)?;
+        if let Some(home) = settings.home_gib {
+            self.check_disks(&resize.applied_to(&size), home)?;
+        }
+        Ok(resize)
+    }
+
+    async fn running_for_size(
+        &self,
+        target: &str,
+        state: &Lifecycle,
+    ) -> Result<bool, RegistryError> {
+        match self.backend.info(target).await {
+            Ok(info) => Ok(info.state.is_up()),
+            Err(BackendError::NotFound(_)) if state.kind == ComputerKind::Linked => Ok(false),
+            Err(error) => Err(gone(target)(error)),
+        }
     }
 
     /// Changes computer `name`'s size by `resize`, refused when `expected` names another
@@ -1420,29 +1596,50 @@ impl Computers {
                 size: settings.size(),
             });
         }
-        let before = settings.size();
-        let resize = changes(name, &before, resize, &self.config)?;
-        let running = self
-            .backend
-            .info(name)
-            .await
-            .map_err(gone(name))?
-            .state
-            .is_up();
+        let resize = self.size_changes(name, &settings, resize)?;
+        let state = self.ready(&record).await?;
+        let target = runtime(&record, &state);
+        let running = self.running_for_size(&target, &state).await?;
+        if state.kind == ComputerKind::Disposable && (!running || policy != ResizePolicy::Now) {
+            return Err(RegistryError::Invalid(LIVE_ONLY.to_owned()));
+        }
+        if state.kind == ComputerKind::Linked {
+            if !running {
+                let wanted = resize.applied_to(&settings.size());
+                self.store_size(&record, settings, wanted).await?;
+                return self.get(name).await;
+            }
+            if policy == ResizePolicy::Restart {
+                return Err(RegistryError::Invalid(RESET_REQUIRED.to_owned()));
+            }
+        }
         let mut boot = None;
         let resized = match (running, policy) {
             (false, _) | (true, ResizePolicy::NextStart) => self
                 .backend
-                .save_size(name, &resize)
+                .save_size(&target, &resize)
                 .await
                 .map_err(gone(name)),
-            (true, ResizePolicy::Now) => self.resize_live(name, &resize).await,
+            (true, ResizePolicy::Now) => self.resize_live(&target, &resize).await,
+            (true, ResizePolicy::Restart) if state.kind == ComputerKind::Draft => {
+                self.backend.save_size(&target, &resize).await?;
+                let saved = self.backend.size(&target).await?;
+                self.store_size(&record, settings, saved).await?;
+                self.stop_private(&record, &state).await?;
+                let current = self.expected(name, Some(&record.id)).await?;
+                self.start_private(&current, &self.lifecycle(record.id).await?)
+                    .await?;
+                return self.get(name).await;
+            }
             (true, ResizePolicy::Restart) => {
                 self.restart_resized(&record, &settings, &resize, &mut boot)
                     .await
             }
         };
-        let recorded = self.record_size(&record, settings).await;
+        let recorded = match self.backend.size(&target).await {
+            Ok(size) => self.store_size(&record, settings, size).await,
+            Err(error) => Err(gone(name)(error)),
+        };
         drop(lifecycle);
         if let Some(boot) = boot {
             self.boot(boot).await;
@@ -1495,7 +1692,7 @@ impl Computers {
         self.forget_desktop(record.id);
         let desktop = settings.capabilities.vnc_port.zip(record.desktop_port);
         let _capacity = self.ensure_capacity().await?;
-        let error = match self.start_published(name, desktop).await {
+        let error = match self.start_independent(record, desktop).await {
             Ok(moved) => {
                 *boot = self.begin_boot(record.id, name, settings, moved.or(record.desktop_port));
                 return Ok(());
@@ -1522,7 +1719,7 @@ impl Computers {
         };
         let restarted = match restored {
             Ok(()) => self
-                .start_published(name, desktop)
+                .start_independent(record, desktop)
                 .await
                 .map_err(|error| match error {
                     RegistryError::Backend(error) => error,
@@ -1552,13 +1749,13 @@ impl Computers {
     /// Records the size the backend now saves for computer `record`, `settings` its settings
     /// then, counting a change in its revision. Refused when another process changed its
     /// record meanwhile.
-    async fn record_size(
+    async fn store_size(
         &self,
         record: &ComputerRecord,
         mut settings: ComputerSettings,
+        size: Size,
     ) -> Result<(), RegistryError> {
         let name = record.name.as_str();
-        let size = self.backend.size(name).await.map_err(gone(name))?;
         if size == settings.size() {
             return Ok(());
         }
@@ -1583,8 +1780,12 @@ impl Computers {
 
     /// The end of the output the computer's commands wrote, at most `max_bytes`.
     pub async fn logs(&self, name: &str, max_bytes: usize) -> Result<LogTail, RegistryError> {
-        self.record(name).await?;
-        self.backend.logs(name, max_bytes).await.map_err(gone(name))
+        let record = self.record(name).await?;
+        let target = runtime(&record, &self.ready(&record).await?);
+        self.backend
+            .logs(&target, max_bytes)
+            .await
+            .map_err(gone(name))
     }
 
     /// Marks the computer used now, which the idle stop reads.
@@ -1599,13 +1800,29 @@ impl Computers {
     pub async fn exec(
         &self,
         name: &str,
+        spec: ExecSpec,
+        expected: Option<&ComputerId>,
+    ) -> Result<Box<dyn ExecRun>, RegistryError> {
+        self.exec_at(name, spec, expected, None).await
+    }
+
+    pub async fn exec_at(
+        &self,
+        name: &str,
         mut spec: ExecSpec,
         expected: Option<&ComputerId>,
+        boot: Option<u64>,
     ) -> Result<Box<dyn ExecRun>, RegistryError> {
         let in_use = self.in_use(name);
         let _removal = self.removal.read().await;
-        self.prepare(name, &mut spec.process, expected).await?;
-        let run = self.backend.exec(name, &spec).await.map_err(gone(name))?;
+        let (target, _guard) = self
+            .prepare(name, &mut spec.process, expected, boot, false)
+            .await?;
+        let run = self
+            .backend
+            .exec(&target, &spec)
+            .await
+            .map_err(gone(name))?;
         Ok(Box::new(BusyRun {
             run,
             _in_use: in_use,
@@ -1619,11 +1836,23 @@ impl Computers {
         read: FileRead,
         expected: Option<&ComputerId>,
     ) -> Result<FileSlice, RegistryError> {
+        self.read_file_at(name, path, read, expected, None).await
+    }
+
+    pub async fn read_file_at(
+        &self,
+        name: &str,
+        path: &str,
+        read: FileRead,
+        expected: Option<&ComputerId>,
+        boot: Option<u64>,
+    ) -> Result<FileSlice, RegistryError> {
         let _in_use = self.in_use(name);
         let _removal = self.removal.read().await;
-        self.expected(name, expected).await?;
+        let (record, _guard) = self.access(name, expected).await?;
+        let target = runtime(&record, &self.ready_at(&record, boot).await?);
         self.backend
-            .read_file(name, path, read)
+            .read_file(&target, path, read)
             .await
             .map_err(gone(name))
     }
@@ -1635,11 +1864,24 @@ impl Computers {
         contents: &[u8],
         expected: Option<&ComputerId>,
     ) -> Result<(), RegistryError> {
+        self.write_file_at(name, path, contents, expected, None)
+            .await
+    }
+
+    pub async fn write_file_at(
+        &self,
+        name: &str,
+        path: &str,
+        contents: &[u8],
+        expected: Option<&ComputerId>,
+        boot: Option<u64>,
+    ) -> Result<(), RegistryError> {
         let _in_use = self.in_use(name);
         let _removal = self.removal.read().await;
-        self.expected(name, expected).await?;
+        let (record, _guard) = self.access(name, expected).await?;
+        let target = runtime(&record, &self.ready_at(&record, boot).await?);
         self.backend
-            .write_file(name, path, contents)
+            .write_file(&target, path, contents)
             .await
             .map_err(gone(name))
     }
@@ -1648,14 +1890,27 @@ impl Computers {
     pub async fn start_pty(
         &self,
         name: &str,
+        spec: PtySpec,
+        expected: Option<&ComputerId>,
+    ) -> Result<PtyJob, RegistryError> {
+        self.start_pty_at(name, spec, expected, None, false).await
+    }
+
+    pub async fn start_pty_at(
+        &self,
+        name: &str,
         mut spec: PtySpec,
         expected: Option<&ComputerId>,
+        boot: Option<u64>,
+        admin: bool,
     ) -> Result<PtyJob, RegistryError> {
         let _in_use = self.in_use(name);
         let _removal = self.removal.read().await;
-        self.prepare(name, &mut spec.process, expected).await?;
+        let (target, _guard) = self
+            .prepare(name, &mut spec.process, expected, boot, admin)
+            .await?;
         self.backend
-            .start_pty(name, &spec)
+            .start_pty(&target, &spec)
             .await
             .map_err(gone(name))
     }
@@ -1665,16 +1920,28 @@ impl Computers {
         name: &str,
         process: &mut ProcessSpec,
         expected: Option<&ComputerId>,
-    ) -> Result<(), RegistryError> {
-        let record = self.expected(name, expected).await?;
+        boot: Option<u64>,
+        admin: bool,
+    ) -> Result<(String, Option<OperationLock>), RegistryError> {
+        let (record, guard) = self.access(name, expected).await?;
+        let state = self.ready_at(&record, boot).await?;
         let settings = decode(&record)?;
-        if process.user.is_none()
+        if admin {
+            if state.kind != ComputerKind::Draft || expected.is_none() || boot.is_none() {
+                return Err(RegistryError::Invalid(
+                    "open the administrator terminal on a running template draft".to_owned(),
+                ));
+            }
+            process.user = Some(ROOT_USER.to_owned());
+            process.cwd = Some(GUEST_ROOT.to_owned());
+        } else if process.user.is_none()
             && let Some(home) = settings.home()
         {
             process.cwd.get_or_insert(home);
             process.user = settings.capabilities.user;
         }
-        self.touch(name).await
+        self.touch(name).await?;
+        Ok((runtime(&record, &state), guard))
     }
 
     /// Reads what the pulled image declares. An image the backend cannot describe still runs,
@@ -1744,6 +2011,15 @@ impl Computers {
         id: ComputerId,
         name: &str,
     ) -> Result<Option<OperationLock>, RegistryError> {
+        self.lock_computer(id, name, true).await
+    }
+
+    async fn lock_computer(
+        &self,
+        id: ComputerId,
+        name: &str,
+        exclusive: bool,
+    ) -> Result<Option<OperationLock>, RegistryError> {
         let Some(capacity) = self.backend.capacity_lock() else {
             return Ok(None);
         };
@@ -1757,13 +2033,22 @@ impl Computers {
             let file = File::options()
                 .create(true)
                 .truncate(false)
+                .read(true)
                 .write(true)
                 .mode(CAPACITY_LOCK_MODE)
                 .open(&path)
                 .map_err(failed)?;
-            match file.try_lock() {
+            let locked = if exclusive {
+                file.try_lock()
+            } else {
+                file.try_lock_shared()
+            };
+            match locked {
                 Ok(()) if file.metadata().map_err(failed)?.nlink() != 0 => {
-                    Ok(Some(OperationLock { _held: file, path }))
+                    Ok(Some(OperationLock {
+                        _held: file,
+                        unlink: exclusive.then_some(path),
+                    }))
                 }
                 Ok(()) | Err(TryLockError::WouldBlock) => Err(RegistryError::Busy(name)),
                 Err(TryLockError::Error(source)) => Err(failed(source)),
@@ -1778,8 +2063,25 @@ impl Computers {
         name: &str,
         expected: Option<&ComputerId>,
     ) -> Result<(ComputerRecord, Option<OperationLock>), RegistryError> {
+        self.lock_expected(name, expected, true).await
+    }
+
+    async fn access(
+        &self,
+        name: &str,
+        expected: Option<&ComputerId>,
+    ) -> Result<(ComputerRecord, Option<OperationLock>), RegistryError> {
+        self.lock_expected(name, expected, false).await
+    }
+
+    async fn lock_expected(
+        &self,
+        name: &str,
+        expected: Option<&ComputerId>,
+        exclusive: bool,
+    ) -> Result<(ComputerRecord, Option<OperationLock>), RegistryError> {
         let record = self.expected(name, expected).await?;
-        let lock = self.operation_lock(record.id, name).await?;
+        let lock = self.lock_computer(record.id, name, exclusive).await?;
         if lock.is_none() {
             return Ok((record, None));
         }
@@ -1808,9 +2110,9 @@ impl Computers {
     }
 
     /// Runs database work off the async executor.
-    async fn with_store<T: Send + 'static>(
+    async fn with_store<T: Send + 'static, E: Into<RegistryError> + Send + 'static>(
         &self,
-        work: impl FnOnce(&mut ComputerStore) -> Result<T, ComputerStoreError> + Send + 'static,
+        work: impl FnOnce(&mut ComputerStore) -> Result<T, E> + Send + 'static,
     ) -> Result<T, RegistryError> {
         let store = Arc::clone(&self.store);
         tokio::task::spawn_blocking(move || {
@@ -1818,7 +2120,7 @@ impl Computers {
         })
         .await
         .map_err(|error| RegistryError::Task(error.to_string()))?
-        .map_err(RegistryError::from)
+        .map_err(Into::into)
     }
 }
 
@@ -2154,7 +2456,10 @@ mod tests {
     use caudra_config::ComputersConfig;
     use caudra_config::computers::ComputerNetwork;
     use caudra_storage::StateDir;
-    use caudra_storage::computers::{ComputerStore, ComputerStoreError};
+    use caudra_storage::computers::{
+        Claim, ComputerKind, ComputerStore, ComputerStoreError, Intent, SystemId,
+    };
+    use caudra_storage::id::ComputerId;
     use rusqlite::Connection;
     use tempfile::TempDir;
     use test_case::test_case;
@@ -2164,11 +2469,11 @@ mod tests {
     use tokio::time::timeout;
 
     use super::{
-        BOOT_SHELL, ComputerSettings, Computers, CreateRequest, DETACH_ARGV0, DETACH_SCRIPT,
-        DesktopState, KILLED_START, MAX_BOOT_OUTPUT, MAX_CPUS_KEY, MAX_DISK_KEY,
-        MAX_IMAGE_REF_BYTES, MAX_MEMORY_KEY, MAX_PROJECT_BYTES, Opened, PORT_MOVES, RegistryError,
-        ResizePolicy, SHELL_SCRIPT_FLAG, USER_CREATOR, VNC_PASSWORD_FILE_ENV,
-        VNC_PASSWORD_GUEST_PATH,
+        BOOT_SHELL, Computer, ComputerSettings, Computers, CreateRequest, DETACH_ARGV0,
+        DETACH_SCRIPT, DesktopState, DraftRequest, KILLED_START, LinkedRequest, MAX_BOOT_OUTPUT,
+        MAX_CPUS_KEY, MAX_DISK_KEY, MAX_IMAGE_REF_BYTES, MAX_MEMORY_KEY, MAX_PROJECT_BYTES, Opened,
+        PORT_MOVES, RegistryError, ResizePolicy, SHELL_SCRIPT_FLAG, USER_CREATOR,
+        VNC_PASSWORD_FILE_ENV, VNC_PASSWORD_GUEST_PATH, runtime,
     };
     use crate::archive::write_test_images;
     use crate::backend::{
@@ -2194,6 +2499,11 @@ mod tests {
     const SAME_REPOSITORY: &str = "ubuntu:local";
     const ANOTHER_REPOSITORY: &str = "me/other:1";
     const CATALOG_IMAGE: &str = "dev-ubuntu";
+    const HOME_GIB: u32 = 2;
+    const HOME_FILE: &str = "/home/ubuntu/owner";
+    const ROOT_FILE: &str = "/etc/version";
+    const FIRST: &[u8] = b"first";
+    const SECOND: &[u8] = b"second";
     const DIGEST: &str = "sha256:0123";
     const PUBLISHED_DIGEST: &str =
         "sha256:0000000000000000000000000000000000000000000000000000000000000000";
@@ -2379,6 +2689,10 @@ mod tests {
             let other = fixture.open().await;
             let id = owner.create(request(NAME, IMAGE)).await.unwrap().record.id;
             let (_, lease) = owner.lease(NAME, Some(&id)).await.unwrap();
+            assert!(matches!(
+                other.access(NAME, Some(&id)).await,
+                Err(RegistryError::Busy(_))
+            ));
             let refused = if stop {
                 other.stop(NAME, None).await
             } else {
@@ -2391,6 +2705,14 @@ mod tests {
             );
             other.create(request(OTHER, IMAGE)).await.unwrap();
             drop(lease);
+            let (_, reader) = other.access(NAME, Some(&id)).await.unwrap();
+            let (_, concurrent) = owner.access(NAME, Some(&id)).await.unwrap();
+            drop(reader);
+            assert!(matches!(
+                other.stop(NAME, None).await,
+                Err(RegistryError::Busy(_))
+            ));
+            drop(concurrent);
             other.stop(NAME, Some(&id)).await.unwrap();
             assert_eq!(owner.remove(NAME, false, Some(&id)).await.unwrap(), id);
         });
@@ -2632,6 +2954,222 @@ mod tests {
             size_bytes: None,
             configured: false,
         }
+    }
+
+    async fn draft(fixture: &Fixture) -> (Computers, ComputerId) {
+        let mut computers = fixture.open().await;
+        let mut image = pinned_image();
+        image.id = CATALOG_IMAGE.to_owned();
+        computers.catalog = Catalog::of(vec![image]);
+        fixture.backend.add_image(
+            IMAGE,
+            ImageInfo {
+                digest: Some(PUBLISHED_DIGEST.to_owned()),
+                labels: BTreeMap::from([(USER_LABEL.to_owned(), IMAGE_USER.to_owned())]),
+                command: Vec::new(),
+            },
+        );
+        let created = computers
+            .new_template(DraftRequest {
+                name: NAME.to_owned(),
+                image: CATALOG_IMAGE.to_owned(),
+                digest: PUBLISHED_DIGEST.to_owned(),
+                size: size(DEFAULT_CPUS, DEFAULT_MEMORY_MIB, DEFAULT_DISK_GIB),
+                home_gib: HOME_GIB,
+            })
+            .await
+            .unwrap();
+        (computers, created.record.id)
+    }
+
+    async fn preview(computers: &Computers, id: ComputerId, marker: &[u8]) -> (SystemId, Computer) {
+        computers
+            .write_file(NAME, ROOT_FILE, marker, Some(&id))
+            .await
+            .unwrap();
+        computers.stop(NAME, Some(&id)).await.unwrap();
+        let revision = computers.template(id).await.unwrap().revision;
+        let system = computers.seal_template(id, revision).await.unwrap();
+        let revision = computers.template(id).await.unwrap().revision;
+        assert!(
+            computers
+                .publish_template(id, revision, system, String::new())
+                .await
+                .is_err()
+        );
+        let preview = computers
+            .preview_template(id, revision, system)
+            .await
+            .unwrap();
+        assert_eq!(preview.lifecycle.kind, ComputerKind::Disposable);
+        (system, preview)
+    }
+
+    async fn publish(computers: &Computers, id: ComputerId, marker: &[u8]) -> u32 {
+        let (system, preview) = preview(computers, id, marker).await;
+        computers
+            .remove(&preview.record.name, true, Some(&preview.record.id))
+            .await
+            .unwrap();
+        let revision = computers.template(id).await.unwrap().revision;
+        computers
+            .publish_template(id, revision, system, String::new())
+            .await
+            .unwrap()
+    }
+
+    async fn marker(computers: &Computers, file: &str) -> Vec<u8> {
+        let read = FileRead {
+            offset: 0,
+            length: BOOT_CHUNK,
+            max_size: None,
+        };
+        computers
+            .read_file(OTHER, file, read, None)
+            .await
+            .unwrap()
+            .bytes
+            .to_vec()
+    }
+
+    #[test_case(true; "following")]
+    #[test_case(false; "pinned")]
+    fn template_restart_keeps_home_and_resolves_one_system(follow: bool) {
+        let fixture = Fixture::new();
+        block_on(async {
+            let (computers, template) = draft(&fixture).await;
+            let version = publish(&computers, template, FIRST).await;
+            let linked = computers
+                .new_linked(LinkedRequest {
+                    name: OTHER.to_owned(),
+                    template,
+                    version,
+                    follow,
+                    size: size(DEFAULT_CPUS, DEFAULT_MEMORY_MIB, DEFAULT_DISK_GIB),
+                    home_gib: HOME_GIB,
+                })
+                .await
+                .unwrap();
+            let id = linked.record.id;
+            computers
+                .write_file(OTHER, HOME_FILE, FIRST, Some(&id))
+                .await
+                .unwrap();
+            computers.start(NAME, Some(&template)).await.unwrap();
+            publish(&computers, template, SECOND).await;
+            assert_eq!(marker(&computers, ROOT_FILE).await, FIRST);
+            let name = runtime(&linked.record, &linked.lifecycle);
+            fixture.backend.stop(&name).await.unwrap();
+            let stopped = computers.get(OTHER).await.unwrap();
+            let reopened = fixture.open().await;
+            assert!(
+                reopened
+                    .reconcile_private(&stopped, LONG_AGO_MS)
+                    .await
+                    .unwrap()
+            );
+            assert!(matches!(
+                fixture.backend.info(&name).await,
+                Err(BackendError::NotFound(_))
+            ));
+            let growth = resize(None, None, Some(DEFAULT_DISK_GIB + 1));
+            let plan = reopened
+                .plan_resize(OTHER, Some(&id), growth.clone())
+                .await
+                .unwrap();
+            assert_eq!(
+                plan.effects,
+                [(SizeField::DiskGib, ResizeEffect::NextStart)]
+            );
+            reopened
+                .resize(
+                    OTHER,
+                    Some(&id),
+                    Some(plan.revision),
+                    growth,
+                    ResizePolicy::NextStart,
+                )
+                .await
+                .unwrap();
+            fixture.backend.fail_next_create();
+            assert!(reopened.start(OTHER, Some(&id)).await.is_err());
+            reopened.start(OTHER, Some(&id)).await.unwrap();
+            let stale = Some(linked.lifecycle.boot);
+            assert!(reopened.stop_at(OTHER, Some(&id), stale).await.is_err());
+            assert!(
+                reopened
+                    .write_file_at(OTHER, HOME_FILE, SECOND, Some(&id), stale)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(
+                reopened.get(OTHER).await.unwrap().size().disk_gib,
+                DEFAULT_DISK_GIB + 1
+            );
+            assert!(
+                !computers
+                    .reconcile_private(&stopped, LONG_AGO_MS)
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(marker(&reopened, HOME_FILE).await, FIRST);
+            assert_eq!(
+                marker(&reopened, ROOT_FILE).await,
+                if follow { SECOND } else { FIRST }
+            );
+        });
+    }
+
+    #[test_case(true; "discard_interrupted")]
+    #[test_case(false; "expired")]
+    fn template_preview_cleanup_is_fenced_and_repeatable(interrupted: bool) {
+        let mut fixture = Fixture::new();
+        fixture.backend = Arc::new(FakeBackend::with_capacity_lock(
+            fixture.state.path().join(CAPACITY_LOCK),
+        ));
+        block_on(async {
+            let (owner, template) = draft(&fixture).await;
+            let (system, preview) = preview(&owner, template, FIRST).await;
+            let name = &preview.record.name;
+            let id = preview.record.id;
+            let end = preview.lifecycle.launch.deadline_ms.unwrap();
+            assert!(!owner.stop_if_idle(name, id, end, || false).await.unwrap());
+            assert!(!owner.reconcile_private(&preview, end - 1).await.unwrap());
+            let (_, lock) = owner.lease(name, Some(&id)).await.unwrap();
+            let other = fixture.open().await;
+            let now = if interrupted {
+                let claim = Claim {
+                    owner: USER_CREATOR.to_owned(),
+                    plan: None,
+                    now_ms: LONG_AGO_MS,
+                };
+                ComputerStore::open(&fixture.state)
+                    .unwrap()
+                    .begin(id, preview.lifecycle.revision, Intent::Discard, &claim)
+                    .unwrap();
+                let target = runtime(&preview.record, &preview.lifecycle);
+                fixture.backend.stop(&target).await.unwrap();
+                fixture.backend.remove(&target).await.unwrap();
+                fixture.backend.remove_home(&id.to_string()).await.unwrap();
+                LONG_AGO_MS
+            } else {
+                end
+            };
+            let listed = other.get(name).await.unwrap();
+            assert!(!other.reconcile_private(&listed, now).await.unwrap());
+            drop(lock);
+            assert!(other.reconcile_private(&listed, now).await.unwrap());
+            assert!(!other.reconcile_private(&listed, now).await.unwrap());
+            assert_unknown(owner.get(name).await, name);
+            owner.start(NAME, Some(&template)).await.unwrap();
+            let revision = owner.template(template).await.unwrap().revision;
+            assert!(
+                owner
+                    .publish_template(template, revision, system, String::new())
+                    .await
+                    .is_err()
+            );
+        });
     }
 
     /// A digest-pinned catalog image that this machine has under its reference, as loading an
@@ -3310,6 +3848,35 @@ mod tests {
                 computers.get(NAME).await.unwrap().desktop,
                 Some(DesktopState::Starting)
             );
+        });
+    }
+
+    #[test]
+    fn desktop_reconnect_refuses_a_boot_started_by_another_registry() {
+        let fixture = Fixture::new();
+        fixture.backend.add_image(IMAGE, desktop_image());
+        fixture
+            .backend
+            .on_exec(desktop_boot(), CannedExec::default());
+        block_on(async {
+            let owner = fixture.open().await;
+            let created = owner.create(request(NAME, IMAGE)).await.unwrap();
+            let viewer = fixture.open().await;
+            let first = viewer.desktop(NAME, None).await.unwrap();
+            let ready = first.readiness.as_ref().unwrap();
+            assert!(ready.current(created.record.id).await);
+            owner.stop(NAME, None).await.unwrap();
+            owner.start(NAME, None).await.unwrap();
+            assert!(!ready.current(created.record.id).await);
+            assert!(
+                viewer
+                    .desktop_at(NAME, Some(&first.computer), first.boot())
+                    .await
+                    .is_err()
+            );
+            let current = viewer.desktop(NAME, None).await.unwrap();
+            assert_ne!(first.boot(), current.boot());
+            assert!(current.readiness.unwrap().current(created.record.id).await);
         });
     }
 

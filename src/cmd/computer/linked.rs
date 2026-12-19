@@ -11,13 +11,15 @@ use caudra_agent::tools::native::computer::wire::{
     AgentCall, AgentReply, AgentRequest, ExecReply, MAX_EXEC_TIMEOUT_SECS, MAX_FILE_BYTES,
     PROTOCOL_VERSION,
 };
-use caudra_computer::registry::RegistryError;
+use caudra_computer::registry::{LifecycleView, RegistryError};
 use caudra_config::computers::ComputerNetwork;
 use caudra_serve::computer_reach;
 use caudra_storage::StateDir;
+use caudra_storage::id::ComputerId;
 use color_eyre::Result;
 use color_eyre::eyre::{Context, bail, eyre};
 use futures_lite::future;
+use serde::Deserialize;
 use serde_json::Value;
 
 use super::linux::{
@@ -25,6 +27,7 @@ use super::linux::{
     guest_target, list_row, print_table, read_upload, running_hint, started_text, within_copy,
     write_all, write_download,
 };
+use super::templates;
 use crate::cli::{ComputerAction, ComputerNetworkArg};
 
 const NO_SHELL: &str = "`--node` opens no shell on a linked machine. Run commands there with `caudra computer exec --node`, or open a terminal from the Computers page of the web UI";
@@ -44,19 +47,48 @@ const CAPABILITIES_FIELD: &str = "capabilities";
 const DESKTOP_FIELD: &str = "desktop";
 const REASON_FIELD: &str = "reason";
 
+#[derive(Deserialize)]
+struct Target {
+    id: ComputerId,
+    lifecycle: Option<LifecycleView>,
+}
+
 pub(super) fn run(action: ComputerAction, node: String) -> Result<ExitCode> {
     let reach = computer_reach(StateDir::resolve().context("resolve state directory")?);
-    let answer = future::block_on(reach.call(call(node, request(&action)?)));
+    let mut asked = call(node.clone(), request(&action)?);
+    if let Some(name) = asked.request.computer()
+        && !matches!(asked.request, AgentRequest::Create { .. })
+    {
+        let get = call(
+            node.clone(),
+            AgentRequest::Get {
+                name: name.to_owned(),
+            },
+        );
+        let target: Target = match future::block_on(reach.call(get)) {
+            AgentReply::Ok(value) => serde_json::from_value(value).context(UNREADABLE)?,
+            AgentReply::Error(refusal) => bail!(refusal),
+        };
+        if let Some(lifecycle) = target.lifecycle {
+            templates::warn(&action, lifecycle.kind);
+            asked.boot = Some(lifecycle.boot);
+        }
+        asked.computer = Some(target.id.to_string());
+    }
+    let answer = future::block_on(reach.call(asked));
     let answer = match (answer, &action) {
         (AgentReply::Ok(value), _) => value,
         (AgentReply::Error(refusal), ComputerAction::Rm { name, stop: false })
             if refusal == RegistryError::Running(name.clone()).to_string() =>
         {
-            bail!(running_hint(name))
+            bail!(running_hint(name, Some(&node)))
         }
         (AgentReply::Error(refusal), _) => bail!(refusal),
     };
     match action {
+        ComputerAction::Template { action, json } => {
+            templates::print_linked(&action, answer, json, &node)?
+        }
         ComputerAction::List { json } => print_list(&answer, json)?,
         ComputerAction::Create { name, .. } => println!("Created {name}."),
         ComputerAction::Start { name } => println!("{}", started(&name, &answer)),
@@ -89,6 +121,7 @@ fn call(node: String, request: AgentRequest) -> AgentCall {
         session: None,
         user: true,
         computer: None,
+        boot: None,
         control: None,
         lease: None,
         node: Some(node),
@@ -100,6 +133,7 @@ fn call(node: String, request: AgentRequest) -> AgentCall {
 /// What `action` asks the linked machine, with the file a copy into a computer sends read.
 fn request(action: &ComputerAction) -> Result<AgentRequest> {
     Ok(match action {
+        ComputerAction::Template { action, .. } => templates::linked(action)?,
         ComputerAction::List { .. } => AgentRequest::List,
         ComputerAction::Create {
             name,
@@ -166,21 +200,26 @@ fn print_list(answer: &Value, json: bool) -> Result<()> {
             .and_then(|number| u32::try_from(number).ok())
             .unwrap_or_default()
     };
-    let rows: Vec<[String; 5]> = listed
+    let rows = listed
         .iter()
         .map(|computer| {
             let image = computer[IMAGE_ID_FIELD]
                 .as_str()
                 .map_or_else(|| text(computer, IMAGE_FIELD), str::to_owned);
-            list_row(
+            let target = Target::deserialize(computer).context(UNREADABLE)?;
+            let system = target.lifecycle.map_or_else(String::new, |lifecycle| {
+                templates::system(target.id, &lifecycle)
+            });
+            Ok(list_row(
                 &text(computer, NAME_FIELD),
                 &text(computer, STATE_FIELD),
                 &image,
                 number(computer, CPUS_FIELD),
                 number(computer, MEMORY_FIELD),
-            )
+                system,
+            ))
         })
-        .collect();
+        .collect::<Result<Vec<_>>>()?;
     print_table(&rows)
 }
 
@@ -220,6 +259,7 @@ fn exec_ended(answer: Value) -> Result<ExitCode> {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsString;
     use std::fs;
     use std::path::PathBuf;
 
@@ -231,9 +271,11 @@ mod tests {
     use caudra_agent::tools::native::computer::wire::{
         AgentRequest, MAX_EXEC_TIMEOUT_SECS, MAX_FILE_BYTES,
     };
+    use caudra_computer::registry::TEMPLATE_PROTOCOL;
+    use serde_json::{Value, json};
 
     use super::{NO_IMAGE, NO_KERNEL, NO_SHELL, TOO_LARGE_TO_COPY, call, decoded, request};
-    use crate::cli::{ComputerAction, ComputerImageAction, CopyEnd};
+    use crate::cli::{Cli, Command, ComputerAction, ComputerImageAction, CopyEnd};
 
     const NODE: &str = "4b1d-9c2e";
     const NAME: &str = "dev";
@@ -241,6 +283,42 @@ mod tests {
     const GUEST_FILE: &str = "/home/ubuntu/copy.txt";
     const FILE: &str = "notes.txt";
     const CONTENTS: &[u8] = b"line\n";
+    const ID: &str = "pc_01m232df0he19brhpvqh0g0vnj";
+    const NOT_TEMPLATE: &str = "expected a template command on the linked machine";
+
+    #[test_case(&["list"], json!({"action":"list"}); "capability_probe")]
+    #[test_case(&["seal", ID, "--revision", "4"], json!({"action":"seal", "template":ID, "revision":4}); "seal")]
+    #[test_case(&["preview", ID, "--revision", "4", "--system", "7"], json!({"action":"preview", "template":ID, "revision":4, "system":7}); "preview")]
+    #[test_case(&["publish", ID, "--revision", "5", "--system", "7", "--notes", "new tools", "--confirm"], json!({"action":"publish", "template":ID, "revision":5, "system":7, "notes":"new tools"}); "publish_exact_preview")]
+    #[test_case(&["retire", ID, "--revision", "6", "--system", "3"], json!({"action":"retire", "template":ID, "revision":6, "system":3}); "retire")]
+    #[test_case(&["revert", ID, "--revision", "6", "--version", "2"], json!({"action":"revert", "template":ID, "revision":6, "version":2}); "revert")]
+    #[test_case(&["pin", ID, "--revision", "1", "--version", "2"], json!({"action":"pin", "id":ID, "revision":1, "version":2}); "pin_child")]
+    #[test_case(&["follow", ID, "--revision", "2"], json!({"action":"pin", "id":ID, "revision":2, "version":null}); "follow_child")]
+    #[test_case(&["link", NAME, "--template", ID, "--version", "2", "--cpus", "4", "--memory-mib", "2048", "--disk-gib", "32", "--home-gib", "42"], json!({"action":"link", "name":NAME, "template":ID, "version":2, "follow":true, "size":{"cpus":4,"memory_mib":2048,"disk_gib":32}, "home_gib":42}); "follow_by_default_with_private_home")]
+    fn template_calls_are_versioned_and_user_only(args: &[&str], mut expected: Value) {
+        let args = ["caudra", "computer", "template", "--node", NODE]
+            .into_iter()
+            .chain(args.iter().copied())
+            .chain(["--json"])
+            .map(OsString::from);
+        let Some(Command::Computer {
+            node: Some(node),
+            action,
+        }) = Cli::parse_validated(args).unwrap().command
+        else {
+            panic!("{NOT_TEMPLATE}");
+        };
+        assert!(matches!(
+            action,
+            ComputerAction::Template { json: true, .. }
+        ));
+        let asked = call(node, request(&action).unwrap());
+        assert!(asked.user);
+        assert!(asked.session.is_none());
+        assert_eq!(asked.node.as_deref(), Some(NODE));
+        expected["protocol"] = TEMPLATE_PROTOCOL.into();
+        assert_eq!(asked.request, AgentRequest::Templates { request: expected });
+    }
 
     #[test_case(ComputerAction::Rm { name: NAME.to_owned(), stop: true }, AgentRequest::Remove { name: NAME.to_owned(), stop: true } ; "rm_stop")]
     #[test_case(ComputerAction::Exec { name: NAME.to_owned(), command: vec!["echo".to_owned(), "a b".to_owned()] }, AgentRequest::Exec { name: NAME.to_owned(), command: "echo 'a b'".to_owned(), cwd: None, env: Default::default(), timeout_sec: Some(MAX_EXEC_TIMEOUT_SECS) } ; "exec_quotes_each_argument")]

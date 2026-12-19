@@ -28,6 +28,7 @@ use caudra_browser::marks::JPEG;
 use caudra_config::computers::{
     MAX_PREVIEW_PNG_BYTES, MAX_SCREENSHOT_PNG_BYTES, is_observation_id, is_screenshot_id,
 };
+use caudra_storage::computers::ComputerKind;
 use caudra_storage::usage_ledger::LedgerPurpose;
 #[cfg(unix)]
 use rustix::process::geteuid;
@@ -239,6 +240,8 @@ const ISOLATION: &str = "isolated VM";
 const NO_HOST_FOLDERS: &str = "no host folders";
 const ON_MACHINE: &str = "on linked machine";
 const NODE_SEPARATOR: char = '/';
+const LINKED_RESET: &str = "only the private /home survives a restart";
+const DELETE_HOME: &str = "removing this computer deletes its private /home";
 const ANOTHER_SESSIONS: &str = "opened by another session";
 
 static ACTION_PARAM: ParamSchema = ParamSchema::Enum {
@@ -629,7 +632,6 @@ impl Tool for ComputerTool {
             request,
             node,
             approved: OnceLock::new(),
-            control: OnceLock::new(),
         }))
     }
 }
@@ -774,19 +776,15 @@ struct ComputerCall {
     /// The linked machine that runs the computer, by the hub's id for it; the session's own when
     /// `None`.
     node: Option<String>,
-    /// The ID of the computer the user was asked about, which the server checks the call
-    /// still acts in.
-    approved: OnceLock<String>,
-    /// The desktop's control generation when the call was checked, which the server refuses its
-    /// input for once the user took the desktop since.
-    control: OnceLock<u64>,
+    /// One review fixes the ID, boot and desktop control generation together.
+    approved: OnceLock<Placed>,
 }
 
 /// Where a call's requests go: the machine that runs the computer, and the computer the user was
 /// asked about there.
 struct Aim<'a> {
     node: Option<&'a str>,
-    approved: Option<&'a String>,
+    approved: Option<&'a Placed>,
 }
 
 /// The computer a call acts in, as the server describes it.
@@ -798,6 +796,7 @@ struct Placed {
     #[serde(default)]
     image_id: Option<String>,
     network: String,
+    lifecycle: Option<Boot>,
     #[serde(default)]
     control: Option<u64>,
     /// The linked machine that runs it, by the hub's id for it; the session's own when `None`.
@@ -805,7 +804,17 @@ struct Placed {
     node: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct Boot {
+    kind: ComputerKind,
+    boot: u64,
+}
+
 impl Placed {
+    fn boot(&self) -> Option<u64> {
+        self.lifecycle.as_ref().map(|state| state.boot)
+    }
+
     /// The line a prompt shows under the call: which computer on which machine, booted from
     /// what, and what it can reach.
     fn place(&self) -> String {
@@ -814,8 +823,15 @@ impl Placed {
             .as_deref()
             .map(|node| format!(" {ON_MACHINE} `{node}`"))
             .unwrap_or_default();
+        let lifecycle = self.lifecycle.as_ref().map_or_else(String::new, |state| {
+            let mut text = format!(" · {} · boot {}", state.kind, state.boot);
+            if state.kind == ComputerKind::Linked {
+                text.push_str(&format!(" · {LINKED_RESET}"));
+            }
+            text
+        });
         format!(
-            "In computer `{}`{machine} ({} · {ISOLATION} · network: {} · {NO_HOST_FOLDERS})",
+            "In computer `{}`{machine} ({} · {ISOLATION} · network: {} · {NO_HOST_FOLDERS}{lifecycle})",
             self.name,
             self.image_id.as_deref().unwrap_or(&self.image),
             self.network
@@ -825,9 +841,13 @@ impl Placed {
     /// What grants name the computer by: its ID, behind the linked machine's on another machine,
     /// so a grant never reaches a computer another machine reports under the same ID.
     fn granted(&self) -> String {
-        match &self.node {
+        let computer = match &self.node {
             Some(node) => format!("{node}{NODE_SEPARATOR}{}", self.id),
             None => self.id.clone(),
+        };
+        match self.boot() {
+            Some(boot) => format!("{computer}@{boot}"),
+            None => computer,
         }
     }
 
@@ -1099,13 +1119,13 @@ fn pending() -> MutexGuard<'static, BTreeMap<(String, u64), Pending>> {
 }
 
 /// A terminal as the server describes it.
-struct Described {
-    computer: Placed,
+struct Described<'a> {
+    computer: &'a Placed,
     /// Whether this session opened it.
     owned: bool,
 }
 
-impl Described {
+impl Described<'_> {
     fn place(&self, terminal: u64) -> String {
         let place = self.computer.place();
         match self.owned {
@@ -1211,7 +1231,7 @@ impl ToolInvocation for ComputerCall {
         &'a self,
         _ctx: &'a ToolContext,
     ) -> BoxFuture<'a, Option<PermissionScopes>> {
-        Box::pin(ready(asks(&self.request)))
+        Box::pin(ready(asks(&self.request, self.approved.get())))
     }
 
     /// What the user is asked before a call that acts in a computer, naming the computer by its
@@ -1261,7 +1281,7 @@ impl ToolInvocation for ComputerCall {
                     for resource in &mut intent.resources {
                         resource.attributes.extend(placed.attributes(action));
                     }
-                    let place = transfer.place(&placed, local, action);
+                    let place = transfer.place(placed, local, action);
                     match upload {
                         true => {
                             intent.risk = PermissionRisk::High;
@@ -1308,7 +1328,7 @@ impl ToolInvocation for ComputerCall {
                     ),
                     AgentRequest::Send { terminal, keys } => {
                         let described = self.described(ctx, *terminal).await?;
-                        let pending = Pending::of(&described.computer.id, *terminal);
+                        let pending = Pending::of(&described.computer.granted(), *terminal);
                         let (mut submitted, _) = pending.typed(keys);
                         let intent = match submitted.lines.is_empty() {
                             false => described.computer.typed(&submitted),
@@ -1432,6 +1452,7 @@ impl ToolInvocation for ComputerCall {
                         return Ok(None);
                     }
                     AgentRequest::Create { .. }
+                    | AgentRequest::Templates { .. }
                     | AgentRequest::Exec { .. }
                     | AgentRequest::Upload { .. }
                     | AgentRequest::Download { .. }
@@ -1463,8 +1484,7 @@ impl ToolInvocation for ComputerCall {
             Request::Run { spec, .. } => spec.name.clone(),
             _ => return None,
         };
-        let control = *self.control.get()?;
-        self.approved.get()?;
+        let control = self.approved.get()?.control?;
         let aim = self.aim();
         Some(Box::pin(async move {
             let mut failures = 0;
@@ -1520,9 +1540,9 @@ impl ToolInvocation for ComputerCall {
                 request,
                 node,
                 approved,
-                control,
             } = *self;
             let approved = approved.into_inner();
+            let control = approved.as_ref().and_then(|placed| placed.control);
             let aim = &Aim {
                 node: node.as_deref(),
                 approved: approved.as_ref(),
@@ -1541,19 +1561,17 @@ impl ToolInvocation for ComputerCall {
                     observe(ctx, request, aim).await
                 }
                 Request::Agent(request @ AgentRequest::Act { .. }) => {
-                    act(ctx, request, aim, control.into_inner()).await
+                    act(ctx, request, aim, control).await
                 }
                 Request::Agent(request @ AgentRequest::WaitFor { .. }) => {
                     waited(ctx, request, aim).await
                 }
                 Request::Agent(request) if inputs(&request) => {
-                    acted(ctx, request, aim, control.into_inner()).await
+                    acted(ctx, request, aim, control).await
                 }
-                Request::Agent(request) => agent(ctx, request, aim, control.into_inner()).await,
+                Request::Agent(request) => agent(ctx, request, aim, control).await,
                 Request::Open(request) => open(ctx, request, aim).await,
-                Request::Run { spec, once } => {
-                    drive(ctx, spec, once, aim, control.into_inner()).await
-                }
+                Request::Run { spec, once } => drive(ctx, spec, once, aim, control).await,
                 Request::Upload(transfer) => upload(ctx, transfer, aim).await,
                 Request::Download(transfer) => match download(ctx, &transfer, aim).await {
                     Ok(answer) => {
@@ -1606,7 +1624,8 @@ async fn drive(
         reach,
         name: spec.name.clone(),
         node: aim.node.map(str::to_owned),
-        computer: aim.approved.cloned(),
+        computer: aim.approved.map(|placed| placed.id.clone()),
+        boot: aim.approved.and_then(Placed::boot),
         control,
         lease: fastrand::u64(..),
         directory: ctx.permissions.project_cwd(),
@@ -1650,9 +1669,10 @@ async fn agent(
     };
     let answer = checked(ctx, request, aim, control).await;
     if let (Ok(_), Some((terminal, keys)), Some(computer)) = (&answer, typed, aim.approved) {
+        let computer = computer.granted();
         match keys {
-            Some(keys) => Pending::remember(computer, terminal, &keys),
-            None => Pending::forget(computer, terminal),
+            Some(keys) => Pending::remember(&computer, terminal, &keys),
+            None => Pending::forget(&computer, terminal),
         }
     }
     answer
@@ -2304,14 +2324,28 @@ fn run_gesture(spec: &RunSpec) -> String {
 /// What the user is asked before a lifecycle call: creating, starting, stopping or removing a
 /// computer asks every time. Every other call that changes something asks through its
 /// [`PermissionIntent`].
-fn asks(request: &Request) -> Option<PermissionScopes> {
+fn asks(request: &Request, approved: Option<&Placed>) -> Option<PermissionScopes> {
     match request {
         Request::Agent(
             request @ (AgentRequest::Create { .. }
             | AgentRequest::Start { .. }
             | AgentRequest::Stop { .. }
             | AgentRequest::Remove { .. }),
-        ) => Some(PermissionScopes::force_prompt(lifecycle(request))),
+        ) => {
+            let mut prompt = lifecycle(request);
+            if let Some(placed) = approved {
+                prompt.push_str(&format!(" · {}", placed.place()));
+                if matches!(request, AgentRequest::Remove { .. })
+                    && placed
+                        .lifecycle
+                        .as_ref()
+                        .is_some_and(|state| state.kind == ComputerKind::Linked)
+                {
+                    prompt.push_str(&format!(" · {DELETE_HOME}"));
+                }
+            }
+            Some(PermissionScopes::force_prompt(prompt))
+        }
         _ => None,
     }
 }
@@ -2390,7 +2424,7 @@ impl ComputerCall {
     }
 
     /// The computer `name`, which the call is then approved in.
-    async fn placed(&self, ctx: &ToolContext, name: &str) -> Result<Placed, ToolError> {
+    async fn placed(&self, ctx: &ToolContext, name: &str) -> Result<&Placed, ToolError> {
         let answer = ask(
             ctx,
             AgentRequest::Get {
@@ -2403,15 +2437,15 @@ impl ComputerCall {
             node: self.node.clone(),
             ..read_answer(answer)?
         };
-        let _ = self.approved.set(placed.id.clone());
-        if let Some(control) = placed.control {
-            let _ = self.control.set(control);
-        }
-        Ok(placed)
+        Ok(self.approved.get_or_init(|| placed))
     }
 
     /// The terminal numbered `terminal`, whose computer the call is then approved in.
-    async fn described(&self, ctx: &ToolContext, terminal: u64) -> Result<Described, ToolError> {
+    async fn described(
+        &self,
+        ctx: &ToolContext,
+        terminal: u64,
+    ) -> Result<Described<'_>, ToolError> {
         let answer = ask(ctx, AgentRequest::Describe { terminal }, &self.aim()).await;
         let reply: DescribeReply = read_answer(answer)?;
         let computer = Placed {
@@ -2419,10 +2453,9 @@ impl ComputerCall {
             ..read_answer(Ok(reply.computer))?
         };
         let session = ctx.session_id.as_ref().map(ToString::to_string);
-        let _ = self.approved.set(computer.id.clone());
         Ok(Described {
             owned: reply.opener.is_some() && reply.opener == session,
-            computer,
+            computer: self.approved.get_or_init(|| computer),
         })
     }
 }
@@ -2461,7 +2494,8 @@ fn call(
         version: PROTOCOL_VERSION,
         session: ctx.session_id.as_ref().map(ToString::to_string),
         user: false,
-        computer: aim.approved.cloned(),
+        computer: aim.approved.map(|placed| placed.id.clone()),
+        boot: aim.approved.and_then(Placed::boot),
         control,
         lease: None,
         node: aim.node.map(str::to_owned),
@@ -2731,12 +2765,12 @@ mod tests {
         PreviewReply, ScreenshotReply, TrackedReply, WaitForReply, WindowReply,
     };
     use super::{
-        ANOTHER_SESSIONS, ComputerTool, DOWNLOAD_ACTION, EXEC_ACTION, GUEST_WORKDIR,
-        JPEG_EXTENSION, MARKS_SUFFIX, NAME, NODE_FIELD, OBSERVE_DESKTOP, PNG_EXTENSION,
-        PRIVATE_DIR_MODE, Pending, READ_CLIPBOARD, RUN_ACTION, Request, SCREENSHOT_FILE_MODE,
-        SCREENSHOT_ONLY_NOTE, SHARED_SCREENSHOTS_DIR, TAKE_SCREENSHOT, UNAVAILABLE, UNCHANGED_NOTE,
-        UNREADABLE_ANSWER, UNTRUSTED_NOTE, UPLOAD_ACTION, header, permission_contract,
-        read_approved, screenshots_dir, unavailable, write_approved,
+        ANOTHER_SESSIONS, ComputerTool, DELETE_HOME, DOWNLOAD_ACTION, EXEC_ACTION, GUEST_WORKDIR,
+        JPEG_EXTENSION, LINKED_RESET, MARKS_SUFFIX, NAME, NODE_FIELD, OBSERVE_DESKTOP,
+        PNG_EXTENSION, PRIVATE_DIR_MODE, Pending, READ_CLIPBOARD, RUN_ACTION, Request,
+        SCREENSHOT_FILE_MODE, SCREENSHOT_ONLY_NOTE, SHARED_SCREENSHOTS_DIR, TAKE_SCREENSHOT,
+        UNAVAILABLE, UNCHANGED_NOTE, UNREADABLE_ANSWER, UNTRUSTED_NOTE, UPLOAD_ACTION, header,
+        permission_contract, read_approved, screenshots_dir, unavailable, write_approved,
     };
     use crate::agent::tool_dispatch::{self, Emit};
     use crate::code::app_tabs::{AppTabHost, Opening};
@@ -2786,6 +2820,7 @@ mod tests {
     const OTHER_TEXT: &str = "not approved";
     const DOWNLOADED: &[u8] = b"from the computer";
     const COMPUTER_ID: &str = "0f3c9a52";
+    const BOOT: u64 = 4;
     const REUSED_ID: &str = "7d21e6b0";
     const IMAGE_ID: &str = "desktop-ubuntu";
     const PLACE: &str =
@@ -3275,12 +3310,21 @@ mod tests {
     #[test_case(json!({"action": "click", "name": BOX, "screenshot_id": SHOT, "x": 1, "y": 1, "button": "fourth"}) ; "click_with_an_unknown_button")]
     #[test_case(json!({"action": "open", "name": BOX, "view": "desktop", "terminal": TERMINAL}) ; "desktop_with_a_terminal")]
     #[test_case(json!({"action": "open", "name": BOX, "view": "browser"}) ; "an_unknown_view")]
+    #[test_case(json!({"action": "templates", "request": {"protocol":1, "action":"list"}}) ; "user_only_templates")]
+    #[test_case(json!({"action": "get", "name": BOX, "user": true}) ; "user_cannot_be_claimed")]
+    #[test_case(json!({"action": "get", "name": BOX, "boot": BOOT}) ; "boot_cannot_be_supplied")]
     fn malformed_calls_are_refused(input: Value) {
         assert!(ComputerTool.parse(&input).is_err());
     }
 
     fn computer_view(id: &str) -> Value {
         json!({"id": id, "name": BOX, "image": "ubuntu", "image_id": IMAGE_ID, "network": "public"})
+    }
+
+    fn linked_view(boot: u64) -> Value {
+        let mut view = computer_view(COMPUTER_ID);
+        view["lifecycle"] = json!({"kind":"linked", "boot":boot});
+        view
     }
 
     fn computer(id: &str) -> AgentReply {
@@ -3726,6 +3770,22 @@ mod tests {
 
         assert!(runs_unasked(&manager, &exec_in(COMPUTER_ID, LISTING)));
         assert!(!runs_unasked(&manager, &exec_in(REUSED_ID, LISTING)));
+    }
+
+    #[test]
+    fn a_conversation_grant_does_not_cross_a_restart() {
+        let manager = manager_with(Vec::new(), false);
+        let command = |boot, text| {
+            let ctx = stub_ctx(&AgentMode::Build);
+            intent_of(&ctx, exec_of(text), vec![AgentReply::Ok(linked_view(boot))]).unwrap()
+        };
+        enforced(
+            &manager,
+            &command(BOOT, CARGO_BUILD),
+            allow(COMPUTER_OPTION, PermissionLifetime::Conversation),
+        );
+        assert!(runs_unasked(&manager, &command(BOOT, LISTING)));
+        assert!(!runs_unasked(&manager, &command(BOOT + 1, LISTING)));
     }
 
     #[test]
@@ -4939,13 +4999,50 @@ mod tests {
     fn an_approved_call_names_its_computer_to_the_server(input: Value, answer: AgentReply) {
         let ctx = served_ctx();
         let call = ComputerTool.parse(&input).unwrap();
-        let (fake, _turn) = installed(None, vec![computer(COMPUTER_ID), answer]);
+        let (fake, _turn) = installed(None, vec![AgentReply::Ok(linked_view(BOOT)), answer]);
 
         smol::block_on(call.preflight(&ctx)).unwrap();
         smol::block_on(call.execute(&ctx));
 
         let calls = fake.calls.lock().unwrap();
+        assert_eq!(calls[0].boot, None);
         assert_eq!(calls[1].computer.as_deref(), Some(COMPUTER_ID));
+        assert_eq!(calls[1].boot, Some(BOOT));
+        assert!(!calls[1].user);
+    }
+
+    #[test]
+    fn a_terminal_review_binds_the_node_and_boot_from_its_description() {
+        let ctx = served_ctx();
+        let mut input = send_of(TERMINAL, "ls\n");
+        input[NODE_FIELD] = LINKED_NODE.into();
+        let call = ComputerTool.parse(&input).unwrap();
+        let described = json!({"computer": linked_view(BOOT), "opener": null});
+        let (fake, _turn) = installed(
+            None,
+            vec![AgentReply::Ok(described), AgentReply::Ok(json!({}))],
+        );
+        let intent = smol::block_on(call.preflight(&ctx)).unwrap().unwrap();
+        assert!(intent.place.unwrap().contains(LINKED_RESET));
+        smol::block_on(call.execute(&ctx));
+        let calls = fake.calls.lock().unwrap();
+        assert_eq!(calls[1].node.as_deref(), Some(LINKED_NODE));
+        assert_eq!(calls[1].computer.as_deref(), Some(COMPUTER_ID));
+        assert_eq!(calls[1].boot, Some(BOOT));
+    }
+
+    #[test]
+    fn a_linked_computers_removal_names_the_private_home_and_boot() {
+        let ctx = served_ctx();
+        let call = ComputerTool
+            .parse(&json!({"action":"remove", "name":BOX}))
+            .unwrap();
+        let (_fake, _turn) = installed(None, vec![AgentReply::Ok(linked_view(BOOT))]);
+        smol::block_on(call.preflight(&ctx)).unwrap();
+        let scopes = smol::block_on(call.permission_scopes(&ctx)).unwrap();
+        assert!(scopes.force_prompt);
+        assert!(scopes.scopes[0].contains(DELETE_HOME));
+        assert!(scopes.scopes[0].contains(&format!("boot {BOOT}")));
     }
 
     /// `keys` typed into `terminal` after `pending` was typed into it and not yet submitted.

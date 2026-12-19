@@ -117,6 +117,7 @@ pub async fn desktop_element_call(
 ) -> Result<Value, String> {
     let caller = Caller {
         expected: None,
+        boot: None,
         control: None,
         lease: None,
         session,
@@ -138,6 +139,7 @@ async fn answered(
 ) -> Result<Value, ComputerRefusal> {
     let Caller {
         expected,
+        boot,
         control,
         lease,
         session,
@@ -147,12 +149,13 @@ async fn answered(
     let Some(name) = request.computer().map(str::to_owned) else {
         return Err(not_an_element_call(&request));
     };
-    let target = computers.desktop(&name, expected.as_ref()).await?;
+    let target = computers.desktop_at(&name, expected.as_ref(), boot).await?;
     let helper = Helper {
         computers,
         name: &name,
         target: &target,
         expected,
+        boot,
     };
     match request {
         AgentRequest::Observe {
@@ -281,6 +284,7 @@ pub(super) async fn preview(
     service: &ComputerService,
     request: &AgentRequest,
     expected: Option<ComputerId>,
+    boot: Option<u64>,
     session: &str,
 ) -> Result<PreviewReply, ComputerRefusal> {
     let AgentRequest::Act {
@@ -297,7 +301,7 @@ pub(super) async fn preview(
     let target = service
         .computers()
         .await?
-        .desktop(name, expected.as_ref())
+        .desktop_at(name, expected.as_ref(), boot)
         .await?;
     let desktops = service.desktops();
     let observation = desktops.observation(&target, session, observation)?;
@@ -321,6 +325,7 @@ struct Helper<'a> {
     name: &'a str,
     target: &'a DesktopTarget,
     expected: Option<ComputerId>,
+    boot: Option<u64>,
 }
 
 impl Helper<'_> {
@@ -331,6 +336,7 @@ impl Helper<'_> {
             name: self.name.to_owned(),
             target: self.target.clone(),
             expected: self.expected,
+            boot: self.boot,
         }
     }
 
@@ -346,9 +352,9 @@ impl Helper<'_> {
             self.name,
             spec,
             self.expected,
+            self.boot,
             None,
             MAX_HELPER_BYTES,
-            HELPER_TIMEOUT,
         )
         .await?;
         let (stdout, code) = ran.ok_or_else(|| A11yError::Helper(HELPER_TIMED_OUT.to_owned()))?;
@@ -369,6 +375,7 @@ pub(super) async fn outside_apps(
     name: &str,
     target: &DesktopTarget,
     expected: Option<ComputerId>,
+    boot: Option<u64>,
     apps: Option<&[String]>,
 ) -> Result<Option<u32>, String> {
     if apps.is_none() {
@@ -379,6 +386,7 @@ pub(super) async fn outside_apps(
         name,
         target,
         expected,
+        boot,
     };
     match helper.tree().await {
         Ok(tree) if in_apps(apps, tree.app.as_deref()) => Ok(tree.window.map(|window| window.pid)),

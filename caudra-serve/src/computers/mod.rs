@@ -12,6 +12,7 @@ mod observe;
 mod parity;
 mod service;
 mod streams;
+mod templates;
 mod unavailable;
 mod viewer;
 mod windows;
@@ -41,14 +42,15 @@ use caudra_computer::machine::Machine;
 use caudra_computer::microsandbox::OpenError;
 use caudra_computer::progress::Progress;
 use caudra_computer::registry::{
-    Computer, CreateRequest, DesktopState, RegistryError, ResizePolicy, USER_CREATOR, size_limits,
+    Computer, CreateRequest, DesktopState, LifecycleView, RegistryError, ResizePolicy,
+    USER_CREATOR, size_limits,
 };
 use caudra_computer::runtime::home::HomeError;
 use caudra_computer::runtime::kernel::KernelError;
 use caudra_config::computers::ComputerNetwork;
 use caudra_link::Acting;
 use caudra_link::control::ProcessKind;
-use caudra_storage::computers::ComputerStoreError;
+use caudra_storage::computers::{ComputerStoreError, LifecycleError};
 use caudra_storage::id::ComputerId;
 use http::StatusCode;
 use serde::{Deserialize, Serialize};
@@ -71,6 +73,8 @@ pub use desktop::desktop_clipboard;
 pub use observe::desktop_element_call;
 pub(crate) use service::ComputerService;
 use service::{ArchiveView, ImageView, RuntimeStatus};
+#[cfg(test)]
+pub(crate) use templates::PATH as TEMPLATES_PATH;
 pub(crate) use unavailable::{COMPUTERS_PATH, DESKTOP_TICKET_PATH};
 use unavailable::{ErrorReply, REASON_UNAVAILABLE, UNAVAILABLE_MESSAGE};
 #[cfg(test)]
@@ -89,7 +93,7 @@ pub(crate) const SIZE_PLAN_PATH: &str = "/computers/{name}/size/plan";
 pub(crate) const NAME_PLACEHOLDER: &str = "{name}";
 /// This and [`RUNTIME_PATH`] sit where a computer's name would, which
 /// [`caudra_computer::name::RESERVED_NAMES`] keeps from naming one.
-const IMAGES_PATH: &str = "/computers/images";
+pub(crate) const IMAGES_PATH: &str = "/computers/images";
 const RUNTIME_PATH: &str = "/computers/runtime";
 const INSTALL_PATH: &str = "/computers/runtime/install";
 const FAILED_PATH: &str = "/computers/runtime/failed/{id}";
@@ -315,6 +319,17 @@ fn registry_status(error: &RegistryError) -> (StatusCode, &'static str) {
         }
         RegistryError::Creating(_) => (StatusCode::CONFLICT, REASON_CREATING),
         RegistryError::Busy(_) => (StatusCode::CONFLICT, REASON_BUSY),
+        RegistryError::Lifecycle(error) => match error.as_ref() {
+            LifecycleError::Store(_) => (StatusCode::INTERNAL_SERVER_ERROR, REASON_FAILED),
+            LifecycleError::Missing { .. } => (StatusCode::NOT_FOUND, REASON_NOT_FOUND),
+            LifecycleError::NameTaken { .. } => (StatusCode::CONFLICT, REASON_NAME_TAKEN),
+            LifecycleError::Busy { .. } => (StatusCode::CONFLICT, REASON_BUSY),
+            LifecycleError::Kind { .. } => (StatusCode::BAD_REQUEST, REASON_INVALID),
+            LifecycleError::Changed(_)
+            | LifecycleError::State { .. }
+            | LifecycleError::Unpublished(_)
+            | LifecycleError::Referenced(_) => (StatusCode::CONFLICT, REASON_CHANGED),
+        },
         RegistryError::Replaced(_) => (StatusCode::CONFLICT, REASON_INVALID),
         RegistryError::NoDesktop(_) | RegistryError::DesktopUnpublished(_) => {
             (StatusCode::CONFLICT, REASON_NO_DESKTOP)
@@ -385,6 +400,9 @@ impl IntoResponse for ComputerRefusal {
 struct ComputerView<'a> {
     name: &'a str,
     id: &'a ComputerId,
+    lifecycle: LifecycleView,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    home_gib: Option<u32>,
     image: &'a str,
     image_id: Option<&'a str>,
     image_digest: Option<&'a str>,
@@ -446,6 +464,8 @@ impl<'a> From<&'a Computer> for ComputerView<'a> {
         Self {
             name: &record.name,
             id: &record.id,
+            lifecycle: LifecycleView::from(&computer.lifecycle),
+            home_gib: settings.home_gib,
             image: &record.image_ref,
             image_id: settings.image_id.as_deref(),
             image_digest: record.image_digest.as_deref(),
@@ -476,6 +496,7 @@ impl<'a> From<&'a Computer> for ComputerView<'a> {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CreateBody {
     name: String,
     /// A catalog id or an OCI reference.
@@ -552,7 +573,15 @@ struct SessionView {
 }
 
 #[derive(Deserialize)]
+struct TargetQuery {
+    id: Option<ComputerId>,
+    boot: Option<u64>,
+}
+
+#[derive(Deserialize)]
 struct RemoveQuery {
+    id: Option<ComputerId>,
+    boot: Option<u64>,
     /// Stops a running computer first, which is otherwise refused.
     #[serde(default)]
     stop: bool,
@@ -586,6 +615,7 @@ struct InstallBody {
 pub(crate) fn routes() -> Router<Arc<NodeState>> {
     Router::new()
         .route(COMPUTERS_PATH, get(list).post(create))
+        .route(templates::PATH, get(templates::list).post(templates::apply))
         .route(IMAGES_PATH, get(images))
         .route(INSPECT_PATH, post(inspect))
         .route(RUNTIME_PATH, get(runtime))
@@ -703,11 +733,15 @@ async fn computer(
 async fn start(
     State(state): State<Arc<NodeState>>,
     Path(name): Path<String>,
+    query: Result<Query<TargetQuery>, QueryRejection>,
 ) -> Result<Response, ComputerRefusal> {
-    Ok(match started(service(&state)?, name, None).await? {
-        Some(computer) => Json(ComputerView::from(&computer)).into_response(),
-        None => StatusCode::NO_CONTENT.into_response(),
-    })
+    let Query(target) = query?;
+    Ok(
+        match started(service(&state)?, name, target.id, target.boot).await? {
+            Some(computer) => Json(ComputerView::from(&computer)).into_response(),
+            None => StatusCode::NO_CONTENT.into_response(),
+        },
+    )
 }
 
 /// Starts computer `name`, refused when `expected` names another computer. `None` when it
@@ -716,10 +750,11 @@ async fn started(
     service: &Arc<ComputerService>,
     name: String,
     expected: Option<ComputerId>,
+    boot: Option<u64>,
 ) -> Result<Option<Computer>, ComputerRefusal> {
     service
         .mutate(move |computers| async move {
-            computers.start(&name, expected.as_ref()).await?;
+            computers.start_at(&name, expected.as_ref(), boot).await?;
             match computers.get(&name).await {
                 Ok(computer) => Ok(Some(computer)),
                 Err(error @ RegistryError::Settings { .. }) => {
@@ -735,8 +770,10 @@ async fn started(
 async fn stop(
     State(state): State<Arc<NodeState>>,
     Path(name): Path<String>,
+    query: Result<Query<TargetQuery>, QueryRejection>,
 ) -> Result<Response, ComputerRefusal> {
-    let computer = stopped(service(&state)?, name, None).await?;
+    let Query(target) = query?;
+    let computer = stopped(service(&state)?, name, target.id, target.boot).await?;
     Ok(Json(ComputerView::from(&computer)).into_response())
 }
 
@@ -744,10 +781,11 @@ async fn stopped(
     service: &Arc<ComputerService>,
     name: String,
     expected: Option<ComputerId>,
+    boot: Option<u64>,
 ) -> Result<Computer, ComputerRefusal> {
     let computer = service
         .mutate(move |computers| async move {
-            computers.stop(&name, expected.as_ref()).await?;
+            computers.stop_at(&name, expected.as_ref(), boot).await?;
             Ok(computers.get(&name).await?)
         })
         .await?;
@@ -879,10 +917,13 @@ async fn removed(
     name: String,
     stop: bool,
     expected: Option<ComputerId>,
+    boot: Option<u64>,
 ) -> Result<(), ComputerRefusal> {
     let computer = service
         .mutate(move |computers| async move {
-            Ok(computers.remove(&name, stop, expected.as_ref()).await?)
+            Ok(computers
+                .remove_at(&name, stop, expected.as_ref(), boot)
+                .await?)
         })
         .await?;
     service.desktops().remove(computer);
@@ -897,7 +938,7 @@ async fn remove(
     query: Result<Query<RemoveQuery>, QueryRejection>,
 ) -> Result<StatusCode, ComputerRefusal> {
     let Query(query) = query?;
-    removed(service(&state)?, name, query.stop, None).await?;
+    removed(service(&state)?, name, query.stop, query.id, query.boot).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1007,11 +1048,30 @@ fn device_only(principal: &Principal) -> Result<(), ComputerRefusal> {
 async fn open_terminal(
     State(state): State<Arc<NodeState>>,
     Path(name): Path<String>,
+    body: Option<Json<AdminTerminal>>,
 ) -> Result<(StatusCode, Json<TerminalInfo>), ComputerRefusal> {
+    let (expected, admin) = match body {
+        Some(Json(request)) if request.admin => (Some(request.id), Some(request.boot)),
+        Some(_) => {
+            return Err(RegistryError::Invalid(
+                "choose the administrator terminal on a template draft".to_owned(),
+            )
+            .into());
+        }
+        None => (None, None),
+    };
     Ok((
         StatusCode::CREATED,
-        Json(terminal_in(state, name, None, None).await?),
+        Json(terminal_in(state, name, expected, None, admin, admin.is_some()).await?),
     ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AdminTerminal {
+    admin: bool,
+    id: ComputerId,
+    boot: u64,
 }
 
 /// Opens a terminal in computer `name` for `opener`, refused when `expected` names another
@@ -1021,25 +1081,36 @@ async fn terminal_in(
     name: String,
     expected: Option<ComputerId>,
     opener: Option<String>,
+    boot: Option<u64>,
+    admin: bool,
 ) -> Result<TerminalInfo, ComputerRefusal> {
     tokio::spawn(async move {
         let computers = service(&state)?.computers().await?;
         let computer = computers.get(&name).await?;
-        let cwd = computer
-            .settings
-            .home()
-            .unwrap_or_else(|| GUEST_ROOT.to_owned());
+        let cwd = if admin {
+            GUEST_ROOT.to_owned()
+        } else {
+            computer
+                .settings
+                .home()
+                .unwrap_or_else(|| GUEST_ROOT.to_owned())
+        };
         let id = computer.record.id;
+        let boot = boot.unwrap_or(computer.lifecycle.boot);
         let inside = Inside {
             name: name.clone(),
             id,
+            boot,
             opener,
         };
         state
             .terminals
             .start_in_computer(inside, cwd, |spec| async move {
                 let expected = expected.unwrap_or(id);
-                Ok::<_, ComputerRefusal>(computers.start_pty(&name, spec, Some(&expected)).await?)
+                let job = computers
+                    .start_pty_at(&name, spec, Some(&expected), Some(boot), admin)
+                    .await?;
+                Ok::<_, ComputerRefusal>(job)
             })
             .await
     })
@@ -1059,7 +1130,7 @@ mod tests {
     };
     use caudra_computer::name::RESERVED_NAMES;
     use caudra_computer::progress::Phase;
-    use caudra_computer::registry::MAX_PROJECT_BYTES;
+    use caudra_computer::registry::{MAX_PROJECT_BYTES, TEMPLATE_PROTOCOL};
     use caudra_config::ComputersConfig;
     use futures_util::{SinkExt, StreamExt};
     use http::Method;
@@ -1107,6 +1178,7 @@ mod tests {
     const POLL: Duration = Duration::from_millis(20);
     const ARCHIVE: &str = "image.tar";
     const CATALOG_ID: &str = "dev-ubuntu";
+    const DESKTOP_BASE: &str = "desktop-ubuntu";
     const ARCHIVED_IMAGE: &str = "caudra/computer-dev-ubuntu:local";
     const ARCHIVED_TITLE: &str = "Ubuntu for development";
     const LOCAL: &str = "local";
@@ -1584,6 +1656,87 @@ mod tests {
     #[test_case(b"\tindented\n", "\tindented\n"; "a_tab")]
     fn logs_answer_plain_text(output: &[u8], plain: &str) {
         assert_eq!(plain_text(output), plain);
+    }
+
+    #[test]
+    fn template_requests_check_the_protocol_and_the_reviewed_boot() {
+        let rig = Rig::start();
+        let request = |body| rig.as_secret(Method::POST, templates::PATH, Some(body));
+        let images = json_of(&rig.as_secret(Method::GET, IMAGES_PATH, None));
+        let base = images
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|image| image["id"] == DESKTOP_BASE)
+            .unwrap();
+        let mut draft = json!({
+            "action":"draft", "name":NAME, "image":DESKTOP_BASE, "digest":base["local_digest"],
+            "size":{"cpus":CPUS, "memory_mib":MEMORY_MIB, "disk_gib":DISK_GIB}, "home_gib":SMALLER_DISK_GIB
+        });
+        assert_eq!(request(draft.clone()).status, StatusCode::CONFLICT);
+        draft["protocol"] = TEMPLATE_PROTOCOL.into();
+        draft["network"] = json!("public");
+        assert_eq!(
+            request(draft.clone()).status,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        draft.as_object_mut().unwrap().remove("network");
+        let mut stale = draft.clone();
+        stale["digest"] = json!("stale");
+        assert_eq!(request(stale).status, StatusCode::CONFLICT);
+        let made = request(draft);
+        assert_eq!(made.status, StatusCode::OK, "{}", made.body);
+        let draft = &json_of(&made)["computer"];
+        let id = draft["id"].as_str().unwrap();
+        let boot = draft["lifecycle"]["boot"].as_u64().unwrap();
+        let incomplete = json!({"protocol":TEMPLATE_PROTOCOL,"action":"pin","id":id,"revision":draft["lifecycle"]["revision"]});
+        assert_eq!(request(incomplete).status, StatusCode::UNPROCESSABLE_ENTITY);
+        let admin = |generation| {
+            rig.as_secret(
+                Method::POST,
+                &of(TERMINALS_PATH, NAME),
+                Some(json!({"admin":true,"id":id,"boot":generation})),
+            )
+        };
+        assert_eq!(admin(boot + 1).status, StatusCode::CONFLICT);
+        assert_eq!(admin(boot).status, StatusCode::CREATED);
+        let stop = |generation| {
+            rig.as_secret(
+                Method::POST,
+                &format!("{}?id={id}&boot={generation}", of(STOP_PATH, NAME)),
+                None,
+            )
+        };
+        assert_eq!(stop(boot + 1).status, StatusCode::CONFLICT);
+        assert_eq!(stop(boot).status, StatusCode::OK);
+        let listing = || json_of(&rig.as_secret(Method::GET, templates::PATH, None));
+        let revision = || listing()["templates"][0]["revision"].clone();
+        let seal = request(
+            json!({"protocol":TEMPLATE_PROTOCOL,"action":"seal","template":id,"revision":revision()}),
+        );
+        assert_eq!(seal.status, StatusCode::OK, "{}", seal.body);
+        let system = json_of(&seal)["system"].clone();
+        let preview = request(
+            json!({"protocol":TEMPLATE_PROTOCOL,"action":"preview","template":id,"revision":revision(),"system":system}),
+        );
+        assert_eq!(preview.status, StatusCode::OK, "{}", preview.body);
+        assert_eq!(
+            json_of(&preview)["computer"]["lifecycle"]["kind"],
+            "disposable"
+        );
+        let listed = listing();
+        let candidate = &listed["templates"][0]["systems"][0];
+        assert_eq!(candidate["id"], system);
+        assert_eq!(candidate["state"], "tested");
+        assert!(candidate.get("artifact").is_none());
+        let publish = request(
+            json!({"protocol":TEMPLATE_PROTOCOL,"action":"publish","template":id,"revision":revision(),"system":system,"notes":""}),
+        );
+        assert_eq!(publish.status, StatusCode::OK, "{}", publish.body);
+        assert_eq!(
+            listing()["templates"][0]["current"],
+            json_of(&publish)["version"]
+        );
     }
 
     #[test]

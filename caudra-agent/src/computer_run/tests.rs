@@ -64,6 +64,7 @@ const NO_ANSWER: &str = "the script has no answer left";
 const STEER: &str = "press save";
 const SECRET: &str = "s3cret";
 const CONTROL: u64 = 7;
+const BOOT: u64 = 3;
 const LEASE: u64 = 41;
 const SCREEN_IMAGE: &str = "screen";
 /// A desktop twice the screenshot's size, so a step's target scales into it.
@@ -384,6 +385,7 @@ impl ComputerReach for Reach {
         if matches!(call.request, AgentRequest::Observe { .. }) {
             desk.looked.push(call.apps.clone());
         }
+        assert_eq!(call.boot, Some(BOOT));
         if call.request.sends_input() {
             assert_eq!(call.control, desk.approved, "{:?}", call.request);
             desk.scopes.push(call.apps);
@@ -576,6 +578,7 @@ fn harness(desk: Desk, sees: bool, answers: &[Value], control: Option<u64>) -> H
         name: NAME.to_owned(),
         node: None,
         computer: Some(COMPUTER_ID.to_owned()),
+        boot: Some(BOOT),
         control,
         lease: LEASE,
         directory: root.path().to_path_buf(),
@@ -839,11 +842,13 @@ fn a_step_outside_the_runs_apps_stops_for_guidance_before_any_input() {
     assert!(harness.requests.lock().unwrap().is_empty());
 }
 
-#[test]
-fn a_run_resumes_only_on_the_machine_it_started_on() {
+#[test_case(Some(LINKED_NODE), BOOT; "another_node")]
+#[test_case(None, BOOT + 1; "another_boot")]
+fn a_run_resumes_only_on_the_machine_and_boot_it_started_on(node: Option<&str>, boot: u64) {
     let scenario = scenario(DELAYED_FEEDBACK);
     let (mut harness, held) = replayed_with(&scenario, scoped(&scenario, &[OTHER_APP]));
-    harness.driver.node = Some(LINKED_NODE.to_owned());
+    harness.driver.node = node.map(str::to_owned);
+    harness.driver.boot = Some(boot);
 
     let refused = smol::block_on(harness.driver.call(
         RunSpec {

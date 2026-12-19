@@ -666,6 +666,11 @@ async fn connect(
 ) -> Result<Ended, DesktopError> {
     let password = secret::read(&target.password_file).map_err(unreachable_io)?;
     let stream = connect_checked(target.port).await?;
+    if let Some(ready) = &target.readiness
+        && !ready.current(target.computer).await
+    {
+        return Ok(Ended::Closed);
+    }
     session(stream, password, shared, commands, waking, limits, spent).await
 }
 

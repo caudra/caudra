@@ -74,6 +74,7 @@ pub(super) async fn answer(
 ) -> Result<Value, ComputerRefusal> {
     let Caller {
         expected,
+        boot,
         control,
         session,
         permit,
@@ -85,7 +86,7 @@ pub(super) async fn answer(
         None => return Err(not_a_desktop_call(&request)),
     };
     let computers = service.computers().await?;
-    let target = computers.desktop(&name, expected.as_ref()).await?;
+    let target = computers.desktop_at(&name, expected.as_ref(), boot).await?;
     let desktops = service.desktops();
     match request {
         AgentRequest::Screenshot {
@@ -99,6 +100,7 @@ pub(super) async fn answer(
                 name,
                 target: target.clone(),
                 expected,
+                boot,
             };
             let flight = match reask {
                 true => None,
@@ -138,11 +140,20 @@ pub(super) async fn answer(
             let answer = match text {
                 Some(text) => {
                     let write = claim.guest_write().map_err(DesktopError::from)?;
-                    set_clipboard(computers, &name, &target, expected, text, Some(&write)).await?
+                    set_clipboard(
+                        computers,
+                        &name,
+                        &target,
+                        expected,
+                        boot,
+                        text,
+                        Some(&write),
+                    )
+                    .await?
                 }
                 // A read the user took the desktop during still ran `xclip -o` in the guest,
                 // and its text is dropped below.
-                None => json!(read_clipboard(computers, &name, &target, expected).await?),
+                None => json!(read_clipboard(computers, &name, &target, expected, boot).await?),
             };
             match claim.lost() {
                 true => Err(DesktopError::TookControl.into()),
@@ -157,18 +168,25 @@ pub(super) async fn answer(
             if let Some(permit) = permit {
                 permit.recheck()?;
             }
-            let pid =
-                match observe::outside_apps(Arc::clone(&computers), &name, &target, expected, apps)
-                    .await
-                {
-                    Ok(pid) => pid,
-                    Err(reason) => return Ok(json!(observe::stale(reason))),
-                };
+            let pid = match observe::outside_apps(
+                Arc::clone(&computers),
+                &name,
+                &target,
+                expected,
+                boot,
+                apps,
+            )
+            .await
+            {
+                Ok(pid) => pid,
+                Err(reason) => return Ok(json!(observe::stale(reason))),
+            };
             let listed = Listed {
                 computers,
                 name,
                 target: target.clone(),
                 expected,
+                boot,
             };
             let (screenshot, started) = after_shot(service.windows(), listed, max);
             let send =
@@ -317,10 +335,13 @@ pub(super) async fn preview(
     service: &ComputerService,
     request: AgentRequest,
     expected: Option<ComputerId>,
+    boot: Option<u64>,
     session: &str,
 ) -> Result<Value, ComputerRefusal> {
     let reply = match &request {
-        AgentRequest::Act { .. } => observe::preview(service, &request, expected, session).await?,
+        AgentRequest::Act { .. } => {
+            observe::preview(service, &request, expected, boot, session).await?
+        }
         AgentRequest::Type { text, .. } => PreviewReply {
             png: None,
             keys: Some(keys::spelled_text(text).map_err(desktop_error)?),
@@ -336,7 +357,7 @@ pub(super) async fn preview(
             let target = service
                 .computers()
                 .await?
-                .desktop(name, expected.as_ref())
+                .desktop_at(name, expected.as_ref(), boot)
                 .await?;
             let desktops = service.desktops();
             let (act, _) = act(desktops, &target, session, pointed)?;
@@ -358,11 +379,12 @@ pub(super) async fn await_control(
     service: &ComputerService,
     name: &str,
     expected: Option<ComputerId>,
+    boot: Option<u64>,
     control: u64,
 ) -> Result<Value, ComputerRefusal> {
     let found = match service.computers().await {
         Ok(computers) => computers
-            .desktop(name, expected.as_ref())
+            .desktop_at(name, expected.as_ref(), boot)
             .await
             .map_err(ComputerRefusal::from),
         Err(refusal) => Err(refusal),
@@ -427,6 +449,7 @@ pub(super) async fn hold(
     service: &ComputerService,
     request: AgentRequest,
     expected: Option<ComputerId>,
+    boot: Option<u64>,
     session: Option<String>,
 ) -> Result<Value, ComputerRefusal> {
     let name = match request.computer() {
@@ -439,7 +462,7 @@ pub(super) async fn hold(
     let computer = service
         .computers()
         .await?
-        .desktop(&name, expected.as_ref())
+        .desktop_at(&name, expected.as_ref(), boot)
         .await?
         .computer;
     let controls = service.desktops().controls();
@@ -504,6 +527,7 @@ fn not_a_desktop_call(request: &AgentRequest) -> ComputerRefusal {
 pub(super) async fn user_clipboard(
     service: &ComputerService,
     computer: ComputerId,
+    boot: Option<u64>,
     generation: u64,
     text: Option<String>,
 ) -> Result<ClipboardReply, ComputerRefusal> {
@@ -518,7 +542,7 @@ pub(super) async fn user_clipboard(
         return Err(not_held());
     }
     let call = async {
-        let (computers, name, target) = named_desktop(service, computer, not_held).await?;
+        let (computers, name, target) = named_desktop(service, computer, boot, not_held).await?;
         match text {
             Some(text) => {
                 let write = service
@@ -531,6 +555,7 @@ pub(super) async fn user_clipboard(
                     &name,
                     &target,
                     Some(computer),
+                    boot,
                     text,
                     Some(&write),
                 )
@@ -540,7 +565,7 @@ pub(super) async fn user_clipboard(
                     truncated: false,
                 })
             }
-            None => read_clipboard(computers, &name, &target, Some(computer)).await,
+            None => read_clipboard(computers, &name, &target, Some(computer), boot).await,
         }
     };
     tokio::select! {
@@ -555,6 +580,7 @@ pub(super) async fn user_clipboard(
 pub(super) async fn user_resize(
     service: &ComputerService,
     computer: ComputerId,
+    boot: Option<u64>,
     generation: u64,
     (width, height): (u16, u16),
 ) -> Result<(), ComputerRefusal> {
@@ -572,7 +598,7 @@ pub(super) async fn user_resize(
                 .is_some_and(|control| control.generation == generation)
         })
         .ok_or_else(not_held)?;
-    let (_, _, target) = named_desktop(service, computer, not_held).await?;
+    let (_, _, target) = named_desktop(service, computer, boot, not_held).await?;
     let serial = desktops.serialize(&target).await;
     Ok(desktops
         .resize(&serial, &target, width, height, fence)
@@ -584,6 +610,7 @@ pub(super) async fn user_resize(
 async fn named_desktop(
     service: &ComputerService,
     computer: ComputerId,
+    boot: Option<u64>,
     gone: impl FnOnce() -> ComputerRefusal,
 ) -> Result<(Arc<Computers>, String, DesktopTarget), ComputerRefusal> {
     let computers = service.computers().await?;
@@ -594,7 +621,7 @@ async fn named_desktop(
         .find(|listed| listed.record.id == computer)
         .map(|listed| listed.record.name)
         .ok_or_else(gone)?;
-    let target = computers.desktop(&name, Some(&computer)).await?;
+    let target = computers.desktop_at(&name, Some(&computer), boot).await?;
     Ok((computers, name, target))
 }
 
@@ -605,6 +632,7 @@ async fn set_clipboard(
     name: &str,
     target: &DesktopTarget,
     expected: Option<ComputerId>,
+    boot: Option<u64>,
     text: String,
     write: Option<&GuestWrite>,
 ) -> Result<Value, ComputerRefusal> {
@@ -621,7 +649,7 @@ async fn set_clipboard(
     spec.process
         .env
         .push((CLIPBOARD_VAR.to_owned(), text.clone()));
-    let (_, code) = xclip_ran(computers, name, spec, expected, write).await?;
+    let (_, code) = xclip_ran(computers, name, spec, expected, boot, write).await?;
     match code {
         Some(0) => Ok(json!({ "bytes": text.len() })),
         Some(code) => Err(ComputerRefusal::Clipboard(format!(
@@ -639,9 +667,10 @@ async fn read_clipboard(
     name: &str,
     target: &DesktopTarget,
     expected: Option<ComputerId>,
+    boot: Option<u64>,
 ) -> Result<ClipboardReply, ComputerRefusal> {
     let spec = xclip(target, GET_CLIPBOARD);
-    let (stdout, _) = xclip_ran(computers, name, spec, expected, None).await?;
+    let (stdout, _) = xclip_ran(computers, name, spec, expected, boot, None).await?;
     Ok(clipboard_text(&stdout))
 }
 
@@ -656,7 +685,7 @@ pub async fn desktop_clipboard(
         .desktop(name, None)
         .await
         .map_err(|error| error.to_string())?;
-    read_clipboard(computers, name, &target, None)
+    read_clipboard(computers, name, &target, None, None)
         .await
         .map_err(|error| error.to_string())
 }
@@ -673,25 +702,18 @@ async fn xclip_ran(
     name: &str,
     spec: ExecSpec,
     expected: Option<ComputerId>,
+    boot: Option<u64>,
     write: Option<&GuestWrite>,
 ) -> Result<(Vec<u8>, Option<i32>), ComputerRefusal> {
     let limit = MAX_CLIPBOARD_BYTES;
-    bounded_run(
-        computers,
-        name,
-        spec,
-        expected,
-        write,
-        limit,
-        CLIPBOARD_TIMEOUT,
-    )
-    .await?
-    .ok_or_else(|| {
-        ComputerRefusal::Clipboard(format!(
-            "xclip did not finish in {} seconds",
-            CLIPBOARD_TIMEOUT.as_secs()
-        ))
-    })
+    bounded_run(computers, name, spec, expected, boot, write, limit)
+        .await?
+        .ok_or_else(|| {
+            ComputerRefusal::Clipboard(format!(
+                "xclip did not finish in {} seconds",
+                CLIPBOARD_TIMEOUT.as_secs()
+            ))
+        })
 }
 
 /// Runs `command` as the image's user on the desktop's display, for at most `timeout`.
@@ -733,7 +755,7 @@ fn clipboard_text(read: &[u8]) -> ClipboardReply {
     ClipboardReply { text, truncated }
 }
 
-/// Starts and runs `spec` within `timeout` of this call, keeping at most one byte more of its
+/// Starts and runs `spec` within its timeout, keeping at most one byte more of its
 /// output than `limit`, and killing it once it wrote that much or the user's input stopped waiting
 /// for `write`. `None` when it ran past `timeout`, a run that started too late included, which the
 /// start then ends.
@@ -742,11 +764,11 @@ pub(super) async fn bounded_run(
     name: &str,
     spec: ExecSpec,
     expected: Option<ComputerId>,
+    boot: Option<u64>,
     write: Option<&GuestWrite>,
     limit: usize,
-    timeout: Duration,
 ) -> Result<Option<(Vec<u8>, Option<i32>)>, ComputerRefusal> {
-    let deadline = Instant::now() + timeout;
+    let deadline = Instant::now() + spec.timeout.unwrap_or_default();
     let cut = async {
         match write {
             Some(write) => write.cut().await,
@@ -761,6 +783,7 @@ pub(super) async fn bounded_run(
             name.to_owned(),
             spec,
             expected,
+            boot,
             write.map(GuestWrite::fence),
         ),
     );

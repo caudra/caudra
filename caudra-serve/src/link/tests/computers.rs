@@ -18,6 +18,7 @@ use caudra_computer::backend::{Command, ImageInfo};
 use caudra_computer::catalog::{USER_LABEL, VNC_LABEL};
 use caudra_computer::desktop::shots::ShotError;
 use caudra_computer::fake::CannedExec;
+use caudra_computer::registry::TEMPLATE_PROTOCOL;
 use caudra_config::computers::ComputersConfig;
 use caudra_link::control::ProcessKind;
 use futures_util::StreamExt;
@@ -34,8 +35,8 @@ use crate::acp_socket::{NODE_FIELD, TICKET_PROTOCOL_PREFIX};
 use crate::computer_reach::{LINKED_UNREACHABLE, forwarded};
 use crate::computers::{
     COMPUTER_PATH, COMPUTERS_PATH, ComputerService, DESKTOP_ANOTHER_RUN, DESKTOP_CONNECT_PATH,
-    DESKTOP_PROTOCOL, DESKTOP_TICKET_PATH, NAME_PLACEHOLDER, SIZE_PATH, SIZE_PLAN_PATH, STOP_PATH,
-    TERMINALS_PATH as COMPUTER_TERMINALS_PATH,
+    DESKTOP_PROTOCOL, DESKTOP_TICKET_PATH, IMAGES_PATH, NAME_PLACEHOLDER, SIZE_PATH,
+    SIZE_PLAN_PATH, STOP_PATH, TEMPLATES_PATH, TERMINALS_PATH as COMPUTER_TERMINALS_PATH,
 };
 use crate::events::COMPUTERS_EVENT;
 use crate::link::SESSION_HEADER;
@@ -45,6 +46,11 @@ use crate::terminal::{TERMINAL_CONNECT_PATH, TERMINAL_PROTOCOL, TERMINAL_TICKET_
 use crate::test_server::Reply;
 
 const NAME: &str = "dev";
+const TEMPLATE_BASE: &str = "desktop-ubuntu";
+const TEMPLATE_CPUS: u32 = 2;
+const TEMPLATE_MEMORY_MIB: u32 = 4096;
+const TEMPLATE_DISK_GIB: u32 = 16;
+const HOME_GIB: u32 = 8;
 const IMAGE: &str = "docker.io/library/ubuntu:24.04";
 const IMAGE_USER: &str = "ubuntu";
 const VNC_PORT: &str = "5901";
@@ -148,6 +154,7 @@ fn call(request: AgentRequest) -> AgentCall {
         session: Some(SESSION.to_owned()),
         user: false,
         computer: None,
+        boot: None,
         control: None,
         lease: None,
         node: None,
@@ -259,6 +266,68 @@ fn the_hubs_page_makes_stops_and_removes_a_linked_machines_computer() {
     assert_eq!(json_of(&stopped)[STATE_FIELD], STOPPED);
     assert_eq!(removed.status, StatusCode::NO_CONTENT, "{}", removed.body);
     assert_eq!(listed(&linked), json!([]));
+}
+
+#[test]
+fn a_linked_node_keeps_drafts_private_and_refuses_a_stale_seal() {
+    let (linked, _service) = computing();
+    let get = |path| json_of(&linked.rig.send(Method::GET, &linked.path(path), None));
+    let post = |body| {
+        linked
+            .rig
+            .send(Method::POST, &linked.path(TEMPLATES_PATH), Some(body))
+    };
+    let images = get(IMAGES_PATH);
+    let image = images
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|image| image[ID_FIELD] == TEMPLATE_BASE)
+        .unwrap();
+    let create = post(json!({
+        "protocol": TEMPLATE_PROTOCOL, "action":"draft", "name":NAME, "image":TEMPLATE_BASE,
+        "digest":image["local_digest"], "home_gib":HOME_GIB,
+        "size":{"cpus":TEMPLATE_CPUS,"memory_mib":TEMPLATE_MEMORY_MIB,"disk_gib":TEMPLATE_DISK_GIB}
+    }));
+    assert_eq!(create.status, StatusCode::OK, "{}", create.body);
+    let draft = &json_of(&create)["computer"];
+    assert_eq!(draft["lifecycle"]["kind"], "draft");
+    assert_eq!(
+        agent(&linked, Via::Session, AgentRequest::List).unwrap(),
+        json!([])
+    );
+    assert!(
+        agent(
+            &linked,
+            Via::Session,
+            AgentRequest::Get {
+                name: NAME.to_owned()
+            }
+        )
+        .is_err()
+    );
+    let stop = format!(
+        "{}?id={}&boot={}",
+        of(STOP_PATH),
+        draft[ID_FIELD].as_str().unwrap(),
+        draft["lifecycle"]["boot"]
+    );
+    let reply = linked.rig.send(Method::POST, &linked.path(&stop), None);
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    let listing = get(TEMPLATES_PATH);
+    assert_eq!(listing[PROTOCOL_FIELD], TEMPLATE_PROTOCOL);
+    let template = &listing["templates"][0];
+    assert_eq!(template[ID_FIELD], draft[ID_FIELD]);
+    let seal = json!({"protocol": TEMPLATE_PROTOCOL,"action":"seal","template":template[ID_FIELD],"revision":template["revision"]});
+    let sealed = post(seal.clone());
+    assert_eq!(sealed.status, StatusCode::OK, "{}", sealed.body);
+    let stale = post(seal);
+    assert_eq!(stale.status, StatusCode::CONFLICT, "{}", stale.body);
+    assert_eq!(json_of(&stale)[REASON_FIELD], REASON_CHANGED);
+    assert_eq!(
+        get(TEMPLATES_PATH)["templates"][0]["systems"][0][ID_FIELD],
+        json_of(&sealed)["system"]
+    );
 }
 
 #[test]

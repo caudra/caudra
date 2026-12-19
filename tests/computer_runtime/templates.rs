@@ -4,6 +4,14 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
+use caudra_computer::backend::Size;
+use caudra_computer::registry::{
+    Computers, DraftRequest, LinkedRequest, TemplateAction, USER_CREATOR,
+};
+use caudra_storage::StateDir;
+use caudra_storage::auth::now_millis;
+use caudra_storage::computers::{Claim, ComputerStore, Intent, SystemState};
+use caudra_storage::id::ComputerId;
 use color_eyre::eyre::{OptionExt, Result, ensure};
 use futures_util::future::try_join;
 use microsandbox::config::set_sdk_msb_path;
@@ -15,11 +23,13 @@ use tokio::runtime::Builder as Runtime;
 
 use super::{
     BINARY, CPUS, DESKTOP_IMAGE_ENV, DESKTOP_MEMORY_MIB, GATE_ENV, GATE_ON, HOME_PREFIX,
-    KVM_DEVICE, ROOT, SHORT_TEMP_ROOT, loaded_image, timed,
+    KVM_DEVICE, ROOT, SHORT_TEMP_ROOT, STOPPED_DISK_GIB, loaded_image, open, ready_desktop, run_as,
+    run_script, timed,
 };
 
 const DEV_IMAGE_ENV: &str = "CAUDRA_COMPUTER_DEV_IMAGE";
 const DRAFT: &str = "draft";
+const RECOVERED: &str = "system-recovered";
 const FIRST: &str = "first";
 const SECOND: &str = "second";
 const HOME: &str = "/home";
@@ -27,15 +37,10 @@ const EXT4: &str = "ext4";
 const DISK_BYTES: u64 = 256 << 20;
 const ROOT_MIB: u32 = 6144;
 const LIFETIME: Duration = Duration::from_secs(180);
+const HOME_GIB: u32 = 1;
+const PREPARE: &str = include_str!("../../computer-images/prepare-home.sh");
 const SETUP: &str = r#"
-test "$(id -u ubuntu)" = 1000
-mountpoint -q /home
-for dir in /run /tmp /var/log /root; do
-    mount -t tmpfs -o size=64m,mode=755,nodev,nosuid tmpfs "$dir"
-done
-chmod 1777 /tmp
-chmod 700 /root
-ln -sf /run/machine-id /etc/machine-id
+test -s /etc/machine-id
 echo draft-id >/etc/machine-id
 echo control >/run/desktop-secret
 echo draft >/home/private
@@ -47,18 +52,16 @@ mountpoint -q /home
 test ! -e /home/private
 test ! -e /home/ubuntu/owner
 test ! -e /run/desktop-secret
-test ! -s /etc/machine-id
+test -s /etc/machine-id
+test "$(cat /etc/machine-id)" != draft-id
 test "$(cat /etc/template-version)" = one
-install -d -m700 -o ubuntu -g ubuntu /home/ubuntu
-cp -a /etc/skel/. /home/ubuntu/
-chown -R ubuntu:ubuntu /home/ubuntu
-runuser -u ubuntu -- sh -ec 'test -r ~/.profile; echo "$1" > ~/owner' sh "$1"
+runuser -u ubuntu -- sh -ec 'test -r ~/.profile; echo "$1" > ~/owner' sh "$2"
 echo dirty >/etc/template-version
 sync
 "#;
 const REBOOT: &str = r#"
-test "$(cat /home/ubuntu/owner)" = "$1"
-test "$(cat /etc/template-version)" = "$2"
+test "$(cat /home/ubuntu/owner)" = "$2"
+test "$(cat /etc/template-version)" = "$1"
 test ! -e /home/private
 "#;
 
@@ -103,13 +106,164 @@ fn disk(home: &Path, name: &str) -> PathBuf {
     home.join(format!("{name}.raw"))
 }
 
-async fn script(vm: &Sandbox, script: &str, version: &str) -> Result<()> {
+#[test_case(DESKTOP_IMAGE_ENV, "desktop-ubuntu"; "desktop_ubuntu")]
+#[test_case(DEV_IMAGE_ENV, "dev-ubuntu"; "dev_ubuntu")]
+fn registry_publishes_the_preview_and_keeps_each_home(image_env: &str, image: &str) -> Result<()> {
+    let (Ok(GATE_ON), true, Some(archive)) = (
+        env::var(GATE_ENV).as_deref(),
+        Path::new(KVM_DEVICE).exists(),
+        env::var_os(image_env),
+    ) else {
+        eprintln!("skipped: needs {KVM_DEVICE}, {GATE_ENV}={GATE_ON} and {image_env}");
+        return Ok(());
+    };
+    let root = Builder::new()
+        .prefix(HOME_PREFIX)
+        .tempdir_in(SHORT_TEMP_ROOT)?;
+    let home = root.path();
+    set_sdk_msb_path(BINARY);
+    Runtime::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let tag = format!("ghcr.io/caudra/computer-{image}:latest");
+            loaded_image(home, Path::new(&archive), Some(&tag)).await?;
+            let state = StateDir::from_path(home.join("state"));
+            let computers = open(home, &state).await?.computers;
+            let result = registry_flow(&computers, image, &tag, &state).await;
+            for vm in computers.backend().list().await? {
+                if vm.state.is_up() {
+                    computers.backend().stop(&vm.name).await?;
+                }
+                computers.backend().remove(&vm.name).await?;
+            }
+            result
+        })
+}
+
+async fn publish(computers: &Computers, id: ComputerId, version: u32) -> Result<()> {
+    let change = format!("echo {version} >/etc/template-version; echo private >/home/draft; sync");
+    ensure!(run_as(computers, DRAFT, &change, ROOT).await?.code == 0);
+    computers.stop(DRAFT, Some(&id)).await?;
+    let draft = computers.template(id).await?;
+    let candidate = computers.seal_template(id, draft.revision).await?;
+    let sealed = computers.template(id).await?;
+    let preview = computers
+        .preview_template(id, sealed.revision, candidate)
+        .await?;
+    let name = &preview.record.name;
+    ensure!(preview.lifecycle.system == Some(candidate));
+    ensure!(preview.lifecycle.launch.deadline_ms.is_some());
+    let check = format!("test ! -e /home/draft && test $(cat /etc/template-version) = {version}");
+    ensure!(run_script(computers, name, &check).await?.code == 0);
+    computers
+        .remove(name, true, Some(&preview.record.id))
+        .await?;
+    let tested = computers.template(id).await?;
+    let published = computers
+        .publish_template(id, tested.revision, candidate, change)
+        .await?;
+    ensure!(published == version);
+    Ok(())
+}
+
+async fn registry_flow(
+    computers: &Computers,
+    image: &str,
+    tag: &str,
+    state: &StateDir,
+) -> Result<()> {
+    let digest = computers
+        .backend()
+        .inspect_image(tag)
+        .await?
+        .digest
+        .ok_or_eyre("missing base digest")?;
+    let size = Size {
+        cpus: CPUS,
+        memory_mib: DESKTOP_MEMORY_MIB,
+        disk_gib: STOPPED_DISK_GIB,
+    };
+    let draft = computers
+        .new_template(DraftRequest {
+            name: DRAFT.to_owned(),
+            image: image.to_owned(),
+            digest,
+            size: size.clone(),
+            home_gib: HOME_GIB,
+        })
+        .await?;
+    let template = draft.record.id;
+    if draft.record.desktop_port.is_some() {
+        ready_desktop(computers, DRAFT).await?;
+    }
+    publish(computers, template, 1).await?;
+    for (name, follow) in [(FIRST, true), (SECOND, false)] {
+        let linked = computers
+            .new_linked(LinkedRequest {
+                name: name.to_owned(),
+                template,
+                version: 1,
+                follow,
+                size: size.clone(),
+                home_gib: HOME_GIB,
+            })
+            .await?;
+        let write = format!("test ! -f ~/owner && echo {name} > ~/owner && sync");
+        ensure!(run_script(computers, name, &write).await?.code == 0);
+        computers.stop(name, Some(&linked.record.id)).await?;
+    }
+    computers.start(DRAFT, Some(&template)).await?;
+    publish(computers, template, 2).await?;
+    let latest = computers.template(template).await?;
+    for (name, version) in [(SECOND, 1), (FIRST, 2), (FIRST, 1)] {
+        computers.start(name, None).await?;
+        let check = format!(
+            "test $(cat ~/owner) = {name} && test $(cat /etc/template-version) = {version}"
+        );
+        ensure!(run_script(computers, name, &check).await?.code == 0);
+        computers.stop(name, None).await?;
+        if version == 2 {
+            computers
+                .revert_template(template, latest.revision, 1)
+                .await?;
+        }
+    }
+    let target = template.to_string();
+    let backend = computers.backend();
+    ensure!(backend.recover_capture(&target, RECOVERED).await?.is_none());
+    let claim = Claim {
+        owner: USER_CREATOR.to_owned(),
+        plan: Some(RECOVERED.to_owned()),
+        now_ms: now_millis(),
+    };
+    let revision = computers.lifecycle(template).await?.revision;
+    ComputerStore::open(state)?.begin(template, revision, Intent::Capture, &claim)?;
+    let saved = backend.capture(&target, RECOVERED).await?;
+    let pending = computers.get(DRAFT).await?;
+    ensure!(computers.reconcile_private(&pending, now_millis()).await?);
+    let systems = computers.systems(template).await?;
+    let candidate = systems.last().ok_or_eyre("missing recovered candidate")?;
+    ensure!(candidate.state == SystemState::Candidate);
+    ensure!(computers.template(template).await?.current == Some(1));
+    computers
+        .template_action(TemplateAction::Retire {
+            template,
+            revision: computers.template(template).await?.revision,
+            system: candidate.id,
+        })
+        .await?;
+    backend.remove_capture(&saved).await?;
+    Ok(())
+}
+
+async fn script(vm: &Sandbox, script: &str, argument: &str) -> Result<()> {
     let output = vm
         .exec_with("/bin/sh", |options| {
             options
                 .user(ROOT)
                 .cwd("/")
-                .args(["-ec", script, "sh", vm.name(), version])
+                .args(["-ec", script, "sh", argument, vm.name()])
         })
         .await?;
     ensure!(
@@ -185,12 +339,14 @@ async fn exercise(sandboxes: &Sandboxes, home: &Path, image: &str) -> Result<()>
         .max_duration(LIFETIME)
         .create_detached()
         .await?;
+    script(&draft, PREPARE, "new").await?;
     script(&draft, SETUP, "").await?;
     draft.stop().await?;
     let v1 = draft
         .snapshot_with("v1", |options| options.record_integrity())
         .await?;
     let draft = sandboxes.start_detached(DRAFT).await?;
+    script(&draft, PREPARE, "existing").await?;
     script(
         &draft,
         "test -f /home/private; echo two >/etc/template-version; sync",
@@ -208,12 +364,16 @@ async fn exercise(sandboxes: &Sandboxes, home: &Path, image: &str) -> Result<()>
     )
     .await?;
     for vm in [first, second] {
+        script(&vm, "test ! -s /etc/machine-id", "").await?;
+        script(&vm, PREPARE, "new").await?;
         script(&vm, FIRST_BOOT, "").await?;
         vm.stop().await?;
         sandboxes.remove(vm.name()).await?;
     }
     let updated = restore(sandboxes, home, FIRST, &v2.checkpoint).await?;
     let pinned = restore(sandboxes, home, SECOND, &v1.checkpoint).await?;
+    script(&updated, PREPARE, "existing").await?;
+    script(&pinned, PREPARE, "existing").await?;
     script(&updated, REBOOT, "two").await?;
     script(&pinned, REBOOT, "one").await?;
     pinned.stop().await?;

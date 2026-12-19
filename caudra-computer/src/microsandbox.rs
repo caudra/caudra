@@ -1,6 +1,9 @@
 //! Computers as microsandbox VMs, kept in Caudra's private home through an explicit context, so
 //! neither `MSB_HOME` nor the user's own `~/.microsandbox` settings take part.
 
+mod homes;
+mod templates;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
@@ -32,11 +35,12 @@ use oci_client::errors::{OciDistributionError, OciErrorCode};
 use thiserror::Error;
 use tokio::task::JoinHandle;
 
+use self::homes::Homes;
 use crate::backend::{
-    BackendError, Cancel, ComputerBackend, ComputerInfo, ComputerState, CreateSpec, ExecEvent,
-    ExecRun, ExecSpec, FileRead, FileSlice, ImageInfo, JobSummary, LogTail, ProcessSpec,
-    PtyAttachment, PtyEvent, PtyJob, PtySize, PtySpec, PublishedPort, Resize, ResizeEffect,
-    ResizePlan, Size, SizeField,
+    BackendError, Cancel, Capture, ComputerBackend, ComputerInfo, ComputerState, CreateSpec,
+    ExecEvent, ExecRun, ExecSpec, FileRead, FileSlice, FreshSpec, ImageInfo, JobSummary, LogTail,
+    ProcessSpec, PtyAttachment, PtyEvent, PtyJob, PtySize, PtySpec, PublishedPort, Resize,
+    ResizeEffect, ResizePlan, Size, SizeField, guest_cpus,
 };
 use crate::machine;
 use crate::progress::{Layers, Meter, Moved, Phase, Progress, Report};
@@ -137,6 +141,7 @@ pub struct MicrosandboxBackend {
     context: LocalContext,
     sandboxes: Sandboxes,
     capacity_lock: PathBuf,
+    homes: Homes,
 }
 
 impl MicrosandboxBackend {
@@ -153,6 +158,7 @@ impl MicrosandboxBackend {
             return Err(OpenError::KernelMissing(offer));
         }
         let capacity_lock = home.join(CAPACITY_LOCK_FILE);
+        let homes = Homes::new(&home);
         let context = LocalContext::builder()
             .home(&home)
             .config_path(home.join(CONFIG_FILE))
@@ -168,6 +174,7 @@ impl MicrosandboxBackend {
             context,
             sandboxes,
             capacity_lock,
+            homes,
         })
     }
 
@@ -257,11 +264,6 @@ fn headroom(cpus: u8, memory_mib: u32) -> (u8, u32) {
     }
 }
 
-fn guest_cpus(cpus: u32) -> Result<u8, BackendError> {
-    u8::try_from(cpus)
-        .map_err(|_| BackendError::Invalid(format!("a computer has at most {} CPUs", u8::MAX)))
-}
-
 fn size_of(config: &SandboxConfig) -> Size {
     let resources = &config.spec.resources;
     let disk_mib = match &config.spec.image {
@@ -315,6 +317,50 @@ fn resize_plan(plan: &SandboxModificationPlan) -> ResizePlan {
 impl ComputerBackend for MicrosandboxBackend {
     fn kind(&self) -> &'static str {
         BACKEND_KIND
+    }
+
+    fn supports_templates(&self) -> bool {
+        cfg!(feature = "net")
+    }
+
+    async fn capture(&self, name: &str, group: &str) -> Result<Capture, BackendError> {
+        self.capture_stopped(name, group).await
+    }
+
+    async fn recover_capture(
+        &self,
+        name: &str,
+        group: &str,
+    ) -> Result<Option<Capture>, BackendError> {
+        self.recover_stopped(name, group).await
+    }
+
+    async fn validate_capture(&self, capture: &Capture) -> Result<(), BackendError> {
+        self.checked_capture(capture).await.map(drop)
+    }
+
+    async fn remove_capture(&self, capture: &Capture) -> Result<(), BackendError> {
+        self.delete_capture(capture).await
+    }
+
+    async fn create_home(&self, id: &str, disk_gib: u32) -> Result<(), BackendError> {
+        self.homes.create(id, disk_gib).await
+    }
+
+    async fn copy_home(&self, source: &str, target: &str) -> Result<(), BackendError> {
+        self.homes.copy(source, target).await
+    }
+
+    async fn verify_home(&self, name: &str, home: &str) -> Result<(), BackendError> {
+        self.verify_attachment(name, home).await
+    }
+
+    async fn remove_home(&self, id: &str) -> Result<(), BackendError> {
+        self.homes.remove(id)
+    }
+
+    async fn launch(&self, spec: &FreshSpec) -> Result<ComputerInfo, BackendError> {
+        self.launch_fresh(spec).await
     }
 
     fn capacity_lock(&self) -> Option<&Path> {

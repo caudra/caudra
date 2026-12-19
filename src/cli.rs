@@ -19,10 +19,12 @@ use caudra_agent::peers::{parse_group, parse_handle, parse_handle_address};
 use caudra_config::browser::FilterList;
 use caudra_config::connect::{LOCATION_CHOICES, LocationChoice};
 use caudra_config::files::{self, ConfigFile};
-use caudra_config::{Feature, LinkService, is_disableable_tool, valid_tool_names};
+use caudra_config::{ComputersConfig, Feature, LinkService, is_disableable_tool, valid_tool_names};
 use caudra_providers::provider_accounts::parse_provider_account_override;
 use caudra_serve::{BUILD_PORT, LOCALHOST, NodeLabel};
-use caudra_storage::id::{AgentId, CommissionId, MailTokenId, SessionId, SubscriptionId};
+use caudra_storage::id::{
+    AgentId, CommissionId, ComputerId, MailTokenId, SessionId, SubscriptionId,
+};
 use caudra_storage::mail_events::EventKind;
 use caudra_storage::mail_ingress::TokenPolicy;
 use caudra_storage::messages::{
@@ -66,6 +68,7 @@ const COMPUTER_COMMAND: &str = "computer";
 const COMPUTER_PATH_SEPARATOR: char = ':';
 /// The one character besides lowercase letters and digits that a computer name holds.
 const COMPUTER_NAME_SEPARATOR: char = '-';
+const DEFAULT_HOME_GIB: u32 = 8;
 const MAX_COMMISSION_LIMIT: i64 = MAX_COMMISSION_PAGE as i64;
 
 #[derive(Clone, ValueEnum, Default)]
@@ -819,9 +822,17 @@ pub enum ComputerAction {
         #[arg(long, value_enum)]
         network: Option<ComputerNetworkArg>,
     },
-    /// Start a stopped computer, and say whether its desktop is up
+    /// Edit and publish systems, then link computers that keep only /home between starts
+    Template {
+        /// Print the result as JSON
+        #[arg(long, global = true)]
+        json: bool,
+        #[command(subcommand)]
+        action: TemplateCommand,
+    },
+    /// Start a stopped computer. Linked computers boot a fresh system with their own /home
     Start { name: String },
-    /// Stop a computer, keeping its disk
+    /// Stop a computer. Linked computers lose all changes outside /home
     Stop { name: String },
     /// Change a computer's CPUs, memory or disk, and say when each change takes effect. A
     /// running computer takes what it can now; asks before restarting for the rest. Not with
@@ -837,7 +848,7 @@ pub enum ComputerAction {
         /// Disk size in GiB. A disk only grows
         #[arg(long)]
         disk_gib: Option<u32>,
-        /// Restart a running computer now for what it cannot take while it runs
+        /// Restart now. A linked computer loses all changes outside /home
         #[arg(long, conflicts_with = "next_start")]
         restart: bool,
         /// Save what a running computer cannot take while it runs for its next start
@@ -847,7 +858,7 @@ pub enum ComputerAction {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Remove a computer and its disk
+    /// Remove a computer and its disks, including its private /home
     Rm {
         name: String,
         /// Stop the computer first if it runs
@@ -882,6 +893,119 @@ pub enum ComputerAction {
         #[command(subcommand)]
         action: ComputerImageAction,
     },
+}
+
+#[derive(Subcommand, Debug, PartialEq, Eq)]
+pub enum TemplateCommand {
+    /// List local base images and the digests to check before creating a draft
+    Bases,
+    /// Show template IDs, revisions, sealed systems, published versions and their users
+    List,
+    /// Start a private, offline draft. Edit it with `caudra computer shell NAME` or
+    /// `caudra computer exec NAME -- sudo -n COMMAND`. Stop it before sealing
+    Draft {
+        name: String,
+        /// Base image ID from `caudra computer template bases`
+        #[arg(long)]
+        image: String,
+        /// The trusted base's full sha256 digest
+        #[arg(long)]
+        digest: String,
+        #[command(flatten)]
+        size: TemplateSize,
+    },
+    /// Start an offline computer. Each start resets everything outside its private /home
+    Link {
+        name: String,
+        /// Template ID from `caudra computer template list`
+        #[arg(long)]
+        template: ComputerId,
+        /// Current published version, or any published version with --pin
+        #[arg(long, value_parser = value_parser!(u32).range(1..))]
+        version: u32,
+        /// Keep using this version instead of following the template on each start
+        #[arg(long)]
+        pin: bool,
+        #[command(flatten)]
+        size: TemplateSize,
+    },
+    /// Capture a stopped draft without /home. Starting the draft again invalidates the candidate
+    Seal(TemplateRevision),
+    /// Boot a sealed system with a temporary home. Discard it with `caudra computer rm --stop NAME`
+    Preview(TemplateSystem),
+    /// Publish the exact system you previewed. Running and pinned computers keep their version
+    Publish {
+        #[command(flatten)]
+        candidate: TemplateSystem,
+        /// What changed in this version
+        #[arg(long)]
+        notes: String,
+        /// Confirm the system can be shared, including any secrets outside /home.
+        /// Followers switch on their next start
+        #[arg(long, required = true)]
+        confirm: bool,
+    },
+    /// Switch followers to an earlier version on their next start. This does not revert /home
+    Revert {
+        #[command(flatten)]
+        target: TemplateRevision,
+        #[arg(long, value_parser = value_parser!(u32).range(1..))]
+        version: u32,
+    },
+    /// Delete an unreferenced system and its stored disk
+    Retire(TemplateSystem),
+    /// Use one published version on each new start. Only /home persists
+    Pin {
+        #[command(flatten)]
+        target: LinkedRevision,
+        #[arg(long, value_parser = value_parser!(u32).range(1..))]
+        version: u32,
+    },
+    /// Follow the template's current version on each new start. Only /home persists
+    Follow(LinkedRevision),
+}
+
+#[derive(Args, Debug, PartialEq, Eq)]
+pub struct TemplateSize {
+    /// Virtual CPUs
+    #[arg(long, default_value_t = ComputersConfig::default().cpus)]
+    pub cpus: u32,
+    /// Memory in MiB
+    #[arg(long, default_value_t = ComputersConfig::default().memory_mib)]
+    pub memory_mib: u32,
+    /// System disk in GiB, excluding /home
+    #[arg(long, default_value_t = ComputersConfig::default().disk_gib)]
+    pub disk_gib: u32,
+    /// Private /home disk in GiB
+    #[arg(long, default_value_t = DEFAULT_HOME_GIB)]
+    pub home_gib: u32,
+}
+
+#[derive(Args, Debug, PartialEq, Eq)]
+pub struct TemplateRevision {
+    /// Template ID from `caudra computer template list`
+    pub template: ComputerId,
+    /// Template revision from that list
+    #[arg(long)]
+    pub revision: u64,
+}
+
+#[derive(Args, Debug, PartialEq, Eq)]
+pub struct TemplateSystem {
+    #[command(flatten)]
+    pub target: TemplateRevision,
+    /// Sealed system ID, not a version number
+    #[arg(long, value_parser = value_parser!(i64).range(1..))]
+    pub system: i64,
+}
+
+#[derive(Args, Debug, PartialEq, Eq)]
+pub struct LinkedRevision {
+    /// Linked computer ID from `caudra computer list`
+    pub id: ComputerId,
+    /// Computer lifecycle revision from that list, not the template revision
+    #[arg(long)]
+    pub revision: u64,
 }
 
 #[derive(Subcommand, Debug, PartialEq, Eq)]
@@ -2633,6 +2757,7 @@ mod tests {
     const ATTACHED_SESSION: &str = "ses_01m232df0he19brhpvqh0g0vnj";
     const PROFILE: &str = "work";
     const COMPUTER: &str = "web-test";
+    const TEMPLATE_ID: &str = "pc_01m232df0he19brhpvqh0g0vnj";
     const COMPUTER_IMAGE: &str = "dev-ubuntu";
     const LINKED_NODE: &str = "4b1d-9c2e";
     const START_SUBCOMMAND: &str = "start";
@@ -2923,6 +3048,12 @@ mod tests {
     #[test_case(&["caudra", "computer", "exec", COMPUTER, "ls"] ; "exec_without_the_separator")]
     #[test_case(&["caudra", "computer", "create", COMPUTER] ; "create_without_an_image")]
     #[test_case(&["caudra", "computer", "create", COMPUTER, "--image", COMPUTER_IMAGE, "--network", "private"] ; "unknown_network")]
+    #[test_case(&["caudra", "computer", "template", "draft", COMPUTER, "--image", COMPUTER_IMAGE] ; "draft_without_digest")]
+    #[test_case(&["caudra", "computer", "template", "link", COMPUTER, "--template", TEMPLATE_ID] ; "link_without_reviewed_version")]
+    #[test_case(&["caudra", "computer", "template", "seal", TEMPLATE_ID] ; "seal_without_revision")]
+    #[test_case(&["caudra", "computer", "template", "preview", TEMPLATE_ID, "--revision", "4", "--system", "0"] ; "invalid_system")]
+    #[test_case(&["caudra", "computer", "template", "publish", TEMPLATE_ID, "--revision", "4", "--system", "1", "--notes", "test"] ; "publish_without_confirmation")]
+    #[test_case(&["caudra", "computer", "template", "pin", COMPUTER, "--revision", "2", "--version", "1"] ; "pin_by_reusable_name")]
     fn bad_computer_commands_are_refused(args: &[&str]) {
         assert!(Cli::try_parse_from(args).is_err());
     }

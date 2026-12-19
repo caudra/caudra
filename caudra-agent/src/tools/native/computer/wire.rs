@@ -11,7 +11,7 @@ use serde_json::Value;
 use workcell_shell::RenderedStream;
 
 /// Raised whenever a request or a reply changes shape.
-pub const PROTOCOL_VERSION: u32 = 14;
+pub const PROTOCOL_VERSION: u32 = 15;
 /// Where a terminal posts an [`AgentCall`], with the server's secret, below the prefix of the
 /// server's own node.
 pub const AGENT_PATH: &str = "/computers/agent";
@@ -64,6 +64,9 @@ pub struct AgentCall {
     /// for when another computer has since taken its name.
     #[serde(default)]
     pub computer: Option<String>,
+    /// The boot seen at approval. Restarting a computer keeps its ID but replaces its guest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot: Option<u64>,
     /// The desktop's control generation when the call was checked, before any approval, which
     /// refuses its input once the user took the desktop since.
     #[serde(default)]
@@ -94,6 +97,9 @@ pub fn in_apps(apps: Option<&[String]>, app: Option<&str>) -> bool {
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AgentRequest {
     Images,
+    Templates {
+        request: Value,
+    },
     List,
     Create {
         name: String,
@@ -453,6 +459,7 @@ impl AgentRequest {
             | Self::ForgetWait { name, .. } => Some(name),
             Self::Preview { request } => request.computer(),
             Self::Images
+            | Self::Templates { .. }
             | Self::List
             | Self::Send { .. }
             | Self::Screen { .. }
@@ -474,6 +481,7 @@ impl AgentRequest {
             | Self::Close { terminal }
             | Self::Describe { terminal } => Some(*terminal),
             Self::Images
+            | Self::Templates { .. }
             | Self::List
             | Self::Create { .. }
             | Self::Get { .. }

@@ -89,6 +89,8 @@
             || (builtins.match ".*/docs/(content|examples)/.*" path != null)
             || (lib.hasSuffix "/docs/navigation.json" path)
             || (lib.hasSuffix "/models/bundled.json" path)
+            || (lib.hasSuffix "/computer-images/catalog.json" path)
+            || (lib.hasSuffix "/computer-images/prepare-home.sh" path)
             || (builtins.match ".*/release-notes/.*" path != null)
             || (builtins.match ".*\\.(js|mjs|ts)" path != null)
             || (builtins.match ".*/workcell/.*/(queries|rules.*|fixtures|evals)/.*" path != null)

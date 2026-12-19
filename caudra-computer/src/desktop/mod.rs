@@ -153,6 +153,10 @@ pub struct DesktopTarget {
 }
 
 impl DesktopTarget {
+    pub fn boot(&self) -> Option<u64> {
+        self.readiness.as_ref().map(|ready| ready.boot)
+    }
+
     /// The X display the guest's VNC server shows, like `:1`.
     pub fn display(&self) -> String {
         format!(":{}", self.guest_port.saturating_sub(VNC_BASE_PORT))
@@ -433,21 +437,8 @@ impl Desktops {
         desktop
     }
 
-    /// The session a viewer of `target` uses: the one open with it, or a new one when the
-    /// computer has none. None when the computer's session is with another target, which the
-    /// viewer resolves again rather than replace a session the agent may be using.
-    pub fn viewed(&self, target: &DesktopTarget) -> Option<Arc<dyn Desktop>> {
-        let known = lock(&self.sessions)
-            .get(&target.computer)
-            .map(|(known, desktop)| (known == target).then(|| Arc::clone(desktop)));
-        match known {
-            Some(open) => open,
-            None => Some(self.session(target)),
-        }
-    }
-
     /// The session open with `target`, without opening one.
-    fn open(&self, target: &DesktopTarget) -> Option<Arc<dyn Desktop>> {
+    pub fn open(&self, target: &DesktopTarget) -> Option<Arc<dyn Desktop>> {
         lock(&self.sessions)
             .get(&target.computer)
             .filter(|(known, _)| known == target)
@@ -456,20 +447,27 @@ impl Desktops {
 
     /// Closes the sessions of the computers `running` leaves out and forgets their screenshots,
     /// once they stopped or are gone.
-    pub fn retain(&self, running: impl Fn(ComputerId) -> bool) {
-        let gone: Vec<ComputerId> = lock(&self.sessions)
-            .keys()
-            .copied()
-            .filter(|computer| !running(*computer))
+    pub fn retain(&self, running: impl Fn(&DesktopTarget) -> bool) {
+        let gone: Vec<_> = lock(&self.sessions)
+            .values()
+            .filter(|(target, _)| !running(target))
+            .map(|(target, _)| target.clone())
             .collect();
-        for computer in gone {
-            self.close(computer);
+        for target in gone {
+            self.close_if(target.computer, Some(&target));
         }
     }
 
     /// Closes `computer`'s session, forgets its screenshots and frees its control.
     pub fn close(&self, computer: ComputerId) {
+        self.close_if(computer, None);
+    }
+
+    fn close_if(&self, computer: ComputerId, expected: Option<&DesktopTarget>) {
         let mut sessions = lock(&self.sessions);
+        if expected.is_some() && sessions.get(&computer).map(|(target, _)| target) != expected {
+            return;
+        }
         let closed = sessions.remove(&computer);
         lock(&self.shots).forget(computer);
         lock(&self.observations).forget(computer);
@@ -909,7 +907,7 @@ impl Desktops {
         aimed: Option<Geometry>,
     ) -> Result<(), DesktopError> {
         let session = self
-            .viewed(target)
+            .open(target)
             .ok_or_else(|| DesktopError::Unreachable(NO_SESSION.to_owned()))?;
         self.controls.settle(target.computer, Writer::Agent).await;
         let mut batch = self.controls.release_before(target.computer, &inputs);

@@ -709,9 +709,7 @@ impl<'a> Drive<'a> {
                 if message.contains(RUN_PAUSED) {
                     return Ok(Took::Held);
                 }
-                if self.taken().await {
-                    return Err(Ending::needs(Need::User, TAKEN_OVER).into());
-                }
+                self.still_driving().await?;
                 (
                     format!("{FAILED}: {}", clip(&message, ERROR_CHARS)),
                     Took::Failed,
@@ -747,8 +745,8 @@ impl<'a> Drive<'a> {
             p: Some(action.p),
             outcome,
         });
-        if uncertain && self.taken().await {
-            return Err(Ending::needs(Need::User, TAKEN_OVER).into());
+        if uncertain {
+            self.still_driving().await?;
         }
         Ok(took)
     }
@@ -768,26 +766,19 @@ impl<'a> Drive<'a> {
     /// Stops the run for the user once they took or hold the desktop, before the engine sees
     /// a screen that is theirs or the run counts the goal met on it.
     async fn still_driving(&self) -> Result<(), Halt> {
-        match self.taken().await {
-            true => Err(Ending::needs(Need::User, TAKEN_OVER).into()),
-            false => Ok(()),
-        }
-    }
-
-    /// Whether the user took the desktop since the run was approved, or holds it now.
-    async fn taken(&self) -> bool {
         let request = AgentRequest::Get {
             name: self.driver.name.clone(),
         };
-        let Ok(computer) = self.driver.ask(request).await else {
-            return false;
-        };
+        let computer = self.driver.ask(request).await.map_err(Ending::blocked)?;
         let moved = self.driver.control.is_some_and(|control| {
             computer[CONTROL_FIELD]
                 .as_u64()
                 .is_some_and(|now| now != control)
         });
-        moved || computer[USER_HOLDS_FIELD].as_bool() == Some(true)
+        if moved || computer[USER_HOLDS_FIELD].as_bool() == Some(true) {
+            return Err(Ending::needs(Need::User, TAKEN_OVER).into());
+        }
+        Ok(())
     }
 
     /// The point of the screenshot that `op` lands on, narrowed level by level, at most
