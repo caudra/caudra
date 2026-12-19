@@ -6,9 +6,11 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
+use caudra_browser::wire::Codec;
 use caudra_computer::desktop::budget::PixelBudget;
 use caudra_computer::desktop::screen::{Frame, MAX_PIXELS, Rect};
-use caudra_computer::desktop::{DesktopTarget, Desktops, stream};
+use caudra_computer::desktop::stream::{self, Encoding};
+use caudra_computer::desktop::{DesktopTarget, Desktops};
 use caudra_storage::id::ComputerId;
 use tokio::sync::{OnceCell, watch};
 use tokio::task;
@@ -25,8 +27,9 @@ pub(super) const MAX_VIEWERS: usize = 4;
 const OUTGOING_PIXELS_PER_SECOND: u64 = 2 * MAX_PIXELS as u64;
 
 type Encoded = Arc<OnceCell<Option<Arc<[u8]>>>>;
-/// A rectangle's `[x, y, width, height]`, the JPEG quality, and the bits of the scale.
-type EncodeKey = ([u16; 4], u8, u64);
+/// A rectangle's `[x, y, width, height]`, its codec, and for a JPEG, the quality and the bits of
+/// the scale.
+type EncodeKey = ([u16; 4], Codec, u8, u64);
 
 /// The streams of the computers someone views.
 #[derive(Default)]
@@ -95,29 +98,26 @@ pub(super) struct Tick {
     pub(super) frame: Frame,
     /// The tick each band last changed at, counted from one.
     pub(super) changed: Vec<u64>,
+    /// How many ticks so far changed the screen, this one included when it did.
+    pub(super) damage: u64,
     encodes: Mutex<HashMap<EncodeKey, Encoded>>,
 }
 
 impl Tick {
-    /// `rect` of the screen, scaled by `scale`, as a JPEG of `quality`, encoded once for every
-    /// viewer that asks for the same.
+    /// `rect` of the screen as `encoding` asks, encoded once for every viewer that asks for the
+    /// same.
     pub(super) async fn encoded(
         &self,
         desktops: &Desktops,
         rect: &Rect,
-        quality: u8,
-        scale: f64,
+        encoding: Encoding,
     ) -> Option<Arc<[u8]>> {
-        let key = (
-            [rect.x, rect.y, rect.width, rect.height],
-            quality,
-            scale.to_bits(),
-        );
+        let key = encode_key(rect, encoding);
         let cell = Arc::clone(lock(&self.encodes).entry(key).or_default());
         cell.get_or_init(|| async {
-            let _encoding = desktops.encoding().await?;
+            let _permit = desktops.encoding().await?;
             let (frame, rect) = (self.frame.clone(), rect.clone());
-            task::spawn_blocking(move || stream::encode(&frame, &rect, scale, quality))
+            task::spawn_blocking(move || stream::encode(&frame, &rect, encoding))
                 .await
                 .ok()?
                 .inspect_err(|error| tracing::debug!(%error, "a desktop frame did not encode"))
@@ -126,6 +126,22 @@ impl Tick {
         })
         .await
         .clone()
+    }
+}
+
+fn encode_key(rect: &Rect, encoding: Encoding) -> EncodeKey {
+    let at = [rect.x, rect.y, rect.width, rect.height];
+    match encoding {
+        Encoding::Jpeg { quality, scale } => (at, codec(encoding), quality, scale.to_bits()),
+        Encoding::Png => (at, codec(encoding), 0, 0),
+    }
+}
+
+/// The codec a frame of `encoding` tells the viewer it decodes with.
+pub(super) fn codec(encoding: Encoding) -> Codec {
+    match encoding {
+        Encoding::Jpeg { .. } => Codec::Jpeg,
+        Encoding::Png => Codec::Png,
     }
 }
 
@@ -142,6 +158,7 @@ async fn run(
     let mut poll = interval(POLL);
     poll.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut number = 0;
+    let mut damage = 0;
     while stream.strong_count() > 0 {
         poll.tick().await;
         let desktop = match desktops.viewed(&target) {
@@ -175,22 +192,55 @@ async fn run(
                 .map(|tick| tick.changed.clone())
                 .filter(|changed| changed.len() == bands.len())
                 .unwrap_or_else(|| vec![0; bands.len()]);
+            let damaged = bands.contains(&true);
             for (at, band) in changed.iter_mut().zip(bands) {
                 if band {
                     *at = number;
                 }
             }
-            (frame, changed)
+            (frame, changed, damaged)
         })
         .await;
-        let Ok((frame, changed)) = marked else {
+        let Ok((frame, changed, damaged)) = marked else {
             return;
         };
+        damage += u64::from(damaged);
         ticks.send_replace(Some(Arc::new(Tick {
             target: target.clone(),
             frame,
             changed,
+            damage,
             encodes: Mutex::default(),
         })));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use caudra_computer::desktop::screen::Rect;
+    use caudra_computer::desktop::stream::Encoding;
+
+    use super::encode_key;
+
+    const QUALITY: u8 = 80;
+    const FULL: f64 = 1.0;
+    const BAND: Rect = Rect {
+        x: 0,
+        y: 64,
+        width: 1280,
+        height: 64,
+    };
+
+    #[test]
+    fn a_png_and_a_jpeg_of_the_same_rectangle_are_encoded_apart() {
+        let jpeg = encode_key(
+            &BAND,
+            Encoding::Jpeg {
+                quality: QUALITY,
+                scale: FULL,
+            },
+        );
+
+        assert_ne!(jpeg, encode_key(&BAND, Encoding::Png));
     }
 }

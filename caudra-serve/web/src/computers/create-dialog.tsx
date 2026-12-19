@@ -1,26 +1,36 @@
-import { useId, useState, type FormEvent } from "react"
+import { useEffect, useId, useState, type FormEvent } from "react"
 import { PlusIcon } from "lucide-react"
+import { cn } from "cn"
 
-import type { ComputerImage, CreateComputer } from "@/computers/api"
+import type { ComputerImage, CreateComputer, ImageArchive } from "@/computers/api"
 import type { NodeId } from "@/lib/node"
-import { machineLabel, nodeComputers, useApp } from "@/store"
+import { isComputerRefusal, machineLabel, nodeComputers, useApp } from "@/store"
+import { ServerText } from "#web/components/server-text"
 import { Notice } from "#web/components/surfaces/notice"
 import { Button } from "#web/components/ui/button"
 import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, DialogForm, DialogHeader, DialogTitle } from "#web/components/ui/dialog"
 import { Input } from "#web/components/ui/input"
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "#web/components/ui/select"
+import { Select, SelectContent, SelectItem, SelectSeparator, SelectTrigger, SelectValue } from "#web/components/ui/select"
 import { Field } from "#web/env/env-sections"
 import { formatBytes } from "#web/lib/bytes"
 import { MachineMark } from "#web/nodes/machine-mark"
-import { FailedRead } from "./parts"
+import { FailedRead, sentence } from "./parts"
 
 export const NEW_COMPUTER = "New computer"
-export const NEW_COMPUTER_DETAIL = "It starts as soon as it is created. Leave a size empty to use the server's default."
+export const NEW_COMPUTER_DETAIL = "It shows in the list right away and starts once its image is ready. Leave a size empty to use the server's default."
 export const MACHINE = "Machine"
 export const IMAGE = "Image"
 export const OTHER_IMAGE = "Other image"
+export const LOAD_ARCHIVE = "Load from archive…"
 export const IMAGE_REFERENCE = "Image reference"
 export const IMAGE_REFERENCE_HINT = "Any OCI image, such as docker.io/library/debian:stable."
+export const ARCHIVE_PATH = "Archive path"
+export const ARCHIVE_PATH_HINT = "The full path of an image archive on that machine, such as one docker save wrote."
+export const CHECKING_ARCHIVE = "Reading the archive…"
+export const ARCHIVE_UNNAMED = "The archive names no image. Load it with caudra computer image load <archive> --tag <name>."
+export const ON_THIS_MACHINE = "On this machine"
+export const DOWNLOAD = "Download"
+export const NOT_AVAILABLE = "Not available"
 export const NAME = "Name"
 export const NAME_HINT = "Lowercase letters, digits and hyphens, starting with a letter."
 export const CPUS = "CPUs"
@@ -31,9 +41,16 @@ export const CREATE = "Create"
 export const CREATING = "Creating…"
 export const CANCEL = "Cancel"
 export const WHOLE_NUMBER = "Enter a whole number above zero, or leave it empty."
-/** The Select value of the custom image choice, which no catalog id takes. */
+/** The Select values of the custom image choices, which no catalog id takes. */
 const OTHER = " other"
+const ARCHIVE = " archive"
 const MIB_PER_GIB = 1024
+/** How long the archive path rests before the machine reads it. */
+const INSPECT_AFTER_MS = 500
+const PATH_SEPARATOR = /[/\\]/
+
+/** What the machine said of the archive at `path`. */
+type Inspection = { path: string; archive: ImageArchive } | { path: string; error: string }
 
 /** `text` as a size the server takes, undefined when empty, null when it is no whole number above zero. */
 function size(text: string): number | undefined | null {
@@ -43,9 +60,38 @@ function size(text: string): number | undefined | null {
   return Number.isInteger(value) && value > 0 ? value : null
 }
 
-function imageLabel(image: ComputerImage): string {
-  const title = image.title ?? image.id
-  return image.size_bytes === null ? title : `${title} · ${formatBytes(image.size_bytes)}`
+export function availabilityText(image: ComputerImage): string {
+  switch (image.availability) {
+    case "local":
+      return ON_THIS_MACHINE
+    case "download":
+      return image.size_bytes === null ? DOWNLOAD : `${formatBytes(image.size_bytes)} download`
+    case "unavailable":
+      return NOT_AVAILABLE
+  }
+}
+
+/** How to create from `image`, which nobody can download yet, with the command in backticks. */
+export function unavailableHint(image: ComputerImage): string {
+  return `${image.title ?? image.id} is not published yet. Choose ${LOAD_ARCHIVE} for its archive, or run \`caudra computer image load <archive> --tag ${image.id}\`.`
+}
+
+/** The first image a computer can start from now, preferring one already on the machine. */
+function preferred(images: ComputerImage[]): string {
+  return images.find((image) => image.availability === "local")?.id ?? images.find((image) => image.availability === "download")?.id ?? ARCHIVE
+}
+
+/** What an archive holds, as "desktop-ubuntu.tar · 1 GB · Ubuntu desktop". */
+export function archiveSummary(path: string, archive: ImageArchive, images: ComputerImage[] | null): string {
+  const file = path.split(PATH_SEPARATOR).pop() || path
+  const matched = images?.find((image) => image.id === archive.image_id)
+  const named = matched?.title ?? archive.title ?? archive.references[0]
+  return [file, formatBytes(archive.size_bytes), named].filter((part) => part !== undefined).join(" · ")
+}
+
+/** The image a create from `archive` names: the catalog image it holds, else its first reference. */
+function archiveImage(archive: ImageArchive): string | undefined {
+  return archive.image_id ?? archive.references[0]
 }
 
 function MachineOption({ node }: { node: NodeId }) {
@@ -53,8 +99,34 @@ function MachineOption({ node }: { node: NodeId }) {
   return <><MachineMark node={node} />{label}</>
 }
 
-/** Creates a computer on one of `machines`, the first unless the person picks another, from a catalog image or any OCI
- * reference, and stays open on why the machine refused. */
+/** Reads the archive at `path` on `node` once the path rests, or at once when `now` is asked, and answers what the
+ * machine said of the path it holds now, null while it reads. */
+function useInspection(node: NodeId, path: string, enabled: boolean) {
+  const inspect = useApp((state) => state.inspectComputerArchive)
+  const [asked, setAsked] = useState("")
+  const [inspection, setInspection] = useState<Inspection | null>(null)
+  const trimmed = path.trim()
+  useEffect(() => {
+    if (!enabled || trimmed === "") return
+    const timer = setTimeout(() => setAsked(trimmed), INSPECT_AFTER_MS)
+    return () => clearTimeout(timer)
+  }, [enabled, trimmed])
+  useEffect(() => {
+    if (!enabled || asked === "") return
+    let current = true
+    void inspect(node, asked).then((outcome) => {
+      if (current) setInspection(isComputerRefusal(outcome) ? { path: asked, error: sentence(outcome.error) } : { path: asked, archive: outcome })
+    })
+    return () => {
+      current = false
+    }
+  }, [enabled, inspect, node, asked])
+  return { inspection: inspection?.path === trimmed ? inspection : null, now: () => setAsked(trimmed) }
+}
+
+/** Creates a computer on one of `machines`, the first unless the person picks another, from a catalog image, an image
+ * archive on that machine, or any OCI reference. Closes once the machine accepts the create, which goes on in the list,
+ * and stays open on why the machine refused it. */
 export function CreateComputerDialog({ machines, close }: { machines: NodeId[]; close: () => void }) {
   const id = useId()
   const [picked, setPicked] = useState<NodeId | null>(null)
@@ -65,23 +137,31 @@ export function CreateComputerDialog({ machines, close }: { machines: NodeId[]; 
   const create = useApp((state) => state.createComputer)
   const [chosen, setChosen] = useState<string | null>(null)
   const [reference, setReference] = useState("")
+  const [archivePath, setArchivePath] = useState("")
   const [name, setName] = useState("")
   const [cpus, setCpus] = useState("")
   const [memory, setMemory] = useState("")
   const [disk, setDisk] = useState("")
   const [busy, setBusy] = useState(false)
   const [failure, setFailure] = useState<string | null>(null)
-  const image = chosen ?? images?.[0]?.id ?? (images === null && imagesError === null ? "" : OTHER)
+  useEffect(() => void readImages(node), [readImages, node])
+  const image = chosen ?? (images !== null && images.length > 0 ? preferred(images) : images === null && imagesError === null ? "" : OTHER)
+  const fromArchive = image === ARCHIVE
   const custom = image === OTHER
+  const { inspection, now } = useInspection(node, archivePath, fromArchive)
+  const archive = inspection !== null && "archive" in inspection ? inspection.archive : null
   const sizes = { cpus: size(cpus), memory: size(memory), disk: size(disk) }
-  const source = custom ? reference.trim() : image
-  const ready = !busy && name.trim() !== "" && source !== "" && Object.values(sizes).every((value) => value !== null)
+  const listed = images?.find((candidate) => candidate.id === image)
+  const unavailable = listed?.availability === "unavailable"
+  const source = custom ? reference.trim() : fromArchive ? (archive && archiveImage(archive)) ?? "" : image
+  const ready = !busy && !unavailable && name.trim() !== "" && source !== "" && Object.values(sizes).every((value) => value !== null)
   const submit = async (event: FormEvent) => {
     event.preventDefault()
     if (!ready) return
     const request: CreateComputer = {
       name: name.trim(),
       image: source,
+      ...(fromArchive && { archive: archivePath.trim() }),
       ...(sizes.cpus && { cpus: sizes.cpus }),
       ...(sizes.memory && { memory_mib: sizes.memory * MIB_PER_GIB }),
       ...(sizes.disk && { disk_gib: sizes.disk }),
@@ -90,7 +170,7 @@ export function CreateComputerDialog({ machines, close }: { machines: NodeId[]; 
     setFailure(null)
     const outcome = await create(node, request)
     setBusy(false)
-    if ("error" in outcome) setFailure(outcome.error)
+    if (isComputerRefusal(outcome)) setFailure(outcome.error)
     else close()
   }
   const sizeField = (label: string, value: string, change: (next: string) => void, field: keyof typeof sizes, testId: string) => (
@@ -98,6 +178,9 @@ export function CreateComputerDialog({ machines, close }: { machines: NodeId[]; 
       <Input id={`${id}-${field}`} inputMode="numeric" placeholder={DEFAULT} value={value} disabled={busy} aria-invalid={sizes[field] === null} onChange={(event) => change(event.target.value)} className="pointer-coarse:min-h-11" data-testid={testId} />
     </Field>
   )
+  const archiveProblem = inspection !== null && "error" in inspection ? inspection.error : archive && archiveImage(archive) === undefined ? ARCHIVE_UNNAMED : null
+  const archiveRead = archive && archiveImage(archive) !== undefined ? archiveSummary(archivePath.trim(), archive, images) : null
+  const checking = fromArchive && archivePath.trim() !== "" && inspection === null
   return (
     <Dialog open onOpenChange={(open) => { if (!open && !busy) close() }}>
       <DialogContent className="sm:max-w-lg" data-testid="computer-create-dialog">
@@ -111,7 +194,7 @@ export function CreateComputerDialog({ machines, close }: { machines: NodeId[]; 
               <div className="flex flex-col gap-1 text-sm">
                 <span id={`${id}-machine`} className="font-medium">{MACHINE}</span>
                 <Select value={node} disabled={busy} onValueChange={(value) => { setPicked(machines.find((machine) => machine === value) ?? null); setChosen(null) }}>
-                  <SelectTrigger aria-labelledby={`${id}-machine`} className="pointer-coarse:min-h-11" data-testid="computer-create-machine"><SelectValue /></SelectTrigger>
+                  <SelectTrigger aria-labelledby={`${id}-machine`} className="w-full pointer-coarse:min-h-11" data-testid="computer-create-machine"><SelectValue /></SelectTrigger>
                   <SelectContent>
                     {machines.map((machine) => <SelectItem key={machine} value={machine}><MachineOption node={machine} /></SelectItem>)}
                   </SelectContent>
@@ -121,15 +204,43 @@ export function CreateComputerDialog({ machines, close }: { machines: NodeId[]; 
             <div className="flex flex-col gap-1 text-sm">
               <span id={`${id}-image`} className="font-medium">{IMAGE}</span>
               <Select value={image} disabled={busy} onValueChange={setChosen}>
-                <SelectTrigger aria-labelledby={`${id}-image`} className="pointer-coarse:min-h-11" data-testid="computer-create-image"><SelectValue /></SelectTrigger>
+                <SelectTrigger aria-labelledby={`${id}-image`} className="w-full pointer-coarse:min-h-11" data-testid="computer-create-image"><SelectValue /></SelectTrigger>
                 <SelectContent>
-                  {images?.map((listed) => <SelectItem key={listed.id} value={listed.id}>{imageLabel(listed)}</SelectItem>)}
-                  <SelectItem value={OTHER}>{OTHER_IMAGE}</SelectItem>
+                  {images?.map((option) => (
+                    <SelectItem key={option.id} value={option.id} className="pointer-coarse:min-h-11" data-testid="computer-create-image-option" data-availability={option.availability}>
+                      <span className={cn("min-w-0 truncate", option.availability === "unavailable" && "text-muted-foreground")}>{option.title ?? option.id}</span>
+                      <span className="ml-auto pl-3 text-xs text-muted-foreground tabular-nums">{availabilityText(option)}</span>
+                    </SelectItem>
+                  ))}
+                  {images !== null && images.length > 0 && <SelectSeparator />}
+                  <SelectItem value={ARCHIVE} className="pointer-coarse:min-h-11">{LOAD_ARCHIVE}</SelectItem>
+                  <SelectItem value={OTHER} className="pointer-coarse:min-h-11">{OTHER_IMAGE}</SelectItem>
                 </SelectContent>
               </Select>
-              {!custom && <span className="text-xs text-muted-foreground">{images?.find((listed) => listed.id === image)?.description}</span>}
+              {listed && (unavailable
+                ? <span className="text-xs text-muted-foreground break-words" data-testid="computer-create-unavailable"><ServerText message={unavailableHint(listed)} /></span>
+                : <span className="text-xs text-muted-foreground">{listed.description}</span>)}
             </div>
             {imagesError && images === null && <FailedRead refusal={imagesError} retry={() => void readImages(node)} data-testid="computer-images-failed" />}
+            {fromArchive && (
+              <Field id={`${id}-archive`} label={ARCHIVE_PATH} hint={checking ? CHECKING_ARCHIVE : (archiveRead ?? ARCHIVE_PATH_HINT)} problem={archiveProblem}>
+                <Input
+                  id={`${id}-archive`}
+                  value={archivePath}
+                  disabled={busy}
+                  placeholder="/path/to/image.tar"
+                  autoComplete="off"
+                  autoCapitalize="none"
+                  spellCheck={false}
+                  aria-invalid={archiveProblem !== null}
+                  aria-describedby={`${id}-archive-hint`}
+                  onChange={(event) => setArchivePath(event.target.value)}
+                  onBlur={now}
+                  className="font-mono pointer-coarse:min-h-11"
+                  data-testid="computer-create-archive"
+                />
+              </Field>
+            )}
             {custom && (
               <Field id={`${id}-reference`} label={IMAGE_REFERENCE} hint={IMAGE_REFERENCE_HINT} problem={null}>
                 <Input id={`${id}-reference`} value={reference} disabled={busy} autoComplete="off" autoCapitalize="none" spellCheck={false} onChange={(event) => setReference(event.target.value)} className="font-mono pointer-coarse:min-h-11" data-testid="computer-create-reference" />
@@ -143,7 +254,7 @@ export function CreateComputerDialog({ machines, close }: { machines: NodeId[]; 
               {sizeField(MEMORY, memory, setMemory, "memory", "computer-create-memory")}
               {sizeField(DISK, disk, setDisk, "disk", "computer-create-disk")}
             </div>
-            {failure && <Notice tone="danger" role="alert" data-testid="computer-create-failed">{failure}</Notice>}
+            {failure && <Notice tone="danger" role="alert" data-testid="computer-create-failed"><ServerText message={sentence(failure)} /></Notice>}
           </DialogBody>
           <DialogFooter>
             <Button type="button" variant="outline" disabled={busy} onClick={close} className="pointer-coarse:min-h-11">{CANCEL}</Button>

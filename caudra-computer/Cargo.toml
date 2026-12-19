@@ -32,11 +32,13 @@ microsandbox-filesystem = { workspace = true }
 microsandbox-image = { workspace = true }
 microsandbox-runtime = { workspace = true }
 microsandbox-utils = { workspace = true }
+oci-client = { workspace = true }
 reqwest = { workspace = true }
 rustix = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
+tar = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["rt", "macros"] }
 tracing = { workspace = true }

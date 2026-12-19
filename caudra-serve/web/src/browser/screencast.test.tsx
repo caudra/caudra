@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, mock, spyOn, test } from "bun:test"
-import { act } from "react"
+import { act, createRef } from "react"
 import { createRoot, type Root } from "react-dom/client"
-import Screencast, { type BrowserViewProps, type ScreenFrame } from "./screencast"
+import Screencast, { type BrowserViewProps, type ScreencastHandle, type ScreenFrame } from "./screencast"
 import type { Frame } from "./client"
 import type { ClientMessage } from "@/browser/schema"
 
@@ -447,6 +447,30 @@ test("a rectangle that fails to decode asks for a fresh screen instead of acknow
   expect(view.sent).toEqual([])
 })
 
+test.each<[string, ScreenFrame["header"]["codec"], string, boolean]>([
+  ["a frame without a codec decodes as a JPEG", undefined, "image/jpeg", true],
+  ["a lossless still decodes as a PNG", "png", "image/png", true],
+  ["a frame that fails to decode is heard as failed", "png", "image/png", false],
+])("%s", async (_, codec, type, decodes) => {
+  const types: string[] = []
+  Object.defineProperty(globalThis, "createImageBitmap", {
+    configurable: true,
+    value: async (blob: Blob) => {
+      types.push(blob.type)
+      if (!decodes) throw new Error("Invalid PNG")
+      return { width: 1280, height: 800, close: closed }
+    }
+  })
+  const heard: [ScreenFrame["header"], number | null][] = []
+  const view = mount(true, { refresh: () => {}, onDecode: (header, ms) => heard.push([header, ms]) })
+  const header = { ...HEADER, codec }
+  await act(async () => {
+    view.frame({ header, jpeg: FRAME.jpeg })
+  })
+  expect(types).toEqual([type])
+  expect(heard.map(([seen, ms]) => [seen, ms === null])).toEqual([[header, !decodes]])
+})
+
 test("where a key press types, letters from the keyboard go only as text, so they type once", () => {
   const view = mount(true, { typedAsText: true })
   act(() => {
@@ -457,4 +481,30 @@ test("where a key press types, letters from the keyboard go only as text, so the
     view.keyboard.dispatchEvent(new KeyboardEvent("keyup", { key: "a", code: "KeyA", bubbles: true, cancelable: true }))
   })
   expect(view.sent).toEqual([{ type: "insertText", text: "a" }])
+})
+
+test("a view that says the keyboard is held itself hears focus instead of showing the stage's hint", () => {
+  const heard: boolean[] = []
+  const handle = createRef<ScreencastHandle>()
+  let released = 0
+  const view = mount(true, { onFocusChange: (focused) => heard.push(focused), handle, onRelease: () => released++ })
+  act(() => view.canvas.focus())
+  expect(buttonNamed(view, RELEASE)).toBeUndefined()
+  act(() => handle.current!.release())
+
+  expect([heard, released, document.activeElement === view.canvas]).toEqual([[false, true, false], 1, false])
+  expect(handle.current!.canvas()).toBe(view.canvas)
+})
+
+test.each([
+  ["says what the agent's pointer does", true, 1],
+  ["leaves the agent's pointer unsaid", false, 0],
+] as const)("the stage %s", (_name, agentAction, shown) => {
+  const view = mount(true, { cursor: AGENT_CURSOR, agentAction })
+  expect(view.container.querySelectorAll(".browser-agent-action")).toHaveLength(shown)
+})
+
+test("what a view draws over the canvas sits in the stage", () => {
+  const view = mount(true, { children: <span data-testid="over-screen" /> })
+  expect(view.container.querySelector(".browser-stage [data-testid=over-screen]")).not.toBeNull()
 })

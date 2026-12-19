@@ -11,7 +11,7 @@ use serde_json::Value;
 use workcell_shell::RenderedStream;
 
 /// Raised whenever a request or a reply changes shape.
-pub const PROTOCOL_VERSION: u32 = 13;
+pub const PROTOCOL_VERSION: u32 = 14;
 /// Where a terminal posts an [`AgentCall`], with the server's secret, below the prefix of the
 /// server's own node.
 pub const AGENT_PATH: &str = "/computers/agent";
@@ -193,6 +193,10 @@ pub enum AgentRequest {
         max_dimension: Option<u32>,
         #[serde(default)]
         fresh: bool,
+        /// Asked again for the PNG of a look the agent was already shown the windows of, which
+        /// reads no windows and leaves what the session saw last as it was.
+        #[serde(default, skip_serializing_if = "Not::not")]
+        reask: bool,
     },
     /// The pointer calls take (`x`, `y`) in the pixels of screenshot `screenshot_id`.
     Click {
@@ -397,8 +401,8 @@ pub enum ElementOp {
 }
 
 impl AgentRequest {
-    /// Whether the request sends input to a desktop: a pointer, key or text event, an `act`, or
-    /// a clipboard write.
+    /// Whether the request sends input to a desktop: a pointer, key or text event, an `act`, a
+    /// clipboard write, or a new screen size.
     pub fn sends_input(&self) -> bool {
         matches!(
             self,
@@ -580,6 +584,95 @@ pub struct ScreenshotReply {
     pub width: u32,
     pub height: u32,
     pub screenshot_id: String,
+    /// The desktop's windows when it was taken, which their applications name themselves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop: Option<DesktopReply>,
+    /// Why the windows are missing, when the image lists them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub windows_error: Option<String>,
+}
+
+/// The windows beside a screenshot: what changed since the session's last look, the current
+/// workspace, the pointer, and the windows, the topmost first, in the screenshot's pixels.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DesktopReply {
+    #[serde(flatten)]
+    pub tracked: Option<TrackedReply>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<WorkspaceReply>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pointer: Option<[u32; 2]>,
+    pub windows: Vec<WindowReply>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub windows_total: Option<usize>,
+    #[serde(default, skip_serializing_if = "Not::not")]
+    pub windows_truncated: bool,
+}
+
+/// What changed since screenshot `since`, the session's last look, `None` for its first.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrackedReply {
+    pub since: Option<String>,
+    pub changes: Vec<ChangeReply>,
+    #[serde(default, skip_serializing_if = "Not::not")]
+    pub changes_truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceReply {
+    pub index: u32,
+    pub count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowReply {
+    pub id: String,
+    /// `notification` or `menu`, none for a window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
+    #[serde(default, skip_serializing_if = "Not::not")]
+    pub active: bool,
+    #[serde(default, skip_serializing_if = "Not::not")]
+    pub minimized: bool,
+    #[serde(default, skip_serializing_if = "Not::not")]
+    pub maximized: bool,
+    #[serde(default, skip_serializing_if = "Not::not")]
+    pub fullscreen: bool,
+    #[serde(default, skip_serializing_if = "Not::not")]
+    pub modal: bool,
+    #[serde(default, skip_serializing_if = "Not::not")]
+    pub attention: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dialog_of: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bounds: Option<[u32; 4]>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChangeReply {
+    pub change: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<u32>,
+    #[serde(default, skip_serializing_if = "Not::not")]
+    pub closed: bool,
 }
 
 /// What pointer and key calls answer: the events sent, whether the screen changed once it
@@ -663,6 +756,9 @@ pub struct ObserveReply {
     /// What the user told the run that drives the desktop, when the call named it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run: Option<RunControl>,
+    /// The computer's image does not list its windows.
+    #[serde(default, skip_serializing_if = "Not::not")]
+    pub windows_unavailable: bool,
 }
 
 /// An element as the agent is shown it, its center in the pixels of the observation's

@@ -1,13 +1,14 @@
 //! What the desktop viewer streams: the bands of the screen that changed since the frame sent
-//! last, as JPEGs scaled for the viewer's link.
+//! last, as JPEGs scaled for the viewer's link, and once the screen stands still, as PNGs.
 
 use std::ops::Range;
 use std::sync::Arc;
 
 use image::codecs::jpeg::JpegEncoder;
+use image::codecs::png::{CompressionType, FilterType as PngFilter, PngEncoder};
 use image::error::{ParameterError, ParameterErrorKind};
 use image::imageops::{self, FilterType};
-use image::{ImageError, RgbImage};
+use image::{ExtendedColorType, ImageEncoder, ImageError, RgbImage};
 
 use super::screen::{BYTES_PER_PIXEL, Frame, Rect};
 
@@ -77,8 +78,50 @@ pub fn runs(pending: &[bool], most: usize) -> Vec<Range<usize>> {
     runs
 }
 
-/// `rect` of `frame`, scaled by `scale`, as a JPEG of `quality`.
-pub fn encode(frame: &Frame, rect: &Rect, scale: f64, quality: u8) -> Result<Vec<u8>, ImageError> {
+/// How a rectangle of the screen is encoded for a viewer.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Encoding {
+    Jpeg {
+        quality: u8,
+        scale: f64,
+    },
+    /// Lossless, at the screen's own size, compressed for speed.
+    Png,
+}
+
+/// `rect` of `frame` as `encoding` asks.
+pub fn encode(frame: &Frame, rect: &Rect, encoding: Encoding) -> Result<Vec<u8>, ImageError> {
+    let image = rgb(frame, rect)?;
+    let mut encoded = Vec::new();
+    match encoding {
+        Encoding::Jpeg { quality, scale } => {
+            let (width, height) = image.dimensions();
+            let shrink = |edge: u32| ((f64::from(edge) * scale).round() as u32).clamp(1, edge);
+            let image = match (shrink(width), shrink(height)) {
+                (scaled_width, scaled_height)
+                    if (scaled_width, scaled_height) != (width, height) =>
+                {
+                    imageops::resize(&image, scaled_width, scaled_height, FilterType::Triangle)
+                }
+                _ => image,
+            };
+            JpegEncoder::new_with_quality(&mut encoded, quality).encode_image(&image)?;
+        }
+        Encoding::Png => {
+            PngEncoder::new_with_quality(&mut encoded, CompressionType::Fast, PngFilter::Adaptive)
+                .write_image(
+                    image.as_raw(),
+                    image.width(),
+                    image.height(),
+                    ExtendedColorType::Rgb8,
+                )?;
+        }
+    }
+    Ok(encoded)
+}
+
+/// `rect` of `frame` as RGB pixels.
+fn rgb(frame: &Frame, rect: &Rect) -> Result<RgbImage, ImageError> {
     let stride = usize::from(frame.geometry.width) * BYTES_PER_PIXEL;
     let row_bytes = usize::from(rect.width) * BYTES_PER_PIXEL;
     let mut rgb =
@@ -93,22 +136,11 @@ pub fn encode(frame: &Frame, rect: &Rect, scale: f64, quality: u8) -> Result<Vec
                 .flat_map(|pixel| &pixel[..RGB_BYTES]),
         );
     }
-    let (width, height) = (u32::from(rect.width), u32::from(rect.height));
-    let image = RgbImage::from_raw(width, height, rgb).ok_or_else(|| {
+    RgbImage::from_raw(u32::from(rect.width), u32::from(rect.height), rgb).ok_or_else(|| {
         ImageError::Parameter(ParameterError::from_kind(
             ParameterErrorKind::DimensionMismatch,
         ))
-    })?;
-    let shrink = |edge: u32| ((f64::from(edge) * scale).round() as u32).clamp(1, edge);
-    let image = match (shrink(width), shrink(height)) {
-        (scaled_width, scaled_height) if (scaled_width, scaled_height) != (width, height) => {
-            imageops::resize(&image, scaled_width, scaled_height, FilterType::Triangle)
-        }
-        _ => image,
-    };
-    let mut jpeg = Vec::new();
-    JpegEncoder::new_with_quality(&mut jpeg, quality).encode_image(&image)?;
-    Ok(jpeg)
+    })
 }
 
 #[cfg(test)]
@@ -117,7 +149,7 @@ mod tests {
 
     use test_case::test_case;
 
-    use super::{BAND_ROWS, band_rect, changed_bands, encode, runs, whole};
+    use super::{BAND_ROWS, Encoding, band_rect, changed_bands, encode, runs, whole};
     use crate::desktop::screen::{BYTES_PER_PIXEL, Frame, Geometry, Rect};
 
     const WIDTH: u16 = 8;
@@ -128,6 +160,7 @@ mod tests {
     const QUALITY: u8 = 70;
     const HALF: f64 = 0.5;
     const JPEG_START: [u8; 2] = [0xFF, 0xD8];
+    const PNG_START: [u8; 4] = [0x89, b'P', b'N', b'G'];
 
     fn frame(width: u16, changed: &[(usize, usize)]) -> Frame {
         let mut pixels = vec![0; usize::from(width) * usize::from(HEIGHT) * BYTES_PER_PIXEL];
@@ -206,12 +239,29 @@ mod tests {
         assert_eq!(band_rect(&now, &(0..BANDS)), whole(&now));
     }
 
-    #[test]
-    fn a_rectangle_encodes_as_a_jpeg() {
+    #[test_case(Encoding::Jpeg { quality: QUALITY, scale: HALF }, &JPEG_START ; "a_jpeg")]
+    #[test_case(Encoding::Png, &PNG_START ; "a_png")]
+    fn a_rectangle_encodes_as_asked(encoding: Encoding, start: &[u8]) {
         let now = frame(WIDTH, &[(1, 1)]);
 
-        let jpeg = encode(&now, &whole(&now), HALF, QUALITY).unwrap();
+        let encoded = encode(&now, &whole(&now), encoding).unwrap();
 
-        assert!(jpeg.starts_with(&JPEG_START));
+        assert!(encoded.starts_with(start));
+    }
+
+    #[test]
+    fn a_png_keeps_every_pixel_of_its_rectangle() {
+        let now = frame(WIDTH, &[(1, 1)]);
+        let rect = band_rect(&now, &(0..1));
+
+        let png = encode(&now, &rect, Encoding::Png).unwrap();
+
+        let decoded = image::load_from_memory(&png).unwrap().to_rgb8();
+        assert_eq!(
+            decoded.dimensions(),
+            (u32::from(WIDTH), u32::from(BAND_ROWS))
+        );
+        assert_eq!(decoded.get_pixel(1, 1).0, [u8::MAX, 0, 0]);
+        assert_eq!(decoded.get_pixel(0, 0).0, [0, 0, 0]);
     }
 }

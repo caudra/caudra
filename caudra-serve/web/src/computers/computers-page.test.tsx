@@ -4,13 +4,16 @@ import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { linkedNode, listing, LINKED } from "@/chat/machine/fixtures"
-import { computerPath, computersPath, type Computer, type RuntimeStatus } from "@/computers/api"
+import { computerPath, computersPath, type Computer, type ComputerImage, type RuntimeStatus, type TransferProgress } from "@/computers/api"
 import type { LinkedNode } from "@/nodes/api"
 import { createAppStore, StoreContext } from "@/store"
 import { TooltipProvider } from "#web/components/ui/tooltip"
+import { formatBytes } from "#web/lib/bytes"
+import { serverTextSpans } from "#web/lib/server-text"
 import { appRouter } from "#web/router"
 import { ComputersPage, NO_COMPUTERS, NO_SERVICE, OFFLINE_LISTED, OFFLINE_UNLISTED } from "./computers-page"
-import { DOWNLOAD_KERNEL, DOWNLOADING_KERNEL, KERNEL_FAILED, STOP_AND_REMOVE, TRY_AGAIN } from "./parts"
+import { CANCEL_CREATE, DOWNLOAD_KERNEL, DOWNLOADING_KERNEL_TITLE, KERNEL_FAILED, REMOVE, RETRY_RESUMES, sentence, STOP_AND_REMOVE, TRY_AGAIN } from "./parts"
+import { availabilityText, NOT_AVAILABLE, ON_THIS_MACHINE, unavailableHint } from "./create-dialog"
 
 const LIST = computersPath()
 const RUNTIME = `${LIST}/runtime`
@@ -20,8 +23,22 @@ const KERNEL_URL = "https://example.test/libkrunfw.so"
 const NAME = "dev"
 const STOPPED_NAME = "old"
 const NO_CONTENT = 204
-const MISSING: RuntimeStatus = { installed: false, download: KERNEL_URL, install: { state: "idle" } }
-const INSTALLED: RuntimeStatus = { installed: true, install: { state: "idle" } }
+const MISSING: RuntimeStatus = { installed: false, download: KERNEL_URL, install: { state: "idle" }, failed: [] }
+const FAILURE = "pc_failed"
+const DISMISS = `${computersPath()}/runtime/failed/${FAILURE}`
+const INSTALLED: RuntimeStatus = { installed: true, install: { state: "idle" }, failed: [] }
+const KERNEL_BYTES = 22 * 1024 * 1024
+const IMAGE_BYTES = 1_071_830_139
+const REFUSED_IMAGE = "ghcr.io/caudra/computer-desktop-ubuntu:latest"
+const REFUSED = `the registry refused image \`${REFUSED_IMAGE}\`: it does not exist, or it is private`
+
+function progress(phase: TransferProgress["phase"], done: number, total: number | null, overrides: Partial<TransferProgress> = {}): TransferProgress {
+  return { phase, done_bytes: done, total_bytes: total, bytes_per_second: null, seconds_left: null, ...overrides }
+}
+
+function catalogImage(id: string, title: string, availability: ComputerImage["availability"]): ComputerImage {
+  return { id, ref: `ghcr.io/caudra/computer-${id}:latest`, digest: null, title, description: null, desktop: true, arch: ["x86_64"], size_bytes: IMAGE_BYTES, availability }
+}
 const DISK_FULL = "no space left on device"
 const LINKED_LIST = computersPath(LINKED)
 const LINKED_RUNTIME = `${LINKED_LIST}/runtime`
@@ -46,7 +63,7 @@ afterEach(() => {
 
 function computer(name: string, state: Computer["state"]): Computer {
   return {
-    name, id: `cmp_${name}`, image: "ghcr.io/caudra/computer-dev-ubuntu:latest", image_id: "dev-ubuntu", image_digest: null, state, cpus: 2, memory_mib: 4096, disk_gib: 16,
+    name, id: `cmp_${name}`, image: "ghcr.io/caudra/computer-dev-ubuntu:latest", image_id: "dev-ubuntu", image_digest: null, state, cpus: 2, memory_mib: 4096, disk_gib: 16, next_start: null, revision: 0,
     network: "public", project: null, created_by: "user", created_ms: 1, used_ms: Date.now(), capabilities: { desktop: false, a11y: false, user: "ubuntu" },
   }
 }
@@ -112,7 +129,7 @@ test("while the kernel is missing, the page asks to download it, sends the conse
   const held: Held = { computers: [], runtime: MISSING }
   const { sent } = await mount(server(held, (path) => {
     if (path !== INSTALL) return undefined
-    held.runtime = { ...MISSING, install: { state: "downloading" } }
+    held.runtime = { ...MISSING, install: { state: "downloading", progress: progress("downloading", KERNEL_BYTES / 2, KERNEL_BYTES) } }
     return Response.json(held.runtime, { status: 202 })
   }))
   const card = testId("computers-runtime")!
@@ -126,8 +143,124 @@ test("while the kernel is missing, the page asks to download it, sends the conse
   await settled()
 
   expect(sent).toEqual([{ path: INSTALL, method: "POST", body: { consent: true } }])
-  expect(testId("computers-download-kernel")!.textContent).toBe(DOWNLOADING_KERNEL)
-  expect(testId("computers-download-kernel")!.hasAttribute("disabled")).toBe(true)
+  expect(testId("computers-download-kernel")).toBeNull()
+  const bar = testId("computers-kernel-progress")!
+  expect(testId("transfer-title", bar)!.textContent).toBe(DOWNLOADING_KERNEL_TITLE)
+  expect(bar.querySelector('[role="progressbar"]')!.getAttribute("aria-valuenow")).toBe("50")
+})
+
+test.each([
+  [Date.now(), true],
+  [0, false],
+])("a computer's row says when it was last used only once it was (used_ms: %p)", async (usedMs, shown) => {
+  await mount(server({ computers: [{ ...computer(NAME, "stopped"), used_ms: usedMs }], runtime: INSTALLED }))
+  expect(testId("computer-meta", testId("computer-row")!)!.textContent!.includes("Used")).toBe(shown)
+})
+
+test.each([
+  ["dev-ubuntu", "Downloading Ubuntu for development"],
+  [null, "Downloading ghcr.io/caudra/computer-dev-ubuntu:latest"],
+])("a download names a catalog image by its title, and any other by its reference (catalog id: %p)", async (imageId, title) => {
+  const creating: Computer = { ...computer(NAME, "creating"), image_id: imageId, progress: progress("downloading", 10, 40) }
+  await mount(server({ computers: [creating], runtime: INSTALLED }, (path) => (path === IMAGES ? Response.json([catalogImage("dev-ubuntu", "Ubuntu for development", "download")]) : undefined)))
+  expect(testId("transfer-title", testId("computer-row")!)!.textContent).toBe(title)
+})
+
+test("a computer being created shows how its create goes in its row, and Cancel forgets it", async () => {
+  const creating: Computer = { ...computer(NAME, "creating"), progress: progress("unpacking", 10, 40, { layers: { done: 2, count: 4 } }) }
+  const held: Held = { computers: [creating], runtime: INSTALLED }
+  const { sent } = await mount(server(held, (path) => {
+    if (path !== `${computerPath(NAME)}/cancel`) return undefined
+    held.computers = []
+    return new Response(null, { status: NO_CONTENT })
+  }))
+  const row = testId("computer-row")!
+  expect(testId("computer-state", row)!.dataset.state).toBe("creating")
+  expect(testId("transfer-title", row)!.textContent).toBe("Unpacking (layer 3 of 4)")
+  expect([...row.querySelectorAll('[data-testid="transfer-steps"] li')].map((step) => (step as HTMLElement).dataset.state)).toEqual(["done", "current", "next"])
+  expect(testId("computer-stop", row)).toBeNull()
+  expect(testId("computer-menu", row)).toBeNull()
+
+  await act(async () => within(row, CANCEL_CREATE).click())
+  await settled()
+
+  expect(sent).toEqual([{ path: `${computerPath(NAME)}/cancel`, method: "POST", body: null }])
+  expect(testId("computer-row")).toBeNull()
+})
+
+test.each([true, false])("a create that failed says why, and offers Try again and Remove (downloaded: %p)", async (downloaded) => {
+  const held: Held = { computers: [], runtime: { ...INSTALLED, failed: [{ id: FAILURE, name: NAME, image: "desktop-ubuntu", error: REFUSED, downloaded }] } }
+  const { sent } = await mount(server(held, (path, method) => {
+    if (path !== DISMISS || method !== "DELETE") return undefined
+    held.runtime = INSTALLED
+    return new Response(null, { status: NO_CONTENT })
+  }))
+  const row = testId("computer-row")!
+  const failed = testId("computer-create-failed", row)!
+  expect(failed.textContent).toBe(sentence(REFUSED).replaceAll("`", ""))
+  expect(failed.querySelector("code")!.textContent).toBe(REFUSED_IMAGE)
+  expect(within(row, TRY_AGAIN)).toBeDefined()
+  expect(testId("computer-create-resumes", row)?.textContent ?? null).toBe(downloaded ? RETRY_RESUMES : null)
+  expect(testId("computers-empty")).toBeNull()
+
+  await act(async () => within(row, REMOVE).click())
+  await settled()
+
+  expect(sent).toEqual([{ path: DISMISS, method: "DELETE", body: null }])
+  expect(testId("computer-row")).toBeNull()
+})
+
+test("a create that failed on an older node, which names no failure, offers no Remove", async () => {
+  await mount(server({ computers: [], runtime: { ...INSTALLED, failed: [{ name: NAME, image: "desktop-ubuntu", error: REFUSED, downloaded: false }] } }))
+  const row = testId("computer-row")!
+  expect(within(row, TRY_AGAIN)).toBeDefined()
+  expect(within(row, REMOVE)).toBeUndefined()
+})
+
+test("the new computer dialog picks the image on this machine, and keeps quiet about the ones not available", async () => {
+  await mount(server({ computers: [], runtime: INSTALLED }, (path) => (path === IMAGES ? Response.json([catalogImage("dev-ubuntu", "Ubuntu for development", "unavailable"), catalogImage("desktop-ubuntu", "Ubuntu desktop", "local")]) : undefined)), "/hub/computers?create=true")
+  expect(testId("computer-create-image")!.textContent).toContain(ON_THIS_MACHINE)
+  expect(testId("computer-create-image")!.textContent).toContain("Ubuntu desktop")
+  expect(testId("computer-create-unavailable")).toBeNull()
+})
+
+test.each([
+  ["local", ON_THIS_MACHINE],
+  ["download", `${formatBytes(IMAGE_BYTES)} download`],
+  ["unavailable", NOT_AVAILABLE],
+] as const)("an image %p reads %p in the picker", (availability, said) => {
+  expect(availabilityText(catalogImage("desktop-ubuntu", "Ubuntu desktop", availability))).toBe(said)
+})
+
+test("an image not available tells the command that loads it as code", () => {
+  const spans = serverTextSpans(unavailableHint(catalogImage("dev-ubuntu", "Ubuntu for development", "unavailable")))
+
+  expect(spans.filter((span) => span.code).map((span) => span.text)).toEqual(["caudra computer image load <archive> --tag dev-ubuntu"])
+})
+
+test("with no image available, the dialog reads an archive, creates from it, and closes once the server accepts", async () => {
+  const archive = "/volume/images/desktop-ubuntu.tar"
+  const { sent } = await mount(server({ computers: [], runtime: INSTALLED }, (path) => {
+    if (path === IMAGES) return Response.json([catalogImage("desktop-ubuntu", "Ubuntu desktop", "unavailable")])
+    if (path === `${LIST}/images/inspect`) return Response.json({ size_bytes: IMAGE_BYTES, references: ["docker.io/caudra/computer-desktop-ubuntu:local"], image_id: "desktop-ubuntu" })
+    if (path === LIST) return Response.json({ ...computer(NAME, "creating"), progress: progress("reading", 0, IMAGE_BYTES, { archive: "desktop-ubuntu.tar" }) }, { status: 202 })
+    return undefined
+  }), "/hub/computers?create=true")
+  const path = testId("computer-create-archive") as HTMLInputElement
+  await act(async () => type(path, archive))
+  await act(async () => path.dispatchEvent(new FocusEvent("focusout", { bubbles: true })))
+  await settled()
+  expect(testId("computer-create-dialog")!.textContent).toContain(`desktop-ubuntu.tar · ${formatBytes(IMAGE_BYTES)} · Ubuntu desktop`)
+
+  await act(async () => type(testId("computer-create-name") as HTMLInputElement, NAME))
+  await act(async () => testId("computer-create-submit")!.click())
+  await settled()
+
+  expect(sent.map(({ path, body }) => [path, body])).toEqual([
+    [`${LIST}/images/inspect`, { archive }],
+    [LIST, { name: NAME, image: "desktop-ubuntu", archive }],
+  ])
+  expect(testId("computer-create-dialog")).toBeNull()
 })
 
 test("a download that failed says why and offers to try again", async () => {

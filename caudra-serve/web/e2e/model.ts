@@ -802,7 +802,7 @@ export const SCENARIOS: Scenario[] = [{
     { text: TASK_QUEUE_AGENT_REPLY },
   ] },
   { prompt: COMPUTER_PROMPT, turns: [
-    { tool: { name: "code", arguments: { code: `await computer.create("${COMPUTER_SLOT}", "dev-ubuntu")\nconst { terminal } = await computer.terminal("${COMPUTER_SLOT}")\nawait computer.send(terminal, "${COMPUTER_TYPED}\\r")\nreturn await computer.open("${COMPUTER_SLOT}", { terminal })` } } },
+    { tool: { name: "code", arguments: { code: `await computer.create("${COMPUTER_SLOT}", "desktop-ubuntu")\nconst { terminal } = await computer.terminal("${COMPUTER_SLOT}")\nawait computer.send(terminal, "${COMPUTER_TYPED}\\r")\nreturn await computer.open("${COMPUTER_SLOT}", { terminal })` } } },
     { text: COMPUTER_REPLY },
   ] },
   { prompt: DESKTOP_PROMPT, turns: [

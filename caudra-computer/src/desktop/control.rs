@@ -93,10 +93,41 @@ pub struct Control {
     holds: u64,
     /// The agent's claims at this generation not yet done.
     claims: usize,
-    /// The agent's clipboard writes running in the guest.
-    writes: usize,
-    /// Whether the user's input stopped waiting for those writes, which are killed.
+    /// The agent's clipboard writes running in the guest, which the user's input waits on.
+    agent_writes: Writes,
+    /// The user's clipboard writes running in the guest, which their hand-back waits on.
+    user_writes: Writes,
+}
+
+/// One side's clipboard writes running in the guest.
+#[derive(Clone, Copy, Debug, Default)]
+struct Writes {
+    running: usize,
+    /// Whether what waits on them stopped waiting, so they are killed.
     cut: bool,
+}
+
+/// Whose clipboard write runs in the guest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Writer {
+    Agent,
+    User,
+}
+
+impl Writer {
+    fn of(self, control: &mut Control) -> &mut Writes {
+        match self {
+            Self::Agent => &mut control.agent_writes,
+            Self::User => &mut control.user_writes,
+        }
+    }
+
+    fn read(self, control: &Control) -> Writes {
+        match self {
+            Self::Agent => control.agent_writes,
+            Self::User => control.user_writes,
+        }
+    }
 }
 
 impl Control {
@@ -220,19 +251,13 @@ impl Claim {
     /// Counts a write into the guest the user's input waits on, refused once the user took the
     /// desktop.
     pub fn guest_write(&self) -> Result<GuestWrite, Refusal> {
-        let generation = self.fence.generation;
-        let mut counted = false;
-        self.control.send_if_modified(|control| {
-            counted = control.generation == generation;
-            control.writes += usize::from(counted);
-            false
-        });
-        match counted {
-            true => Ok(GuestWrite {
-                control: self.control.clone(),
-            }),
-            false => Err(Refusal::TookControl),
-        }
+        GuestWrite::counted(
+            &self.control,
+            Writer::Agent,
+            self.fence.clone(),
+            |control| control.generation == self.fence.generation,
+        )
+        .ok_or(Refusal::TookControl)
     }
 
     pub fn fence(&self) -> Fence {
@@ -273,30 +298,61 @@ impl Drop for Claim {
     }
 }
 
-/// An agent's clipboard write running in the guest, which the user's input waits on once they
-/// take the desktop. It ends when this drops, once the write ended or was killed.
+/// A clipboard write running in the guest behind `fence`: the agent's, which the user's input
+/// waits on once they take the desktop, or the user's, which their hand-back waits on. It ends
+/// when this drops, once the write ended or was killed.
 pub struct GuestWrite {
     control: watch::Sender<Control>,
+    writer: Writer,
+    fence: Fence,
 }
 
 impl GuestWrite {
-    /// Resolves once the user's input stopped waiting for the write, which must be killed.
+    /// Counts a write of `writer` behind `fence` while `allowed` lets it.
+    fn counted(
+        control: &watch::Sender<Control>,
+        writer: Writer,
+        fence: Fence,
+        allowed: impl FnOnce(&Control) -> bool,
+    ) -> Option<Self> {
+        let mut counted = false;
+        control.send_if_modified(|control| {
+            counted = allowed(control);
+            writer.of(control).running += usize::from(counted);
+            false
+        });
+        counted.then(|| Self {
+            control: control.clone(),
+            writer,
+            fence,
+        })
+    }
+
+    /// Resolves once what waits for the write stopped waiting, so it must be killed.
     pub async fn cut(&self) {
+        let writer = self.writer;
         let _ = self
             .control
             .subscribe()
-            .wait_for(|control| control.cut)
+            .wait_for(|control| writer.read(control).cut)
             .await;
+    }
+
+    /// The generation the write was let through at, which the guest's dispatch checks.
+    pub fn fence(&self) -> Fence {
+        self.fence.clone()
     }
 }
 
 impl Drop for GuestWrite {
     fn drop(&mut self) {
+        let writer = self.writer;
         self.control.send_if_modified(|control| {
-            control.writes = control.writes.saturating_sub(1);
-            let none = control.writes == 0;
+            let writes = writer.of(control);
+            writes.running = writes.running.saturating_sub(1);
+            let none = writes.running == 0;
             if none {
-                control.cut = false;
+                writes.cut = false;
             }
             none
         });
@@ -388,27 +444,43 @@ impl Controls {
         lock(&self.desk(computer).pressed).release_before(batch)
     }
 
-    /// Waits until the agent's clipboard writes into the guest end, at most [`WRITE_GRACE`],
-    /// then has those still running killed and waits for that. A takeover refuses new ones, so
-    /// once this returns, none can still complete.
-    pub async fn settle(&self, computer: ComputerId) {
-        self.settle_within(computer, WRITE_GRACE).await;
+    /// Waits until `writer`'s clipboard writes into the guest end, at most [`WRITE_GRACE`], then
+    /// has those still running killed and waits for that. The agent's are settled before the
+    /// user's input, which a takeover refuses new ones of, and the user's before their
+    /// hand-back, so none completes once the other side drives.
+    pub async fn settle(&self, computer: ComputerId, writer: Writer) {
+        self.settle_within(computer, writer, WRITE_GRACE).await;
     }
 
-    async fn settle_within(&self, computer: ComputerId, grace: Duration) {
+    async fn settle_within(&self, computer: ComputerId, writer: Writer, grace: Duration) {
         let sender = self.sender(computer);
         let mut control = sender.subscribe();
-        let ended = |control: &Control| control.writes == 0;
+        let ended = |control: &Control| writer.read(control).running == 0;
         if timeout(grace, control.wait_for(ended)).await.is_ok() {
             return;
         }
         sender.send_if_modified(|control| {
-            control.cut = control.writes > 0;
-            control.cut
+            let writes = writer.of(control);
+            writes.cut = writes.running > 0;
+            writes.cut
         });
         if timeout(CUT_WAIT, control.wait_for(ended)).await.is_err() {
-            tracing::warn!(%computer, wait_secs = CUT_WAIT.as_secs(), "the agent's clipboard write into the desktop was not killed in time");
+            tracing::warn!(%computer, ?writer, wait_secs = CUT_WAIT.as_secs(), "a clipboard write into the desktop was not killed in time");
         }
+    }
+
+    /// Counts the user's clipboard write into the guest while they hold the desktop at
+    /// `generation`, the one the viewer was shown. None once they no longer do.
+    pub fn user_write(&self, computer: ComputerId, generation: u64) -> Option<GuestWrite> {
+        let sender = self.sender(computer);
+        let fence = Fence {
+            generation,
+            control: sender.subscribe(),
+            pressed: None,
+        };
+        GuestWrite::counted(&sender, Writer::User, fence, |control| {
+            control.owner == Owner::User && control.generation == generation
+        })
     }
 
     /// The fence the viewer's input is sent behind: while the user holds the desktop, never while
@@ -595,7 +667,7 @@ mod tests {
 
     use super::{
         AgentCursor, Claim, Controls, FIRST_GENERATION, GENERATION_SHIFT, HoldEnd, HoldError,
-        Owner, Refusal,
+        Owner, Refusal, Writer,
     };
 
     const SESSION: &str = "session";
@@ -851,14 +923,14 @@ mod tests {
         let write = claim.guest_write().unwrap();
         controls.take_over(computer);
 
-        let settling = controls.settle_within(computer, Duration::MAX);
+        let settling = controls.settle_within(computer, Writer::Agent, Duration::MAX);
         let ending = async {
             tokio::task::yield_now().await;
             drop(write);
         };
         tokio::join!(settling, ending);
 
-        assert!(!controls.watch(computer).borrow().cut);
+        assert!(!controls.watch(computer).borrow().agent_writes.cut);
     }
 
     #[tokio::test]
@@ -871,7 +943,9 @@ mod tests {
         controls.take_over(computer);
 
         let settling = async {
-            controls.settle_within(computer, NO_WAIT).await;
+            controls
+                .settle_within(computer, Writer::Agent, NO_WAIT)
+                .await;
             killed.load(Ordering::Relaxed)
         };
         let killing = async {
@@ -882,6 +956,41 @@ mod tests {
         let (settled_after_the_kill, ()) = tokio::join!(settling, killing);
 
         assert!(settled_after_the_kill);
-        assert!(!controls.watch(computer).borrow().cut);
+        assert!(!controls.watch(computer).borrow().agent_writes.cut);
+    }
+
+    #[test]
+    fn the_users_clipboard_write_needs_the_generation_they_hold() {
+        let controls = Controls::default();
+        let computer = ComputerId::generate();
+        let free = controls.generation(computer);
+        assert!(controls.user_write(computer, free).is_none());
+        controls.take_over(computer);
+        let held = controls.generation(computer);
+
+        let write = controls.user_write(computer, held).unwrap();
+        controls.hand_back(computer, held, None);
+
+        assert!(write.fence().lost());
+        assert!(controls.user_write(computer, held).is_none());
+    }
+
+    #[tokio::test]
+    async fn the_users_input_never_cuts_their_own_clipboard_write() {
+        let controls = Controls::default();
+        let computer = ComputerId::generate();
+        controls.take_over(computer);
+        let write = controls
+            .user_write(computer, controls.generation(computer))
+            .unwrap();
+
+        controls
+            .settle_within(computer, Writer::Agent, NO_WAIT)
+            .await;
+
+        let control = controls.watch(computer).borrow().clone();
+        assert_eq!(control.user_writes.running, 1);
+        assert!(!control.user_writes.cut);
+        drop(write);
     }
 }

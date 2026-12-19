@@ -60,7 +60,8 @@ function hostOf(url: string) {
   }
 }
 
-function base64Bytes(data: string) {
+/** How many bytes base64 `data` decodes to. */
+export function base64Bytes(data: string) {
   return Math.floor((data.length * 3) / 4) - (data.match(/=*$/)?.[0].length ?? 0)
 }
 

@@ -29,6 +29,8 @@ use crate::cli::{ComputerAction, ComputerNetworkArg};
 
 const NO_SHELL: &str = "`--node` opens no shell on a linked machine. Run commands there with `caudra computer exec --node`, or open a terminal from the Computers page of the web UI";
 const NO_KERNEL: &str = "`--node` installs no kernel on a linked machine. Run `caudra computer install-kernel` on that machine";
+const NO_IMAGE: &str = "`--node` loads no images on a linked machine. Run `caudra computer image load` on that machine";
+const NO_SET: &str = "`--node` changes no computer's size on a linked machine yet. Run `caudra computer set` on that machine, or use Change size on the Computers page of the web UI";
 const KILLED: &str = "the command was killed for running too long or writing too much output";
 const UNREADABLE: &str = "the linked machine's answer is unreadable";
 const DATA_FIELD: &str = "data";
@@ -74,6 +76,8 @@ pub(super) fn run(action: ComputerAction, node: String) -> Result<ExitCode> {
         }
         ComputerAction::Shell { .. } => bail!(NO_SHELL),
         ComputerAction::InstallKernel { .. } => bail!(NO_KERNEL),
+        ComputerAction::Image { .. } => bail!(NO_IMAGE),
+        ComputerAction::Set { .. } => bail!(NO_SET),
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -141,6 +145,8 @@ fn request(action: &ComputerAction) -> Result<AgentRequest> {
         },
         ComputerAction::Shell { .. } => bail!(NO_SHELL),
         ComputerAction::InstallKernel { .. } => bail!(NO_KERNEL),
+        ComputerAction::Image { .. } => bail!(NO_IMAGE),
+        ComputerAction::Set { .. } => bail!(NO_SET),
     })
 }
 
@@ -226,8 +232,8 @@ mod tests {
         AgentRequest, MAX_EXEC_TIMEOUT_SECS, MAX_FILE_BYTES,
     };
 
-    use super::{NO_KERNEL, NO_SHELL, TOO_LARGE_TO_COPY, call, decoded, request};
-    use crate::cli::{ComputerAction, CopyEnd};
+    use super::{NO_IMAGE, NO_KERNEL, NO_SHELL, TOO_LARGE_TO_COPY, call, decoded, request};
+    use crate::cli::{ComputerAction, ComputerImageAction, CopyEnd};
 
     const NODE: &str = "4b1d-9c2e";
     const NAME: &str = "dev";
@@ -288,6 +294,7 @@ mod tests {
 
     #[test_case(ComputerAction::Shell { name: NAME.to_owned() }, NO_SHELL ; "shell")]
     #[test_case(ComputerAction::InstallKernel { yes: true }, NO_KERNEL ; "install_kernel")]
+    #[test_case(ComputerAction::Image { action: ComputerImageAction::Load { archive: PathBuf::from(FILE), tags: Vec::new() } }, NO_IMAGE ; "image_load")]
     fn what_needs_this_machine_is_refused(action: ComputerAction, refusal: &str) {
         assert_eq!(request(&action).unwrap_err().to_string(), refusal);
     }

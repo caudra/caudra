@@ -4,11 +4,12 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::fs::{File, remove_file};
+use std::future::Future;
 use std::io::{self, ErrorKind};
 use std::net::{Ipv4Addr, TcpListener};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -22,25 +23,32 @@ use caudra_storage::id::ComputerId;
 use microsandbox_image::Reference;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::sync::{Mutex as AsyncMutex, RwLock as AsyncRwLock, watch};
+use tokio::sync::{
+    Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard, RwLock as AsyncRwLock, watch,
+};
 use tokio::time::{sleep, timeout};
 
+use crate::archive::{Archive, ArchiveError, file_name};
 use crate::backend::{
-    BackendError, Command, ComputerBackend, ComputerState, CreateSpec, ExecEvent, ExecRun,
-    ExecSpec, FileRead, FileSlice, GuestFile, LogTail, ProcessSpec, PtyJob, PtySpec, PublishedPort,
+    BackendError, Cancel, Canceller, Command, ComputerBackend, ComputerInfo, ComputerState,
+    CreateSpec, ExecEvent, ExecRun, ExecSpec, FileRead, FileSlice, GuestFile, ImageInfo, LogTail,
+    ProcessSpec, PtyJob, PtySpec, PublishedPort, Resize, ResizeEffect, Size, SizeField,
 };
-use crate::catalog::{Catalog, CatalogError, ImageCapabilities};
+use crate::catalog::{Availability, Catalog, CatalogError, CatalogImage, ImageCapabilities};
 use crate::desktop::secret::{self, SecretError};
 use crate::desktop::{DesktopError, DesktopTarget, rfb};
+use crate::machine::Machine;
 use crate::name::{self, NameError};
+use crate::progress::{Phase, Progress};
 
 /// `created_by` for a computer a person made rather than a session.
 pub const USER_CREATOR: &str = "user";
 /// `created_by` for a computer an agent made outside any session.
 pub const AGENT_CREATOR: &str = "agent";
-pub const MAX_CPUS: u32 = 64;
-pub const MAX_MEMORY_MIB: u32 = 256 * 1024;
-pub const MAX_DISK_GIB: u32 = 4096;
+/// The `[computers]` keys that limit a computer's size.
+const MAX_CPUS_KEY: &str = "max_cpus";
+const MAX_MEMORY_KEY: &str = "max_memory_mib";
+const MAX_DISK_KEY: &str = "max_disk_gib";
 /// Long enough for a registry host, a repository path, a tag and a digest.
 pub const MAX_IMAGE_REF_BYTES: usize = 512;
 pub const MAX_PROJECT_BYTES: usize = 4096;
@@ -79,6 +87,7 @@ const TOO_MUCH_OUTPUT: &str = "it wrote too much output";
 const RAN_TOO_LONG: &str = "it ran too long";
 const CAPACITY_LOCK_MODE: u32 = 0o600;
 const STREAM_FAILED: &str = "its output stream failed";
+const NOTHING_TO_CHANGE: &str = "the new size is the computer's size already";
 
 #[derive(Debug, Error)]
 pub enum RegistryError {
@@ -90,6 +99,8 @@ pub enum RegistryError {
     Backend(#[from] BackendError),
     #[error(transparent)]
     Catalog(#[from] CatalogError),
+    #[error(transparent)]
+    Archive(#[from] ArchiveError),
     #[error("the settings of computer `{name}` are unreadable: {source}")]
     Settings {
         name: String,
@@ -119,6 +130,14 @@ pub enum RegistryError {
     DesktopUnpublished(String),
     #[error(transparent)]
     Secret(#[from] SecretError),
+    #[error(
+        "image `{0}` is not published yet, and this machine has no copy. Load it from an archive with `caudra computer image load <archive> --tag {0}`"
+    )]
+    Unavailable(String),
+    #[error("creating computer `{0}` was cancelled")]
+    Cancelled(String),
+    #[error("computer `{0}` is still being created")]
+    Creating(String),
     #[error("no loopback port is free for the computer's desktop: {0}")]
     DesktopPort(#[source] io::Error),
     #[error("could not take the lock that keeps `[computers] max_running`, {path}: {source}")]
@@ -127,6 +146,53 @@ pub enum RegistryError {
         #[source]
         source: io::Error,
     },
+    #[error("computer `{name}` changed meanwhile, and now has {size}")]
+    SizeChanged { name: String, size: Size },
+    #[error(
+        "computer `{0}` takes this size only when it restarts; save it for its next start or restart it"
+    )]
+    NeedsRestart(String),
+    #[error(
+        "computer `{name}` did not start with its new size, so it restarted with its old one, {size}: {error}"
+    )]
+    RolledBack {
+        name: String,
+        size: Size,
+        error: BackendError,
+    },
+    #[error(
+        "computer `{name}` did not start with its new size, nor with its old one, and is stopped: {error}"
+    )]
+    RestartFailed { name: String, error: BackendError },
+    #[error(
+        "computer `{name}` changed while it restarted, so it was left stopped with the size it has now, {size}"
+    )]
+    ChangedWhileRestarting { name: String, size: Size },
+}
+
+/// When a change of size reaches a running computer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResizePolicy {
+    /// What can change while it runs changes now; a change that needs a restart is refused.
+    #[default]
+    Now,
+    NextStart,
+    /// It restarts with the new size, or with its old one when that fails.
+    Restart,
+}
+
+/// What a change of size would do to a computer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SizePlan {
+    /// The computer it plans for, which carrying out the plan names.
+    pub id: ComputerId,
+    /// The size its next start takes now.
+    pub size: Size,
+    pub revision: u64,
+    pub running: bool,
+    pub effects: Vec<(SizeField, ResizeEffect)>,
+    pub conflicts: Vec<String>,
 }
 
 /// What a new computer asks for. Unset fields take the `[computers]` defaults.
@@ -142,6 +208,8 @@ pub struct CreateRequest {
     pub project: Option<String>,
     /// [`USER_CREATOR`], [`AGENT_CREATOR`] or a session id.
     pub created_by: String,
+    /// An image archive on this machine to load first, its first image named `image`.
+    pub archive: Option<PathBuf>,
 }
 
 /// The settings JSON of a computer's record.
@@ -159,9 +227,20 @@ pub struct ComputerSettings {
     /// backend boots a computer without it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub desktop_command: Vec<String>,
+    /// Counts the changes of its size, so an edit made from an older one is refused.
+    #[serde(default)]
+    pub revision: u64,
 }
 
 impl ComputerSettings {
+    pub fn size(&self) -> Size {
+        Size {
+            cpus: self.cpus,
+            memory_mib: self.memory_mib,
+            disk_gib: self.disk_gib,
+        }
+    }
+
     /// The home of the image's user, where its commands and terminals start.
     pub fn home(&self) -> Option<String> {
         let user = self.capabilities.user.as_deref()?;
@@ -177,6 +256,107 @@ pub struct Computer {
     pub state: Option<ComputerState>,
     /// How the desktop of a running desktop computer this process booted stands.
     pub desktop: Option<DesktopState>,
+    /// While this process creates the computer, how that goes.
+    pub progress: Option<Progress>,
+    /// The size it runs with, while it runs.
+    pub running: Option<Size>,
+}
+
+impl Computer {
+    /// The size it has now: the one it runs with, else the one its next start takes.
+    pub fn size(&self) -> Size {
+        self.running.clone().unwrap_or_else(|| self.settings.size())
+    }
+
+    /// The size its next start takes, when that differs from the one it runs with.
+    pub fn next_start(&self) -> Option<Size> {
+        let saved = self.settings.size();
+        self.running
+            .as_ref()
+            .is_some_and(|running| *running != saved)
+            .then_some(saved)
+    }
+}
+
+/// The computers this process is creating, and how each create goes.
+type Creates = watch::Sender<HashMap<ComputerId, Progress>>;
+
+/// A create under way, told in [`Creates`] and cancellable by name until it is dropped.
+struct Creating<'a> {
+    computers: &'a Computers,
+    computer: ComputerId,
+    name: String,
+}
+
+impl<'a> Creating<'a> {
+    /// The create, starting at `progress`, and what tells it [`Computers::cancel_create`].
+    fn new(
+        computers: &'a Computers,
+        computer: ComputerId,
+        name: &str,
+        progress: Progress,
+    ) -> (Self, Cancel) {
+        computers.creates.send_modify(|creating| {
+            creating.insert(computer, progress);
+        });
+        let (canceller, cancel) = Cancel::new();
+        computers.cancels().insert(name.to_owned(), canceller);
+        let creating = Self {
+            computers,
+            computer,
+            name: name.to_owned(),
+        };
+        (creating, cancel)
+    }
+}
+
+impl Drop for Creating<'_> {
+    fn drop(&mut self) {
+        self.computers.creates.send_modify(|creating| {
+            creating.remove(&self.computer);
+        });
+        self.computers.cancels().remove(&self.name);
+    }
+}
+
+/// What a create holds from the moment its VM is made until its desktop boots.
+struct Made<'a> {
+    lifecycle: AsyncMutexGuard<'a, ()>,
+    _capacity: Option<File>,
+    settings: ComputerSettings,
+    desktop_port: Option<u16>,
+}
+
+/// Why a create failed once its computer was recorded, and whether a VM of its name may be
+/// its own by then.
+struct Unmade {
+    error: RegistryError,
+    vm_made: bool,
+}
+
+/// An archive a create holds open from its checks until its image loaded.
+struct HeldArchive {
+    archive: Archive,
+    /// What the computer starts from once it loaded.
+    reference: String,
+    /// What the load names the archive's first image by besides its own references.
+    tags: Vec<String>,
+}
+
+impl Unmade {
+    fn before_vm(error: impl Into<RegistryError>) -> Self {
+        Self {
+            error: error.into(),
+            vm_made: false,
+        }
+    }
+
+    fn after_vm(error: impl Into<RegistryError>) -> Self {
+        Self {
+            error: error.into(),
+            vm_made: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -263,6 +443,9 @@ pub struct Computers {
     boots: AtomicU64,
     ready_wait: Duration,
     activity: Arc<Activity>,
+    creates: Creates,
+    /// What cancels each create under way, by the computer's name.
+    cancels: Mutex<HashMap<String, Canceller>>,
 }
 
 /// The operations under way on each computer, by name, and when the last one on each ended.
@@ -345,6 +528,8 @@ impl Computers {
             boots: AtomicU64::default(),
             ready_wait: DESKTOP_READY_WAIT,
             activity: Arc::default(),
+            creates: Creates::default(),
+            cancels: Mutex::default(),
         };
         let missing: Vec<String> = computers
             .list()
@@ -371,8 +556,70 @@ impl Computers {
         &self.backend
     }
 
+    /// The creates under way in this process, which change as each goes on.
+    pub fn creates(&self) -> watch::Receiver<HashMap<ComputerId, Progress>> {
+        self.creates.subscribe()
+    }
+
+    /// Whether a new computer can start from catalog image `image`: here when pulled at its
+    /// digest, or loaded from an archive under its reference.
+    pub async fn availability(&self, image: &CatalogImage) -> Availability {
+        let local = self
+            .local_image(&image.pull_reference(), &image.reference)
+            .await
+            .is_some();
+        image.availability(local)
+    }
+
+    /// The reference this machine has an image under, `reference` or else `tag`, and what it
+    /// declares.
+    async fn local_image(&self, reference: &str, tag: &str) -> Option<(String, ImageInfo)> {
+        for candidate in [reference, tag] {
+            if let Ok(info) = self.backend.inspect_image(candidate).await {
+                return Some((candidate.to_owned(), info));
+            }
+        }
+        None
+    }
+
+    /// Opens the archive at `path` and chooses the one image in it that is `wanted`, which a
+    /// load names `wanted` when the archive has it first.
+    async fn open_archive(
+        &self,
+        path: PathBuf,
+        wanted: &str,
+    ) -> Result<HeldArchive, RegistryError> {
+        let archive = tokio::task::spawn_blocking(move || Archive::open(&path))
+            .await
+            .map_err(|error| RegistryError::Task(error.to_string()))??;
+        let chosen = archive.summary().choose(archive.path(), wanted)?;
+        let (reference, tags) = match chosen.index {
+            0 => (wanted.to_owned(), vec![wanted.to_owned()]),
+            _ => (chosen.reference, Vec::new()),
+        };
+        Ok(HeldArchive {
+            archive,
+            reference,
+            tags,
+        })
+    }
+
     /// Records the computer, then creates and boots it, forgetting the record if that fails.
     pub async fn create(&self, request: CreateRequest) -> Result<Computer, RegistryError> {
+        self.create_then(request, |_| {}, |_, _| {}).await
+    }
+
+    /// [`Self::create`], calling `accepted` with the computer once it is recorded and lists as
+    /// being created. Every refusal that needs no download comes before. A create that fails
+    /// after calls `failed` with why and whether it downloaded any of the image before it
+    /// forgets the computer, unless it was cancelled. Until the VM is made,
+    /// [`Self::cancel_create`] cancels it.
+    pub async fn create_then(
+        &self,
+        request: CreateRequest,
+        accepted: impl FnOnce(Computer),
+        failed: impl FnOnce(&RegistryError, bool),
+    ) -> Result<Computer, RegistryError> {
         name::validate(&request.name)?;
         if request
             .project
@@ -385,6 +632,10 @@ impl Computers {
         }
         let image = self.catalog.resolve(&request.image);
         validate_image(&image.reference)?;
+        let archive = match &request.archive {
+            Some(path) => Some(self.open_archive(path.clone(), &image.tag).await?),
+            None => None,
+        };
         let settings = ComputerSettings {
             image_id: image.catalog_id,
             cpus: request.cpus.unwrap_or(self.config.cpus),
@@ -393,14 +644,24 @@ impl Computers {
             network: request.network.unwrap_or(self.config.network),
             capabilities: ImageCapabilities::default(),
             desktop_command: Vec::new(),
+            revision: 0,
         };
-        let mut spec = create_spec(&request.name, &image.reference, &settings)?;
-        let lifecycle = self.lifecycle.lock().await;
-        let _capacity = self.ensure_capacity().await?;
+        let mut spec = create_spec(&request.name, &image.reference, &settings, &self.config)?;
+        self.check_capacity().await?;
         let id = ComputerId::generate();
-        let local_desktop = match self.backend.inspect_image(&image.reference).await {
-            Ok(info) => ImageCapabilities::from_labels(&info.labels).vnc_port,
-            Err(_) => None,
+        let local_desktop = match &archive {
+            Some(held) => {
+                spec.image = held.reference.clone();
+                None
+            }
+            None => match self.local_image(&image.reference, &image.tag).await {
+                Some((reference, info)) => {
+                    spec.image = reference;
+                    ImageCapabilities::from_labels(&info.labels).vnc_port
+                }
+                None if !image.published => return Err(RegistryError::Unavailable(request.image)),
+                None => None,
+            },
         };
         let mut password = NewPassword::default();
         let desktop_port = match local_desktop {
@@ -412,7 +673,7 @@ impl Computers {
             id,
             name: request.name.clone(),
             backend: self.backend.kind().to_owned(),
-            image_ref: image.reference,
+            image_ref: spec.image.clone(),
             image_digest: None,
             project: request.project,
             created_by: request.created_by,
@@ -422,39 +683,180 @@ impl Computers {
             settings: encode(&request.name, &settings)?,
         };
         self.with_store(move |store| store.insert(&record)).await?;
-        if let Err(error) = self.backend.create(&spec).await {
-            self.forget_failed(id, &spec.name, false).await;
-            return Err(error.into());
-        }
-        let settings = match self.record_image(&spec.name, &spec.image, settings).await {
-            Ok(settings) => settings,
+        let started = Progress {
+            archive: archive.as_ref().map(|held| file_name(held.archive.path())),
+            ..Progress::of(match archive {
+                Some(_) => Phase::Reading,
+                None => Phase::Preparing,
+            })
+        };
+        let (creating, cancel) = Creating::new(self, id, &spec.name, started);
+        match self.get(&spec.name).await {
+            Ok(listed) => accepted(listed),
             Err(error) => {
-                self.forget_failed(id, &spec.name, true).await;
+                self.forget_failed(id, &spec.name, false).await;
+                return Err(error);
+            }
+        }
+        let downloaded = AtomicBool::new(false);
+        let made = self
+            .make(
+                id,
+                &mut spec,
+                settings,
+                desktop_port,
+                &mut password,
+                archive.as_ref(),
+                &downloaded,
+                &cancel,
+            )
+            .await;
+        let made = match made {
+            Ok(made) => made,
+            Err(Unmade { error, vm_made }) => {
+                if !matches!(error, RegistryError::Cancelled(_)) {
+                    failed(&error, downloaded.load(Ordering::Relaxed));
+                }
+                self.forget_failed(id, &spec.name, vm_made).await;
                 return Err(error);
             }
         };
-        let desktop_port = match (desktop_port, settings.capabilities.vnc_port) {
-            (None, Some(guest)) => {
-                match self
-                    .publish_desktop(id, &mut spec, guest, &mut password)
-                    .await
-                {
-                    Ok(port) => Some(port),
-                    Err(error) => {
-                        self.forget_failed(id, &spec.name, true).await;
-                        return Err(error);
-                    }
-                }
-            }
-            (port, _) => port,
-        };
         password.keep();
-        let boot = self.begin_boot(id, &spec.name, &settings, desktop_port);
-        drop(lifecycle);
+        drop(creating);
+        let boot = self.begin_boot(id, &spec.name, &made.settings, made.desktop_port);
+        drop(made.lifecycle);
         if let Some(boot) = boot {
             self.boot(boot).await;
         }
         self.get(&spec.name).await
+    }
+
+    /// Cancels the create of computer `name` under way in this process, and says whether one was.
+    pub fn cancel_create(&self, name: &str) -> bool {
+        self.cancels()
+            .get(name)
+            .inspect(|canceller| canceller.cancel())
+            .is_some()
+    }
+
+    fn cancels(&self) -> MutexGuard<'_, HashMap<String, Canceller>> {
+        self.cancels.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Refuses computer `name` while this process creates it, which has no VM to act on yet.
+    fn not_creating(&self, name: &str) -> Result<(), RegistryError> {
+        match self.cancels().contains_key(name) {
+            true => Err(RegistryError::Creating(name.to_owned())),
+            false => Ok(()),
+        }
+    }
+
+    /// Loads `archive` when there is one, makes the VM of recorded computer `computer` and
+    /// publishes its desktop, setting `downloaded` once any of the image was downloaded. Until
+    /// the VM is made, `cancel` stops it, and the backend's create ends before this answers.
+    #[expect(clippy::too_many_arguments)]
+    async fn make(
+        &self,
+        computer: ComputerId,
+        spec: &mut CreateSpec,
+        settings: ComputerSettings,
+        mut desktop_port: Option<u16>,
+        password: &mut NewPassword,
+        archive: Option<&HeldArchive>,
+        downloaded: &AtomicBool,
+        cancel: &Cancel,
+    ) -> Result<Made<'_>, Unmade> {
+        let name = spec.name.clone();
+        let cancelled = || Unmade::before_vm(RegistryError::Cancelled(name.clone()));
+        let shown = archive.map(|held| file_name(held.archive.path()));
+        let report = |progress: Progress| {
+            if progress.phase == Phase::Downloading && progress.done_bytes > 0 {
+                downloaded.store(true, Ordering::Relaxed);
+            }
+            // The image is on this machine once its archive loaded, so finding it is no step.
+            if shown.is_some() && progress.phase == Phase::Preparing {
+                return;
+            }
+            self.creates.send_modify(|creating| {
+                creating.insert(
+                    computer,
+                    Progress {
+                        archive: shown.clone(),
+                        ..progress
+                    },
+                );
+            });
+        };
+        if let Some(held) = archive {
+            let held_path = held.archive.held_path();
+            let loading = self.backend.load_image(&held_path, &held.tags, &report);
+            until_cancelled(cancel, loading)
+                .await
+                .ok_or_else(cancelled)?
+                .map_err(Unmade::before_vm)?;
+            desktop_port = self
+                .provision_loaded(computer, spec, password)
+                .await
+                .map_err(Unmade::before_vm)?;
+        }
+        let lifecycle = until_cancelled(cancel, self.lifecycle.lock())
+            .await
+            .ok_or_else(cancelled)?;
+        let capacity = until_cancelled(cancel, self.ensure_capacity())
+            .await
+            .ok_or_else(cancelled)?
+            .map_err(Unmade::before_vm)?;
+        match self.backend.info(&name).await {
+            Ok(_) => return Err(Unmade::before_vm(BackendError::AlreadyExists(name.clone()))),
+            Err(BackendError::NotFound(_)) => {}
+            Err(error) => return Err(Unmade::before_vm(error)),
+        }
+        match self.backend.create(spec, &report, cancel).await {
+            Ok(_) => {}
+            Err(error @ BackendError::AlreadyExists(_)) => return Err(Unmade::before_vm(error)),
+            Err(BackendError::Cancelled(_)) => {
+                return Err(Unmade::after_vm(RegistryError::Cancelled(name.clone())));
+            }
+            Err(error) => return Err(Unmade::after_vm(error)),
+        }
+        let settings = self
+            .record_image(&spec.name, &spec.image, settings)
+            .await
+            .map_err(Unmade::after_vm)?;
+        let desktop_port = match (desktop_port, settings.capabilities.vnc_port) {
+            (None, Some(guest)) => Some(
+                self.publish_desktop(computer, spec, guest, password)
+                    .await
+                    .map_err(Unmade::after_vm)?,
+            ),
+            (port, _) => port,
+        };
+        Ok(Made {
+            lifecycle,
+            _capacity: capacity,
+            settings,
+            desktop_port,
+        })
+    }
+
+    /// Provisions the desktop the image a create just loaded declares, from its own labels
+    /// rather than those of an image the machine had under the same reference before, and
+    /// returns its port.
+    async fn provision_loaded(
+        &self,
+        computer: ComputerId,
+        spec: &mut CreateSpec,
+        password: &mut NewPassword,
+    ) -> Result<Option<u16>, RegistryError> {
+        let loaded = self.backend.inspect_image(&spec.image).await?;
+        let Some(guest) = ImageCapabilities::from_labels(&loaded.labels).vnc_port else {
+            return Ok(None);
+        };
+        let port = self.provision_desktop(computer, spec, guest, password)?;
+        let name = spec.name.clone();
+        self.with_store(move |store| store.set_desktop_port(&name, Some(port)))
+            .await?;
+        Ok(Some(port))
     }
 
     /// Gives a new desktop computer its VNC password and a loopback port that reaches its VNC
@@ -500,7 +902,7 @@ impl Computers {
         self.backend.stop(&spec.name).await?;
         self.backend.remove(&spec.name).await?;
         let port = self.provision_desktop(computer, spec, guest, password)?;
-        self.backend.create(spec).await?;
+        self.backend.create(spec, &|_| {}, &Cancel::never()).await?;
         let name = spec.name.clone();
         self.with_store(move |store| store.set_desktop_port(&name, Some(port)))
             .await?;
@@ -631,10 +1033,16 @@ impl Computers {
             .send_if_modified(|states| states.remove(&computer).is_some());
     }
 
-    /// Drops what a create that failed left: its record, and its VM when `made_vm`. A create that
-    /// failed made no VM, and the name may be another's.
-    async fn forget_failed(&self, computer: ComputerId, name: &str, made_vm: bool) {
-        if made_vm {
+    /// Drops what a create of `computer` that failed left: its record, and the VM of its name
+    /// when `vm_made` says that is its own. Leaves both when the name no longer records
+    /// `computer`, as they are another's then.
+    async fn forget_failed(&self, computer: ComputerId, name: &str, vm_made: bool) {
+        let _lifecycle = self.lifecycle.lock().await;
+        let ours = self
+            .record(name)
+            .await
+            .is_ok_and(|record| record.id == computer);
+        if vm_made && ours {
             let _ = self.backend.stop(name).await;
             if let Err(error) = self.backend.remove(name).await
                 && !matches!(error, BackendError::NotFound(_))
@@ -643,7 +1051,10 @@ impl Computers {
             }
         }
         let owned = name.to_owned();
-        if let Err(error) = self.with_store(move |store| store.remove(&owned)).await {
+        if let Err(error) = self
+            .with_store(move |store| store.remove_if(&owned, computer))
+            .await
+        {
             tracing::warn!(computer = %name, %error, "a failed computer kept its record");
         }
         self.forget_desktop(computer);
@@ -655,6 +1066,7 @@ impl Computers {
         name: &str,
         expected: Option<&ComputerId>,
     ) -> Result<(), RegistryError> {
+        self.not_creating(name)?;
         let _in_use = self.in_use(name);
         let lifecycle = self.lifecycle.lock().await;
         let record = self.expected(name, expected).await?;
@@ -728,6 +1140,7 @@ impl Computers {
         name: &str,
         expected: Option<&ComputerId>,
     ) -> Result<(), RegistryError> {
+        self.not_creating(name)?;
         let _lifecycle = self.lifecycle.lock().await;
         let record = self.expected(name, expected).await?;
         self.backend.stop(name).await.map_err(gone(name))?;
@@ -789,6 +1202,7 @@ impl Computers {
         stop_first: bool,
         expected: Option<&ComputerId>,
     ) -> Result<ComputerId, RegistryError> {
+        self.not_creating(name)?;
         let _lifecycle = self.lifecycle.lock().await;
         let _removal = self.removal.write().await;
         let record = self.expected(name, expected).await?;
@@ -848,6 +1262,7 @@ impl Computers {
             password_file: secret::password_path(&self.secrets_dir()?, record.id)?,
             home: settings.home(),
             a11y: settings.capabilities.a11y.clone(),
+            windows: settings.capabilities.windows,
             readiness: self
                 .desktops
                 .borrow()
@@ -862,46 +1277,277 @@ impl Computers {
     /// Every computer, oldest first, with what the backend says of it now.
     pub async fn list(&self) -> Result<Vec<Computer>, RegistryError> {
         let records = self.with_store(|store| store.list()).await?;
-        let states: HashMap<String, ComputerState> = self
+        let mut infos: HashMap<String, ComputerInfo> = self
             .backend
             .list()
             .await?
             .into_iter()
-            .map(|info| (info.name, info.state))
+            .map(|info| (info.name.clone(), info))
             .collect();
         records
             .into_iter()
             .map(|record| {
-                let state = states.get(&record.name).copied();
-                self.computer(record, state)
+                let info = infos.remove(&record.name);
+                self.computer(record, info)
             })
             .collect()
     }
 
     pub async fn get(&self, name: &str) -> Result<Computer, RegistryError> {
         let record = self.record(name).await?;
-        let state = match self.backend.info(name).await {
-            Ok(info) => Some(info.state),
+        let info = match self.backend.info(name).await {
+            Ok(info) => Some(info),
             Err(BackendError::NotFound(_)) => None,
             Err(error) => return Err(error.into()),
         };
-        self.computer(record, state)
+        self.computer(record, info)
     }
 
     fn computer(
         &self,
         record: ComputerRecord,
-        state: Option<ComputerState>,
+        info: Option<ComputerInfo>,
     ) -> Result<Computer, RegistryError> {
+        let state = info.as_ref().map(|info| info.state);
         let desktop = state
             .is_some_and(ComputerState::is_up)
             .then(|| self.desktop_state(record.id))
             .flatten();
         Ok(Computer {
             settings: decode(&record)?,
+            progress: self.creates.borrow().get(&record.id).cloned(),
             record,
             state,
             desktop,
+            running: info.and_then(|info| info.running),
+        })
+    }
+
+    /// The machine the computers run on, `None` when it cannot be read.
+    pub fn machine(&self) -> Option<Machine> {
+        self.backend.machine()
+    }
+
+    /// What changing computer `name`'s size by `resize` would do, refused when `expected`
+    /// names another computer. A field outside the limits or a disk that would shrink is a
+    /// conflict.
+    pub async fn plan_resize(
+        &self,
+        name: &str,
+        expected: Option<&ComputerId>,
+        resize: Resize,
+    ) -> Result<SizePlan, RegistryError> {
+        let record = self.expected(name, expected).await?;
+        let settings = decode(&record)?;
+        let info = self.backend.info(name).await.map_err(gone(name))?;
+        let mut plan = SizePlan {
+            id: record.id,
+            size: settings.size(),
+            revision: settings.revision,
+            running: info.state.is_up(),
+            effects: Vec::new(),
+            conflicts: Vec::new(),
+        };
+        match changes(name, &settings.size(), resize, &self.config) {
+            Ok(resize) => {
+                let planned = self
+                    .backend
+                    .plan_resize(name, &resize)
+                    .await
+                    .map_err(gone(name))?;
+                plan.effects = planned.effects;
+                plan.conflicts = planned.conflicts;
+            }
+            Err(RegistryError::Invalid(conflict)) if conflict != NOTHING_TO_CHANGE => {
+                plan.conflicts.push(conflict);
+            }
+            Err(RegistryError::Invalid(_)) => {}
+            Err(error) => return Err(error),
+        }
+        Ok(plan)
+    }
+
+    /// Changes computer `name`'s size by `resize`, refused when `expected` names another
+    /// computer or `revision` is not the size's revision now. A running computer takes it as
+    /// `policy` says. Records the size the backend then has before it answers, whatever it
+    /// answers.
+    pub async fn resize(
+        &self,
+        name: &str,
+        expected: Option<&ComputerId>,
+        revision: Option<u64>,
+        resize: Resize,
+        policy: ResizePolicy,
+    ) -> Result<Computer, RegistryError> {
+        self.not_creating(name)?;
+        let _in_use = self.in_use(name);
+        let lifecycle = self.lifecycle.lock().await;
+        let record = self.expected(name, expected).await?;
+        let settings = decode(&record)?;
+        if revision.is_some_and(|revision| revision != settings.revision) {
+            return Err(RegistryError::SizeChanged {
+                name: name.to_owned(),
+                size: settings.size(),
+            });
+        }
+        let before = settings.size();
+        let resize = changes(name, &before, resize, &self.config)?;
+        let running = self
+            .backend
+            .info(name)
+            .await
+            .map_err(gone(name))?
+            .state
+            .is_up();
+        let mut boot = None;
+        let resized = match (running, policy) {
+            (false, _) | (true, ResizePolicy::NextStart) => self
+                .backend
+                .save_size(name, &resize)
+                .await
+                .map_err(gone(name)),
+            (true, ResizePolicy::Now) => self.resize_live(name, &resize).await,
+            (true, ResizePolicy::Restart) => {
+                self.restart_resized(&record, &settings, &resize, &mut boot)
+                    .await
+            }
+        };
+        let recorded = self.record_size(&record, settings).await;
+        drop(lifecycle);
+        if let Some(boot) = boot {
+            self.boot(boot).await;
+        }
+        resized?;
+        recorded?;
+        self.get(name).await
+    }
+
+    async fn resize_live(&self, name: &str, resize: &Resize) -> Result<(), RegistryError> {
+        let plan = self
+            .backend
+            .plan_resize(name, resize)
+            .await
+            .map_err(gone(name))?;
+        if let Some(conflict) = plan.conflicts.into_iter().next() {
+            return Err(RegistryError::Invalid(conflict));
+        }
+        if plan
+            .effects
+            .iter()
+            .any(|(_, effect)| *effect != ResizeEffect::Now)
+        {
+            return Err(RegistryError::NeedsRestart(name.to_owned()));
+        }
+        self.backend
+            .resize_live(name, resize)
+            .await
+            .map_err(gone(name))
+    }
+
+    /// Saves `resize` for the next start of running computer `record`, then stops and starts
+    /// it. When the start fails, saves its old CPUs and memory back and starts it again, unless
+    /// its size changed meanwhile. Sets `boot` to its desktop's boot once it runs.
+    async fn restart_resized(
+        &self,
+        record: &ComputerRecord,
+        settings: &ComputerSettings,
+        resize: &Resize,
+        boot: &mut Option<Boot>,
+    ) -> Result<(), RegistryError> {
+        let name = record.name.as_str();
+        let before = settings.size();
+        let wanted = resize.applied_to(&before);
+        self.backend
+            .save_size(name, resize)
+            .await
+            .map_err(gone(name))?;
+        self.backend.stop(name).await.map_err(gone(name))?;
+        self.forget_desktop(record.id);
+        let desktop = settings.capabilities.vnc_port.zip(record.desktop_port);
+        let _capacity = self.ensure_capacity().await?;
+        let error = match self.start_published(name, desktop).await {
+            Ok(moved) => {
+                *boot = self.begin_boot(record.id, name, settings, moved.or(record.desktop_port));
+                return Ok(());
+            }
+            Err(RegistryError::Backend(error)) => error,
+            Err(error) => return Err(error),
+        };
+        tracing::warn!(computer = %name, %error, "the computer did not start with its new size");
+        let now = self.backend.size(name).await.map_err(gone(name))?;
+        if now != wanted {
+            return Err(RegistryError::ChangedWhileRestarting {
+                name: name.to_owned(),
+                size: now,
+            });
+        }
+        let back = Resize {
+            cpus: (before.cpus != wanted.cpus).then_some(before.cpus),
+            memory_mib: (before.memory_mib != wanted.memory_mib).then_some(before.memory_mib),
+            disk_gib: None,
+        };
+        let restored = match back.is_empty() {
+            true => Ok(()),
+            false => self.backend.save_size(name, &back).await,
+        };
+        let restarted = match restored {
+            Ok(()) => self
+                .start_published(name, desktop)
+                .await
+                .map_err(|error| match error {
+                    RegistryError::Backend(error) => error,
+                    other => BackendError::Runtime(other.to_string()),
+                }),
+            Err(restore) => Err(restore),
+        };
+        match restarted {
+            Ok(moved) => {
+                *boot = self.begin_boot(record.id, name, settings, moved.or(record.desktop_port));
+                Err(RegistryError::RolledBack {
+                    name: name.to_owned(),
+                    size: back.applied_to(&wanted),
+                    error,
+                })
+            }
+            Err(again) => {
+                tracing::warn!(computer = %name, error = %again, "the computer did not start with its old size either");
+                Err(RegistryError::RestartFailed {
+                    name: name.to_owned(),
+                    error,
+                })
+            }
+        }
+    }
+
+    /// Records the size the backend now saves for computer `record`, `settings` its settings
+    /// then, counting a change in its revision. Refused when another process changed its
+    /// record meanwhile.
+    async fn record_size(
+        &self,
+        record: &ComputerRecord,
+        mut settings: ComputerSettings,
+    ) -> Result<(), RegistryError> {
+        let name = record.name.as_str();
+        let size = self.backend.size(name).await.map_err(gone(name))?;
+        if size == settings.size() {
+            return Ok(());
+        }
+        settings.cpus = size.cpus;
+        settings.memory_mib = size.memory_mib;
+        settings.disk_gib = size.disk_gib;
+        settings.revision += 1;
+        let encoded = encode(name, &settings)?;
+        let (owned, id, read) = (name.to_owned(), record.id, record.settings.clone());
+        let replaced = self
+            .with_store(move |store| store.set_settings_if(&owned, id, &read, &encoded))
+            .await?;
+        if replaced {
+            return Ok(());
+        }
+        let now = decode(&self.expected(name, Some(&record.id)).await?)?;
+        Err(RegistryError::SizeChanged {
+            name: name.to_owned(),
+            size: now.size(),
         })
     }
 
@@ -1041,6 +1687,13 @@ impl Computers {
             Some(path) => Some(lock_capacity(path.to_owned()).await?),
             None => None,
         };
+        self.check_capacity().await?;
+        Ok(capacity)
+    }
+
+    /// Refuses when `[computers] max_running` computers run, without the lock that keeps it, so
+    /// a create waiting for another refuses before it is recorded.
+    async fn check_capacity(&self) -> Result<(), RegistryError> {
         let max = self.config.max_running;
         let running: Vec<String> = self
             .backend
@@ -1053,7 +1706,7 @@ impl Computers {
         if running.len() >= usize::try_from(max).unwrap_or(usize::MAX) {
             return Err(RegistryError::TooManyRunning { max, running });
         }
-        Ok(capacity)
+        Ok(())
     }
 
     /// The record of computer `name`, refused when `expected` names another computer: the one
@@ -1063,6 +1716,7 @@ impl Computers {
         name: &str,
         expected: Option<&ComputerId>,
     ) -> Result<ComputerRecord, RegistryError> {
+        self.not_creating(name)?;
         let record = self.record(name).await?;
         match expected.is_none_or(|expected| *expected == record.id) {
             true => Ok(record),
@@ -1095,31 +1749,9 @@ fn create_spec(
     name: &str,
     image: &str,
     settings: &ComputerSettings,
+    config: &ComputersConfig,
 ) -> Result<CreateSpec, RegistryError> {
-    let cpus = u8::try_from(settings.cpus)
-        .ok()
-        .filter(|cpus| (1..=MAX_CPUS).contains(&u32::from(*cpus)))
-        .ok_or_else(|| {
-            RegistryError::Invalid(format!(
-                "a computer has 1 to {MAX_CPUS} CPUs, not {}",
-                settings.cpus
-            ))
-        })?;
-    if settings.memory_mib == 0 || settings.disk_gib == 0 {
-        return Err(RegistryError::Invalid(NO_MEMORY_OR_DISK.to_owned()));
-    }
-    if settings.memory_mib > MAX_MEMORY_MIB {
-        return Err(RegistryError::Invalid(format!(
-            "a computer has at most {MAX_MEMORY_MIB} MiB of memory, not {}",
-            settings.memory_mib
-        )));
-    }
-    if settings.disk_gib > MAX_DISK_GIB {
-        return Err(RegistryError::Invalid(format!(
-            "a computer has at most {MAX_DISK_GIB} GiB of disk, not {}",
-            settings.disk_gib
-        )));
-    }
+    let cpus = check_size(&settings.size(), config)?;
     Ok(CreateSpec {
         name: name.to_owned(),
         image: image.to_owned(),
@@ -1133,7 +1765,82 @@ fn create_spec(
     })
 }
 
-/// A loopback port no process holds now.
+/// The largest size `[computers]` allows a computer.
+pub fn size_limits(config: &ComputersConfig) -> Size {
+    Size {
+        cpus: config.max_cpus,
+        memory_mib: config.max_memory_mib,
+        disk_gib: config.max_disk_gib,
+    }
+}
+
+/// Refuses a size outside the `[computers]` limits, and answers its CPUs.
+fn check_size(size: &Size, config: &ComputersConfig) -> Result<u8, RegistryError> {
+    let cpus = u8::try_from(size.cpus)
+        .ok()
+        .filter(|cpus| (1..=config.max_cpus).contains(&u32::from(*cpus)))
+        .ok_or_else(|| {
+            RegistryError::Invalid(format!(
+                "a computer has 1 to {} CPUs (`[computers] {MAX_CPUS_KEY}`), not {}",
+                config.max_cpus, size.cpus
+            ))
+        })?;
+    if size.memory_mib == 0 || size.disk_gib == 0 {
+        return Err(RegistryError::Invalid(NO_MEMORY_OR_DISK.to_owned()));
+    }
+    if size.memory_mib > config.max_memory_mib {
+        return Err(RegistryError::Invalid(format!(
+            "a computer has at most {} MiB of memory (`[computers] {MAX_MEMORY_KEY}`), not {}",
+            config.max_memory_mib, size.memory_mib
+        )));
+    }
+    if size.disk_gib > config.max_disk_gib {
+        return Err(RegistryError::Invalid(format!(
+            "a computer has at most {} GiB of disk (`[computers] {MAX_DISK_KEY}`), not {}",
+            config.max_disk_gib, size.disk_gib
+        )));
+    }
+    Ok(cpus)
+}
+
+/// The fields of `resize` that change computer `name`'s size `from`, refused when the size
+/// it asks for is outside the limits, its disk would shrink, or nothing changes.
+fn changes(
+    name: &str,
+    from: &Size,
+    resize: Resize,
+    config: &ComputersConfig,
+) -> Result<Resize, RegistryError> {
+    let wanted = resize.applied_to(from);
+    check_size(&wanted, config)?;
+    if wanted.disk_gib < from.disk_gib {
+        return Err(RegistryError::Invalid(format!(
+            "a computer's disk only grows, and `{name}` has {} GiB. To get a smaller one, create a new computer",
+            from.disk_gib
+        )));
+    }
+    let changed = Resize {
+        cpus: resize.cpus.filter(|cpus| *cpus != from.cpus),
+        memory_mib: resize
+            .memory_mib
+            .filter(|memory| *memory != from.memory_mib),
+        disk_gib: resize.disk_gib.filter(|disk| *disk != from.disk_gib),
+    };
+    match changed.is_empty() {
+        true => Err(RegistryError::Invalid(NOTHING_TO_CHANGE.to_owned())),
+        false => Ok(changed),
+    }
+}
+
+/// What `work` answers, `None` once `cancel` gives up first.
+async fn until_cancelled<T>(cancel: &Cancel, work: impl Future<Output = T>) -> Option<T> {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => None,
+        done = work => Some(done),
+    }
+}
+
 /// Waits for the capacity lock at `path`, off the async executor.
 async fn lock_capacity(path: PathBuf) -> Result<File, RegistryError> {
     tokio::task::spawn_blocking(move || {
@@ -1368,6 +2075,7 @@ mod tests {
     use std::time::Duration;
 
     use caudra_config::ComputersConfig;
+    use caudra_config::computers::ComputerNetwork;
     use caudra_storage::StateDir;
     use caudra_storage::computers::{ComputerStore, ComputerStoreError};
     use rusqlite::Connection;
@@ -1379,28 +2087,39 @@ mod tests {
     use tokio::time::timeout;
 
     use super::{
-        BOOT_SHELL, Computers, CreateRequest, DETACH_ARGV0, DETACH_SCRIPT, DesktopState,
-        KILLED_START, MAX_BOOT_OUTPUT, MAX_CPUS, MAX_DISK_GIB, MAX_IMAGE_REF_BYTES, MAX_MEMORY_MIB,
-        MAX_PROJECT_BYTES, Opened, PORT_MOVES, RegistryError, SHELL_SCRIPT_FLAG, USER_CREATOR,
-        VNC_PASSWORD_FILE_ENV, VNC_PASSWORD_GUEST_PATH,
+        BOOT_SHELL, ComputerSettings, Computers, CreateRequest, DETACH_ARGV0, DETACH_SCRIPT,
+        DesktopState, KILLED_START, MAX_BOOT_OUTPUT, MAX_CPUS_KEY, MAX_DISK_KEY,
+        MAX_IMAGE_REF_BYTES, MAX_MEMORY_KEY, MAX_PROJECT_BYTES, Opened, PORT_MOVES, RegistryError,
+        ResizePolicy, SHELL_SCRIPT_FLAG, USER_CREATOR, VNC_PASSWORD_FILE_ENV,
+        VNC_PASSWORD_GUEST_PATH,
     };
+    use crate::archive::write_test_images;
     use crate::backend::{
-        BackendError, Command, ComputerBackend, ComputerState, END_SHELL, ExecSpec, FileRead,
-        ImageInfo, ProcessSpec, PtyEvent, PtySize, PtySpec, PublishedPort, collect,
+        BackendError, Cancel, Command, ComputerBackend, ComputerState, CreateSpec, END_SHELL,
+        ExecSpec, FileRead, ImageInfo, ProcessSpec, PtyEvent, PtySize, PtySpec, PublishedPort,
+        Resize, ResizeEffect, Size, SizeField, collect,
     };
-    use crate::catalog::{Catalog, USER_LABEL, VNC_LABEL};
+    use crate::catalog::{Availability, Catalog, CatalogImage, USER_LABEL, VNC_LABEL};
     use crate::desktop::DesktopError;
     use crate::fake::{
-        CannedExec, FAILED_CREATE, FAILED_MOVE, FakeBackend, UNKNOWN_COMMAND_EXIT,
-        UNKNOWN_COMMAND_STDERR,
+        CannedExec, FAILED_CREATE, FAILED_MOVE, FAKE_MACHINE_CPUS, FAKE_MACHINE_MEMORY_MIB,
+        FakeBackend, UNKNOWN_COMMAND_EXIT, UNKNOWN_COMMAND_STDERR,
     };
     use crate::name::NameError;
+    use crate::progress::{Phase, Progress};
 
     const NAME: &str = "web-test";
     const OTHER: &str = "other";
     const IMAGE: &str = "ubuntu:24.04";
+    const ARCHIVE: &str = "other.tar";
+    const ARCHIVE_TITLE: &str = "Other";
+    /// Of the same repository as [`IMAGE`], under another tag.
+    const SAME_REPOSITORY: &str = "ubuntu:local";
+    const ANOTHER_REPOSITORY: &str = "me/other:1";
     const CATALOG_IMAGE: &str = "dev-ubuntu";
     const DIGEST: &str = "sha256:0123";
+    const PUBLISHED_DIGEST: &str =
+        "sha256:0000000000000000000000000000000000000000000000000000000000000000";
     const IMAGE_USER: &str = "ubuntu";
     const VNC_PORT: &str = "5901";
     const GUEST_VNC_PORT: u16 = 5901;
@@ -1429,6 +2148,15 @@ mod tests {
     const VNC_GREETING: &[u8] = b"RFB 003.008\n";
     const BOOT_CHUNK: usize = 4096;
     const STALL: Duration = Duration::from_secs(1);
+    const DEFAULT_CPUS: u32 = 2;
+    const DEFAULT_MEMORY_MIB: u32 = 4096;
+    const DEFAULT_DISK_GIB: u32 = 16;
+    const DISK_ONLY_GROWS: &str = "disk only grows";
+    const CPU_LIMIT: &str = "a computer has 1 to";
+    /// A size limit low enough that `[computers]` sets it below its defaults.
+    const LIMIT: u32 = 512;
+    const SETTINGS_WITHOUT_REVISION: &str =
+        r#"{"cpus":2,"memory_mib":4096,"disk_gib":16,"network":"public"}"#;
 
     struct Fixture {
         _state: TempDir,
@@ -1473,6 +2201,19 @@ mod tests {
                 .unwrap()
                 .execute_batch(sql)
                 .unwrap();
+        }
+    }
+
+    impl Fixture {
+        /// An archive in the state directory of images named by `references`.
+        fn archive(&self, references: &[&str]) -> PathBuf {
+            let path = self.state.path().join(ARCHIVE);
+            let images: Vec<(&str, &str)> = references
+                .iter()
+                .map(|reference| (*reference, ARCHIVE_TITLE))
+                .collect();
+            write_test_images(&path, &images).unwrap();
+            path
         }
     }
 
@@ -1680,6 +2421,8 @@ mod tests {
     #[test]
     fn a_catalog_id_starts_its_image_and_unset_settings_take_the_config_defaults() {
         let fixture = Fixture::new();
+        let expected = Catalog::new(&[]).unwrap().resolve(CATALOG_IMAGE).reference;
+        fixture.backend.add_image(&expected, ImageInfo::default());
         block_on(async {
             let computers = fixture.open().await;
             let request = CreateRequest {
@@ -1687,7 +2430,6 @@ mod tests {
                 ..request(NAME, CATALOG_IMAGE)
             };
             let created = computers.create(request).await.unwrap();
-            let expected = Catalog::new(&[]).unwrap().resolve(CATALOG_IMAGE).reference;
             let defaults = ComputersConfig::default();
             assert_eq!(fixture.backend.image_of(NAME), Some(expected.clone()));
             assert_eq!(created.record.image_ref, expected);
@@ -1696,6 +2438,384 @@ mod tests {
             assert_eq!(created.settings.memory_mib, defaults.memory_mib);
             assert_eq!(created.settings.disk_gib, defaults.disk_gib);
             assert_eq!(created.settings.network, defaults.network);
+        });
+    }
+
+    #[test_case(None, false, false, Some(OTHER) ; "an_unpublished_image_not_on_this_machine")]
+    #[test_case(None, true, false, None ; "an_unpublished_image_loaded_from_an_archive")]
+    #[test_case(None, false, true, None ; "an_unpublished_image_with_an_archive_to_load")]
+    #[test_case(Some(PUBLISHED_DIGEST), false, false, None ; "a_published_image")]
+    fn a_catalog_image_starts_a_computer_unless_unavailable(
+        digest: Option<&str>,
+        loaded: bool,
+        archive: bool,
+        refused: Option<&str>,
+    ) {
+        let fixture = Fixture::new();
+        let image = CatalogImage {
+            id: OTHER.to_owned(),
+            reference: IMAGE.to_owned(),
+            digest: digest.map(str::to_owned),
+            title: None,
+            description: None,
+            desktop: false,
+            arch: Vec::new(),
+            size_bytes: None,
+            configured: false,
+        };
+        if loaded {
+            fixture
+                .backend
+                .add_image(&image.pull_reference(), ImageInfo::default());
+        }
+        if digest.is_some() {
+            fixture
+                .backend
+                .add_remote_image(&image.pull_reference(), ImageInfo::default());
+        }
+        let archive = archive.then(|| fixture.archive(&[IMAGE]));
+        block_on(async {
+            let mut computers = fixture.open().await;
+            computers.catalog = Catalog::of(vec![image.clone()]);
+            let request = CreateRequest {
+                archive,
+                ..request(NAME, OTHER)
+            };
+
+            let created = computers.create(request).await;
+
+            match refused {
+                Some(id) => {
+                    assert!(
+                        matches!(created, Err(RegistryError::Unavailable(ref named)) if named == id)
+                    );
+                    assert!(fixture.backend.creates().is_empty());
+                    assert!(computers.list().await.unwrap().is_empty());
+                }
+                None => {
+                    assert!(created.is_ok(), "{created:?}");
+                    assert_eq!(computers.availability(&image).await, Availability::Local);
+                }
+            }
+        });
+    }
+
+    /// A VM of [`NAME`] the backend has without a record, as another program made it.
+    fn foreign_vm() -> CreateSpec {
+        CreateSpec {
+            name: NAME.to_owned(),
+            image: IMAGE.to_owned(),
+            cpus: 1,
+            memory_mib: DEFAULT_MEMORY_MIB,
+            disk_gib: DEFAULT_DISK_GIB,
+            network: ComputerNetwork::Public,
+            ports: Vec::new(),
+            env: Vec::new(),
+            files: Vec::new(),
+        }
+    }
+
+    fn pinned_image() -> CatalogImage {
+        CatalogImage {
+            id: OTHER.to_owned(),
+            reference: IMAGE.to_owned(),
+            digest: Some(PUBLISHED_DIGEST.to_owned()),
+            title: None,
+            description: None,
+            desktop: false,
+            arch: Vec::new(),
+            size_bytes: None,
+            configured: false,
+        }
+    }
+
+    /// A digest-pinned catalog image that this machine has under its reference, as loading an
+    /// archive leaves it, or that a create loads from an archive, starts a computer from that
+    /// copy.
+    #[test_case(false ; "loaded_before")]
+    #[test_case(true ; "loaded_by_the_create")]
+    fn a_digest_pinned_image_starts_from_the_copy_under_its_reference(from_archive: bool) {
+        let fixture = Fixture::new();
+        let image = pinned_image();
+        let archive = match from_archive {
+            true => Some(fixture.archive(&[SAME_REPOSITORY])),
+            false => {
+                fixture.backend.add_image(IMAGE, ImageInfo::default());
+                None
+            }
+        };
+        block_on(async {
+            let mut computers = fixture.open().await;
+            computers.catalog = Catalog::of(vec![image.clone()]);
+
+            let created = computers
+                .create(CreateRequest {
+                    archive,
+                    ..request(NAME, OTHER)
+                })
+                .await;
+
+            assert!(created.is_ok(), "{created:?}");
+            assert_eq!(fixture.backend.image_of(NAME).as_deref(), Some(IMAGE));
+            assert_eq!(computers.availability(&image).await, Availability::Local);
+        });
+    }
+
+    #[test_case(&[ANOTHER_REPOSITORY], "no image"; "of_another_image")]
+    #[test_case(&[SAME_REPOSITORY, "ubuntu:other"], "more than one"; "of_two_images_it_could_be")]
+    fn an_archive_is_refused_before_the_computer_is_recorded(references: &[&str], said: &str) {
+        let fixture = Fixture::new();
+        let archive = fixture.archive(references);
+        block_on(async {
+            let mut computers = fixture.open().await;
+            computers.catalog = Catalog::of(vec![pinned_image()]);
+
+            let created = computers
+                .create(CreateRequest {
+                    archive: Some(archive),
+                    ..request(NAME, OTHER)
+                })
+                .await;
+
+            assert!(
+                matches!(&created, Err(RegistryError::Archive(error)) if error.to_string().contains(said)),
+                "{created:?}"
+            );
+            assert!(computers.list().await.unwrap().is_empty());
+            assert!(fixture.backend.list().await.unwrap().is_empty());
+        });
+    }
+
+    #[test]
+    fn an_archive_with_its_image_after_another_starts_from_that_image_untagged() {
+        let fixture = Fixture::new();
+        let archive = fixture.archive(&[ANOTHER_REPOSITORY, SAME_REPOSITORY]);
+        block_on(async {
+            let mut computers = fixture.open().await;
+            computers.catalog = Catalog::of(vec![pinned_image()]);
+
+            computers
+                .create(CreateRequest {
+                    archive: Some(archive),
+                    ..request(NAME, OTHER)
+                })
+                .await
+                .unwrap();
+
+            assert_eq!(
+                fixture.backend.image_of(NAME).as_deref(),
+                Some(SAME_REPOSITORY)
+            );
+            assert!(fixture.backend.inspect_image(IMAGE).await.is_err());
+        });
+    }
+
+    #[test]
+    fn an_archive_create_provisions_from_the_loaded_image_not_an_older_copy() {
+        let fixture = Fixture::new();
+        fixture.backend.add_image(IMAGE, desktop_image());
+        let archive = fixture.archive(&[IMAGE]);
+        block_on(async {
+            let computers = fixture.open().await;
+
+            let created = computers
+                .create(CreateRequest {
+                    archive: Some(archive),
+                    ..request(NAME, IMAGE)
+                })
+                .await
+                .unwrap();
+
+            assert_eq!(created.record.desktop_port, None);
+            assert_eq!(fixture.passwords(), 0);
+            assert!(fixture.backend.ports_of(NAME).is_empty());
+        });
+    }
+
+    #[test]
+    fn a_create_cancelled_before_its_vm_leaves_a_vm_of_its_name_it_never_made() {
+        let mut fixture = Fixture::new();
+        let lock = fixture.state.path().join(CAPACITY_LOCK);
+        fixture.backend = Arc::new(FakeBackend::with_capacity_lock(lock.clone()));
+        block_on(async {
+            fixture
+                .backend
+                .create(&foreign_vm(), &|_| {}, &Cancel::never())
+                .await
+                .unwrap();
+            fixture.backend.stop(NAME).await.unwrap();
+            let computers = fixture.open().await;
+            let other_process = File::create(&lock).unwrap();
+            other_process.lock().unwrap();
+
+            let mut creates = computers.creates();
+            let cancelling = async {
+                creates
+                    .wait_for(|creating| !creating.is_empty())
+                    .await
+                    .unwrap();
+                computers.cancel_create(NAME)
+            };
+
+            let (created, cancelled) =
+                tokio::join!(computers.create(request(NAME, IMAGE)), cancelling);
+
+            assert!(cancelled);
+            assert!(
+                matches!(created, Err(RegistryError::Cancelled(_))),
+                "{created:?}"
+            );
+            assert!(fixture.backend.info(NAME).await.is_ok());
+            assert!(computers.list().await.unwrap().is_empty());
+        });
+    }
+
+    #[test]
+    fn a_vm_of_the_same_name_refuses_the_create_and_is_kept() {
+        let fixture = Fixture::new();
+        block_on(async {
+            fixture
+                .backend
+                .create(&foreign_vm(), &|_| {}, &Cancel::never())
+                .await
+                .unwrap();
+            fixture.backend.stop(NAME).await.unwrap();
+            let computers = fixture.open().await;
+
+            let created = computers.create(request(NAME, IMAGE)).await;
+
+            assert!(
+                matches!(
+                    created,
+                    Err(RegistryError::Backend(BackendError::AlreadyExists(_)))
+                ),
+                "{created:?}"
+            );
+            assert_eq!(fixture.backend.creates().len(), 1);
+            assert!(fixture.backend.info(NAME).await.is_ok());
+        });
+    }
+
+    #[test]
+    fn a_computer_being_created_reads_its_progress_until_the_create_ends() {
+        let fixture = Fixture::new();
+        let downloading = Progress {
+            done_bytes: 1,
+            total_bytes: Some(2),
+            ..Progress::of(Phase::Downloading)
+        };
+        let release = fixture.backend.hold_next_create(downloading.clone());
+        block_on(async {
+            let computers = fixture.open().await;
+            let mut creates = computers.creates();
+            let watching = async {
+                creates
+                    .wait_for(|creating| creating.values().any(|seen| *seen == downloading))
+                    .await
+                    .unwrap();
+                let during = computers.get(NAME).await.unwrap();
+                release.notify_one();
+                during
+            };
+
+            let (created, during) = tokio::join!(computers.create(request(NAME, IMAGE)), watching);
+
+            assert_eq!(during.progress, Some(downloading.clone()));
+            assert_eq!(created.unwrap().progress, None);
+            assert!(computers.creates().borrow().is_empty());
+        });
+    }
+
+    #[test]
+    fn a_cancelled_create_forgets_the_computer() {
+        let fixture = Fixture::new();
+        let _held = fixture
+            .backend
+            .hold_next_create(Progress::of(Phase::Downloading));
+        block_on(async {
+            let computers = fixture.open().await;
+            let mut creates = computers.creates();
+            let cancelling = async {
+                creates
+                    .wait_for(|creating| {
+                        creating
+                            .values()
+                            .any(|seen| seen.phase == Phase::Downloading)
+                    })
+                    .await
+                    .unwrap();
+                let read = FileRead {
+                    offset: 0,
+                    length: 1,
+                    max_size: None,
+                };
+                let during = computers.read_file(NAME, IMAGE_HOME, read, None).await;
+                (during, computers.cancel_create(NAME))
+            };
+
+            let (created, (during, cancelled)) =
+                tokio::join!(computers.create(request(NAME, IMAGE)), cancelling);
+
+            assert!(matches!(during, Err(RegistryError::Creating(name)) if name == NAME));
+            assert!(cancelled);
+            assert!(matches!(created, Err(RegistryError::Cancelled(name)) if name == NAME));
+            assert!(computers.list().await.unwrap().is_empty());
+            assert!(computers.creates().borrow().is_empty());
+            assert!(!computers.cancel_create(NAME));
+        });
+    }
+
+    #[test]
+    fn a_create_refused_before_it_is_recorded_is_never_accepted() {
+        let fixture = Fixture::new();
+        block_on(async {
+            let computers = fixture.open().await;
+            computers.create(request(NAME, IMAGE)).await.unwrap();
+            let (mut accepted, mut failed) = (false, false);
+
+            let refused = computers
+                .create_then(
+                    request(NAME, IMAGE),
+                    |_| accepted = true,
+                    |_, _| failed = true,
+                )
+                .await;
+
+            assert!(matches!(
+                refused,
+                Err(RegistryError::Store(ComputerStoreError::NameTaken(_)))
+            ));
+            assert!(!accepted);
+            assert!(!failed);
+        });
+    }
+
+    #[test_case(false ; "an_image_it_did_not_download")]
+    #[test_case(true ; "an_image_it_downloaded")]
+    fn a_create_that_fails_once_accepted_tells_why_before_it_forgets_the_computer(downloads: bool) {
+        let fixture = Fixture::new();
+        if downloads {
+            fixture.backend.pace_downloads(Duration::ZERO);
+        }
+        fixture.backend.fail_next_create();
+        block_on(async {
+            let computers = fixture.open().await;
+            let (mut accepted, mut failed) = (None, None);
+
+            let created = computers
+                .create_then(
+                    request(NAME, IMAGE),
+                    |computer| accepted = Some(computer.progress.is_some()),
+                    |error, downloaded| failed = Some((error.to_string(), downloaded)),
+                )
+                .await;
+
+            let (error, downloaded) = failed.unwrap();
+            assert!(created.is_err());
+            assert_eq!(accepted, Some(true));
+            assert!(error.contains(FAILED_CREATE));
+            assert_eq!(downloaded, downloads);
+            assert!(computers.list().await.unwrap().is_empty());
         });
     }
 
@@ -2229,9 +3349,9 @@ mod tests {
         });
     }
 
-    #[test_case(CreateRequest { cpus: Some(MAX_CPUS + 1), ..request(NAME, IMAGE) }; "too_many_cpus")]
-    #[test_case(CreateRequest { memory_mib: Some(MAX_MEMORY_MIB + 1), ..request(NAME, IMAGE) }; "too_much_memory")]
-    #[test_case(CreateRequest { disk_gib: Some(MAX_DISK_GIB + 1), ..request(NAME, IMAGE) }; "too_much_disk")]
+    #[test_case(CreateRequest { cpus: Some(ComputersConfig::default().max_cpus + 1), ..request(NAME, IMAGE) }; "too_many_cpus")]
+    #[test_case(CreateRequest { memory_mib: Some(ComputersConfig::default().max_memory_mib + 1), ..request(NAME, IMAGE) }; "too_much_memory")]
+    #[test_case(CreateRequest { disk_gib: Some(ComputersConfig::default().max_disk_gib + 1), ..request(NAME, IMAGE) }; "too_much_disk")]
     #[test_case(CreateRequest { project: Some(LONG_PROJECT.repeat(MAX_PROJECT_BYTES + 1)), ..request(NAME, IMAGE) }; "too_long_a_project")]
     #[test_case(request(NAME, EMPTY_IMAGE); "no_image")]
     #[test_case(request(NAME, MALFORMED_IMAGE); "a_malformed_image")]
@@ -2248,6 +3368,55 @@ mod tests {
                 "{refused:?}"
             );
             assert!(fixture.backend.list().await.unwrap().is_empty());
+        });
+    }
+
+    #[test_case(CreateRequest { cpus: Some(LIMIT + 1), ..request(NAME, IMAGE) }, MAX_CPUS_KEY; "cpus")]
+    #[test_case(CreateRequest { memory_mib: Some(LIMIT + 1), ..request(NAME, IMAGE) }, MAX_MEMORY_KEY; "memory")]
+    #[test_case(CreateRequest { disk_gib: Some(LIMIT + 1), ..request(NAME, IMAGE) }, MAX_DISK_KEY; "disk")]
+    fn a_size_past_a_configured_limit_is_refused_naming_its_key(request: CreateRequest, key: &str) {
+        let fixture = Fixture::new();
+        block_on(async {
+            let config = ComputersConfig {
+                cpus: 1,
+                memory_mib: LIMIT,
+                disk_gib: 1,
+                max_cpus: LIMIT,
+                max_memory_mib: LIMIT,
+                max_disk_gib: LIMIT,
+                ..ComputersConfig::default()
+            };
+            let computers = fixture.open_with(config).await.computers;
+
+            let refused = computers.create(request).await;
+
+            assert!(
+                matches!(&refused, Err(RegistryError::Invalid(message)) if message.contains(key)),
+                "{refused:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn a_configured_limit_allows_a_larger_disk_than_the_default() {
+        let fixture = Fixture::new();
+        block_on(async {
+            let config = ComputersConfig {
+                max_disk_gib: ComputersConfig::default().max_disk_gib * 2,
+                ..ComputersConfig::default()
+            };
+            let computers = fixture.open_with(config).await.computers;
+            let disk_gib = ComputersConfig::default().max_disk_gib + 1;
+
+            let created = computers
+                .create(CreateRequest {
+                    disk_gib: Some(disk_gib),
+                    ..request(NAME, IMAGE)
+                })
+                .await
+                .unwrap();
+
+            assert_eq!(created.settings.disk_gib, disk_gib);
         });
     }
 
@@ -2443,5 +3612,380 @@ mod tests {
             assert_eq!(jobs.len(), 1);
             assert_eq!(jobs[0].id, job.id);
         });
+    }
+
+    fn size(cpus: u32, memory_mib: u32, disk_gib: u32) -> Size {
+        Size {
+            cpus,
+            memory_mib,
+            disk_gib,
+        }
+    }
+
+    fn resize(cpus: Option<u32>, memory_mib: Option<u32>, disk_gib: Option<u32>) -> Resize {
+        Resize {
+            cpus,
+            memory_mib,
+            disk_gib,
+        }
+    }
+
+    #[test_case(true, resize(Some(4), None, Some(32)), &[(SizeField::Cpus, ResizeEffect::Now), (SizeField::DiskGib, ResizeEffect::Now)]; "running_within_the_machine")]
+    #[test_case(true, resize(Some(FAKE_MACHINE_CPUS + 1), None, None), &[(SizeField::Cpus, ResizeEffect::AfterRestart)]; "running_past_the_machine")]
+    #[test_case(false, resize(Some(4), Some(8192), None), &[(SizeField::Cpus, ResizeEffect::NextStart), (SizeField::MemoryMib, ResizeEffect::NextStart)]; "stopped")]
+    #[test_case(true, resize(Some(DEFAULT_CPUS), None, None), &[]; "unchanged_fields_are_left_out")]
+    fn a_plan_says_when_each_change_takes_effect(
+        running: bool,
+        change: Resize,
+        expected: &[(SizeField, ResizeEffect)],
+    ) {
+        let fixture = Fixture::new();
+        block_on(async {
+            let computers = fixture.open().await;
+            computers.create(request(NAME, IMAGE)).await.unwrap();
+            if !running {
+                computers.stop(NAME, None).await.unwrap();
+            }
+
+            let plan = computers.plan_resize(NAME, None, change).await.unwrap();
+
+            assert_eq!(plan.effects, expected);
+            assert!(plan.conflicts.is_empty(), "{:?}", plan.conflicts);
+            assert_eq!(plan.running, running);
+        });
+    }
+
+    #[test_case(resize(None, None, Some(DEFAULT_DISK_GIB - 1)), DISK_ONLY_GROWS; "a_smaller_disk")]
+    #[test_case(resize(Some(ComputersConfig::default().max_cpus + 1), None, None), CPU_LIMIT; "too_many_cpus")]
+    fn a_plan_names_a_change_that_cannot_be_made(change: Resize, conflict: &str) {
+        let fixture = Fixture::new();
+        block_on(async {
+            let computers = fixture.open().await;
+            computers.create(request(NAME, IMAGE)).await.unwrap();
+
+            let plan = computers.plan_resize(NAME, None, change).await.unwrap();
+
+            assert!(plan.effects.is_empty());
+            assert!(
+                plan.conflicts.iter().any(|said| said.contains(conflict)),
+                "{:?}",
+                plan.conflicts
+            );
+        });
+    }
+
+    #[test]
+    fn a_stopped_computer_takes_its_new_size_at_its_next_start() {
+        let fixture = Fixture::new();
+        block_on(async {
+            let computers = fixture.open().await;
+            computers.create(request(NAME, IMAGE)).await.unwrap();
+            computers.stop(NAME, None).await.unwrap();
+
+            let resized = computers
+                .resize(
+                    NAME,
+                    None,
+                    Some(0),
+                    resize(Some(4), None, Some(32)),
+                    ResizePolicy::Now,
+                )
+                .await
+                .unwrap();
+            computers.start(NAME, None).await.unwrap();
+            let started = computers.get(NAME).await.unwrap();
+
+            assert_eq!(resized.settings.size(), size(4, DEFAULT_MEMORY_MIB, 32));
+            assert_eq!(resized.settings.revision, 1);
+            assert_eq!(started.size(), size(4, DEFAULT_MEMORY_MIB, 32));
+            assert_eq!(started.next_start(), None);
+        });
+    }
+
+    #[test]
+    fn a_running_computer_takes_a_size_within_the_machine_now() {
+        let fixture = Fixture::new();
+        block_on(async {
+            let computers = fixture.open().await;
+            computers.create(request(NAME, IMAGE)).await.unwrap();
+
+            let resized = computers
+                .resize(
+                    NAME,
+                    None,
+                    None,
+                    resize(Some(4), None, None),
+                    ResizePolicy::Now,
+                )
+                .await
+                .unwrap();
+
+            assert_eq!(resized.state, Some(ComputerState::Running));
+            assert_eq!(resized.size().cpus, 4);
+            assert_eq!(resized.next_start(), None);
+        });
+    }
+
+    #[test]
+    fn a_change_that_needs_a_restart_is_refused_now() {
+        let fixture = Fixture::new();
+        block_on(async {
+            let computers = fixture.open().await;
+            computers.create(request(NAME, IMAGE)).await.unwrap();
+
+            let refused = computers
+                .resize(
+                    NAME,
+                    None,
+                    None,
+                    resize(Some(FAKE_MACHINE_CPUS + 1), None, None),
+                    ResizePolicy::Now,
+                )
+                .await;
+
+            assert!(matches!(refused, Err(RegistryError::NeedsRestart(name)) if name == NAME));
+            assert_eq!(computers.get(NAME).await.unwrap().settings.revision, 0);
+        });
+    }
+
+    #[test]
+    fn a_size_saved_for_the_next_start_waits_for_it() {
+        let fixture = Fixture::new();
+        block_on(async {
+            let computers = fixture.open().await;
+            computers.create(request(NAME, IMAGE)).await.unwrap();
+            let wanted = size(FAKE_MACHINE_CPUS + 1, DEFAULT_MEMORY_MIB, DEFAULT_DISK_GIB);
+
+            let saved = computers
+                .resize(
+                    NAME,
+                    None,
+                    None,
+                    resize(Some(wanted.cpus), None, None),
+                    ResizePolicy::NextStart,
+                )
+                .await
+                .unwrap();
+            computers.stop(NAME, None).await.unwrap();
+            computers.start(NAME, None).await.unwrap();
+
+            assert_eq!(saved.size().cpus, DEFAULT_CPUS);
+            assert_eq!(saved.next_start(), Some(wanted.clone()));
+            assert_eq!(computers.get(NAME).await.unwrap().size(), wanted);
+        });
+    }
+
+    #[test]
+    fn a_restart_boots_the_new_size_and_its_desktop() {
+        let fixture = Fixture::new();
+        fixture.backend.add_image(IMAGE, desktop_image());
+        block_on(async {
+            let computers = fixture.open().await;
+            computers.create(request(NAME, IMAGE)).await.unwrap();
+
+            let restarted = computers
+                .resize(
+                    NAME,
+                    None,
+                    None,
+                    resize(Some(FAKE_MACHINE_CPUS + 1), None, None),
+                    ResizePolicy::Restart,
+                )
+                .await
+                .unwrap();
+
+            assert_eq!(restarted.state, Some(ComputerState::Running));
+            assert_eq!(restarted.size().cpus, FAKE_MACHINE_CPUS + 1);
+            assert_eq!(restarted.next_start(), None);
+            assert!(restarted.desktop.is_some());
+        });
+    }
+
+    #[test]
+    fn a_restart_that_fails_rolls_back_but_keeps_the_grown_disk() {
+        let fixture = Fixture::new();
+        block_on(async {
+            let computers = fixture.open().await;
+            computers.create(request(NAME, IMAGE)).await.unwrap();
+            let change = resize(None, Some(FAKE_MACHINE_MEMORY_MIB + 1), Some(32));
+
+            let failed = computers
+                .resize(NAME, None, None, change, ResizePolicy::Restart)
+                .await;
+            let now = computers.get(NAME).await.unwrap();
+
+            let kept = size(DEFAULT_CPUS, DEFAULT_MEMORY_MIB, 32);
+            assert!(
+                matches!(&failed, Err(RegistryError::RolledBack { size, .. }) if *size == kept),
+                "{failed:?}"
+            );
+            assert_eq!(now.state, Some(ComputerState::Running));
+            assert_eq!(now.size(), kept);
+            assert_eq!(now.settings.size(), kept);
+            assert_eq!(now.settings.revision, 1);
+        });
+    }
+
+    #[test]
+    fn a_restart_that_fails_twice_leaves_the_computer_stopped() {
+        let fixture = Fixture::new();
+        block_on(async {
+            let computers = fixture.open().await;
+            computers.create(request(NAME, IMAGE)).await.unwrap();
+            fixture.backend.fail_starts(2);
+
+            let failed = computers
+                .resize(
+                    NAME,
+                    None,
+                    None,
+                    resize(Some(4), None, None),
+                    ResizePolicy::Restart,
+                )
+                .await;
+
+            assert!(
+                matches!(failed, Err(RegistryError::RestartFailed { .. })),
+                "{failed:?}"
+            );
+            let now = computers.get(NAME).await.unwrap();
+            assert_eq!(now.state, Some(ComputerState::Stopped));
+            assert_eq!(now.settings.cpus, DEFAULT_CPUS);
+        });
+    }
+
+    #[test]
+    fn a_restart_leaves_a_size_another_process_saved_meanwhile() {
+        let fixture = Fixture::new();
+        block_on(async {
+            let computers = fixture.open().await;
+            computers.create(request(NAME, IMAGE)).await.unwrap();
+            fixture.backend.fail_starts(1);
+            fixture
+                .backend
+                .resize_on_failed_start(resize(Some(6), None, None));
+
+            let failed = computers
+                .resize(
+                    NAME,
+                    None,
+                    None,
+                    resize(Some(4), None, None),
+                    ResizePolicy::Restart,
+                )
+                .await;
+
+            assert!(
+                matches!(&failed, Err(RegistryError::ChangedWhileRestarting { size, .. }) if size.cpus == 6),
+                "{failed:?}"
+            );
+            let now = computers.get(NAME).await.unwrap();
+            assert_eq!(now.state, Some(ComputerState::Stopped));
+            assert_eq!(now.settings.cpus, 6);
+        });
+    }
+
+    #[test]
+    fn an_edit_made_from_an_older_size_is_refused() {
+        let fixture = Fixture::new();
+        block_on(async {
+            let computers = fixture.open().await;
+            computers.create(request(NAME, IMAGE)).await.unwrap();
+            computers
+                .resize(
+                    NAME,
+                    None,
+                    Some(0),
+                    resize(Some(4), None, None),
+                    ResizePolicy::Now,
+                )
+                .await
+                .unwrap();
+
+            let stale = computers
+                .resize(
+                    NAME,
+                    None,
+                    Some(0),
+                    resize(Some(6), None, None),
+                    ResizePolicy::Now,
+                )
+                .await;
+
+            assert!(
+                matches!(&stale, Err(RegistryError::SizeChanged { size, .. }) if size.cpus == 4),
+                "{stale:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn a_size_another_process_saves_meanwhile_is_never_overwritten() {
+        let fixture = Fixture::new();
+        block_on(async {
+            let here = fixture.open().await;
+            here.create(request(NAME, IMAGE)).await.unwrap();
+            here.stop(NAME, None).await.unwrap();
+            let elsewhere = fixture.open().await;
+            let (saving, release) = fixture.backend.hold_next_save();
+            let other_process = async {
+                saving.notified().await;
+                let saved = elsewhere
+                    .resize(
+                        NAME,
+                        None,
+                        Some(0),
+                        resize(None, Some(8192), None),
+                        ResizePolicy::Now,
+                    )
+                    .await;
+                release.notify_one();
+                saved
+            };
+
+            let (resized, saved) = tokio::join!(
+                here.resize(
+                    NAME,
+                    None,
+                    Some(0),
+                    resize(Some(4), None, None),
+                    ResizePolicy::Now
+                ),
+                other_process
+            );
+
+            let saved = saved.unwrap();
+            assert_eq!(saved.settings.revision, 1);
+            assert!(
+                matches!(resized, Err(RegistryError::SizeChanged { .. })),
+                "{resized:?}"
+            );
+            let now = here.get(NAME).await.unwrap();
+            assert_eq!(now.settings.revision, 1);
+            assert_eq!(now.settings.memory_mib, 8192);
+        });
+    }
+
+    #[test]
+    fn a_plan_names_the_computer_it_plans_for() {
+        let fixture = Fixture::new();
+        block_on(async {
+            let computers = fixture.open().await;
+            let created = computers.create(request(NAME, IMAGE)).await.unwrap();
+
+            let plan = computers
+                .plan_resize(NAME, None, resize(Some(4), None, None))
+                .await
+                .unwrap();
+
+            assert_eq!(plan.id, created.record.id);
+        });
+    }
+
+    #[test]
+    fn a_settings_record_without_a_revision_reads_as_the_first() {
+        let settings: ComputerSettings = serde_json::from_str(SETTINGS_WITHOUT_REVISION).unwrap();
+
+        assert_eq!(settings.revision, 0);
     }
 }

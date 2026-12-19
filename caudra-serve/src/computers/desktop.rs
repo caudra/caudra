@@ -13,11 +13,13 @@ use caudra_agent::tools::native::computer::wire::{
     PointerButton, PreviewReply, ScreenshotReply,
 };
 use caudra_computer::backend::{Command, ExecEvent, ExecSpec, ProcessSpec};
-use caudra_computer::desktop::control::{AgentCursor, GuestWrite, HoldEnd, HoldError, Owner};
+use caudra_computer::desktop::control::{
+    AgentCursor, Control, GuestWrite, HoldEnd, HoldError, Owner,
+};
 use caudra_computer::desktop::input::{self, Button, Input, Point};
 use caudra_computer::desktop::shots::DEFAULT_MAX_DIMENSION;
 use caudra_computer::desktop::{
-    Act, DesktopError, DesktopTarget, Desktops, Effect, Screenshot, keys,
+    Act, DesktopError, DesktopTarget, Desktops, Effect, Screenshot, Viewing, keys,
 };
 use caudra_computer::registry::{Computers, RegistryError};
 use caudra_storage::id::ComputerId;
@@ -28,6 +30,7 @@ use tokio::time::{self, Instant};
 
 use super::agent::{Caller, Running, started_run};
 use super::observe;
+use super::windows::{Listed, after_shot, landed, shot_reply};
 use super::{ComputerRefusal, ComputerService};
 
 const CLIPBOARD_TIMEOUT: Duration = Duration::from_secs(10);
@@ -57,6 +60,9 @@ const MOVE: &str = "move";
 const DRAG: &str = "drag";
 const SCROLL: &str = "scroll";
 pub(super) const CLIPBOARD_NUL: &str = "clipboard text cannot hold a NUL character";
+pub(super) const CLIPBOARD_NOT_HELD: &str =
+    "The desktop's clipboard works only while you control the desktop.";
+pub(super) const RESIZE_NOT_HELD: &str = "Take over the desktop to change its size.";
 
 /// Answers one of the desktop calls of `caller`, whose input the user taking the desktop since
 /// its control generation refuses, and the co-drive's admission and the run's apps check again
@@ -85,12 +91,32 @@ pub(super) async fn answer(
         AgentRequest::Screenshot {
             max_dimension,
             fresh,
+            reask,
             ..
         } => {
+            let listed = Listed {
+                computers,
+                name,
+                target: target.clone(),
+                expected,
+            };
+            let flight = match reask {
+                true => None,
+                false => service.windows().start(listed),
+            };
             let shot = desktops
                 .screenshot(&target, session, max_dimension, fresh)
                 .await?;
-            Ok(json!(screenshot_reply(shot)))
+            let listing = landed(flight).await;
+            let titled = apps.map(|_| Vec::new());
+            let viewing = Viewing {
+                session,
+                run: None,
+                advance: true,
+                compact: false,
+                titled: titled.as_deref(),
+            };
+            Ok(json!(shot_reply(desktops, &target, shot, listing, viewing)))
         }
         AgentRequest::Desktop { .. } => {
             let geometry = desktops.geometry(&target).await?;
@@ -112,7 +138,7 @@ pub(super) async fn answer(
             let answer = match text {
                 Some(text) => {
                     let write = claim.guest_write().map_err(DesktopError::from)?;
-                    set_clipboard(computers, &name, &target, expected, text, &write).await?
+                    set_clipboard(computers, &name, &target, expected, text, Some(&write)).await?
                 }
                 // A read the user took the desktop during still ran `xclip -o` in the guest,
                 // and its text is dropped below.
@@ -131,18 +157,43 @@ pub(super) async fn answer(
             if let Some(permit) = permit {
                 permit.recheck()?;
             }
-            if let Some(reason) =
-                observe::outside_apps(computers, &name, &target, expected, apps).await
-            {
-                return Ok(json!(observe::stale(reason)));
-            }
-            let send = desktops.send_serialized(&serial, &target, session, act, control, max);
-            let effect = match permit {
+            let pid =
+                match observe::outside_apps(Arc::clone(&computers), &name, &target, expected, apps)
+                    .await
+                {
+                    Ok(pid) => pid,
+                    Err(reason) => return Ok(json!(observe::stale(reason))),
+                };
+            let listed = Listed {
+                computers,
+                name,
+                target: target.clone(),
+                expected,
+            };
+            let (screenshot, started) = after_shot(service.windows(), listed, max);
+            let send =
+                desktops.send_serialized(&serial, &target, session, act, control, screenshot);
+            let mut effect = match permit {
                 Some(permit) => permit.sending(send).await,
                 None => send.await,
             }
             .map_err(|failure| failure.error)?;
-            Ok(json!(input_reply(effect, sent)))
+            drop(serial);
+            let shot = effect.screenshot.take();
+            let mut reply = input_reply(effect, sent);
+            if let Some(shot) = shot {
+                let titled: Option<Vec<u32>> = apps.map(|_| pid.into_iter().collect());
+                let viewing = Viewing {
+                    session,
+                    run: None,
+                    advance: true,
+                    compact: true,
+                    titled: titled.as_deref(),
+                };
+                let listing = landed(started.take()).await;
+                reply.screenshot = Some(shot_reply(desktops, &target, shot, listing, viewing));
+            }
+            Ok(json!(reply))
         }
     }
 }
@@ -352,6 +403,8 @@ pub(super) fn screenshot_reply(shot: Screenshot) -> ScreenshotReply {
         width: shot.width,
         height: shot.height,
         screenshot_id: shot.id,
+        desktop: None,
+        windows_error: None,
     }
 }
 
@@ -445,15 +498,115 @@ fn not_a_desktop_call(request: &AgentRequest) -> ComputerRefusal {
     }
 }
 
+/// Reads the desktop's clipboard, or sets it to `text`, for the user of a viewer while they hold
+/// the desktop at `generation`, the one the viewer was shown. Losing it since ends the call. A
+/// write starts in the guest only while they hold it, and their hand-back waits for it to end.
+pub(super) async fn user_clipboard(
+    service: &ComputerService,
+    computer: ComputerId,
+    generation: u64,
+    text: Option<String>,
+) -> Result<ClipboardReply, ComputerRefusal> {
+    let not_held = || ComputerRefusal::Request {
+        status: StatusCode::CONFLICT,
+        message: CLIPBOARD_NOT_HELD.to_owned(),
+    };
+    let held =
+        move |control: &Control| control.owner == Owner::User && control.generation == generation;
+    let mut control = service.desktops().controls().watch(computer);
+    if !held(&control.borrow_and_update()) {
+        return Err(not_held());
+    }
+    let call = async {
+        let (computers, name, target) = named_desktop(service, computer, not_held).await?;
+        match text {
+            Some(text) => {
+                let write = service
+                    .desktops()
+                    .controls()
+                    .user_write(computer, generation)
+                    .ok_or_else(not_held)?;
+                set_clipboard(
+                    computers,
+                    &name,
+                    &target,
+                    Some(computer),
+                    text,
+                    Some(&write),
+                )
+                .await?;
+                Ok(ClipboardReply {
+                    text: String::new(),
+                    truncated: false,
+                })
+            }
+            None => read_clipboard(computers, &name, &target, Some(computer)).await,
+        }
+    };
+    tokio::select! {
+        biased;
+        _ = control.wait_for(|control| !held(control)) => Err(not_held()),
+        answer = call => answer,
+    }
+}
+
+/// Gives computer `computer`'s desktop a `width` by `height` screen for the user of a viewer while
+/// they hold it at `generation`, the one the viewer was shown.
+pub(super) async fn user_resize(
+    service: &ComputerService,
+    computer: ComputerId,
+    generation: u64,
+    (width, height): (u16, u16),
+) -> Result<(), ComputerRefusal> {
+    let not_held = || ComputerRefusal::Request {
+        status: StatusCode::CONFLICT,
+        message: RESIZE_NOT_HELD.to_owned(),
+    };
+    let desktops = service.desktops();
+    let fence = desktops
+        .controls()
+        .user_input(computer, false)
+        .filter(|fence| {
+            fence
+                .standing()
+                .is_some_and(|control| control.generation == generation)
+        })
+        .ok_or_else(not_held)?;
+    let (_, _, target) = named_desktop(service, computer, not_held).await?;
+    let serial = desktops.serialize(&target).await;
+    Ok(desktops
+        .resize(&serial, &target, width, height, fence)
+        .await?)
+}
+
+/// Computer `computer`'s registry, name and desktop, refused as `gone` says once it is no longer
+/// there.
+async fn named_desktop(
+    service: &ComputerService,
+    computer: ComputerId,
+    gone: impl FnOnce() -> ComputerRefusal,
+) -> Result<(Arc<Computers>, String, DesktopTarget), ComputerRefusal> {
+    let computers = service.computers().await?;
+    let name = computers
+        .list()
+        .await?
+        .into_iter()
+        .find(|listed| listed.record.id == computer)
+        .map(|listed| listed.record.name)
+        .ok_or_else(gone)?;
+    let target = computers.desktop(&name, Some(&computer)).await?;
+    Ok((computers, name, target))
+}
+
 /// Sets the clipboard of the desktop to `text` with `xclip` as the image's user, killing it once
-/// the user's input stops waiting for `write`.
+/// the user's input stops waiting for the agent's `write`.
 async fn set_clipboard(
     computers: Arc<Computers>,
     name: &str,
     target: &DesktopTarget,
     expected: Option<ComputerId>,
     text: String,
-    write: &GuestWrite,
+    write: Option<&GuestWrite>,
 ) -> Result<Value, ComputerRefusal> {
     if text.len() > MAX_CLIPBOARD_BYTES {
         return Err(ComputerRefusal::ClipboardTooLarge(text.len()));
@@ -468,7 +621,7 @@ async fn set_clipboard(
     spec.process
         .env
         .push((CLIPBOARD_VAR.to_owned(), text.clone()));
-    let (_, code) = xclip_ran(computers, name, spec, expected, Some(write)).await?;
+    let (_, code) = xclip_ran(computers, name, spec, expected, write).await?;
     match code {
         Some(0) => Ok(json!({ "bytes": text.len() })),
         Some(code) => Err(ComputerRefusal::Clipboard(format!(
@@ -603,7 +756,13 @@ pub(super) async fn bounded_run(
     pin!(cut);
     let starting = time::timeout_at(
         deadline,
-        started_run(computers, name.to_owned(), spec, expected),
+        started_run(
+            computers,
+            name.to_owned(),
+            spec,
+            expected,
+            write.map(GuestWrite::fence),
+        ),
     );
     let started = tokio::select! {
         biased;

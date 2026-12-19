@@ -5,12 +5,11 @@ import signal
 import sys
 import time
 
-import pyatspi as spi
-from gi.repository import Atspi, GLib
-from Xlib import X, display
-from Xlib.error import XError
-
-VERSION = 3
+TREE_VERSION = 3
+WINDOWS_VERSION = 4
+WINDOWS_FLAG = '--windows'
+USAGE_EXIT = 2
+EXPIRED_EXIT = 3
 CALL_TIMEOUT_MS = 1500
 PROCESS_TIMEOUT_S = 8
 WALK_BUDGET_S = 5.0
@@ -26,12 +25,21 @@ CONTAINERS = {'filler', 'panel', 'scroll pane', 'viewport', 'layered pane', 'spl
               'internal frame', 'root pane', 'glass pane', 'option pane', 'redundant object',
               'unknown', 'section', 'grouping', 'form', 'scroll bar', 'separator', 'tool bar',
               'menu bar', 'page tab list', 'tree table', 'table', 'list', 'tree', 'image'}
-STATES = {s: getattr(spi, 'STATE_' + s.upper()) for s in
-          ('focused', 'focusable', 'enabled', 'sensitive', 'editable', 'checked', 'selected',
-           'expanded', 'pressed', 'multi_line')}
+SHOWN_STATES = ('focused', 'focusable', 'enabled', 'sensitive', 'editable', 'checked', 'selected',
+                'expanded', 'pressed', 'multi_line')
 SHELL_TYPES = ('_NET_WM_WINDOW_TYPE_DOCK', '_NET_WM_WINDOW_TYPE_DESKTOP')
-ERRORS = (GLib.Error, LookupError, NotImplementedError, RuntimeError, TypeError, AttributeError,
-          ValueError)
+WINDOWS_TIMEOUT_S = 2
+MAX_CLIENTS = 64
+MAX_WINDOWS_OUTPUT = 64 * 1024
+STICKY = 0xFFFFFFFF
+URGENCY_HINT = 1 << 8
+SESSION_PROPERTY = '_CAUDRA_X_SESSION'
+WINDOW_TYPES = ('DESKTOP', 'DOCK', 'TOOLBAR', 'MENU', 'UTILITY', 'SPLASH', 'DIALOG', 'DROPDOWN_MENU',
+                'POPUP_MENU', 'TOOLTIP', 'NOTIFICATION', 'COMBO', 'DND', 'NORMAL')
+UNLISTED_TYPES = ('desktop', 'dock')
+POPUP_TYPES = ('notification', 'popup_menu', 'dropdown_menu', 'combo')
+CLIENT_STATES = ('HIDDEN', 'MAXIMIZED_VERT', 'MAXIMIZED_HORZ', 'FULLSCREEN', 'MODAL',
+                 'DEMANDS_ATTENTION', 'STICKY', 'ABOVE')
 
 
 class Expired(Exception):
@@ -40,6 +48,23 @@ class Expired(Exception):
 
 def expire(*_):
     raise Expired
+
+
+def load_x():
+    """Loads python-xlib, which both outputs read the X server with."""
+    global X, display, XError
+    from Xlib import X, display
+    from Xlib.error import XError
+
+
+def load_atspi():
+    """Loads AT-SPI for the tree walk. `--windows` never does, so it reads X alone."""
+    global spi, Atspi, STATES, ERRORS
+    import pyatspi as spi
+    from gi.repository import Atspi, GLib
+    STATES = {s: getattr(spi, 'STATE_' + s.upper()) for s in SHOWN_STATES}
+    ERRORS = (GLib.Error, LookupError, NotImplementedError, RuntimeError, TypeError,
+              AttributeError, ValueError)
 
 
 def optional(fn, default=None):
@@ -64,9 +89,9 @@ def inside(rect, x, y):
     return rx <= x < rx + rw and ry <= y < ry + rh
 
 
-def prop(win, atom, kind=X.AnyPropertyType):
+def prop(win, atom, kind=None):
     try:
-        p = win.get_full_property(atom, kind)
+        p = win.get_full_property(atom, X.AnyPropertyType if kind is None else kind)
     except XError:
         return None
     return p.value if p else None
@@ -186,6 +211,199 @@ class Screen:
 
     def same(self, other):
         return self.stack == other.stack and self.window == other.window and self.shells == other.shells
+
+
+def text(value):
+    if value is None:
+        return ''
+    if isinstance(value, bytes):
+        return value.decode('utf-8', 'replace')
+    return str(value)
+
+
+def first(value):
+    return int(value[0]) if value is not None and len(value) else None
+
+
+class Ewmh:
+    """What the window manager tells the X server about its windows, read through `d`."""
+
+    def __init__(self, d):
+        self.d = d
+        self.root = d.screen().root
+        self.atoms = {}
+        self.types = {self.atom('_NET_WM_WINDOW_TYPE_' + t): t.lower() for t in WINDOW_TYPES}
+        self.states = {self.atom('_NET_WM_STATE_' + s): s.lower() for s in CLIENT_STATES}
+
+    def atom(self, name):
+        if name not in self.atoms:
+            self.atoms[name] = self.d.intern_atom(name)
+        return self.atoms[name]
+
+    def get(self, win, name):
+        return prop(win, self.atom(name))
+
+    def number(self, win, name):
+        return first(self.get(win, name))
+
+    def window(self, xid):
+        return self.d.create_resource_object('window', xid)
+
+    def kind(self, win):
+        """The first window type the window names that this reads, None for none."""
+        return next((self.types[a] for a in self.get(win, '_NET_WM_WINDOW_TYPE') or () if a in self.types),
+                    None)
+
+    def title(self, win):
+        title = self.get(win, '_NET_WM_NAME')
+        if title is None:
+            title = self.get(win, 'WM_NAME')
+        return text(title)[:MAX_TITLE]
+
+    def app(self, win):
+        """The class half of WM_CLASS, which the application chooses itself."""
+        parts = text(self.get(win, 'WM_CLASS')).split('\0')
+        return parts[1].lower() if len(parts) > 1 else ''
+
+    def frame_of(self, win):
+        """The root's child that holds `win`: its frame, or itself for a window without one."""
+        while True:
+            parent = win.query_tree().parent
+            if parent is None or parent.id == self.root.id:
+                return win
+            win = parent
+
+    def bounds(self, win):
+        """Where the window shows on the root, its frame included and any client-side shadow
+        left out. None when it has no area."""
+        frame = self.frame_of(win)
+        if frame.id != win.id:
+            g = frame.get_geometry()
+            x, y, w, h = g.x, g.y, g.width + 2 * g.border_width, g.height + 2 * g.border_width
+        else:
+            g = win.get_geometry()
+            origin = win.translate_coords(self.root, 0, 0)
+            x, y, w, h = -origin.x, -origin.y, g.width, g.height
+            extents = self.get(win, '_NET_FRAME_EXTENTS')
+            if extents is not None and len(extents) == 4:
+                left, right, top, bottom = (int(e) for e in extents)
+                x, y, w, h = x - left, y - top, w + left + right, h + top + bottom
+        shadow = self.get(win, '_GTK_FRAME_EXTENTS')
+        if shadow is not None and len(shadow) == 4:
+            left, right, top, bottom = (int(e) for e in shadow)
+            x, y, w, h = x + left, y + top, w - left - right, h - top - bottom
+        return [x, y, w, h] if w > 0 and h > 0 else None
+
+    def client(self, xid, current):
+        """The managed window `xid`, None for a panel, the desktop, or one gone meanwhile."""
+        win = self.window(xid)
+        try:
+            kind = self.kind(win)
+            if kind in UNLISTED_TYPES:
+                return None
+            states = [self.states[a] for a in self.get(win, '_NET_WM_STATE') or () if a in self.states]
+            desktop = self.number(win, '_NET_WM_DESKTOP')
+            shown = 'hidden' not in states and desktop in (None, STICKY, current)
+            hints = self.number(win, 'WM_HINTS')
+            return dict(xid=xid, pid=self.number(win, '_NET_WM_PID'), title=self.title(win),
+                        **{'class': self.app(win)}, type=kind, states=states,
+                        urgent=bool(hints and hints & URGENCY_HINT),
+                        transient_for=self.number(win, 'WM_TRANSIENT_FOR') or None,
+                        desktop=desktop, bounds=self.bounds(win) if shown else None, managed=True)
+        except XError:
+            return None
+
+    def popups(self):
+        """The notifications and menus no window manager frames, topmost first."""
+        found = []
+        for win in reversed(self.root.query_tree().children):
+            try:
+                attrs = win.get_attributes()
+                if not attrs.override_redirect or attrs.map_state != X.IsViewable:
+                    continue
+                kind = self.kind(win)
+                if kind not in POPUP_TYPES:
+                    continue
+                g = win.get_geometry()
+                found.append(dict(xid=win.id, pid=self.number(win, '_NET_WM_PID'), title='',
+                                  **{'class': self.app(win)}, type=kind, states=[], urgent=False,
+                                  transient_for=None, desktop=None,
+                                  bounds=[g.x, g.y, g.width + 2 * g.border_width,
+                                          g.height + 2 * g.border_width],
+                                  managed=False))
+            except XError:
+                continue
+        return found
+
+    def stacking(self):
+        return [int(xid) for xid in reversed(self.get(self.root, '_NET_CLIENT_LIST_STACKING') or ())]
+
+    def size(self):
+        g = self.root.get_geometry()
+        return [g.width, g.height]
+
+    def pointer(self):
+        try:
+            at = self.root.query_pointer()
+        except XError:
+            return None
+        return [at.root_x, at.root_y]
+
+    def layout(self, clients):
+        """What moves when windows move: the stacking order, the active window, the screen's
+        size, and where each shown window is. Titles stay out, so a clock in one never counts."""
+        shown = []
+        for client in clients:
+            if client['managed'] and client['bounds'] is not None:
+                try:
+                    shown.append(self.bounds(self.window(client['xid'])))
+                except XError:
+                    shown.append(None)
+        return (self.stacking(), self.number(self.root, '_NET_ACTIVE_WINDOW'), self.size(), shown)
+
+
+def read_windows(d):
+    """The windows the X server shows, topmost first, read twice to tell whether they moved."""
+    ewmh = Ewmh(d)
+    root = ewmh.root
+    current = ewmh.number(root, '_NET_CURRENT_DESKTOP')
+    stacking = ewmh.stacking()
+    clients = ewmh.popups()
+    listed = {client['xid'] for client in clients}
+    truncated = False
+    for xid in stacking:
+        if xid in listed:
+            continue
+        if len(clients) >= MAX_CLIENTS:
+            truncated = True
+            break
+        client = ewmh.client(xid, current)
+        if client is not None:
+            clients.append(client)
+            listed.add(xid)
+    truncated |= len(clients) > MAX_CLIENTS
+    del clients[MAX_CLIENTS:]
+    before = (stacking, ewmh.number(root, '_NET_ACTIVE_WINDOW'), ewmh.size(),
+              [c['bounds'] for c in clients if c['managed'] and c['bounds'] is not None])
+    names = text(ewmh.get(root, '_NET_DESKTOP_NAMES')).rstrip('\0')
+    session = text(ewmh.get(root, SESSION_PROPERTY)) or None
+    return dict(session=session, size=before[2], pointer=ewmh.pointer(), desktop=current,
+                desktops=ewmh.number(root, '_NET_NUMBER_OF_DESKTOPS'),
+                names=names.split('\0') if names else [],
+                active=before[1] or None, clients=clients, truncated=truncated,
+                moving=ewmh.layout(clients) != before)
+
+
+def emit_windows(screen):
+    clients = screen['clients']
+    while True:
+        out = json.dumps(dict(version=WINDOWS_VERSION, screen=screen), ensure_ascii=False,
+                         separators=(',', ':'))
+        if len(out.encode()) <= MAX_WINDOWS_OUTPUT or not clients:
+            break
+        clients.pop()
+        screen['truncated'] = True
+    sys.stdout.write(out + '\n')
 
 
 def extents(obj):
@@ -430,20 +648,23 @@ def read(walk, screen, app, owner):
 def emit(result):
     elements = result['elements']
     while True:
-        text = json.dumps(result, ensure_ascii=False, separators=(',', ':'))
-        if len(text.encode()) <= MAX_OUTPUT or not elements:
+        out = json.dumps(result, ensure_ascii=False, separators=(',', ':'))
+        if len(out.encode()) <= MAX_OUTPUT or not elements:
             break
         del elements[len(elements) // 2:]
         result['truncated'] = True
-    sys.stdout.write(text + '\n')
+    sys.stdout.write(out + '\n')
 
 
-def main():
+def tree():
+    """Writes the active window's elements, as Caudra builds that read version 3 expect."""
     signal.signal(signal.SIGALRM, expire)
     signal.alarm(PROCESS_TIMEOUT_S)
+    load_x()
+    load_atspi()
     Atspi.set_timeout(CALL_TIMEOUT_MS, CALL_TIMEOUT_MS * 2)
     start = time.monotonic()
-    result = dict(version=VERSION, window=None, app=None, elements=[], visited=0, kept=0,
+    result = dict(version=TREE_VERSION, window=None, app=None, elements=[], visited=0, kept=0,
                   truncated=False, moved=False, errors=0, walk_ms=0)
     try:
         d = display.Display()
@@ -480,4 +701,28 @@ def main():
     emit(result)
 
 
-main()
+def list_windows():
+    """Writes the windows alone. A run past its time writes nothing and fails."""
+    signal.signal(signal.SIGALRM, expire)
+    signal.alarm(WINDOWS_TIMEOUT_S)
+    load_x()
+    try:
+        screen = read_windows(display.Display())
+    except Expired:
+        sys.exit(EXPIRED_EXIT)
+    signal.alarm(0)
+    emit_windows(screen)
+
+
+def main(args):
+    if not args:
+        tree()
+    elif args == [WINDOWS_FLAG]:
+        list_windows()
+    else:
+        sys.stderr.write(f'usage: caudra-a11y [{WINDOWS_FLAG}]\n')
+        sys.exit(USAGE_EXIT)
+
+
+if __name__ == '__main__':
+    main(sys.argv[1:])

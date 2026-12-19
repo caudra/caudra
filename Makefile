@@ -232,6 +232,7 @@ distribution-tests:
 	$(PYTHON) scripts/test-fuzz-grammars.py
 	$(PYTHON) scripts/test-web-ui-stamp.py
 	$(PYTHON) scripts/test-githooks.py
+	$(PYTHON) scripts/test-caudra-a11y.py
 
 formats-lint:
 	$(PYTHON) scripts/persisted-formats.py lint

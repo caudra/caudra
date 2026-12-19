@@ -4,6 +4,8 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::thread;
+use std::time::Instant;
 
 use axum::body::{Body, to_bytes};
 use axum::extract::Request;
@@ -25,12 +27,14 @@ use test_case::test_case;
 use tokio::time;
 use tokio_tungstenite::tungstenite::Message;
 
-use super::{ID_FIELD, Linked, NEVER_ECHOED, StatusStream, TICKET_FIELD, TestNode, WAIT, echoes};
+use super::{
+    ID_FIELD, Linked, NEVER_ECHOED, POLL, StatusStream, TICKET_FIELD, TestNode, WAIT, echoes,
+};
 use crate::acp_socket::{NODE_FIELD, TICKET_PROTOCOL_PREFIX};
 use crate::computer_reach::{LINKED_UNREACHABLE, forwarded};
 use crate::computers::{
     COMPUTER_PATH, COMPUTERS_PATH, ComputerService, DESKTOP_ANOTHER_RUN, DESKTOP_CONNECT_PATH,
-    DESKTOP_PROTOCOL, DESKTOP_TICKET_PATH, NAME_PLACEHOLDER, STOP_PATH,
+    DESKTOP_PROTOCOL, DESKTOP_TICKET_PATH, NAME_PLACEHOLDER, SIZE_PATH, SIZE_PLAN_PATH, STOP_PATH,
     TERMINALS_PATH as COMPUTER_TERMINALS_PATH,
 };
 use crate::events::COMPUTERS_EVENT;
@@ -59,9 +63,15 @@ const PROTOCOL_FIELD: &str = "protocol";
 const HELLO: &str = "hello";
 const STOPPED: &str = "stopped";
 const RUNNING: &str = "running";
-const DESKTOP_STREAM_PROTOCOL: u64 = 4;
+const CREATING: &str = "creating";
+const DESKTOP_STREAM_PROTOCOL: u64 = 6;
 const TERMINAL_ID_PLACEHOLDER: &str = "{id}";
 const NEVER_HELLO: &str = "the desktop never said hello";
+const MORE_CPUS: u32 = 16;
+const REASON_FIELD: &str = "reason";
+const REASON_CHANGED: &str = "changed";
+/// A route under a computer that no Caudra serves, as the size routes are to an older one.
+const UNKNOWN_ROUTE: &str = "/computers/{name}/unknown";
 
 /// How an agent's call reaches the hub.
 #[derive(Clone, Copy)]
@@ -108,15 +118,28 @@ fn json_of(reply: &Reply) -> Value {
     serde_json::from_str(&reply.body).unwrap()
 }
 
-/// Creates computer [`NAME`] on the node from the hub's page.
+/// Creates computer [`NAME`] on the node from the hub's page, and answers it once the create
+/// settled, within [`WAIT`].
 fn created(linked: &Linked) -> Value {
     let reply = linked.rig.send(
         Method::POST,
         &linked.path(COMPUTERS_PATH),
         Some(json!({ NAME_FIELD: NAME, "image": IMAGE })),
     );
-    assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
-    json_of(&reply)
+    assert_eq!(reply.status, StatusCode::ACCEPTED, "{}", reply.body);
+    assert_eq!(json_of(&reply)[STATE_FIELD], CREATING);
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let got = linked
+            .rig
+            .send(Method::GET, &linked.path(&of(COMPUTER_PATH)), None);
+        assert_eq!(got.status, StatusCode::OK, "{}", got.body);
+        let computer = json_of(&got);
+        if computer[STATE_FIELD] != CREATING || Instant::now() > deadline {
+            return computer;
+        }
+        thread::sleep(POLL);
+    }
 }
 
 fn call(request: AgentRequest) -> AgentCall {
@@ -238,6 +261,40 @@ fn the_hubs_page_makes_stops_and_removes_a_linked_machines_computer() {
     assert_eq!(listed(&linked), json!([]));
 }
 
+#[test]
+fn the_hubs_page_changes_the_size_of_a_linked_machines_computer() {
+    let (linked, _service) = computing();
+    let made = created(&linked);
+    let change = json!({ "id": made[ID_FIELD], "cpus": MORE_CPUS });
+    let mut saved = change.clone();
+    saved["revision"] = made["revision"].clone();
+    saved["policy"] = json!("next_start");
+    let send = |path: &str, body: &Value| {
+        linked
+            .rig
+            .send(Method::POST, &linked.path(&of(path)), Some(body.clone()))
+    };
+
+    let planned = send(SIZE_PLAN_PATH, &change);
+    let resized = send(SIZE_PATH, &saved);
+    let stale = send(SIZE_PATH, &saved);
+    let older = send(UNKNOWN_ROUTE, &saved);
+
+    assert_eq!(planned.status, StatusCode::OK, "{}", planned.body);
+    assert_eq!(json_of(&planned)["effects"][0]["effect"], "after_restart");
+    assert_eq!(resized.status, StatusCode::OK, "{}", resized.body);
+    assert_eq!(json_of(&resized)["next_start"]["cpus"], MORE_CPUS);
+    assert_eq!(stale.status, StatusCode::CONFLICT, "{}", stale.body);
+    assert_eq!(json_of(&stale)[REASON_FIELD], REASON_CHANGED);
+    assert_eq!(older.status, StatusCode::NOT_FOUND, "{}", older.body);
+    assert!(
+        serde_json::from_str::<Value>(&older.body)
+            .map_or(true, |body| body[REASON_FIELD].is_null()),
+        "{}",
+        older.body
+    );
+}
+
 #[test_case(Via::Session ; "from_a_session")]
 #[test_case(Via::CommandLine ; "from_the_command_line")]
 fn an_agent_on_the_hub_drives_a_linked_machines_computer(via: Via) {
@@ -270,6 +327,7 @@ fn an_agent_on_the_hub_drives_a_linked_machines_computer(via: Via) {
             name: NAME.to_owned(),
             max_dimension: None,
             fresh: true,
+            reask: false,
         },
     )
     .unwrap();
@@ -436,6 +494,7 @@ fn a_linked_machine_keys_an_agents_call_on_the_session_its_hub_proved() {
         name: NAME.to_owned(),
         max_dimension: None,
         fresh: true,
+        reask: false,
     };
     let shot: ScreenshotReply =
         serde_json::from_value(agent(&linked, Via::Session, screenshot).unwrap()).unwrap();

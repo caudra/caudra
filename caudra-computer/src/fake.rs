@@ -3,20 +3,29 @@
 //! and files live in a map.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::iter;
 use std::mem;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use tokio::sync::Notify;
 use tokio::sync::mpsc::{Receiver, Sender, channel};
+use tokio::time::sleep;
 
+use crate::archive;
 use crate::backend::{
-    BackendError, Command, ComputerBackend, ComputerInfo, ComputerState, CreateSpec, ExecEvent,
-    ExecRun, ExecSpec, FileRead, FileSlice, ImageInfo, JobSummary, LogTail, PtyAttachment,
-    PtyEvent, PtyJob, PtySize, PtySpec, PublishedPort,
+    BackendError, Cancel, Command, ComputerBackend, ComputerInfo, ComputerState, CreateSpec,
+    ExecEvent, ExecRun, ExecSpec, FileRead, FileSlice, ImageInfo, JobSummary, LogTail,
+    PtyAttachment, PtyEvent, PtyJob, PtySize, PtySpec, PublishedPort, Resize, ResizeEffect,
+    ResizePlan, Size, SizeField,
 };
+use crate::catalog::TITLE_LABEL;
+use crate::machine::Machine;
+use crate::progress::{Layers, Meter, Moved, Phase, Progress, Report};
 
 pub const BACKEND_KIND: &str = "fake";
 pub const UNKNOWN_COMMAND_EXIT: i32 = 127;
@@ -35,6 +44,24 @@ const QUEUED_EVENTS: usize = 64;
 const EXIT_LINE: &[u8] = b"exit";
 /// Ctrl-U.
 const CLEAR_LINE: u8 = 0x15;
+/// A paced download moves in this many steps, then unpacks this many layers, a step each.
+const PACED_STEPS: u64 = 40;
+const PACED_LAYERS: usize = 4;
+/// As large as `desktop-ubuntu`'s download.
+const PACED_BYTES: u64 = 1_071_830_139;
+/// Images under the reserved `.invalid` top-level domain, whose registry refuses every pull.
+const REFUSING_REGISTRY: &str = ".invalid/";
+/// What [`REFUSING_REGISTRY`] says, worded as a registry does.
+const REFUSAL: &str = "DENIED: requested access to the resource is denied";
+/// The machine fake computers run on. A running computer grows to its CPUs and memory without
+/// a restart, and a boot asking for more memory fails.
+pub const FAKE_MACHINE_CPUS: u32 = 8;
+pub const FAKE_MACHINE_MEMORY_MIB: u32 = 64 * 1024;
+pub const OUT_OF_MEMORY: &str = "fake backend: the machine has too little memory for this computer";
+pub const FAILED_START: &str = "fake backend: the start failed as the test asked";
+const NEEDS_RESTART: &str = "fake backend: this change needs a restart";
+const DISK_ONLY_GROWS: &str = "fake backend: a disk only grows";
+const UNTAGGED: &str = "fake backend: an archive image has no tags";
 
 /// The output a command replays.
 #[derive(Debug, Clone, Default)]
@@ -77,15 +104,26 @@ struct FakeState {
     /// Every create asked for, in order, the failed ones too.
     creates: Vec<CreateSpec>,
     fail_next_create: bool,
+    held_create: Option<(Progress, Arc<Notify>)>,
+    /// What the next save of a size tells once it waits, and what lets it go on.
+    held_save: Option<(Arc<Notify>, Arc<Notify>)>,
+    /// How long each step of a create's download takes, for an image not on this machine.
+    download_pace: Option<Duration>,
     /// How many starts to come find a published port taken, as if another process held it.
     taken_starts: usize,
     fail_next_move: bool,
+    failing_starts: usize,
+    /// A change of size the next failed start saves, as another process would meanwhile.
+    resize_on_failed_start: Option<Resize>,
     next_job: u64,
 }
 
 struct FakeComputer {
     state: ComputerState,
+    /// What it was created with, its size the one its next start takes.
     spec: CreateSpec,
+    /// The size it booted with while it runs.
+    booted: Option<Size>,
     files: BTreeMap<String, FakeFile>,
     jobs: BTreeMap<String, Arc<FakeJob>>,
 }
@@ -95,6 +133,81 @@ impl FakeComputer {
         for job in mem::take(&mut self.jobs).into_values() {
             job.end(None);
         }
+    }
+
+    fn size(&self) -> Size {
+        Size {
+            cpus: u32::from(self.spec.cpus),
+            memory_mib: self.spec.memory_mib,
+            disk_gib: self.spec.disk_gib,
+        }
+    }
+
+    fn save(&mut self, size: &Size) -> Result<(), BackendError> {
+        self.spec.cpus = u8::try_from(size.cpus)
+            .map_err(|_| BackendError::Invalid(format!("{} CPUs is too many", size.cpus)))?;
+        self.spec.memory_mib = size.memory_mib;
+        self.spec.disk_gib = size.disk_gib;
+        Ok(())
+    }
+
+    /// Boots it with the size it saved, refused when the machine has too little memory.
+    fn boot(&mut self) -> Result<(), BackendError> {
+        if self.spec.memory_mib > FAKE_MACHINE_MEMORY_MIB {
+            return Err(BackendError::Runtime(OUT_OF_MEMORY.to_owned()));
+        }
+        self.state = ComputerState::Running;
+        self.booted = Some(self.size());
+        Ok(())
+    }
+
+    fn halt(&mut self) {
+        self.state = ComputerState::Stopped;
+        self.booted = None;
+        self.end_jobs();
+    }
+
+    fn info(&self, name: &str) -> ComputerInfo {
+        ComputerInfo {
+            name: name.to_owned(),
+            state: self.state,
+            running: self.booted.clone(),
+        }
+    }
+
+    /// When each field `resize` changes takes effect, and the fields that cannot change.
+    fn plan(&self, resize: &Resize) -> ResizePlan {
+        let saved = self.size();
+        let wanted = resize.applied_to(&saved);
+        let mut plan = ResizePlan::default();
+        let live = |to: u32, most: u32| match &self.booted {
+            None => ResizeEffect::NextStart,
+            Some(_) if to <= most => ResizeEffect::Now,
+            Some(_) => ResizeEffect::AfterRestart,
+        };
+        if wanted.cpus != saved.cpus {
+            plan.effects
+                .push((SizeField::Cpus, live(wanted.cpus, FAKE_MACHINE_CPUS)));
+        }
+        if wanted.memory_mib != saved.memory_mib {
+            plan.effects.push((
+                SizeField::MemoryMib,
+                live(wanted.memory_mib, FAKE_MACHINE_MEMORY_MIB),
+            ));
+        }
+        if resize.disk_gib.is_some() {
+            match wanted.disk_gib > saved.disk_gib {
+                true => plan.effects.push((
+                    SizeField::DiskGib,
+                    match self.booted {
+                        Some(_) => ResizeEffect::Now,
+                        None => ResizeEffect::NextStart,
+                    },
+                )),
+                false => plan.conflicts.push(DISK_ONLY_GROWS.to_owned()),
+            }
+        }
+        plan
     }
 }
 
@@ -131,6 +244,26 @@ impl FakeBackend {
         self.state().fail_next_create = true;
     }
 
+    /// Makes the next create report `progress`, then wait until the answer is notified.
+    pub fn hold_next_create(&self, progress: Progress) -> Arc<Notify> {
+        let release = Arc::new(Notify::new());
+        self.state().held_create = Some((progress, Arc::clone(&release)));
+        release
+    }
+
+    /// Makes the next save of a size notify the first [`Notify`] and wait for the second.
+    pub fn hold_next_save(&self) -> (Arc<Notify>, Arc<Notify>) {
+        let (waiting, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        self.state().held_save = Some((Arc::clone(&waiting), Arc::clone(&release)));
+        (waiting, release)
+    }
+
+    /// Makes each create download an image not on this machine in steps of `step`, and refuse
+    /// an image whose registry is under `.invalid`.
+    pub fn pace_downloads(&self, step: Duration) {
+        self.state().download_pace = Some(step);
+    }
+
     /// Makes the next `starts` starts find a published port taken.
     pub fn take_ports_at_start(&self, starts: usize) {
         self.state().taken_starts = starts;
@@ -138,6 +271,16 @@ impl FakeBackend {
 
     pub fn fail_next_move(&self) {
         self.state().fail_next_move = true;
+    }
+
+    /// Makes the next `starts` starts fail.
+    pub fn fail_starts(&self, starts: usize) {
+        self.state().failing_starts = starts;
+    }
+
+    /// Makes the next failed start also save `resize`, as another process would meanwhile.
+    pub fn resize_on_failed_start(&self, resize: Resize) {
+        self.state().resize_on_failed_start = Some(resize);
     }
 
     /// Drops a computer as if the backend lost it.
@@ -206,12 +349,17 @@ impl FakeBackend {
         work(computer)
     }
 
-    fn set_state(&self, name: &str, state: ComputerState) -> Result<(), BackendError> {
-        self.state()
+    fn with_computer<T>(
+        &self,
+        name: &str,
+        work: impl FnOnce(&mut FakeComputer) -> Result<T, BackendError>,
+    ) -> Result<T, BackendError> {
+        let mut state = self.state();
+        let computer = state
             .computers
             .get_mut(name)
-            .map(|computer| computer.state = state)
-            .ok_or_else(|| BackendError::NotFound(name.to_owned()))
+            .ok_or_else(|| BackendError::NotFound(name.to_owned()))?;
+        work(computer)
     }
 }
 
@@ -221,11 +369,43 @@ impl ComputerBackend for FakeBackend {
         BACKEND_KIND
     }
 
+    fn machine(&self) -> Option<Machine> {
+        Some(Machine {
+            cpus: FAKE_MACHINE_CPUS,
+            memory_mib: FAKE_MACHINE_MEMORY_MIB,
+        })
+    }
+
     fn capacity_lock(&self) -> Option<&Path> {
         self.capacity_lock.as_deref()
     }
 
-    async fn create(&self, spec: &CreateSpec) -> Result<ComputerInfo, BackendError> {
+    async fn create(
+        &self,
+        spec: &CreateSpec,
+        report: Report<'_>,
+        cancel: &Cancel,
+    ) -> Result<ComputerInfo, BackendError> {
+        let paced = {
+            let state = self.state();
+            state
+                .download_pace
+                .filter(|_| !state.images.contains_key(&spec.image))
+        };
+        if let Some(step) = paced {
+            tokio::select! {
+                paced = paced_download(step, &spec.image, report) => paced?,
+                () = cancel.cancelled() => return Err(BackendError::Cancelled(spec.name.clone())),
+            }
+        }
+        let held = self.state().held_create.take();
+        if let Some((progress, release)) = held {
+            report(progress);
+            tokio::select! {
+                () = release.notified() => {}
+                () = cancel.cancelled() => return Err(BackendError::Cancelled(spec.name.clone())),
+            }
+        }
         let mut state = self.state();
         state.creates.push(spec.clone());
         if std::mem::take(&mut state.fail_next_create) {
@@ -243,19 +423,17 @@ impl ComputerBackend for FakeBackend {
         if let Some(image) = state.remote_images.remove(&spec.image) {
             state.images.insert(spec.image.clone(), image);
         }
-        state.computers.insert(
-            spec.name.clone(),
-            FakeComputer {
-                state: ComputerState::Running,
-                spec: spec.clone(),
-                files,
-                jobs: BTreeMap::new(),
-            },
-        );
-        Ok(ComputerInfo {
-            name: spec.name.clone(),
+        let mut computer = FakeComputer {
             state: ComputerState::Running,
-        })
+            booted: None,
+            spec: spec.clone(),
+            files,
+            jobs: BTreeMap::new(),
+        };
+        computer.booted = Some(computer.size());
+        let info = computer.info(&spec.name);
+        state.computers.insert(spec.name.clone(), computer);
+        Ok(info)
     }
 
     async fn start(&self, name: &str) -> Result<(), BackendError> {
@@ -266,18 +444,75 @@ impl ComputerBackend for FakeBackend {
                 return Err(BackendError::AddressInUse);
             }
         }
-        self.set_state(name, ComputerState::Running)
-    }
-
-    async fn stop(&self, name: &str) -> Result<(), BackendError> {
         let mut state = self.state();
+        let failing = state.failing_starts > 0;
+        state.failing_starts = state.failing_starts.saturating_sub(1);
+        let meanwhile = failing
+            .then(|| state.resize_on_failed_start.take())
+            .flatten();
         let computer = state
             .computers
             .get_mut(name)
             .ok_or_else(|| BackendError::NotFound(name.to_owned()))?;
-        computer.state = ComputerState::Stopped;
-        computer.end_jobs();
-        Ok(())
+        if let Some(resize) = meanwhile {
+            computer.save(&resize.applied_to(&computer.size()))?;
+        }
+        match failing {
+            true => Err(BackendError::Runtime(FAILED_START.to_owned())),
+            false => computer.boot(),
+        }
+    }
+
+    async fn stop(&self, name: &str) -> Result<(), BackendError> {
+        self.with_computer(name, |computer| {
+            computer.halt();
+            Ok(())
+        })
+    }
+
+    async fn size(&self, name: &str) -> Result<Size, BackendError> {
+        self.with_computer(name, |computer| Ok(computer.size()))
+    }
+
+    async fn plan_resize(&self, name: &str, resize: &Resize) -> Result<ResizePlan, BackendError> {
+        self.with_computer(name, |computer| Ok(computer.plan(resize)))
+    }
+
+    async fn resize_live(&self, name: &str, resize: &Resize) -> Result<(), BackendError> {
+        self.with_computer(name, |computer| {
+            let plan = computer.plan(resize);
+            if let Some(conflict) = plan.conflicts.into_iter().next() {
+                return Err(BackendError::Invalid(conflict));
+            }
+            if computer.booted.is_none() {
+                return Err(BackendError::NotRunning(name.to_owned()));
+            }
+            if plan
+                .effects
+                .iter()
+                .any(|(_, effect)| *effect != ResizeEffect::Now)
+            {
+                return Err(BackendError::Invalid(NEEDS_RESTART.to_owned()));
+            }
+            let wanted = resize.applied_to(&computer.size());
+            computer.save(&wanted)?;
+            computer.booted = Some(wanted);
+            Ok(())
+        })
+    }
+
+    async fn save_size(&self, name: &str, resize: &Resize) -> Result<(), BackendError> {
+        let held = self.state().held_save.take();
+        if let Some((waiting, release)) = held {
+            waiting.notify_one();
+            release.notified().await;
+        }
+        self.with_computer(name, |computer| {
+            if let Some(conflict) = computer.plan(resize).conflicts.into_iter().next() {
+                return Err(BackendError::Invalid(conflict));
+            }
+            computer.save(&resize.applied_to(&computer.size()))
+        })
     }
 
     async fn move_port(
@@ -321,14 +556,7 @@ impl ComputerBackend for FakeBackend {
     }
 
     async fn info(&self, name: &str) -> Result<ComputerInfo, BackendError> {
-        self.state()
-            .computers
-            .get(name)
-            .map(|computer| ComputerInfo {
-                name: name.to_owned(),
-                state: computer.state,
-            })
-            .ok_or_else(|| BackendError::NotFound(name.to_owned()))
+        self.with_computer(name, |computer| Ok(computer.info(name)))
     }
 
     async fn list(&self) -> Result<Vec<ComputerInfo>, BackendError> {
@@ -336,10 +564,7 @@ impl ComputerBackend for FakeBackend {
             .state()
             .computers
             .iter()
-            .map(|(name, computer)| ComputerInfo {
-                name: name.clone(),
-                state: computer.state,
-            })
+            .map(|(name, computer)| computer.info(name))
             .collect())
     }
 
@@ -381,10 +606,7 @@ impl ComputerBackend for FakeBackend {
 
     async fn start_pty(&self, name: &str, spec: &PtySpec) -> Result<PtyJob, BackendError> {
         let (program, args) = spec.command.program_and_args()?;
-        let command = std::iter::once(program)
-            .chain(args)
-            .map(str::to_owned)
-            .collect();
+        let command = iter::once(program).chain(args).map(str::to_owned).collect();
         let id = {
             let mut state = self.state();
             state.next_job += 1;
@@ -514,18 +736,85 @@ impl ComputerBackend for FakeBackend {
             .ok_or_else(|| BackendError::ImageNotFound(reference.to_owned()))
     }
 
-    async fn load_image(&self, archive: &Path) -> Result<Vec<String>, BackendError> {
-        let reference = archive
-            .file_stem()
-            .map(|stem| stem.to_string_lossy().into_owned())
-            .ok_or_else(|| BackendError::Invalid("the archive has no file name".to_owned()))?;
-        self.add_image(&reference, ImageInfo::default());
-        Ok(vec![reference])
+    async fn load_image(
+        &self,
+        archive: &Path,
+        tags: &[String],
+        report: Report<'_>,
+    ) -> Result<Vec<String>, BackendError> {
+        report(Progress::of(Phase::Reading));
+        let summary =
+            archive::inspect(archive).map_err(|error| BackendError::Invalid(error.to_string()))?;
+        let mut references = Vec::new();
+        for (index, image) in summary.images.iter().enumerate() {
+            let tagged = match index {
+                0 => tags,
+                _ => &[],
+            };
+            let named: Vec<String> = image.references.iter().chain(tagged).cloned().collect();
+            if named.is_empty() {
+                return Err(BackendError::Invalid(UNTAGGED.to_owned()));
+            }
+            let labels: BTreeMap<String, String> = image
+                .title
+                .iter()
+                .map(|title| (TITLE_LABEL.to_owned(), title.clone()))
+                .collect();
+            for reference in &named {
+                self.add_image(
+                    reference,
+                    ImageInfo {
+                        labels: labels.clone(),
+                        ..ImageInfo::default()
+                    },
+                );
+            }
+            references.extend(named);
+        }
+        Ok(references)
     }
 
     async fn logs(&self, name: &str, _max_bytes: usize) -> Result<LogTail, BackendError> {
         self.info(name).await.map(|_| LogTail::default())
     }
+}
+
+/// A download of [`PACED_BYTES`] and an unpack of [`PACED_LAYERS`], a step of `step` each, which
+/// a registry under [`REFUSING_REGISTRY`] refuses after its first step.
+async fn paced_download(
+    step: Duration,
+    image: &str,
+    report: Report<'_>,
+) -> Result<(), BackendError> {
+    let mut meter = Meter::default();
+    for done_steps in 0..=PACED_STEPS {
+        let done = PACED_BYTES * done_steps / PACED_STEPS;
+        let moved = Moved {
+            done,
+            fresh: done,
+            total: Some(PACED_BYTES),
+            ..Moved::of(Phase::Downloading)
+        };
+        report(meter.measure(moved, Instant::now()));
+        sleep(step).await;
+        if image.contains(REFUSING_REGISTRY) {
+            return Err(BackendError::ImageRefused {
+                reference: image.to_owned(),
+                detail: REFUSAL.to_owned(),
+            });
+        }
+    }
+    for done in 0..PACED_LAYERS {
+        report(Progress {
+            layers: Some(Layers {
+                done,
+                count: PACED_LAYERS,
+            }),
+            ..Progress::of(Phase::Unpacking)
+        });
+        sleep(step).await;
+    }
+    Ok(())
 }
 
 struct FakeRun {

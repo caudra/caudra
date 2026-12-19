@@ -46,9 +46,9 @@ use workcell_tool_contract::shell_env::is_shell_startup_variable;
 use self::transfer::{read_approved, write_approved};
 use self::wire::{
     ActReply, AgentCall, AgentReply, AgentRequest, ControlReply, DEFAULT_EXEC_TIMEOUT_SECS,
-    DescribeReply, ExecReply, HoldState, InputReply, MAX_EXEC_TIMEOUT_SECS, MIN_EXEC_TIMEOUT_SECS,
-    MarksReply, ObserveReply, PROTOCOL_VERSION, PointerButton, PreviewReply, ScreenshotReply,
-    WaitForReply,
+    DescribeReply, DesktopReply, ExecReply, HoldState, InputReply, MAX_EXEC_TIMEOUT_SECS,
+    MIN_EXEC_TIMEOUT_SECS, MarksReply, ObserveReply, PROTOCOL_VERSION, PointerButton, PreviewReply,
+    ScreenshotReply, WaitForReply,
 };
 use super::typst::{canonical, filesystem_intent};
 use crate::code::app_tabs::{self, Opening};
@@ -123,8 +123,8 @@ const WITHDRAW_RETRIES: u32 = 5;
 #[cfg(unix)]
 const SHARED_SCREENSHOTS_DIR: &str = "the screenshot directory belongs to another user or others may enter it, so Caudra writes no screenshot there";
 const READ_CLIPBOARD: &str = "read the clipboard";
-const TAKE_SCREENSHOT: &str = "take a screenshot";
-const OBSERVE_DESKTOP: &str = "observe the desktop";
+const TAKE_SCREENSHOT: &str = "take a screenshot and read every window's title";
+const OBSERVE_DESKTOP: &str = "observe the desktop and read every window's title";
 const ACT_ACTION: &str = "act";
 const OBSERVATION_FIELD: &str = "observation";
 const WINDOW_FIELD: &str = "window";
@@ -133,6 +133,9 @@ const ELEMENTS_FIELD: &str = "elements";
 const TRUNCATED_FIELD: &str = "truncated";
 const SCREENSHOT_ONLY_FIELD: &str = "screenshot_only";
 const UNTRUSTED_FIELD: &str = "untrusted";
+const DESKTOP_FIELD: &str = "desktop";
+const WINDOWS_ERROR_FIELD: &str = "windows_error";
+const WINDOWS_UNAVAILABLE_FIELD: &str = "windows_unavailable";
 const MARKS_FIELD: &str = "marks";
 const MARKS_ERROR_FIELD: &str = "marks_error";
 const RESULT_FIELD: &str = "result";
@@ -1770,28 +1773,64 @@ async fn screenshot(
 ) -> Result<Value, String> {
     let fresh = fresh_screenshot(&request);
     let reply = read_reply(ask(ctx, request, aim).await?)?;
-    delivered(ctx, reply, fresh, aim).await
+    let (shot, windows) = delivered(ctx, reply, fresh, aim).await?;
+    let Value::Object(mut answer) = shot else {
+        return Err(UNREADABLE_ANSWER.to_owned());
+    };
+    windows.add_to(&mut answer);
+    Ok(Value::Object(answer))
+}
+
+/// The windows a screenshot was answered with, which an answer shows at its top level.
+struct Windows {
+    desktop: Option<DesktopReply>,
+    error: Option<String>,
+}
+
+impl Windows {
+    /// Adds the windows to `answer`, marked as text from the computer beside any note it has.
+    fn add_to(self, answer: &mut Map<String, Value>) {
+        if let Some(desktop) = self.desktop {
+            answer.insert(DESKTOP_FIELD.to_owned(), json!(desktop));
+            answer.insert(UNTRUSTED_FIELD.to_owned(), true.into());
+            let note = match answer.get(NOTE_FIELD).and_then(Value::as_str) {
+                Some(note) if note.contains(UNTRUSTED_NOTE) => note.to_owned(),
+                Some(note) => format!("{note} {UNTRUSTED_NOTE}"),
+                None => UNTRUSTED_NOTE.to_owned(),
+            };
+            answer.insert(NOTE_FIELD.to_owned(), note.into());
+        }
+        if let Some(error) = self.error {
+            answer.insert(WINDOWS_ERROR_FIELD.to_owned(), error.into());
+        }
+    }
 }
 
 /// Saves screenshot `reply` as [`saved_screenshot`] does, or takes `fresh` when the earlier
-/// screenshot its note names has no file here, as when saving it failed.
+/// screenshot its note names has no file here, as when saving it failed. The windows are the
+/// ones `reply` was answered with either way.
 async fn delivered(
     ctx: &ToolContext,
-    reply: ScreenshotReply,
+    mut reply: ScreenshotReply,
     fresh: AgentRequest,
     aim: &Aim<'_>,
-) -> Result<Value, String> {
+) -> Result<(Value, Windows), String> {
+    let windows = Windows {
+        desktop: reply.desktop.take(),
+        error: reply.windows_error.take(),
+    };
     if let Some(answer) = smol::unblock(move || saved_screenshot(reply)).await? {
-        return Ok(answer);
+        return Ok((answer, windows));
     }
     let reply = read_reply(ask(ctx, fresh, aim).await?)?;
-    smol::unblock(move || saved_screenshot(reply))
+    let answer = smol::unblock(move || saved_screenshot(reply))
         .await?
-        .ok_or_else(|| UNREADABLE_ANSWER.to_owned())
+        .ok_or_else(|| UNREADABLE_ANSWER.to_owned())?;
+    Ok((answer, windows))
 }
 
 /// A screenshot of the desktop `request` acts on that is a PNG even when the screen looks as it
-/// did in the session's newest screenshot.
+/// did in the session's newest screenshot, asked again for a look whose windows were read.
 fn fresh_screenshot(request: &AgentRequest) -> AgentRequest {
     let max_dimension = match request {
         AgentRequest::Screenshot { max_dimension, .. } => *max_dimension,
@@ -1801,6 +1840,7 @@ fn fresh_screenshot(request: &AgentRequest) -> AgentRequest {
         name: request.computer().unwrap_or_default().to_owned(),
         max_dimension,
         fresh: true,
+        reask: true,
     }
 }
 
@@ -1818,6 +1858,8 @@ fn saved_screenshot(reply: ScreenshotReply) -> Result<Option<Value>, String> {
         width,
         height,
         screenshot_id,
+        desktop: _,
+        windows_error: _,
     } = reply;
     if !is_screenshot_id(&screenshot_id) {
         return Err(UNREADABLE_ANSWER.to_owned());
@@ -1935,10 +1977,15 @@ async fn input_answer(
         (None, None) => None,
     };
     match shot {
-        Some(Ok(shot)) => answer.insert(SCREENSHOT_FIELD.to_owned(), shot),
-        Some(Err(error)) => answer.insert(SCREENSHOT_ERROR_FIELD.to_owned(), error.into()),
-        None => None,
-    };
+        Some(Ok((shot, windows))) => {
+            answer.insert(SCREENSHOT_FIELD.to_owned(), shot);
+            windows.add_to(answer);
+        }
+        Some(Err(error)) => {
+            answer.insert(SCREENSHOT_ERROR_FIELD.to_owned(), error.into());
+        }
+        None => {}
+    }
 }
 
 /// Observes a computer's active window: its elements, marked as text from the computer, and
@@ -1958,6 +2005,7 @@ async fn observe(ctx: &ToolContext, request: AgentRequest, aim: &Aim<'_>) -> Res
         marks,
         marks_error,
         run: _,
+        windows_unavailable,
     } = read_reply(ask(ctx, request, aim).await?)?;
     if !is_observation_id(&observation) {
         return Err(UNREADABLE_ANSWER.to_owned());
@@ -1982,8 +2030,12 @@ async fn observe(ctx: &ToolContext, request: AgentRequest, aim: &Aim<'_>) -> Res
     };
     answer.insert(NOTE_FIELD.to_owned(), note.into());
     answer.insert(UNTRUSTED_FIELD.to_owned(), true.into());
-    let shot = delivered(ctx, screenshot, fresh, aim).await?;
+    let (shot, windows) = delivered(ctx, screenshot, fresh, aim).await?;
     answer.insert(SCREENSHOT_FIELD.to_owned(), shot);
+    windows.add_to(&mut answer);
+    if windows_unavailable {
+        answer.insert(WINDOWS_UNAVAILABLE_FIELD.to_owned(), true.into());
+    }
     let marked = match (marks, marks_error) {
         (Some(marks), _) => Some(smol::unblock(move || saved_marks(&observation, &marks)).await),
         (None, Some(error)) => Some(Err(error)),
@@ -2674,9 +2726,9 @@ mod tests {
     use super::testing::installed;
     use super::transfer::{MOVED, NOT_A_FILE, TOO_LARGE};
     use super::wire::{
-        ActReply, ActResult, AgentReply, AgentRequest, ControlReply, ElementReply, ExecReply,
-        FoundReply, InputReply, MAX_FILE_BYTES, MarksReply, ObserveReply, PreviewReply,
-        ScreenshotReply, WaitForReply,
+        ActReply, ActResult, AgentReply, AgentRequest, ChangeReply, ControlReply, DesktopReply,
+        ElementReply, ExecReply, FoundReply, InputReply, MAX_FILE_BYTES, MarksReply, ObserveReply,
+        PreviewReply, ScreenshotReply, TrackedReply, WaitForReply, WindowReply,
     };
     use super::{
         ANOTHER_SESSIONS, ComputerTool, DOWNLOAD_ACTION, EXEC_ACTION, GUEST_WORKDIR,
@@ -2804,6 +2856,10 @@ mod tests {
     const SAVE_LABEL: &str = "Save";
     const WAIT_GESTURE: &str = "wait_for push button Save";
     const WINDOW_TITLE: &str = "notes.txt - Mousepad";
+    const OTHER_WINDOW_TITLE: &str = "todo.txt - Mousepad";
+    const WINDOW_ID: &str = "w1";
+    const OPENED_CHANGE: &str = "opened";
+    const WINDOWS_FAILED: &str = "the windows were not listed in time";
     const WINDOW_APP: &str = "mousepad";
     const BUTTON_CENTER: [u32; 2] = [640, 400];
     const STALE_REASON: &str = "the element moved since the observation";
@@ -4669,6 +4725,8 @@ mod tests {
             width: SHOT_WIDTH,
             height: SHOT_HEIGHT,
             screenshot_id: screenshot_id.to_owned(),
+            desktop: None,
+            windows_error: None,
         }
     }
 
@@ -5166,13 +5224,116 @@ mod tests {
                     name: BOX.to_owned(),
                     max_dimension: None,
                     fresh: false,
+                    reask: false,
                 },
                 AgentRequest::Screenshot {
                     name: BOX.to_owned(),
                     max_dimension: None,
                     fresh: true,
+                    reask: true,
                 },
             ]
+        );
+    }
+
+    fn desktop(title: &str) -> DesktopReply {
+        DesktopReply {
+            tracked: Some(TrackedReply {
+                since: None,
+                changes: vec![ChangeReply {
+                    change: OPENED_CHANGE.to_owned(),
+                    window: Some(WINDOW_ID.to_owned()),
+                    title: Some(title.to_owned()),
+                    ..ChangeReply::default()
+                }],
+                changes_truncated: false,
+            }),
+            windows: vec![WindowReply {
+                id: WINDOW_ID.to_owned(),
+                title: Some(title.to_owned()),
+                active: true,
+                ..WindowReply::default()
+            }],
+            ..DesktopReply::default()
+        }
+    }
+
+    #[test]
+    fn a_screenshot_shows_its_windows_beside_its_note_as_text_from_the_computer() {
+        let (shown, shot) = (fresh_shot(), fresh_shot());
+        screenshot_taken(&shown).unwrap();
+        let reply = ScreenshotReply {
+            unchanged_since: Some(shown),
+            desktop: Some(desktop(WINDOW_TITLE)),
+            ..shot_reply(None, &shot)
+        };
+
+        let answer = answered(screenshot_of(), json!(reply)).unwrap();
+
+        assert_eq!(answer["desktop"], json!(desktop(WINDOW_TITLE)));
+        assert_eq!(answer["desktop"]["since"], Value::Null);
+        assert_eq!(answer["untrusted"], true);
+        assert_eq!(
+            answer["note"],
+            json!(format!("{UNCHANGED_NOTE} {UNTRUSTED_NOTE}"))
+        );
+    }
+
+    #[test]
+    fn a_screenshot_taken_again_shows_the_windows_of_the_first_answer() {
+        let (shown, shot, fresh) = (fresh_shot(), fresh_shot(), fresh_shot());
+        let unchanged = ScreenshotReply {
+            unchanged_since: Some(shown),
+            desktop: Some(desktop(WINDOW_TITLE)),
+            ..shot_reply(None, &shot)
+        };
+        let again = ScreenshotReply {
+            desktop: Some(desktop(OTHER_WINDOW_TITLE)),
+            ..shot_reply(Some(PNG_BYTES), &fresh)
+        };
+        let replies = vec![
+            AgentReply::Ok(json!(unchanged)),
+            AgentReply::Ok(json!(again)),
+        ];
+
+        let (answer, _) = answered_by(screenshot_of(), replies);
+
+        assert_eq!(answer.unwrap()["desktop"], json!(desktop(WINDOW_TITLE)));
+    }
+
+    #[test]
+    fn windows_that_could_not_be_read_leave_the_screenshot_answered() {
+        let reply = ScreenshotReply {
+            windows_error: Some(WINDOWS_FAILED.to_owned()),
+            ..shot_reply(Some(PNG_BYTES), &fresh_shot())
+        };
+
+        let answer = answered(screenshot_of(), json!(reply)).unwrap();
+
+        assert_eq!(answer["windows_error"], WINDOWS_FAILED);
+        assert!(answer.get("desktop").is_none() && answer.get("untrusted").is_none());
+        assert!(answer["path"].is_string());
+    }
+
+    #[test]
+    fn an_inputs_screenshot_shows_its_windows_at_the_top_beside_the_inputs_note() {
+        let shot = ScreenshotReply {
+            desktop: Some(desktop(WINDOW_TITLE)),
+            ..shot_reply(Some(PNG_BYTES), &fresh_shot())
+        };
+        let reply = InputReply {
+            screenshot: Some(shot),
+            ..caret_sized()
+        };
+
+        let answer = answered(click_with_screenshot(), json!(reply)).unwrap();
+
+        assert_eq!(answer["desktop"], json!(desktop(WINDOW_TITLE)));
+        assert!(answer["screenshot"].get("desktop").is_none());
+        assert_eq!(answer["untrusted"], true);
+        assert_eq!(
+            answer["note"],
+            json!(format!("{CARET_NOTE} {UNTRUSTED_NOTE}"))
         );
     }
 
@@ -5526,6 +5687,7 @@ mod tests {
             marks,
             marks_error: None,
             run: None,
+            windows_unavailable: false,
         }
     }
 

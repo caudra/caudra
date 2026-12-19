@@ -194,7 +194,7 @@ fn render_prune(bar: &mut Option<ProgressBar>, event: PruneEvent) {
     }
 }
 
-fn style(template: &str) -> ProgressStyle {
+pub(crate) fn style(template: &str) -> ProgressStyle {
     ProgressStyle::with_template(template)
         .expect("static template")
         .progress_chars(BAR_CHARS)

@@ -474,6 +474,7 @@ microsandbox-runtime = { version = "=0.8.5", default-features = false, features 
 microsandbox-filesystem = { version = "=0.8.5", default-features = false, features = ["embed-binaries"] }
 microsandbox-image = "=0.8.5"
 microsandbox-utils = "=0.8.5"
+oci-client = "0.18"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

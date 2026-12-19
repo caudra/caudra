@@ -22,7 +22,3 @@ test.each<[string, string, ClientMessage]>([
 ])("a hand-back carries %s", (_name, note, message) => {
   expect(handBack(note)).toEqual(message)
 })
-
-test("the banner over a held desktop says the agent waits for the desktop", () => {
-  expect(holdText(HELD, "desktop")).toBe(`You're driving. ${TITLE} is waiting for this desktop.`)
-})

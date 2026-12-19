@@ -53,6 +53,14 @@ Xvnc :1 -geometry 1280x800 -depth 24 -AlwaysShared -rfbport 5901 -localhost no \
   -nolisten tcp -s 0 -dpms 9>&- &
 for _ in {1..100}; do xset q >/dev/null 2>&1 && break; sleep .03; done
 exec 9>&-
+# A token of this X server's life, which caudra-a11y reports, so Caudra tells a restarted desktop
+# from the one it last read.
+python3 -I -c '
+import secrets
+from Xlib import display
+d = display.Display()
+d.screen().root.change_property(d.intern_atom("_CAUDRA_X_SESSION"), d.intern_atom("UTF8_STRING"), 8, secrets.token_hex(16).encode())
+d.sync()' || echo "start-desktop: could not mark the X session" >&2
 xset s off
 dbus-update-activation-environment DISPLAY XDG_RUNTIME_DIR GTK_MODULES NO_AT_BRIDGE QT_ACCESSIBILITY ACCESSIBILITY_ENABLED
 gsettings set org.gnome.desktop.interface toolkit-accessibility true

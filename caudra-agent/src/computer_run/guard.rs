@@ -171,11 +171,12 @@ mod tests {
 
     use super::{COLUMNS, Guards, Look, ROWS, STANDARD, Uncertain, cells};
     use crate::computer_run::tests::{element, observation};
-    use crate::tools::native::computer::wire::ElementReply;
+    use crate::tools::native::computer::wire::{DesktopReply, ElementReply, WindowReply};
     use base64::Engine;
     use image::ImageFormat;
 
     const PANEL_ID: &str = "e1";
+    const WINDOW_ID: &str = "w1";
     const PANEL_ROLE: &str = "toggle button";
     const PANEL_LABEL: &str = "Applications";
     const WIDTH: u32 = 1280;
@@ -266,6 +267,22 @@ mod tests {
         assert_eq!(guards.unchanged, 1);
         assert!(!guards.notice(look(&[MENU])));
         assert!(guards.sent.is_empty() && guards.unchanged == 0);
+    }
+
+    #[test]
+    fn the_windows_beside_the_screenshot_change_no_look() {
+        let listed = observation(vec![element("e1", "menu", PANEL_LABEL, &[])]);
+        let mut churned = listed.clone();
+        churned.screenshot.desktop = Some(DesktopReply {
+            windows: vec![WindowReply {
+                id: WINDOW_ID.to_owned(),
+                title: Some(PANEL_LABEL.to_owned()),
+                ..WindowReply::default()
+            }],
+            ..DesktopReply::default()
+        });
+
+        assert_eq!(Look::of(&churned, None), Look::of(&listed, None));
     }
 
     #[test]

@@ -1,19 +1,26 @@
 import { useState, type ComponentProps, type ReactNode } from "react"
 import { cn } from "cn"
-import { DownloadIcon, LoaderCircleIcon, MonitorIcon, PlayIcon, SquareIcon, SquareTerminalIcon, Trash2Icon, type LucideIcon } from "lucide-react"
+import { DownloadIcon, LoaderCircleIcon, MonitorIcon, PlayIcon, RotateCcwIcon, ScalingIcon, SquareIcon, SquareTerminalIcon, Trash2Icon, XIcon, type LucideIcon } from "lucide-react"
 import { toast } from "sonner"
 
-import type { Computer, ComputerRefusal, RuntimeStatus } from "@/computers/api"
-import { canStart, COMPUTER_STATE, isRunning, isUp } from "@/computers/text"
+import type { Computer, ComputerImage, ComputerRefusal, FailedCreate, RuntimeStatus } from "@/computers/api"
+import { CHANGE_SIZE, nextStartText } from "@/computers/size"
+import { canStart, COMPUTER_STATE, imageText, isRunning, isUp } from "@/computers/text"
+import { useComputerLogs } from "@/headless/use-computers"
 import type { NodeId } from "@/lib/node"
 import { useApp } from "@/store"
+import { ServerText } from "#web/components/server-text"
 import { ConfirmAction } from "#web/components/surfaces/confirm-action"
-import { RowMenu } from "#web/components/surfaces/list-card"
+import { EmptyState } from "#web/components/surfaces/empty-state"
+import { ListCard, RowMenu } from "#web/components/surfaces/list-card"
 import { ExternalLink, Notice } from "#web/components/surfaces/notice"
+import { RefreshButton } from "#web/components/surfaces/panel-header"
 import { StatusPill } from "#web/components/surfaces/status-pill"
+import { TransferProgress } from "#web/components/surfaces/transfer-progress"
 import { Button } from "#web/components/ui/button"
 import { ResourceActions } from "#web/hub-provider-accounts/providers-page"
 import { useOpenComputerDesktop, useOpenComputerTerminal } from "./address"
+import { creationSteps, creationTitle, creationTransfer, STARTING_DESKTOP, transferOf } from "./creation"
 
 export const START = "Start"
 export const STOP = "Stop"
@@ -24,10 +31,21 @@ export const OPEN_DESKTOP = "Open desktop"
 export const RUNTIME_TITLE = "Computers need a Linux kernel"
 export const RUNTIME_DETAIL = "Caudra downloads the Linux kernel once and checks it against its published digest."
 export const DOWNLOAD_KERNEL = "Download kernel"
-export const DOWNLOADING_KERNEL = "Downloading the kernel…"
 export const KERNEL_FAILED = "The kernel did not download"
 export const TRY_AGAIN = "Try again"
 export const DOWNLOAD_FROM = "Download from"
+export const CANCEL_CREATE = "Cancel"
+export const CREATE_FAILED = "Failed"
+export const RETRY_RESUMES = "Try again keeps what was already downloaded."
+export const DOWNLOADING_KERNEL_TITLE = "Downloading the Linux kernel"
+export const NO_OUTPUT = "No output yet."
+export const LOADING_LOGS = "Loading logs…"
+export const LOGS_TRUNCATED = "Only the end of the output is shown."
+
+/** A server's message, which starts lowercase, as a sentence. */
+export function sentence(text: string): string {
+  return text.charAt(0).toUpperCase() + text.slice(1)
+}
 
 export function removeTitle(name: string): string {
   return `Remove ${name}?`
@@ -46,6 +64,12 @@ export function ComputerStatePill({ computer, className }: { computer: Pick<Comp
   return <StatusPill size="sm" tone={tone} label={label} live={isRunning(computer)} className={className} data-testid="computer-state" data-state={computer.state} />
 }
 
+/** The size its next start takes, while it runs with another. */
+export function NextStartPill({ computer }: { computer: Pick<Computer, "cpus" | "memory_mib" | "disk_gib" | "next_start"> }) {
+  const label = nextStartText(computer)
+  return label && <StatusPill size="sm" tone="warn" label={label} data-testid="computer-next-start" />
+}
+
 /** Why a read failed, with a button that reads again. */
 export function FailedRead({ refusal, retry, ...props }: { refusal: ComputerRefusal; retry: () => void } & ComponentProps<"div">) {
   return (
@@ -60,7 +84,7 @@ function said(refusal: { error: string } | string | null) {
   if (refusal !== null) toast.error(typeof refusal === "string" ? refusal : refusal.error)
 }
 
-type Action = "desktop" | "terminal" | "start" | "stop" | "remove"
+type Action = "desktop" | "terminal" | "start" | "stop" | "remove" | "cancel" | "retry"
 
 /** An action's button, which spins while its action runs and is disabled while any does. */
 function ActionButton({ action, busy, icon: Icon, label, className, ...props }: { action: Action; busy: Action | null; icon: LucideIcon; label: string } & ComponentProps<typeof Button>) {
@@ -79,6 +103,22 @@ const ACTION_TEST_IDS: Record<Action, string> = {
   start: "computer-start",
   stop: "computer-stop",
   remove: "computer-remove",
+  cancel: "computer-cancel",
+  retry: "computer-retry",
+}
+
+/** Runs one action at a time, toasting what refused it, and tells which runs. */
+function useActions() {
+  const [busy, setBusy] = useState<Action | null>(null)
+  const run = async (action: Action, call: () => Promise<{ error: string } | string | null>) => {
+    setBusy(action)
+    try {
+      said(await call())
+    } finally {
+      setBusy(null)
+    }
+  }
+  return { busy, run }
 }
 
 /** Whether its desktop shows: it has one, runs, and the desktop neither starts nor failed. */
@@ -87,24 +127,24 @@ function desktopOpens(computer: Pick<Computer, "state" | "capabilities" | "deskt
 }
 
 /** Start or stop, a terminal while it runs, and remove after asking, which stops one that is up first. A row shows its
- * desktop too and keeps remove in its menu, and a page header puts remove first and the terminal last. Answers once the
- * computer is gone through `removed`. */
-export function ComputerActions({ node, computer, layout, removed }: { node: NodeId; computer: Computer; layout: "row" | "header"; removed?: () => void }) {
+ * desktop too and keeps changing its size and remove in its menu, and a page header puts remove first and the terminal
+ * last. Answers once the computer is gone through `removed`. */
+export function ComputerActions({ node, computer, layout, removed, changeSize }: { node: NodeId; computer: Computer; layout: "row" | "header"; removed?: () => void; changeSize?: () => void }) {
   const start = useApp((state) => state.startComputer)
   const stop = useApp((state) => state.stopComputer)
   const remove = useApp((state) => state.removeComputer)
   const openTerminal = useOpenComputerTerminal()
   const openDesktop = useOpenComputerDesktop()
-  const [busy, setBusy] = useState<Action | null>(null)
+  const cancel = useApp((state) => state.cancelComputerCreate)
+  const { busy, run } = useActions()
   const [asking, setAsking] = useState(false)
   const up = isUp(computer)
-  const run = async (action: Action, call: () => Promise<{ error: string } | string | null>) => {
-    setBusy(action)
-    try {
-      said(await call())
-    } finally {
-      setBusy(null)
-    }
+  if (computer.state === "creating") {
+    return (
+      <ResourceActions>
+        <ActionButton action="cancel" busy={busy} icon={XIcon} label={CANCEL_CREATE} variant="outline" onClick={() => void run("cancel", () => cancel(node, computer.name))} />
+      </ResourceActions>
+    )
   }
   const removing = async () => {
     const refusal = await remove(node, computer.name, up)
@@ -147,10 +187,35 @@ export function ComputerActions({ node, computer, layout, removed }: { node: Nod
       {terminal("outline")}
       {power}
       <RowMenu label={actionsFor(computer.name)} testId="computer-menu" actions={[
+        ...(changeSize ? [{ label: CHANGE_SIZE, icon: ScalingIcon, movesFocus: true, onSelect: changeSize, testId: "computer-change-size" }] : []),
         { label: REMOVE, icon: Trash2Icon, destructive: true, movesFocus: true, disabled: busy !== null, onSelect: () => setAsking(true), testId: "computer-remove" },
       ]} />
       {confirm()}
     </ResourceActions>
+  )
+}
+
+/** The end of the output the computer's commands wrote, read again on request. */
+export function ComputerLogs({ node, name }: { node: NodeId; name: string }) {
+  const { view, reload } = useComputerLogs(node, name)
+  return (
+    <div className="flex flex-col gap-2">
+      <div className="flex items-center gap-2">
+        {view.state === "ready" && view.logs.truncated && <span className="text-xs text-muted-foreground">{LOGS_TRUNCATED}</span>}
+        <span className="ml-auto">
+          <RefreshButton refresh={reload} busy={view.state === "loading"} testId="computer-logs-refresh" />
+        </span>
+      </div>
+      {view.state === "loading" && <p role="status" className="text-sm text-muted-foreground">{LOADING_LOGS}</p>}
+      {view.state === "failed" && <Notice tone="danger" role="alert">{view.message}</Notice>}
+      {view.state === "ready" && (
+        view.logs.output === "" ? (
+          <EmptyState compact>{NO_OUTPUT}</EmptyState>
+        ) : (
+          <pre className="max-h-[60vh] overflow-auto rounded-lg border bg-muted/40 p-3 font-mono text-xs whitespace-pre-wrap break-all" data-testid="computer-logs">{view.logs.output}</pre>
+        )
+      )}
+    </div>
   )
 }
 
@@ -160,7 +225,6 @@ export function RuntimeCard({ node, runtime }: { node: NodeId; runtime: RuntimeS
   const [failure, setFailure] = useState<string | null>(null)
   if (runtime.installed) return null
   const { install: progress } = runtime
-  const downloading = progress.state === "downloading"
   const download = async () => {
     setFailure(null)
     setFailure((await install(node))?.error ?? null)
@@ -176,10 +240,59 @@ export function RuntimeCard({ node, runtime }: { node: NodeId; runtime: RuntimeS
       )}
       {progress.state === "failed" && <Notice tone="danger" role="alert">{`${KERNEL_FAILED}: ${progress.error}`}</Notice>}
       {failure && <Notice tone="danger" role="alert">{failure}</Notice>}
-      <Button className="self-start pointer-coarse:min-h-11" disabled={downloading} onClick={() => void download()} data-testid="computers-download-kernel">
-        <DownloadIcon aria-hidden className={downloading ? "animate-pulse motion-reduce:animate-none" : undefined} />
-        {downloading ? DOWNLOADING_KERNEL : progress.state === "failed" ? TRY_AGAIN : DOWNLOAD_KERNEL}
-      </Button>
+      {progress.state === "downloading" ? (
+        <TransferProgress title={DOWNLOADING_KERNEL_TITLE} transfer={transferOf(progress.progress)} className="mt-1" data-testid="computers-kernel-progress" />
+      ) : (
+        <Button className="self-start pointer-coarse:min-h-11" onClick={() => void download()} data-testid="computers-download-kernel">
+          <DownloadIcon aria-hidden />
+          {progress.state === "failed" ? TRY_AGAIN : DOWNLOAD_KERNEL}
+        </Button>
+      )}
     </section>
+  )
+}
+
+/** How the create of `computer` goes, or how its desktop starts once it runs, and nothing otherwise. */
+export function CreationProgress({ computer, image, className }: { computer: Computer; image: string; className?: string }) {
+  if (computer.progress) {
+    const { progress } = computer
+    return <TransferProgress title={creationTitle(progress, image)} transfer={creationTransfer(progress)} steps={creationSteps(progress)} className={className} data-testid="computer-progress" />
+  }
+  if (isRunning(computer) && computer.desktop?.state === "starting") {
+    return <TransferProgress title={STARTING_DESKTOP} transfer={null} className={className} data-testid="computer-progress" />
+  }
+  return null
+}
+
+/** A create that failed once its computer was listed: why, and Try again with the same settings or Remove, which
+ * dismisses only this failure. A node too old to name its failures offers no Remove. */
+export function FailedCreateCard({ node, failed, images }: { node: NodeId; failed: FailedCreate; images: ComputerImage[] | null }) {
+  const retry = useApp((state) => state.retryComputer)
+  const dismiss = useApp((state) => state.dismissFailedCreate)
+  const { busy, run } = useActions()
+  const { id } = failed
+  return (
+    <ListCard
+      icon={MonitorIcon}
+      title={failed.name}
+      pills={
+        <>
+          <StatusPill size="sm" tone="error" label={CREATE_FAILED} data-testid="computer-state" data-state="failed" />
+          <ResourceActions>
+            {id !== undefined && <ActionButton action="remove" busy={busy} icon={Trash2Icon} label={REMOVE} variant="ghost" onClick={() => void run("remove", () => dismiss(node, id))} />}
+            <ActionButton action="retry" busy={busy} icon={RotateCcwIcon} label={TRY_AGAIN} variant="outline" onClick={() => void run("retry", () => retry(node, failed.name))} />
+          </ResourceActions>
+        </>
+      }
+      meta={<span className="break-all">{failed.archive ?? imageText({ image: failed.image, image_id: null }, images)}</span>}
+      data-testid="computer-row"
+      data-computer={failed.name}
+      data-failed
+    >
+      <Notice tone="danger" role="alert" className="mt-2 break-words" data-testid="computer-create-failed">
+        <ServerText message={sentence(failed.error)} />
+      </Notice>
+      {failed.downloaded && <p className="mt-1.5 text-xs text-muted-foreground" data-testid="computer-create-resumes">{RETRY_RESUMES}</p>}
+    </ListCard>
   )
 }

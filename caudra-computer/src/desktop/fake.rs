@@ -38,6 +38,8 @@ pub struct FakeDesktop {
     unsettle: AtomicBool,
     unsettled: AtomicBool,
     cursor: Mutex<Option<Arc<Cursor>>>,
+    /// Whether it was given a size to keep, which it then keeps as the screen changes.
+    kept: AtomicBool,
 }
 
 /// Where a fake stops mid-batch until the test lets it go on.
@@ -77,6 +79,7 @@ impl Default for FakeDesktop {
             unsettle: AtomicBool::default(),
             unsettled: AtomicBool::default(),
             cursor: Mutex::default(),
+            kept: AtomicBool::default(),
         }
     }
 }
@@ -247,6 +250,37 @@ impl Desktop for FakeDesktop {
             self.looks.store(0, Ordering::Relaxed);
         }
         Ok(())
+    }
+
+    async fn resize(
+        &self,
+        width: u16,
+        height: u16,
+        fence: Option<Fence>,
+    ) -> Result<(), DesktopError> {
+        if fence.as_ref().is_some_and(Fence::lost) {
+            return Err(DesktopError::TookControl);
+        }
+        self.keep_size(width, height);
+        Ok(())
+    }
+
+    fn keep_size(&self, width: u16, height: u16) {
+        self.kept.store(true, Ordering::Relaxed);
+        let unchanged = {
+            let geometry = lock(&self.geometry);
+            (geometry.width, geometry.height) == (width, height)
+        };
+        if !unchanged {
+            FakeDesktop::resize(self, width, height);
+        }
+    }
+
+    fn kept_size(&self) -> Option<(u16, u16)> {
+        let geometry = lock(&self.geometry);
+        self.kept
+            .load(Ordering::Relaxed)
+            .then_some((geometry.width, geometry.height))
     }
 
     fn close(&self) {

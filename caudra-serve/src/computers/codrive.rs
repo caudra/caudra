@@ -290,6 +290,16 @@ impl CoDrives {
             .is_some_and(|desk| desk.holder.is_some())
     }
 
+    /// The agent session whose run drives `computer`'s desktop, when a session's run does.
+    pub(super) fn driver(&self, computer: ComputerId) -> Option<String> {
+        self.desks()
+            .get(&computer)?
+            .holder
+            .as_ref()?
+            .session
+            .clone()
+    }
+
     /// What `computer`'s viewers show of its run, as it changes.
     pub(super) fn watch(&self, computer: ComputerId) -> watch::Receiver<RunView> {
         self.desks().entry(computer).or_default().view.subscribe()

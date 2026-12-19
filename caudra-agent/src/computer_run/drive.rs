@@ -487,7 +487,11 @@ impl<'a> Drive<'a> {
             marks,
             run: Some(self.id.to_string()),
         };
-        let observed = self.driver.ask(request).await.map_err(Ending::blocked)?;
+        let observed = self
+            .driver
+            .ask_in(request, self.run.apps.as_deref())
+            .await
+            .map_err(Ending::blocked)?;
         let mut observation: ObserveReply =
             serde_json::from_value(observed).map_err(|error| Ending::blocked(error.to_string()))?;
         self.run.keep_shot(&mut observation.screenshot);

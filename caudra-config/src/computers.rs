@@ -2,6 +2,8 @@
 //! computer gets when its request names nothing else, how many may run at once, and the images the
 //! catalog offers beside Caudra's own.
 
+use std::collections::BTreeSet;
+
 use caudra_config_macro::ConfigSection;
 use serde::{Deserialize, Serialize};
 
@@ -14,7 +16,11 @@ const DEFAULT_MEMORY_MIB: u32 = 4096;
 const DEFAULT_DISK_GIB: u32 = 16;
 const DEFAULT_MAX_RUNNING: u32 = 4;
 const DEFAULT_IDLE_STOP_MINUTES: u32 = 60;
-const MAX_CPUS: u32 = 64;
+const DEFAULT_MAX_CPUS: u32 = 64;
+const DEFAULT_MAX_MEMORY_MIB: u32 = 256 * 1024;
+const DEFAULT_MAX_DISK_GIB: u32 = 4096;
+/// The most CPUs the VM runtime gives a guest.
+const GUEST_MAX_CPUS: u32 = u8::MAX as u32;
 const MIN_MEMORY_MIB: u32 = 256;
 const MIN_DISK_GIB: u32 = 1;
 /// How `caudra serve` names a screenshot: this prefix, then 128 random bits in 32 lowercase hex
@@ -79,6 +85,24 @@ pub struct ComputersConfig {
     )]
     pub max_running: u32,
     #[config(
+        default = DEFAULT_MAX_CPUS,
+        min = 1,
+        desc = "The most virtual CPUs a computer may have, at most 255"
+    )]
+    pub max_cpus: u32,
+    #[config(
+        default = DEFAULT_MAX_MEMORY_MIB,
+        min = MIN_MEMORY_MIB,
+        desc = "The most memory in MiB a computer may have"
+    )]
+    pub max_memory_mib: u32,
+    #[config(
+        default = DEFAULT_MAX_DISK_GIB,
+        min = MIN_DISK_GIB,
+        desc = "The most disk in GiB a computer may have"
+    )]
+    pub max_disk_gib: u32,
+    #[config(
         default = DEFAULT_IDLE_STOP_MINUTES,
         desc = "Minutes a running computer may sit idle before `caudra serve` or `caudra node` stops it: no terminal open in it, no desktop viewer, and no command, run or agent call. `0` never stops one"
     )]
@@ -114,10 +138,19 @@ impl ComputersConfig {
         let invalid = |field: &'static str, message: &'static str| {
             Err(ConfigError::Computers { field, message })
         };
-        if self.cpus > MAX_CPUS {
-            return invalid("cpus", "must be at most 64");
+        if self.max_cpus > GUEST_MAX_CPUS {
+            return invalid("max_cpus", "must be at most 255");
         }
-        let mut ids = std::collections::BTreeSet::new();
+        if self.cpus > self.max_cpus {
+            return invalid("cpus", "must be at most `max_cpus`");
+        }
+        if self.memory_mib > self.max_memory_mib {
+            return invalid("memory_mib", "must be at most `max_memory_mib`");
+        }
+        if self.disk_gib > self.max_disk_gib {
+            return invalid("disk_gib", "must be at most `max_disk_gib`");
+        }
+        let mut ids = BTreeSet::new();
         for image in &self.images {
             if image.id.is_empty() || image.reference.is_empty() {
                 return invalid("images", "each entry needs an `id` and a `ref`");
@@ -201,6 +234,10 @@ mod tests {
     }
 
     #[test_case("cpus = 65", "cpus"; "too_many_cpus")]
+    #[test_case("max_cpus = 8\ncpus = 9", "cpus"; "more_cpus_than_max_cpus")]
+    #[test_case("max_cpus = 256", "max_cpus"; "more_cpus_than_a_guest_takes")]
+    #[test_case("max_memory_mib = 1024\nmemory_mib = 2048", "memory_mib"; "more_memory_than_max_memory_mib")]
+    #[test_case("max_disk_gib = 8\ndisk_gib = 16", "disk_gib"; "more_disk_than_max_disk_gib")]
     #[test_case("[[images]]\nid = \"a\"\nref = \"x\"\n[[images]]\nid = \"a\"\nref = \"y\"\n", "images"; "duplicate_image")]
     fn invalid_values_are_refused(text: &str, expected: &str) {
         match parse(text) {

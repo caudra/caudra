@@ -2,6 +2,8 @@
 //! output, terminals that outlive their viewers, files, and images.
 
 use std::collections::BTreeMap;
+use std::fmt;
+use std::future;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -10,6 +12,10 @@ use bytes::Bytes;
 use caudra_config::computers::ComputerNetwork;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use tokio::sync::watch;
+
+use crate::machine::{self, Machine};
+use crate::progress::Report;
 
 /// What a terminal in a computer runs: bash when the image has it, else sh, as a login shell.
 pub const LOGIN_SHELL: &str =
@@ -21,6 +27,7 @@ const GUEST_SHELL: &str = "/bin/sh";
 const SHELL_SCRIPT_FLAG: &str = "-c";
 /// How many bytes a UTF-8 character continues for after its first.
 const MAX_UTF8_CONTINUATION: usize = 3;
+const MIB_PER_GIB: u32 = 1024;
 
 #[derive(Debug, Error)]
 pub enum BackendError {
@@ -34,6 +41,12 @@ pub enum BackendError {
     StillRunning(String),
     #[error("image `{0}` is not on this machine")]
     ImageNotFound(String),
+    #[error(
+        "the registry refused image `{reference}`: it does not exist, or it is private (the registry said: {detail})"
+    )]
+    ImageRefused { reference: String, detail: String },
+    #[error("the registry is rate-limiting pulls of image `{0}`; try again in a few minutes")]
+    RegistryBusy(String),
     #[error("the command ran longer than {0:?} and was killed")]
     TimedOut(Duration),
     #[error("the command did not start: {0}")]
@@ -48,6 +61,8 @@ pub enum BackendError {
     AddressInUse,
     #[error("the computer runtime failed: {0}")]
     Runtime(String),
+    #[error("the create of computer `{0}` was cancelled")]
+    Cancelled(String),
 }
 
 impl BackendError {
@@ -59,6 +74,8 @@ impl BackendError {
             Self::NotRunning(_) => "not_running",
             Self::StillRunning(_) => "still_running",
             Self::ImageNotFound(_) => "image_not_found",
+            Self::ImageRefused { .. } => "image_refused",
+            Self::RegistryBusy(_) => "registry_busy",
             Self::TimedOut(_) => "timed_out",
             Self::SpawnFailed(_) => "spawn_failed",
             Self::Invalid(_) => "invalid",
@@ -66,6 +83,7 @@ impl BackendError {
             Self::TooLarge { .. } => "too_large",
             Self::AddressInUse => "address_in_use",
             Self::Runtime(_) => "runtime",
+            Self::Cancelled(_) => "cancelled",
         }
     }
 }
@@ -94,6 +112,44 @@ impl ComputerState {
             Self::Stopped => "stopped",
             Self::Crashed => "crashed",
         }
+    }
+}
+
+/// What tells an operation that its caller gave up on it.
+#[derive(Debug, Clone)]
+pub struct Cancel(watch::Receiver<bool>);
+
+/// Gives up on the operations its [`Cancel`] went to.
+#[derive(Debug)]
+pub struct Canceller(watch::Sender<bool>);
+
+impl Cancel {
+    pub fn new() -> (Canceller, Self) {
+        let (sender, receiver) = watch::channel(false);
+        (Canceller(sender), Self(receiver))
+    }
+
+    /// One no caller gives up on.
+    pub fn never() -> Self {
+        Self(watch::channel(false).1)
+    }
+
+    /// Ends once the caller gives up.
+    pub async fn cancelled(&self) {
+        let mut receiver = self.0.clone();
+        if receiver.wait_for(|cancelled| *cancelled).await.is_err() {
+            future::pending::<()>().await;
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        *self.0.borrow()
+    }
+}
+
+impl Canceller {
+    pub fn cancel(&self) {
+        self.0.send_replace(true);
     }
 }
 
@@ -129,6 +185,91 @@ pub struct GuestFile {
 pub struct ComputerInfo {
     pub name: String,
     pub state: ComputerState,
+    /// The size a running computer runs with now, which a change saved for its next start
+    /// leaves behind.
+    pub running: Option<Size>,
+}
+
+/// A computer's CPUs, memory and disk.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Size {
+    pub cpus: u32,
+    pub memory_mib: u32,
+    pub disk_gib: u32,
+}
+
+impl fmt::Display for Size {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let cpus = match self.cpus {
+            1 => "1 CPU".to_owned(),
+            cpus => format!("{cpus} CPUs"),
+        };
+        write!(
+            formatter,
+            "{cpus}, {} memory, {} GiB disk",
+            memory(self.memory_mib),
+            self.disk_gib
+        )
+    }
+}
+
+/// `memory_mib` in GiB when it is a whole number of them, else in MiB.
+pub fn memory(memory_mib: u32) -> String {
+    match memory_mib % MIB_PER_GIB {
+        0 => format!("{} GiB", memory_mib / MIB_PER_GIB),
+        _ => format!("{memory_mib} MiB"),
+    }
+}
+
+/// A change of size. A field left `None` keeps its value.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Resize {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpus: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_mib: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_gib: Option<u32>,
+}
+
+impl Resize {
+    pub fn is_empty(&self) -> bool {
+        self.cpus.is_none() && self.memory_mib.is_none() && self.disk_gib.is_none()
+    }
+
+    /// `size` with this change made.
+    pub fn applied_to(&self, size: &Size) -> Size {
+        Size {
+            cpus: self.cpus.unwrap_or(size.cpus),
+            memory_mib: self.memory_mib.unwrap_or(size.memory_mib),
+            disk_gib: self.disk_gib.unwrap_or(size.disk_gib),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SizeField {
+    Cpus,
+    MemoryMib,
+    DiskGib,
+}
+
+/// When one changed field takes effect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResizeEffect {
+    Now,
+    AfterRestart,
+    NextStart,
+}
+
+/// What a change of size would do, as the backend plans it without making it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ResizePlan {
+    pub effects: Vec<(SizeField, ResizeEffect)>,
+    /// Why the change cannot be made, in the backend's words.
+    pub conflicts: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -335,8 +476,19 @@ pub trait ComputerBackend: Send + Sync {
     fn capacity_lock(&self) -> Option<&Path> {
         None
     }
-    /// Creates the computer, pulling its image when needed, and boots it.
-    async fn create(&self, spec: &CreateSpec) -> Result<ComputerInfo, BackendError>;
+    /// The machine the computers run on, `None` when it cannot be read.
+    fn machine(&self) -> Option<Machine> {
+        machine::machine()
+    }
+    /// Creates the computer, pulling its image when needed, and boots it, telling `report` how
+    /// that goes. Once `cancel` gives up, stops the create, waits until nothing of it runs any
+    /// more, and answers [`BackendError::Cancelled`], whatever of the computer it made by then.
+    async fn create(
+        &self,
+        spec: &CreateSpec,
+        report: Report<'_>,
+        cancel: &Cancel,
+    ) -> Result<ComputerInfo, BackendError>;
     /// Boots a stopped computer. The registry calls it only after reading that the computer is
     /// down.
     async fn start(&self, name: &str) -> Result<(), BackendError>;
@@ -345,6 +497,16 @@ pub trait ComputerBackend: Send + Sync {
     /// Publishes a stopped computer's `port` on host port `to` instead, from its next start.
     async fn move_port(&self, name: &str, port: PublishedPort, to: u16)
     -> Result<(), BackendError>;
+    /// The size computer `name` takes at its next start.
+    async fn size(&self, name: &str) -> Result<Size, BackendError>;
+    /// When each field of `resize` would take effect if changed while the computer runs,
+    /// without changing anything. A stopped computer takes every field at its next start.
+    async fn plan_resize(&self, name: &str, resize: &Resize) -> Result<ResizePlan, BackendError>;
+    /// Changes a running computer's size while it runs, refused unless every field can.
+    async fn resize_live(&self, name: &str, resize: &Resize) -> Result<(), BackendError>;
+    /// Saves a size computer `name` takes at its next start. A disk grows at once when the
+    /// computer is stopped.
+    async fn save_size(&self, name: &str, resize: &Resize) -> Result<(), BackendError>;
     /// Deletes a stopped computer and its disk.
     async fn remove(&self, name: &str) -> Result<(), BackendError>;
     async fn info(&self, name: &str) -> Result<ComputerInfo, BackendError>;
@@ -380,8 +542,14 @@ pub trait ComputerBackend: Send + Sync {
     async fn copy_to_host(&self, name: &str, guest: &str, host: &Path) -> Result<(), BackendError>;
     /// The digest and labels of an image already on this machine.
     async fn inspect_image(&self, reference: &str) -> Result<ImageInfo, BackendError>;
-    /// Loads a `docker save` or OCI layout archive and returns the references it held.
-    async fn load_image(&self, archive: &Path) -> Result<Vec<String>, BackendError>;
+    /// Loads a `docker save` or OCI layout archive, naming its first image by `tags` as well, and
+    /// returns the references it now has, telling `report` how that goes.
+    async fn load_image(
+        &self,
+        archive: &Path,
+        tags: &[String],
+        report: Report<'_>,
+    ) -> Result<Vec<String>, BackendError>;
     /// The last `max_bytes` of output the computer's commands wrote.
     async fn logs(&self, name: &str, max_bytes: usize) -> Result<LogTail, BackendError>;
 }
@@ -391,11 +559,17 @@ mod tests {
     use bytes::Bytes;
     use test_case::test_case;
 
-    use super::LogTail;
+    use super::{LogTail, Size};
 
     const ASCII: &[u8] = b"abc";
     /// Three bytes, as `é` takes two.
     const ACCENTED: &[u8] = "xé".as_bytes();
+
+    #[test_case(Size { cpus: 1, memory_mib: 2048, disk_gib: 16 }, "1 CPU, 2 GiB memory, 16 GiB disk"; "whole_gib")]
+    #[test_case(Size { cpus: 4, memory_mib: 1536, disk_gib: 64 }, "4 CPUs, 1536 MiB memory, 64 GiB disk"; "memory_in_mib")]
+    fn a_size_reads_in_the_units_it_was_given(size: Size, expected: &str) {
+        assert_eq!(size.to_string(), expected);
+    }
 
     #[test_case(&[ASCII, ACCENTED], 10, false, "abcxé", false; "within_the_budget")]
     #[test_case(&[ASCII, ACCENTED], 3, false, "xé", true; "older_chunks_cut")]

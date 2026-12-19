@@ -1,7 +1,7 @@
 import type { StateCreator } from "zustand/vanilla"
 
 import { activeTab, chatTabId, type GroupId } from "@/center/model"
-import { computerRefusal, computersApi, type Computer, type ComputerImage, type ComputerRefusal, type ComputersApi, type CreateComputer, type RuntimeStatus } from "@/computers/api"
+import { computerRefusal, computersApi, type Computer, type ComputerImage, type ComputerRefusal, type ComputersApi, type CreateComputer, type ImageArchive, type Resize, type RuntimeStatus, type SizeChange, type SizePlan } from "@/computers/api"
 import { nodeOf, type NodeId } from "@/lib/node"
 import type { AppState } from "@/store"
 import type { Fetch, TokenStorage } from "@/store/shell"
@@ -42,13 +42,26 @@ export interface ComputersState {
   readComputerImages: (node: NodeId) => Promise<void>
   /** Downloads `node`'s guest kernel, which the user agreed to. */
   installComputerRuntime: (node: NodeId) => Promise<ComputerRefusal | null>
+  /** Answers once the node accepted the create, which then goes on in the listing. */
   createComputer: (node: NodeId, request: CreateComputer) => Promise<Computer | ComputerRefusal>
+  /** Creates again, with the same settings, a computer whose create failed. */
+  retryComputer: (node: NodeId, name: string) => Promise<ComputerRefusal | null>
+  /** Stops a create under way, which forgets the computer. */
+  cancelComputerCreate: (node: NodeId, name: string) => Promise<ComputerRefusal | null>
+  /** Reads what an image archive on `node`'s machine holds. */
+  inspectComputerArchive: (node: NodeId, archive: string) => Promise<ImageArchive | ComputerRefusal>
   startComputer: (node: NodeId, name: string) => Promise<ComputerRefusal | null>
   stopComputer: (node: NodeId, name: string) => Promise<ComputerRefusal | null>
   /** Removes a computer and its disk, stopping it first when `stop`. */
   removeComputer: (node: NodeId, name: string, stop: boolean) => Promise<ComputerRefusal | null>
+  /** Dismisses failed create `id`, which touches no computer. */
+  dismissFailedCreate: (node: NodeId, id: string) => Promise<ComputerRefusal | null>
   /** Starts a shell in the computer and shows it in a focused terminal tab, in pane `group` when given. */
   openComputerTerminal: (node: NodeId, name: string, group?: GroupId) => Promise<TerminalInfo | ComputerRefusal>
+  /** What changing computer `id`'s size would do, changing nothing. */
+  planComputerSize: (node: NodeId, name: string, id: string, change: SizeChange) => Promise<SizePlan | ComputerRefusal>
+  /** Answers once the node recorded the size the computer then has, and reads the computers again either way. */
+  resizeComputer: (node: NodeId, name: string, resize: Resize) => Promise<Computer | ComputerRefusal>
 }
 
 /** The parts of `NodeComputers` that answers land in, each in the order its requests began. */
@@ -71,6 +84,11 @@ const refusalOf = (outcome: unknown): ComputerRefusal | null => (isComputerRefus
 function placed(listing: Computer[] | null, computer: Computer): Computer[] {
   const others = listing ?? []
   return others.some((known) => known.name === computer.name) ? others.map((known) => (known.name === computer.name ? computer : known)) : [...others, computer]
+}
+
+/** `runtime` without the failed create of computer `name`. */
+function withoutFailed(runtime: RuntimeStatus | null, name: string): RuntimeStatus | null {
+  return runtime && { ...runtime, failed: runtime.failed.filter((failed) => failed.name !== name) }
 }
 
 type TerminalOpenerState = Pick<AppState, "center" | "terminals" | "openCenterTab" | "refreshTerminals" | "holdTerminalKeyboard">
@@ -220,10 +238,31 @@ export function createComputersSlice(fetch: Fetch, storage: TokenStorage): State
       installComputerRuntime: async (node) =>
         refusalOf(await act(node, "runtime", () => api(node).install(), (runtime, computers) => (computers.runtime?.installed ? {} : { runtime, runtimeError: null }))),
       createComputer: (node, request) => changed(node, () => api(node).create(request)),
+      retryComputer: async (node, name) =>
+        refusalOf(
+          await act(node, "listing", () => api(node).retry(name), (computer, { listing, runtime }) => ({ listing: placed(listing, computer), runtime: withoutFailed(runtime, name) })),
+        ),
+      cancelComputerCreate: async (node, name) =>
+        refusalOf(await act(node, "listing", () => api(node).cancel(name), (_, { listing }) => ({ listing: listing?.filter((computer) => computer.name !== name) ?? null }))),
+      inspectComputerArchive: async (node, archive) => {
+        try {
+          return await api(node).inspect(archive)
+        } catch (error) {
+          return computerRefusal(error)
+        }
+      },
       startComputer: async (node, name) => refusalOf(await changed(node, () => api(node).start(name))),
       stopComputer: async (node, name) => refusalOf(await changed(node, () => api(node).stop(name))),
       removeComputer: async (node, name, stop) =>
-        refusalOf(await act(node, "listing", () => api(node).remove(name, stop), (_, { listing }) => ({ listing: listing?.filter((computer) => computer.name !== name) ?? null }))),
+        refusalOf(
+          await act(node, "listing", () => api(node).remove(name, stop), (_, { listing }) => ({ listing: listing?.filter((computer) => computer.name !== name) ?? null })),
+        ),
+      dismissFailedCreate: async (node, id) =>
+        refusalOf(
+          await act(node, "runtime", () => api(node).dismissFailed(id), (_, { runtime }) => ({
+            runtime: runtime && { ...runtime, failed: runtime.failed.filter((failed) => failed.id !== id) },
+          })),
+        ),
       openComputerTerminal: async (node, name, group) => {
         try {
           const terminal = await api(node).openTerminal(name)
@@ -233,6 +272,14 @@ export function createComputersSlice(fetch: Fetch, storage: TokenStorage): State
           return computerRefusal(error)
         }
       },
+      planComputerSize: async (node, name, id, change) => {
+        try {
+          return await api(node).planSize(name, id, change)
+        } catch (error) {
+          return computerRefusal(error)
+        }
+      },
+      resizeComputer: (node, name, resize) => changed(node, () => api(node).resize(name, resize)),
     }
   }
 }

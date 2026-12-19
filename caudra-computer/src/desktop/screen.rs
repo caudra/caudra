@@ -14,6 +14,8 @@ pub const MAX_DIMENSION: u16 = 8192;
 pub const MAX_PIXELS: usize = 3840 * 2160;
 /// Red, green, blue and one unused byte.
 pub const BYTES_PER_PIXEL: usize = 4;
+/// The shortest side a desktop may be asked to take.
+pub const MIN_REQUESTED_EDGE: u16 = 320;
 /// The widest and tallest pointer image viewers are shown, the most browsers draw as a cursor.
 pub const MAX_CURSOR_EDGE: u16 = 128;
 const ALPHA: usize = 3;
@@ -213,6 +215,17 @@ fn dimensions(width: u16, height: u16) -> Result<(), DesktopError> {
     }
 }
 
+/// Whether a desktop may be asked for a `width` by `height` screen: even sides, as a video
+/// encoder needs, from [`MIN_REQUESTED_EDGE`] to [`MAX_DIMENSION`], and at most [`MAX_PIXELS`].
+pub fn requestable(width: u16, height: u16) -> Result<(), DesktopError> {
+    let edge =
+        |side: u16| (MIN_REQUESTED_EDGE..=MAX_DIMENSION).contains(&side) && side.is_multiple_of(2);
+    match edge(width) && edge(height) && usize::from(width) * usize::from(height) <= MAX_PIXELS {
+        true => Ok(()),
+        false => Err(DesktopError::Size(width, height)),
+    }
+}
+
 fn pixel_bytes(width: u16, height: u16) -> usize {
     usize::from(width) * usize::from(height) * BYTES_PER_PIXEL
 }
@@ -221,7 +234,7 @@ fn pixel_bytes(width: u16, height: u16) -> usize {
 mod tests {
     use test_case::test_case;
 
-    use super::{BYTES_PER_PIXEL, MAX_DIMENSION, Rect, Screen};
+    use super::{BYTES_PER_PIXEL, MAX_DIMENSION, Rect, Screen, requestable};
     use crate::desktop::DesktopError;
 
     const WIDTH: u16 = 4;
@@ -344,5 +357,23 @@ mod tests {
 
         assert_eq!(screen.geometry().generation, generation);
         assert_eq!(changed, generation > 0);
+    }
+
+    #[test_case(1280, 800, true ; "the_default")]
+    #[test_case(3840, 2160, true ; "a_4k_screen")]
+    #[test_case(320, 8192 / 4, true ; "the_narrowest")]
+    #[test_case(1281, 800, false ; "an_odd_width")]
+    #[test_case(1280, 801, false ; "an_odd_height")]
+    #[test_case(318, 800, false ; "too_narrow")]
+    #[test_case(8194, 320, false ; "past_the_widest")]
+    #[test_case(4096, 2160, false ; "more_pixels_than_4k")]
+    fn a_requested_size_is_bounded(width: u16, height: u16, allowed: bool) {
+        let checked = requestable(width, height);
+
+        assert_eq!(checked.is_ok(), allowed);
+        assert!(
+            checked.is_ok()
+                || matches!(checked, Err(DesktopError::Size(w, h)) if (w, h) == (width, height))
+        );
     }
 }

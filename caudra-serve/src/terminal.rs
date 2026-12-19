@@ -2657,6 +2657,24 @@ impl Terminals {
             })
     }
 
+    /// The session that opened each terminal that has not exited and runs inside computer
+    /// `computer`, `None` for one no session opened.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn openers_inside(&self, computer: ComputerId) -> Vec<Option<String>> {
+        self.open()
+            .places
+            .values()
+            .filter_map(|place| place.terminal.as_ref())
+            .filter_map(|terminal| {
+                terminal
+                    .computer
+                    .as_ref()
+                    .filter(|inside| inside.id == computer && !terminal.shared.exited())
+                    .map(|inside| inside.opener.clone())
+            })
+            .collect()
+    }
+
     /// Closes every terminal started inside one of `roots`, counted where
     /// its directory is written or leads, as [`Self::claim`] counts them,
     /// and says how many, apart from those below `except`. Refused, closing

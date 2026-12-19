@@ -11,17 +11,20 @@ use std::env;
 use std::fs::{DirBuilder, File};
 use std::future::Future;
 use std::io::Write as _;
+use std::iter;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command as Process, Stdio};
 use std::sync::Arc;
+use std::thread;
 use std::time::{Duration, Instant};
 
 use caudra_agent::code::js::JsRunner;
 use caudra_agent::code::runner as script_runner;
 use caudra_agent::decisions::Decisions;
 use caudra_agent::permissions::PermissionManager;
+use caudra_agent::scratch;
 use caudra_agent::tools::native as native_tools;
 use caudra_agent::tools::native::code::CodeTool;
 use caudra_agent::tools::native::computer::wire::{
@@ -33,7 +36,7 @@ use caudra_agent::tools::{Tool, ToolContext, ToolRegistry, cli_tool_ctx};
 use caudra_agent::types::ToolOutput;
 use caudra_computer::backend::{
     BackendError, Command, ComputerBackend, ComputerState, ExecEvent, ExecOutput, ExecSpec,
-    FileRead, ProcessSpec, PtyAttachment, PtyEvent, PtySize, PtySpec, collect,
+    FileRead, ProcessSpec, PtyAttachment, PtyEvent, PtySize, PtySpec, Resize, collect,
 };
 use caudra_computer::desktop::a11y::TERMINAL_ROLE;
 use caudra_computer::desktop::input::{self, Button, Point};
@@ -43,24 +46,39 @@ use caudra_computer::desktop::{
     Act, DesktopError, DesktopTarget, Desktops, Effect, Screenshot, keys, rfb,
 };
 use caudra_computer::microsandbox::MicrosandboxBackend;
-use caudra_computer::registry::{Computers, CreateRequest, DesktopState, Opened, USER_CREATOR};
+use caudra_computer::registry::{
+    Computers, CreateRequest, DesktopState, Opened, RegistryError, ResizePolicy, USER_CREATOR,
+};
 use caudra_computer::runtime::home::MAX_HOME_BYTES;
 use caudra_computer::runtime::kernel::{self, KernelStatus};
+use caudra_config::client::{self, HttpClient};
 use caudra_config::decisions::{
     DecisionEndpoint, DecisionFeatures, DecisionProtocol, DecisionsConfig, FeatureMode,
 };
-use caudra_config::{ComputersConfig, PermissionsConfig};
-use caudra_serve::{desktop_clipboard, desktop_element_call};
+use caudra_config::{ComputersConfig, PermissionsConfig, ProxyRoute};
+use caudra_serve::{
+    HTTP_SCHEME, LOGIN_CODE_FIELD, LOGIN_FRAGMENT, LOGIN_PATH, desktop_clipboard,
+    desktop_element_call,
+};
 use caudra_storage::StateDir;
 use caudra_storage::computers::ComputerStore;
 use caudra_storage::decision_log::{DecisionFilter, DecisionLog};
-use caudra_storage::id::SessionRef;
+use caudra_storage::id::{SessionId, SessionRef};
+use caudra_storage::sessions::SessionLease;
 use caudra_storage::tool_outputs::ToolOutputStore;
 use color_eyre::Result;
 use color_eyre::eyre::{ensure, eyre};
+use futures_util::{SinkExt, StreamExt};
+use http::header::{AUTHORIZATION, CONTENT_TYPE, ORIGIN, SEC_WEBSOCKET_PROTOCOL};
+use http::{Method, Request};
 use microsandbox::config::set_sdk_msb_path;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+use tokio::net::TcpStream;
+use tokio::runtime::{Builder, Handle, Runtime};
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::{WebSocketStream, client_async};
 
 const BINARY: &str = env!("CARGO_BIN_EXE_caudra");
 const GATE_ENV: &str = "CAUDRA_COMPUTER_KVM";
@@ -72,10 +90,18 @@ const HOME_PREFIX: &str = "caudra-msb";
 /// Where microsandbox keeps each VM inside its home.
 const SANDBOXES_DIR: &str = "sandboxes";
 const NAME_PREFIX: &str = "kvm-it";
+const SIZE_NAME_PREFIX: &str = "kvm-size";
 const IMAGE: &str = "ubuntu:24.04";
 const CPUS: u32 = 1;
 const MEMORY_MIB: u32 = 512;
 const DISK_GIB: u32 = 2;
+const GROWN_CPUS: u32 = 2;
+const LIVE_DISK_GIB: u32 = 4;
+const STOPPED_DISK_GIB: u32 = 6;
+const MIB_PER_GIB: u64 = 1024;
+const UNBOOTABLE_MEMORY_MIB: u32 = 1;
+const COUNT_CPUS: &str = "nproc";
+const ROOT_DISK_MIB: &str = "df -BM --output=size / | tail -n1 | tr -dc 0-9";
 const EXIT_SCRIPT: &str = "echo out; echo err >&2; exit 3";
 const EXIT_CODE: i32 = 3;
 const STDOUT: &[u8] = b"out\n";
@@ -180,6 +206,8 @@ const SERVE_ARGS: [&str; 5] = ["serve", "--port", "0", "--no-open", "--no-startu
 const SERVE_LOG: &str = "serve.log";
 const PROJECT_DIR: &str = "project";
 const AGENT_STATE_DIR: &str = "agent";
+/// Where the agent's screenshots go, in its state directory.
+const SCRATCH_DIR: &str = "scratch";
 const PRIVATE_MODE: u32 = 0o700;
 const LIVE_COMPUTER: &str = "desk";
 const DESKTOP_USER_HOME: &str = "/home/ubuntu";
@@ -225,9 +253,97 @@ const WHOLE_FILE: FileRead = FileRead {
     length: KEPT.len(),
     max_size: Some(KEPT.len() as u64),
 };
+/// Names a `docker save` archive of a `desktop-ubuntu` built before its windows were listed.
+const PREVIOUS_DESKTOP_IMAGE_ENV: &str = "CAUDRA_COMPUTER_PREVIOUS_DESKTOP_IMAGE";
+const PREVIOUS_TAG: &str = "desktop-ubuntu-previous";
+const WINDOWS_PREFIX: &str = "caudra-win";
+const WINDOWS_COMPUTER: &str = "windows";
+const PREVIOUS_COMPUTER: &str = "unlisted";
+const READ_TREE: &str = "caudra-a11y";
+const LIST_WINDOWS: &str = "caudra-a11y --windows";
+const TREE_VERSION: u64 = 3;
+const WINDOWS_VERSION: u64 = 4;
+const EDITOR_APP: &str = "mousepad";
+/// Applications whose windows the desktop shows but never lists.
+const UNLISTED_APPS: [&str; 2] = ["xfce4-panel", "xfdesktop"];
+const SAVE_AS: &str = "ctrl+shift+s";
+const MAXIMIZE: &str = "alt+f10";
+const MINIMIZE_ACTIVE: &str = "xdotool getactivewindow windowminimize";
+const RESTORE_EDITOR: &str = "xdotool search --name ' - Mousepad$' windowactivate";
+const OTHER_WORKSPACE: &str = "xdotool set_desktop 1";
+const FIRST_WORKSPACE: &str = "xdotool set_desktop 0";
+const NOTIFY: &str = "notify-send -u critical -t 0 'Build finished' 'All tests passed'";
+const BROWSERS: &str = "command -v google-chrome chromium chromium-browser; true";
+const PACKAGES: &str = "dpkg-query -W -f '${Package} ${Version}, ' xfce4-notifyd mousepad xdotool";
+/// Prints the version `caudra-a11y` wrote.
+const PRINT_VERSION: &str =
+    r#" | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["version"])'"#;
+/// Prints how the X server shows each notification: framed by the window manager, or not.
+const NOTIFICATION_FRAMES: &str = r#"caudra-a11y --windows | python3 -I -c 'import json, sys; print(*["managed" if c["managed"] else "override-redirect" for c in json.load(sys.stdin)["screen"]["clients"] if c["type"] == "notification"])'"#;
+/// Opens a terminal that scrolls without end, the load the latency is measured under.
+const SCROLLING_TERMINAL: &str =
+    "setsid -f xfce4-terminal -x sh -c 'while :; do ls -lR /usr; done' >/dev/null 2>&1";
+const STOP_SCROLLING: &str = "pkill -x xfce4-terminal; true";
+/// Screenshots taken with and without the windows, each, for the latency.
+const LATENCY_SAMPLES: usize = 30;
+/// How far a pointer or a scaled bound may round, in screenshot pixels.
+const ROUNDING: i64 = 2;
+/// The share of the screen's height a maximized window takes at least, below the panel.
+const MAXIMIZED_HEIGHT_SHARE: f64 = 0.85;
+const OPENED: &str = "opened";
+const CLOSED: &str = "closed";
+const MINIMIZED: &str = "minimized";
+const RESTORED: &str = "restored";
+const MAXIMIZED: &str = "maximized";
+const WORKSPACE: &str = "workspace";
+const NOTIFICATION: &str = "notification";
+/// The size the user picks in the resolution menu, which the desktop keeps through a restart.
+const USER_SIZE: (u16, u16) = (1920, 1080);
+/// The size the menu resets the desktop to.
+const DEFAULT_SIZE: (u16, u16) = (1280, 800);
+/// The `max_dimension` that keeps a screenshot of [`USER_SIZE`] at full size.
+const FULL_SIZE: u32 = 1920;
+const SERVE_PAIR: [&str; 2] = ["serve", "pair"];
+const LOOPBACK_ORIGIN: &str = "http://127.0.0.1:";
+const NO_PAIR_LINK: &str = "caudra serve pair printed no loopback link";
+const TOKEN_FIELD: &str = "token";
+const TICKET_FIELD: &str = "ticket";
+const BEARER: &str = "Bearer ";
+const JSON_TYPE: &str = "application/json";
+const WEBSOCKET_SCHEME: &str = "ws://";
+const COMPUTERS_PATH: &str = "/api/n/self/computers";
+const DESKTOP_PROTOCOL: &str = "caudra.desktop";
+const TICKET_PROTOCOL_PREFIX: &str = "caudra.ticket.";
+const TYPE_FIELD: &str = "type";
+const OWNER_FIELD: &str = "owner";
+const GENERATION_FIELD: &str = "generation";
+const CONTROL_MESSAGE: &str = "control";
+const ERROR_MESSAGE: &str = "error";
+const USER_OWNER: &str = "user";
+const TAKE_CONTROL: &str = "takeControl";
+const HAND_BACK: &str = "handBack";
+const RESOLUTION: &str = "resolution";
+const ACK: &str = "ack";
+const FRAME_LENGTH_BYTES: usize = 4;
+const SHORT_FRAME: &str = "a viewer frame ended inside its header";
+const VIEWER_WAIT: Duration = Duration::from_secs(60);
+const VIEWER_CLOSED: &str = "the desktop viewer closed";
+const VIEWER_SILENT: &str = "the desktop viewer did not answer within";
 
 #[test]
 fn caudra_runs_computers_as_its_own_runtime() {
+    on_kvm(NAME_PREFIX, exercise);
+}
+
+/// Grows a computer's disk and CPUs while it runs, its disk again while it is stopped, then
+/// restarts it with too little memory to boot, which starts it again with its old size.
+#[test]
+fn caudra_changes_a_computers_size() {
+    on_kvm(SIZE_NAME_PREFIX, resized);
+}
+
+/// Runs `work` on a computer of its own in a fresh microsandbox home, then removes the computer.
+fn on_kvm(prefix: &str, work: impl AsyncFnOnce(&Path, &StateDir, &str) -> Result<()>) {
     if env::var(GATE_ENV).as_deref() != Ok(GATE_ON) || !Path::new(KVM_DEVICE).exists() {
         eprintln!("skipped: needs {KVM_DEVICE} and {GATE_ENV}={GATE_ON}");
         return;
@@ -240,11 +356,11 @@ fn caudra_runs_computers_as_its_own_runtime() {
     let state_dir = tempfile::tempdir().unwrap();
     let state = StateDir::from_path(state_dir.path().to_owned());
     set_sdk_msb_path(BINARY);
-    tokio::runtime::Builder::new_multi_thread()
+    Builder::new_multi_thread()
         .enable_all()
         .build()
         .unwrap()
-        .block_on(run(home.path(), &state));
+        .block_on(run(home.path(), &state, prefix, work));
 }
 
 /// Boots `desktop-ubuntu`, clicks into a terminal on its desktop through a scaled screenshot, types
@@ -271,13 +387,13 @@ fn caudra_drives_a_desktop_computer() {
     let state_dir = tempfile::tempdir().unwrap();
     let state = StateDir::from_path(state_dir.path().to_owned());
     set_sdk_msb_path(BINARY);
-    tokio::runtime::Builder::new_multi_thread()
+    Builder::new_multi_thread()
         .enable_all()
         .build()
         .unwrap()
         .block_on(async {
             if let KernelStatus::Missing(offer) = kernel::status(home.path()).unwrap() {
-                timed("downloaded the kernel", offer.accept())
+                timed("downloaded the kernel", offer.accept(&|_| {}))
                     .await
                     .unwrap();
             }
@@ -289,6 +405,72 @@ fn caudra_drives_a_desktop_computer() {
             driven.unwrap();
             removed.unwrap();
         });
+}
+
+/// Opens, minimizes, maximizes, moves and closes windows on a `desktop-ubuntu` computer of a
+/// `caudra serve` of its own, and checks what the screenshots and observations agents get say
+/// about them: the windows, the pointer, notifications, and what changed since each session's
+/// last look. Prints how long reading the windows adds to a screenshot, on an idle desktop and
+/// under a scrolling terminal. Then resizes the desktop through its viewer socket as the web page
+/// does, restarts the computer, and checks that the desktop comes back at that size, the next
+/// look counting no changes from before, and that it resets to the default size. With
+/// `CAUDRA_COMPUTER_PREVIOUS_DESKTOP_IMAGE` naming an archive built before images listed their
+/// windows, checks first that its desktop lists none.
+#[test]
+fn caudra_tells_agents_about_a_desktops_windows() {
+    let gated = (
+        env::var_os(DESKTOP_IMAGE_ENV).map(PathBuf::from),
+        env::var(GATE_ENV).as_deref() == Ok(GATE_ON) && Path::new(KVM_DEVICE).exists(),
+    );
+    let (Some(archive), true) = gated else {
+        eprintln!("skipped: needs {KVM_DEVICE}, {GATE_ENV}={GATE_ON} and {DESKTOP_IMAGE_ENV}");
+        return;
+    };
+    let previous = env::var_os(PREVIOUS_DESKTOP_IMAGE_ENV).map(PathBuf::from);
+    let root = tempfile::Builder::new()
+        .prefix(WINDOWS_PREFIX)
+        .tempdir_in(SHORT_TEMP_ROOT)
+        .unwrap();
+    let server = Server::in_dir(root.path());
+    let runtime = Runtime::new().unwrap();
+    let unlisted = previous.map(|archive| {
+        runtime
+            .block_on(loaded_image(&server.home, &archive, Some(PREVIOUS_TAG)))
+            .unwrap()
+    });
+    let image = runtime
+        .block_on(loaded_image(&server.home, &archive, None))
+        .unwrap();
+    let _served = server.serve(root.path());
+    let page = server.signed_in(runtime.handle().clone()).unwrap();
+    let sessions = [SessionId::generate(), SessionId::generate()];
+    let _leases = sessions.map(|id| SessionLease::acquire(&server.state, id).unwrap());
+    let reach = caudra_serve::computer_reach(server.state);
+    let agent_state = StateDir::from_path(private_dir(&root.path().join(AGENT_STATE_DIR)));
+    let [mine, theirs] = sessions.map(|id| id.to_string());
+    let listed = smol::block_on(windows_told(
+        &reach,
+        (&image, unlisted.as_deref()),
+        [&mine, &theirs],
+        (&root.path().join(PROJECT_DIR), &agent_state),
+        &page,
+    ));
+    let created = iter::once(WINDOWS_COMPUTER).chain(unlisted.as_ref().map(|_| PREVIOUS_COMPUTER));
+    let removed: Vec<Result<Value>> = created
+        .map(|name| {
+            smol::block_on(agent_call(
+                &reach,
+                AgentRequest::Remove {
+                    name: name.to_owned(),
+                    stop: true,
+                },
+            ))
+        })
+        .collect();
+    listed.unwrap();
+    for removed in removed {
+        removed.unwrap();
+    }
 }
 
 /// Runs `computer.run` through the `code` tool on a desktop computer of a `caudra serve` of its
@@ -318,30 +500,13 @@ fn caudra_runs_a_desktop_toward_a_goal_with_a_live_engine() {
         .prefix(LIVE_PREFIX)
         .tempdir_in(SHORT_TEMP_ROOT)
         .unwrap();
-    let xdg: Vec<(&str, PathBuf)> = XDG_DIRS
-        .iter()
-        .map(|(variable, dir)| (*variable, private_dir(&root.path().join(dir))))
-        .collect();
-    let app_dir = |home: &str| root.path().join(home).join(DEBUG_APP_DIR);
-    let home = private_dir(&app_dir(DATA_HOME).join(MSB_HOME));
-    let state = StateDir::from_path(app_dir(STATE_HOME));
-    set_sdk_msb_path(BINARY);
-    let image = tokio::runtime::Runtime::new()
+    let server = Server::in_dir(root.path());
+    let image = Runtime::new()
         .unwrap()
-        .block_on(loaded_image(&home, &archive))
+        .block_on(loaded_image(&server.home, &archive, None))
         .unwrap();
-    let serve_log = File::create(root.path().join(SERVE_LOG)).unwrap();
-    let _served = Served(
-        Process::new(BINARY)
-            .args(SERVE_ARGS)
-            .envs(xdg.iter().map(|(variable, dir)| (*variable, dir)))
-            .stdin(Stdio::null())
-            .stdout(serve_log.try_clone().unwrap())
-            .stderr(serve_log)
-            .spawn()
-            .unwrap(),
-    );
-    let reach = caudra_serve::computer_reach(state);
+    let _served = server.serve(root.path());
+    let reach = caudra_serve::computer_reach(server.state);
     let agent_state = StateDir::from_path(private_dir(&root.path().join(AGENT_STATE_DIR)));
     let driven = smol::block_on(drive_live(
         &reach,
@@ -363,8 +528,227 @@ fn caudra_runs_a_desktop_toward_a_goal_with_a_live_engine() {
     written.unwrap();
 }
 
-/// A `caudra serve` the live run started, stopped when dropped.
+/// The directories of a `caudra serve` of a test's own under `root`: its XDG ones, the computers
+/// home in its data directory, and its state directory.
+struct Server {
+    xdg: Vec<(&'static str, PathBuf)>,
+    home: PathBuf,
+    state: StateDir,
+}
+
+impl Server {
+    fn in_dir(root: &Path) -> Self {
+        let xdg = XDG_DIRS
+            .iter()
+            .map(|(variable, dir)| (*variable, private_dir(&root.join(dir))))
+            .collect();
+        let app_dir = |home: &str| root.join(home).join(DEBUG_APP_DIR);
+        set_sdk_msb_path(BINARY);
+        Self {
+            xdg,
+            home: private_dir(&app_dir(DATA_HOME).join(MSB_HOME)),
+            state: StateDir::from_path(app_dir(STATE_HOME)),
+        }
+    }
+
+    /// Starts the server, logging to [`SERVE_LOG`] in `root`.
+    fn serve(&self, root: &Path) -> Served {
+        let serve_log = File::create(root.join(SERVE_LOG)).unwrap();
+        Served(
+            Process::new(BINARY)
+                .args(SERVE_ARGS)
+                .envs(self.xdg.iter().map(|(variable, dir)| (*variable, dir)))
+                .stdin(Stdio::null())
+                .stdout(serve_log.try_clone().unwrap())
+                .stderr(serve_log)
+                .spawn()
+                .unwrap(),
+        )
+    }
+}
+
+/// A `caudra serve` a test started, stopped when dropped.
 struct Served(Child);
+
+impl Server {
+    /// Signs a page in to the server through a link `caudra serve pair` prints once the server
+    /// runs, its viewer sockets opened on `runtime`.
+    fn signed_in(&self, runtime: Handle) -> Result<Page> {
+        let started = Instant::now();
+        let link = loop {
+            let paired = Process::new(BINARY)
+                .args(SERVE_PAIR)
+                .envs(self.xdg.iter().map(|(variable, dir)| (*variable, dir)))
+                .stdin(Stdio::null())
+                .output()?;
+            let printed = String::from_utf8_lossy(&paired.stdout).into_owned();
+            let link = printed
+                .lines()
+                .filter_map(|line| line.split_whitespace().last())
+                .find(|link| link.starts_with(LOOPBACK_ORIGIN))
+                .map(str::to_owned);
+            if let Some(link) = link {
+                break link;
+            }
+            ensure!(
+                started.elapsed() < BOOT_WAIT,
+                "{NO_PAIR_LINK}: {printed}{}",
+                String::from_utf8_lossy(&paired.stderr)
+            );
+            thread::sleep(RETRY);
+        };
+        let (origin, code) = link
+            .split_once(LOGIN_FRAGMENT)
+            .ok_or_else(|| eyre!("{NO_PAIR_LINK}: {link}"))?;
+        let mut page = Page {
+            origin: origin.to_owned(),
+            token: String::new(),
+            http: HttpClient::build(client::builder(&ProxyRoute::direct())?)?,
+            runtime,
+        };
+        let signed_in = smol::block_on(page.post(LOGIN_PATH, json!({ LOGIN_CODE_FIELD: code })))?;
+        page.token = signed_in[TOKEN_FIELD]
+            .as_str()
+            .ok_or_else(|| eyre!("{signed_in}"))?
+            .to_owned();
+        Ok(page)
+    }
+}
+
+/// A web page signed in to a test's `caudra serve`, which drives desktops through their viewer
+/// socket as the page does.
+struct Page {
+    origin: String,
+    token: String,
+    http: HttpClient,
+    runtime: Handle,
+}
+
+type ViewerSocket = WebSocketStream<TcpStream>;
+
+impl Page {
+    async fn post(&self, path: &str, body: Value) -> Result<Value> {
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri(format!("{}{path}", self.origin))
+            .header(AUTHORIZATION, format!("{BEARER}{}", self.token))
+            .header(ORIGIN, &self.origin)
+            .header(CONTENT_TYPE, JSON_TYPE)
+            .body(body.to_string())?;
+        let mut reply = self.http.send(request).await?;
+        let text = reply.body_mut().text().await?;
+        ensure!(reply.status().is_success(), "{}: {text}", reply.status());
+        Ok(serde_json::from_str(&text)?)
+    }
+
+    /// Takes computer `name`'s desktop, picks `size` in the resolution menu, waits for a frame of
+    /// that size, and hands the desktop back.
+    async fn resize(&self, name: &str, size: (u16, u16)) -> Result<()> {
+        let desktop = format!("{COMPUTERS_PATH}/{name}/desktop");
+        let ticket = self.post(&format!("{desktop}/ticket"), Value::Null).await?;
+        let ticket = ticket[TICKET_FIELD]
+            .as_str()
+            .ok_or_else(|| eyre!("{ticket}"))?;
+        let address = self
+            .origin
+            .strip_prefix(HTTP_SCHEME)
+            .ok_or_else(|| eyre!("{}", self.origin))?
+            .to_owned();
+        let mut request =
+            format!("{WEBSOCKET_SCHEME}{address}{desktop}/connect").into_client_request()?;
+        let headers = request.headers_mut();
+        headers.insert(
+            SEC_WEBSOCKET_PROTOCOL,
+            format!("{DESKTOP_PROTOCOL}, {TICKET_PROTOCOL_PREFIX}{ticket}").parse()?,
+        );
+        headers.insert(ORIGIN, self.origin.parse()?);
+        self.runtime
+            .spawn(async move {
+                let stream = TcpStream::connect(address).await?;
+                let (mut socket, _) = client_async(request, stream).await?;
+                resized_through(&mut socket, size).await
+            })
+            .await?
+    }
+}
+
+/// What the page does on `socket` to give the desktop `size`: takes control, asks for the size
+/// at the generation it was shown, paints frames until one has that size, then hands back.
+async fn resized_through(socket: &mut ViewerSocket, (width, height): (u16, u16)) -> Result<()> {
+    tell(socket, json!({ "type": TAKE_CONTROL })).await?;
+    let generation = heard(socket, |message, _| {
+        (message[TYPE_FIELD] == CONTROL_MESSAGE && message[OWNER_FIELD] == USER_OWNER).then(|| {
+            message[GENERATION_FIELD]
+                .as_u64()
+                .ok_or_else(|| eyre!("{message}"))
+        })
+    })
+    .await?;
+    let asked =
+        json!({ "type": RESOLUTION, "width": width, "height": height, "generation": generation });
+    tell(socket, asked).await?;
+    heard(socket, |message, frame| match frame {
+        true => (message["width"] == width && message["height"] == height).then_some(Ok(())),
+        false => (message[TYPE_FIELD] == ERROR_MESSAGE).then(|| Err(eyre!("{message}"))),
+    })
+    .await?;
+    tell(
+        socket,
+        json!({ "type": HAND_BACK, "generation": generation }),
+    )
+    .await?;
+    heard(socket, |message, _| {
+        (message[TYPE_FIELD] == CONTROL_MESSAGE && message[OWNER_FIELD] != USER_OWNER)
+            .then_some(Ok(()))
+    })
+    .await?;
+    socket.close(None).await?;
+    Ok(())
+}
+
+async fn tell(socket: &mut ViewerSocket, message: Value) -> Result<()> {
+    Ok(socket.send(Message::text(message.to_string())).await?)
+}
+
+/// Reads `socket` until `wanted` answers a message, or the header of a frame, which it
+/// acknowledges first as a page does once it painted it.
+async fn heard<T>(
+    socket: &mut ViewerSocket,
+    mut wanted: impl FnMut(&Value, bool) -> Option<Result<T>>,
+) -> Result<T> {
+    let reading = async {
+        loop {
+            let message = socket.next().await.ok_or_else(|| eyre!(VIEWER_CLOSED))??;
+            let (heard, frame) = match message {
+                Message::Binary(bytes) => {
+                    let header = frame_header(&bytes)?;
+                    tell(socket, json!({ "type": ACK, "seq": header["seq"] })).await?;
+                    (header, true)
+                }
+                Message::Text(text) => (serde_json::from_str(&text)?, false),
+                Message::Close(close) => return Err(eyre!("{VIEWER_CLOSED}: {close:?}")),
+                _ => continue,
+            };
+            if let Some(answer) = wanted(&heard, frame) {
+                return answer;
+            }
+        }
+    };
+    tokio::time::timeout(VIEWER_WAIT, reading)
+        .await
+        .map_err(|_| eyre!("{VIEWER_SILENT} {VIEWER_WAIT:?}"))?
+}
+
+/// The JSON header of a viewer's binary frame, after its big-endian length.
+fn frame_header(bytes: &[u8]) -> Result<Value> {
+    let (length, rest) = bytes
+        .split_first_chunk::<FRAME_LENGTH_BYTES>()
+        .ok_or_else(|| eyre!(SHORT_FRAME))?;
+    let header = rest
+        .get(..usize::try_from(u32::from_be_bytes(*length))?)
+        .ok_or_else(|| eyre!(SHORT_FRAME))?;
+    Ok(serde_json::from_slice(header)?)
+}
 
 impl Drop for Served {
     fn drop(&mut self) {
@@ -382,17 +766,22 @@ fn private_dir(path: &Path) -> PathBuf {
     path.to_owned()
 }
 
-/// Downloads the kernel when missing and loads the desktop image into `home`, answering its
-/// reference.
-async fn loaded_image(home: &Path, archive: &Path) -> Result<String> {
+/// Downloads the kernel when missing and loads the desktop image into `home`, tagged `tag` when
+/// one is given, answering its reference.
+async fn loaded_image(home: &Path, archive: &Path, tag: Option<&str>) -> Result<String> {
     if let KernelStatus::Missing(offer) = kernel::status(home)? {
-        timed("downloaded the kernel", offer.accept()).await?;
+        timed("downloaded the kernel", offer.accept(&|_| {})).await?;
     }
     let backend = MicrosandboxBackend::open_in(home.to_owned())?;
-    let loaded = timed("loaded the desktop image", backend.load_image(archive)).await?;
+    let tags: Vec<String> = tag.map(str::to_owned).into_iter().collect();
+    let loaded = timed(
+        "loaded the desktop image",
+        backend.load_image(archive, &tags, &|_| {}),
+    )
+    .await?;
     loaded
         .into_iter()
-        .next()
+        .find(|reference| tag.is_none_or(|tag| reference.contains(tag)))
         .ok_or_else(|| eyre!("{} holds no image", archive.display()))
 }
 
@@ -419,51 +808,9 @@ async fn drive_live(
     agent_state: &StateDir,
     config: DecisionsConfig,
 ) -> Result<()> {
-    let started = Instant::now();
-    while reach.unavailable().is_some() {
-        ensure!(started.elapsed() < BOOT_WAIT, "{:?}", reach.unavailable());
-        smol::Timer::after(RETRY).await;
-    }
-    let booting = Instant::now();
-    agent_call(
-        reach,
-        AgentRequest::Create {
-            name: LIVE_COMPUTER.to_owned(),
-            image: image.to_owned(),
-            cpus: Some(DESKTOP_CPUS),
-            memory_mib: Some(DESKTOP_MEMORY_MIB),
-            disk_gib: Some(DESKTOP_DISK_GIB),
-            network: None,
-        },
-    )
-    .await?;
-    while desktop_exec(reach, PANEL_UP).await?["exit_code"] != 0 {
-        ensure!(
-            booting.elapsed() < BOOT_WAIT,
-            "the desktop's panel never showed"
-        );
-        smol::Timer::after(RETRY).await;
-    }
-    eprintln!("booted to a ready desktop in {:?}", booting.elapsed());
-
-    script_runner::install(Arc::new(JsRunner::default()));
-    computer_tool::install(Arc::clone(reach));
-    let registry = ToolRegistry::new();
-    native_tools::register(&registry)?;
-    let project = private_dir(project);
-    let mut ctx = cli_tool_ctx(&project);
-    ctx.session_id = Some(SessionRef::generate());
-    ctx.registry = Arc::new(registry);
-    ctx.tool_output_store = Some(Arc::new(ToolOutputStore::new(agent_state.clone())));
-    let unasked = PermissionsConfig {
-        yolo: true,
-        ..PermissionsConfig::default()
-    };
-    ctx.permissions = Arc::new(PermissionManager::new_nonpersistent(
-        unasked,
-        project,
-        Arc::default(),
-    ));
+    reachable(reach).await?;
+    desktop_computer(reach, LIVE_COMPUTER, image).await?;
+    let ctx = agent_ctx(reach, project, agent_state)?;
     ctx.permissions
         .set_decisions(Some(Decisions::new(config, agent_state)?));
 
@@ -478,9 +825,9 @@ async fn drive_live(
     )
     .await;
 
-    let opened = desktop_exec(reach, OPEN_BARE_EDITOR).await?;
+    let opened = desktop_exec(reach, LIVE_COMPUTER, OPEN_BARE_EDITOR).await?;
     ensure!(opened["exit_code"] == 0, "{opened}");
-    let up = desktop_exec(reach, BARE_EDITOR_UP).await?;
+    let up = desktop_exec(reach, LIVE_COMPUTER, BARE_EDITOR_UP).await?;
     ensure!(up["exit_code"] == 0, "{up}");
     let quit = timed(
         "ran toward the grid goal",
@@ -493,7 +840,7 @@ async fn drive_live(
     )
     .await;
 
-    let closed = desktop_exec(reach, CLOSE_EDITOR).await?;
+    let closed = desktop_exec(reach, LIVE_COMPUTER, CLOSE_EDITOR).await?;
     ensure!(closed["exit_code"] == 0, "{closed}");
     let already = timed(
         "ran toward a goal already met",
@@ -577,10 +924,91 @@ struct Driven {
     checked: String,
 }
 
+/// Waits for the server to answer computer calls.
+async fn reachable(reach: &Arc<dyn ComputerReach>) -> Result<()> {
+    let started = Instant::now();
+    while reach.unavailable().is_some() {
+        ensure!(started.elapsed() < BOOT_WAIT, "{:?}", reach.unavailable());
+        smol::Timer::after(RETRY).await;
+    }
+    Ok(())
+}
+
+/// Creates computer `name` from desktop image `image` and waits for its panel to show.
+async fn desktop_computer(reach: &Arc<dyn ComputerReach>, name: &str, image: &str) -> Result<()> {
+    let booting = Instant::now();
+    agent_call(
+        reach,
+        AgentRequest::Create {
+            name: name.to_owned(),
+            image: image.to_owned(),
+            cpus: Some(DESKTOP_CPUS),
+            memory_mib: Some(DESKTOP_MEMORY_MIB),
+            disk_gib: Some(DESKTOP_DISK_GIB),
+            network: None,
+        },
+    )
+    .await?;
+    panel_up(reach, name).await?;
+    eprintln!(
+        "booted {name} to a ready desktop in {:?}",
+        booting.elapsed()
+    );
+    Ok(())
+}
+
+async fn panel_up(reach: &Arc<dyn ComputerReach>, name: &str) -> Result<()> {
+    let booting = Instant::now();
+    while desktop_exec(reach, name, PANEL_UP).await?["exit_code"] != 0 {
+        ensure!(
+            booting.elapsed() < BOOT_WAIT,
+            "the desktop's panel never showed"
+        );
+        smol::Timer::after(RETRY).await;
+    }
+    Ok(())
+}
+
+/// A tool context whose `code` tool reaches the computers of `reach` and asks for nothing.
+fn agent_ctx(
+    reach: &Arc<dyn ComputerReach>,
+    project: &Path,
+    agent_state: &StateDir,
+) -> Result<ToolContext> {
+    script_runner::install(Arc::new(JsRunner::default()));
+    scratch::settle(private_dir(&agent_state.path().join(SCRATCH_DIR)));
+    computer_tool::install(Arc::clone(reach));
+    let registry = ToolRegistry::new();
+    native_tools::register(&registry)?;
+    let project = private_dir(project);
+    let mut ctx = cli_tool_ctx(&project);
+    ctx.session_id = Some(SessionRef::generate());
+    ctx.registry = Arc::new(registry);
+    ctx.tool_output_store = Some(Arc::new(ToolOutputStore::new(agent_state.clone())));
+    let unasked = PermissionsConfig {
+        yolo: true,
+        ..PermissionsConfig::default()
+    };
+    ctx.permissions = Arc::new(PermissionManager::new_nonpersistent(
+        unasked,
+        project,
+        Arc::default(),
+    ));
+    Ok(ctx)
+}
+
 async fn agent_call(reach: &Arc<dyn ComputerReach>, request: AgentRequest) -> Result<Value> {
+    session_call(reach, SESSION, request).await
+}
+
+async fn session_call(
+    reach: &Arc<dyn ComputerReach>,
+    session: &str,
+    request: AgentRequest,
+) -> Result<Value> {
     let call = AgentCall {
         version: PROTOCOL_VERSION,
-        session: Some(SESSION.to_owned()),
+        session: Some(session.to_owned()),
         user: false,
         computer: None,
         control: None,
@@ -592,8 +1020,8 @@ async fn agent_call(reach: &Arc<dyn ComputerReach>, request: AgentRequest) -> Re
     Result::<Value, String>::from(reach.call(call).await).map_err(|error| eyre!(error))
 }
 
-/// Runs `script` on the desktop's display, as [`desktop_command`] does.
-async fn desktop_exec(reach: &Arc<dyn ComputerReach>, script: &str) -> Result<Value> {
+/// Runs `script` on the display of computer `name`, as [`desktop_command`] does.
+async fn desktop_exec(reach: &Arc<dyn ComputerReach>, name: &str, script: &str) -> Result<Value> {
     let env = [
         ("DISPLAY", DESKTOP_DISPLAY.to_owned()),
         (
@@ -604,7 +1032,7 @@ async fn desktop_exec(reach: &Arc<dyn ComputerReach>, script: &str) -> Result<Va
     agent_call(
         reach,
         AgentRequest::Exec {
-            name: LIVE_COMPUTER.to_owned(),
+            name: name.to_owned(),
             command: script.to_owned(),
             cwd: None,
             env: env
@@ -633,6 +1061,525 @@ async fn code(ctx: &ToolContext, snippet: &str) -> Result<Value> {
     Ok(serde_json::from_str(returned)?)
 }
 
+/// What [`caudra_tells_agents_about_a_desktops_windows`] checks, on a computer of image
+/// `listing` as sessions `mine` and `theirs`, and first on one of image `unlisted` when given.
+async fn windows_told(
+    reach: &Arc<dyn ComputerReach>,
+    (listing, unlisted): (&str, Option<&str>),
+    [mine, theirs]: [&str; 2],
+    (project, agent_state): (&Path, &StateDir),
+    page: &Page,
+) -> Result<()> {
+    reachable(reach).await?;
+    if let Some(unlisted) = unlisted {
+        unlisted_windows(reach, unlisted).await?;
+    }
+    let name = WINDOWS_COMPUTER;
+    desktop_computer(reach, name, listing).await?;
+    eprintln!("packages: {}", printed(reach, name, PACKAGES).await?);
+    eprintln!("browsers: {:?}", printed(reach, name, BROWSERS).await?);
+    for (script, version) in [(READ_TREE, TREE_VERSION), (LIST_WINDOWS, WINDOWS_VERSION)] {
+        let wrote = printed(reach, name, &format!("{script}{PRINT_VERSION}")).await?;
+        ensure!(
+            wrote == version.to_string(),
+            "{script} wrote version {wrote}"
+        );
+    }
+
+    let first = look(reach, name, mine, None).await?;
+    ensure!(first.desktop["since"].is_null(), "{}", first.desktop);
+    let unlisted_app = |window: &Value| UNLISTED_APPS.iter().any(|app| is_app(window, app));
+    ensure!(
+        !windows(&first.desktop).any(unlisted_app),
+        "{}",
+        first.desktop
+    );
+    let second = look(reach, name, mine, None).await?;
+    ensure!(
+        second.desktop["since"] == first.id.as_str() && changes(&second.desktop).is_empty(),
+        "{}",
+        second.desktop
+    );
+    let told = code(
+        &agent_ctx(reach, project, agent_state)?,
+        &format!("return await computer.screenshot({name:?});"),
+    )
+    .await?;
+    ensure!(
+        told["desktop"]["since"].is_null() && told["untrusted"] == true,
+        "{told}"
+    );
+
+    printed(reach, name, OPEN_EDITOR).await?;
+    printed(reach, name, EDITOR_WINDOW).await?;
+    let (opened, _) = watch(reach, name, mine, Vec::new(), |look, changes| {
+        active(&look.desktop)
+            .is_some_and(|window| is_app(window, EDITOR_APP) && changed(changes, OPENED, window))
+    })
+    .await?;
+    let editor = id(active(&opened.desktop)).to_owned();
+
+    let pressed = key(reach, name, mine, SAVE_AS).await?;
+    let (saving, _) = watch(reach, name, mine, pressed, |look, changes| {
+        active(&look.desktop).is_some_and(|window| {
+            window["modal"] == true
+                && window["dialog_of"] == editor.as_str()
+                && changed(changes, OPENED, window)
+        })
+    })
+    .await?;
+    eprintln!("{SAVE_AS} opens {EDITOR_APP}'s Save As dialog");
+    let dialog = id(active(&saving.desktop)).to_owned();
+    let pressed = key(reach, name, mine, CLOSE_MENU).await?;
+    watch(reach, name, mine, pressed, |_, changes| {
+        changes
+            .iter()
+            .any(|change| is_change(change, CLOSED, &dialog))
+    })
+    .await?;
+
+    let of_editor = |look: &Look| window(&look.desktop, &editor).cloned().unwrap_or_default();
+    let editor_changed = |changes: &[Value], kind: &str| {
+        changes
+            .iter()
+            .any(|change| is_change(change, kind, &editor))
+    };
+    printed(reach, name, MINIMIZE_ACTIVE).await?;
+    watch(reach, name, mine, Vec::new(), |look, changes| {
+        let shown = of_editor(look);
+        shown["minimized"] == true
+            && shown.get("bounds").is_none()
+            && editor_changed(changes, MINIMIZED)
+    })
+    .await?;
+    printed(reach, name, RESTORE_EDITOR).await?;
+    watch(reach, name, mine, Vec::new(), |look, changes| {
+        of_editor(look)["active"] == true && editor_changed(changes, RESTORED)
+    })
+    .await?;
+    let pressed = key(reach, name, mine, MAXIMIZE).await?;
+    let (maximized, _) = watch(reach, name, mine, pressed, |look, changes| {
+        of_editor(look)["maximized"] == true && editor_changed(changes, MAXIMIZED)
+    })
+    .await?;
+    let [_, _, width, height] = bounds(&of_editor(&maximized))?;
+    ensure!(
+        width + ROUNDING >= maximized.width
+            && height as f64 >= maximized.height as f64 * MAXIMIZED_HEIGHT_SHARE,
+        "{}",
+        maximized.desktop
+    );
+
+    printed(reach, name, OTHER_WORKSPACE).await?;
+    watch(reach, name, mine, Vec::new(), |look, changes| {
+        of_editor(look)["workspace"] == 0
+            && changes.iter().any(|change| change["change"] == WORKSPACE)
+    })
+    .await?;
+    printed(reach, name, FIRST_WORKSPACE).await?;
+    watch(reach, name, mine, Vec::new(), |look, _| {
+        of_editor(look).get(WORKSPACE).is_none()
+    })
+    .await?;
+
+    printed(reach, name, NOTIFY).await?;
+    watch(reach, name, mine, Vec::new(), |look, changes| {
+        windows(&look.desktop).any(|window| window["kind"] == NOTIFICATION)
+            && changes
+                .iter()
+                .any(|change| change["change"] == NOTIFICATION)
+    })
+    .await?;
+    eprintln!(
+        "xfce4-notifyd shows its bubbles as {}",
+        printed(reach, name, NOTIFICATION_FRAMES).await?
+    );
+
+    let full = look(reach, name, mine, None).await?;
+    let (x, y) = (full.width / 3, full.height / 3);
+    session_call(
+        reach,
+        mine,
+        AgentRequest::Move {
+            name: name.to_owned(),
+            x: x as u32,
+            y: y as u32,
+            screenshot_id: full.id.clone(),
+            screenshot: false,
+        },
+    )
+    .await?;
+    let pointed = look(reach, name, mine, None).await?;
+    ensure!(
+        near(&pointed.desktop["pointer"], [x, y]),
+        "{}",
+        pointed.desktop
+    );
+    let small = look(reach, name, mine, Some(SMALL_DIMENSION)).await?;
+    let scaled = |at: i64| at * small.width / pointed.width;
+    ensure!(
+        near(&small.desktop["pointer"], [scaled(x), scaled(y)]),
+        "{}",
+        small.desktop
+    );
+    let (whole, shrunk) = (bounds(&of_editor(&pointed))?, bounds(&of_editor(&small))?);
+    ensure!(
+        whole
+            .iter()
+            .zip(shrunk)
+            .all(|(whole, shrunk)| (scaled(*whole) - shrunk).abs() <= ROUNDING),
+        "{whole:?} scaled to {shrunk:?}"
+    );
+
+    let other = look(reach, name, theirs, None).await?;
+    let other_again = look(reach, name, theirs, None).await?;
+    let own = look(reach, name, mine, None).await?;
+    ensure!(
+        other.desktop["since"].is_null() && other_again.desktop["since"] == other.id.as_str(),
+        "{}",
+        other_again.desktop
+    );
+    ensure!(
+        own.desktop["since"]
+            .as_str()
+            .is_some_and(|since| since != other.id && since != other_again.id),
+        "{}",
+        own.desktop
+    );
+
+    latency(reach, name, mine, "on an idle desktop").await?;
+    printed(reach, name, SCROLLING_TERMINAL).await?;
+    let loaded = latency(reach, name, mine, "under a scrolling terminal").await;
+    printed(reach, name, STOP_SCROLLING).await?;
+    loaded?;
+    resized_by_the_user(reach, page, name, mine).await?;
+
+    for request in [
+        AgentRequest::Stop {
+            name: name.to_owned(),
+        },
+        AgentRequest::Start {
+            name: name.to_owned(),
+        },
+    ] {
+        agent_call(reach, request).await?;
+    }
+    panel_up(reach, name).await?;
+    let restarted = Instant::now();
+    let after = loop {
+        match look(reach, name, mine, Some(FULL_SIZE)).await {
+            Ok(after) => break after,
+            Err(error) if restarted.elapsed() >= BOOT_WAIT => return Err(error),
+            Err(_) => {
+                smol::Timer::after(RETRY).await;
+            }
+        }
+    };
+    ensure!(after.desktop["since"].is_null(), "{}", after.desktop);
+    ensure!(
+        (after.width, after.height) == pixels(USER_SIZE),
+        "the desktop came back {}x{}",
+        after.width,
+        after.height
+    );
+    page.resize(name, DEFAULT_SIZE).await?;
+    let reset = look(reach, name, mine, Some(FULL_SIZE)).await?;
+    ensure!(
+        (reset.width, reset.height) == pixels(DEFAULT_SIZE),
+        "the desktop was reset to {}x{}",
+        reset.width,
+        reset.height
+    );
+    Ok(())
+}
+
+/// Gives computer `name`'s desktop [`USER_SIZE`] the way the web page's resolution menu does, which
+/// refuses `session`'s screenshot from before as stale. The next screenshot has the new size, and
+/// the window list was read on a screen of that size too, else the answer leaves it out.
+async fn resized_by_the_user(
+    reach: &Arc<dyn ComputerReach>,
+    page: &Page,
+    name: &str,
+    session: &str,
+) -> Result<()> {
+    let before = look(reach, name, session, Some(FULL_SIZE)).await?;
+    page.resize(name, USER_SIZE).await?;
+    let moved = session_call(
+        reach,
+        session,
+        AgentRequest::Move {
+            name: name.to_owned(),
+            x: 0,
+            y: 0,
+            screenshot_id: before.id.clone(),
+            screenshot: false,
+        },
+    )
+    .await;
+    let stale = ShotError::Stale(before.id).to_string();
+    ensure!(
+        moved
+            .as_ref()
+            .is_err_and(|error| error.to_string().contains(&stale)),
+        "{moved:?}"
+    );
+    let shot = screenshot(reach, name, session, Some(FULL_SIZE), false).await?;
+    ensure!(
+        shot["width"] == USER_SIZE.0
+            && shot["height"] == USER_SIZE.1
+            && shot["desktop"].is_object()
+            && shot.get("windows_error").is_none(),
+        "{}",
+        json!({"width": shot["width"], "height": shot["height"], "windows_error": shot["windows_error"]})
+    );
+    Ok(())
+}
+
+fn pixels((width, height): (u16, u16)) -> (i64, i64) {
+    (i64::from(width), i64::from(height))
+}
+
+/// Checks that a computer of image `unlisted`, built before images listed their windows, lists
+/// none, and prints how long its screenshots take. Stops the computer once done.
+async fn unlisted_windows(reach: &Arc<dyn ComputerReach>, unlisted: &str) -> Result<()> {
+    let name = PREVIOUS_COMPUTER;
+    desktop_computer(reach, name, unlisted).await?;
+    let shot = screenshot(reach, name, SESSION, None, false).await?;
+    ensure!(
+        shot.get("desktop").is_none() && shot.get("windows_error").is_none(),
+        "{shot}"
+    );
+    let observed = agent_call(reach, observe(name)).await?;
+    ensure!(observed["windows_unavailable"] == true, "{observed}");
+    let mut took = Vec::with_capacity(LATENCY_SAMPLES);
+    for _ in 0..LATENCY_SAMPLES {
+        let started = Instant::now();
+        screenshot(reach, name, SESSION, None, false).await?;
+        took.push(started.elapsed());
+    }
+    let [p50, p95] = percentiles(took);
+    eprintln!("screenshots of a desktop that lists no windows took {p50:?} at p50, {p95:?} at p95");
+    agent_call(
+        reach,
+        AgentRequest::Stop {
+            name: name.to_owned(),
+        },
+    )
+    .await?;
+    Ok(())
+}
+
+/// Prints how long reading the windows adds to a screenshot `session` takes `load`, from
+/// screenshots taken with them and screenshots re-asked without them, in turn.
+async fn latency(
+    reach: &Arc<dyn ComputerReach>,
+    name: &str,
+    session: &str,
+    load: &str,
+) -> Result<()> {
+    let (mut listed, mut bare) = (Vec::new(), Vec::new());
+    let mut failed = 0;
+    for _ in 0..LATENCY_SAMPLES {
+        for (reask, took) in [(false, &mut listed), (true, &mut bare)] {
+            let started = Instant::now();
+            let shot = screenshot(reach, name, session, None, reask).await?;
+            took.push(started.elapsed());
+            failed += usize::from(shot.get("windows_error").is_some());
+        }
+    }
+    let mut helper = Vec::with_capacity(LATENCY_SAMPLES);
+    for _ in 0..LATENCY_SAMPLES {
+        let ran = desktop_exec(reach, name, LIST_WINDOWS).await?;
+        let took = ran["duration_ms"].as_u64().ok_or_else(|| eyre!("{ran}"))?;
+        helper.push(Duration::from_millis(took));
+    }
+    let ([listed_p50, listed_p95], [bare_p50, bare_p95]) = (percentiles(listed), percentiles(bare));
+    let [helper_p50, helper_p95] = percentiles(helper);
+    eprintln!(
+        "windows added {:?} at p50 and {:?} at p95 {load}: screenshots took {listed_p50:?} and \
+         {listed_p95:?} with them, {bare_p50:?} and {bare_p95:?} without, {failed} of \
+         {LATENCY_SAMPLES} missed them, and the helper alone ran {helper_p50:?} and \
+         {helper_p95:?}",
+        listed_p50.saturating_sub(bare_p50),
+        listed_p95.saturating_sub(bare_p95),
+    );
+    Ok(())
+}
+
+fn percentiles(mut took: Vec<Duration>) -> [Duration; 2] {
+    took.sort();
+    let at = |share: usize| took[(took.len() - 1) * share / 100];
+    [at(50), at(95)]
+}
+
+/// A screenshot of computer `name` and the desktop beside it.
+struct Look {
+    id: String,
+    width: i64,
+    height: i64,
+    desktop: Value,
+}
+
+async fn screenshot(
+    reach: &Arc<dyn ComputerReach>,
+    name: &str,
+    session: &str,
+    max_dimension: Option<u32>,
+    reask: bool,
+) -> Result<Value> {
+    let request = AgentRequest::Screenshot {
+        name: name.to_owned(),
+        max_dimension,
+        fresh: false,
+        reask,
+    };
+    session_call(reach, session, request).await
+}
+
+async fn look(
+    reach: &Arc<dyn ComputerReach>,
+    name: &str,
+    session: &str,
+    max_dimension: Option<u32>,
+) -> Result<Look> {
+    let started = Instant::now();
+    let (mut shot, desktop) = loop {
+        let mut shot = screenshot(reach, name, session, max_dimension, false).await?;
+        let desktop = shot["desktop"].take();
+        if desktop.is_object() {
+            break (shot, desktop);
+        }
+        ensure!(
+            shot.get("windows_error").is_some() && started.elapsed() < BOOT_WAIT,
+            "no windows: {}",
+            shot["windows_error"]
+        );
+        eprintln!("a look missed the windows: {}", shot["windows_error"]);
+    };
+    shot["png"].take();
+    let pixels = |edge: &str| shot[edge].as_i64().ok_or_else(|| eyre!("{shot}"));
+    Ok(Look {
+        id: shot["screenshot_id"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned(),
+        width: pixels("width")?,
+        height: pixels("height")?,
+        desktop,
+    })
+}
+
+/// Looks at computer `name` as `session` until `wanted` holds for the newest look and every
+/// change since `pressed`, the answer of the key call before, which advanced the session's last
+/// look too.
+async fn watch(
+    reach: &Arc<dyn ComputerReach>,
+    name: &str,
+    session: &str,
+    pressed: Vec<Value>,
+    wanted: impl Fn(&Look, &[Value]) -> bool,
+) -> Result<(Look, Vec<Value>)> {
+    let started = Instant::now();
+    let mut seen = pressed;
+    loop {
+        let look = look(reach, name, session, None).await?;
+        seen.extend(changes(&look.desktop).iter().cloned());
+        if wanted(&look, &seen) {
+            return Ok((look, seen));
+        }
+        ensure!(
+            started.elapsed() < BOOT_WAIT,
+            "never came: {} after {seen:?}",
+            look.desktop
+        );
+        smol::Timer::after(RETRY).await;
+    }
+}
+
+/// Presses `keys` on computer `name` as `session`, answering the changes the short window list
+/// of its screenshot shows.
+async fn key(
+    reach: &Arc<dyn ComputerReach>,
+    name: &str,
+    session: &str,
+    keys: &str,
+) -> Result<Vec<Value>> {
+    let request = AgentRequest::Key {
+        name: name.to_owned(),
+        keys: keys.to_owned(),
+        screenshot: true,
+    };
+    let pressed = session_call(reach, session, request).await?;
+    let desktop = &pressed["screenshot"]["desktop"];
+    ensure!(desktop.is_object(), "no windows: {pressed}");
+    Ok(changes(desktop).to_vec())
+}
+
+/// What `script` printed on the display of computer `name`, trimmed, once it succeeded.
+async fn printed(reach: &Arc<dyn ComputerReach>, name: &str, script: &str) -> Result<String> {
+    let ran = desktop_exec(reach, name, script).await?;
+    ensure!(ran["exit_code"] == 0, "{script}: {ran}");
+    Ok(ran["stdout"]["text"]
+        .as_str()
+        .unwrap_or_default()
+        .trim()
+        .to_owned())
+}
+
+fn windows(desktop: &Value) -> impl Iterator<Item = &Value> {
+    desktop["windows"].as_array().into_iter().flatten()
+}
+
+fn window<'a>(desktop: &'a Value, id: &str) -> Option<&'a Value> {
+    windows(desktop).find(|window| window["id"] == id)
+}
+
+fn active(desktop: &Value) -> Option<&Value> {
+    windows(desktop).find(|window| window["active"] == true)
+}
+
+fn changes(desktop: &Value) -> &[Value] {
+    desktop["changes"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+}
+
+fn id(window: Option<&Value>) -> &str {
+    window
+        .and_then(|window| window["id"].as_str())
+        .unwrap_or_default()
+}
+
+fn is_app(window: &Value, app: &str) -> bool {
+    window["app"]
+        .as_str()
+        .is_some_and(|named| named.eq_ignore_ascii_case(app))
+}
+
+fn is_change(change: &Value, kind: &str, id: &str) -> bool {
+    change["change"] == kind && change["window"] == id
+}
+
+fn changed(changes: &[Value], kind: &str, window: &Value) -> bool {
+    changes
+        .iter()
+        .any(|change| is_change(change, kind, id(Some(window))))
+}
+
+fn bounds(window: &Value) -> Result<[i64; 4]> {
+    serde_json::from_value(window["bounds"].clone()).map_err(|error| eyre!("{error}: {window}"))
+}
+
+fn near(pointer: &Value, at: [i64; 2]) -> bool {
+    serde_json::from_value::<[i64; 2]>(pointer.clone()).is_ok_and(|pointer| {
+        pointer
+            .iter()
+            .zip(at)
+            .all(|(pointer, at)| (pointer - at).abs() <= ROUNDING)
+    })
+}
+
 /// Writes the engine's logged `computer` decisions, oldest first, where [`CALIBRATION_ENV`] says.
 fn write_calibration(agent_state: &StateDir) -> Result<()> {
     let Some(path) = env::var_os(CALIBRATION_ENV) else {
@@ -656,7 +1603,7 @@ fn write_calibration(agent_state: &StateDir) -> Result<()> {
 async fn drive_desktop(computers: &Arc<Computers>, name: &str, archive: &Path) -> Result<()> {
     let loaded = timed(
         "loaded the desktop image",
-        computers.backend().load_image(archive),
+        computers.backend().load_image(archive, &[], &|_| {}),
     )
     .await?;
     let image = loaded
@@ -1373,22 +2320,102 @@ impl Window {
     }
 }
 
-async fn run(home: &Path, state: &StateDir) {
+async fn run(
+    home: &Path,
+    state: &StateDir,
+    prefix: &str,
+    work: impl AsyncFnOnce(&Path, &StateDir, &str) -> Result<()>,
+) {
     if let KernelStatus::Missing(offer) = kernel::status(home).unwrap() {
-        timed("downloaded the kernel", offer.accept())
+        timed("downloaded the kernel", offer.accept(&|_| {}))
             .await
             .unwrap();
     }
-    let name = format!("{NAME_PREFIX}-{}", std::process::id());
-    let exercised = exercise(home, state, &name).await;
+    let name = format!("{prefix}-{}", std::process::id());
+    let worked = work(home, state, &name).await;
     let removed = match open(home, state).await {
         Ok(opened) => timed("removed", opened.computers.remove(&name, true, None))
             .await
             .map_err(Into::into),
         Err(error) => Err(error),
     };
-    exercised.unwrap();
+    worked.unwrap();
     removed.unwrap();
+}
+
+async fn resized(home: &Path, state: &StateDir, name: &str) -> Result<()> {
+    let Opened { computers, .. } = open(home, state).await?;
+    timed("created", computers.create(request(name))).await?;
+    let first_disk = guest_number(&computers, name, ROOT_DISK_MIB).await?;
+
+    let live = Resize {
+        cpus: Some(GROWN_CPUS),
+        disk_gib: Some(LIVE_DISK_GIB),
+        ..Resize::default()
+    };
+    let grown = timed(
+        "resized while running",
+        computers.resize(name, None, None, live, ResizePolicy::Now),
+    )
+    .await?;
+    ensure!(
+        grown.next_start().is_none(),
+        "a live change left {:?} for the next start",
+        grown.next_start()
+    );
+    let cpus = guest_number(&computers, name, COUNT_CPUS).await?;
+    ensure!(cpus == u64::from(GROWN_CPUS), "the guest has {cpus} CPUs");
+    let live_disk = guest_number(&computers, name, ROOT_DISK_MIB).await?;
+    ensure!(
+        live_disk >= first_disk + MIB_PER_GIB,
+        "the disk went from {first_disk} MiB to {live_disk} MiB while running"
+    );
+
+    timed("stopped", computers.stop(name, None)).await?;
+    let stopped = Resize {
+        disk_gib: Some(STOPPED_DISK_GIB),
+        ..Resize::default()
+    };
+    computers
+        .resize(name, None, None, stopped, ResizePolicy::Now)
+        .await?;
+    timed("started", computers.start(name, None)).await?;
+    let stopped_disk = guest_number(&computers, name, ROOT_DISK_MIB).await?;
+    ensure!(
+        stopped_disk >= live_disk + MIB_PER_GIB,
+        "the disk went from {live_disk} MiB to {stopped_disk} MiB while stopped"
+    );
+
+    let unbootable = Resize {
+        memory_mib: Some(UNBOOTABLE_MEMORY_MIB),
+        ..Resize::default()
+    };
+    let restarted = timed(
+        "restarted with too little memory to boot",
+        computers.resize(name, None, None, unbootable, ResizePolicy::Restart),
+    )
+    .await;
+    ensure!(
+        matches!(&restarted, Err(RegistryError::RolledBack { size, .. }) if size.memory_mib == MEMORY_MIB),
+        "{restarted:?}"
+    );
+    let back = computers.get(name).await?;
+    ensure!(
+        back.state == Some(ComputerState::Running),
+        "{:?}",
+        back.state
+    );
+    ensure!(back.size().memory_mib == MEMORY_MIB, "{:?}", back.size());
+    let output = run_script(&computers, name, SUCCESS).await?;
+    ensure!(output.code == 0, "{output:?}");
+    Ok(())
+}
+
+/// The number `script` prints in computer `name`.
+async fn guest_number(computers: &Computers, name: &str, script: &str) -> Result<u64> {
+    let output = run_script(computers, name, script).await?;
+    ensure!(output.code == 0, "{output:?}");
+    Ok(String::from_utf8_lossy(&output.stdout).trim().parse()?)
 }
 
 /// Starts a command that would run for ten minutes and kills it.

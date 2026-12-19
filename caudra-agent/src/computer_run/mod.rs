@@ -394,8 +394,8 @@ impl Driver {
         self.reach.call(self.agent_call(request)).await.into()
     }
 
-    /// Sends input `request` of a run scoped to `apps`, which the desktop sends only while the
-    /// active window belongs to one of them.
+    /// Sends `request` of a run scoped to `apps`: input the desktop sends only while the active
+    /// window belongs to one of them, or a look that shows the titles of their windows only.
     async fn ask_in(
         &self,
         request: AgentRequest,

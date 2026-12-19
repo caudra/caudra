@@ -24,6 +24,7 @@ import type { CenterTab, TabId } from "@/center/model"
 import type { Context } from "@/composer/draft"
 import { Notice } from "#web/components/surfaces/notice"
 import { StatusPill } from "#web/components/surfaces/status-pill"
+import { TransferProgress } from "#web/components/surfaces/transfer-progress"
 import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "#web/components/ui/dialog"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from "#web/components/ui/dropdown-menu"
 import { usePhoneLayout } from "#web/hooks/use-mobile"
@@ -39,7 +40,7 @@ import { Control } from "./control"
 import { fallbackText } from "./dom-messages"
 import { receiveGrab, selectionContext } from "./grab"
 import { ActionItem, BrowserMenu, type MenuAction } from "./menu"
-import { INCOGNITO, installing } from "./model"
+import { INCOGNITO, installing, installTitle, installTransfer } from "./model"
 import { groupPorts, PortSections, useBrowserProject } from "./ports"
 import { ProfilePicker } from "./profile-picker"
 import { SandboxRefused, UnsandboxedNotice } from "./sandbox"
@@ -63,6 +64,7 @@ import { type SendTo, type SendToOptions, useSendTo } from "#web/sessions/use-se
 import { ADD_TO_SESSION, addToLabel, useSessionPickerDialog } from "#web/sessions/send-to-session"
 import "./browser.css"
 
+const BROWSER_INSTALLED = "Browser installed. Connecting…"
 const OFFLINE: Record<Exclude<ConnectionState, "live"> | "paused", string> = {
   connecting: "The browser is still connecting.",
   reconnecting: "The browser is reconnecting.",
@@ -789,20 +791,15 @@ function PageDialog({ tab, send }: { tab: Tab; send: BrowserSession["send"] }) {
   )
 }
 
-function progressText(progress: InstallProgress) {
+/** How an install that is not under way ended, or null before it started. */
+function installOutcome(progress: InstallProgress) {
   switch (progress.state) {
-    case "idle":
-      return null
-    case "resolving":
-      return "Finding the current Chrome for Testing release…"
-    case "downloading":
-      return `Downloading ${Math.round(progress.received / 1024 / 1024)} MB${progress.total ? ` of ${Math.round(progress.total / 1024 / 1024)} MB` : ""}…`
-    case "unpacking":
-      return "Unpacking the browser…"
     case "done":
-      return "Browser installed. Connecting…"
+      return <p role="status">{BROWSER_INSTALLED}</p>
     case "failed":
-      return progress.error
+      return <p role="alert">{progress.error}</p>
+    default:
+      return null
   }
 }
 
@@ -817,7 +814,7 @@ function InstallBrowser({
   const started = useRef(false)
   const progress = status.install
   const busy = submitting || installing(progress)
-  const progressMessage = progressText(progress)
+  const title = installTitle(progress)
   const start = async (chosen: Flavor) => {
     setSubmitting(true)
     try {
@@ -870,16 +867,9 @@ function InstallBrowser({
       >
         {busy ? "Installing browser…" : "Download browser"}
       </button>
-      {progressMessage && (
-        <p role={progress.state === "failed" ? "alert" : "status"}>{progressMessage}</p>
-      )}
-      {progress.state === "downloading" && (
-        <progress
-          aria-label="Browser download"
-          value={progress.total ? progress.received : undefined}
-          max={progress.total ?? undefined}
-        />
-      )}
+      {title === null
+        ? installOutcome(progress)
+        : <TransferProgress title={title} transfer={installTransfer(progress)} data-testid="browser-install-progress" />}
     </div>
   )
 }

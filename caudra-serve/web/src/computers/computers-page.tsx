@@ -1,8 +1,9 @@
+import { useState } from "react"
 import { useNavigate, useRouter, useRouterState } from "@tanstack/react-router"
 import { MonitorIcon, PlusIcon } from "lucide-react"
 import { useShallow } from "zustand/react/shallow"
 
-import { UNAVAILABLE, type Computer, type ComputerImage } from "@/computers/api"
+import { UNAVAILABLE, type Computer, type ComputerImage, type FailedCreate } from "@/computers/api"
 import { COMPUTERS_TITLE, creatorText, imageText, resourcesText } from "@/computers/text"
 import { docsAddress } from "@/docs/address"
 import { useNodeComputers } from "@/headless/use-computers"
@@ -20,7 +21,8 @@ import { PageHeader } from "#web/fleet/layout"
 import { MachineMark } from "#web/nodes/machine-mark"
 import { computersSearch, COMPUTERS_PATH } from "./address"
 import { CreateComputerDialog, NEW_COMPUTER } from "./create-dialog"
-import { ComputerActions, ComputerStatePill, FailedRead, RuntimeCard } from "./parts"
+import { ComputerActions, ComputerStatePill, CreationProgress, FailedCreateCard, FailedRead, NextStartPill, RuntimeCard } from "./parts"
+import { ChangeSizeDialog } from "./size-dialog"
 
 export const COMPUTERS_DETAIL = "Virtual machines on this server and the machines linked to it. Each has its own disk and terminals, and you and your agents share them."
 export const NO_COMPUTERS = "No computers yet. Create one to get a Linux machine separate from this server."
@@ -34,7 +36,7 @@ export const OFFLINE_LISTED = "This machine is offline. Its computers show as la
 export const OFFLINE_UNLISTED = "This machine is offline. Its computers show here once it reconnects."
 
 function usedText(computer: Computer) {
-  return <span>Used <When at={computer.used_ms} /></span>
+  return computer.used_ms > 0 ? <span>Used <When at={computer.used_ms} /></span> : null
 }
 
 function HowComputersWork() {
@@ -49,6 +51,7 @@ function HowComputersWork() {
 /** A computer's row, which opens it and offers its actions only while its machine is `reachable`. */
 function ComputerCard({ node, computer, images, reachable }: { node: NodeId; computer: Computer; images: ComputerImage[] | null; reachable: boolean }) {
   const navigate = useNavigate()
+  const [sizing, setSizing] = useState(false)
   return (
     <ListCard
       icon={MonitorIcon}
@@ -59,7 +62,8 @@ function ComputerCard({ node, computer, images, reachable }: { node: NodeId; com
         <>
           <ComputerStatePill computer={computer} />
           {computer.capabilities.desktop && <StatusPill size="sm" label={DESKTOP} />}
-          {reachable && <ComputerActions node={node} computer={computer} layout="row" />}
+          <NextStartPill computer={computer} />
+          {reachable && <ComputerActions node={node} computer={computer} layout="row" changeSize={() => setSizing(true)} />}
         </>
       }
       meta={
@@ -73,14 +77,18 @@ function ComputerCard({ node, computer, images, reachable }: { node: NodeId; com
       }
       data-testid="computer-row"
       data-computer={computer.name}
-    />
+    >
+      {reachable && <CreationProgress computer={computer} image={imageText(computer, images)} className="mt-2" />}
+      {sizing && <ChangeSizeDialog node={node} name={computer.name} close={() => setSizing(false)} />}
+    </ListCard>
   )
 }
 
-function ComputerList({ node, listing, images, reachable }: { node: NodeId; listing: Computer[]; images: ComputerImage[] | null; reachable: boolean }) {
+function ComputerList({ node, listing, failed = [], images, reachable }: { node: NodeId; listing: Computer[]; failed?: FailedCreate[]; images: ComputerImage[] | null; reachable: boolean }) {
   return (
     <ul className="flex flex-col gap-2" data-testid="computers">
       {listing.map((computer) => <ComputerCard key={computer.name} node={node} computer={computer} images={images} reachable={reachable} />)}
+      {failed.map((create) => <FailedCreateCard key={create.name} node={node} failed={create} images={images} />)}
     </ul>
   )
 }
@@ -91,6 +99,7 @@ function MachineComputers({ node, offline, unavailable }: { node: NodeId; offlin
   const refresh = useApp((state) => state.refreshComputers)
   const retry = () => void refresh(node)
   const installed = runtime?.installed ?? false
+  const failed = runtime?.failed ?? []
   if (offline) {
     return (
       <>
@@ -106,8 +115,8 @@ function MachineComputers({ node, offline, unavailable }: { node: NodeId; offlin
       {runtimeError && <FailedRead refusal={runtimeError} retry={retry} data-testid="computers-runtime-failed" />}
       {runtime && <RuntimeCard node={node} runtime={runtime} />}
       {listing === null && !error && <p role="status" className="text-sm text-muted-foreground">{LOADING_COMPUTERS}</p>}
-      {listing?.length === 0 && installed && <EmptyState icon={MonitorIcon} action={<HowComputersWork />} data-testid="computers-empty">{NO_COMPUTERS}</EmptyState>}
-      {listing && listing.length > 0 && <ComputerList node={node} listing={listing} images={images} reachable />}
+      {listing?.length === 0 && failed.length === 0 && installed && <EmptyState icon={MonitorIcon} action={<HowComputersWork />} data-testid="computers-empty">{NO_COMPUTERS}</EmptyState>}
+      {listing && listing.length + failed.length > 0 && <ComputerList node={node} listing={listing} failed={failed} images={images} reachable />}
     </>
   )
 }

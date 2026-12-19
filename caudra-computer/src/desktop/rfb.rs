@@ -7,7 +7,7 @@
 //! earlier one is shown, and no input aimed at it is sent.
 
 use std::collections::VecDeque;
-use std::future::pending;
+use std::future::{Future, pending, poll_fn};
 use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -24,8 +24,8 @@ use tokio::time::{
     Instant, MissedTickBehavior, Sleep, interval, sleep, sleep_until, timeout, timeout_at,
 };
 use vnc::{
-    ClientKeyEvent, ClientMouseEvent, PixelFormat, VncClient, VncConnector, VncEncoding, VncError,
-    VncEvent, X11Event,
+    ClientKeyEvent, ClientMouseEvent, DesktopLayout, DesktopReason, DesktopUpdate, PixelFormat,
+    ResizeError, VncClient, VncConnector, VncEncoding, VncError, VncEvent, X11Event,
 };
 use zeroize::Zeroizing;
 
@@ -71,6 +71,13 @@ const BANNER_BYTES: usize = 12;
 const UPDATE_REQUEST_BYTES: u64 = 10;
 const KEY_EVENT_BYTES: u64 = 8;
 const POINTER_EVENT_BYTES: u64 = 6;
+/// A SetDesktopSize of one screen, and the update request vnc-rs sends behind it.
+const SET_DESKTOP_SIZE_BYTES: u64 = 34;
+/// How long a resize may wait for the session, and for the guest to confirm it.
+const RESIZE_WAIT: Duration = Duration::from_secs(15);
+const RESIZE_UNKNOWN: &str = "the desktop's VNC server has not said it takes a new size";
+const RESIZE_BUSY: &str = "the desktop is still changing size";
+const RESIZE_TIMED_OUT: &str = "the desktop did not confirm its new size in time";
 const WRONG_PASSWORD: &str = "the desktop refused its password";
 const UNSUPPORTED_SECURITY: &str =
     "the desktop asked for a kind of authentication Caudra does not use";
@@ -96,6 +103,25 @@ enum Command {
     Inputs(Inputs),
     /// Asks for the screen of the session connected now, once the guest drew on it.
     Snapshot(oneshot::Sender<Option<Frame>>),
+    Resize(Resize),
+}
+
+/// A new screen size asked for behind `fence`, answered once the guest took it or refused.
+struct Resize {
+    width: u16,
+    height: u16,
+    fence: Option<Fence>,
+    reply: Answer,
+}
+
+type Answer = oneshot::Sender<Result<(), DesktopError>>;
+/// vnc-rs's resize, which dispatches when first polled and then waits for the guest's answer.
+type Answering = Pin<Box<dyn Future<Output = Result<DesktopLayout, ResizeError>> + Send>>;
+
+/// A resize written to the guest that it has not answered yet, and who waits for it, if anyone.
+struct Resizing {
+    answer: Answering,
+    reply: Option<Answer>,
 }
 
 struct Inputs {
@@ -164,6 +190,8 @@ struct Shared {
     /// The pointer image of the session connected now, kept apart from the status so that a
     /// pointer moving over a still screen keeps no screenshot waiting.
     cursor: Mutex<Option<Arc<Cursor>>>,
+    /// The screen size each session asks for once connected, as it was last given.
+    kept_size: Mutex<Option<(u16, u16)>>,
 }
 
 impl Shared {
@@ -387,6 +415,45 @@ impl Desktop for RfbDesktop {
             .map_err(|_| self.shared.unreachable())?
     }
 
+    async fn resize(
+        &self,
+        width: u16,
+        height: u16,
+        fence: Option<Fence>,
+    ) -> Result<(), DesktopError> {
+        if matches!(
+            self.shared.status.borrow().link,
+            Link::Failed(_) | Link::Closed
+        ) {
+            return Err(self.shared.unreachable());
+        }
+        let (reply, answer) = oneshot::channel();
+        let command = Command::Resize(Resize {
+            width,
+            height,
+            fence,
+            reply,
+        });
+        let resized = async {
+            self.commands
+                .send(command)
+                .await
+                .map_err(|_| self.shared.unreachable())?;
+            answer.await.map_err(|_| self.shared.unreachable())?
+        };
+        timeout(RESIZE_WAIT, resized)
+            .await
+            .map_err(|_| DesktopError::NotResized(RESIZE_TIMED_OUT.to_owned()))?
+    }
+
+    fn keep_size(&self, width: u16, height: u16) {
+        *lock(&self.shared.kept_size) = Some((width, height));
+    }
+
+    fn kept_size(&self) -> Option<(u16, u16)> {
+        *lock(&self.shared.kept_size)
+    }
+
     fn close(&self) {
         self.task.abort();
         self.shared.end(Link::Closed);
@@ -578,6 +645,9 @@ async fn refuse_inputs(
                     Some(Command::Snapshot(reply)) => {
                         let _ = reply.send(None);
                     }
+                    Some(Command::Resize(resize)) => {
+                        let _ = resize.reply.send(Err(shared.unreachable()));
+                    }
                     Some(Command::Refresh | Command::Redraw(_)) => {}
                     None => return false,
                 }
@@ -630,7 +700,7 @@ where
         .map_err(|_| DesktopError::Unreachable("the VNC handshake timed out".to_owned()))??;
     let mut session = Session {
         epoch: shared.begin(),
-        client,
+        client: Arc::new(client),
         shared,
         screen: None,
         queued: UPDATE_REQUEST_BYTES,
@@ -639,6 +709,8 @@ where
         unwritten,
         redraws: 0,
         redrawing: None,
+        resizing: None,
+        kept_size_asked: false,
     };
     let mut refresh = interval(REFRESH_INTERVAL);
     refresh.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -650,7 +722,13 @@ where
     loop {
         let wanted = shared.wanted.load(Ordering::Relaxed) > 0;
         tokio::select! {
-            event = session.client.recv_event() => session.apply(event.map_err(protocol)?, &mut spent.pixels)?,
+            event = session.client.recv_event() => {
+                session.apply(event.map_err(protocol)?, &mut spent.pixels)?;
+                if let Some(ended) = session.ask_kept_size().await? {
+                    return Ok(ended);
+                }
+            }
+            answer = answered(&mut session.resizing) => session.resized(answer),
             command = commands.recv() => match command {
                 Some(command) => {
                     spent.used = Instant::now();
@@ -668,7 +746,7 @@ where
 
 /// A connected session, which alone holds the screen the guest drew.
 struct Session<'a> {
-    client: VncClient,
+    client: Arc<VncClient>,
     shared: &'a Shared,
     epoch: u64,
     screen: Option<Screen>,
@@ -683,6 +761,9 @@ struct Session<'a> {
     /// The latest of them while the guest has not drawn it whole yet, with the pixels it drew
     /// since.
     redrawing: Option<(u64, u64)>,
+    resizing: Option<Resizing>,
+    /// Whether the size kept from earlier sessions was asked for in this one.
+    kept_size_asked: bool,
 }
 
 impl Session<'_> {
@@ -691,15 +772,18 @@ impl Session<'_> {
         let now = Instant::now().into_std();
         let (drew, resized) = match event {
             VncEvent::SetResolution(size) => {
-                budget.charge(u64::from(size.width) * u64::from(size.height), now)?;
-                let resized = match self.screen.as_mut() {
-                    Some(screen) => screen.resize(size.width, size.height)?,
-                    None => {
-                        self.screen = Some(Screen::new(size.width, size.height, self.epoch)?);
-                        true
-                    }
-                };
-                (None, resized)
+                self.guest_sized(size.width, size.height);
+                (None, self.sized(size.width, size.height, budget)?)
+            }
+            VncEvent::DesktopUpdate(DesktopUpdate {
+                layout: Some(layout),
+                reason,
+                ..
+            }) => {
+                if reason != DesktopReason::ThisClient {
+                    self.guest_sized(layout.width, layout.height);
+                }
+                (None, self.sized(layout.width, layout.height, budget)?)
             }
             VncEvent::RawImage(rect, pixels) => {
                 let rect = Rect::from(rect);
@@ -752,6 +836,166 @@ impl Session<'_> {
         Ok(())
     }
 
+    /// Takes the guest's screen size, spending a whole screen of `budget`. True when it changed.
+    fn sized(
+        &mut self,
+        width: u16,
+        height: u16,
+        budget: &mut PixelBudget,
+    ) -> Result<bool, DesktopError> {
+        let area = u64::from(width) * u64::from(height);
+        budget.charge(area, Instant::now().into_std())?;
+        match self.screen.as_mut() {
+            Some(screen) => screen.resize(width, height),
+            None => {
+                self.screen = Some(Screen::new(width, height, self.epoch)?);
+                Ok(true)
+            }
+        }
+    }
+
+    /// Asks the guest for a `width` by `height` screen behind `fence`, answering `reply` once it
+    /// took it or refused. One resize at a time, and only once the guest told its layout. Some
+    /// when the session ended for it.
+    async fn ask_size(
+        &mut self,
+        width: u16,
+        height: u16,
+        fence: Option<Fence>,
+        reply: Option<Answer>,
+    ) -> Result<Option<Ended>, DesktopError> {
+        let refusal = match self.client.desktop_layout() {
+            _ if self.resizing.is_some() => RESIZE_BUSY,
+            None => RESIZE_UNKNOWN,
+            Some(layout) if (layout.width, layout.height) == (width, height) => {
+                reply_to(reply, Ok(()));
+                return Ok(None);
+            }
+            Some(_) => return self.dispatch_size(width, height, fence, reply).await,
+        };
+        reply_to(reply, Err(DesktopError::NotResized(refusal.to_owned())));
+        Ok(None)
+    }
+
+    /// Hands the resize to vnc-rs and waits until its connection loop wrote it, as a batch of
+    /// input is: only while `fence` stands, a takeover meanwhile shutting the gate and resetting
+    /// the connection. Its bytes count as queued only once vnc-rs took them, so a resize refused
+    /// at once leaves no input waiting for bytes that never go. The guest's answer comes later,
+    /// to [`Self::resized`].
+    async fn dispatch_size(
+        &mut self,
+        width: u16,
+        height: u16,
+        mut fence: Option<Fence>,
+        reply: Option<Answer>,
+    ) -> Result<Option<Ended>, DesktopError> {
+        if let Some(fence) = &fence {
+            *lock(&self.gate) = Gate::Fenced(fence.clone());
+        }
+        let client = Arc::clone(&self.client);
+        let mut answer: Answering =
+            Box::pin(async move { client.resize_desktop(width, height).await });
+        let first = poll_fn(|context| Poll::Ready(answer.as_mut().poll(context))).await;
+        if let Poll::Ready(refused) = first {
+            *lock(&self.gate) = Gate::Open;
+            self.answer_resize(refused, reply);
+            return Ok(None);
+        }
+        self.queued += SET_DESKTOP_SIZE_BYTES;
+        let delivered = tokio::select! {
+            biased;
+            () = moved(&mut fence) => Err(None),
+            early = answer.as_mut() => Err(Some(early)),
+            delivered = timeout(WRITE_DEADLINE, self.delivered()) => Ok(delivered),
+        };
+        let written = match delivered {
+            Err(Some(early)) => {
+                if undispatched(&early) {
+                    self.queued -= SET_DESKTOP_SIZE_BYTES;
+                }
+                *lock(&self.gate) = Gate::Open;
+                self.answer_resize(early, reply);
+                return Ok(None);
+            }
+            Err(None) => Err(DesktopError::TookControl),
+            Ok(delivered) => delivered.unwrap_or(Err(DesktopError::Stalled(WRITE_DEADLINE))),
+        };
+        match written {
+            Ok(()) => {
+                *lock(&self.gate) = Gate::Open;
+                self.resizing = Some(Resizing { answer, reply });
+                Ok(None)
+            }
+            Err(DesktopError::TookControl) => {
+                *lock(&self.gate) = Gate::Shut;
+                reply_to(reply, Err(DesktopError::TookControl));
+                Ok(Some(Ended::Reset))
+            }
+            Err(error) => {
+                *lock(&self.gate) = Gate::Shut;
+                let told = match &error {
+                    DesktopError::Stalled(stalled) => DesktopError::Stalled(*stalled),
+                    other => DesktopError::Unreachable(other.to_string()),
+                };
+                reply_to(reply, Err(told));
+                Err(error)
+            }
+        }
+    }
+
+    /// Once the guest told its layout, asks for the size an earlier session was given.
+    async fn ask_kept_size(&mut self) -> Result<Option<Ended>, DesktopError> {
+        if self.kept_size_asked {
+            return Ok(None);
+        }
+        let (Some(_), Some(screen)) = (self.client.desktop_layout(), &self.screen) else {
+            return Ok(None);
+        };
+        self.kept_size_asked = true;
+        let shown = screen.geometry();
+        let kept = *lock(&self.shared.kept_size);
+        match kept {
+            Some((width, height)) if (shown.width, shown.height) != (width, height) => {
+                self.ask_size(width, height, None, None).await
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Keeps the size the guest changed to on its own for later sessions, once this one asked
+    /// for the size kept and while no resize of its own waits for an answer, so a session that
+    /// connects again never undoes the guest's own resolution.
+    fn guest_sized(&self, width: u16, height: u16) {
+        if !self.kept_size_asked || self.resizing.is_some() {
+            return;
+        }
+        if let Some(kept) = lock(&self.shared.kept_size).as_mut() {
+            *kept = (width, height);
+        }
+    }
+
+    /// Hands the guest's `answer` to the resize in flight to whoever waits for it.
+    fn resized(&mut self, answer: Result<DesktopLayout, ResizeError>) {
+        if let Some(Resizing { reply, .. }) = self.resizing.take() {
+            self.answer_resize(answer, reply);
+        }
+    }
+
+    /// Hands `answer` to `reply`, and keeps the size the guest took for later sessions.
+    fn answer_resize(&self, answer: Result<DesktopLayout, ResizeError>, reply: Option<Answer>) {
+        let answer = match answer {
+            Ok(layout) => {
+                *lock(&self.shared.kept_size) = Some((layout.width, layout.height));
+                Ok(())
+            }
+            Err(error) => {
+                tracing::warn!(%error, "the desktop did not take a new size");
+                Err(DesktopError::NotResized(error.to_string()))
+            }
+        };
+        reply_to(reply, answer);
+    }
+
     fn drawn(&mut self) -> Result<&mut Screen, DesktopError> {
         self.screen
             .as_mut()
@@ -780,6 +1024,18 @@ impl Session<'_> {
                 let shown = self.shared.status.borrow().shown().is_some();
                 let _ = reply.send(self.screen.as_ref().filter(|_| shown).map(Screen::frame));
                 return Ok(None);
+            }
+            Command::Resize(Resize {
+                width,
+                height,
+                fence,
+                reply,
+            }) => {
+                if fence.as_ref().is_some_and(Fence::lost) {
+                    let _ = reply.send(Err(DesktopError::TookControl));
+                    return Ok(None);
+                }
+                return self.ask_size(width, height, fence, Some(reply)).await;
             }
             Command::Inputs(job) => job,
         };
@@ -903,6 +1159,33 @@ impl Session<'_> {
     }
 }
 
+/// Resolves with the guest's answer to the resize in flight, never without one.
+async fn answered(resizing: &mut Option<Resizing>) -> Result<DesktopLayout, ResizeError> {
+    match resizing {
+        Some(resizing) => resizing.answer.as_mut().await,
+        None => pending().await,
+    }
+}
+
+fn reply_to(reply: Option<Answer>, answer: Result<(), DesktopError>) {
+    if let Some(reply) = reply {
+        let _ = reply.send(answer);
+    }
+}
+
+/// Whether vnc-rs refused the resize `answer` answers before it queued any of its bytes.
+fn undispatched(answer: &Result<DesktopLayout, ResizeError>) -> bool {
+    matches!(
+        answer,
+        Err(ResizeError::Unsupported
+            | ResizeError::UnsupportedLayout
+            | ResizeError::InvalidDimensions
+            | ResizeError::Busy
+            | ResizeError::DispatchTimeout
+            | ResizeError::Disconnected)
+    )
+}
+
 /// Resolves once `fence`'s generation moved on, never without one.
 async fn moved(fence: &mut Option<Fence>) {
     match fence {
@@ -944,6 +1227,7 @@ where
         .add_encoding(VncEncoding::CopyRect)
         .add_encoding(VncEncoding::Raw)
         .add_encoding(VncEncoding::DesktopSizePseudo)
+        .add_encoding(VncEncoding::ExtendedDesktopSizePseudo)
         .add_encoding(VncEncoding::CursorPseudo)
         .allow_shared(true)
         .set_pixel_format(PixelFormat::rgba())
@@ -1064,7 +1348,8 @@ mod tests {
     use flate2::{Compress, Compression, FlushCompress};
     use test_case::test_case;
     use tokio::io::{
-        AsyncRead, AsyncReadExt, AsyncWriteExt, DuplexStream, ReadBuf, WriteHalf, duplex, split,
+        AsyncRead, AsyncReadExt, AsyncWriteExt, DuplexStream, ReadBuf, ReadHalf, WriteHalf, duplex,
+        split,
     };
     use tokio::sync::{mpsc, oneshot, watch};
     use tokio::task::{self, JoinHandle};
@@ -1073,7 +1358,8 @@ mod tests {
 
     use super::{
         Command, Ended, Gate, INPUT_DEADLINE, Inputs, KEY_EVENT_BYTES, Limits, Metered, REFUSED,
-        RfbDesktop, Shared, Spent, UNDECODABLE, UNKNOWN_MESSAGE, Wanted, session, settled_frame,
+        RESIZE_UNKNOWN, Resize, RfbDesktop, Shared, Spent, Status, UNDECODABLE, UNKNOWN_MESSAGE,
+        Wanted, session, settled_frame,
     };
     use crate::desktop::budget::{BYTES_PER_SECOND, ByteBudget, MIN_CHARGE, PIXELS_PER_SECOND};
     use crate::desktop::control::{Controls, Fence};
@@ -1147,13 +1433,20 @@ mod tests {
     /// nothing more leaves every later write waiting.
     const STALLED_PIPE_BYTES: usize = 1;
     /// The SetPixelFormat and SetEncodings the client sends as it ends its handshake.
-    const CLIENT_SETUP_BYTES: usize = 44;
+    const CLIENT_SETUP_BYTES: usize = 48;
     /// How many messages vnc-rs's input channel holds.
     const VNC_INPUT_SLOTS: usize = 4096;
     /// Past what the stalled connection loop holds and its channel takes, so the last of them
     /// waits for room.
     const QUEUED_KEYS: usize = VNC_INPUT_SLOTS + 2;
     const HALF_A_KEY_EVENT: usize = 4;
+    const EXTENDED_DESKTOP_SIZE: i32 = -308;
+    const SET_DESKTOP_SIZE: u8 = 251;
+    /// Why an ExtendedDesktopSize rectangle came: the server's own change, or this client's ask.
+    const SERVER_CHANGED: u16 = 0;
+    const THIS_CLIENT_ASKED: u16 = 1;
+    const SCREEN_ID: u32 = 42;
+    const WIDER: (u16, u16) = (8, 4);
 
     struct Guest {
         writes: WriteHalf<DuplexStream>,
@@ -1297,6 +1590,71 @@ mod tests {
         message
     }
 
+    /// An ExtendedDesktopSize rectangle of one `width` by `height` screen, sent for `reason`.
+    fn extended_size(reason: u16, (width, height): (u16, u16)) -> Vec<u8> {
+        let mut message = rect(reason, 0, width, height, EXTENDED_DESKTOP_SIZE);
+        message.extend([1, 0, 0, 0]);
+        message.extend(SCREEN_ID.to_be_bytes());
+        message.extend(
+            [0, 0, width, height]
+                .iter()
+                .flat_map(|value| value.to_be_bytes()),
+        );
+        message.extend(0_u32.to_be_bytes());
+        message
+    }
+
+    /// The guest's screen, `size` with its layout told, painted `color`.
+    async fn laid_out(guest: &mut Guest, running: &Running, size: (u16, u16), color: [u8; 3]) {
+        let told = update(&[
+            extended_size(SERVER_CHANGED, size),
+            raw(0, 0, size.0, size.1, color),
+        ]);
+        guest.writes.write_all(&told).await.unwrap();
+        shown_at(running, size).await;
+    }
+
+    /// Waits until the session shows a `size` screen.
+    async fn shown_at(running: &Running, size: (u16, u16)) {
+        let mut status = running.shared.status.subscribe();
+        let sized = |status: &Status| {
+            status
+                .shown()
+                .is_some_and(|shown| (shown.width, shown.height) == size)
+        };
+        timeout(WAIT, status.wait_for(sized))
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    /// The start of the SetDesktopSize message that asks for a `width` by `height` screen.
+    fn set_desktop_size((width, height): (u16, u16)) -> Vec<u8> {
+        [
+            &[SET_DESKTOP_SIZE, 0][..],
+            &width.to_be_bytes(),
+            &height.to_be_bytes(),
+        ]
+        .concat()
+    }
+
+    /// Asks the session for a `size` screen behind `fence`, returning the answer to wait for.
+    async fn resize(
+        running: &Running,
+        (width, height): (u16, u16),
+        fence: Option<Fence>,
+    ) -> oneshot::Receiver<Result<(), DesktopError>> {
+        let (reply, answer) = oneshot::channel();
+        let command = Command::Resize(Resize {
+            width,
+            height,
+            fence,
+            reply,
+        });
+        running.commands.send(command).await.unwrap();
+        answer
+    }
+
     /// The screen the session task holds, once the guest drew on it.
     async fn snapshot(running: &Running) -> Option<Frame> {
         let (reply, answer) = oneshot::channel();
@@ -1352,6 +1710,17 @@ mod tests {
     /// Reads what the guest received until it holds `needle`.
     async fn received_until(guest: &mut Guest, needle: &[u8]) -> Vec<u8> {
         received_times(guest, needle, 1).await
+    }
+
+    /// Reads `stream` a byte at a time into `received` until `done` says it holds enough.
+    async fn read_until(
+        stream: &mut ReadHalf<DuplexStream>,
+        received: &mut Vec<u8>,
+        done: impl Fn(&[u8]) -> bool,
+    ) {
+        while !done(received) {
+            received.push(stream.read_u8().await.unwrap());
+        }
     }
 
     /// Reads what the guest received until it holds `needle` `times` times.
@@ -1975,11 +2344,180 @@ mod tests {
             password_file: PathBuf::from("/nonexistent/password"),
             home: None,
             a11y: None,
+            windows: false,
             readiness: None,
         });
 
         let sent = timeout(INPUT_DEADLINE / 2, desktop.send(Vec::new(), None, None)).await;
 
         assert!(matches!(sent, Ok(Err(DesktopError::Unreachable(_)))));
+    }
+
+    #[tokio::test]
+    async fn a_resize_the_guest_agrees_to_gives_a_new_screen_and_is_kept() {
+        let (mut guest, running) = drawn().await;
+        laid_out(&mut guest, &running, WIDER, RED).await;
+        let before = shown(&running.shared);
+
+        let answer = resize(&running, (WIDTH, HEIGHT), None).await;
+        received_until(&mut guest, &set_desktop_size((WIDTH, HEIGHT))).await;
+        let agreed = update(&[extended_size(THIS_CLIENT_ASKED, (WIDTH, HEIGHT))]);
+        guest.writes.write_all(&agreed).await.unwrap();
+        timeout(WAIT, answer).await.unwrap().unwrap().unwrap();
+        let drawn = update(&[raw(0, 0, WIDTH, HEIGHT, GREEN)]);
+        guest.writes.write_all(&drawn).await.unwrap();
+        shown_at(&running, (WIDTH, HEIGHT)).await;
+
+        let after = shown(&running.shared);
+        assert_eq!((after.width, after.height), (WIDTH, HEIGHT));
+        assert!(after.generation > before.generation);
+        assert_eq!(*lock(&running.shared.kept_size), Some((WIDTH, HEIGHT)));
+    }
+
+    #[test_case(false ; "a_guest_that_never_told_its_layout")]
+    #[test_case(true ; "a_desktop_the_user_took")]
+    #[tokio::test]
+    async fn a_resize_is_refused_before_it_reaches_the_guest(taken: bool) {
+        let (_guest, running) = drawn().await;
+        let controls = Controls::default();
+        let computer = ComputerId::generate();
+        let claim = controls.claim(computer, None).unwrap();
+        if taken {
+            controls.take_over(computer);
+        }
+
+        let answer = resize(&running, WIDER, Some(claim.fence())).await;
+
+        let expected = match taken {
+            true => DesktopError::TookControl,
+            false => DesktopError::NotResized(RESIZE_UNKNOWN.to_owned()),
+        };
+        let refused = timeout(WAIT, answer).await.unwrap().unwrap();
+        assert_eq!(refused.unwrap_err().to_string(), expected.to_string());
+        assert_eq!(*lock(&running.shared.kept_size), None);
+    }
+
+    #[tokio::test]
+    async fn a_new_session_asks_for_the_size_kept_once_the_guest_tells_its_layout() {
+        let (mut guest, running) = drawn().await;
+        *lock(&running.shared.kept_size) = Some(WIDER);
+
+        laid_out(&mut guest, &running, (WIDTH, HEIGHT), RED).await;
+
+        received_until(&mut guest, &set_desktop_size(WIDER)).await;
+    }
+
+    #[tokio::test]
+    async fn input_right_after_an_accepted_resize_reaches_the_guest_behind_it() {
+        let (mut guest, running) = drawn().await;
+        laid_out(&mut guest, &running, WIDER, RED).await;
+
+        for size in [(WIDTH, HEIGHT), WIDER, (WIDTH, HEIGHT)] {
+            let resized = resize(&running, size, None).await;
+            let sent = send(
+                &running,
+                vec![key(KEYSYM_A)],
+                None,
+                None,
+                Instant::now() + WAIT,
+            )
+            .await;
+            let received = received_until(&mut guest, &key_event(KEYSYM_A)).await;
+            let agreed = update(&[extended_size(THIS_CLIENT_ASKED, size)]);
+            guest.writes.write_all(&agreed).await.unwrap();
+
+            timeout(WAIT, sent).await.unwrap().unwrap().unwrap();
+            timeout(WAIT, resized).await.unwrap().unwrap().unwrap();
+            assert!(contains(&received, &set_desktop_size(size)));
+        }
+    }
+
+    #[tokio::test]
+    async fn input_after_a_resize_refused_before_it_went_out_is_not_held_back() {
+        let (mut guest, running) = drawn().await;
+        laid_out(&mut guest, &running, WIDER, RED).await;
+        let uncertain = resize(&running, (WIDTH, HEIGHT), None).await;
+        received_until(&mut guest, &set_desktop_size((WIDTH, HEIGHT))).await;
+        let elsewhere = update(&[extended_size(THIS_CLIENT_ASKED, WIDER)]);
+        guest.writes.write_all(&elsewhere).await.unwrap();
+        timeout(WAIT, uncertain)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+
+        let refused = resize(&running, (WIDTH, HEIGHT), None).await;
+        let sent = send(
+            &running,
+            vec![key(KEYSYM_B)],
+            None,
+            None,
+            Instant::now() + WAIT,
+        )
+        .await;
+
+        assert!(matches!(
+            timeout(WAIT, refused).await.unwrap().unwrap(),
+            Err(DesktopError::NotResized(_))
+        ));
+        timeout(WAIT, sent).await.unwrap().unwrap().unwrap();
+        received_until(&mut guest, &key_event(KEYSYM_B)).await;
+    }
+
+    #[tokio::test]
+    async fn a_takeover_while_a_resize_is_written_lets_the_rest_of_it_through_to_no_one() {
+        let (client, server) = duplex(STALLED_PIPE_BYTES);
+        let running = start(client, PASSWORD, LIMITS);
+        let mut stalled = greeted(server, WIDER).await;
+        let mut setup = [0; CLIENT_SETUP_BYTES];
+        timeout(WAIT, stalled.read_exact(&mut setup))
+            .await
+            .unwrap()
+            .unwrap();
+        let told = update(&[
+            extended_size(SERVER_CHANGED, WIDER),
+            raw(0, 0, WIDER.0, WIDER.1, RED),
+        ]);
+        let (mut reads, mut writes) = split(stalled);
+        let mut received = Vec::new();
+        let told = async {
+            writes.write_all(&told).await.unwrap();
+            shown_at(&running, WIDER).await;
+        };
+        tokio::select! {
+            () = told => {}
+            () = read_until(&mut reads, &mut received, |_| false) => {}
+        }
+        let controls = Controls::default();
+        let computer = ComputerId::generate();
+        let claim = controls.claim(computer, None).unwrap();
+
+        let answer = resize(&running, (WIDTH, HEIGHT), Some(claim.fence())).await;
+        let started = received.len();
+        let begun = |read: &[u8]| read[started..].contains(&SET_DESKTOP_SIZE);
+        timeout(WAIT, read_until(&mut reads, &mut received, begun))
+            .await
+            .unwrap();
+        controls.take_over(computer);
+        let refused = timeout(WAIT, answer).await.unwrap().unwrap();
+        timeout(WAIT, reads.read_to_end(&mut received))
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert!(matches!(refused, Err(DesktopError::TookControl)));
+        assert!(matches!(ended(running).await, Ok(Ended::Reset)));
+        assert!(!contains(&received, &set_desktop_size((WIDTH, HEIGHT))));
+    }
+
+    #[tokio::test]
+    async fn a_size_the_guest_changes_to_on_its_own_is_kept_instead() {
+        let (mut guest, running) = drawn().await;
+        *lock(&running.shared.kept_size) = Some((WIDTH, HEIGHT));
+        laid_out(&mut guest, &running, (WIDTH, HEIGHT), RED).await;
+
+        laid_out(&mut guest, &running, WIDER, GREEN).await;
+
+        assert_eq!(*lock(&running.shared.kept_size), Some(WIDER));
     }
 }

@@ -21,8 +21,8 @@ use caudra_agent::tools::native::computer::wire::{
 use caudra_computer::backend::{
     BackendError, Command, ExecEvent, ExecRun, ExecSpec, FileRead, ProcessSpec,
 };
-use caudra_computer::catalog::Catalog;
-use caudra_computer::desktop::control::Owner;
+use caudra_computer::desktop::DesktopError;
+use caudra_computer::desktop::control::{Fence, Owner};
 use caudra_computer::registry::{
     AGENT_CREATOR, Computers, CreateRequest, RegistryError, USER_CREATOR,
 };
@@ -181,7 +181,7 @@ async fn answer(state: &Arc<NodeState>, call: AgentCall) -> Result<Value, Comput
     let lease = call.lease;
     let apps = call.apps.as_deref();
     Ok(match call.request {
-        AgentRequest::Images => json!(Catalog::new(&service.config().images)?.images()),
+        AgentRequest::Images => json!(service.images().await?),
         AgentRequest::List => {
             let listed = service.list().await?;
             json!(listed.iter().map(ComputerView::from).collect::<Vec<_>>())
@@ -208,6 +208,7 @@ async fn answer(state: &Arc<NodeState>, call: AgentCall) -> Result<Value, Comput
                 network,
                 project: None,
                 created_by,
+                archive: None,
             };
             json!(ComputerView::from(&created(service, request).await?))
         }
@@ -623,7 +624,9 @@ async fn exec(
 ) -> Result<ExecReply, ComputerRefusal> {
     let timeout = spec.timeout.unwrap_or_default();
     let started = Instant::now();
-    let mut run = Running(Some(started_run(computers, name, spec, expected).await?));
+    let mut run = Running(Some(
+        started_run(computers, name, spec, expected, None).await?,
+    ));
     let deadline = started + timeout + EXEC_GRACE;
     let mut capture = Capture::default();
     let mut exit_code = None;
@@ -665,17 +668,26 @@ pub(super) async fn started_run(
     name: String,
     spec: ExecSpec,
     expected: Option<ComputerId>,
+    fence: Option<Fence>,
 ) -> Result<Box<dyn ExecRun>, ComputerRefusal> {
+    let fell = |fence: &Option<Fence>| fence.as_ref().is_some_and(Fence::lost);
     let (deliver, delivered) = oneshot::channel();
+    let dispatch = fence.clone();
     tokio::spawn(async move {
+        if fell(&dispatch) {
+            return;
+        }
         let run = computers.exec(&name, spec, expected.as_ref()).await;
         if let Err(Ok(undelivered)) = deliver.send(run) {
             terminate(undelivered).await;
         }
     });
-    let run = delivered.await.map_err(|_| ComputerRefusal::Request {
-        status: StatusCode::INTERNAL_SERVER_ERROR,
-        message: EXEC_LOST.to_owned(),
+    let run = delivered.await.map_err(|_| match fell(&fence) {
+        true => DesktopError::TookControl.into(),
+        false => ComputerRefusal::Request {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            message: EXEC_LOST.to_owned(),
+        },
     })?;
     Ok(run?)
 }
@@ -858,24 +870,26 @@ mod tests {
     use base64::engine::general_purpose::STANDARD;
     use caudra_agent::tools::native::computer::wire::{
         AGENT_PATH, ActReply, ActResult, AgentCall, AgentReply, AgentRequest, ClipboardReply,
-        ControlReply, DescribeReply, EDITABLE_STATE, ElementOp, ExecReply, FOCUSED_STATE,
-        HoldState, MAX_CLIPBOARD_BYTES, MAX_FILE_BYTES, MAX_KEYS_BYTES, OUTSIDE_RUN_APPS,
-        ObserveReply, PROTOCOL_VERSION, PointerButton, PreviewReply, RUN_PAUSED, ReadReply,
-        ScreenshotReply, SinceReply, TERMINAL_ROLE as WIRE_TERMINAL_ROLE, USER_HOLDS_FIELD,
-        WaitForReply,
+        ControlReply, DescribeReply, DesktopReply, EDITABLE_STATE, ElementOp, ExecReply,
+        FOCUSED_STATE, HoldState, InputReply, MAX_CLIPBOARD_BYTES, MAX_FILE_BYTES, MAX_KEYS_BYTES,
+        OUTSIDE_RUN_APPS, ObserveReply, PROTOCOL_VERSION, PointerButton, PreviewReply, RUN_PAUSED,
+        ReadReply, ScreenshotReply, SinceReply, TERMINAL_ROLE as WIRE_TERMINAL_ROLE,
+        USER_HOLDS_FIELD, WaitForReply,
     };
     use caudra_browser::codrive::{RunEvent, RunStep, StepStatus};
+    use caudra_browser::wire::decode_frame;
     use caudra_computer::backend::{BackendError, Command, ImageInfo};
-    use caudra_computer::catalog::{A11Y_LABEL, USER_LABEL, VNC_LABEL};
+    use caudra_computer::catalog::{A11Y_LABEL, USER_LABEL, VNC_LABEL, WINDOWS_LABEL, WINDOWS_ON};
     use caudra_computer::desktop::a11y::{
-        self, A11yError, HELPER_VERSION, MAX_HELPER_BYTES, Stale,
+        self, A11yError, HELPER_VERSION, MAX_HELPER_BYTES, Stale, TREE_VERSION,
     };
-    use caudra_computer::desktop::control::{AgentCursor, Controls, Owner};
+    use caudra_computer::desktop::control::{AgentCursor, Controls, Owner, Writer};
     use caudra_computer::desktop::fake::{FAKE_HEIGHT, FAKE_WIDTH, FakeDesktop};
     use caudra_computer::desktop::input::{self, Button, Input};
     use caudra_computer::desktop::keys::{self, KeyError};
     use caudra_computer::desktop::screen::{Cursor, Rect};
     use caudra_computer::desktop::shots::ShotError;
+    use caudra_computer::desktop::windows::{WINDOWS_FLAG, WINDOWS_TIMEOUT, WindowsError};
     use caudra_computer::desktop::{DesktopError, NO_SESSION};
     use caudra_computer::fake::{CannedExec, FakeBackend, FakeFile};
     use caudra_computer::registry::{AGENT_CREATOR, RegistryError};
@@ -968,6 +982,10 @@ mod tests {
     const BROWSER_PID: u32 = 4343;
     const EDITOR_TITLE: &str = "notes.txt - Mousepad";
     const EDITOR_APP: &str = "mousepad";
+    const TERMINAL_WINDOW: u64 = 0x0260_0004;
+    const TERMINAL_PID: u32 = 4343;
+    const TERMINAL_TITLE: &str = "Terminal - ubuntu@box: ~";
+    const X_SESSION: &str = "0123456789abcdef";
     const BROWSER_APP: &str = "firefox";
     const BUS: &str = ":1.42";
     const SAVE_PATH: &str = "/org/a11y/atspi/accessible/7";
@@ -1299,9 +1317,17 @@ mod tests {
         .unwrap()
     }
 
+    /// Waits for a frame and acknowledges it as painted, so the viewer's pointer counts in it.
     async fn framed(viewer: &mut Viewer) {
         time::timeout(WAIT, async {
-            while !matches!(viewer.next().await, Some(Ok(Message::Binary(_)))) {}
+            loop {
+                if let Some(Ok(Message::Binary(bytes))) = viewer.next().await {
+                    let (header, _) = decode_frame::<Value>(&bytes).unwrap();
+                    let ack = json!({"type": "ack", "seq": header["seq"]});
+                    viewer.send(Message::text(ack.to_string())).await.unwrap();
+                    return;
+                }
+            }
         })
         .await
         .unwrap();
@@ -1341,6 +1367,7 @@ mod tests {
             name: NAME.to_owned(),
             max_dimension: Some(HALF_WIDTH),
             fresh: false,
+            reask: false,
         }
     }
 
@@ -1662,6 +1689,7 @@ mod tests {
                 name: NAME.to_owned(),
                 max_dimension: Some(HALF_WIDTH),
                 fresh,
+                reask: false,
             })
             .unwrap(),
         )
@@ -1982,7 +2010,8 @@ mod tests {
         let started = rig.until(|| rig.backend().execs() == execs + 1);
 
         rig.controls().take_over(id);
-        rig.server.block_on(rig.controls().settle(id));
+        rig.server
+            .block_on(rig.controls().settle(id, Writer::Agent));
         let killed = rig.backend().kills() - kills;
         let answer: Result<Value, String> =
             serde_json::from_str::<AgentReply>(&rig.server.block_on(calling).unwrap())
@@ -2064,7 +2093,7 @@ mod tests {
         assert_eq!(refused, Err(DesktopError::Key(unknown).to_string()));
     }
 
-    #[test_case(AgentRequest::Screenshot { name: NAME.to_owned(), max_dimension: None, fresh: false } ; "screenshot")]
+    #[test_case(AgentRequest::Screenshot { name: NAME.to_owned(), max_dimension: None, fresh: false, reask: false } ; "screenshot")]
     #[test_case(click(UNKNOWN_SHOT, 0, 0) ; "click")]
     #[test_case(AgentRequest::Type { name: NAME.to_owned(), text: TYPED.to_owned(), screenshot: false } ; "type")]
     #[test_case(AgentRequest::Clipboard { name: NAME.to_owned(), text: None } ; "clipboard")]
@@ -2726,7 +2755,7 @@ mod tests {
         /// Makes the accessibility helper write `output` and exit with `code`.
         fn helper_writes(&self, output: &[u8], code: i32) {
             self.backend()
-                .on_exec(helper_command(A11Y.to_owned()), canned(output, code));
+                .on_exec(helper_command(A11Y.to_owned(), &[]), canned(output, code));
         }
 
         fn observe(&self, marks: bool) -> Result<ObserveReply, String> {
@@ -2836,7 +2865,7 @@ mod tests {
     fn helper_output(xid: u64, pid: u32, elements: Vec<Value>) -> Vec<u8> {
         let count = elements.len();
         json!({
-            "version": HELPER_VERSION,
+            "version": TREE_VERSION,
             "window": {
                 "xid": xid, "pid": pid, "title": EDITOR_TITLE,
                 "bounds": [0, 0, FAKE_WIDTH, FAKE_HEIGHT], "transient_for": null,
@@ -2945,7 +2974,7 @@ mod tests {
     #[test_case(b"{not json".to_vec(), 0 ; "malformed")]
     #[test_case(vec![b' '; MAX_HELPER_BYTES + 1], 0 ; "past_the_most_output")]
     #[test_case(editor_with(vec![save_button()]), HELPER_FAILED ; "a_failed_helper")]
-    #[test_case(json!({ "version": HELPER_VERSION + 1 }).to_string().into_bytes(), 0 ; "another_version")]
+    #[test_case(json!({ "version": TREE_VERSION + 1 }).to_string().into_bytes(), 0 ; "another_version")]
     fn an_observation_falls_back_to_its_screenshot_past_helper_output_it_cannot_trust(
         output: Vec<u8>,
         code: i32,
@@ -3496,5 +3525,200 @@ mod tests {
             (BUTTON_ROLE, SAVE, Some(EDITOR_TITLE))
         );
         assert!(desktop.inputs().is_empty());
+    }
+
+    impl Rig {
+        /// [`Self::accessible_desktop`] of an image whose helper lists the windows.
+        fn windowed_desktop(&self) -> Arc<FakeDesktop> {
+            self.desktop_labelled(&[(A11Y_LABEL, A11Y), (WINDOWS_LABEL, WINDOWS_ON)])
+        }
+
+        /// Makes the helper list `output` as the windows.
+        fn windows_list(&self, output: CannedExec) {
+            self.backend()
+                .on_exec(helper_command(A11Y.to_owned(), &[WINDOWS_FLAG]), output);
+        }
+
+        fn screenshot_as(&self, call: AgentCall) -> ScreenshotReply {
+            serde_json::from_value(self.sent(call).unwrap()).unwrap()
+        }
+    }
+
+    fn screenshot_of(reask: bool) -> AgentRequest {
+        AgentRequest::Screenshot {
+            name: NAME.to_owned(),
+            max_dimension: None,
+            fresh: true,
+            reask,
+        }
+    }
+
+    fn listed_window(xid: u64, pid: u32, title: &str) -> Value {
+        json!({
+            "xid": xid, "pid": pid, "title": title, "class": EDITOR_APP, "type": "normal",
+            "states": [], "urgent": false, "transient_for": null, "desktop": 0,
+            "bounds": [0, 0, 400, 300], "managed": true,
+        })
+    }
+
+    /// What the helper lists: the editor, active, above a terminal of another process.
+    fn windows_output() -> Vec<u8> {
+        json!({
+            "version": HELPER_VERSION,
+            "screen": {
+                "session": X_SESSION, "size": [FAKE_WIDTH, FAKE_HEIGHT], "pointer": [10, 10],
+                "desktop": 0, "desktops": 1, "names": [], "active": EDITOR_WINDOW,
+                "truncated": false, "moving": false,
+                "clients": [
+                    listed_window(EDITOR_WINDOW, EDITOR_PID, EDITOR_TITLE),
+                    listed_window(TERMINAL_WINDOW, TERMINAL_PID, TERMINAL_TITLE),
+                ],
+            },
+        })
+        .to_string()
+        .into_bytes()
+    }
+
+    fn titles(desktop: &DesktopReply) -> Vec<Option<&str>> {
+        desktop
+            .windows
+            .iter()
+            .map(|window| window.title.as_deref())
+            .collect()
+    }
+
+    #[test]
+    fn an_image_that_lists_no_windows_runs_no_listing() {
+        let rig = Rig::start();
+        rig.accessible_desktop();
+        rig.helper_writes(&editor_with(vec![save_button()]), 0);
+        let execs = rig.backend().execs();
+
+        let shot = rig.screenshot_as(from_session(SESSION, screenshot_of(false)));
+        let observed = rig.observe(false).unwrap();
+
+        assert_eq!((shot.desktop, shot.windows_error), (None, None));
+        assert!(observed.windows_unavailable);
+        assert_eq!(observed.screenshot.desktop, None);
+        assert_eq!(rig.backend().execs(), execs + 1);
+    }
+
+    #[test]
+    fn a_screenshot_shows_the_windows_and_what_changed_since_the_last() {
+        let rig = Rig::start();
+        rig.windowed_desktop();
+        rig.windows_list(canned(&windows_output(), 0));
+
+        let first = rig.screenshot_as(from_session(SESSION, screenshot_of(false)));
+        let second = rig.screenshot_as(from_session(SESSION, screenshot_of(false)));
+
+        let shown = first.desktop.unwrap();
+        assert_eq!(titles(&shown), [Some(EDITOR_TITLE), Some(TERMINAL_TITLE)]);
+        assert!(shown.windows[0].active);
+        assert_eq!(shown.tracked.unwrap().since, None);
+        let tracked = second.desktop.unwrap().tracked.unwrap();
+        assert_eq!(tracked.since, Some(first.screenshot_id));
+        assert_eq!(tracked.changes, []);
+    }
+
+    #[test]
+    fn a_listing_that_hangs_leaves_the_screenshot_answered_in_time() {
+        let rig = Rig::start();
+        rig.windowed_desktop();
+        rig.windows_list(CannedExec {
+            hangs: true,
+            ..canned(b"", 0)
+        });
+
+        let started = Instant::now();
+        let shot = rig.screenshot_as(from_session(SESSION, screenshot_of(false)));
+
+        assert!(started.elapsed() < WINDOWS_TIMEOUT);
+        assert_eq!(shot.desktop, None);
+        assert_eq!(
+            shot.windows_error.as_deref(),
+            Some(WindowsError::TimedOut.to_string().as_str())
+        );
+        assert!(shot.png.is_some());
+        assert!(rig.until(|| rig.backend().kills() > 0));
+    }
+
+    #[test]
+    fn a_screenshot_asked_again_lists_no_windows_and_moves_no_baseline() {
+        let rig = Rig::start();
+        rig.windowed_desktop();
+        rig.windows_list(canned(&windows_output(), 0));
+        let first = rig.screenshot_as(from_session(SESSION, screenshot_of(false)));
+        let execs = rig.backend().execs();
+
+        let again = rig.screenshot_as(from_session(SESSION, screenshot_of(true)));
+        let next = rig.screenshot_as(from_session(SESSION, screenshot_of(false)));
+
+        assert_eq!((again.desktop, rig.backend().execs()), (None, execs + 1));
+        assert_eq!(
+            next.desktop.unwrap().tracked.unwrap().since,
+            Some(first.screenshot_id)
+        );
+    }
+
+    #[test]
+    fn waiting_for_an_element_moves_no_baseline() {
+        let rig = Rig::start();
+        rig.windowed_desktop();
+        rig.helper_writes(&editor_with(vec![save_button()]), 0);
+        rig.windows_list(canned(&windows_output(), 0));
+        let first = rig.screenshot_as(from_session(SESSION, screenshot_of(false)));
+
+        rig.wait_for(SAVE).unwrap();
+        let next = rig.screenshot_as(from_session(SESSION, screenshot_of(false)));
+
+        assert_eq!(
+            next.desktop.unwrap().tracked.unwrap().since,
+            Some(first.screenshot_id)
+        );
+    }
+
+    #[test]
+    fn an_inputs_screenshot_shows_only_what_asks_for_attention_once_nothing_changed() {
+        let rig = Rig::start();
+        rig.windowed_desktop();
+        rig.windows_list(canned(&windows_output(), 0));
+        let shot = rig.screenshot_as(from_session(SESSION, screenshot_of(false)));
+        let click = AgentRequest::Click {
+            name: NAME.to_owned(),
+            x: 0,
+            y: 0,
+            screenshot_id: shot.screenshot_id.clone(),
+            button: PointerButton::Left,
+            screenshot: true,
+        };
+
+        let reply: InputReply = serde_json::from_value(rig.call(click).unwrap()).unwrap();
+
+        let desktop = reply.screenshot.unwrap().desktop.unwrap();
+        assert_eq!(titles(&desktop), [Some(EDITOR_TITLE)]);
+        assert_eq!(desktop.tracked.unwrap().since, Some(shot.screenshot_id));
+    }
+
+    #[test]
+    fn a_run_scoped_to_its_apps_is_shown_no_title_of_another_process() {
+        let rig = Rig::start();
+        rig.windowed_desktop();
+        rig.helper_writes(&editor_with(vec![save_button()]), 0);
+        rig.windows_list(canned(&windows_output(), 0));
+        let observe = AgentRequest::Observe {
+            name: NAME.to_owned(),
+            max_dimension: None,
+            marks: false,
+            run: None,
+        };
+
+        let observed: ObserveReply =
+            serde_json::from_value(rig.sent(scoped(observe)).unwrap()).unwrap();
+        let shot = rig.screenshot_as(scoped(screenshot_of(false)));
+
+        let desktop = observed.screenshot.desktop.unwrap();
+        assert_eq!(titles(&desktop), [Some(EDITOR_TITLE), None]);
+        assert_eq!(titles(&shot.desktop.unwrap()), [None, None]);
     }
 }

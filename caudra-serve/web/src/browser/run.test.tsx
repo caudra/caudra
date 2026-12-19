@@ -3,9 +3,8 @@ import { act, type ReactNode } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import type { ClientMessage, Driving, RunStepMessage } from "@/browser/schema"
-import { DRIVING, RunBar, RunStepOverlay, RunStepView, STEER } from "#web/browser/run"
+import { DRIVING, RunBar, RunControls, RunStepOverlay, RunStepView, STEER } from "#web/browser/run"
 import { pageFeed } from "#web/browser/use-browser"
-import { DESKTOP_DRIVING } from "#web/computers/desktop-view"
 
 declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean
@@ -107,16 +106,10 @@ test("a step about to act boxes its target in the page and lists the likeliest a
   expect(likely).toEqual(['click "Subscribe"82%', "scroll_down page8%"])
 })
 
-test("a driven desktop names the desktop in its run bar", async () => {
-  await render(<RunBar driving={DRIVEN} send={send} unavailable={null} chip={DESKTOP_DRIVING} />)
-
-  expect(document.querySelector(".browser-run-chip")!.textContent).toBe(DESKTOP_DRIVING)
-})
-
-test("only a run bar that may end the run offers End", async () => {
+test("only run controls that may end the run offer End", async () => {
   await render(<RunBar driving={DRIVEN} send={send} unavailable={null} />)
   const tabs = button("End")
-  await render(<RunBar driving={DRIVEN} send={send} unavailable={null} endable />)
+  await render(<RunControls driving={DRIVEN} send={send} unavailable={null} endable />)
 
   await press("End")
 

@@ -13,22 +13,70 @@ export const STEER = "Steer the agent"
 const MAX_STEER_CHARS = 500
 const PERCENT = 100
 
-/** What the user does with the run that drives the tab or desktop: pause it, let one step through,
- * resume it, or tell it what to do next. `chip` says who drives what, and `endable` offers ending
- * the run, which only a desktop takes. */
-export function RunBar({
-  driving,
-  send,
-  unavailable,
-  chip = DRIVING,
-  endable = false
-}: {
-  driving: Driving
+type RunProps = {
   send: (message: ClientMessage) => void
   unavailable: string | null
-  chip?: string
-  endable?: boolean
-}) {
+}
+
+/** What the user does with the run that drives the tab: pause it, let one step through, resume
+ * it, or tell it what to do next. */
+export function RunBar({ driving, send, unavailable }: RunProps & { driving: Driving }) {
+  return (
+    <div className="browser-run" data-testid="browser-run">
+      {driving.waiting && (
+        <Notice tone="warning" role="status" action={<ResumeControl send={send} unavailable={unavailable} />}>
+          {driving.waiting}
+        </Notice>
+      )}
+      <div className="browser-run-bar">
+        <span className="browser-run-chip" title={driving.goal}>
+          {DRIVING}
+        </span>
+        <RunControls driving={driving} send={send} unavailable={unavailable} />
+        <SteerForm send={send} unavailable={unavailable} />
+      </div>
+    </div>
+  )
+}
+
+export function ResumeControl({ send, unavailable }: RunProps) {
+  return (
+    <Control unavailable={unavailable} onClick={() => send({ type: "resume" })}>
+      <PlayIcon />
+      <span className="browser-label">Resume</span>
+    </Control>
+  )
+}
+
+/** Pause, or Resume once paused unless the run waits, where its reason offers Resume; Step; and,
+ * where `endable`, End, which only a desktop takes. */
+export function RunControls({ driving, send, unavailable, endable = false }: RunProps & { driving: Driving; endable?: boolean }) {
+  return (
+    <>
+      {driving.paused ? (
+        !driving.waiting && <ResumeControl send={send} unavailable={unavailable} />
+      ) : (
+        <Control unavailable={unavailable} onClick={() => send({ type: "pause" })}>
+          <PauseIcon />
+          <span className="browser-label">Pause</span>
+        </Control>
+      )}
+      <Control unavailable={unavailable} onClick={() => send({ type: "step" })}>
+        <StepForwardIcon />
+        <span className="browser-label">Step</span>
+      </Control>
+      {endable && (
+        <Control unavailable={unavailable} onClick={() => send({ type: "endRun" })}>
+          <SquareIcon />
+          <span className="browser-label">End</span>
+        </Control>
+      )}
+    </>
+  )
+}
+
+/** Tells the run what to do next, then `sent`. */
+export function SteerForm({ send, unavailable, sent }: RunProps & { sent?: () => void }) {
   const [text, setText] = useState("")
   const steer = (event: FormEvent) => {
     event.preventDefault()
@@ -36,57 +84,22 @@ export function RunBar({
     if (!trimmed || unavailable) return
     send({ type: "steer", text: trimmed })
     setText("")
+    sent?.()
   }
-  const resume = (
-    <Control unavailable={unavailable} onClick={() => send({ type: "resume" })}>
-      <PlayIcon />
-      <span className="browser-label">Resume</span>
-    </Control>
-  )
   return (
-    <div className="browser-run" data-testid="browser-run">
-      {driving.waiting && (
-        <Notice tone="warning" role="status" action={resume}>
-          {driving.waiting}
-        </Notice>
-      )}
-      <div className="browser-run-bar">
-        <span className="browser-run-chip" title={driving.goal}>
-          {chip}
-        </span>
-        {driving.paused ? (
-          !driving.waiting && resume
-        ) : (
-          <Control unavailable={unavailable} onClick={() => send({ type: "pause" })}>
-            <PauseIcon />
-            <span className="browser-label">Pause</span>
-          </Control>
-        )}
-        <Control unavailable={unavailable} onClick={() => send({ type: "step" })}>
-          <StepForwardIcon />
-          <span className="browser-label">Step</span>
-        </Control>
-        {endable && (
-          <Control unavailable={unavailable} onClick={() => send({ type: "endRun" })}>
-            <SquareIcon />
-            <span className="browser-label">End</span>
-          </Control>
-        )}
-        <form className="browser-run-steer" onSubmit={steer}>
-          <Input
-            aria-label={STEER}
-            placeholder={STEER}
-            value={text}
-            maxLength={MAX_STEER_CHARS}
-            onChange={(event) => setText(event.target.value)}
-            autoComplete="off"
-          />
-          <Button type="submit" size="sm" variant="outline" disabled={!text.trim() || !!unavailable}>
-            Send
-          </Button>
-        </form>
-      </div>
-    </div>
+    <form className="browser-run-steer" onSubmit={steer}>
+      <Input
+        aria-label={STEER}
+        placeholder={STEER}
+        value={text}
+        maxLength={MAX_STEER_CHARS}
+        onChange={(event) => setText(event.target.value)}
+        autoComplete="off"
+      />
+      <Button type="submit" size="sm" variant="outline" disabled={!text.trim() || !!unavailable}>
+        Send
+      </Button>
+    </form>
   )
 }
 

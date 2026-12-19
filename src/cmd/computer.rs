@@ -30,14 +30,15 @@ pub(super) fn run(action: ComputerAction, node: Option<String>, cli: &Cli) -> Re
 
 #[cfg(target_os = "linux")]
 mod linux {
+    use std::cell::Cell;
     use std::env;
     use std::fmt::Display;
     use std::fs::{self, OpenOptions};
-    use std::future::Future;
+    use std::future::{self, Future};
     use std::io::{self, BufRead, IsTerminal, Read, Write};
     use std::iter;
     use std::os::unix::fs::OpenOptionsExt;
-    use std::path::{Path, PathBuf};
+    use std::path::{self, Path, PathBuf};
     use std::process::ExitCode;
     use std::sync::Arc;
     use std::thread;
@@ -45,14 +46,20 @@ mod linux {
 
     use caudra_agent::tools::ToolRegistry;
     use caudra_agent::tools::native::computer::wire::MAX_FILE_BYTES;
+    use caudra_computer::archive::Archive;
     use caudra_computer::backend::{
-        Command as GuestCommand, ExecEvent, ExecSpec, FileRead, LOGIN_SHELL, ProcessSpec,
-        PtyAttachment, PtyEvent, PtySize, PtySpec,
+        self, Command as GuestCommand, ComputerBackend, ExecEvent, ExecSpec, FileRead, LOGIN_SHELL,
+        ProcessSpec, PtyAttachment, PtyEvent, PtySize, PtySpec, Resize, ResizeEffect, Size,
+        SizeField,
     };
+    use caudra_computer::catalog::Catalog;
+    use caudra_computer::machine::Machine;
     use caudra_computer::microsandbox::{MicrosandboxBackend, OpenError};
     use caudra_computer::name;
+    use caudra_computer::progress::{Phase, Progress};
     use caudra_computer::registry::{
-        Computer, Computers, CreateRequest, DesktopState, Opened, RegistryError, USER_CREATOR,
+        Computer, Computers, CreateRequest, DesktopState, Opened, RegistryError, ResizePolicy,
+        SizePlan, USER_CREATOR,
     };
     use caudra_computer::runtime::home;
     use caudra_computer::runtime::kernel::{self, KernelOffer, KernelStatus};
@@ -63,6 +70,7 @@ mod linux {
     use caudra_storage::projects::local_project_id;
     use color_eyre::Result;
     use color_eyre::eyre::{Context, bail};
+    use indicatif::{HumanBytes, HumanDuration, ProgressBar, ProgressDrawTarget};
     use libc::O_NONBLOCK;
     use rustix::termios::{self, OptionalActions, Termios};
     use serde::Serialize;
@@ -71,11 +79,22 @@ mod linux {
     use tokio::sync::mpsc;
     use tokio::time;
 
-    use crate::cli::{Cli, ComputerAction, ComputerNetworkArg, CopyEnd};
+    use crate::cli::{Cli, ComputerAction, ComputerImageAction, ComputerNetworkArg, CopyEnd};
+    use crate::progress::{BAR_REFRESH, style};
 
     const KERNEL_NOTICE: &str = "Computers boot a Linux kernel that Caudra downloads once: \
          libkrunfw (GPL-2.0, about 22 MB), from";
     const KERNEL_QUESTION: &str = "Download it now? [y/N] ";
+    const NOTHING_TO_SET: &str =
+        "nothing to change; pass --cpus, --memory-mib or --disk-gib with the new value";
+    const RESTART_REQUIRED: &str = "this change needs a restart. Pass --restart to restart it now, \
+        or --next-start to save the change for its next start";
+    const CPUS_LABEL: &str = "CPUs";
+    const MEMORY_LABEL: &str = "Memory";
+    const DISK_LABEL: &str = "Disk";
+    const NOW_LABEL: &str = "now";
+    const AFTER_RESTART_LABEL: &str = "after a restart";
+    const NEXT_START_LABEL: &str = "next start";
     const KERNEL_HINT: &str =
         "computers need their Linux kernel first; run `caudra computer install-kernel`";
     const KERNEL_DECLINED: &str = "the kernel was not downloaded";
@@ -90,6 +109,8 @@ mod linux {
     const INPUT_QUEUE: usize = 64;
     /// A guest exit code that fits no process exit status.
     const UNREPRESENTABLE_EXIT: u8 = 1;
+    /// How a shell reports a command that SIGINT ended: 128 plus the signal's number.
+    const INTERRUPTED_EXIT: u8 = 130;
     const MISSING_STATE: &str = "missing";
     const LIST_HEADINGS: [&str; 5] = ["NAME", "STATE", "IMAGE", "CPUS", "MEMORY"];
     const NO_COMPUTERS: &str = "No computers yet. Create one with `caudra computer create`.";
@@ -107,6 +128,10 @@ mod linux {
     pub(super) const NOT_A_REGULAR_FILE: &str =
         "is not a regular file, so `caudra computer cp` does not copy it";
     pub(super) const TOO_LARGE_TO_COPY: &str = "the most a copy moves";
+    /// Wide enough for the longest phase, `downloading`, so the bar never jumps sideways.
+    const MEASURED_PROGRESS: &str =
+        "  {spinner} {msg:<11} [{bar:24}] {bytes}/{total_bytes} {prefix}";
+    const UNMEASURED_PROGRESS: &str = "  {spinner} {msg:<11} {prefix}";
 
     #[derive(Serialize)]
     struct ListRow<'a> {
@@ -132,9 +157,9 @@ mod linux {
                 state: computer.state.map_or(MISSING_STATE, |state| state.as_str()),
                 image: &computer.record.image_ref,
                 image_id: computer.settings.image_id.as_deref(),
-                cpus: computer.settings.cpus,
-                memory_mib: computer.settings.memory_mib,
-                disk_gib: computer.settings.disk_gib,
+                cpus: computer.size().cpus,
+                memory_mib: computer.size().memory_mib,
+                disk_gib: computer.size().disk_gib,
                 network: computer.settings.network,
                 desktop: computer.settings.capabilities.has_desktop(),
                 project: computer.record.project.as_deref(),
@@ -150,11 +175,17 @@ mod linux {
             .enable_all()
             .build()
             .context("start the computer runtime")?;
-        if let ComputerAction::InstallKernel { yes } = action {
-            runtime.block_on(install_kernel(yes))?;
-            return Ok(ExitCode::SUCCESS);
-        }
-        let config = configuration(cli)?;
+        let config = match action {
+            ComputerAction::InstallKernel { yes } => {
+                runtime.block_on(install_kernel(yes))?;
+                return Ok(ExitCode::SUCCESS);
+            }
+            ComputerAction::Image { action } => {
+                runtime.block_on(image(action, configuration(cli)?))?;
+                return Ok(ExitCode::SUCCESS);
+            }
+            _ => configuration(cli)?,
+        };
         let state = StateDir::resolve().context("resolve state directory")?;
         let computers = runtime.block_on(open(&state, config))?;
         dispatch(&runtime, &computers, action)
@@ -191,6 +222,7 @@ mod linux {
                     }),
                     project: Some(local_project_id(&cwd)),
                     created_by: USER_CREATOR.to_owned(),
+                    archive: None,
                 };
                 name::validate(&request.name)?;
                 eprintln!(
@@ -198,8 +230,23 @@ mod linux {
                     request.name,
                     computers.catalog().resolve(&request.image).reference
                 );
-                let created = runtime.block_on(computers.create(request))?;
-                println!("Created {}.", created.record.name);
+                let created = runtime.block_on(async {
+                    let line = ProgressLine::start();
+                    tokio::select! {
+                        biased;
+                        created = create_unless_interrupted(computers, request, interrupted()) => created,
+                        () = show_creates(computers, &line) => unreachable!("showing a create's progress never ends"),
+                    }
+                });
+                match created {
+                    Err(RegistryError::Cancelled(name)) => {
+                        eprintln!(
+                            "Cancelled creating {name}. Creating it again resumes the download."
+                        );
+                        return Ok(ExitCode::from(INTERRUPTED_EXIT));
+                    }
+                    created => println!("Created {}.", created?.record.name),
+                }
             }
             ComputerAction::Start { name } => {
                 let started = runtime.block_on(async {
@@ -221,6 +268,57 @@ mod linux {
             ComputerAction::Stop { name } => {
                 runtime.block_on(computers.stop(&name, None))?;
                 println!("Stopped {name}.");
+            }
+            ComputerAction::Set {
+                name,
+                cpus,
+                memory_mib,
+                disk_gib,
+                restart,
+                next_start,
+                dry_run,
+            } => {
+                let resize = Resize {
+                    cpus,
+                    memory_mib,
+                    disk_gib,
+                };
+                if resize.is_empty() {
+                    bail!(NOTHING_TO_SET);
+                }
+                let plan = runtime.block_on(computers.plan_resize(&name, None, resize.clone()))?;
+                if let Some(machine) = computers.machine() {
+                    println!("{}", machine_text(&machine));
+                }
+                for line in plan_lines(&plan.size, &resize, &plan.effects) {
+                    println!("{line}");
+                }
+                if let Some(conflict) = plan.conflicts.first() {
+                    bail!(conflict.clone());
+                }
+                if plan.effects.is_empty() {
+                    println!("{name} already has {}.", plan.size);
+                    return Ok(ExitCode::SUCCESS);
+                }
+                if dry_run {
+                    return Ok(ExitCode::SUCCESS);
+                }
+                let policy =
+                    match choice(&name, &plan, restart, next_start, io::stdin().is_terminal())? {
+                        Some(policy) => policy,
+                        None => match confirm(&restart_question(&name))? {
+                            true => ResizePolicy::Restart,
+                            false => ResizePolicy::NextStart,
+                        },
+                    };
+                let resized = runtime.block_on(computers.resize(
+                    &name,
+                    Some(&plan.id),
+                    Some(plan.revision),
+                    resize,
+                    policy,
+                ))?;
+                println!("{}", resized_text(&name, policy, plan.running, &resized));
             }
             ComputerAction::Rm { name, stop } => {
                 match runtime.block_on(computers.remove(&name, stop, None)) {
@@ -255,6 +353,9 @@ mod linux {
                 }
             },
             ComputerAction::InstallKernel { yes } => runtime.block_on(install_kernel(yes))?,
+            ComputerAction::Image { action } => {
+                runtime.block_on(image(action, computers.config().clone()))?;
+            }
         }
         Ok(ExitCode::SUCCESS)
     }
@@ -276,6 +377,98 @@ mod linux {
 
     pub(super) fn started_text(name: &str, vm: &str, desktop: &str) -> String {
         format!("Started {name}: {vm}, {desktop}.")
+    }
+
+    fn machine_text(machine: &Machine) -> String {
+        format!(
+            "This machine has {} CPUs and {} of memory.",
+            machine.cpus,
+            backend::memory(machine.memory_mib)
+        )
+    }
+
+    fn field_value(field: SizeField, size: &Size) -> String {
+        match field {
+            SizeField::Cpus => size.cpus.to_string(),
+            SizeField::MemoryMib => backend::memory(size.memory_mib),
+            SizeField::DiskGib => format!("{} GiB", size.disk_gib),
+        }
+    }
+
+    /// One line per field `effects` changes, as "CPUs 4 → 8 · after a restart", the labels the
+    /// web UI shows.
+    fn plan_lines(
+        size: &Size,
+        resize: &Resize,
+        effects: &[(SizeField, ResizeEffect)],
+    ) -> Vec<String> {
+        let wanted = resize.applied_to(size);
+        effects
+            .iter()
+            .map(|(field, effect)| {
+                let label = match field {
+                    SizeField::Cpus => CPUS_LABEL,
+                    SizeField::MemoryMib => MEMORY_LABEL,
+                    SizeField::DiskGib => DISK_LABEL,
+                };
+                let when = match effect {
+                    ResizeEffect::Now => NOW_LABEL,
+                    ResizeEffect::AfterRestart => AFTER_RESTART_LABEL,
+                    ResizeEffect::NextStart => NEXT_START_LABEL,
+                };
+                format!(
+                    "{label} {} → {} · {when}",
+                    field_value(*field, size),
+                    field_value(*field, &wanted)
+                )
+            })
+            .collect()
+    }
+
+    /// How a change `plan` describes reaches computer `name`: a stopped one or one that takes all
+    /// of it while it runs at once, a running one as `--restart` or `--next-start` says, `None`
+    /// to ask on a `terminal`, and refused without one.
+    fn choice(
+        name: &str,
+        plan: &SizePlan,
+        restart: bool,
+        next_start: bool,
+        terminal: bool,
+    ) -> Result<Option<ResizePolicy>> {
+        let live = plan
+            .effects
+            .iter()
+            .all(|(_, effect)| *effect == ResizeEffect::Now);
+        Ok(match (plan.running, restart, next_start) {
+            (false, _, _) => Some(ResizePolicy::Now),
+            (true, true, _) => Some(ResizePolicy::Restart),
+            (true, _, true) => Some(ResizePolicy::NextStart),
+            _ if live => Some(ResizePolicy::Now),
+            _ if terminal => None,
+            _ => bail!("computer `{name}`: {RESTART_REQUIRED}"),
+        })
+    }
+
+    fn restart_question(name: &str) -> String {
+        format!(
+            "Restart {name} now? What runs in it stops. Otherwise it waits for the next start. [y/N] "
+        )
+    }
+
+    fn resized_text(
+        name: &str,
+        policy: ResizePolicy,
+        was_running: bool,
+        computer: &Computer,
+    ) -> String {
+        match (policy, was_running) {
+            (ResizePolicy::Restart, true) => format!("Restarted {name} with {}.", computer.size()),
+            (ResizePolicy::NextStart, true) => format!(
+                "{name} gets {} at its next start.",
+                computer.settings.size()
+            ),
+            _ => format!("{name} now has {}.", computer.size()),
+        }
     }
 
     /// `work` on computer `name`, which it marks used now and then [`MARKS_PER_IDLE_STOP`] times
@@ -382,10 +575,10 @@ mod linux {
         Ok(super::super::load_config(&host, cli, &cwd)?.agent.computers)
     }
 
-    async fn open(state: &StateDir, config: ComputersConfig) -> Result<Computers> {
-        let backend = loop {
+    async fn backend() -> Result<MicrosandboxBackend> {
+        loop {
             match MicrosandboxBackend::open() {
-                Ok(backend) => break backend,
+                Ok(backend) => return Ok(backend),
                 Err(OpenError::KernelMissing(offer)) => {
                     if !io::stdin().is_terminal() {
                         bail!(KERNEL_HINT);
@@ -394,7 +587,11 @@ mod linux {
                 }
                 Err(error) => return Err(error.into()),
             }
-        };
+        }
+    }
+
+    async fn open(state: &StateDir, config: ComputersConfig) -> Result<Computers> {
+        let backend = backend().await?;
         let store = ComputerStore::open(state).context("open the computer records")?;
         let Opened { computers, missing } =
             Computers::open(store, Arc::new(backend), config).await?;
@@ -404,6 +601,146 @@ mod linux {
             );
         }
         Ok(computers)
+    }
+
+    /// Runs `caudra computer image`, naming catalog images by their references.
+    async fn image(action: ComputerImageAction, config: ComputersConfig) -> Result<()> {
+        let ComputerImageAction::Load { archive, tags } = action;
+        let catalog = Catalog::new(&config.images)?;
+        let tags: Vec<String> = tags.iter().map(|tag| catalog.resolve(tag).tag).collect();
+        let path = path::absolute(&archive).context("resolve the archive's path")?;
+        let held = Archive::open(&path)?;
+        let backend = backend().await?;
+        eprintln!("Loading {}…", archive.display());
+        let loaded = {
+            let line = ProgressLine::start();
+            backend
+                .load_image(&held.held_path(), &tags, &|progress| line.show(&progress))
+                .await?
+        };
+        for reference in loaded {
+            println!("Loaded {reference}.");
+        }
+        Ok(())
+    }
+
+    /// Creates the computer `request` asks for, and cancels the create once `interrupted` ends,
+    /// as soon as it can be: until its VM is made. A cancelled create forgets the computer but
+    /// keeps what it downloaded.
+    async fn create_unless_interrupted(
+        computers: &Computers,
+        request: CreateRequest,
+        interrupted: impl Future<Output = ()>,
+    ) -> Result<Computer, RegistryError> {
+        let name = request.name.clone();
+        let cancel = Cell::new(false);
+        let creating = computers.create_then(
+            request,
+            |_| {
+                if cancel.get() {
+                    computers.cancel_create(&name);
+                }
+            },
+            |_, _| {},
+        );
+        tokio::pin!(creating);
+        tokio::select! {
+            biased;
+            created = &mut creating => return created,
+            () = interrupted => {}
+        }
+        cancel.set(true);
+        computers.cancel_create(&name);
+        creating.await
+    }
+
+    /// Ends at the first Ctrl-C, and never when this process cannot listen for one.
+    async fn interrupted() {
+        if tokio::signal::ctrl_c().await.is_err() {
+            future::pending::<()>().await;
+        }
+    }
+
+    /// Shows the progress of the create this process runs, until it is dropped.
+    async fn show_creates(computers: &Computers, line: &ProgressLine) {
+        let mut creates = computers.creates();
+        loop {
+            if let Some(progress) = creates.borrow_and_update().values().next() {
+                line.show(progress);
+            }
+            if creates.changed().await.is_err() {
+                return future::pending().await;
+            }
+        }
+    }
+
+    /// A create's or a load's progress on stderr, drawn only when stderr is a terminal and
+    /// cleared when dropped.
+    struct ProgressLine(Option<ProgressBar>);
+
+    impl ProgressLine {
+        fn start() -> Self {
+            Self(io::stderr().is_terminal().then(|| {
+                let bar = ProgressBar::with_draw_target(None, ProgressDrawTarget::stderr())
+                    .with_style(style(UNMEASURED_PROGRESS));
+                bar.enable_steady_tick(BAR_REFRESH);
+                bar
+            }))
+        }
+
+        fn show(&self, progress: &Progress) {
+            let Some(bar) = &self.0 else {
+                return;
+            };
+            if bar.length().is_some() != progress.total_bytes.is_some() {
+                bar.set_style(style(match progress.total_bytes {
+                    Some(_) => MEASURED_PROGRESS,
+                    None => UNMEASURED_PROGRESS,
+                }));
+            }
+            match progress.total_bytes {
+                Some(total) => bar.set_length(total),
+                None => bar.unset_length(),
+            }
+            bar.set_position(progress.done_bytes);
+            bar.set_message(phase_label(progress.phase));
+            bar.set_prefix(pace(progress));
+        }
+    }
+
+    impl Drop for ProgressLine {
+        fn drop(&mut self) {
+            if let Some(bar) = &self.0 {
+                bar.finish_and_clear();
+            }
+        }
+    }
+
+    fn phase_label(phase: Phase) -> &'static str {
+        match phase {
+            Phase::Preparing => "preparing",
+            Phase::Downloading => "downloading",
+            Phase::Reading => "reading",
+            Phase::Unpacking => "unpacking",
+            Phase::Starting => "starting",
+        }
+    }
+
+    /// The bytes moved when there is no total to draw them against, the rate, and the time left.
+    fn pace(progress: &Progress) -> String {
+        let moved = (progress.total_bytes.is_none() && progress.done_bytes > 0)
+            .then(|| HumanBytes(progress.done_bytes).to_string());
+        let rate = progress
+            .bytes_per_second
+            .map(|rate| format!("{}/s", HumanBytes(rate)));
+        let left = progress
+            .seconds_left
+            .map(|seconds| format!("{} left", HumanDuration(Duration::from_secs(seconds))));
+        [moved, rate, left]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 
     async fn install_kernel(yes: bool) -> Result<()> {
@@ -418,16 +755,19 @@ mod linux {
 
     async fn download_kernel(offer: KernelOffer, yes: bool) -> Result<()> {
         eprintln!("{KERNEL_NOTICE}\n{}", offer.url());
-        if !yes && !confirm()? {
+        if !yes && !confirm(KERNEL_QUESTION)? {
             bail!(KERNEL_DECLINED);
         }
-        let path = offer.accept().await?;
+        let path = {
+            let line = ProgressLine::start();
+            offer.accept(&|progress| line.show(&progress)).await?
+        };
         eprintln!("Installed the kernel at {}.", path.display());
         Ok(())
     }
 
-    fn confirm() -> Result<bool> {
-        eprint!("{KERNEL_QUESTION}");
+    fn confirm(question: &str) -> Result<bool> {
+        eprint!("{question}");
         io::stderr().flush()?;
         let mut answer = String::new();
         io::stdin().lock().read_line(&mut answer)?;
@@ -643,15 +983,26 @@ mod linux {
         use std::fs::{self, File};
         use std::path::{Path, PathBuf};
         use std::process::Command;
+        use std::sync::Arc;
         use std::time::Duration;
 
         use caudra_agent::tools::native::computer::wire::MAX_FILE_BYTES;
+        use caudra_computer::backend::{ComputerBackend, Resize, ResizeEffect, Size, SizeField};
+        use caudra_computer::fake::FakeBackend;
+        use caudra_computer::progress::{Phase, Progress};
+        use caudra_computer::registry::{
+            Computers, CreateRequest, RegistryError, ResizePolicy, SizePlan, USER_CREATOR,
+        };
+        use caudra_config::ComputersConfig;
+        use caudra_storage::StateDir;
+        use caudra_storage::computers::ComputerStore;
+        use caudra_storage::id::ComputerId;
         use tempfile::TempDir;
         use test_case::test_case;
 
         use super::{
-            MIN_IN_USE_EVERY, NOT_A_REGULAR_FILE, TOO_LARGE_TO_COPY, in_use_every, read_upload,
-            write_download,
+            MIN_IN_USE_EVERY, NOT_A_REGULAR_FILE, TOO_LARGE_TO_COPY, choice,
+            create_unless_interrupted, in_use_every, pace, plan_lines, read_upload, write_download,
         };
 
         const DEV_ZERO: &str = "/dev/zero";
@@ -659,6 +1010,85 @@ mod linux {
         const FIFO: &str = "fifo";
         const FILE: &str = "notes.txt";
         const GUEST_PATH: &str = "/home/ubuntu/notes.txt";
+        const MIB: u64 = 1 << 20;
+        const NAME: &str = "interrupted";
+        const IMAGE: &str = "ubuntu:24.04";
+        const SIZE: Size = Size {
+            cpus: 4,
+            memory_mib: 8192,
+            disk_gib: 64,
+        };
+        const NEEDS_A_FLAG: &str = "Pass --restart to restart it now";
+
+        fn plan(running: bool, effects: &[ResizeEffect]) -> SizePlan {
+            SizePlan {
+                id: ComputerId::generate(),
+                size: SIZE,
+                revision: 0,
+                running,
+                effects: effects
+                    .iter()
+                    .map(|effect| (SizeField::Cpus, *effect))
+                    .collect(),
+                conflicts: Vec::new(),
+            }
+        }
+
+        #[test]
+        fn a_plan_prints_one_line_per_change_with_when_it_takes_effect() {
+            let resize = Resize {
+                cpus: Some(8),
+                memory_mib: Some(1536),
+                disk_gib: Some(128),
+            };
+            let effects = [
+                (SizeField::Cpus, ResizeEffect::AfterRestart),
+                (SizeField::MemoryMib, ResizeEffect::Now),
+                (SizeField::DiskGib, ResizeEffect::NextStart),
+            ];
+
+            assert_eq!(
+                plan_lines(&SIZE, &resize, &effects),
+                [
+                    "CPUs 4 → 8 · after a restart",
+                    "Memory 8 GiB → 1536 MiB · now",
+                    "Disk 64 GiB → 128 GiB · next start",
+                ]
+            );
+        }
+
+        #[test_case(false, &[ResizeEffect::NextStart], false, false, false, Some(ResizePolicy::Now) ; "a_stopped_computer_saves")]
+        #[test_case(true, &[ResizeEffect::Now], false, false, false, Some(ResizePolicy::Now) ; "a_live_change_applies_now")]
+        #[test_case(true, &[ResizeEffect::AfterRestart], true, false, false, Some(ResizePolicy::Restart) ; "restart_restarts")]
+        #[test_case(true, &[ResizeEffect::AfterRestart], false, true, false, Some(ResizePolicy::NextStart) ; "next_start_waits")]
+        #[test_case(true, &[ResizeEffect::AfterRestart], false, false, true, None ; "a_terminal_asks")]
+        fn a_change_reaches_a_computer_as_asked(
+            running: bool,
+            effects: &[ResizeEffect],
+            restart: bool,
+            next_start: bool,
+            terminal: bool,
+            expected: Option<ResizePolicy>,
+        ) {
+            let chosen = choice(NAME, &plan(running, effects), restart, next_start, terminal);
+
+            assert_eq!(chosen.unwrap(), expected);
+        }
+
+        #[test]
+        fn a_change_that_needs_a_restart_is_refused_without_a_terminal_or_a_flag() {
+            let refused = choice(
+                NAME,
+                &plan(true, &[ResizeEffect::AfterRestart]),
+                false,
+                false,
+                false,
+            )
+            .unwrap_err()
+            .to_string();
+
+            assert!(refused.contains(NEEDS_A_FLAG), "{refused}");
+        }
 
         /// What a copy finds instead of a regular file.
         enum Found {
@@ -719,6 +1149,84 @@ mod linux {
         #[test_case(60, Duration::from_secs(20 * 60) ; "an_hour")]
         fn work_marks_a_computer_used_three_times_per_idle_stop(minutes: u32, every: Duration) {
             assert_eq!(in_use_every(minutes), every);
+        }
+
+        #[test_case(Some(8 * MIB), None, None, "" ; "before_a_rate")]
+        #[test_case(Some(8 * MIB), Some(MIB), Some(7), "1.00 MiB/s, 7 seconds left" ; "with_a_total")]
+        #[test_case(None, Some(MIB), None, "1.00 MiB, 1.00 MiB/s" ; "without_a_total")]
+        fn a_progress_line_tells_the_pace(
+            total_bytes: Option<u64>,
+            bytes_per_second: Option<u64>,
+            seconds_left: Option<u64>,
+            expected: &str,
+        ) {
+            let progress = Progress {
+                done_bytes: MIB,
+                total_bytes,
+                bytes_per_second,
+                seconds_left,
+                ..Progress::of(Phase::Downloading)
+            };
+
+            assert_eq!(pace(&progress), expected);
+        }
+
+        /// When a person presses Ctrl-C during a create.
+        enum Interrupt {
+            AtOnce,
+            WhileItDownloads,
+        }
+
+        #[test_case(Interrupt::AtOnce ; "at_once")]
+        #[test_case(Interrupt::WhileItDownloads ; "while_it_downloads")]
+        fn an_interrupted_create_is_cancelled_and_forgotten(interrupt: Interrupt) {
+            let state = TempDir::new().unwrap();
+            let fake = Arc::new(FakeBackend::new());
+            let _held = fake.hold_next_create(Progress::of(Phase::Downloading));
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let store = ComputerStore::open(&StateDir::from_path(state.path().into())).unwrap();
+                let backend: Arc<dyn ComputerBackend> = fake.clone();
+                let computers = Computers::open(store, backend, ComputersConfig::default())
+                    .await
+                    .unwrap()
+                    .computers;
+                let mut creates = computers.creates();
+                let interrupted = async {
+                    if let Interrupt::WhileItDownloads = interrupt {
+                        creates
+                            .wait_for(|creating| {
+                                creating
+                                    .values()
+                                    .any(|progress| progress.phase == Phase::Downloading)
+                            })
+                            .await
+                            .unwrap();
+                    }
+                };
+                let request = CreateRequest {
+                    name: NAME.to_owned(),
+                    image: IMAGE.to_owned(),
+                    cpus: None,
+                    memory_mib: None,
+                    disk_gib: None,
+                    network: None,
+                    project: None,
+                    created_by: USER_CREATOR.to_owned(),
+                    archive: None,
+                };
+
+                let created = create_unless_interrupted(&computers, request, interrupted).await;
+
+                assert!(matches!(created, Err(RegistryError::Cancelled(name)) if name == NAME));
+                assert!(computers.list().await.unwrap().is_empty());
+                assert!(fake.list().await.unwrap().is_empty());
+                assert!(fake.creates().is_empty());
+                assert!(!computers.cancel_create(NAME));
+            });
         }
     }
 }

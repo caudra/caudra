@@ -1,4 +1,4 @@
-import { afterEach, expect, mock, test } from "bun:test"
+import { afterEach, expect, mock, spyOn, test } from "bun:test"
 import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-router"
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
@@ -34,7 +34,7 @@ afterEach(() => {
 
 function computer(name: string, state: Computer["state"]): Computer {
   return {
-    name, id: `cmp_${name}`, image: "ghcr.io/caudra/computer-dev-ubuntu:latest", image_id: "dev-ubuntu", image_digest: null, state, cpus: 2, memory_mib: 4096, disk_gib: 16,
+    name, id: `cmp_${name}`, image: "ghcr.io/caudra/computer-dev-ubuntu:latest", image_id: "dev-ubuntu", image_digest: null, state, cpus: 2, memory_mib: 4096, disk_gib: 16, next_start: null, revision: 0,
     network: "public", project: null, created_by: "user", created_ms: 1, used_ms: Date.now(), capabilities: { desktop: false, a11y: false, user: "ubuntu" },
   }
 }
@@ -106,6 +106,14 @@ test("a stopped computer says to start it for a terminal", async () => {
   expect(testId("computer-start")).not.toBeNull()
 })
 
+test.each<[string, number, boolean]>([
+  ["a recent use says when", Date.now(), true],
+  ["an unknown use says nothing", 0, false],
+])("a computer's last use: %s", async (_, used, said) => {
+  await mount(NAME, [{ ...computer(NAME, "running"), used_ms: used }])
+  expect(testId("computer-meta")!.querySelector("time") !== null).toBe(said)
+})
+
 test.each<[string, Computer["desktop"], string]>([
   ["unknown", undefined, "DesktopYes"],
   ["starting", { state: "starting" }, "DesktopStarting"],
@@ -133,11 +141,18 @@ test.each<[string, Computer, string | null]>([
   expect(document.querySelector('[role="tabpanel"][data-state="active"]')!.textContent).toBe(text!)
 })
 
-test("a ready desktop shows in its tab, with a way to open it in a tab of its own", async () => {
-  await mount(NAME, [{ ...computer(NAME, "running"), capabilities: DESKTOP_CAPABLE, desktop: { state: "ready" } }])
-  const tab = [...document.querySelectorAll<HTMLElement>('[role="tab"]')].find((candidate) => candidate.textContent === DESKTOP)!
-  await act(async () => tab.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0 })))
-  expect(testId("computer-desktop-open")).not.toBeNull()
+test("a ready desktop shows in its tab", async () => {
+  const connect = spyOn(globalThis, "fetch").mockImplementation((() => new Promise<Response>(() => undefined)) as unknown as typeof globalThis.fetch)
+  try {
+    // Loaded ahead, as a lazy module that loads inside act only shows once act returns.
+    await import("./desktop-view")
+    await mount(NAME, [{ ...computer(NAME, "running"), capabilities: DESKTOP_CAPABLE, desktop: { state: "ready" } }])
+    const tab = [...document.querySelectorAll<HTMLElement>('[role="tab"]')].find((candidate) => candidate.textContent === DESKTOP)!
+    await act(async () => tab.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0 })))
+    expect(document.querySelector('[role="tabpanel"][data-state="active"] [data-testid="desktop-view"]')).not.toBeNull()
+  } finally {
+    connect.mockRestore()
+  }
 })
 
 test("a computer the server does not list says so", async () => {

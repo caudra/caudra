@@ -1720,6 +1720,18 @@ version = 14
 # Type: u32, at least 1.
 # max_running = 4
 
+# The most virtual CPUs a computer may have, at most 255.
+# Type: u32, at least 1.
+# max_cpus = 64
+
+# The most memory in MiB a computer may have.
+# Type: u32, at least 256.
+# max_memory_mib = 262144
+
+# The most disk in GiB a computer may have.
+# Type: u32, at least 1.
+# max_disk_gib = 4096
+
 # Minutes a running computer may sit idle before `caudra serve` or
 # `caudra node` stops it: no terminal open in it, no desktop viewer, and no
 # command, run or agent call. `0` never stops one.

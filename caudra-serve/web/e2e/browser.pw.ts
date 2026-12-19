@@ -952,10 +952,12 @@ test("a browser tab with no browser downloads full Chrome and shows progress", a
   await newBrowserTab(page, info.project.name === "phone")
   await expect(page.getByRole("heading", { name: "No browser found" })).toBeVisible()
   await expect.poll(() => consent).toEqual({ flavor: "full", consent: true })
-  await expect(page.getByRole("progressbar", { name: "Browser download" })).toHaveAttribute(
-    "value",
-    "10485760"
+  const install = page.getByTestId("browser-install-progress")
+  await expect(install.getByRole("progressbar", { name: "Downloading Chrome for Testing" })).toHaveAttribute(
+    "aria-valuenow",
+    /^10(\.\d+)?$/
   )
+  await expect(install.getByTestId("transfer-line")).toContainText("10 MB of 100 MB")
   await expect(page.getByRole("button", { name: "Installing browser…" })).toBeDisabled()
   await page.screenshot({
     path: join(process.env.E2E_ARTIFACTS!, `browser-install-${info.project.name}.png`),

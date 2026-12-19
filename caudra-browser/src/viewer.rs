@@ -840,13 +840,13 @@ impl Viewer {
 
     /// Moves the ladder, restarting the screencast at the step it moved to.
     async fn on_stats(&mut self) {
-        let Some((stats, moved)) = self.ladder.tick() else {
+        let Some((interval, moved)) = self.ladder.tick() else {
             return;
         };
         if moved {
             self.start_screencast().await;
         }
-        self.send(&stats);
+        self.send(&interval.stats());
     }
 
     /// A lowered level blurs the last frame; once the page stays still, one full-quality capture

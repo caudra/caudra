@@ -3,6 +3,7 @@
 //! offers with `ai.caudra.computer.*` labels, which come from a registry and so are untrusted.
 
 use std::collections::BTreeMap;
+use std::ops::Not;
 
 use caudra_config::computers::ComputerImageEntry;
 use serde::{Deserialize, Serialize};
@@ -17,6 +18,10 @@ pub const VNC_LABEL: &str = "ai.caudra.computer.vnc";
 pub const A11Y_LABEL: &str = "ai.caudra.computer.a11y";
 pub const USER_LABEL: &str = "ai.caudra.computer.user";
 pub const TITLE_LABEL: &str = "ai.caudra.computer.title";
+/// Set to [`WINDOWS_ON`] by an image whose accessibility helper also lists the desktop's windows
+/// when run with `--windows`.
+pub const WINDOWS_LABEL: &str = "ai.caudra.computer.windows";
+pub const WINDOWS_ON: &str = "1";
 const MAX_A11Y_PATH_BYTES: usize = 1024;
 /// `useradd` refuses longer names.
 const MAX_USER_BYTES: usize = 32;
@@ -49,9 +54,37 @@ pub struct CatalogImage {
     pub arch: Vec<String>,
     #[serde(default)]
     pub size_bytes: Option<u64>,
+    /// From `[computers] images`, whose reference the user stands behind.
+    #[serde(skip)]
+    pub configured: bool,
+}
+
+/// Whether a new computer can start from an image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Availability {
+    /// The image is on this machine.
+    Local,
+    /// A create downloads it.
+    Download,
+    /// Caudra has not published it yet, and no archive was loaded for it.
+    Unavailable,
 }
 
 impl CatalogImage {
+    /// Whether a registry serves the image: Caudra's own once published, a configured one always.
+    pub fn published(&self) -> bool {
+        self.configured || self.digest.is_some()
+    }
+
+    pub fn availability(&self, local: bool) -> Availability {
+        match (local, self.published()) {
+            (true, _) => Availability::Local,
+            (false, true) => Availability::Download,
+            (false, false) => Availability::Unavailable,
+        }
+    }
+
     /// The reference to pull, pinned to the published digest when the catalog has one.
     pub fn pull_reference(&self) -> String {
         match &self.digest {
@@ -72,6 +105,7 @@ impl From<&ComputerImageEntry> for CatalogImage {
             desktop: false,
             arch: Vec::new(),
             size_bytes: None,
+            configured: true,
         }
     }
 }
@@ -86,7 +120,12 @@ struct CatalogFile {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedImage {
     pub catalog_id: Option<String>,
+    /// What a create pulls: a catalog image's reference pinned to its published digest.
     pub reference: String,
+    /// The reference without a digest, which an archive loaded for the image is named by.
+    pub tag: String,
+    /// False for a catalog image no registry serves yet.
+    pub published: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -111,6 +150,11 @@ impl Catalog {
         Ok(Self { images })
     }
 
+    #[cfg(test)]
+    pub(crate) fn of(images: Vec<CatalogImage>) -> Self {
+        Self { images }
+    }
+
     pub fn images(&self) -> &[CatalogImage] {
         &self.images
     }
@@ -121,13 +165,35 @@ impl Catalog {
             Some(known) => ResolvedImage {
                 catalog_id: Some(known.id.clone()),
                 reference: known.pull_reference(),
+                tag: known.reference.clone(),
+                published: known.published(),
             },
             None => ResolvedImage {
                 catalog_id: None,
                 reference: image.to_owned(),
+                tag: image.to_owned(),
+                published: true,
             },
         }
     }
+
+    /// The catalog image an archive holds: the one of the same repository name as one of its
+    /// `references`, whatever the registry and tag. A title alone names no image.
+    pub fn matching(&self, references: &[String]) -> Option<&CatalogImage> {
+        self.images.iter().find(|image| {
+            references
+                .iter()
+                .any(|reference| repository_name(reference) == repository_name(&image.reference))
+        })
+    }
+}
+
+/// The last path segment of `reference`'s repository: `computer-desktop-ubuntu` for
+/// `ghcr.io/caudra/computer-desktop-ubuntu:latest`.
+pub(crate) fn repository_name(reference: &str) -> &str {
+    let repository = reference.split('@').next().unwrap_or(reference);
+    let name = repository.rsplit('/').next().unwrap_or(repository);
+    name.split(':').next().unwrap_or(name)
 }
 
 /// What an image offers beyond terminals and commands, read from its labels.
@@ -141,6 +207,8 @@ pub struct ImageCapabilities {
     pub user: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Not::not")]
+    pub windows: bool,
 }
 
 impl ImageCapabilities {
@@ -151,6 +219,7 @@ impl ImageCapabilities {
             a11y: label(labels, A11Y_LABEL, a11y_path),
             user: label(labels, USER_LABEL, user_name),
             title: label(labels, TITLE_LABEL, title),
+            windows: label(labels, WINDOWS_LABEL, windows).is_some(),
         }
     }
 
@@ -198,6 +267,10 @@ fn user_name(value: &str) -> Option<String> {
     .then(|| value.to_owned())
 }
 
+fn windows(value: &str) -> Option<()> {
+    (value == WINDOWS_ON).then_some(())
+}
+
 fn title(value: &str) -> Option<String> {
     let value = value.trim();
     (!value.is_empty()
@@ -214,13 +287,15 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        A11Y_LABEL, Catalog, ImageCapabilities, MAX_A11Y_PATH_BYTES, MAX_TITLE_CHARS,
-        MAX_USER_BYTES, TITLE_LABEL, USER_LABEL, VNC_LABEL,
+        A11Y_LABEL, Availability, Catalog, CatalogImage, ImageCapabilities, MAX_A11Y_PATH_BYTES,
+        MAX_TITLE_CHARS, MAX_USER_BYTES, TITLE_LABEL, USER_LABEL, VNC_LABEL, WINDOWS_LABEL,
     };
 
     const DESKTOP_ID: &str = "desktop-ubuntu";
     const DEV_ID: &str = "dev-ubuntu";
+    const MINE_ID: &str = "mine";
     const MINE_REF: &str = "ghcr.io/me/desk:1";
+    const DIGEST: &str = "sha256:0123";
     const A11Y: &str = "/usr/local/bin/caudra-a11y";
 
     fn entry(id: &str, reference: &str) -> ComputerImageEntry {
@@ -264,6 +339,61 @@ mod tests {
         assert_eq!(dev.catalog_id.as_deref(), Some(DEV_ID));
     }
 
+    #[test_case(None, false, false, Availability::Unavailable; "an_unpublished_image_not_loaded")]
+    #[test_case(None, false, true, Availability::Local; "an_unpublished_image_loaded_from_an_archive")]
+    #[test_case(Some(DIGEST), false, false, Availability::Download; "a_published_image")]
+    #[test_case(None, true, false, Availability::Download; "a_configured_image")]
+    fn an_image_is_available_when_here_or_published(
+        digest: Option<&str>,
+        configured: bool,
+        local: bool,
+        expected: Availability,
+    ) {
+        let image = CatalogImage {
+            digest: digest.map(str::to_owned),
+            configured,
+            ..CatalogImage::from(&entry(MINE_ID, MINE_REF))
+        };
+
+        assert_eq!(image.availability(local), expected);
+    }
+
+    #[test_case(&["caudra/computer-desktop-ubuntu:local"], Some(DESKTOP_ID); "same_repository_elsewhere")]
+    #[test_case(&["docker.io/me/computer-dev-ubuntu@sha256:0123"], Some(DEV_ID); "same_repository_by_digest")]
+    #[test_case(&["me/desk:2"], Some(MINE_ID); "a_configured_image")]
+    #[test_case(&["me/other:1"], None; "another_repository_whatever_its_title")]
+    fn an_archive_matches_the_catalog_image_it_holds(references: &[&str], expected: Option<&str>) {
+        let catalog = Catalog::new(&[entry(MINE_ID, MINE_REF)]).unwrap();
+        let references: Vec<String> = references
+            .iter()
+            .map(|&reference| reference.to_owned())
+            .collect();
+
+        let matched = catalog.matching(&references);
+
+        assert_eq!(matched.map(|image| image.id.as_str()), expected);
+    }
+
+    #[test]
+    fn a_digest_pinned_image_is_tagged_without_its_digest() {
+        let image = CatalogImage {
+            digest: Some(DIGEST.to_owned()),
+            ..CatalogImage::from(&entry(MINE_ID, MINE_REF))
+        };
+
+        let resolved = Catalog::of(vec![image]).resolve(MINE_ID);
+
+        assert_eq!(resolved.reference, format!("{MINE_REF}@{DIGEST}"));
+        assert_eq!(resolved.tag, MINE_REF);
+    }
+
+    #[test]
+    fn a_configured_image_resolves_as_published() {
+        let catalog = Catalog::new(&[entry(MINE_ID, MINE_REF)]).unwrap();
+
+        assert!(catalog.resolve(MINE_ID).published);
+    }
+
     #[test_case("ubuntu:24.04"; "docker_hub_name")]
     #[test_case(MINE_REF; "registry_reference")]
     fn an_unknown_image_is_taken_as_a_reference(image: &str) {
@@ -279,6 +409,7 @@ mod tests {
             (A11Y_LABEL, A11Y),
             (USER_LABEL, "ubuntu"),
             (TITLE_LABEL, " Ubuntu desktop "),
+            (WINDOWS_LABEL, "1"),
             ("org.opencontainers.image.title", "ignored"),
         ]));
         assert_eq!(
@@ -288,6 +419,7 @@ mod tests {
                 a11y: Some(A11Y.to_owned()),
                 user: Some("ubuntu".to_owned()),
                 title: Some("Ubuntu desktop".to_owned()),
+                windows: true,
             }
         );
         assert!(capabilities.has_desktop());
@@ -302,6 +434,7 @@ mod tests {
     #[test_case(USER_LABEL, "root;rm"; "user_with_punctuation")]
     #[test_case(TITLE_LABEL, "   "; "blank_title")]
     #[test_case(TITLE_LABEL, "a\u{1b}[31mred"; "title_with_escape")]
+    #[test_case(WINDOWS_LABEL, "yes"; "windows_not_one")]
     fn malformed_labels_are_ignored(key: &str, value: &str) {
         let capabilities = ImageCapabilities::from_labels(&labels(&[(key, value)]));
         assert_eq!(capabilities, ImageCapabilities::default());

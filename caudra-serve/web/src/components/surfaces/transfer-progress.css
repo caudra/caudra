@@ -1,0 +1,20 @@
+.transfer-indeterminate {
+  width: 40%;
+  flex: none;
+  animation: transfer-indeterminate 1.4s linear infinite;
+}
+
+@keyframes transfer-indeterminate {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(250%);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .transfer-indeterminate {
+    animation: none;
+  }
+}

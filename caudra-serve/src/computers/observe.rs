@@ -13,21 +13,22 @@ use base64::engine::general_purpose::STANDARD;
 use caudra_agent::tools::native::computer::wire::{
     ActReply, ActResult, AgentRequest, DEFAULT_WAIT_SECS, ElementOp, ElementReply, FoundReply,
     MAX_WAIT_SECS, MIN_WAIT_SECS, MarksReply, OUTSIDE_RUN_APPS, ObserveReply, PreviewReply,
-    WaitForReply, in_apps,
+    ScreenshotReply, WaitForReply, in_apps,
 };
 use caudra_browser::codrive::RunControl;
 use caudra_browser::marks;
 use caudra_computer::backend::Command;
 use caudra_computer::desktop::a11y::{
     self, A11yError, DISABLED, EDITABLE, Element, Guard, HELPER_TIMEOUT, MAX_HELPER_BYTES,
-    MAX_LABEL_CHARS, TERMINAL_ROLE, Tree, Window,
+    MAX_LABEL_CHARS, Shown, TERMINAL_ROLE, Tree, Window,
 };
 use caudra_computer::desktop::control::AgentCursor;
 use caudra_computer::desktop::input::{self, Button, Input};
 use caudra_computer::desktop::screen::Geometry;
 use caudra_computer::desktop::shots::DEFAULT_MAX_DIMENSION;
 use caudra_computer::desktop::{
-    Act, DesktopError, DesktopTarget, Desktops, Effect, Observed, SendFailure, Serial, keys,
+    Act, AfterShot, DesktopError, DesktopTarget, Desktops, Effect, Observed, Screenshot,
+    SendFailure, Serial, Viewing, keys,
 };
 use caudra_computer::registry::Computers;
 use caudra_storage::id::ComputerId;
@@ -38,7 +39,8 @@ use tokio::time::{self, Instant};
 
 use super::agent::Caller;
 use super::codrive::{CoDrives, Permit};
-use super::desktop::{bounded_run, input_reply, on_display, screenshot_reply};
+use super::desktop::{bounded_run, input_reply, on_display};
+use super::windows::{Listed, WindowReads, after_shot, landed, shot_reply};
 use super::{ComputerRefusal, ComputerService};
 
 const CLICK: &str = "click";
@@ -54,12 +56,12 @@ const POLL_GROWTH_DENOMINATOR: u32 = 2;
 /// the desktop and its accessibility bus needs.
 const SHELL: &str = "/bin/sh";
 const SHELL_SCRIPT_FLAG: &str = "-c";
-/// Runs the program named by `$0` in that environment. The program goes as an argument, so no
-/// part of it is read as the script.
-const HELPER_SCRIPT: &str = r#"exec /usr/bin/env -i PATH=/usr/bin:/bin HOME="$HOME" DISPLAY="$DISPLAY" XAUTHORITY="$XAUTHORITY" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" DBUS_SESSION_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS" "$0""#;
+/// Runs the program named by `$0` in that environment with the arguments after it. The program
+/// and its arguments go as arguments, so no part of them is read as the script.
+const HELPER_SCRIPT: &str = r#"exec /usr/bin/env -i PATH=/usr/bin:/bin HOME="$HOME" DISPLAY="$DISPLAY" XAUTHORITY="$XAUTHORITY" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" DBUS_SESSION_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS" "$0" "$@""#;
 const HELPER_TIMED_OUT: &str = "it did not finish in time";
-const HELPER_EXITED: &str = "it exited with code";
-const HELPER_NO_CODE: &str = "it ended without an exit code";
+pub(super) const HELPER_EXITED: &str = "it exited with code";
+pub(super) const HELPER_NO_CODE: &str = "it ended without an exit code";
 const NO_IMAGE_TO_MARK: &str = "the screenshot came without an image to draw on";
 pub(super) const TYPE_NEEDS_TEXT: &str = "act with op type needs text to type";
 pub(super) const TEXT_NEEDS_TYPE: &str = "act takes text only with op type";
@@ -96,6 +98,7 @@ pub(super) async fn answer(
     answered(
         computers,
         service.desktops(),
+        service.windows(),
         Some(service.codrives()),
         request,
         caller,
@@ -120,7 +123,7 @@ pub async fn desktop_element_call(
         permit: None,
         apps: None,
     };
-    answered(computers, desktops, None, request, caller)
+    answered(computers, desktops, &Arc::default(), None, request, caller)
         .await
         .map_err(|error| error.to_string())
 }
@@ -128,6 +131,7 @@ pub async fn desktop_element_call(
 async fn answered(
     computers: Arc<Computers>,
     desktops: &Desktops,
+    windows: &Arc<WindowReads>,
     codrives: Option<&CoDrives>,
     request: AgentRequest,
     caller: Caller<'_>,
@@ -157,6 +161,8 @@ async fn answered(
             run,
             ..
         } => {
+            let flight = windows.start(helper.listed());
+            let windows_unavailable = flight.is_none();
             let (tree, reason) = match helper.tree().await {
                 Ok(tree) => {
                     let reason = tree.moved.then(|| a11y::Stale::Moving.to_string());
@@ -174,8 +180,35 @@ async fn answered(
                 true => Some(marked(desktops, &observed).await),
                 false => None,
             };
+            let Observed {
+                id,
+                screenshot,
+                elements,
+            } = observed;
+            let titled: Option<Vec<u32>> = apps.map(|_| {
+                let window = tree.window.as_ref();
+                let shown = window.filter(|_| in_apps(apps, tree.app.as_deref()));
+                shown.map(|window| window.pid).into_iter().collect()
+            });
+            let viewing = Viewing {
+                session,
+                run: run.as_deref(),
+                advance: true,
+                compact: false,
+                titled: titled.as_deref(),
+            };
+            let listing = landed(flight).await;
+            let screenshot = shot_reply(desktops, &target, screenshot, listing, viewing);
             let run = run.and_then(|reader| codrives?.control(target.computer, &reader, lease));
-            Ok(json!(observed_reply(observed, &tree, reason, marked, run)))
+            let shown = Showing {
+                id,
+                elements,
+                screenshot,
+            };
+            Ok(json!(ObserveReply {
+                windows_unavailable,
+                ..observed_reply(shown, &tree, reason, marked, run)
+            }))
         }
         AgentRequest::Act {
             observation,
@@ -192,6 +225,7 @@ async fn answered(
                 text: text.as_deref(),
             };
             let max = screenshot.then_some(DEFAULT_MAX_DIMENSION);
+            let (screenshot, started) = after_shot(windows, helper.listed(), max);
             let sending = Sending {
                 desktops,
                 target: &target,
@@ -200,7 +234,24 @@ async fn answered(
                 permit,
                 apps,
             };
-            Ok(json!(act(&helper, sending, asked, max).await?))
+            let Acted {
+                mut reply,
+                shot,
+                pid,
+            } = act(&helper, sending, asked, screenshot).await?;
+            if let (Some(shot), Some(input)) = (shot, reply.input.as_mut()) {
+                let titled: Option<Vec<u32>> = apps.map(|_| pid.into_iter().collect());
+                let viewing = Viewing {
+                    session,
+                    run: None,
+                    advance: true,
+                    compact: true,
+                    titled: titled.as_deref(),
+                };
+                let listing = landed(started.take()).await;
+                input.screenshot = Some(shot_reply(desktops, &target, shot, listing, viewing));
+            }
+            Ok(json!(reply))
         }
         AgentRequest::WaitFor {
             role,
@@ -273,12 +324,22 @@ struct Helper<'a> {
 }
 
 impl Helper<'_> {
+    /// The computer whose windows the helper lists.
+    fn listed(&self) -> Listed {
+        Listed {
+            computers: Arc::clone(&self.computers),
+            name: self.name.to_owned(),
+            target: self.target.clone(),
+            expected: self.expected,
+        }
+    }
+
     /// The active window's elements as the helper reads them now, within
     /// [`HELPER_TIMEOUT`] and [`MAX_HELPER_BYTES`] of output. The helper runs isolated from
     /// the guest's environment, which could otherwise load code into it.
     async fn tree(&self) -> Result<Tree, ComputerRefusal> {
         let program = self.target.a11y.clone().ok_or(A11yError::NoHelper)?;
-        let spec = on_display(self.target, helper_command(program), HELPER_TIMEOUT);
+        let spec = on_display(self.target, helper_command(program, &[]), HELPER_TIMEOUT);
         let computers = Arc::clone(&self.computers);
         let ran = bounded_run(
             computers,
@@ -301,15 +362,18 @@ impl Helper<'_> {
 }
 
 /// Why a run scoped to `apps` may send no input to computer `name` now: the active window, read
-/// afresh, belongs to none of them, or cannot be read. `None` once it may, or with no `apps`.
+/// afresh, belongs to none of them, or cannot be read. Once it may, the process of that window,
+/// none with no `apps`.
 pub(super) async fn outside_apps(
     computers: Arc<Computers>,
     name: &str,
     target: &DesktopTarget,
     expected: Option<ComputerId>,
     apps: Option<&[String]>,
-) -> Option<String> {
-    apps?;
+) -> Result<Option<u32>, String> {
+    if apps.is_none() {
+        return Ok(None);
+    }
     let helper = Helper {
         computers,
         name,
@@ -317,24 +381,33 @@ pub(super) async fn outside_apps(
         expected,
     };
     match helper.tree().await {
-        Ok(tree) if in_apps(apps, tree.app.as_deref()) => None,
-        Ok(_) => Some(OUTSIDE_RUN_APPS.to_owned()),
-        Err(refusal) => Some(refusal.to_string()),
+        Ok(tree) if in_apps(apps, tree.app.as_deref()) => Ok(tree.window.map(|window| window.pid)),
+        Ok(_) => Err(OUTSIDE_RUN_APPS.to_owned()),
+        Err(refusal) => Err(refusal.to_string()),
     }
 }
 
-/// The command that runs helper `program` with a controlled environment.
-pub(super) fn helper_command(program: String) -> Command {
-    Command::Argv(vec![
+/// The command that runs helper `program` with `args` in a controlled environment.
+pub(super) fn helper_command(program: String, args: &[&str]) -> Command {
+    let mut argv = vec![
         SHELL.to_owned(),
         SHELL_SCRIPT_FLAG.to_owned(),
         HELPER_SCRIPT.to_owned(),
         program,
-    ])
+    ];
+    argv.extend(args.iter().map(|arg| (*arg).to_owned()));
+    Command::Argv(argv)
+}
+
+/// An observation as the agent is shown it: its id, its elements, and its screenshot.
+struct Showing {
+    id: String,
+    elements: Vec<Shown>,
+    screenshot: ScreenshotReply,
 }
 
 fn observed_reply(
-    observed: Observed,
+    observed: Showing,
     tree: &Tree,
     reason: Option<String>,
     marked: Option<Result<MarksReply, String>>,
@@ -367,10 +440,11 @@ fn observed_reply(
         elements,
         truncated: tree.truncated,
         reason,
-        screenshot: screenshot_reply(observed.screenshot),
+        screenshot: observed.screenshot,
         marks,
         marks_error,
         run,
+        windows_unavailable: false,
     }
 }
 
@@ -430,15 +504,15 @@ async fn act(
     helper: &Helper<'_>,
     sending: Sending<'_>,
     asked: Asked<'_>,
-    screenshot: Option<u32>,
-) -> Result<ActReply, ComputerRefusal> {
+    screenshot: Option<AfterShot>,
+) -> Result<Acted, ComputerRefusal> {
     let Sending {
         desktops, session, ..
     } = sending;
     let observation = match desktops.observation(helper.target, session, asked.observation) {
         Ok(observation) => observation,
         Err(error @ DesktopError::A11y(A11yError::Expired(_) | A11yError::Superseded(_))) => {
-            return Ok(stale(error.to_string()));
+            return Ok(stale(error.to_string()).into());
         }
         Err(error) => return Err(error.into()),
     };
@@ -454,12 +528,12 @@ async fn act(
     }
     let aim = match desktops.aim(helper.target, session, &observation.screenshot) {
         Ok(aim) => aim,
-        Err(error @ DesktopError::Shot(_)) => return Ok(stale(error.to_string())),
+        Err(error @ DesktopError::Shot(_)) => return Ok(stale(error.to_string()).into()),
         Err(error) => return Err(error.into()),
     };
     let fresh = match helper.tree().await {
         Ok(fresh) => fresh,
-        Err(error) => return Ok(stale(error.to_string())),
+        Err(error) => return Ok(stale(error.to_string()).into()),
     };
     if let Err(why) =
         a11y::resolve(&guard, observation.window, &fresh).and_then(|()| match types(asked.op) {
@@ -467,14 +541,15 @@ async fn act(
             false => Ok(()),
         })
     {
-        return Ok(stale(why.to_string()));
+        return Ok(stale(why.to_string()).into());
     }
     if !in_apps(sending.apps, fresh.app.as_deref()) {
-        return Ok(stale(OUTSIDE_RUN_APPS.to_owned()));
+        return Ok(stale(OUTSIDE_RUN_APPS.to_owned()).into());
     }
+    let pid = fresh.window.as_ref().map(|window| window.pid);
     let Some((click, action)) = click else {
         if !a11y::focused(&guard, observation.window, &fresh) {
-            return Ok(stale(NOT_FOCUSED.to_owned()));
+            return Ok(stale(NOT_FOCUSED.to_owned()).into());
         }
         let keys = keys.unwrap_or_default();
         let typed = keys.len();
@@ -485,8 +560,8 @@ async fn act(
             cursor: None,
         };
         return match sending.send(&serial, act, screenshot).await {
-            Ok(effect) => Ok(sent(effect, typed)),
-            Err(failure) => first_send_failed(failure),
+            Ok(effect) => Ok(Acted::with(effect, pid, |effect| sent(effect, typed))),
+            Err(failure) => first_send_failed(failure).map(Acted::from),
         };
     };
     let (x, y) = guard.center;
@@ -497,30 +572,67 @@ async fn act(
         targets: vec![guard.center],
         cursor: Some(AgentCursor { x, y, action }),
     };
-    let click_screenshot = screenshot.filter(|_| keys.is_none());
-    let effect = match sending.send(&serial, act, click_screenshot).await {
+    let (click_shot, typing_shot) = match keys {
+        None => (screenshot, None),
+        Some(_) => (None, screenshot),
+    };
+    let effect = match sending.send(&serial, act, click_shot).await {
         Ok(effect) => effect,
-        Err(failure) => return first_send_failed(failure),
+        Err(failure) => return first_send_failed(failure).map(Acted::from),
     };
     let Some(keys) = keys else {
-        return Ok(sent(effect, clicked));
+        return Ok(Acted::with(effect, pid, |effect| sent(effect, clicked)));
     };
     let now = helper.tree().await.ok();
     let Some(now) = now.filter(|now| a11y::focused(&guard, observation.window, now)) else {
-        return Ok(unknown(FOCUS_MISSED.to_owned(), effect, clicked));
+        return Ok(unknown(FOCUS_MISSED.to_owned(), effect, clicked).into());
     };
     if !in_apps(sending.apps, now.app.as_deref()) {
-        return Ok(unknown(OUTSIDE_RUN_APPS.to_owned(), effect, clicked));
+        return Ok(unknown(OUTSIDE_RUN_APPS.to_owned(), effect, clicked).into());
     }
+    let pid = now.window.as_ref().map(|window| window.pid);
     let typed = keys.len();
     match sending
-        .send(&serial, Act::untargeted(keys), screenshot)
+        .send(&serial, Act::untargeted(keys), typing_shot)
         .await
     {
-        Ok(typing) => Ok(sent(both(effect, typing), clicked + typed)),
+        Ok(typing) => Ok(Acted::with(typing, pid, |typing| {
+            sent(both(effect, typing), clicked + typed)
+        })),
         Err(failure) => {
             let reason = format!("{TYPING_STOPPED} {}", failure_reason(&failure));
-            Ok(unknown(reason, effect, clicked))
+            Ok(unknown(reason, effect, clicked).into())
+        }
+    }
+}
+
+/// How an `act` ended, with the screenshot its input asked for, which the answer shows with the
+/// windows once the desktop's input is free again, and the process of the window it went to.
+struct Acted {
+    reply: ActReply,
+    shot: Option<Screenshot>,
+    pid: Option<u32>,
+}
+
+impl From<ActReply> for Acted {
+    fn from(reply: ActReply) -> Self {
+        Self {
+            reply,
+            shot: None,
+            pid: None,
+        }
+    }
+}
+
+impl Acted {
+    /// The answer `reply` gives once input went to a window of process `pid` with `effect`,
+    /// whose screenshot is kept aside.
+    fn with(mut effect: Effect, pid: Option<u32>, reply: impl FnOnce(Effect) -> ActReply) -> Self {
+        let shot = effect.screenshot.take();
+        Self {
+            reply: reply(effect),
+            shot,
+            pid,
         }
     }
 }
@@ -543,7 +655,7 @@ impl Sending<'_> {
         &self,
         serial: &Serial,
         act: Act,
-        screenshot: Option<u32>,
+        screenshot: Option<AfterShot>,
     ) -> Result<Effect, SendFailure> {
         let send = self.desktops.send_serialized(
             serial,
@@ -797,7 +909,13 @@ fn not_an_element_call(request: &AgentRequest) -> ComputerRefusal {
 mod tests {
     use std::cell::Cell;
     use std::collections::VecDeque;
+    #[cfg(unix)]
+    use std::fs::{self, Permissions};
     use std::future::{Ready, ready};
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+    #[cfg(unix)]
+    use std::process::Command as Process;
     use std::rc::Rc;
 
     use caudra_agent::tools::native::computer::wire::{ActResult, ElementOp};
@@ -806,8 +924,11 @@ mod tests {
         Bounds, DISABLED, EDITABLE, Element, Guard, Native, TERMINAL_ROLE, Window,
     };
     use caudra_computer::desktop::screen::Geometry;
+    use caudra_computer::desktop::windows::WINDOWS_FLAG;
     use caudra_computer::desktop::{CARET_SIZED, DesktopError, Effect, SendFailure};
     use http::StatusCode;
+    #[cfg(unix)]
+    use tempfile::TempDir;
     use test_case::test_case;
     use tokio::time::Instant;
 
@@ -819,6 +940,11 @@ mod tests {
     };
 
     const ROLE: &str = "push button";
+    const ECHO_SCRIPT_NAME: &str = "caudra-a11y";
+    const ECHO_SCRIPT: &str =
+        "#!/bin/sh\nfor argument in \"$@\"; do printf '%s\\n' \"$argument\"; done\n";
+    const EXECUTABLE: u32 = 0o755;
+    const SPACED_ARGUMENT: &str = "two words";
     const BUS: &str = ":1.2";
     const ACCESSIBLE_PATH: &str = "/org/a11y/atspi/accessible/";
     const BUTTON: Bounds = Bounds {
@@ -1089,12 +1215,36 @@ mod tests {
 
     #[test]
     fn the_helper_runs_by_itself_in_a_controlled_environment() {
-        let Command::Argv(argv) = helper_command(HELPER.to_owned()) else {
+        let Command::Argv(argv) = helper_command(HELPER.to_owned(), &[]) else {
             panic!("the helper runs as an argument vector");
         };
         assert_eq!(argv, [SHELL, "-c", HELPER_SCRIPT, HELPER]);
         assert!(HELPER_SCRIPT.starts_with("exec /usr/bin/env -i PATH=/usr/bin:/bin "));
         assert!(!HELPER_SCRIPT.contains("PYTHON"));
+    }
+
+    #[cfg(unix)]
+    #[test_case(&[] ; "none")]
+    #[test_case(&[WINDOWS_FLAG] ; "the_window_list")]
+    #[test_case(&[WINDOWS_FLAG, SPACED_ARGUMENT] ; "one_with_a_space")]
+    fn the_helper_is_given_the_arguments_it_was_asked_with(args: &[&str]) {
+        let folder = TempDir::new().unwrap();
+        let script = folder.path().join(ECHO_SCRIPT_NAME);
+        fs::write(&script, ECHO_SCRIPT).unwrap();
+        fs::set_permissions(&script, Permissions::from_mode(EXECUTABLE)).unwrap();
+        let Command::Argv(argv) = helper_command(script.display().to_string(), args) else {
+            panic!("the helper runs as an argument vector");
+        };
+
+        let ran = Process::new(&argv[0]).args(&argv[1..]).output().unwrap();
+
+        assert!(ran.status.success());
+        let given: Vec<String> = String::from_utf8(ran.stdout)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(given, args);
     }
 
     fn guard(role: &str, states: Vec<&'static str>) -> Guard {

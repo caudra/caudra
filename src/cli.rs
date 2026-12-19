@@ -823,6 +823,30 @@ pub enum ComputerAction {
     Start { name: String },
     /// Stop a computer, keeping its disk
     Stop { name: String },
+    /// Change a computer's CPUs, memory or disk, and say when each change takes effect. A
+    /// running computer takes what it can now; asks before restarting for the rest. Not with
+    /// --node
+    Set {
+        name: String,
+        /// Virtual CPUs
+        #[arg(long)]
+        cpus: Option<u32>,
+        /// Memory in MiB
+        #[arg(long)]
+        memory_mib: Option<u32>,
+        /// Disk size in GiB. A disk only grows
+        #[arg(long)]
+        disk_gib: Option<u32>,
+        /// Restart a running computer now for what it cannot take while it runs
+        #[arg(long, conflicts_with = "next_start")]
+        restart: bool,
+        /// Save what a running computer cannot take while it runs for its next start
+        #[arg(long)]
+        next_start: bool,
+        /// Print what would change and when, changing nothing
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Remove a computer and its disk
     Rm {
         name: String,
@@ -852,6 +876,24 @@ pub enum ComputerAction {
         /// Download without asking
         #[arg(long)]
         yes: bool,
+    },
+    /// Manage the images computers start from. Not with --node
+    Image {
+        #[command(subcommand)]
+        action: ComputerImageAction,
+    },
+}
+
+#[derive(Subcommand, Debug, PartialEq, Eq)]
+pub enum ComputerImageAction {
+    /// Load the images of a `docker save` or OCI layout archive
+    Load {
+        /// A `.tar` file that `docker save` wrote, or an OCI layout archive
+        archive: PathBuf,
+        /// Another name for the archive's first image: a catalog image id, such as
+        /// desktop-ubuntu, or an image reference. Repeatable
+        #[arg(long = "tag")]
+        tags: Vec<String>,
     },
 }
 
@@ -2825,6 +2867,8 @@ mod tests {
     #[test_case(&["caudra", "computer", "create", COMPUTER, "--image", COMPUTER_IMAGE, "--cpus", "4", "--memory-mib", "8192", "--disk-gib", "32", "--network", "none"], ComputerAction::Create { name: COMPUTER.to_owned(), image: COMPUTER_IMAGE.to_owned(), cpus: Some(4), memory_mib: Some(8192), disk_gib: Some(32), network: Some(ComputerNetworkArg::None) } ; "create_with_settings")]
     #[test_case(&["caudra", "computer", "start", COMPUTER], ComputerAction::Start { name: COMPUTER.to_owned() } ; "start")]
     #[test_case(&["caudra", "computer", "stop", COMPUTER], ComputerAction::Stop { name: COMPUTER.to_owned() } ; "stop")]
+    #[test_case(&["caudra", "computer", "set", COMPUTER, "--cpus", "8", "--disk-gib", "64", "--next-start"], ComputerAction::Set { name: COMPUTER.to_owned(), cpus: Some(8), memory_mib: None, disk_gib: Some(64), restart: false, next_start: true, dry_run: false } ; "set")]
+    #[test_case(&["caudra", "computer", "set", COMPUTER, "--memory-mib", "8192", "--restart", "--dry-run"], ComputerAction::Set { name: COMPUTER.to_owned(), cpus: None, memory_mib: Some(8192), disk_gib: None, restart: true, next_start: false, dry_run: true } ; "set_with_a_restart")]
     #[test_case(&["caudra", "computer", "rm", "--stop", COMPUTER], ComputerAction::Rm { name: COMPUTER.to_owned(), stop: true } ; "rm_stop")]
     #[test_case(&["caudra", "computer", "exec", COMPUTER, "--", "ls", "-la", "/"], ComputerAction::Exec { name: COMPUTER.to_owned(), command: vec!["ls".to_owned(), "-la".to_owned(), "/".to_owned()] } ; "exec")]
     #[test_case(&["caudra", "computer", "shell", COMPUTER], ComputerAction::Shell { name: COMPUTER.to_owned() } ; "shell")]

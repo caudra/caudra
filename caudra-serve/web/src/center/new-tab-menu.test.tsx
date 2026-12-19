@@ -304,7 +304,7 @@ test("a running computer's desktop opens in a tab, and only a computer with a de
 
 function computer(name: string, state: Computer["state"]): Computer {
   return {
-    name, id: `cmp_${name}`, image: "dev-ubuntu", image_id: "dev-ubuntu", image_digest: null, state, cpus: 2, memory_mib: 4096, disk_gib: 16, network: "public",
+    name, id: `cmp_${name}`, image: "dev-ubuntu", image_id: "dev-ubuntu", image_digest: null, state, cpus: 2, memory_mib: 4096, disk_gib: 16, next_start: null, revision: 0, network: "public",
     project: null, created_by: "user", created_ms: 1, used_ms: 2, capabilities: { desktop: false, a11y: false, user: "ubuntu" },
   }
 }

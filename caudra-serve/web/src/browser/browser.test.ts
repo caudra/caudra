@@ -9,8 +9,11 @@ import {
   domInputErrorSchema, domTargetSchema, frameHeaderSchema, installProgressSchema, installRequestSchema, portSchema,
   regionHeaderSchema, runStepStatusSchema, serverMessageSchema, setExtensionsSchema, setFilterListsSchema, statusSchema,
 } from "@/browser/schema"
+import { DOWNLOADING_BROWSER, installTitle, installTransfer, RESOLVING_BROWSER, UNPACKING_BROWSER } from "./model"
 
 const PROJECT = "p 1"
+const VERSION = "131.0.6778.85"
+const MIB = 1024 * 1024
 const TAB = "tab_github-pulls"
 const HOST = "caudra.test:4111"
 const JPEG = [0xff, 0xd8, 0xff, 0xd9]
@@ -198,5 +201,16 @@ describe("browser client", () => {
 
     expect(await client.install("headlessShell")).toEqual({ state: "resolving" })
     expect(body).toEqual({ flavor: "headlessShell", consent: true })
+  })
+
+  test.each([
+    [{ state: "idle" }, null, null],
+    [{ state: "resolving" }, RESOLVING_BROWSER, null],
+    [{ state: "downloading", version: VERSION, received: MIB, total: 4 * MIB }, DOWNLOADING_BROWSER, { key: "downloading", done: MIB, total: 4 * MIB, bytesPerSecond: null, secondsLeft: null }],
+    [{ state: "unpacking", version: VERSION }, UNPACKING_BROWSER, null],
+    [{ state: "failed", error: "disk full" }, null, null],
+  ] as const)("an install %o reads as its title and the bytes it moves", (progress, title, transfer) => {
+    expect(installTitle(progress)).toBe(title)
+    expect(installTransfer(progress)).toEqual(transfer)
   })
 })

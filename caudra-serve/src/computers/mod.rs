@@ -14,28 +14,34 @@ mod service;
 mod streams;
 mod unavailable;
 mod viewer;
+mod windows;
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Extension, Json, Router};
 use base64::DecodeError;
 use caudra_agent::tools::native::computer::wire::{
     MAX_CLIPBOARD_BYTES, MAX_EXEC_TIMEOUT_SECS, MAX_FILE_BYTES, MIN_EXEC_TIMEOUT_SECS,
 };
-use caudra_computer::backend::BackendError;
-use caudra_computer::catalog::{Catalog, CatalogError, CatalogImage};
+use caudra_computer::archive::ArchiveError;
+use caudra_computer::backend::ComputerState;
+use caudra_computer::backend::{BackendError, Resize, ResizeEffect, Size, SizeField};
+use caudra_computer::catalog::CatalogError;
 use caudra_computer::desktop::DesktopError;
 use caudra_computer::desktop::a11y::A11yError;
 use caudra_computer::desktop::control::HoldError;
 use caudra_computer::desktop::shots::ShotError;
+use caudra_computer::machine::Machine;
 use caudra_computer::microsandbox::OpenError;
+use caudra_computer::progress::Progress;
 use caudra_computer::registry::{
-    Computer, CreateRequest, DesktopState, RegistryError, USER_CREATOR,
+    Computer, CreateRequest, DesktopState, RegistryError, ResizePolicy, USER_CREATOR, size_limits,
 };
 use caudra_computer::runtime::home::HomeError;
 use caudra_computer::runtime::kernel::KernelError;
@@ -64,7 +70,7 @@ pub use desktop::desktop_clipboard;
 #[cfg(debug_assertions)]
 pub use observe::desktop_element_call;
 pub(crate) use service::ComputerService;
-use service::RuntimeStatus;
+use service::{ArchiveView, ImageView, RuntimeStatus};
 pub(crate) use unavailable::{COMPUTERS_PATH, DESKTOP_TICKET_PATH};
 use unavailable::{ErrorReply, REASON_UNAVAILABLE, UNAVAILABLE_MESSAGE};
 #[cfg(test)]
@@ -72,9 +78,13 @@ pub(crate) use viewer::{DESKTOP_CONNECT_PATH, DESKTOP_PROTOCOL};
 
 pub(crate) const COMPUTER_PATH: &str = "/computers/{name}";
 const START_PATH: &str = "/computers/{name}/start";
+const CANCEL_PATH: &str = "/computers/{name}/cancel";
+const RETRY_PATH: &str = "/computers/{name}/retry";
 pub(crate) const STOP_PATH: &str = "/computers/{name}/stop";
 const LOGS_PATH: &str = "/computers/{name}/logs";
 pub(crate) const TERMINALS_PATH: &str = "/computers/{name}/terminals";
+pub(crate) const SIZE_PATH: &str = "/computers/{name}/size";
+pub(crate) const SIZE_PLAN_PATH: &str = "/computers/{name}/size/plan";
 #[cfg(test)]
 pub(crate) const NAME_PLACEHOLDER: &str = "{name}";
 /// This and [`RUNTIME_PATH`] sit where a computer's name would, which
@@ -82,9 +92,12 @@ pub(crate) const NAME_PLACEHOLDER: &str = "{name}";
 const IMAGES_PATH: &str = "/computers/images";
 const RUNTIME_PATH: &str = "/computers/runtime";
 const INSTALL_PATH: &str = "/computers/runtime/install";
+const FAILED_PATH: &str = "/computers/runtime/failed/{id}";
+const INSPECT_PATH: &str = "/computers/images/inspect";
 /// Room for a create's name, image reference and project.
 const BODY_LIMIT: usize = 16 * 1024;
 const MISSING_STATE: &str = "missing";
+pub(crate) const CREATING_STATE: &str = "creating";
 const DEFAULT_LOG_BYTES: usize = 64 * 1024;
 const MAX_LOG_BYTES: usize = 1024 * 1024;
 /// Where a terminal starts in a computer whose image names no user.
@@ -94,6 +107,9 @@ const REASON_RUNTIME_MISSING: &str = "runtime_missing";
 const REASON_CONSENT_REQUIRED: &str = "consent_required";
 const REASON_DEVICE_ONLY: &str = "device_only";
 const REASON_INSTALLING: &str = "installing";
+const REASON_CANCELLED: &str = "cancelled";
+const REASON_CREATING: &str = "creating";
+const REASON_IMAGE_UNAVAILABLE: &str = "image_unavailable";
 const REASON_UNSUPPORTED: &str = "unsupported";
 const REASON_INVALID: &str = "invalid";
 const REASON_INVALID_NAME: &str = "invalid_name";
@@ -113,6 +129,11 @@ const REASON_NO_DESKTOP: &str = "no_desktop";
 const REASON_DESKTOP_UNREACHABLE: &str = "desktop_unreachable";
 const REASON_USER_CONTROLS: &str = "user_controls";
 const REASON_SERVED_ELSEWHERE: &str = "served_elsewhere";
+const REASON_CHANGED: &str = "changed";
+const REASON_NEEDS_RESTART: &str = "needs_restart";
+const REASON_ROLLED_BACK: &str = "rolled_back";
+const REASON_RESTART_FAILED: &str = "restart_failed";
+const REASON_CHANGED_WHILE_RESTARTING: &str = "changed_while_restarting";
 
 #[derive(Debug, Error)]
 pub(crate) enum ComputerRefusal {
@@ -138,6 +159,8 @@ pub(crate) enum ComputerRefusal {
     DeviceOnly,
     #[error("the kernel is already downloading")]
     Installing,
+    #[error(transparent)]
+    Archive(#[from] ArchiveError),
     #[error("{message}")]
     Request { status: StatusCode, message: String },
     #[error(transparent)]
@@ -204,6 +227,7 @@ impl ComputerRefusal {
             Self::ConsentRequired => (StatusCode::BAD_REQUEST, REASON_CONSENT_REQUIRED),
             Self::DeviceOnly => (StatusCode::FORBIDDEN, REASON_DEVICE_ONLY),
             Self::Installing => (StatusCode::CONFLICT, REASON_INSTALLING),
+            Self::Archive(_) => (StatusCode::BAD_REQUEST, REASON_INVALID),
             Self::ServedElsewhere => (StatusCode::CONFLICT, REASON_SERVED_ELSEWHERE),
             Self::Kernel(KernelError::UnsupportedArch(_)) => {
                 (StatusCode::UNPROCESSABLE_ENTITY, REASON_UNSUPPORTED)
@@ -224,6 +248,7 @@ impl ComputerRefusal {
                 | DesktopError::Key(_)
                 | DesktopError::ScreenChanged
                 | DesktopError::ShotOutdated
+                | DesktopError::Size(..)
                 | DesktopError::Hold(HoldError::NeedsSession | HoldError::Unknown(_))
                 | DesktopError::A11y(
                     A11yError::Unknown(_)
@@ -261,6 +286,7 @@ fn registry_status(error: &RegistryError) -> (StatusCode, &'static str) {
     match error {
         RegistryError::Name(_) => (StatusCode::BAD_REQUEST, REASON_INVALID_NAME),
         RegistryError::Invalid(_)
+        | RegistryError::Archive(_)
         | RegistryError::Backend(BackendError::Invalid(_) | BackendError::NotAFile(_)) => {
             (StatusCode::BAD_REQUEST, REASON_INVALID)
         }
@@ -283,13 +309,33 @@ fn registry_status(error: &RegistryError) -> (StatusCode, &'static str) {
             (StatusCode::CONFLICT, REASON_NOT_RUNNING)
         }
         RegistryError::Missing(_) => (StatusCode::CONFLICT, REASON_MISSING),
+        RegistryError::Cancelled(_) | RegistryError::Backend(BackendError::Cancelled(_)) => {
+            (StatusCode::CONFLICT, REASON_CANCELLED)
+        }
+        RegistryError::Creating(_) => (StatusCode::CONFLICT, REASON_CREATING),
         RegistryError::Replaced(_) => (StatusCode::CONFLICT, REASON_INVALID),
         RegistryError::NoDesktop(_) | RegistryError::DesktopUnpublished(_) => {
             (StatusCode::CONFLICT, REASON_NO_DESKTOP)
         }
         RegistryError::TooManyRunning { .. } => (StatusCode::CONFLICT, REASON_TOO_MANY_RUNNING),
+        RegistryError::SizeChanged { .. } => (StatusCode::CONFLICT, REASON_CHANGED),
+        RegistryError::NeedsRestart(_) => (StatusCode::CONFLICT, REASON_NEEDS_RESTART),
+        RegistryError::ChangedWhileRestarting { .. } => {
+            (StatusCode::CONFLICT, REASON_CHANGED_WHILE_RESTARTING)
+        }
+        RegistryError::RolledBack { .. } => (StatusCode::INTERNAL_SERVER_ERROR, REASON_ROLLED_BACK),
+        RegistryError::RestartFailed { .. } => {
+            (StatusCode::INTERNAL_SERVER_ERROR, REASON_RESTART_FAILED)
+        }
         RegistryError::Backend(BackendError::ImageNotFound(_)) => {
             (StatusCode::NOT_FOUND, REASON_IMAGE_NOT_FOUND)
+        }
+        RegistryError::Unavailable(_)
+        | RegistryError::Backend(BackendError::ImageRefused { .. }) => {
+            (StatusCode::NOT_FOUND, REASON_IMAGE_UNAVAILABLE)
+        }
+        RegistryError::Backend(BackendError::RegistryBusy(_)) => {
+            (StatusCode::SERVICE_UNAVAILABLE, REASON_FAILED)
         }
         RegistryError::Backend(BackendError::TimedOut(_)) => {
             (StatusCode::GATEWAY_TIMEOUT, REASON_TIMED_OUT)
@@ -339,11 +385,20 @@ struct ComputerView<'a> {
     image: &'a str,
     image_id: Option<&'a str>,
     image_digest: Option<&'a str>,
-    /// `missing` when the backend lost the computer's VM.
+    /// `creating` while this server creates it, `missing` when the backend lost its VM.
     state: &'static str,
+    /// While this server creates it, how that goes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    progress: Option<&'a Progress>,
+    /// The size it runs with, or starts with when stopped.
     cpus: u32,
     memory_mib: u32,
     disk_gib: u32,
+    /// The size saved for its next start, when that differs from the one it runs with.
+    next_start: Option<Size>,
+    /// Counts each change of its size, which a change names to be refused when another came
+    /// first.
+    revision: u64,
     network: ComputerNetwork,
     project: Option<&'a str>,
     created_by: &'a str,
@@ -384,16 +439,24 @@ struct CapabilitiesView<'a> {
 impl<'a> From<&'a Computer> for ComputerView<'a> {
     fn from(computer: &'a Computer) -> Self {
         let (record, settings) = (&computer.record, &computer.settings);
+        let size = computer.size();
         Self {
             name: &record.name,
             id: &record.id,
             image: &record.image_ref,
             image_id: settings.image_id.as_deref(),
             image_digest: record.image_digest.as_deref(),
-            state: computer.state.map_or(MISSING_STATE, |state| state.as_str()),
-            cpus: settings.cpus,
-            memory_mib: settings.memory_mib,
-            disk_gib: settings.disk_gib,
+            state: match (&computer.progress, computer.state) {
+                (Some(_), _) => CREATING_STATE,
+                (None, Some(state)) => state.as_str(),
+                (None, None) => MISSING_STATE,
+            },
+            progress: computer.progress.as_ref(),
+            cpus: size.cpus,
+            memory_mib: size.memory_mib,
+            disk_gib: size.disk_gib,
+            next_start: computer.next_start(),
+            revision: settings.revision,
             network: settings.network,
             project: record.project.as_deref(),
             created_by: &record.created_by,
@@ -419,6 +482,70 @@ struct CreateBody {
     disk_gib: Option<u32>,
     network: Option<ComputerNetwork>,
     project: Option<String>,
+    /// An image archive on this server's machine to load first, its first image named `image`.
+    archive: Option<PathBuf>,
+}
+
+#[derive(Deserialize)]
+struct PlanBody {
+    id: ComputerId,
+    #[serde(flatten)]
+    resize: Resize,
+}
+
+#[derive(Deserialize)]
+struct ResizeBody {
+    id: ComputerId,
+    /// The revision of the size the change was made from.
+    revision: u64,
+    #[serde(flatten)]
+    resize: Resize,
+    #[serde(default)]
+    policy: ResizePolicy,
+}
+
+/// What a change of a computer's size would do, and what it weighs against.
+#[derive(Serialize)]
+struct SizePlanView {
+    /// The size its next start takes now.
+    size: Size,
+    revision: u64,
+    running: bool,
+    effects: Vec<EffectView>,
+    conflicts: Vec<String>,
+    machine: Option<Machine>,
+    /// What the other running computers take of the machine.
+    in_use: InUse,
+    limits: Size,
+    /// What a restart of it now would interrupt.
+    interrupts: Interrupts,
+}
+
+#[derive(Serialize)]
+struct EffectView {
+    field: SizeField,
+    effect: ResizeEffect,
+}
+
+#[derive(Default, Serialize)]
+struct InUse {
+    cpus: u32,
+    memory_mib: u32,
+}
+
+#[derive(Default, Serialize)]
+struct Interrupts {
+    terminals: usize,
+    /// Someone watches its desktop.
+    desktop: bool,
+    /// The agent session that works in it.
+    session: Option<SessionView>,
+}
+
+#[derive(Serialize)]
+struct SessionView {
+    id: String,
+    title: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -441,6 +568,12 @@ struct Logs {
 }
 
 #[derive(Deserialize)]
+struct InspectBody {
+    /// An absolute path on this server's machine.
+    archive: PathBuf,
+}
+
+#[derive(Deserialize)]
 struct InstallBody {
     #[serde(default)]
     consent: bool,
@@ -451,13 +584,19 @@ pub(crate) fn routes() -> Router<Arc<NodeState>> {
     Router::new()
         .route(COMPUTERS_PATH, get(list).post(create))
         .route(IMAGES_PATH, get(images))
+        .route(INSPECT_PATH, post(inspect))
         .route(RUNTIME_PATH, get(runtime))
         .route(INSTALL_PATH, post(install))
+        .route(FAILED_PATH, delete(dismiss))
         .route(COMPUTER_PATH, get(computer).delete(remove))
         .route(START_PATH, post(start))
+        .route(CANCEL_PATH, post(cancel))
+        .route(RETRY_PATH, post(retry))
         .route(STOP_PATH, post(stop))
         .route(LOGS_PATH, get(logs))
         .route(TERMINALS_PATH, post(open_terminal))
+        .route(SIZE_PLAN_PATH, post(plan_size))
+        .route(SIZE_PATH, post(resize))
         .route(DESKTOP_TICKET_PATH, post(viewer::ticket))
         .route(viewer::DESKTOP_CONNECT_PATH, get(viewer::connect))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
@@ -494,12 +633,14 @@ async fn list(State(state): State<Arc<NodeState>>) -> Result<Response, ComputerR
     Ok(Json(views).into_response())
 }
 
-/// Creates and boots a computer for the person using the page.
+/// Starts creating and booting a computer for the person using the page, and answers once it
+/// lists as being created.
 async fn create(
     State(state): State<Arc<NodeState>>,
     body: Result<Json<CreateBody>, JsonRejection>,
 ) -> Result<(StatusCode, Response), ComputerRefusal> {
     let Json(body) = body?;
+    let service = service(&state)?;
     let request = CreateRequest {
         name: body.name,
         image: body.image,
@@ -509,14 +650,19 @@ async fn create(
         network: body.network,
         project: body.project,
         created_by: USER_CREATOR.to_owned(),
+        archive: body.archive,
     };
-    let created = created(service(&state)?, request).await?;
+    accepted(service.begin_create(request).await?)
+}
+
+fn accepted(computer: Computer) -> Result<(StatusCode, Response), ComputerRefusal> {
     Ok((
-        StatusCode::CREATED,
-        Json(ComputerView::from(&created)).into_response(),
+        StatusCode::ACCEPTED,
+        Json(ComputerView::from(&computer)).into_response(),
     ))
 }
 
+/// Creates and boots a computer, answering once it runs.
 async fn created(
     service: &Arc<ComputerService>,
     request: CreateRequest,
@@ -524,6 +670,23 @@ async fn created(
     service
         .mutate(|computers| async move { Ok(computers.create(request).await?) })
         .await
+}
+
+/// Creates again, with the same settings, a computer whose create failed.
+async fn retry(
+    State(state): State<Arc<NodeState>>,
+    Path(name): Path<String>,
+) -> Result<(StatusCode, Response), ComputerRefusal> {
+    accepted(service(&state)?.retry_create(name).await?)
+}
+
+/// Cancels the create of a computer, which forgets it.
+async fn cancel(
+    State(state): State<Arc<NodeState>>,
+    Path(name): Path<String>,
+) -> Result<StatusCode, ComputerRefusal> {
+    service(&state)?.cancel_create(name).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn computer(
@@ -590,6 +753,123 @@ async fn stopped(
     Ok(computer)
 }
 
+/// What changing computer `name`'s size would do, with the machine, what the other running
+/// computers use of it, and what a restart would interrupt.
+async fn plan_size(
+    State(state): State<Arc<NodeState>>,
+    Path(name): Path<String>,
+    body: Result<Json<PlanBody>, JsonRejection>,
+) -> Result<Json<SizePlanView>, ComputerRefusal> {
+    let Json(PlanBody { id, resize }) = body?;
+    let service = service(&state)?;
+    let computers = service.computers().await?;
+    let plan = computers.plan_resize(&name, Some(&id), resize).await?;
+    let in_use = service
+        .list()
+        .await?
+        .iter()
+        .filter(|computer| {
+            computer.record.id != id && computer.state.is_some_and(ComputerState::is_up)
+        })
+        .map(Computer::size)
+        .fold(InUse::default(), |used, size| InUse {
+            cpus: used.cpus + size.cpus,
+            memory_mib: used.memory_mib + size.memory_mib,
+        });
+    let interrupts = match plan.running {
+        true => interrupts(&state, service, id).await,
+        false => Interrupts::default(),
+    };
+    Ok(Json(SizePlanView {
+        size: plan.size,
+        revision: plan.revision,
+        running: plan.running,
+        effects: plan
+            .effects
+            .into_iter()
+            .map(|(field, effect)| EffectView { field, effect })
+            .collect(),
+        conflicts: plan.conflicts,
+        machine: computers.machine(),
+        in_use,
+        limits: size_limits(computers.config()),
+        interrupts,
+    }))
+}
+
+/// What restarting running computer `computer` would interrupt: its terminals, a desktop
+/// someone watches, and the agent session that drives its desktop or opened a terminal in it.
+async fn interrupts(
+    state: &NodeState,
+    service: &Arc<ComputerService>,
+    computer: ComputerId,
+) -> Interrupts {
+    let openers = state.terminals.openers_inside(computer);
+    let session = service
+        .codrives()
+        .driver(computer)
+        .or_else(|| openers.iter().flatten().next().cloned());
+    let session = match session {
+        Some(id) => {
+            let titled = Arc::clone(service);
+            let session = id.clone();
+            let title = spawn_blocking(move || titled.session_title(&session))
+                .await
+                .ok()
+                .flatten();
+            Some(SessionView { id, title })
+        }
+        None => None,
+    };
+    Interrupts {
+        terminals: openers.len(),
+        desktop: service.streams().viewed(computer),
+        session,
+    }
+}
+
+/// Changes a computer's size as its policy says, answering once the record holds the size
+/// the computer then has.
+async fn resize(
+    State(state): State<Arc<NodeState>>,
+    Path(name): Path<String>,
+    body: Result<Json<ResizeBody>, JsonRejection>,
+) -> Result<Response, ComputerRefusal> {
+    let Json(ResizeBody {
+        id,
+        revision,
+        resize,
+        policy,
+    }) = body?;
+    let service = service(&state)?;
+    let resized = service
+        .mutate(move |computers| async move {
+            Ok(computers
+                .resize(&name, Some(&id), Some(revision), resize, policy)
+                .await?)
+        })
+        .await;
+    if policy == ResizePolicy::Restart && restarted(&resized) {
+        service.desktops().close(id);
+        service.codrives().forget(id);
+    }
+    Ok(Json(ComputerView::from(&resized?)).into_response())
+}
+
+/// Whether a resize that answered `resized` restarted the computer, whether or not it started
+/// again.
+fn restarted(resized: &Result<Computer, ComputerRefusal>) -> bool {
+    matches!(
+        resized,
+        Ok(_)
+            | Err(ComputerRefusal::Registry(
+                RegistryError::RolledBack { .. }
+                    | RegistryError::RestartFailed { .. }
+                    | RegistryError::ChangedWhileRestarting { .. }
+            ))
+    )
+}
+
 /// Removes computer `name` and its disk, refused when `expected` names another computer.
 async fn removed(
     service: &Arc<ComputerService>,
@@ -602,7 +882,7 @@ async fn removed(
             Ok(computers.remove(&name, stop, expected.as_ref()).await?)
         })
         .await?;
-    service.desktops().close(computer);
+    service.desktops().remove(computer);
     service.codrives().forget(computer);
     Ok(())
 }
@@ -616,6 +896,20 @@ async fn remove(
     let Query(query) = query?;
     removed(service(&state)?, name, query.stop, None).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Dismisses failed create `id`, which touches no computer, whatever its name names now.
+async fn dismiss(
+    State(state): State<Arc<NodeState>>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ComputerRefusal> {
+    let dismissed = id
+        .parse::<ComputerId>()
+        .is_ok_and(|parsed| service(&state).is_ok_and(|service| service.dismiss_failed(parsed)));
+    match dismissed {
+        true => Ok(StatusCode::NO_CONTENT),
+        false => Err(ComputerStoreError::Unknown(id).into()),
+    }
 }
 
 /// The end of the output the computer's commands wrote, at most `bytes` of it, up to
@@ -653,12 +947,21 @@ fn plain(output: &str) -> String {
         .collect()
 }
 
-/// The images a computer may start from: the built-in catalog and `[computers] images`.
+/// The images a computer may start from, the built-in catalog and `[computers] images`, and
+/// whether each is on this machine, downloads, or is unavailable.
 async fn images(
     State(state): State<Arc<NodeState>>,
-) -> Result<Json<Vec<CatalogImage>>, ComputerRefusal> {
-    let catalog = Catalog::new(&service(&state)?.config().images)?;
-    Ok(Json(catalog.images().to_vec()))
+) -> Result<Json<Vec<ImageView>>, ComputerRefusal> {
+    Ok(Json(service(&state)?.images().await?))
+}
+
+/// What an image archive on this server's machine holds, and the catalog image it is.
+async fn inspect(
+    State(state): State<Arc<NodeState>>,
+    body: Result<Json<InspectBody>, JsonRejection>,
+) -> Result<Json<ArchiveView>, ComputerRefusal> {
+    let Json(InspectBody { archive }) = body?;
+    Ok(Json(service(&state)?.inspect_archive(archive).await?))
 }
 
 async fn runtime(
@@ -742,15 +1045,24 @@ async fn terminal_in(
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::path::PathBuf;
-    use std::time::Duration;
+    use std::thread;
+    use std::time::{Duration, Instant};
 
+    use caudra_computer::archive::write_test_archive;
+    use caudra_computer::fake::{
+        FAILED_CREATE, FAKE_MACHINE_CPUS, FAKE_MACHINE_MEMORY_MIB, OUT_OF_MEMORY,
+    };
     use caudra_computer::name::RESERVED_NAMES;
-    use caudra_computer::registry::{MAX_CPUS, MAX_PROJECT_BYTES};
+    use caudra_computer::progress::Phase;
+    use caudra_computer::registry::MAX_PROJECT_BYTES;
+    use caudra_config::ComputersConfig;
     use futures_util::{SinkExt, StreamExt};
     use http::Method;
     use http::header::{CONTENT_TYPE, ORIGIN, SEC_WEBSOCKET_PROTOCOL};
     use serde_json::{Value, json};
+    use tempfile::TempDir;
     use test_case::test_case;
     use tokio::net::TcpStream;
     use tokio::time;
@@ -789,6 +1101,26 @@ mod tests {
     const ROWS: u16 = 30;
     /// Long enough for the echo, so a terminal that never answers fails the test.
     const WAIT: Duration = Duration::from_secs(30);
+    const POLL: Duration = Duration::from_millis(20);
+    const ARCHIVE: &str = "image.tar";
+    const CATALOG_ID: &str = "dev-ubuntu";
+    const ARCHIVED_IMAGE: &str = "caudra/computer-dev-ubuntu:local";
+    const ARCHIVED_TITLE: &str = "Ubuntu for development";
+    const LOCAL: &str = "local";
+    const CPUS: u32 = 2;
+    const MEMORY_MIB: u32 = 4096;
+    const DISK_GIB: u32 = 16;
+    const LIVE_CPUS: u32 = 4;
+    const RESTART_CPUS: u32 = FAKE_MACHINE_CPUS + 4;
+    const LIVE_MEMORY_MIB: u32 = 6144;
+    const UNBOOTABLE_MEMORY_MIB: u32 = FAKE_MACHINE_MEMORY_MIB + 32 * 1024;
+    const GROWN_DISK_GIB: u32 = 32;
+    const SMALLER_DISK_GIB: u32 = 8;
+    const STALE_REVISION: u64 = 5;
+    const NOW: &str = "now";
+    const NEXT_START: &str = "next_start";
+    const RESTART: &str = "restart";
+    const DISK_ONLY_GROWS: &str = "a computer's disk only grows";
 
     type Socket = WebSocketStream<TcpStream>;
 
@@ -822,10 +1154,69 @@ mod tests {
             self.as_secret(Method::POST, COMPUTERS_PATH, Some(body))
         }
 
+        /// Creates computer `name`, and answers it once the create ended.
         fn created(&self, name: &str) -> Value {
             let reply = self.create(json!({ "name": name, "image": IMAGE }));
-            assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
-            json_of(&reply)
+            assert_eq!(reply.status, StatusCode::ACCEPTED, "{}", reply.body);
+            assert_eq!(json_of(&reply)["state"], CREATING_STATE);
+            self.settled(name)
+        }
+
+        /// Creates computer [`NAME`] with [`CPUS`], [`MEMORY_MIB`] and [`DISK_GIB`], stopped
+        /// when `running` is false.
+        fn sized(&self, running: bool) -> Value {
+            let size = json!({ "cpus": CPUS, "memory_mib": MEMORY_MIB, "disk_gib": DISK_GIB });
+            let mut body = json!({ "name": NAME, "image": IMAGE });
+            body.as_object_mut()
+                .unwrap()
+                .extend(size.as_object().unwrap().clone());
+            let reply = self.create(body);
+            assert_eq!(reply.status, StatusCode::ACCEPTED, "{}", reply.body);
+            let created = self.settled(NAME);
+            if running {
+                return created;
+            }
+            let stopped = self.as_secret(Method::POST, &of(STOP_PATH, NAME), None);
+            assert_eq!(stopped.status, StatusCode::OK, "{}", stopped.body);
+            json_of(&stopped)
+        }
+
+        /// Asks what `change` to `computer`'s size would do.
+        fn planned(&self, computer: &Value, mut change: Value) -> Reply {
+            change["id"] = computer["id"].clone();
+            self.as_secret(Method::POST, &of(SIZE_PLAN_PATH, NAME), Some(change))
+        }
+
+        /// Changes `computer`'s size by `change` as `policy` says, from the revision it has.
+        fn resized(&self, computer: &Value, mut change: Value, policy: &str) -> Reply {
+            change["id"] = computer["id"].clone();
+            change["revision"] = computer["revision"].clone();
+            change["policy"] = json!(policy);
+            self.as_secret(Method::POST, &of(SIZE_PATH, NAME), Some(change))
+        }
+
+        /// Computer `name` once it is no longer being created, within [`WAIT`], `null` when the
+        /// create forgot it.
+        fn settled(&self, name: &str) -> Value {
+            let deadline = Instant::now() + WAIT;
+            loop {
+                let got = self.as_secret(Method::GET, &of(COMPUTER_PATH, name), None);
+                let computer = match got.status {
+                    StatusCode::NOT_FOUND => Value::Null,
+                    _ => json_of(&got),
+                };
+                if computer["state"] != CREATING_STATE || Instant::now() > deadline {
+                    return computer;
+                }
+                thread::sleep(POLL);
+            }
+        }
+
+        /// A test archive of `CATALOG_ID` in `directory`.
+        fn archive(&self, directory: &TempDir) -> PathBuf {
+            let archive = directory.path().join(ARCHIVE);
+            write_test_archive(&archive, ARCHIVED_IMAGE, ARCHIVED_TITLE).unwrap();
+            archive
         }
 
         /// Opens a terminal in `name`, and a socket on it that said hello.
@@ -917,6 +1308,190 @@ mod tests {
         assert_eq!(json_of(&started)["state"], RUNNING);
     }
 
+    #[test_case(true, json!([
+        { "field": "cpus", "effect": "after_restart" },
+        { "field": "memory_mib", "effect": "now" },
+    ]), 1; "running")]
+    #[test_case(false, json!([
+        { "field": "cpus", "effect": "next_start" },
+        { "field": "memory_mib", "effect": "next_start" },
+    ]), 0; "stopped")]
+    fn a_size_plan_says_when_each_change_takes_effect(
+        running: bool,
+        effects: Value,
+        terminals: usize,
+    ) {
+        let rig = Rig::start();
+        let computer = rig.sized(running);
+        let _terminal = running.then(|| rig.open_terminal(NAME));
+
+        let reply = rig.planned(
+            &computer,
+            json!({ "cpus": RESTART_CPUS, "memory_mib": LIVE_MEMORY_MIB }),
+        );
+
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        let plan = json_of(&reply);
+        assert_eq!(plan["effects"], effects);
+        assert_eq!(plan["conflicts"], json!([]));
+        assert_eq!(plan["running"], running);
+        assert_eq!(plan["revision"], 0);
+        assert_eq!(
+            plan["size"],
+            json!({ "cpus": CPUS, "memory_mib": MEMORY_MIB, "disk_gib": DISK_GIB })
+        );
+        assert_eq!(
+            plan["machine"],
+            json!({ "cpus": FAKE_MACHINE_CPUS, "memory_mib": FAKE_MACHINE_MEMORY_MIB })
+        );
+        assert_eq!(plan["in_use"], json!({ "cpus": 0, "memory_mib": 0 }));
+        assert_eq!(plan["limits"]["cpus"], ComputersConfig::default().max_cpus);
+        assert_eq!(
+            plan["interrupts"],
+            json!({ "terminals": terminals, "desktop": false, "session": null })
+        );
+    }
+
+    #[test]
+    fn a_size_plan_names_a_smaller_disk_as_a_conflict() {
+        let rig = Rig::start();
+        let computer = rig.sized(true);
+
+        let reply = rig.planned(&computer, json!({ "disk_gib": SMALLER_DISK_GIB }));
+
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        let plan = json_of(&reply);
+        assert_eq!(plan["effects"], json!([]));
+        assert!(
+            plan["conflicts"][0]
+                .as_str()
+                .is_some_and(|conflict| conflict.contains(DISK_ONLY_GROWS)),
+            "{plan}"
+        );
+    }
+
+    #[test]
+    fn a_stopped_computer_takes_its_new_size() {
+        let rig = Rig::start();
+        let computer = rig.sized(false);
+
+        let reply = rig.resized(
+            &computer,
+            json!({ "cpus": LIVE_CPUS, "disk_gib": GROWN_DISK_GIB }),
+            NOW,
+        );
+
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        let resized = json_of(&reply);
+        assert_eq!(resized["state"], STOPPED);
+        assert_eq!(resized["cpus"], LIVE_CPUS);
+        assert_eq!(resized["disk_gib"], GROWN_DISK_GIB);
+        assert_eq!(resized["next_start"], Value::Null);
+        assert_eq!(resized["revision"], 1);
+    }
+
+    #[test]
+    fn a_running_computer_changes_live() {
+        let rig = Rig::start();
+        let computer = rig.sized(true);
+
+        let reply = rig.resized(&computer, json!({ "cpus": LIVE_CPUS }), NOW);
+
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        let resized = json_of(&reply);
+        assert_eq!(resized["state"], RUNNING);
+        assert_eq!(resized["cpus"], LIVE_CPUS);
+        assert_eq!(resized["next_start"], Value::Null);
+    }
+
+    #[test]
+    fn a_size_saved_for_the_next_start_is_pending_while_it_runs() {
+        let rig = Rig::start();
+        let computer = rig.sized(true);
+
+        let reply = rig.resized(&computer, json!({ "cpus": RESTART_CPUS }), NEXT_START);
+        let got = json_of(&rig.as_secret(Method::GET, &of(COMPUTER_PATH, NAME), None));
+
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        assert_eq!(json_of(&reply), got);
+        assert_eq!(got["cpus"], CPUS);
+        assert_eq!(
+            got["next_start"],
+            json!({ "cpus": RESTART_CPUS, "memory_mib": MEMORY_MIB, "disk_gib": DISK_GIB })
+        );
+        assert_eq!(got["revision"], 1);
+    }
+
+    #[test]
+    fn a_restart_starts_with_the_new_size() {
+        let rig = Rig::start();
+        let computer = rig.sized(true);
+
+        let reply = rig.resized(&computer, json!({ "cpus": RESTART_CPUS }), RESTART);
+
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        let resized = json_of(&reply);
+        assert_eq!(resized["state"], RUNNING);
+        assert_eq!(resized["cpus"], RESTART_CPUS);
+        assert_eq!(resized["next_start"], Value::Null);
+    }
+
+    #[test]
+    fn a_restart_that_fails_starts_again_with_the_old_size() {
+        let rig = Rig::start();
+        let computer = rig.sized(true);
+
+        let reply = rig.resized(
+            &computer,
+            json!({ "memory_mib": UNBOOTABLE_MEMORY_MIB, "disk_gib": GROWN_DISK_GIB }),
+            RESTART,
+        );
+        let got = json_of(&rig.as_secret(Method::GET, &of(COMPUTER_PATH, NAME), None));
+
+        assert_eq!(
+            reply.status,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{}",
+            reply.body
+        );
+        let refused = json_of(&reply);
+        assert_eq!(refused[REASON_FIELD], REASON_ROLLED_BACK);
+        assert!(
+            refused["error"]
+                .as_str()
+                .is_some_and(|error| error.contains(OUT_OF_MEMORY)),
+            "{refused}"
+        );
+        assert_eq!(got["state"], RUNNING);
+        assert_eq!(got["memory_mib"], MEMORY_MIB);
+        assert_eq!(got["disk_gib"], GROWN_DISK_GIB);
+        assert_eq!(got["next_start"], Value::Null);
+        assert_eq!(got["revision"], 1);
+    }
+
+    #[test_case(json!({ "cpus": RESTART_CPUS }), NOW, None, REASON_NEEDS_RESTART; "a_change_that_needs_a_restart_now")]
+    #[test_case(json!({ "cpus": LIVE_CPUS }), NOW, Some(STALE_REVISION), REASON_CHANGED; "a_change_from_an_old_revision")]
+    fn a_resize_is_refused_as_a_conflict(
+        change: Value,
+        policy: &str,
+        revision: Option<u64>,
+        reason: &str,
+    ) {
+        let rig = Rig::start();
+        let mut computer = rig.sized(true);
+        if let Some(revision) = revision {
+            computer["revision"] = json!(revision);
+        }
+
+        let refused = rig.resized(&computer, change, policy);
+        let got = json_of(&rig.as_secret(Method::GET, &of(COMPUTER_PATH, NAME), None));
+
+        assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.body);
+        assert_eq!(json_of(&refused)[REASON_FIELD], reason);
+        assert_eq!(got["cpus"], CPUS);
+        assert_eq!(got["revision"], 0);
+    }
+
     #[test]
     fn a_running_computer_is_removed_only_when_stopped_first() {
         let rig = Rig::start();
@@ -950,7 +1525,7 @@ mod tests {
 
     #[test_case(json!({ "name": NAME, "image": "" }); "an_empty_image")]
     #[test_case(json!({ "name": NAME, "image": MALFORMED_IMAGE }); "a_malformed_image")]
-    #[test_case(json!({ "name": NAME, "image": IMAGE, "cpus": MAX_CPUS + 1 }); "too_many_cpus")]
+    #[test_case(json!({ "name": NAME, "image": IMAGE, "cpus": ComputersConfig::default().max_cpus + 1 }); "too_many_cpus")]
     #[test_case(
         json!({ "name": NAME, "image": IMAGE, "project": "/".repeat(MAX_PROJECT_BYTES + 1) });
         "a_project_too_long"
@@ -1009,13 +1584,225 @@ mod tests {
     }
 
     #[test]
-    fn the_image_catalog_is_listed() {
+    fn the_image_catalog_tells_whether_each_image_is_here() {
         let rig = Rig::start();
 
         let images = rig.as_secret(Method::GET, IMAGES_PATH, None);
 
         assert_eq!(images.status, StatusCode::OK, "{}", images.body);
-        assert!(!json_of(&images).as_array().unwrap().is_empty());
+        let images = json_of(&images);
+        let desktops: Vec<&Value> = images
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|image| image["desktop"] == true)
+            .collect();
+        assert!(!desktops.is_empty(), "{images}");
+        assert!(
+            desktops.iter().all(|image| image["availability"] == LOCAL),
+            "{images}"
+        );
+    }
+
+    #[test]
+    fn an_archive_names_the_catalog_image_it_holds() {
+        let rig = Rig::start();
+        let directory = tempfile::tempdir().unwrap();
+        let archive = rig.archive(&directory);
+
+        let inspected = rig.as_secret(
+            Method::POST,
+            INSPECT_PATH,
+            Some(json!({ "archive": archive })),
+        );
+
+        assert_eq!(inspected.status, StatusCode::OK, "{}", inspected.body);
+        assert_eq!(
+            json_of(&inspected),
+            json!({
+                "size_bytes": fs::metadata(&archive).unwrap().len(),
+                "references": [ARCHIVED_IMAGE],
+                "title": ARCHIVED_TITLE,
+                "image_id": CATALOG_ID,
+            })
+        );
+    }
+
+    #[test]
+    fn a_create_from_an_archive_makes_its_catalog_image_local() {
+        let rig = Rig::start();
+        let directory = tempfile::tempdir().unwrap();
+        let archive = rig.archive(&directory);
+
+        let accepted = rig.create(json!({ "name": NAME, "image": CATALOG_ID, "archive": archive }));
+        let created = rig.settled(NAME);
+        let images = json_of(&rig.as_secret(Method::GET, IMAGES_PATH, None));
+
+        assert_eq!(accepted.status, StatusCode::ACCEPTED, "{}", accepted.body);
+        assert_eq!(json_of(&accepted)["progress"]["archive"], ARCHIVE);
+        assert_eq!(created["state"], RUNNING, "{created}");
+        let image = images
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|image| image["id"] == CATALOG_ID)
+            .unwrap();
+        assert_eq!(image["availability"], LOCAL);
+    }
+
+    #[test_case(ARCHIVE; "a_relative_path")]
+    #[test_case("/nonexistent/image.tar"; "a_missing_file")]
+    #[test_case("/"; "a_directory")]
+    #[test_case("/proc/self/status"; "a_file_that_is_no_archive")]
+    fn an_archive_is_refused_for(archive: &str) {
+        let rig = Rig::start();
+
+        let inspected = rig.as_secret(
+            Method::POST,
+            INSPECT_PATH,
+            Some(json!({ "archive": archive })),
+        );
+        let created = rig.create(json!({ "name": NAME, "image": CATALOG_ID, "archive": archive }));
+
+        for refused in [inspected, created] {
+            assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{}", refused.body);
+            assert_eq!(json_of(&refused)[REASON_FIELD], REASON_INVALID);
+        }
+        assert_eq!(rig.settled(NAME), Value::Null);
+    }
+
+    #[test]
+    fn an_unavailable_image_is_refused_before_the_computer_is_listed() {
+        let rig = Rig::start();
+
+        let refused = rig.create(json!({ "name": NAME, "image": CATALOG_ID }));
+
+        assert_eq!(refused.status, StatusCode::NOT_FOUND, "{}", refused.body);
+        assert_eq!(json_of(&refused)[REASON_FIELD], REASON_IMAGE_UNAVAILABLE);
+        assert_eq!(rig.settled(NAME), Value::Null);
+    }
+
+    #[test]
+    fn a_create_that_fails_once_listed_is_kept_until_dismissed_or_tried_again() {
+        let rig = Rig::start();
+        rig.server
+            .server
+            .computers()
+            .fake_backend()
+            .unwrap()
+            .fail_next_create();
+
+        let accepted = rig.create(json!({ "name": NAME, "image": IMAGE }));
+        let gone = rig.settled(NAME);
+        let failed = json_of(&rig.as_secret(Method::GET, RUNTIME_PATH, None))["failed"].take();
+        let retried = rig.as_secret(Method::POST, &of(RETRY_PATH, NAME), None);
+        let created = rig.settled(NAME);
+        rig.server
+            .server
+            .computers()
+            .fake_backend()
+            .unwrap()
+            .fail_next_create();
+        rig.as_secret(
+            Method::DELETE,
+            &format!("{}?stop=true", of(COMPUTER_PATH, NAME)),
+            None,
+        );
+        rig.create(json!({ "name": NAME, "image": IMAGE }));
+        rig.settled(NAME);
+        let again = json_of(&rig.as_secret(Method::GET, RUNTIME_PATH, None))["failed"].take();
+        let dismiss = FAILED_PATH.replace(ID_PLACEHOLDER, again[0]["id"].as_str().unwrap());
+        let dismissed = rig.as_secret(Method::DELETE, &dismiss, None);
+        let after = json_of(&rig.as_secret(Method::GET, RUNTIME_PATH, None))["failed"].take();
+
+        assert_eq!(accepted.status, StatusCode::ACCEPTED, "{}", accepted.body);
+        assert_eq!(gone, Value::Null);
+        assert_eq!(failed[0]["name"], NAME, "{failed}");
+        assert_eq!(failed[0]["image"], IMAGE, "{failed}");
+        assert_eq!(failed[0]["downloaded"], false, "{failed}");
+        assert!(
+            failed[0]["error"].as_str().unwrap().contains(FAILED_CREATE),
+            "{failed}"
+        );
+        assert_eq!(retried.status, StatusCode::ACCEPTED, "{}", retried.body);
+        assert_eq!(created["state"], RUNNING, "{created}");
+        assert_eq!(
+            dismissed.status,
+            StatusCode::NO_CONTENT,
+            "{}",
+            dismissed.body
+        );
+        assert_eq!(after, json!([]));
+    }
+
+    #[test]
+    fn dismissing_a_failure_twice_leaves_a_computer_of_its_name() {
+        let rig = Rig::start();
+        rig.server
+            .server
+            .computers()
+            .fake_backend()
+            .unwrap()
+            .fail_next_create();
+        rig.create(json!({ "name": NAME, "image": IMAGE }));
+        rig.settled(NAME);
+        let failed = json_of(&rig.as_secret(Method::GET, RUNTIME_PATH, None))["failed"].take();
+        let dismiss = FAILED_PATH.replace(ID_PLACEHOLDER, failed[0]["id"].as_str().unwrap());
+        let service = rig.server.server.computers();
+        rig.server.block_on(async {
+            let request = CreateRequest {
+                name: NAME.to_owned(),
+                image: IMAGE.to_owned(),
+                created_by: USER_CREATOR.to_owned(),
+                ..CreateRequest::default()
+            };
+            created(service, request).await.unwrap()
+        });
+
+        let first = rig.as_secret(Method::DELETE, &dismiss, None);
+        let second = rig.as_secret(Method::DELETE, &dismiss, None);
+
+        assert_eq!(first.status, StatusCode::NO_CONTENT, "{}", first.body);
+        assert_eq!(second.status, StatusCode::NOT_FOUND, "{}", second.body);
+        assert_eq!(rig.settled(NAME)["state"], RUNNING);
+    }
+
+    #[test]
+    fn a_create_under_way_is_cancelled_and_forgotten() {
+        let rig = Rig::start();
+        let backend = rig.server.server.computers().fake_backend().unwrap();
+        let release = backend.hold_next_create(Progress::of(Phase::Downloading));
+
+        let accepted = rig.create(json!({ "name": NAME, "image": IMAGE }));
+        let refused = rig.as_secret(Method::DELETE, &of(COMPUTER_PATH, NAME), None);
+        let cancelled = rig.as_secret(Method::POST, &of(CANCEL_PATH, NAME), None);
+        let gone = rig.settled(NAME);
+        let again = rig.as_secret(Method::POST, &of(CANCEL_PATH, NAME), None);
+        let failed = json_of(&rig.as_secret(Method::GET, RUNTIME_PATH, None))["failed"].take();
+        release.notify_one();
+
+        assert_eq!(accepted.status, StatusCode::ACCEPTED, "{}", accepted.body);
+        assert_eq!(json_of(&accepted)["progress"]["phase"], "preparing");
+        assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.body);
+        assert_eq!(json_of(&refused)[REASON_FIELD], REASON_CREATING);
+        assert_eq!(
+            cancelled.status,
+            StatusCode::NO_CONTENT,
+            "{}",
+            cancelled.body
+        );
+        assert_eq!(gone, Value::Null);
+        assert_eq!(again.status, StatusCode::NOT_FOUND, "{}", again.body);
+        assert_eq!(failed, json!([]));
+    }
+
+    #[test_case(RegistryError::Unavailable(CATALOG_ID.to_owned()); "an_unpublished_image")]
+    #[test_case(RegistryError::Backend(BackendError::ImageRefused { reference: IMAGE.to_owned(), detail: String::new() }); "an_image_the_registry_refused")]
+    fn an_image_no_create_can_use_is_unavailable(error: RegistryError) {
+        assert_eq!(
+            ComputerRefusal::Registry(error).status_and_reason(),
+            (StatusCode::NOT_FOUND, REASON_IMAGE_UNAVAILABLE)
+        );
     }
 
     #[test]
@@ -1035,7 +1822,7 @@ mod tests {
         assert_eq!(json_of(&installed)["installed"], true);
         assert_eq!(
             json_of(&runtime),
-            json!({ "installed": true, "install": { "state": "idle" } })
+            json!({ "installed": true, "install": { "state": "idle" }, "failed": [] })
         );
     }
 

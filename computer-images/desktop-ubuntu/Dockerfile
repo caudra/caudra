@@ -2,9 +2,10 @@ FROM ubuntu:24.04
 LABEL ai.caudra.computer.vnc="5901" \
       ai.caudra.computer.a11y="/usr/local/bin/caudra-a11y" \
       ai.caudra.computer.user="ubuntu" \
-      ai.caudra.computer.title="Ubuntu desktop"
+      ai.caudra.computer.title="Ubuntu desktop" \
+      ai.caudra.computer.windows="1"
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-    xfce4 xfce4-terminal dbus dbus-x11 dbus-daemon dbus-system-bus-common libglib2.0-bin \
+    xfce4 xfce4-terminal xfce4-notifyd libnotify-bin dbus dbus-x11 dbus-daemon dbus-system-bus-common libglib2.0-bin \
     gsettings-desktop-schemas tigervnc-standalone-server tigervnc-tools \
     xdotool xclip xauth x11-xserver-utils xfonts-base mousepad procps \
     at-spi2-core python3-pyatspi python3-xlib gir1.2-atspi-2.0 libatk-adaptor libgail-common \

@@ -844,6 +844,26 @@ pub struct FrameHeader {
     pub still: bool,
 }
 
+/// How a viewer trades sharpness for bandwidth: the ladder's own choice, its best step, or a
+/// low one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Picture {
+    #[default]
+    Auto,
+    Sharp,
+    DataSaver,
+}
+
+/// How a frame's image is encoded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Codec {
+    #[default]
+    Jpeg,
+    Png,
+}
+
 /// The body of `POST /api/n/<node>/browser/{project}/devtools-ticket`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

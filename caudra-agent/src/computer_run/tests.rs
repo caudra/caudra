@@ -185,10 +185,13 @@ pub(crate) fn observation(elements: Vec<ElementReply>) -> ObserveReply {
             width: RECORDED.shot[0],
             height: RECORDED.shot[1],
             screenshot_id: "shot-1".to_owned(),
+            desktop: None,
+            windows_error: None,
         },
         marks: None,
         marks_error: None,
         run: None,
+        windows_unavailable: false,
     }
 }
 
@@ -233,6 +236,8 @@ struct Desk {
     inputs: Vec<AgentRequest>,
     /// The apps each input was sent scoped to.
     scopes: Vec<Option<Vec<String>>>,
+    /// The apps each look was scoped to.
+    looked: Vec<Option<Vec<String>>>,
     events: Vec<RunEvent>,
     /// The control generation the desktop answers.
     control: Option<u64>,
@@ -307,6 +312,8 @@ impl Desk {
                 width: RECORDED.shot[0],
                 height: RECORDED.shot[1],
                 screenshot_id: format!("shot-{}", self.observed),
+                desktop: None,
+                windows_error: None,
             },
             marks: (marks && !self.unmarked).then(|| MarksReply {
                 mime: PNG.to_owned(),
@@ -314,6 +321,7 @@ impl Desk {
             }),
             marks_error: self.unmarked.then(|| MARKS_FAILED.to_owned()),
             run: (!ended).then_some(control),
+            windows_unavailable: false,
         }
     }
 
@@ -373,6 +381,9 @@ impl ComputerReach for Reach {
     fn call(&self, call: AgentCall) -> Reply {
         let mut desk = self.0.lock().unwrap();
         assert_eq!(call.lease, Some(LEASE), "{:?}", call.request);
+        if matches!(call.request, AgentRequest::Observe { .. }) {
+            desk.looked.push(call.apps.clone());
+        }
         if call.request.sends_input() {
             assert_eq!(call.control, desk.approved, "{:?}", call.request);
             desk.scopes.push(call.apps);
@@ -806,11 +817,14 @@ fn a_scoped_run_acts_in_a_window_of_its_apps(names: &[&str]) {
 
     assert_eq!(result["status"], scenario.status, "{result}");
     assert_eq!(sent(&harness).len(), scenario.sent.len());
-    let scopes = &harness.desk().scopes;
+    let desk = harness.desk();
+    let scopes = &desk.scopes;
     assert!(
         scopes.iter().all(|scope| *scope == apps(names)),
         "{scopes:?}"
     );
+    assert!(!desk.looked.is_empty());
+    assert!(desk.looked.iter().all(|scope| *scope == apps(names)));
 }
 
 #[test]

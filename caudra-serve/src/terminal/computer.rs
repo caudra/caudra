@@ -244,7 +244,7 @@ fn computer_size(size: PtySize) -> ComputerSize {
 
 #[cfg(test)]
 mod tests {
-    use caudra_computer::backend::{ComputerBackend, CreateSpec};
+    use caudra_computer::backend::{Cancel, ComputerBackend, CreateSpec};
     use caudra_computer::fake::FakeBackend;
     use caudra_config::computers::ComputerNetwork;
     use caudra_storage::id::ComputerId;
@@ -277,7 +277,10 @@ mod tests {
                 env: Vec::new(),
                 files: Vec::new(),
             };
-            backend.create(&spec).await.unwrap();
+            backend
+                .create(&spec, &|_| {}, &Cancel::never())
+                .await
+                .unwrap();
             let job = backend.start_pty(NAME, &shell_spec(CWD)).await.unwrap();
             let watcher = backend.attach_pty(NAME, &job.id, 0).await.unwrap();
             let node = NodeChanges::default();

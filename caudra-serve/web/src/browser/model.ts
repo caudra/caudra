@@ -1,6 +1,7 @@
 import type { Project } from "@/projects/api"
 import type { BrowserStatus, Capture, CaptureKind, InstallProgress, ServerMessage, Tab } from "@/browser/schema"
 import { within } from "@/lib/paths"
+import type { Transfer } from "#web/components/surfaces/transfer-progress-model"
 import { formatBytes } from "#web/lib/bytes"
 
 export const INCOGNITO = "Incognito"
@@ -26,7 +27,9 @@ const PRESETS: Record<Preset, string> = { "slow-3g": "Slow 3G", "fast-3g": "Fast
 export const THROTTLED_NETWORK = "Throttled network"
 export const CACHE_OFF = "Cache off"
 
-const INSTALLING = new Set<InstallProgress["state"]>(["resolving", "downloading", "unpacking"])
+export const RESOLVING_BROWSER = "Finding the current Chrome for Testing release"
+export const DOWNLOADING_BROWSER = "Downloading Chrome for Testing"
+export const UNPACKING_BROWSER = "Unpacking the browser"
 
 export function selectedProject(
   projects: Project[] | null,
@@ -74,7 +77,27 @@ export function blockedLabel(blocked: number) {
 }
 
 export function installing(progress: InstallProgress) {
-  return INSTALLING.has(progress.state)
+  return installTitle(progress) !== null
+}
+
+/** What an install under way does now, or null once it is not under way. */
+export function installTitle(progress: InstallProgress): string | null {
+  switch (progress.state) {
+    case "resolving":
+      return RESOLVING_BROWSER
+    case "downloading":
+      return DOWNLOADING_BROWSER
+    case "unpacking":
+      return UNPACKING_BROWSER
+    default:
+      return null
+  }
+}
+
+/** The bytes an install moves while it downloads, and null in its other phases. */
+export function installTransfer(progress: InstallProgress): Transfer | null {
+  if (progress.state !== "downloading") return null
+  return { key: progress.state, done: progress.received, total: progress.total, bytesPerSecond: null, secondsLeft: null }
 }
 
 /** Whether a viewer may start the browser: one is installed and its sandbox does not refuse. */

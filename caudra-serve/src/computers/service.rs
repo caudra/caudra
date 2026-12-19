@@ -1,11 +1,11 @@
 //! A node's computers: the registry over `caudra.db` and the backend, opened on first use, the
 //! guest kernel's consent download, and the clock the event stream tells as computers change.
 
-#[cfg(debug_assertions)]
 use std::collections::BTreeMap;
 #[cfg(debug_assertions)]
 use std::env;
 use std::future::Future;
+use std::path::PathBuf;
 #[cfg(debug_assertions)]
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -13,30 +13,33 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use caudra_browser::codrive::Waiting;
+use caudra_computer::archive::{self, file_name};
 #[cfg(debug_assertions)]
 use caudra_computer::backend::ImageInfo;
 use caudra_computer::backend::{ComputerBackend, ComputerState};
+use caudra_computer::catalog::{Availability, Catalog, CatalogImage};
 #[cfg(debug_assertions)]
-use caudra_computer::catalog::{Catalog, USER_LABEL, VNC_LABEL};
+use caudra_computer::catalog::{USER_LABEL, VNC_LABEL};
 use caudra_computer::desktop::Desktops;
 #[cfg(debug_assertions)]
 use caudra_computer::desktop::fake::FakeDesktops;
 #[cfg(debug_assertions)]
 use caudra_computer::fake::FakeBackend;
 use caudra_computer::microsandbox::{MicrosandboxBackend, OpenError};
-use caudra_computer::registry::{Computer, Computers, Opened};
+use caudra_computer::progress::{Phase, Progress, Report};
+use caudra_computer::registry::{Computer, Computers, CreateRequest, Opened};
 use caudra_computer::runtime::home;
 use caudra_computer::runtime::kernel::{self, KernelError, KernelOffer, KernelStatus};
 use caudra_config::ComputersConfig;
 use caudra_storage::StateDir;
 use caudra_storage::auth::now_millis;
-use caudra_storage::computers::ComputerStore;
+use caudra_storage::computers::{ComputerStore, ComputerStoreError};
 use caudra_storage::id::{ComputerId, SessionId};
 use caudra_storage::sessions::SessionName;
 use serde::Serialize;
 use thiserror::Error;
 use tokio::sync::Mutex as AsyncMutex;
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 use tokio::task::JoinError;
 use tokio::time::{self, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
@@ -44,6 +47,7 @@ use tokio_util::sync::CancellationToken;
 use super::ComputerRefusal;
 use super::codrive::CoDrives;
 use super::streams::Streams;
+use super::windows::WindowReads;
 use crate::link::spawn_blocking;
 use crate::node::{NodeChanges, SessionNames};
 use crate::terminal::Terminals;
@@ -54,9 +58,14 @@ use crate::terminal::Terminals;
 const FAKE_VAR: &str = "CAUDRA_COMPUTERS_FAKE";
 #[cfg(debug_assertions)]
 const FAKE_ON: &str = "1";
-/// How long the in-memory kernel takes to download.
+/// How long the in-memory kernel takes to download, and how large it is.
 #[cfg(debug_assertions)]
 const FAKE_DOWNLOAD: Duration = Duration::from_secs(1);
+#[cfg(debug_assertions)]
+const FAKE_KERNEL_BYTES: u64 = 22 * 1024 * 1024;
+/// How long each step of an in-memory image download takes in the web e2e tests.
+#[cfg(debug_assertions)]
+const FAKE_PULL_STEP: Duration = Duration::from_millis(250);
 /// The VNC port and user the in-memory catalog's desktop images declare, as `desktop-ubuntu` does.
 #[cfg(debug_assertions)]
 const FAKE_VNC_PORT: &str = "5901";
@@ -69,8 +78,11 @@ const KERNEL_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// How often the running computers are checked for one idle past `[computers] idle_stop_minutes`.
 const IDLE_CHECK_EVERY: Duration = Duration::from_secs(60);
 const MILLIS_PER_MINUTE: u64 = 60 * 1000;
+/// The most often a create or a kernel download under way moves the computers clock.
+const PROGRESS_EVERY: Duration = Duration::from_secs(1);
 
-/// Where the guest kernel stands, and its download.
+/// Where the guest kernel stands, its download, and the creates that failed after they were
+/// listed.
 #[derive(Debug, Serialize)]
 pub(crate) struct RuntimeStatus {
     pub installed: bool,
@@ -78,6 +90,45 @@ pub(crate) struct RuntimeStatus {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub download: Option<String>,
     pub install: Install,
+    pub failed: Vec<FailedCreate>,
+}
+
+/// A create that failed after its computer was listed, kept until it is tried again or dismissed.
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct FailedCreate {
+    /// Names this failure alone, which dismissing it names, never a computer.
+    id: ComputerId,
+    name: String,
+    /// The catalog id or the image reference asked for.
+    image: String,
+    /// The file name of the archive the image was to load from.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    archive: Option<String>,
+    error: String,
+    /// Whether it downloaded any of the image, which trying again keeps.
+    downloaded: bool,
+    #[serde(skip)]
+    request: CreateRequest,
+}
+
+/// An image archive on this machine, and the catalog image it holds.
+#[derive(Debug, Serialize)]
+pub(crate) struct ArchiveView {
+    size_bytes: u64,
+    references: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    title: Option<String>,
+    /// The catalog image of the same repository, which a create from it names.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    image_id: Option<String>,
+}
+
+/// A catalog image, and whether a new computer can start from it.
+#[derive(Debug, Serialize)]
+pub(crate) struct ImageView {
+    #[serde(flatten)]
+    image: CatalogImage,
+    availability: Availability,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
@@ -85,7 +136,9 @@ pub(crate) struct RuntimeStatus {
 pub(crate) enum Install {
     #[default]
     Idle,
-    Downloading,
+    Downloading {
+        progress: Progress,
+    },
     Failed {
         error: String,
     },
@@ -120,15 +173,20 @@ enum Download {
 }
 
 impl Download {
-    async fn accept(self) -> Result<(), DownloadError> {
+    async fn accept(self, report: Report<'_>) -> Result<(), DownloadError> {
         match self {
             Self::Offer(offer) => {
-                let path = offer.accept().await?;
+                let path = offer.accept(report).await?;
                 tracing::info!(path = %path.display(), "installed the computers' kernel");
                 Ok(())
             }
             #[cfg(debug_assertions)]
             Self::Fake(fake) => {
+                report(Progress {
+                    done_bytes: FAKE_KERNEL_BYTES / 2,
+                    total_bytes: Some(FAKE_KERNEL_BYTES),
+                    ..Progress::of(Phase::Downloading)
+                });
                 time::sleep(FAKE_DOWNLOAD).await;
                 #[cfg(test)]
                 if fake.fails {
@@ -195,8 +253,10 @@ pub(crate) struct ComputerService {
     opened: AsyncMutex<Option<Arc<Computers>>>,
     listings: AtomicU64,
     seen: Mutex<Seen>,
-    install: Mutex<Install>,
+    install: watch::Sender<Install>,
+    failures: Mutex<BTreeMap<ComputerId, FailedCreate>>,
     desktops: Desktops,
+    windows: Arc<WindowReads>,
     streams: Streams,
     codrives: CoDrives,
     names: Mutex<SessionNames>,
@@ -215,8 +275,12 @@ impl ComputerService {
         #[cfg(debug_assertions)]
         let fake =
             (cfg!(test) || env::var(FAKE_VAR).is_ok_and(|value| value == FAKE_ON)).then(|| {
+                let backend = fake_backend(&config);
+                if !cfg!(test) {
+                    backend.pace_downloads(FAKE_PULL_STEP);
+                }
                 Arc::new(FakeKernel {
-                    backend: Arc::new(fake_backend(&config)),
+                    backend: Arc::new(backend),
                     desktops: Arc::default(),
                     installed: AtomicBool::new(cfg!(test)),
                     #[cfg(test)]
@@ -240,15 +304,13 @@ impl ComputerService {
             opened: AsyncMutex::default(),
             listings: AtomicU64::default(),
             seen: Mutex::default(),
-            install: Mutex::default(),
+            install: watch::Sender::default(),
+            failures: Mutex::default(),
+            windows: Arc::default(),
             streams: Streams::default(),
             codrives: CoDrives::default(),
             names: Mutex::default(),
         }
-    }
-
-    pub(crate) fn config(&self) -> &ComputersConfig {
-        &self.config
     }
 
     /// The in-memory backend the computers run on, for a test to set what commands print.
@@ -266,6 +328,11 @@ impl ComputerService {
     /// The VNC sessions with the running computers' desktops.
     pub(crate) fn desktops(&self) -> &Desktops {
         &self.desktops
+    }
+
+    /// The window listings that run on the desktops.
+    pub(super) fn windows(&self) -> &Arc<WindowReads> {
+        &self.windows
     }
 
     pub(super) fn streams(&self) -> &Streams {
@@ -310,6 +377,11 @@ impl ComputerService {
         let Opened { computers, missing } =
             Computers::open(store, backend, self.config.clone()).await?;
         tracing::info!(missing = missing.len(), "opened the computers");
+        tokio::spawn(tell(
+            computers.creates(),
+            self.changes.clone(),
+            self.stop.clone(),
+        ));
         let computers = Arc::new(computers);
         *opened = Some(Arc::clone(&computers));
         Ok(computers)
@@ -345,7 +417,8 @@ impl ComputerService {
     }
 
     /// Runs `work` on the registry in a task of its own, which a dropped request does not
-    /// cancel, and answers without waiting for the listing that then tells the change it made.
+    /// cancel, and answers without waiting for the listing that then tells the change it made,
+    /// which work that failed may have made too.
     pub(crate) async fn mutate<T, Work, Done>(
         self: &Arc<Self>,
         work: Work,
@@ -357,14 +430,14 @@ impl ComputerService {
     {
         let service = Arc::clone(self);
         tokio::spawn(async move {
-            let done = work(service.computers().await?).await?;
+            let done = work(service.computers().await?).await;
             tokio::spawn(async move {
                 if let Err(error) = service.list().await {
                     tracing::debug!(%error, "could not list the computers after a change");
                     service.changes.computers();
                 }
             });
-            Ok(done)
+            done
         })
         .await?
     }
@@ -385,8 +458,9 @@ impl ComputerService {
                 listed.record.id == computer && listed.state.is_some_and(ComputerState::is_up)
             })
         });
-        if seen.computers != listed {
-            seen.computers = listed.to_vec();
+        let settled = settled(listed);
+        if seen.computers != settled {
+            seen.computers = settled;
             self.changes.computers();
         }
     }
@@ -545,29 +619,42 @@ impl ComputerService {
     }
 
     async fn start_install(self: Arc<Self>) -> Result<RuntimeStatus, ComputerRefusal> {
-        {
-            let mut install = lock(&self.install);
-            if *install == Install::Downloading {
-                return Err(ComputerRefusal::Installing);
+        let started = Install::Downloading {
+            progress: Progress::of(Phase::Downloading),
+        };
+        let started_here = self.install.send_if_modified(|install| {
+            let idle = !matches!(install, Install::Downloading { .. });
+            if idle {
+                *install = started.clone();
             }
-            *install = Install::Downloading;
+            idle
+        });
+        if !started_here {
+            return Err(ComputerRefusal::Installing);
         }
         let (url, download) = match self.kernel().await {
             Ok(Kernel::Missing { url, download }) => (url, download),
             Ok(Kernel::Installed) => {
-                *lock(&self.install) = Install::Idle;
+                self.install.send_replace(Install::Idle);
                 return Ok(self.status_of(&Kernel::Installed));
             }
             Err(error) => {
-                *lock(&self.install) = Install::Idle;
+                self.install.send_replace(Install::Idle);
                 return Err(error);
             }
         };
         self.changes.computers();
-        let stop = self.stop.clone();
+        let (stop, reporter) = (self.stop.clone(), Arc::clone(&self));
         let downloading = tokio::spawn(async move {
+            let report = |moved: Progress| {
+                reporter.install.send_modify(|install| {
+                    if let Install::Downloading { progress } = install {
+                        *progress = moved;
+                    }
+                });
+            };
             tokio::select! {
-                done = time::timeout(KERNEL_DOWNLOAD_TIMEOUT, download.accept()) => {
+                done = time::timeout(KERNEL_DOWNLOAD_TIMEOUT, download.accept(&report)) => {
                     done.map_err(|_| DownloadError::TimedOut)?
                 }
                 () = stop.cancelled() => Err(DownloadError::Stopped),
@@ -575,7 +662,17 @@ impl ComputerService {
         });
         let service = Arc::clone(&self);
         tokio::spawn(async move {
-            let done = match downloading.await {
+            let telling = tell(
+                service.install.subscribe(),
+                service.changes.clone(),
+                service.stop.clone(),
+            );
+            let done = tokio::select! {
+                biased;
+                done = downloading => done,
+                () = telling => return,
+            };
+            let done = match done {
                 Ok(Ok(())) => Install::Idle,
                 Ok(Err(error)) => Install::Failed {
                     error: error.to_string(),
@@ -587,14 +684,143 @@ impl ComputerService {
             if let Install::Failed { error } = &done {
                 tracing::warn!(%error, "the computers' kernel did not install");
             }
-            *lock(&service.install) = done;
+            service.install.send_replace(done);
             service.changes.computers();
         });
         Ok(RuntimeStatus {
             installed: false,
             download: Some(url),
-            install: Install::Downloading,
+            install: started,
+            failed: self.failed(),
         })
+    }
+
+    /// The catalog's images, each with whether a new computer can start from it. While the
+    /// kernel is missing, no image counts as on this machine.
+    pub(crate) async fn images(&self) -> Result<Vec<ImageView>, ComputerRefusal> {
+        let catalog = Catalog::new(&self.config.images)?;
+        let computers = self.computers().await.ok();
+        let mut views = Vec::with_capacity(catalog.images().len());
+        for image in catalog.images() {
+            let availability = match &computers {
+                Some(computers) => computers.availability(image).await,
+                None => image.availability(false),
+            };
+            views.push(ImageView {
+                image: image.clone(),
+                availability,
+            });
+        }
+        Ok(views)
+    }
+
+    /// What the image archive at `archive` on this machine holds, and the catalog image it is.
+    pub(crate) async fn inspect_archive(
+        &self,
+        archive: PathBuf,
+    ) -> Result<ArchiveView, ComputerRefusal> {
+        let catalog = Catalog::new(&self.config.images)?;
+        let path = archive.clone();
+        let summary = spawn_blocking(move || archive::inspect(&path)).await??;
+        let matched = catalog.images().iter().find_map(|image| {
+            let chosen = summary.choose(&archive, &image.reference).ok()?;
+            Some((image.id.clone(), chosen.index))
+        });
+        let shown = matched.as_ref().map_or(0, |(_, index)| *index);
+        Ok(ArchiveView {
+            size_bytes: summary.size_bytes,
+            references: summary.references(),
+            title: summary
+                .images
+                .get(shown)
+                .and_then(|image| image.title.clone()),
+            image_id: matched.map(|(id, _)| id),
+        })
+    }
+
+    /// Starts creating a computer in a task a dropped request does not cancel, and answers once
+    /// it lists as being created, or with the refusal that came first. A create that fails
+    /// after that stays in [`RuntimeStatus::failed`].
+    pub(crate) async fn begin_create(
+        self: &Arc<Self>,
+        request: CreateRequest,
+    ) -> Result<Computer, ComputerRefusal> {
+        let computers = self.computers().await?;
+        let (accept, accepted) = oneshot::channel();
+        let service = Arc::clone(self);
+        let creating = tokio::spawn(async move {
+            let mut listed = false;
+            let created = computers
+                .create_then(
+                    request.clone(),
+                    |computer| {
+                        listed = true;
+                        lock(&service.failures).retain(|_, failed| failed.name != request.name);
+                        let _ = accept.send(computer);
+                    },
+                    |error, downloaded| {
+                        tracing::warn!(computer = %request.name, image = %request.image, downloaded, %error, "a computer was not created");
+                        let failed = FailedCreate {
+                            id: ComputerId::generate(),
+                            name: request.name.clone(),
+                            image: request.image.clone(),
+                            archive: request.archive.as_deref().map(file_name),
+                            error: error.to_string(),
+                            downloaded,
+                            request: request.clone(),
+                        };
+                        lock(&service.failures).insert(failed.id, failed);
+                    },
+                )
+                .await;
+            if listed {
+                service.relist();
+            }
+            created
+        });
+        match accepted.await {
+            Ok(computer) => {
+                self.changes.computers();
+                Ok(computer)
+            }
+            Err(_) => Ok(creating.await??),
+        }
+    }
+
+    /// Creates again the computer whose create failed, with the same settings.
+    pub(crate) async fn retry_create(
+        self: &Arc<Self>,
+        name: String,
+    ) -> Result<Computer, ComputerRefusal> {
+        let failed = lock(&self.failures)
+            .values()
+            .find(|failed| failed.name == name)
+            .map(|failed| failed.request.clone());
+        match failed {
+            Some(request) => self.begin_create(request).await,
+            None => Err(ComputerStoreError::Unknown(name).into()),
+        }
+    }
+
+    /// Cancels the create of computer `name` under way here.
+    pub(crate) async fn cancel_create(&self, name: String) -> Result<(), ComputerRefusal> {
+        match self.computers().await?.cancel_create(&name) {
+            true => Ok(()),
+            false => Err(ComputerStoreError::Unknown(name).into()),
+        }
+    }
+
+    /// Forgets failed create `id`, and says whether there was one.
+    pub(crate) fn dismiss_failed(&self, id: ComputerId) -> bool {
+        let dismissed = lock(&self.failures).remove(&id).is_some();
+        if dismissed {
+            self.changes.computers();
+        }
+        dismissed
+    }
+
+    fn failed(&self) -> Vec<FailedCreate> {
+        lock(&self.failures).values().cloned().collect()
     }
 
     async fn kernel(&self) -> Result<Kernel, ComputerRefusal> {
@@ -623,12 +849,15 @@ impl ComputerService {
     /// Where `kernel` and its download stand, forgetting a failed download once a kernel is
     /// installed after all.
     fn status_of(&self, kernel: &Kernel) -> RuntimeStatus {
-        let mut install = lock(&self.install);
         let download = match kernel {
             Kernel::Installed => {
-                if matches!(*install, Install::Failed { .. }) {
-                    *install = Install::Idle;
-                }
+                self.install.send_if_modified(|install| {
+                    let failed = matches!(install, Install::Failed { .. });
+                    if failed {
+                        *install = Install::Idle;
+                    }
+                    failed
+                });
                 None
             }
             Kernel::Missing { url, .. } => Some(url.clone()),
@@ -636,9 +865,41 @@ impl ComputerService {
         RuntimeStatus {
             installed: download.is_none(),
             download,
-            install: install.clone(),
+            install: self.install.borrow().clone(),
+            failed: self.failed(),
         }
     }
+}
+
+/// Moves the computers clock on each change `watched` sees, at most once each
+/// [`PROGRESS_EVERY`], until the server stops.
+async fn tell<T>(mut watched: watch::Receiver<T>, changes: NodeChanges, stop: CancellationToken) {
+    loop {
+        tokio::select! {
+            changed = watched.changed() => if changed.is_err() { return },
+            () = stop.cancelled() => return,
+        }
+        changes.computers();
+        tokio::select! {
+            () = time::sleep(PROGRESS_EVERY) => {}
+            () = stop.cancelled() => return,
+        }
+    }
+}
+
+/// `listed` as it tells a change: a create's phase does, how far it moved does not, which
+/// [`tell`] tells instead.
+fn settled(listed: &[Computer]) -> Vec<Computer> {
+    listed
+        .iter()
+        .cloned()
+        .map(|mut computer| {
+            computer.progress = computer
+                .progress
+                .map(|progress| Progress::of(progress.phase));
+            computer
+        })
+        .collect()
 }
 
 /// Waits until an event stream is open, and says whether one may still open.
@@ -709,7 +970,7 @@ mod tests {
             let mut counts = self.changes.subscribe();
             loop {
                 let status = self.service.runtime().await.unwrap();
-                if status.install != Install::Downloading {
+                if !matches!(status.install, Install::Downloading { .. }) {
                     return status;
                 }
                 counts.changed().await.unwrap();
@@ -761,7 +1022,7 @@ mod tests {
             (first, rig.service.install().await)
         });
 
-        assert_eq!(first.install, Install::Downloading);
+        assert!(matches!(first.install, Install::Downloading { .. }));
         assert!(matches!(second, Err(ComputerRefusal::Installing)));
     }
 

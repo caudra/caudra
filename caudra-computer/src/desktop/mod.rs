@@ -3,6 +3,7 @@
 
 pub mod a11y;
 pub mod budget;
+pub mod changes;
 pub mod control;
 #[cfg(debug_assertions)]
 pub mod fake;
@@ -15,6 +16,7 @@ pub mod screen;
 pub mod secret;
 pub mod shots;
 pub mod stream;
+pub mod windows;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -30,13 +32,15 @@ use tokio::task::spawn_blocking;
 use tokio::time::sleep;
 
 use self::a11y::{A11yError, Made, Observation, Observations, Shown, Tree};
-use self::control::{AgentCursor, Controls, Fence, HoldError, Refusal};
+use self::changes::{Baselines, Look};
+use self::control::{AgentCursor, Controls, Fence, HoldError, Refusal, Writer};
 use self::input::{Input, Point};
 use self::keys::KeyError;
 use self::patch::{Animated, Change, TargetCheck};
 use self::rfb::RfbDesktop;
-use self::screen::{Cursor, Frame, Geometry, Rect};
+use self::screen::{Cursor, Frame, Geometry, MAX_DIMENSION, MIN_REQUESTED_EDGE, Rect};
 use self::shots::{Aim, ShotError, Shots, Taken, Unfelt};
+use self::windows::{DesktopContext, Read, View, WindowsError};
 use crate::registry::Readiness;
 
 /// The first display a VNC server's port stands for, `:0` on 5900.
@@ -102,6 +106,14 @@ pub enum DesktopError {
         "the same call on the same spot changed nothing larger than a caret last time, and the screen has not changed since, so it was not sent again. Take a new screenshot and try something else."
     )]
     Repeated,
+    #[error(
+        "a desktop takes a size with even sides of {min} to {max} pixels, and at most 3840×2160 in all, so {0}×{1} was not asked for",
+        min = MIN_REQUESTED_EDGE,
+        max = MAX_DIMENSION
+    )]
+    Size(u16, u16),
+    #[error("the desktop did not change size: {0}")]
+    NotResized(String),
     #[error(transparent)]
     Hold(#[from] HoldError),
     #[error(transparent)]
@@ -134,6 +146,8 @@ pub struct DesktopTarget {
     pub home: Option<String>,
     /// The image's accessibility helper, which reads the active window's elements.
     pub a11y: Option<String>,
+    /// Whether that helper also lists the desktop's windows.
+    pub windows: bool,
     /// The boot of the desktop, which a session that fails marks not ready.
     pub readiness: Option<Readiness>,
 }
@@ -168,6 +182,22 @@ pub trait Desktop: Send + Sync {
         check: Option<TargetCheck>,
         fence: Option<Fence>,
     ) -> Result<(), DesktopError>;
+    /// Asks the guest for a `width` by `height` screen, refused once `fence` falls, which the
+    /// session then asks for again whenever it connects.
+    async fn resize(
+        &self,
+        width: u16,
+        height: u16,
+        fence: Option<Fence>,
+    ) -> Result<(), DesktopError>;
+    /// Asks for a `width` by `height` screen whenever the session connects, as a session asked
+    /// for one before this one opened.
+    fn keep_size(&self, width: u16, height: u16);
+    /// The size the session asks for whenever it connects: the one it was last given, or the
+    /// one the guest changed to on its own since.
+    fn kept_size(&self) -> Option<(u16, u16)> {
+        None
+    }
     /// Ends the session at once, whoever still holds it.
     fn close(&self);
 }
@@ -185,6 +215,19 @@ pub struct Screenshot {
     pub unchanged_since: Option<String>,
     pub width: u32,
     pub height: u32,
+    /// The screen it shows.
+    pub geometry: Geometry,
+}
+
+/// Who is shown the windows beside a screenshot, and how: agent `session` and its `run`,
+/// whether this answer becomes the caller's baseline for what changed, the compact form an
+/// input's screenshot carries, and the processes whose window titles it may show, when not all.
+pub struct Viewing<'a> {
+    pub session: &'a str,
+    pub run: Option<&'a str>,
+    pub advance: bool,
+    pub compact: bool,
+    pub titled: Option<&'a [u32]>,
 }
 
 /// An observation of a desktop's active window: its elements as the agent is shown them, and the
@@ -278,15 +321,28 @@ pub struct Effect {
 }
 
 impl Effect {
-    fn unknown(settled: bool, screenshot: Option<u32>, reason: &DesktopError) -> Self {
+    fn unknown(settled: bool, screenshot: bool, reason: &DesktopError) -> Self {
         Self {
             changed: None,
             changed_near: None,
             note: None,
             settled,
             screenshot: None,
-            screenshot_error: screenshot.map(|_| reason.to_string()),
+            screenshot_error: screenshot.then(|| reason.to_string()),
         }
+    }
+}
+
+/// The screenshot an input asks for once it is sent: its longer edge at most `max`, and what
+/// `settled` starts as soon as the screen after the input was read, before it is encoded.
+pub struct AfterShot {
+    pub max: u32,
+    pub settled: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl AfterShot {
+    pub fn of(max: Option<u32>) -> Option<Self> {
+        max.map(|max| Self { max, settled: None })
     }
 }
 
@@ -307,11 +363,15 @@ pub struct Desktops {
     sessions: Mutex<HashMap<ComputerId, Session>>,
     shots: Mutex<Shots>,
     observations: Mutex<Observations>,
+    windows: Mutex<Baselines>,
     encodes: Arc<Semaphore>,
     controls: Controls,
     /// One agent call's input at a time per desktop, from checking its target to reading what it
     /// did.
     serial: Mutex<HashMap<ComputerId, Arc<AsyncMutex<()>>>>,
+    /// The screen size each computer's desktop was last given, which it takes again whenever it
+    /// connects, a restart of the computer included.
+    sizes: Mutex<HashMap<ComputerId, (u16, u16)>>,
 }
 
 impl Desktops {
@@ -321,9 +381,11 @@ impl Desktops {
             sessions: Mutex::default(),
             shots: Mutex::default(),
             observations: Mutex::default(),
+            windows: Mutex::default(),
             encodes: Arc::new(Semaphore::new(CONCURRENT_ENCODES)),
             controls: Controls::default(),
             serial: Mutex::default(),
+            sizes: Mutex::default(),
         }
     }
 
@@ -353,10 +415,17 @@ impl Desktops {
         {
             return Arc::clone(desktop);
         }
+        if let Some((_, open)) = sessions.get(&target.computer) {
+            self.remember_size(target.computer, open.as_ref());
+        }
         let desktop = (self.connect)(target);
+        if let Some(&(width, height)) = lock(&self.sizes).get(&target.computer) {
+            desktop.keep_size(width, height);
+        }
         let replaced = sessions.insert(target.computer, (target.clone(), Arc::clone(&desktop)));
         lock(&self.shots).forget(target.computer);
         lock(&self.observations).forget(target.computer);
+        lock(&self.windows).forget(target.computer);
         drop(sessions);
         if let Some((_, replaced)) = replaced {
             replaced.close();
@@ -404,11 +473,26 @@ impl Desktops {
         let closed = sessions.remove(&computer);
         lock(&self.shots).forget(computer);
         lock(&self.observations).forget(computer);
+        lock(&self.windows).forget(computer);
         drop(sessions);
         lock(&self.serial).remove(&computer);
         self.controls.close(computer);
         if let Some((_, closed)) = closed {
+            self.remember_size(computer, closed.as_ref());
             closed.close();
+        }
+    }
+
+    /// Closes the session of `computer`, which is gone, and forgets the size it was given.
+    pub fn remove(&self, computer: ComputerId) {
+        self.close(computer);
+        lock(&self.sizes).remove(&computer);
+    }
+
+    /// Keeps the size `desktop` asks for whenever it connects for `computer`'s next session.
+    fn remember_size(&self, computer: ComputerId, desktop: &dyn Desktop) {
+        if let Some(size) = desktop.kept_size() {
+            lock(&self.sizes).insert(computer, size);
         }
     }
 
@@ -480,6 +564,7 @@ impl Desktops {
         if !current || desktop.geometry().as_ref() != Some(&frame.geometry) {
             return Err(DesktopError::ShotOutdated);
         }
+        let geometry = frame.geometry.clone();
         let taken = Taken {
             frame,
             session: session.to_owned(),
@@ -496,7 +581,41 @@ impl Desktops {
             unchanged_since: shown,
             width: size.0,
             height: size.1,
+            geometry,
         })
+    }
+
+    /// The windows `read` listed, beside screenshot `shot` of `target`, as `viewing` shows them,
+    /// with what changed since its caller's last look. Refused when they were read on a screen
+    /// of another size than the screenshot shows.
+    pub fn context(
+        &self,
+        target: &DesktopTarget,
+        shot: &Screenshot,
+        read: &Read,
+        viewing: Viewing<'_>,
+    ) -> Result<DesktopContext, WindowsError> {
+        let shown = (shot.geometry.width, shot.geometry.height);
+        if read.sample.size != shown {
+            return Err(WindowsError::Size {
+                listed: read.sample.size,
+                shown,
+            });
+        }
+        let look = Look {
+            session: viewing.session,
+            run: viewing.run,
+            screenshot: &shot.id,
+            advance: viewing.advance,
+        };
+        let (ids, tracked) = lock(&self.windows).look(target.computer, look, &read.sample, read.at);
+        let view = View {
+            geometry: &shot.geometry,
+            shot: (shot.width, shot.height),
+            compact: viewing.compact,
+            titled: viewing.titled,
+        };
+        Ok(windows::project(&read.sample, &ids, tracked, view))
     }
 
     /// Screenshot `id`, which agent `session` took, to point into, while the screen shown is
@@ -601,6 +720,7 @@ impl Desktops {
         screenshot: Option<u32>,
     ) -> Result<Effect, DesktopError> {
         let serial = self.serialize(target).await;
+        let screenshot = AfterShot::of(screenshot);
         self.send_serialized(&serial, target, session, act, ticket, screenshot)
             .await
             .map_err(|failure| failure.error)
@@ -612,8 +732,8 @@ impl Desktops {
     /// and when it repeats a pointer call of the same session that changed nothing on a screen
     /// that has not changed since, apart from what animates on its own. Once it is sent, the
     /// viewer shows the agent's pointer at its cursor, and the screen the guest draws again
-    /// afterwards tells what it changed. `screenshot` asks for a screenshot of that screen whose
-    /// longer edge is at most that. A failure says whether any input may have gone out.
+    /// afterwards tells what it changed. `screenshot` asks for a screenshot of that screen. A
+    /// failure says whether any input may have gone out.
     pub async fn send_serialized(
         &self,
         serial: &Serial,
@@ -621,7 +741,7 @@ impl Desktops {
         session: &str,
         act: Act,
         ticket: Option<u64>,
-        screenshot: Option<u32>,
+        screenshot: Option<AfterShot>,
     ) -> Result<Effect, SendFailure> {
         if serial.computer != target.computer {
             return Err(DesktopError::Unreachable(NOT_SERIALIZED.to_owned()).into());
@@ -665,17 +785,20 @@ impl Desktops {
         }
         let control = self.controls.generation(target.computer);
         drop(claim);
+        let asked = screenshot.is_some();
         let after = match desktop.frame().await {
             Ok(after) => after,
-            Err(error) => return Ok(Effect::unknown(false, screenshot, &error)),
+            Err(error) => return Ok(Effect::unknown(false, asked, &error)),
         };
         if self.controls.generation(target.computer) != control {
-            return Ok(Effect::unknown(
-                true,
-                screenshot,
-                &DesktopError::TookControl,
-            ));
+            return Ok(Effect::unknown(true, asked, &DesktopError::TookControl));
         }
+        let screenshot = screenshot.map(|AfterShot { max, settled }| {
+            if let Some(settled) = settled {
+                settled();
+            }
+            max
+        });
         let change = patch::change(&before, &after, &animated);
         let changed = match change {
             Change::Nothing => Some(false),
@@ -773,24 +896,59 @@ impl Desktops {
     }
 
     /// Sends the user's `inputs` from the viewer behind `fence`, the one
-    /// [`Controls::user_input`] let them through with. The agent's clipboard writes into the
-    /// guest end first, and the keys and buttons its written input left down come up.
+    /// [`Controls::user_input`] let them through with, refused as [`DesktopError::ScreenChanged`]
+    /// once the screen is no longer the `aimed` one their coordinates count in, when they count
+    /// in one. The agent's
+    /// clipboard writes into the guest end first, and the keys and buttons its written input left
+    /// down come up.
     pub async fn send_user(
         &self,
         target: &DesktopTarget,
         inputs: Vec<Input>,
         fence: Fence,
+        aimed: Option<Geometry>,
     ) -> Result<(), DesktopError> {
         let session = self
             .viewed(target)
             .ok_or_else(|| DesktopError::Unreachable(NO_SESSION.to_owned()))?;
-        self.controls.settle(target.computer).await;
+        self.controls.settle(target.computer, Writer::Agent).await;
         let mut batch = self.controls.release_before(target.computer, &inputs);
         batch.extend(inputs);
         if batch.is_empty() {
             return Ok(());
         }
-        session.send(batch, None, Some(fence)).await
+        let check = aimed.map(|geometry| TargetCheck {
+            id: String::new(),
+            reference: Frame {
+                geometry,
+                pixels: Arc::default(),
+            },
+            regions: Vec::new(),
+            animated: Animated::default(),
+        });
+        session.send(batch, check, Some(fence)).await
+    }
+
+    /// Gives `target`'s desktop a `width` by `height` screen behind `fence` while `serial` holds
+    /// its input, so no agent call's input lands mid-resize, and it takes that size again
+    /// whenever it connects. Its screenshots from before then are refused as stale.
+    pub async fn resize(
+        &self,
+        serial: &Serial,
+        target: &DesktopTarget,
+        width: u16,
+        height: u16,
+        fence: Fence,
+    ) -> Result<(), DesktopError> {
+        if serial.computer != target.computer {
+            return Err(DesktopError::Unreachable(NOT_SERIALIZED.to_owned()));
+        }
+        screen::requestable(width, height)?;
+        self.session(target)
+            .resize(width, height, Some(fence))
+            .await?;
+        lock(&self.sizes).insert(target.computer, (width, height));
+        Ok(())
     }
 
     /// The screen's size, waiting for the desktop to show it.
@@ -839,19 +997,25 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
+    use std::time::Instant;
 
     use caudra_config::computers::screenshot_id;
     use caudra_storage::id::ComputerId;
+    use serde_json::json;
     use test_case::test_case;
 
+    use super::a11y::HELPER_VERSION;
     use super::fake::{FAKE_HEIGHT, FAKE_WIDTH, FakeDesktop};
     use super::input::{self, Button, Input};
     use super::keys;
     use super::screen::Rect;
     use super::shots::{DEFAULT_MAX_DIMENSION, ShotError};
+    use super::windows::{self, Read, WindowsError};
     use super::{
-        Act, CARET_SIZED, Desktop, DesktopError, DesktopTarget, Desktops, Effect, NO_SESSION, lock,
+        Act, AfterShot, CARET_SIZED, Desktop, DesktopError, DesktopTarget, Desktops, Effect,
+        NO_SESSION, NOT_SERIALIZED, Viewing, lock,
     };
 
     const PORT: u16 = 41000;
@@ -873,6 +1037,10 @@ mod tests {
     const CARET: (u16, u16) = (10, 19);
     const CHECKBOX: (u16, u16) = (16, 16);
     const LABEL: (u16, u16) = (40, 20);
+    const X_SESSION: &str = "0123456789abcdef";
+    const RESIZED: (u16, u16) = (1920, 1080);
+    const ODD_SIZE: (u16, u16) = (1921, 1080);
+    const GUEST_SIZE: (u16, u16) = (1440, 900);
 
     /// Desktops whose every session is a new fake, kept in the order they opened.
     fn desktops() -> (Desktops, Arc<Mutex<Vec<Arc<FakeDesktop>>>>) {
@@ -894,6 +1062,7 @@ mod tests {
             password_file: PathBuf::from(PASSWORD_FILE),
             home: None,
             a11y: None,
+            windows: false,
             readiness: None,
         }
     }
@@ -953,6 +1122,133 @@ mod tests {
             DesktopError::Unreachable(NO_SESSION.to_owned()).to_string()
         );
         assert!(lock(&opened).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_resize_refuses_older_screenshots_and_holds_in_the_next_session() {
+        let (desktops, opened) = desktops();
+        let target = target();
+        let shot = desktops
+            .screenshot(&target, SESSION, None, false)
+            .await
+            .unwrap();
+        let claim = desktops.controls().claim(target.computer, None).unwrap();
+        let serial = desktops.serialize(&target).await;
+
+        desktops
+            .resize(&serial, &target, RESIZED.0, RESIZED.1, claim.fence())
+            .await
+            .unwrap();
+        let aimed = desktops.aim(&target, SESSION, &shot.id);
+        let restarted = DesktopTarget {
+            port: PORT + 1,
+            ..target
+        };
+        desktops.session(&restarted);
+
+        assert!(matches!(
+            aimed,
+            Err(DesktopError::Shot(ShotError::Stale(id))) if id == shot.id
+        ));
+        let sizes: Vec<_> = lock(&opened)
+            .iter()
+            .map(|desktop| {
+                let geometry = desktop.geometry().unwrap();
+                (geometry.width, geometry.height)
+            })
+            .collect();
+        assert_eq!(sizes, [RESIZED, RESIZED]);
+    }
+
+    #[test_case(ODD_SIZE, false ; "a_size_out_of_bounds")]
+    #[test_case(RESIZED, true ; "a_desktop_the_user_took")]
+    #[tokio::test]
+    async fn a_refused_resize_leaves_the_screen_as_it_was(size: (u16, u16), taken: bool) {
+        let (desktops, target, fake) = opened();
+        let claim = desktops.controls().claim(target.computer, None).unwrap();
+        if taken {
+            desktops.controls().take_over(target.computer);
+        }
+
+        let serial = desktops.serialize(&target).await;
+        let resized = desktops
+            .resize(&serial, &target, size.0, size.1, claim.fence())
+            .await;
+
+        let expected = match taken {
+            true => DesktopError::TookControl,
+            false => DesktopError::Size(size.0, size.1),
+        };
+        assert_eq!(resized.unwrap_err().to_string(), expected.to_string());
+        let geometry = fake.geometry().unwrap();
+        assert_eq!((geometry.width, geometry.height), (FAKE_WIDTH, FAKE_HEIGHT));
+        assert!(lock(&desktops.sizes).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_resize_while_another_desktops_input_is_held_is_refused() {
+        let (desktops, target, fake) = opened();
+        let claim = desktops.controls().claim(target.computer, None).unwrap();
+        let elsewhere = DesktopTarget {
+            computer: ComputerId::generate(),
+            ..target.clone()
+        };
+        let other = desktops.serialize(&elsewhere).await;
+
+        let resized = desktops
+            .resize(&other, &target, RESIZED.0, RESIZED.1, claim.fence())
+            .await;
+
+        assert_eq!(
+            resized.unwrap_err().to_string(),
+            DesktopError::Unreachable(NOT_SERIALIZED.to_owned()).to_string()
+        );
+        assert_eq!(fake.geometry().unwrap().width, FAKE_WIDTH);
+    }
+
+    #[test_case(false, GUEST_SIZE ; "a_size_the_guest_changed_to_holds_in_the_next_session")]
+    #[test_case(true, (FAKE_WIDTH, FAKE_HEIGHT) ; "a_removed_computer_forgets_its_size")]
+    #[tokio::test]
+    async fn the_next_session_asks_for_the_size_last_shown(removed: bool, expected: (u16, u16)) {
+        let (desktops, opened) = desktops();
+        let target = target();
+        desktops.session(&target);
+        let claim = desktops.controls().claim(target.computer, None).unwrap();
+        let serial = desktops.serialize(&target).await;
+        desktops
+            .resize(&serial, &target, RESIZED.0, RESIZED.1, claim.fence())
+            .await
+            .unwrap();
+        drop((claim, serial));
+        FakeDesktop::resize(&lock(&opened)[0], GUEST_SIZE.0, GUEST_SIZE.1);
+
+        match removed {
+            true => desktops.remove(target.computer),
+            false => desktops.close(target.computer),
+        }
+        desktops.session(&target);
+
+        let next = lock(&opened)[1].geometry().unwrap();
+        assert_eq!((next.width, next.height), expected);
+    }
+
+    #[tokio::test]
+    async fn the_users_input_aimed_at_the_screen_before_a_resize_is_refused() {
+        let (desktops, target, fake) = opened();
+        let aimed = fake.geometry().unwrap();
+        FakeDesktop::resize(&fake, RESIZED.0, RESIZED.1);
+        desktops.controls().take_over(target.computer);
+        let fence = desktops
+            .controls()
+            .user_input(target.computer, true)
+            .unwrap();
+
+        let sent = desktops
+            .send_user(&target, vec![pointer(FROM, 1)], fence, Some(aimed))
+            .await;
+
+        assert!(matches!(sent, Err(DesktopError::ScreenChanged)));
+        assert!(fake.inputs().is_empty());
     }
 
     /// Desktops with a session open on one fake.
@@ -1093,7 +1389,11 @@ mod tests {
                 .controls()
                 .user_input(target.computer, true)
                 .unwrap();
-            desktops.send_user(&target, batch, fence).await.unwrap();
+            let aimed = fake.geometry().unwrap();
+            desktops
+                .send_user(&target, batch, fence, Some(aimed))
+                .await
+                .unwrap();
         }
         (sent, fake.inputs()[written..].to_vec())
     }
@@ -1139,13 +1439,13 @@ mod tests {
         let claim = desktops.controls().claim(target.computer, None).unwrap();
         let session = desktops.open(&target).unwrap();
         desktops.controls().take_over(target.computer);
-        let (desktops, target) = (&desktops, &target);
+        let (desktops, target, aimed) = (&desktops, &target, fake.geometry().unwrap());
         let user = move |batch: Vec<Input>| {
             let fence = desktops
                 .controls()
                 .user_input(target.computer, true)
                 .unwrap();
-            desktops.send_user(target, batch, fence)
+            desktops.send_user(target, batch, fence, Some(aimed.clone()))
         };
 
         user(vec![key(CONTROL, true)]).await.unwrap();
@@ -1636,5 +1936,112 @@ mod tests {
 
         assert!(matches!(sent, Err(DesktopError::TargetChanged(id)) if id == shot.id));
         assert!(fake.inputs().is_empty());
+    }
+
+    fn read(size: (u16, u16)) -> Read {
+        let output = json!({
+            "version": HELPER_VERSION,
+            "screen": {
+                "session": X_SESSION, "size": [size.0, size.1], "pointer": null, "desktop": 0,
+                "desktops": 1, "names": [], "active": null, "truncated": false, "moving": false,
+                "clients": [{
+                    "xid": 1, "pid": 1, "title": "Terminal", "class": "xfce4-terminal",
+                    "type": "normal", "states": [], "urgent": false, "transient_for": null,
+                    "desktop": 0, "bounds": [0, 0, 100, 100], "managed": true,
+                }],
+            },
+        });
+        let sample = windows::parse(&serde_json::to_vec(&output).unwrap()).unwrap();
+        Read {
+            sample,
+            at: Instant::now(),
+        }
+    }
+
+    fn viewing(session: &str) -> Viewing<'_> {
+        Viewing {
+            session,
+            run: None,
+            advance: true,
+            compact: false,
+            titled: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn windows_read_on_a_screen_of_another_size_are_left_out() {
+        let (desktops, target, _fake) = opened();
+        let shot = desktops
+            .screenshot(&target, SESSION, None, false)
+            .await
+            .unwrap();
+        let listed = (FAKE_WIDTH / 2, FAKE_HEIGHT);
+
+        let context = desktops.context(&target, &shot, &read(listed), viewing(SESSION));
+
+        assert_eq!(
+            context,
+            Err(WindowsError::Size {
+                listed,
+                shown: (FAKE_WIDTH, FAKE_HEIGHT)
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_moved_desktop_forgets_what_each_caller_saw() {
+        let (desktops, opened) = desktops();
+        let target = target();
+        let size = (FAKE_WIDTH, FAKE_HEIGHT);
+        let shot = desktops
+            .screenshot(&target, SESSION, None, true)
+            .await
+            .unwrap();
+        desktops
+            .context(&target, &shot, &read(size), viewing(SESSION))
+            .unwrap();
+        let moved = DesktopTarget {
+            port: PORT + 1,
+            ..target
+        };
+        let shot = desktops
+            .screenshot(&moved, SESSION, None, true)
+            .await
+            .unwrap();
+
+        let context = desktops
+            .context(&moved, &shot, &read(size), viewing(SESSION))
+            .unwrap();
+
+        assert_eq!(lock(&opened).len(), 2);
+        assert_eq!(context.tracked.unwrap().since, None);
+    }
+
+    #[tokio::test]
+    async fn an_input_starts_what_it_asked_once_the_screen_after_it_was_read() {
+        let (desktops, target, fake) = opened();
+        let started = Arc::new(AtomicBool::new(false));
+        let starts = Arc::clone(&started);
+        let screenshot = AfterShot {
+            max: DEFAULT_MAX_DIMENSION,
+            settled: Some(Box::new(move || starts.store(true, Ordering::SeqCst))),
+        };
+        let serial = desktops.serialize(&target).await;
+
+        let effect = desktops
+            .send_serialized(
+                &serial,
+                &target,
+                SESSION,
+                Act::untargeted(input::click(FROM, Button::Left, 1)),
+                None,
+                Some(screenshot),
+            )
+            .await
+            .unwrap();
+
+        assert!(started.load(Ordering::SeqCst));
+        assert!(effect.screenshot.is_some());
+        assert!(!fake.inputs().is_empty());
     }
 }

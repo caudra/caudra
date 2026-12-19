@@ -158,6 +158,37 @@ impl ComputerStore {
         )
     }
 
+    /// Replaces the settings of computer `name` with `settings` while its record is still
+    /// `computer`'s and holds `read`, and says whether it did, so a change another process made
+    /// since `read` is never overwritten.
+    pub fn set_settings_if(
+        &mut self,
+        name: &str,
+        computer: ComputerId,
+        read: &str,
+        settings: &str,
+    ) -> Result<bool, ComputerStoreError> {
+        let changed = self.database.connection().execute(
+            "UPDATE computers SET settings = ?4 WHERE name = ?1 AND computer_id = ?2 AND settings = ?3",
+            params![name, computer.to_string(), read, settings],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Deletes the record of computer `name` while it is still `computer`'s, and says whether
+    /// it did.
+    pub fn remove_if(
+        &mut self,
+        name: &str,
+        computer: ComputerId,
+    ) -> Result<bool, ComputerStoreError> {
+        let removed = self.database.connection().execute(
+            "DELETE FROM computers WHERE name = ?1 AND computer_id = ?2",
+            params![name, computer.to_string()],
+        )?;
+        Ok(removed > 0)
+    }
+
     pub fn remove(&mut self, name: &str) -> Result<(), ComputerStoreError> {
         let removed = self
             .database
@@ -237,6 +268,7 @@ fn record_row(row: &Row<'_>) -> Result<ComputerRecord, ComputerStoreError> {
 #[cfg(test)]
 mod tests {
     use tempfile::{TempDir, tempdir};
+    use test_case::test_case;
 
     use super::{ComputerRecord, ComputerStore, ComputerStoreError};
     use crate::StateDir;
@@ -246,6 +278,7 @@ mod tests {
     const IMAGE: &str = "ghcr.io/caudra/computer-desktop-ubuntu:latest";
     const SETTINGS: &str = r#"{"cpus":2}"#;
     const NEW_SETTINGS: &str = r#"{"cpus":4}"#;
+    const NEWER_SETTINGS: &str = r#"{"cpus":8}"#;
     const CREATED: u64 = 1_000;
     const LATER: u64 = 5_000;
     const DESKTOP_PORT: u16 = 40_123;
@@ -316,5 +349,38 @@ mod tests {
             Err(ComputerStoreError::Unknown(name)) if name == NAME
         ));
         assert_eq!(store.list().unwrap().len(), 1);
+    }
+
+    #[test_case(true, SETTINGS, true; "unchanged_since_read")]
+    #[test_case(true, NEW_SETTINGS, false; "changed_since_read")]
+    #[test_case(false, SETTINGS, false; "of_another_computer")]
+    fn settings_are_replaced_only_as_read(same_computer: bool, read: &str, replaced: bool) {
+        let (_temp, mut store) = fixture();
+        let recorded = record(NAME);
+        store.insert(&recorded).unwrap();
+        let computer = match same_computer {
+            true => recorded.id,
+            false => ComputerId::generate(),
+        };
+
+        let done = store
+            .set_settings_if(NAME, computer, read, NEWER_SETTINGS)
+            .unwrap();
+
+        assert_eq!(done, replaced);
+        let expected = if replaced { NEWER_SETTINGS } else { SETTINGS };
+        assert_eq!(store.get(NAME).unwrap().unwrap().settings, expected);
+    }
+
+    #[test]
+    fn a_record_is_removed_only_for_its_own_computer() {
+        let (_temp, mut store) = fixture();
+        let recorded = record(NAME);
+        store.insert(&recorded).unwrap();
+
+        assert!(!store.remove_if(NAME, ComputerId::generate()).unwrap());
+        assert!(store.get(NAME).unwrap().is_some());
+        assert!(store.remove_if(NAME, recorded.id).unwrap());
+        assert!(store.get(NAME).unwrap().is_none());
     }
 }

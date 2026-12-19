@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react"
+import { useEffect, useImperativeHandle, useRef, useState, type ReactNode, type Ref } from "react"
 import { flushSync } from "react-dom"
 import { KeyboardIcon } from "lucide-react"
 import { useTouchTargets } from "#web/hooks/use-mobile"
@@ -28,9 +28,16 @@ const TOUCH_EVENTS = {
 } as const
 type Cursor = Pick<Extract<ServerMessage, { type: "agentCursor" }>, "x" | "y" | "action">
 /** A frame to draw: a whole `width` by `height` picture, or with `rect`, `[x, y, width, height]`
- * of a screen that size, drawn over the frames before it. */
+ * of a screen that size, drawn over the frames before it. The image is a JPEG unless `codec` says
+ * otherwise. */
 export type ScreenFrame = {
-  header: { seq: number; width: number; height: number; rect?: readonly [number, number, number, number] }
+  header: {
+    seq: number
+    width: number
+    height: number
+    rect?: readonly [number, number, number, number]
+    codec?: "jpeg" | "png"
+  }
   jpeg: Uint8Array
 }
 /** Grab mode as a view sees it: `pick` reports a pick as it starts, and whether the user holds
@@ -39,6 +46,11 @@ export type GrabControl = {
   on: boolean
   pick: (keep: boolean) => void
   cancel: () => void
+}
+/** What a view does to its screencast: lets the keyboard go, and reads the canvas it draws on. */
+export type ScreencastHandle = {
+  release: () => void
+  canvas: () => HTMLCanvasElement | null
 }
 export type BrowserViewProps = {
   subscribe: (listener: (frame: ScreenFrame) => void) => () => void
@@ -70,6 +82,20 @@ export type BrowserViewProps = {
   /** Asks for the whole screen again after a frame that did not decode, instead of acknowledging
    * it. */
   refresh?: () => void
+  /** Hears how many milliseconds each frame took to decode, or null for one that did not. */
+  onDecode?: (header: ScreenFrame["header"], ms: number | null) => void
+  /** Hears whether the canvas holds the keyboard, for a view that says so itself instead of the
+   * hint over the stage. */
+  onFocusChange?: (focused: boolean) => void
+  /** Hears that the user let the keyboard go. */
+  onRelease?: () => void
+  handle?: Ref<ScreencastHandle>
+  /** Says what the agent's pointer does over the stage. */
+  agentAction?: boolean
+  /** Offers a touch screen's on-screen keyboard. */
+  keyboardButton?: boolean
+  /** Drawn over the canvas, inside the stage that scrolls with it. */
+  children?: ReactNode
 }
 
 /** Draws a decoded frame of a `header.width` by `header.height` page or screen, then frees its
@@ -103,7 +129,14 @@ export default function Screencast({
   label = "Browser page",
   touchAsMouse = false,
   typedAsText = false,
-  refresh
+  refresh,
+  onDecode,
+  onFocusChange,
+  onRelease,
+  handle,
+  agentAction = true,
+  keyboardButton = true,
+  children
 }: BrowserViewProps) {
   const grabbing = grab?.on ?? false
   const touch = useTouchTargets()
@@ -130,7 +163,13 @@ export default function Screencast({
     const unsubscribe = subscribe((frame) => {
       const { header, jpeg } = frame
       newest = header.seq
-      const decoded = createImageBitmap(new Blob([new Uint8Array(jpeg)], { type: "image/jpeg" }))
+      const started = performance.now()
+      const decoded = createImageBitmap(
+        new Blob([new Uint8Array(jpeg)], { type: `image/${header.codec ?? "jpeg"}` })
+      ).then((bitmap) => {
+        onDecode?.(header, performance.now() - started)
+        return bitmap
+      })
       const shown = (header.rect ? drawn.then(() => decoded) : decoded)
         .then((bitmap) => {
           if (disposed || (!header.rect && header.seq !== newest)) {
@@ -145,7 +184,9 @@ export default function Screencast({
           return true
         })
         .catch(() => {
-          if (!disposed) setFrameError(true)
+          if (disposed) return false
+          setFrameError(true)
+          onDecode?.(header, null)
           return false
         })
         .then((painted) => {
@@ -159,7 +200,7 @@ export default function Screencast({
       disposed = true
       unsubscribe()
     }
-  }, [subscribe, ack, refresh])
+  }, [subscribe, ack, refresh, onDecode])
 
   useEffect(() => {
     if (!marksCursor) return
@@ -284,7 +325,12 @@ export default function Screencast({
     canvas.current?.blur()
     setMobileKeyboard(false)
     setFocused(false)
+    onRelease?.()
   }
+  useImperativeHandle(handle, () => ({ release, canvas: () => canvas.current }))
+  useEffect(() => {
+    onFocusChange?.(focused)
+  }, [focused, onFocusChange])
   const handleKey = (event: React.KeyboardEvent, down: boolean) => {
     if (event.target !== canvas.current && event.target !== keyboard.current) return
     event.stopPropagation()
@@ -392,7 +438,7 @@ export default function Screencast({
             }
           />
         )}
-        {focused && (
+        {focused && !onFocusChange && (
           <p className="browser-stage-hint browser-keyboard-hint" role="status">
             Keyboard captured. Press Escape twice to release it.
             <button
@@ -404,7 +450,7 @@ export default function Screencast({
             </button>
           </p>
         )}
-        {touch && !mobileKeyboard && (
+        {touch && keyboardButton && !mobileKeyboard && (
           <button
             className="browser-button browser-keyboard-button"
             disabled={!enabled}
@@ -424,7 +470,8 @@ export default function Screencast({
             style={{ left: cursor.x * scale, top: cursor.y * scale }}
           />
         )}
-        {cursor && (
+        {children}
+        {cursor && agentAction && (
           <div className="browser-agent-action" role="status">
             Agent: {cursor.action} at {Math.round(cursor.x)}, {Math.round(cursor.y)}
           </div>

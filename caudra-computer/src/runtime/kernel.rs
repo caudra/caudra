@@ -6,6 +6,7 @@ use std::env::consts::ARCH;
 use std::fmt::Write as _;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use caudra_config::client::{ClientError, builder, describe};
 use caudra_config::https_proxy_route;
@@ -17,6 +18,8 @@ use reqwest::redirect::{Attempt, Policy};
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 use thiserror::Error;
+
+use crate::progress::{Meter, Moved, Phase, Report};
 
 const TARGET_OS: &str = "linux";
 const HTTPS_SCHEME: &str = "https";
@@ -110,8 +113,9 @@ impl KernelOffer {
         &self.url
     }
 
-    /// Downloads the kernel, checks its digest, and moves it into place in one rename.
-    pub async fn accept(self) -> Result<PathBuf, KernelError> {
+    /// Downloads the kernel, telling `report` how the download goes, checks its digest, and
+    /// moves it into place in one rename.
+    pub async fn accept(self, report: Report<'_>) -> Result<PathBuf, KernelError> {
         let client = builder(&https_proxy_route())?
             .redirect(Policy::custom(follow_https))
             .build()
@@ -122,6 +126,8 @@ impl KernelOffer {
             .await
             .and_then(|response| response.error_for_status())
             .map_err(|error| KernelError::Download(describe(error)))?;
+        let total = response.content_length();
+        let mut meter = Meter::default();
         let mut bytes = Vec::new();
         while let Some(chunk) = response
             .chunk()
@@ -132,6 +138,14 @@ impl KernelOffer {
                 return Err(KernelError::TooLarge);
             }
             bytes.extend_from_slice(&chunk);
+            let done = bytes.len() as u64;
+            let moved = Moved {
+                done,
+                fresh: done,
+                total,
+                ..Moved::of(Phase::Downloading)
+            };
+            report(meter.measure(moved, Instant::now()));
         }
         let (sha256, destination) = (self.sha256, self.destination);
         tokio::task::spawn_blocking(move || {

@@ -213,7 +213,9 @@ impl ComputerAction {
             Self::Gui => {
                 "pointer, keyboard and clipboard input on this computer's desktop, which can type and run any command there"
             }
-            Self::ReadDesktop => "screenshots and clipboard reads of this computer's desktop",
+            Self::ReadDesktop => {
+                "screenshots, window titles (minimized and on other workspaces too) and clipboard reads of this computer's desktop"
+            }
         }
     }
 }

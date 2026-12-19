@@ -427,7 +427,8 @@
   font-size: 1rem;
   font-weight: 600;
 }
-.browser-install p {
+.browser-install > p,
+.browser-install details p {
   color: var(--muted-foreground);
   overflow-wrap: anywhere;
 }
@@ -436,9 +437,6 @@
   align-items: center;
   gap: 0.5rem;
   min-height: 44px;
-}
-.browser-install progress {
-  width: 100%;
 }
 .browser-console {
   display: flex;

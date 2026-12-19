@@ -19,8 +19,11 @@ use super::input::Point;
 use super::screen::Geometry;
 use super::shots::SHOT_LIFETIME;
 
-/// The output version of the helper that Caudra reads.
-pub const HELPER_VERSION: u32 = 3;
+/// The version of the helper's window list, which it writes when run with `--windows`.
+pub const HELPER_VERSION: u32 = 4;
+/// The version of the tree the helper writes when run without arguments. Released builds read
+/// only this, so a newer helper keeps writing it.
+pub const TREE_VERSION: u32 = 3;
 /// The most output the helper may write, past which it is killed.
 pub const MAX_HELPER_BYTES: usize = 1024 * 1024;
 /// How long the helper may run, past which it is killed.
@@ -29,8 +32,8 @@ pub const HELPER_TIMEOUT: Duration = Duration::from_secs(10);
 pub const MAX_ELEMENTS: usize = 400;
 /// The most characters of an element's name the agent is shown, from its start.
 pub const MAX_LABEL_CHARS: usize = 200;
-const MAX_TITLE_CHARS: usize = 200;
-const MAX_APP_CHARS: usize = 64;
+pub(super) const MAX_TITLE_CHARS: usize = 200;
+pub(super) const MAX_APP_CHARS: usize = 64;
 /// The most of a terminal's text an observation keeps, its newest characters.
 pub const MAX_TEXT_CHARS: usize = 4096;
 const MAX_NATIVE_BYTES: usize = 255;
@@ -71,7 +74,7 @@ const ENABLED_STATES: [&str; 2] = ["enabled", "sensitive"];
 pub enum A11yError {
     #[error("the accessibility helper wrote output Caudra cannot read: {0}")]
     Malformed(String),
-    #[error("the accessibility helper writes version {0} of its output, not {HELPER_VERSION}")]
+    #[error("the accessibility helper writes version {0} of its output, not {TREE_VERSION}")]
     Version(u32),
     #[error("the accessibility helper failed: {0}")]
     Helper(String),
@@ -262,7 +265,7 @@ pub fn parse(output: &[u8]) -> Result<Tree, A11yError> {
         )));
     }
     let Versioned { version } = serde_json::from_slice(output).map_err(malformed)?;
-    if version != HELPER_VERSION {
+    if version != TREE_VERSION {
         return Err(A11yError::Version(version));
     }
     let mut raw: RawTree = serde_json::from_slice(output).map_err(malformed)?;
@@ -301,13 +304,17 @@ pub fn parse(output: &[u8]) -> Result<Tree, A11yError> {
 
 /// Why the helper's output could not be read, without any of it.
 fn malformed(error: JsonError) -> A11yError {
-    let reason = match error.classify() {
+    A11yError::Malformed(unreadable(&error).to_owned())
+}
+
+/// Why JSON the helper wrote could not be read, naming no part of it.
+pub(super) fn unreadable(error: &JsonError) -> &'static str {
+    match error.classify() {
         Category::Io => MALFORMED_IO,
         Category::Syntax => MALFORMED_SYNTAX,
         Category::Data => MALFORMED_DATA,
         Category::Eof => MALFORMED_EOF,
-    };
-    A11yError::Malformed(reason.to_owned())
+    }
 }
 
 fn element(raw: RawElement) -> Option<Element> {
@@ -384,7 +391,7 @@ fn valid_role(role: &str) -> bool {
     !role.is_empty() && role.chars().all(|c| c.is_ascii_lowercase() || c == ' ')
 }
 
-fn valid_bounds(bounds: &Bounds) -> bool {
+pub(super) fn valid_bounds(bounds: &Bounds) -> bool {
     let size = 1..=MAX_COORDINATE;
     let place = -MAX_COORDINATE..=MAX_COORDINATE;
     size.contains(&bounds.width)
@@ -561,7 +568,7 @@ pub fn project(tree: &Tree, geometry: &Geometry, shot: (u32, u32)) -> (Vec<Shown
 
 /// `bounds` in the pixels of a screenshot `shot` pixels wide and tall of a screen of `geometry`,
 /// cut to the screen.
-fn area(bounds: &Bounds, geometry: &Geometry, shot: (u32, u32)) -> [u32; 4] {
+pub(super) fn area(bounds: &Bounds, geometry: &Geometry, shot: (u32, u32)) -> [u32; 4] {
     let edge = |at: i64, desktop: u16, shot: u32| {
         let at = u16::try_from(at.clamp(0, i64::from(desktop))).unwrap_or(desktop);
         u32::try_from(u64::from(at) * u64::from(shot) / u64::from(desktop.max(1))).unwrap_or(shot)
@@ -574,7 +581,7 @@ fn area(bounds: &Bounds, geometry: &Geometry, shot: (u32, u32)) -> [u32; 4] {
 }
 
 /// The screenshot pixel, of `shot`, that desktop pixel `at`, of `desktop`, falls in.
-fn to_shot(at: u16, desktop: u16, shot: u32) -> u32 {
+pub(super) fn to_shot(at: u16, desktop: u16, shot: u32) -> u32 {
     let scaled = u64::from(at) * u64::from(shot) / u64::from(desktop.max(1));
     u32::try_from(scaled)
         .unwrap_or(u32::MAX)
@@ -834,10 +841,10 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        A11yError, DISABLED, EDITABLE, FOCUSED, Geometry, Guard, HELPER_VERSION, KEPT_OBSERVATIONS,
-        MALFORMED_DATA, MAX_COORDINATE, MAX_ELEMENTS, MAX_HELPER_BYTES, MAX_LABEL_CHARS,
+        A11yError, DISABLED, EDITABLE, FOCUSED, Geometry, Guard, KEPT_OBSERVATIONS, MALFORMED_DATA,
+        MAX_COORDINATE, MAX_ELEMENTS, MAX_HELPER_BYTES, MAX_LABEL_CHARS,
         MAX_OBSERVATIONS_PER_COMPUTER, MAX_TEXT_CHARS, Made, Observations, SHOT_LIFETIME, Stale,
-        TERMINAL_ROLE, Tree, Window, focused, parse, project, resolve, writable,
+        TERMINAL_ROLE, TREE_VERSION, Tree, Window, focused, parse, project, resolve, writable,
     };
 
     const BUS: &str = ":1.12";
@@ -874,7 +881,7 @@ mod tests {
 
     fn output(elements: Vec<Value>) -> Value {
         json!({
-            "version": HELPER_VERSION,
+            "version": TREE_VERSION,
             "window": {
                 "xid": WINDOW, "pid": PID, "title": "Terminal", "bounds": [0, 27, 827, 519],
                 "transient_for": null,
@@ -972,10 +979,10 @@ mod tests {
     #[test]
     fn another_version_is_refused() {
         let mut value = output(Vec::new());
-        value["version"] = json!(HELPER_VERSION + 1);
+        value["version"] = json!(TREE_VERSION + 1);
         assert_eq!(
             parse(value.to_string().as_bytes()),
-            Err(A11yError::Version(HELPER_VERSION + 1))
+            Err(A11yError::Version(TREE_VERSION + 1))
         );
     }
 

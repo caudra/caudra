@@ -24,12 +24,20 @@ const REMOVE = `${computerPath(NAME)}?stop=true`
 const BROKEN = "the kernel directory is unreadable"
 
 const storage: TokenStorage = { getItem: () => null, setItem: () => {}, removeItem: () => {} }
-const INSTALLED: RuntimeStatus = { installed: true, install: { state: "idle" } }
-const DOWNLOADING: RuntimeStatus = { installed: false, download: "https://example.test/kernel", install: { state: "downloading" } }
+const FAILURE = "pc_failed"
+const DISMISS = `${computersPath()}/runtime/failed/${FAILURE}`
+const INSTALLED: RuntimeStatus = { installed: true, install: { state: "idle" }, failed: [] }
+const DOWNLOADING: RuntimeStatus = {
+  installed: false,
+  download: "https://example.test/kernel",
+  install: { state: "downloading", progress: { phase: "downloading", done_bytes: 0, total_bytes: null, bytes_per_second: null, seconds_left: null } },
+  failed: [],
+}
+const NOT_AUTHORIZED = "registry error: Not authorized"
 
 function computer(name: string, state: Computer["state"] = RUNNING): Computer {
   return {
-    name, id: `cmp_${name}`, image: "dev-ubuntu", image_id: "dev-ubuntu", image_digest: null, state, cpus: 2, memory_mib: 4096, disk_gib: 16, network: "public",
+    name, id: `cmp_${name}`, image: "dev-ubuntu", image_id: "dev-ubuntu", image_digest: null, state, cpus: 2, memory_mib: 4096, disk_gib: 16, next_start: null, revision: 0, network: "public",
     project: null, created_by: "user", created_ms: 1, used_ms: 2, capabilities: { desktop: false, a11y: false, user: "ubuntu" },
   }
 }
@@ -151,6 +159,54 @@ test("a create sends only the sizes given, and a refusal answers its reason", as
   expect(outcome).toEqual({ error: NAME_TAKEN, reason: "name_taken" })
   expect(sent.find(({ method }) => method === "POST")?.body).toEqual({ name: NAME, image: "dev-ubuntu", cpus: 4 })
   expect(nodeComputers(app.getState(), SELF_NODE).listing).toBeNull()
+})
+
+test.each([
+  ["try again lists the computer as the node answered", "retry"],
+  ["remove dismisses only the failure", "remove"],
+] as const)("for a create that failed, %s", async (_, action) => {
+  let held: RuntimeStatus = { ...INSTALLED, failed: [{ id: FAILURE, name: NAME, image: "dev-ubuntu", error: NOT_AUTHORIZED, downloaded: false }] }
+  let listed: Computer[] = []
+  const { app, sent } = store((path, method) => {
+    if (path === LIST) return Response.json(listed)
+    if (path === RUNTIME) return Response.json(held)
+    held = INSTALLED
+    if (path === `${computerPath(NAME)}/retry`) {
+      listed = [computer(NAME, "creating")]
+      return Response.json(computer(NAME, "creating"), { status: 202 })
+    }
+    if (path === DISMISS && method === "DELETE") return new Response(null, { status: 204 })
+    return undefined
+  })
+  await app.getState().refreshComputers(SELF_NODE)
+  expect(nodeComputers(app.getState(), SELF_NODE).runtime?.failed).toHaveLength(1)
+
+  expect(await (action === "retry" ? app.getState().retryComputer(SELF_NODE, NAME) : app.getState().dismissFailedCreate(SELF_NODE, FAILURE))).toBeNull()
+
+  expect(nodeComputers(app.getState(), SELF_NODE).runtime?.failed).toEqual([])
+  expect(nodeComputers(app.getState(), SELF_NODE).listing).toEqual(action === "retry" ? [computer(NAME, "creating")] : [])
+  expect(sent.filter(({ method }) => method !== "GET").map(({ path, method }) => `${method} ${path}`)).toEqual([action === "retry" ? `POST ${computerPath(NAME)}/retry` : `DELETE ${DISMISS}`])
+})
+
+test("a cancelled create leaves the listing", async () => {
+  const { app } = store((path) => {
+    if (path === LIST) return Response.json([computer(NAME, "creating")])
+    if (path === RUNTIME) return Response.json(INSTALLED)
+    if (path === `${computerPath(NAME)}/cancel`) return new Response(null, { status: 204 })
+    return undefined
+  })
+  await app.getState().refreshComputers(SELF_NODE)
+
+  expect(await app.getState().cancelComputerCreate(SELF_NODE, NAME)).toBeNull()
+
+  expect(nodeComputers(app.getState(), SELF_NODE).listing).toEqual([])
+})
+
+test("an archive that is not an image answers the node's words", async () => {
+  const notAnImage = "not an image archive: /tmp/notes.tar"
+  const { app, sent } = store((path) => (path === `${LIST}/images/inspect` ? Response.json({ error: notAnImage, reason: "archive" }, { status: 400 }) : undefined))
+  expect(await app.getState().inspectComputerArchive(SELF_NODE, "/tmp/notes.tar")).toEqual({ error: notAnImage, reason: "archive" })
+  expect(sent.find(({ method }) => method === "POST")?.body).toEqual({ archive: "/tmp/notes.tar" })
 })
 
 test("an install sends the user's consent and shows the download under way", async () => {

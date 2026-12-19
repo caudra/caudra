@@ -1490,7 +1490,9 @@ mod tests {
 
     use super::*;
     #[cfg(target_os = "linux")]
-    use crate::computers::{COMPUTERS_PATH, NAME_PLACEHOLDER, STOP_PATH};
+    use crate::computers::{
+        COMPUTER_PATH, COMPUTERS_PATH, CREATING_STATE, NAME_PLACEHOLDER, STOP_PATH,
+    };
     use crate::devices::DEVICES_PATH;
     use crate::hub_name::HUB_PATH;
     use crate::projects::{PROJECT_PATH, PROJECTS_PATH, path_id};
@@ -1541,6 +1543,8 @@ mod tests {
     const COMPUTER_NAME: &str = "dev";
     #[cfg(target_os = "linux")]
     const COMPUTER_IMAGE: &str = "docker.io/library/debian:stable";
+    #[cfg(target_os = "linux")]
+    const COMPUTER_POLL: Duration = Duration::from_millis(20);
     const PROJECT_ID: &str = "project-1";
     const STANDUP: &str = "../caudra-apps/tests/examples/standup";
     const APP_NAME: &str = "standup";
@@ -2918,13 +2922,23 @@ mod tests {
                 .json(&json!({ "name": COMPUTER_NAME, "image": COMPUTER_IMAGE }))
         });
         let told_created = clock();
+        let computer_path = self_path(&COMPUTER_PATH.replace(NAME_PLACEHOLDER, COMPUTER_NAME));
+        while server
+            .send(Method::GET, &computer_path, |request| {
+                request.bearer_auth(&secret)
+            })
+            .body
+            .contains(CREATING_STATE)
+        {
+            thread::sleep(COMPUTER_POLL);
+        }
         let stop_path = self_path(&STOP_PATH.replace(NAME_PLACEHOLDER, COMPUTER_NAME));
         let stopped = server.send(Method::POST, &stop_path, |request| {
             request.bearer_auth(&secret)
         });
         let told_stopped = clock();
 
-        assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+        assert_eq!(created.status, StatusCode::ACCEPTED, "{}", created.body);
         assert_eq!(stopped.status, StatusCode::OK, "{}", stopped.body);
         assert!(told_created > opened, "{told_created} <= {opened}");
         assert!(
