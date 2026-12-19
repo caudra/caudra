@@ -409,22 +409,26 @@ impl CopilotModel {
             window_excludes_output: limits.max_prompt_tokens.is_some(),
             max_output_tokens: limits.max_output_tokens,
             pricing: self.pricing(),
-            supports_thinking: Some(self.supports_thinking()),
+            supports_thinking: self.supports_thinking(),
             supports_vision: Some(self.capabilities.supports.vision),
-            reasoning_options: Some(self.reasoning_options()),
+            reasoning_options: Some(self.reasoning_options()).filter(|options| !options.is_empty()),
             provider_info: None,
         }
     }
 
-    /// The chat completions body carries no reasoning field, so declaring
-    /// thinking there would offer the user a setting the request drops.
-    fn supports_thinking(&self) -> bool {
+    /// `None` when the listing names no way to steer reasoning, which Copilot
+    /// also sends for models that reason, so the static table decides. The
+    /// chat completions body carries `reasoning_effort` alone, so a model
+    /// there that lists only budgets would be offered a setting the request
+    /// drops.
+    fn supports_thinking(&self) -> Option<bool> {
         let supports = &self.capabilities.supports;
-        self.endpoint() != Endpoint::ChatCompletions
-            && (!supports.reasoning_effort.is_empty()
-                || supports.adaptive_thinking
-                || supports.max_thinking_budget.is_some()
-                || supports.min_thinking_budget.is_some())
+        let lists_efforts = !supports.reasoning_effort.is_empty();
+        let lists_other = supports.adaptive_thinking
+            || supports.max_thinking_budget.is_some()
+            || supports.min_thinking_budget.is_some();
+        (lists_efforts || lists_other)
+            .then(|| lists_efforts || self.endpoint() != Endpoint::ChatCompletions)
     }
 
     /// `/models` reports the levels and the budget window a model takes, which
@@ -705,6 +709,11 @@ fn endpoint_body(
             let wire_tools = openai_compat::convert_tools(tools);
             if wire_tools.as_array().is_some_and(|tools| !tools.is_empty()) {
                 body["tools"] = wire_tools;
+            }
+            // Copilot rejects a level the model does not list, so a model with
+            // no levels to snap onto keeps its own default.
+            if model.supports_thinking() && !model.reasoning_options().efforts().is_empty() {
+                thinking.apply_reasoning_effort(&mut body, model);
             }
             body
         }
@@ -1100,21 +1109,84 @@ mod tests {
         assert!(model.is_enabled_chat_model());
     }
 
-    #[test_case(RESPONSES_PATH, true; "responses honors reasoning")]
-    #[test_case(MESSAGES_PATH, true; "messages honors thinking")]
-    #[test_case(CHAT_COMPLETIONS_PATH, false; "chat completions drops reasoning")]
-    fn thinking_support_follows_endpoint(endpoint: &str, expected: bool) {
+    #[test_case(RESPONSES_PATH, json!({"adaptive_thinking": true}), Some(true) ; "responses_honors_reasoning")]
+    #[test_case(MESSAGES_PATH, json!({"adaptive_thinking": true}), Some(true) ; "messages_honors_thinking")]
+    #[test_case(CHAT_COMPLETIONS_PATH, json!({"reasoning_effort": ["low", "high"]}), Some(true) ; "chat_completions_honors_levels")]
+    #[test_case(CHAT_COMPLETIONS_PATH, json!({"adaptive_thinking": true, "max_thinking_budget": 32_000}), Some(false) ; "chat_completions_drops_budgets")]
+    #[test_case(CHAT_COMPLETIONS_PATH, json!({}), None ; "a_silent_listing_says_nothing")]
+    fn thinking_support_follows_endpoint(endpoint: &str, supports: Value, expected: Option<bool>) {
         let model: CopilotModel = serde_json::from_value(json!({
             "id": "reasoner",
             "supported_endpoints": [endpoint],
-            "capabilities": {
-                "type": "chat",
-                "supports": {"reasoning_effort": ["low", "high"], "adaptive_thinking": true}
-            }
+            "capabilities": {"type": "chat", "supports": supports}
         }))
         .unwrap();
 
-        assert_eq!(model.model_info().supports_thinking, Some(expected));
+        assert_eq!(model.model_info().supports_thinking, expected);
+    }
+
+    const GEMINI: &str = "gemini-4-argon";
+    const LEVELS_FROM_THE_TABLE: &str = "Copilot's /models listing can name no levels for a model \
+         that reasons, and the static table's levels must still be offered and sent";
+
+    #[test_case(GEMINI, CHAT_COMPLETIONS_PATH, &["low", "medium", "high"] ; "gemini_on_chat_completions")]
+    #[test_case("gpt-6-luna", RESPONSES_PATH, &["none", "low", "medium", "high", "xhigh", "max"] ; "gpt_on_responses")]
+    fn a_listing_without_levels_keeps_the_table_levels(
+        model_id: &str,
+        path: &str,
+        expected: &[&str],
+    ) {
+        let listed: CopilotModel = serde_json::from_value(json!({
+            "id": model_id,
+            "model_picker_enabled": true,
+            "supported_endpoints": [path],
+            "capabilities": {"type": "chat", "supports": {"vision": true}}
+        }))
+        .unwrap();
+        crate::model_registry::set_known_models(PUBLIC_SLUG, vec![listed.model_info()]);
+
+        let model = Model::from_spec(&format!("{PUBLIC_SLUG}/{model_id}")).unwrap();
+
+        assert!(model.supports_thinking(), "{LEVELS_FROM_THE_TABLE}");
+        assert_eq!(
+            model.reasoning_options().efforts(),
+            expected,
+            "{LEVELS_FROM_THE_TABLE}"
+        );
+    }
+
+    #[test_case(ThinkingConfig::Effort("high".into()), "high" ; "a_listed_level_goes_out")]
+    #[test_case(ThinkingConfig::Off, "low" ; "off_is_the_shallowest_level")]
+    fn chat_completions_sends_the_reasoning_effort(thinking: ThinkingConfig, expected: &str) {
+        let model = Model::from_spec(&format!("{PUBLIC_SLUG}/{GEMINI}")).unwrap();
+
+        let body = endpoint_body(
+            Endpoint::ChatCompletions,
+            &model,
+            &[],
+            "",
+            &Value::Null,
+            &thinking,
+        );
+
+        assert_eq!(body["reasoning_effort"], expected);
+    }
+
+    #[test]
+    fn chat_completions_sends_no_effort_to_a_model_without_levels() {
+        let model = Model::from_spec("copilot/mai-code-2").unwrap();
+
+        let body = endpoint_body(
+            Endpoint::ChatCompletions,
+            &model,
+            &[],
+            "",
+            &Value::Null,
+            &ThinkingConfig::Effort("high".into()),
+        );
+
+        assert!(!model.supports_thinking());
+        assert!(body.get("reasoning_effort").is_none());
     }
 
     #[test_case(ModelPurpose::Fast, LAST_DAY_OF_OPUS_5, "gpt-5.6-luna"    ; "small_defaults_to_luna")]
