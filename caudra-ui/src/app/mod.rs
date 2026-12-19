@@ -62,6 +62,7 @@ mod workbench;
 use caudra_agent::AnswerBroker;
 use caudra_agent::agent::change_recording::RecorderSlot;
 use caudra_agent::peers::ReleaseWhen;
+use caudra_agent::session::cd::cd_target;
 use caudra_agent::session::changes::{ChangeStores, RecordIndex, SessionChanges};
 use caudra_agent::session::choice;
 #[cfg(test)]
@@ -6993,33 +6994,13 @@ impl App {
     }
 
     fn cmd_cd(&mut self, args: &str) -> Vec<Action> {
-        let path = if args.is_empty() {
-            caudra_storage::paths::home().unwrap_or_default()
-        } else {
-            match args.strip_prefix('~') {
-                Some(rest) => {
-                    let home = caudra_storage::paths::home().unwrap_or_default();
-                    if rest.is_empty() {
-                        home
-                    } else {
-                        home.join(rest.trim_start_matches('/'))
-                    }
-                }
-                None => PathBuf::from(args),
-            }
-        };
-        let canonical = match std::fs::canonicalize(&path) {
-            Ok(path) if path.is_dir() => path,
-            Ok(_) => {
-                self.flash(format!("cd: not a directory: {}", path.display()));
-                return Vec::new();
-            }
+        match cd_target(args, &self.local_directory()) {
+            Ok(target) => vec![Action::ChangeWorkingDirectory(target)],
             Err(error) => {
-                self.flash(format!("cd: {error}"));
-                return Vec::new();
+                self.flash(error);
+                Vec::new()
             }
-        };
-        vec![Action::ChangeWorkingDirectory(canonical)]
+        }
     }
 
     pub(crate) fn install_working_directory(
