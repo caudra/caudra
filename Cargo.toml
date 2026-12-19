@@ -319,6 +319,7 @@ base64 = "0.23"
 url = "2"
 getrandom = "0.4"
 if-addrs = "0.16"
+ipnet = "2.12"
 qrcode = { version = "0.15.0", default-features = false }
 fastrand = "2"
 test-case = "3"
