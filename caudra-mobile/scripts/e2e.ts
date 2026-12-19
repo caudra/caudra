@@ -775,6 +775,7 @@ try {
     await maestro("notification-check-shade")
     await openApp("/")
     await maestro("server-name")
+    await maestro("incognito")
     await maestro("new-session")
     const checkout = await until("the queue card to link its new checkout", linkedCheckout)
     const branch = (await run("git", ["-C", checkout, "branch", "--show-current"])).trim()

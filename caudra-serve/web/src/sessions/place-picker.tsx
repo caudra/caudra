@@ -13,12 +13,13 @@ import { checkouts, type Project } from "@/projects/api"
 import { placeOptions, type SessionPlace } from "@/sessions/place"
 import { hubName, newSessionRefusal, remoteMachines, useApp } from "@/store"
 
-export default function PlacePicker({ place, pinned, pick, close, focus }: {
+export default function PlacePicker({ place, pinned, pick, close, focus, existingOnly }: {
   place?: SessionPlace | null
   pinned?: Project
   pick: (place: SessionPlace) => void
   close?: () => void
   focus?: boolean
+  existingOnly?: boolean
 }) {
   const remotes = useApp(useShallow(remoteMachines))
   const hub = useApp(hubName)
@@ -58,7 +59,7 @@ export default function PlacePicker({ place, pinned, pick, close, focus }: {
         else if (event.key === "ArrowUp" && index <= 0) search.current?.focus()
         else buttons[index + (event.key === "ArrowDown" ? 1 : -1)]?.focus()
       }}>
-      {browsing && <AddProjectPicker node={browsing} keepLayout close={() => setBrowsing(null)} selected={cwd => pick({ node: browsing, cwd })} />}
+      {!existingOnly && browsing && <AddProjectPicker node={browsing} keepLayout close={() => setBrowsing(null)} selected={cwd => pick({ node: browsing, cwd })} />}
       <div className="flex items-center gap-2 border-b px-3">
         <SearchIcon aria-hidden className="size-4 shrink-0 text-muted-foreground" />
         <Input ref={search} autoFocus={focus && !phone} type="search" value={query} onChange={event => setQuery(event.target.value)}
@@ -82,7 +83,7 @@ export default function PlacePicker({ place, pinned, pick, close, focus }: {
                 {selected && <CheckIcon aria-hidden />}
               </Button>
             })}
-            {!pinned && !refusal && <Button type="button" variant="ghost" className="min-h-11 w-full justify-start gap-2 px-3" onClick={() => setBrowsing(node)}>
+            {!existingOnly && !pinned && !refusal && <Button type="button" variant="ghost" className="min-h-11 w-full justify-start gap-2 px-3" onClick={() => setBrowsing(node)}>
               <FolderSearchIcon aria-hidden />Browse folders…
             </Button>}
           </section>

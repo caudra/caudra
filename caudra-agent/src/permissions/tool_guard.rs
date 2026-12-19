@@ -15,6 +15,7 @@ use crate::tools::registry::BoxFuture;
 pub const TOOL_GUARD_TIMEOUT: Duration = Duration::from_secs(2);
 pub const TOOL_GUARD_DENIED_PREFIX: &str = "Denied by plugin";
 const GUARDS_TIMED_OUT: &str = "the tool guards did not answer in time";
+const INCOGNITO_GUARD: &str = "incognito chats cannot send tool inputs to plugin guards";
 const GUARDS_LABEL: &str = "tool guards";
 
 /// One tool call as a plugin's tool guard sees it.
@@ -81,6 +82,12 @@ pub(crate) async fn guard_tool_call(
     let Some(guard) = ctx.permissions.tool_guard() else {
         return Ok(());
     };
+    if ctx.is_incognito() {
+        return Err(GuardDenial {
+            plugin: None,
+            reason: INCOGNITO_GUARD.into(),
+        });
+    }
     let call = GuardCall {
         tool: tool(),
         input: input.clone(),
@@ -117,7 +124,31 @@ pub(crate) async fn guard_tool_call(
 pub(crate) mod testing {
     use std::sync::Mutex;
 
+    use caudra_config::DefaultEffect;
+    use caudra_storage::usage_ledger::LedgerPurpose;
+    use test_case::test_case;
+
     use super::*;
+    use crate::AgentMode;
+    use crate::tools::test_support::{guarded_permissions, stub_ctx_with_permissions};
+
+    #[test_case(true; "inactive_guard_does_not_block_reads")]
+    #[test_case(false; "active_guard_blocks_without_receiving_input")]
+    fn incognito_keeps_calls_out_of_plugins(inactive: bool) {
+        let guard = Arc::new(RecordingGuard {
+            inactive,
+            ..Default::default()
+        });
+        let permissions = guarded_permissions(guard.clone(), DefaultEffect::Allow);
+        let mut ctx = stub_ctx_with_permissions(&AgentMode::ReadOnly, permissions);
+        ctx.opts.purpose = Some(LedgerPurpose::Incognito.storage_name());
+        let result = smol::block_on(guard_tool_call(&ctx, || "file_read".into(), &Value::Null));
+        assert_eq!(
+            result.err().map(|error| error.reason),
+            (!inactive).then(|| INCOGNITO_GUARD.into())
+        );
+        assert!(guard.calls().is_empty());
+    }
 
     /// Records every call it is asked about and answers each with `denial`.
     #[derive(Default)]

@@ -4,6 +4,7 @@ use std::num::NonZeroU32;
 use std::path::PathBuf;
 
 use clap::builder::{PossibleValue, PossibleValuesParser, TypedValueParser};
+use clap::parser::ValueSource;
 use clap::{
     Arg, ArgGroup, Args, Command as ClapCommand, CommandFactory, Error as CliError, FromArgMatches,
     Parser, Subcommand, ValueEnum, error::ErrorKind, value_parser,
@@ -41,6 +42,8 @@ const DEFAULT_LOG_LINES: usize = 200;
 const DEFAULT_MESSAGE_LIMIT: u32 = 20;
 const MAX_MESSAGE_LIMIT: i64 = 1000;
 const PERMISSION_MODE_CONFLICT: &str = "--auto cannot be used with --yolo";
+const INCOGNITO_CONFLICT: &str =
+    "--incognito opens an interactive tab. Use it alone or with --model and --account.";
 const NO_REFERENCE: &str = "this file has no reference";
 const ACP_CONFLICT: &str = "cannot be used with acp";
 const AUTOPILOT_FLAG: &str = "--autopilot";
@@ -124,6 +127,12 @@ pub struct Cli {
     /// Store session data in a temporary directory removed when Caudra exits
     #[arg(long, global = true)]
     pub ephemeral: bool,
+
+    #[arg(
+        long,
+        help = "Open a read-only chat that disappears when you close the tab. Caudra still records usage"
+    )]
+    pub incognito: bool,
 
     #[arg(
         long,
@@ -325,7 +334,18 @@ pub struct Cli {
 
 impl Cli {
     pub fn parse_validated(args: impl IntoIterator<Item = OsString>) -> Result<Self, CliError> {
-        let mut matches = Self::parsing_command().try_get_matches_from(args)?;
+        let mut command = Self::parsing_command();
+        let mut matches = command.try_get_matches_from_mut(args)?;
+        if matches.get_flag("incognito")
+            && (matches.subcommand_name().is_some()
+                || command.get_arguments().any(|arg| {
+                    let id = arg.get_id().as_str();
+                    matches.value_source(id) == Some(ValueSource::CommandLine)
+                        && !matches!(id, "incognito" | "model" | "provider_accounts")
+                }))
+        {
+            return Err(Self::command().error(ErrorKind::ArgumentConflict, INCOGNITO_CONFLICT));
+        }
         Self::from_arg_matches_mut(&mut matches)
             .map_err(|error| error.format(&mut Self::command()))?
             .validate()
@@ -2599,6 +2619,23 @@ mod tests {
     const AGENT_NOT_PARSED: &str = "expected an agents create or edit";
     const PLUGIN_TOOL: &str = "probe_tool";
     const CAPITALIZED_PLUGIN_TOOL: &str = "ProbeTool";
+
+    #[test_case(&[], true; "private_tab_only")]
+    #[test_case(&["--model", "custom/model", "--account", "anthropic:auto"], true; "model_and_account")]
+    #[test_case(&["--continue"], false; "no_resume")]
+    #[test_case(&["--session", ATTACHED_SESSION], false; "no_saved_session")]
+    #[test_case(&["--ephemeral"], false; "no_temp_database")]
+    #[test_case(&["--prompt", "secret"], false; "no_command_line_prompt")]
+    #[test_case(&["--print"], false; "interactive_only")]
+    #[test_case(&["--yolo"], false; "no_permission_bypass")]
+    #[test_case(&["serve"], false; "no_subcommand")]
+    fn incognito_only_accepts_interactive_model_selection(flags: &[&str], accepted: bool) {
+        let args = ["caudra", "--incognito"]
+            .into_iter()
+            .chain(flags.iter().copied());
+        let parsed = Cli::parse_validated(args.map(OsString::from));
+        assert_eq!(parsed.is_ok_and(|cli| cli.incognito), accepted);
+    }
 
     #[test]
     fn a_tui_selects_no_hub_and_keeps_the_link_subcommand() {

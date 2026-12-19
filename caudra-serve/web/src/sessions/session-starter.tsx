@@ -1,13 +1,16 @@
-import { lazy, Suspense, useContext, useEffect, useRef, useState, type Ref } from "react"
+import { lazy, Suspense, useContext, useEffect, useId, useRef, useState, type Ref } from "react"
 import { ArrowUpIcon, CheckIcon, ChevronDownIcon, FolderIcon, GitBranchPlusIcon, KanbanIcon, LoaderCircleIcon, MessageSquarePlusIcon } from "lucide-react"
 import { useShallow } from "zustand/react/shallow"
 
-import { activeTab, scopeKey, type ChatPlacement } from "@/center/model"
+import { activeTab, scopeKey, type CenterTab, type ChatPlacement } from "@/center/model"
 import { Button } from "#web/components/ui/button"
+import { Label } from "#web/components/ui/label"
+import { Switch } from "#web/components/ui/switch"
 import { Textarea } from "#web/components/ui/textarea"
 import { ModelChoice } from "#web/composer/pickers"
 import { useCoarsePointer } from "#web/hooks/use-mobile"
 import { HubLoginDialog } from "#web/hub-provider-accounts/login-dialog"
+import { DISCLOSURE, INCOGNITO, UNAVAILABLE, useIncognitoAvailable } from "@/incognito"
 import { MachineMark } from "#web/nodes/machine-mark"
 import { WorktreeSettings } from "#web/sessions/worktree-settings"
 import { SELF_NODE } from "@/lib/node"
@@ -18,9 +21,10 @@ import { machineLabel, projectsOf, StoreContext, useApp, type CardLaunch } from 
 
 const PlacePicker = lazy(() => import("#web/sessions/place-picker"))
 export const CHOOSE_PLACE = "Choose a place"
+export const START_INCOGNITO = "Start incognito chat"
 
 export default function SessionStarter({
-  place, placement = "tab", initialText = "", card, sends = true, autoFocus = false, promptRef, complete, onBusyChange,
+  place, placement = "tab", initialText = "", card, sends = true, autoFocus = false, offersIncognito = false, promptRef, complete, onBusyChange,
 }: {
   place?: Partial<SessionPlace>
   placement?: ChatPlacement
@@ -28,6 +32,7 @@ export default function SessionStarter({
   card?: CardLaunch
   sends?: boolean
   autoFocus?: boolean
+  offersIncognito?: boolean
   promptRef?: Ref<HTMLTextAreaElement>
   complete?: (session: string) => void
   onBusyChange?: (busy: boolean) => void
@@ -50,6 +55,9 @@ export default function SessionStarter({
   const [model, setModel] = useState<string>()
   const missingModel = model !== undefined && !catalog?.models.some(item => item.id === model)
   const [text, setText] = useState(initialText)
+  const [incognito, setIncognito] = useState(false)
+  const incognitoId = useId()
+  const available = useIncognitoAvailable(offersIncognito && online && !refusal ? target?.node : undefined)
   const [phase, setPhase] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [uncertain, setUncertain] = useState(false)
@@ -76,6 +84,7 @@ export default function SessionStarter({
   if (choosing === null && listed && target === null) setChoosing("inline")
   const picking = choosing === "inline" || choosing === "explicit"
   const ready = online && !busy && target && !wrongProject && !refusal && !missing && !missingModel && !uncertain && !stale && fresh !== undefined
+    && (!incognito || (offersIncognito && !card && !fresh && available === true))
   const sending = sends && text.trim() !== ""
   const ActionIcon = sending ? ArrowUpIcon : MessageSquarePlusIcon
 
@@ -107,6 +116,18 @@ export default function SessionStarter({
   }
   async function submit() {
     if (!ready || !target || starting.current) return
+    if (incognito) {
+      const state = store.getState()
+      const id = state.incognito.start({ node, cwd: target.cwd, model, text, sends })
+      const tab: CenterTab = { kind: "incognito", id }
+      setText("")
+      setIncognito(false)
+      setModel(undefined)
+      setChoosing("closed")
+      if (typeof placement === "object" && "bind" in placement) state.bindOrOpenCenterTab(placement.bind, tab)
+      else state.openCenterTab(tab, { focus: true })
+      return
+    }
     starting.current = true
     onBusyChange?.(true)
     setChoosing("closed")
@@ -156,6 +177,7 @@ export default function SessionStarter({
       <form className="min-w-0 rounded-2xl border border-input bg-card p-2 text-card-foreground shadow-sm has-[textarea:focus]:border-ring has-[textarea:focus]:ring-3 has-[textarea:focus]:ring-ring/30"
         onSubmit={event => { event.preventDefault(); void submit() }}>
         <Textarea ref={promptRef} aria-label="First prompt" data-testid="starter-prompt" autoFocus={autoFocus}
+          autoComplete={incognito ? "off" : undefined} spellCheck={incognito ? false : undefined}
           className="max-h-[min(18rem,32dvh)] min-h-20 resize-none rounded-none border-0 px-2 py-1.5 text-base leading-6 shadow-none focus-visible:ring-0 md:text-base dark:bg-transparent"
           placeholder="What would you like to work on?" value={text} readOnly={busy}
           onChange={event => setText(event.target.value)}
@@ -169,7 +191,7 @@ export default function SessionStarter({
             disabled={busy || !target} starter choose={setModel} />}
           <Button type="submit" className="ml-auto rounded-xl px-3 pointer-coarse:min-h-11" disabled={!ready} data-testid="new-session" aria-live="polite">
             {busy ? <LoaderCircleIcon aria-hidden className="motion-safe:animate-spin" /> : <ActionIcon aria-hidden />}
-            {phase ?? (sending ? "Start and send" : "Open chat")}
+            {phase ?? (incognito ? START_INCOGNITO : sending ? "Start and send" : "Open chat")}
           </Button>
         </div>
       </form>
@@ -182,14 +204,25 @@ export default function SessionStarter({
           <ChevronDownIcon aria-hidden />
         </Button>
         {source && <Button type="button" variant={fresh ? "secondary" : "ghost"} size="sm" aria-pressed={!!fresh}
-          className="gap-1.5 text-muted-foreground aria-pressed:text-foreground pointer-coarse:min-h-11" disabled={busy || uncertain}
+          className="gap-1.5 text-muted-foreground aria-pressed:text-foreground pointer-coarse:min-h-11" disabled={busy || uncertain || incognito}
           onClick={() => { setFresh(fresh ? null : source); setChoosing("closed"); setError(null) }}>
           {fresh ? <CheckIcon aria-hidden /> : <GitBranchPlusIcon aria-hidden />}New worktree
         </Button>}
         {fresh && !stale && <WorktreeSettings node={node} request={fresh} update={request => { setFresh(request); setError(null) }} disabled={busy || uncertain} />}
+        {offersIncognito && <div className="flex items-center gap-2 px-2 pointer-coarse:min-h-11">
+          <Switch id={incognitoId} checked={incognito} data-testid="incognito-switch" aria-busy={available === null}
+            disabled={busy || !!fresh || (!incognito && available !== true)} onCheckedChange={on => {
+              if (!on) setText("")
+              setIncognito(on)
+              setError(null)
+            }} />
+          <Label htmlFor={incognitoId}>{INCOGNITO}</Label>
+        </div>}
       </div>
+      {available === false && <p className="text-sm text-muted-foreground" data-testid="incognito-unavailable">{UNAVAILABLE}</p>}
+      {incognito && <p className="text-xs text-muted-foreground" data-testid="incognito-disclosure">{DISCLOSURE}</p>}
       {picking && (!card || pinned) && <Suspense fallback={<p role="status">Loading places…</p>}>
-        <PlacePicker place={target} pinned={pinned} pick={pick} close={closePicker} focus={choosing === "explicit"} />
+        <PlacePicker place={target} pinned={pinned} pick={pick} close={closePicker} focus={choosing === "explicit"} existingOnly={incognito} />
       </Suspense>}
       {refusal && <p role="alert" className="text-sm text-destructive" data-testid="machine-refusal">{refusal}</p>}
       {(stale || (wrongProject && projects)) && <p role="alert" className="text-sm text-destructive">The checkout changed. Choose where to start again.</p>}

@@ -54,7 +54,7 @@ export function NewChat({
       <div className="mx-auto w-full max-w-2xl space-y-4 sm:my-auto">
         <h1 className="text-lg font-semibold">{NEW_SESSION}</h1>
         <Suspense fallback={<p role="status">Loading…</p>}>
-          <SessionStarter placement={placement} place={{ node, cwd }} initialText={card?.text ?? prompt} card={card} autoFocus complete={complete} />
+          <SessionStarter placement={placement} place={{ node, cwd }} initialText={card?.text ?? prompt} card={card} autoFocus offersIncognito={!card && !prompt} complete={complete} />
         </Suspense>
       </div>
       {summary && <p className="mt-auto text-center text-xs text-muted-foreground sm:mt-0" data-testid="server-summary">{summary}</p>}

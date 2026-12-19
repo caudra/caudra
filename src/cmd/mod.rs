@@ -955,6 +955,10 @@ fn prepare(cli: &mut Cli, startup: Result<Startup, ConfigFileError>) -> Result<V
     // Before anything opens a private file through one of these directories,
     // and before the scratch redirect creates any more of them.
     let tightened = caudra_storage::paths::tighten_private_dirs();
+    if cli.incognito {
+        apply_provider_account_overrides(&cli.provider_accounts)?;
+        return Ok(tightened);
+    }
     if !cli
         .command
         .as_ref()

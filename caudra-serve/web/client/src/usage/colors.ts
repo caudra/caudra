@@ -15,7 +15,7 @@ const FIXED: Partial<Record<BreakdownKey | ChartSplit, Record<string, number>>> 
   },
   purpose: {
     chat: 1, cache_warm: 2, learning: 3, compaction: 4, extract: 5, btw: 6, decision: 7, memory: 8, autopilot: 9, goal: 10,
-    change_request: 11, title: 14, browser: 15, computer: 16, tool_json_repair: 18, image: 19,
+    change_request: 11, incognito: 12, title: 14, browser: 15, computer: 16, tool_json_repair: 18, image: 19,
   },
   token_type: { input: 1, output: 2, cache_read: 3, cache_creation: 6 },
 }

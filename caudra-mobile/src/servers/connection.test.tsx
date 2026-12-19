@@ -1,10 +1,12 @@
 import { afterEach, beforeEach, describe, expect, jest, test } from "@jest/globals"
 
-import { TICKET_PATH } from "@/acp/wire"
+import { TICKET_PATH, TICKET_PROTOCOL_PREFIX } from "@/acp/wire"
 import { RETRY_FIRST_MS } from "@/chat/machine/model"
 import { CONNECTION_NOTES, NoAnswer, OtherServer } from "@/connection/diagnosis"
+import { SELF_NODE } from "@/lib/node"
 import { SILENT } from "@/lib/notifier"
 import { DEVICE_TOKEN, INFO_PATH, type ServerInfo, type TokenStorage } from "@/store/shell"
+import { offerNativeSockets } from "@/transport/socket"
 import { CONNECT_PROBE_MS } from "~/servers/address"
 import { createConnection, type ConnectionDeps, type RecordChange, type ServerConnection } from "~/servers/connection"
 import type { ServerRecord } from "~/servers/registry"
@@ -371,6 +373,37 @@ test("a request proves the address first, and the image access appears only once
 
   expect(connection.media.getState()?.origin).toBe(HOME_LAN)
   expect(server.tokensSeen()).toEqual([DEVICES_PATH])
+})
+
+test("an Incognito socket opens at its ticket's proved address, stops on suspend and is forgotten on sign-out", async () => {
+  const ticket = "private-turn"
+  const close = jest.fn<() => void>()
+  const opened: string[] = []
+  offerNativeSockets((url, protocols) => {
+    opened.push(url.href, ...protocols)
+    return { readyState: 0, binaryType: "arraybuffer", close, send: () => {}, addEventListener: () => {}, removeEventListener: () => {} }
+  })
+  mockFetch.mockImplementation(async (url, init) => {
+    if (url === HOME_LAN + CHALLENGE_PATH) return Response.json({ proof: await proofFor(init) })
+    if (url === HOME_LAN + DEVICES_PATH) return Response.json([])
+    if (url === HOME_LAN + "/api/n/self/incognito/ticket" && init.method === "POST") return Response.json({ ticket })
+    return new Promise(() => {})
+  })
+  try {
+    const connection = connect()
+    const chats = connection.store.getState().incognito
+    const id = chats.start({ node: SELF_NODE, cwd: "/work", text: "private" })
+    await until(() => opened.length > 0)
+    expect(opened).toEqual([HOME_LAN.replace("http:", "ws:") + "/api/n/self/incognito/connect", "caudra.incognito", TICKET_PROTOCOL_PREFIX + ticket])
+    connection.suspend()
+    expect(close).toHaveBeenCalledTimes(1)
+    expect(chats.getState()[id].running).toBe(false)
+    expect(chats.getState()[id].turns[0].error).toBeTruthy()
+    await connection.signOut()
+    expect(chats.getState()).toEqual({})
+  } finally {
+    offerNativeSockets(null)
+  }
 })
 
 test("going to the background forgets the proof and the image access at once, and holds requests", async () => {

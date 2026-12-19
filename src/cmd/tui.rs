@@ -19,6 +19,7 @@ use caudra_agent::AgentMode;
 use caudra_agent::command::{self, CustomCommand};
 use caudra_agent::decisions::{Decisions, resolve_active_decisions};
 use caudra_agent::headless;
+use caudra_agent::incognito::Host as IncognitoHost;
 use caudra_agent::peers::topics::add_patterns;
 use caudra_agent::peers::{MAX_MEMBERSHIPS, PeerHost, TOO_MANY_MEMBERSHIPS, parse_handle};
 use caudra_agent::permissions::pattern_recognition::{PatternCandidate, RecognitionExclusion};
@@ -31,6 +32,7 @@ use caudra_agent::worktree::Backend;
 use caudra_config::providers::{ProvidersConfig, builtin_provider};
 use caudra_config::{Config, SkillPacks, StorageConfig};
 use caudra_lua::PluginHost;
+use caudra_providers::Timeouts;
 use caudra_providers::model::Model;
 use caudra_serve::MailLink;
 use caudra_storage::history_search::HistoryScope;
@@ -1403,7 +1405,39 @@ fn merge_prompt(flag: Option<String>, piped: Option<String>) -> Option<String> {
     (!merged.trim().is_empty()).then_some(merged)
 }
 
+fn run_incognito(cli: Cli) -> Result<Finish> {
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        bail!("--incognito needs an interactive terminal");
+    }
+    let cwd = env::current_dir().context("resolve project directory")?;
+    let storage = StateDir::resolve().context("resolve data directory")?;
+    caudra_providers::model_registry::load_from_storage(&storage)
+        .context("load model purpose bindings")?;
+    let _runtime =
+        super::workcell_runtime::WorkcellRuntime::initialize(&cwd, ToolRegistry::global())?;
+    let settings = super::layer_settings(&cli.startup, &cwd, |_| Ok(None))?;
+    let config = resolve_config(settings, &ConfigFlags::of(&cli), &[], &cwd)?;
+    super::configure_native_tools(&config);
+    skill::refresh(ToolRegistry::global());
+    let mut host = IncognitoHost::new(
+        storage,
+        Arc::clone(ToolRegistry::global_arc()),
+        config.agent,
+        Arc::new(config.provider.model_policy),
+    );
+    host.default_model = config.provider.default_model;
+    host.timeouts = Timeouts {
+        connect: config.provider.connect_timeout,
+        stream: config.provider.stream_timeout,
+    };
+    caudra_ui::run_incognito(host, cwd.to_string_lossy().into_owned(), cli.model)?;
+    Ok(Finish::Exit(ExitCode::SUCCESS))
+}
+
 pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
+    if cli.incognito {
+        return run_incognito(cli);
+    }
     let invoked = restart::invoked_binary();
     caudra_providers::tokens::warm_up();
     let permission_mode_override = cli.permission_mode_override();
@@ -1793,6 +1827,7 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
                 docs: docs::library,
                 release_notes: release_notes::notes,
                 permissions,
+                plugin_rules: stack.plugin_host.plugin_rules(),
                 pattern_suggestion_loader: pattern_suggestions
                     .as_ref()
                     .map(|worker| Arc::clone(&worker.loader)),

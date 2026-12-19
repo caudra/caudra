@@ -519,7 +519,10 @@ impl InputBox {
         mentions.dedup_by(|left, right| left.target == right.target && left.lines == right.lines);
         let mut commits: Vec<CommitRef> = self.commits().into_iter().map(|(_, c)| c).collect();
         commits.dedup_by(|left, right| left.id == right.id);
-        if record_history && !LinkCommand::sensitive_input(&text) {
+        if record_history
+            && !LinkCommand::sensitive_input(&text)
+            && text.split_whitespace().next() != Some(crate::incognito::COMMAND)
+        {
             self.history.push(text.clone());
         }
         self.discard();
@@ -1565,18 +1568,20 @@ mod tests {
     const SAFE_LINK_COMMAND: &str = "/link off";
     const MAX_INPUT_LINES: u32 = 20;
 
-    #[test_case(false; "typed")]
-    #[test_case(true; "pasted")]
-    fn pairing_invitations_do_not_enter_input_history(pasted: bool) {
+    #[test_case(PAIR_COMMAND, false; "typed_invitation")]
+    #[test_case(PAIR_COMMAND, true; "pasted_invitation")]
+    #[test_case(crate::incognito::COMMAND, false; "incognito")]
+    #[test_case("/incognito private text", true; "incognito_with_invalid_arguments")]
+    fn sensitive_commands_do_not_enter_input_history(command: &str, pasted: bool) {
         let mut input = InputBox::new(InputHistory::default(), MAX_INPUT_LINES);
         submit_text(&mut input, SAFE_LINK_COMMAND);
         if pasted {
-            input.handle_paste(PAIR_COMMAND);
+            input.handle_paste(command);
         } else {
-            input.set_input(PAIR_COMMAND.into());
+            input.set_input(command.into());
         }
         let submitted = input.submit().unwrap();
-        assert_eq!(submitted.text, PAIR_COMMAND);
+        assert_eq!(submitted.text, command);
         assert_eq!(input.history.len(), 1);
         input.history_up();
         assert_eq!(input.buffer.value(), SAFE_LINK_COMMAND);

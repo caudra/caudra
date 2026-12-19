@@ -1,6 +1,6 @@
 use std::env;
 use std::future::ready;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
@@ -13,6 +13,7 @@ use color_eyre::Result;
 use color_eyre::eyre::Context;
 
 use caudra_agent::headless;
+use caudra_agent::incognito::Host as IncognitoHost;
 use caudra_agent::library::{Library, LibraryRoots, LibraryWatch};
 use caudra_agent::peers::PeerHost;
 use caudra_agent::session::changes::ChangeStores;
@@ -20,7 +21,7 @@ use caudra_agent::session::control::{ForkedSession, HostImplemented};
 use caudra_agent::tools::ToolRegistry;
 use caudra_config::{
     BrowserConfig, CodeIntelConfig, ComputersConfig, ConnectConfig, LinkConfig, MessagingConfig,
-    ProviderConfig, PushConfig, ServeConfig, WorktreesConfig, load_permissions,
+    ModelPolicy, ProviderConfig, PushConfig, ServeConfig, WorktreesConfig, load_permissions,
 };
 use caudra_lua::{EventHandle, PluginHost};
 use caudra_providers::Timeouts;
@@ -28,7 +29,7 @@ use caudra_providers::model::Model;
 use caudra_providers::provider::available_model_specs;
 use caudra_serve::MailLink;
 use caudra_storage::id::SessionId;
-use caudra_storage::sessions::StoredMode;
+use caudra_storage::sessions::{PermissionMode, StoredMode};
 use caudra_storage::{EphemeralRoot, StateDir, hold_instance};
 
 use super::workcell_runtime::WorkcellRuntime;
@@ -290,6 +291,46 @@ pub(super) struct Served {
     pub messaging: MessagingConfig,
     /// What the computers `caudra serve` runs get by default.
     pub computers: ComputersConfig,
+    pub incognito: IncognitoSetup,
+}
+
+#[derive(Clone)]
+pub(super) struct IncognitoSetup {
+    storage: StateDir,
+    startup: Startup,
+    model_policy: Arc<ModelPolicy>,
+    provider_accounts: Arc<dyn AcpProviderAccounts>,
+    timeouts: Timeouts,
+}
+
+impl IncognitoSetup {
+    pub(super) fn host(
+        &self,
+        cwd: &Path,
+        max_permission_mode: Option<PermissionMode>,
+    ) -> Result<(IncognitoHost, WorkcellRuntime)> {
+        let registry = Arc::new(ToolRegistry::default());
+        let runtime = WorkcellRuntime::initialize_session(cwd, &registry)?;
+        let mut config = super::layer_settings(&self.startup, cwd, |_| Ok(None))?
+            .into_config_with_plugin_tools(false, &[])?;
+        super::apply_startup_policy(&mut config, self.startup.features);
+        config.validate()?;
+        runtime.host().websearch().apply(&config.websearch);
+        let mut host = IncognitoHost::new(
+            self.storage.clone(),
+            registry,
+            config.agent,
+            Arc::clone(&self.model_policy),
+        );
+        host.default_model = self
+            .provider_accounts
+            .default_model()
+            .ok()
+            .map(|model| model.spec());
+        host.timeouts = self.timeouts;
+        host.max_permission_mode = max_permission_mode;
+        Ok((host, runtime))
+    }
 }
 
 /// The ephemeral state root, the log sink and the library watch, held for their `Drop`.
@@ -386,6 +427,14 @@ pub(super) fn prepare(
     plugin_host.shutdown_checked()?;
     let stored_tools = stored_tools()?;
     let provider_accounts = provider_accounts(model_arg, &config.provider, &storage);
+    let model_policy = Arc::new(config.provider.model_policy.clone());
+    let incognito = IncognitoSetup {
+        storage: storage.clone(),
+        startup: cli.startup.clone(),
+        model_policy: Arc::clone(&model_policy),
+        provider_accounts: Arc::clone(&provider_accounts),
+        timeouts,
+    };
     let forks = HostForks::default();
     let peer_host = headless::messaging_host();
     Ok(Served {
@@ -395,7 +444,7 @@ pub(super) fn prepare(
             thinking,
             system_prompt_profile_override: cli.system_prompt_profile.clone(),
             permission_mode: cli.permission_mode_override(),
-            model_policy: Arc::new(config.provider.model_policy.clone()),
+            model_policy,
             provider_accounts,
             stored_tools,
             runtime_resolver: runtime_resolver(
@@ -430,6 +479,7 @@ pub(super) fn prepare(
         peer_host,
         messaging: config.agent.messaging,
         computers: config.agent.computers,
+        incognito,
     })
 }
 

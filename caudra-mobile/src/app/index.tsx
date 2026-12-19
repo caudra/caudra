@@ -4,6 +4,7 @@ import { Redirect, router, Stack, useFocusEffect } from "expo-router"
 import { useStore } from "zustand"
 import { useSafeAreaInsets } from "react-native-safe-area-context"
 
+import { useIncognito } from "@/incognito"
 import type { TriageFilter } from "@/sessions/triage"
 import { useLastScreen } from "~/navigation/remember-screen"
 import { INBOX_ROUTE, NEW_SESSION_ROUTE, PAIR_ROUTE, SETTINGS_ROUTE } from "~/navigation/routes"
@@ -11,10 +12,11 @@ import { ConnectionNote } from "~/servers/connection-note"
 import { ServerSwitcher } from "~/servers/server-switcher"
 import { useServers } from "~/servers/provider"
 import { serverName } from "~/servers/server-name"
-import { NEW_SESSION } from "~/sessions/new-session"
+import { NEW_SESSION, OPEN_INCOGNITO } from "~/sessions/new-session"
 import { Workspace } from "~/sessions/workspace"
 import { Apps } from "~/apps/apps"
 import { Monitor } from "~/home/monitor"
+import { Button } from "~/ui/button"
 import { Icon } from "~/ui/icon"
 import { NewTerminalSheet } from "~/terminal/new-terminal"
 import { NEW_TERMINAL } from "~/terminal/switcher"
@@ -29,6 +31,11 @@ const DESTINATIONS = [
   { key: "apps", label: "Apps", icon: icons.apps },
 ] as const
 type Destination = typeof DESTINATIONS[number]["key"]
+
+function IncognitoShortcut() {
+  const open = useIncognito(chats => Object.keys(chats).length > 0)
+  return open && <Button testID="open-incognito" tone="ghost" icon={icons.incognito} label={OPEN_INCOGNITO} onPress={() => router.push(NEW_SESSION_ROUTE)} />
+}
 
 export default function Home() {
   useLastScreen(null)
@@ -62,6 +69,7 @@ export default function Home() {
         }}
       />
       <ConnectionNote connection={active} kind={shown?.addresses.find((address) => address.url === shown.lastWorking)?.kind} />
+      <IncognitoShortcut />
       <View className="flex-1" key={active.id}>
         {page === "home" && <Monitor connection={active} onWorkspace={filter => {
           setTarget(previous => ({ server: active.id, filter, key: (previous?.key ?? 0) + 1 }))

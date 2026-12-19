@@ -36,6 +36,7 @@ const BROWSER_SEGMENT: &str = "browser";
 const OVERVIEW_SEGMENT: &str = "overview";
 pub(crate) const WORKTREES_SEGMENT: &str = "worktrees";
 const SESSIONS_SEGMENT: &str = "sessions";
+const INCOGNITO_SEGMENT: &str = "incognito";
 const PROJECTS_SEGMENT: &str = "projects";
 const FOLDERS_SEGMENT: &str = "folders";
 const MEDIA_SEGMENT: &str = "media";
@@ -171,9 +172,8 @@ impl Selection {
                 }
                 None
             }
-            PROJECTS_SEGMENT | FOLDERS_SEGMENT | MEDIA_SEGMENT | SHEET_SEGMENT | PDF_SEGMENT => {
-                None
-            }
+            PROJECTS_SEGMENT | FOLDERS_SEGMENT | MEDIA_SEGMENT | SHEET_SEGMENT | PDF_SEGMENT
+            | INCOGNITO_SEGMENT => None,
             MANAGE_SEGMENT => {
                 self.manage = true;
                 None

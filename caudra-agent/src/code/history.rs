@@ -276,14 +276,18 @@ impl HistoryModule {
         Self { store }
     }
 
-    /// The process's history, unless the session is ephemeral or has no stored conversation.
     pub fn for_session(ctx: &ToolContext) -> Self {
-        let store = ctx
-            .session_id
-            .as_ref()
-            .and_then(|_| StateDir::resolve().ok())
+        let open = if ctx.is_incognito() {
+            HistoryStore::read_only
+        } else if ctx.session_id.is_some() {
+            HistoryStore::new
+        } else {
+            return Self::new(None);
+        };
+        let store = StateDir::resolve()
+            .ok()
             .filter(|state| !state.is_ephemeral())
-            .map(HistoryStore::new);
+            .map(open);
         Self::new(store)
     }
 }
@@ -975,6 +979,7 @@ mod tests {
     use caudra_config::PermissionsConfig;
     use caudra_storage::id::SessionRef;
     use caudra_storage::paths::canonicalize_clean;
+    use caudra_storage::usage_ledger::LedgerPurpose;
     use tempfile::TempDir;
     use test_case::test_case;
 
@@ -1236,6 +1241,37 @@ mod tests {
         let reply = invoke(&gateway, search(&method, fixture.scope(target)));
 
         assert_eq!(verdict(&reply), expected, "{reply:?}");
+    }
+
+    #[test]
+    fn incognito_search_does_not_create_a_missing_database() {
+        let root = temp();
+        let store = HistoryStore::read_only(StateDir::from_path(root.path().into()));
+        smol::block_on(store.catch_up(HistoryScope::All)).unwrap();
+        assert!(root.path().read_dir().unwrap().next().is_none());
+    }
+
+    #[test]
+    fn incognito_can_search_and_read_an_indexed_project_but_has_no_session_scope() {
+        let mut fixture = fixture(AgentMode::ReadOnly);
+        fixture.ctx.session_id = None;
+        fixture.ctx.opts.purpose = Some(LedgerPurpose::Incognito.storage_name());
+        let state = StateDir::from_path(fixture.state.path().into());
+        let store = HistoryStore::read_only(state);
+        let gateway = Gateway::new(fixture.ctx, vec![Arc::new(HistoryModule::new(Some(store)))]);
+        let hits = invoke(&gateway, search(SEARCH_METHOD, Value::Null)).unwrap();
+        let read = ScriptCall {
+            name: READ_METHOD.to_owned(),
+            args: vec![hits["hits"][0][REF_PARAM].clone()],
+            kwargs: Map::new(),
+            ..search(SEARCH_METHOD, Value::Null)
+        };
+        assert_eq!(
+            invoke(&gateway, read).unwrap()["text"],
+            seeded_text(QUERY, 0)
+        );
+        let error = invoke(&gateway, search(SEARCH_METHOD, SESSION_SCOPE.into())).unwrap_err();
+        assert_eq!(error.message, UNSAVED);
     }
 
     #[test]

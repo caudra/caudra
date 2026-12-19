@@ -260,6 +260,7 @@ fn node_parts(
         peer_host,
         messaging: _,
         computers,
+        incognito,
     } = served;
     let defaults = LimitDefaults {
         allow_new_sessions: NODE_ALLOWS_NEW_SESSIONS,
@@ -276,7 +277,7 @@ fn node_parts(
     };
     let status = StatusFeed::default();
     let host = caudra_acp::host(params, storage.clone(), Some(told_to(&status)));
-    let host = Arc::new(SharedHost::for_hubs(host, policy.clone()));
+    let host = Arc::new(SharedHost::for_hubs(host, policy.clone()).with_incognito(incognito));
     let projects = Projects::new(
         storage.clone(),
         Backend::select(&worktrees, None),

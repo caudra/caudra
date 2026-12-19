@@ -10,18 +10,20 @@ use std::collections::HashMap;
 use std::fmt::Write;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use caudra_storage::StateDir;
 use caudra_storage::memory_collections::{
     Collection, CollectionMeta, LOCAL_COLLECTION, LOCAL_DESCRIPTION,
 };
+use caudra_storage::memory_journal::MemoryJournal;
+use caudra_storage::projects::project_subdir;
 use tracing::warn;
 
 use super::audience::Audience;
-use super::store::{MemoryError, MemoryStore, collection_dir};
+use super::store::{MemoryError, MemoryStore};
 use super::tree::{Block, VIEW};
-use super::visibility::{self, session_resolver};
+use super::visibility::{self, RecordedProjects, session_resolver};
 use crate::decisions::memory_placement::{Choice, Placement};
 
 /// What the agent calls its project's own collection.
@@ -92,6 +94,38 @@ pub struct Collections {
 }
 
 impl Collections {
+    pub fn open_read_only(state: &StateDir, cwd: &Path, no_global_memory: bool) -> Self {
+        Self::try_open_read_only(state, cwd, no_global_memory).unwrap_or_default()
+    }
+
+    pub(crate) fn try_open_read_only(
+        state: &StateDir,
+        cwd: &Path,
+        no_global_memory: bool,
+    ) -> Result<Self, MemoryError> {
+        let journal = Arc::new(Mutex::new(MemoryJournal::open_read_only(state)?));
+        let local = MemoryStore::read_only(state, project_subdir(cwd), Arc::clone(&journal));
+        let mut visible = Vec::new();
+        if !no_global_memory {
+            let (rows, reads) = rows_now(&local)?;
+            for meta in visibility::select(&RecordedProjects(&local), cwd, rows, &reads) {
+                if let Some(collection) = Collection::from_scope(&meta.scope) {
+                    let store =
+                        MemoryStore::read_only(state, collection.subdir(), Arc::clone(&journal));
+                    visible.push(Visible {
+                        meta,
+                        shared: SharedStore { collection, store },
+                    });
+                }
+            }
+        }
+        Ok(Self {
+            local: Some(local),
+            visible,
+            seat: None,
+        })
+    }
+
     /// Only the project's own memory.
     pub fn local_only(local: Option<Arc<MemoryStore>>) -> Self {
         Self {
@@ -174,11 +208,8 @@ impl Collections {
 
     /// The folders of the visible shared collections.
     pub fn shared_dirs(&self) -> Vec<PathBuf> {
-        let Some(seat) = &self.seat else {
-            return Vec::new();
-        };
         self.shared()
-            .map(|shared| collection_dir(&seat.state, &shared.collection))
+            .map(|shared| shared.store.source().dir())
             .collect()
     }
 
@@ -768,6 +799,30 @@ pub(crate) mod tests {
         let collections = open(&state);
 
         assert_eq!(names(&collections), [DEFAULT_COLLECTION]);
+    }
+
+    #[test_case(true ; "local_only")]
+    #[test_case(false ; "visible_shared_collections")]
+    fn incognito_reads_the_journal_without_reconciling_or_registering_folders(local_only: bool) {
+        let (dir, state) = state();
+        let cwd = dir.path();
+        let store = MemoryStore::for_cwd(&state, cwd).unwrap();
+        write_note(&store, LAST_NOTE);
+        fs::write(store.source().dir().join(LAST_NOTE), PRIVATE_TEXT).unwrap();
+        let team = Collection::new(TEAM).unwrap();
+        let shared = MemoryStore::global(&state, &team).unwrap();
+        write_note(&shared, SHARED_NAME);
+        fs::create_dir_all(collection_dir(&state, &Collection::new(WORK).unwrap())).unwrap();
+        let snapshot = Collections::open_read_only(&state, cwd, local_only);
+        let rendered = snapshot.view(false).render().unwrap();
+        assert!(rendered.contains(LAST_NOTE));
+        assert!(!rendered.contains(PRIVATE_TEXT));
+        assert_eq!(rendered.contains(SHARED_NAME), !local_only);
+        assert_eq!(store.journal().len(store.scope()).unwrap(), 1);
+        assert_eq!(
+            store.journal().collections().list_shared().unwrap().len(),
+            1
+        );
     }
 
     #[test]

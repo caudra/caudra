@@ -155,12 +155,17 @@ fn caption(path: &str, bytes: u64, width: u32, height: u32, note: &str) -> Strin
 #[cfg(test)]
 mod tests {
     use caudra_config::{Effect, PermissionRule, ToolKey};
+    use caudra_storage::usage_ledger::LedgerPurpose;
     use serde_json::json;
     use test_case::test_case;
 
     use super::*;
+    use crate::AgentMode;
+    use crate::agent::tool_dispatch::{Emit, run};
+    use crate::tools::VIEW_IMAGE_TOOL_NAME;
     use crate::tools::image_bytes::MAX_EDGE;
     use crate::tools::image_bytes::test_support::{png, write};
+    use crate::tools::native::register;
     use crate::tools::test_support::stub_ctx_in;
     use caudra_providers::ImageMediaType;
 
@@ -173,6 +178,26 @@ mod tests {
             ToolOutput::Image { text, .. } => text,
             other => panic!("expected an image output, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn incognito_returns_image_bytes_without_storing_them() {
+        let dir = tempfile::tempdir().unwrap();
+        write(&dir, SESSION_IMAGE, &png(4, 3));
+        let mut ctx = stub_ctx_in(dir.path(), Vec::new());
+        ctx.mode = AgentMode::ReadOnly;
+        ctx.opts.purpose = Some(LedgerPurpose::Incognito.storage_name());
+        register(&ctx.registry).unwrap();
+        let done = smol::block_on(run(
+            &ctx.registry,
+            None,
+            PERMISSION_REQUEST.into(),
+            VIEW_IMAGE_TOOL_NAME,
+            &json!({"path": SESSION_IMAGE}),
+            &ctx,
+            Emit::Silent,
+        ));
+        assert!(done.holds_unstored_media(), "{:?}", done.output);
     }
 
     #[test]

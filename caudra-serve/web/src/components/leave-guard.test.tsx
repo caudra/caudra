@@ -13,6 +13,7 @@ const OTHER = "other-session"
 const TERMINAL: CenterTab = { kind: "terminal", id: 1, node: SELF_NODE }
 const CHAT: CenterTab = { kind: "chat", session: SESSION, node: SELF_NODE }
 const OTHER_CHAT: CenterTab = { kind: "chat", session: OTHER, node: SELF_NODE }
+const INCOGNITO: CenterTab = { kind: "incognito", id: "private" }
 
 declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean
@@ -50,6 +51,7 @@ test.each([
   ["only a session with no tab has a prompt", () => leaveNeedsAsking(state({ drafts: { [OTHER]: "saved for later" } }), null), false],
   ["the open session's prompt is blank", () => leaveNeedsAsking(state({ drafts: { [SESSION]: "  " } }), null), false],
   ["a terminal tab is open", () => leaveNeedsAsking(state({ tabs: [CHAT, TERMINAL] }), null), true],
+  ["an incognito chat is open", () => leaveNeedsAsking(state({ tabs: [CHAT, INCOGNITO] }), null), true],
   ["the focused field holds text", () => leaveNeedsAsking(state(), focusedField("input", "query")), true],
   ["the focused field is empty", () => leaveNeedsAsking(state(), focusedField("textarea", "")), false],
   ["a read-only field holds text", () => leaveNeedsAsking(state(), Object.assign(focusedField("input", "fixed"), { readOnly: true })), false],

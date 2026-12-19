@@ -60,6 +60,7 @@ use crate::docs;
 use crate::events::{self, EVENTS_PATH, EventHub};
 use crate::hub_name::{self, HubName};
 use crate::inbox;
+use crate::incognito::INCOGNITO_TICKET_PATH;
 use crate::integrations;
 use crate::interfaces::PairInterface;
 use crate::lifetime::Lifetime;
@@ -110,8 +111,9 @@ const NODE_ROUTE: &str = "/api/n/{node}/{*path}";
 const NODE_ROUTE_PREFIX: &str = "/api/n/{node}";
 /// The node routes that admit a socket at their sibling
 /// [`CONNECT_SEGMENT`], whose ticket the hub mints.
-const SOCKET_TICKET_ROUTES: [&str; 4] = [
+const SOCKET_TICKET_ROUTES: [&str; 5] = [
     TERMINAL_TICKET_PATH,
+    INCOGNITO_TICKET_PATH,
     STREAM_TICKET_PATH,
     VIEWER_TICKET_PATH,
     DESKTOP_TICKET_PATH,

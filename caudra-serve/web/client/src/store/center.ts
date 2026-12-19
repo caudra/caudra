@@ -2,6 +2,7 @@ import type { StateCreator } from "zustand/vanilla"
 import { z } from "zod"
 
 import {
+  activeTab,
   bindOrOpenTab,
   bindTab,
   CENTER_LAYOUT_KEY,
@@ -11,6 +12,7 @@ import {
   focusGroup,
   focusTab,
   groupOf,
+  isIncognitoTab,
   isWorktreeTab,
   moveTab,
   newlyFocusedFile,
@@ -267,6 +269,7 @@ export function createCenterSlice(
     let scope = storedGroup(tabStorage, storage)
     /** The layouts kept for this page alone while storage refuses or drops them. */
     let unstored: SavedLayouts = {}
+    const asideIncognito: Record<string, { tabs: Extract<CenterTab, { kind: "incognito" }>[]; shown: TabId | null }> = {}
 
     function savedLayouts(): SavedLayouts {
       try {
@@ -492,10 +495,19 @@ export function createCenterSlice(
       },
       showScope: (next) => {
         if (scopeKey(next) === scopeKey(scope)) return
-        const layouts = keepLayout(savedLayouts(), scope, get().center, now())
+        const leaving = get().center
+        const layouts = keepLayout(savedLayouts(), scope, leaving, now())
+        const hidden = Object.values(leaving.tabs).filter(isIncognitoTab)
+        if (hidden.length > 0) asideIncognito[scopeKey(scope)] = { tabs: hidden, shown: isIncognitoTab(leaving.tabs[activeTab(leaving)]!) ? activeTab(leaving) : null }
         scope = next
-        const layout = layouts[scopeKey(next)]?.layout ?? DEFAULT_LAYOUT
-        keepLayouts(keepLayout(layouts, next, layout, now()))
+        const stored = layouts[scopeKey(next)]?.layout ?? DEFAULT_LAYOUT
+        keepLayouts(keepLayout(layouts, next, stored, now()))
+        const aside = asideIncognito[scopeKey(next)]
+        delete asideIncognito[scopeKey(next)]
+        const open = get().incognito.getState()
+        const layout = (aside?.tabs ?? [])
+          .filter((tab) => open[tab.id] !== undefined)
+          .reduce((shown, tab) => openTab(shown, tab, { focus: tabId(tab) === aside!.shown }), stored)
         set({ center: layout })
       },
       dropScopes: (gone) => {

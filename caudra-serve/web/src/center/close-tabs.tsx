@@ -1,7 +1,7 @@
 import { Fragment, useContext, useState } from "react"
 
 import { closeBrowserPage } from "#web/browser/discovery"
-import { closeTargets, untitledTitle, worktreeKey, type CenterLayout, type CenterTab, type CloseScope, type TabId } from "@/center/model"
+import { activeTab, closeTargets, untitledTitle, worktreeKey, type CenterLayout, type CenterTab, type CloseScope, type TabId } from "@/center/model"
 import { Button } from "#web/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "#web/components/ui/dialog"
 import { nodeOf, type NodeId } from "@/lib/node"
@@ -46,14 +46,26 @@ export function plural(count: number, noun: string): string {
   return count === 1 ? `1 ${noun}` : `${count} ${noun}s`
 }
 
+function focusShownTab(center: CenterLayout) {
+  const selector = `[data-tab-id="${CSS.escape(activeTab(center))}"] [role="tab"]`
+  requestAnimationFrame(() => document.querySelector<HTMLElement>(selector)?.focus())
+}
+
 function useCloseNow(): (id: TabId, tab: CenterTab) => void {
+  const store = useContext(StoreContext)!
   const closeTerminal = useApp((state) => state.closeTerminal)
   const drop = useApp((state) => state.dropCenterTab)
   const untitled = useApp((state) => state.untitled)
+  const incognito = useApp((state) => state.incognito)
   return (id, tab) => {
     switch (tab.kind) {
       case "terminal":
         void closeTerminal(tab.id, tab.node)
+        return
+      case "incognito":
+        incognito.close(tab.id)
+        drop(id)
+        focusShownTab(store.getState().center)
         return
       case "browser":
         closeBrowserPage(tab.project, tab.node, tab.page)
@@ -79,7 +91,7 @@ export function useCloseTabs(): (ids: TabId[]) => void {
       const tab = center.tabs[id]
       return tab === undefined || closeWaits(tab) ? [] : [{ id, tab }]
     })
-    const asks = targets.some(({ tab }) => unsaved(tab, untitled) || (targets.length > 1 && tab.kind === "terminal"))
+    const asks = targets.some(({ tab }) => unsaved(tab, untitled) || (targets.length > 1 && (tab.kind === "terminal" || tab.kind === "incognito")))
     if (asks) setClosingTabs(targets.map(({ id }) => id))
     else for (const { id, tab } of targets) closeNow(id, tab)
   }
@@ -95,7 +107,8 @@ export function CloseTabsDialog() {
   const closeNow = useCloseNow()
   if (ids === null) return null
   const open = ids.flatMap((id) => (tabs[id] === undefined ? [] : [{ id, tab: tabs[id] }]))
-  if (open.length === 1) return <SaveChangesDialog key={open[0]!.id} id={open[0]!.id} tab={open[0]!.tab} />
+  if (open.length === 1 && unsaved(open[0]!.tab, untitled)) return <SaveChangesDialog key={open[0]!.id} id={open[0]!.id} tab={open[0]!.tab} />
+  const privateChats = open.filter(({ tab }) => tab.kind === "incognito").length
   const files = open.flatMap(({ id, tab }) => ((tab.kind === "file" || tab.kind === "merge") && unsaved(tab, untitled) ? [{ id, tab, name: tab.path }] : []))
   const drafts = open.flatMap(({ tab }) => (tab.kind === "untitled" && unsaved(tab, untitled) ? [untitledTitle(tab)] : []))
   const terminals = open.flatMap(({ id, tab }) => {
@@ -128,6 +141,7 @@ export function CloseTabsDialog() {
           {plural(terminals.length, "terminal")} ({links(terminals)}) and the programs in {terminals.length === 1 ? "it" : "them"} will end.
         </>
       )}
+      {privateChats > 0 && ` Closing will discard ${plural(privateChats, "incognito chat")}.`}
     </>
   )
   return (

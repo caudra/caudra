@@ -303,7 +303,7 @@ pub async fn record_spend(ledger: &Ledger, turn: &TurnCompleteEvent, purpose: Le
 
 /// Writes the row of `spent`, an [`AgentEvent::ModelUsage`], to the usage
 /// ledger, warning when it cannot.
-async fn record_event(ledger: &Ledger, spent: &AgentEvent) {
+pub(crate) async fn record_event(ledger: &Ledger, spent: &AgentEvent) {
     let AgentEvent::ModelUsage { model, purpose, .. } = spent else {
         return;
     };

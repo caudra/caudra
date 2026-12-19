@@ -215,7 +215,9 @@ export function ServersProvider({ registry, children }: { registry: Registry; ch
 
   function release(id: string) {
     notifications.forget(id)
-    connections.get(id)?.suspend()
+    const connection = connections.get(id)
+    connection?.store.getState().incognito.discardAll()
+    connection?.suspend()
     connections.delete(id)
     serverFiles(id).wipe()
   }

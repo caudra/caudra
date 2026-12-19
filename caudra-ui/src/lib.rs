@@ -23,6 +23,8 @@ mod exit_summary;
 pub use exit_summary::ExitSummary;
 mod highlight;
 pub mod image;
+mod incognito;
+pub use incognito::run_incognito;
 mod inline_image;
 mod input_document;
 mod loading_screen;

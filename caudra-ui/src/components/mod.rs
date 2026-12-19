@@ -1172,6 +1172,7 @@ pub enum Action {
         tool_use_id: String,
     },
     RequestNewSession,
+    OpenIncognito,
     ListPeers,
     PeerMessages(String),
     PeerTopics(String),

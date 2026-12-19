@@ -4,6 +4,7 @@ import { devtools } from "zustand/middleware"
 import { createStore, type StoreApi } from "zustand/vanilla"
 
 import type { StoredText } from "@/chat/outbox"
+import { createIncognito, type Incognito, type OpenIncognitoSocket } from "@/incognito/client"
 import { SILENT, type Notifier } from "@/lib/notifier"
 import { envClient, type EnvClient } from "@/env/api"
 import { libraryClient, type LibraryClient } from "@/library/api"
@@ -135,6 +136,7 @@ export type AppState = ShellState &
   WatchState &
   MessagingState &
   InboxState & {
+    incognito: Incognito
     providerAccountsClient: ProviderAccountsClient
     providerAccountsWriter: ProviderAccountsWriter
     settingsClient: SettingsClient
@@ -160,6 +162,7 @@ export type StoreDeps = ChatDeps &
     /** How the store tells the user something; nothing when absent. */
     notify?: Notifier
     beforeSignOut?: () => Promise<void>
+    openIncognitoSocket?: OpenIncognitoSocket
     /** Where the app keeps a copy of the server to show offline; none when absent. */
     snapshotCache?: StoredText
   }
@@ -177,6 +180,7 @@ export function createAppStore(storeDeps: StoreDeps): AppStore {
   const notify = storeDeps.notify ?? SILENT
   const deps = { ...storeDeps, page, notify, server: page }
   const store = createStore<AppState>()(devtools((...slice) => ({
+    incognito: createIncognito({ ...deps, signedOut: () => slice[1]().reached("signed-out") }),
     providerAccountsClient: {
       list: (node, signal) => fetchProviderAccounts(deps.fetch, deps.storage, node, signal),
       refresh: (node, signal) => refreshProviderAccounts(deps.fetch, deps.storage, node, signal),
@@ -264,6 +268,7 @@ export function createAppStore(storeDeps: StoreDeps): AppStore {
       }
     }
     if (state.connection === "signed-out" && previous.connection !== "signed-out") {
+      state.incognito.discardAll()
       state.stopEvents()
       state.clearInboxSummary()
       store.setState({ appsListing: null, appsError: null, chatError: null, listError: null, devicesError: null, docsError: null, hubProjectsError: null, nodesError: null, webhooksError: null, sessionHostsError: null, inboxError: null, search: null })

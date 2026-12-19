@@ -15,7 +15,8 @@ use caudra_storage::StateDir;
 use caudra_storage::memory_collections::{
     Collection, CollectionKind, CollectionMeta, CreatedBy, GLOBAL_DIR,
 };
-use caudra_storage::project_identity::{ProjectMatch, ProjectResolver};
+use caudra_storage::project_identity::{ProjectId, ProjectMatch, ProjectResolver};
+use caudra_storage::project_registry::{BindingState, DecidedBy};
 use tracing::warn;
 
 use super::store::{MemoryError, MemoryStore};
@@ -33,6 +34,30 @@ enum Reach {
 /// kept resolver for `state`.
 pub fn session_resolver(state: &StateDir) -> Arc<dyn ProjectResolver> {
     projects::shared(state)
+}
+
+pub(super) struct RecordedProjects<'a>(pub &'a MemoryStore);
+
+impl ProjectResolver for RecordedProjects<'_> {
+    fn project_for(&self, cwd: &Path) -> Option<ProjectMatch> {
+        let (key, subpath) = projects::binding_location(cwd);
+        let binding = self.0.journal().project_registry().binding(&key).ok()??;
+        let decision = binding.decision;
+        if !matches!(decision.state, BindingState::Bound | BindingState::Stale) {
+            return None;
+        }
+        Some(ProjectMatch {
+            project: decision.project?,
+            subpath,
+            confirmed: decision.decided_by == Some(DecidedBy::Operator),
+        })
+    }
+
+    fn same_project(&self, a: &ProjectId, b: &ProjectId) -> bool {
+        let journal = self.0.journal();
+        let registry = journal.project_registry();
+        matches!((registry.canonical(*a), registry.canonical(*b)), (Ok(a), Ok(b)) if a == b)
+    }
 }
 
 /// The shared collections a session at `cwd` sees, in [`select`]'s order.

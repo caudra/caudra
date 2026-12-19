@@ -11,6 +11,7 @@ import { EMPTY_DRAFT, hasPrompt, type Draft } from "@/composer/draft"
 import { expandedText } from "@/composer/pastes"
 import { CHOOSE_MODEL, modelDetail, NO_MATCHING_MODELS, SEARCH_MODELS } from "@/controls/model"
 import { createHandoffs, HANDOFF_BUSY, HANDOFF_CHANGED, HANDOFF_DONE, type HandoffOutcome, type HandoffSource } from "@/dispatch/handoff"
+import { DISCLOSURE, INCOGNITO, UNAVAILABLE, useIncognito, useIncognitoAvailable } from "@/incognito"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import { linkedPlace } from "@/navigation/prompt-link"
 import { NO_PROJECTS, type Project, type Worktree } from "@/projects/api"
@@ -25,6 +26,7 @@ import { useHandoff } from "~/dispatch/use-handoff"
 import { SHARE_SOURCE } from "~/intents/shared-draft"
 import { useLeaveScreen } from "~/navigation/leave-screen"
 import { queueHref } from "~/navigation/routes"
+import { useIncognitoTarget } from "~/sessions/incognito"
 import { DETAILS, WorktreeSheet } from "~/sessions/worktree-sheet"
 import { Button } from "~/ui/button"
 import { ChoiceRow } from "~/ui/choice-row"
@@ -34,6 +36,7 @@ import { Notice } from "~/ui/notice"
 import { useServerName } from "~/servers/use-server-name"
 
 export const NEW_SESSION = "New session"
+export const OPEN_INCOGNITO = "Open Incognito chats"
 export const DEFAULT_MODEL = "Default"
 export const START = "Start and send"
 export const OPEN_CHAT = "Open chat"
@@ -167,7 +170,27 @@ function rememberShare(store: AppStore, session: TargetRef, root: string) {
   state.rememberProject({ node: session.node, root })
 }
 
-export function NewSession({ start: opening = BLANK_START }: { start?: NewSessionStart }) {
+type OpenIncognito = (id: string) => void
+
+function OpenChats({ open }: { open: OpenIncognito }) {
+  const ids = useIncognito(useShallow(chats => Object.keys(chats)))
+  if (!ids.length) return null
+  return <View className="gap-2">
+    <Text className="text-sm font-medium text-muted-foreground">{OPEN_INCOGNITO}</Text>
+    {ids.map((id, index) => <ResumeChat key={id} id={id} number={index + 1} open={open} />)}
+  </View>
+}
+
+function ResumeChat({ id, number, open }: { id: string; number: number; open: OpenIncognito }) {
+  const chat = useIncognito(chats => chats[id])
+  const target = useIncognitoTarget(chat)
+  if (!chat) return null
+  const status = chat.permissions.length ? "Needs permission" : chat.running ? "Running" : undefined
+  const label = [`${INCOGNITO} ${number}`, target, status].filter(Boolean).join(PART_SEPARATOR)
+  return <Button testID="resume-incognito" label={label} onPress={() => open(id)} />
+}
+
+export function NewSession({ start: opening = BLANK_START, onIncognito }: { start?: NewSessionStart; onIncognito?: OpenIncognito }) {
   const store = useContext(StoreContext)!
   const online = useApp((state) => state.connection === "online")
   const refreshNodes = useApp((state) => state.refreshNodes)
@@ -228,6 +251,8 @@ export function NewSession({ start: opening = BLANK_START }: { start?: NewSessio
   const generation = useRef(0)
   const leave = useLeaveScreen()
   const reachable = online && refusal === null
+  const chats = useApp(state => state.incognito)
+  const available = useIncognitoAvailable(onIncognito && reachable ? node : undefined)
 
   useFocusEffect(useCallback(() => () => { generation.current += 1 }, []))
 
@@ -407,6 +432,13 @@ export function NewSession({ start: opening = BLANK_START }: { start?: NewSessio
           action={<Button label={DEFAULT_MODEL} onPress={() => setModel(undefined)} />} />}
         {error !== null && <Notice testID="new-session-error" tone="danger" text={error} />}
         {note !== null && <Notice testID="handoff-note" text={note} />}
+        {onIncognito && <>
+          <Button testID="start-incognito" icon={icons.incognito} label={INCOGNITO} disabled={!ready || !available || !!fresh} onPress={() => {
+            if (ready && available && !fresh && !starting.current && cwd !== undefined) onIncognito(chats.start({ node, cwd, model, text, sends }))
+          }} />
+          {available !== null && <Text className="text-sm text-muted-foreground">{available ? DISCLOSURE : UNAVAILABLE}</Text>}
+          <OpenChats open={onIncognito} />
+        </>}
         {worktree && !worktree.folder && !source && <View className="flex-row">
           <Button testID="open-queue" tone="ghost" icon={icons.board} label={PROJECT_QUEUE} disabled={busy}
             onPress={() => router.push(queueHref({ node, worktree: worktree.id }))} />

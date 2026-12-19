@@ -293,6 +293,7 @@ pub enum HostContract {
     Build,
     Background,
     Aside,
+    Incognito,
 }
 
 impl HostContract {
@@ -302,6 +303,7 @@ impl HostContract {
             Self::Build => TASK_BUILD_CONTRACT,
             Self::Background => TASK_BACKGROUND_CONTRACT,
             Self::Aside => crate::agent::aside::ASIDE_REMINDER,
+            Self::Incognito => crate::incognito::REMINDER,
         }
     }
 }

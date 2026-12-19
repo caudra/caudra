@@ -39,6 +39,7 @@ use crate::MobileSession;
 use crate::access::{Action, Requester, Resource};
 use crate::auth::{self, Auth, Principal, Ticket};
 use crate::devices::DeviceId;
+use crate::incognito::{IncognitoTurn, NO_INCOGNITO};
 use crate::link::Selection;
 use crate::node::{AcpClient, Node};
 use crate::route::Route;
@@ -193,6 +194,14 @@ pub trait AcpConnector: HostSessions {
     /// returned `Ok` in time, so no server that starts next finds sessions
     /// still running.
     fn shutdown(&self) -> Result<(), AcpStopError>;
+
+    fn runs_incognito(&self) -> bool {
+        false
+    }
+
+    fn incognito(&self, _turn: IncognitoTurn) -> Result<(), String> {
+        Err(NO_INCOGNITO.to_owned())
+    }
 
     /// Joins the running `session` for a native client the hub names
     /// `controller`, answering what serves the client's channel once the

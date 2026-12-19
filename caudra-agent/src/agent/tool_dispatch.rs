@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 
 use futures_lite::future;
 use serde_json::Value;
-use tracing::{Instrument, debug, error, info_span, warn};
+use tracing::instrument::WithSubscriber;
+use tracing::{Dispatch, Instrument, debug, error, info_span, warn};
 
 use super::change_recording;
 use super::history::History;
@@ -525,7 +526,6 @@ pub(crate) async fn run_screened(
     // which is where "which tool took nine seconds" gets answered.
     let canonical = canonical_tool_name(name, ctx);
     let source = tool_source(registry, ctx, canonical);
-    let span = info_span!("tool", tool = canonical, tool_use_id = %id);
     let started = Instant::now();
     let entry = registry.get(canonical);
     let local = ctx.local_tools.get(canonical);
@@ -617,18 +617,23 @@ pub(crate) async fn run_screened(
                 .as_ref()
                 .and_then(|repair| repair.as_ref().ok())
                 .map_or(input, |repair| &repair.effective);
-            Box::pin(run_inner(
+            let span = (!ctx.is_incognito())
+                .then(|| info_span!("tool", tool = canonical, tool_use_id = %id));
+            let run = Box::pin(run_inner(
                 registry, mcp, id, name, effective, ctx, &mut emit,
-            ))
-            .instrument(span)
-            .await
+            ));
+            match span {
+                Some(span) => run.instrument(span).await,
+                None => run.with_subscriber(Dispatch::none()).await,
+            }
         }
     };
     let (mut done, admitted, output_label) = match dispatched {
         DispatchResult::Completed(done, label) => (done, false, label),
         DispatchResult::ShellAdmission(done) => (done, true, None),
     };
-    if done.holds_unstored_media()
+    if !ctx.is_incognito()
+        && done.holds_unstored_media()
         && let Some(store) = crate::media::store_for(ctx.tool_output_store.as_deref())
     {
         done = smol::unblock(move || {
@@ -821,7 +826,9 @@ pub(crate) async fn run_screened(
     if !admitted {
         let took = started.elapsed();
         account(&mut done, &source, took, ctx.token_scale());
-        report(&done, canonical, &source, logged_input, took);
+        if !ctx.is_incognito() {
+            report(&done, canonical, &source, logged_input, took);
+        }
     }
     (done, screened)
 }

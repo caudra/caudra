@@ -125,6 +125,8 @@ To run a tool on the phone, open it under `Tools`. Enter JSON input, or leave `{
 
 Caudra creates the worktree only when you start. If the session fails to start after that, retry in the new worktree.
 
+Choose [Incognito](/docs/sessions/#incognito-sessions) for a read-only chat that stays on this device only while the app runs. Going back keeps the chat open. Discard it to clear the conversation and draft.
+
 ### Chat
 
 A chat streams replies, reasoning, and tool calls as they run.

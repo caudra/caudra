@@ -52,6 +52,7 @@ import {
   type TabId,
 } from "@/center/model"
 import { FileTypeIcon } from "#web/components/file-icon"
+import { useIncognito } from "@/incognito"
 import { collectRepositories, scopedRepositories, searchNoun } from "#web/integrations/change-requests/search-model"
 import { requestNames } from "#web/integrations/change-requests/naming"
 import { descriptorForHost } from "@/integrations/connection"
@@ -221,6 +222,7 @@ export function useTabFace(tab: CenterTab): TabFace {
   const current = useWorktree()
   const commit = useCommitDetail(tab.kind === "commit" ? (hosted?.client ?? null) : null, tab.kind === "commit" ? tab.id : null)
   const worktreeName = hosted ? baseName(hosted.worktree.root) : null
+  const privateRunning = useIncognito((chats) => (tab.kind === "incognito" ? (chats[tab.id]?.running ?? false) : false))
   const drafts = useApp((state) => state.untitled)
   const written = useSyncExternalStore(drafts.subscribe, () => tab.kind === "untitled" && drafts.text(tab.nonce) !== "")
   switch (tab.kind) {
@@ -256,6 +258,12 @@ export function useTabFace(tab: CenterTab): TabFace {
       }
     case "chat-new":
       return { icon: <MessageSquarePlusIcon aria-hidden />, label: NEW_CHAT, data: { "data-testid": "chat-tab" }, place: [tab.cwd && baseName(tab.cwd)] }
+    case "incognito":
+      return {
+        icon: privateRunning ? <LoaderCircleIcon aria-hidden className="animate-spin motion-reduce:animate-none" /> : <VenetianMaskIcon aria-hidden />,
+        label: INCOGNITO,
+        data: { "data-testid": "incognito-tab", "data-running": privateRunning },
+      }
     case "change-request":
       return { icon: <GitPullRequestIcon aria-hidden />, label: `${requestSigil}${tab.number}${requestTitle ? ` ${requestTitle}` : ""}`, title: `${tab.host}/${tab.repo}`, place: [tab.repo] }
     case "pull-requests":

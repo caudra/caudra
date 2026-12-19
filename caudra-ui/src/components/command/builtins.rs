@@ -441,6 +441,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
     BuiltinCommand::new("/compact", COMPACT_DESCRIPTION, LEAF).main_only(),
     BuiltinCommand::new("/continue", CONTINUE_DESCRIPTION, LEAF).main_only(),
     BuiltinCommand::new("/new", "Start a new session", LEAF),
+    BuiltinCommand::new(crate::incognito::COMMAND, "Open a read-only chat that disappears when you close its tab", LEAF).main_only(),
     BuiltinCommand::new("/help", "Show keybindings", LEAF),
     BuiltinCommand::new("/usage", "Show token usage breakdown", LEAF),
     BuiltinCommand::new(

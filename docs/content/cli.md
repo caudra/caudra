@@ -69,6 +69,7 @@ flowchart TD
 | `--allowed-tools` / `--disallowed-tools` | yes | yes | yes |
 | `--system-prompt-profile` | yes | yes | yes |
 | `--ephemeral` | yes | yes | yes |
+| `--incognito` | yes | no | no |
 | `--no-snapshots` | yes | yes | yes |
 | `--max-turns` | yes | yes | yes |
 | `-c` / `--continue`, `-s` / `--session` | yes | no (always new session) | yes |
@@ -92,6 +93,7 @@ Each flag below works on the run paths that [Flags by run path](#flags-by-run-pa
 | `-p`, `--print` | Run without the TUI. See [Headless Mode](/docs/headless/) |
 | `--prompt <TEXT>` | First message of the session. Piped stdin is appended after it when both are present. Distinct from `-p`, which selects non-interactive output |
 | `--ephemeral` | Store the session, outputs, file change records, input history, and stash in a temporary root removed at exit. Credentials, trust, and preferences remain persistent |
+| `--incognito` | Open a [read-only chat](/docs/sessions/#incognito-sessions) in memory without creating a saved session. Usage still counts |
 | `--no-snapshots` | Turn off file change recording and file revert for this process. Also applies to ACP. Records already made stay stored, and an existing file revert can still be unreverted. See [Disable change recording](/docs/sessions/revert/#disable-change-recording) |
 | `--no-rtk` | Turn off [shell output filtering](/docs/token-economy/) for this process, as `agent.shell_output_filter = false` does |
 | `--image <PATH>` | Attach an image in `--print` mode (repeatable). Paths must be png, jpeg, gif, or webp |

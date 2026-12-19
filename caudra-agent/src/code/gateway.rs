@@ -283,6 +283,10 @@ async fn modules(ctx: &ToolContext) -> Option<Vec<Arc<dyn HostModule>>> {
         None => Arc::new(AbsentModule::new(&MCP_DOC, NO_MCP)),
     };
     let mut modules = builtin_modules(ctx);
+    if ctx.is_incognito() {
+        modules.push(mcp);
+        return Some(modules);
+    }
     let after_messaging = modules
         .iter()
         .position(|module| module.doc().namespace == MESSAGING_MODULE)
@@ -297,6 +301,9 @@ async fn modules(ctx: &ToolContext) -> Option<Vec<Arc<dyn HostModule>>> {
 }
 
 pub(crate) fn builtin_modules(ctx: &ToolContext) -> Vec<Arc<dyn HostModule>> {
+    if ctx.is_incognito() {
+        return vec![Arc::new(HistoryModule::for_session(ctx))];
+    }
     let mut modules: Vec<Arc<dyn HostModule>> = vec![
         Arc::new(HistoryModule::for_session(ctx)),
         Arc::new(BoardModule::for_session(ctx)),
@@ -687,7 +694,7 @@ impl Gateway {
             call.duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
             call.clone()
         };
-        if call.hosted.is_none() {
+        if call.hosted.is_none() && !self.0.ctx.is_incognito() {
             report(&call);
         }
         self.publish(index, call);
@@ -1866,6 +1873,7 @@ mod tests {
     };
     use caudra_providers::{ContentBlock, Message, Role};
     use caudra_storage::StateDir;
+    use caudra_storage::usage_ledger::LedgerPurpose;
     use caudra_workspace::RecordScope;
     use serde_json::{Map, json};
     use tempfile::TempDir;
@@ -2011,6 +2019,31 @@ mod tests {
         let gateway = mcp_gateway(session, ctx);
         let reply = smol::block_on(call_lookup(&gateway));
         (reply, gateway.finish())
+    }
+
+    #[test_case(true, Verdict::Ran ; "eligible_mcp_read")]
+    #[test_case(false, Verdict::Refused ; "mcp_write")]
+    fn incognito_code_exposes_only_history_and_read_gated_mcp(annotated: bool, expected: Verdict) {
+        let (_dir, permissions) = permissions(PermissionsConfig::default(), PermissionMode::Yolo);
+        let mut ctx = stub_ctx_with_permissions(&AgentMode::ReadOnly, permissions);
+        ctx.session_id = None;
+        ctx.opts.purpose = Some(LedgerPurpose::Incognito.storage_name());
+        ctx.mcp = Some(recognised_stub_session(
+            HOME_ASSISTANT,
+            &[(LOOKUP_TOOL, annotated)],
+            lookup_result(),
+        ));
+        let modules = smol::block_on(modules(&ctx)).unwrap();
+        assert_eq!(
+            modules
+                .iter()
+                .map(|module| module.doc().namespace)
+                .collect::<Vec<_>>(),
+            [HISTORY_MODULE, MCP_MODULE]
+        );
+        let gateway = Gateway::new(ctx, modules);
+        let reply = smol::block_on(call_lookup(&gateway));
+        assert_eq!(verdict(&reply), expected, "{reply:?}");
     }
 
     async fn call_lookup(gateway: &Gateway) -> ScriptReply {

@@ -25,6 +25,7 @@ const STYLE_CLASSES: Record<Emphasis, string> = { strong: "font-semibold", empha
 const INLINE_CODE: TextStyle = { ...MONO, fontSize: INLINE_CODE_SIZE }
 
 const SelectFootnote = createContext<(number: number | null) => void>(() => {})
+const Private = createContext(false)
 
 /** Text that does what `open` does on a tap, and says why where that fails, or plain text without `open`. */
 export function LinkText({ open, children }: { open?: () => Promise<unknown>; children: ReactNode }) {
@@ -55,6 +56,7 @@ function FootnoteRef({ number }: { number: number }) {
 }
 
 function InlineNode({ node, linked }: { node: Inline; linked?: boolean }): ReactNode {
+  const incognito = useContext(Private)
   switch (node.type) {
     case "text":
       return node.text
@@ -74,11 +76,12 @@ function InlineNode({ node, linked }: { node: Inline; linked?: boolean }): React
       )
     case "link": {
       const { href } = node
-      return <LinkText open={href ? () => Linking.openURL(href) : undefined}><Inlines nodes={node.children} linked={!!href} /></LinkText>
+      return <LinkText open={href && !incognito ? () => Linking.openURL(href) : undefined}><Inlines nodes={node.children} linked={!!href} /></LinkText>
     }
     case "file": return <FileLink node={node} />
     case "footnote": return <FootnoteRef number={node.number} />
     case "image": {
+      if (incognito) return node.alt
       const href = linkable(node.src)
       return href ? <LinkText open={linked ? undefined : () => Linking.openURL(href)}>{`Remote image: ${node.alt || href}`}</LinkText> : node.alt
     }
@@ -165,13 +168,14 @@ function Table({ header, rows }: { header: Inline[][]; rows: Inline[][][] }) {
 }
 
 function BlockNode({ block }: { block: Block }) {
+  const incognito = useContext(Private)
   switch (block.type) {
     case "paragraph":
       return <Paragraph nodes={block.children} />
     case "heading":
       return <Paragraph nodes={block.children} className={`font-semibold ${HEADING_CLASSES[block.depth - 1]}`} />
     case "code":
-      return <CodeBlock text={block.text} language={block.language} />
+      return <CodeBlock text={block.text} language={incognito ? null : block.language} />
     case "list":
       return <List ordered={block.ordered} start={block.start} items={block.items} />
     case "quote":
@@ -209,15 +213,17 @@ const Part = memo(function Part({ text }: { text: string }) {
 /** Agent-written Markdown, a page at a time. While it streams, text that a
  * later chunk may still turn into markup waits, and only the part still
  * growing parses again. */
-export function Markdown({ text, streaming = false }: { text: string; streaming?: boolean }) {
+export function Markdown({ text, streaming = false, incognito = false }: { text: string; streaming?: boolean; incognito?: boolean }) {
   const { shown, more, showMore } = useClippedText(text)
   const source = streaming ? streamingText(shown) : shown
   const parts = wholeDocument(source) ? [source] : markdownBlocks(source)
   return (
     <View className="gap-2">
-      {parts.map((part, index) => (
-        <Part key={index} text={part} />
-      ))}
+      <Private value={incognito}>
+        {parts.map((part, index) => (
+          <Part key={index} text={part} />
+        ))}
+      </Private>
       {more !== null && (
         <Pressable accessibilityRole="button" onPress={showMore} className="min-h-11 justify-center self-start">
           <Text className="text-sm text-primary">{more}</Text>

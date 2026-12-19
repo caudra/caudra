@@ -456,6 +456,10 @@ pub fn generate() -> String {
     writeln!(
         out,
         r#"
+### Incognito chat
+
+`/incognito` opens a new [read-only tab](/docs/sessions/#incognito-sessions) in the current project. It starts without the current conversation. Closing the tab discards its messages and draft. Usage counts under `incognito`.
+
 ### Side questions with `/btw`
 
 `/btw` opens a read-only side conversation about the current chat without adding messages to its history.
