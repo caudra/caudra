@@ -613,11 +613,11 @@ describe("a session another process holds", () => {
     ["a process it names", HOLDER_PID, HELD_DETAIL],
     ["a process the platform does not name", null, HELD_DETAIL],
   ])("held by %s, it says so, takes no prompt, and opens here again on asking", (_, pid, detail) => {
-    const { container, open } = heldPane({ pid, kind: "process", takeOver: false })
+    const { container, open } = heldPane({ pid, kind: "process", takeOver: false, listed: false })
     const banner = container.querySelector(HELD_BANNER)
     const prompt = container.querySelector<HTMLTextAreaElement>(PROMPT)!
 
-    expect(banner?.textContent).toContain(heldTitle({ pid, kind: "process", takeOver: false }))
+    expect(banner?.textContent).toContain(heldTitle({ pid, kind: "process", takeOver: false, listed: false }))
     expect(banner?.textContent).toContain(detail)
     expect(container.querySelector(TAKE_OVER)).toBeNull()
     expect(container.querySelector(TAKE_OVER_NOW)).toBeNull()
@@ -632,7 +632,7 @@ describe("a session another process holds", () => {
   const disabled = (container: HTMLElement, selector: string) => container.querySelector<HTMLButtonElement>(selector)!.disabled
 
   test("held by a terminal it can ask, Move to server asks it to let go once its turn ends and shows the wait", () => {
-    const { container, takeOver } = heldPane({ pid: HOLDER_PID, kind: "tui", takeOver: true }, () => new Promise(() => undefined))
+    const { container, takeOver } = heldPane({ pid: HOLDER_PID, kind: "tui", takeOver: true, listed: false }, () => new Promise(() => undefined))
 
     expect(container.querySelector(HELD_BANNER)?.textContent).toContain(TAKE_OVER_DETAIL)
     expect(container.querySelector(TAKE_OVER_PROGRESS)).toBeNull()
@@ -645,7 +645,7 @@ describe("a session another process holds", () => {
   })
 
   test("Move to server now asks first, and only the confirmation stops the terminal's turn", () => {
-    const { container, takeOver } = heldPane({ pid: HOLDER_PID, kind: "tui", takeOver: true }, () => new Promise(() => undefined))
+    const { container, takeOver } = heldPane({ pid: HOLDER_PID, kind: "tui", takeOver: true, listed: false }, () => new Promise(() => undefined))
 
     click(container.querySelector(TAKE_OVER_NOW))
     expect(container.querySelector(HELD_BANNER)?.textContent).toContain(TAKE_OVER_NOW_QUESTION)
@@ -660,7 +660,7 @@ describe("a session another process holds", () => {
   })
 
   test("a take-over the terminal refuses shows what the server said, and may be asked again", async () => {
-    const { container, takeOver } = heldPane({ pid: HOLDER_PID, kind: "tui", takeOver: true }, async () => {
+    const { container, takeOver } = heldPane({ pid: HOLDER_PID, kind: "tui", takeOver: true, listed: false }, async () => {
       throw new Refused(KEPT, GATEWAY_TIMEOUT)
     })
 
@@ -676,7 +676,7 @@ describe("a session another process holds", () => {
   })
 
   test("while its holder runs a turn, it shows working but offers no stop", () => {
-    const { container } = heldPane({ pid: HOLDER_PID, kind: "tui", takeOver: true }, undefined, { turn: { promptId: null } })
+    const { container } = heldPane({ pid: HOLDER_PID, kind: "tui", takeOver: true, listed: false }, undefined, { turn: { promptId: null } })
 
     expect(container.querySelector(WORKING)).not.toBeNull()
     expect(container.querySelector(STOP)).toBeNull()

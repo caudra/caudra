@@ -6,7 +6,7 @@ import { emit, flush, type Ctx } from "@/chat/machine/ctx"
 import { handleAsk } from "@/chat/machine/asks"
 import { handleInbound } from "@/chat/machine/inbound"
 import { followHolders, handleLink } from "@/chat/machine/links"
-import { followServer, handleLoad, openSession } from "@/chat/machine/loads"
+import { followServer, handleLoad, loadReleased, openSession } from "@/chat/machine/loads"
 import { adoptHeld } from "@/chat/machine/outbox"
 import { drainOutbox, handlePrompt } from "@/chat/machine/prompts"
 import { reconcileSockets, warmed } from "@/chat/machine/sockets"
@@ -47,7 +47,10 @@ export function update(model: ChatModel, msg: Msg, world: World, now: number | n
   const ctx: Ctx = { m: { ...model }, world, fx: [], now, urgent: false }
   if (msg.type === "FlushDue") flush(ctx)
   else if (msg.type === "WorldChanged") {
-    for (const sessionId in ctx.m.sessions) followServer(ctx, sessionId)
+    for (const sessionId in ctx.m.sessions) {
+      followServer(ctx, sessionId)
+      loadReleased(ctx, sessionId)
+    }
     followHolders(ctx)
     openHeld(ctx)
   } else if (msg.type === "AdoptedHeld") {

@@ -429,6 +429,42 @@ test("a session whose TUI quit loads on the server, which serves it now", () => 
   )
 })
 
+const OTHER_HUB = "hub"
+/** A TUI of the server's own machine holds the session, which the page shows through it. */
+const THIS_MACHINES_TUI = { ...ONLINE, ...NODE_TUI, hubNode: LINKED, statusLive: true }
+
+test("a session a TUI of this machine let go of loads on the server, which hosts it now", () => {
+  chatStory(
+    given({}, THIS_MACHINES_TUI),
+    ...linkedReady(SESSION),
+    world({ statuses: {}, nodeListing: listing() }),
+    effects.expect("ShowSession", { sessionId: SESSION }),
+    effects.expect("CloseSocket", { key: LINKED_KEY, channel: 1 }),
+    effects.ignore("AbortDirectories"),
+    opens(SELF),
+    effects.ignore("SetServerFeatures"),
+    staysPut(SESSION),
+    effects.expect("Load", { key: SELF, sessionId: SESSION }),
+    effects.ignore("RefreshProjects"),
+    model((current) => expect(current.sessions[SESSION]).toMatchObject({ node: SELF, readiness: "loading" }))
+  )
+})
+
+test.each([
+  ["a remote node's", { hubNode: OTHER_HUB }],
+  ["a stream that dropped's", { statusLive: false }],
+])("a session %s status no longer names stays on its node", (_, changed) => {
+  chatStory(
+    given({}, THIS_MACHINES_TUI),
+    ...linkedReady(SESSION),
+    world({ ...changed, statuses: {} }),
+    effects.expectNo("CloseSocket"),
+    effects.expectNo("Load"),
+    effects.expect("OpenSocket", { key: SELF }),
+    model((current) => expect(current.sessions[SESSION]).toMatchObject({ node: LINKED, readiness: "ready" }))
+  )
+})
+
 test("a revoked node's socket closes", () => {
   chatStory(
     given({}, LINKED_LISTING),

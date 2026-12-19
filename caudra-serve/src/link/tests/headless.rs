@@ -1784,8 +1784,10 @@ fn two_tuis_route_sessions_to_their_owner_and_keep_separate_policies(
     });
     refused(
         &[(SESSION_FIELD, &first_session.to_string())],
-        StatusCode::SERVICE_UNAVAILABLE,
-        RoutingRefusal::OfflineInstance,
+        StatusCode::NOT_FOUND,
+        RoutingRefusal::SessionNotServed {
+            candidates: Vec::new(),
+        },
     );
     identifies(
         &[(SESSION_FIELD, &second_session.to_string())],
