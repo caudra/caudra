@@ -1,3 +1,5 @@
+#![doc = "Modified by Caudra to refuse host-local destinations before dialing."]
+
 //! Host-side TCP destination selection and connection state reporting.
 
 use std::io;
@@ -8,6 +10,8 @@ use tokio::net::TcpStream;
 use super::connection::ProxyConnectState;
 use crate::netstack::shared::SharedState;
 use crate::proxy::ResolvedOutboundProxy;
+
+const HOST_LOCAL_DESTINATION: &str = "destination is local to the host";
 
 //--------------------------------------------------------------------------------------------------
 // Types
@@ -57,7 +61,7 @@ impl UpstreamTcpTarget {
         shared: &SharedState,
         outbound_proxy: Option<&ResolvedOutboundProxy>,
     ) -> io::Result<TcpStream> {
-        let result = self.open(outbound_proxy).await;
+        let result = self.open(shared, outbound_proxy).await;
         let stream = match result {
             Ok(stream) => stream,
             Err(error) => {
@@ -76,15 +80,17 @@ impl UpstreamTcpTarget {
     /// Dial directly or through `outbound_proxy`, leaving status updates to the caller.
     pub(crate) async fn open(
         self,
+        shared: &SharedState,
         outbound_proxy: Option<&ResolvedOutboundProxy>,
     ) -> io::Result<TcpStream> {
+        admit(shared, self.primary)?;
         match outbound_proxy {
             Some(proxy) => proxy.connect(self.primary).await,
-            None => self.dial().await,
+            None => self.dial(shared).await,
         }
     }
 
-    async fn dial(self) -> io::Result<TcpStream> {
+    async fn dial(self, shared: &SharedState) -> io::Result<TcpStream> {
         let primary_error = match TcpStream::connect(self.primary).await {
             Ok(stream) => return Ok(stream),
             Err(error) => error,
@@ -93,6 +99,7 @@ impl UpstreamTcpTarget {
         let Some(fallback) = self.fallback.filter(|_| fallback_eligible(&primary_error)) else {
             return Err(primary_error);
         };
+        admit(shared, fallback)?;
 
         tracing::debug!(
             primary = %self.primary,
@@ -119,6 +126,17 @@ impl UpstreamTcpTarget {
 // Functions
 //--------------------------------------------------------------------------------------------------
 
+fn admit(shared: &SharedState, destination: SocketAddr) -> io::Result<()> {
+    if shared.admits_host_dial(destination.ip()) {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            HOST_LOCAL_DESTINATION,
+        ))
+    }
+}
+
 fn fallback_eligible(error: &io::Error) -> bool {
     matches!(
         error.kind(),
@@ -134,6 +152,8 @@ fn fallback_eligible(error: &io::Error) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::net::TcpListener as StdTcpListener;
+
     use tokio::net::TcpListener;
 
     use super::super::connection::ProxyConnectStatus;
@@ -157,5 +177,31 @@ mod tests {
         assert_eq!(stream.peer_addr().unwrap(), fallback);
         assert_eq!(proxy_connect.status(), ProxyConnectStatus::Connected);
         let _accepted = listener.accept().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_host_floor_refuses_local_destinations_before_dialing() {
+        let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let shared = SharedState::new(4);
+        shared.enforce_host_floor();
+        let proxy_connect = ProxyConnectState::new();
+
+        let error = UpstreamTcpTarget::with_fallback(address, address)
+            .connect(&proxy_connect, &shared, None)
+            .await
+            .unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(error.to_string(), HOST_LOCAL_DESTINATION);
+        assert_eq!(
+            proxy_connect.status(),
+            ProxyConnectStatus::UpstreamConnectFailed
+        );
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
     }
 }

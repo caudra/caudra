@@ -1,3 +1,5 @@
+#![doc = "Modified by Caudra to refuse and revoke sessions to host-local destinations."]
+
 //! Non-DNS UDP relay: handles UDP traffic outside smoltcp.
 //!
 //! smoltcp has no wildcard port binding, so non-DNS UDP is intercepted at
@@ -320,7 +322,7 @@ impl UdpRelay {
         {
             return allowed(Some(&session.names));
         }
-        if !allowed(None) {
+        if !allowed(None) || !self.shared.admits_host_dial(host_dst.ip()) {
             return false;
         }
 
@@ -560,6 +562,9 @@ impl UdpRelay {
                     match data {
                         Some(datagram) => {
                             queued_bytes.fetch_sub(datagram.queued_len(), Ordering::AcqRel);
+                            if !shared.admits_host_dial(host_dst.ip()) {
+                                break;
+                            }
                             match socket.send(&datagram.payload).await {
                                 Ok(_) => {
                                     remember_pmtu_context(&mut pmtu_contexts, datagram.original_ip_packet);
@@ -688,6 +693,9 @@ impl UdpRelay {
                     match data {
                         Some(datagram) => {
                             queued_bytes.fetch_sub(datagram.queued_len(), Ordering::AcqRel);
+                            if !shared.admits_host_dial(host_dst.ip()) {
+                                break;
+                            }
                             match association.send_to(&datagram.payload, host_dst).await {
                                 Ok(_) => {}
                                 Err(e) if is_message_size_error(&e) => {
@@ -1692,6 +1700,43 @@ mod tests {
         assert!(relay.ensure_session(key, src, dst, dst, allowed));
         relay.sessions.get_mut(&key).unwrap().last_active = Instant::now() - SESSION_TIMEOUT;
         assert!(!relay.ensure_session(key, src, dst, dst, allowed));
+    }
+
+    #[tokio::test]
+    async fn the_host_floor_refuses_and_revokes_host_local_sessions() {
+        let shared = Arc::new(SharedState::new(16));
+        let mut relay = UdpRelay::new(
+            shared.clone(),
+            [2, 0, 0, 0, 0, 1],
+            [2, 0, 0, 0, 0, 2],
+            1500,
+            tokio::runtime::Handle::current(),
+            None,
+        );
+        let listener = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dst = listener.local_addr().unwrap();
+        let open: SocketAddr = "127.0.0.1:10000".parse().unwrap();
+        let refused: SocketAddr = "127.0.0.1:10001".parse().unwrap();
+        assert!(relay.ensure_session((open, dst), open, dst, dst, |_| true));
+
+        shared.enforce_host_floor();
+        assert!(!relay.ensure_session((refused, dst), refused, dst, dst, |_| true));
+        assert!(!relay.sessions.contains_key(&(refused, dst)));
+        let session = &relay.sessions[&(open, dst)];
+        let datagram = OutboundDatagram {
+            payload: Bytes::from_static(b"blocked"),
+            original_ip_packet: Bytes::new(),
+        };
+        assert!(session.try_reserve(datagram.queued_len()));
+        assert!(session.outbound_tx.try_send(datagram).is_ok());
+        tokio::time::timeout(Duration::from_secs(5), session.outbound_tx.closed())
+            .await
+            .unwrap();
+        assert_eq!(
+            listener.try_recv(&mut [0; 8]).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert!(!relay.ensure_session((open, dst), open, dst, dst, |_| true));
     }
 
     #[test]

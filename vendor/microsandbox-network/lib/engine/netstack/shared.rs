@@ -1,4 +1,4 @@
-#![doc = "Modified by Caudra to clear cached DNS bindings on demand."]
+#![doc = "Modified by Caudra to clear cached DNS bindings on demand and refuse host-local dials."]
 
 //! Shared state between the NetWorker thread, smoltcp poll thread, and tokio
 //! proxy tasks.
@@ -26,6 +26,7 @@ use crate::engine::http_deny::{
     DEFAULT_HTTP_DENY_MESSAGE, NETWORK_JSON_DENY_MESSAGE, SECRET_HTTP_DENY_MESSAGE,
     http_forbidden_response, json_http_forbidden_response, render_http_deny_message,
 };
+use crate::engine::policy::host_floor;
 use crate::secrets::handler::SecretsHandler;
 
 //--------------------------------------------------------------------------------------------------
@@ -99,6 +100,7 @@ pub struct SharedState {
     host_ipv4_networks: OnceLock<Vec<Ipv4Network>>,
     host_ipv6: OnceLock<Vec<Ipv6Addr>>,
     host_ipv6_networks: OnceLock<Vec<Ipv6Network>>,
+    host_floor: OnceLock<()>,
 
     /// NAT64 `/96` prefixes used by policy classification.
     boot_nat64_prefixes: OnceLock<Vec<Ipv6Network>>,
@@ -243,6 +245,14 @@ impl SharedState {
             .get()
             .map(Vec::as_slice)
             .unwrap_or(&[])
+    }
+
+    pub(crate) fn enforce_host_floor(&self) {
+        let _ = self.host_floor.set(());
+    }
+
+    pub(crate) fn admits_host_dial(&self, destination: IpAddr) -> bool {
+        self.host_floor.get().is_none() || host_floor::admits(destination, self)
     }
 
     /// Install the initial HTTP denial configuration. The first call wins.
@@ -629,6 +639,7 @@ impl SharedStateBuilder {
             host_ipv4_networks: OnceLock::new(),
             host_ipv6: OnceLock::new(),
             host_ipv6_networks: OnceLock::new(),
+            host_floor: OnceLock::new(),
             boot_nat64_prefixes: OnceLock::new(),
             nat64_prefixes: RwLock::default(),
             metrics: NetworkMetrics::default(),

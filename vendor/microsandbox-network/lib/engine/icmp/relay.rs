@@ -1,3 +1,5 @@
+#![doc = "Modified by Caudra to drop echo requests to host-local destinations."]
+
 //! External ICMP echo-only relay: host probe + reply frame synthesis.
 //!
 //! Relays outbound ICMP Echo Request packets from the guest to the real
@@ -212,6 +214,9 @@ impl IcmpRelay {
             tracing::debug!(dst = %dst_ip, "ICMP echo denied by policy");
             return true; // Consumed (silently dropped by policy).
         }
+        if !self.shared.admits_host_dial(IpAddr::V4(dst_ip)) {
+            return true;
+        }
 
         let src_ip: Ipv4Addr = ipv4.src_addr();
         let gateway_mac = self.gateway_mac;
@@ -305,6 +310,9 @@ impl IcmpRelay {
             .is_deny()
         {
             tracing::debug!(dst = %dst_ip, "ICMPv6 echo denied by policy");
+            return true;
+        }
+        if !self.shared.admits_host_dial(IpAddr::V6(dst_ip)) {
             return true;
         }
 

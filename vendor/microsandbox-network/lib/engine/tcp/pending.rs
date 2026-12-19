@@ -1,3 +1,5 @@
+#![doc = "Modified by Caudra to pass shared state to the host-local dial floor."]
+
 //! Cancelable host TCP dial held by a paused guest socket.
 
 use std::io;
@@ -37,7 +39,7 @@ impl PendingConnect {
     ) -> Self {
         let (sender, result) = oneshot::channel();
         let task = runtime.spawn(async move {
-            let result = target.open(proxy.as_deref()).await;
+            let result = target.open(&shared, proxy.as_deref()).await;
             let _ = sender.send(result);
             shared.proxy_wake.wake();
         });

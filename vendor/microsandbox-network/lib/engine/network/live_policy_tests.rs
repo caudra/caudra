@@ -1,6 +1,9 @@
+#![doc = "Modified by Caudra to test the host-local dial floor."]
+
 //! A running sandbox's network policy, changed live through the real network engine.
 
-use std::net::{IpAddr, Ipv4Addr};
+use std::io::ErrorKind;
+use std::net::{IpAddr, Ipv4Addr, TcpListener};
 use std::time::Duration;
 
 use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
@@ -367,6 +370,30 @@ async fn admitted_connection_keeps_its_dns_evidence_after_expiry() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_host_floor_refuses_the_gateway_even_when_the_policy_allows_it() {
+    let admitted = host_service().await;
+    let refused = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    refused.set_nonblocking(true).unwrap();
+    let mut network = running_network(NetworkPolicy::allow_all());
+    let mut guest = Guest::attach(&mut network);
+    network.start(tokio::runtime::Handle::current()).unwrap();
+
+    let open = guest
+        .open_to_host(admitted)
+        .await
+        .expect("the open policy refused it");
+    guest.wait_for_banner(open).await;
+    network.shared.enforce_host_floor();
+    assert!(
+        guest
+            .open_to_host(refused.local_addr().unwrap().port())
+            .await
+            .is_none()
+    );
+    assert_eq!(refused.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn closing_the_policy_ends_a_connection_it_now_denies() {
     let port = host_service().await;
     let mut network = running_network(NetworkPolicy::allow_all());
@@ -493,6 +520,7 @@ async fn a_hostname_discovered_after_the_policy_changes_is_revoked() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn intercepted_tcp_dns_keeps_its_connection_and_checks_each_query() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let initial = NetworkPolicy::builder()
         .default_allow()
         .egress(|e| e.deny_domains(["already-blocked.test"]))

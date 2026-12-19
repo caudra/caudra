@@ -16,7 +16,7 @@ repository = "https://github.com/superradcompany/microsandbox"
 
 [package.metadata.caudra]
 revision = "b9932fce56ab061cce5c7e5e22d5bfb5add164a3"
-notice = "Caudra adapted this manifest for standalone builds and modified the network engine to revoke DNS bindings and reject stale replies."
+notice = "Caudra adapted this manifest for standalone builds and modified the network engine to revoke DNS bindings, reject stale replies, and refuse guest dials to host-local destinations."
 
 [features]
 default = ["engine"]

@@ -1,3 +1,5 @@
+#![doc = "Modified by Caudra to enforce the host-local dial floor in production networks."]
+
 //! `SmoltcpNetwork` — orchestration type that ties [`crate::config::NetworkConfig`] to the
 //! smoltcp engine.
 //!
@@ -329,13 +331,15 @@ impl SmoltcpNetwork {
         deployment_profile: DeploymentProfile,
         multi_tenant: &MultiTenantConfig,
     ) -> Result<Self, NetworkInitError> {
-        Self::build(
+        let network = Self::build(
             config,
             slot,
             deployment_profile,
             multi_tenant,
             HostRoutes::detect(),
-        )
+        )?;
+        network.shared.enforce_host_floor();
+        Ok(network)
     }
 
     fn build(
@@ -1082,6 +1086,33 @@ mod tests {
             assert!(!Arc::ptr_eq(&child.shared, &source.shared));
         }
         assert_eq!(source.gateway_mac, SmoltcpNetwork::default_gateway_mac(7));
+    }
+
+    #[test]
+    fn production_networks_refuse_host_local_dials() {
+        let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        for profile in [
+            DeploymentProfile::SingleTenant,
+            DeploymentProfile::MultiTenant,
+        ] {
+            let network = SmoltcpNetwork::new(
+                resolved(NetworkConfig::default()),
+                9,
+                profile,
+                &MultiTenantConfig::default(),
+            )
+            .unwrap();
+            assert!(!network.shared.admits_host_dial(loopback));
+        }
+        let unguarded = SmoltcpNetwork::build(
+            resolved(NetworkConfig::default()),
+            9,
+            DeploymentProfile::SingleTenant,
+            &MultiTenantConfig::default(),
+            routes(true, false),
+        )
+        .unwrap();
+        assert!(unguarded.shared.admits_host_dial(loopback));
     }
 
     #[test]
