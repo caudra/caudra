@@ -9,7 +9,9 @@ mod templates;
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
-pub use firewall::{Firewall, FirewallProfile, FirewallProfileId, FirewallSource};
+pub use firewall::{
+    Firewall, FirewallProfile, FirewallProfileId, FirewallRevision, FirewallSource,
+};
 pub use lifecycle::{
     Claim, ComputerKind, Intent, Launch, Lease, Lifecycle, LifecycleError, Origin, Pending,
     Reference,

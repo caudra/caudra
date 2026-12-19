@@ -18,13 +18,14 @@ pub(super) const TEMPLATE: &str = "template";
 const START_AGAIN: &str = "start again once it has booted";
 const PIN: &str = "pin a template version";
 const COLUMNS: &str = "computer_id, kind, template_id, pinned_version, system_id, boot, revision, \
-     intent, intent_owner, intent_plan, intent_ms, launched_by, job, deadline_ms";
+     intent, intent_owner, intent_plan, intent_ms, launched_by, job, deadline_ms, firewall_revision";
 const COMPUTER_ID_FIELD: &str = "computer_lifecycles.computer_id";
 const KIND_FIELD: &str = "computer_lifecycles.kind";
 const TEMPLATE_FIELD: &str = "computer_lifecycles.template_id";
 const PINNED_FIELD: &str = "computer_lifecycles.pinned_version";
 const BOOT_FIELD: &str = "computer_lifecycles.boot";
 const REVISION_FIELD: &str = "computer_lifecycles.revision";
+const FIREWALL_REVISION_FIELD: &str = "computer_lifecycles.firewall_revision";
 const INTENT_FIELD: &str = "computer_lifecycles.intent";
 const INTENT_MS_FIELD: &str = "computer_lifecycles.intent_ms";
 const DEADLINE_FIELD: &str = "computer_lifecycles.deadline_ms";
@@ -175,6 +176,7 @@ pub struct Lease {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Lifecycle {
     pub computer: ComputerId,
+    pub firewall_revision: u64,
     pub kind: ComputerKind,
     pub template: Option<ComputerId>,
     pub pinned: Option<u32>,
@@ -599,6 +601,7 @@ fn lifecycle_row(row: &Row<'_>) -> Result<Lifecycle, LifecycleError> {
     let deadline: Option<i64> = row.get(13)?;
     Ok(Lifecycle {
         computer: parse_computer_id(&computer, COMPUTER_ID_FIELD)?,
+        firewall_revision: from_i64(row.get(14)?, FIREWALL_REVISION_FIELD)?,
         kind: parse_column(row, 1, KIND_FIELD)?,
         template: template
             .map(|template| parse_computer_id(&template, TEMPLATE_FIELD))

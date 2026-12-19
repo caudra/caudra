@@ -69,7 +69,33 @@ pub struct FirewallProfile {
     pub updated_ms: u64,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct FirewallRevision {
+    id: String,
+    revision: i64,
+    applied: Option<i64>,
+    boot: Option<i64>,
+}
+
 impl ComputerStore {
+    pub fn firewall_revisions(&self) -> Result<Vec<FirewallRevision>, LifecycleError> {
+        let mut statement = self.database.connection().prepare_cached(
+            "SELECT computer_id, firewall_revision, firewall_applied, firewall_applied_boot \
+             FROM computer_lifecycles WHERE firewall_revision > 0 \
+             UNION ALL SELECT CAST(profile_id AS TEXT), revision, NULL, NULL \
+             FROM computer_firewall_profiles ORDER BY 1",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok(FirewallRevision {
+                id: row.get(0)?,
+                revision: row.get(1)?,
+                applied: row.get(2)?,
+                boot: row.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     pub fn firewall(&self, computer: ComputerId) -> Result<Option<Firewall>, LifecycleError> {
         firewall_in(self.database.connection(), computer)
     }
