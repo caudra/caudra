@@ -8,6 +8,7 @@ mod asks;
 mod auth;
 mod btw;
 mod catalog;
+mod cd;
 mod changes;
 mod child_work;
 mod claims;

@@ -11,8 +11,9 @@ use caudra_workcell::WorkcellHost;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-use super::{Host, Reply, isolated, params, update_kind, updates};
+use super::{Client, Host, Reply, is_response, isolated, methods, params, update_kind, updates};
 use crate::AcpParams;
+use crate::commands::CD_COMMAND;
 use crate::server::CONNECTION_BUDGET_BYTES;
 use crate::structured::CAPABILITY;
 use crate::test_support::SELECTED_SPEC;
@@ -36,6 +37,8 @@ const COMPLETED: &str = "completed";
 const EXPECT_LANDED: &str = "a structured client holds the patch's record, which says it landed";
 const EXPECT_PATCH_UPDATE: &str = "a structured client is sent an update of the patch";
 const EXPECT_NO_RECORD: &str = "a plain client is sent no record, so never the flag";
+const NESTED: &str = "nested";
+const END_TURN: &str = "end_turn";
 
 /// [`params`] whose sessions run Workcell's own tools in their directory, as
 /// `caudra acp` builds them.
@@ -115,6 +118,69 @@ fn a_relative_write_lands_in_the_sessions_directory_and_is_named_from_there() {
         assert!(titles.iter().all(|title| *title == WRITTEN), "{calls:#?}");
         assert_eq!(raw_outputs, [WRITE_REPORT], "{calls:#?}");
         assert_eq!(results, [WRITE_REPORT]);
+    });
+}
+
+/// Whether the next commands `client` is offered include `/cd`.
+fn offers_cd(client: &Client) -> bool {
+    let frames = client.until(|frame| update_kind(frame) == Some(updates::AVAILABLE_COMMANDS));
+    frames.last().unwrap()["params"]["update"]["availableCommands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|command| command["name"] == CD_COMMAND)
+}
+
+fn is_boundary(frame: &Value) -> bool {
+    frame["method"] == methods::SESSION_BOUNDARY
+}
+
+/// A structured client's `/cd` moves the session in place: the boundary names the new
+/// directory, and once the client loads the session again a relative write lands there. A
+/// plain client of the session is never offered `/cd`.
+#[test]
+fn cd_moves_the_session_and_its_relative_writes_for_a_structured_client() {
+    isolated(|| {
+        let structured = json!({"_meta": {CAPABILITY: 1}});
+        let host = Host::start_with(CONNECTION_BUDGET_BYTES, |models| {
+            with_workcell_tools(params(SELECTED_SPEC, models))
+        });
+        let mut client = host.connect_as(&structured);
+        let mut plain = host.connect();
+        let mut watcher = host.connect_as(&structured);
+        let (cwd, script) = client.project(PROJECT);
+        fs::create_dir(cwd.join(NESTED)).unwrap();
+        let nested = cwd.join(NESTED).canonicalize().unwrap();
+        let (sid, _) = client.open(&cwd);
+        plain.load(&sid, &cwd);
+        watcher.load(&sid, &cwd);
+        let plain_offered = offers_cd(&plain);
+        let watcher_offered = offers_cd(&watcher);
+
+        let id = client.prompt(&sid, &format!("/{CD_COMMAND} {NESTED}"));
+        let mut frames = client.until_response(id);
+        if !frames.iter().any(is_boundary) {
+            frames.extend(client.until(is_boundary));
+        }
+        client.load(&sid, &nested);
+        script.reply(Reply::FileWrite {
+            id: CALL_ID,
+            path: WRITTEN,
+            content: CONTENT,
+        });
+        script.reply(Reply::Text(REPLY));
+        let written = client.prompt(&sid, PROMPT);
+        client.turn(written, ALLOW_ONCE);
+        host.shutdown();
+
+        assert!(!plain_offered);
+        assert!(watcher_offered);
+        let answer = frames.iter().find(|frame| is_response(frame, id)).unwrap();
+        assert_eq!(answer["result"]["stopReason"], END_TURN, "{answer}");
+        let boundary = frames.iter().find(|frame| is_boundary(frame)).unwrap();
+        assert_eq!(boundary["params"]["cwd"], json!(nested), "{boundary}");
+        assert_eq!(fs::read_to_string(nested.join(WRITTEN)).unwrap(), CONTENT);
+        assert!(!cwd.join(WRITTEN).exists());
     });
 }
 

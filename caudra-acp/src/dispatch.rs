@@ -33,6 +33,7 @@ use tracing::{debug, info, warn};
 use crate::asks::{ClientProfile, cancel_unsent, permission_answer, settle};
 use crate::auth::{AUTHENTICATE, auth_method};
 use crate::catalog::{MODELS_FAVORITE, MODELS_LIST};
+use crate::commands::cd_args;
 use crate::child_work::{
     BackgroundOutcome, ChildView, SUBAGENT_CANCEL, StopOutcome, TASK_BACKGROUND, TASK_KILL,
     agent_background, promotion_refused, shell_stop, split_child_session, unknown_task,
@@ -1356,12 +1357,18 @@ impl Server {
             });
             return;
         }
-        let asks_plan_choice = self
-            .connections
-            .get(&caller.connection)
-            .is_some_and(Connection::makes_plan_choice);
-        let prompted = parse_params::<PromptRequest>(&raw)
-            .and_then(|request| state.prompt(caller.clone(), &request, asks_plan_choice));
+        let connection = self.connections.get(&caller.connection);
+        let asks_plan_choice = connection.is_some_and(Connection::makes_plan_choice);
+        let follows_moves = connection
+            .and_then(|connection| connection.client.as_ref())
+            .is_some_and(|client| client.structured);
+        let policy = connection.and_then(|connection| connection.policy.clone());
+        let prompted = parse_params::<PromptRequest>(&raw).and_then(|request| {
+            match cd_args(&request.prompt).filter(|_| follows_moves) {
+                Some(args) => state.change_directory(caller.clone(), args, policy),
+                None => state.prompt(caller.clone(), &request, asks_plan_choice),
+            }
+        });
         if let Err(error) = prompted {
             self.respond(caller, Err(error));
         }

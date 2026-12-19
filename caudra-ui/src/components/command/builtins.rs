@@ -1,6 +1,7 @@
 //! Every built-in slash command with the grammar of what follows its name.
 
 use caudra_agent::agent::COMPACT_DESCRIPTION;
+use caudra_agent::session::cd::{CD_DESCRIPTION, CD_HINT};
 use caudra_agent::session::control::CONTINUE_DESCRIPTION;
 use caudra_config::{Feature, FeatureFlags};
 
@@ -328,11 +329,7 @@ const PERMISSIONS_SUBS: &[Subcommand] = &[Subcommand::new(
 )
 .aliases(&[words::SUGGESTED_ARG])];
 
-const DIRECTORY: &[Arg] = &[Arg::value(
-    "directory",
-    "The new working directory; leave it out for home",
-    Some(Source::Directories),
-)];
+const DIRECTORY: &[Arg] = &[Arg::value("directory", CD_HINT, Some(Source::Directories))];
 const BRANCH: &[Arg] = &[Arg::value(
     "branch",
     "A new or existing branch; leave it out to have one named",
@@ -596,7 +593,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         Node::with(PERMISSIONS_SUBS, &[]),
     ),
     BuiltinCommand::new("/login", "Authenticate with an LLM provider", LEAF),
-    BuiltinCommand::new("/cd", "Change working directory", Node::args(DIRECTORY)),
+    BuiltinCommand::new("/cd", CD_DESCRIPTION, Node::args(DIRECTORY)),
     BuiltinCommand::new(
         "/worktree",
         "Open, create, close or remove git worktrees of this repository",

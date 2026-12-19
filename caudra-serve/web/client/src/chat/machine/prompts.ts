@@ -1,6 +1,6 @@
 import type { ContentBlock } from "@agentclientprotocol/sdk"
 
-import { CANCEL_FEATURE, cancelText, CONTINUE_PROMPT, offersContinuation, OPTION_APPLIED, OPTION_UNAVAILABLE, PLAN_CHOICE_CODE, PLAN_CHOICE_FEATURE, PLAN_CHOICE_KIND, STOP_FAILED_KIND, stopFailedText } from "@/acp/controls"
+import { CANCEL_FEATURE, cancelText, CONTINUE_PROMPT, offeredCd, offersContinuation, OPTION_APPLIED, OPTION_UNAVAILABLE, PLAN_CHOICE_CODE, PLAN_CHOICE_FEATURE, PLAN_CHOICE_KIND, STOP_FAILED_KIND, stopFailedText } from "@/acp/controls"
 import { omittedCount } from "@/acp/meta"
 import { defined } from "@/chat/draft"
 import { emptySession, withoutPrompt } from "@/chat/reducer"
@@ -158,7 +158,8 @@ function sendHeld(ctx: Ctx, entry: OutboxEntry, over: { key: string; channel: nu
   ctx.m.outbox = ctx.m.outbox.map((held) => (held === entry ? { ...certain(held), sentOn: over.channel } : held))
   ctx.m.sent = { ...ctx.m.sent, [messageId]: true }
   hold(ctx, sessionId, promptId, { messageId, prompt: { content, steer: false, draft } })
-  if (text.trimEnd() === CONTINUE_PROMPT && offersContinuation(ctx.world.commands[sessionId])) {
+  const commands = ctx.world.commands[sessionId]
+  if ((text.trimEnd() === CONTINUE_PROMPT && offersContinuation(commands)) || offeredCd(text, commands)) {
     enqueue(ctx, sessionId, { type: "turn-started", promptId })
   } else {
     enqueue(ctx, sessionId, { type: "prompt-sent", promptId, messageId, text, content })

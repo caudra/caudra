@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use agent_client_protocol_schema::v1::{
-    AvailableCommand, AvailableCommandsUpdate, CompactionId, CompactionStatus, ConfigOptionUpdate,
+    AvailableCommand, CompactionId, CompactionStatus, ConfigOptionUpdate,
     ContentBlock, EmbeddedResourceResource, Error as AcpError, ImageContent, Meta, PromptRequest,
     SessionConfigOption, SessionId, SessionInfoUpdate, SessionModeState, SessionUpdate, StopReason,
     ToolCallStatus,
@@ -18,7 +18,7 @@ use caudra_agent::code::app_tabs::{AppTabHost, Opening};
 use caudra_agent::code::render::RenderHost;
 use caudra_agent::config_watch::ConfigSource;
 use caudra_agent::headless::{InteractiveHandle, InteractiveRun, Live, billed_cost};
-use caudra_agent::library::LiveSession;
+use caudra_agent::library::{Library, LiveSession};
 use caudra_agent::mcp::McpHandle;
 use caudra_agent::mentions::{self, Mention};
 use caudra_agent::native::{GoalChanges, GoalReads};
@@ -371,10 +371,10 @@ impl SessionState {
     }
 
     fn tell_commands(&mut self, outbound: &Outbound) {
-        let commands = self.catalog().commands();
+        let catalog = self.catalog();
+        let commands = catalog.commands(true);
         if commands != self.commands {
-            let update = AvailableCommandsUpdate::new(commands.clone());
-            outbound.session_update(&self.id(), SessionUpdate::AvailableCommandsUpdate(update));
+            outbound.commands_update(&self.id(), commands.clone(), catalog.commands(false));
             self.commands = commands;
         }
     }
@@ -398,11 +398,24 @@ impl SessionState {
             self.runtime.prompt_profiles.store(catalog);
         }
         if changed.contains(&ConfigSource::Commands) {
-            let packs = self.runtime.config.builtin_skills.packs();
-            self.runtime.custom_commands = Arc::from(library.commands(&self.cwd, &packs));
+            self.reread_commands(&library);
         }
         self.announce_commands();
         true
+    }
+
+    /// Follows the owner's move of the session to `cwd`, offering the custom commands kept there.
+    pub(crate) fn relocate(&mut self, cwd: PathBuf) {
+        self.cwd = cwd;
+        if let Some(library) = self.runtime.library.clone() {
+            self.reread_commands(&library);
+            self.announce_commands();
+        }
+    }
+
+    fn reread_commands(&mut self, library: &Library) {
+        let packs = self.runtime.config.builtin_skills.packs();
+        self.runtime.custom_commands = Arc::from(library.commands(&self.cwd, &packs));
     }
 
     fn catalog(&self) -> CommandCatalog {

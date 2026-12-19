@@ -324,6 +324,12 @@ pub fn generate() -> String {
     writeln!(out).unwrap();
     writeln!(
         out,
+        r#"The TUI offers every command below. The [web UI](/docs/serve/composer/#commands-and-mentions) and the mobile app offer `/compact`, `/continue`, and `/cd` from this list, and other [ACP clients](/docs/acp/#slash-commands) offer `/compact` and `/continue`."#
+    )
+    .unwrap();
+    writeln!(out).unwrap();
+    writeln!(
+        out,
         "| Command | Arguments | Description | Scope | Experiment |"
     )
     .unwrap();

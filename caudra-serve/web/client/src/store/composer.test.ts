@@ -16,6 +16,7 @@ import {
 } from "@/composer/draft"
 import { emptySession, itemsOf, reduce } from "@/chat/reducer"
 import { insecureOrigin } from "@/test/insecure"
+import { CD_ALONE_TEXT, CD_BUSY_TEXT, sendRefusal } from "@/store/composer"
 import { promptBlocks } from "@/composer/draft"
 import { pasteLabel, type Paste } from "@/composer/pastes"
 import {
@@ -284,6 +285,29 @@ test("an older server's custom /continue still sends a user message", async () =
   await push("session/update", { sessionId: SESSION, update: { sessionUpdate: "available_commands_update", availableCommands } })
   expect(store.getState().submitDraft(SESSION, draft("/continue"), "queue")).toBe(true)
   expect(itemsOf(store.getState().sessions[SESSION])[0]).toMatchObject({ role: "user", text: "/continue" })
+})
+
+test("/cd the session offers goes alone while it idles, without an optimistic message", async () => {
+  const { store, prompts, push } = fixture()
+  await store.getState().newSession("/project")
+  const command = draft("/cd src")
+  const availableCommands = [{ name: "cd", description: "Change working directory" }]
+  await push("session/update", { sessionId: SESSION, update: { sessionUpdate: "available_commands_update", availableCommands } })
+  expect(sendRefusal(store.getState(), SESSION, { ...command, attachments: [textAttachment(FIRST)] })).toBe(CD_ALONE_TEXT)
+  expect(store.getState().submitDraft(SESSION, command, "queue")).toBe(true)
+  expect(itemsOf(store.getState().sessions[SESSION])).toEqual([])
+  expect(sendRefusal(store.getState(), SESSION, command)).toBe(CD_BUSY_TEXT)
+  expect(store.getState().submitDraft(SESSION, command, "steer")).toBe(false)
+  await settled()
+  expect(prompts()).toHaveLength(1)
+  expect(prompts()[0].params.prompt).toEqual([{ type: "text", text: command.text }])
+})
+
+test("/cd a session does not offer is a prompt", async () => {
+  const { store } = fixture()
+  await store.getState().newSession("/project")
+  expect(store.getState().submitDraft(SESSION, draft("/cd src"), "queue")).toBe(true)
+  expect(itemsOf(store.getState().sessions[SESSION])[0]).toMatchObject({ role: "user", text: "/cd src" })
 })
 
 test("queued prompts go to ACP at once and wait in the server's queue", async () => {
