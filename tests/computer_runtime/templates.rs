@@ -14,8 +14,8 @@ use test_case::test_case;
 use tokio::runtime::Builder as Runtime;
 
 use super::{
-    BINARY, CPUS, DESKTOP_DISK_GIB, DESKTOP_IMAGE_ENV, DESKTOP_MEMORY_MIB, GATE_ENV, GATE_ON,
-    HOME_PREFIX, KVM_DEVICE, ROOT, SHORT_TEMP_ROOT, loaded_image, timed,
+    BINARY, CPUS, DESKTOP_IMAGE_ENV, DESKTOP_MEMORY_MIB, GATE_ENV, GATE_ON, HOME_PREFIX,
+    KVM_DEVICE, ROOT, SHORT_TEMP_ROOT, loaded_image, timed,
 };
 
 const DEV_IMAGE_ENV: &str = "CAUDRA_COMPUTER_DEV_IMAGE";
@@ -25,7 +25,7 @@ const SECOND: &str = "second";
 const HOME: &str = "/home";
 const EXT4: &str = "ext4";
 const DISK_BYTES: u64 = 256 << 20;
-const ROOT_MIB: u32 = DESKTOP_DISK_GIB * 1024;
+const ROOT_MIB: u32 = 6144;
 const LIFETIME: Duration = Duration::from_secs(180);
 const SETUP: &str = r#"
 test "$(id -u ubuntu)" = 1000
@@ -129,14 +129,17 @@ async fn restore(
 ) -> Result<Sandbox> {
     ensure!(matches!(version.state_kind(), SnapshotStateKind::File));
     let restore = sandboxes
-        .restore_ref(version.reference())
-        .name(name)
+        .builder(name)
+        .override_snapshot_member(version)
+        .snapshot_launch_options(false, false)
+        .snapshot_resource_options(false, false, None)
+        .root_disk(ROOT_MIB)
         .workdir("/")
-        .volume(HOME, |mount| mount.disk(disk(home, name)).fstype(EXT4))
+        .snapshot_volume(HOME, |mount| mount.disk(disk(home, name)).fstype(EXT4))
         .pull_policy(PullPolicy::Never)
         .disable_network()
         .max_duration(LIFETIME);
-    Ok(timed(name, restore.restore()).await?)
+    Ok(timed(name, restore.create_detached()).await?)
 }
 
 async fn exercise(sandboxes: &Sandboxes, home: &Path, image: &str) -> Result<()> {
@@ -196,6 +199,18 @@ async fn exercise(sandboxes: &Sandboxes, home: &Path, image: &str) -> Result<()>
     script(&updated, REBOOT, "two").await?;
     script(&pinned, REBOOT, "one").await?;
     pinned.stop().await?;
+    let shrink = pinned
+        .modify()
+        .root_disk_size(ROOT_MIB - 1)
+        .next_start()
+        .dry_run()
+        .await?;
+    ensure!(
+        shrink
+            .conflicts
+            .iter()
+            .any(|conflict| conflict.field == "root_disk_size")
+    );
     ensure!(v1.snapshot.remove().await.is_err());
     updated.stop().await?;
     v2.snapshot.remove().await?;
