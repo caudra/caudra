@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 
 import type { Computer, Lifecycle, Template, TemplateSystem } from "@/computers/api"
-import { candidatesOf, capacityText, computersOf, ENDING, fenceOf, kindPill, leftText, pendingDeletionOf, publishReach, templateOf, versionsOf, viewerFenceOf } from "@/computers/templates"
+import { candidatesOf, capacityText, computersOf, ENDING, fenceOf, kindPill, leftText, pendingDeletionOf, publishReach, templateOf, versionsOf } from "@/computers/templates"
 
 const TEMPLATE_ID = "cmp_draft"
 const GIB = 1024 ** 3
@@ -29,16 +29,10 @@ function computer(name: string, life: Lifecycle | null): Pick<Computer, "id" | "
   return { id: name === "draft" ? TEMPLATE_ID : `cmp_${name}`, name, lifecycle: life }
 }
 
-test("only computers whose lifecycle boots them again are fenced by their boot", () => {
+test("every computer the node told a lifecycle for is fenced by its ID and boot, and one listed without a lifecycle by neither", () => {
   expect(fenceOf(computer("old", null))).toBeUndefined()
-  expect(fenceOf(computer("own", lifecycle("independent")))).toBeUndefined()
+  expect(fenceOf(computer("own", lifecycle("independent")))).toEqual({ id: "cmp_own", boot: 3 })
   expect(fenceOf(computer("app", lifecycle("linked")))).toEqual({ id: "cmp_app", boot: 3 })
-})
-
-test("a viewer is fenced by the boot of every computer the node told a lifecycle for", () => {
-  expect(viewerFenceOf(computer("old", null))).toBeUndefined()
-  expect(viewerFenceOf(computer("own", lifecycle("independent")))).toEqual({ id: "cmp_own", boot: 3 })
-  expect(viewerFenceOf(computer("app", lifecycle("linked")))).toEqual({ id: "cmp_app", boot: 3 })
 })
 
 test("candidates leave out versions and deleted systems, newest first, and versions run newest first", () => {

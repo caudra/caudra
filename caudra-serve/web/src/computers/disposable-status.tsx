@@ -1,10 +1,11 @@
 import { useState } from "react"
 import { cn } from "cn"
-import { CopyIcon, FileDownIcon, TimerIcon, Trash2Icon, type LucideIcon } from "lucide-react"
+import { CopyIcon, FileDownIcon, ShieldCheckIcon, TimerIcon, Trash2Icon, type LucideIcon } from "lucide-react"
 import { toast } from "sonner"
 
 import type { Computer } from "@/computers/api"
-import { clockText, DISCARD_DISPOSABLE_DETAIL, DISPOSABLE_STATUS_DETAIL, ENDS, endsSoonText, FROM, KEEP_COPY, NETWORK, networkText, SAVE_FILES, statusLabel } from "@/computers/launches"
+import { CHANGE_FIREWALL } from "@/computers/firewall"
+import { clockText, DISCARD_DISPOSABLE_DETAIL, DISPOSABLE_STATUS_DETAIL, ENDS, endsSoonText, FROM, KEEP_COPY, NETWORK, SAVE_FILES, statusLabel } from "@/computers/launches"
 import { DISCARD, DISCARD_PREVIEW, discardTitle, DISPOSABLE_PILL, endsSoon, isPreview, leftText, sourceText, templateOf, templatesOf } from "@/computers/templates"
 import type { NodeId } from "@/lib/node"
 import { nodeComputers, useApp } from "@/store"
@@ -15,6 +16,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "#web/components/ui/popo
 import { useClock } from "#web/hooks/use-now"
 import { KeepDialogs, type KeepDialog } from "./copy-dialog"
 import { STILL_MENU } from "./desktop-keys"
+import { FirewallSheet, useFirewallOf } from "./firewall-sheet"
 import { sentence } from "./parts"
 
 /** The deadline of `computer` when it is a disposable computer that is no preview, else null. */
@@ -34,36 +36,40 @@ function MenuButton({ icon: Icon, label, destructive = false, onClick, testId }:
   )
 }
 
-/** Discards `computer` after asking, which stops it and deletes its disks. */
+/** Discards `computer` after asking, which stops it and deletes its disks, as it was when asked. */
 function useDiscard(node: NodeId, computer: Computer) {
   const remove = useApp((state) => state.removeComputer)
-  const [asking, setAsking] = useState(false)
+  const [reviewed, setReviewed] = useState<Computer | null>(null)
   const confirm = (
     <ConfirmAction
       title={discardTitle(computer.name)}
       detail={DISCARD_DISPOSABLE_DETAIL}
       confirm={DISCARD}
-      open={asking}
-      onOpenChange={setAsking}
-      onConfirm={() => void remove(node, computer.name, true).then((refused) => refused && toast.error(sentence(refused.error)))}
+      open={reviewed !== null}
+      onOpenChange={(open) => setReviewed(open ? computer : null)}
+      onConfirm={() => { if (reviewed) void remove(node, reviewed, true).then((refused) => refused && toast.error(sentence(refused.error))) }}
       testId="disposable-discard-confirm"
     />
   )
-  return { ask: () => setAsking(true), confirm }
+  return { ask: () => setReviewed(computer), confirm }
 }
 
 /** The one header control a disposable computer adds to its desktop: how long it has left, which opens when it ends, where
- * it comes from, its network, and saving files, keeping a copy or discarding it. */
-export function DisposableStatus({ node, computer, deadline }: { node: NodeId; computer: Computer; deadline: number }) {
+ * it comes from, its firewall, and saving files, keeping a copy or discarding it. Calls `opened` as a sheet or dialog
+ * opens from it. */
+export function DisposableStatus({ node, computer, deadline, opened }: { node: NodeId; computer: Computer; deadline: number; opened: () => void }) {
   const catalog = useApp((state) => nodeComputers(state, node).templates)
   const [open, setOpen] = useState(false)
   const [keeping, setKeeping] = useState<KeepDialog | null>(null)
+  const [firewall, setFirewall] = useState(false)
+  const { summary } = useFirewallOf(node, computer)
   const { ask, confirm } = useDiscard(node, computer)
   const left = useClock((now) => leftText(deadline, now))
   const soon = useClock((now) => endsSoon(deadline, now))
   const from = sourceText(computer, templateOf(computer, templatesOf(catalog))) ?? computer.image_id ?? computer.image
   const go = (next: () => void) => {
     setOpen(false)
+    opened()
     next()
   }
   return (
@@ -82,9 +88,10 @@ export function DisposableStatus({ node, computer, deadline }: { node: NodeId; c
           <dl className="desktop-facts">
             <div className="desktop-fact"><dt>{ENDS}</dt><dd>{`${clockText(deadline)}, ${left}`}</dd></div>
             <div className="desktop-fact"><dt>{FROM}</dt><dd className="break-all">{from}</dd></div>
-            <div className="desktop-fact"><dt>{NETWORK}</dt><dd>{networkText(computer.network)}</dd></div>
+            <div className="desktop-fact"><dt>{NETWORK}</dt><dd data-testid="disposable-firewall">{summary.label}</dd></div>
           </dl>
           <div className="flex flex-col gap-0.5">
+            <MenuButton icon={ShieldCheckIcon} label={CHANGE_FIREWALL} onClick={() => go(() => setFirewall(true))} testId="disposable-change-firewall" />
             <MenuButton icon={FileDownIcon} label={SAVE_FILES} onClick={() => go(() => setKeeping("save"))} testId="disposable-save-files" />
             <MenuButton icon={CopyIcon} label={KEEP_COPY} onClick={() => go(() => setKeeping("keep"))} testId="disposable-keep" />
             <MenuButton icon={Trash2Icon} label={DISCARD_PREVIEW} destructive onClick={() => go(ask)} testId="disposable-discard" />
@@ -93,6 +100,7 @@ export function DisposableStatus({ node, computer, deadline }: { node: NodeId; c
       </Popover>
       {confirm}
       <KeepDialogs node={node} computer={computer} open={keeping} close={() => setKeeping(null)} />
+      {firewall && <FirewallSheet node={node} name={computer.name} close={() => setFirewall(false)} />}
     </>
   )
 }

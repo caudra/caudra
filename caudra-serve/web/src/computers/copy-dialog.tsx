@@ -2,7 +2,7 @@ import { useEffect, useId, useRef, useState, type FormEvent } from "react"
 import { CopyIcon, LoaderCircleIcon, RotateCcwIcon, Trash2Icon } from "lucide-react"
 import { toast } from "sonner"
 
-import type { Computer, ComputerRefusal } from "@/computers/api"
+import type { Computer, ComputerRefusal, Lifecycle } from "@/computers/api"
 import {
   CLONE_ACTION,
   CLONE_DETAIL,
@@ -66,8 +66,10 @@ function useLinkedFrom(node: NodeId, computer: Computer): string | null {
 
 /** Copies `computer` into a new independent computer, stopping it first while it runs. As `keep`, it keeps a disposable
  * computer, which the node deletes once the copy is ready. Says what the copy holds and leaves out, where it runs and what
- * it costs. The copy may go on after the dialog closes, and a refusal then shows as a toast. */
-export function CopyDialog({ node, computer, keep, close }: { node: NodeId; computer: Computer; keep: boolean; close: () => void }) {
+ * it costs, of the computer as it was when the dialog opened, which is the boot it copies. The copy may go on after the
+ * dialog closes, and a refusal then shows as a toast. */
+export function CopyDialog({ node, computer: listed, keep, close }: { node: NodeId; computer: Computer; keep: boolean; close: () => void }) {
+  const [computer] = useState(listed)
   const id = useId()
   const returnFocus = useFocusReturn(true)
   useWatchTemplates(node)
@@ -152,21 +154,28 @@ export function KeepDialogs({ node, computer, open, close }: { node: NodeId; com
   return <CopyDialog node={node} computer={computer} keep={open === "keep"} close={close} />
 }
 
+/** The source of a copy that did not finish, as listed when the person acted on it. */
+interface Settled {
+  id: string
+  lifecycle: Lifecycle
+}
+
 /** A copy of `computer` that did not finish, while this page is not making it: until when a disposable source waits, and
- * trying again or discarding the copy after asking. */
+ * trying again or discarding the copy after asking, which settles the copy as it was when asked. */
 export function PendingCopyNotice({ node, computer, className }: { node: NodeId; computer: Computer; className?: string }) {
   const launch = useApp((state) => state.launchComputer)
   const copying = useApp((state) => (state.copyingComputers[node] ?? []).includes(computer.id))
   const [busy, setBusy] = useState(false)
-  const [asking, setAsking] = useState(false)
+  const [reviewed, setReviewed] = useState<Settled | null>(null)
   const deadline = computer.lifecycle?.deadline_ms ?? null
   const left = useClock((now) => (deadline === null ? "" : leftText(deadline, now)))
   const pending = computer.lifecycle?.pending_clone
   const lifecycle = computer.lifecycle
   if (!pending || !lifecycle || copying) return null
-  const settle = async (action: "retry_clone" | "discard_clone") => {
+  const listed: Settled = { id: computer.id, lifecycle }
+  const settle = async (action: "retry_clone" | "discard_clone", { id, lifecycle }: Settled) => {
     setBusy(true)
-    const answer = await launch(node, { action, source: computer.id, revision: lifecycle.revision })
+    const answer = await launch(node, { action, source: id, revision: lifecycle.revision })
     setBusy(false)
     if (isComputerRefusal(answer)) toast.error(sentence(answer.error))
     else if (answer) toast.success(clonedText(answer.name, computer.name, lifecycle.kind === "disposable"))
@@ -178,11 +187,11 @@ export function PendingCopyNotice({ node, computer, className }: { node: NodeId;
       role="alert"
       action={
         <>
-          <Button size="xs" variant="outline" disabled={busy} aria-busy={busy} className="pointer-coarse:min-h-11" onClick={() => void settle("retry_clone")} data-testid="copy-retry">
+          <Button size="xs" variant="outline" disabled={busy} aria-busy={busy} className="pointer-coarse:min-h-11" onClick={() => void settle("retry_clone", listed)} data-testid="copy-retry">
             {busy ? <LoaderCircleIcon aria-hidden className="animate-spin motion-reduce:animate-none" /> : <RotateCcwIcon aria-hidden />}
             {RETRY_COPY}
           </Button>
-          <ConfirmAction title={discardCopyTitle(pending.name)} detail={discardCopyDetail(lifecycle.kind, computer.name)} confirm={DISCARD_COPY} open={asking} onOpenChange={setAsking} onConfirm={() => void settle("discard_clone")} testId="copy-discard-confirm">
+          <ConfirmAction title={discardCopyTitle(pending.name)} detail={discardCopyDetail(lifecycle.kind, computer.name)} confirm={DISCARD_COPY} open={reviewed !== null} onOpenChange={(open) => setReviewed(open ? listed : null)} onConfirm={() => { if (reviewed) void settle("discard_clone", reviewed) }} testId="copy-discard-confirm">
             <Button size="xs" variant="outline" disabled={busy} className="pointer-coarse:min-h-11" data-testid="copy-discard">
               <Trash2Icon aria-hidden />
               {DISCARD_COPY}

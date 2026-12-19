@@ -100,16 +100,9 @@ export function kindOf(computer: Pick<Computer, "lifecycle">): ComputerKind {
   return computer.lifecycle?.kind ?? "independent"
 }
 
-/** What an action on `computer` names besides its name: its ID and boot, for every computer whose lifecycle can boot it
- * again under the same name. */
+/** What an action on `computer` names besides its name: its ID and boot whenever the node told them, so the action never
+ * reaches a later boot or another computer that took the name. A node too old to list a lifecycle gets neither. */
 export function fenceOf(computer: Pick<Computer, "id" | "lifecycle">): Fence | undefined {
-  const { lifecycle } = computer
-  return lifecycle && lifecycle.kind !== "independent" ? { id: computer.id, boot: lifecycle.boot } : undefined
-}
-
-/** What a viewer of `computer` names besides its name: its ID and boot whenever the node told them, so what the viewer
- * sends never reaches a later boot. */
-export function viewerFenceOf(computer: Pick<Computer, "id" | "lifecycle">): Fence | undefined {
   const { lifecycle } = computer
   return lifecycle ? { id: computer.id, boot: lifecycle.boot } : undefined
 }
@@ -170,7 +163,7 @@ export function computersOf(template: Template, listing: Computer[]) {
 export function isPreview(computer: Pick<Computer, "lifecycle">, template: Template | undefined): boolean {
   const { lifecycle } = computer
   if (lifecycle?.kind !== "disposable" || lifecycle.system === null) return false
-  return template?.systems.find((system) => system.id === lifecycle.system)?.version == null
+  return lifecycle.preview ?? (template?.systems.find((system) => system.id === lifecycle.system)?.version === null)
 }
 
 /** The version a linked computer runs now, while it runs one. */

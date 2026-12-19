@@ -1,5 +1,6 @@
 import { z } from "zod"
 
+import type { FirewallPolicy } from "@/computers/firewall"
 import { Refused, signedIn } from "@/lib/api"
 import { nodePrefix, SELF_NODE, type NodeId } from "@/lib/node"
 import type { Fetch, TokenStorage } from "@/store/shell"
@@ -90,6 +91,7 @@ const lifecycleSchema = z.object({
   deadline_ms: z.number().nullable(),
   /** Whether a disposable computer runs one foreground task and ends with it. */
   task: z.boolean().optional(),
+  preview: z.boolean().optional(),
   /** The copy that did not finish, which retrying or discarding settles. */
   pending_clone: z.object({ clone: z.string(), name: z.string() }).nullish(),
 })
@@ -113,7 +115,7 @@ const computerSchema = z.object({
   next_start: sizeSchema.nullable().optional(),
   /** Counts the changes of its size, so a change made from an older one is refused. */
   revision: z.number().optional(),
-  network: networkSchema,
+  network: z.union([networkSchema, z.literal("managed")]),
   project: z.string().nullable(),
   created_by: z.string(),
   created_ms: z.number(),
@@ -158,6 +160,7 @@ const failedCreateSchema = z.object({
 })
 const runtimeSchema = z.object({
   installed: z.boolean(),
+  default_network: networkSchema.optional(),
   /** Where the kernel a consent downloads comes from, while it is missing. */
   download: z.string().optional(),
   install: z.discriminatedUnion("state", [
@@ -295,8 +298,8 @@ export type TemplateAction =
 /** Where a disposable computer starts from: a published template version, or a base image on the machine. */
 export type DisposableSource = { kind: "template"; template: string; version: number } | { kind: "image"; image: string; digest: string }
 
-/** A disposable computer's source, size and lifetime in minutes. */
-export type DisposableRequest = { source: DisposableSource; minutes: number } & TemplateSize
+/** A disposable computer's source, size, lifetime in minutes, and the firewall it starts with, offline when left out. */
+export type DisposableRequest = { source: DisposableSource; minutes: number; firewall?: FirewallPolicy } & TemplateSize
 
 /** A launch on a node: a disposable computer, one that runs `command` and ends with it, a computer that starts once from a
  * template version and keeps its whole disk, or a copy of computer `source` made at its `boot` and lifecycle `revision`.

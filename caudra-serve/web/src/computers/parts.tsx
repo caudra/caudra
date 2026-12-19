@@ -134,9 +134,13 @@ function desktopOpens(computer: Pick<Computer, "state" | "capabilities" | "deskt
 /** Start or stop, a terminal while it runs, and remove after asking, which stops one that is up first. A row shows its
  * desktop too and keeps changing its size and remove in its menu, and a page header puts remove first and the terminal
  * last. A computer from a template says what a stop resets, a preview has no stop and is discarded, a draft leads to its
- * template and admin terminal, and a linked computer pins or follows. Answers once the computer is gone through
- * `removed`. */
-export function ComputerActions({ node, computer, layout, removed, changeSize }: { node: NodeId; computer: Computer; layout: "row" | "header"; removed?: () => void; changeSize?: () => void }) {
+ * template and admin terminal, and a linked computer pins or follows. While a confirmation is open, it shows and acts on
+ * the computer as it was listed when the confirmation opened, so confirming never reaches a later boot or another
+ * computer that took the name. Answers once the computer is gone through `removed`. */
+export function ComputerActions({ node, computer: listed, layout, removed, changeSize }: { node: NodeId; computer: Computer; layout: "row" | "header"; removed?: () => void; changeSize?: () => void }) {
+  const [asking, setAsking] = useState<{ confirm: "remove" | "reset"; reviewed: Computer } | null>(null)
+  const computer = asking?.reviewed ?? listed
+  const ask = (confirm: "remove" | "reset" | null) => setAsking(confirm && { confirm, reviewed: listed })
   const start = useApp((state) => state.startComputer)
   const stop = useApp((state) => state.stopComputer)
   const remove = useApp((state) => state.removeComputer)
@@ -150,7 +154,6 @@ export function ComputerActions({ node, computer, layout, removed, changeSize }:
   const adminReady = useTemplatesReady(node)
   const stopConfirm = useStopConfirm(node, computer)
   const { busy, run } = useActions()
-  const [asking, setAsking] = useState<"remove" | "reset" | null>(null)
   const [keeping, setKeeping] = useState<KeepDialog | null>(null)
   const up = isUp(computer)
   const kind = kindOf(computer)
@@ -163,7 +166,7 @@ export function ComputerActions({ node, computer, layout, removed, changeSize }:
     )
   }
   const removing = async () => {
-    const refusal = await remove(node, computer.name, up)
+    const refusal = await remove(node, computer, up)
     if (refusal === null) removed?.()
     return refusal
   }
@@ -177,8 +180,8 @@ export function ComputerActions({ node, computer, layout, removed, changeSize }:
       title={disposable ? discardTitle(computer.name) : removeTitle(computer.name)}
       detail={preview ? DISCARD_DETAIL : disposable ? DISCARD_DISPOSABLE_DETAIL : kind === "draft" ? removeDraftDetail(template?.name ?? computer.name) : removeDetail(up)}
       confirm={disposable ? DISCARD : up ? STOP_AND_REMOVE : REMOVE}
-      open={asking === "remove"}
-      onOpenChange={(open) => setAsking(open ? "remove" : null)}
+      open={asking?.confirm === "remove"}
+      onOpenChange={(open) => ask(open ? "remove" : null)}
       onConfirm={() => void run("remove", removing)}
       testId="computer-remove-confirm"
     >
@@ -190,13 +193,13 @@ export function ComputerActions({ node, computer, layout, removed, changeSize }:
       title={stopTitle(computer.name)}
       detail={stopConfirm.detail}
       confirm={stopConfirm.confirm}
-      open={asking === "reset"}
-      onOpenChange={(open) => setAsking(open ? "reset" : null)}
-      onConfirm={() => void run("stop", () => stop(node, computer.name))}
+      open={asking?.confirm === "reset"}
+      onOpenChange={(open) => ask(open ? "reset" : null)}
+      onConfirm={() => void run("stop", () => stop(node, computer))}
       testId="computer-reset-confirm"
     />
   )
-  const stopping = () => (kind === "linked" ? setAsking("reset") : void run("stop", () => stop(node, computer.name)))
+  const stopping = () => (kind === "linked" ? ask("reset") : void run("stop", () => stop(node, computer)))
   const pin = async (version: number | null) => {
     if (!lifecycle || !template) return null
     const answer = await changeTemplates(node, { action: "pin", id: computer.id, revision: lifecycle.revision, version })
@@ -209,7 +212,7 @@ export function ComputerActions({ node, computer, layout, removed, changeSize }:
     isRunning(computer) && <ActionButton action="terminal" busy={busy} icon={SquareTerminalIcon} label={OPEN_TERMINAL} variant={variant} onClick={() => void run("terminal", () => openTerminal(node, computer.name))} />
   const power = (
     <>
-      {canStart(computer) && <ActionButton action="start" busy={busy} icon={PlayIcon} label={START} variant="outline" onClick={() => void run("start", () => start(node, computer.name))} />}
+      {canStart(computer) && <ActionButton action="start" busy={busy} icon={PlayIcon} label={START} variant="outline" onClick={() => void run("start", () => start(node, computer))} />}
       {up && !disposable && <ActionButton action="stop" busy={busy} icon={SquareIcon} label={STOP} variant="outline" onClick={stopping} />}
     </>
   )
@@ -254,7 +257,7 @@ export function ComputerActions({ node, computer, layout, removed, changeSize }:
           : []),
         ...keepActions,
         ...(changeSize ? [{ label: CHANGE_SIZE, icon: ScalingIcon, movesFocus: true, onSelect: changeSize, testId: "computer-change-size" }] : []),
-        { label: removeLabel, icon: Trash2Icon, destructive: true, movesFocus: true, disabled: busy !== null, onSelect: () => setAsking("remove"), testId: "computer-remove" },
+        { label: removeLabel, icon: Trash2Icon, destructive: true, movesFocus: true, disabled: busy !== null, onSelect: () => ask("remove"), testId: "computer-remove" },
       ]} />
       {confirm()}
       {reset}

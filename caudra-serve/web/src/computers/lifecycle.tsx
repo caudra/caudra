@@ -104,15 +104,17 @@ export function DraftNotice({ node, computer, className, onTemplatePage }: { nod
   )
 }
 
-/** Where a preview comes from and when it ends, with Discard after asking. */
+/** Where a preview comes from and when it ends, with Discard after asking, which discards the preview as it was when
+ * asked. */
 function PreviewNotice({ node, computer, deadline }: { node: NodeId; computer: Computer; deadline: number }) {
   const template = useTemplateOf(node, computer)
   const remove = useApp((state) => state.removeComputer)
   const soon = useClock((now) => endsSoon(deadline, now))
   const [busy, setBusy] = useState(false)
-  const discard = async () => {
+  const [reviewed, setReviewed] = useState<Computer | null>(null)
+  const discard = async (preview: Computer) => {
     setBusy(true)
-    const refused = await remove(node, computer.name, true)
+    const refused = await remove(node, preview, true)
     setBusy(false)
     if (refused) toast.error(sentence(refused.error))
   }
@@ -122,7 +124,7 @@ function PreviewNotice({ node, computer, deadline }: { node: NodeId; computer: C
       action={
         <>
           <PreviewLeft deadline={deadline} />
-          <ConfirmAction title={discardTitle(computer.name)} detail={DISCARD_DETAIL} confirm={DISCARD} onConfirm={() => void discard()} testId="desktop-discard-confirm">
+          <ConfirmAction title={discardTitle(computer.name)} detail={DISCARD_DETAIL} confirm={DISCARD} open={reviewed !== null} onOpenChange={(open) => setReviewed(open ? computer : null)} onConfirm={() => { if (reviewed) void discard(reviewed) }} testId="desktop-discard-confirm">
             <Button size="xs" variant="outline" disabled={busy} aria-busy={busy} className="pointer-coarse:min-h-11" data-testid="desktop-discard">
               <Trash2Icon aria-hidden />
               {DISCARD_PREVIEW}

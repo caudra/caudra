@@ -3,11 +3,13 @@ import { MonitorIcon, PlusIcon, TimerIcon } from "lucide-react"
 import { useShallow } from "zustand/react/shallow"
 
 import { UNAVAILABLE, type Computer, type ComputerImage, type FailedCreate } from "@/computers/api"
+import { FIREWALLS } from "@/computers/firewall"
 import { START_DISPOSABLE, type LaunchedTask } from "@/computers/launches"
 import { COMPUTERS_TAB, kindOf, NEW_TEMPLATE, TEMPLATES } from "@/computers/templates"
 import { COMPUTERS_TITLE } from "@/computers/text"
 import { docsAddress } from "@/docs/address"
 import { useNodeComputers, useWatchTemplates } from "@/headless/use-computers"
+import { useNodeFirewalls } from "@/headless/use-firewalls"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import { machineLabel, nodeComputers, nodeOffline, remoteMachines, useApp, type AppState } from "@/store"
 import { EmptyState } from "#web/components/surfaces/empty-state"
@@ -19,9 +21,10 @@ import { useDocsNavigation } from "#web/docs/navigation"
 import topics from "#web/docs/topics.json"
 import { PageHeader } from "#web/fleet/layout"
 import { MachineMark } from "#web/nodes/machine-mark"
-import { computersSearch, COMPUTERS_PATH, TEMPLATES_TAB, useOpenTemplate, type ComputersSearch } from "./address"
+import { computersSearch, COMPUTERS_PATH, FIREWALLS_TAB, TEMPLATES_TAB, useOpenTemplate, type ComputersSearch } from "./address"
 import { ComputerCard, OFFLINE, OFFLINE_LISTED, OFFLINE_UNLISTED } from "./computer-card"
 import { NEW_COMPUTER } from "./create-dialog"
+import { FirewallsTab } from "./firewalls-tab"
 import { CreateComputerDialog } from "./new-computer-dialog"
 import { FailedCreateCard, FailedRead, RuntimeCard } from "./parts"
 import { NewTemplateDialog } from "./template-dialogs"
@@ -73,6 +76,7 @@ function ComputerList({ node, listing, failed = [], images, reachable }: { node:
 function MachineComputers({ node, offline, unavailable }: { node: NodeId; offline: boolean; unavailable: string }) {
   const { listing, error, runtime, runtimeError, images } = useNodeComputers(node, !offline)
   useWatchTemplates(node, !offline && listing?.some((computer) => kindOf(computer) !== "independent") === true)
+  useNodeFirewalls(node, !offline && listing !== null && listing.length > 0)
   const refresh = useApp((state) => state.refreshComputers)
   const retry = () => void refresh(node)
   const installed = runtime?.installed ?? false
@@ -130,7 +134,7 @@ function templatable(state: AppState): NodeId[] {
   return creatable(state).filter((node) => nodeComputers(state, node).templates?.state === "ready")
 }
 
-const TABS = [["computers", COMPUTERS_TAB], [TEMPLATES_TAB, TEMPLATES]] as const
+const TABS = [["computers", COMPUTERS_TAB], [TEMPLATES_TAB, TEMPLATES], [FIREWALLS_TAB, FIREWALLS]] as const
 
 /** The computers of the server's own node and of each machine linked to it, grouped by machine once any is linked, the
  * kernel's consent card while a machine's is missing, and the New computer dialog, which the address opens. */
@@ -143,6 +147,7 @@ export function ComputersPage() {
   const openTemplate = useOpenTemplate()
   const search = useRouterState({ select: (state) => computersSearch(state.location.search) })
   const templates = search.tab === TEMPLATES_TAB
+  const firewalls = search.tab === FIREWALLS_TAB
   const show = (next: ComputersSearch) => void router.navigate({ to: COMPUTERS_PATH, search: next, replace: true })
   const showCreate = (open: boolean) => show({ ...(templates && { tab: TEMPLATES_TAB }), ...(open && { create: true }) })
   const showDisposable = (open: boolean) => show(open ? { disposable: true } : {})
@@ -155,7 +160,7 @@ export function ComputersPage() {
         topic="computers"
         description={COMPUTERS_DETAIL}
         actions={
-          (grouped || serverRuns) && (
+          (grouped || serverRuns) && !firewalls && (
             <>
               {!templates && (
                 <Button size="sm" variant="outline" className="pointer-coarse:min-h-11" disabled={creatableNow.length === 0} onClick={() => showDisposable(true)} data-testid="disposable-new">
@@ -172,7 +177,7 @@ export function ComputersPage() {
         }
       />
       {(grouped || serverRuns) && (
-        <Tabs value={templates ? TEMPLATES_TAB : "computers"} onValueChange={(value) => show(value === TEMPLATES_TAB ? { tab: TEMPLATES_TAB } : {})}>
+        <Tabs value={search.tab ?? "computers"} onValueChange={(value) => show(computersSearch({ tab: value }))}>
           <TabsList variant="line" className="h-10 pointer-coarse:h-11">
             {TABS.map(([value, label]) => <TabsTrigger key={value} value={value} className="pointer-coarse:min-h-11" data-testid={`computers-tab-${value}`}>{label}</TabsTrigger>)}
           </TabsList>
@@ -180,13 +185,15 @@ export function ComputersPage() {
       )}
       {templates ? (
         <TemplatesTab machines={grouped ? machines : [SELF_NODE]} />
+      ) : firewalls ? (
+        <FirewallsTab machines={grouped ? machines : [SELF_NODE]} />
       ) : grouped ? (
         <div className="flex flex-col gap-6">{machines.map((node) => <MachineSection key={node} node={node} />)}</div>
       ) : (
         <MachineComputers node={SELF_NODE} offline={false} unavailable={NO_SERVICE} />
       )}
-      {search.create && !templates && creatableNow.length > 0 && <CreateComputerDialog machines={creatableNow} close={() => showCreate(false)} />}
-      {search.disposable && !templates && creatableNow.length > 0 && <StartDisposableSheet machines={creatableNow} close={() => showDisposable(false)} />}
+      {search.create && !search.tab && creatableNow.length > 0 && <CreateComputerDialog machines={creatableNow} close={() => showCreate(false)} />}
+      {search.disposable && !search.tab && creatableNow.length > 0 && <StartDisposableSheet machines={creatableNow} close={() => showDisposable(false)} />}
       {search.create && templates && templatableNow.length > 0 && <NewTemplateDialog machines={templatableNow} close={() => showCreate(false)} created={openTemplate} />}
     </>
   )

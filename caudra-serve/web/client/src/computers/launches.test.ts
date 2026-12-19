@@ -22,6 +22,8 @@ test("a disposable computer from a published version or an image is no preview, 
   expect(isPreview(disposable(3), TEMPLATE)).toBe(true)
   expect(kindPill(disposable(3), TEMPLATE)?.label).toBe(PREVIEW_PILL)
   expect(isPreview(disposable(2), TEMPLATE)).toBe(false)
+  expect(isPreview(disposable(2), undefined)).toBe(false)
+  expect(isPreview({ lifecycle: { ...disposable(2).lifecycle!, preview: true } }, TEMPLATE)).toBe(true)
   expect(kindPill(disposable(2), TEMPLATE)?.label).toBe(DISPOSABLE_PILL)
   expect(sourceText(disposable(2), TEMPLATE)).toBe("web-dev v2")
   expect(isPreview(disposable(null), undefined)).toBe(false)
@@ -40,6 +42,8 @@ test("disposable sources list the current version first, then the others newest 
   ])
   expect(sources[0]!.size).toEqual({ size: { cpus: 4, memory_mib: 8192, disk_gib: 24 }, home_gib: 12 })
   expect(sources[2]!.source).toEqual({ kind: "image", image: "dev-ubuntu", digest: DIGEST })
+  const replacement = disposableSources([], [{ ...local, local_digest: "sha256:2" }], [])
+  expect(replacement[0]!.key).not.toBe(sources[2]!.key)
 })
 
 test.each([

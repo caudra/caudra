@@ -186,6 +186,52 @@ test("a copy that did not finish says until when its disposable waits, and Try a
   expect(launches(sent)).toEqual([{ protocol: LAUNCH_PROTOCOL, action: "retry_clone", source: `cmp_${DISPOSABLE}`, revision: 6 }])
 })
 
+/** Lists `computers` in place of what `listed` held, as another client's change would, and reads them again. */
+async function relist(store: Awaited<ReturnType<typeof mount>>["store"], listed: Computer[], ...computers: Computer[]) {
+  listed.splice(0, listed.length, ...computers)
+  await act(() => store.getState().refreshComputers(SELF_NODE))
+  await settled()
+}
+
+test.each([
+  ["Remove", "replaced by name", { id: "cmp_replaced", lifecycle: lifecycle("independent", { boot: 1 }), state: "stopped" }, "computer-remove", "computer-remove-confirm", `${computerPath("own")}?stop=true&id=cmp_own&boot=2`],
+  ["Stop and reset", "booted again", { lifecycle: lifecycle("linked", { boot: 3 }) }, "computer-stop", "computer-reset-confirm", `${computerPath("own")}/stop?id=cmp_own&boot=2`],
+] as const)("%s confirmed after another client %s acts on the computer and boot it asked about", async (_, _change, changed, asker, confirmer, path) => {
+  const own = computer("own", lifecycle(confirmer === "computer-reset-confirm" ? "linked" : "independent"))
+  const listed = [own]
+  const { sent, store } = await mount("computers", listed, SUPPORTED)
+  if (asker === "computer-remove") await openMenu(testId("computer-menu")!)
+  await act(async () => testId(asker)!.click())
+  await relist(store, listed, { ...own, ...changed })
+  await act(async () => testId(confirmer)!.click())
+  await settled()
+  expect(sent.filter((request) => request.path.startsWith(computerPath("own"))).map((request) => request.path)).toEqual([path])
+})
+
+test("Clone confirmed after the computer started again copies the boot and revision its dialog opened at", async () => {
+  const own = computer("own", lifecycle("independent"), "stopped")
+  const listed = [own]
+  const { sent, store } = await mount("computers", listed, SUPPORTED, () => ({ computer: computer(COPY, lifecycle("independent"), "stopped") }))
+  await openMenu(testId("computer-menu")!)
+  await act(async () => testId("computer-clone")!.click())
+  await relist(store, listed, { ...own, state: "running", lifecycle: lifecycle("independent", { boot: 3, revision: 5 }) })
+  expect(testId("copy-stops")).toBeNull()
+  await act(async () => testId("copy-confirm")!.click())
+  await settled()
+  expect(launches(sent)).toEqual([{ protocol: LAUNCH_PROTOCOL, action: "clone", source: "cmp_own", boot: 2, revision: 4, name: copyName("own"), stop: false }])
+})
+
+test("discarding a copy that did not finish settles it from the revision listed when asked", async () => {
+  const pending = disposable({ revision: 6, pending: "clone", pending_clone: { clone: "cmp_kept", name: COPY } })
+  const listed = [pending]
+  const { sent, store } = await mount("computers", listed, SUPPORTED)
+  await act(async () => testId("copy-discard")!.click())
+  await relist(store, listed, { ...pending, lifecycle: { ...pending.lifecycle!, revision: 7 } })
+  await act(async () => testId("copy-discard-confirm")!.click())
+  await settled()
+  expect(launches(sent)).toEqual([{ protocol: LAUNCH_PROTOCOL, action: "discard_clone", source: `cmp_${DISPOSABLE}`, revision: 6 }])
+})
+
 test("New computer from a template version can start independent of it, which keeps its whole disk", async () => {
   const { sent } = await mount("create", [computer(DRAFT, lifecycle("draft"), "stopped")], SUPPORTED, () => ({ computer: computer(COPY, lifecycle("independent")) }))
   await openMenu(testId("computer-create-source")!)

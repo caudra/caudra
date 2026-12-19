@@ -5,7 +5,7 @@ import { computerPath, computersPath, UNAVAILABLE, type Computer, type RuntimeSt
 import { nodeIdSchema, SELF_NODE } from "@/lib/node"
 import { TEST_PAGE } from "@/test/page"
 import { createAppStore, nodeComputers, terminalTab, type TokenStorage } from "@/store"
-import { NO_ADMIN, NOT_A_DRAFT } from "@/store/computers"
+import { NO_ADMIN, NOT_A_DRAFT, type ComputerTarget } from "@/store/computers"
 
 const NAME = "dev"
 const OTHER = "web-test"
@@ -152,6 +152,20 @@ test("start, stop and remove place what the node answered in the listing", async
 
   expect(nodeComputers(app.getState(), SELF_NODE).listing).toEqual([computer(NAME, STOPPED)])
   expect(sent.filter(({ method }) => method !== "GET").map(({ path, method }) => `${method} ${path}`)).toEqual([`POST ${computerPath(NAME)}/stop`, `DELETE ${computerPath(OTHER)}?stop=true`])
+})
+
+test.each(["start", "stop", "remove"] as const)("a %s of the computer the person reviewed names its ID and boot, never the one listed under its name since", async (action) => {
+  const own = (id: string, boot: number): Computer => ({ ...computer(NAME), id, lifecycle: { kind: "independent", template: null, pinned: null, system: null, boot, revision: 1, pending: null, deadline_ms: null } })
+  const reviewed = own(`cmp_${NAME}`, 1)
+  const { app, sent } = store((path) => (path === LIST ? Response.json([own("cmp_replaced", 4)]) : path === RUNTIME ? Response.json(INSTALLED) : undefined))
+  await app.getState().refreshComputers(SELF_NODE)
+  const { startComputer, stopComputer, removeComputer } = app.getState()
+  const run = (target: ComputerTarget) => (action === "start" ? startComputer(SELF_NODE, target) : action === "stop" ? stopComputer(SELF_NODE, target) : removeComputer(SELF_NODE, target, true))
+  void run(reviewed)
+  void run(NAME)
+  await settle()
+  const at = action === "remove" ? `${computerPath(NAME)}?stop=true&` : `${computerPath(NAME)}/${action}?`
+  expect(sent.filter(({ method }) => method !== "GET").map(({ path }) => path)).toEqual([`${at}id=cmp_${NAME}&boot=1`, `${at}id=cmp_replaced&boot=4`])
 })
 
 test("a create sends only the sizes given, and a refusal answers its reason", async () => {

@@ -103,7 +103,7 @@ function TakeOver({ takeOver, unavailable }: Pick<StripProps, "takeOver" | "unav
   return (
     <Control className="browser-button desktop-primary" unavailable={unavailable} onClick={takeOver} data-testid="desktop-take-over">
       <HandIcon />
-      {TAKE_OVER}
+      <span>{TAKE_OVER}</span>
     </Control>
   )
 }
@@ -112,7 +112,7 @@ function HandBack({ send, unavailable }: Pick<StripProps, "send" | "unavailable"
   return (
     <Control className="browser-button desktop-primary" unavailable={unavailable} onClick={() => send({ type: "handBack" })} data-testid="desktop-hand-back">
       <Undo2Icon />
-      {HAND_BACK}
+      <span>{HAND_BACK}</span>
     </Control>
   )
 }

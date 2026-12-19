@@ -12,6 +12,7 @@ import { When } from "#web/apps/manage/parts"
 import { ListCard } from "#web/components/surfaces/list-card"
 import { StatusPill } from "#web/components/surfaces/status-pill"
 import { PendingCopyNotice } from "./copy-dialog"
+import { FirewallButton } from "./firewall-sheet"
 import { KindPills, useTemplateOf } from "./lifecycle"
 import { ComputerActions, ComputerStatePill, CreationProgress, NextStartPill } from "./parts"
 import { ChangeSizeDialog } from "./size-dialog"
@@ -45,6 +46,7 @@ export function ComputerCard({ node, computer, images, reachable }: { node: Node
           {computer.capabilities.desktop && <StatusPill size="sm" label={DESKTOP} />}
           <NextStartPill computer={computer} />
           <KindPills node={node} computer={computer} />
+          {computer.state !== "creating" && <FirewallButton node={node} computer={computer} reachable={reachable} />}
           {copying && <StatusPill size="sm" tone="busy" icon={LoaderCircleIcon} spin label={COPYING} data-testid="computer-copying" />}
           {reachable && <ComputerActions node={node} computer={computer} layout="row" changeSize={() => setSizing(true)} />}
         </>

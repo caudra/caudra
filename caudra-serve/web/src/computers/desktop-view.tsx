@@ -38,7 +38,8 @@ import {
   sizeValue,
   stripState,
 } from "@/computers/desktop"
-import { viewerFenceOf } from "@/computers/templates"
+import type { Computer } from "@/computers/api"
+import { fenceOf } from "@/computers/templates"
 import {
   ACTUAL_SIZE,
   CLIPBOARD,
@@ -90,6 +91,7 @@ import {
   WAITS_FOR_DESKTOP,
 } from "@/computers/text"
 import { useNodeComputers } from "@/headless/use-computers"
+import { useNodeFirewalls } from "@/headless/use-firewalls"
 import type { NodeId } from "@/lib/node"
 import { randomId } from "@/lib/random-id"
 import { machineLabel, nodeOffline, useApp } from "@/store"
@@ -109,6 +111,7 @@ import { addToLabel, AddToSessionMenu, sendOrPick, useSessionPickerDialog } from
 import { useSendTo } from "#web/sessions/use-send-to"
 import { useOpenComputerDesktop, useOpenComputerTerminal } from "./address"
 import { DisposableEnding, DisposableStatus, useDisposableDeadline } from "./disposable-status"
+import { DesktopFirewall } from "./firewall-sheet"
 import { DesktopLifecycle, useStopConfirm } from "./lifecycle"
 import { OPEN_TERMINAL, START } from "./parts"
 import { ConnectionBadge, HeaderMenu, Identity, MoreMenu, Toggle, type MenuSection } from "./desktop-header"
@@ -188,7 +191,7 @@ export function DesktopView({ node, name, place = "tab" }: { node: NodeId; name:
   const connectable = plan.kind === "connect"
   const [picture, setPicture] = useState(() => asPicture(localStorage.getItem(keptAt(PICTURE_KEY, node, name))))
   const [resolution, setResolution] = useState(() => localStorage.getItem(keptAt(RESOLUTION_KEY, node, name)))
-  const desktop = useDesktop(node, name, connectable, picture, computer ? viewerFenceOf(computer) : undefined)
+  const desktop = useDesktop(node, name, connectable, picture, computer ? fenceOf(computer) : undefined)
   const { connection, reason, error, control, cursor, guestCursor, run, size, health, decodeMs, socket, drawn, fresh, send, resize } = desktop
   const live = connection === "live"
   const unavailable = fresh ? null : OFFLINE[connection]
@@ -211,9 +214,10 @@ export function DesktopView({ node, name, place = "tab" }: { node: NodeId; name:
   const [locked, setLocked] = useState(false)
   const [selecting, setSelecting] = useState(false)
   const [shot, setShot] = useState<ImageAttachment | null>(null)
-  const [stopping, setStopping] = useState(false)
-  const stopConfirm = useStopConfirm(node, computer)
+  const [stopping, setStopping] = useState<Computer | null>(null)
+  const stopConfirm = useStopConfirm(node, stopping ?? computer)
   const disposable = useDisposableDeadline(node, computer)
+  useNodeFirewalls(node, !offline && !!computer)
   const [starting, setStarting] = useState(false)
 
   const sendTo = useSendTo({ kind: "other", key: `computer:${node}:${name}` }, control?.hold ? [{ id: control.hold.session, reason: WAITS_FOR_DESKTOP }] : [], STAY)
@@ -390,13 +394,15 @@ export function DesktopView({ node, name, place = "tab" }: { node: NodeId; name:
   }
   const showDetails = () => void router?.navigate({ to: "/hub/computers/$node/$name", params: { node, name } })
   const start = async () => {
+    if (!computer) return
     setStarting(true)
-    const refusal = await startComputer(node, name)
+    const refusal = await startComputer(node, computer)
     setStarting(false)
     if (refusal) toast.error(refusal.error)
   }
   const stop = async () => {
-    const refusal = await stopComputer(node, name)
+    if (!stopping) return
+    const refusal = await stopComputer(node, stopping)
     if (refusal) toast.error(refusal.error)
   }
 
@@ -431,7 +437,7 @@ export function DesktopView({ node, name, place = "tab" }: { node: NodeId; name:
       ? { label: OPEN_IN_TAB, icon: PanelTopIcon, unavailable: null, run: () => openDesktop(node, name) }
       : { label: COMPUTER_DETAILS, icon: InfoIcon, unavailable: null, run: showDetails },
     { label: REFRESH_SCREEN, icon: RefreshCwIcon, unavailable: live ? null : OFFLINE[connection], run: desktop.refresh },
-    ...(stopConfirm ? [{ label: STOP_COMPUTER, icon: SquareIcon, unavailable: computer && !isUp(computer) ? COMPUTER_STOPPED : null, run: () => setStopping(true) }] : []),
+    ...(stopConfirm && computer ? [{ label: STOP_COMPUTER, icon: SquareIcon, unavailable: !isUp(computer) ? COMPUTER_STOPPED : null, run: () => setStopping(computer) }] : []),
   ]
   const desktopTools = connectable && !compact
   const screenSections: MenuSection[] = connectable
@@ -503,7 +509,8 @@ export function DesktopView({ node, name, place = "tab" }: { node: NodeId; name:
           {desktopTools && (
             <Toggle label={FULL_SCREEN} icon={fullscreen ? MinimizeIcon : MaximizeIcon} pressed={fullscreen} toggle={() => void toggleFullscreen()} testId="desktop-full-screen" />
           )}
-          {computer && disposable !== null && <DisposableStatus node={node} computer={computer} deadline={disposable} />}
+          {computer && disposable === null && computer.state !== "creating" && !offline && <DesktopFirewall node={node} computer={computer} opened={() => release(false)} />}
+          {computer && disposable !== null && <DisposableStatus node={node} computer={computer} deadline={disposable} opened={() => release(false)} />}
           <MoreMenu sections={moreSections} onOpenChange={menuOpened} />
         </div>
       </div>
@@ -582,8 +589,8 @@ export function DesktopView({ node, name, place = "tab" }: { node: NodeId; name:
         title={stopTitle(name)}
         detail={stopConfirm?.detail ?? STOP_DETAIL}
         confirm={stopConfirm?.confirm ?? STOP}
-        open={stopping}
-        onOpenChange={setStopping}
+        open={stopping !== null}
+        onOpenChange={(open) => { if (!open) setStopping(null) }}
         onConfirm={() => void stop()}
         testId="desktop-stop-confirm"
       />

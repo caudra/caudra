@@ -312,11 +312,28 @@
   }
 }
 @container (max-width: 480px) {
+  .desktop-identity {
+    min-width: 60px;
+  }
+  .desktop-identity .browser-button {
+    flex-shrink: 1;
+    min-width: 44px;
+    padding-inline: 0.25rem;
+  }
   .desktop-meta {
     display: none;
   }
   .desktop-name {
     max-width: 8rem;
+  }
+}
+@container (max-width: 340px) {
+  .desktop-header .desktop-primary span {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
   }
 }
 .desktop-view:fullscreen {

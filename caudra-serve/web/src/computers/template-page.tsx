@@ -107,26 +107,27 @@ function Section({ title, count, children, testId }: { title: string; count?: nu
 }
 
 /** The draft as a computer row, with sealing its system as a candidate, which stops it first after saying what that
- * ends. */
-function DraftSection({ node, template, draft }: { node: NodeId; template: Template; draft: Computer | undefined }) {
+ * ends. Confirming seals the draft and template as they were when asked. */
+function DraftSection({ node, template, draft: listed }: { node: NodeId; template: Template; draft: Computer | undefined }) {
   const stop = useApp((state) => state.stopComputer)
   const { busy, run } = useChange(node)
-  const [asking, setAsking] = useState(false)
+  const [asking, setAsking] = useState<{ draft: Computer; revision: number } | null>(null)
   const [stopping, setStopping] = useState(false)
+  const draft = asking?.draft ?? listed
   if (!draft) return <Section title={DRAFT} testId="template-draft"><Notice tone="warning">{DRAFT_MISSING}</Notice></Section>
   const up = isUp(draft)
   const sealing = busy === "seal" || stopping
-  const seal = async () => {
-    if (up) {
+  const seal = async ({ draft, revision }: { draft: Computer; revision: number }) => {
+    if (isUp(draft)) {
       setStopping(true)
-      const refused = await stop(node, draft.name)
+      const refused = await stop(node, draft)
       setStopping(false)
       if (refused) {
         toast.error(sentence(refused.error))
         return
       }
     }
-    await run("seal", { action: "seal", template: template.id, revision: template.revision })
+    await run("seal", { action: "seal", template: template.id, revision })
   }
   return (
     <Section title={DRAFT} testId="template-draft">
@@ -140,9 +141,9 @@ function DraftSection({ node, template, draft }: { node: NodeId; template: Templ
           detail={sealDetail(up)}
           confirm={up ? STOP_AND_SEAL : SEAL}
           destructive={false}
-          open={asking}
-          onOpenChange={setAsking}
-          onConfirm={() => void seal()}
+          open={asking !== null}
+          onOpenChange={(open) => setAsking(open ? { draft, revision: template.revision } : null)}
+          onConfirm={() => { if (asking) void seal(asking) }}
           testId="template-seal-confirm"
         >
           <Button size="sm" disabled={sealing || draft.state === "creating"} aria-busy={sealing} className="pointer-coarse:min-h-11" data-testid="template-seal">

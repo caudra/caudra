@@ -3,10 +3,13 @@ import { Link, useNavigate, useParams } from "@tanstack/react-router"
 import { ArrowLeftIcon, MonitorIcon, PanelTopIcon, ScalingIcon, SquareTerminalIcon, XIcon } from "lucide-react"
 
 import type { Computer, ComputerImage } from "@/computers/api"
+import { networkDetail } from "@/computers/firewall"
+import { NETWORK } from "@/computers/launches"
 import { CHANGE_SIZE } from "@/computers/size"
 import { endsAt, keepsText, kindOf, sourceText } from "@/computers/templates"
 import { creatorText, desktopText, imageText, isRunning, resourcesText } from "@/computers/text"
 import { useComputerTerminals, useNodeComputers, useWatchTemplates } from "@/headless/use-computers"
+import { useNodeFirewalls } from "@/headless/use-firewalls"
 import { nodeIdSchema, type NodeId } from "@/lib/node"
 import { machineLabel, nodeOffline, useApp } from "@/store"
 import { NO_STATUS, terminalKey } from "@/store/terminals"
@@ -25,6 +28,7 @@ import { INLINE_MARK } from "#web/hub-provider-accounts/manage-nodes"
 import { MachineMark } from "#web/nodes/machine-mark"
 import { COMPUTERS_PATH, useShowCenterTab } from "./address"
 import { PendingCopyNotice } from "./copy-dialog"
+import { FirewallButton, useFirewallOf } from "./firewall-sheet"
 import { DraftNotice, KindPills, useTemplateOf } from "./lifecycle"
 import { ComputerActions, ComputerLogs, ComputerStatePill, CreationProgress, FailedCreateCard, FailedRead, NextStartPill } from "./parts"
 import { ChangeSizeDialog } from "./size-dialog"
@@ -124,6 +128,7 @@ function DetailsSection({ node, computer, images }: { node: NodeId; computer: Co
   const { capabilities, lifecycle } = computer
   const source = sourceText(computer, useTemplateOf(node, computer))
   const keeps = keepsText(kindOf(computer))
+  const { summary, view } = useFirewallOf(node, computer)
   return (
     <DetailList testId="computer-details">
       {source && <DetailRow name="Template">{source}</DetailRow>}
@@ -134,7 +139,7 @@ function DetailsSection({ node, computer, images }: { node: NodeId; computer: Co
       {computer.image_digest && <DetailRow name="Digest"><code className="break-all">{computer.image_digest}</code></DetailRow>}
       <DetailRow name="Resources">{sizeSummary(computer)}</DetailRow>
       {computer.home_gib != null && <DetailRow name="/home">{`${computer.home_gib} GiB`}</DetailRow>}
-      <DetailRow name="Network">{computer.network === "public" ? "Internet, not this machine's network" : "Offline"}</DetailRow>
+      <DetailRow name={NETWORK}>{networkDetail(summary, view?.status)}</DetailRow>
       <DetailRow name="Desktop">{desktopText(computer)}</DetailRow>
       {capabilities.user && <DetailRow name="User">{capabilities.user}</DetailRow>}
       {computer.project && <DetailRow name="Project">{computer.project}</DetailRow>}
@@ -157,6 +162,7 @@ export function ComputerDetailPage({ node, name }: { node: NodeId; name: string 
   const [sizing, setSizing] = useState(false)
   const failed = offline ? undefined : runtime?.failed.find((create) => create.name === name)
   useWatchTemplates(node, !offline && computer !== undefined && kindOf(computer) !== "independent")
+  useNodeFirewalls(node, !offline && computer !== undefined)
   return (
     <>
       <Link to={COMPUTERS_PATH} className="flex items-center gap-1 self-start text-sm text-muted-foreground hover:text-foreground pointer-coarse:min-h-11" data-testid="all-computers">
@@ -186,6 +192,7 @@ export function ComputerDetailPage({ node, name }: { node: NodeId; name: string 
             <ComputerStatePill computer={computer} />
             <NextStartPill computer={computer} />
             <KindPills node={node} computer={computer} />
+            {computer.state !== "creating" && <FirewallButton node={node} computer={computer} reachable />}
             {machine && <span><MachineMark node={node} className={INLINE_MARK} />{machine}</span>}
             <span>{creatorText(computer.created_by)}</span>
             {computer.used_ms > 0 && <span>Used <When at={computer.used_ms} /></span>}

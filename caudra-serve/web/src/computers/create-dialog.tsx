@@ -155,6 +155,7 @@ export function ImageForm({ node, name, setName, busy, setBusy, before, leave }:
 }) {
   const id = useId()
   const images = useApp((state) => nodeComputers(state, node).images)
+  const network = useApp((state) => nodeComputers(state, node).runtime?.default_network)
   const imagesError = useApp((state) => nodeComputers(state, node).imagesError)
   const readImages = useApp((state) => state.readComputerImages)
   const create = useApp((state) => state.createComputer)
@@ -182,6 +183,7 @@ export function ImageForm({ node, name, setName, busy, setBusy, before, leave }:
     const request: CreateComputer = {
       name: name.trim(),
       image: source,
+      ...(network && { network }),
       ...(fromArchive && { archive: archivePath.trim() }),
       ...(sizes.cpus && { cpus: sizes.cpus }),
       ...(sizes.memory && { memory_mib: sizes.memory * MIB_PER_GIB }),
@@ -259,6 +261,9 @@ export function ImageForm({ node, name, setName, busy, setBusy, before, leave }:
           {sizeField(MEMORY, memory, setMemory, "memory", "computer-create-memory")}
           {sizeField(DISK, disk, setDisk, "disk", "computer-create-disk")}
         </div>
+        <p className="text-xs text-muted-foreground" data-testid="computer-create-summary">
+          This computer keeps its system and home after a stop. {network === "public" ? "It can reach the public internet." : network === "none" ? "It has no network device." : "It uses this machine's default network settings."}
+        </p>
         {failure && <Notice tone="danger" role="alert" data-testid="computer-create-failed"><ServerText message={sentence(failure)} /></Notice>}
       </DialogBody>
       <DialogFooter>

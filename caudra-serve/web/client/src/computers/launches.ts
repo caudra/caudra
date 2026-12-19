@@ -32,7 +32,6 @@ export const RUN_COMMAND_DETAIL = "Runs one command and ends when it exits."
 export const READING_SOURCES = "Reading this machine's templates and images…"
 export const NETWORK = "Network"
 export const OFFLINE = "Offline"
-const INTERNET = "Internet"
 export const OFFLINE_DETAIL = "No connections in or out. You still see its desktop and terminals."
 export const ENDS_AFTER = "Ends after"
 export const AT_THE_LATEST = "At the latest"
@@ -118,7 +117,7 @@ export interface LaunchedTask {
 }
 
 export function sourceKey(source: DisposableSource): string {
-  return source.kind === "template" ? `${source.template}@${source.version}` : `image:${source.image}`
+  return source.kind === "template" ? `${source.template}@${source.version}` : `image:${source.image}@${source.digest}`
 }
 
 function sizeOf(computer: Pick<Computer, "cpus" | "memory_mib" | "disk_gib" | "home_gib"> | undefined): TemplateSize {
@@ -278,10 +277,6 @@ export function pathProblem(path: string, chosen: string[]): string | null {
   if (!path.startsWith("/")) return NOT_ABSOLUTE
   if (fileName(path) === "") return NOT_A_FILE
   return chosen.includes(path) ? ALREADY_ADDED : null
-}
-
-export function networkText(network: Computer["network"]): string {
-  return network === "none" ? OFFLINE : INTERNET
 }
 
 /** What a disposable computer's status reads in its desktop's header. */

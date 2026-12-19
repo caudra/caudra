@@ -1,8 +1,9 @@
 import { useEffect, useId, useRef, useState, type FormEvent } from "react"
-import { ChevronDownIcon, LoaderCircleIcon, TimerIcon, WifiOffIcon } from "lucide-react"
+import { ChevronDownIcon, LoaderCircleIcon, TimerIcon } from "lucide-react"
 import { toast } from "sonner"
 
 import type { ComputerRefusal, DisposableRequest, LaunchAction } from "@/computers/api"
+import { OFFLINE_POLICY, widens, type FirewallPolicy } from "@/computers/firewall"
 import {
   AT_THE_LATEST,
   COMMAND,
@@ -20,10 +21,7 @@ import {
   launchesOutdated,
   LIFETIMES,
   lifetimeText,
-  NETWORK,
   NO_DISPOSABLE_SOURCE,
-  OFFLINE,
-  OFFLINE_DETAIL,
   OPEN,
   OPEN_IT,
   READING_SOURCES,
@@ -41,8 +39,10 @@ import {
   type LaunchView,
   type SourceOption,
 } from "@/computers/launches"
+import { dropShortcut, keepShortcut, readShortcuts, SHORTCUT_GONE, SHORTCUT_NOT_KEPT, shortcutSaved, type LaunchShortcut } from "@/computers/shortcuts"
 import { CURRENT, readyText, templatesOf } from "@/computers/templates"
 import { useWatchTemplates } from "@/headless/use-computers"
+import { useNodeFirewalls } from "@/headless/use-firewalls"
 import type { NodeId } from "@/lib/node"
 import { isComputerRefusal, machineLabel, nodeComputers, useApp } from "@/store"
 import { ServerText } from "#web/components/server-text"
@@ -57,6 +57,7 @@ import { useFocusReturn } from "#web/hooks/use-focus-return"
 import { useClock } from "#web/hooks/use-now"
 import { useOpenComputerDesktop, useOpenComputerTerminal, useShowComputers } from "./address"
 import { CANCEL, MachineSelect } from "./create-dialog"
+import { LaunchNetwork, SaveShortcut, ShortcutPicker } from "./launch-network"
 import { sentence } from "./parts"
 import { ChoiceCards, KEEPS_STARTING, SizeFields, sizeOf, typedSize, type SizeDraft } from "./template-dialogs"
 
@@ -142,12 +143,13 @@ function ViewChoice({ view, choose, desktop, disabled }: { view: LaunchView; cho
 }
 
 /** Starts a fresh disposable computer on one of `machines`: from a template version or an image, opening its desktop or a
- * terminal once ready or running one command until it exits, offline, and deleted after the chosen lifetime. */
+ * terminal once ready or running one command until it exits, offline unless the person allows more, and deleted after the
+ * chosen lifetime. */
 export function StartDisposableSheet({ machines, start, close }: { machines: NodeId[]; start?: DisposableStart; close: () => void }) {
   const id = useId()
   const returnFocus = useFocusReturn(true)
-  const [picked, setPicked] = useState<NodeId | null>(start?.node ?? null)
-  const node = picked !== null && machines.includes(picked) ? picked : machines[0]!
+  const [picked, setPicked] = useState(start?.node ?? machines[0]!)
+  const node = machines.includes(picked) ? picked : machines[0]!
   const { sources, read } = useSources(node)
   const unavailable = useUnavailable(node)
   const launch = useApp((state) => state.launchComputer)
@@ -155,13 +157,26 @@ export function StartDisposableSheet({ machines, start, close }: { machines: Nod
   const openTerminal = useOpenComputerTerminal()
   const showComputers = useShowComputers()
   const [chosen, setChosen] = useState<string | null>(start?.source ?? null)
-  const option = sources.find((candidate) => candidate.key === chosen) ?? sources.find((candidate) => candidate.key === recentSource()) ?? sources[0]
+  const option = chosen === null ? sources.find((candidate) => candidate.key === recentSource()) ?? sources[0] : sources.find((candidate) => candidate.key === chosen)
+  useEffect(() => {
+    if (read && chosen === null && option) setChosen(option.key)
+  }, [read, chosen, option?.key])
   const [asked, setAsked] = useState<LaunchView>("desktop")
   const view = asked === "desktop" && !option?.desktop ? "terminal" : asked
   const [command, setCommand] = useState("")
   const [minutes, setMinutes] = useState<number>(DEFAULT_LIFETIME)
   const [typed, setTyped] = useState<SizeDraft | null>(null)
   const size = typed ?? (option ? typedSize(option.size) : null)
+  const network = useNodeFirewalls(node)
+  const firewalls = !network.error && network.catalog?.state === "ready"
+  const [chosenPolicy, setPolicy] = useState<FirewallPolicy>(OFFLINE_POLICY)
+  const policy = firewalls ? chosenPolicy : OFFLINE_POLICY
+  const [consentedFor, setConsentedFor] = useState<string | null>(null)
+  const review = JSON.stringify([node, option?.key, view, minutes, policy, view === "task" ? command : null])
+  const consented = consentedFor === review
+  const [shortcuts, setShortcuts] = useState(() => readShortcuts(localStorage))
+  const [shortcut, setShortcut] = useState<LaunchShortcut | null>(null)
+  const gone = picked !== node || (shortcut !== null && shortcut.node !== node) || (read && chosen !== null && !option)
   const [busy, setBusy] = useState(false)
   const [failure, setFailure] = useState<ComputerRefusal | null>(null)
   const open = useRef(true)
@@ -173,15 +188,47 @@ export function StartDisposableSheet({ machines, start, close }: { machines: Nod
   }, [])
   const deadline = useClock((now) => Math.ceil((now + minutes * MINUTE_MS) / MINUTE_MS) * MINUTE_MS)
   const sized = size && sizeOf(size)
-  const ready = !busy && unavailable === null && option !== undefined && sized !== null && (view !== "task" || command.trim() !== "")
+  const needsFirewall = !firewalls && chosenPolicy.mode !== "offline"
+  const ready = read && !busy && unavailable === null && !gone && !needsFirewall && option !== undefined && sized !== null && (view !== "task" || command.trim() !== "") && (consented || !widens(OFFLINE_POLICY, policy))
   const choose = (key: string) => {
+    setPicked(node)
+    setConsentedFor(null)
     setChosen(key)
     setTyped(null)
+    setShortcut(null)
+  }
+  const pick = (next: LaunchShortcut | null) => {
+    setConsentedFor(null)
+    setShortcut(next)
+    if (!next) return
+    if (machines.includes(next.node)) setPicked(next.node)
+    setChosen(next.source)
+    setAsked(next.view)
+    setMinutes(LIFETIMES.some((value) => value === next.minutes) ? next.minutes : DEFAULT_LIFETIME)
+    setTyped(typedSize(next))
+    setPolicy(next.firewall)
+  }
+  const keep = (name: string) => {
+    if (!option || !sized || view === "task") return
+    try {
+      setShortcuts(keepShortcut(localStorage, { name, node, source: option.key, view, minutes, ...sized, firewall: policy }))
+      toast.success(shortcutSaved(name))
+    } catch {
+      toast.error(SHORTCUT_NOT_KEPT)
+    }
+  }
+  const remove = (name: string) => {
+    try {
+      setShortcuts(dropShortcut(localStorage, name))
+      setShortcut(null)
+    } catch {
+      toast.error(SHORTCUT_NOT_KEPT)
+    }
   }
   const submit = async (event: FormEvent) => {
     event.preventDefault()
     if (!ready || !option || !sized) return
-    const request: DisposableRequest = { source: option.source, minutes, ...sized }
+    const request: DisposableRequest = { source: option.source, minutes, ...sized, ...(firewalls && { firewall: policy }) }
     const action: LaunchAction = view === "task" ? { action: "run", request, command: commandArgv(command) } : { action: "start", ...request }
     setBusy(true)
     setFailure(null)
@@ -216,29 +263,24 @@ export function StartDisposableSheet({ machines, start, close }: { machines: Nod
             <SheetDescription>{START_DISPOSABLE_DETAIL}</SheetDescription>
           </SheetHeader>
           <SheetBody className="flex flex-col gap-4 py-4">
-            <MachineSelect machines={machines} node={node} pick={(machine) => { setPicked(machine); setChosen(null); setTyped(null) }} disabled={busy} testId="disposable-machine" />
+            <MachineSelect machines={machines} node={node} pick={(machine) => { setPicked(machine); setChosen(null); setTyped(null); setShortcut(null) }} disabled={busy} testId="disposable-machine" />
+            <ShortcutPicker shortcuts={shortcuts} chosen={shortcut?.name ?? null} pick={pick} remove={remove} disabled={busy} />
+            {gone && <Notice tone="warning" data-testid="disposable-shortcut-gone">{SHORTCUT_GONE}</Notice>}
             {unavailable && <Notice tone="warning" data-testid="disposable-unavailable">{unavailable}</Notice>}
             {!read && unavailable === null && <p role="status" className="text-sm text-muted-foreground">{READING_SOURCES}</p>}
             {empty && <Notice tone="warning" data-testid="disposable-no-source">{NO_DISPOSABLE_SOURCE}</Notice>}
-            {option && unavailable === null && (
+            {sources.length > 0 && unavailable === null && <SourceSelect sources={sources} value={gone ? "" : option?.key ?? ""} choose={choose} disabled={busy} />}
+            {option && unavailable === null && !gone && (
               <>
-                <SourceSelect sources={sources} value={option.key} choose={choose} disabled={busy} />
                 <ViewChoice view={view} choose={setAsked} desktop={option.desktop} disabled={busy} />
                 {view === "task" && (
                   <Field id={`${id}-command`} label={COMMAND} hint={COMMAND_HINT} problem={null}>
                     <Textarea id={`${id}-command`} value={command} disabled={busy} rows={2} autoCapitalize="none" spellCheck={false} aria-describedby={`${id}-command-hint`} onChange={(event) => setCommand(event.target.value)} className="min-h-11 font-mono" data-testid="disposable-command" />
                   </Field>
                 )}
-                <div className="flex flex-col gap-1 text-sm">
-                  <span className="font-medium">{NETWORK}</span>
-                  <span className="flex items-start gap-2 rounded-lg border p-2.5" data-testid="disposable-network">
-                    <WifiOffIcon aria-hidden className="mt-0.5 size-4 shrink-0" />
-                    <span className="flex min-w-0 flex-col gap-0.5">
-                      <span className="font-medium">{OFFLINE}</span>
-                      <span className="text-xs text-muted-foreground">{OFFLINE_DETAIL}</span>
-                    </span>
-                  </span>
-                </div>
+                {needsFirewall ? (
+                  <Notice tone="warning" action={<Button type="button" variant="outline" disabled={busy} onClick={() => setPolicy(OFFLINE_POLICY)}>Use Offline</Button>}>This machine has not confirmed support for the selected firewall.</Notice>
+                ) : <LaunchNetwork node={node} policy={policy} choose={setPolicy} consented={consented} consent={(given) => setConsentedFor(given ? review : null)} firewalls={firewalls} disabled={busy} />}
                 <div className="flex flex-col gap-1 text-sm">
                   <span id={`${id}-ends`} className="font-medium">{view === "task" ? AT_THE_LATEST : ENDS_AFTER}</span>
                   <Select value={String(minutes)} disabled={busy} onValueChange={(value) => setMinutes(Number(value))}>
@@ -259,6 +301,7 @@ export function StartDisposableSheet({ machines, start, close }: { machines: Nod
                     {size && <SizeFields draft={size} change={setTyped} disabled={busy} />}
                   </CollapsibleContent>
                 </Collapsible>
+                <SaveShortcut save={keep} disabled={busy || view === "task" || sized === null} />
               </>
             )}
             {busy && <p role="status" className="text-xs text-muted-foreground">{KEEPS_STARTING}</p>}

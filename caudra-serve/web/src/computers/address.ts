@@ -9,13 +9,15 @@ import { onFleetPage, useLeaveFleet, useShowPanel, type AppRouter } from "#web/r
 export const COMPUTERS_PATH = "/hub/computers"
 
 export const TEMPLATES_TAB = "templates"
+export const FIREWALLS_TAB = "firewalls"
+const TABS = [TEMPLATES_TAB, FIREWALLS_TAB] as const
 
-/** What the Computers page's address keeps: whether it shows templates, and whether the dialog that makes a new computer
- * or template, or the sheet that starts a disposable computer, is open. */
+/** What the Computers page's address keeps: whether it shows templates or firewalls, and whether the dialog that makes a
+ * new computer or template, or the sheet that starts a disposable computer, is open. */
 export interface ComputersSearch {
   create?: true
   disposable?: true
-  tab?: typeof TEMPLATES_TAB
+  tab?: (typeof TABS)[number]
 }
 
 function flag(value: unknown): boolean {
@@ -23,10 +25,11 @@ function flag(value: unknown): boolean {
 }
 
 export function computersSearch(search: Record<string, unknown>): ComputersSearch {
+  const tab = TABS.find((candidate) => candidate === search.tab)
   return {
     ...(flag(search.create) ? { create: true } : {}),
     ...(flag(search.disposable) ? { disposable: true } : {}),
-    ...(search.tab === TEMPLATES_TAB ? { tab: TEMPLATES_TAB } : {}),
+    ...(tab ? { tab } : {}),
   }
 }
 

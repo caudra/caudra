@@ -3,7 +3,7 @@ import type { StateCreator } from "zustand/vanilla"
 import { activeTab, chatTabId, type GroupId } from "@/center/model"
 import { computerRefusal, computersApi, type Computer, type ComputerImage, type ComputerRefusal, type ComputersApi, type CreateComputer, type Fence, type ImageArchive, type LaunchAction, type Resize, type RuntimeStatus, type SizeChange, type SizePlan, type TaskOutput, type TemplateAction, type TemplateAnswer, type TemplateCatalog } from "@/computers/api"
 import type { LaunchedTask } from "@/computers/launches"
-import { fenceOf, kindOf, viewerFenceOf } from "@/computers/templates"
+import { fenceOf, kindOf } from "@/computers/templates"
 import { nodeOf, type NodeId } from "@/lib/node"
 import type { AppState } from "@/store"
 import type { Fetch, TokenStorage } from "@/store/shell"
@@ -56,10 +56,10 @@ export interface ComputersState {
   cancelComputerCreate: (node: NodeId, name: string) => Promise<ComputerRefusal | null>
   /** Reads what an image archive on `node`'s machine holds. */
   inspectComputerArchive: (node: NodeId, archive: string) => Promise<ImageArchive | ComputerRefusal>
-  startComputer: (node: NodeId, name: string) => Promise<ComputerRefusal | null>
-  stopComputer: (node: NodeId, name: string) => Promise<ComputerRefusal | null>
+  startComputer: (node: NodeId, target: ComputerTarget) => Promise<ComputerRefusal | null>
+  stopComputer: (node: NodeId, target: ComputerTarget) => Promise<ComputerRefusal | null>
   /** Removes a computer and its disk, stopping it first when `stop`. */
-  removeComputer: (node: NodeId, name: string, stop: boolean) => Promise<ComputerRefusal | null>
+  removeComputer: (node: NodeId, target: ComputerTarget, stop: boolean) => Promise<ComputerRefusal | null>
   /** Dismisses failed create `id`, which touches no computer. */
   dismissFailedCreate: (node: NodeId, id: string) => Promise<ComputerRefusal | null>
   /** Starts a shell in the computer and shows it in a focused terminal tab, in pane `group` when given. */
@@ -87,6 +87,10 @@ export interface ComputersState {
   /** Answers once the node recorded the size the computer then has, and reads the computers again either way. */
   resizeComputer: (node: NodeId, name: string, resize: Resize) => Promise<Computer | ComputerRefusal>
 }
+
+/** The computer an action is for: the one the person reviewed, fenced to its ID and boot as they saw them, or a name,
+ * fenced to the computer the node last listed under it. */
+export type ComputerTarget = string | Pick<Computer, "name" | "id" | "lifecycle">
 
 /** The parts of `NodeComputers` that answers land in, each in the order its requests began. */
 type Part = "listing" | "runtime" | "templates"
@@ -234,10 +238,11 @@ export function createComputersSlice(fetch: Fetch, storage: TokenStorage): State
 
     const changed = (node: NodeId, call: () => Promise<Computer>) => act(node, "listing", call, (computer, { listing }) => ({ listing: placed(listing, computer) }))
 
-    /** The fence of computer `name` as `node` last listed it. */
-    const fence = (node: NodeId, name: string): Fence | undefined => {
-      const listed = nodeComputers(get(), node).listing?.find((computer) => computer.name === name)
-      return listed && fenceOf(listed)
+    /** The name `target` names and the fence an action on it sends. */
+    const resolve = (node: NodeId, target: ComputerTarget): { name: string; fence: Fence | undefined } => {
+      if (typeof target !== "string") return { name: target.name, fence: fenceOf(target) }
+      const listed = nodeComputers(get(), node).listing?.find((computer) => computer.name === target)
+      return { name: target, fence: listed && fenceOf(listed) }
     }
 
     async function showTerminal(open: () => Promise<TerminalInfo>, group?: GroupId): Promise<TerminalInfo | ComputerRefusal> {
@@ -297,12 +302,20 @@ export function createComputersSlice(fetch: Fetch, storage: TokenStorage): State
           return computerRefusal(error)
         }
       },
-      startComputer: async (node, name) => refusalOf(await changed(node, () => api(node).start(name, fence(node, name)))),
-      stopComputer: async (node, name) => refusalOf(await changed(node, () => api(node).stop(name, fence(node, name)))),
-      removeComputer: async (node, name, stop) =>
-        refusalOf(
-          await act(node, "listing", () => api(node).remove(name, stop, fence(node, name)), (_, { listing }) => ({ listing: listing?.filter((computer) => computer.name !== name) ?? null })),
-        ),
+      startComputer: async (node, target) => {
+        const { name, fence } = resolve(node, target)
+        return refusalOf(await changed(node, () => api(node).start(name, fence)))
+      },
+      stopComputer: async (node, target) => {
+        const { name, fence } = resolve(node, target)
+        return refusalOf(await changed(node, () => api(node).stop(name, fence)))
+      },
+      removeComputer: async (node, target, stop) => {
+        const { name, fence } = resolve(node, target)
+        return refusalOf(
+          await act(node, "listing", () => api(node).remove(name, stop, fence), (_, { listing }) => ({ listing: listing?.filter((computer) => computer.name !== name) ?? null })),
+        )
+      },
       dismissFailedCreate: async (node, id) =>
         refusalOf(
           await act(node, "runtime", () => api(node).dismissFailed(id), (_, { runtime }) => ({
@@ -354,7 +367,7 @@ export function createComputersSlice(fetch: Fetch, storage: TokenStorage): State
       },
       dismissComputerTask: (node, id) => set({ computerTasks: { ...get().computerTasks, [node]: (get().computerTasks[node] ?? []).filter((task) => task.id !== id) } }),
       exportComputerFile: async (node, computer, path) => {
-        const fence = viewerFenceOf(computer)
+        const fence = fenceOf(computer)
         if (!fence) return { error: NOT_LISTED, reason: null }
         try {
           return await api(node).exportFile(computer.name, fence, path)
