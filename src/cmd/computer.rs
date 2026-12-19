@@ -9,6 +9,10 @@ use color_eyre::eyre::bail;
 use crate::cli::{Cli, ComputerAction};
 
 #[cfg(target_os = "linux")]
+mod firewall;
+#[cfg(target_os = "linux")]
+mod launches;
+#[cfg(target_os = "linux")]
 mod linked;
 #[cfg(target_os = "linux")]
 mod templates;
@@ -82,7 +86,7 @@ mod linux {
     use tokio::sync::mpsc;
     use tokio::time;
 
-    use super::templates;
+    use super::{firewall, launches, templates};
     use crate::cli::{Cli, ComputerAction, ComputerImageAction, ComputerNetworkArg, CopyEnd};
     use crate::progress::{BAR_REFRESH, style};
 
@@ -114,7 +118,7 @@ mod linux {
     /// A guest exit code that fits no process exit status.
     const UNREPRESENTABLE_EXIT: u8 = 1;
     /// How a shell reports a command that SIGINT ended: 128 plus the signal's number.
-    const INTERRUPTED_EXIT: u8 = 130;
+    pub(super) const INTERRUPTED_EXIT: u8 = 130;
     const MISSING_STATE: &str = "missing";
     const LIST_HEADINGS: [&str; 6] = ["NAME", "STATE", "IMAGE", "CPUS", "MEMORY", "SYSTEM"];
     const NO_COMPUTERS: &str = "No computers yet. Create one with `caudra computer create`.";
@@ -209,6 +213,14 @@ mod linux {
         action: ComputerAction,
     ) -> Result<ExitCode> {
         match action {
+            ComputerAction::Launch(action) => {
+                return runtime.block_on(launches::Host::Local(computers).run(action));
+            }
+            ComputerAction::Firewall { action, json } => {
+                let request = firewall::request(&action)?;
+                let answer = runtime.block_on(computers.firewall_action(request))?;
+                return firewall::print(&action, &answer, json);
+            }
             ComputerAction::Template { action, json } => {
                 runtime.block_on(templates::local(computers, &action, json))?;
             }
@@ -847,7 +859,7 @@ mod linux {
                     row.image_id.unwrap_or(row.image),
                     row.cpus,
                     row.memory_mib,
-                    templates::system(row.id, &row.lifecycle),
+                    launches::system(row.id, &row.lifecycle),
                 )
             })
             .collect();
@@ -1041,16 +1053,17 @@ mod linux {
         use std::ffi::OsString;
         use std::fs::{self, File};
         use std::path::{Path, PathBuf};
-        use std::process::Command;
+        use std::process::{Command, ExitCode};
         use std::sync::Arc;
         use std::time::Duration;
 
         use caudra_agent::tools::native::computer::wire::MAX_FILE_BYTES;
         use caudra_computer::backend::{
-            ComputerBackend, ImageInfo, Resize, ResizeEffect, Size, SizeField,
+            Command as GuestCommand, ComputerBackend, ImageInfo, Resize, ResizeEffect, Size,
+            SizeField,
         };
         use caudra_computer::catalog::USER_LABEL;
-        use caudra_computer::fake::FakeBackend;
+        use caudra_computer::fake::{CannedExec, FakeBackend};
         use caudra_computer::progress::{Phase, Progress};
         use caudra_computer::registry::{
             Computers, CreateRequest, RegistryError, ResizePolicy, SizePlan, USER_CREATOR,
@@ -1059,9 +1072,10 @@ mod linux {
         use caudra_storage::StateDir;
         use caudra_storage::computers::{ComputerKind, ComputerStore};
         use caudra_storage::id::ComputerId;
+        use color_eyre::Result;
         use tempfile::TempDir;
         use test_case::test_case;
-        use tokio::runtime::Builder;
+        use tokio::runtime::{Builder, Runtime};
 
         use super::{
             MIN_IN_USE_EVERY, NOT_A_REGULAR_FILE, TOO_LARGE_TO_COPY, choice,
@@ -1089,13 +1103,16 @@ mod linux {
             "sha256:0000000000000000000000000000000000000000000000000000000000000000";
         const CHILD: &str = "linked";
         const NOT_COMPUTER: &str = "expected a local computer command";
+        const SAVED: &str = "saved";
+        const PROGRAM: &str = "test-job";
+        const JOB_STATUS: u8 = 42;
 
-        #[test]
-        fn a_local_template_needs_a_preview_before_a_child_can_pin_it() {
-            let state = TempDir::new().unwrap();
+        fn with_base(
+            state: &TempDir,
+            runtime: &Runtime,
+            fake: &Arc<FakeBackend>,
+        ) -> (Computers, String) {
             let store = ComputerStore::open(&StateDir::from_path(state.path().into())).unwrap();
-            let fake = Arc::new(FakeBackend::new());
-            let runtime = Builder::new_current_thread().enable_all().build().unwrap();
             let computers = runtime
                 .block_on(Computers::open(
                     store,
@@ -1110,7 +1127,7 @@ mod linux {
                 .iter()
                 .find(|image| image.id == BASE)
                 .unwrap();
-            let digest = image.digest.as_deref().unwrap_or(DIGEST);
+            let digest = image.digest.as_deref().unwrap_or(DIGEST).to_owned();
             fake.add_image(
                 &image.pull_reference(),
                 ImageInfo {
@@ -1119,20 +1136,94 @@ mod linux {
                     ..ImageInfo::default()
                 },
             );
-            let run = |args: &[&str]| {
-                let args = ["caudra", "computer"]
-                    .into_iter()
-                    .chain(args.iter().copied())
-                    .map(OsString::from);
-                let Some(CliCommand::Computer { node: None, action }) =
-                    Cli::parse_validated(args).unwrap().command
-                else {
-                    panic!("{NOT_COMPUTER}");
-                };
-                dispatch(&runtime, &computers, action).map(|_| ())
+            (computers, digest)
+        }
+
+        fn local(runtime: &Runtime, computers: &Computers, args: &[&str]) -> Result<ExitCode> {
+            let args = ["caudra", "computer"]
+                .into_iter()
+                .chain(args.iter().copied())
+                .map(OsString::from);
+            let Some(CliCommand::Computer { node: None, action }) =
+                Cli::parse_validated(args).unwrap().command
+            else {
+                panic!("{NOT_COMPUTER}");
             };
+            dispatch(runtime, computers, action)
+        }
+
+        #[test]
+        fn a_local_run_returns_the_guest_status_and_discards_the_computer() {
+            let state = TempDir::new().unwrap();
+            let fake = Arc::new(FakeBackend::new());
+            let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+            let (computers, digest) = with_base(&state, &runtime, &fake);
+            fake.on_exec(
+                GuestCommand::Argv(vec![PROGRAM.to_owned()]),
+                CannedExec {
+                    code: i32::from(JOB_STATUS),
+                    ..CannedExec::default()
+                },
+            );
+            let exit = local(
+                &runtime,
+                &computers,
+                &["run", "--image", BASE, "--digest", &digest, "--", PROGRAM],
+            )
+            .unwrap();
+            assert_eq!(exit, ExitCode::from(JOB_STATUS));
+            assert!(runtime.block_on(computers.list()).unwrap().is_empty());
+        }
+
+        #[test_case(true; "keep")]
+        #[test_case(false; "discard")]
+        fn a_local_disposable_can_export_before_it_ends(keep: bool) {
+            let state = TempDir::new().unwrap();
+            let fake = Arc::new(FakeBackend::new());
+            let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+            let (computers, digest) = with_base(&state, &runtime, &fake);
+            let run = |args: &[&str]| local(&runtime, &computers, args).map(|_| ());
+            run(&["disposable", "--image", BASE, "--digest", &digest]).unwrap();
+            let name = runtime
+                .block_on(computers.list())
+                .unwrap()
+                .pop()
+                .unwrap()
+                .record
+                .name;
+            runtime
+                .block_on(computers.write_file(&name, GUEST_PATH, FILE.as_bytes(), None))
+                .unwrap();
+            let destination = state.path().join(FILE);
+            let path = destination.to_str().unwrap();
+            run(&["export", &name, GUEST_PATH, path]).unwrap();
+            assert_eq!(fs::read_to_string(path).unwrap(), FILE);
+            if keep {
+                run(&["keep", &name, SAVED, "--confirm"]).unwrap();
+                assert!(run(&["discard", SAVED, "--confirm"]).is_err());
+                assert_eq!(
+                    runtime
+                        .block_on(computers.get(SAVED))
+                        .unwrap()
+                        .lifecycle
+                        .kind,
+                    ComputerKind::Independent
+                );
+            } else {
+                run(&["discard", &name, "--confirm"]).unwrap();
+            }
+            assert!(runtime.block_on(computers.get(&name)).is_err());
+        }
+
+        #[test]
+        fn a_local_template_needs_a_preview_before_a_child_can_pin_it() {
+            let state = TempDir::new().unwrap();
+            let fake = Arc::new(FakeBackend::new());
+            let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+            let (computers, digest) = with_base(&state, &runtime, &fake);
+            let run = |args: &[&str]| local(&runtime, &computers, args).map(|_| ());
             run(&[
-                "template", "draft", NAME, "--image", BASE, "--digest", digest,
+                "template", "draft", NAME, "--image", BASE, "--digest", &digest,
             ])
             .unwrap();
             let id = runtime.block_on(computers.get(NAME)).unwrap().record.id;

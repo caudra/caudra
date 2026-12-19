@@ -1,9 +1,12 @@
+use std::collections::HashMap;
+
 use caudra_storage::computers::{
-    ComputerKind, Intent, Lifecycle, LifecycleError, SystemId, SystemState, Template,
+    ComputerKind, Intent, Lifecycle, LifecycleError, Reference, SystemId, SystemState, Template,
 };
 use caudra_storage::id::ComputerId;
 use serde::{Deserialize, Serialize};
 
+use super::cloning::{PendingClone, pending_clone};
 use super::{Computer, Computers, DraftRequest, LinkedRequest, RegistryError, SystemDisk};
 
 pub const TEMPLATE_PROTOCOL: u32 = 1;
@@ -19,6 +22,10 @@ pub struct LifecycleView {
     pub revision: u64,
     pub pending: Option<Intent>,
     pub deadline_ms: Option<u64>,
+    #[serde(default)]
+    pub task: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_clone: Option<PendingClone>,
 }
 
 impl From<&Lifecycle> for LifecycleView {
@@ -32,6 +39,8 @@ impl From<&Lifecycle> for LifecycleView {
             revision: state.revision,
             pending: state.pending.as_ref().map(|pending| pending.intent),
             deadline_ms: state.launch.deadline_ms,
+            task: state.launch.job.is_some(),
+            pending_clone: pending_clone(state),
         }
     }
 }
@@ -163,6 +172,11 @@ impl Computers {
 
     async fn template_views(&self) -> Result<Vec<TemplateView>, RegistryError> {
         self.with_store(|store| {
+            let names: HashMap<_, _> = store
+                .list()?
+                .into_iter()
+                .map(|record| (record.id, record.name))
+                .collect();
             let mut views = Vec::new();
             for template in store.templates()? {
                 let mut systems = Vec::new();
@@ -170,7 +184,22 @@ impl Computers {
                     let references = store
                         .references(system.id)?
                         .into_iter()
-                        .map(|reference| reference.to_string())
+                        .map(|reference| {
+                            let id = match reference {
+                                Reference::Pinned(id)
+                                | Reference::Booted(id)
+                                | Reference::Linked(id)
+                                | Reference::Follows(id) => id,
+                                Reference::Derived(_) | Reference::System(_) => {
+                                    return reference.to_string();
+                                }
+                            };
+                            let text = reference.to_string();
+                            match names.get(&id) {
+                                Some(name) => text.replace(&id.to_string(), name),
+                                None => text,
+                            }
+                        })
                         .collect();
                     systems.push(SystemView {
                         id: system.id,

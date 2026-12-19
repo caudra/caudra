@@ -7,15 +7,29 @@ use caudra_config::computers::ComputerNetwork;
 
 use super::{DISK_ONLY_GROWS, FAILED_CREATE, FakeBackend, FakeComputer, FakeFile, FakeState};
 use crate::backend::{
-    BackendError, Capture, ComputerInfo, ComputerState, CreateSpec, FreshSource, FreshSpec, disk_id,
+    BackendError, Capture, ComputerInfo, ComputerState, CreateSpec, FreshSource, FreshSpec,
+    PublishedPort, disk_id,
 };
+use crate::firewall::Policy;
 
 const HOME: &str = "/home";
 const SHARED_MEMORY: &str = "/dev/shm";
 const MISSING_HOME: &str = "the private home disk is missing";
 const HOME_IN_USE: &str = "another computer uses this home disk";
+pub const NO_NETWORK_DEVICE: &str = "fake backend: the computer has no network device";
+pub const UNMANAGED_NETWORK: &str = "fake backend: the published ports do not match the desktop";
+pub const POLICY_REFUSED: &str = "fake backend: the firewall change was refused as the test asked";
+pub const POLICY_UNCONFIRMED: &str = "fake backend: the firewall settings could not be confirmed";
+const POLICY_TRANSITIONING: &str = "fake backend: the computer is starting or stopping";
 
 type Files = BTreeMap<String, FakeFile>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PolicyFailure {
+    Refused,
+    Unconfirmed,
+    SavedOnly,
+}
 
 pub(super) struct FakeCapture {
     digest: String,
@@ -29,6 +43,42 @@ pub(super) struct FakeCapture {
 impl FakeBackend {
     pub fn launches(&self) -> Vec<FreshSpec> {
         self.state().launches.clone()
+    }
+
+    pub fn fail_next_policy(&self, failure: PolicyFailure) {
+        self.state().policy_failure = Some(failure);
+    }
+
+    pub fn saved_policy(&self, name: &str) -> Option<Policy> {
+        self.state()
+            .computers
+            .get(name)
+            .and_then(|computer| computer.policy.clone())
+    }
+
+    pub fn enforced_policy(&self, name: &str) -> Option<Policy> {
+        self.state()
+            .computers
+            .get(name)
+            .and_then(|computer| computer.enforced.clone())
+    }
+}
+
+impl FakeComputer {
+    fn policy_is_live(&self, desktop: Option<&PublishedPort>) -> Result<bool, BackendError> {
+        if self.policy.is_none() && self.spec.network == ComputerNetwork::None {
+            return Err(BackendError::Invalid(NO_NETWORK_DEVICE.into()));
+        }
+        if !self.spec.ports.iter().eq(desktop) {
+            return Err(BackendError::Invalid(UNMANAGED_NETWORK.into()));
+        }
+        match self.state {
+            ComputerState::Running => Ok(true),
+            ComputerState::Stopped | ComputerState::Crashed => Ok(false),
+            ComputerState::Starting | ComputerState::Paused => {
+                Err(BackendError::Invalid(POLICY_TRANSITIONING.into()))
+            }
+        }
     }
 }
 
@@ -159,6 +209,7 @@ impl FakeState {
 
     pub(super) fn launch(&mut self, spec: &FreshSpec) -> Result<ComputerInfo, BackendError> {
         let cpus = spec.validate()?;
+        let policy = normalized(&spec.policy)?;
         self.launches.push(spec.clone());
         if mem::take(&mut self.fail_next_create) {
             return Err(BackendError::Runtime(FAILED_CREATE.into()));
@@ -210,6 +261,8 @@ impl FakeState {
             booted: None,
             home: spec.home.clone(),
             expires,
+            policy: Some(policy),
+            enforced: None,
             spec: CreateSpec {
                 name: spec.name.clone(),
                 image,
@@ -229,6 +282,59 @@ impl FakeState {
         self.computers.insert(spec.name.clone(), computer);
         Ok(info)
     }
+
+    pub(super) fn replace_policy(
+        &mut self,
+        name: &str,
+        policy: &Policy,
+        desktop: Option<&PublishedPort>,
+    ) -> Result<(), BackendError> {
+        let failure = self.policy_failure.take();
+        let policy = normalized(policy)?;
+        let computer = self
+            .computers
+            .get_mut(name)
+            .ok_or_else(|| BackendError::NotFound(name.into()))?;
+        let live = computer.policy_is_live(desktop)?;
+        if failure == Some(PolicyFailure::Refused) {
+            return Err(BackendError::Invalid(POLICY_REFUSED.into()));
+        }
+        if live && failure != Some(PolicyFailure::SavedOnly) {
+            computer.enforced = Some(policy.clone());
+        }
+        computer.policy = Some(policy);
+        match failure {
+            None => Ok(()),
+            Some(_) => Err(BackendError::Runtime(POLICY_UNCONFIRMED.into())),
+        }
+    }
+
+    pub(super) fn verify_policy(
+        &self,
+        name: &str,
+        policy: &Policy,
+        desktop: Option<&PublishedPort>,
+    ) -> Result<(), BackendError> {
+        let policy = normalized(policy)?;
+        let computer = self
+            .computers
+            .get(name)
+            .ok_or_else(|| BackendError::NotFound(name.into()))?;
+        let live = computer.policy_is_live(desktop)?;
+        if computer.policy.as_ref() != Some(&policy)
+            || (live && computer.enforced.as_ref() != Some(&policy))
+        {
+            return Err(BackendError::Runtime(POLICY_UNCONFIRMED.into()));
+        }
+        Ok(())
+    }
+}
+
+fn normalized(policy: &Policy) -> Result<Policy, BackendError> {
+    policy
+        .normalize()
+        .map(|review| review.policy)
+        .map_err(|error| BackendError::Invalid(error.to_string()))
 }
 
 fn home_files(computer: &FakeComputer) -> Files {
@@ -249,12 +355,16 @@ mod tests {
     use caudra_config::computers::ComputerNetwork;
     use test_case::test_case;
 
-    use super::FakeBackend;
+    use super::{
+        FakeBackend, NO_NETWORK_DEVICE, POLICY_REFUSED, POLICY_UNCONFIRMED, PolicyFailure,
+        UNMANAGED_NETWORK,
+    };
     use crate::backend::{
         BackendError, Cancel, Command, ComputerBackend, CreateSpec, ExecSpec, FileRead,
         FreshSource, FreshSpec, ImageInfo, ProcessSpec, PublishedPort, Size, collect, pinned_image,
     };
     use crate::fake::{CannedExec, PREPARE_HOME};
+    use crate::firewall::{Policy, Protocol, Rule};
 
     const SOURCE: &str = "draft";
     const TARGET: &str = "child";
@@ -289,6 +399,7 @@ mod tests {
                 guest: 5901,
             }),
             max_duration: None,
+            policy: Policy::offline(),
         }
     }
 
@@ -321,7 +432,7 @@ mod tests {
         backend.launch(&draft()).await?;
         let setup = ExecSpec {
             command: Command::Argv(
-                ["/bin/sh", "-ec", PREPARE_HOME, "caudra-home", mode]
+                ["/bin/sh", "-ec", PREPARE_HOME, "caudra-home", mode, "draft"]
                     .map(str::to_owned)
                     .into(),
             ),
@@ -475,6 +586,162 @@ mod tests {
         backend.launch(&child).await?;
         backend.remove_capture(&current).await?;
         assert_eq!(backend.read_file(TARGET, PRIVATE, READ).await?.bytes, FIRST);
+        Ok(())
+    }
+
+    fn packages() -> Policy {
+        Policy::restricted(vec![Rule {
+            destination: "packages.example.com".into(),
+            protocol: Protocol::Tcp,
+            port: 443,
+            end_port: None,
+            subdomains: false,
+        }])
+        .normalize()
+        .unwrap()
+        .policy
+    }
+
+    async fn running_draft(policy: Policy) -> Result<(FakeBackend, FreshSpec), BackendError> {
+        let backend = FakeBackend::new();
+        backend.add_image(
+            IMAGE,
+            ImageInfo {
+                digest: Some(DIGEST.into()),
+                ..ImageInfo::default()
+            },
+        );
+        backend.create_home(SOURCE, 1).await?;
+        let spec = FreshSpec { policy, ..draft() };
+        backend.launch(&spec).await?;
+        Ok((backend, spec))
+    }
+
+    fn message(error: BackendError) -> String {
+        match error {
+            BackendError::Invalid(message) | BackendError::Runtime(message) => message,
+            other => other.to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_launch_enforces_its_policy_and_a_restart_keeps_the_saved_one()
+    -> Result<(), BackendError> {
+        let (backend, spec) = running_draft(packages()).await?;
+        let desktop = spec.desktop.as_ref();
+        assert_eq!(backend.enforced_policy(SOURCE), Some(packages()));
+        backend.verify_policy(SOURCE, &packages(), desktop).await?;
+        assert!(
+            backend
+                .verify_policy(SOURCE, &Policy::offline(), desktop)
+                .await
+                .is_err()
+        );
+        backend
+            .replace_policy(SOURCE, &Policy::internet(), desktop)
+            .await?;
+        assert_eq!(backend.enforced_policy(SOURCE), Some(Policy::internet()));
+        backend.stop(SOURCE).await?;
+        assert_eq!(backend.enforced_policy(SOURCE), None);
+        backend
+            .replace_policy(SOURCE, &Policy::offline(), desktop)
+            .await?;
+        assert_eq!(backend.enforced_policy(SOURCE), None);
+        backend
+            .verify_policy(SOURCE, &Policy::offline(), desktop)
+            .await?;
+        backend.start(SOURCE).await?;
+        assert_eq!(backend.enforced_policy(SOURCE), Some(Policy::offline()));
+        backend
+            .verify_policy(SOURCE, &Policy::offline(), desktop)
+            .await?;
+        Ok(())
+    }
+
+    #[test_case(PolicyFailure::Refused, POLICY_REFUSED, Policy::offline(), Some(Policy::offline()); "refused")]
+    #[test_case(PolicyFailure::Unconfirmed, POLICY_UNCONFIRMED, Policy::internet(), Some(Policy::internet()); "unconfirmed")]
+    #[test_case(PolicyFailure::SavedOnly, POLICY_UNCONFIRMED, Policy::internet(), None; "saved_only")]
+    #[tokio::test]
+    async fn a_failed_change_leaves_state_a_verify_can_tell(
+        failure: PolicyFailure,
+        expected: &str,
+        saved: Policy,
+        confirmed: Option<Policy>,
+    ) -> Result<(), BackendError> {
+        let (backend, spec) = running_draft(Policy::offline()).await?;
+        let desktop = spec.desktop.as_ref();
+        backend.fail_next_policy(failure);
+        let error = backend
+            .replace_policy(SOURCE, &Policy::internet(), desktop)
+            .await
+            .unwrap_err();
+        assert_eq!(message(error), expected);
+        assert_eq!(backend.saved_policy(SOURCE), Some(saved.clone()));
+        for policy in [Policy::offline(), Policy::internet()] {
+            assert_eq!(
+                backend
+                    .verify_policy(SOURCE, &policy, desktop)
+                    .await
+                    .is_ok(),
+                confirmed.as_ref() == Some(&policy)
+            );
+        }
+        backend.stop(SOURCE).await?;
+        backend.start(SOURCE).await?;
+        backend.verify_policy(SOURCE, &saved, desktop).await?;
+        Ok(())
+    }
+
+    #[test_case(ComputerNetwork::None, Some(NO_NETWORK_DEVICE); "device_disabled")]
+    #[test_case(ComputerNetwork::Public, None; "network_device")]
+    #[tokio::test]
+    async fn a_legacy_computer_keeps_its_device_choice(
+        network: ComputerNetwork,
+        refusal: Option<&str>,
+    ) -> Result<(), BackendError> {
+        let backend = FakeBackend::new();
+        let request = CreateSpec {
+            name: SOURCE.into(),
+            image: IMAGE.into(),
+            cpus: 1,
+            memory_mib: 1024,
+            disk_gib: 4,
+            network,
+            ports: vec![],
+            env: vec![],
+            files: vec![],
+        };
+        backend.create(&request, &|_| {}, &Cancel::never()).await?;
+        assert_eq!(backend.saved_policy(SOURCE), None);
+        let replaced = backend
+            .replace_policy(SOURCE, &Policy::offline(), None)
+            .await;
+        assert_eq!(replaced.err().map(message).as_deref(), refusal);
+        assert_eq!(
+            backend
+                .verify_policy(SOURCE, &Policy::offline(), None)
+                .await
+                .is_ok(),
+            refusal.is_none()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_change_needs_the_exact_desktop_attachment() -> Result<(), BackendError> {
+        let (backend, spec) = running_draft(Policy::offline()).await?;
+        let moved = spec.desktop.clone().map(|port| PublishedPort {
+            host: port.host + 1,
+            ..port
+        });
+        for desktop in [None, moved.as_ref()] {
+            let error = backend
+                .replace_policy(SOURCE, &Policy::internet(), desktop)
+                .await
+                .unwrap_err();
+            assert_eq!(message(error), UNMANAGED_NETWORK);
+        }
+        assert_eq!(backend.enforced_policy(SOURCE), Some(Policy::offline()));
         Ok(())
     }
 }

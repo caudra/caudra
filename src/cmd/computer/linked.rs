@@ -21,13 +21,14 @@ use color_eyre::eyre::{Context, bail, eyre};
 use futures_lite::future;
 use serde::Deserialize;
 use serde_json::Value;
+use tokio::runtime::Builder;
 
 use super::linux::{
     Copy, DESKTOP_UNKNOWN, NO_DESKTOP, TOO_LARGE_TO_COPY, copy_ends, desktop_text, exit_code,
     guest_target, list_row, print_table, read_upload, running_hint, started_text, within_copy,
     write_all, write_download,
 };
-use super::templates;
+use super::{firewall, launches, templates};
 use crate::cli::{ComputerAction, ComputerNetworkArg};
 
 const NO_SHELL: &str = "`--node` opens no shell on a linked machine. Run commands there with `caudra computer exec --node`, or open a terminal from the Computers page of the web UI";
@@ -55,6 +56,16 @@ struct Target {
 
 pub(super) fn run(action: ComputerAction, node: String) -> Result<ExitCode> {
     let reach = computer_reach(StateDir::resolve().context("resolve state directory")?);
+    if let ComputerAction::Launch(command) = action {
+        let host = launches::Host::Linked(launches::Remote {
+            node: &node,
+            reach: reach.as_ref(),
+        });
+        return Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(host.run(command));
+    }
     let mut asked = call(node.clone(), request(&action)?);
     if let Some(name) = asked.request.computer()
         && !matches!(asked.request, AgentRequest::Create { .. })
@@ -86,6 +97,10 @@ pub(super) fn run(action: ComputerAction, node: String) -> Result<ExitCode> {
         (AgentReply::Error(refusal), _) => bail!(refusal),
     };
     match action {
+        ComputerAction::Launch(_) => unreachable!(),
+        ComputerAction::Firewall { action, json } => {
+            return firewall::print(&action, &answer, json);
+        }
         ComputerAction::Template { action, json } => {
             templates::print_linked(&action, answer, json, &node)?
         }
@@ -115,7 +130,7 @@ pub(super) fn run(action: ComputerAction, node: String) -> Result<ExitCode> {
 }
 
 /// `request` as a call to linked machine `node`, from the user rather than a session.
-fn call(node: String, request: AgentRequest) -> AgentCall {
+pub(super) fn call(node: String, request: AgentRequest) -> AgentCall {
     AgentCall {
         version: PROTOCOL_VERSION,
         session: None,
@@ -133,6 +148,8 @@ fn call(node: String, request: AgentRequest) -> AgentCall {
 /// What `action` asks the linked machine, with the file a copy into a computer sends read.
 fn request(action: &ComputerAction) -> Result<AgentRequest> {
     Ok(match action {
+        ComputerAction::Launch(_) => unreachable!(),
+        ComputerAction::Firewall { action, .. } => firewall::linked(action)?,
         ComputerAction::Template { action, .. } => templates::linked(action)?,
         ComputerAction::List { .. } => AgentRequest::List,
         ComputerAction::Create {
@@ -208,7 +225,7 @@ fn print_list(answer: &Value, json: bool) -> Result<()> {
                 .map_or_else(|| text(computer, IMAGE_FIELD), str::to_owned);
             let target = Target::deserialize(computer).context(UNREADABLE)?;
             let system = target.lifecycle.map_or_else(String::new, |lifecycle| {
-                templates::system(target.id, &lifecycle)
+                launches::system(target.id, &lifecycle)
             });
             Ok(list_row(
                 &text(computer, NAME_FIELD),
@@ -239,7 +256,7 @@ fn started(name: &str, computer: &Value) -> String {
 
 /// The file `data` holds in base64, refused as `path` past [`MAX_FILE_BYTES`], before it is
 /// decoded once its length alone tells.
-fn decoded(data: &str, path: &str) -> Result<Vec<u8>> {
+pub(super) fn decoded(data: &str, path: &str) -> Result<Vec<u8>> {
     if encoded_len(MAX_FILE_BYTES, true).is_none_or(|most| data.len() > most) {
         bail!("{path} is larger than {MAX_FILE_BYTES} bytes, {TOO_LARGE_TO_COPY}");
     }
@@ -271,7 +288,7 @@ mod tests {
     use caudra_agent::tools::native::computer::wire::{
         AgentRequest, MAX_EXEC_TIMEOUT_SECS, MAX_FILE_BYTES,
     };
-    use caudra_computer::registry::TEMPLATE_PROTOCOL;
+    use caudra_computer::registry::{FIREWALL_PROTOCOL, TEMPLATE_PROTOCOL};
     use serde_json::{Value, json};
 
     use super::{NO_IMAGE, NO_KERNEL, NO_SHELL, TOO_LARGE_TO_COPY, call, decoded, request};
@@ -285,6 +302,41 @@ mod tests {
     const CONTENTS: &[u8] = b"line\n";
     const ID: &str = "pc_01m232df0he19brhpvqh0g0vnj";
     const NOT_TEMPLATE: &str = "expected a template command on the linked machine";
+    const TARGET: &str = "pc_01m232df0he19brhpvqh0g0vnj:5:3";
+    const NOT_FIREWALL: &str = "expected a firewall command on the linked machine";
+
+    #[test_case(&["list"], json!({"action":"list"}); "list")]
+    #[test_case(&["check", "example.org", "--protocol", "udp", "--port", "443", "--policy", "internet"], json!({"action":"check", "policy":{"version":1,"mode":"internet","rules":[]}, "destination":"example.org", "protocol_name":"udp", "port":443}); "check_on_destination_host")]
+    #[test_case(&["block", ID, "--boot", "5", "--revision", "3"], json!({"action":"block","target":{"id":ID,"boot":5,"revision":3}}); "block_now")]
+    #[test_case(&["apply", ID, "--boot", "5", "--revision", "3", "--policy", "internet", "--confirm"], json!({"action":"apply","target":{"id":ID,"boot":5,"revision":3},"policy":{"version":1,"mode":"internet","rules":[]}}); "apply_reviewed_target")]
+    #[test_case(&["create-profile", NAME, "--policy", "offline"], json!({"action":"create_profile","name":NAME,"policy":{"version":1,"mode":"offline","rules":[]}}); "create")]
+    #[test_case(&["attach", ID, "--boot", "5", "--revision", "3", "--profile", "2", "--profile-revision", "4", "--confirm"], json!({"action":"attach","target":{"id":ID,"boot":5,"revision":3},"profile":2,"revision":4}); "attach_reviewed_profile")]
+    #[test_case(&["update-profile", "--profile", "2", "--profile-revision", "4", "--policy", "offline", "--target", TARGET, "--confirm"], json!({"action":"update_profile","targets":[{"id":ID,"boot":5,"revision":3}],"profile":2,"revision":4,"policy":{"version":1,"mode":"offline","rules":[]}}); "update_exact_membership")]
+    #[test_case(&["delete-profile", "--profile", "2", "--profile-revision", "4", "--confirm"], json!({"action":"remove_profile","profile":2,"revision":4}); "delete")]
+    fn firewall_calls_keep_reviewed_ids_and_revisions(args: &[&str], mut expected: Value) {
+        let args = ["caudra", "computer", "firewall", "--node", NODE]
+            .into_iter()
+            .chain(args.iter().copied())
+            .chain(["--json"])
+            .map(OsString::from);
+        let Some(Command::Computer {
+            node: Some(node),
+            action,
+        }) = Cli::parse_validated(args).unwrap().command
+        else {
+            panic!("{NOT_FIREWALL}");
+        };
+        assert!(matches!(
+            action,
+            ComputerAction::Firewall { json: true, .. }
+        ));
+        let asked = call(node, request(&action).unwrap());
+        assert!(asked.user);
+        assert!(asked.session.is_none());
+        assert_eq!(asked.node.as_deref(), Some(NODE));
+        expected["protocol"] = FIREWALL_PROTOCOL.into();
+        assert_eq!(asked.request, AgentRequest::Firewall { request: expected });
+    }
 
     #[test_case(&["list"], json!({"action":"list"}); "capability_probe")]
     #[test_case(&["seal", ID, "--revision", "4"], json!({"action":"seal", "template":ID, "revision":4}); "seal")]

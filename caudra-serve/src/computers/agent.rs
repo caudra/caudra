@@ -42,8 +42,8 @@ use workcell_shell::{OUTPUT_LIMIT_BYTES, OutputCapture, ShellStream, StreamDecod
 
 use super::codrive::Permit;
 use super::{
-    ComputerRefusal, ComputerService, ComputerView, created, desktop, observe, plain, removed,
-    service, started, stopped, templates, terminal_in,
+    ComputerRefusal, ComputerService, ComputerView, created, desktop, firewall, launches, observe,
+    plain, removed, service, started, stopped, templates, terminal_in,
 };
 use crate::Peer;
 use crate::auth::proven_session;
@@ -65,6 +65,8 @@ const TERMINAL_LOST: &str = "the terminal's start ended without an answer";
 const EXEC_LOST: &str = "the command's start ended without an answer";
 const PRIVATE_COMPUTER: &str = "only the owner can use this computer";
 const USER_TEMPLATES: &str = "only a person can manage computer templates";
+const USER_LAUNCHES: &str = "only a person can manage copies and disposables here";
+const USER_FIREWALL: &str = "only a person can manage computer firewalls";
 const STALE_BOOT: &str = "the computer restarted. Check it again before retrying";
 const NEEDS_BOOT: &str =
     "a linked computer needs approval for this boot. Update the caller and try again";
@@ -236,13 +238,31 @@ async fn answer(state: &Arc<NodeState>, call: AgentCall) -> Result<Value, Comput
         }
         AgentRequest::Images => json!(service.images().await?),
         AgentRequest::Templates { request } => {
-            if !call.user {
+            if !call.user || session.is_some() {
                 return Err(ComputerRefusal::Request {
                     status: StatusCode::FORBIDDEN,
                     message: USER_TEMPLATES.to_owned(),
                 });
             }
             templates::request(service, request).await?
+        }
+        AgentRequest::Launches { request } => {
+            if !call.user || session.is_some() {
+                return Err(ComputerRefusal::Request {
+                    status: StatusCode::FORBIDDEN,
+                    message: USER_LAUNCHES.to_owned(),
+                });
+            }
+            launches::request(service, request).await?
+        }
+        AgentRequest::Firewall { request } => {
+            if !call.user || session.is_some() {
+                return Err(ComputerRefusal::Request {
+                    status: StatusCode::FORBIDDEN,
+                    message: USER_FIREWALL.to_owned(),
+                });
+            }
+            firewall::request(service, request).await?
         }
         AgentRequest::List => {
             let mut listed = service.list().await?;
@@ -632,7 +652,7 @@ fn continuations(bytes: &[u8]) -> usize {
 
 /// A whole file of at most [`MAX_FILE_BYTES`], refused when it grew past them after it was
 /// measured.
-async fn read_whole(
+pub(super) async fn read_whole(
     service: &ComputerService,
     name: &str,
     path: &str,
@@ -1013,7 +1033,10 @@ mod tests {
         FOCUS_MISSED, NOT_EDITABLE, NOT_FOCUSED, TYPE_NEEDS_TEXT, helper_command,
     };
     use super::super::viewer::view;
-    use super::{Capture, ComputerRefusal, NEWLINE, STALE_BOOT, USER_TEMPLATES, since};
+    use super::{
+        Capture, ComputerRefusal, NEWLINE, STALE_BOOT, USER_FIREWALL, USER_LAUNCHES,
+        USER_TEMPLATES, since,
+    };
     use crate::computer_reach::computer_reach;
     use crate::link::{
         ChannelPolicy, LiveNodePolicy, NodePolicy, POLICY_CHANGED, PolicyAdmission, SESSION_HEADER,
@@ -2635,6 +2658,29 @@ mod tests {
             request: json!({"protocol":1, "action":"list"}),
         });
         assert_eq!(refused, Err(USER_TEMPLATES.to_owned()));
+    }
+
+    #[test]
+    fn a_session_cannot_change_a_firewall_profile() {
+        let rig = Rig::start();
+        let refused = rig.call(AgentRequest::Firewall {
+            request: json!({"protocol":1, "action":"create_profile", "name":NAME, "policy":{"version":1,"mode":"internet"}}),
+        });
+        assert_eq!(refused, Err(USER_FIREWALL.to_owned()));
+    }
+
+    #[test]
+    fn a_session_cannot_launch_a_private_copy() {
+        let rig = Rig::start();
+        let source = rig.created(NAME);
+        let refused = rig.call(AgentRequest::Launches {
+            request: json!({
+                "protocol":1, "action":"clone", "name":"copy", "stop":true,
+                "source":source["id"], "boot":source["lifecycle"]["boot"],
+                "revision":source["lifecycle"]["revision"],
+            }),
+        });
+        assert_eq!(refused, Err(USER_LAUNCHES.to_owned()));
     }
 
     #[test]

@@ -22,6 +22,7 @@ use caudra_config::files::{self, ConfigFile};
 use caudra_config::{ComputersConfig, Feature, LinkService, is_disableable_tool, valid_tool_names};
 use caudra_providers::provider_accounts::parse_provider_account_override;
 use caudra_serve::{BUILD_PORT, LOCALHOST, NodeLabel};
+use caudra_storage::computers::FirewallProfileId;
 use caudra_storage::id::{
     AgentId, CommissionId, ComputerId, MailTokenId, SessionId, SubscriptionId,
 };
@@ -66,9 +67,12 @@ const DEFAULT_COMMISSION_LIMIT: u32 = 20;
 /// The subcommand group whose help leaves out the session flags, which it accepts and ignores.
 const COMPUTER_COMMAND: &str = "computer";
 const COMPUTER_PATH_SEPARATOR: char = ':';
+const INVALID_FIREWALL_TARGET: &str = "Use ID:BOOT:REVISION from `computer firewall list`.";
+const INVALID_FIREWALL_PROFILE: &str = "Use a profile ID from `computer firewall list`.";
 /// The one character besides lowercase letters and digits that a computer name holds.
 const COMPUTER_NAME_SEPARATOR: char = '-';
 const DEFAULT_HOME_GIB: u32 = 8;
+const DEFAULT_DISPOSABLE_MINUTES: u32 = 60;
 const MAX_COMMISSION_LIMIT: i64 = MAX_COMMISSION_PAGE as i64;
 
 #[derive(Clone, ValueEnum, Default)]
@@ -830,6 +834,15 @@ pub enum ComputerAction {
         #[command(subcommand)]
         action: TemplateCommand,
     },
+    #[command(about = "Check and change internet access for computers and shared profiles")]
+    Firewall {
+        #[arg(long, global = true, help = "Print the result as JSON")]
+        json: bool,
+        #[command(subcommand)]
+        action: FirewallCommand,
+    },
+    #[command(flatten)]
+    Launch(LaunchCommand),
     /// Start a stopped computer. Linked computers boot a fresh system with their own /home
     Start { name: String },
     /// Stop a computer. Linked computers lose all changes outside /home
@@ -893,6 +906,248 @@ pub enum ComputerAction {
         #[command(subcommand)]
         action: ComputerImageAction,
     },
+}
+
+#[derive(Subcommand, Debug, PartialEq, Eq)]
+pub enum FirewallCommand {
+    #[command(about = "Show profiles and each computer's status, ID, boot and firewall revision")]
+    List,
+    #[command(about = "Show the effective policy and flag duplicate or redundant rules")]
+    Review(FirewallPolicy),
+    #[command(
+        about = "Check a hostname or IP address against a policy without opening a connection"
+    )]
+    Check {
+        destination: String,
+        #[arg(long, value_enum, default_value = "tcp")]
+        protocol: FirewallProtocol,
+        #[arg(long, value_parser = value_parser!(u16).range(1..))]
+        port: u16,
+        #[command(flatten)]
+        input: FirewallPolicy,
+    },
+    #[command(about = "Replace one computer's policy and detach it from any shared profile")]
+    Apply {
+        #[command(flatten)]
+        target: FirewallComputer,
+        #[command(flatten)]
+        input: FirewallPolicy,
+        #[arg(
+            long,
+            required = true,
+            help = "Allow the connections in the reviewed policy"
+        )]
+        confirm: bool,
+    },
+    #[command(about = "Block internet access now and detach this computer from any shared profile")]
+    Block(FirewallComputer),
+    #[command(about = "Save a shared profile without changing any computers")]
+    CreateProfile {
+        name: String,
+        #[command(flatten)]
+        input: FirewallPolicy,
+    },
+    #[command(about = "Apply a shared profile and follow future changes to it")]
+    Attach {
+        #[command(flatten)]
+        target: FirewallComputer,
+        #[command(flatten)]
+        profile: FirewallProfileArgs,
+        #[arg(
+            long,
+            required = true,
+            help = "Allow the profile to change this computer's internet access"
+        )]
+        confirm: bool,
+    },
+    #[command(about = "Replace a profile's policy for every computer that uses it")]
+    UpdateProfile {
+        #[command(flatten)]
+        profile: FirewallProfileArgs,
+        #[arg(
+            long = "target",
+            value_name = "ID:BOOT:REVISION",
+            value_parser = parse_firewall_target,
+            help = "Repeat for every computer using the profile in `computer firewall list`. Omit only for an unused profile"
+        )]
+        targets: Vec<FirewallComputer>,
+        #[command(flatten)]
+        input: FirewallPolicy,
+        #[arg(
+            long,
+            required = true,
+            help = "Apply the policy to all reviewed computers"
+        )]
+        confirm: bool,
+    },
+    #[command(about = "Delete an unused firewall profile")]
+    DeleteProfile {
+        #[command(flatten)]
+        profile: FirewallProfileArgs,
+        #[arg(long, required = true, help = "Delete the reviewed profile")]
+        confirm: bool,
+    },
+}
+
+#[derive(Debug, PartialEq, Eq, Clone, ValueEnum)]
+pub enum FirewallProtocol {
+    Tcp,
+    Udp,
+}
+
+#[derive(Args, Debug, PartialEq, Eq)]
+pub struct FirewallPolicy {
+    #[arg(
+        long,
+        help = r#"Use offline, internet or JSON such as '{"version":1,"mode":"restricted","rules":[{"destination":"example.org","protocol":"tcp","port":443}]}'"#
+    )]
+    pub policy: String,
+}
+
+#[derive(Args, Clone, Debug, PartialEq, Eq)]
+pub struct FirewallComputer {
+    #[arg(help = "Computer ID from `computer firewall list`")]
+    pub id: ComputerId,
+    #[arg(long, help = "Boot number from the same listing")]
+    pub boot: u64,
+    #[arg(long, help = "Firewall revision from the same listing")]
+    pub revision: u64,
+}
+
+#[derive(Args, Debug, PartialEq, Eq)]
+pub struct FirewallProfileArgs {
+    #[arg(long, value_parser = parse_firewall_profile, help = "Profile ID from `computer firewall list`")]
+    pub profile: FirewallProfileId,
+    #[arg(long, value_parser = value_parser!(u64).range(1..), help = "Profile revision from the same listing")]
+    pub profile_revision: u64,
+}
+
+fn parse_firewall_profile(value: &str) -> Result<FirewallProfileId, &'static str> {
+    serde_json::from_str::<FirewallProfileId>(value)
+        .ok()
+        .filter(|id| id.get() > 0)
+        .ok_or(INVALID_FIREWALL_PROFILE)
+}
+
+fn parse_firewall_target(value: &str) -> Result<FirewallComputer, &'static str> {
+    let (id, rest) = value.split_once(':').ok_or(INVALID_FIREWALL_TARGET)?;
+    let (boot, revision) = rest.split_once(':').ok_or(INVALID_FIREWALL_TARGET)?;
+    Ok(FirewallComputer {
+        id: id.parse().map_err(|_| INVALID_FIREWALL_TARGET)?,
+        boot: boot.parse().map_err(|_| INVALID_FIREWALL_TARGET)?,
+        revision: revision.parse().map_err(|_| INVALID_FIREWALL_TARGET)?,
+    })
+}
+
+#[derive(Subcommand, Debug, PartialEq, Eq)]
+pub enum LaunchCommand {
+    #[command(
+        about = "Copy a computer's disks, including credentials and installed software, to an independent offline computer"
+    )]
+    Clone {
+        source: String,
+        name: String,
+        #[arg(
+            long,
+            help = "Stop a running source first. A linked source then loses changes outside /home"
+        )]
+        stop: bool,
+        #[arg(long, required = true, help = "Confirm the copy of private data")]
+        confirm: bool,
+    },
+    #[command(
+        about = "Finish a pending copy, including private data. Use the source ID and revision from `computer list`"
+    )]
+    RetryClone(CloneRecovery),
+    #[command(
+        about = "Abandon a pending copy. This resets a linked system or discards the source disposable"
+    )]
+    DiscardClone(CloneRecovery),
+    #[command(about = "Start a fresh offline disposable. Discard or expiry deletes all its files")]
+    Disposable(DisposableArgs),
+    #[command(about = "Run a foreground program offline. Discard its computer on exit or expiry")]
+    Run {
+        #[command(flatten)]
+        launch: DisposableArgs,
+        #[arg(
+            last = true,
+            required = true,
+            help = "Program and arguments, after `--`"
+        )]
+        command: Vec<String>,
+    },
+    #[command(
+        about = "Stop a disposable and keep an independent offline copy of its disks, including credentials"
+    )]
+    Keep {
+        source: String,
+        name: String,
+        #[arg(
+            long,
+            required = true,
+            help = "Confirm the copy of private data and discard the original after success"
+        )]
+        confirm: bool,
+    },
+    #[command(about = "Stop a disposable and delete all its files")]
+    Discard {
+        name: String,
+        #[arg(long, required = true, help = "Confirm deletion of the disposable")]
+        confirm: bool,
+    },
+    #[command(about = "Save one regular file of up to 16 MiB on this machine")]
+    Export {
+        name: String,
+        #[arg(help = "Absolute file path in the computer")]
+        path: String,
+        #[arg(help = "Local file path, not a directory")]
+        destination: PathBuf,
+        #[arg(long, help = "Replace an existing destination file")]
+        overwrite: bool,
+    },
+}
+
+#[derive(Args, Debug, PartialEq, Eq)]
+pub struct CloneRecovery {
+    #[arg(help = "Source computer ID from `computer list`")]
+    pub source: ComputerId,
+    #[arg(long, help = "Source lifecycle revision from that list")]
+    pub revision: u64,
+    #[arg(
+        long,
+        required = true,
+        help = "Confirm the operation on the pending copy"
+    )]
+    pub confirm: bool,
+}
+
+#[derive(Args, Debug, PartialEq, Eq)]
+#[command(group(ArgGroup::new("base").required(true).args(["image", "template"])))]
+pub struct DisposableArgs {
+    #[arg(
+        long,
+        requires = "digest",
+        help = "Local image ID from `computer template bases`"
+    )]
+    pub image: Option<String>,
+    #[arg(
+        long,
+        requires = "image",
+        help = "The trusted image's full sha256 digest"
+    )]
+    pub digest: Option<String>,
+    #[arg(
+        long,
+        requires = "version",
+        help = "Template ID from `computer template list`"
+    )]
+    pub template: Option<ComputerId>,
+    #[arg(long, requires = "template", value_parser = value_parser!(u32).range(1..), help = "Published version number")]
+    pub version: Option<u32>,
+    #[arg(long, default_value_t = DEFAULT_DISPOSABLE_MINUTES, value_parser = value_parser!(u32).range(1..), help = "Maximum lifetime in minutes, up to 1440")]
+    pub minutes: u32,
+    #[command(flatten)]
+    pub size: TemplateSize,
 }
 
 #[derive(Subcommand, Debug, PartialEq, Eq)]

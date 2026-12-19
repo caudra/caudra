@@ -1453,6 +1453,8 @@ impl ToolInvocation for ComputerCall {
                     }
                     AgentRequest::Create { .. }
                     | AgentRequest::Templates { .. }
+                    | AgentRequest::Launches { .. }
+                    | AgentRequest::Firewall { .. }
                     | AgentRequest::Exec { .. }
                     | AgentRequest::Upload { .. }
                     | AgentRequest::Download { .. }

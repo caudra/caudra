@@ -1,16 +1,21 @@
+#[path = "templates/firewall.rs"]
+mod firewall;
+
 use std::env;
 use std::fs::File;
+use std::future::pending;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use caudra_computer::backend::Size;
+use caudra_computer::backend::{Command as GuestCommand, Size};
 use caudra_computer::registry::{
-    Computers, DraftRequest, LinkedRequest, TemplateAction, USER_CREATOR,
+    CloneRequest, Computer, Computers, CreateRequest, DisposableRequest, DisposableSource,
+    DraftRequest, LinkedRequest, RegistryError, TemplateAction, USER_CREATOR,
 };
 use caudra_storage::StateDir;
 use caudra_storage::auth::now_millis;
-use caudra_storage::computers::{Claim, ComputerStore, Intent, SystemState};
+use caudra_storage::computers::{Claim, ComputerKind, ComputerStore, Intent, SystemState};
 use caudra_storage::id::ComputerId;
 use color_eyre::eyre::{OptionExt, Result, ensure};
 use futures_util::future::try_join;
@@ -32,6 +37,11 @@ const DRAFT: &str = "draft";
 const RECOVERED: &str = "system-recovered";
 const FIRST: &str = "first";
 const SECOND: &str = "second";
+const COPY: &str = "copy";
+const COPY_FILES: &str = "echo system >/etc/source; echo home >/home/ubuntu/source; sync";
+const CHECK_COPY: &str = "test $(cat /etc/source) = system && test $(cat /home/ubuntu/source) = home && test ! -e /etc/caudra-vnc-password && cat /etc/machine-id";
+const JOB_EXIT: i32 = 17;
+const UNTIL_CANCELLED: &str = "exec tail -f /dev/null";
 const HOME: &str = "/home";
 const EXT4: &str = "ext4";
 const DISK_BYTES: u64 = 256 << 20;
@@ -109,6 +119,23 @@ fn disk(home: &Path, name: &str) -> PathBuf {
 #[test_case(DESKTOP_IMAGE_ENV, "desktop-ubuntu"; "desktop_ubuntu")]
 #[test_case(DEV_IMAGE_ENV, "dev-ubuntu"; "dev_ubuntu")]
 fn registry_publishes_the_preview_and_keeps_each_home(image_env: &str, image: &str) -> Result<()> {
+    registry_test(image_env, image, registry_flow)
+}
+
+#[test_case(DESKTOP_IMAGE_ENV, "desktop-ubuntu"; "desktop_ubuntu")]
+#[test_case(DEV_IMAGE_ENV, "dev-ubuntu"; "dev_ubuntu")]
+fn registry_keeps_a_disposable_and_clones_an_independent_disk(
+    image_env: &str,
+    image: &str,
+) -> Result<()> {
+    registry_test(image_env, image, copy_flow)
+}
+
+fn registry_test(
+    image_env: &str,
+    image: &str,
+    run: impl AsyncFnOnce(&Computers, &str, &str, &StateDir) -> Result<()>,
+) -> Result<()> {
     let (Ok(GATE_ON), true, Some(archive)) = (
         env::var(GATE_ENV).as_deref(),
         Path::new(KVM_DEVICE).exists(),
@@ -130,7 +157,7 @@ fn registry_publishes_the_preview_and_keeps_each_home(image_env: &str, image: &s
             loaded_image(home, Path::new(&archive), Some(&tag)).await?;
             let state = StateDir::from_path(home.join("state"));
             let computers = open(home, &state).await?.computers;
-            let result = registry_flow(&computers, image, &tag, &state).await;
+            let result = run(&computers, image, &tag, &state).await;
             for vm in computers.backend().list().await? {
                 if vm.state.is_up() {
                     computers.backend().stop(&vm.name).await?;
@@ -139,6 +166,128 @@ fn registry_publishes_the_preview_and_keeps_each_home(image_env: &str, image: &s
             }
             result
         })
+}
+
+async fn copy_disk(computers: &Computers, source: &Computer) -> Result<Computer> {
+    let name = &source.record.name;
+    if source.record.desktop_port.is_some() {
+        ready_desktop(computers, name).await?;
+    }
+    let written = run_as(computers, name, COPY_FILES, ROOT).await?;
+    ensure!(written.code == 0, "{written:?}");
+    let identity = run_script(computers, name, "cat /etc/machine-id")
+        .await?
+        .stdout;
+    let copy = computers
+        .clone_computer(CloneRequest {
+            source: source.record.id,
+            boot: source.lifecycle.boot,
+            revision: source.lifecycle.revision,
+            name: COPY.to_owned(),
+            stop: true,
+        })
+        .await?;
+    ensure!(copy.record.id != source.record.id);
+    ensure!(copy.lifecycle.kind == ComputerKind::Independent);
+    ensure!(copy.lifecycle.launch.deadline_ms.is_none());
+    if source.record.desktop_port.is_some() {
+        ensure!(copy.record.desktop_port != source.record.desktop_port);
+        ready_desktop(computers, COPY).await?;
+    }
+    let check = run_as(computers, COPY, CHECK_COPY, ROOT).await?;
+    ensure!(
+        check.code == 0 && !check.stdout.is_empty() && check.stdout != identity,
+        "{check:?}"
+    );
+    Ok(copy)
+}
+
+async fn restart_copy(computers: &Computers, copy: Computer) -> Result<()> {
+    let id = Some(&copy.record.id);
+    computers.stop(COPY, id).await?;
+    computers.start(COPY, id).await?;
+    if copy.record.desktop_port.is_some() {
+        ready_desktop(computers, COPY).await?;
+    }
+    let check = run_as(computers, COPY, CHECK_COPY, ROOT).await?;
+    ensure!(check.code == 0, "{check:?}");
+    computers.remove(COPY, true, id).await?;
+    Ok(())
+}
+
+async fn copy_flow(computers: &Computers, image: &str, tag: &str, state: &StateDir) -> Result<()> {
+    let source = computers
+        .create(CreateRequest {
+            name: FIRST.to_owned(),
+            image: image.to_owned(),
+            cpus: Some(CPUS),
+            disk_gib: Some(STOPPED_DISK_GIB),
+            memory_mib: Some(DESKTOP_MEMORY_MIB),
+            created_by: USER_CREATOR.to_owned(),
+            ..CreateRequest::default()
+        })
+        .await?;
+    let copy = copy_disk(computers, &source).await?;
+    computers.start(FIRST, Some(&source.record.id)).await?;
+    if source.record.desktop_port.is_some() {
+        ready_desktop(computers, FIRST).await?;
+        ensure!(
+            run_as(computers, FIRST, "test ! -e /etc/caudra-vnc-password", ROOT)
+                .await?
+                .code
+                == 0
+        );
+    }
+    computers
+        .remove(FIRST, true, Some(&source.record.id))
+        .await?;
+    restart_copy(computers, copy).await?;
+    let digest = computers
+        .backend()
+        .inspect_image(tag)
+        .await?
+        .digest
+        .ok_or_eyre("missing base digest")?;
+    let request = DisposableRequest {
+        source: DisposableSource::Image {
+            image: image.to_owned(),
+            digest,
+        },
+        size: source.settings.size(),
+        home_gib: HOME_GIB,
+        minutes: 5,
+    };
+    let manual = computers
+        .new_disposable(request.clone(), USER_CREATOR)
+        .await?;
+    let copy = copy_disk(computers, &manual).await?;
+    ensure!(
+        ComputerStore::open(state)?
+            .get(&manual.record.name)?
+            .is_none()
+    );
+    restart_copy(computers, copy).await?;
+    let command = GuestCommand::Shell(format!("test ! -e /home/ubuntu/source && exit {JOB_EXIT}"));
+    let task = computers
+        .run_once(request.clone(), USER_CREATOR, command)
+        .await?;
+    ensure!(task.wait(computers, |_| Ok(()), pending()).await? == JOB_EXIT);
+    let command = GuestCommand::Shell(UNTIL_CANCELLED.to_owned());
+    let task = computers
+        .run_once(request.clone(), USER_CREATOR, command.clone())
+        .await?;
+    ensure!(matches!(
+        task.wait(computers, |_| Ok(()), async {}).await,
+        Err(RegistryError::Cancelled(_))
+    ));
+    let task = computers.run_once(request, USER_CREATOR, command).await?;
+    let lost = task.computer().clone();
+    ensure!(!computers.reconcile_private(&lost, now_millis()).await?);
+    drop(task);
+    ensure!(computers.reconcile_private(&lost, now_millis()).await?);
+    ensure!(computers.list().await?.is_empty());
+    ensure!(computers.backend().list().await?.is_empty());
+    Ok(())
 }
 
 async fn publish(computers: &Computers, id: ComputerId, version: u32) -> Result<()> {
@@ -211,7 +360,12 @@ async fn registry_flow(
             .await?;
         let write = format!("test ! -f ~/owner && echo {name} > ~/owner && sync");
         ensure!(run_script(computers, name, &write).await?.code == 0);
-        computers.stop(name, Some(&linked.record.id)).await?;
+        if follow {
+            let copy = copy_disk(computers, &linked).await?;
+            restart_copy(computers, copy).await?;
+        } else {
+            computers.stop(name, Some(&linked.record.id)).await?;
+        }
     }
     computers.start(DRAFT, Some(&template)).await?;
     publish(computers, template, 2).await?;

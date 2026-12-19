@@ -7,6 +7,8 @@
 mod agent;
 mod codrive;
 mod desktop;
+mod firewall;
+mod launches;
 mod observe;
 #[cfg(test)]
 mod parity;
@@ -53,7 +55,9 @@ use caudra_link::control::ProcessKind;
 use caudra_storage::computers::{ComputerStoreError, LifecycleError};
 use caudra_storage::id::ComputerId;
 use http::StatusCode;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use thiserror::Error;
 use tokio::task::JoinError;
 use workcell_output_filter::{render_terminal, strip_escape_sequences};
@@ -616,6 +620,8 @@ pub(crate) fn routes() -> Router<Arc<NodeState>> {
     Router::new()
         .route(COMPUTERS_PATH, get(list).post(create))
         .route(templates::PATH, get(templates::list).post(templates::apply))
+        .route(launches::PATH, post(launches::apply))
+        .route(firewall::PATH, get(firewall::list).post(firewall::apply))
         .route(IMAGES_PATH, get(images))
         .route(INSPECT_PATH, post(inspect))
         .route(RUNTIME_PATH, get(runtime))
@@ -653,6 +659,27 @@ pub(crate) async fn unless_served_elsewhere(
         ServiceHost::Serve => ComputerRefusal::ServedElsewhere.into_response(),
         ServiceHost::Here | ServiceHost::Node => next.run(request).await,
     }
+}
+
+fn versioned<T: DeserializeOwned>(
+    mut body: Value,
+    protocol: u32,
+    message: &str,
+) -> Result<T, ComputerRefusal> {
+    if body
+        .as_object_mut()
+        .and_then(|object| object.remove("protocol"))
+        != Some(protocol.into())
+    {
+        return Err(ComputerRefusal::Request {
+            status: StatusCode::CONFLICT,
+            message: message.to_owned(),
+        });
+    }
+    serde_json::from_value(body).map_err(|error| ComputerRefusal::Request {
+        status: StatusCode::UNPROCESSABLE_ENTITY,
+        message: error.to_string(),
+    })
 }
 
 fn service(state: &NodeState) -> Result<&Arc<ComputerService>, ComputerRefusal> {
@@ -1656,6 +1683,72 @@ mod tests {
     #[test_case(b"\tindented\n", "\tindented\n"; "a_tab")]
     fn logs_answer_plain_text(output: &[u8], plain: &str) {
         assert_eq!(plain_text(output), plain);
+    }
+
+    #[test]
+    fn firewall_route_rejects_stale_and_unversioned_changes() {
+        let rig = Rig::start();
+        rig.created(NAME);
+        let list = || json_of(&rig.as_secret(Method::GET, firewall::PATH, None));
+        let catalog = list();
+        let row = &catalog["computers"][0];
+        let request = |body| rig.as_secret(Method::POST, firewall::PATH, Some(body));
+        let mut block = json!({"action":"block","target":{"id":row["id"],"boot":row["boot"],"revision":row["revision"]}});
+        assert_eq!(request(block.clone()).status, StatusCode::CONFLICT);
+        block["protocol"] = catalog["protocol"].clone();
+        let answer = request(block.clone());
+        assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
+        let after = list();
+        assert_eq!(after["computers"][0]["policy"]["mode"], "offline");
+        assert_eq!(after["computers"][0]["status"], "live");
+        assert_eq!(request(block).status, StatusCode::CONFLICT);
+    }
+
+    #[test]
+    fn keeping_a_disposable_checks_the_reviewed_boot_and_removes_only_the_source() {
+        let rig = Rig::start();
+        let request = |body| rig.as_secret(Method::POST, launches::PATH, Some(body));
+        let images = json_of(&rig.as_secret(Method::GET, IMAGES_PATH, None));
+        let base = images
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|image| image["id"] == DESKTOP_BASE)
+            .unwrap();
+        let mut start = json!({
+            "action":"start", "source":{"kind":"image","image":DESKTOP_BASE,"digest":base["local_digest"]},
+            "size":{"cpus":CPUS, "memory_mib":MEMORY_MIB,"disk_gib":DISK_GIB},
+            "home_gib":SMALLER_DISK_GIB, "minutes":1
+        });
+        assert_eq!(request(start.clone()).status, StatusCode::CONFLICT);
+        start["protocol"] = launches::PROTOCOL.into();
+        let mut bad = start.clone();
+        bad["network"] = json!("public");
+        assert_eq!(request(bad).status, StatusCode::UNPROCESSABLE_ENTITY);
+        let made = request(start);
+        assert_eq!(made.status, StatusCode::OK, "{}", made.body);
+        let source = &json_of(&made)["computer"];
+        let state = &source["lifecycle"];
+        assert_eq!(state["kind"], "disposable");
+        assert!(state["deadline_ms"].is_number());
+        let boot = state["boot"].as_u64().unwrap();
+        let keep = |boot, stop| {
+            request(json!({
+                "protocol":launches::PROTOCOL, "action":"clone", "source":source["id"],
+                "boot":boot, "revision":state["revision"], "name":NAME, "stop":stop
+            }))
+        };
+        assert_eq!(keep(boot + 1, true).status, StatusCode::CONFLICT);
+        assert_eq!(keep(boot, false).status, StatusCode::CONFLICT);
+        let kept = keep(boot, true);
+        assert_eq!(kept.status, StatusCode::OK, "{}", kept.body);
+        let copy = &json_of(&kept)["computer"];
+        assert_ne!(copy["id"], source["id"]);
+        assert_eq!(copy["lifecycle"]["kind"], "independent");
+        assert!(copy["lifecycle"]["deadline_ms"].is_null());
+        let rows = json_of(&rig.as_secret(Method::GET, COMPUTERS_PATH, None));
+        assert_eq!(rows.as_array().unwrap().len(), 1);
+        assert_eq!(rows[0]["id"], copy["id"]);
     }
 
     #[test]

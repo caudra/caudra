@@ -3,24 +3,22 @@ use std::io::ErrorKind;
 use std::path::Path;
 
 use microsandbox::sandbox::{
-    NetworkPolicy, PortProtocol, PullPolicy, SandboxBuilder, SandboxConfig, SandboxStatus,
-    VolumeMount,
+    PullPolicy, SandboxBuilder, SandboxConfig, SandboxStatus, VolumeMount,
 };
 use microsandbox::snapshot::SnapshotVerifyCoverage;
 use microsandbox::{
     Checkpoint, Context, MicrosandboxError, Snapshot, SnapshotSourceStatus, SnapshotStateKind,
 };
 
-use super::{MIB_PER_GIB, MicrosandboxBackend, PUBLISHED_HOST, backend_error, headroom, size_of};
+use super::policy::compile_policy;
+use super::{MIB_PER_GIB, MicrosandboxBackend, backend_error, headroom, size_of};
 use crate::backend::{
-    BackendError, Capture, ComputerBackend, ComputerInfo, FreshSource, FreshSpec, PublishedPort,
-    disk_id,
+    BackendError, Capture, ComputerBackend, ComputerInfo, FreshSource, FreshSpec, disk_id,
 };
 
 const HOME: &str = "/home";
 const EXT4: &str = "ext4";
 const ROOT: &str = "/";
-const DESKTOP_SOURCE: &str = "127.0.0.1/32";
 const UNVERIFIED: &str = "the saved system is missing, has changed or could not be verified";
 const UNSAFE_MOUNTS: &str = "the computer's disk layout does not match the saved system";
 const WRONG_SETTINGS: &str = "the computer did not start with the requested settings";
@@ -212,7 +210,7 @@ impl MicrosandboxBackend {
             .map(|id| self.homes.existing(id))
             .transpose()?;
         let (max_cpus, max_memory_mib) = headroom(cpus, spec.size.memory_mib);
-        let policy = offline(spec.desktop.as_ref())?;
+        let policy = compile_policy(&spec.policy, spec.desktop.as_ref())?;
         let mut builder = self
             .fresh_builder(spec, home.as_deref())
             .await?
@@ -223,7 +221,12 @@ impl MicrosandboxBackend {
             .max_memory(max_memory_mib)
             .workdir(ROOT)
             .pull_policy(PullPolicy::Never)
-            .network(|net| net.policy(policy.clone()).tls(|tls| tls.enabled(false)));
+            .network(|net| {
+                net.policy(policy.clone())
+                    .strict(false)
+                    .dns(|dns| dns.rebind_protection(true))
+                    .tls(|tls| tls.enabled(false))
+            });
         if let Some(port) = &spec.desktop {
             builder = builder.port(port.host, port.guest);
         }
@@ -232,13 +235,21 @@ impl MicrosandboxBackend {
         }
         let sandbox = builder.create_detached().await.map_err(template_error)?;
         let outcome = async {
-            let (saved, active) = self.configs(&spec.name).await.map_err(redact)?;
+            let record = self
+                .policy_record(&spec.name, spec.desktop.as_ref(), Some(&policy))
+                .await
+                .map_err(|_| wrong_settings())?;
+            if record.status_snapshot() != SandboxStatus::Running {
+                return Err(wrong_settings());
+            }
+            let saved = record.config().map_err(|_| wrong_settings())?;
+            let active = record.active_config().map_err(|_| wrong_settings())?;
             for config in [saved, active.ok_or_else(wrong_settings)?] {
                 if size_of(&config) != spec.size
                     || home_mount(&config)? != home.as_deref()
                     || config.spec.lifecycle.max_duration_secs
                         != spec.max_duration.map(|limit| limit.as_secs())
-                    || !offline_settings(&config, &policy, spec.desktop.as_ref())
+                    || config.spec.network.strict
                 {
                     return Err(wrong_settings());
                 }
@@ -280,41 +291,6 @@ fn home_mount(config: &SandboxConfig) -> Result<Option<&Path>, BackendError> {
     }
 }
 
-fn offline(desktop: Option<&PublishedPort>) -> Result<NetworkPolicy, BackendError> {
-    let Some(port) = desktop else {
-        return Ok(NetworkPolicy::none());
-    };
-    NetworkPolicy::builder()
-        .default_deny()
-        .ingress(|rule| rule.tcp().port(port.guest).allow().cidr(DESKTOP_SOURCE))
-        .build()
-        .map_err(|_| wrong_settings())
-}
-
-fn offline_settings(
-    config: &SandboxConfig,
-    policy: &NetworkPolicy,
-    desktop: Option<&PublishedPort>,
-) -> bool {
-    let network = &config.spec.network;
-    let ports = match (network.ports.as_slice(), desktop) {
-        ([], None) => true,
-        ([actual], Some(port)) => {
-            actual.host_bind == PUBLISHED_HOST
-                && actual.protocol == PortProtocol::Tcp
-                && actual.host_port == port.host
-                && actual.guest_port == port.guest
-        }
-        _ => false,
-    };
-    ports
-        && network.enabled
-        && network.tls.as_ref().is_none_or(|tls| !tls.enabled)
-        && serde_json::to_value(policy).is_ok_and(|expected| {
-            serde_json::to_value(&network.policy).is_ok_and(|actual| actual == expected)
-        })
-}
-
 fn wrong_settings() -> BackendError {
     BackendError::Runtime(WRONG_SETTINGS.into())
 }
@@ -345,17 +321,10 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::symlink;
 
-    use microsandbox::sandbox::NetworkAction;
-    use serde_json::{json, to_value};
     use tempfile::TempDir;
 
-    use super::{DESKTOP_SOURCE, group_missing, offline};
-    use crate::backend::PublishedPort;
+    use super::group_missing;
 
-    const PORT: PublishedPort = PublishedPort {
-        host: 23456,
-        guest: 5901,
-    };
     const GROUP: &str = "system-1";
 
     #[test]
@@ -371,24 +340,5 @@ mod tests {
         fs::remove_dir(&group).unwrap();
         symlink(home.path().join("missing"), &group).unwrap();
         assert!(!group_missing(&store, GROUP));
-    }
-
-    #[test]
-    fn only_desktop_tcp_ingress_from_localhost_is_allowed() {
-        let terminal = offline(None).unwrap();
-        assert!(terminal.rules.is_empty());
-        assert_eq!(terminal.default_ingress, NetworkAction::Deny);
-        assert_eq!(terminal.default_egress, NetworkAction::Deny);
-        let desktop = offline(Some(&PORT)).unwrap();
-        assert_eq!(desktop.default_ingress, NetworkAction::Deny);
-        assert_eq!(desktop.default_egress, NetworkAction::Deny);
-        assert_eq!(
-            to_value(desktop.rules).unwrap(),
-            json!([{
-                "action": "allow", "direction": "ingress", "protocols": ["tcp"],
-                "ports": [{ "start": PORT.guest, "end": PORT.guest }],
-                "destination": { "cidr": DESKTOP_SOURCE }
-            }])
-        );
     }
 }

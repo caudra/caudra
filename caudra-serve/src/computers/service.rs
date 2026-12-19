@@ -46,6 +46,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::ComputerRefusal;
 use super::codrive::CoDrives;
+use super::launches::Jobs;
 use super::streams::Streams;
 use super::windows::WindowReads;
 use crate::link::spawn_blocking;
@@ -266,6 +267,7 @@ pub(crate) struct ComputerService {
     windows: Arc<WindowReads>,
     streams: Streams,
     codrives: CoDrives,
+    pub(super) jobs: Jobs,
     names: Mutex<SessionNames>,
 }
 
@@ -316,6 +318,7 @@ impl ComputerService {
             windows: Arc::default(),
             streams: Streams::default(),
             codrives: CoDrives::default(),
+            jobs: Jobs::default(),
             names: Mutex::default(),
         }
     }
@@ -539,6 +542,7 @@ impl ComputerService {
         busy: impl Fn(ComputerId) -> bool,
     ) -> Vec<String> {
         let minutes = self.config.idle_stop_minutes;
+        self.jobs.prune();
         let Some(computers) = self.recorded().await else {
             return Vec::new();
         };
@@ -565,6 +569,13 @@ impl ComputerService {
                 Err(error) => {
                     tracing::warn!(computer = %id, %error, "computer cleanup will retry");
                     continue;
+                }
+            }
+            match computers.reconcile_firewall(&computer).await {
+                Ok(true) => recovered = true,
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::warn!(computer = %id, %error, "could not confirm the computer's firewall")
                 }
             }
             if minutes == 0

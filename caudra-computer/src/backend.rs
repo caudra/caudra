@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::watch;
 
+use crate::firewall::Policy;
 use crate::machine::{self, Machine};
 use crate::progress::Report;
 
@@ -32,6 +33,7 @@ const MIB_PER_GIB: u32 = 1024;
 const MAX_DISK_ID: usize = 64;
 const SHA256_HEX: usize = 64;
 const NO_TEMPLATES: &str = "this computer runtime does not support templates or copies";
+const NO_FIREWALL: &str = "this computer runtime cannot change a computer's firewall";
 const INVALID_PIN: &str = "a draft needs an image pinned to its SHA-256 digest";
 
 #[derive(Debug, Error)]
@@ -494,6 +496,7 @@ pub struct FreshSpec {
     pub home: Option<String>,
     pub desktop: Option<PublishedPort>,
     pub max_duration: Option<Duration>,
+    pub policy: Policy,
 }
 
 pub fn pinned_image(reference: &str, digest: &str) -> Result<String, BackendError> {
@@ -620,6 +623,25 @@ pub trait ComputerBackend: Send + Sync {
     }
     async fn launch(&self, _spec: &FreshSpec) -> Result<ComputerInfo, BackendError> {
         Err(unsupported())
+    }
+    fn supports_firewall(&self) -> bool {
+        false
+    }
+    async fn replace_policy(
+        &self,
+        _name: &str,
+        _policy: &Policy,
+        _desktop: Option<&PublishedPort>,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::Invalid(NO_FIREWALL.into()))
+    }
+    async fn verify_policy(
+        &self,
+        _name: &str,
+        _policy: &Policy,
+        _desktop: Option<&PublishedPort>,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::Invalid(NO_FIREWALL.into()))
     }
     /// The file every process running computers on this backend locks from checking
     /// `max_running` until the computer it starts runs. `None` when only this process runs them.

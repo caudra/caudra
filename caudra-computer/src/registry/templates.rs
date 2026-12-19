@@ -10,18 +10,19 @@ use caudra_storage::id::ComputerId;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    Computer, ComputerSettings, Computers, Creating, DesktopState, RegistryError, USER_CREATOR,
-    check_size, decode, encode, free_loopback_port, name, port_taken, secret,
+    Computer, ComputerSettings, Computers, Creating, RegistryError, USER_CREATOR, check_size,
+    decode, encode, free_loopback_port, name, port_taken, secret,
 };
 use crate::backend::{
     BackendError, Capture, FreshSource, FreshSpec, PublishedPort, Size, pinned_image,
 };
 use crate::catalog::{CatalogImage, ImageCapabilities};
-#[cfg(debug_assertions)]
-use crate::fake::BACKEND_KIND;
 use crate::progress::{Phase, Progress};
 
 pub(super) mod actions;
+pub(super) mod cloning;
+pub(super) mod disposable;
+pub(super) mod jobs;
 
 const SUPPORTED_BASES: [&str; 2] = ["desktop-ubuntu", "dev-ubuntu"];
 const BASE_USER: &str = "ubuntu";
@@ -135,6 +136,12 @@ impl Computers {
     pub async fn new_template(&self, request: DraftRequest) -> Result<Computer, RegistryError> {
         name::validate(&request.name)?;
         self.check_disks(&request.size, request.home_gib)?;
+        let home_gib = request.home_gib;
+        let record = self.base_record(request).await?;
+        self.reserve_private(record, None, home_gib, None).await
+    }
+
+    async fn base_record(&self, request: DraftRequest) -> Result<ComputerRecord, RegistryError> {
         let base = self
             .catalog
             .images()
@@ -169,6 +176,7 @@ impl Computers {
             memory_mib: request.size.memory_mib,
             disk_gib: request.size.disk_gib,
             home_gib: Some(request.home_gib),
+            volatile_desktop: true,
             network: ComputerNetwork::None,
             capabilities,
             desktop_command: if base.desktop {
@@ -179,35 +187,50 @@ impl Computers {
             revision: 0,
         };
         let reference = pinned_image(&base.reference, &request.digest)?;
-        let record = private_record(
+        private_record(
             &request.name,
             self.backend.kind(),
             reference,
             Some(request.digest),
             &settings,
-        )?;
-        self.reserve_private(record, None, request.home_gib, None)
-            .await
+        )
+    }
+
+    async fn child_record(
+        &self,
+        name: &str,
+        template: ComputerId,
+        size: Size,
+        home_gib: u32,
+    ) -> Result<ComputerRecord, RegistryError> {
+        let draft = self.draft_record(template).await?;
+        let mut settings = decode(&draft)?;
+        settings.cpus = size.cpus;
+        settings.memory_mib = size.memory_mib;
+        settings.disk_gib = size.disk_gib;
+        settings.home_gib = Some(home_gib);
+        settings.revision = 0;
+        settings.network = ComputerNetwork::None;
+        private_record(
+            name,
+            self.backend.kind(),
+            draft.image_ref,
+            draft.image_digest,
+            &settings,
+        )
     }
 
     pub async fn new_linked(&self, request: LinkedRequest) -> Result<Computer, RegistryError> {
         name::validate(&request.name)?;
         self.check_disks(&request.size, request.home_gib)?;
-        let draft = self.draft_record(request.template).await?;
-        let mut settings = decode(&draft)?;
-        settings.cpus = request.size.cpus;
-        settings.memory_mib = request.size.memory_mib;
-        settings.disk_gib = request.size.disk_gib;
-        settings.home_gib = Some(request.home_gib);
-        settings.revision = 0;
-        settings.network = ComputerNetwork::None;
-        let record = private_record(
-            &request.name,
-            self.backend.kind(),
-            draft.image_ref,
-            draft.image_digest,
-            &settings,
-        )?;
+        let record = self
+            .child_record(
+                &request.name,
+                request.template,
+                request.size,
+                request.home_gib,
+            )
+            .await?;
         let origin = Origin::Linked {
             template: request.template,
             pinned: (!request.follow).then_some(request.version),
@@ -373,12 +396,14 @@ impl Computers {
     ) -> Result<(), RegistryError> {
         let settings = decode(record)?;
         let size = settings.size();
-        self.check_disks(
-            &size,
-            settings
-                .home_gib
-                .ok_or_else(|| RegistryError::Invalid(MISSING_HOME.to_owned()))?,
-        )?;
+        if let Some(home) = settings.home_gib {
+            self.check_disks(&size, home)?;
+        } else if state.kind == ComputerKind::Independent {
+            check_size(&size, &self.config)?;
+        } else {
+            return Err(RegistryError::Invalid(MISSING_HOME.to_owned()));
+        }
+        let fresh = source.is_some();
         let name = runtime(record, state);
         let mut port = record.desktop_port;
         if let Some(source) = source {
@@ -401,50 +426,40 @@ impl Computers {
                 .vnc_port
                 .zip(port)
                 .map(|(guest, host)| PublishedPort { host, guest });
+            let (policy, revision) = self.fresh_policy(record.id).await?;
             self.backend
                 .launch(&FreshSpec {
                     name: name.clone(),
                     source,
                     size,
-                    home: Some(record.id.to_string()),
+                    home: settings.home_gib.map(|_| record.id.to_string()),
+                    policy,
                     desktop,
                     max_duration,
                 })
                 .await?;
+            self.confirm_policy(record.id, state.boot, revision).await?;
         } else {
-            self.backend
-                .verify_home(&name, &record.id.to_string())
-                .await?;
+            if settings.home_gib.is_some() {
+                self.backend
+                    .verify_home(&name, &record.id.to_string())
+                    .await?;
+            }
             let desktop = settings.capabilities.vnc_port.zip(port);
+            let policy = self.boot_policy(record.id).await?;
             port = self
-                .start_published(&record.name, &name, desktop)
+                .start_with_policy(record, state, desktop, policy.as_ref())
                 .await?
                 .or(port);
         }
-        self.prepare_home(&name, new).await?;
-        if port.is_some() {
-            let password = self.prepare_password(record.id, state.boot, &name).await?;
-            #[cfg(debug_assertions)]
-            if self.backend.kind() == BACKEND_KIND && settings.desktop_command.is_empty() {
-                password.keep();
-                return check_deadline(state, now_millis());
-            }
-            let mut boot = self
-                .begin_boot(record.id, &name, &settings, port)
-                .ok_or_else(|| RegistryError::NoDesktop(record.name.clone()))?;
-            boot.volatile_password();
-            self.boot(boot).await;
-            match self.settled_desktop(record.id).await {
-                Some(DesktopState::Ready) => {}
-                Some(DesktopState::Failed(reason)) => return Err(RegistryError::Invalid(reason)),
-                _ => {
-                    return Err(RegistryError::Invalid(
-                        "the desktop did not start in time".to_owned(),
-                    ));
-                }
-            }
-            password.keep();
+        if settings.home_gib.is_some() {
+            self.prepare_home(&name, new, state.kind == ComputerKind::Draft)
+                .await?;
+        } else {
+            self.prepare_control(&name, fresh).await?;
         }
+        self.boot_volatile_desktop(record, state.boot, &settings, &name, port)
+            .await?;
         check_deadline(state, now_millis())
     }
 
@@ -459,9 +474,11 @@ impl Computers {
             Err(BackendError::NotFound(_)) if remove_root => {}
             Err(error) => return Err(error.into()),
             Ok(info) => {
-                self.backend
-                    .verify_home(&name, &record.id.to_string())
-                    .await?;
+                if decode(record)?.home_gib.is_some() {
+                    self.backend
+                        .verify_home(&name, &record.id.to_string())
+                        .await?;
+                }
                 if info.state.is_up() {
                     self.backend.stop(&name).await?;
                 }
@@ -550,10 +567,12 @@ impl Computers {
         record: &ComputerRecord,
         desktop: Option<(u16, u16)>,
     ) -> Result<Option<u16>, RegistryError> {
-        let state = self.lifecycle(record.id).await?;
+        let mut state = self.lifecycle(record.id).await?;
+        let policy = self.boot_policy(record.id).await?;
         let lease = self.begin_operation(&state, Intent::Start, None).await?;
+        state.boot = lease.boot;
         let result = self
-            .start_published(&record.name, &record.name, desktop)
+            .start_with_policy(record, &state, desktop, policy.as_ref())
             .await;
         self.finish_operation(lease, result.is_ok()).await?;
         result
@@ -666,7 +685,9 @@ impl Computers {
         state: &Lifecycle,
     ) -> Result<(), RegistryError> {
         self.end_boot(record, state, true).await?;
-        self.backend.remove_home(&record.id.to_string()).await?;
+        if decode(record)?.home_gib.is_some() {
+            self.backend.remove_home(&record.id.to_string()).await?;
+        }
         self.drop_private_record(record, state.kind).await
     }
 
@@ -676,7 +697,8 @@ impl Computers {
         now_ms: u64,
     ) -> Result<bool, RegistryError> {
         let snapshot = &listed.lifecycle;
-        let expired = expired(snapshot, now_ms);
+        let expired = expired(snapshot, now_ms)
+            || (snapshot.kind == ComputerKind::Disposable && self.abandoned_job(snapshot).await?);
         let stopped = !listed.state.is_some_and(|state| state.is_up());
         let needs_cleanup = match snapshot.kind {
             ComputerKind::Disposable => expired || stopped,
@@ -704,7 +726,18 @@ impl Computers {
             return Ok(false);
         }
         if let Some(lease) = state.lease() {
-            if state.kind == ComputerKind::Independent {
+            if lease.intent == Intent::Clone {
+                return self.reconcile_clone(&record, &state, now_ms).await;
+            }
+            if state.kind == ComputerKind::Independent
+                && lease.intent == Intent::Create
+                && state.system.is_none()
+            {
+                return self.reconcile_clone_target(&record, &state, now_ms).await;
+            }
+            if state.kind == ComputerKind::Independent
+                && !cloning::volatile_desktop(&decode(&record)?)
+            {
                 if lease.intent != Intent::Start {
                     return Ok(false);
                 }

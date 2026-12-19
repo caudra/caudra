@@ -44,11 +44,21 @@ use crate::name::{self, NameError};
 use crate::progress::{Phase, Progress};
 
 mod guest;
+mod network;
 mod templates;
 
+pub use network::{FIREWALL_PROTOCOL, FirewallAction, FirewallTarget};
 pub use templates::actions::{
     LifecycleView, SystemView, TEMPLATE_PROTOCOL, TemplateAction, TemplateResult, TemplateView,
 };
+#[cfg(debug_assertions)]
+pub(crate) use templates::cloning::CONTROL_SCRIPT;
+use templates::cloning::volatile_desktop;
+pub use templates::cloning::{CloneRequest, PendingClone, pending_clone};
+pub use templates::disposable::{
+    DEFAULT_LIFETIME_MINUTES, DisposableRequest, DisposableSource, MAX_LIFETIME_MINUTES,
+};
+pub use templates::jobs::ForegroundJob;
 use templates::runtime;
 pub use templates::{DraftRequest, LinkedRequest};
 
@@ -254,6 +264,8 @@ pub struct ComputerSettings {
     pub disk_gib: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub home_gib: Option<u32>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub volatile_desktop: bool,
     pub network: ComputerNetwork,
     #[serde(default)]
     pub capabilities: ImageCapabilities,
@@ -707,13 +719,14 @@ impl Computers {
             memory_mib: request.memory_mib.unwrap_or(self.config.memory_mib),
             disk_gib: request.disk_gib.unwrap_or(self.config.disk_gib),
             home_gib: None,
+            volatile_desktop: false,
             network: request.network.unwrap_or(self.config.network),
             capabilities: ImageCapabilities::default(),
             desktop_command: Vec::new(),
             revision: 0,
         };
         let mut spec = create_spec(&request.name, &image.reference, &settings, &self.config)?;
-        self.check_capacity().await?;
+        self.check_capacity(None).await?;
         let id = ComputerId::generate();
         let _lease = self.operation_lock(id, &request.name).await?;
         let local_desktop = match &archive {
@@ -1144,14 +1157,16 @@ impl Computers {
         let lifecycle = self.lifecycle.lock().await;
         let (record, _lease) = self.lease(name, expected).await?;
         let state = self.at_boot(record.id, boot).await?;
-        if state.kind != ComputerKind::Independent {
-            return self.start_private(&record, &state).await;
-        }
         let settings = decode(&record)
             .inspect_err(|error| {
                 tracing::warn!(computer = %name, %error, "the computer's desktop is not started");
             })
             .ok();
+        if state.kind != ComputerKind::Independent
+            || settings.as_ref().is_some_and(volatile_desktop)
+        {
+            return self.start_private(&record, &state).await;
+        }
         let desktop = settings
             .as_ref()
             .and_then(|settings| settings.capabilities.vnc_port.zip(record.desktop_port));
@@ -1239,7 +1254,9 @@ impl Computers {
         let _lifecycle = self.lifecycle.lock().await;
         let (record, _lease) = self.lease(name, expected).await?;
         let state = self.at_boot(record.id, boot).await?;
-        if state.kind != ComputerKind::Independent {
+        if state.kind != ComputerKind::Independent
+            || decode(&record).as_ref().is_ok_and(volatile_desktop)
+        {
             return self.stop_private(&record, &state).await;
         }
         self.backend.stop(name).await.map_err(gone(name))?;
@@ -1281,7 +1298,9 @@ impl Computers {
         {
             return Ok(false);
         }
-        if state.kind == ComputerKind::Independent {
+        if state.kind == ComputerKind::Independent
+            && !decode(&record).as_ref().is_ok_and(volatile_desktop)
+        {
             self.backend.stop(name).await.map_err(gone(name))?;
             self.forget_desktop(record.id);
         } else {
@@ -1326,7 +1345,9 @@ impl Computers {
         let _removal = self.removal.write().await;
         let (record, _lease) = self.lease(name, expected).await?;
         let state = self.at_boot(record.id, boot).await?;
-        if state.kind != ComputerKind::Independent {
+        if state.kind != ComputerKind::Independent
+            || decode(&record).as_ref().is_ok_and(volatile_desktop)
+        {
             return self.remove_private(&record, &state, stop_first).await;
         }
         match self.backend.info(name).await {
@@ -1393,7 +1414,7 @@ impl Computers {
         {
             return Err(BackendError::NotRunning(name.to_owned()).into());
         }
-        let password_file = if settings.home_gib.is_some() {
+        let password_file = if volatile_desktop(&settings) {
             self.boot_secret(record.id, state.boot)?
         } else {
             secret::password_path(&self.secrets_dir()?, record.id)?
@@ -1621,7 +1642,7 @@ impl Computers {
                 .await
                 .map_err(gone(name)),
             (true, ResizePolicy::Now) => self.resize_live(&target, &resize).await,
-            (true, ResizePolicy::Restart) if state.kind == ComputerKind::Draft => {
+            (true, ResizePolicy::Restart) if volatile_desktop(&settings) => {
                 self.backend.save_size(&target, &resize).await?;
                 let saved = self.backend.size(&target).await?;
                 self.store_size(&record, settings, saved).await?;
@@ -1980,24 +2001,31 @@ impl Computers {
     /// capacity lock, which the caller holds until the computer it starts runs, so a start in
     /// another process waits to count it.
     async fn ensure_capacity(&self) -> Result<Option<File>, RegistryError> {
+        self.capacity_after_stop(None).await
+    }
+
+    async fn capacity_after_stop(
+        &self,
+        stopping: Option<&str>,
+    ) -> Result<Option<File>, RegistryError> {
         let capacity = match self.backend.capacity_lock() {
             Some(path) => Some(lock_capacity(path.to_owned()).await?),
             None => None,
         };
-        self.check_capacity().await?;
+        self.check_capacity(stopping).await?;
         Ok(capacity)
     }
 
     /// Refuses when `[computers] max_running` computers run, without the lock that keeps it, so
     /// a create waiting for another refuses before it is recorded.
-    async fn check_capacity(&self) -> Result<(), RegistryError> {
+    async fn check_capacity(&self, stopping: Option<&str>) -> Result<(), RegistryError> {
         let max = self.config.max_running;
         let running: Vec<String> = self
             .backend
             .list()
             .await?
             .into_iter()
-            .filter(|info| info.state.is_up())
+            .filter(|info| info.state.is_up() && Some(info.name.as_str()) != stopping)
             .map(|info| info.name)
             .collect();
         if running.len() >= usize::try_from(max).unwrap_or(usize::MAX) {
@@ -2445,9 +2473,11 @@ fn gone(name: &str) -> impl FnOnce(BackendError) -> RegistryError + '_ {
 
 #[cfg(test)]
 mod tests {
+    mod firewall;
+
     use std::collections::BTreeMap;
     use std::fs::File;
-    use std::future::Future;
+    use std::future::{Future, pending};
     use std::net::{Ipv4Addr, TcpListener as StdListener};
     use std::path::PathBuf;
     use std::sync::Arc;
@@ -2469,17 +2499,18 @@ mod tests {
     use tokio::time::timeout;
 
     use super::{
-        BOOT_SHELL, Computer, ComputerSettings, Computers, CreateRequest, DETACH_ARGV0,
-        DETACH_SCRIPT, DesktopState, DraftRequest, KILLED_START, LinkedRequest, MAX_BOOT_OUTPUT,
-        MAX_CPUS_KEY, MAX_DISK_KEY, MAX_IMAGE_REF_BYTES, MAX_MEMORY_KEY, MAX_PROJECT_BYTES, Opened,
-        PORT_MOVES, RegistryError, ResizePolicy, SHELL_SCRIPT_FLAG, USER_CREATOR,
-        VNC_PASSWORD_FILE_ENV, VNC_PASSWORD_GUEST_PATH, runtime,
+        BOOT_SHELL, Computer, ComputerSettings, Computers, CreateRequest, DEFAULT_LIFETIME_MINUTES,
+        DETACH_ARGV0, DETACH_SCRIPT, DesktopState, DisposableRequest, DisposableSource,
+        DraftRequest, KILLED_START, LinkedRequest, MAX_BOOT_OUTPUT, MAX_CPUS_KEY, MAX_DISK_KEY,
+        MAX_IMAGE_REF_BYTES, MAX_MEMORY_KEY, MAX_PROJECT_BYTES, Opened, PORT_MOVES, RegistryError,
+        ResizePolicy, SHELL_SCRIPT_FLAG, USER_CREATOR, VNC_PASSWORD_FILE_ENV,
+        VNC_PASSWORD_GUEST_PATH, runtime,
     };
     use crate::archive::write_test_images;
     use crate::backend::{
         BackendError, Cancel, Command, ComputerBackend, ComputerState, CreateSpec, END_SHELL,
-        ExecSpec, FileRead, ImageInfo, ProcessSpec, PtyEvent, PtySize, PtySpec, PublishedPort,
-        Resize, ResizeEffect, Size, SizeField, collect,
+        ExecEvent, ExecSpec, FileRead, ImageInfo, ProcessSpec, PtyEvent, PtySize, PtySpec,
+        PublishedPort, Resize, ResizeEffect, Size, SizeField, collect,
     };
     use crate::catalog::{Availability, Catalog, CatalogImage, USER_LABEL, VNC_LABEL};
     use crate::desktop::DesktopError;
@@ -3032,6 +3063,42 @@ mod tests {
             .to_vec()
     }
 
+    #[test]
+    fn independent_template_copy_keeps_its_system_after_version_deletion() {
+        let fixture = Fixture::new();
+        block_on(async {
+            let (computers, template) = draft(&fixture).await;
+            let version = publish(&computers, template, FIRST).await;
+            let size = size(DEFAULT_CPUS, DEFAULT_MEMORY_MIB, DEFAULT_DISK_GIB);
+            let copy = computers
+                .independent_from_template(OTHER.to_owned(), template, version, size, HOME_GIB)
+                .await
+                .unwrap();
+            assert_eq!(copy.lifecycle.kind, ComputerKind::Independent);
+            assert!(copy.lifecycle.system.is_none());
+            let id = Some(&copy.record.id);
+            assert_eq!(marker(&computers, ROOT_FILE).await, FIRST);
+            computers
+                .write_file(OTHER, ROOT_FILE, SECOND, id)
+                .await
+                .unwrap();
+            computers.stop(OTHER, id).await.unwrap();
+            let system = computers.systems(template).await.unwrap()[0].id;
+            let revision = computers.template(template).await.unwrap().revision;
+            computers
+                .template_action(super::TemplateAction::Retire {
+                    template,
+                    revision,
+                    system,
+                })
+                .await
+                .unwrap();
+            computers.remove(NAME, true, Some(&template)).await.unwrap();
+            computers.start(OTHER, id).await.unwrap();
+            assert_eq!(marker(&computers, ROOT_FILE).await, SECOND);
+        });
+    }
+
     #[test_case(true; "following")]
     #[test_case(false; "pinned")]
     fn template_restart_keeps_home_and_resolves_one_system(follow: bool) {
@@ -3117,6 +3184,123 @@ mod tests {
                 marker(&reopened, ROOT_FILE).await,
                 if follow { SECOND } else { FIRST }
             );
+        });
+    }
+
+    fn disposable(source: DisposableSource) -> DisposableRequest {
+        DisposableRequest {
+            source,
+            size: size(DEFAULT_CPUS, DEFAULT_MEMORY_MIB, DEFAULT_DISK_GIB),
+            home_gib: HOME_GIB,
+            minutes: DEFAULT_LIFETIME_MINUTES,
+        }
+    }
+
+    #[test_case(true; "image")]
+    #[test_case(false; "published_template")]
+    fn a_manual_disposable_survives_reopen_but_not_its_deadline(image: bool) {
+        let fixture = Fixture::new();
+        block_on(async {
+            let (owner, template) = draft(&fixture).await;
+            let source = if image {
+                DisposableSource::Image {
+                    image: CATALOG_IMAGE.to_owned(),
+                    digest: PUBLISHED_DIGEST.to_owned(),
+                }
+            } else {
+                let version = publish(&owner, template, FIRST).await;
+                DisposableSource::Template { template, version }
+            };
+            let request = disposable(source);
+            let mut invalid = request.clone();
+            invalid.minutes = 0;
+            assert!(owner.new_disposable(invalid, USER_CREATOR).await.is_err());
+            let first = owner
+                .new_disposable(request.clone(), USER_CREATOR)
+                .await
+                .unwrap();
+            assert_eq!(first.settings.network, ComputerNetwork::None);
+            assert_eq!(first.lifecycle.system.is_none(), image);
+            let end = first.lifecycle.launch.deadline_ms.unwrap();
+            let reopened = fixture.open().await;
+            let name = &first.record.name;
+            let id = first.record.id;
+            assert!(
+                !reopened
+                    .stop_if_idle(name, id, end, || false)
+                    .await
+                    .unwrap()
+            );
+            assert!(!reopened.reconcile_private(&first, end - 1).await.unwrap());
+            assert_eq!(reopened.get(name).await.unwrap().record.id, id);
+            assert!(reopened.reconcile_private(&first, end).await.unwrap());
+            assert!(owner.get(name).await.is_err());
+            let next = owner.new_disposable(request, USER_CREATOR).await.unwrap();
+            assert_ne!(next.record.id, id);
+            assert_ne!(next.record.name, *name);
+        });
+    }
+
+    #[test_case(false, false; "exit")]
+    #[test_case(true, false; "cancel")]
+    #[test_case(true, true; "supervisor_died")]
+    fn foreground_jobs_end_with_the_command_or_the_supervisor(hangs: bool, abandoned: bool) {
+        let mut fixture = Fixture::new();
+        fixture.backend = Arc::new(FakeBackend::with_capacity_lock(
+            fixture.state.path().join(CAPACITY_LOCK),
+        ));
+        block_on(async {
+            let (owner, template) = draft(&fixture).await;
+            let version = publish(&owner, template, FIRST).await;
+            let request = disposable(DisposableSource::Template { template, version });
+            fixture.backend.on_exec(
+                shell(SHELL),
+                CannedExec {
+                    stdout: FIRST.to_vec(),
+                    hangs,
+                    ..CannedExec::default()
+                },
+            );
+            let job = owner
+                .run_once(request, USER_CREATOR, shell(SHELL))
+                .await
+                .unwrap();
+            let other = fixture.open().await;
+            let name = &job.computer().record.name;
+            let listed = other.get(name).await.unwrap();
+            assert!(listed.lifecycle.launch.job.is_some());
+            assert!(!other.reconcile_private(&listed, LONG_AGO_MS).await.unwrap());
+            if abandoned {
+                drop(job);
+                assert!(other.reconcile_private(&listed, LONG_AGO_MS).await.unwrap());
+            } else {
+                let mut output = Vec::new();
+                let ended = job
+                    .wait(
+                        &owner,
+                        |event| {
+                            if let ExecEvent::Stdout(chunk) = event {
+                                output.extend_from_slice(&chunk);
+                            }
+                            Ok(())
+                        },
+                        async {
+                            if !hangs {
+                                pending::<()>().await;
+                            }
+                        },
+                    )
+                    .await;
+                if hangs {
+                    assert!(matches!(ended, Err(RegistryError::Cancelled(_))));
+                    assert_eq!(fixture.backend.kills(), 1);
+                } else {
+                    assert_eq!(ended.unwrap(), 0);
+                    assert_eq!(output, FIRST);
+                }
+            }
+            assert!(other.get(&listed.record.name).await.is_err());
+            assert!(!other.reconcile_private(&listed, LONG_AGO_MS).await.unwrap());
         });
     }
 

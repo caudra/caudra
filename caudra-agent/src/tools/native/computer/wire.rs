@@ -100,6 +100,12 @@ pub enum AgentRequest {
     Templates {
         request: Value,
     },
+    Launches {
+        request: Value,
+    },
+    Firewall {
+        request: Value,
+    },
     List,
     Create {
         name: String,
@@ -460,6 +466,8 @@ impl AgentRequest {
             Self::Preview { request } => request.computer(),
             Self::Images
             | Self::Templates { .. }
+            | Self::Launches { .. }
+            | Self::Firewall { .. }
             | Self::List
             | Self::Send { .. }
             | Self::Screen { .. }
@@ -482,6 +490,8 @@ impl AgentRequest {
             | Self::Describe { terminal } => Some(*terminal),
             Self::Images
             | Self::Templates { .. }
+            | Self::Launches { .. }
+            | Self::Firewall { .. }
             | Self::List
             | Self::Create { .. }
             | Self::Get { .. }

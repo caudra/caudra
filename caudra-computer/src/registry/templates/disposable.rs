@@ -1,0 +1,125 @@
+use caudra_storage::auth::now_millis;
+use caudra_storage::computers::{Launch, LifecycleError, Origin, SystemId, SystemState};
+use caudra_storage::id::ComputerId;
+use serde::{Deserialize, Serialize};
+
+use super::{
+    Computer, Computers, DraftRequest, RANDOM_SUFFIX_LEN, RegistryError, Size, TEMPLATE_VERSION,
+};
+use crate::name;
+
+pub const DEFAULT_LIFETIME_MINUTES: u32 = 60;
+pub const MAX_LIFETIME_MINUTES: u32 = 24 * DEFAULT_LIFETIME_MINUTES;
+const MINUTE_MS: u64 = 60_000;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DisposableSource {
+    Image { image: String, digest: String },
+    Template { template: ComputerId, version: u32 },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DisposableRequest {
+    pub source: DisposableSource,
+    pub size: Size,
+    pub home_gib: u32,
+    pub minutes: u32,
+}
+
+impl Computers {
+    async fn published_system(
+        &self,
+        template: ComputerId,
+        version: u32,
+    ) -> Result<SystemId, RegistryError> {
+        self.systems(template)
+            .await?
+            .into_iter()
+            .find(|saved| saved.version == Some(version) && saved.state == SystemState::Published)
+            .map(|saved| saved.id)
+            .ok_or_else(|| LifecycleError::Changed(TEMPLATE_VERSION).into())
+    }
+
+    pub async fn independent_from_template(
+        &self,
+        name: String,
+        template: ComputerId,
+        version: u32,
+        size: Size,
+        home_gib: u32,
+    ) -> Result<Computer, RegistryError> {
+        name::validate(&name)?;
+        self.check_disks(&size, home_gib)?;
+        let system = self.published_system(template, version).await?;
+        let record = self.child_record(&name, template, size, home_gib).await?;
+        self.reserve_private(
+            record,
+            Some(Origin::Independent { from: Some(system) }),
+            home_gib,
+            Some(version),
+        )
+        .await
+    }
+
+    pub async fn new_disposable(
+        &self,
+        request: DisposableRequest,
+        owner: &str,
+    ) -> Result<Computer, RegistryError> {
+        self.launch_disposable(request, owner, None).await
+    }
+
+    pub(super) async fn launch_disposable(
+        &self,
+        request: DisposableRequest,
+        owner: &str,
+        job: Option<String>,
+    ) -> Result<Computer, RegistryError> {
+        let DisposableRequest {
+            source,
+            size,
+            home_gib,
+            minutes,
+        } = request;
+        if !(1..=MAX_LIFETIME_MINUTES).contains(&minutes) {
+            return Err(RegistryError::Invalid(format!(
+                "choose a lifetime between 1 and {MAX_LIFETIME_MINUTES} minutes"
+            )));
+        }
+        self.check_disks(&size, home_gib)?;
+        let suffix = ComputerId::generate().body();
+        let name = format!("disposable-{}", &suffix[suffix.len() - RANDOM_SUFFIX_LEN..]);
+        let (mut record, from) = match source {
+            DisposableSource::Image { image, digest } => {
+                let base = self
+                    .base_record(DraftRequest {
+                        name,
+                        image,
+                        digest,
+                        size,
+                        home_gib,
+                    })
+                    .await?;
+                (base, None)
+            }
+            DisposableSource::Template { template, version } => {
+                let system = self.published_system(template, version).await?;
+                let child = self.child_record(&name, template, size, home_gib).await?;
+                (child, Some(system))
+            }
+        };
+        record.created_by = owner.to_owned();
+        let origin = Origin::Disposable {
+            from,
+            launch: Launch {
+                by: Some(owner.to_owned()),
+                deadline_ms: Some(now_millis() + u64::from(minutes) * MINUTE_MS),
+                job,
+            },
+        };
+        self.reserve_private(record, Some(origin), home_gib, None)
+            .await
+    }
+}

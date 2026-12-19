@@ -4,10 +4,9 @@ use axum::Json;
 use axum::extract::State;
 use axum::extract::rejection::JsonRejection;
 use caudra_computer::registry::{TEMPLATE_PROTOCOL, TemplateAction, TemplateResult};
-use http::StatusCode;
 use serde_json::{Value, json};
 
-use super::{ComputerRefusal, ComputerService, ComputerView, service};
+use super::{ComputerRefusal, ComputerService, ComputerView, launches, service, versioned};
 use crate::node::NodeState;
 
 pub(crate) const PATH: &str = "/computers/_templates";
@@ -29,22 +28,9 @@ pub(super) async fn apply(
 
 pub(super) async fn request(
     service: &Arc<ComputerService>,
-    mut body: Value,
+    body: Value,
 ) -> Result<Value, ComputerRefusal> {
-    if body
-        .as_object_mut()
-        .and_then(|object| object.remove("protocol"))
-        != Some(TEMPLATE_PROTOCOL.into())
-    {
-        return Err(ComputerRefusal::Request {
-            status: StatusCode::CONFLICT,
-            message: WRONG_PROTOCOL.to_owned(),
-        });
-    }
-    let action = serde_json::from_value(body).map_err(|error| ComputerRefusal::Request {
-        status: StatusCode::UNPROCESSABLE_ENTITY,
-        message: error.to_string(),
-    })?;
+    let action = versioned(body, TEMPLATE_PROTOCOL, WRONG_PROTOCOL)?;
     run(service, action).await
 }
 
@@ -71,7 +57,7 @@ async fn run(
     };
     Ok(match result {
         TemplateResult::List(templates) => {
-            json!({"protocol": TEMPLATE_PROTOCOL, "supported": true, "templates": templates})
+            json!({"protocol": TEMPLATE_PROTOCOL, "supported": true, "launches": launches::PROTOCOL, "templates": templates})
         }
         TemplateResult::Computer(computer) => {
             json!({"computer": ComputerView::from(computer.as_ref())})

@@ -2,6 +2,7 @@
 //! neither `MSB_HOME` nor the user's own `~/.microsandbox` settings take part.
 
 mod homes;
+mod policy;
 mod templates;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -36,12 +37,14 @@ use thiserror::Error;
 use tokio::task::JoinHandle;
 
 use self::homes::Homes;
+pub(crate) use self::policy::host_addresses;
 use crate::backend::{
     BackendError, Cancel, Capture, ComputerBackend, ComputerInfo, ComputerState, CreateSpec,
     ExecEvent, ExecRun, ExecSpec, FileRead, FileSlice, FreshSpec, ImageInfo, JobSummary, LogTail,
     ProcessSpec, PtyAttachment, PtyEvent, PtyJob, PtySize, PtySpec, PublishedPort, Resize,
     ResizeEffect, ResizePlan, Size, SizeField, guest_cpus,
 };
+use crate::firewall::Policy;
 use crate::machine;
 use crate::progress::{Layers, Meter, Moved, Phase, Progress, Report};
 use crate::runtime::home::{self, HomeError};
@@ -361,6 +364,28 @@ impl ComputerBackend for MicrosandboxBackend {
 
     async fn launch(&self, spec: &FreshSpec) -> Result<ComputerInfo, BackendError> {
         self.launch_fresh(spec).await
+    }
+
+    fn supports_firewall(&self) -> bool {
+        cfg!(feature = "net")
+    }
+
+    async fn replace_policy(
+        &self,
+        name: &str,
+        policy: &Policy,
+        desktop: Option<&PublishedPort>,
+    ) -> Result<(), BackendError> {
+        self.apply_policy(name, policy, desktop).await
+    }
+
+    async fn verify_policy(
+        &self,
+        name: &str,
+        policy: &Policy,
+        desktop: Option<&PublishedPort>,
+    ) -> Result<(), BackendError> {
+        self.check_policy(name, policy, desktop).await
     }
 
     fn capacity_lock(&self) -> Option<&Path> {

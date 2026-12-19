@@ -14,11 +14,17 @@ const SETUP_FAILED: &str = "could not prepare a private home and temporary syste
 const SETUP: &str = include_str!("../../../computer-images/prepare-home.sh");
 
 impl Computers {
-    pub(super) async fn prepare_home(&self, runtime: &str, new: bool) -> Result<(), RegistryError> {
+    pub(super) async fn prepare_home(
+        &self,
+        runtime: &str,
+        new: bool,
+        draft: bool,
+    ) -> Result<(), RegistryError> {
         let mode = if new { "new" } else { "existing" };
+        let role = if draft { "draft" } else { "computer" };
         let spec = ExecSpec {
             command: Command::Argv(
-                [BOOT_SHELL, "-ec", SETUP, "caudra-home", mode]
+                [BOOT_SHELL, "-ec", SETUP, "caudra-home", mode, role]
                     .map(str::to_owned)
                     .into(),
             ),

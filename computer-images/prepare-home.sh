@@ -5,14 +5,20 @@ test "$(getent passwd ubuntu | cut -d: -f6)" = /home/ubuntu
 mountpoint -q /home
 test "$(findmnt -n -o FSTYPE /home)" = ext4
 test "$(stat -f -c %T /dev/shm)" = tmpfs
-for dir in /run /tmp /var/tmp /var/log /root; do
+volatile=/run
+if test "$2" = draft; then
+    volatile="$volatile /tmp /var/tmp /var/log /root"
+fi
+for dir in $volatile; do
     test ! -L "$dir"
     mount -t tmpfs -o mode=755,nodev,nosuid tmpfs "$dir"
 done
-chmod 1777 /tmp /var/tmp
-chmod 700 /root
+if test "$2" = draft; then
+    chmod 1777 /tmp /var/tmp
+    chmod 700 /root
+    mkdir -p /var/log/apt
+fi
 mkdir -m700 /dev/shm/caudra
-mkdir -p /var/log/apt
 ln -sfnT /run/machine-id /etc/machine-id
 tr -d '-' </proc/sys/kernel/random/uuid >/run/machine-id
 test ! -L /home/ubuntu

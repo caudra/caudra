@@ -19,6 +19,9 @@ use tokio::sync::mpsc::{Receiver, Sender, channel};
 use tokio::time::sleep;
 
 use self::templates::FakeCapture;
+pub use self::templates::{
+    NO_NETWORK_DEVICE, POLICY_REFUSED, POLICY_UNCONFIRMED, PolicyFailure, UNMANAGED_NETWORK,
+};
 use crate::archive;
 use crate::backend::{
     BackendError, Cancel, Capture, Command, ComputerBackend, ComputerInfo, ComputerState,
@@ -27,6 +30,7 @@ use crate::backend::{
     ResizeEffect, ResizePlan, Size, SizeField,
 };
 use crate::catalog::TITLE_LABEL;
+use crate::firewall::Policy;
 use crate::machine::Machine;
 use crate::progress::{Layers, Meter, Moved, Phase, Progress, Report};
 
@@ -123,6 +127,7 @@ struct FakeState {
     failing_starts: usize,
     /// A change of size the next failed start saves, as another process would meanwhile.
     resize_on_failed_start: Option<Resize>,
+    policy_failure: Option<PolicyFailure>,
     next_job: u64,
 }
 
@@ -134,6 +139,8 @@ struct FakeComputer {
     booted: Option<Size>,
     home: Option<String>,
     expires: Option<Instant>,
+    policy: Option<Policy>,
+    enforced: Option<Policy>,
     files: BTreeMap<String, FakeFile>,
     jobs: BTreeMap<String, Arc<FakeJob>>,
 }
@@ -168,12 +175,14 @@ impl FakeComputer {
         }
         self.state = ComputerState::Running;
         self.booted = Some(self.size());
+        self.enforced = self.policy.clone();
         Ok(())
     }
 
     fn halt(&mut self) {
         self.state = ComputerState::Stopped;
         self.booted = None;
+        self.enforced = None;
         self.end_jobs();
     }
 
@@ -443,6 +452,28 @@ impl ComputerBackend for FakeBackend {
         self.state().launch(spec)
     }
 
+    fn supports_firewall(&self) -> bool {
+        true
+    }
+
+    async fn replace_policy(
+        &self,
+        name: &str,
+        policy: &Policy,
+        desktop: Option<&PublishedPort>,
+    ) -> Result<(), BackendError> {
+        self.state().replace_policy(name, policy, desktop)
+    }
+
+    async fn verify_policy(
+        &self,
+        name: &str,
+        policy: &Policy,
+        desktop: Option<&PublishedPort>,
+    ) -> Result<(), BackendError> {
+        self.state().verify_policy(name, policy, desktop)
+    }
+
     fn machine(&self) -> Option<Machine> {
         Some(Machine {
             cpus: FAKE_MACHINE_CPUS,
@@ -502,6 +533,8 @@ impl ComputerBackend for FakeBackend {
             booted: None,
             home: None,
             expires: None,
+            policy: None,
+            enforced: None,
             spec: spec.clone(),
             files,
             jobs: BTreeMap::new(),
@@ -653,12 +686,30 @@ impl ComputerBackend for FakeBackend {
             .get(&spec.command)
             .cloned()
             .or_else(|| {
-                (private_home
+                (matches!(
+                    (program, args.as_slice()),
+                    (
+                        "/bin/sh",
+                        [
+                            "-ec",
+                            crate::registry::CONTROL_SCRIPT,
+                            "caudra-control",
+                            "first" | "later",
+                            _
+                        ]
+                    )
+                ) || private_home
                     && matches!(
                         (program, args.as_slice()),
                         (
                             "/bin/sh",
-                            ["-ec", PREPARE_HOME, "caudra-home", "new" | "existing"]
+                            [
+                                "-ec",
+                                PREPARE_HOME,
+                                "caudra-home",
+                                "new" | "existing",
+                                "draft" | "computer"
+                            ]
                         )
                     ))
                 .then(CannedExec::default)
