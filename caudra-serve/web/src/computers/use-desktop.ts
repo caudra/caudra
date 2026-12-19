@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react"
 
 import type { ClientMessage } from "@/browser/schema"
+import type { Fence } from "@/computers/api"
 import {
   clipboardOverLimit,
   forDesktop,
@@ -40,8 +41,9 @@ const failed = (error: string): ClipboardResult => ({ text: "", truncated: false
 /** The desktop of computer `name` on `node` while the page is visible and `connectable`, its frames at `picture`: who
  * controls it, the run that drives it, where the agent's pointer last landed, how its frames keep up and how long they
  * took to decode, and its frames for the one screen that subscribes. `socket` changes with each live connection, and
- * `fresh` holds once that connection has told who controls the desktop and drawn a frame. */
-export function useDesktop(node: NodeId, name: string, connectable: boolean, picture: Picture) {
+ * `fresh` holds once that connection has told who controls the desktop and drawn a frame. With `fence`, the desktop
+ * is that computer's at that boot, and another boot gets a new connection that holds nothing from the old one. */
+export function useDesktop(node: NodeId, name: string, connectable: boolean, picture: Picture, fence?: Fence) {
   const visible = usePageVisible()
   const [attempt, setAttempt] = useState(0)
   const [connection, setConnection] = useState<ConnectionState>("connecting")
@@ -133,11 +135,22 @@ export function useDesktop(node: NodeId, name: string, connectable: boolean, pic
   const retry = useCallback(() => setAttempt((count) => count + 1), [])
   const dismissError = useCallback(() => setError(null), [])
 
+  const id = fence?.id
+  const boot = fence?.boot
+  useEffect(() => {
+    shown.current = null
+    setControl(null)
+    setCursor(null)
+    setRun(null)
+    setSize(null)
+  }, [id, boot])
+
   useEffect(() => {
     if (!visible || !connectable) return
     const asked = pending.current
+    const target = id === undefined || boot === undefined ? undefined : { id, boot }
     const opened = connectViewer<DesktopMessage, DesktopFrame, never, DesktopClientMessage>(
-      (events) => connectDesktop(signedIn(fetch, localStorage), node, name, events),
+      (events) => connectDesktop(signedIn(fetch, localStorage), node, name, events, target),
       {
         state: (state, why) => {
           live.current = state === "live"
@@ -217,7 +230,7 @@ export function useDesktop(node: NodeId, name: string, connectable: boolean, pic
       for (const resolve of asked.values()) resolve(failed(DISCONNECTED))
       asked.clear()
     }
-  }, [node, name, visible, connectable, attempt])
+  }, [node, name, visible, connectable, attempt, id, boot])
 
   return {
     connection,

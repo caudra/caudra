@@ -4,8 +4,9 @@ import { ArrowLeftIcon, MonitorIcon, PanelTopIcon, ScalingIcon, SquareTerminalIc
 
 import type { Computer, ComputerImage } from "@/computers/api"
 import { CHANGE_SIZE } from "@/computers/size"
+import { endsAt, keepsText, kindOf, sourceText } from "@/computers/templates"
 import { creatorText, desktopText, imageText, isRunning, resourcesText } from "@/computers/text"
-import { useComputerTerminals, useNodeComputers } from "@/headless/use-computers"
+import { useComputerTerminals, useNodeComputers, useWatchTemplates } from "@/headless/use-computers"
 import { nodeIdSchema, type NodeId } from "@/lib/node"
 import { machineLabel, nodeOffline, useApp } from "@/store"
 import { NO_STATUS, terminalKey } from "@/store/terminals"
@@ -23,6 +24,7 @@ import { PageHeader } from "#web/fleet/layout"
 import { INLINE_MARK } from "#web/hub-provider-accounts/manage-nodes"
 import { MachineMark } from "#web/nodes/machine-mark"
 import { COMPUTERS_PATH, useShowCenterTab } from "./address"
+import { DraftNotice, KindPills, useTemplateOf } from "./lifecycle"
 import { ComputerActions, ComputerLogs, ComputerStatePill, CreationProgress, FailedCreateCard, FailedRead, NextStartPill } from "./parts"
 import { ChangeSizeDialog } from "./size-dialog"
 
@@ -117,15 +119,21 @@ function DesktopSection({ node, computer }: { node: NodeId; computer: Computer }
   )
 }
 
-function DetailsSection({ computer, images }: { computer: Computer; images: ComputerImage[] | null }) {
-  const { capabilities } = computer
+function DetailsSection({ node, computer, images }: { node: NodeId; computer: Computer; images: ComputerImage[] | null }) {
+  const { capabilities, lifecycle } = computer
+  const source = sourceText(computer, useTemplateOf(node, computer))
+  const keeps = keepsText(kindOf(computer))
   return (
     <DetailList testId="computer-details">
+      {source && <DetailRow name="Template">{source}</DetailRow>}
+      {keeps && <DetailRow name="After a stop">{keeps}</DetailRow>}
+      {lifecycle?.deadline_ms != null && <DetailRow name="Ends">{endsAt(lifecycle.deadline_ms)}</DetailRow>}
       <DetailRow name="Image">{imageText(computer, images)}</DetailRow>
       <DetailRow name="Reference"><code className="break-all">{computer.image}</code></DetailRow>
       {computer.image_digest && <DetailRow name="Digest"><code className="break-all">{computer.image_digest}</code></DetailRow>}
       <DetailRow name="Resources">{sizeSummary(computer)}</DetailRow>
-      <DetailRow name="Network">{computer.network === "public" ? "Internet, not this machine's network" : "None"}</DetailRow>
+      {computer.home_gib != null && <DetailRow name="/home">{`${computer.home_gib} GiB`}</DetailRow>}
+      <DetailRow name="Network">{computer.network === "public" ? "Internet, not this machine's network" : "Offline"}</DetailRow>
       <DetailRow name="Desktop">{desktopText(computer)}</DetailRow>
       {capabilities.user && <DetailRow name="User">{capabilities.user}</DetailRow>}
       {computer.project && <DetailRow name="Project">{computer.project}</DetailRow>}
@@ -147,6 +155,7 @@ export function ComputerDetailPage({ node, name }: { node: NodeId; name: string 
   const computer = listing?.find((listed) => listed.name === name)
   const [sizing, setSizing] = useState(false)
   const failed = offline ? undefined : runtime?.failed.find((create) => create.name === name)
+  useWatchTemplates(node, !offline && computer !== undefined && kindOf(computer) !== "independent")
   return (
     <>
       <Link to={COMPUTERS_PATH} className="flex items-center gap-1 self-start text-sm text-muted-foreground hover:text-foreground pointer-coarse:min-h-11" data-testid="all-computers">
@@ -161,7 +170,7 @@ export function ComputerDetailPage({ node, name }: { node: NodeId; name: string 
       {computer && offline && (
         <>
           <PageHeader title={computer.name} topic="computers" description={`${imageText(computer, images)} · ${resourcesText(computer)}`} />
-          <DetailsSection computer={computer} images={images} />
+          <DetailsSection node={node} computer={computer} images={images} />
         </>
       )}
       {computer && !offline && (
@@ -175,6 +184,7 @@ export function ComputerDetailPage({ node, name }: { node: NodeId; name: string 
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground" data-testid="computer-meta">
             <ComputerStatePill computer={computer} />
             <NextStartPill computer={computer} />
+            <KindPills node={node} computer={computer} />
             {machine && <span><MachineMark node={node} className={INLINE_MARK} />{machine}</span>}
             <span>{creatorText(computer.created_by)}</span>
             {computer.used_ms > 0 && <span>Used <When at={computer.used_ms} /></span>}
@@ -188,10 +198,11 @@ export function ComputerDetailPage({ node, name }: { node: NodeId; name: string 
               )}
             </span>
           </div>
+          <DraftNotice node={node} computer={computer} />
           {sizing && <ChangeSizeDialog node={node} name={computer.name} close={() => setSizing(false)} />}
           <CreationProgress computer={computer} image={imageText(computer, images)} className="rounded-xl border bg-card p-4" />
           {computer.state === "creating" ? (
-            <DetailsSection computer={computer} images={images} />
+            <DetailsSection node={node} computer={computer} images={images} />
           ) : (
           <Tabs defaultValue="terminals">
             <TabsList className="max-w-full justify-start overflow-x-auto pointer-coarse:h-11">
@@ -203,7 +214,7 @@ export function ComputerDetailPage({ node, name }: { node: NodeId; name: string 
             <TabsContent value="terminals" className="pt-2"><TerminalsSection node={node} computer={computer} /></TabsContent>
             {computer.capabilities.desktop && <TabsContent value="desktop" className="pt-2"><DesktopSection node={node} computer={computer} /></TabsContent>}
             <TabsContent value="logs" className="pt-2"><ComputerLogs node={node} name={computer.name} /></TabsContent>
-            <TabsContent value="details" className="pt-2"><DetailsSection computer={computer} images={images} /></TabsContent>
+            <TabsContent value="details" className="pt-2"><DetailsSection node={node} computer={computer} images={images} /></TabsContent>
           </Tabs>
           )}
         </>

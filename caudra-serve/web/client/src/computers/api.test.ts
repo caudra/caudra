@@ -65,3 +65,38 @@ test("missing size and archive routes mean an outdated node, not a missing compu
   const current = computersApi(async () => Response.json(refusal, MISSING), STORAGE, LINKED)
   expect(await current.planSize(COMPUTER.name, COMPUTER.id, { cpus: 4 }).catch(computerRefusal)).toEqual(refusal)
 })
+
+const TEMPLATES = `${computersPath(LINKED)}/_templates`
+const TEMPLATE = { id: "cmp_draft", name: "web-dev", current: null, revision: 2, created_ms: 1, systems: [] }
+
+test.each([400, 404, 405])("a node that answers %i for templates is too old for them", async (status) => {
+  const old = computersApi(async () => Response.json({ error: "no computer named _templates", reason: "not_found" }, { status }), STORAGE, LINKED)
+  expect(await old.templates()).toEqual({ state: "outdated" })
+})
+
+test("templates in another protocol are read as an outdated node, never guessed at", async () => {
+  expect(await node({ protocol: 2, supported: true, templates: [TEMPLATE] }).templates()).toEqual({ state: "outdated" })
+  expect(await node({ protocol: 1, supported: false, templates: [] }).templates()).toEqual({ state: "unsupported" })
+  expect(await node({ protocol: 1, supported: true, templates: [TEMPLATE] }).templates()).toEqual({ state: "ready", templates: [TEMPLATE] })
+})
+
+test("template changes name the protocol, and fenced actions and admin terminals name the computer and its boot", async () => {
+  const sent: { request: string; body: unknown }[] = []
+  const api = computersApi(async (input, init) => {
+    sent.push({ request: `${init?.method ?? "GET"} ${String(input)}`, body: init?.body ? JSON.parse(String(init.body)) : null })
+    if (String(input).endsWith("/terminals")) return Response.json({ id: 1, cwd: "/root", command: null, exited: false, computer: "web-dev" })
+    return String(input).endsWith("_templates") ? Response.json({ revision: 3 }) : Response.json(COMPUTER)
+  }, STORAGE, LINKED)
+  const fence = { id: "cmp_dev", boot: 4 }
+  expect(await api.templateAction({ action: "seal", template: TEMPLATE.id, revision: 2 })).toEqual({ revision: 3 })
+  await api.stop(COMPUTER.name, fence)
+  await api.remove(COMPUTER.name, true, fence)
+  await api.openTerminal("web-dev", fence)
+  const path = computersPath(LINKED)
+  expect(sent).toEqual([
+    { request: `POST ${TEMPLATES}`, body: { protocol: 1, action: "seal", template: TEMPLATE.id, revision: 2 } },
+    { request: `POST ${path}/dev/stop?id=cmp_dev&boot=4`, body: null },
+    { request: `DELETE ${path}/dev?stop=true&id=cmp_dev&boot=4`, body: null },
+    { request: `POST ${path}/web-dev/terminals`, body: { admin: true, id: "cmp_dev", boot: 4 } },
+  ])
+})

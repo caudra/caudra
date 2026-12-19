@@ -97,6 +97,11 @@
   background: var(--primary);
   color: var(--primary-foreground);
 }
+.desktop-lifecycle {
+  flex-shrink: 0;
+  padding: 0.25rem;
+}
+
 .desktop-strip {
   display: flex;
   flex-shrink: 0;

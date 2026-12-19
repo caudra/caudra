@@ -38,6 +38,7 @@ import {
   sizeValue,
   stripState,
 } from "@/computers/desktop"
+import { viewerFenceOf } from "@/computers/templates"
 import {
   ACTUAL_SIZE,
   CLIPBOARD,
@@ -107,6 +108,7 @@ import type { AppRouter } from "#web/router"
 import { addToLabel, AddToSessionMenu, sendOrPick, useSessionPickerDialog } from "#web/sessions/send-to-session"
 import { useSendTo } from "#web/sessions/use-send-to"
 import { useOpenComputerDesktop, useOpenComputerTerminal } from "./address"
+import { DesktopLifecycle, useStopConfirm } from "./lifecycle"
 import { OPEN_TERMINAL, START } from "./parts"
 import { ConnectionBadge, HeaderMenu, Identity, MoreMenu, Toggle, type MenuSection } from "./desktop-header"
 import { KeysMenu, PhoneKeyRow } from "./desktop-keys"
@@ -185,7 +187,7 @@ export function DesktopView({ node, name, place = "tab" }: { node: NodeId; name:
   const connectable = plan.kind === "connect"
   const [picture, setPicture] = useState(() => asPicture(localStorage.getItem(keptAt(PICTURE_KEY, node, name))))
   const [resolution, setResolution] = useState(() => localStorage.getItem(keptAt(RESOLUTION_KEY, node, name)))
-  const desktop = useDesktop(node, name, connectable, picture)
+  const desktop = useDesktop(node, name, connectable, picture, computer ? viewerFenceOf(computer) : undefined)
   const { connection, reason, error, control, cursor, guestCursor, run, size, health, decodeMs, socket, drawn, fresh, send, resize } = desktop
   const live = connection === "live"
   const unavailable = fresh ? null : OFFLINE[connection]
@@ -209,6 +211,7 @@ export function DesktopView({ node, name, place = "tab" }: { node: NodeId; name:
   const [selecting, setSelecting] = useState(false)
   const [shot, setShot] = useState<ImageAttachment | null>(null)
   const [stopping, setStopping] = useState(false)
+  const stopConfirm = useStopConfirm(node, computer)
   const [starting, setStarting] = useState(false)
 
   const sendTo = useSendTo({ kind: "other", key: `computer:${node}:${name}` }, control?.hold ? [{ id: control.hold.session, reason: WAITS_FOR_DESKTOP }] : [], STAY)
@@ -426,7 +429,7 @@ export function DesktopView({ node, name, place = "tab" }: { node: NodeId; name:
       ? { label: OPEN_IN_TAB, icon: PanelTopIcon, unavailable: null, run: () => openDesktop(node, name) }
       : { label: COMPUTER_DETAILS, icon: InfoIcon, unavailable: null, run: showDetails },
     { label: REFRESH_SCREEN, icon: RefreshCwIcon, unavailable: live ? null : OFFLINE[connection], run: desktop.refresh },
-    { label: STOP_COMPUTER, icon: SquareIcon, unavailable: computer && !isUp(computer) ? COMPUTER_STOPPED : null, run: () => setStopping(true) },
+    ...(stopConfirm ? [{ label: STOP_COMPUTER, icon: SquareIcon, unavailable: computer && !isUp(computer) ? COMPUTER_STOPPED : null, run: () => setStopping(true) }] : []),
   ]
   const desktopTools = connectable && !compact
   const screenSections: MenuSection[] = connectable
@@ -501,6 +504,7 @@ export function DesktopView({ node, name, place = "tab" }: { node: NodeId; name:
           <MoreMenu sections={moreSections} onOpenChange={menuOpened} />
         </div>
       </div>
+      {computer && <DesktopLifecycle node={node} computer={computer} />}
       {connectable && (showStrip ? compact ? <CompactStrip {...stripProps} /> : <ControlStrip {...stripProps} /> : <div className="desktop-strip" aria-hidden />)}
       <div
         ref={viewport}
@@ -572,8 +576,8 @@ export function DesktopView({ node, name, place = "tab" }: { node: NodeId; name:
       {picker}
       <ConfirmAction
         title={stopTitle(name)}
-        detail={STOP_DETAIL}
-        confirm={STOP}
+        detail={stopConfirm?.detail ?? STOP_DETAIL}
+        confirm={stopConfirm?.confirm ?? STOP}
         open={stopping}
         onOpenChange={setStopping}
         onConfirm={() => void stop()}

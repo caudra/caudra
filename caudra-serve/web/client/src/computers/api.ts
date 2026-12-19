@@ -9,6 +9,9 @@ const POST = "POST"
 const DELETE = "DELETE"
 const JSON_HEADERS = { "Content-Type": "application/json" }
 const NOT_FOUND = 404
+/** What an older node answers for the templates route, which it reads as a computer's name. */
+const NO_TEMPLATE_ROUTE = new Set([400, NOT_FOUND, 405])
+const TEMPLATES = "_templates"
 /** The refusal reason for a node whose Caudra predates a requested feature. */
 export const OUTDATED = "outdated"
 const NO_SIZE_ROUTES = "this machine's Caudra cannot change a computer's size"
@@ -67,6 +70,25 @@ const sizePlanSchema = z.object({
   }),
 })
 
+export const COMPUTER_KINDS = ["draft", "independent", "disposable", "linked"] as const
+/** How a computer persists, and the template it comes from: `Lifecycle` in `caudra-storage/src/computers/lifecycle.rs`. */
+const lifecycleSchema = z.object({
+  kind: z.enum(COMPUTER_KINDS),
+  /** The template a draft edits or a linked computer follows, null for a preview, whose `system` names it. */
+  template: z.string().nullable(),
+  /** The version a linked computer stays on, null while it follows the template. */
+  pinned: z.number().nullable(),
+  /** The system version it booted, while it runs one. */
+  system: z.number().nullable(),
+  /** Counts its boots, which fence an action to the boot it was asked for. */
+  boot: z.number(),
+  revision: z.number(),
+  /** The operation that did not finish yet. */
+  pending: z.string().nullable(),
+  /** When a preview ends. */
+  deadline_ms: z.number().nullable(),
+})
+
 const computerSchema = z.object({
   name: z.string(),
   id: z.string(),
@@ -94,6 +116,10 @@ const computerSchema = z.object({
   capabilities: z.object({ desktop: z.boolean(), a11y: z.boolean(), user: z.string().nullable() }),
   /** How the desktop of a running desktop computer stands, when this server booted it. */
   desktop: desktopSchema.optional(),
+  /** The size of its private `/home` disk, when it has one. Older nodes name none. */
+  home_gib: z.number().nullish(),
+  /** Older nodes, whose computers are all independent, name none. */
+  lifecycle: lifecycleSchema.nullish(),
 }).transform(({ next_start, revision, capabilities, ...computer }) => ({
   ...computer,
   next_start: next_start ?? null,
@@ -111,6 +137,8 @@ const imageSchema = z.object({
   size_bytes: z.number().nullable(),
   /** Older nodes try to pull a missing image on create and do not report what is cached. */
   availability: availabilitySchema.default("download"),
+  /** The digest of the copy on this machine, only when a template can start from it. */
+  local_digest: z.string().optional(),
 })
 const failedCreateSchema = z.object({
   /** Names this failure alone, which dismissing it names. Older nodes name none. */
@@ -148,6 +176,42 @@ const archiveSchema = z.object({
 const logsSchema = z.object({ output: z.string(), truncated: z.boolean() })
 const terminalSchema = z.object({ id: z.number(), cwd: z.string(), command: z.string().nullable(), exited: z.boolean(), computer: z.string() })
 const refusalSchema = z.object({ error: z.string(), reason: z.string() })
+/** The template protocol this page speaks: `TEMPLATE_PROTOCOL` in `caudra-computer/src/registry/templates/actions.rs`. */
+export const TEMPLATE_PROTOCOL = 1
+export const SYSTEM_STATES = ["candidate", "tested", "published", "stale", "retired"] as const
+const systemSchema = z.object({
+  id: z.number(),
+  template: z.string(),
+  /** Its version number once published. */
+  version: z.number().nullable(),
+  state: z.enum(SYSTEM_STATES),
+  /** The system it was sealed after. */
+  parent: z.number().nullable(),
+  size_bytes: z.number(),
+  notes: z.string(),
+  sealed_ms: z.number(),
+  published_ms: z.number().nullable(),
+  /** The computers that need it, as people name them. */
+  references: z.array(z.string()),
+})
+const templateSchema = z.object({
+  /** The ID of its draft computer. */
+  id: z.string(),
+  name: z.string(),
+  /** The version computers that follow it start from next. */
+  current: z.number().nullable(),
+  /** Counts its changes, so a change made from an older one is refused. */
+  revision: z.number(),
+  created_ms: z.number(),
+  systems: z.array(systemSchema),
+})
+const templatesSchema = z.object({ protocol: z.literal(TEMPLATE_PROTOCOL), supported: z.boolean(), templates: z.array(templateSchema) })
+const templateAnswerSchema = z.object({
+  computer: computerSchema.optional(),
+  system: z.number().optional(),
+  version: z.number().optional(),
+  revision: z.number().optional(),
+})
 
 export type ComputerState = z.infer<typeof stateSchema>
 export type ComputerNetwork = z.infer<typeof networkSchema>
@@ -165,6 +229,39 @@ export type SizeField = z.infer<typeof sizeFieldSchema>
 export type ResizeEffect = z.infer<typeof effectSchema>
 export type SizePlan = z.infer<typeof sizePlanSchema>
 export type SizeInterrupts = SizePlan["interrupts"]
+export type ComputerKind = (typeof COMPUTER_KINDS)[number]
+export type Lifecycle = z.infer<typeof lifecycleSchema>
+export type TemplateSystem = z.infer<typeof systemSchema>
+export type SystemState = TemplateSystem["state"]
+export type Template = z.infer<typeof templateSchema>
+export type TemplateAnswer = z.infer<typeof templateAnswerSchema>
+
+/** What a node says of templates: its Caudra predates them, its runtime cannot make them, or the ones it has. */
+export type TemplateCatalog = { state: "outdated" } | { state: "unsupported" } | { state: "ready"; templates: Template[] }
+
+/** The computer and boot an action was asked for, which the node refuses once it booted again or another took the name. */
+export interface Fence {
+  id: string
+  boot: number
+}
+
+/** A template's size and its `/home` disk, which the draft or the linked computer gets. */
+export interface TemplateSize {
+  size: ComputerSize
+  home_gib: number
+}
+
+/** A change to the templates of a node. Each but `pin` is made from the template's `revision`, and `pin` from the linked
+ * computer's lifecycle revision. */
+export type TemplateAction =
+  | ({ action: "draft"; name: string; image: string; digest: string } & TemplateSize)
+  | ({ action: "link"; name: string; template: string; version: number; follow: boolean } & TemplateSize)
+  | { action: "seal"; template: string; revision: number }
+  | { action: "preview"; template: string; revision: number; system: number }
+  | { action: "publish"; template: string; revision: number; system: number; notes: string }
+  | { action: "retire"; template: string; revision: number; system: number }
+  | { action: "revert"; template: string; revision: number; version: number }
+  | { action: "pin"; id: string; revision: number; version: number | null }
 
 /** The fields of a computer's size that change, the others left out. */
 export type SizeChange = Partial<ComputerSize>
@@ -214,19 +311,23 @@ export interface ComputersApi {
   cancel: (name: string) => Promise<void>
   /** Reads what an image archive on the node's machine holds. */
   inspect: (archive: string) => Promise<ImageArchive>
-  start: (name: string) => Promise<Computer>
-  stop: (name: string) => Promise<Computer>
+  start: (name: string, fence?: Fence) => Promise<Computer>
+  stop: (name: string, fence?: Fence) => Promise<Computer>
   /** Removes the computer and its disk, stopping it first when `stop`, else refusing a running one. */
-  remove: (name: string, stop: boolean) => Promise<void>
+  remove: (name: string, stop: boolean, fence?: Fence) => Promise<void>
   /** Dismisses failed create `id`, which touches no computer. */
   dismissFailed: (id: string) => Promise<void>
   logs: (name: string, bytes?: number) => Promise<ComputerLogs>
-  /** Starts a login shell in the computer, which the terminal routes serve from then on. */
-  openTerminal: (name: string) => Promise<TerminalInfo>
+  /** Starts a login shell in the computer, which the terminal routes serve from then on, as root in boot `admin` of a
+   * template's draft. */
+  openTerminal: (name: string, admin?: Fence) => Promise<TerminalInfo>
   /** What changing computer `id`'s size would do, changing nothing. */
   planSize: (name: string, id: string, change: SizeChange) => Promise<SizePlan>
   /** Answers once the node recorded the size the computer then has, whatever it answers. */
   resize: (name: string, resize: Resize) => Promise<Computer>
+  /** The node's templates, `outdated` when its Caudra answers none in this page's protocol. */
+  templates: () => Promise<TemplateCatalog>
+  templateAction: (action: TemplateAction) => Promise<TemplateAnswer>
 }
 
 export function computersPath(node: NodeId = SELF_NODE): string {
@@ -259,6 +360,32 @@ async function route(answer: Promise<unknown>, missing?: string): Promise<unknow
   }
 }
 
+/** The query that fences an action to `fence`, after `stop` when it stops the computer first. */
+export function fenced(stop: boolean, fence?: Fence): string {
+  const query = new URLSearchParams(stop ? { stop: "true" } : {})
+  if (fence) {
+    query.set("id", fence.id)
+    query.set("boot", String(fence.boot))
+  }
+  const text = query.toString()
+  return text === "" ? "" : `?${text}`
+}
+
+/** What `answer` says of templates. Anything but an answer in this page's protocol means an older node, which offers
+ * none, never a guess at what it would do. */
+async function templateCatalog(answer: Promise<unknown>): Promise<TemplateCatalog> {
+  let body: unknown
+  try {
+    body = await answer
+  } catch (error) {
+    if (error instanceof Refused && NO_TEMPLATE_ROUTE.has(error.status)) return { state: "outdated" }
+    throw error
+  }
+  const parsed = templatesSchema.safeParse(body)
+  if (!parsed.success) return { state: "outdated" }
+  return parsed.data.supported ? { state: "ready", templates: parsed.data.templates } : { state: "unsupported" }
+}
+
 /** `node`'s computer routes, as the signed-in browser. */
 export function computersApi(fetch: Fetch, storage: TokenStorage, node: NodeId): ComputersApi {
   const signed = signedIn(fetch, storage)
@@ -276,21 +403,23 @@ export function computersApi(fetch: Fetch, storage: TokenStorage, node: NodeId):
       await signed(`${computerPath(name, node)}/cancel`, { method: POST })
     },
     inspect: async (archive) => archiveSchema.parse(await route(post(`${base}/images/inspect`, { archive }), NO_ARCHIVE_ROUTE)),
-    start: async (name) => computerSchema.parse(await post(`${computerPath(name, node)}/start`)),
-    stop: async (name) => computerSchema.parse(await post(`${computerPath(name, node)}/stop`)),
-    remove: async (name, stop) => {
-      await signed(`${computerPath(name, node)}${stop ? "?stop=true" : ""}`, { method: DELETE })
+    start: async (name, fence) => computerSchema.parse(await post(`${computerPath(name, node)}/start${fenced(false, fence)}`)),
+    stop: async (name, fence) => computerSchema.parse(await post(`${computerPath(name, node)}/stop${fenced(false, fence)}`)),
+    remove: async (name, stop, fence) => {
+      await signed(`${computerPath(name, node)}${fenced(stop, fence)}`, { method: DELETE })
     },
     dismissFailed: async (id) => {
       await signed(`${base}/runtime/failed/${encodeURIComponent(id)}`, { method: DELETE })
     },
     logs: async (name, bytes) => logsSchema.parse(await read(`${computerPath(name, node)}/logs${bytes === undefined ? "" : `?bytes=${bytes}`}`)),
-    openTerminal: async (name) => {
-      const terminal = terminalSchema.parse(await post(`${computerPath(name, node)}/terminals`))
+    openTerminal: async (name, admin) => {
+      const terminal = terminalSchema.parse(await post(`${computerPath(name, node)}/terminals`, admin && { admin: true, ...admin }))
       return node === SELF_NODE ? terminal : { ...terminal, node }
     },
     planSize: async (name, id, change) => sizePlanSchema.parse(await route(post(`${computerPath(name, node)}/size/plan`, { id, ...change }), NO_SIZE_ROUTES)),
     resize: async (name, { id, revision, change, policy }) =>
       computerSchema.parse(await route(post(`${computerPath(name, node)}/size`, { id, revision, policy, ...change }), NO_SIZE_ROUTES)),
+    templates: () => templateCatalog(read(`${base}/${TEMPLATES}`)),
+    templateAction: async (action) => templateAnswerSchema.parse(await post(`${base}/${TEMPLATES}`, { protocol: TEMPLATE_PROTOCOL, ...action })),
   }
 }

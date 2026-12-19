@@ -1,4 +1,4 @@
-import { SIZE_FIELDS, type Computer, type ComputerSize, type ComputerState, type ResizeEffect, type ResizePolicy, type SizeChange, type SizeField, type SizeInterrupts, type SizePlan } from "@/computers/api"
+import { SIZE_FIELDS, type Computer, type ComputerKind, type ComputerSize, type ComputerState, type ResizeEffect, type ResizePolicy, type SizeChange, type SizeField, type SizeInterrupts, type SizePlan } from "@/computers/api"
 import { memoryText } from "@/computers/text"
 
 const MIB_PER_GIB = 1024
@@ -12,6 +12,7 @@ export const SIZE_DETAIL = "Each change says when it takes effect."
 export const SAVE = "Save"
 export const APPLY_NOW = "Apply now"
 export const SAVE_FOR_NEXT_START = "Save for next start"
+export const LIVE_ONLY = "A preview takes only changes it can make while it runs."
 export const SAVE_AND_RESTART = "Save and restart…"
 export const RESTART_CONFIRM = "Save and restart"
 export const SAVING = "Saving…"
@@ -58,6 +59,8 @@ export interface SizeEdit {
 export interface SizeActions {
   primary: { label: string; policy: ResizePolicy }
   restart: boolean
+  /** Why the change cannot be made at all. */
+  unavailable?: string
 }
 
 /** The size its next start takes: the one saved for it, else the one it has. */
@@ -98,7 +101,7 @@ function sizeAmount(field: SizeField, value: number): string {
 }
 
 /** `parts` as one list in a sentence: "a", "a and b", "a, b and c". */
-function listed(parts: string[]): string {
+export function listed(parts: string[]): string {
   return parts.length < 2 ? (parts[0] ?? "") : `${parts.slice(0, -1).join(", ")} and ${parts.at(-1)}`
 }
 
@@ -166,10 +169,12 @@ export function diffLines(base: ComputerSize, change: SizeChange, plan: SizePlan
 }
 
 /** Stopped, it saves. Running, it applies now when everything can, else saves for the next start and offers a restart. */
-export function sizeActions(running: boolean, plan: SizePlan | null): SizeActions {
+export function sizeActions(running: boolean, plan: SizePlan | null, kind: ComputerKind = "independent"): SizeActions {
   if (!running) return { primary: { label: SAVE, policy: "now" }, restart: false }
   const live = plan !== null && plan.effects.length > 0 && plan.effects.every(({ effect }) => effect === "now")
-  return live ? { primary: { label: APPLY_NOW, policy: "now" }, restart: false } : { primary: { label: SAVE_FOR_NEXT_START, policy: "next_start" }, restart: true }
+  if (live) return { primary: { label: APPLY_NOW, policy: "now" }, restart: false }
+  if (kind === "disposable") return { primary: { label: APPLY_NOW, policy: "now" }, restart: false, ...(plan && { unavailable: LIVE_ONLY }) }
+  return { primary: { label: SAVE_FOR_NEXT_START, policy: "next_start" }, restart: kind !== "linked" }
 }
 
 /** What a restart stops, as "Restarting stops 2 terminals, the desktop and the agent in", which the session's name ends. */

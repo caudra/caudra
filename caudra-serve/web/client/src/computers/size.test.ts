@@ -5,6 +5,7 @@ import {
   APPLY_NOW,
   DISK_ONLY_GROWS,
   GIB_NUMBER,
+  LIVE_ONLY,
   RESTART_STOPS_ALL,
   SAVE,
   SAVE_FOR_NEXT_START,
@@ -103,6 +104,13 @@ test.each([
   ["running, before the plan", true, null, SAVE_FOR_NEXT_START, "next_start", true],
 ] as const)("the safest action comes first: %s", (_, running, planned, label, policy, restart) => {
   expect(sizeActions(running, planned)).toEqual({ primary: { label, policy }, restart })
+})
+
+test("a running linked computer never restarts for a size, and a preview takes only what it can change live", () => {
+  const restarting = plan([{ field: "memory_mib", effect: "after_restart" }])
+  expect(sizeActions(true, restarting, "linked")).toEqual({ primary: { label: SAVE_FOR_NEXT_START, policy: "next_start" }, restart: false })
+  expect(sizeActions(true, restarting, "disposable")).toEqual({ primary: { label: APPLY_NOW, policy: "now" }, restart: false, unavailable: LIVE_ONLY })
+  expect(sizeActions(true, plan([{ field: "cpus", effect: "now" }]), "disposable")).toEqual({ primary: { label: APPLY_NOW, policy: "now" }, restart: false })
 })
 
 test.each([

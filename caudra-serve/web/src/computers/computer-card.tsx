@@ -1,0 +1,64 @@
+import { useState } from "react"
+import { useNavigate } from "@tanstack/react-router"
+import { MonitorIcon } from "lucide-react"
+
+import type { Computer, ComputerImage } from "@/computers/api"
+import { keepsText, kindOf, sourceText } from "@/computers/templates"
+import { creatorText, imageText, resourcesText } from "@/computers/text"
+import type { NodeId } from "@/lib/node"
+import { When } from "#web/apps/manage/parts"
+import { ListCard } from "#web/components/surfaces/list-card"
+import { StatusPill } from "#web/components/surfaces/status-pill"
+import { KindPills, useTemplateOf } from "./lifecycle"
+import { ComputerActions, ComputerStatePill, CreationProgress, NextStartPill } from "./parts"
+import { ChangeSizeDialog } from "./size-dialog"
+
+export const DESKTOP = "Desktop"
+export const OFFLINE = "Offline"
+export const OFFLINE_LISTED = "This machine is offline. Its computers show as last listed, and you can use them once it reconnects."
+export const OFFLINE_UNLISTED = "This machine is offline. Its computers show here once it reconnects."
+
+function usedText(computer: Computer) {
+  return computer.used_ms > 0 ? <span>Used <When at={computer.used_ms} /></span> : null
+}
+
+/** A computer's row, which opens it and offers its actions only while its machine is `reachable`. */
+export function ComputerCard({ node, computer, images, reachable }: { node: NodeId; computer: Computer; images: ComputerImage[] | null; reachable: boolean }) {
+  const navigate = useNavigate()
+  const [sizing, setSizing] = useState(false)
+  const template = useTemplateOf(node, computer)
+  const source = sourceText(computer, template)
+  const keeps = keepsText(kindOf(computer))
+  return (
+    <ListCard
+      icon={MonitorIcon}
+      title={computer.name}
+      onOpen={reachable ? () => void navigate({ to: "/hub/computers/$node/$name", params: { node, name: computer.name } }) : undefined}
+      wholeCard
+      pills={
+        <>
+          <ComputerStatePill computer={computer} />
+          {computer.capabilities.desktop && <StatusPill size="sm" label={DESKTOP} />}
+          <NextStartPill computer={computer} />
+          <KindPills node={node} computer={computer} />
+          {reachable && <ComputerActions node={node} computer={computer} layout="row" changeSize={() => setSizing(true)} />}
+        </>
+      }
+      meta={
+        <span className="flex flex-wrap gap-x-3 gap-y-0.5" data-testid="computer-meta">
+          <span className="break-all">{source ?? imageText(computer, images)}</span>
+          {keeps && <span>{keeps}</span>}
+          <span>{resourcesText(computer)}</span>
+          {computer.project && <span className="break-all">{computer.project}</span>}
+          <span>{creatorText(computer.created_by)}</span>
+          {usedText(computer)}
+        </span>
+      }
+      data-testid="computer-row"
+      data-computer={computer.name}
+    >
+      {reachable && <CreationProgress computer={computer} image={imageText(computer, images)} className="mt-2" />}
+      {sizing && <ChangeSizeDialog node={node} name={computer.name} close={() => setSizing(false)} />}
+    </ListCard>
+  )
+}
