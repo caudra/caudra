@@ -80,6 +80,12 @@ export interface World {
   connection: Connection
   nodeListing: NodeListing | null
   statuses: Record<string, SessionStatus>
+  /** Whether `statuses` is what the server tells now, not what it last told
+   * before the stream dropped. */
+  statusLive: boolean
+  /** The server's own node id, which the processes of its machine link as;
+   * null while the server has no link key. */
+  hubNode: string | null
   sessionControls: Record<string, SessionControls>
   commands: Record<string, AvailableCommand[]>
   serverFeatures: string[]
@@ -287,5 +293,5 @@ export function changedView(previous: ChatView, next: ChatView): Partial<ChatVie
 }
 
 export function initialWorld(): World {
-  return { connection: "connecting", nodeListing: null, statuses: {}, sessionControls: {}, commands: {}, serverFeatures: [], shown: [] }
+  return { connection: "connecting", nodeListing: null, statuses: {}, statusLive: false, hubNode: null, sessionControls: {}, commands: {}, serverFeatures: [], shown: [] }
 }

@@ -750,7 +750,7 @@ test("taking over a held session asks its terminal to let go as asked, keeps the
   await expect(store.getState().takeOver(HELD_SESSION, "idle")).rejects.toThrow(KEPT)
   expect(agent.loads().length).toBe(1)
   expect(heldSession(store).readiness).toBe("held")
-  expect(heldSession(store).blockedBy).toEqual({ pid: HOLDER_PID, kind: "tui", takeOver: true })
+  expect(heldSession(store).blockedBy).toEqual({ pid: HOLDER_PID, kind: "tui", takeOver: true, listed: false })
 
   kept = false
   store.setState({ sessions: { ...store.getState().sessions, [HELD_SESSION]: { ...heldSession(store), cwd: null } } })

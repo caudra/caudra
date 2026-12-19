@@ -508,6 +508,33 @@ test("opening a held session again loads it, and it takes prompts once its holde
   )
 })
 
+test("a session a terminal of this machine still held loads once the statuses name no holder of it", () => {
+  const terminal = { ...heldBy(SESSION, SELF, INSTANCE), held_by: undefined }
+  chatStory(
+    given({}, { statusLive: true, statuses: { [SESSION]: terminal } }),
+    ...held(),
+    model((current) => expect(current.sessions[SESSION]?.blockedBy).toMatchObject({ listed: true })),
+    world({ statuses: {} }),
+    staysPut(SESSION),
+    effects.ignore("RefreshProjects"),
+    loads(SESSION),
+    effects.ignore(...LOAD_SIDE_EFFECTS),
+    readiness("ready"),
+    world({ statuses: {} }),
+    effects.none()
+  )
+})
+
+test("a session held while the statuses named no holder stays held as they change", () => {
+  chatStory(
+    given({}, { statusLive: true }),
+    ...held(),
+    world({ statuses: {} }),
+    effects.none(),
+    model((current) => expect(current.sessions[SESSION]).toMatchObject({ readiness: "held", blockedBy: { listed: false } }))
+  )
+})
+
 test("a session whose host was stopped waits for Start without a reason or a reload on reconnect, holding its prompts", () => {
   chatStory(
     given(),

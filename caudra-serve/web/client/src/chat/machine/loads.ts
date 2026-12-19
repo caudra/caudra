@@ -362,6 +362,7 @@ function holderFound(ctx: Ctx, restoration: Restoration, found: Extract<Msg, { t
     pid: found?.pid ?? null,
     kind: found?.takeOver || status?.holder === "terminal" ? "tui" : "process",
     takeOver: found?.takeOver ?? false,
+    listed: status !== undefined,
   }
   patchSession(ctx, restoration.sessionId, { readiness: "held", blockedBy, interrupted: null, catchingUp: false })
   finish(ctx, restoration)
@@ -494,10 +495,13 @@ function resumed(ctx: Ctx, sessionId: string | null, node: NodeId | undefined) {
 }
 
 /** The node the status says serves `sessionId` now: the one whose process
- * holds it, else the server itself once no process of its machine does. */
+ * holds it, else the server itself once no process of its machine does.
+ * A session shown through a process of the server's machine goes back to
+ * the server once no status names it. */
 function servedAt(ctx: Ctx, sessionId: string): NodeId | null {
   const status = ctx.world.statuses[sessionId]
-  if (status === undefined || status.offline) return null
+  if (status === undefined) return ctx.world.statusLive && ctx.m.sessions[sessionId]?.node === ctx.world.hubNode ? SELF_NODE : null
+  if (status.offline) return null
   if (status.held_by) return status.held_by.node
   return status.node === SELF_NODE ? SELF_NODE : null
 }
@@ -510,6 +514,17 @@ export function followServer(ctx: Ctx, sessionId: string): boolean {
   if (session === undefined || node === null || session.readiness === "closed" || session.node === node) return false
   openSession(ctx, { id: session.id, cwd: session.cwd, title: session.title, node }, shownPlacement(ctx, session.id))
   return true
+}
+
+/** Loads again a session on the server that another process held as its
+ * load was refused, once the statuses name no holder of it: the server saw
+ * that process let it go. */
+export function loadReleased(ctx: Ctx, sessionId: string) {
+  const session = ctx.m.sessions[sessionId]
+  if (session?.readiness !== "held" || session.node !== SELF_NODE || !session.blockedBy?.listed) return
+  if (!ctx.world.statusLive || ctx.world.statuses[sessionId] !== undefined) return
+  patchSession(ctx, sessionId, { blockedBy: { ...session.blockedBy, listed: false } })
+  openSession(ctx, { id: session.id, cwd: session.cwd, title: session.title, node: SELF_NODE }, null)
 }
 
 /** Shows a session as the app saved it, then loads it where it is served

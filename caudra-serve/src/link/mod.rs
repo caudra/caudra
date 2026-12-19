@@ -422,7 +422,7 @@ struct Announced {
 
 /// A node with the processes it has linked, newest last, and the sessions
 /// they announced, which stay, offline, once the process that holds them
-/// goes.
+/// goes, unless it was a process of this machine.
 struct Linked {
     kind: NodeKind,
     /// What the hub grants the node, as its record held when a process last
@@ -746,7 +746,7 @@ impl LinkHub {
     }
 
     /// Serves the link `session` opened until it ends or the server stops.
-    /// The sessions it announced stay, offline, once it goes. `route` is how
+    /// The sessions a remote node announced stay, offline, once it goes. `route` is how
     /// the link reaches the hub, and `seen` the address it arrives from when
     /// it runs over QUIC through the relay, which a punch toward the node
     /// aims at.
@@ -1453,8 +1453,8 @@ impl LinkHub {
             .collect()
     }
 
-    /// What each session a node announced does, offline once the process
-    /// that holds it went. A process linked for local control only serves
+    /// What each session a node announced does, offline once the remote
+    /// process that holds it went. A process linked for local control only serves
     /// the server nothing, so its sessions are told as the server's own
     /// node's, held by a terminal.
     pub(crate) fn statuses(&self) -> Vec<SessionStatus> {
@@ -1681,7 +1681,9 @@ impl LinkHub {
 
     /// Takes the link of `epoch` off node `id`. Unless a later link of the
     /// same process superseded it, marks the sessions its process held
-    /// offline and fetches the projects of the processes left.
+    /// offline, or forgets them for a process of this machine, whose
+    /// sessions the server sees held or free itself, and fetches the
+    /// projects of the processes left.
     fn detach(self: &Arc<Self>, id: &str, instance: &Locator, epoch: u64) {
         let mut linked = self.linked();
         let Some(node) = linked.get_mut(id) else {
@@ -1694,8 +1696,14 @@ impl LinkHub {
             .iter()
             .any(|attached| attached.instance == *instance);
         if left {
-            for announced in node.sessions.values_mut() {
-                announced.offline |= announced.holder.instance == *instance;
+            let held_by_it = |announced: &Announced| announced.holder.instance == *instance;
+            match node.kind {
+                NodeKind::Local => node.sessions.retain(|_, announced| !held_by_it(announced)),
+                NodeKind::Remote => {
+                    for announced in node.sessions.values_mut() {
+                        announced.offline |= held_by_it(announced);
+                    }
+                }
             }
             self.forget_moves(id, instance);
         }

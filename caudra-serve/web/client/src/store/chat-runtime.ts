@@ -170,6 +170,8 @@ function worldOf(state: AppState): World {
     connection: state.connection,
     nodeListing: state.nodeListing,
     statuses: state.statuses,
+    statusLive: state.statusLive,
+    hubNode: state.info?.node_id ?? null,
     sessionControls: state.sessionControls,
     commands: state.commands,
     serverFeatures: state.serverFeatures,
@@ -676,6 +678,8 @@ export function createChatRuntime(
     if (
       state.nodeListing !== previous.nodeListing ||
       state.statuses !== previous.statuses ||
+      state.statusLive !== previous.statusLive ||
+      state.info?.node_id !== previous.info?.node_id ||
       state.connection !== previous.connection ||
       (state.center !== previous.center && !sameSessions(shownIn(state.center), shownIn(previous.center)))
     ) {

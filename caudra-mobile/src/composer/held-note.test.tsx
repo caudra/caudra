@@ -16,7 +16,7 @@ const DIR = "/repo"
 const WORKTREE = "/repo.worktrees/login"
 const TITLE = "Fix the flaky test"
 const HOLDER_PID = 4242
-const TERMINAL: Holder = { pid: HOLDER_PID, kind: "tui", takeOver: true }
+const TERMINAL: Holder = { pid: HOLDER_PID, kind: "tui", takeOver: true, listed: false }
 const KEPT = "The terminal holding this session (pid 4242) did not let go of it within 10 s, so it keeps it."
 const RUNNING = { promptId: null }
 const NEVER = () => new Promise<void>(() => undefined)
@@ -100,7 +100,7 @@ test.each([
   ["a process it names", HOLDER_PID],
   ["a process the platform does not name", null],
 ])("held by %s the server cannot ask, it says why, offers no move, and opens here again on asking", async (_, pid) => {
-  const holder: Holder = { pid, kind: "process", takeOver: false }
+  const holder: Holder = { pid, kind: "process", takeOver: false, listed: false }
   const { open } = await renderComposer(heldSession(holder))
 
   const note = screen.getByTestId("held-note")

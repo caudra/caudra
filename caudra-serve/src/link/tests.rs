@@ -2895,6 +2895,7 @@ async fn post_handshake_pin_errors_retry_unless_storage_refuses(fail_at: usize, 
 
 #[cfg(unix)]
 mod over_the_socket {
+    use std::cell::Cell;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
@@ -2907,6 +2908,7 @@ mod over_the_socket {
     use caudra_link::transport::{Transport, UnixTransport};
     use caudra_link::{Invitation, LinkError, Session};
     use caudra_storage::StateDir;
+    use caudra_storage::id::SessionId;
     use caudra_storage::media::{MediaStore, StoredMedia};
     use caudra_storage::serve_record::{read_serve_record, serve_record_path};
     use caudra_storage::sessions::SessionDatabase;
@@ -2918,10 +2920,11 @@ mod over_the_socket {
     use tokio::net::UnixStream;
 
     use super::{
-        FRAMES_PREFIX, GRANTED_LABEL, HEAD_END, ID_FIELD, INSTANCES_FIELD, INVITATIONS_PATH,
-        KIND_FIELD, LABEL_FIELD, LINK_PATH, LINKED_AT_FIELD, LOCAL_KIND, MODEL, NODES_PATH,
-        NODES_PREFIX, OpenLink, PROBED_PATH, PROJECTS_PATH, Probe, Rig, SELF_NODE, SWITCHED,
-        TERMINALS_PATH, TestNode, UNPAIRED_NODE, URL_FIELD, WAIT, eventually, now_ms,
+        Agent, FRAMES_PREFIX, GRANTED_LABEL, HEAD_END, ID_FIELD, INSTANCE_FIELD, INSTANCES_FIELD,
+        INVITATIONS_PATH, KIND_FIELD, LABEL_FIELD, LINK_PATH, LINKED_AT_FIELD, LOCAL_KIND, MODEL,
+        NODES_PATH, NODES_PREFIX, OpenLink, PROBED_PATH, PROJECTS_PATH, Probe, Rig, SELF_NODE,
+        SWITCHED, StatusStream, TERMINALS_PATH, TestNode, UNPAIRED_NODE, URL_FIELD, WAIT,
+        eventually, now_ms,
     };
     use crate::access::{Refusal, Scope};
     use crate::browser;
@@ -2963,6 +2966,12 @@ mod over_the_socket {
     const DEVTOOLS_FILE: &str = "/browser/project/devtools-ui/devtools_app.html";
     const ERROR_FIELD: &str = "error";
     const INSTANCE_QUERY: &str = "?instance=";
+    const SESSION_FIELD: &str = "session";
+    const HELD_BY_FIELD: &str = "held_by";
+    const HOLDER_FIELD: &str = "holder";
+    const NODE_FIELD: &str = "node";
+    const OFFLINE_FIELD: &str = "offline";
+    const TOLD_OFFLINE: &str = "the hub told the exited process's session offline";
 
     /// The server's socket, switched to link records as a process of this
     /// machine asks.
@@ -3145,6 +3154,39 @@ mod over_the_socket {
             LocalLink::Linked | LocalLink::Instance => {}
         }
         reply.status
+    }
+
+    /// A process of this machine that exits takes its sessions with it, though another process of
+    /// the machine stays linked, as a session host does: the server sees on its own who holds
+    /// them now, so a page loads them there rather than waiting for the process to return.
+    #[test]
+    fn a_session_of_an_exited_process_of_this_machine_closes_rather_than_going_offline() {
+        let rig = Rig::around(TestServer::start_claimed());
+        let session = SessionId::generate();
+        let holder = TestNode::sharing(&rig.hub.state_dir, Agent::holding(session));
+        let other = TestNode::sharing(&rig.hub.state_dir, Arc::default());
+        let mut stream = StatusStream::open(&rig);
+        let holder_link = link_locally(&rig, &holder);
+        let _other_link = link_locally(&rig, &other);
+        let id = holder.id();
+        let of = |status: &Value| status[SESSION_FIELD] == session.to_string();
+        let held = stream.until(&rig, |_, status| {
+            of(status) && status[HELD_BY_FIELD][INSTANCE_FIELD] == holder.instance.to_string()
+        });
+        eventually(BOTH_INSTANCES_UNLISTED, || instances(&rig, &id) == 2);
+
+        holder.lose(holder_link);
+        let offline = Cell::new(false);
+        let closed = stream.until(&rig, |_, status| {
+            let told_offline = status[OFFLINE_FIELD] == Value::Bool(true);
+            offline.set(offline.get() || (of(status) && told_offline));
+            of(status) && status[HOLDER_FIELD].is_null()
+        });
+        eventually(EXITED_INSTANCE_LISTED, || instances(&rig, &id) == 1);
+
+        assert_eq!(held[HELD_BY_FIELD][NODE_FIELD], Value::from(id.as_str()));
+        assert!(!offline.get(), "{TOLD_OFFLINE}");
+        assert!(closed.get(HELD_BY_FIELD).is_none(), "{closed}");
     }
 
     enum Asked {

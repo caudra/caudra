@@ -279,6 +279,9 @@ export interface Holder {
   pid: number | null
   kind: ProcessKind | "process"
   takeOver: boolean
+  /** The statuses named a holder of the session as its load was refused, so
+   * the session loads again once they name none. */
+  listed: boolean
 }
 
 /** When a terminal asked to let go of a session does: once its turn ends,
