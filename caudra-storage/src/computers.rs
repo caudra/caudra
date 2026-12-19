@@ -2,12 +2,94 @@
 //! each one, its source of truth beside the backend's own state: who made it, for which project,
 //! from which image, and the settings it was created with.
 
+mod firewall;
+mod lifecycle;
+mod templates;
+
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
+
+pub use firewall::{Firewall, FirewallProfile, FirewallProfileId, FirewallSource};
+pub use lifecycle::{
+    Claim, ComputerKind, Intent, Launch, Lease, Lifecycle, LifecycleError, Origin, Pending,
+    Reference,
+};
+pub use templates::{Sealed, SystemId, SystemState, Template, TemplateSystem};
 
 use crate::StateDir;
 use crate::id::{ComputerId, IdParseError};
 use crate::sessions::{SessionDatabase, SessionError, from_i64};
+
+pub(crate) const LIFECYCLES: &str = r#"
+CREATE TABLE computer_templates (
+    template_id     TEXT PRIMARY KEY REFERENCES computers (computer_id),
+    name            TEXT NOT NULL UNIQUE,
+    current_version INTEGER,
+    last_version    INTEGER NOT NULL,
+    revision        INTEGER NOT NULL,
+    created_ms      INTEGER NOT NULL
+) STRICT;
+CREATE TABLE computer_template_systems (
+    system_id    INTEGER PRIMARY KEY AUTOINCREMENT,
+    template_id  TEXT NOT NULL REFERENCES computer_templates (template_id),
+    version      INTEGER CHECK (version > 0),
+    state        TEXT NOT NULL
+        CHECK (state IN ('candidate', 'tested', 'published', 'stale', 'retired')),
+    artifact     TEXT NOT NULL,
+    parent_id    INTEGER REFERENCES computer_template_systems (system_id),
+    size_bytes   INTEGER NOT NULL,
+    notes        TEXT NOT NULL,
+    sealed_ms    INTEGER NOT NULL,
+    published_ms INTEGER,
+    UNIQUE (template_id, version),
+    CHECK (state <> 'published' OR version IS NOT NULL)
+) STRICT;
+CREATE INDEX computer_template_systems_parent ON computer_template_systems (parent_id)
+    WHERE parent_id IS NOT NULL;
+CREATE TABLE computer_firewall_profiles (
+    profile_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name       TEXT NOT NULL UNIQUE,
+    policy     TEXT NOT NULL,
+    revision   INTEGER NOT NULL,
+    updated_ms INTEGER NOT NULL
+) STRICT;
+CREATE TABLE computer_lifecycles (
+    computer_id           TEXT PRIMARY KEY REFERENCES computers (computer_id) ON DELETE CASCADE,
+    kind                  TEXT NOT NULL
+        CHECK (kind IN ('independent', 'draft', 'linked', 'disposable')),
+    template_id           TEXT REFERENCES computer_templates (template_id),
+    pinned_version        INTEGER,
+    system_id             INTEGER REFERENCES computer_template_systems (system_id),
+    boot                  INTEGER NOT NULL DEFAULT 0,
+    revision              INTEGER NOT NULL DEFAULT 0,
+    intent                TEXT
+        CHECK (intent IN ('create', 'start', 'stop', 'capture', 'clone', 'export', 'discard')),
+    intent_owner          TEXT,
+    intent_plan           TEXT,
+    intent_ms             INTEGER,
+    launched_by           TEXT,
+    job                   TEXT,
+    deadline_ms           INTEGER,
+    firewall_profile      INTEGER REFERENCES computer_firewall_profiles (profile_id),
+    firewall_policy       TEXT,
+    firewall_revision     INTEGER NOT NULL DEFAULT 0,
+    firewall_applied      INTEGER NOT NULL DEFAULT 0,
+    firewall_applied_boot INTEGER,
+    FOREIGN KEY (template_id, pinned_version)
+        REFERENCES computer_template_systems (template_id, version),
+    CHECK ((kind IN ('draft', 'linked')) = (template_id IS NOT NULL)),
+    CHECK (kind = 'linked' OR pinned_version IS NULL),
+    CHECK ((intent IS NULL) = (intent_owner IS NULL) AND (intent IS NULL) = (intent_ms IS NULL)),
+    CHECK (firewall_profile IS NULL OR firewall_policy IS NULL)
+) STRICT;
+CREATE INDEX computer_lifecycles_template ON computer_lifecycles (template_id)
+    WHERE template_id IS NOT NULL;
+CREATE INDEX computer_lifecycles_system ON computer_lifecycles (system_id)
+    WHERE system_id IS NOT NULL;
+CREATE INDEX computer_lifecycles_profile ON computer_lifecycles (firewall_profile)
+    WHERE firewall_profile IS NOT NULL;
+INSERT INTO computer_lifecycles (computer_id, kind) SELECT computer_id, 'independent' FROM computers;
+"#;
 
 /// Schema 90.
 pub(crate) const TABLES: &str = r#"
@@ -80,25 +162,8 @@ impl ComputerStore {
 
     pub fn insert(&mut self, record: &ComputerRecord) -> Result<(), ComputerStoreError> {
         let transaction = self.immediate()?;
-        if record_named(&transaction, &record.name)?.is_some() {
-            return Err(ComputerStoreError::NameTaken(record.name.clone()));
-        }
-        transaction.execute(
-            &format!("INSERT INTO computers ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)"),
-            params![
-                record.id.to_string(),
-                record.name,
-                record.backend,
-                record.image_ref,
-                record.image_digest,
-                record.project,
-                record.created_by,
-                i64::try_from(record.created_ms).unwrap_or(i64::MAX),
-                i64::try_from(record.used_ms).unwrap_or(i64::MAX),
-                record.desktop_port,
-                record.settings,
-            ],
-        )?;
+        insert_record(&transaction, record)?;
+        lifecycle::insert_independent(&transaction, record.id)?;
         transaction.commit()?;
         Ok(())
     }
@@ -224,6 +289,40 @@ impl ComputerStore {
     }
 }
 
+fn insert_record(
+    transaction: &Transaction<'_>,
+    record: &ComputerRecord,
+) -> Result<(), ComputerStoreError> {
+    if record_named(transaction, &record.name)?.is_some() {
+        return Err(ComputerStoreError::NameTaken(record.name.clone()));
+    }
+    transaction.execute(
+        &format!("INSERT INTO computers ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)"),
+        params![
+            record.id.to_string(),
+            record.name,
+            record.backend,
+            record.image_ref,
+            record.image_digest,
+            record.project,
+            record.created_by,
+            i64::try_from(record.created_ms).unwrap_or(i64::MAX),
+            i64::try_from(record.used_ms).unwrap_or(i64::MAX),
+            record.desktop_port,
+            record.settings,
+        ],
+    )?;
+    Ok(())
+}
+
+fn parse_computer_id(text: &str, field: &'static str) -> Result<ComputerId, SessionError> {
+    text.parse()
+        .map_err(|error: IdParseError| SessionError::CorruptDatabaseValue {
+            field,
+            reason: error.to_string(),
+        })
+}
+
 fn record_named(
     connection: &Connection,
     name: &str,
@@ -239,12 +338,7 @@ fn record_row(row: &Row<'_>) -> Result<ComputerRecord, ComputerStoreError> {
     let id: String = row.get(0)?;
     let desktop_port: Option<i64> = row.get(9)?;
     Ok(ComputerRecord {
-        id: id
-            .parse()
-            .map_err(|error: IdParseError| SessionError::CorruptDatabaseValue {
-                field: COMPUTER_ID_FIELD,
-                reason: error.to_string(),
-            })?,
+        id: parse_computer_id(&id, COMPUTER_ID_FIELD)?,
         name: row.get(1)?,
         backend: row.get(2)?,
         image_ref: row.get(3)?,
@@ -270,11 +364,12 @@ mod tests {
     use tempfile::{TempDir, tempdir};
     use test_case::test_case;
 
-    use super::{ComputerRecord, ComputerStore, ComputerStoreError};
+    use super::{Claim, ComputerKind, ComputerRecord, ComputerStore, ComputerStoreError};
     use crate::StateDir;
     use crate::id::ComputerId;
 
     const NAME: &str = "web-test";
+    const OWNER: &str = "serve:1";
     const IMAGE: &str = "ghcr.io/caudra/computer-desktop-ubuntu:latest";
     const SETTINGS: &str = r#"{"cpus":2}"#;
     const NEW_SETTINGS: &str = r#"{"cpus":4}"#;
@@ -283,14 +378,14 @@ mod tests {
     const LATER: u64 = 5_000;
     const DESKTOP_PORT: u16 = 40_123;
 
-    fn fixture() -> (TempDir, ComputerStore) {
+    pub(super) fn fixture() -> (TempDir, ComputerStore) {
         let temp = tempdir().unwrap();
         let state = StateDir::from_path(temp.path().to_owned());
         let store = ComputerStore::open(&state).unwrap();
         (temp, store)
     }
 
-    fn record(name: &str) -> ComputerRecord {
+    pub(super) fn record(name: &str) -> ComputerRecord {
         ComputerRecord {
             id: ComputerId::generate(),
             name: name.to_owned(),
@@ -304,6 +399,29 @@ mod tests {
             desktop_port: None,
             settings: SETTINGS.to_owned(),
         }
+    }
+
+    pub(super) fn claim() -> Claim {
+        Claim {
+            owner: OWNER.to_owned(),
+            plan: None,
+            now_ms: CREATED,
+        }
+    }
+
+    #[test]
+    fn a_computer_recorded_without_an_origin_is_independent_and_idle() {
+        let (_temp, mut store) = fixture();
+        let recorded = record(NAME);
+        store.insert(&recorded).unwrap();
+
+        let lifecycle = store.lifecycle(recorded.id).unwrap().unwrap();
+
+        assert_eq!(lifecycle.kind, ComputerKind::Independent);
+        assert_eq!((lifecycle.boot, lifecycle.revision), (0, 0));
+        assert_eq!(lifecycle.pending, None);
+        store.remove(NAME).unwrap();
+        assert_eq!(store.lifecycle(recorded.id).unwrap(), None);
     }
 
     #[test]
