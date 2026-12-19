@@ -782,9 +782,17 @@ impl Model {
         let Some(manifest) = self.manifest else {
             return false;
         };
+        // An entry that lists reasoning levels reasons, even on a provider
+        // whose other models do not.
         model_registry::discovered(manifest.slug, &self.id)
             .and_then(|d| d.supports_thinking)
-            .unwrap_or(manifest.supports_thinking)
+            .unwrap_or_else(|| {
+                manifest.supports_thinking
+                    || self
+                        .entry
+                        .and_then(|entry| entry.reasoning_options)
+                        .is_some_and(|options| !options.is_empty())
+            })
     }
 
     /// A model that cannot be asked to stop reasoning. Read from what it
