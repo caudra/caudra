@@ -1,23 +1,22 @@
-use caudra_config::computers::ComputerNetwork;
 use caudra_storage::auth::now_millis;
 use caudra_storage::computers::{
-    ComputerKind, ComputerRecord, Firewall, FirewallProfile, FirewallProfileId, FirewallSource,
-    Lifecycle, LifecycleError,
+    ComputerKind, ComputerRecord, Firewall, FirewallProfile, FirewallProfileId, FirewallRevision,
+    FirewallSource, Lifecycle, LifecycleError,
 };
 use caudra_storage::id::ComputerId;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{
-    Computer, Computers, OperationLock, PublishedPort, RegistryError, decode, runtime,
-    volatile_desktop,
+    Computer, Computers, NetworkDevice, OperationLock, PublishedPort, RegistryError, decode,
+    runtime,
 };
 use crate::backend::BackendError;
 use crate::firewall::{FirewallError, Mode, Policy, Protocol};
 use crate::microsandbox::host_addresses;
 
 pub const FIREWALL_PROTOCOL: u32 = 1;
-const FIREWALL: &str = "firewall";
+pub(super) const FIREWALL: &str = "firewall";
 const PROFILE: &str = "firewall profile";
 const MAX_NAME: usize = 80;
 const NO_DEVICE: &str =
@@ -102,7 +101,7 @@ fn desktop(record: &ComputerRecord) -> Result<Option<PublishedPort>, RegistryErr
 }
 
 fn disabled(computer: &Computer) -> bool {
-    computer.settings.network == ComputerNetwork::None && !volatile_desktop(&computer.settings)
+    matches!(computer.network_device(), NetworkDevice::None)
 }
 
 fn between_boots(computer: &Computer) -> bool {
@@ -110,7 +109,14 @@ fn between_boots(computer: &Computer) -> bool {
 }
 
 impl Computers {
-    async fn stored_firewall(&self, id: ComputerId) -> Result<Option<Firewall>, RegistryError> {
+    pub async fn firewall_revisions(&self) -> Result<Vec<FirewallRevision>, RegistryError> {
+        self.with_store(|store| store.firewall_revisions()).await
+    }
+
+    pub(super) async fn stored_firewall(
+        &self,
+        id: ComputerId,
+    ) -> Result<Option<Firewall>, RegistryError> {
         self.with_store(move |store| store.firewall(id)).await
     }
 
@@ -131,11 +137,14 @@ impl Computers {
     pub(super) async fn fresh_policy(
         &self,
         id: ComputerId,
+        initial: Option<Policy>,
     ) -> Result<(Policy, u64), RegistryError> {
-        if let Some(policy) = self.boot_policy(id).await? {
+        if initial.is_none()
+            && let Some(policy) = self.boot_policy(id).await?
+        {
             return Ok(policy);
         }
-        let policy = Policy::offline();
+        let policy = initial.unwrap_or_else(Policy::offline);
         let source = FirewallSource::Own(policy.to_json()?);
         let revision = self
             .with_store(move |store| store.set_firewall(id, 0, &source))
@@ -168,8 +177,9 @@ impl Computers {
     ) -> Result<Option<u16>, RegistryError> {
         let name = runtime(record, state);
         if let Some((policy, _)) = policy {
+            let published = port.map(|(guest, host)| PublishedPort { guest, host });
             self.backend
-                .replace_policy(&name, policy, desktop(record)?.as_ref())
+                .replace_policy(&name, policy, published.as_ref())
                 .await?;
         }
         let moved = self.start_published(&record.name, &name, port).await?;
@@ -211,7 +221,7 @@ impl Computers {
         Ok(())
     }
 
-    async fn network_view(&self, computer: &Computer) -> Result<Value, RegistryError> {
+    pub async fn network_view(&self, computer: &Computer) -> Result<Value, RegistryError> {
         let state = &computer.lifecycle;
         let id = computer.record.id;
         let saved = self.stored_firewall(id).await?;
@@ -341,6 +351,16 @@ impl Computers {
             revision: saved.revision,
         };
         let held = self.hold_firewall(&target, true).await?;
+        let Some(current) = self.stored_firewall(id).await? else {
+            return Ok(false);
+        };
+        if self
+            .check_enforcement(&held.computer, &current)
+            .await
+            .is_ok()
+        {
+            return Ok(false);
+        }
         self.contain(&held.computer, target.revision).await?;
         Ok(true)
     }

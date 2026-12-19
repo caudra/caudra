@@ -174,6 +174,11 @@ impl FakeState {
     }
 
     pub(super) fn copy_home(&mut self, source: &str, target: &str) -> Result<(), BackendError> {
+        if std::mem::take(&mut self.full_on_copy) {
+            return Err(BackendError::Runtime(
+                "no space for the home disk".to_owned(),
+            ));
+        }
         let files = match self.attached(source) {
             Some(computer) if computer.state.is_up() => {
                 return Err(BackendError::StillRunning(computer.spec.name.clone()));
@@ -712,6 +717,11 @@ mod tests {
             files: vec![],
         };
         backend.create(&request, &|_| {}, &Cancel::never()).await?;
+        backend.with_computer(SOURCE, |computer| {
+            computer.policy = None;
+            computer.enforced = None;
+            Ok(())
+        })?;
         assert_eq!(backend.saved_policy(SOURCE), None);
         let replaced = backend
             .replace_policy(SOURCE, &Policy::offline(), None)

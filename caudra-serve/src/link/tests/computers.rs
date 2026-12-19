@@ -18,7 +18,7 @@ use caudra_computer::backend::{Command, ImageInfo};
 use caudra_computer::catalog::{USER_LABEL, VNC_LABEL};
 use caudra_computer::desktop::shots::ShotError;
 use caudra_computer::fake::CannedExec;
-use caudra_computer::registry::TEMPLATE_PROTOCOL;
+use caudra_computer::registry::{FIREWALL_PROTOCOL, TEMPLATE_PROTOCOL};
 use caudra_config::computers::ComputersConfig;
 use caudra_link::control::ProcessKind;
 use futures_util::StreamExt;
@@ -51,6 +51,7 @@ const TEMPLATE_CPUS: u32 = 2;
 const TEMPLATE_MEMORY_MIB: u32 = 4096;
 const TEMPLATE_DISK_GIB: u32 = 16;
 const HOME_GIB: u32 = 8;
+const LAUNCH_PROTOCOL: u32 = 1;
 const IMAGE: &str = "docker.io/library/ubuntu:24.04";
 const IMAGE_USER: &str = "ubuntu";
 const VNC_PORT: &str = "5901";
@@ -155,6 +156,7 @@ fn call(request: AgentRequest) -> AgentCall {
         user: false,
         computer: None,
         boot: None,
+        review: None,
         control: None,
         lease: None,
         node: None,
@@ -328,6 +330,107 @@ fn a_linked_node_keeps_drafts_private_and_refuses_a_stale_seal() {
         get(TEMPLATES_PATH)["templates"][0]["systems"][0][ID_FIELD],
         json_of(&sealed)["system"]
     );
+    let images = || agent(&linked, Via::Session, AgentRequest::Published {}).unwrap();
+    assert_eq!(images(), json!([]));
+    let version = |action| {
+        let revision = &get(TEMPLATES_PATH)["templates"][0]["revision"];
+        let mut body = json!({
+            "protocol": TEMPLATE_PROTOCOL, "action": action, "template": template[ID_FIELD],
+            "revision": revision, "system": json_of(&sealed)["system"],
+        });
+        if action == "publish" {
+            body["notes"] = json!(NEVER_ECHOED);
+        }
+        let reply = post(body);
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        json_of(&reply)
+    };
+    version("preview");
+    assert_eq!(images(), json!([]));
+    let published = version("publish");
+    let expected = json!({"id": template[ID_FIELD], "name": NAME, "current": true,
+        "system": json_of(&sealed)["system"], "version": published["version"]});
+    assert_eq!(images(), json!([expected]));
+    let launch = serde_json::from_value(json!({
+        "kind": "linked", "name": "linked-dev", "image": expected[ID_FIELD],
+        "version": expected["version"], "network": "offline", "home_gib": HOME_GIB,
+        "cpus": TEMPLATE_CPUS, "memory_mib": TEMPLATE_MEMORY_MIB, "disk_gib": TEMPLATE_DISK_GIB,
+    }))
+    .unwrap();
+    let made = agent(&linked, Via::Session, AgentRequest::Private { launch }).unwrap();
+    assert_eq!(made["created_by"], SESSION);
+    assert_eq!(made["lifecycle"]["pinned"], expected["version"]);
+    assert_eq!(made["review"]["template"], expected[ID_FIELD]);
+    assert_eq!(made["review"]["version"], expected["version"]);
+    assert_eq!(made["review"]["network"], "offline (live)");
+}
+
+#[test]
+fn a_linked_user_can_keep_a_disposable_but_a_session_cannot_change_its_firewall() {
+    let (linked, _service) = computing();
+    let user = |request| -> Result<Value, String> {
+        let call = AgentCall {
+            user: true,
+            session: None,
+            ..call(request)
+        };
+        replied(&posted_as(
+            &linked,
+            linked.rig.hub.server.secret().expose(),
+            &call,
+        ))
+        .into()
+    };
+    let images = user(AgentRequest::Images).unwrap();
+    let base = images
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|image| image[ID_FIELD] == TEMPLATE_BASE)
+        .unwrap();
+    let start = json!({
+        "protocol": LAUNCH_PROTOCOL, "action":"start", "minutes":60, "home_gib":HOME_GIB,
+        "source":{"kind":"image","image":TEMPLATE_BASE,"digest":base["local_digest"]},
+        "size":{"cpus":TEMPLATE_CPUS,"memory_mib":TEMPLATE_MEMORY_MIB,"disk_gib":TEMPLATE_DISK_GIB},
+        "firewall":{"version":1,"mode":"restricted","rules":[]}
+    });
+    let launch = || AgentRequest::Launches {
+        request: start.clone(),
+    };
+    assert!(agent(&linked, Via::Session, launch()).is_err());
+    let made = &user(launch()).unwrap()["computer"];
+    let list = || {
+        user(AgentRequest::Firewall {
+            request: json!({"protocol":FIREWALL_PROTOCOL,"action":"list"}),
+        })
+        .unwrap()
+    };
+    let view = &list()["computers"][0];
+    assert_eq!(view[ID_FIELD], made[ID_FIELD]);
+    assert_eq!(view["policy"]["mode"], "restricted");
+    let block = || AgentRequest::Firewall {
+        request: json!({"protocol":FIREWALL_PROTOCOL,"action":"block","target":{
+            "id":view[ID_FIELD],"boot":view["boot"],"revision":view["revision"]
+        }}),
+    };
+    assert!(agent(&linked, Via::Session, block()).is_err());
+    assert_eq!(user(block()).unwrap()["computers"][0]["status"], "live");
+    assert!(user(block()).is_err());
+    let keep = || AgentRequest::Launches {
+        request: json!({
+            "protocol": LAUNCH_PROTOCOL,"action":"clone","source":made[ID_FIELD],"name":NAME,
+            "boot":made["lifecycle"]["boot"],"revision":made["lifecycle"]["revision"],"stop":true
+        }),
+    };
+    assert!(agent(&linked, Via::Session, keep()).is_err());
+    let copy = &user(keep()).unwrap()["computer"];
+    assert_ne!(copy[ID_FIELD], made[ID_FIELD]);
+    assert_eq!(copy["lifecycle"]["kind"], "independent");
+    let listed = list();
+    let remaining = listed["computers"].as_array().unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0][ID_FIELD], copy[ID_FIELD]);
+    assert_eq!(remaining[0]["policy"]["mode"], "offline");
 }
 
 #[test]

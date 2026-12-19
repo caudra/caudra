@@ -579,6 +579,7 @@ fn harness(desk: Desk, sees: bool, answers: &[Value], control: Option<u64>) -> H
         node: None,
         computer: Some(COMPUTER_ID.to_owned()),
         boot: Some(BOOT),
+        review: None,
         control,
         lease: LEASE,
         directory: root.path().to_path_buf(),

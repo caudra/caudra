@@ -785,6 +785,7 @@ pub(super) async fn bounded_run(
             expected,
             boot,
             write.map(GuestWrite::fence),
+            None,
         ),
     );
     let started = tokio::select! {

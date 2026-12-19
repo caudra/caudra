@@ -9,6 +9,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use caudra_computer::backend::{Command as GuestCommand, Size};
+use caudra_computer::firewall::Policy;
 use caudra_computer::registry::{
     CloneRequest, Computer, Computers, CreateRequest, DisposableRequest, DisposableSource,
     DraftRequest, LinkedRequest, RegistryError, TemplateAction, USER_CREATOR,
@@ -227,6 +228,12 @@ async fn copy_flow(computers: &Computers, image: &str, tag: &str, state: &StateD
             ..CreateRequest::default()
         })
         .await?;
+    let internet = firewall::listed(computers, FIRST).await?;
+    ensure!(
+        internet["status"] == "live"
+            && internet["policy"] == serde_json::to_value(Policy::internet())?
+    );
+    firewall::change(computers, FIRST, Policy::offline()).await?;
     let copy = copy_disk(computers, &source).await?;
     computers.start(FIRST, Some(&source.record.id)).await?;
     if source.record.desktop_port.is_some() {
@@ -256,10 +263,15 @@ async fn copy_flow(computers: &Computers, image: &str, tag: &str, state: &StateD
         size: source.settings.size(),
         home_gib: HOME_GIB,
         minutes: 5,
+        firewall: Policy::restricted(Vec::new()),
     };
     let manual = computers
         .new_disposable(request.clone(), USER_CREATOR)
         .await?;
+    let active = firewall::listed(computers, &manual.record.name).await?;
+    ensure!(
+        active["status"] == "live" && active["policy"] == serde_json::to_value(&request.firewall)?
+    );
     let copy = copy_disk(computers, &manual).await?;
     ensure!(
         ComputerStore::open(state)?

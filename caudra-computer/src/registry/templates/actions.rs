@@ -7,7 +7,9 @@ use caudra_storage::id::ComputerId;
 use serde::{Deserialize, Serialize};
 
 use super::cloning::{PendingClone, pending_clone};
-use super::{Computer, Computers, DraftRequest, LinkedRequest, RegistryError, SystemDisk};
+use super::{
+    Computer, Computers, DraftRequest, LinkedRequest, PREVIEW_CREATOR, RegistryError, SystemDisk,
+};
 
 pub const TEMPLATE_PROTOCOL: u32 = 1;
 const MAX_NOTES_BYTES: usize = 4096;
@@ -24,6 +26,8 @@ pub struct LifecycleView {
     pub deadline_ms: Option<u64>,
     #[serde(default)]
     pub task: bool,
+    #[serde(default)]
+    pub preview: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_clone: Option<PendingClone>,
 }
@@ -40,6 +44,7 @@ impl From<&Lifecycle> for LifecycleView {
             pending: state.pending.as_ref().map(|pending| pending.intent),
             deadline_ms: state.launch.deadline_ms,
             task: state.launch.job.is_some(),
+            preview: state.launch.by.as_deref() == Some(PREVIEW_CREATOR),
             pending_clone: pending_clone(state),
         }
     }

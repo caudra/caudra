@@ -1,20 +1,15 @@
 use microsandbox::sandbox::NetworkPolicy;
-use std::{collections::BTreeSet, net::IpAddr};
 
 use super::{
     DNS, ENCRYPTED_DNS, FirewallError, Mode, Policy, Protocol, Target, UDP_NAME_SERVICES,
-    address::{EXCLUSIONS, protected},
+    address::EXCLUSIONS,
 };
 
 const DESKTOP_SOURCE: &str = "127.0.0.1/32";
 const ALL_ADDRESSES: [&str; 2] = ["0.0.0.0/0", "::/0"];
 
 impl Policy {
-    pub fn compile(
-        &self,
-        host_addresses: &[IpAddr],
-        desktop_port: Option<u16>,
-    ) -> Result<NetworkPolicy, FirewallError> {
+    pub fn compile(&self, desktop_port: Option<u16>) -> Result<NetworkPolicy, FirewallError> {
         let (entries, _) = self.effective()?;
         let mut policy = NetworkPolicy::builder().default_deny();
         if let Some(port) = desktop_port {
@@ -38,14 +33,6 @@ impl Policy {
                 .egress(|r| r.deny_private());
             for net in EXCLUSIONS {
                 policy = policy.egress(|r| r.deny().cidr(net.to_string()));
-            }
-            for host in host_addresses
-                .iter()
-                .map(IpAddr::to_canonical)
-                .filter(|ip| !protected((*ip).into()))
-                .collect::<BTreeSet<_>>()
-            {
-                policy = policy.egress(|r| r.deny().ip(host.to_string()));
             }
         }
         if self.mode == Mode::Internet {

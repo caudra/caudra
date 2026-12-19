@@ -35,7 +35,11 @@ impl From<&FirewallComputer> for FirewallTarget {
 }
 
 fn policy(input: &FirewallPolicy) -> Result<Policy> {
-    match input.policy.as_str() {
+    parse_policy(&input.policy)
+}
+
+pub(super) fn parse_policy(input: &str) -> Result<Policy> {
+    match input {
         "offline" => Ok(Policy::offline()),
         "internet" => Ok(Policy::internet()),
         json => serde_json::from_str(json).context(INVALID_POLICY),

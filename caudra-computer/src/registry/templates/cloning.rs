@@ -30,6 +30,7 @@ const SETTINGS: &str = "computer's settings";
 const SHELL_FLAGS: &str = "-ec";
 const CONTROL_ARGV0: &str = "caudra-control";
 const FIRST_BOOT: &str = "first";
+const CREATION_BOOT: u64 = 1;
 const LATER_BOOT: &str = "later";
 const NO_DRAFT: &str = "a template draft cannot be cloned. Start a computer from one of its published versions instead";
 const NOT_CLONING: &str = "no copy of this computer is waiting to be retried or discarded";
@@ -80,6 +81,23 @@ enum CloneFrom {
 #[serde(deny_unknown_fields)]
 struct CloneTarget {
     source: ComputerId,
+}
+
+impl CloneTarget {
+    fn source(state: &Lifecycle) -> Option<ComputerId> {
+        if state.kind != ComputerKind::Independent
+            || state.system.is_some()
+            || state.boot != CREATION_BOOT
+        {
+            return None;
+        }
+        let pending = state.pending.as_ref()?;
+        if pending.intent != Intent::Create {
+            return None;
+        }
+        let target: Self = serde_json::from_str(pending.plan.as_deref()?).ok()?;
+        Some(target.source)
+    }
 }
 
 impl ClonePlan {
@@ -186,20 +204,19 @@ impl Computers {
         let _removal = self.removal.write().await;
         let held = self.pending_copy(source, revision).await?;
         check_deadline(&held.state, now_millis())?;
-        if !self.clone_finished(&held.plan).await? {
+        let copy = &held.plan.record;
+        let _clone_lock = self.operation_lock(copy.id, &copy.name).await?;
+        if !self.clone_finished(source, copy.id).await? {
             self.rollback_clone(&held.record, &held.state, &held.plan, true)
                 .await?;
-            self.check_copy(&decode(&held.plan.record)?)?;
-            self.absent(&held.plan.record.name).await?;
-            let _clone_lock = self
-                .operation_lock(held.plan.record.id, &held.plan.record.name)
-                .await?;
+            self.check_copy(&decode(copy)?)?;
+            self.absent(&copy.name).await?;
             let _capacity = self.ensure_capacity().await?;
             self.insert_clone(&held.record, &held.plan).await?;
             return self.complete(&held.record, &held.plan).await;
         }
         self.settle(&held.record, &held.state, &held.plan).await?;
-        self.get(&held.plan.record.name).await
+        self.get(&copy.name).await
     }
 
     pub async fn discard_clone(
@@ -210,7 +227,9 @@ impl Computers {
         let _lifecycle = self.lifecycle.lock().await;
         let _removal = self.removal.write().await;
         let held = self.pending_copy(source, revision).await?;
-        self.abandon(&held.record, &held.state, &held.plan).await
+        self.abandon(&held.record, &held.state, &held.plan, true)
+            .await
+            .map(drop)
     }
 
     pub(super) async fn reconcile_clone(
@@ -220,11 +239,13 @@ impl Computers {
         now_ms: u64,
     ) -> Result<bool, RegistryError> {
         let plan = ClonePlan::of(state)?;
-        if self.clone_finished(&plan).await? || gives_up(state, now_ms) {
-            self.abandon(record, state, &plan).await?;
-            return Ok(true);
+        match self
+            .abandon(record, state, &plan, gives_up(state, now_ms))
+            .await
+        {
+            Err(RegistryError::Busy(_)) => Ok(false),
+            other => other,
         }
-        Ok(false)
     }
 
     pub(super) async fn reconcile_clone_target(
@@ -233,25 +254,20 @@ impl Computers {
         state: &Lifecycle,
         now_ms: u64,
     ) -> Result<bool, RegistryError> {
-        let source = state
-            .pending
-            .as_ref()
-            .filter(|pending| pending.intent == Intent::Create)
-            .and_then(|pending| pending.plan.as_deref())
-            .and_then(|plan| serde_json::from_str::<CloneTarget>(plan).ok())
-            .ok_or_else(|| RegistryError::Invalid(NOT_CLONING.to_owned()))?
-            .source;
+        let source = CloneTarget::source(state)
+            .ok_or_else(|| RegistryError::Invalid(NOT_CLONING.to_owned()))?;
         let held = match self.source_of(source, record.id).await {
             Err(RegistryError::Busy(_)) => return Ok(false),
             other => other?,
         };
         let Some(held) = held else {
-            self.rollback_target(record, true).await?;
+            self.rollback_target(source, record, true).await?;
             return Ok(true);
         };
         self.remove_owned_capture(&held.record, &held.state, &held.plan)
             .await?;
-        self.rollback_target(&held.plan.record, true).await?;
+        self.rollback_target(source, &held.plan.record, true)
+            .await?;
         if gives_up(&held.state, now_ms) {
             self.release_source(&held.record, &held.state).await?;
         }
@@ -452,12 +468,15 @@ impl Computers {
         Ok(())
     }
 
-    async fn clone_finished(&self, plan: &ClonePlan) -> Result<bool, RegistryError> {
-        let clone = plan.record.id;
+    async fn clone_finished(
+        &self,
+        source: ComputerId,
+        clone: ComputerId,
+    ) -> Result<bool, RegistryError> {
         Ok(self
             .with_store(move |store| store.lifecycle(clone))
             .await?
-            .is_some_and(|state| state.pending.is_none()))
+            .is_some_and(|state| CloneTarget::source(&state) != Some(source)))
     }
 
     async fn complete(
@@ -494,7 +513,7 @@ impl Computers {
             }
             still_wanted(&cancel, state, &copy.name)?;
             let copied = self.lifecycle(copy.id).await?;
-            self.boot_private(copy, &copied, Some(FreshSource::Capture(capture)), false)
+            self.boot_private(copy, &copied, Some(FreshSource::Capture(capture)), None)
                 .await?;
             still_wanted(&cancel, state, &copy.name)?;
             self.retire_disk_password(source).await?;
@@ -588,11 +607,18 @@ impl Computers {
         source: &ComputerRecord,
         state: &Lifecycle,
         plan: &ClonePlan,
-    ) -> Result<(), RegistryError> {
-        if !self.clone_finished(plan).await? {
+        discard_unfinished: bool,
+    ) -> Result<bool, RegistryError> {
+        let copy = &plan.record;
+        let _clone_lock = self.operation_lock(copy.id, &copy.name).await?;
+        if !self.clone_finished(source.id, copy.id).await? {
+            if !discard_unfinished {
+                return Ok(false);
+            }
             self.rollback_clone(source, state, plan, true).await?;
         }
-        self.settle(source, state, plan).await
+        self.settle(source, state, plan).await?;
+        Ok(true)
     }
 
     async fn recover(
@@ -633,16 +659,20 @@ impl Computers {
         vm_ours: bool,
     ) -> Result<(), RegistryError> {
         self.remove_owned_capture(source, state, plan).await?;
-        self.rollback_target(&plan.record, vm_ours).await
+        self.rollback_target(source.id, &plan.record, vm_ours).await
     }
 
     async fn rollback_target(
         &self,
+        source: ComputerId,
         copy: &ComputerRecord,
         vm_ours: bool,
     ) -> Result<(), RegistryError> {
         let id = copy.id;
         if let Some(copied) = self.with_store(move |store| store.lifecycle(id)).await? {
+            if CloneTarget::source(&copied) != Some(source) {
+                return Err(LifecycleError::Changed(COMPUTER).into());
+            }
             if vm_ours {
                 match self.backend.info(&copy.name).await {
                     Ok(info) => {
@@ -779,6 +809,7 @@ mod tests {
     const FIRST: &[u8] = b"first";
     const SECOND: &[u8] = b"second";
     const PASSWORDS: &str = "desktop-passwords";
+    const CAPACITY: &str = "capacity.lock";
     const READ: FileRead = FileRead {
         offset: 0,
         length: 64,
@@ -800,7 +831,7 @@ mod tests {
         fn new() -> Self {
             let temp = tempfile::tempdir().unwrap();
             let state = StateDir::from_path(temp.path().to_owned());
-            let backend = Arc::new(FakeBackend::new());
+            let backend = Arc::new(FakeBackend::with_capacity_lock(temp.path().join(CAPACITY)));
             backend.on_exec(control_spec(true).command, CannedExec::default());
             backend.add_image(
                 IMAGE,
@@ -1022,15 +1053,23 @@ mod tests {
         assert!(unknown(computers.get(COPY).await));
     }
 
-    #[test_case(true; "retried")]
-    #[test_case(false; "discarded")]
+    #[test_case(true, false; "retried")]
+    #[test_case(false, false; "discarded")]
+    #[test_case(true, true; "retried_after_freeing_space")]
     #[tokio::test]
-    async fn a_failed_copy_keeps_the_linked_system_until_retried_or_discarded(retry: bool) {
+    async fn a_failed_copy_keeps_the_linked_system_until_retried_or_discarded(
+        retry: bool,
+        full: bool,
+    ) {
         let fixture = Fixture::new();
         let computers = fixture.open().await;
         let id = linked(&computers).await.record.id;
         let source = computers.get(LINKED).await.unwrap();
-        fixture.backend.fail_next_create();
+        if full {
+            fixture.backend.fill_disk_on_copy();
+        } else {
+            fixture.backend.fail_next_create();
+        }
 
         assert!(
             computers
@@ -1192,6 +1231,90 @@ mod tests {
         assert!(released.lifecycle.pending.is_none());
         computers.remove(WORK, true, Some(&id)).await.unwrap();
         assert_eq!(read(&computers, COPY, HOME_FILE).await, FIRST);
+    }
+
+    enum Recovery {
+        Retry,
+        Discard,
+        Reconcile,
+    }
+
+    #[test_case(Recovery::Retry; "retry")]
+    #[test_case(Recovery::Discard; "discard")]
+    #[test_case(Recovery::Reconcile; "reconcile")]
+    #[tokio::test]
+    async fn recovery_leaves_a_completed_copy_and_its_next_operation_alone(recovery: Recovery) {
+        let fixture = Fixture::new();
+        let computers = fixture.open().await;
+        let source = linked(&computers).await;
+        fixture.backend.fill_disk_on_copy();
+        assert!(
+            computers
+                .clone_computer(request(&source, true))
+                .await
+                .is_err()
+        );
+        let pending = computers.get(LINKED).await.unwrap();
+        let plan = ClonePlan::of(&pending.lifecycle).unwrap();
+        computers
+            .insert_clone(&pending.record, &plan)
+            .await
+            .unwrap();
+        computers
+            .build(&pending.record, &pending.lifecycle, &plan)
+            .await
+            .unwrap();
+        let copy = computers.get(COPY).await.unwrap();
+        let lock = computers
+            .operation_lock(copy.record.id, COPY)
+            .await
+            .unwrap()
+            .unwrap();
+        let stopping = computers
+            .begin_operation(&copy.lifecycle, Intent::Stop, None)
+            .await
+            .unwrap();
+        let reopened = fixture.open().await;
+        let id = pending.record.id;
+        let revision = pending.lifecycle.revision;
+        assert!(
+            !reopened
+                .reconcile_private(&pending, now_millis())
+                .await
+                .unwrap()
+        );
+        assert!(matches!(
+            reopened.retry_clone(id, revision).await,
+            Err(RegistryError::Busy(_))
+        ));
+        assert!(matches!(
+            reopened.discard_clone(id, revision).await,
+            Err(RegistryError::Busy(_))
+        ));
+        drop(lock);
+
+        match recovery {
+            Recovery::Retry => assert_eq!(
+                reopened.retry_clone(id, revision).await.unwrap().record.id,
+                copy.record.id
+            ),
+            Recovery::Discard => reopened.discard_clone(id, revision).await.unwrap(),
+            Recovery::Reconcile => assert!(
+                reopened
+                    .reconcile_private(&pending, now_millis())
+                    .await
+                    .unwrap()
+            ),
+        }
+
+        assert!(reopened.lifecycle(id).await.unwrap().pending.is_none());
+        assert_eq!(
+            reopened.lifecycle(copy.record.id).await.unwrap().lease(),
+            Some(stopping.clone())
+        );
+        computers.finish_operation(stopping, true).await.unwrap();
+        assert_eq!(read(&reopened, COPY, HOME_FILE).await, FIRST);
+        assert_eq!(read(&reopened, COPY, ROOT_FILE).await, SECOND);
     }
 
     #[test_case(true; "from_the_copy")]

@@ -137,6 +137,7 @@ pub(super) fn call(node: String, request: AgentRequest) -> AgentCall {
         user: true,
         computer: None,
         boot: None,
+        review: None,
         control: None,
         lease: None,
         node: Some(node),

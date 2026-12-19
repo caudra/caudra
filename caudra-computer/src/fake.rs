@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use caudra_config::computers::ComputerNetwork;
 use tokio::sync::Notify;
 use tokio::sync::mpsc::{Receiver, Sender, channel};
 use tokio::time::sleep;
@@ -116,6 +117,7 @@ struct FakeState {
     /// Every create asked for, in order, the failed ones too.
     creates: Vec<CreateSpec>,
     fail_next_create: bool,
+    full_on_copy: bool,
     held_create: Option<(Progress, Arc<Notify>)>,
     /// What the next save of a size tells once it waits, and what lets it go on.
     held_save: Option<(Arc<Notify>, Arc<Notify>)>,
@@ -261,6 +263,10 @@ impl FakeBackend {
 
     pub fn fail_next_create(&self) {
         self.state().fail_next_create = true;
+    }
+
+    pub fn fill_disk_on_copy(&self) {
+        self.state().full_on_copy = true;
     }
 
     /// Makes the next create report `progress`, then wait until the answer is notified.
@@ -528,13 +534,14 @@ impl ComputerBackend for FakeBackend {
         if let Some(image) = state.remote_images.remove(&spec.image) {
             state.images.insert(spec.image.clone(), image);
         }
+        let policy = (spec.network == ComputerNetwork::Public).then(Policy::internet);
         let mut computer = FakeComputer {
             state: ComputerState::Running,
             booted: None,
             home: None,
             expires: None,
-            policy: None,
-            enforced: None,
+            policy: policy.clone(),
+            enforced: policy,
             spec: spec.clone(),
             files,
             jobs: BTreeMap::new(),

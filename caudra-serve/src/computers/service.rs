@@ -31,9 +31,12 @@ use caudra_computer::registry::{Computer, Computers, CreateRequest, Opened};
 use caudra_computer::runtime::home;
 use caudra_computer::runtime::kernel::{self, KernelError, KernelOffer, KernelStatus};
 use caudra_config::ComputersConfig;
+use caudra_config::computers::ComputerNetwork;
 use caudra_storage::StateDir;
 use caudra_storage::auth::now_millis;
-use caudra_storage::computers::{ComputerKind, ComputerStore, ComputerStoreError, Template};
+use caudra_storage::computers::{
+    ComputerKind, ComputerStore, ComputerStoreError, FirewallRevision, Template,
+};
 use caudra_storage::id::{ComputerId, SessionId};
 use caudra_storage::sessions::SessionName;
 use serde::Serialize;
@@ -90,6 +93,7 @@ const PROGRESS_EVERY: Duration = Duration::from_secs(1);
 #[derive(Debug, Serialize)]
 pub(crate) struct RuntimeStatus {
     pub installed: bool,
+    pub default_network: ComputerNetwork,
     /// What a consent downloads, while the kernel is missing.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub download: Option<String>,
@@ -248,6 +252,7 @@ struct Seen {
     generation: u64,
     computers: Vec<Computer>,
     templates: Vec<Template>,
+    firewalls: Vec<FirewallRevision>,
 }
 
 pub(crate) struct ComputerService {
@@ -430,7 +435,8 @@ impl ComputerService {
         } else {
             Vec::new()
         };
-        self.observe(listing, &listed, templates);
+        let firewalls = computers.firewall_revisions().await?;
+        self.observe(listing, &listed, templates, firewalls);
         Ok(listed)
     }
 
@@ -465,7 +471,13 @@ impl ComputerService {
     }
 
     /// Keeps what `listing` found unless a later listing was kept already, and tells a change.
-    fn observe(&self, listing: u64, listed: &[Computer], templates: Vec<Template>) {
+    fn observe(
+        &self,
+        listing: u64,
+        listed: &[Computer],
+        templates: Vec<Template>,
+        firewalls: Vec<FirewallRevision>,
+    ) {
         let mut seen = lock(&self.seen);
         if listing < seen.generation {
             return;
@@ -481,9 +493,10 @@ impl ComputerService {
             })
         });
         let settled = settled(listed);
-        if seen.computers != settled || seen.templates != templates {
+        if seen.computers != settled || seen.templates != templates || seen.firewalls != firewalls {
             seen.computers = settled;
             seen.templates = templates;
+            seen.firewalls = firewalls;
             self.changes.computers();
         }
     }
@@ -730,6 +743,7 @@ impl ComputerService {
         });
         Ok(RuntimeStatus {
             installed: false,
+            default_network: self.config.network,
             download: Some(url),
             install: started,
             failed: self.failed(),
@@ -909,6 +923,7 @@ impl ComputerService {
         };
         RuntimeStatus {
             installed: download.is_none(),
+            default_network: self.config.network,
             download,
             install: self.install.borrow().clone(),
             failed: self.failed(),
@@ -963,7 +978,9 @@ pub(super) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 mod tests {
     use std::future::Future;
 
-    use caudra_computer::registry::{CreateRequest, USER_CREATOR};
+    use caudra_computer::firewall::Policy;
+    use caudra_computer::registry::{CreateRequest, FirewallAction, USER_CREATOR};
+    use caudra_storage::computers::FirewallSource;
     use tempfile::TempDir;
     use test_case::test_case;
     use tokio::runtime::Builder;
@@ -1039,6 +1056,44 @@ mod tests {
             .build()
             .unwrap()
             .block_on(future)
+    }
+
+    #[test]
+    fn external_firewall_edits_and_confirmations_notify_watchers_once() {
+        let rig = Rig::missing(false);
+        run(async {
+            rig.fake().installed.store(true, Ordering::Relaxed);
+            let computers = rig.service.computers().await.unwrap();
+            let computer = computers.create(request()).await.unwrap();
+            rig.service.list().await.unwrap();
+            let mut changes = rig.changes.subscribe();
+            let mut store = ComputerStore::open(&rig.service.state_dir).unwrap();
+            let id = computer.record.id;
+            let policy = FirewallSource::Own(Policy::offline().to_json().unwrap());
+            let initial = store.firewall(id).unwrap().unwrap().revision;
+            let revision = store.set_firewall(id, initial, &policy).unwrap();
+            rig.service.list().await.unwrap();
+            assert!(changes.has_changed().unwrap());
+            changes.borrow_and_update();
+            store
+                .confirm_firewall(id, computer.lifecycle.boot, revision)
+                .unwrap();
+            rig.service.list().await.unwrap();
+            assert!(changes.has_changed().unwrap());
+            changes.borrow_and_update();
+            computers
+                .firewall_action(FirewallAction::CreateProfile {
+                    name: NAME.to_owned(),
+                    policy: Policy::offline(),
+                })
+                .await
+                .unwrap();
+            rig.service.list().await.unwrap();
+            assert!(changes.has_changed().unwrap());
+            changes.borrow_and_update();
+            rig.service.list().await.unwrap();
+            assert!(!changes.has_changed().unwrap());
+        });
     }
 
     #[test]

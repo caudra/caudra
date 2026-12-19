@@ -408,9 +408,13 @@ impl ComputerBackend for MicrosandboxBackend {
             .max_cpus(max_cpus)
             .memory(spec.memory_mib)
             .max_memory(max_memory_mib);
-        if spec.network == ComputerNetwork::None {
-            builder = builder.disable_network();
-        }
+        builder = match spec.network {
+            ComputerNetwork::None => builder.disable_network(),
+            ComputerNetwork::Public => {
+                let policy = policy::compile_policy(&Policy::internet(), spec.ports.first())?;
+                policy::with_policy(builder, policy)
+            }
+        };
         for port in &spec.ports {
             builder = builder.port(port.host, port.guest);
         }

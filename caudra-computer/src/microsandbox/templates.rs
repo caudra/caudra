@@ -10,7 +10,7 @@ use microsandbox::{
     Checkpoint, Context, MicrosandboxError, Snapshot, SnapshotSourceStatus, SnapshotStateKind,
 };
 
-use super::policy::compile_policy;
+use super::policy::{compile_policy, with_policy};
 use super::{MIB_PER_GIB, MicrosandboxBackend, backend_error, headroom, size_of};
 use crate::backend::{
     BackendError, Capture, ComputerBackend, ComputerInfo, FreshSource, FreshSpec, disk_id,
@@ -211,7 +211,7 @@ impl MicrosandboxBackend {
             .transpose()?;
         let (max_cpus, max_memory_mib) = headroom(cpus, spec.size.memory_mib);
         let policy = compile_policy(&spec.policy, spec.desktop.as_ref())?;
-        let mut builder = self
+        let builder = self
             .fresh_builder(spec, home.as_deref())
             .await?
             .root_disk(spec.size.disk_gib * MIB_PER_GIB)
@@ -220,13 +220,8 @@ impl MicrosandboxBackend {
             .memory(spec.size.memory_mib)
             .max_memory(max_memory_mib)
             .workdir(ROOT)
-            .pull_policy(PullPolicy::Never)
-            .network(|net| {
-                net.policy(policy.clone())
-                    .strict(false)
-                    .dns(|dns| dns.rebind_protection(true))
-                    .tls(|tls| tls.enabled(false))
-            });
+            .pull_policy(PullPolicy::Never);
+        let mut builder = with_policy(builder, policy.clone());
         if let Some(port) = &spec.desktop {
             builder = builder.port(port.host, port.guest);
         }

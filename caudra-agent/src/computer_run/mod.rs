@@ -29,7 +29,7 @@ use crate::engine_run::{
 };
 use crate::tools::native::computer::ComputerReach;
 use crate::tools::native::computer::wire::{
-    AgentCall, AgentRequest, PROTOCOL_VERSION, ScreenshotReply,
+    AgentCall, AgentRequest, ComputerReview, PROTOCOL_VERSION, ScreenshotReply,
 };
 
 const DEFAULT_MAX_STEPS: usize = 30;
@@ -316,6 +316,7 @@ pub(crate) struct Driver {
     /// The ID of the computer the user approved the run in.
     pub computer: Option<String>,
     pub boot: Option<u64>,
+    pub review: Option<ComputerReview>,
     /// The desktop's control generation when the run was approved, which the server refuses its
     /// input for once the user took the desktop since.
     pub control: Option<u64>,
@@ -421,6 +422,7 @@ impl Driver {
             user: false,
             computer: self.computer.clone(),
             boot: self.boot,
+            review: self.review.clone(),
             control: self.control,
             lease: Some(self.lease),
             node: self.node.clone(),

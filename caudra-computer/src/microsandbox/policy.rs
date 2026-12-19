@@ -1,7 +1,8 @@
 use if_addrs::get_if_addrs;
 use microsandbox::sandbox::{
     ModificationDisposition, NetworkPolicy, NetworkSpec, PlannedChange, PortProtocol,
-    SandboxModificationBuilder, SandboxModificationPlan, SandboxRecord, SandboxStatus,
+    SandboxBuilder, SandboxModificationBuilder, SandboxModificationPlan, SandboxRecord,
+    SandboxStatus,
 };
 use serde_json::to_value;
 use std::net::IpAddr;
@@ -9,7 +10,7 @@ use std::net::IpAddr;
 use super::{MicrosandboxBackend, PUBLISHED_HOST, TRANSITIONING, backend_error};
 use crate::{
     backend::{BackendError, PublishedPort},
-    firewall::{Mode, Policy},
+    firewall::Policy,
 };
 
 const POLICY_FIELD: &str = "network.policy";
@@ -46,13 +47,18 @@ pub(super) fn compile_policy(
     if desktop.is_some_and(|port| port.host == 0 || port.guest == 0) {
         return Err(BackendError::Invalid(UNSAFE_NETWORK.into()));
     }
-    let addresses = match policy.mode {
-        Mode::Offline => Vec::new(),
-        Mode::Restricted | Mode::Internet => host_addresses()?,
-    };
     policy
-        .compile(&addresses, desktop.map(|port| port.guest))
+        .compile(desktop.map(|port| port.guest))
         .map_err(|error| BackendError::Invalid(error.to_string()))
+}
+
+pub(super) fn with_policy(builder: SandboxBuilder, policy: NetworkPolicy) -> SandboxBuilder {
+    builder.network(|net| {
+        net.policy(policy)
+            .strict(false)
+            .dns(|dns| dns.rebind_protection(true))
+            .tls(|tls| tls.enabled(false))
+    })
 }
 
 impl MicrosandboxBackend {
@@ -252,7 +258,6 @@ mod tests {
         NetworkPolicy, NetworkSpec, PortProtocol, PublishedPortSpec, SandboxStatus,
     };
     use serde_json::{Value, from_value, json};
-    use std::net::{IpAddr, Ipv4Addr};
     use test_case::test_case;
 
     use super::{PUBLISHED_HOST, check_network, check_snapshot};
@@ -264,11 +269,10 @@ mod tests {
         guest: 5901,
     };
     const PID: i32 = 234;
-    const HOST: IpAddr = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7));
 
     #[test]
     fn a_saved_policy_does_not_confirm_a_running_firewall() {
-        let expected = Policy::offline().compile(&[], None).unwrap();
+        let expected = Policy::offline().compile(None).unwrap();
         let saved: NetworkSpec = from_value(json!({"policy": expected})).unwrap();
         let drift: NetworkSpec = from_value(json!({"policy": NetworkPolicy::allow_all()})).unwrap();
         let verify = |status, pid, next, active| {
@@ -297,7 +301,7 @@ mod tests {
 
     #[test]
     fn only_the_expected_desktop_attachment_is_accepted() {
-        let expected = Policy::offline().compile(&[], Some(DESKTOP.guest)).unwrap();
+        let expected = Policy::offline().compile(Some(DESKTOP.guest)).unwrap();
         let mut network: NetworkSpec = from_value(json!({"policy": expected})).unwrap();
         let verify =
             |network: &NetworkSpec| check_network(network, Some(&DESKTOP), Some(&expected));
@@ -346,7 +350,7 @@ mod tests {
         subdomains: true,
     }]); "restricted hostname")]
     fn the_launch_settings_pass_the_running_check(policy: Policy) {
-        let expected = policy.compile(&[HOST], Some(DESKTOP.guest)).unwrap();
+        let expected = policy.compile(Some(DESKTOP.guest)).unwrap();
         let launched = launched_network(&expected);
         let verify = |active: &NetworkSpec| {
             check_snapshot(

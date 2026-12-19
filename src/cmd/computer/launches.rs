@@ -15,8 +15,8 @@ use caudra_computer::registry::{
 };
 use caudra_storage::computers::ComputerKind;
 use caudra_storage::id::ComputerId;
-use color_eyre::Result;
 use color_eyre::eyre::{Context, bail, eyre};
+use color_eyre::{Report, Result};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tempfile::NamedTempFile;
@@ -24,7 +24,7 @@ use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::time::{MissedTickBehavior, interval};
 
 use super::linux::{INTERRUPTED_EXIT, exit_code, within_copy, write_all};
-use super::{linked, templates};
+use super::{firewall, linked, templates};
 use crate::cli::{DisposableArgs, LaunchCommand};
 
 const PROTOCOL: u32 = 1;
@@ -88,7 +88,7 @@ pub(super) fn system(id: ComputerId, lifecycle: &LifecycleView) -> String {
 }
 
 impl TryFrom<DisposableArgs> for DisposableRequest {
-    type Error = RegistryError;
+    type Error = Report;
 
     fn try_from(args: DisposableArgs) -> Result<Self, Self::Error> {
         let source = match (args.image, args.digest, args.template, args.version) {
@@ -96,13 +96,14 @@ impl TryFrom<DisposableArgs> for DisposableRequest {
             (None, None, Some(template), Some(version)) => {
                 DisposableSource::Template { template, version }
             }
-            _ => return Err(RegistryError::Invalid(BAD_SOURCE.to_owned())),
+            _ => bail!(BAD_SOURCE),
         };
         Ok(Self {
             source,
             size: (&args.size).into(),
             home_gib: args.size.home_gib,
             minutes: args.minutes,
+            firewall: firewall::parse_policy(&args.policy)?.normalize()?.policy,
         })
     }
 }
@@ -180,7 +181,10 @@ impl Host<'_> {
             }
             LaunchCommand::Disposable(args) => {
                 let request = DisposableRequest::try_from(args)?;
-                eprintln!("Offline. Discard or expiry deletes all files, including /home.");
+                eprintln!(
+                    "Network: {:?}. Discard or expiry deletes all files, including /home.",
+                    request.firewall.mode
+                );
                 match self {
                     Self::Local(computers) => {
                         Target::from(&computers.new_disposable(request, USER_CREATOR).await?)
@@ -258,8 +262,8 @@ impl Host<'_> {
         }
         let mut interrupt = signal(SignalKind::interrupt())?;
         eprintln!(
-            "Offline. The disposable ends when the program exits or after {} minutes.",
-            request.minutes
+            "Network: {:?}. The disposable ends when the program exits or after {} minutes.",
+            request.firewall.mode, request.minutes
         );
         match self {
             Self::Local(computers) => {
@@ -593,7 +597,7 @@ mod tests {
     #[test_case(&["clone", NAME, COPY, "--stop", "--confirm"], json!({"action":"clone","source":ID,"name":COPY,"boot":3,"revision":7,"stop":true}); "fenced_clone")]
     #[test_case(&["retry-clone", ID, "--revision", "7", "--confirm"], json!({"action":"retry_clone","source":ID,"revision":7}); "retry")]
     #[test_case(&["discard-clone", ID, "--revision", "7", "--confirm"], json!({"action":"discard_clone","source":ID,"revision":7}); "abandon")]
-    #[test_case(&["run", "--template", ID, "--version", "1", "--cpus", "2", "--memory-mib", "2048", "--disk-gib", "32", "--home-gib", "4", "--minutes", "10", "--", "echo", "a b"], json!({"action":"run","command":["echo","a b"],"request":{"source":{"kind":"template","template":ID,"version":1},"minutes":10,"size":{"cpus":2,"memory_mib":2048,"disk_gib":32},"home_gib":4}}); "argv_and_exit_code")]
+    #[test_case(&["run", "--template", ID, "--version", "1", "--cpus", "2", "--memory-mib", "2048", "--disk-gib", "32", "--home-gib", "4", "--minutes", "10", "--policy", "internet", "--", "echo", "a b"], json!({"action":"run","command":["echo","a b"],"request":{"source":{"kind":"template","template":ID,"version":1},"minutes":10,"firewall":{"version":1,"mode":"internet","rules":[]},"size":{"cpus":2,"memory_mib":2048,"disk_gib":32},"home_gib":4}}); "argv_and_exit_code")]
     fn a_linked_launch_is_versioned_and_user_only(args: &[&str], mut expected: Value) {
         let argv = ["caudra", "computer", "--node", NODE]
             .into_iter()

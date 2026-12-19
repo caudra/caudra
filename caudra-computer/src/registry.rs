@@ -39,6 +39,7 @@ use crate::backend::{
 use crate::catalog::{Availability, Catalog, CatalogError, CatalogImage, ImageCapabilities};
 use crate::desktop::secret::{self, SecretError};
 use crate::desktop::{DesktopError, DesktopTarget, rfb};
+use crate::firewall::Policy;
 use crate::machine::Machine;
 use crate::name::{self, NameError};
 use crate::progress::{Phase, Progress};
@@ -309,7 +310,25 @@ pub struct Computer {
     pub running: Option<Size>,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NetworkDevice {
+    None,
+    Public,
+    Managed,
+}
+
 impl Computer {
+    pub fn network_device(&self) -> NetworkDevice {
+        if self.lifecycle.firewall_revision > 0 {
+            return NetworkDevice::Managed;
+        }
+        match self.settings.network {
+            ComputerNetwork::None => NetworkDevice::None,
+            ComputerNetwork::Public => NetworkDevice::Public,
+        }
+    }
+
     /// The size it has now: the one it runs with, else the one its next start takes.
     pub fn size(&self) -> Size {
         self.running.clone().unwrap_or_else(|| self.settings.size())
@@ -562,6 +581,10 @@ struct BusyRun {
 struct OperationLock {
     _held: File,
     unlink: Option<PathBuf>,
+}
+
+pub struct ReviewedAccess {
+    _lock: Option<OperationLock>,
 }
 
 impl Drop for OperationLock {
@@ -888,6 +911,16 @@ impl Computers {
             Err(BackendError::NotFound(_)) => {}
             Err(error) => return Err(Unmade::before_vm(error)),
         }
+        let firewall =
+            if spec.network == ComputerNetwork::Public && self.backend.supports_firewall() {
+                Some(
+                    self.fresh_policy(computer, Some(Policy::internet()))
+                        .await
+                        .map_err(Unmade::before_vm)?,
+                )
+            } else {
+                None
+            };
         match self.backend.create(spec, &report, cancel).await {
             Ok(_) => {}
             Err(error @ BackendError::AlreadyExists(_)) => return Err(Unmade::before_vm(error)),
@@ -908,6 +941,20 @@ impl Computers {
             ),
             (port, _) => port,
         };
+        if let Some((policy, revision)) = firewall {
+            self.backend
+                .verify_policy(&name, &policy, spec.ports.first())
+                .await
+                .map_err(Unmade::after_vm)?;
+            let boot = self
+                .lifecycle(computer)
+                .await
+                .map_err(Unmade::after_vm)?
+                .boot;
+            self.confirm_policy(computer, boot, revision)
+                .await
+                .map_err(Unmade::after_vm)?;
+        }
         Ok(Made {
             lifecycle,
             _capacity: capacity,
@@ -1152,11 +1199,48 @@ impl Computers {
         expected: Option<&ComputerId>,
         boot: Option<u64>,
     ) -> Result<(), RegistryError> {
+        self.start_checked(name, expected, boot, None, None).await
+    }
+
+    pub async fn start_reviewed(
+        &self,
+        name: &str,
+        expected: &ComputerId,
+        boot: u64,
+        version: Option<u32>,
+        firewall_revision: u64,
+    ) -> Result<(), RegistryError> {
+        self.start_checked(
+            name,
+            Some(expected),
+            Some(boot),
+            version,
+            Some(firewall_revision),
+        )
+        .await
+    }
+
+    async fn start_checked(
+        &self,
+        name: &str,
+        expected: Option<&ComputerId>,
+        boot: Option<u64>,
+        version: Option<u32>,
+        firewall_revision: Option<u64>,
+    ) -> Result<(), RegistryError> {
         self.not_creating(name)?;
         let _in_use = self.in_use(name);
         let lifecycle = self.lifecycle.lock().await;
         let (record, _lease) = self.lease(name, expected).await?;
         let state = self.at_boot(record.id, boot).await?;
+        if let Some(revision) = firewall_revision {
+            if (state.kind == ComputerKind::Linked) != version.is_some() {
+                return Err(LifecycleError::Changed(templates::TEMPLATE_VERSION).into());
+            }
+            if state.firewall_revision != revision {
+                return Err(LifecycleError::Changed(network::FIREWALL).into());
+            }
+        }
         let settings = decode(&record)
             .inspect_err(|error| {
                 tracing::warn!(computer = %name, %error, "the computer's desktop is not started");
@@ -1165,7 +1249,7 @@ impl Computers {
         if state.kind != ComputerKind::Independent
             || settings.as_ref().is_some_and(volatile_desktop)
         {
-            return self.start_private(&record, &state).await;
+            return self.start_private(&record, &state, version).await;
         }
         let desktop = settings
             .as_ref()
@@ -1468,7 +1552,11 @@ impl Computers {
 
     pub async fn get(&self, name: &str) -> Result<Computer, RegistryError> {
         let record = self.record(name).await?;
-        let state = self.lifecycle(record.id).await?;
+        let id = record.id;
+        let state = self
+            .with_store(move |store| store.lifecycle(id))
+            .await?
+            .ok_or_else(|| ComputerStoreError::Unknown(name.to_owned()))?;
         let info = match self.backend.info(&runtime(&record, &state)).await {
             Ok(info) => Some(info),
             Err(BackendError::NotFound(_)) => None,
@@ -1648,7 +1736,7 @@ impl Computers {
                 self.store_size(&record, settings, saved).await?;
                 self.stop_private(&record, &state).await?;
                 let current = self.expected(name, Some(&record.id)).await?;
-                self.start_private(&current, &self.lifecycle(record.id).await?)
+                self.start_private(&current, &self.lifecycle(record.id).await?, None)
                     .await?;
                 return self.get(name).await;
             }
@@ -2102,6 +2190,22 @@ impl Computers {
         self.lock_expected(name, expected, false).await
     }
 
+    pub async fn reviewed_access(
+        &self,
+        computer: &Computer,
+        revision: u64,
+    ) -> Result<ReviewedAccess, RegistryError> {
+        let id = computer.record.id;
+        let (record, lock) = self.access(&computer.record.name, Some(&id)).await?;
+        let state = self
+            .ready_at(&record, Some(computer.lifecycle.boot))
+            .await?;
+        if state.firewall_revision != revision {
+            return Err(LifecycleError::Changed(network::FIREWALL).into());
+        }
+        Ok(ReviewedAccess { _lock: lock })
+    }
+
     async fn lock_expected(
         &self,
         name: &str,
@@ -2518,6 +2622,7 @@ mod tests {
         CannedExec, FAILED_CREATE, FAILED_MOVE, FAKE_MACHINE_CPUS, FAKE_MACHINE_MEMORY_MIB,
         FakeBackend, UNKNOWN_COMMAND_EXIT, UNKNOWN_COMMAND_STDERR,
     };
+    use crate::firewall::Policy;
     use crate::name::NameError;
     use crate::progress::{Phase, Progress};
 
@@ -3099,6 +3204,61 @@ mod tests {
         });
     }
 
+    #[test]
+    fn a_reviewed_start_refuses_a_changed_policy_or_system_before_launch() {
+        let fixture = Fixture::new();
+        block_on(async {
+            let (computers, template) = draft(&fixture).await;
+            let version = publish(&computers, template, FIRST).await;
+            let linked = computers
+                .new_linked_by(
+                    LinkedRequest {
+                        name: OTHER.to_owned(),
+                        template,
+                        version,
+                        follow: true,
+                        size: size(DEFAULT_CPUS, DEFAULT_MEMORY_MIB, DEFAULT_DISK_GIB),
+                        home_gib: HOME_GIB,
+                    },
+                    OTHER,
+                )
+                .await
+                .unwrap();
+            assert_eq!(linked.record.created_by, OTHER);
+            let id = linked.record.id;
+            let boot = linked.lifecycle.boot;
+            let revision = computers
+                .stored_firewall(id)
+                .await
+                .unwrap()
+                .unwrap()
+                .revision;
+            computers.stop(OTHER, Some(&id)).await.unwrap();
+            computers.start(NAME, Some(&template)).await.unwrap();
+            let latest = publish(&computers, template, SECOND).await;
+            let before = fixture.backend.launches().len();
+            assert!(
+                computers
+                    .start_reviewed(OTHER, &id, boot, Some(latest), revision - 1)
+                    .await
+                    .is_err()
+            );
+            assert!(
+                computers
+                    .start_reviewed(OTHER, &id, boot, Some(version), revision)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(fixture.backend.launches().len(), before);
+            let current = computers.lifecycle(id).await.unwrap();
+            computers
+                .start_reviewed(OTHER, &id, current.boot, Some(latest), revision)
+                .await
+                .unwrap();
+            assert_eq!(marker(&computers, ROOT_FILE).await, SECOND);
+        });
+    }
+
     #[test_case(true; "following")]
     #[test_case(false; "pinned")]
     fn template_restart_keeps_home_and_resolves_one_system(follow: bool) {
@@ -3193,7 +3353,30 @@ mod tests {
             size: size(DEFAULT_CPUS, DEFAULT_MEMORY_MIB, DEFAULT_DISK_GIB),
             home_gib: HOME_GIB,
             minutes: DEFAULT_LIFETIME_MINUTES,
+            firewall: Policy::offline(),
         }
+    }
+
+    #[test_case(Policy::internet(); "internet")]
+    #[test_case(Policy::restricted(Vec::new()); "restricted")]
+    fn only_a_user_can_choose_a_non_default_launch_policy(policy: Policy) {
+        let fixture = Fixture::new();
+        block_on(async {
+            let (owner, _) = draft(&fixture).await;
+            let mut request = disposable(DisposableSource::Image {
+                image: CATALOG_IMAGE.to_owned(),
+                digest: PUBLISHED_DIGEST.to_owned(),
+            });
+            request.firewall = policy.clone();
+            let before = fixture.backend.launches().len();
+            assert!(owner.new_disposable(request.clone(), OTHER).await.is_err());
+            assert_eq!(fixture.backend.launches().len(), before);
+            let guest = owner.new_disposable(request, USER_CREATOR).await.unwrap();
+            let launches = fixture.backend.launches();
+            assert_eq!(launches[before].policy, policy);
+            let name = runtime(&guest.record, &guest.lifecycle);
+            assert_eq!(fixture.backend.enforced_policy(&name), Some(policy));
+        });
     }
 
     #[test_case(true; "image")]

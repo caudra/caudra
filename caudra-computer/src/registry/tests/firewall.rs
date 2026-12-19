@@ -1,16 +1,19 @@
+use std::sync::Arc;
+
 use caudra_config::computers::ComputerNetwork;
 use caudra_storage::computers::{ComputerStore, FirewallSource};
 use serde_json::from_value;
 use test_case::test_case;
 
-use super::{Fixture, IMAGE, NAME, OTHER, block_on, request};
-use crate::fake::PolicyFailure;
+use super::{CAPACITY_LOCK, Fixture, IMAGE, NAME, OTHER, block_on, request};
+use crate::fake::{FakeBackend, PolicyFailure};
 use crate::firewall::Policy;
-use crate::registry::{Computer, Computers, FirewallAction, FirewallTarget};
+use crate::registry::{Computer, Computers, FirewallAction, FirewallTarget, RegistryError};
 
 const PROFILE: &str = "packages";
 const LIVE: &str = "live";
 const UNKNOWN: &str = "unknown";
+const INITIAL: u64 = 1;
 
 fn target(computer: &Computer, revision: u64) -> FirewallTarget {
     FirewallTarget {
@@ -23,7 +26,39 @@ fn target(computer: &Computer, revision: u64) -> FirewallTarget {
 async fn online(computers: &Computers, name: &str) -> Computer {
     let mut request = request(name, IMAGE);
     request.network = Some(ComputerNetwork::Public);
-    computers.create(request).await.unwrap()
+    let computer = computers.create(request).await.unwrap();
+    let view = computers.network_view(&computer).await.unwrap();
+    assert_eq!(view["status"], LIVE);
+    assert_eq!(view["revision"], INITIAL);
+    computer
+}
+
+#[test]
+fn a_firewall_change_cannot_cross_reviewed_dispatch() {
+    let mut fixture = Fixture::new();
+    fixture.backend = Arc::new(FakeBackend::with_capacity_lock(
+        fixture.state.path().join(CAPACITY_LOCK),
+    ));
+    block_on(async {
+        let computers = fixture.open().await;
+        let editor = fixture.open().await;
+        let computer = online(&computers, NAME).await;
+        let block = || FirewallAction::Block {
+            target: target(&computer, INITIAL),
+        };
+        let dispatch = computers.reviewed_access(&computer, INITIAL).await.unwrap();
+        assert!(matches!(
+            editor.firewall_action(block()).await,
+            Err(RegistryError::Busy(_))
+        ));
+        drop(dispatch);
+        editor.firewall_action(block()).await.unwrap();
+        assert!(computers.reviewed_access(&computer, INITIAL).await.is_err());
+        computers
+            .reviewed_access(&computer, INITIAL + 1)
+            .await
+            .unwrap();
+    });
 }
 
 #[test_case(PolicyFailure::Unconfirmed; "lost_acknowledgement")]
@@ -37,7 +72,7 @@ fn unconfirmed_updates_fall_back_to_a_verified_block(failure: PolicyFailure) {
         fixture.backend.fail_next_policy(failure);
         let answer = computers
             .firewall_action(FirewallAction::Apply {
-                target: target(&computer, 0),
+                target: target(&computer, INITIAL),
                 policy: Policy::internet(),
             })
             .await
@@ -65,13 +100,13 @@ fn interrupted_grant_never_widens_access_after_a_restart() {
         let computer = online(&computers, NAME).await;
         let id = computer.record.id;
         let offline = FirewallAction::Block {
-            target: target(&computer, 0),
+            target: target(&computer, INITIAL),
         };
         computers.firewall_action(offline).await.unwrap();
         let source = FirewallSource::Own(Policy::internet().to_json().unwrap());
         let revision = ComputerStore::open(&fixture.state)
             .unwrap()
-            .set_firewall(id, 1, &source)
+            .set_firewall(id, INITIAL + 1, &source)
             .unwrap();
         let reopened = fixture.open().await;
         let list = reopened
@@ -106,10 +141,10 @@ fn one_of_two_editors_wins_but_a_device_disabled_computer_stays_disabled() {
         let computers = fixture.open().await;
         let computer = online(&computers, NAME).await;
         let first = computers.firewall_action(FirewallAction::Block {
-            target: target(&computer, 0),
+            target: target(&computer, INITIAL),
         });
         let second = computers.firewall_action(FirewallAction::Apply {
-            target: target(&computer, 0),
+            target: target(&computer, INITIAL),
             policy: Policy::internet(),
         });
         let (first, second) = tokio::join!(first, second);
@@ -145,13 +180,13 @@ fn shared_edits_check_every_target_and_report_partial_failure() {
             let computer = online(&computers, name).await;
             computers
                 .firewall_action(FirewallAction::Attach {
-                    target: target(&computer, 0),
+                    target: target(&computer, INITIAL),
                     profile,
                     revision,
                 })
                 .await
                 .unwrap();
-            targets.push(target(&computer, 1));
+            targets.push(target(&computer, INITIAL + 1));
         }
         let shared = |targets| FirewallAction::UpdateProfile {
             profile,

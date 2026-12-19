@@ -42,7 +42,7 @@ fn a_linked_boot_replaces_the_draft_firewall_and_retains_its_own(
     registry_test(image_env, image, policies)
 }
 
-async fn listed(computers: &Computers, name: &str) -> Result<Value> {
+pub(super) async fn listed(computers: &Computers, name: &str) -> Result<Value> {
     let rows = computers.firewall_action(FirewallAction::List).await?;
     rows["computers"]
         .as_array()
@@ -51,7 +51,7 @@ async fn listed(computers: &Computers, name: &str) -> Result<Value> {
         .ok_or_eyre("missing firewall")
 }
 
-async fn change(computers: &Computers, name: &str, policy: Policy) -> Result<()> {
+pub(super) async fn change(computers: &Computers, name: &str, policy: Policy) -> Result<()> {
     let current = computers.get(name).await?;
     let row = listed(computers, name).await?;
     ensure!(row["status"] == LIVE, "{row}");

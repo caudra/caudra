@@ -1063,9 +1063,9 @@ pub enum LaunchCommand {
         about = "Abandon a pending copy. This resets a linked system or discards the source disposable"
     )]
     DiscardClone(CloneRecovery),
-    #[command(about = "Start a fresh offline disposable. Discard or expiry deletes all its files")]
+    #[command(about = "Start a fresh disposable. Discard or expiry deletes all its files")]
     Disposable(DisposableArgs),
-    #[command(about = "Run a foreground program offline. Discard its computer on exit or expiry")]
+    #[command(about = "Run a foreground program. Discard its computer on exit or expiry")]
     Run {
         #[command(flatten)]
         launch: DisposableArgs,
@@ -1146,6 +1146,12 @@ pub struct DisposableArgs {
     pub version: Option<u32>,
     #[arg(long, default_value_t = DEFAULT_DISPOSABLE_MINUTES, value_parser = value_parser!(u32).range(1..), help = "Maximum lifetime in minutes, up to 1440")]
     pub minutes: u32,
+    #[arg(
+        long,
+        default_value = "offline",
+        help = "Start with offline, internet or a firewall policy in JSON"
+    )]
+    pub policy: String,
     #[command(flatten)]
     pub size: TemplateSize,
 }

@@ -13,21 +13,23 @@ use axum::{Extension, Json, Router};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use caudra_agent::tools::native::computer::wire::{
-    AGENT_PATH, AgentCall, AgentReply, AgentRequest, DEFAULT_EXEC_TIMEOUT_SECS, DEFAULT_READ_BYTES,
-    DescribeReply, ExecReply, MAX_EXEC_TIMEOUT_SECS, MAX_FILE_BYTES, MAX_READ_BYTES,
-    MAX_SINCE_BYTES, MIN_EXEC_TIMEOUT_SECS, PROTOCOL_VERSION, ReadReply, SinceReply,
-    USER_HOLDS_FIELD,
+    AGENT_PATH, AgentCall, AgentReply, AgentRequest, ComputerReview, DEFAULT_EXEC_TIMEOUT_SECS,
+    DEFAULT_READ_BYTES, DescribeReply, ExecReply, MAX_EXEC_TIMEOUT_SECS, MAX_FILE_BYTES,
+    MAX_READ_BYTES, MAX_SINCE_BYTES, MIN_EXEC_TIMEOUT_SECS, PROTOCOL_VERSION, PrivateKind,
+    PrivateLaunch, ReadReply, SinceReply, USER_HOLDS_FIELD,
 };
 use caudra_computer::backend::{
-    BackendError, Command, ExecEvent, ExecRun, ExecSpec, FileRead, ProcessSpec,
+    BackendError, Command, ExecEvent, ExecRun, ExecSpec, FileRead, ProcessSpec, Size,
 };
 use caudra_computer::desktop::DesktopError;
 use caudra_computer::desktop::control::{Fence, Owner};
+use caudra_computer::firewall::Policy;
 use caudra_computer::registry::{
-    AGENT_CREATOR, Computer, Computers, CreateRequest, RegistryError, USER_CREATOR,
+    AGENT_CREATOR, Computer, Computers, CreateRequest, DisposableRequest, DisposableSource,
+    LinkedRequest, RegistryError, ReviewedAccess, USER_CREATOR,
 };
 use caudra_storage::auth::now_millis;
-use caudra_storage::computers::{ComputerKind, Lifecycle};
+use caudra_storage::computers::{ComputerKind, Lifecycle, SystemState};
 use caudra_storage::id::ComputerId;
 use http::{HeaderMap, StatusCode};
 use serde::Deserialize;
@@ -68,8 +70,11 @@ const USER_TEMPLATES: &str = "only a person can manage computer templates";
 const USER_LAUNCHES: &str = "only a person can manage copies and disposables here";
 const USER_FIREWALL: &str = "only a person can manage computer firewalls";
 const STALE_BOOT: &str = "the computer restarted. Check it again before retrying";
-const NEEDS_BOOT: &str =
-    "a linked computer needs approval for this boot. Update the caller and try again";
+const NEEDS_BOOT: &str = "Review this computer and its current boot before trying again.";
+const CHANGED: &str =
+    "The computer's source, network or lifetime changed. Check it again before retrying.";
+const SESSION_REQUIRED: &str = "Only a session can create a linked or disposable computer here.";
+const INVALID_SOURCE: &str = "Choose a published template version or a trusted local image digest.";
 const NOT_READY: &str = "the computer has expired or is changing state";
 /// The field of a `get` answer holding the desktop's control generation, which the agent's
 /// input calls carry back.
@@ -182,6 +187,132 @@ fn accessible(lifecycle: &Lifecycle, user: bool, session: Option<&str>) -> bool 
     }
 }
 
+async fn published(computers: &Computers) -> Result<Value, RegistryError> {
+    let mut images = Vec::new();
+    for template in computers.templates().await? {
+        for system in computers.systems(template.id).await? {
+            if system.state == SystemState::Published
+                && let Some(version) = system.version
+            {
+                images.push(json!({
+                    "id": template.id, "name": template.name, "version": version,
+                    "system": system.id, "current": template.current == Some(version),
+                }));
+            }
+        }
+    }
+    Ok(Value::Array(images))
+}
+
+async fn private(
+    computers: &Computers,
+    owner: &str,
+    launch: PrivateLaunch,
+) -> Result<Computer, RegistryError> {
+    launch
+        .validate()
+        .map_err(|why| RegistryError::Invalid(why.to_owned()))?;
+    let size = Size {
+        cpus: launch.cpus,
+        memory_mib: launch.memory_mib,
+        disk_gib: launch.disk_gib,
+    };
+    let home_gib = launch.home_gib;
+    let invalid = || RegistryError::Invalid(INVALID_SOURCE.to_owned());
+    let source = match (launch.version, launch.digest) {
+        (Some(version), None) => {
+            let template = launch.image.parse::<ComputerId>().map_err(|_| invalid())?;
+            if launch.kind == PrivateKind::Linked {
+                return computers
+                    .new_linked_by(
+                        LinkedRequest {
+                            name: launch.name,
+                            template,
+                            version,
+                            follow: false,
+                            size,
+                            home_gib,
+                        },
+                        owner,
+                    )
+                    .await;
+            }
+            DisposableSource::Template { template, version }
+        }
+        (None, Some(digest)) => DisposableSource::Image {
+            image: launch.image,
+            digest,
+        },
+        _ => return Err(invalid()),
+    };
+    computers
+        .new_disposable(
+            DisposableRequest {
+                source,
+                size,
+                home_gib,
+                minutes: launch.minutes.ok_or_else(invalid)?,
+                firewall: Policy::offline(),
+            },
+            owner,
+        )
+        .await
+}
+
+async fn review(
+    computers: &Computers,
+    computer: &Computer,
+) -> Result<ComputerReview, RegistryError> {
+    let state = &computer.lifecycle;
+    let system = match state.system {
+        Some(id) => Some(computers.system(id).await?),
+        None => None,
+    };
+    let next_version = match (state.kind, state.template, state.pinned) {
+        (ComputerKind::Linked, Some(id), None) => computers.template(id).await?.current,
+        _ => state.pinned,
+    };
+    let firewall = computers.network_view(computer).await?;
+    let network = match firewall["status"].as_str() {
+        Some("disabled") => "none".to_owned(),
+        Some("legacy") => "legacy public".to_owned(),
+        Some(status @ ("live" | "next_start")) => {
+            let mode = firewall["policy"]["mode"].as_str().unwrap_or("unknown");
+            format!("{mode} ({status})")
+        }
+        _ => "unknown".to_owned(),
+    };
+    Ok(ComputerReview {
+        template: state
+            .template
+            .or_else(|| system.as_ref().map(|system| system.template)),
+        version: system.and_then(|system| system.version),
+        pinned: state.pinned,
+        next_version,
+        digest: computer.record.image_digest.clone(),
+        home_gib: computer.settings.home_gib,
+        deadline_ms: state.launch.deadline_ms,
+        firewall_revision: firewall["revision"]
+            .as_u64()
+            .ok_or_else(|| RegistryError::Invalid(CHANGED.to_owned()))?,
+        network,
+    })
+}
+
+async fn view(
+    service: &ComputerService,
+    computer: &Computer,
+    user: bool,
+) -> Result<Value, ComputerRefusal> {
+    let mut view = json!(ComputerView::from(computer));
+    if !user {
+        let computers = service.computers().await?;
+        let review = review(&computers, computer).await?;
+        view["review"] = json!(review);
+    }
+    Ok(view)
+}
+
 async fn answer(state: &Arc<NodeState>, call: AgentCall) -> Result<Value, ComputerRefusal> {
     let service = service(state)?;
     let expected = call
@@ -206,13 +337,45 @@ async fn answer(state: &Arc<NodeState>, call: AgentCall) -> Result<Value, Comput
     let target = if let Some(name) = name
         && !matches!(call.request, AgentRequest::Create { .. })
     {
-        let computer = service.computers().await?.get(name).await?;
+        let computers = service.computers().await?;
+        let computer = computers.get(name).await?;
         check_target(&computer, &call, expected, inside.as_ref())?;
+        if let Some(approved) = &call.review
+            && *approved != review(&computers, &computer).await?
+        {
+            return Err(ComputerRefusal::Request {
+                status: StatusCode::CONFLICT,
+                message: CHANGED.to_owned(),
+            });
+        }
         Some(computer)
     } else {
         None
     };
     let expected = target.as_ref().map(|computer| computer.record.id);
+    let access = match (&target, &call.review, &call.request) {
+        (
+            _,
+            _,
+            AgentRequest::Start { .. }
+            | AgentRequest::Stop { .. }
+            | AgentRequest::Remove { .. }
+            | AgentRequest::AwaitControl { .. }
+            | AgentRequest::AwaitHandBack { .. }
+            | AgentRequest::ForgetWait { .. }
+            | AgentRequest::WaitFor { .. }
+            | AgentRequest::Get { .. }
+            | AgentRequest::Describe { .. },
+        ) => None,
+        (Some(computer), Some(review), _) => Some(
+            service
+                .computers()
+                .await?
+                .reviewed_access(computer, review.firewall_revision)
+                .await?,
+        ),
+        _ => None,
+    };
     let boot = target.as_ref().map(|computer| computer.lifecycle.boot);
     let expecting = expected.as_ref();
     let session = call.session;
@@ -221,7 +384,7 @@ async fn answer(state: &Arc<NodeState>, call: AgentCall) -> Result<Value, Comput
     Ok(match call.request {
         AgentRequest::Get { name } => {
             let computer = target.ok_or(RegistryError::Replaced(name))?;
-            let mut view = json!(ComputerView::from(&computer));
+            let mut view = view(service, &computer, call.user).await?;
             let control = service.desktops().controls().watch(computer.record.id);
             let control = control.borrow();
             view[CONTROL_FIELD] = control.generation.into();
@@ -232,11 +395,29 @@ async fn answer(state: &Arc<NodeState>, call: AgentCall) -> Result<Value, Comput
             let computer =
                 target.ok_or_else(|| RegistryError::Invalid(TERMINAL_LOST.to_owned()))?;
             json!(DescribeReply {
-                computer: json!(ComputerView::from(&computer)),
+                computer: view(service, &computer, call.user).await?,
                 opener: inside.and_then(|terminal| terminal.opener),
             })
         }
         AgentRequest::Images => json!(service.images().await?),
+        AgentRequest::Published {} => {
+            let computers = service.computers().await?;
+            published(&computers).await?
+        }
+        AgentRequest::Private { launch } => {
+            let owner = session
+                .filter(|_| !call.user)
+                .ok_or_else(|| ComputerRefusal::Request {
+                    status: StatusCode::FORBIDDEN,
+                    message: SESSION_REQUIRED.to_owned(),
+                })?;
+            let computer = service
+                .mutate(
+                    move |computers| async move { Ok(private(&computers, &owner, launch).await?) },
+                )
+                .await?;
+            view(service, &computer, false).await?
+        }
         AgentRequest::Templates { request } => {
             if !call.user || session.is_some() {
                 return Err(ComputerRefusal::Request {
@@ -268,7 +449,11 @@ async fn answer(state: &Arc<NodeState>, call: AgentCall) -> Result<Value, Comput
             let mut listed = service.list().await?;
             listed
                 .retain(|computer| accessible(&computer.lifecycle, call.user, session.as_deref()));
-            json!(listed.iter().map(ComputerView::from).collect::<Vec<_>>())
+            let mut views = Vec::with_capacity(listed.len());
+            for computer in listed {
+                views.push(view(service, &computer, call.user).await?);
+            }
+            Value::Array(views)
         }
         AgentRequest::Create {
             name,
@@ -294,14 +479,34 @@ async fn answer(state: &Arc<NodeState>, call: AgentCall) -> Result<Value, Comput
                 created_by,
                 archive: None,
             };
-            json!(ComputerView::from(&created(service, request).await?))
+            view(service, &created(service, request).await?, call.user).await?
+        }
+        AgentRequest::Start { name }
+            if let (Some(review), Some(id), Some(boot)) =
+                (call.review.as_ref(), expected, boot) =>
+        {
+            let version = review.next_version;
+            let revision = review.firewall_revision;
+            let computer = service
+                .mutate(move |computers| async move {
+                    computers
+                        .start_reviewed(&name, &id, boot, version, revision)
+                        .await?;
+                    let computer = computers.get(&name).await?;
+                    if computer.record.id != id {
+                        return Err(RegistryError::Replaced(name).into());
+                    }
+                    Ok(computer)
+                })
+                .await?;
+            view(service, &computer, call.user).await?
         }
         AgentRequest::Start { name } => match started(service, name.clone(), expected, boot).await?
         {
             Some(computer) if Some(computer.record.id) != expected => {
                 return Err(RegistryError::Replaced(name).into());
             }
-            Some(computer) => json!(ComputerView::from(&computer)),
+            Some(computer) => view(service, &computer, call.user).await?,
             None => json!({ "started": name }),
         },
         AgentRequest::Stop { name } => {
@@ -309,7 +514,7 @@ async fn answer(state: &Arc<NodeState>, call: AgentCall) -> Result<Value, Comput
             if Some(computer.record.id) != expected {
                 return Err(RegistryError::Replaced(name).into());
             }
-            json!(ComputerView::from(&computer))
+            view(service, &computer, call.user).await?
         }
         AgentRequest::Remove { name, stop } => {
             removed(service, name.clone(), stop, expected, boot).await?;
@@ -325,7 +530,7 @@ async fn answer(state: &Arc<NodeState>, call: AgentCall) -> Result<Value, Comput
             let timeout = exec_timeout(timeout_sec)?;
             let computers = service.computers().await?;
             let spec = exec_spec(command, cwd, env, timeout);
-            json!(exec(computers, name, spec, expected, boot).await?)
+            json!(exec(computers, name, spec, expected, boot, access).await?)
         }
         AgentRequest::Read {
             name,
@@ -513,8 +718,12 @@ fn check_target(
             message: PRIVATE_COMPUTER.to_owned(),
         });
     }
-    if lifecycle.kind == ComputerKind::Linked
-        && (expected.is_none() || call.boot.is_none())
+    if !call.user
+        && matches!(
+            lifecycle.kind,
+            ComputerKind::Linked | ComputerKind::Disposable
+        )
+        && (expected.is_none() || call.boot.is_none() || call.review.is_none())
         && !matches!(
             call.request,
             AgentRequest::Get { .. } | AgentRequest::Describe { .. }
@@ -732,11 +941,12 @@ async fn exec(
     spec: ExecSpec,
     expected: Option<ComputerId>,
     boot: Option<u64>,
+    access: Option<ReviewedAccess>,
 ) -> Result<ExecReply, ComputerRefusal> {
     let timeout = spec.timeout.unwrap_or_default();
     let started = Instant::now();
     let mut run = Running(Some(
-        started_run(computers, name, spec, expected, boot, None).await?,
+        started_run(computers, name, spec, expected, boot, None, access).await?,
     ));
     let deadline = started + timeout + EXEC_GRACE;
     let mut capture = Capture::default();
@@ -781,6 +991,7 @@ pub(super) async fn started_run(
     expected: Option<ComputerId>,
     boot: Option<u64>,
     fence: Option<Fence>,
+    access: Option<ReviewedAccess>,
 ) -> Result<Box<dyn ExecRun>, ComputerRefusal> {
     let fell = |fence: &Option<Fence>| fence.as_ref().is_some_and(Fence::lost);
     let (deliver, delivered) = oneshot::channel();
@@ -792,6 +1003,7 @@ pub(super) async fn started_run(
         let run = computers
             .exec_at(&name, spec, expected.as_ref(), boot)
             .await;
+        drop(access);
         if let Err(Ok(undelivered)) = deliver.send(run) {
             terminate(undelivered).await;
         }
@@ -1034,8 +1246,8 @@ mod tests {
     };
     use super::super::viewer::view;
     use super::{
-        Capture, ComputerRefusal, NEWLINE, STALE_BOOT, USER_FIREWALL, USER_LAUNCHES,
-        USER_TEMPLATES, since,
+        CHANGED, Capture, ComputerRefusal, NEEDS_BOOT, NEWLINE, PRIVATE_COMPUTER, SESSION_REQUIRED,
+        STALE_BOOT, USER_FIREWALL, USER_LAUNCHES, USER_TEMPLATES, since,
     };
     use crate::computer_reach::computer_reach;
     use crate::link::{
@@ -1194,6 +1406,7 @@ mod tests {
                 user: false,
                 computer: computer.map(str::to_owned),
                 boot: None,
+                review: None,
                 control,
                 lease: None,
                 node: None,
@@ -1525,6 +1738,7 @@ mod tests {
             user: false,
             computer: None,
             boot: None,
+            review: None,
             control: None,
             lease: None,
             node: None,
@@ -2108,6 +2322,7 @@ mod tests {
             user: false,
             computer: None,
             boot: None,
+            review: None,
             control: Some(ticket),
             lease: None,
             node: None,
@@ -2333,6 +2548,64 @@ mod tests {
     }
 
     #[test]
+    fn only_the_owner_can_use_a_disposable_and_only_as_reviewed() {
+        let rig = Rig::start();
+        let catalog = rig.call(AgentRequest::Images).unwrap();
+        let image = catalog
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|image| image["local_digest"].is_string())
+            .unwrap();
+        let launch = |digest: &Value| AgentRequest::Private {
+            launch: serde_json::from_value(json!({
+                "kind":"disposable", "name":"auto", "image":image["id"], "digest":digest,
+                "network":"offline", "cpus":2, "memory_mib":4096, "disk_gib":16,
+                "home_gib":8, "minutes":30,
+            }))
+            .unwrap(),
+        };
+        let request = launch(&image["local_digest"]);
+        assert_eq!(
+            rig.claimed(from_session(SESSION, request.clone())),
+            Err(SESSION_REQUIRED.to_owned())
+        );
+        let stale = json!(format!("sha256:{}", "0".repeat(64)));
+        assert!(rig.call(launch(&stale)).is_err());
+        assert_eq!(rig.call(AgentRequest::List).unwrap(), json!([]));
+        let made = rig.call(request).unwrap();
+        assert_eq!(made["created_by"], SESSION);
+        assert_eq!(made["review"]["digest"], image["local_digest"]);
+        assert!(made["review"]["deadline_ms"].is_number());
+        assert_eq!(made["review"]["network"], "offline (live)");
+        let name = made["name"].as_str().unwrap().to_owned();
+        let get = AgentRequest::Get { name: name.clone() };
+        assert_eq!(
+            rig.call_as(Some(OTHER_SESSION), AgentRequest::List)
+                .unwrap(),
+            json!([])
+        );
+        assert_eq!(
+            rig.call_as(Some(OTHER_SESSION), get.clone()),
+            Err(PRIVATE_COMPUTER.to_owned())
+        );
+        let seen = rig.call(get).unwrap();
+        let mut call = from_session(SESSION, AgentRequest::Remove { name, stop: true });
+        call.computer = seen["id"].as_str().map(str::to_owned);
+        call.boot = seen["lifecycle"]["boot"].as_u64();
+        assert_eq!(rig.sent(call.clone()), Err(NEEDS_BOOT.to_owned()));
+        for field in ["firewall_revision", "deadline_ms", "version"] {
+            let mut changed = seen["review"].clone();
+            changed[field] = json!(0);
+            call.review = Some(serde_json::from_value(changed).unwrap());
+            assert_eq!(rig.sent(call.clone()), Err(CHANGED.to_owned()));
+        }
+        call.review = Some(serde_json::from_value(seen["review"].clone()).unwrap());
+        rig.sent(call).unwrap();
+        assert_eq!(rig.call(AgentRequest::List).unwrap(), json!([]));
+    }
+
+    #[test]
     fn exec_answers_each_stream_rendered_as_the_shell_renders_it() {
         let rig = Rig::start();
         rig.created(NAME);
@@ -2400,6 +2673,7 @@ mod tests {
             user: false,
             computer: None,
             boot: None,
+            review: None,
             control: None,
             lease: None,
             node: None,

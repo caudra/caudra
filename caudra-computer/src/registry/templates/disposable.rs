@@ -6,7 +6,9 @@ use serde::{Deserialize, Serialize};
 use super::{
     Computer, Computers, DraftRequest, RANDOM_SUFFIX_LEN, RegistryError, Size, TEMPLATE_VERSION,
 };
+use crate::firewall::{Mode, Policy};
 use crate::name;
+use crate::registry::USER_CREATOR;
 
 pub const DEFAULT_LIFETIME_MINUTES: u32 = 60;
 pub const MAX_LIFETIME_MINUTES: u32 = 24 * DEFAULT_LIFETIME_MINUTES;
@@ -26,6 +28,8 @@ pub struct DisposableRequest {
     pub size: Size,
     pub home_gib: u32,
     pub minutes: u32,
+    #[serde(default = "Policy::offline")]
+    pub firewall: Policy,
 }
 
 impl Computers {
@@ -59,6 +63,7 @@ impl Computers {
             Some(Origin::Independent { from: Some(system) }),
             home_gib,
             Some(version),
+            Policy::offline(),
         )
         .await
     }
@@ -82,7 +87,14 @@ impl Computers {
             size,
             home_gib,
             minutes,
+            firewall,
         } = request;
+        let firewall = firewall.normalize()?.policy;
+        if owner != USER_CREATOR && firewall.mode != Mode::Offline {
+            return Err(RegistryError::Invalid(
+                "Only a user can give a disposable computer network access.".to_owned(),
+            ));
+        }
         if !(1..=MAX_LIFETIME_MINUTES).contains(&minutes) {
             return Err(RegistryError::Invalid(format!(
                 "choose a lifetime between 1 and {MAX_LIFETIME_MINUTES} minutes"
@@ -119,7 +131,7 @@ impl Computers {
                 job,
             },
         };
-        self.reserve_private(record, Some(origin), home_gib, None)
+        self.reserve_private(record, Some(origin), home_gib, None, firewall)
             .await
     }
 }

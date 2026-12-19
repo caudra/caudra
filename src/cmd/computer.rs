@@ -64,14 +64,15 @@ mod linux {
     use caudra_computer::name;
     use caudra_computer::progress::{Phase, Progress};
     use caudra_computer::registry::{
-        Computer, Computers, CreateRequest, DesktopState, LifecycleView, Opened, RegistryError,
-        ResizePolicy, SizePlan, USER_CREATOR,
+        Computer, Computers, CreateRequest, DesktopState, LifecycleView, NetworkDevice, Opened,
+        RegistryError, ResizePolicy, SizePlan, USER_CREATOR,
     };
     use caudra_computer::runtime::home;
     use caudra_computer::runtime::kernel::{self, KernelOffer, KernelStatus};
     use caudra_config::ComputersConfig;
     use caudra_config::computers::ComputerNetwork;
     use caudra_storage::StateDir;
+    use caudra_storage::auth::now_millis;
     use caudra_storage::computers::{ComputerKind, ComputerStore};
     use caudra_storage::id::ComputerId;
     use caudra_storage::projects::local_project_id;
@@ -154,7 +155,7 @@ mod linux {
         disk_gib: u32,
         home_gib: Option<u32>,
         lifecycle: LifecycleView,
-        network: ComputerNetwork,
+        network: NetworkDevice,
         desktop: bool,
         project: Option<&'a str>,
         created_by: &'a str,
@@ -176,7 +177,7 @@ mod linux {
                 disk_gib: computer.size().disk_gib,
                 home_gib: computer.settings.home_gib,
                 lifecycle: LifecycleView::from(&computer.lifecycle),
-                network: computer.settings.network,
+                network: computer.network_device(),
                 desktop: computer.settings.capabilities.has_desktop(),
                 project: computer.record.project.as_deref(),
                 created_by: &computer.record.created_by,
@@ -662,6 +663,16 @@ mod linux {
         let store = ComputerStore::open(state).context("open the computer records")?;
         let Opened { computers, missing } =
             Computers::open(store, Arc::new(backend), config).await?;
+        for computer in computers.list().await? {
+            if computer.lifecycle.kind == ComputerKind::Disposable
+                && let Err(error) = computers.reconcile_private(&computer, now_millis()).await
+            {
+                eprintln!(
+                    "warning: could not clean up {}: {error}",
+                    computer.record.name
+                );
+            }
+        }
         for name in missing {
             eprintln!(
                 "warning: computer {name} has no VM anymore; remove it with `caudra computer rm {name}`"

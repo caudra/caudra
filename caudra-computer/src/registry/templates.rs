@@ -17,6 +17,7 @@ use crate::backend::{
     BackendError, Capture, FreshSource, FreshSpec, PublishedPort, Size, pinned_image,
 };
 use crate::catalog::{CatalogImage, ImageCapabilities};
+use crate::firewall::Policy;
 use crate::progress::{Phase, Progress};
 
 pub(super) mod actions;
@@ -29,12 +30,13 @@ const BASE_USER: &str = "ubuntu";
 const UNSUPPORTED: &str = "this computer runtime does not support templates";
 const UNSUPPORTED_BASE: &str = "choose a trusted local copy of desktop-ubuntu or dev-ubuntu";
 const BASE_IMAGE: &str = "base image digest";
-const TEMPLATE_VERSION: &str = "template version";
+pub(super) const TEMPLATE_VERSION: &str = "template version";
 const MISSING_HOME: &str = "the computer has no private home disk";
 const NEEDS_RECOVERY: &str =
     "a previous operation did not finish. Recover the computer before starting it";
 const GIB: u64 = 1 << 30;
 const PREVIEW_MS: u64 = 60 * 60 * 1000;
+const PREVIEW_CREATOR: &str = "user:preview";
 const EXPIRED: &str = "this disposable computer expired";
 const RANDOM_SUFFIX_LEN: usize = 8;
 
@@ -138,7 +140,8 @@ impl Computers {
         self.check_disks(&request.size, request.home_gib)?;
         let home_gib = request.home_gib;
         let record = self.base_record(request).await?;
-        self.reserve_private(record, None, home_gib, None).await
+        self.reserve_private(record, None, home_gib, None, Policy::offline())
+            .await
     }
 
     async fn base_record(&self, request: DraftRequest) -> Result<ComputerRecord, RegistryError> {
@@ -221,9 +224,17 @@ impl Computers {
     }
 
     pub async fn new_linked(&self, request: LinkedRequest) -> Result<Computer, RegistryError> {
+        self.new_linked_by(request, USER_CREATOR).await
+    }
+
+    pub async fn new_linked_by(
+        &self,
+        request: LinkedRequest,
+        owner: &str,
+    ) -> Result<Computer, RegistryError> {
         name::validate(&request.name)?;
         self.check_disks(&request.size, request.home_gib)?;
-        let record = self
+        let mut record = self
             .child_record(
                 &request.name,
                 request.template,
@@ -231,6 +242,7 @@ impl Computers {
                 request.home_gib,
             )
             .await?;
+        record.created_by = owner.to_owned();
         let origin = Origin::Linked {
             template: request.template,
             pinned: (!request.follow).then_some(request.version),
@@ -240,6 +252,7 @@ impl Computers {
             Some(origin),
             request.home_gib,
             Some(request.version),
+            Policy::offline(),
         )
         .await
     }
@@ -280,13 +293,13 @@ impl Computers {
         let origin = Origin::Disposable {
             from: Some(system),
             launch: Launch {
-                by: Some(USER_CREATOR.to_owned()),
+                by: Some(PREVIEW_CREATOR.to_owned()),
                 deadline_ms: Some(now_millis() + PREVIEW_MS),
                 job: None,
             },
         };
         let preview = self
-            .reserve_private(record, Some(origin), home_gib, None)
+            .reserve_private(record, Some(origin), home_gib, None, Policy::offline())
             .await?;
         if candidate.state == SystemState::Candidate
             && let Err(error) = self
@@ -310,6 +323,7 @@ impl Computers {
         origin: Option<Origin>,
         home_gib: u32,
         version: Option<u32>,
+        firewall: Policy,
     ) -> Result<Computer, RegistryError> {
         let _lifecycle = self.lifecycle.lock().await;
         let _lock = self.operation_lock(record.id, &record.name).await?;
@@ -335,7 +349,7 @@ impl Computers {
             if cancel.is_cancelled() {
                 return Err(RegistryError::Cancelled(record.name.clone()));
             }
-            self.boot_private(&record, &state, Some(source), true)
+            self.boot_private(&record, &state, Some(source), Some(firewall))
                 .await?;
             if cancel.is_cancelled() {
                 return Err(RegistryError::Cancelled(record.name.clone()));
@@ -392,8 +406,9 @@ impl Computers {
         record: &ComputerRecord,
         state: &Lifecycle,
         source: Option<FreshSource>,
-        new: bool,
+        new_home_policy: Option<Policy>,
     ) -> Result<(), RegistryError> {
+        let new_home = new_home_policy.is_some();
         let settings = decode(record)?;
         let size = settings.size();
         if let Some(home) = settings.home_gib {
@@ -426,17 +441,19 @@ impl Computers {
                 .vnc_port
                 .zip(port)
                 .map(|(guest, host)| PublishedPort { host, guest });
-            let (policy, revision) = self.fresh_policy(record.id).await?;
+            let (policy, revision) = self.fresh_policy(record.id, new_home_policy).await?;
+            let spec = FreshSpec {
+                name: name.clone(),
+                source,
+                size,
+                home: settings.home_gib.map(|_| record.id.to_string()),
+                policy,
+                desktop,
+                max_duration,
+            };
+            self.backend.launch(&spec).await?;
             self.backend
-                .launch(&FreshSpec {
-                    name: name.clone(),
-                    source,
-                    size,
-                    home: settings.home_gib.map(|_| record.id.to_string()),
-                    policy,
-                    desktop,
-                    max_duration,
-                })
+                .verify_policy(&name, &spec.policy, spec.desktop.as_ref())
                 .await?;
             self.confirm_policy(record.id, state.boot, revision).await?;
         } else {
@@ -453,7 +470,7 @@ impl Computers {
                 .or(port);
         }
         if settings.home_gib.is_some() {
-            self.prepare_home(&name, new, state.kind == ComputerKind::Draft)
+            self.prepare_home(&name, new_home, state.kind == ComputerKind::Draft)
                 .await?;
         } else {
             self.prepare_control(&name, fresh).await?;
@@ -582,6 +599,7 @@ impl Computers {
         &self,
         record: &ComputerRecord,
         previous: &Lifecycle,
+        version: Option<u32>,
     ) -> Result<(), RegistryError> {
         if previous.pending.is_some() {
             return Err(RegistryError::Invalid(NEEDS_RECOVERY.to_owned()));
@@ -610,11 +628,11 @@ impl Computers {
         let state = self.lifecycle(record.id).await?;
         let start = async {
             let source = if state.kind == ComputerKind::Linked {
-                Some(self.source_for(record, &lease, None).await?)
+                Some(self.source_for(record, &lease, version).await?)
             } else {
                 None
             };
-            self.boot_private(record, &state, source, false).await
+            self.boot_private(record, &state, source, None).await
         }
         .await;
         if let Err(error) = start {
@@ -822,7 +840,7 @@ impl Computers {
             .ok_or_else(|| LifecycleError::Changed(TEMPLATE_VERSION).into())
     }
 
-    async fn system(&self, system: SystemId) -> Result<TemplateSystem, RegistryError> {
+    pub async fn system(&self, system: SystemId) -> Result<TemplateSystem, RegistryError> {
         self.with_store(move |store| store.system(system))
             .await?
             .ok_or_else(|| LifecycleError::Changed(TEMPLATE_VERSION).into())

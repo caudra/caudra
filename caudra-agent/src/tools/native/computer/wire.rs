@@ -6,12 +6,14 @@ use std::ops::Not;
 
 use caudra_browser::codrive::{RunControl, RunEvent};
 use caudra_config::computers::ComputerNetwork;
+use caudra_storage::id::ComputerId;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use workcell_shell::RenderedStream;
 
 /// Raised whenever a request or a reply changes shape.
-pub const PROTOCOL_VERSION: u32 = 15;
+pub const PROTOCOL_VERSION: u32 = 16;
+const SHA256_HEX: usize = 64;
 /// Where a terminal posts an [`AgentCall`], with the server's secret, below the prefix of the
 /// server's own node.
 pub const AGENT_PATH: &str = "/computers/agent";
@@ -50,6 +52,7 @@ pub const OUTSIDE_RUN_APPS: &str = "the active window belongs to none of the run
 pub const USER_HOLDS_FIELD: &str = "user_holds";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AgentCall {
     pub version: u32,
     /// The session whose agent makes the call, which a computer it creates records as its creator.
@@ -67,6 +70,8 @@ pub struct AgentCall {
     /// The boot seen at approval. Restarting a computer keeps its ID but replaces its guest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boot: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<ComputerReview>,
     /// The desktop's control generation when the call was checked, before any approval, which
     /// refuses its input once the user took the desktop since.
     #[serde(default)]
@@ -93,10 +98,91 @@ pub fn in_apps(apps: Option<&[String]>, app: Option<&str>) -> bool {
     })
 }
 
+/// A linked computer can change its next version without rebooting, and a firewall can
+/// change while it runs. The caller returns this snapshot with the approved ID and boot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ComputerReview {
+    pub template: Option<ComputerId>,
+    pub version: Option<u32>,
+    pub pinned: Option<u32>,
+    pub next_version: Option<u32>,
+    pub digest: Option<String>,
+    pub home_gib: Option<u32>,
+    pub deadline_ms: Option<u64>,
+    pub firewall_revision: u64,
+    pub network: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrivateKind {
+    Linked,
+    Disposable,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrivateNetwork {
+    Offline,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrivateLaunch {
+    pub kind: PrivateKind,
+    pub name: String,
+    pub image: String,
+    pub version: Option<u32>,
+    pub digest: Option<String>,
+    pub cpus: u32,
+    pub memory_mib: u32,
+    pub disk_gib: u32,
+    pub home_gib: u32,
+    pub minutes: Option<u32>,
+    pub network: PrivateNetwork,
+}
+
+impl PrivateLaunch {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if [self.cpus, self.memory_mib, self.disk_gib, self.home_gib].contains(&0) {
+            return Err("Choose positive sizes for CPUs, memory, disk and /home.");
+        }
+        match (&self.kind, self.name.as_str(), self.minutes) {
+            (PrivateKind::Linked, _, None) | (PrivateKind::Disposable, "auto", Some(1..)) => {}
+            _ => {
+                return Err(
+                    "Only a disposable takes minutes. Give it the name `auto` and a positive lifetime in minutes.",
+                );
+            }
+        }
+        match (&self.kind, self.version, self.digest.as_deref()) {
+            (_, Some(1..), None) if self.image.parse::<ComputerId>().is_ok() => Ok(()),
+            (PrivateKind::Disposable, None, Some(digest))
+                if digest.strip_prefix("sha256:").is_some_and(|hex| {
+                    hex.len() == SHA256_HEX
+                        && hex
+                            .bytes()
+                            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+                }) =>
+            {
+                Ok(())
+            }
+            _ => Err(
+                "Choose a published template ID and version, or for a disposable, an image ID and its local_digest.",
+            ),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AgentRequest {
     Images,
+    Published {},
+    Private {
+        launch: PrivateLaunch,
+    },
     Templates {
         request: Value,
     },
@@ -465,6 +551,8 @@ impl AgentRequest {
             | Self::ForgetWait { name, .. } => Some(name),
             Self::Preview { request } => request.computer(),
             Self::Images
+            | Self::Published {}
+            | Self::Private { .. }
             | Self::Templates { .. }
             | Self::Launches { .. }
             | Self::Firewall { .. }
@@ -489,6 +577,8 @@ impl AgentRequest {
             | Self::Close { terminal }
             | Self::Describe { terminal } => Some(*terminal),
             Self::Images
+            | Self::Published {}
+            | Self::Private { .. }
             | Self::Templates { .. }
             | Self::Launches { .. }
             | Self::Firewall { .. }

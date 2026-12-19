@@ -44,8 +44,8 @@ use caudra_computer::machine::Machine;
 use caudra_computer::microsandbox::OpenError;
 use caudra_computer::progress::Progress;
 use caudra_computer::registry::{
-    Computer, CreateRequest, DesktopState, LifecycleView, RegistryError, ResizePolicy,
-    USER_CREATOR, size_limits,
+    Computer, CreateRequest, DesktopState, LifecycleView, NetworkDevice, RegistryError,
+    ResizePolicy, USER_CREATOR, size_limits,
 };
 use caudra_computer::runtime::home::HomeError;
 use caudra_computer::runtime::kernel::KernelError;
@@ -424,7 +424,7 @@ struct ComputerView<'a> {
     /// Counts each change of its size, which a change names to be refused when another came
     /// first.
     revision: u64,
-    network: ComputerNetwork,
+    network: NetworkDevice,
     project: Option<&'a str>,
     created_by: &'a str,
     created_ms: u64,
@@ -484,7 +484,7 @@ impl<'a> From<&'a Computer> for ComputerView<'a> {
             disk_gib: size.disk_gib,
             next_start: computer.next_start(),
             revision: settings.revision,
-            network: settings.network,
+            network: computer.network_device(),
             project: record.project.as_deref(),
             created_by: &record.created_by,
             created_ms: record.created_ms,
@@ -1725,11 +1725,21 @@ mod tests {
         let mut bad = start.clone();
         bad["network"] = json!("public");
         assert_eq!(request(bad).status, StatusCode::UNPROCESSABLE_ENTITY);
+        start["firewall"] = Value::Null;
+        assert_eq!(
+            request(start.clone()).status,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        start["firewall"] = json!({"version":1,"mode":"restricted","rules":[]});
         let made = request(start);
         assert_eq!(made.status, StatusCode::OK, "{}", made.body);
         let source = &json_of(&made)["computer"];
+        assert_eq!(source["network"], "managed");
         let state = &source["lifecycle"];
         assert_eq!(state["kind"], "disposable");
+        let catalog = json_of(&rig.as_secret(Method::GET, firewall::PATH, None));
+        assert_eq!(catalog["computers"][0]["policy"]["mode"], "restricted");
+        assert_eq!(catalog["computers"][0]["status"], "live");
         assert!(state["deadline_ms"].is_number());
         let boot = state["boot"].as_u64().unwrap();
         let keep = |boot, stop| {
@@ -2071,7 +2081,7 @@ mod tests {
         assert_eq!(json_of(&installed)["installed"], true);
         assert_eq!(
             json_of(&runtime),
-            json!({ "installed": true, "install": { "state": "idle" }, "failed": [] })
+            json!({ "installed": true, "default_network": ComputersConfig::default().network, "install": { "state": "idle" }, "failed": [] })
         );
     }
 

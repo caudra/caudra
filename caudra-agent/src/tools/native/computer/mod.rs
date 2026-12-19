@@ -30,6 +30,7 @@ use caudra_config::computers::{
 };
 use caudra_storage::computers::ComputerKind;
 use caudra_storage::usage_ledger::LedgerPurpose;
+use jiff::Timestamp;
 #[cfg(unix)]
 use rustix::process::geteuid;
 use serde::Deserialize;
@@ -46,10 +47,10 @@ use workcell_tool_contract::shell_env::is_shell_startup_variable;
 
 use self::transfer::{read_approved, write_approved};
 use self::wire::{
-    ActReply, AgentCall, AgentReply, AgentRequest, ControlReply, DEFAULT_EXEC_TIMEOUT_SECS,
-    DescribeReply, DesktopReply, ExecReply, HoldState, InputReply, MAX_EXEC_TIMEOUT_SECS,
-    MIN_EXEC_TIMEOUT_SECS, MarksReply, ObserveReply, PROTOCOL_VERSION, PointerButton, PreviewReply,
-    ScreenshotReply, WaitForReply,
+    ActReply, AgentCall, AgentReply, AgentRequest, ComputerReview, ControlReply,
+    DEFAULT_EXEC_TIMEOUT_SECS, DescribeReply, DesktopReply, ExecReply, HoldState, InputReply,
+    MAX_EXEC_TIMEOUT_SECS, MIN_EXEC_TIMEOUT_SECS, MarksReply, ObserveReply, PROTOCOL_VERSION,
+    PointerButton, PreviewReply, PrivateKind, PrivateLaunch, ScreenshotReply, WaitForReply,
 };
 use super::typst::{canonical, filesystem_intent};
 use crate::code::app_tabs::{self, Opening};
@@ -202,7 +203,7 @@ const APPS_SCOPE: &str = "only in";
 const OPS: &[&str] = &["click", "double_click", "right_click", "type"];
 const VIEWS: &[&str] = &[TERMINAL_ACTION, DESKTOP_ACTION];
 const BUTTONS: &[&str] = &["left", "middle", "right"];
-const NETWORKS: &[&str] = &["public", "none"];
+const NETWORKS: &[&str] = &["public", "none", "offline"];
 const KEYS_RESOURCE: &str = "computer_keys";
 const FILE_RESOURCE: &str = "computer_file";
 pub(crate) const TERMINAL_RESOURCE: &str = "computer_terminal";
@@ -254,7 +255,31 @@ static NAME_PARAM: ParamSchema = ParamSchema::Primitive {
 };
 static IMAGE_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::String,
-    description: "For create, an image id from images or an OCI reference.",
+    description: "An image ID, OCI reference or published template ID.",
+};
+static PUBLISHED_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::Bool,
+    description: "List published template versions instead of catalog images.",
+};
+static KIND_PARAM: ParamSchema = ParamSchema::Enum {
+    variants: &["linked", "disposable"],
+    description: "Create a linked or disposable computer instead of an independent one.",
+};
+static VERSION_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::Integer,
+    description: "The published template version to boot.",
+};
+static DIGEST_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::String,
+    description: "For an image disposable, the local_digest from images.",
+};
+static HOME_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::Integer,
+    description: "The private /home size in GiB.",
+};
+static MINUTES_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::Integer,
+    description: "How long to keep a disposable computer, in minutes.",
 };
 static CPUS_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::Integer,
@@ -463,6 +488,12 @@ static PROPERTIES: &[Property] = &[
     (NODE_FIELD, &NODE_PARAM, false, &[]),
     ("name", &NAME_PARAM, false, &[]),
     ("image", &IMAGE_PARAM, false, &[]),
+    ("published", &PUBLISHED_PARAM, false, &[]),
+    ("kind", &KIND_PARAM, false, &[]),
+    ("version", &VERSION_PARAM, false, &[]),
+    ("digest", &DIGEST_PARAM, false, &[]),
+    ("home_gib", &HOME_PARAM, false, &[]),
+    ("minutes", &MINUTES_PARAM, false, &[]),
     ("cpus", &CPUS_PARAM, false, &[]),
     ("memory_mib", &MEMORY_PARAM, false, &[]),
     ("disk_gib", &DISK_PARAM, false, &[]),
@@ -587,6 +618,28 @@ impl Tool for ComputerTool {
             .and_then(Value::as_str)
             .map(str::to_owned);
         let request = match action.as_deref() {
+            Some(action @ ("images" | "list")) => {
+                fields.remove(ACTION_FIELD);
+                let request = if action == "list" {
+                    AgentRequest::List
+                } else if fields.remove("published") == Some(Value::Bool(true)) {
+                    AgentRequest::Published {}
+                } else {
+                    AgentRequest::Images
+                };
+                if !fields.is_empty() {
+                    return Err(ParseError::custom(format!(
+                        "Unexpected options for {action}."
+                    )));
+                }
+                Request::Agent(request)
+            }
+            Some("create") if fields.contains_key("kind") => {
+                fields.remove(ACTION_FIELD);
+                let launch: PrivateLaunch = parsed(fields)?;
+                launch.validate().map_err(ParseError::custom)?;
+                Request::Agent(AgentRequest::Private { launch })
+            }
             Some(EXEC_ACTION) => {
                 fields.remove(ACTION_FIELD);
                 let exec: Exec = parsed(fields)?;
@@ -796,6 +849,7 @@ struct Placed {
     #[serde(default)]
     image_id: Option<String>,
     network: String,
+    review: Option<ComputerReview>,
     lifecycle: Option<Boot>,
     #[serde(default)]
     control: Option<u64>,
@@ -828,19 +882,64 @@ impl Placed {
             if state.kind == ComputerKind::Linked {
                 text.push_str(&format!(" · {LINKED_RESET}"));
             }
+            if let Some(review) = &self.review {
+                if let Some(template) = review.template {
+                    let _ = write!(text, " · template {template}");
+                    if let Some(version) = review.version {
+                        let _ = write!(text, " v{version}");
+                    }
+                    if state.kind == ComputerKind::Linked {
+                        text.push_str(if review.pinned.is_some() {
+                            " · pinned"
+                        } else {
+                            " · follows the current version"
+                        });
+                    }
+                    if let Some(next) = review.next_version
+                        && Some(next) != review.version
+                    {
+                        let _ = write!(text, " · next boot v{next}");
+                    }
+                } else if let Some(digest) = &review.digest {
+                    let _ = write!(text, " · {digest}");
+                }
+                if let Some(home) = review.home_gib {
+                    let _ = write!(text, " · /home {home} GiB");
+                }
+                if let Some(ms) = review.deadline_ms {
+                    let deadline = i64::try_from(ms)
+                        .ok()
+                        .and_then(|ms| Timestamp::from_millisecond(ms).ok())
+                        .map_or_else(
+                            || format!("{ms} ms since Unix epoch"),
+                            |time| time.to_string(),
+                        );
+                    let _ = write!(text, " · all files expire at {deadline}");
+                }
+            }
             text
         });
         format!(
             "In computer `{}`{machine} ({} · {ISOLATION} · network: {} · {NO_HOST_FOLDERS}{lifecycle})",
             self.name,
             self.image_id.as_deref().unwrap_or(&self.image),
-            self.network
+            self.review
+                .as_ref()
+                .map_or(&self.network, |review| &review.network)
         )
     }
 
     /// What grants name the computer by: its ID, behind the linked machine's on another machine,
     /// so a grant never reaches a computer another machine reports under the same ID.
     fn granted(&self) -> String {
+        let guest = self.guest();
+        match &self.review {
+            Some(review) => format!("{guest}:firewall-{}", review.firewall_revision),
+            None => guest,
+        }
+    }
+
+    fn guest(&self) -> String {
         let computer = match &self.node {
             Some(node) => format!("{node}{NODE_SEPARATOR}{}", self.id),
             None => self.id.clone(),
@@ -1213,6 +1312,7 @@ impl ToolInvocation for ComputerCall {
         match &self.request {
             Request::Agent(
                 AgentRequest::Images
+                | AgentRequest::Published {}
                 | AgentRequest::List
                 | AgentRequest::Get { .. }
                 | AgentRequest::Read { .. }
@@ -1231,7 +1331,11 @@ impl ToolInvocation for ComputerCall {
         &'a self,
         _ctx: &'a ToolContext,
     ) -> BoxFuture<'a, Option<PermissionScopes>> {
-        Box::pin(ready(asks(&self.request, self.approved.get())))
+        Box::pin(ready(asks(
+            &self.request,
+            self.approved.get(),
+            self.node.as_deref(),
+        )))
     }
 
     /// What the user is asked before a call that acts in a computer, naming the computer by its
@@ -1328,7 +1432,7 @@ impl ToolInvocation for ComputerCall {
                     ),
                     AgentRequest::Send { terminal, keys } => {
                         let described = self.described(ctx, *terminal).await?;
-                        let pending = Pending::of(&described.computer.granted(), *terminal);
+                        let pending = Pending::of(&described.computer.guest(), *terminal);
                         let (mut submitted, _) = pending.typed(keys);
                         let intent = match submitted.lines.is_empty() {
                             false => described.computer.typed(&submitted),
@@ -1392,7 +1496,7 @@ impl ToolInvocation for ComputerCall {
                         )
                         .with_place(placed.place())
                     }
-                    AgentRequest::Images | AgentRequest::List => {
+                    AgentRequest::Images | AgentRequest::Published {} | AgentRequest::List => {
                         metadata(action(request), BTreeMap::new())
                     }
                     AgentRequest::Desktop { name } | AgentRequest::Handoff { name, .. } => {
@@ -1452,6 +1556,7 @@ impl ToolInvocation for ComputerCall {
                         return Ok(None);
                     }
                     AgentRequest::Create { .. }
+                    | AgentRequest::Private { .. }
                     | AgentRequest::Templates { .. }
                     | AgentRequest::Launches { .. }
                     | AgentRequest::Firewall { .. }
@@ -1628,6 +1733,7 @@ async fn drive(
         node: aim.node.map(str::to_owned),
         computer: aim.approved.map(|placed| placed.id.clone()),
         boot: aim.approved.and_then(Placed::boot),
+        review: aim.approved.and_then(|placed| placed.review.clone()),
         control,
         lease: fastrand::u64(..),
         directory: ctx.permissions.project_cwd(),
@@ -1671,7 +1777,7 @@ async fn agent(
     };
     let answer = checked(ctx, request, aim, control).await;
     if let (Ok(_), Some((terminal, keys)), Some(computer)) = (&answer, typed, aim.approved) {
-        let computer = computer.granted();
+        let computer = computer.guest();
         match keys {
             Some(keys) => Pending::remember(&computer, terminal, &keys),
             None => Pending::forget(&computer, terminal),
@@ -2326,10 +2432,15 @@ fn run_gesture(spec: &RunSpec) -> String {
 /// What the user is asked before a lifecycle call: creating, starting, stopping or removing a
 /// computer asks every time. Every other call that changes something asks through its
 /// [`PermissionIntent`].
-fn asks(request: &Request, approved: Option<&Placed>) -> Option<PermissionScopes> {
+fn asks(
+    request: &Request,
+    approved: Option<&Placed>,
+    node: Option<&str>,
+) -> Option<PermissionScopes> {
     match request {
         Request::Agent(
             request @ (AgentRequest::Create { .. }
+            | AgentRequest::Private { .. }
             | AgentRequest::Start { .. }
             | AgentRequest::Stop { .. }
             | AgentRequest::Remove { .. }),
@@ -2345,6 +2456,8 @@ fn asks(request: &Request, approved: Option<&Placed>) -> Option<PermissionScopes
                 {
                     prompt.push_str(&format!(" · {DELETE_HOME}"));
                 }
+            } else if let Some(node) = node {
+                let _ = write!(prompt, " · {ON_MACHINE} `{node}`");
             }
             Some(PermissionScopes::force_prompt(prompt))
         }
@@ -2357,6 +2470,27 @@ fn asks(request: &Request, approved: Option<&Placed>) -> Option<PermissionScopes
 fn lifecycle(request: &AgentRequest) -> String {
     let action = action(request);
     match request {
+        AgentRequest::Private { launch } => {
+            let source = match launch.version {
+                Some(version) => format!("template {} v{version}", launch.image),
+                None => format!(
+                    "image {} {}",
+                    launch.image,
+                    launch.digest.as_deref().unwrap_or_default()
+                ),
+            };
+            let lifetime = match launch.kind {
+                PrivateKind::Linked => format!("linked {} · pinned · {LINKED_RESET}", launch.name),
+                PrivateKind::Disposable => format!(
+                    "disposable · deletes all files after {} minutes",
+                    launch.minutes.unwrap_or_default()
+                ),
+            };
+            format!(
+                "create {lifetime} · {source} · network offline · CPUs {} · memory {} MiB · disk {} GiB · private /home {} GiB",
+                launch.cpus, launch.memory_mib, launch.disk_gib, launch.home_gib
+            )
+        }
         AgentRequest::Create {
             name,
             image,
@@ -2382,6 +2516,11 @@ fn lifecycle(request: &AgentRequest) -> String {
 }
 
 fn action(request: &AgentRequest) -> String {
+    match request {
+        AgentRequest::Private { .. } => return "create".to_owned(),
+        AgentRequest::Published {} => return "images".to_owned(),
+        _ => {}
+    }
     serde_json::to_value(request).unwrap_or_default()[ACTION_FIELD]
         .as_str()
         .unwrap_or(NAME)
@@ -2402,6 +2541,8 @@ fn header(request: &Request) -> String {
             let action = if *once { STEP_ACTION } else { RUN_ACTION };
             format!("{action} {} {}", spec.name, run_gesture(spec))
         }
+        Request::Agent(AgentRequest::Private { launch }) => format!("create {}", launch.name),
+        Request::Agent(AgentRequest::Published {}) => "images".to_owned(),
         Request::Agent(request) => {
             let value = serde_json::to_value(request).unwrap_or_default();
             let action = value[ACTION_FIELD].as_str().unwrap_or(NAME);
@@ -2498,6 +2639,7 @@ fn call(
         user: false,
         computer: aim.approved.map(|placed| placed.id.clone()),
         boot: aim.approved.and_then(Placed::boot),
+        review: aim.approved.and_then(|placed| placed.review.clone()),
         control,
         lease: None,
         node: aim.node.map(str::to_owned),
@@ -2747,7 +2889,7 @@ mod tests {
     use caudra_config::computers::{MAX_SCREENSHOT_PNG_BYTES, observation_id, screenshot_id};
     use caudra_config::{Effect, PERMISSIONS_VERSION, PermissionRule, PermissionsConfig, ToolKey};
     use caudra_storage::StateDir;
-    use caudra_storage::id::{SessionId, SessionRef};
+    use caudra_storage::id::{ComputerId, SessionId, SessionRef};
     use caudra_storage::permission_patterns::{
         ArgumentDomain, ArgumentRole, OptionLikePolicy, PATTERN_SCHEMA_VERSION, PatternContext,
         PatternDefinition, PatternSlot, PatternToken, SlotCombinations, SlotId,
@@ -3120,6 +3262,56 @@ mod tests {
         assert_eq!(scopes.scopes, [expected]);
     }
 
+    fn linked_input() -> Value {
+        json!({
+            "action":"create", "name":BOX, "node":LINKED_NODE, "kind":"linked",
+            "image":ComputerId::generate(), "version":7, "network":"offline",
+            "cpus":2, "memory_mib":4096, "disk_gib":16, "home_gib":8
+        })
+    }
+
+    #[test]
+    fn a_private_launch_asks_about_the_exact_source_and_lifetime() {
+        let ctx = session_ctx();
+        let prompt = |input: &Value| {
+            let call = ComputerTool.parse(input).unwrap();
+            let scopes = smol::block_on(call.permission_scopes(&ctx)).unwrap();
+            assert!(scopes.force_prompt);
+            scopes.scopes[0].clone()
+        };
+        let mut input = linked_input();
+        let linked = prompt(&input);
+        for expected in [
+            input["image"].as_str().unwrap(),
+            "v7",
+            LINKED_RESET,
+            "offline",
+            "/home 8 GiB",
+            LINKED_NODE,
+        ] {
+            assert!(linked.contains(expected), "{linked}");
+        }
+        input["kind"] = json!("disposable");
+        input["name"] = json!("auto");
+        input["minutes"] = json!(30);
+        let disposable = prompt(&input);
+        assert!(disposable.contains("deletes all files after 30 minutes"));
+        assert!(!disposable.contains(LINKED_RESET));
+    }
+
+    #[test_case("network", json!("public") ; "no_network_widening")]
+    #[test_case("minutes", json!(1) ; "linked_has_no_lifetime")]
+    #[test_case("version", Value::Null ; "no_floating_source")]
+    #[test_case("digest", json!("another-image") ; "no_ambiguous_source")]
+    #[test_case("home_gib", json!(0) ; "no_empty_home")]
+    #[test_case("kind", json!("draft") ; "no_drafts")]
+    #[test_case("kind", Value::Null ; "no_fallback_to_independent")]
+    fn private_creation_rejects_mixed_options(key: &str, value: Value) {
+        let mut input = linked_input();
+        input[key] = value;
+        assert!(ComputerTool.parse(&input).is_err());
+    }
+
     #[test_case(None, "run box drive the desktop toward save the note" ; "in_any_app")]
     #[test_case(Some(&[MOUSEPAD, XTERM]), "run box drive the desktop toward save the note · only in mousepad, xterm" ; "scoped_to_apps")]
     fn a_run_header_names_the_apps_it_acts_in(apps: Option<&[&str]>, expected: &str) {
@@ -3326,6 +3518,7 @@ mod tests {
     fn linked_view(boot: u64) -> Value {
         let mut view = computer_view(COMPUTER_ID);
         view["lifecycle"] = json!({"kind":"linked", "boot":boot});
+        view["review"] = json!({"network":"offline (live)", "firewall_revision":1, "home_gib":8, "version":7, "next_version":7});
         view
     }
 
@@ -3890,6 +4083,7 @@ mod tests {
     }
 
     #[test_case(json!({"action": "images"}), the_computer ; "images")]
+    #[test_case(json!({"action": "images", "published":true}), the_computer ; "published_versions")]
     #[test_case(json!({"action": "list"}), the_computer ; "list")]
     #[test_case(json!({"action": "get", "name": BOX}), the_computer ; "get")]
     #[test_case(json!({"action": "terminal", "name": BOX, "terminal": TERMINAL}), own_terminal ; "attach")]
@@ -5010,6 +5204,9 @@ mod tests {
         assert_eq!(calls[0].boot, None);
         assert_eq!(calls[1].computer.as_deref(), Some(COMPUTER_ID));
         assert_eq!(calls[1].boot, Some(BOOT));
+        let review = calls[1].review.as_ref().unwrap();
+        assert_eq!(review.network, "offline (live)");
+        assert_eq!(review.next_version, Some(7));
         assert!(!calls[1].user);
     }
 

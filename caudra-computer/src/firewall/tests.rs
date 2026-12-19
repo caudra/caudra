@@ -56,7 +56,7 @@ fn rejects_unknown_or_ambiguous_policy(json: &str) {
 fn rejects_invalid_destinations_and_mixed_networks(destination: &str) {
     let policy = Policy::restricted(vec![https(destination)]);
     assert!(policy.normalize().is_err());
-    assert!(policy.compile(&[], None).is_err());
+    assert!(policy.compile(None).is_err());
 }
 
 #[test]
@@ -84,7 +84,7 @@ fn malformed_rules_and_checker_limits_fail_closed() {
     }
     let large = Policy::restricted(vec![https(NAME); MAX_RULES + 1]);
     assert!(matches!(
-        large.compile(&[], None),
+        large.compile(None),
         Err(FirewallError::TooManyRules)
     ));
     let internet = Policy::internet();
@@ -99,7 +99,7 @@ fn malformed_rules_and_checker_limits_fail_closed() {
             .is_err()
     );
     assert!(internet.check(PUBLIC, Protocol::Tcp, 0, &[]).is_err());
-    assert!(internet.compile(&[], Some(0)).is_err());
+    assert!(internet.compile(Some(0)).is_err());
 }
 
 #[test]
@@ -147,8 +147,8 @@ fn normalized_policy_keeps_distinct_services_and_reports_original_rows() {
     assert_eq!(review.policy.rules[0], https(NAME));
     assert_eq!(review.policy.rules[1], https("1.1.1.0/24"));
     assert_eq!(
-        to_value(policy.compile(&[], None).unwrap()).unwrap(),
-        to_value(review.policy.compile(&[], None).unwrap()).unwrap()
+        to_value(policy.compile(None).unwrap()).unwrap(),
+        to_value(review.policy.compile(None).unwrap()).unwrap()
     );
     assert_eq!(
         Policy::parse(&policy.to_json().unwrap()).unwrap(),
@@ -189,7 +189,7 @@ fn checks_explicit_subdomains_and_inclusive_service_ranges_without_dns() {
         );
     }
     let grants = policy
-        .compile(&[], None)
+        .compile(None)
         .unwrap()
         .rules
         .into_iter()
@@ -209,7 +209,7 @@ fn checks_explicit_subdomains_and_inclusive_service_ranges_without_dns() {
 #[test]
 fn rebinding_and_host_exclusions_take_precedence_over_matching_rules() {
     let restricted = Policy::restricted(vec![https(NAME), https(PUBLIC), https(PUBLIC_V6)]);
-    let hosts = [PUBLIC.parse().unwrap(), PUBLIC_V6.parse().unwrap()];
+    let hosts: [IpAddr; 2] = [PUBLIC.parse().unwrap(), PUBLIC_V6.parse().unwrap()];
     for policy in [restricted, Policy::internet()] {
         assert!(
             policy
@@ -265,7 +265,7 @@ fn assert_dns(policy: &NetworkPolicy, name: &str, action: NetworkAction) {
 
 #[test]
 fn offline_keeps_only_the_local_desktop() {
-    let policy = Policy::offline().compile(&[], Some(VNC)).unwrap();
+    let policy = Policy::offline().compile(Some(VNC)).unwrap();
     assert_eq!(policy.default_ingress, NetworkAction::Deny);
     assert_eq!(policy.default_egress, NetworkAction::Deny);
     assert_dns(&policy, NAME, NetworkAction::Deny);
@@ -276,50 +276,41 @@ fn offline_keeps_only_the_local_desktop() {
             "protocols":["tcp"], "ports":[{"start": VNC,"end": VNC}]
         }])
     );
-    assert!(
-        Policy::offline()
-            .compile(&[], None)
-            .unwrap()
-            .rules
-            .is_empty()
-    );
+    assert!(Policy::offline().compile(None).unwrap().rules.is_empty());
 }
 
 #[test]
 fn gateway_dns_uses_names_not_connection_protocols_or_host_denials() {
-    let exact = Policy::restricted(vec![https(NAME)])
-        .compile(&[], None)
-        .unwrap();
+    let exact = Policy::restricted(vec![https(NAME)]).compile(None).unwrap();
     assert_dns(&exact, NAME, NetworkAction::Allow);
     assert_dns(&exact, CHILD, NetworkAction::Deny);
     let suffix = Policy::restricted(vec![Rule {
         subdomains: true,
         ..https(NAME)
     }])
-    .compile(&[], None)
+    .compile(None)
     .unwrap();
     assert_dns(&suffix, CHILD, NetworkAction::Allow);
     assert_dns(&suffix, OTHER, NetworkAction::Deny);
     for rules in [vec![], vec![https(PUBLIC)]] {
         assert_dns(
-            &Policy::restricted(rules).compile(&[], None).unwrap(),
+            &Policy::restricted(rules).compile(None).unwrap(),
             NAME,
             NetworkAction::Deny,
         );
     }
     assert_dns(
-        &Policy::internet().compile(&[], None).unwrap(),
+        &Policy::internet().compile(None).unwrap(),
         OTHER,
         NetworkAction::Allow,
     );
 }
 
 #[test]
-fn both_families_block_direct_dns_and_host_addresses_before_any_grant() {
-    let hosts: [IpAddr; 2] = [PUBLIC.parse().unwrap(), PUBLIC_V6.parse().unwrap()];
+fn both_families_block_direct_dns_and_the_host_before_any_grant() {
     let restricted = Policy::restricted(vec![https(NAME), https(PUBLIC), https(PUBLIC_V6)]);
     for policy in [restricted, Policy::internet()] {
-        let engine = policy.compile(&hosts, None).unwrap();
+        let engine = policy.compile(None).unwrap();
         assert_eq!(engine.default_egress, NetworkAction::Deny);
         let first = engine
             .rules
@@ -333,18 +324,19 @@ fn both_families_block_direct_dns_and_host_addresses_before_any_grant() {
                 && r["ports"] == json!([{"start": DNS, "end": DNS}])
                 && r["protocols"] == json!([])));
         }
-        for cidr in [
-            "1.1.1.1/32",
-            "2606:4700:4700::1111/128",
-            "169.254.0.0/16",
-            "8000::/1",
-        ] {
+        for cidr in ["169.254.0.0/16", "8000::/1"] {
             assert!(
                 denies
                     .iter()
                     .any(|r| r["destination"]["cidr"] == cidr && r["ports"] == json!([]))
             );
         }
+        assert!(denies.iter().any(|r| r["destination"]["group"] == "host"));
+        assert!(
+            denies
+                .iter()
+                .any(|r| r["destination"]["group"] == "private")
+        );
         for port in [DNS, 853, 137, 5353, 5355] {
             assert_eq!(
                 policy
