@@ -38,9 +38,8 @@ const RUNNING_ACTIONS = ["stop", "restart"] as const
 const RESTING_ACTIONS = ["start"] as const
 const ICONS = { start: PlayIcon, stop: CirclePauseIcon, restart: RotateCwIcon }
 
-/** What the sidebar calls `sessionId`, or the id itself while no list showed it. */
 function sessionName(state: AppState, sessionId: string): string {
-  return state.known[sessionId]?.name ?? state.sessions[sessionId]?.title ?? sessionId
+  return state.known[sessionId]?.title || state.sessions[sessionId]?.title || sessionId
 }
 
 function HostRow({ listing, host, acting, act }: { listing: SessionHosts; host: SessionHost; acting: boolean; act: (action: HostAction) => void }) {

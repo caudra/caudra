@@ -287,6 +287,7 @@ function identity(params: unknown): unknown {
 
 export function connectAcp(socket: AcpSocket, events: AcpEvents): AcpChannel {
   let features: string[] = []
+  const deleting = new Map<string, { hostEnded: boolean }>()
   // ACP v1 reads one frame per await, then walks registered handlers with one
   // await per handler. Keep these synchronous transcript handlers adjacent:
   // with a handler between them, the next frame can overtake its host.
@@ -364,7 +365,10 @@ export function connectAcp(socket: AcpSocket, events: AcpEvents): AcpChannel {
     })
     .onNotification(SESSION_HOST_ENDED, identity, ({ params }) => {
       const sessionId = noticedSession(params)
-      if (sessionId !== null) events.hostEnded(sessionId)
+      if (sessionId === null) return
+      const pending = deleting.get(sessionId)
+      if (pending) pending.hostEnded = true
+      else events.hostEnded(sessionId)
     })
     .onNotification(SESSION_UNSHOWN, identity, ({ params }) => {
       const sessionId = noticedSession(params)
@@ -585,7 +589,18 @@ export function connectAcp(socket: AcpSocket, events: AcpEvents): AcpChannel {
       }),
     cancel: (sessionId) => agent.notify("session/cancel", { sessionId }),
     closeSession: (sessionId) => agent.request(SESSION_CLOSE, { sessionId }),
-    deleteSession: (sessionId) => agent.request(SESSION_DELETE, { sessionId }),
+    deleteSession: async (sessionId) => {
+      const pending = { hostEnded: false }
+      deleting.set(sessionId, pending)
+      try {
+        return await agent.request(SESSION_DELETE, { sessionId })
+      } catch (error) {
+        if (pending.hostEnded) events.hostEnded(sessionId)
+        throw error
+      } finally {
+        deleting.delete(sessionId)
+      }
+    },
     setConfigOption: (sessionId, configId, value) =>
       agent.request("session/set_config_option", { sessionId, configId, value }),
     closed: socket.closed,

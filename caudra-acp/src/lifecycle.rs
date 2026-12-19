@@ -665,8 +665,12 @@ pub(crate) enum Closing {
     Delete,
 }
 
+pub type FinishDelete = Box<dyn FnOnce() -> Result<(), String>>;
+pub type PrepareDelete = Arc<dyn Fn(CaudraSessionId) -> Result<FinishDelete, String> + Send + Sync>;
+
 /// What a close needs from the server, owned so it can run off the main loop.
 pub(crate) struct CloseContext {
+    pub(crate) prepare_delete: Option<PrepareDelete>,
     /// The connection that asked, which hears the answer.
     pub(crate) connection: Outbound,
     pub(crate) storage: StateDir,
@@ -725,9 +729,21 @@ pub(crate) fn spawn_close(
             )),
             (Closed::Stopped(None), Closing::Delete) => {
                 let (storage, deleted) = (ctx.storage, session);
-                smol::unblock(move || delete_stored(&storage, &deleted))
-                    .await
-                    .map(|()| AgentResponse::DeleteSessionResponse(DeleteSessionResponse::new()))
+                smol::unblock(move || {
+                    let finish = ctx
+                        .prepare_delete
+                        .map(|prepare| prepare(deleted.id()))
+                        .transpose()
+                        .map_err(|error| internal(&error))?;
+                    delete_stored(&storage, &deleted)?;
+                    if let Some(finish) = finish {
+                        finish().map_err(|error| internal(&error))?;
+                    }
+                    Ok(AgentResponse::DeleteSessionResponse(
+                        DeleteSessionResponse::new(),
+                    ))
+                })
+                .await
             }
         };
         ctx.connection.respond(request_id, result);
