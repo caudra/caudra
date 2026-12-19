@@ -5,7 +5,7 @@ import { renderToStaticMarkup } from "react-dom/server"
 
 import { TEST_PAGE } from "@/test/page"
 import { TOO_BIG_CLOSE, type AcpSocket } from "@/acp/socket"
-import { INTERRUPTION_ENDED, SESSION_CLOSE, SESSION_CLOSED, SESSION_DELETE, SESSION_DELIVERY, SESSION_UNSHOWN, STEER_DELIVERY } from "@/acp/wire"
+import { INTERRUPTION_ENDED, SESSION_CLOSE, SESSION_CLOSED, SESSION_DELETE, SESSION_DELIVERY, SESSION_HOST_ENDED, SESSION_UNSHOWN, STEER_DELIVERY } from "@/acp/wire"
 import { activeTab, tabId } from "@/center/model"
 import {
   CLOSED_REFUSAL,
@@ -145,7 +145,7 @@ class ScriptedAgent {
    * its load, or refuses it with `error`. */
   heldLoads: ((error?: RefusedWith) => void)[] | null = null
   /** Answers to session closes held back until released, when set. */
-  heldCloses: (() => void)[] | null = null
+  heldCloses: ((error?: RefusedWith) => void)[] | null = null
   /** The `_meta` a load answers with. */
   loadedMeta: unknown = undefined
   /** Sessions another process holds, whose loads are refused as in use. */
@@ -191,7 +191,7 @@ class ScriptedAgent {
             controller.enqueue((error ? { jsonrpc: "2.0", id: message.id, error } : { jsonrpc: "2.0", id: message.id, result }) as AnyMessage)
           if (request.method === "session/load" && this.heldLoads !== null) {
             this.heldLoads.push(reply)
-          } else if (request.method === SESSION_CLOSE && this.heldCloses !== null) {
+          } else if ((request.method === SESSION_CLOSE || request.method === SESSION_DELETE) && this.heldCloses !== null) {
             this.heldCloses.push(reply)
           } else {
             reply()
@@ -920,6 +920,26 @@ test("two sessions on one node keep separate sockets, questions, and reconnect l
   expect(first.loads().map(({ sessionId }) => sessionId)).toEqual([SESSION, SESSION])
   expect(second.loads().map(({ sessionId }) => sessionId)).toEqual([SECOND_SESSION])
   expect(store.getState().sessions[SECOND_SESSION]!.asks).toHaveLength(1)
+})
+
+test.each([true, false])("a host ending during deletion reloads the chat only on failure (deleted: %s)", async (deleted) => {
+  const agent = new ScriptedAgent()
+  const { store } = start(agent)
+  await store.getState().newSession(DIR)
+  agent.heldCloses = []
+  const removing = store.getState().deleteSession({ id: SESSION, cwd: DIR, title: null, name: SESSION })
+  await until(() => agent.heldCloses!.length === 1)
+  agent.push({ jsonrpc: "2.0", method: SESSION_HOST_ENDED, params: { sessionId: SESSION } })
+  agent.heldCloses[0]!(deleted ? undefined : { code: SESSION_IN_USE, message: IN_USE })
+  if (deleted) {
+    await removing
+    expect(store.getState().sessions[SESSION]).toBeUndefined()
+    expect(agent.loads()).toEqual([])
+  } else {
+    await expect(removing).rejects.toThrow(IN_USE)
+    await until(() => agent.loads().length === 1)
+    expect(agent.loads()[0]?.sessionId).toBe(SESSION)
+  }
 })
 
 test("deleting a session asks on its own channel, loads first only one the server runs that the page has not opened, and closes its chat", async () => {

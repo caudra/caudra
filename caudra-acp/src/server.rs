@@ -60,9 +60,9 @@ use crate::errors::{
 use crate::fork::WriteFork;
 use crate::holder::HolderStatus;
 use crate::lifecycle::{
-    CloseOf, CloseOutcome, Closed, FailedRuntime, Incarnation, LeaseRelease, LiveFork, STOP_WITHIN,
-    StartContext, StartOutcome, StartRequest, Started, close_session, close_unrun,
-    spawn_quiet_close, spawn_start, spawn_tab_close, stop_on,
+    CloseOf, CloseOutcome, Closed, FailedRuntime, Incarnation, LeaseRelease, LiveFork,
+    PrepareDelete, STOP_WITHIN, StartContext, StartOutcome, StartRequest, Started, close_session,
+    close_unrun, spawn_quiet_close, spawn_start, spawn_tab_close, stop_on,
 };
 use crate::native::{HostLua, HostPlanHandoff, NodeIntents, NodeSession, Resolving};
 use crate::outbound::{Caller, ConnectionId, Frames, Outbound};
@@ -152,8 +152,7 @@ pub(crate) enum Incoming {
         max_line: usize,
         controller: Option<String>,
         policy: Option<PolicySource>,
-        /// Whether the hub's agent host opened it, which alone may open agents.
-        agent_host: bool,
+        role: ConnectionRole,
     },
     Inbound(ConnectionId, Inbound),
     /// The connection's input ended.
@@ -332,6 +331,12 @@ pub(crate) enum SessionSlot {
     },
 }
 
+pub(crate) enum ConnectionRole {
+    Client,
+    AgentHost(String),
+    Interactive(PrepareDelete),
+}
+
 pub(crate) struct Connection {
     pub(crate) outbound: Outbound,
     /// `None` until the client calls `initialize`.
@@ -343,9 +348,7 @@ pub(crate) struct Connection {
     /// What a hub's connection may do; `None` holds it to nothing more.
     pub(crate) policy: Option<Arc<ConnectionPolicy>>,
     pub(crate) policy_source: Option<PolicySource>,
-    /// The controller the hub's agent host named for this connection, which
-    /// alone may open agents; `None` for every other connection.
-    pub(crate) agent_host: Option<String>,
+    pub(crate) role: ConnectionRole,
     /// Reaches the client's editors once it said, on `initialize`, that they save when asked.
     pub(crate) editors: Option<ConnectionEditors>,
 }
@@ -581,7 +584,7 @@ pub(crate) async fn serve_on(
             replaying: None,
             policy: None,
             policy_source: None,
-            agent_host: None,
+            role: ConnectionRole::Client,
             editors: None,
         },
     );
@@ -824,7 +827,7 @@ impl AcpHost {
             max_line,
             None,
             None,
-            false,
+            ConnectionRole::Client,
         )
     }
 
@@ -848,7 +851,7 @@ impl AcpHost {
                 paused: false,
                 enabled: true,
             })),
-            false,
+            ConnectionRole::Client,
         )
     }
 
@@ -869,7 +872,25 @@ impl AcpHost {
             max_line,
             controller,
             policy,
-            false,
+            ConnectionRole::Client,
+        )
+    }
+
+    pub fn connect_interactive(
+        &self,
+        input: impl AsyncBufRead + Unpin + Send + 'static,
+        output: impl AsyncWrite + Unpin + Send + 'static,
+        max_line: usize,
+        controller: Option<String>,
+        prepare: PrepareDelete,
+    ) -> ConnectionId {
+        self.attach(
+            Box::new(input),
+            Box::new(output),
+            max_line,
+            controller,
+            None,
+            ConnectionRole::Interactive(prepare),
         )
     }
 
@@ -889,9 +910,9 @@ impl AcpHost {
             Box::new(input),
             Box::new(output),
             max_line,
-            Some(controller),
+            Some(controller.clone()),
             policy,
-            true,
+            ConnectionRole::AgentHost(controller),
         )
     }
 
@@ -902,7 +923,7 @@ impl AcpHost {
         max_line: usize,
         controller: Option<String>,
         policy: Option<PolicySource>,
-        agent_host: bool,
+        role: ConnectionRole,
     ) -> ConnectionId {
         let connection = ConnectionId::next();
         let _ = self.events.send(Incoming::Connected {
@@ -911,7 +932,7 @@ impl AcpHost {
             max_line,
             controller,
             policy,
-            agent_host,
+            role,
         });
         connection
     }
@@ -1398,12 +1419,9 @@ impl Server {
                 max_line,
                 controller,
                 policy,
-                agent_host,
+                role,
             } => {
-                let agent_host = controller.clone().filter(|_| agent_host);
-                self.connect(
-                    connection, *streams, max_line, controller, policy, agent_host,
-                );
+                self.connect(connection, *streams, max_line, controller, policy, role);
             }
             Incoming::Inbound(from, Inbound::Message(raw)) => self.handle_message(from, raw),
             Incoming::Inbound(from, Inbound::Oversized(request)) => self.respond(
@@ -1728,7 +1746,7 @@ impl Server {
         max_line: usize,
         controller: Option<String>,
         policy: Option<PolicySource>,
-        agent_host: Option<String>,
+        role: ConnectionRole,
     ) {
         let (Hosting::Shared { budget }, Some(events)) = (self.hosting, self.events.upgrade())
         else {
@@ -1753,7 +1771,7 @@ impl Server {
                 replaying: None,
                 policy: policy.as_ref().map(|source| Arc::new(source().connection)),
                 policy_source: policy,
-                agent_host,
+                role,
                 editors: None,
             },
         );

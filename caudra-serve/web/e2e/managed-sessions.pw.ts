@@ -14,6 +14,7 @@ const exec = promisify(execFile)
 const DEVICE_TOKEN = "caudra-device-token"
 const LOAD_METHOD = "session/load"
 const HOSTS_PAGE = "/hub/session-hosts"
+const SESSION_TITLE = "Release checklist"
 /** How long a reloaded page with a stopped chat is watched for a second load. */
 const RECONNECT_WINDOW_MS = 3_000
 
@@ -58,6 +59,13 @@ test("a new chat runs in a session host that the Manage page and the session men
   await expect.poll(async () => (await hostOf(page, sessionId))?.state).toBe("running")
   expect((await hosts(page)).enabled).toBe(true)
 
+  const sessionRow = page.locator(`[data-testid="session-row"][data-session-id="${sessionId}"]`)
+  await sessionRow.press("F2")
+  const title = page.getByRole("textbox", { name: "Session title" })
+  await title.fill(SESSION_TITLE)
+  await title.press("Enter")
+  await expect(sessionRow).toContainText(SESSION_TITLE)
+
   await input.fill(HOLD_PROMPT)
   await input.press("Enter")
   await expect(chat.getByText(HOLD_STATUS, { exact: true })).toBeVisible()
@@ -66,6 +74,8 @@ test("a new chat runs in a session host that the Manage page and the session men
   await page.goto(HOSTS_PAGE)
   const row = page.locator(`[data-testid="session-host"][data-session-id="${sessionId}"]`)
   await expect(row).toHaveAttribute("data-state", "running")
+  await expect(row.getByRole("button", { name: SESSION_TITLE, exact: true })).toBeVisible()
+  await expect(row).not.toContainText(SMOKE_PROMPT)
   await expect(row.getByTestId("host-restart")).toBeDisabled()
   await row.getByTestId("host-restart").click({ force: true })
   await expect(page.getByTestId("session-hosts")).toBeVisible()
@@ -73,6 +83,7 @@ test("a new chat runs in a session host that the Manage page and the session men
   await page.getByTestId("restart-idle-hosts").click()
   const results = page.getByTestId("host-results")
   await expect(results.locator(`[data-session-id="${sessionId}"]`)).toHaveAttribute("data-failed", "true")
+  await expect(results.getByText(SESSION_TITLE, { exact: true })).toBeVisible()
 
   await fetch(`${runtime.modelOrigin}/release`, { method: "POST" })
   await expect.poll(async () => (await hostOf(page, sessionId))?.busy).toBe(false)
@@ -88,7 +99,6 @@ test("a new chat runs in a session host that the Manage page and the session men
   await expect(chat.getByText(HOLD_DONE, { exact: true })).toBeVisible()
   await expect(chat).toHaveAttribute("data-busy", "false")
   await input.fill(SMOKE_PROMPT)
-  const sessionRow = page.locator(`[data-testid="session-row"][data-session-id="${sessionId}"]`)
   await sessionRow.locator("..").getByRole("button", { name: /^Actions for / }).click()
   await page.getByRole("menuitem", { name: STOP_HOST }).click()
   await expect(chat.getByTestId("host-stopped")).toBeVisible()
@@ -98,7 +108,7 @@ test("a new chat runs in a session host that the Manage page and the session men
 
   await page.goto(HOSTS_PAGE)
   await expect(row).toHaveAttribute("data-state", "stopped")
-  await row.getByRole("button").first().press("Enter")
+  await row.getByRole("button", { name: SESSION_TITLE, exact: true }).press("Enter")
   await expect(page).toHaveURL(url => url.pathname === path)
   await expect(chat.getByTestId("host-stopped")).toBeVisible()
 
@@ -115,6 +125,17 @@ test("a new chat runs in a session host that the Manage page and the session men
   await input.press("Enter")
   await expect(chat.getByText(SMOKE_REPLY, { exact: true })).toHaveCount(2)
   await expect.poll(async () => (await hostOf(page, sessionId))?.state).toBe("running")
+  loads.length = 0
+  await sessionRow.locator("..").getByRole("button", { name: /^Actions for / }).click()
+  await page.getByRole("menuitem", { name: "Delete…", exact: true }).click()
+  await page.getByTestId("confirm-delete-session").click()
+  await expect(sessionRow).toHaveCount(0)
+  await expect(chat).toHaveCount(0)
+  await expect.poll(() => hostOf(page, sessionId)).toBeNull()
+  expect(loads).not.toContain(sessionId)
+  await page.goto(HOSTS_PAGE)
+  await expect(page.getByTestId("server-build")).toBeVisible()
+  await expect(row).toHaveCount(0)
 })
 
 test("a session host ending reloads only the chat it ran, over the socket the page kept", async ({ page }, info) => {

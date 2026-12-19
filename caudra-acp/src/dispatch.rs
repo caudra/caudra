@@ -65,7 +65,7 @@ use crate::prompt_queue::{
     QUEUE_PLACE, QUEUE_REMOVE, QUEUE_SEND, queue_listing,
 };
 use crate::restore::{TranslatedReplay, read_replay, stored_spans};
-use crate::server::{Connection, Incoming, Queued, Server, SessionSlot};
+use crate::server::{Connection, ConnectionRole, Incoming, Queued, Server, SessionSlot};
 use crate::session::{SessionState, in_force_meta};
 use crate::tabs::{TAB_SESSION, withdraw_client};
 use crate::transcript::{ReplayExtent, TranscriptSpan};
@@ -660,7 +660,10 @@ impl Server {
         let controller = self
             .connections
             .get(&caller.connection)
-            .and_then(|connection| connection.agent_host.as_deref());
+            .and_then(|connection| match &connection.role {
+                ConnectionRole::AgentHost(controller) => Some(controller.as_str()),
+                _ => None,
+            });
         let parsed = self
             .opens_agents()
             .and_then(|()| agent_open::parse(&raw, controller));
@@ -1174,9 +1177,10 @@ impl Server {
         if let Err(error) = self.require_served(&sid) {
             return self.respond(caller, Err(error));
         }
-        let Some(connection) = self.reach(caller.connection).cloned() else {
+        let Some(client) = self.connections.get(&caller.connection) else {
             return;
         };
+        let connection = client.outbound.clone();
         let Some(events) = self.events.upgrade() else {
             return connection.respond(caller.request, Err(internal(SHUTTING_DOWN)));
         };
@@ -1223,6 +1227,12 @@ impl Server {
         };
         self.sessions.insert(key, closing_slot);
         let ctx = CloseContext {
+            prepare_delete: match &client.role {
+                ConnectionRole::Interactive(prepare) if matches!(closing, Closing::Delete) => {
+                    Some(prepare.clone())
+                }
+                _ => None,
+            },
             connection,
             storage: self.storage.clone(),
             events,

@@ -37,6 +37,8 @@ const OPEN: u64 = 2;
 const TURN: u64 = 3;
 const LIST: u64 = 4;
 const OBSERVE: u64 = 5;
+const DELETE: u64 = 6;
+const SESSION_DELETE: &str = "session/delete";
 const HOLDERS: &str = "[serve]\nsession_holders = true";
 const PROMPT: &str = "Tell me when the server is back.";
 const BEFORE: &str = "Still here";
@@ -298,6 +300,11 @@ impl<'a> Acp<'a> {
             json!({"cwd": cwd, "sessionId": session, "mcpServers": []}),
         );
         self.until(|frame, _| frame["id"] == OPEN)
+    }
+
+    fn delete(&mut self, session: &str) -> Value {
+        self.send(DELETE, SESSION_DELETE, json!({"sessionId": session}));
+        self.until(|frame, _| frame["id"] == DELETE)
     }
 
     fn send(&mut self, id: u64, method: &str, params: Value) {
@@ -663,6 +670,85 @@ fn loading_a_saved_unmanaged_chat_hosts_it_once() {
     let loaded = Acp::connect(&runtime, &chats).load(&cwd, &session);
     assert!(loaded["error"].is_object(), "{loaded}");
     assert_eq!(entry(&chats.hosts()["hosts"], &session)["state"], STOPPED);
+}
+
+#[test_case(false ; "attached")]
+#[test_case(true ; "already_stopped")]
+fn deleting_a_hosted_session_removes_only_that_session(stopped: bool) {
+    let runtime = Runtime::new().expect("runtime");
+    let chats = Chats::new(&provider(&runtime), true);
+    let mut viewer = Acp::connect(&runtime, &chats);
+    let session = viewer.create(chats.home.0.path());
+    let other = viewer.create(chats.home.0.path());
+    let original = chats.running(&other, false);
+    let state = StateDir::from_path(chats.home.state());
+    let id = session.parse().expect("session id");
+    if stopped {
+        chats.applied(STOP, &session);
+        let lease = SessionLease::acquire(&state, id).expect("external lease");
+        let refused = viewer.delete(&session);
+        assert!(refused["error"].is_object(), "{refused}");
+        assert_eq!(entry(&chats.hosts()["hosts"], &session)["state"], STOPPED);
+        drop(lease);
+    } else {
+        let host = chats.running(&session, false);
+        let mut observer = Acp::connect(&runtime, &chats);
+        observer.send(
+            OBSERVE,
+            "_caudra/session/observe",
+            json!({"sessionId": session}),
+        );
+        observer.result(OBSERVE);
+        let refused = observer.delete(&session);
+        assert!(refused["error"].is_object(), "{refused}");
+        observer.send(
+            OPEN,
+            "session/load",
+            json!({"sessionId": session, "cwd": false}),
+        );
+        let failed = observer.until(|frame, _| frame["id"] == OPEN);
+        assert!(failed["error"].is_object(), "{failed}");
+        let refused = observer.delete(&session);
+        assert!(refused["error"].is_object(), "{refused}");
+        assert_eq!(chats.running(&session, false), host);
+        let loaded = observer.load(chats.home.0.path(), &session);
+        assert!(loaded["result"].is_object(), "{loaded}");
+        viewer = observer;
+    }
+    let deleted = viewer.delete(&session);
+    assert!(deleted["result"].is_object(), "{deleted}");
+    chats.unhosted(&session);
+    assert_eq!(chats.running(&other, false), original);
+    let database = SessionDatabase::open_read_only(&state).unwrap();
+    assert!(database.local_session_cwd(id).unwrap().is_none());
+}
+
+#[test]
+fn deleting_a_working_host_stops_it_before_removing_the_session() {
+    let runtime = Runtime::new().expect("runtime");
+    let listener = provider(&runtime);
+    let chats = Chats::new(&listener, true);
+    let mut viewer = Acp::connect(&runtime, &chats);
+    let session = viewer.create(chats.home.0.path());
+    viewer.send(
+        TURN,
+        "session/prompt",
+        json!({"sessionId": session, "prompt": [{"type": "text", "text": PROMPT}]}),
+    );
+    let _stream = begin_answer(&runtime, listener);
+    viewer.until(|_, answer| answer == BEFORE);
+    chats.running(&session, true);
+    let deleted = Acp::connect(&runtime, &chats).delete(&session);
+    assert!(deleted["result"].is_object(), "{deleted}");
+    chats.unhosted(&session);
+    let state = StateDir::from_path(chats.home.state());
+    let database = SessionDatabase::open_read_only(&state).unwrap();
+    assert!(
+        database
+            .local_session_cwd(session.parse().unwrap())
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[test]

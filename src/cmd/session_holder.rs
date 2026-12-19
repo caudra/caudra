@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
 use std::time::{Duration, Instant};
 use std::{process, thread};
 
-use caudra_acp::ActivityChange;
+use caudra_acp::{ActivityChange, FinishDelete};
 use caudra_serve::{
     Holders as Busy, HostAction, HostRequest, IdleClose, NativeJoin, NativeServing, StatusFeed,
 };
@@ -134,6 +134,17 @@ impl Record {
             }
             Err(_) => json!({"session":self.session,"state":"unavailable","busy":false}),
         }
+    }
+
+    fn stop(&self, dir: &Path, force: bool) -> Result<()> {
+        self.request(
+            dir,
+            Request::Stop {
+                force,
+                sleep: false,
+            },
+        )?;
+        Ok(())
     }
 }
 
@@ -351,6 +362,26 @@ impl Holders {
         ensure!(session == status.session, "Wrong session host");
         self.follow(generation);
         Ok(Some(stream))
+    }
+
+    fn prepare_delete(&self, session: SessionId) -> Result<FinishDelete> {
+        let _admission = self.admission()?;
+        let guard = operation(&self.dir, session)?;
+        let record = Record::read(&self.dir, session)?;
+        if let Some(record) = &record
+            && record.state == State::Running
+        {
+            record.request(&self.dir, Request::Status)?;
+            record.stop(&self.dir, true)?;
+        }
+        let path = Record::path(&self.dir, session);
+        Ok(Box::new(move || {
+            let _guard = guard;
+            if record.is_some() {
+                fs::remove_file(path).map_err(|error| error.to_string())?;
+            }
+            Ok(())
+        }))
     }
 
     fn resume(&self, session: SessionId) -> Result<Option<String>> {
@@ -658,13 +689,7 @@ fn change(
                 );
                 standby = Some(generation);
             }
-            record.request(
-                dir,
-                Request::Stop {
-                    force: false,
-                    sleep: false,
-                },
-            )?;
+            record.stop(dir, false)?;
         } else if matches!(action, HostAction::Stop) {
             record.state = State::Stopped;
             record.write(dir)?;
@@ -713,13 +738,7 @@ pub(super) fn settle(storage: &StateDir, stop: Stop) {
         return;
     };
     for (record, _) in running {
-        if let Err(error) = record.request(
-            &dir,
-            Request::Stop {
-                force: true,
-                sleep: false,
-            },
-        ) {
+        if let Err(error) = record.stop(&dir, true) {
             tracing::warn!(%error,session=%record.session,"Could not stop the session host");
         }
     }

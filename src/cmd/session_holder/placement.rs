@@ -45,6 +45,7 @@ const SESSION_LOAD: &str = "session/load";
 const SESSION_RESUME: &str = "session/resume";
 const SESSION_OBSERVE: &str = "_caudra/session/observe";
 const SESSION_CLOSE: &str = "session/close";
+const SESSION_DELETE: &str = "session/delete";
 const SESSION_HOST_ENDED: &str = "_caudra/session/hostEnded";
 const HOST_ENDED: &str = "The session host ended before answering.";
 const REQUEST_RESOLVED: &str = "_caudra/request/resolved";
@@ -90,12 +91,17 @@ pub(in crate::cmd) fn connect(
     let (ours, theirs) = UnixStream::pair()
         .inspect_err(|error| warn!(%error, "no channel to the session host for a chat"))
         .ok()?;
-    let connection = local.connect_for(
+    let deleting = holders.clone();
+    let connection = local.connect_interactive(
         BufReader::new(theirs.clone()),
         theirs,
         max_line,
         controller.clone(),
-        None,
+        Arc::new(move |session| {
+            deleting
+                .prepare_delete(session)
+                .map_err(|error| format!("{error:#}"))
+        }),
     );
     start(holders, ours, input, output, max_line, controller);
     Some(connection.into())
@@ -143,6 +149,7 @@ enum Event {
 /// A placement that ran off the routing loop, and the request it was for.
 struct Placement {
     placing: Option<(SessionId, String)>,
+    observe: bool,
     id: Value,
     line: Vec<u8>,
     placed: Result<Option<UnixStream>>,
@@ -174,6 +181,7 @@ struct Scope {
 #[derive(Default)]
 struct Shared {
     sessions: HashMap<String, usize>,
+    observing: HashMap<usize, Option<Value>>,
     pending: HashMap<String, (usize, Value)>,
     asks: HashMap<i64, (usize, i64)>,
     proxied: HashMap<(usize, i64), i64>,
@@ -181,23 +189,51 @@ struct Shared {
 }
 
 impl Shared {
-    fn sent(&mut self, backend: usize, id: &Value) {
-        if backend != LOCAL {
-            self.pending.insert(id.to_string(), (backend, id.clone()));
+    fn request_backend(&mut self, backend: usize, method: &str, id: &Value) -> usize {
+        if backend == LOCAL {
+            return LOCAL;
         }
+        match method {
+            SESSION_DELETE if !self.observing.contains_key(&backend) => return LOCAL,
+            SESSION_OBSERVE => {
+                self.observing.insert(backend, None);
+            }
+            SESSION_LOAD => {
+                if let Some(load) = self.observing.get_mut(&backend) {
+                    *load = Some(id.clone());
+                }
+            }
+            _ => {}
+        }
+        self.sent(backend, id);
+        backend
+    }
+
+    fn sent(&mut self, backend: usize, id: &Value) {
+        self.pending.insert(id.to_string(), (backend, id.clone()));
     }
 
     /// Whether `id` answered a request `backend` had yet to.
-    fn answered(&mut self, backend: usize, id: &Value) -> bool {
+    fn answered(&mut self, backend: usize, id: &Value, success: bool) -> bool {
         let key = id.to_string();
         let answered = self
             .pending
             .get(&key)
             .is_some_and(|(held, _)| *held == backend);
-        if answered {
-            self.pending.remove(&key);
+        if !answered {
+            return false;
         }
-        answered
+        self.pending.remove(&key);
+        if let Some(load) = self.observing.get_mut(&backend)
+            && load.as_ref() == Some(id)
+        {
+            if success {
+                self.observing.remove(&backend);
+            } else {
+                *load = None;
+            }
+        }
+        true
     }
 
     /// Whether none of the client's chats or requests is on `backend`.
@@ -208,6 +244,7 @@ impl Shared {
 
     /// Takes the sessions `backend` held and the requests it never answered.
     fn lose(&mut self, backend: usize) -> (Vec<String>, Vec<Value>) {
+        self.observing.remove(&backend);
         let sessions = self
             .sessions
             .extract_if(|_, held| *held == backend)
@@ -361,11 +398,11 @@ impl<P: Placer> Router<P> {
                 self.place(placing, method == SESSION_OBSERVE, id, line);
             }
             (_, id) => {
-                let backend = placed.unwrap_or(LOCAL);
+                let mut backend = placed.unwrap_or(LOCAL);
                 {
                     let mut shared = locked(&self.shared);
                     if let Some(id) = &id {
-                        shared.sent(backend, id);
+                        backend = shared.request_backend(backend, &method, id);
                     }
                     if method == SESSION_CLOSE
                         && let Some(session) = &session
@@ -417,6 +454,7 @@ impl<P: Placer> Router<P> {
                     .and_then(|stream| Ok(stream.map(UnixStream::try_from).transpose()?));
             let placement = Placement {
                 placing,
+                observe,
                 id,
                 line,
                 placed,
@@ -429,6 +467,7 @@ impl<P: Placer> Router<P> {
     async fn placed(&mut self, placement: Placement) {
         let Placement {
             placing,
+            observe,
             id,
             line,
             placed,
@@ -442,6 +481,9 @@ impl<P: Placer> Router<P> {
                 let index = self.attach(stream, placing.is_none().then(|| id.clone()));
                 {
                     let mut shared = locked(&self.shared);
+                    if observe {
+                        shared.observing.insert(index, None);
+                    }
                     shared.sent(index, &id);
                     if let Some((_, key)) = placing {
                         shared.sessions.insert(key, index);
@@ -523,6 +565,7 @@ impl Relay {
         match envelope.method.as_deref() {
             None if envelope.id.as_ref().and_then(Value::as_str) == Some(REPLAY_ID) => None,
             None => {
+                let success = envelope.result.is_some();
                 if envelope.id.is_some() && envelope.id == self.creating {
                     self.creating = None;
                     if let Some(session) = envelope.result.and_then(|result| result.session_id) {
@@ -531,7 +574,8 @@ impl Relay {
                 }
                 if let Some(id) = &envelope.id {
                     let mut shared = locked(&self.shared);
-                    self.unused = shared.answered(self.index, id) && shared.unused(self.index);
+                    self.unused =
+                        shared.answered(self.index, id, success) && shared.unused(self.index);
                 }
                 Some(line)
             }

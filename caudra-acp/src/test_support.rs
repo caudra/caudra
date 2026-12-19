@@ -59,7 +59,7 @@ use crate::outbound::{
     AskKind, Caller, ConnectionId, Frame, Outbound, Pending, PendingState, TURN_STARTED_METHOD,
 };
 use crate::ownership::SessionOwnership;
-use crate::server::{Connection, Hosting, Incoming, Server, SessionSlot};
+use crate::server::{Connection, ConnectionRole, Hosting, Incoming, Server, SessionSlot};
 use crate::session::{LiveMode, SessionState};
 use crate::structured;
 use crate::translate::META_NAMESPACE;
@@ -780,7 +780,7 @@ impl TestServer {
             replaying: None,
             policy: None,
             policy_source: None,
-            agent_host: None,
+            role: ConnectionRole::Client,
             editors: None,
         };
         let mut server = Server {
@@ -996,7 +996,7 @@ impl TestServer {
             replaying: None,
             policy: None,
             policy_source: None,
-            agent_host: None,
+            role: ConnectionRole::Client,
             editors: None,
         };
         self.server.connections.insert(id, connection);
