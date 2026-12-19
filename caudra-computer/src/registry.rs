@@ -3,11 +3,11 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::fs::{File, remove_file};
+use std::fs::{File, TryLockError, remove_file};
 use std::future::Future;
 use std::io::{self, ErrorKind};
 use std::net::{Ipv4Addr, TcpListener};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -138,6 +138,14 @@ pub enum RegistryError {
     Cancelled(String),
     #[error("computer `{0}` is still being created")]
     Creating(String),
+    #[error("another operation is changing computer `{0}`. Try again when it finishes")]
+    Busy(String),
+    #[error("could not lock computer `{name}`: {source}")]
+    OperationLock {
+        name: String,
+        #[source]
+        source: io::Error,
+    },
     #[error("no loopback port is free for the computer's desktop: {0}")]
     DesktopPort(#[source] io::Error),
     #[error("could not take the lock that keeps `[computers] max_running`, {path}: {source}")]
@@ -497,6 +505,19 @@ struct BusyRun {
     _in_use: InUse,
 }
 
+struct OperationLock {
+    _held: File,
+    path: PathBuf,
+}
+
+impl Drop for OperationLock {
+    fn drop(&mut self) {
+        if let Err(error) = remove_file(&self.path) {
+            tracing::warn!(%error, path = %self.path.display(), "could not remove the computer lock file");
+        }
+    }
+}
+
 #[async_trait]
 impl ExecRun for BusyRun {
     async fn next(&mut self) -> Result<Option<ExecEvent>, BackendError> {
@@ -649,6 +670,7 @@ impl Computers {
         let mut spec = create_spec(&request.name, &image.reference, &settings, &self.config)?;
         self.check_capacity().await?;
         let id = ComputerId::generate();
+        let _lease = self.operation_lock(id, &request.name).await?;
         let local_desktop = match &archive {
             Some(held) => {
                 spec.image = held.reference.clone();
@@ -1069,7 +1091,7 @@ impl Computers {
         self.not_creating(name)?;
         let _in_use = self.in_use(name);
         let lifecycle = self.lifecycle.lock().await;
-        let record = self.expected(name, expected).await?;
+        let (record, _lease) = self.lease(name, expected).await?;
         let settings = decode(&record)
             .inspect_err(|error| {
                 tracing::warn!(computer = %name, %error, "the computer's desktop is not started");
@@ -1142,7 +1164,7 @@ impl Computers {
     ) -> Result<(), RegistryError> {
         self.not_creating(name)?;
         let _lifecycle = self.lifecycle.lock().await;
-        let record = self.expected(name, expected).await?;
+        let (record, _lease) = self.lease(name, expected).await?;
         self.backend.stop(name).await.map_err(gone(name))?;
         self.forget_desktop(record.id);
         Ok(())
@@ -1160,7 +1182,10 @@ impl Computers {
         busy: impl FnOnce() -> bool,
     ) -> Result<bool, RegistryError> {
         let _lifecycle = self.lifecycle.lock().await;
-        let record = self.expected(name, Some(&computer)).await?;
+        let (record, _lease) = match self.lease(name, Some(&computer)).await {
+            Err(RegistryError::Busy(_)) => return Ok(false),
+            other => other?,
+        };
         let Some(ended_ms) = self.activity.last_ended(name) else {
             return Ok(false);
         };
@@ -1205,7 +1230,7 @@ impl Computers {
         self.not_creating(name)?;
         let _lifecycle = self.lifecycle.lock().await;
         let _removal = self.removal.write().await;
-        let record = self.expected(name, expected).await?;
+        let (record, _lease) = self.lease(name, expected).await?;
         match self.backend.info(name).await {
             Ok(info) if info.state.is_up() && !stop_first => {
                 return Err(RegistryError::Running(name.to_owned()));
@@ -1219,7 +1244,12 @@ impl Computers {
             Err(error) => return Err(error.into()),
         }
         let name = name.to_owned();
-        self.with_store(move |store| store.remove(&name)).await?;
+        if !self
+            .with_store(move |store| store.remove_if(&name, record.id))
+            .await?
+        {
+            return Err(RegistryError::Replaced(record.name));
+        }
         self.forget_desktop(record.id);
         let removed = self
             .secrets_dir()
@@ -1382,7 +1412,7 @@ impl Computers {
         self.not_creating(name)?;
         let _in_use = self.in_use(name);
         let lifecycle = self.lifecycle.lock().await;
-        let record = self.expected(name, expected).await?;
+        let (record, _lease) = self.lease(name, expected).await?;
         let settings = decode(&record)?;
         if revision.is_some_and(|revision| revision != settings.revision) {
             return Err(RegistryError::SizeChanged {
@@ -1707,6 +1737,53 @@ impl Computers {
             return Err(RegistryError::TooManyRunning { max, running });
         }
         Ok(())
+    }
+
+    async fn operation_lock(
+        &self,
+        id: ComputerId,
+        name: &str,
+    ) -> Result<Option<OperationLock>, RegistryError> {
+        let Some(capacity) = self.backend.capacity_lock() else {
+            return Ok(None);
+        };
+        let path = capacity.with_file_name(format!("{id}.lock"));
+        let name = name.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let failed = |source| RegistryError::OperationLock {
+                name: name.clone(),
+                source,
+            };
+            let file = File::options()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .mode(CAPACITY_LOCK_MODE)
+                .open(&path)
+                .map_err(failed)?;
+            match file.try_lock() {
+                Ok(()) if file.metadata().map_err(failed)?.nlink() != 0 => {
+                    Ok(Some(OperationLock { _held: file, path }))
+                }
+                Ok(()) | Err(TryLockError::WouldBlock) => Err(RegistryError::Busy(name)),
+                Err(TryLockError::Error(source)) => Err(failed(source)),
+            }
+        })
+        .await
+        .map_err(|error| RegistryError::Task(error.to_string()))?
+    }
+
+    async fn lease(
+        &self,
+        name: &str,
+        expected: Option<&ComputerId>,
+    ) -> Result<(ComputerRecord, Option<OperationLock>), RegistryError> {
+        let record = self.expected(name, expected).await?;
+        let lock = self.operation_lock(record.id, name).await?;
+        if lock.is_none() {
+            return Ok((record, None));
+        }
+        Ok((self.expected(name, Some(&record.id)).await?, lock))
     }
 
     /// The record of computer `name`, refused when `expected` names another computer: the one
@@ -2288,6 +2365,34 @@ mod tests {
                 computers.remove(NAME, true, first).await.map(drop)
             ));
             computers.stop(NAME, Some(&second.record.id)).await.unwrap();
+        });
+    }
+
+    #[test_case(true; "stop")]
+    #[test_case(false; "remove")]
+    fn another_registry_cannot_change_a_leased_computer(stop: bool) {
+        let mut fixture = Fixture::new();
+        let lock = fixture.state.path().join(CAPACITY_LOCK);
+        fixture.backend = Arc::new(FakeBackend::with_capacity_lock(lock));
+        block_on(async {
+            let owner = fixture.open().await;
+            let other = fixture.open().await;
+            let id = owner.create(request(NAME, IMAGE)).await.unwrap().record.id;
+            let (_, lease) = owner.lease(NAME, Some(&id)).await.unwrap();
+            let refused = if stop {
+                other.stop(NAME, None).await
+            } else {
+                other.remove(NAME, true, None).await.map(drop)
+            };
+            assert!(matches!(refused, Err(RegistryError::Busy(name)) if name == NAME));
+            assert_eq!(
+                other.get(NAME).await.unwrap().state,
+                Some(ComputerState::Running)
+            );
+            other.create(request(OTHER, IMAGE)).await.unwrap();
+            drop(lease);
+            other.stop(NAME, Some(&id)).await.unwrap();
+            assert_eq!(owner.remove(NAME, false, Some(&id)).await.unwrap(), id);
         });
     }
 

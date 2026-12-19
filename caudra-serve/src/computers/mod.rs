@@ -109,6 +109,7 @@ const REASON_DEVICE_ONLY: &str = "device_only";
 const REASON_INSTALLING: &str = "installing";
 const REASON_CANCELLED: &str = "cancelled";
 const REASON_CREATING: &str = "creating";
+const REASON_BUSY: &str = "busy";
 const REASON_IMAGE_UNAVAILABLE: &str = "image_unavailable";
 const REASON_UNSUPPORTED: &str = "unsupported";
 const REASON_INVALID: &str = "invalid";
@@ -313,6 +314,7 @@ fn registry_status(error: &RegistryError) -> (StatusCode, &'static str) {
             (StatusCode::CONFLICT, REASON_CANCELLED)
         }
         RegistryError::Creating(_) => (StatusCode::CONFLICT, REASON_CREATING),
+        RegistryError::Busy(_) => (StatusCode::CONFLICT, REASON_BUSY),
         RegistryError::Replaced(_) => (StatusCode::CONFLICT, REASON_INVALID),
         RegistryError::NoDesktop(_) | RegistryError::DesktopUnpublished(_) => {
             (StatusCode::CONFLICT, REASON_NO_DESKTOP)
@@ -347,6 +349,7 @@ fn registry_status(error: &RegistryError) -> (StatusCode, &'static str) {
         | RegistryError::Secret(_)
         | RegistryError::DesktopPort(_)
         | RegistryError::CapacityLock { .. }
+        | RegistryError::OperationLock { .. }
         | RegistryError::Task(_) => (StatusCode::INTERNAL_SERVER_ERROR, REASON_FAILED),
     }
 }
