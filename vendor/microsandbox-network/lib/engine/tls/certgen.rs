@@ -1,3 +1,4 @@
+#![doc = "Modified by Caudra to configure the TLS server with AWS-LC."]
 //! Per-domain certificate generation signed by the sandbox CA.
 
 use rcgen::{CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyUsagePurpose};
@@ -75,7 +76,8 @@ pub fn generate_domain_cert(
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_pair.serialize_der()));
 
     // Pre-build ServerConfig so it can be reused across connections to the same domain.
-    let server_config = rustls::ServerConfig::builder()
+    let server_config = super::server_builder()
+        .map_err(DomainCertError::ServerConfig)?
         .with_no_client_auth()
         .with_single_cert(chain.clone(), key.clone_key())
         .map_err(DomainCertError::ServerConfig)?;

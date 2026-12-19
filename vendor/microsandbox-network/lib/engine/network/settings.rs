@@ -1,4 +1,4 @@
-#![doc = "Modified by Caudra to invalidate DNS bindings when policy or resolvers change."]
+#![doc = "Modified by Caudra to invalidate DNS bindings on policy or resolver changes and test without a global TLS provider."]
 
 //! Prepare host networking changes before publishing them to the packet loop.
 
@@ -352,7 +352,6 @@ mod tests {
 
     #[tokio::test]
     async fn bypass_update_keeps_the_running_interception_ca() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let mut config = NetworkConfig::default();
         config.tls.enabled = true;
         let network = SmoltcpNetwork::new(

@@ -1,3 +1,4 @@
+#![doc = "Modified by Caudra to test with explicit TLS providers."]
 //! Channel-based TLS proxy task.
 //!
 //! Intercepts TLS connections by terminating the guest's TLS with a
@@ -842,6 +843,7 @@ mod tests {
     use tokio_rustls::TlsAcceptor;
 
     use super::*;
+    use crate::engine::tls::{client_builder, server_builder};
     use crate::secrets::config::{HostPattern, SecretEntry, SecretSubstitution};
     use crate::secrets::{config::SecretsConfig, handle::SecretsHandle};
     use microsandbox_types::TlsConfig;
@@ -882,7 +884,8 @@ mod tests {
         );
         let mut roots = rustls::RootCertStore::empty();
         roots.add(state.intercept_ca.cert_der.clone()).unwrap();
-        let config = rustls::ClientConfig::builder()
+        let config = client_builder()
+            .unwrap()
             .with_root_certificates(roots)
             .with_no_client_auth();
         let mut client = rustls::ClientConnection::new(
@@ -1060,8 +1063,8 @@ mod tests {
     #[tokio::test]
     async fn client_hello_preserves_fragmented_records_with_and_without_sni() {
         for name in ["example.com", "192.0.2.1", "2001:db8::1"] {
-            let _ = rustls::crypto::ring::default_provider().install_default();
-            let config = rustls::ClientConfig::builder()
+            let config = client_builder()
+                .unwrap()
                 .with_root_certificates(rustls::RootCertStore::empty())
                 .with_no_client_auth();
             let mut client = rustls::ClientConnection::new(
@@ -1104,7 +1107,6 @@ mod tests {
 
     #[tokio::test]
     async fn no_sni_policy_uses_cached_hostname_for_allow_and_deny() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
         for (allowed, strict) in [(true, false), (false, false), (true, true), (false, true)] {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let upstream = listener.local_addr().unwrap();
@@ -1133,7 +1135,8 @@ mod tests {
                 },
                 SecretsHandle::new(SecretsConfig::default()),
             ));
-            let config = rustls::ClientConfig::builder()
+            let config = client_builder()
+                .unwrap()
                 .with_root_certificates(rustls::RootCertStore::empty())
                 .with_no_client_auth();
             let mut client = rustls::ClientConnection::new(
@@ -1159,7 +1162,6 @@ mod tests {
     #[tokio::test]
     async fn no_sni_interception_allows_cached_domain_policy() {
         let check = async {
-            let _ = rustls::crypto::ring::default_provider().install_default();
             let (address, request_rx, server) = spawn_upstream_request_sink().await;
             let shared = Arc::new(SharedState::new(8));
             shared.cache_resolved_hostname(
@@ -1171,7 +1173,8 @@ mod tests {
             let state = test_tls_state(SecretsConfig::default());
             let mut roots = rustls::RootCertStore::empty();
             roots.add(state.intercept_ca.cert_der.clone()).unwrap();
-            let config = rustls::ClientConfig::builder()
+            let config = client_builder()
+                .unwrap()
                 .with_root_certificates(roots)
                 .with_no_client_auth();
             let mut client = rustls::ClientConnection::new(
@@ -1218,7 +1221,6 @@ mod tests {
 
     #[tokio::test]
     async fn bypass_preserves_legacy_tls_without_signature_algorithms() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
         for (name, fragmented) in [
             (Some("example.com"), false),
             (None, false),
@@ -1278,8 +1280,8 @@ mod tests {
 
     #[tokio::test]
     async fn duplicate_sni_cannot_replace_the_policy_hostname() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-        let config = rustls::ClientConfig::builder()
+        let config = client_builder()
+            .unwrap()
             .with_root_certificates(rustls::RootCertStore::empty())
             .with_no_client_auth();
         let mut client = rustls::ClientConnection::new(
@@ -1414,7 +1416,8 @@ mod tests {
     fn guest_client(tls_state: &TlsState) -> rustls::ClientConnection {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(tls_state.intercept_ca.cert_der.clone()).unwrap();
-        let config = rustls::ClientConfig::builder()
+        let config = client_builder()
+            .unwrap()
             .with_root_certificates(roots)
             .with_no_client_auth();
         rustls::ClientConnection::new(
@@ -1431,7 +1434,8 @@ mod tests {
         let chain = vec![CertificateDer::from(cert.der().to_vec())];
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_pair.serialize_der()));
         Arc::new(
-            rustls::ServerConfig::builder()
+            server_builder()
+                .unwrap()
                 .with_no_client_auth()
                 .with_single_cert(chain, key)
                 .unwrap(),
@@ -1476,7 +1480,6 @@ mod tests {
 
     #[tokio::test]
     async fn strict_intercept_uses_the_winning_allow_rule() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let hostname = NetworkPolicy::none().allow_domain("example.com").unwrap();
         let mut address_first = hostname.clone();
         address_first.rules.insert(
@@ -1548,7 +1551,6 @@ mod tests {
         const REQUEST: &[u8] = b"GET /chat HTTP/1.1\r\nHost: example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
         const RESPONSE: &[u8] = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n";
         const PING: &[u8] = &[0x89, 0x80, 1, 2, 3, 4];
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let check = async {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let upstream = listener.local_addr().unwrap();
@@ -1690,7 +1692,6 @@ mod tests {
                 (true, true, false),
                 (true, true, true),
             ] {
-                let _ = rustls::crypto::ring::default_provider().install_default();
                 let mut secrets = host_bound_secret_config();
                 secrets.secrets[0].allowed_hosts = vec![HostPattern::Exact("github.com".into())];
                 let tls_state = test_tls_state(secrets);
@@ -1849,7 +1850,6 @@ mod tests {
 
     #[tokio::test]
     async fn intercept_relay_rejects_a_truncated_h2_header_block_without_forwarding() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
         // A non-empty secret makes the relay install the HTTP/2 secret handler;
         // a truncated HPACK representation must then fail the connection closed
         // instead of reaching httlib-hpack's out-of-bounds indexing.
@@ -1909,8 +1909,6 @@ mod tests {
 
     #[tokio::test]
     async fn strict_hostname_intercept_blocks_non_http_payloads() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-
         // Non-HTTP payloads under strict + domain allow rule must be rejected
         // before reaching upstream, including fragmented and post-HTTP streams.
         for chunks in [
@@ -1982,7 +1980,6 @@ mod tests {
 
     #[tokio::test]
     async fn strict_hostname_intercept_blocks_non_http_after_valid_http1_request() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let check = async {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
@@ -2063,7 +2060,6 @@ mod tests {
 
     #[tokio::test]
     async fn non_strict_intercept_allows_non_http_without_substituting_secrets() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
         for (strict, policy) in [
             (
                 false,
@@ -2129,8 +2125,6 @@ mod tests {
 
     #[tokio::test]
     async fn strict_hostname_intercept_does_not_substitute_secrets_and_allows_http2() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-
         // Configured secrets bound to allowed host must not be substituted or
         // forwarded when the guest sends a non-HTTP payload under strict mode.
         let check_non_http = async {

@@ -1,3 +1,4 @@
+#![doc = "Modified by Caudra to test with an explicit TLS provider."]
 //! DNS-over-TLS (DoT) proxy: terminate guest TLS on TCP/853, parse the
 //! inner RFC 1035 §4.2.2 length-prefixed DNS frames, and route each
 //! query through the shared [`DnsForwarder`].
@@ -468,7 +469,6 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn guest_eof_preserves_pending_response() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let shared = Arc::new(SharedState::new(8));
         let gateway = GatewayIps {
             ipv4: Some("100.96.0.1".parse().unwrap()),
@@ -540,7 +540,8 @@ mod tests {
         let domain_cert = generate_domain_cert(TEST_DOMAIN, &ca, 1).unwrap();
         let mut roots = rustls::RootCertStore::empty();
         roots.add(ca.cert_der.clone()).unwrap();
-        let client_config = rustls::ClientConfig::builder()
+        let client_config = crate::engine::tls::client_builder()
+            .unwrap()
             .with_root_certificates(roots)
             .with_no_client_auth();
         let mut client = rustls::ClientConnection::new(

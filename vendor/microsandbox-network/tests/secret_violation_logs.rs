@@ -1,3 +1,4 @@
+#![doc = "Modified by Caudra to test without installing a global TLS provider."]
 //! Regression coverage for secret policy diagnostics at the request boundary.
 
 #![cfg(feature = "engine")]
@@ -80,7 +81,6 @@ impl Subscriber for CapturedLogs {
 //--------------------------------------------------------------------------------------------------
 
 async fn assert_proxy_violation_logs(logs: &CapturedLogs) {
-    let _ = rustls::crypto::ring::default_provider().install_default();
     for action in [
         SecretViolationAction::Block,
         SecretViolationAction::BlockAndLog,

@@ -1,3 +1,4 @@
+#![doc = "Modified by Caudra to use the connector's explicit AWS-LC provider for signature schemes."]
 //! Shared TLS state: CA, certificate cache, and upstream connectors.
 
 use std::collections::HashMap;
@@ -9,6 +10,7 @@ use lru::LruCache;
 use microsandbox_utils::TLS_SUBDIR;
 use rustls::DigitallySignedStruct;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::CryptoProvider;
 use rustls_pki_types::{CertificateDer, ServerName, UnixTime, pem::PemObject};
 use time::{Duration, OffsetDateTime};
 use tokio_rustls::TlsConnector;
@@ -122,7 +124,7 @@ impl ScopedUpstreamSettings {
 /// A [`ServerCertVerifier`] that accepts all server certificates without
 /// validation. Used when `verify_upstream` is `false`.
 #[derive(Debug)]
-struct NoVerify;
+struct NoVerify(Arc<CryptoProvider>);
 
 /// Refresh cached leaf certs shortly before expiry so long-lived sandboxes
 /// do not start serving an already-expired intercept certificate.
@@ -301,15 +303,7 @@ impl ServerCertVerifier for NoVerify {
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        static SCHEMES: std::sync::OnceLock<Vec<rustls::SignatureScheme>> =
-            std::sync::OnceLock::new();
-        SCHEMES
-            .get_or_init(|| {
-                rustls::crypto::ring::default_provider()
-                    .signature_verification_algorithms
-                    .supported_schemes()
-            })
-            .clone()
+        self.0.signature_verification_algorithms.supported_schemes()
     }
 }
 
@@ -326,6 +320,7 @@ fn build_upstream_connector(
     verify_upstream: bool,
     scoped_ca_cert: &[PathBuf],
 ) -> Result<TlsConnector, TlsStateError> {
+    let builder = super::client_builder()?;
     let client_config = if verify_upstream {
         #[cfg(windows)]
         let verified = {
@@ -341,7 +336,6 @@ fn build_upstream_connector(
             };
             load_upstream_ca_certificates(&config.upstream_ca_cert, &mut add_root);
             load_upstream_ca_certificates(scoped_ca_cert, &mut add_root);
-            let builder = rustls::ClientConfig::builder();
             let provider = Arc::clone(builder.crypto_provider());
             // Native verification can retrieve a Windows-approved root on first use. Extra
             // CAs belong only to this connector, never to the machine-wide trusted store.
@@ -402,15 +396,16 @@ fn build_upstream_connector(
             });
             load_upstream_ca_certificates(scoped_ca_cert, |cert| root_store.add(cert).is_ok());
 
-            rustls::ClientConfig::builder()
+            builder
                 .with_root_certificates(root_store)
                 .with_no_client_auth()
         };
         verified
     } else {
-        rustls::ClientConfig::builder()
+        let provider = Arc::clone(builder.crypto_provider());
+        builder
             .dangerous()
-            .with_custom_certificate_verifier(Arc::new(NoVerify))
+            .with_custom_certificate_verifier(Arc::new(NoVerify(provider)))
             .with_no_client_auth()
     };
 
@@ -643,8 +638,19 @@ mod tests {
     }
 
     #[test]
+    fn signature_schemes_follow_the_configured_provider() {
+        let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+        let algorithms = &mut provider.signature_verification_algorithms;
+        algorithms.mapping = &algorithms.mapping[..1];
+        let expected = algorithms.mapping[0].0;
+        assert_eq!(
+            NoVerify(Arc::new(provider)).supported_verify_schemes(),
+            [expected]
+        );
+    }
+
+    #[test]
     fn upstream_verification_preserves_extra_roots_names_and_scope() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let ca = CertAuthority::generate();
         let cert = certgen::generate_domain_cert("api.internal", &ca, 24).unwrap();
         let other = certgen::generate_domain_cert("other.internal", &ca, 24).unwrap();
@@ -708,11 +714,11 @@ mod tests {
             .is_err()
         );
         std::fs::remove_file(path).unwrap();
+        assert!(CryptoProvider::get_default().is_none());
     }
 
     #[test]
     fn regenerates_cached_domain_cert_when_near_expiry() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let state = TlsState::new(
             TlsConfig::default(),
             SecretsHandle::new(SecretsConfig::default()),
@@ -739,7 +745,6 @@ mod tests {
 
     #[test]
     fn invalid_domain_cert_request_does_not_poison_cache() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let state = TlsState::new(
             TlsConfig::default(),
             SecretsHandle::new(SecretsConfig::default()),
@@ -847,7 +852,6 @@ mod tests {
 
     #[test]
     fn upstream_connector_for_selects_scoped_connector_for_matching_host() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let mut config = TlsConfig::default();
         config.scoped_verify_upstream.push(ScopedVerifyUpstream {
             pattern: "*.internal".to_string(),

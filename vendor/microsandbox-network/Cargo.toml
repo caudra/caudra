@@ -16,7 +16,7 @@ repository = "https://github.com/superradcompany/microsandbox"
 
 [package.metadata.caudra]
 revision = "b9932fce56ab061cce5c7e5e22d5bfb5add164a3"
-notice = "Caudra adapted this manifest for standalone builds and modified the network engine to revoke DNS bindings, reject stale replies, and refuse guest dials to host-local destinations."
+notice = "Caudra adapted this manifest for standalone builds and modified the network engine to select AWS-LC explicitly, revoke DNS bindings, reject stale replies, and refuse guest dials to host-local destinations."
 
 [features]
 default = ["engine"]
@@ -39,7 +39,7 @@ engine = [
     "dep:pem",
     "dep:percent-encoding",
     "dep:resolv-conf",
-    "dep:rustls",
+    "rustls/aws_lc_rs",
     "dep:rustls-native-certs",
     "dep:rustls-pki-types",
     "dep:rustls-platform-verifier",
@@ -185,7 +185,6 @@ optional = true
 version = "0.23"
 features = [
     "logging",
-    "ring",
     "std",
     "tls12",
 ]

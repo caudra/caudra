@@ -1,3 +1,4 @@
+#![doc = "Modified by Caudra to test with an explicit TLS provider."]
 //! Certificate authority generation and loading.
 
 use pem::{EncodeConfig, LineEnding, Pem};
@@ -108,7 +109,7 @@ mod tests {
     use std::sync::Arc;
 
     use rustls::pki_types::ServerName;
-    use rustls::{ClientConfig, ClientConnection, RootCertStore, ServerConnection};
+    use rustls::{ClientConnection, RootCertStore, ServerConnection};
 
     use super::CertAuthority;
     use crate::engine::tls::certgen::generate_domain_cert;
@@ -119,10 +120,9 @@ mod tests {
         guest_trust: &CertAuthority,
         host_identity: &CertAuthority,
     ) -> Result<(), rustls::Error> {
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let mut roots = RootCertStore::empty();
         roots.add(guest_trust.cert_der.clone()).unwrap();
-        let config = ClientConfig::builder()
+        let config = crate::engine::tls::client_builder()?
             .with_root_certificates(roots)
             .with_no_client_auth();
         let mut client = ClientConnection::new(

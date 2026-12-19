@@ -1,3 +1,4 @@
+#![doc = "Modified by Caudra to configure DNS over TLS with AWS-LC."]
 //! Upstream DNS client builders.
 //!
 //! The forwarder is responsible for *policy and routing* — this module
@@ -24,6 +25,7 @@ use rustls::ClientConfig;
 use rustls_platform_verifier::BuilderVerifierExt;
 
 use super::common::transport::Transport;
+use crate::engine::tls;
 
 //--------------------------------------------------------------------------------------------------
 // Types
@@ -156,7 +158,7 @@ fn dot_upstream_client_config() -> Result<Arc<ClientConfig>, rustls::Error> {
     // Enumerating Windows' root store sees only cached roots. The native chain engine
     // can retrieve an approved root on first use while still enforcing host trust policy.
     #[cfg(windows)]
-    let client_config = ClientConfig::builder()
+    let client_config = tls::client_builder()?
         .with_platform_verifier()?
         .with_no_client_auth();
 
@@ -179,7 +181,7 @@ fn dot_upstream_client_config() -> Result<Arc<ClientConfig>, rustls::Error> {
             );
         }
 
-        ClientConfig::builder()
+        tls::client_builder()?
             .with_root_certificates(root_store)
             .with_no_client_auth()
     };
@@ -204,13 +206,13 @@ mod tests {
 
     #[tokio::test]
     async fn dot_upstream_rejects_untrusted_certificate() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let key = rcgen::KeyPair::generate().unwrap();
         let cert = rcgen::CertificateParams::new(vec!["localhost".to_owned()])
             .unwrap()
             .self_signed(&key)
             .unwrap();
-        let server_config = rustls::ServerConfig::builder()
+        let server_config = tls::server_builder()
+            .unwrap()
             .with_no_client_auth()
             .with_single_cert(
                 vec![cert.der().clone()],
@@ -248,7 +250,6 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires access to the public DoT resolver at 1.1.1.1:853"]
     async fn dot_upstream_verifies_live_resolver_hostname() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let address = "1.1.1.1:853".parse().unwrap();
         let timeout = Duration::from_secs(15);
         // First establish that this exact resolver is reachable and its chain is trusted,

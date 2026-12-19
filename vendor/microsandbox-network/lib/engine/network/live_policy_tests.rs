@@ -1,4 +1,4 @@
-#![doc = "Modified by Caudra to test the host-local dial floor."]
+#![doc = "Modified by Caudra to test the host-local dial floor and use an explicit TLS provider."]
 
 //! A running sandbox's network policy, changed live through the real network engine.
 
@@ -95,17 +95,17 @@ impl Guest {
     }
 
     /// Write `data` on an established connection and poll until it has left the guest.
-    async fn send(&mut self, handle: SocketHandle, data: &[u8]) {
-        self.sockets
-            .get_mut::<tcp::Socket>(handle)
-            .send_slice(data)
-            .unwrap();
+    async fn send(&mut self, handle: SocketHandle, mut data: &[u8]) {
         for _ in 0..500 {
+            let socket = self.sockets.get_mut::<tcp::Socket>(handle);
+            if !data.is_empty() && socket.can_send() {
+                let sent = socket.send_slice(data).unwrap();
+                data = &data[sent..];
+            }
             let now = Instant::from_millis(self.started.elapsed().as_millis() as i64);
             self.iface.poll(now, &mut self.device, &mut self.sockets);
-            if self.sockets.get::<tcp::Socket>(handle).send_queue() == 0
-                || !self.sockets.get::<tcp::Socket>(handle).is_active()
-            {
+            let socket = self.sockets.get::<tcp::Socket>(handle);
+            if !socket.is_active() || (data.is_empty() && socket.send_queue() == 0) {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(1)).await;
@@ -218,13 +218,10 @@ impl Guest {
 
 /// Build a real TLS first flight for hostname inspection.
 fn build_client_hello(hostname: &str) -> Vec<u8> {
-    let config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_root_certificates(rustls::RootCertStore::empty())
-    .with_no_client_auth();
+    let config = crate::engine::tls::client_builder()
+        .unwrap()
+        .with_root_certificates(rustls::RootCertStore::empty())
+        .with_no_client_auth();
     let name = rustls::pki_types::ServerName::try_from(hostname.to_owned()).unwrap();
     let mut client = rustls::ClientConnection::new(std::sync::Arc::new(config), name).unwrap();
     let mut bytes = Vec::new();
@@ -520,7 +517,6 @@ async fn a_hostname_discovered_after_the_policy_changes_is_revoked() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn intercepted_tcp_dns_keeps_its_connection_and_checks_each_query() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
     let initial = NetworkPolicy::builder()
         .default_allow()
         .egress(|e| e.deny_domains(["already-blocked.test"]))

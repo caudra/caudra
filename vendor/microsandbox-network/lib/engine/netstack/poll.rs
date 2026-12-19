@@ -1,3 +1,4 @@
+#![doc = "Modified by Caudra to test without installing a global TLS provider."]
 //! smoltcp interface setup, frame classification, and poll loop.
 //!
 //! This module contains the core networking event loop that runs on a
@@ -1973,7 +1974,6 @@ mod tests {
     fn tls_state_without_quic_blocking() -> TlsState {
         static NEXT_DIR_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let dir_id = NEXT_DIR_ID.fetch_add(1, Ordering::Relaxed);
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)

@@ -1,3 +1,4 @@
+#![doc = "Modified by Caudra to test without installing a global TLS provider."]
 //! Bidirectional TCP proxy: smoltcp socket ↔ channels ↔ tokio socket.
 //!
 //! Each outbound guest TCP connection gets a proxy task that opens a real
@@ -1711,8 +1712,6 @@ mod tests {
 
     #[tokio::test]
     async fn early_http_connect_dials_proxy_through_configured_socks5_proxy() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-
         // This is the HTTP proxy the guest originally dialed. It is never
         // contacted directly; the SOCKS5 request below must carry this address.
         let http_proxy_addr: SocketAddr = "93.184.216.34:3128".parse().unwrap();
@@ -2718,7 +2717,6 @@ mod tests {
     }
 
     fn intercepting_tls_state() -> Arc<TlsState> {
-        let _ = rustls::crypto::ring::default_provider().install_default();
         Arc::new(
             TlsState::new(
                 microsandbox_types::TlsConfig::default(),
