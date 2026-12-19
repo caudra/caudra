@@ -56,7 +56,7 @@ impl Keys {
             wake: None,
             reader: None,
         };
-        let (woken, wake) = rustix::pipe::pipe()
+        let (woken, wake) = stop_pipe()
             .inspect_err(|error| tracing::warn!(%error, "no pipe to stop reading keys with"))
             .ok()?;
         let reader = thread::Builder::new()
@@ -85,6 +85,14 @@ impl Drop for Keys {
             tracing::warn!(%error, "the terminal mode was not put back");
         }
     }
+}
+
+/// The pipe whose write end closing stops the reader. Neither end reaches a
+/// child: a session host outlives a restart, and its copy of the write end
+/// would keep the reader, and the restart that waits for it, from ever ending.
+fn stop_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+    let (woken, wake) = io::pipe()?;
+    Ok((woken.into(), wake.into()))
 }
 
 /// Hands each key typed to `typed` until `woken` closes or the terminal
@@ -130,5 +138,36 @@ fn read_keys(mut typed: impl FnMut(u8), woken: &OwnedFd) {
         if let [byte] = buffer[..read] {
             typed(byte);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::{Command, Stdio};
+
+    use super::*;
+
+    const OUTLIVING_CHILD: &str = "sleep";
+    const CHILD_SECONDS: &str = "30";
+    const HANG_UP_WAIT: Timespec = Timespec {
+        tv_sec: 5,
+        tv_nsec: 0,
+    };
+
+    #[test]
+    fn a_child_started_after_the_pipe_does_not_keep_the_reader_waiting() {
+        let (woken, wake) = stop_pipe().unwrap();
+        let mut child = Command::new(OUTLIVING_CHILD)
+            .arg(CHILD_SECONDS)
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap();
+        drop(wake);
+        let mut fds = [PollFd::new(&woken, PollFlags::IN)];
+        let ready = poll(&mut fds, Some(&HANG_UP_WAIT));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(ready.unwrap(), 1);
+        assert!(fds[0].revents().contains(PollFlags::HUP));
     }
 }
