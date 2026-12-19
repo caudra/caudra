@@ -39,7 +39,10 @@ impl fmt::Display for FirewallProfileId {
 #[serde(rename_all = "snake_case")]
 pub enum FirewallSource {
     Own(String),
-    Profile(FirewallProfileId),
+    Profile {
+        id: FirewallProfileId,
+        revision: u64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,13 +84,18 @@ impl ComputerStore {
         required(&transaction, computer)?;
         let (profile, policy) = match source {
             FirewallSource::Own(policy) => (None, Some(policy.as_str())),
-            FirewallSource::Profile(profile) => {
-                profile_in(&transaction, *profile)?
-                    .ok_or_else(|| LifecycleError::missing(PROFILE, profile))?;
-                (Some(profile.get()), None)
+            FirewallSource::Profile { id, revision } => {
+                let profile = profile_in(&transaction, *id)?
+                    .ok_or_else(|| LifecycleError::missing(PROFILE, id))?;
+                if profile.revision != *revision {
+                    return Err(LifecycleError::Changed(PROFILE));
+                }
+                (Some(id.get()), None)
             }
         };
-        let revision = expected_revision + 1;
+        let revision = expected_revision
+            .checked_add(1)
+            .ok_or(LifecycleError::Changed(FIREWALL))?;
         let changed = transaction.execute(
             "UPDATE computer_lifecycles SET firewall_profile = ?3, firewall_policy = ?4, \
                  firewall_revision = ?5 \
@@ -197,10 +205,14 @@ impl ComputerStore {
         &mut self,
         profile: FirewallProfileId,
         expected_revision: u64,
+        reviewed: &[ComputerId],
         policy: &str,
         now_ms: u64,
-    ) -> Result<Vec<ComputerId>, LifecycleError> {
+    ) -> Result<(), LifecycleError> {
         let transaction = self.immediate()?;
+        if followers(&transaction, profile)? != reviewed {
+            return Err(LifecycleError::Changed(PROFILE));
+        }
         let changed = transaction.execute(
             "UPDATE computer_firewall_profiles SET policy = ?3, revision = revision + 1, \
                  updated_ms = ?4 \
@@ -223,9 +235,8 @@ impl ComputerStore {
              WHERE firewall_profile = ?1",
             [profile.get()],
         )?;
-        let followers = followers(&transaction, profile)?;
         transaction.commit()?;
-        Ok(followers)
+        Ok(())
     }
 
     pub fn remove_profile(
@@ -383,7 +394,7 @@ mod tests {
         assert_ne!(old.id, new.id);
         assert!(
             store
-                .update_profile(old.id, old.revision, INTERNET, NOW)
+                .update_profile(old.id, old.revision, &[], INTERNET, NOW)
                 .is_err()
         );
     }
@@ -395,18 +406,39 @@ mod tests {
         let (own, _) = running(&mut store, "own");
         let profile = store.create_profile(PROFILE_NAME, OFFLINE, NOW).unwrap();
         let followed = store
-            .set_firewall(follower, 0, &FirewallSource::Profile(profile.id))
+            .set_firewall(
+                follower,
+                0,
+                &FirewallSource::Profile {
+                    id: profile.id,
+                    revision: profile.revision,
+                },
+            )
             .unwrap();
         store
             .set_firewall(own, 0, &FirewallSource::Own(INTERNET.to_owned()))
             .unwrap();
         store.confirm_firewall(follower, boot, followed).unwrap();
 
-        let affected = store
-            .update_profile(profile.id, profile.revision, PACKAGES, NOW)
+        assert!(matches!(
+            store.update_profile(profile.id, profile.revision, &[], INTERNET, NOW),
+            Err(LifecycleError::Changed(_))
+        ));
+        store
+            .update_profile(profile.id, profile.revision, &[follower], PACKAGES, NOW)
             .unwrap();
 
-        assert_eq!(affected, [follower]);
+        assert!(matches!(
+            store.set_firewall(
+                own,
+                1,
+                &FirewallSource::Profile {
+                    id: profile.id,
+                    revision: profile.revision
+                }
+            ),
+            Err(LifecycleError::Changed(_))
+        ));
         let saved = store.firewall(follower).unwrap().unwrap();
         assert_eq!(
             (saved.policy.as_str(), saved.revision),
@@ -415,7 +447,7 @@ mod tests {
         assert!(!saved.enforced(boot));
         assert_eq!(store.firewall(own).unwrap().unwrap().policy, INTERNET);
         assert!(matches!(
-            store.update_profile(profile.id, profile.revision, OFFLINE, NOW),
+            store.update_profile(profile.id, profile.revision, &[follower], OFFLINE, NOW),
             Err(LifecycleError::Changed(_))
         ));
         assert!(matches!(
