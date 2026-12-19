@@ -4,10 +4,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use color_eyre::eyre::{Result, ensure};
+use color_eyre::eyre::{OptionExt, Result, ensure};
 use futures_util::future::try_join;
 use microsandbox::config::set_sdk_msb_path;
-use microsandbox::sandbox::PullPolicy;
+use microsandbox::sandbox::{NetworkPolicy, PullPolicy};
 use microsandbox::{Checkpoint, Context, LocalContext, Sandbox, Sandboxes, SnapshotStateKind};
 use tempfile::Builder;
 use test_case::test_case;
@@ -134,12 +134,30 @@ async fn restore(
         .snapshot_launch_options(false, false)
         .snapshot_resource_options(false, false, None)
         .root_disk(ROOT_MIB)
+        .cpus(u8::try_from(CPUS)?)
+        .memory(DESKTOP_MEMORY_MIB)
         .workdir("/")
         .snapshot_volume(HOME, |mount| mount.disk(disk(home, name)).fstype(EXT4))
         .pull_policy(PullPolicy::Never)
-        .disable_network()
+        .network(|net| {
+            net.policy(NetworkPolicy::none())
+                .tls(|tls| tls.enabled(false))
+        })
         .max_duration(LIFETIME);
-    Ok(timed(name, restore.create_detached()).await?)
+    let vm = timed(name, restore.create_detached()).await?;
+    let record = sandboxes.get_for_control(name).await?;
+    let active = record
+        .active_config()?
+        .ok_or_eyre("missing active configuration")?;
+    for config in [record.config()?, active] {
+        let network = config.spec.network;
+        ensure!(network.enabled && network.ports.is_empty());
+        ensure!(
+            serde_json::to_value(network.policy)? == serde_json::to_value(NetworkPolicy::none())?
+        );
+        ensure!(network.tls.is_none_or(|tls| !tls.enabled));
+    }
+    Ok(vm)
 }
 
 async fn exercise(sandboxes: &Sandboxes, home: &Path, image: &str) -> Result<()> {
