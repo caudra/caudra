@@ -4805,12 +4805,27 @@ enum TransitionRequest {
     Swap(Box<BoundarySwap>),
 }
 
-/// The rewinds a test session was asked for, each waiting on the test's answer.
+/// The rewinds and other transitions a test session was asked for, each waiting on the test's
+/// answer.
 #[cfg(debug_assertions)]
 pub struct HeldRewinds(flume::Receiver<TransitionRequest>);
 
 #[cfg(debug_assertions)]
 impl HeldRewinds {
+    /// The next transition applied in place: what it moves to and where its receipt goes.
+    pub async fn next_applied(&self) -> (Transition, ControlReply<TransitionReceipt>) {
+        match self.0.recv_async().await {
+            Ok(TransitionRequest::Apply { transition, reply }) => (transition, reply),
+            Ok(_) => panic!("the session was asked for a transition it does not apply in place"),
+            Err(_) => panic!("the session ended before it was asked for a transition"),
+        }
+    }
+
+    /// Whether nothing was asked of the session yet.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     /// The next rewind asked for: the prompt it targets and where its answer goes.
     pub async fn next(
         &self,

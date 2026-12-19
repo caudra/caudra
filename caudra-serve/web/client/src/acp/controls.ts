@@ -73,9 +73,17 @@ export const PERMISSION_RESOLVED = "_caudra/permission/resolved"
 export const COMPACT_PROMPT = "/compact"
 export const CONTINUE_PROMPT = "/continue"
 
+export const CD_PROMPT = "/cd"
+const CD_TEXT = /^\/cd(?:\s|$)/
+
 export function offersContinuation(commands: readonly AvailableCommand[] | undefined): boolean {
   const meta = commands?.find(({ name }) => `/${name}` === CONTINUE_PROMPT)?._meta?.caudra
   return typeof meta === "object" && meta !== null && "continuation" in meta && meta.continuation === true
+}
+
+/** Whether `text` is a /cd the session offers, which moves the session instead of prompting it. */
+export function offeredCd(text: string, commands: readonly AvailableCommand[] | undefined): boolean {
+  return CD_TEXT.test(text) && commands?.some(({ name }) => `/${name}` === CD_PROMPT) === true
 }
 
 export const QUEUE_STALE_TEXT = "The queue changed first. It now shows the latest, so try again."

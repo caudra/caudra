@@ -12,7 +12,8 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use agent_client_protocol_schema::v1::{
-    AgentNotification, AgentRequest, AgentResponse, CancelRequestNotification, CurrentModeUpdate,
+    AgentNotification, AgentRequest, AgentResponse, AvailableCommand, AvailableCommandsUpdate,
+    CancelRequestNotification, CurrentModeUpdate,
     Error as AcpError, JsonRpcMessage, Meta, Notification, Request, RequestId, Response, SessionId,
     SessionInfoUpdate, SessionNotification, SessionUpdate, StopReason,
 };
@@ -2093,6 +2094,25 @@ impl Outbound {
         }
         self.send_of_run(sid, None, update(in_force), None, None, |_, member| {
             member.asks.plan_choice
+        });
+    }
+
+    /// Tells the structured connections that the session offers `structured`, and every other
+    /// connection `plain`.
+    pub(crate) fn commands_update(
+        &self,
+        sid: &SessionId,
+        structured: Vec<AvailableCommand>,
+        plain: Vec<AvailableCommand>,
+    ) {
+        let update = |commands| {
+            SessionUpdate::AvailableCommandsUpdate(AvailableCommandsUpdate::new(commands))
+        };
+        self.send_of_run(sid, None, update(structured), None, None, |_, member| {
+            member.queue.is_structured()
+        });
+        self.send_of_run(sid, None, update(plain), None, None, |_, member| {
+            !member.queue.is_structured()
         });
     }
 

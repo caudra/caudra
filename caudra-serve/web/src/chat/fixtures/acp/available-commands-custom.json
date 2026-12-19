@@ -15,6 +15,13 @@
       }
     },
     {
+      "name": "cd",
+      "description": "Change working directory",
+      "input": {
+        "hint": "The new working directory; leave it out for home"
+      }
+    },
+    {
       "name": "project:review",
       "description": "Review a file for bugs",
       "input": {

@@ -78,7 +78,7 @@ An ACP client can control a session and display work as it runs.
 | --- | --- |
 | Saved chats, MCP servers, and shared sessions | [Sessions](#sessions) |
 | Model, effort, mode, and permission pickers | [Config options](#config-options) and [Model catalog](#model-catalog) |
-| Compaction, skills, MCP prompts, and custom commands | [Slash commands](#slash-commands) |
+| Compaction, `/cd`, skills, MCP prompts, and custom commands | [Slash commands](#slash-commands) |
 | Attachments and live control | [Prompts, cancellation, and steering](#prompts-cancellation-and-steering) |
 | Edit pending prompts or rerun earlier work (experimental) | [Prompt queue](/docs/acp/prompts/#prompt-queue-experimental) and [Rewind, retry, and fork](/docs/acp/sessions/#rewind-retry-and-fork-experimental) |
 | Streaming replies, tools, usage, and spend | [Turn updates](#turn-updates) and [Structured output](#structured-output-experimental) (experimental) |
@@ -167,6 +167,7 @@ For duplicate names, the first match wins:
 | --- | --- |
 | `compact` | Summarizes the conversation like `/compact` in the TUI. Returns `end_turn` on completion or `cancelled` after `session/cancel`. |
 | `continue` | Resumes an idle conversation without a new user message. Look for `_meta.caudra.continuation: true` and send `/continue` alone. An empty or busy session refuses the request. |
+| `cd` | Moves an idle session to another directory, like `/cd` in the TUI. Only clients that declare [structured output](#structured-output-experimental) see it, because every client must [reload the session](/docs/acp/session-controls/#reload-after-a-boundary) after the move. Other clients send `/cd` to the model as text. The argument is a path relative to the session directory, `~` or a `~/` path, or nothing for home. Send `/cd` alone as one text block. It returns `end_turn` once the session moves, and the boundary notice carries the new `cwd`. The request is refused while the session works, for a path that is not a directory, and for a directory outside the connection's [roots](/docs/serve/nodes/). |
 | Skill name | Loads the skill before sending the prompt. Trailing text supplies optional instructions. |
 | MCP `server:prompt` | Expands the prompt as in the TUI. Words fill arguments in order, with the last taking the remaining text. Missing required arguments return `invalid_params`. |
 | [Custom command](/docs/commands/#custom-commands) name | Sends the command text with trailing words as arguments. `_meta.caudra.custom: true` identifies commands available for [side questions](/docs/acp/sessions/#side-questions-experimental). |

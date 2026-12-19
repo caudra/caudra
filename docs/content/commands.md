@@ -30,6 +30,8 @@ The palette shows dimmed arguments beside each command.
 
 Commands with an `Experiment` entry require that global `[experimental]` switch in `caudra.toml`. Typing a disabled command names the [required switch](/docs/configuration/#experimental-features).
 
+The TUI offers every command below. The [web UI](/docs/serve/composer/#commands-and-mentions) and the mobile app offer `/compact`, `/continue`, and `/cd` from this list, and other [ACP clients](/docs/acp/#slash-commands) offer `/compact` and `/continue`.
+
 | Command | Arguments | Description | Scope | Experiment |
 |---------|-----------|-------------|-------|------------|
 | `/link` | `[status\|on\|off\|private\|public\|pause\|resume\|<invitation>]` | Control this TUI's links, or pair with an invitation |  |  |

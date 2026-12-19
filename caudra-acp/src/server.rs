@@ -1455,7 +1455,7 @@ impl Server {
             Incoming::LibraryChanged(changed) => self.reload_library(&changed),
             Incoming::Relocated { session, cwd } => {
                 if let Some(SessionSlot::Active(state)) = self.sessions.get_mut(&session) {
-                    state.cwd = cwd;
+                    state.relocate(cwd);
                 }
             }
             Incoming::Authenticated(outcome) => self.settle_authenticate(*outcome),

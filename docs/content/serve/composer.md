@@ -34,6 +34,8 @@ The composer highlights available commands at the start of a prompt and recogniz
 
 After a turn stops or finishes, send `/continue` on its own to resume the conversation without adding a user message. If the session is still working, wait for it to finish or choose `Stop` first.
 
+Send `/cd <directory>` to move the session to another directory, as [`/cd`](/docs/commands/#built-in-commands) does in the TUI. A relative path starts from the session directory, and `/cd` alone goes home. The next prompt works in the new directory. While the session works, the composer refuses `/cd` until the work finishes or you choose `Stop`.
+
 To search resources, open `Attach` (the paperclip at the left edge of the message box) and choose `MCP resource`. The list tells you when servers are still starting and more resources can appear.
 
 - Text appears as a quote chip, marked `(truncated)` if the server shortened it.

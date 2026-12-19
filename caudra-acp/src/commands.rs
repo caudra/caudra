@@ -3,12 +3,13 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use agent_client_protocol_schema::v1::{
-    AvailableCommand, AvailableCommandInput, Meta, UnstructuredCommandInput,
+    AvailableCommand, AvailableCommandInput, ContentBlock, Meta, UnstructuredCommandInput,
 };
 use caudra_agent::McpPromptInfo;
 use caudra_agent::agent::COMPACT_DESCRIPTION;
 use caudra_agent::command::CustomCommand;
 use caudra_agent::mcp::McpHandle;
+use caudra_agent::session::cd::{CD_DESCRIPTION, CD_HINT};
 use caudra_agent::session::control::CONTINUE_DESCRIPTION;
 use caudra_agent::tools::ToolRegistry;
 use caudra_agent::tools::native::skill::{self, SkillInventoryEntry};
@@ -18,6 +19,7 @@ use crate::translate::META_NAMESPACE;
 
 pub(crate) const COMPACT_COMMAND: &str = "compact";
 pub(crate) const CONTINUE_COMMAND: &str = "continue";
+pub(crate) const CD_COMMAND: &str = "cd";
 const COMMAND_PREFIX: char = '/';
 const SKILL_HINT: &str = "optional instructions for the skill";
 const CUSTOM_HINT: &str = "arguments for the command";
@@ -52,6 +54,7 @@ pub(crate) enum Invocation<'a> {
 enum Command<'a> {
     Compact,
     Continue,
+    Cd,
     Skill(&'a SkillInventoryEntry),
     McpPrompt(&'a McpPromptInfo),
     Custom(&'a CustomCommand),
@@ -62,6 +65,7 @@ impl Command<'_> {
         match self {
             Self::Compact => COMPACT_DESCRIPTION,
             Self::Continue => CONTINUE_DESCRIPTION,
+            Self::Cd => CD_DESCRIPTION,
             Self::Skill(skill) => &skill.description,
             Self::McpPrompt(prompt) => &prompt.description,
             Self::Custom(command) => &command.description,
@@ -72,7 +76,7 @@ impl Command<'_> {
         let marker = match self {
             Self::Continue => META_CONTINUATION,
             Self::Custom(_) => META_CUSTOM,
-            Self::Compact | Self::Skill(_) | Self::McpPrompt(_) => return None,
+            Self::Compact | Self::Cd | Self::Skill(_) | Self::McpPrompt(_) => return None,
         };
         Some(Meta::from_iter([(
             META_NAMESPACE.to_owned(),
@@ -83,6 +87,7 @@ impl Command<'_> {
     fn hint(&self) -> Option<String> {
         match self {
             Self::Compact | Self::Continue => None,
+            Self::Cd => Some(CD_HINT.to_owned()),
             Self::Skill(_) => Some(SKILL_HINT.to_owned()),
             Self::Custom(command) => command
                 .argument_hint
@@ -122,8 +127,10 @@ impl CommandCatalog {
     }
 
     /// Every command once, a built-in before a skill before an MCP prompt
-    /// before a custom command when two share a name.
-    fn entries(&self) -> Vec<(Cow<'_, str>, Command<'_>)> {
+    /// before a custom command when two share a name. `/cd` only for a client
+    /// that `follows_moves`, since a move holds every client off the session
+    /// until it loads the session again.
+    fn entries(&self, follows_moves: bool) -> Vec<(Cow<'_, str>, Command<'_>)> {
         let skills = self
             .skills
             .iter()
@@ -138,12 +145,14 @@ impl CommandCatalog {
             .custom
             .iter()
             .map(|command| (Cow::Owned(custom_name(command)), Command::Custom(command)));
+        let cd = follows_moves.then_some((Cow::Borrowed(CD_COMMAND), Command::Cd));
         let mut seen = HashSet::new();
         [
             (Cow::Borrowed(COMPACT_COMMAND), Command::Compact),
             (Cow::Borrowed(CONTINUE_COMMAND), Command::Continue),
         ]
         .into_iter()
+        .chain(cd)
         .chain(skills)
         .chain(prompts)
         .chain(custom)
@@ -151,8 +160,8 @@ impl CommandCatalog {
         .collect()
     }
 
-    pub(crate) fn commands(&self) -> Vec<AvailableCommand> {
-        self.entries()
+    pub(crate) fn commands(&self, follows_moves: bool) -> Vec<AvailableCommand> {
+        self.entries(follows_moves)
             .into_iter()
             .map(|(name, command)| {
                 let input = command.hint().map(|hint| {
@@ -166,21 +175,32 @@ impl CommandCatalog {
     }
 
     /// `None` for text that names no offered command, which goes to the
-    /// model as typed.
+    /// model as typed. A `/cd` that moves the session never gets here: see [`cd_args`].
     pub(crate) fn route<'a>(&'a self, text: &'a str) -> Option<Invocation<'a>> {
         let (name, args) = parse_command(text)?;
         let (_, command) = self
-            .entries()
+            .entries(false)
             .into_iter()
             .find(|(offered, _)| *offered == name)?;
         Some(match command {
             Command::Compact => Invocation::Compact,
             Command::Continue => Invocation::Continue,
+            Command::Cd => return None,
             Command::Skill(skill) => Invocation::Skill(&skill.name),
             Command::McpPrompt(prompt) => Invocation::McpPrompt { prompt, args },
             Command::Custom(command) => Invocation::Custom { command, args },
         })
     }
+}
+
+/// What follows `/cd` in a prompt that is the command alone, as one text block. A built-in
+/// shadows every other command by its name, so no catalog is needed to tell.
+pub(crate) fn cd_args(blocks: &[ContentBlock]) -> Option<&str> {
+    let [ContentBlock::Text(text)] = blocks else {
+        return None;
+    };
+    parse_command(&text.text)
+        .and_then(|(name, args)| (name == CD_COMMAND).then_some(args))
 }
 
 /// The text a side question runs for `text` that names one of `custom`, as the TUI's `/btw`
@@ -207,7 +227,7 @@ fn parse_command(text: &str) -> Option<(&str, &str)> {
 
 #[cfg(test)]
 mod tests {
-    use agent_client_protocol_schema::v1::{AvailableCommandsUpdate, SessionUpdate};
+    use agent_client_protocol_schema::v1::{AvailableCommandsUpdate, SessionUpdate, TextContent};
     use caudra_agent::McpPromptArg;
     use caudra_agent::command::CommandScope;
     use caudra_agent::tools::native::skill::SkillScope;
@@ -276,6 +296,7 @@ mod tests {
                 skill(SKILL),
                 skill(COMPACT_COMMAND),
                 skill(CONTINUE_COMMAND),
+                skill(CD_COMMAND),
             ],
             prompts: vec![prompt(PROMPT), prompt(SKILL)],
             custom: Arc::from([custom_command(), shadowed()]),
@@ -284,7 +305,7 @@ mod tests {
 
     #[test]
     fn commands_list_each_name_once_with_its_input_hint() {
-        let listed = serde_json::to_value(catalog().commands()).unwrap();
+        let listed = serde_json::to_value(catalog().commands(true)).unwrap();
         assert_eq!(
             listed,
             json!([
@@ -294,6 +315,7 @@ mod tests {
                     "description": CONTINUE_DESCRIPTION,
                     "_meta": {META_NAMESPACE: {META_CONTINUATION: true}},
                 },
+                {"name": CD_COMMAND, "description": CD_DESCRIPTION, "input": {"hint": CD_HINT}},
                 {"name": SKILL, "description": SKILL_DESCRIPTION, "input": {"hint": SKILL_HINT}},
                 {
                     "name": PROMPT,
@@ -310,22 +332,31 @@ mod tests {
         );
     }
 
-    #[test]
-    fn an_empty_catalog_still_offers_the_built_ins() {
-        let listed = serde_json::to_value(CommandCatalog::default().commands()).unwrap();
+    #[test_case(true, &[COMPACT_COMMAND, CONTINUE_COMMAND, CD_COMMAND] ; "to_a_client_that_follows_moves")]
+    #[test_case(false, &[COMPACT_COMMAND, CONTINUE_COMMAND] ; "to_any_other_client")]
+    fn an_empty_catalog_still_offers_the_built_ins(follows_moves: bool, expected: &[&str]) {
+        let listed = serde_json::to_value(CommandCatalog::default().commands(follows_moves)).unwrap();
         let names: Vec<&Value> = listed
             .as_array()
             .unwrap()
             .iter()
             .map(|command| &command["name"])
             .collect();
-        assert_eq!(names, [COMPACT_COMMAND, CONTINUE_COMMAND]);
+        assert_eq!(names, expected);
+    }
+
+    #[test]
+    fn a_skill_named_cd_is_offered_to_a_client_that_does_not_follow_moves() {
+        let listed = catalog().commands(false);
+        let cd = listed.iter().find(|command| command.name == CD_COMMAND).unwrap();
+        assert_eq!(cd.description, SKILL_DESCRIPTION);
     }
 
     #[test_case(format!("/{COMPACT_COMMAND}"), Some(COMPACT_COMMAND.to_owned()) ; "compact")]
     #[test_case(format!("/{COMPACT_COMMAND} {ARGS}"), Some(COMPACT_COMMAND.to_owned()) ; "compact_ignores_arguments")]
     #[test_case(format!("/{CONTINUE_COMMAND}"), Some(CONTINUE_COMMAND.to_owned()) ; "continue_wins_over_a_skill")]
     #[test_case(format!("/{CONTINUE_COMMAND} {ARGS}"), Some(CONTINUE_COMMAND.to_owned()) ; "continue_ignores_arguments")]
+    #[test_case(format!("/{CD_COMMAND} {ARGS}"), Some(format!("{SKILL_KIND} {CD_COMMAND}")) ; "cd_runs_a_skill_of_its_name")]
     #[test_case(format!("/{SKILL} {ARGS}"), Some(format!("{SKILL_KIND} {SKILL}")) ; "skill_wins_over_prompt")]
     #[test_case(format!("/{PROMPT}  {ARGS} "), Some(format!("{PROMPT_KIND} {PROMPT} {ARGS}")) ; "mcp_prompt_with_args")]
     #[test_case(format!("/{CUSTOM_COMMAND_NAME} {CUSTOM_ARGS}"), Some(format!("{CUSTOM_KIND} {CUSTOM_RENDERED}")) ; "custom_command_runs_its_text")]
@@ -349,6 +380,19 @@ mod tests {
         assert_eq!(routed, expected);
     }
 
+    #[test_case(vec![text(&format!("/{CD_COMMAND}  {ARGS} "))], Some(ARGS) ; "with_a_path")]
+    #[test_case(vec![text(&format!("/{CD_COMMAND}"))], Some("") ; "bare")]
+    #[test_case(vec![text(&format!("/{CD_COMMAND}x"))], None ; "another_name")]
+    #[test_case(vec![text(&format!(" /{CD_COMMAND}"))], None ; "slash_not_first")]
+    #[test_case(vec![text(&format!("/{CD_COMMAND}")), text(ARGS)] , None ; "more_than_one_block")]
+    fn cd_args_reads_a_prompt_that_is_cd_alone(blocks: Vec<ContentBlock>, expected: Option<&str>) {
+        assert_eq!(cd_args(&blocks), expected);
+    }
+
+    fn text(text: &str) -> ContentBlock {
+        ContentBlock::Text(TextContent::new(text))
+    }
+
     #[test_case(format!("/{CUSTOM_COMMAND_NAME} {CUSTOM_ARGS}"), Some(CUSTOM_RENDERED) ; "custom_command")]
     #[test_case(format!("/{COMPACT_COMMAND}"), None ; "session_command")]
     #[test_case(CUSTOM_COMMAND_NAME.to_owned(), None ; "no_slash")]
@@ -366,7 +410,7 @@ mod tests {
             ..CommandCatalog::default()
         };
         let update = SessionUpdate::AvailableCommandsUpdate(AvailableCommandsUpdate::new(
-            catalog.commands(),
+            catalog.commands(true),
         ));
         chat_fixture("available-commands-custom", &json!(update));
     }
