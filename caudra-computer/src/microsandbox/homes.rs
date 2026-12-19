@@ -5,16 +5,19 @@ use std::path::{Path, PathBuf};
 
 use microsandbox_image::ext4::{Ext4FormatOptions, format_ext4};
 use microsandbox_utils::copy::copy_file_handles;
+use rustix::fs::{CWD, RenameFlags, fstatvfs, renameat_with};
 use rustix::process::geteuid;
-use tempfile::NamedTempFile;
 use tokio::task::spawn_blocking;
 
 use crate::backend::{BackendError, disk_id};
 
 const DIRECTORY: &str = "caudra-homes";
 const OWNER_ONLY: u32 = 0o700;
+const PRIVATE_FILE: u32 = 0o600;
 const OTHER_ACCESS: u32 = 0o077;
 const GIB: u64 = 1 << 30;
+const STAT_BLOCK_BYTES: u64 = 512;
+const PARTIAL: &str = "partial";
 const UNSAFE_HOME: &str = "the home disk or its directory is not private";
 
 #[derive(Clone)]
@@ -53,22 +56,30 @@ impl Homes {
                 "a home disk needs at least 1 GiB".into(),
             ));
         }
-        self.install(id, move |file| {
+        self.install(id, move |path, _| {
             let options = Ext4FormatOptions {
                 size_bytes: u64::from(disk_gib) * GIB,
                 ..Ext4FormatOptions::default()
             };
-            format_ext4(file.path(), &options).map_err(io::Error::other)?;
-            file.as_file().sync_all()
+            format_ext4(path, &options).map_err(io::Error::other)?;
+            Ok(())
         })
         .await
     }
 
     pub(super) async fn copy(&self, source: &str, target: &str) -> Result<(), BackendError> {
         let source = self.existing(source)?;
-        self.install(target, move |file| {
+        self.install(target, move |_, file| {
             let source = lock_disk(&source)?;
-            copy_file_handles(&source, file.as_file()).map(drop)
+            let needed = source.metadata()?.blocks().saturating_mul(STAT_BLOCK_BYTES);
+            let space = fstatvfs(file)?;
+            let available = space.f_bavail.saturating_mul(space.f_frsize);
+            if available < needed {
+                return Err(io::Error::new(ErrorKind::StorageFull, format!(
+                    "copying the home disk needs {needed} bytes but only {available} are available"
+                )));
+            }
+            copy_file_handles(&source, file).map(drop)
         })
         .await
     }
@@ -76,7 +87,7 @@ impl Homes {
     async fn install(
         &self,
         id: &str,
-        write: impl FnOnce(&NamedTempFile) -> io::Result<()> + Send + 'static,
+        write: impl FnOnce(&Path, &File) -> io::Result<()> + Send + 'static,
     ) -> Result<(), BackendError> {
         disk_id(id)?;
         let homes = self.clone();
@@ -85,37 +96,79 @@ impl Homes {
             if let Err(error) = DirBuilder::new().mode(OWNER_ONLY).create(&homes.0)
                 && error.kind() != ErrorKind::AlreadyExists
             {
-                return Err(disk_error(error));
+                return Err(error);
             }
-            let path = homes.path(&id).map_err(disk_error)?;
-            let temporary = NamedTempFile::new_in(&homes.0).map_err(disk_error)?;
-            write(&temporary).map_err(disk_error)?;
-            temporary
-                .persist_noclobber(path)
-                .map_err(|error| disk_error(error.error))?;
-            homes.sync()
+            let path = homes.path(&id)?;
+            let partial = path.with_extension(PARTIAL);
+            let directory = homes.lock_directory()?;
+            remove_partial(&directory, &partial)?;
+            let file = File::options()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .mode(PRIVATE_FILE)
+                .open(&partial)?;
+            file.try_lock()?;
+            check_locked(&partial, &file)?;
+            drop(directory);
+            let result = write(&partial, &file).and_then(|()| file.sync_all());
+            let directory = homes.lock_directory()?;
+            check_locked(&partial, &file)?;
+            let publish = result.and_then(|()| {
+                renameat_with(CWD, &partial, CWD, path, RenameFlags::NOREPLACE)?;
+                Ok(())
+            });
+            if publish.is_err() {
+                fs::remove_file(partial)?;
+            }
+            directory.sync_all()?;
+            publish
         })
         .await
         .map_err(|_| BackendError::Runtime("home disk creation was interrupted".into()))?
+        .map_err(disk_error)
     }
 
     pub(super) fn remove(&self, id: &str) -> Result<(), BackendError> {
         let remove = || {
+            let partial = self.path(id)?.with_extension(PARTIAL);
+            let directory = self.lock_directory()?;
+            remove_partial(&directory, &partial)?;
             let path = self.checked_path(id)?;
             let _lock = lock_disk(&path)?;
-            fs::remove_file(path)
+            fs::remove_file(path)?;
+            directory.sync_all()
         };
         match remove() {
-            Ok(()) => self.sync(),
+            Ok(()) => Ok(()),
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
             Err(error) => Err(disk_error(error)),
         }
     }
 
-    fn sync(&self) -> Result<(), BackendError> {
-        File::open(&self.0)
-            .and_then(|directory| directory.sync_all())
-            .map_err(disk_error)
+    fn lock_directory(&self) -> io::Result<File> {
+        let directory = File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+            .open(&self.0)?;
+        directory.lock()?;
+        if !private(&directory.metadata()?) {
+            return Err(io::Error::other(UNSAFE_HOME));
+        }
+        Ok(directory)
+    }
+}
+
+fn remove_partial(directory: &File, partial: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(partial) {
+        Ok(file) if file.is_file() && private(&file) && file.nlink() == 1 => {
+            let _lock = lock_disk(partial)?;
+            fs::remove_file(partial)?;
+            directory.sync_all()
+        }
+        Ok(_) => Err(io::Error::other(UNSAFE_HOME)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
     }
 }
 
@@ -125,7 +178,22 @@ fn lock_disk(path: &Path) -> io::Result<File> {
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)?;
     file.try_lock()?;
+    check_locked(path, &file)?;
     Ok(file)
+}
+
+fn check_locked(path: &Path, file: &File) -> io::Result<()> {
+    let locked = file.metadata()?;
+    let entry = fs::symlink_metadata(path)?;
+    if !locked.is_file()
+        || !private(&locked)
+        || locked.nlink() != 1
+        || entry.dev() != locked.dev()
+        || entry.ino() != locked.ino()
+    {
+        return Err(io::Error::other(UNSAFE_HOME));
+    }
+    Ok(())
 }
 
 fn private(metadata: &Metadata) -> bool {
@@ -139,18 +207,101 @@ fn disk_error(error: io::Error) -> BackendError {
 #[cfg(test)]
 mod tests {
     use std::fs::{self, File, Permissions};
+    use std::io::{self, ErrorKind};
     use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt, symlink};
 
     use tempfile::TempDir;
     use test_case::test_case;
 
-    use super::{GIB, Homes};
+    use super::{GIB, Homes, PARTIAL, PRIVATE_FILE, STAT_BLOCK_BYTES};
 
     const SOURCE: &str = "source-04";
     const TARGET: &str = "target-15";
     const MAGIC_OFFSET: u64 = 1024 + 56;
     const EXT4_MAGIC: [u8; 2] = [0x53, 0xef];
-    const STAT_BLOCK_BYTES: u64 = 512;
+
+    #[test_case(true; "retry_directly")]
+    #[test_case(false; "remove_before_retry")]
+    #[tokio::test]
+    async fn a_full_disk_or_interrupted_copy_never_publishes_a_partial_home(retry: bool) {
+        let root = TempDir::new().unwrap();
+        let homes = Homes::new(root.path());
+        let failed = homes
+            .install(TARGET, |_, file| {
+                file.write_all_at(&EXT4_MAGIC, MAGIC_OFFSET)?;
+                Err(io::Error::from(ErrorKind::StorageFull))
+            })
+            .await;
+        assert!(failed.is_err());
+        assert!(fs::read_dir(&homes.0).unwrap().next().is_none());
+        let partial = homes.path(TARGET).unwrap().with_extension(PARTIAL);
+        let writer = File::create_new(&partial).unwrap();
+        writer
+            .set_permissions(Permissions::from_mode(PRIVATE_FILE))
+            .unwrap();
+        writer.try_lock().unwrap();
+        assert!(homes.create(TARGET, 1).await.is_err());
+        assert!(homes.remove(TARGET).is_err());
+        assert_eq!(writer.metadata().unwrap().nlink(), 1);
+        assert!(homes.existing(TARGET).is_err());
+        drop(writer);
+        if !retry {
+            homes.remove(TARGET).unwrap();
+            assert!(!partial.exists());
+        }
+        homes.create(TARGET, 1).await.unwrap();
+        assert!(!partial.exists());
+        assert!(homes.existing(TARGET).is_ok());
+    }
+
+    #[test_case(true; "symlink")]
+    #[test_case(false; "hard_link")]
+    #[tokio::test]
+    async fn neither_retry_nor_cleanup_unlinks_an_unsafe_partial(symbolic: bool) {
+        let root = TempDir::new().unwrap();
+        let homes = Homes::new(root.path());
+        homes
+            .install(SOURCE, |_, file| file.write_all_at(&EXT4_MAGIC, 0))
+            .await
+            .unwrap();
+        let source = homes.existing(SOURCE).unwrap();
+        let partial = homes.path(TARGET).unwrap().with_extension(PARTIAL);
+        if symbolic {
+            symlink(&source, &partial).unwrap();
+        } else {
+            fs::hard_link(&source, &partial).unwrap();
+        }
+        assert!(homes.create(TARGET, 1).await.is_err());
+        assert!(homes.remove(TARGET).is_err());
+        assert_eq!(fs::read(partial).unwrap(), EXT4_MAGIC);
+    }
+
+    #[test_case(true; "failed_write")]
+    #[test_case(false; "publish")]
+    #[tokio::test]
+    async fn finishing_an_install_does_not_touch_a_replacement_partial(fail: bool) {
+        let root = TempDir::new().unwrap();
+        let homes = Homes::new(root.path());
+        let result = homes
+            .install(TARGET, move |path, _| {
+                fs::remove_file(path)?;
+                let replacement = File::create_new(path)?;
+                replacement.set_permissions(Permissions::from_mode(PRIVATE_FILE))?;
+                replacement.write_all_at(&EXT4_MAGIC, 0)?;
+                if fail {
+                    return Err(io::Error::from(ErrorKind::StorageFull));
+                }
+                Ok(())
+            })
+            .await;
+        assert!(result.is_err());
+        let target = homes.path(TARGET).unwrap();
+        assert!(!target.exists());
+        assert_eq!(
+            fs::read(target.with_extension(PARTIAL)).unwrap(),
+            EXT4_MAGIC
+        );
+    }
 
     #[tokio::test]
     async fn private_ext4_copies_are_sparse_exclusive_and_independent() {
