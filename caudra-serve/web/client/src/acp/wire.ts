@@ -47,8 +47,9 @@ export const CHILD_WORK_METHODS = [
 /** What the page renders, so Caudra sends child work as `_caudra/*`, each
  * child's conversation on a session of its own, an MCP server's questions as
  * forms and the agent's own as `_caudra/question`, and each task's waiting
- * guidance, with the guidance it never read back; and that its editors save
- * when asked. */
+ * guidance, with the guidance it never read back; that its editors save
+ * when asked; and that a session it starts without naming a mode opens in
+ * the configured default. */
 export const CLIENT_CAPABILITIES = {
   elicitation: { form: {} },
   _meta: {
@@ -59,6 +60,7 @@ export const CLIENT_CAPABILITIES = {
     "caudra/taskQueue": true,
     "caudra/nativeQuestions": true,
     "caudra/editorSaves": true,
+    "caudra/defaultMode": true,
   },
 }
 
@@ -67,5 +69,9 @@ export const EFFORT_OPTION = "effort"
 export const MODELS_LIST = "_caudra/models/list"
 export const MODELS_CHANGED = "_caudra/models/changed"
 export const MODE_OPTION = "mode"
+export const MODE_PLAN = "plan"
+export const MODE_BUILD = "build"
+export type StartMode = typeof MODE_PLAN | typeof MODE_BUILD
+export const SESSION_DEFAULTS = "_caudra/session/defaults"
 export const PERMISSIONS_OPTION = "permissions"
 export const STEER_DELIVERY = "steer"

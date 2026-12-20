@@ -6,6 +6,7 @@ import type { CancelOutcome, GoalState, PlanChoice, QueuedDelivery, QuestionReso
 import type { SubagentReport } from "@/acp/meta"
 import type { StructuredNotification } from "@/acp/structured"
 import type { TaskOutput, TaskReport } from "@/acp/tasks"
+import type { StartMode } from "@/acp/wire"
 import type { PageRead } from "@/chat/children/reconcile"
 import type { OutboxEntry } from "@/chat/outbox"
 import type { AskDraft } from "@/chat/question"
@@ -50,7 +51,7 @@ export type Intent =
   | { type: "OpenedSession"; listed: OpenTarget; placement: ChatPlacement }
   | { type: "OpenedInBackground"; listed: OpenTarget }
   | { type: "Resumed"; sessionId: string | null; node?: NodeId }
-  | { type: "StartedNewSession"; request: string; cwd: string; model?: string; node: NodeId; placement: ChatPlacement }
+  | { type: "StartedNewSession"; request: string; cwd: string; model?: string; mode?: StartMode; node: NodeId; placement: ChatPlacement }
   | { type: "SentPrompt"; sessionId: string; promptId: string; messageId: string; text: string; content: ContentBlock[]; draft?: Draft }
   /** Edit on a prompt waiting to go out: it waits no more, and its draft goes back to the composer. */
   | { type: "EditedHeld"; messageId: string }

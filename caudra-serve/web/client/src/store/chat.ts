@@ -2,7 +2,8 @@ import type { ContentBlock } from "@agentclientprotocol/sdk"
 import type { StateCreator } from "zustand/vanilla"
 
 import { DIFF_FEATURE, type ChangeView, type EditRequest } from "@/acp/changes"
-import type { AcpChannel, AskAnswer } from "@/acp/connection"
+import type { AcpChannel, AskAnswer, SessionDefaults } from "@/acp/connection"
+import type { StartMode } from "@/acp/wire"
 import { CHANGE_REQUEST_COMPOSE_FEATURE, type ComposeRequest } from "@/acp/meta"
 import { messageId, RETRY_FEATURE, NEWER_SERVER } from "@/acp/composer"
 import {
@@ -154,10 +155,10 @@ export interface ChatState {
   activeSessionId: string | null
   chatError: string | null
   /** Opens a fresh session in `cwd` on `node`, the server's own unless
-   * given, on `model` when given, and shows it as `placement` says, in a new
-   * tab unless given. Resolves to the session it started, or null when it
-   * started none. */
-  newSession: (cwd: string, model?: string, node?: NodeId, placement?: ChatPlacement) => Promise<string | null>
+   * given, on `model` and in `mode` when given, and shows it as `placement`
+   * says, in a new tab unless given. Resolves to the session it started, or
+   * null when it started none. */
+  newSession: (cwd: string, model?: string, node?: NodeId, placement?: ChatPlacement, mode?: StartMode) => Promise<string | null>
   /** Prompts kept until their server takes them, oldest first. */
   outbox: readonly OutboxEntry[]
   /** Why the last change to the held prompts did not happen: the device could not save it. */
@@ -188,6 +189,9 @@ export interface ChatState {
   /** Lists the models of `node`, the server's own unless given, which a
    * linked node's channel opens to list. */
   refreshModels: (target?: SocketTarget) => Promise<void>
+  /** The defaults a session `target`'s node starts in `cwd` without naming
+   * them opens with, or null when the node could not say. */
+  sessionDefaults: (cwd: string, target?: SocketTarget) => Promise<SessionDefaults | null>
   /** Stops the session's run: the run the page last saw, where the session
    * fences a cancel, which says so in the chat when that run ended. */
   stop: (sessionId: string) => void
@@ -469,8 +473,8 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
         const through = ready(sessionId)
         return through && supports(sessionId, TOKENS_ESTIMATE_FEATURE) ? through.estimateTokens(sessionId, items) : null
       },
-      newSession: (cwd, model, node = SELF_NODE, placement = "tab") =>
-        runtime.startSession((request) => ({ type: "StartedNewSession", request, cwd, node, placement, ...(model === undefined ? {} : { model }) })),
+      newSession: (cwd, model, node = SELF_NODE, placement = "tab", mode) =>
+        runtime.startSession((request) => ({ type: "StartedNewSession", request, cwd, node, placement, ...(model === undefined ? {} : { model }), ...(mode === undefined ? {} : { mode }) })),
       send: (sessionId, text, draft) => {
         if (!takes(sessionId)) return false
         return dispatch({ type: "SentPrompt", sessionId, promptId: deps.newPromptId(), messageId: messageId(), text, ...(draft === undefined ? { content: [{ type: "text", text }] } : { content: promptBlocks(draft), draft }) })
@@ -492,6 +496,13 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
           }
         } catch (error) {
           set({ chatError: runtime.shown(error) })
+        }
+      },
+      sessionDefaults: async (cwd, target = { node: SELF_NODE }) => {
+        try {
+          return await runtime.withChannel(target, (through) => through.sessionDefaults(cwd))
+        } catch {
+          return null
         }
       },
       stop: (sessionId) => {

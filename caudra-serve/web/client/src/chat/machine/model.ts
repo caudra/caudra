@@ -1,6 +1,7 @@
 import type { AvailableCommand, ContentBlock } from "@agentclientprotocol/sdk"
 
 import type { QueuedDelivery } from "@/acp/controls"
+import type { StartMode } from "@/acp/wire"
 import type { ChatPlacement } from "@/center/model"
 import type { Failure } from "@/chat/machine/messages"
 import type { OutboxEntry } from "@/chat/outbox"
@@ -134,6 +135,7 @@ export interface Start {
   node: NodeId
   cwd: string
   model?: string
+  mode?: StartMode
   /** Where its chat shows once it starts. */
   placement: ChatPlacement
   attempt: number

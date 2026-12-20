@@ -5,7 +5,8 @@ import { textAttachment, type Draft } from "@/composer/draft"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import { testNodeId } from "@/test/ids"
 import type { LinkedNode } from "@/nodes/api"
-import { preparePlace, START_FAILED, startModels, startSession, UncertainCreation } from "@/sessions/start"
+import { MODE_PLAN, type StartMode } from "@/acp/wire"
+import { preparePlace, START_FAILED, startModels, startModes, startSession, UncertainCreation } from "@/sessions/start"
 import { createAppStore, OFFLINE, type AppState } from "@/store"
 
 const STARTED = "s-started"
@@ -36,7 +37,7 @@ function storeAnswering(outcome: Partial<AppState>) {
     setTimeout: () => () => undefined,
     page: { protocol: "https:", host: "caudra.test", assign: () => undefined },
   })
-  const newSession = mock(async (_cwd: string, _model?: string, _node?: NodeId, _placement?: ChatPlacement) => {
+  const newSession = mock(async (_cwd: string, _model?: string, _node?: NodeId, _placement?: ChatPlacement, _mode?: StartMode) => {
     store.setState(outcome)
     return outcome.activeSessionId ?? null
   })
@@ -46,12 +47,12 @@ function storeAnswering(outcome: Partial<AppState>) {
   return { store, newSession, submitDraft, setDraft }
 }
 
-test("a session starts on the model chosen, sends the first prompt, and answers its id", async () => {
+test("a session starts on the model and in the mode chosen, sends the first prompt, and answers its id", async () => {
   const { store, newSession, submitDraft } = storeAnswering({ activeSessionId: STARTED })
 
-  expect(await startSession(store, { node: SELF_NODE, cwd: CWD }, { model: MODEL, placement: "route", text: ` ${PROMPT}\n` })).toBe(STARTED)
+  expect(await startSession(store, { node: SELF_NODE, cwd: CWD }, { model: MODEL, mode: MODE_PLAN, placement: "route", text: ` ${PROMPT}\n` })).toBe(STARTED)
 
-  expect(newSession.mock.calls).toEqual([[CWD, MODEL, SELF_NODE, "route"]])
+  expect(newSession.mock.calls).toEqual([[CWD, MODEL, SELF_NODE, "route", MODE_PLAN]])
   expect(submitDraft.mock.calls).toEqual([[STARTED, { text: PROMPT, attachments: [] }, "queue"]])
 })
 
@@ -127,6 +128,16 @@ test.each<[string, string[], typeof CATALOG | null]>([
   store.setState({ serverFeatures, modelCatalog: CATALOG })
 
   expect(startModels(store.getState(), SELF_NODE)).toEqual(expected)
+})
+
+test.each<[string, string[], boolean]>([
+  ["a server that takes a mode at start offers a choice", ["session/new/mode"], true],
+  ["an older server offers none", [], false],
+])("%s", (_, serverFeatures, expected) => {
+  const { store } = storeAnswering({})
+  store.setState({ serverFeatures })
+
+  expect(startModes(store.getState(), SELF_NODE)).toBe(expected)
 })
 
 test("overlapping starts each put their prompt in the session they started, whichever shows last", async () => {

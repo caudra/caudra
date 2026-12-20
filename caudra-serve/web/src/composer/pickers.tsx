@@ -14,7 +14,7 @@ import { toast } from "sonner"
 import { modelGroups, type ModelCatalog } from "@/composer/catalog"
 
 import { omittedCount } from "@/acp/meta"
-import { MODE_OPTION, MODEL_OPTION, PERMISSIONS_OPTION } from "@/acp/wire"
+import { MODE_BUILD, MODE_OPTION, MODE_PLAN, MODEL_OPTION, PERMISSIONS_OPTION, type StartMode } from "@/acp/wire"
 import { choiceName, CHOOSE_MODEL, modelDetail, NO_MATCHING_MODELS, pickerOptions, SEARCH_MODELS, SETTINGS_NOTE, type SelectOption } from "@/controls/model"
 import { Sticky } from "#web/components/surfaces/sticky"
 import { Button } from "#web/components/ui/button"
@@ -37,6 +37,11 @@ export const omittedNote = (count: number, groups: boolean) =>
 export const omittedSettingsNote = (count: number) => `${count} more settings not shown in the browser`
 export const SESSION_OPTIONS = "Session options"
 const RAISING_OPTIONS: ReadonlySet<string> = new Set([MODE_OPTION, PERMISSIONS_OPTION])
+export const DEFAULT_MODE_NOTE = "Default"
+const START_MODES: { value: StartMode; name: string; description: string }[] = [
+  { value: MODE_PLAN, name: "Plan", description: "Writes a plan and edits nothing else until you switch to Build" },
+  { value: MODE_BUILD, name: "Build", description: "Edits files and runs commands" },
+]
 
 type Choice = { value: string; name: string; description?: string | null }
 
@@ -67,9 +72,9 @@ interface PickerProps {
   ready: boolean
 }
 
-function modeIcon(value: string): LucideIcon {
-  if (value === "build") return HammerIcon
-  if (value === "plan") return ClipboardListIcon
+export function modeIcon(value: string): LucideIcon {
+  if (value === MODE_BUILD) return HammerIcon
+  if (value === MODE_PLAN) return ClipboardListIcon
   return WorkflowIcon
 }
 
@@ -130,6 +135,41 @@ function Picker({ sessionId, option, ready }: PickerProps) {
             <Omitted meta={option._meta} groups={option.options.some((entry) => "group" in entry)} />
           </SelectGroup>
         )}
+      </SelectContent>
+    </Select>
+  )
+}
+
+export function ModeChoice({ value, fallback, disabled, choose }: {
+  value: StartMode
+  fallback: StartMode
+  disabled: boolean
+  choose: (mode: StartMode) => void
+}) {
+  const Icon = modeIcon(value)
+  return (
+    <Select value={value} disabled={disabled} onValueChange={mode => choose(mode as StartMode)}>
+      <SelectTrigger
+        className="min-w-0 shrink border-transparent bg-transparent px-2 text-[0.8125rem] font-medium text-muted-foreground hover:bg-muted hover:text-foreground aria-expanded:bg-muted aria-expanded:text-foreground dark:bg-transparent dark:hover:bg-muted/50 pointer-coarse:min-h-11"
+        aria-label="Mode"
+        data-testid="starter-mode"
+      >
+        <Icon aria-hidden />
+        <SelectValue>{START_MODES.find(mode => mode.value === value)?.name}</SelectValue>
+      </SelectTrigger>
+      <SelectContent position="popper" align="start">
+        {START_MODES.map(mode => {
+          const ModeIcon = modeIcon(mode.value)
+          return (
+            <SelectItem key={mode.value} value={mode.value} className="min-h-11 py-1.5">
+              <ModeIcon aria-hidden />
+              <span className="grid">
+                <span>{mode.name}{mode.value === fallback && <span className="text-muted-foreground"> · {DEFAULT_MODE_NOTE}</span>}</span>
+                <span className="text-xs text-muted-foreground">{mode.description}</span>
+              </span>
+            </SelectItem>
+          )
+        })}
       </SelectContent>
     </Select>
   )
