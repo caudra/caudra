@@ -25,6 +25,7 @@
     "session/changes",
     "mcp/resources",
     "session/new/model",
+    "session/new/mode",
     "diff",
     "changeRequestCompose",
     "prompt/planChoice",
