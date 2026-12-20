@@ -41,11 +41,13 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -76,6 +78,7 @@ import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.IntOffset
@@ -324,10 +327,11 @@ private fun copyText(): (String, String) -> Unit {
 @Composable
 private fun Thought(text: String, streaming: Boolean) {
     val colors = MaterialTheme.colorScheme
-    var open by rememberSaveable { mutableStateOf(false) }
+    var open by rememberSaveable { mutableStateOf(true) }
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Row(
-            Modifier.clip(RoundedCornerShape(12.dp)).clickable { open = !open }.heightIn(min = 48.dp).padding(horizontal = 2.dp),
+            Modifier.clip(RoundedCornerShape(12.dp)).semantics { stateDescription = if (open) "Expanded" else "Collapsed" }
+                .clickable { open = !open }.heightIn(min = 48.dp).padding(horizontal = 2.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
@@ -335,6 +339,8 @@ private fun Thought(text: String, streaming: Boolean) {
             Text(THINKING, style = MaterialTheme.typography.labelLarge, color = colors.onSurfaceVariant)
             Icon(if (open) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore, null, Modifier.size(18.dp), tint = colors.onSurfaceVariant)
         }
-        if (open) Markdown(text, Modifier.padding(start = 26.dp), streaming = streaming)
+        if (open) CompositionLocalProvider(LocalContentColor provides colors.onSurfaceVariant) {
+            Markdown(text, Modifier.padding(start = 26.dp), streaming = streaming)
+        }
     }
 }

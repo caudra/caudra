@@ -123,6 +123,44 @@ class ToolBodyTest {
         assertEquals("test result: FAILED", call.output)
     }
 
+    @Test fun commandFragmentsAccumulatePerCallUntilTheOriginalArrives() {
+        fun fragment(id: String, text: String?) {
+            val preview = JSONObject().put("body", text ?: JSONObject.NULL)
+            val meta = JSONObject().put("toolName", "shell").put("card", JSONObject(SHELL_CARD)).put("preview", preview)
+            transcript.apply(update(meta = meta, title = text).put("toolCallId", id))
+        }
+        fragment("c", "printf ")
+        fragment("d", "echo ")
+        fragment("c", "'%s'")
+        fragment("c", null)
+        fragment("c", " ")
+        fragment("d", "ok")
+        fragment("c", "hello")
+        val calls = transcript.snapshot().filterIsInstance<ToolCall>()
+        assertEquals(listOf("printf '%s' hello", "echo ok"), calls.map { it.script })
+        assertEquals("printf '%s' hello", calls.first().summary().target)
+        assertTrue(calls.all { it.scriptPreview })
+        transcript.apply(update("in_progress", input = JSONObject().put("command", "printf '%s' hello!")))
+        fragment("c", "late")
+        val started = transcript.snapshot().first() as ToolCall
+        assertEquals("printf '%s' hello!", started.script)
+        assertFalse(started.scriptPreview)
+    }
+
+    @Test fun retryStartsANewBoundedCommandPreviewInTheSameRow() {
+        val meta = JSONObject().put("toolName", "shell").put("card", JSONObject(SHELL_CARD))
+        fun preview(text: String) = update("pending", meta.put("preview", JSONObject().put("body", text)))
+        transcript.apply(preview("x".repeat(MAX_SCRIPT_CHARS)))
+        transcript.apply(preview("more"))
+        transcript.apply(preview("extra"))
+        assertEquals("x".repeat(MAX_SCRIPT_CHARS) + "…", call().script)
+        transcript.apply(update("failed", JSONObject().put("outcome", "cancelled")))
+        transcript.apply(preview("echo ").put("sessionUpdate", "tool_call"))
+        transcript.apply(preview("ready"))
+        assertEquals("echo ready", call().script)
+        assertNull(call().outcome)
+    }
+
     @Test fun aDraftIsReplacedByTheOriginalCommandAndCutStreamsAreMarked() {
         val meta = JSONObject().put("toolName", "shell").put("card", JSONObject(SHELL_CARD))
         transcript.apply(update("pending", meta.put("preview", JSONObject().put("body", "echo \"name")), "shell"))

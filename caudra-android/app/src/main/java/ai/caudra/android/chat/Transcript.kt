@@ -353,30 +353,40 @@ internal class Transcript(private val page: String = "") {
         val id = update.text("toolCallId") ?: return
         val key = TOOL_KEY_PREFIX + id
         val position = positions[key]
-        val existing = position?.let { entries[it] } as? ToolCall
+        val previous = position?.let { entries[it] } as? ToolCall
         val meta = update.optJSONObject("_meta")?.optJSONObject("caudra")
+        val restarted = previous != null && (previous.outcome == "cancelled" && update.text("sessionUpdate") == TOOL_CALL ||
+            meta?.opt("provenance") === JSONObject.NULL || meta?.opt("abandoned") === JSONObject.NULL || meta?.opt("outcome") === JSONObject.NULL)
+        val existing = previous.takeUnless { restarted }
         val structured = meta?.optJSONObject("output")
         val output = toolOutput(update)
         val arguments = update.opt("rawInput") as? JSONObject
-        val hints = meta?.optJSONObject("card")?.let(CardHints::parse) ?: existing?.hints
+        val hints = meta?.optJSONObject("card")?.let(CardHints::parse) ?: previous?.hints
         val preview = meta?.optJSONObject("preview")
-        val drafted = preview?.text("body")?.takeIf { hints?.script == true && (existing?.script == null || existing.scriptPreview) }
+        val status = ToolStatus.of(update.text("status")) ?: existing?.status ?: ToolStatus.Pending
         val source = arguments?.text("command") ?: arguments?.text("code")
-        val script = (source ?: drafted)?.let(::scriptText)
+        val fragment = preview?.text("body")?.takeIf { hints?.script == true && !preview.has("deferred") }
+        val script = when {
+            source != null -> scriptText(source)
+            fragment == null || status != ToolStatus.Pending -> null
+            existing?.script == null -> scriptText(fragment)
+            existing.scriptPreview && existing.script.length <= MAX_SCRIPT_CHARS -> scriptText(existing.script + fragment)
+            else -> null
+        }
         fun carried(name: String, previous: String?) = if (meta?.has(name) == true) meta.text(name) else previous
         val call = ToolCall(
             key = key,
             title = update.text("title")?.takeIf { it.isNotBlank() } ?: preview?.text("preview")?.takeIf { it.isNotBlank() }
                 ?: existing?.title ?: DEFAULT_TOOL_TITLE,
-            kind = update.text("kind") ?: existing?.kind ?: DEFAULT_TOOL_KIND,
-            status = ToolStatus.of(update.text("status")) ?: existing?.status ?: ToolStatus.Pending,
+            kind = update.text("kind") ?: previous?.kind ?: DEFAULT_TOOL_KIND,
+            status = status,
             output = output?.boundedOutput() ?: existing?.output,
             previewOnly = if (output == null) existing?.previewOnly == true else
                 output.length > OUTPUT_LIMIT || structured?.optBoolean("deferred") == true,
             deferred = if (structured != null) OutputRef.parse(id, structured) else existing?.deferred.takeIf { output == null },
             input = if (update.has("rawInput")) update.opt("rawInput")?.takeUnless { it == JSONObject.NULL }
                 ?.toString()?.takeIf { it.length <= OUTPUT_LIMIT } else existing?.input,
-            tool = meta?.text("toolName") ?: existing?.tool,
+            tool = meta?.text("toolName") ?: previous?.tool,
             hints = hints,
             stage = carried("stage", existing?.stage),
             outcome = carried("outcome", existing?.outcome),

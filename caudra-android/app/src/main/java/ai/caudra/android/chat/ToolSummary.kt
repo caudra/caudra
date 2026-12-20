@@ -154,7 +154,7 @@ private fun ToolCall.target(name: String?, action: String?): String {
     if (body is ToolBody.Calls && body.calls.isNotEmpty() && (title.equals("batch", true) || title == UNNAMED_TITLE)) {
         return if (body.calls.size == 1) "1 tool call" else "${body.calls.size} tool calls"
     }
-    if (name == "shell" && script != null && !scriptPreview) {
+    if (name == "shell" && script != null) {
         script.lineSequence().firstOrNull { it.isNotBlank() && !it.trimStart().startsWith('#') }?.let { return oneLine(it) }
     }
     val prefix = listOfNotNull(action, hints?.verbs?.let { verb(it) }, name).firstOrNull { title.startsWith("$it ") }

@@ -40,6 +40,19 @@ import org.junit.Test
 class ConversationTest {
     @get:Rule val ui = createComposeRule()
 
+    @Test fun thinkingStartsOpenAndRespectsCollapseAsTextArrives() {
+        val thought = mutableStateOf(Message("thought:1", Role.Thought, "Reading the tests"))
+        ui.setContent { CaudraTheme {
+            EntryRow(thought.value, { error("No output") }, false, {}, {}, streaming = true)
+        } }
+        ui.onNodeWithText("Reading the tests").assertIsDisplayed()
+        ui.onNodeWithText("Thinking").performClick()
+        ui.runOnIdle { thought.value = thought.value.copy(text = "Reading the tests and fixtures") }
+        ui.onNodeWithText("Reading the tests and fixtures").assertDoesNotExist()
+        ui.onNodeWithText("Thinking").performClick()
+        ui.onNodeWithText("Reading the tests and fixtures").assertIsDisplayed()
+    }
+
     @OptIn(ExperimentalTestApi::class)
     @Test fun replyActionsQuoteAndReviewWithoutChangingTheOriginalMessage() {
         val reply = Message("a", Role.Agent, "first\nsecond\nthird")
