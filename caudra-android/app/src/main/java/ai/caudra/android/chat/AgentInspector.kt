@@ -111,6 +111,7 @@ internal class AgentInspection(child: Child, list: LazyListState) {
 
     fun restore(list: LazyListState, entries: List<Entry>) {
         val row = anchor ?: return
+        if (list.canScrollBackward && list.layoutInfo.visibleItemsInfo.any { it.key == row.key && it.size > row.size }) return
         val index = entries.indexOfFirst { it.key == row.key }
         if (index >= 0) list.requestScrollToItem(entries.size - index, -row.offset)
     }

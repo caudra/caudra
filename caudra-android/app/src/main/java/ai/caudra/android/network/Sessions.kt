@@ -42,7 +42,12 @@ data class Session(
     val waitingSince: Long? = null,
     val hasReply: Boolean = false,
     val unseen: Boolean = false,
+    val shells: SessionShells? = null,
 )
+
+data class SessionShell(val callId: String, val subagent: String?, val task: String?)
+
+data class SessionShells(val count: Int, val rows: List<SessionShell>)
 
 data class SessionFeed(val rows: List<Session>?, val live: Boolean, val revision: Long)
 
@@ -58,6 +63,7 @@ private const val EVENT_LIMIT = 4L * 1024 * 1024
 private const val LIST_TIMEOUT_MS = 30_000L
 private const val LINKED_BUDGET_MS = 2_000L
 private const val LINKED_WORKERS = 3
+private const val MAX_RUNNING_SHELLS = 8
 internal val nodeId = Regex("node_[0-7][0-9a-hjkmnp-tv-z]{25}|[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]")
 private val whitespace = Regex("\\s+")
 private val timestamp = Regex("""(.{19})(?:\.(\d+))?(Z|[+-]\d\d:\d\d)""")
@@ -228,7 +234,20 @@ private data class Status(
     val waitingSince: Long?,
     val mode: String?,
     val progress: TodoProgress?,
+    val shells: SessionShells?,
 )
+
+private fun shellsOf(row: JSONObject): SessionShells? {
+    val count = (row.opt("shells") as? Int)?.takeIf { it >= 0 } ?: return null
+    if (count == 0) return SessionShells(0, emptyList())
+    val listed = row.optJSONArray("running_shells") ?: JSONArray()
+    val rows = (0 until minOf(listed.length(), MAX_RUNNING_SHELLS)).mapNotNull { index ->
+        val shell = listed.optJSONObject(index) ?: return@mapNotNull null
+        val agent = if (shell.isNull("subagent")) null else shell.textField("subagent") ?: return@mapNotNull null
+        SessionShell(shell.textField("call_id") ?: return@mapNotNull null, agent, shell.textField("task"))
+    }
+    return SessionShells(maxOf(count, rows.size), rows)
+}
 
 internal class SessionStates(private val now: () -> Long = System::currentTimeMillis) {
     private var states = mutableMapOf<Pair<String, String>, Status>()
@@ -251,7 +270,7 @@ internal class SessionStates(private val now: () -> Long = System::currentTimeMi
             state === terminal && state.holder == null -> if (state.label == IDLE) row else row.copy(status = UNAVAILABLE)
             state === terminal && !online -> row.copy(status = UNAVAILABLE)
             else -> row.copy(status = state.label, host = local.takeIf { state === terminal }, blocker = state.blocker,
-                waitingSince = state.waitingSince, mode = state.mode, progress = state.progress)
+                waitingSince = state.waitingSince, mode = state.mode, progress = state.progress, shells = state.shells)
         }
     }
 
@@ -291,8 +310,9 @@ internal class SessionStates(private val now: () -> Long = System::currentTimeMi
         val since = blocker?.let { before?.takeIf { it.blocker == blocker && it.holder == holder }?.waitingSince ?: now() }
         val mode = if (unavailable) null else row.textField("mode")?.takeIf { it == "build" || it == "plan" }
         val progress = if (unavailable) null else TodoProgress.fromSummary(row.optJSONObject("todos"))
+        val shells = if (unavailable) null else shellsOf(row)
         val saved = row.opt("saved") == true
-        (snapshot ?: states)[key] = Status(++order, holder, saved, label, blocker, since, mode, progress)
+        (snapshot ?: states)[key] = Status(++order, holder, saved, label, blocker, since, mode, progress, shells)
         if (snapshot != null) return
         val local = listing?.local
         val alias = when (node) {
@@ -369,7 +389,7 @@ internal class SessionStates(private val now: () -> Long = System::currentTimeMi
     }
 }
 
-internal fun Session.unavailable() = copy(status = UNAVAILABLE, blocker = null, waitingSince = null, mode = null, progress = null)
+internal fun Session.unavailable() = copy(status = UNAVAILABLE, blocker = null, waitingSince = null, mode = null, progress = null, shells = null)
 
 internal fun readEvents(source: BufferedSource, receive: (String, String) -> Unit): Boolean {
     var name = ""

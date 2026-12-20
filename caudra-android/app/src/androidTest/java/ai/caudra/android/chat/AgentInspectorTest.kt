@@ -3,6 +3,7 @@ package ai.caudra.android.chat
 import ai.caudra.android.CaudraTheme
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.collectAsState
@@ -11,9 +12,14 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertTouchWidthIsEqualTo
+import androidx.compose.ui.test.assertWidthIsAtLeast
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasAnySibling
+import androidx.compose.ui.test.hasContentDescription
+import androidx.compose.ui.test.hasScrollToIndexAction
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -58,7 +64,7 @@ class AgentInspectorTest {
 
     @After fun close() = ui.runOnIdle { controller.close() }
 
-    private fun show() {
+    private fun attach() {
         ui.runOnUiThread {
             work.attach(ChildRpc { method, params ->
                 requests.add(method to params)
@@ -80,6 +86,10 @@ class AgentInspectorTest {
             }
             work.flush()
         }
+    }
+
+    private fun show() {
+        attach()
         ui.setContent { CaudraTheme {
             val list = rememberLazyListState()
             val children by work.state.collectAsState()
@@ -93,6 +103,50 @@ class AgentInspectorTest {
                 opened = null
             } }
         } }
+    }
+
+    @Test fun narrowChatOpensRunningWorkWithoutLosingControlsOrTheParentDraft() {
+        attach()
+        val shell = ToolCall("tool:build", "Build", "execute", ToolStatus.Running, "Compiling", previewOnly = true, tool = "shell", script = "cargo build")
+        fun reply(end: Int) = Message("agent:live", Role.Agent, (1..end).joinToString("\n\n") { "Paragraph $it" })
+        val entries = parent.value.entries + shell
+        ui.runOnUiThread {
+            controller.side.features = listOf("btw")
+            parent.value = parent.value.copy(running = true, entries = entries + reply(40), controls = ChatControls(emptyList(), null, null))
+        }
+        ui.setContent { CaudraTheme {
+            Box(Modifier.width(320.dp)) {
+                Chat(parent.value, Draft(INPUT), {}, emptyList(), {}, controller, project = null, onBack = {}, queue = {},
+                    handoff = null, startPrivate = null, onReview = null, onNext = {}, onSwitch = null, session = null, presented = null) {}
+            }
+        } }
+        ui.onNodeWithContentDescription("Session controls").assertWidthIsAtLeast(48.dp)
+        ui.onNodeWithText("Elevated").assertIsDisplayed()
+        ui.onNodeWithContentDescription("Next waiting").assertTouchWidthIsEqualTo(48.dp)
+        ui.onNodeWithContentDescription("Side question").assertTouchWidthIsEqualTo(48.dp)
+        ui.onNode(hasScrollToIndexAction()).performTouchInput {
+            down(Offset(centerX, height / 5f))
+            moveBy(Offset(0f, height / 3f))
+            advanceEventTime(200)
+            up()
+        }
+        ui.onNodeWithContentDescription("Jump to latest").assertIsDisplayed()
+        val anchor = ui.onNodeWithText("Paragraph 31")
+        val before = anchor.getUnclippedBoundsInRoot().top
+        val button = ui.onNode(hasText("3 running") or hasContentDescription("3 running"))
+        button.assertWidthIsAtLeast(48.dp).performClick()
+        ui.onNodeWithText("Main chat").performClick()
+        ui.onNodeWithText("Compiling").assertIsDisplayed()
+        ui.onNodeWithText(CHECKER).performClick()
+        ui.onNodeWithText("Working on $CHECKER").assertIsDisplayed()
+        ui.runOnIdle { parent.value = parent.value.copy(entries = entries + reply(44)) }
+        ui.onNodeWithContentDescription("Back to conversation").performClick()
+        assertEquals(before, anchor.getUnclippedBoundsInRoot().top)
+        ui.onNodeWithText(INPUT).assertIsDisplayed()
+        button.performClick()
+        ui.runOnIdle { parent.value = parent.value.copy(phase = Phase.Offline("Disconnected")) }
+        button.assertDoesNotExist()
+        ui.onNodeWithText("Running now").assertDoesNotExist()
     }
 
     @Test fun swipeKeepsGuidanceOnItsAgentAndBackRestoresTheReadingPosition() {

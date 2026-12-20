@@ -234,7 +234,7 @@ private fun DiffCount(added: Int, removed: Int) {
 }
 
 @Composable
-private fun CardBody(call: ToolCall, read: suspend (OutputRef) -> List<OutputSection>) {
+internal fun CardBody(call: ToolCall, read: suspend (OutputRef) -> List<OutputSection>) {
     val body = call.body
     val snippet = call.tool in SNIPPET_TOOLS
     val wide = call.shell || body.hasArtifact()

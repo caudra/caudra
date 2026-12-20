@@ -26,6 +26,7 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
@@ -60,6 +61,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.ChatBubbleOutline
@@ -100,7 +102,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -245,7 +250,7 @@ internal fun ChatScreen(
         }
     }
     val next = remember(live, route) { nextWaiting(live, route) }
-    val latest = remember(live, route) { live.find { it.key == route } } ?: current
+    val latest = remember(live, route, current) { live.find { it.key == route } ?: current?.copy(shells = null) }
     var reviewing by rememberSaveable(session?.id) { mutableStateOf(false) }
     var switching by remember(route) { mutableStateOf(false) }
     LaunchedEffect(state.returned) {
@@ -331,7 +336,7 @@ internal fun nextWaiting(live: List<Session>, route: String): Session? = live.as
     .filter { it.group == Filter.Waiting && it.key != route }.minWithOrNull(attentionOrder)
 
 @Composable
-private fun Chat(
+internal fun Chat(
     state: ChatState,
     draft: Draft,
     onDraft: (Draft) -> Unit,
@@ -361,6 +366,16 @@ private fun Chat(
             val agents = remember(children, state.sessionId, controller) {
                 Delegations(children, state.sessionId) { child -> inspection = AgentInspection(child, list) }
             }
+            val work = remember(children, state, session?.id, session?.shells) {
+                runningWork(state, session, children)
+            }
+            var showingWork by remember(controller, state.sessionId, state.phase, state.source) { mutableStateOf(false) }
+            if (showingWork) RunningSheet(work, state.asks, inspect = { child ->
+                showingWork = false
+                agents.open(child)
+            }, read = { ref, owner ->
+                controller.output(ref, owner?.let { expected -> children.single { it.ref == expected } })
+            }, close = { showingWork = false })
             inspection?.let { opened ->
                 AgentInspector(opened, children, state, controller) {
                     opened.restore(list, state.entries)
@@ -402,26 +417,16 @@ private fun Chat(
             var settings by remember { mutableStateOf(false) }
             val side = controller.side
             val showSide = state.sessionId != null && (side.supported || side.exchanges.isNotEmpty() || side.draft.isNotEmpty())
-            if (presented != null && session?.unseen == true && inspection == null && !searching && !settings && !side.open && passages == null) {
+            if (presented != null && session?.unseen == true && inspection == null && !showingWork && !searching && !settings && !side.open && passages == null) {
                 VisibleResult(session, state, list, presented)
             }
             if (side.open && side.about == null) {
                 SideSheet(side, state, controller::askSide, controller::stopSide, controller::output, controller::reconnect, ::insert)
             }
             val next = onNext.takeIf { state.phase == Phase.Ready && ask == null && !state.sending && session?.blocker == null }
-            if (!searching && (controls != null || next != null || showSide)) {
-                Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                    if (controls != null) {
-                        TextButton({ settings = true }, Modifier.weight(1f, fill = false)) {
-                            Icon(Icons.Rounded.Tune, "Session controls", Modifier.size(18.dp))
-                            Text(controls.summary, Modifier.padding(start = 8.dp), maxLines = 1, overflow = TextOverflow.Ellipsis,
-                                color = if (controls.elevated) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary)
-                        }
-                        if (settings) ControlsSheet(controls, !state.canSend, { settings = false }, controller::configure, session)
-                    }
-                    if (next != null) TextButton(next) { Text("Next waiting") }
-                    if (showSide) SideButton(side)
-                }
+            if (!searching && (controls != null || next != null || showSide || work.count > 0)) {
+                ChatActions(controls, { settings = true }, work.count, { showingWork = true }, next, side.takeIf { showSide })
+                if (controls != null && settings) ControlsSheet(controls, !state.canSend, { settings = false }, controller::configure, session)
             }
             if (ask != null) {
                 Box(Modifier.weight(1f).widthIn(max = MAX_CONTENT_WIDTH).windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars)).padding(12.dp)) {
@@ -474,6 +479,34 @@ private fun Chat(
                     )
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun ChatActions(controls: ChatControls?, configure: () -> Unit, count: Int, running: () -> Unit, next: (() -> Unit)?, side: SideConversation?) {
+    BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
+        val width = maxWidth / LocalDensity.current.fontScale
+        val compact = count > 0 && width < (if (next == null) 420.dp else 520.dp)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            if (controls != null) {
+                val label = when {
+                    !compact -> controls.summary
+                    controls.elevated -> "Elevated"
+                    else -> "Controls"
+                }
+                TextButton(configure, Modifier.weight(1f, fill = false).semantics { if (compact) stateDescription = controls.summary }) {
+                    Icon(Icons.Rounded.Tune, "Session controls", Modifier.size(18.dp))
+                    Text(label, Modifier.padding(start = 8.dp), maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        color = if (controls.elevated) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary)
+                }
+            }
+            if (count > 0) RunningButton(count, width < 280.dp, running)
+            if (next != null) {
+                if (compact) IconButton(next) { Icon(Icons.AutoMirrored.Rounded.ArrowForward, "Next waiting") }
+                else TextButton(next) { Text("Next waiting") }
+            }
+            if (side != null) SideButton(side)
         }
     }
 }
