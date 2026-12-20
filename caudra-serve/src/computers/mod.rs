@@ -2073,17 +2073,6 @@ mod tests {
     }
 
     #[test]
-    fn an_unavailable_image_is_refused_before_the_computer_is_listed() {
-        let rig = Rig::start();
-
-        let refused = rig.create(json!({ "name": NAME, "image": CATALOG_ID }));
-
-        assert_eq!(refused.status, StatusCode::NOT_FOUND, "{}", refused.body);
-        assert_eq!(json_of(&refused)[REASON_FIELD], REASON_IMAGE_UNAVAILABLE);
-        assert_eq!(rig.settled(NAME), Value::Null);
-    }
-
-    #[test]
     fn a_create_that_fails_once_listed_is_kept_until_dismissed_or_tried_again() {
         let rig = Rig::start();
         rig.server

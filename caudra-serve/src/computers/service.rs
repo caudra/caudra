@@ -227,7 +227,8 @@ struct FakeKernel {
 }
 
 /// The in-memory backend, on which the catalog's desktop images declare their desktop as their
-/// labels would, so a computer made from one answers on an in-memory desktop.
+/// labels would, so a computer made from one answers on an in-memory desktop. Each has the digest
+/// the catalog pins, as a pull of it would.
 #[cfg(debug_assertions)]
 fn fake_backend(config: &ComputersConfig) -> FakeBackend {
     let backend = FakeBackend::default();
@@ -238,9 +239,10 @@ fn fake_backend(config: &ComputersConfig) -> FakeBackend {
     match Catalog::new(&config.images) {
         Ok(catalog) => {
             for image in catalog.images().iter().filter(|image| image.desktop) {
+                let digest = image.digest.as_deref().unwrap_or(FAKE_DESKTOP_DIGEST);
                 let info = ImageInfo {
                     labels: labels.clone(),
-                    digest: Some(FAKE_DESKTOP_DIGEST.to_owned()),
+                    digest: Some(digest.to_owned()),
                     ..ImageInfo::default()
                 };
                 backend.add_image(&image.pull_reference(), info);
