@@ -72,4 +72,11 @@ describe("a box whose text grows while live", () => {
     await show(lines(20), false)
     expect(pre.scrollTop).toBe(0)
   })
+
+  test.each([true, false])("the last chunk settles with the reader following: %p", async (following) => {
+    const pre = await mount(lines(10), true)
+    await scrollTo(pre, following ? end(pre) : 0)
+    await show(lines(20), false)
+    expect(pre.scrollTop).toBe(following ? pre.scrollHeight : 0)
+  })
 })

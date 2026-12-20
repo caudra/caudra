@@ -1,10 +1,10 @@
 import { ChevronsDownUpIcon, HandIcon, InfoIcon, KeyRoundIcon, ListTreeIcon, MessageCircleQuestionIcon, SquareIcon, SquareTerminalIcon } from "lucide-react"
-import { memo, useContext, useState } from "react"
+import { memo, useCallback, useContext, useMemo, useState, useSyncExternalStore } from "react"
 
 import type { TaskReport } from "@/acp/tasks"
 import { attend } from "#web/chat/attention"
 import { AsideFacts, ThreadBreak } from "#web/btw/prompt"
-import { brief } from "@/chat/budget"
+import { brief, SHOWN_CHARS } from "@/chat/budget"
 import { isOpen } from "@/chat/calls"
 import { Activity, CardTitle, ChildFrame, ChildSummary, Facts } from "#web/chat/children/delegation-card"
 import { NOTICE_ICONS, NoticeStack, ObservationRow } from "#web/chat/notices/stack"
@@ -12,7 +12,8 @@ import { toolKey } from "@/chat/draft"
 import { CITE_PROMPT, CITE_REPLY } from "@/chat/cite-words"
 import { CHILD_DETAILS } from "@/chat/children/words"
 import type { TimelineRow } from "@/chat/timeline"
-import { Markdown } from "#web/chat/markdown"
+import { Markdown, WHOLE_PARSE_MS } from "#web/chat/markdown"
+import { wholeDocument } from "@/chat/markdown-blocks"
 import { reviewParts } from "@/chat/review"
 import { ReviewCard } from "#web/chat/review-card"
 import { messageDetails } from "@/chat/message-details"
@@ -27,7 +28,7 @@ import { WorkGroup } from "#web/chat/tools/group"
 import { DecisionChips } from "#web/chat/tools/decisions"
 import { holdsAnswers, STATE_LABELS } from "@/chat/tools/model"
 import { ToolRow } from "#web/chat/tools/row"
-import { ServicesContext, useItem, useMessageText, useTranscript } from "@/chat/transcript"
+import { ServicesContext, TranscriptContext, useItem, useTranscript } from "@/chat/transcript"
 import { isSecretAsk, secretQuestion } from "@/chat/question"
 import { RUNNING_TASK, TASK_EXECUTIONS } from "@/chat/shell-view"
 import { OpenShell } from "#web/chat/shells/open-shell"
@@ -53,6 +54,10 @@ const COMPACTING = "Compacting context…"
 export const EVENT_DETAILS = "Additional event details"
 export const ASK_KINDS: Record<Ask["kind"], string> = { permission: "Permission", form: "Question", question: "Question" }
 export const SECRET_ASK = "Secret"
+const IMMEDIATE_CHARS = 256
+const LONG_BLOCK_CHARS = 4096
+const REPLY_MS = 50
+const LONG_BLOCK_MS = 100
 /** The way to a background task in Tasks, drawn as the button a child's card opens its conversation with. */
 const TASKS_BUTTON = cn(buttonVariants({ variant: "outline", size: "xs" }), "min-h-0 no-underline max-md:min-h-11 pointer-coarse:min-h-11")
 
@@ -61,12 +66,54 @@ function messageOf(transcript: Transcript, id: string): MessageItem | undefined 
   return item?.type === "message" ? item : undefined
 }
 
+function replyInterval(text: string) {
+  if (wholeDocument(text.slice(0, SHOWN_CHARS))) return WHOLE_PARSE_MS
+  if (text.length <= IMMEDIATE_CHARS) return 0
+  return text.length > LONG_BLOCK_CHARS && !text.includes("\n\n", text.length - LONG_BLOCK_CHARS) ? LONG_BLOCK_MS : REPLY_MS
+}
+
+function useReplyText(id: string, streaming: boolean) {
+  const source = useContext(TranscriptContext)
+  const read = useCallback(() => messageOf(source.get(), id)?.text ?? "", [source, id])
+  const subscribe = useMemo(() => {
+    if (!streaming) return source.subscribe
+    return (notify: () => void) => {
+      let drawn = read()
+      let last = performance.now()
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const draw = () => {
+        clearTimeout(timer)
+        timer = undefined
+        if (document.hidden) return
+        drawn = read()
+        last = performance.now()
+        notify()
+      }
+      const stop = source.subscribe(() => {
+        if (timer !== undefined || document.hidden) return
+        const next = read()
+        if (next === drawn) return
+        const wait = replyInterval(next) - (performance.now() - last)
+        if (wait <= 0) draw()
+        else timer = setTimeout(draw, wait)
+      })
+      document.addEventListener("visibilitychange", draw)
+      return () => {
+        stop()
+        clearTimeout(timer)
+        document.removeEventListener("visibilitychange", draw)
+      }
+    }
+  }, [source, read, streaming])
+  return useSyncExternalStore(subscribe, read, read)
+}
+
 /** The one reader of a message's text, so a chunk of it redraws nothing else. */
 const MessageText = memo(function MessageText({ id }: { id: string }) {
-  const text = useMessageText(id)
   const streaming = useStreaming(id)
+  const text = useReplyText(id, streaming)
   const role = useTranscript((shown) => messageOf(shown, id)?.role)
-  if (role !== "user") return <Markdown text={text} streaming={streaming} />
+  if (role !== "user") return <Markdown text={text} streaming={streaming} paced={streaming} />
   return reviewParts(text).map((part, index) => part.notes ? <ReviewCard key={index} notes={part.notes} /> : <Markdown key={index} text={part.text} streaming={streaming} />)
 })
 

@@ -322,10 +322,11 @@ function blockBases(blocks: readonly string[]): number[] {
 /** `value` as it was at most `wait` ms ago: each change shows once `wait`
  * passed since the last one shown, however often it changes meanwhile, and
  * the last change always shows. */
-function useThrottled<T>(value: T, wait: number): T {
-  const [settled, setSettled] = useState(value)
+function useThrottled(value: string, wait: number, paced: boolean): string {
+  const [settled, setSettled] = useState(paced ? null : value)
+  if (paced !== (settled === null)) setSettled(paced ? null : value)
   const latest = useRef(value)
-  const pending = settled !== value
+  const pending = !paced && settled !== value
   useLayoutEffect(() => {
     latest.current = value
   })
@@ -336,7 +337,7 @@ function useThrottled<T>(value: T, wait: number): T {
     const timer = setTimeout(() => setSettled(latest.current), wait)
     return () => clearTimeout(timer)
   }, [pending, settled, wait])
-  return settled
+  return settled ?? value
 }
 
 /** Agent-written Markdown, a page at a time. Raw HTML in it shows as text,
@@ -356,6 +357,7 @@ export function Markdown({
   className,
   density = "compact",
   streaming = false,
+  paced = false,
   paginate = true,
   html = false,
   page,
@@ -365,6 +367,7 @@ export function Markdown({
   className?: string
   density?: Density
   streaming?: boolean
+  paced?: boolean
   paginate?: boolean
   html?: boolean
   /** For a file's preview with `html`: the prefix of every id in it, headings given GitHub's
@@ -382,7 +385,7 @@ export function Markdown({
   const ownPrefix = `${useId()}-`
   const prefix = page ?? ownPrefix
   const document = wholeDocument(clipped)
-  const whole = useThrottled(document ? shown : "", WHOLE_PARSE_MS)
+  const whole = useThrottled(document ? shown : "", WHOLE_PARSE_MS, paced)
   const blocks = useMemo(
     () => (html ? [shown] : wholeDocument(whole) ? [whole] : markdownBlocks(shown)),
     [html, whole, shown]
