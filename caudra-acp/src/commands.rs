@@ -199,8 +199,7 @@ pub(crate) fn cd_args(blocks: &[ContentBlock]) -> Option<&str> {
     let [ContentBlock::Text(text)] = blocks else {
         return None;
     };
-    parse_command(&text.text)
-        .and_then(|(name, args)| (name == CD_COMMAND).then_some(args))
+    parse_command(&text.text).and_then(|(name, args)| (name == CD_COMMAND).then_some(args))
 }
 
 /// The text a side question runs for `text` that names one of `custom`, as the TUI's `/btw`
@@ -335,7 +334,8 @@ mod tests {
     #[test_case(true, &[COMPACT_COMMAND, CONTINUE_COMMAND, CD_COMMAND] ; "to_a_client_that_follows_moves")]
     #[test_case(false, &[COMPACT_COMMAND, CONTINUE_COMMAND] ; "to_any_other_client")]
     fn an_empty_catalog_still_offers_the_built_ins(follows_moves: bool, expected: &[&str]) {
-        let listed = serde_json::to_value(CommandCatalog::default().commands(follows_moves)).unwrap();
+        let listed =
+            serde_json::to_value(CommandCatalog::default().commands(follows_moves)).unwrap();
         let names: Vec<&Value> = listed
             .as_array()
             .unwrap()
@@ -348,7 +348,10 @@ mod tests {
     #[test]
     fn a_skill_named_cd_is_offered_to_a_client_that_does_not_follow_moves() {
         let listed = catalog().commands(false);
-        let cd = listed.iter().find(|command| command.name == CD_COMMAND).unwrap();
+        let cd = listed
+            .iter()
+            .find(|command| command.name == CD_COMMAND)
+            .unwrap();
         assert_eq!(cd.description, SKILL_DESCRIPTION);
     }
 

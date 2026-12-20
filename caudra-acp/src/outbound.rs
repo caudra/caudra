@@ -13,9 +13,9 @@ use std::{iter, slice};
 
 use agent_client_protocol_schema::v1::{
     AgentNotification, AgentRequest, AgentResponse, AvailableCommand, AvailableCommandsUpdate,
-    CancelRequestNotification, CurrentModeUpdate,
-    Error as AcpError, JsonRpcMessage, Meta, Notification, Request, RequestId, Response, SessionId,
-    SessionInfoUpdate, SessionNotification, SessionUpdate, StopReason,
+    CancelRequestNotification, CurrentModeUpdate, Error as AcpError, JsonRpcMessage, Meta,
+    Notification, Request, RequestId, Response, SessionId, SessionInfoUpdate, SessionNotification,
+    SessionUpdate, StopReason,
 };
 use caudra_agent::headless::SavedRun;
 use caudra_agent::session::SessionSnapshot;

@@ -41,7 +41,10 @@ pub fn validate(name: &str) -> Result<(), NameError> {
     if name.ends_with('-') {
         return Err(NameError::TrailingHyphen);
     }
-    if let Some(reserved) = RESERVED_NAMES.into_iter().find(|reserved| *reserved == name) {
+    if let Some(reserved) = RESERVED_NAMES
+        .into_iter()
+        .find(|reserved| *reserved == name)
+    {
         return Err(NameError::Reserved(reserved));
     }
     Ok(())

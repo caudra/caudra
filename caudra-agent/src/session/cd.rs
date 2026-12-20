@@ -85,6 +85,10 @@ mod tests {
     #[test]
     fn a_missing_path_is_refused() {
         let base = tempfile::tempdir().unwrap();
-        assert!(cd_target(NESTED, base.path()).unwrap_err().starts_with("cd: "));
+        assert!(
+            cd_target(NESTED, base.path())
+                .unwrap_err()
+                .starts_with("cd: ")
+        );
     }
 }
