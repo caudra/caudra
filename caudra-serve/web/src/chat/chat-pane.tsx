@@ -4,7 +4,6 @@ import { useDefaultLayout } from "react-resizable-panels"
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "#web/components/ui/resizable"
 
 import type { EditRequest } from "@/acp/changes"
-import { useTurnEndRefresh } from "@/changes/turn-end-refresh"
 
 import { Composer } from "#web/composer/composer"
 import { HeldPrompts } from "#web/composer/held-prompts"
@@ -25,7 +24,6 @@ import { TodoPanel } from "#web/chat/todos/panel"
 import { SessionControlsPanel, type ControlsSection } from "#web/controls/button"
 import { ServicesContext, useEarlierHistory, useSessionTranscript, type ChatServices } from "@/chat/transcript"
 import { TurnFooter } from "#web/chat/turn/footer"
-import { lastPrompt } from "@/chat/turns"
 import type { ChatSession, SessionFields, Transcript } from "@/chat/types"
 import { Notice } from "#web/components/surfaces/notice"
 import { useSideViewMode } from "#web/components/surfaces/side-view"
@@ -34,7 +32,6 @@ import { Input } from "#web/components/ui/input"
 import { closedNotice, REOPEN } from "@/headless/composer"
 import { sessionOn } from "@/nodes/routing"
 import { HeldBanner } from "#web/sessions/held-banner"
-import { RenameSessionDialog } from "#web/sessions/rename-dialog"
 import { StoppedBanner } from "#web/sessions/stopped-banner"
 import { OpenHooks } from "#web/status/activity-chips"
 import { StatusStrip } from "#web/status/strip"
@@ -216,7 +213,6 @@ function Session({ session }: { session: ChatSession }) {
   useEffect(() => {
     if (reveal?.keys.length === 0 && session.readiness !== "loading") revealed()
   }, [reveal, session.readiness, revealed])
-  useTurnEndRefresh(session.id, lastPrompt(session.turns), running)
   const [controls, setControls] = useState<{ section?: ControlsSection } | null>(null)
   const actions = useMemo(
     () => <ChatActions sessionId={session.id} node={session.node} cwd={session.cwd} openControls={() => setControls({})} />,
@@ -265,9 +261,6 @@ function Session({ session }: { session: ChatSession }) {
       <div ref={setPane} className="flex min-h-0 flex-1 flex-col" data-testid="chat" data-session-id={session.id} data-busy={running}>
         <SideQuestionPanel sessionId={session.id} />
         {controls && <SessionControlsPanel sessionId={session.id} section={controls.section} close={() => setControls(null)} />}
-        <RenameSessionDialog
-          session={{ id: session.id, cwd: session.cwd ?? "", title: session.title, name: session.title || UNTITLED_SESSION, node: session.node }}
-        />
         <ResizablePanelGroup orientation="horizontal" className="relative min-h-0 flex-1" defaultLayout={layout.defaultLayout} onLayoutChanged={split ? layout.onLayoutChanged : undefined}>
           <ResizablePanel id={MAIN_PANEL} minSize={split ? "420px" : 0} className="flex min-h-0 flex-col" inert={covered} data-testid="parent-lane">
             <ServicesContext value={services}>
