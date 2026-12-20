@@ -486,10 +486,12 @@ internal fun Conversation(
     read: suspend (OutputRef) -> List<OutputSection>,
 ) {
     val newest = state.entries.lastOrNull()?.key
+    val start = rememberStreamStart(newest, state.entries.size, state.running && state.phase == Phase.Ready)
     ConversationList(list, searching, newest, state.running) {
         if (state.running) item(key = WORKING_KEY) { Working(state.stopping) }
         items(state.entries.asReversed(), key = { it.key }, contentType = { it::class }) {
-            EntryRow(it, read, !state.sending, cite, review, streaming = state.running && it.key == newest)
+            val streaming = state.running && it.key == newest
+            EntryRow(it, read, !state.sending, cite, review, streaming = streaming, start = if (streaming) start else null)
         }
         val history = state.history
         if (!searching && history != null && state.phase == Phase.Ready) item(key = "history:${history.cursor}") {

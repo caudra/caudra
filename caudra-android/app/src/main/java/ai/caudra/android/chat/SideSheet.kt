@@ -169,6 +169,7 @@ private fun SideHeader(side: SideConversation) {
 private fun SideThread(side: SideConversation, exchanges: List<SideExchange>, read: suspend (OutputRef) -> List<OutputSection>) {
     val latest = exchanges.lastOrNull()
     val newest = latest?.let { "${it.id}:${it.entries.lastOrNull()?.key}" }
+    val start = rememberStreamStart(newest, latest?.entries?.size ?: 0, side.busy)
     val colors = MaterialTheme.colorScheme
     ConversationList(rememberLazyListState(), false, newest, side.busy) {
         if (side.busy) item("working") { Working(side.stopping != null) }
@@ -187,7 +188,8 @@ private fun SideThread(side: SideConversation, exchanges: List<SideExchange>, re
                 item("suggestion:$id") { SuggestionCard(suggestion, side.about) }
             }
             items(exchange.visibleEntries.asReversed(), key = { "entry:$id:${it.key}" }, contentType = { it::class }) {
-                EntryRow(it, read, false, {}, {}, streaming = exchange.outcome == SideOutcome.Running && it == exchange.entries.lastOrNull())
+                val streaming = exchange.outcome == SideOutcome.Running && it == exchange.entries.lastOrNull()
+                EntryRow(it, read, false, {}, {}, streaming = streaming, start = if (streaming && exchange === latest) start else null)
             }
             item("question:$id") {
                 Column(horizontalAlignment = Alignment.End, modifier = Modifier.fillMaxWidth()) {

@@ -31,11 +31,13 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.MutableState
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -132,12 +134,13 @@ private class Ink(
 }
 
 @Composable
-internal fun Markdown(text: String, modifier: Modifier = Modifier, privateChat: Boolean = false, streaming: Boolean = false) {
+internal fun Markdown(text: String, modifier: Modifier = Modifier, privateChat: Boolean = false, streaming: Boolean = false, start: StreamStart? = null) {
     var pages by rememberSaveable { mutableIntStateOf(1) }
     val shown = remember(text, pages) { markdownPage(text, pages) }
     val splitter = remember { MarkdownChunks() }
     val chunks = remember(shown) { splitter.split(shown) }
     val more = shown.length < text.length
+    val reveal = rememberReveal(shown, pages, streaming, start)
     val review = remember { mutableStateOf<Target?>(null) }
     (review.value as? Target.Web)?.let { ReviewLink(it.url) { review.value = null } }
     val colors = MaterialTheme.colorScheme
@@ -160,7 +163,9 @@ internal fun Markdown(text: String, modifier: Modifier = Modifier, privateChat: 
                                 Footnote(block, ink) { review.value = null }
                             }
                         }
-                        MarkdownBlock(block, ink, 0, if (more && last && at == blocks.lastIndex) COPY_SHOWN_CODE else COPY_CODE)
+                        CompositionLocalProvider(LocalReveal provides reveal) {
+                            MarkdownBlock(block, ink, 0, if (more && last && at == blocks.lastIndex) COPY_SHOWN_CODE else COPY_CODE)
+                        }
                     }
                 }
             }
@@ -203,7 +208,12 @@ private fun Blocks(blocks: List<Block>, ink: Ink, depth: Int) {
 @Composable
 private fun RichText(spans: List<Span>, ink: Ink, style: TextStyle, modifier: Modifier = Modifier, align: TextAlign = TextAlign.Unspecified) {
     val text = remember(spans, ink) { ink.text(spans) }
-    Text(text, modifier, style = style, textAlign = align)
+    val reveal = LocalReveal.current
+    val words = if (reveal == Reveal.Off) null else {
+        val scope = rememberCoroutineScope()
+        remember { WordReveals(scope) }.also { SideEffect { it.update(text.text, reveal == Reveal.Append) } }
+    }
+    Text(text, modifier.then(words?.draw ?: Modifier), style = style, textAlign = align, onTextLayout = words?.measure ?: {})
 }
 
 @Composable
@@ -275,12 +285,14 @@ private fun MarkdownTable(table: Block.Table, ink: Ink) {
     )
     Layout(
         content = {
-            table.header.forEachIndexed { column, spans -> Cell(spans, column, colors.surfaceContainerHigh, true) }
-            table.rows.forEachIndexed { row, cells ->
-                cells.forEachIndexed { column, spans -> Cell(spans, column, if (row % 2 == 1) stripe else Color.Transparent, false) }
+            CompositionLocalProvider(LocalReveal provides Reveal.Off) {
+                table.header.forEachIndexed { column, spans -> Cell(spans, column, colors.surfaceContainerHigh, true) }
+                table.rows.forEachIndexed { row, cells ->
+                    cells.forEachIndexed { column, spans -> Cell(spans, column, if (row % 2 == 1) stripe else Color.Transparent, false) }
+                }
             }
         },
-        modifier = Modifier.horizontalScroll(rememberScrollState()),
+        modifier = Modifier.blockReveal().horizontalScroll(rememberScrollState()),
     ) { cells, _ ->
         val rows = cells.size / columns
         val minWidth = MIN_CELL_WIDTH.roundToPx()

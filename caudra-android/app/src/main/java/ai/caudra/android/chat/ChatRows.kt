@@ -97,6 +97,7 @@ internal fun EntryRow(
     cite: (String) -> Unit,
     review: (List<PassageSource>) -> Unit,
     streaming: Boolean = false,
+    start: StreamStart? = null,
 ) {
     if (entry is Compaction) {
         Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
@@ -113,7 +114,7 @@ internal fun EntryRow(
             when (entry) {
                 is Message -> when (entry.role) {
                     Role.User -> UserMessage(entry.text)
-                    Role.Agent -> Markdown(entry.text, streaming = streaming)
+                    Role.Agent -> Markdown(entry.text, streaming = streaming, start = start)
                     Role.Thought -> Thought(entry.text, streaming)
                 }
                 is ToolCall -> ToolCard(entry, read)
@@ -232,7 +233,7 @@ private fun UserMessage(text: String) {
 internal fun CodeBlock(block: Block.Code, copyLabel: String? = null) {
     val colors = MaterialTheme.colorScheme
     val wrap = remember(block.text) { block.text.lineSequence().any { it.length > MAX_CODE_COLUMNS } }
-    Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp), color = colors.surfaceContainer) {
+    Surface(Modifier.blockReveal().fillMaxWidth(), shape = RoundedCornerShape(14.dp), color = colors.surfaceContainer) {
         Column(Modifier.padding(vertical = 12.dp)) {
             if (copyLabel != null) Row(
                 Modifier.padding(horizontal = 14.dp), verticalAlignment = Alignment.CenterVertically,

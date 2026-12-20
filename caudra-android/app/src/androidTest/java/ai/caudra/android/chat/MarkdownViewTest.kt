@@ -1,9 +1,15 @@
 package ai.caudra.android.chat
 
 import ai.caudra.android.CaudraTheme
+import android.animation.ValueAnimator
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.material3.Surface
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasScrollAction
@@ -11,10 +17,14 @@ import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTouchInput
+import androidx.test.filters.SdkSuppress
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 
@@ -23,6 +33,66 @@ private const val COLUMNS = 8
 
 class MarkdownViewTest {
     @get:Rule val ui = createComposeRule()
+
+    @SdkSuppress(minSdkVersion = 26)
+    @Test fun onlyAppendedWordsRevealAndReopeningShowsTheFinishedTextImmediately() {
+        val source = mutableStateOf("**Ready**")
+        val visible = mutableStateOf(true)
+        ui.mainClock.autoAdvance = false
+        ui.setContent {
+            CaudraTheme {
+                val start = rememberStreamStart("reply", 1, true)
+                Surface(Modifier.fillMaxWidth()) {
+                    if (visible.value) Markdown(source.value, streaming = true, start = start)
+                }
+            }
+        }
+        fun frame() = ui.onRoot().captureToImage().asAndroidBitmap()
+        val before = frame()
+        ui.runOnIdle { source.value += " [notes]($LINK)" }
+        ui.mainClock.advanceTimeByFrame()
+        val arriving = frame()
+        ui.mainClock.advanceTimeBy(80)
+        val middle = frame()
+        ui.mainClock.advanceTimeBy(160)
+        val complete = frame()
+        if (ValueAnimator.areAnimatorsEnabled()) {
+            assertTrue(before.sameAs(arriving))
+            assertFalse(middle.sameAs(arriving))
+            assertFalse(middle.sameAs(complete))
+        } else assertTrue(arriving.sameAs(complete))
+        ui.runOnIdle { visible.value = false }
+        ui.mainClock.advanceTimeByFrame()
+        ui.runOnIdle { visible.value = true }
+        ui.mainClock.advanceTimeByFrame()
+        assertTrue(complete.sameAs(frame()))
+        ui.onNodeWithText("Ready notes").assertIsDisplayed()
+    }
+
+    @SdkSuppress(minSdkVersion = 26)
+    @Test fun newCodeAndTableBlocksFadeOnceWithoutRestartingForEachRow() {
+        val source = mutableStateOf("Ready")
+        ui.mainClock.autoAdvance = false
+        ui.setContent { CaudraTheme { Surface { Markdown(source.value, streaming = true) } } }
+        ui.runOnIdle { source.value += "\n\n```kotlin\nval n = 1\n```\n\n| One | Two |\n|---|---|\n| A | B |" }
+        ui.mainClock.advanceTimeByFrame()
+        fun frame() = ui.onRoot().captureToImage().asAndroidBitmap()
+        val arriving = frame()
+        ui.mainClock.advanceTimeBy(80)
+        val middle = frame()
+        ui.mainClock.advanceTimeBy(112)
+        val complete = frame()
+        if (ValueAnimator.areAnimatorsEnabled()) {
+            assertFalse(arriving.sameAs(middle))
+            assertFalse(middle.sameAs(complete))
+        } else assertTrue(arriving.sameAs(complete))
+        ui.runOnIdle { source.value += "\n| C | D |" }
+        ui.mainClock.advanceTimeByFrame()
+        val more = frame()
+        ui.mainClock.advanceTimeBy(200)
+        assertTrue(more.sameAs(frame()))
+        ui.onNodeWithText("D").assertExists()
+    }
 
     @Test fun streamedTableHeaderBecomesAScrollableTable() {
         val source = mutableStateOf("| Name | Value")
