@@ -23,6 +23,8 @@ const UNPREVIEWABLE = "This image format cannot be previewed."
 const NOT_MODIFIED = 304
 const PRECONDITION_FAILED = 412
 const NOT_STREAMED = 415
+const RETRY_DELAYS_MS = [200, 700]
+const GATEWAY_ERRORS = new Set([502, 503, 504])
 const IMAGE_TYPES = new Set([
   "image/png",
   "image/jpeg",
@@ -46,8 +48,57 @@ export type ImageTarget = {
 }
 export type ImageRead = { blob: Blob; etag: string | null }
 
+export function imageNode(source: ImageSource, { tree, node }: ImageTarget): NodeId {
+  if (source.type === "base64") return SELF_NODE
+  if (source.type === "media") return source.node ?? node ?? tree?.node ?? SELF_NODE
+  return source.node ?? tree?.node ?? node ?? SELF_NODE
+}
+
 export function mediaRequest(path: string, init?: RequestInit) {
   return signedIn(globalThis.fetch.bind(globalThis), localStorage, MAX_REFUSAL_BYTES)(path, init)
+}
+
+export class InterruptedRead extends Error {}
+
+export function backoff(signal: AbortSignal, ms: number) {
+  return new Promise<void>((resolve, reject) => {
+    signal.throwIfAborted()
+    const aborted = () => { clearTimeout(timer); reject(signal.reason) }
+    const timer = setTimeout(() => { signal.removeEventListener("abort", aborted); resolve() }, ms)
+    signal.addEventListener("abort", aborted, { once: true })
+  })
+}
+
+async function retryRead<T>(signal: AbortSignal, read: (send: Send) => Promise<T>): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    signal.throwIfAborted()
+    let refused: number | null = null
+    const send = signedIn(async (path, init) => {
+      const response = await fetch(path, init)
+      if (!response.ok) refused = response.status
+      return response
+    }, localStorage, MAX_REFUSAL_BYTES)
+    try {
+      return await read(send)
+    } catch (error) {
+      signal.throwIfAborted()
+      if (refused === null && !(error instanceof TypeError)) throw error
+      if (refused !== null && !GATEWAY_ERRORS.has(refused)) {
+        if (error instanceof TypeError) throw new Refused(`HTTP ${refused}`, refused)
+        throw error
+      }
+      const delay = RETRY_DELAYS_MS[attempt]
+      if (delay === undefined) {
+        throw new InterruptedRead(refused ? `Could not load preview (HTTP ${refused}).` : "The connection was interrupted.")
+      }
+      await backoff(signal, delay + Math.random() * delay / 2)
+    }
+  }
+}
+
+export function probeMedia(hash: string, signal: AbortSignal, node?: NodeId, session?: string) {
+  const url = sessionHint(mediaUrl(hash, node), session, node)
+  return retryRead(signal, (send) => send(url, { method: "HEAD", signal }))
 }
 
 function statusOf(error: unknown): unknown {
@@ -204,18 +255,22 @@ export async function fetchImage(
     })
     return { blob, etag: null }
   }
-  let url = sourceUrl(source, tree, node)
-  if (source.type === "media") url = sessionHint(url, session, source.node ?? tree?.node ?? node)
-  let response: Response
-  try {
-    response = await mediaRequest(url, { signal, ...(etag !== null && { headers: { "If-None-Match": etag } }) })
-  } catch (error) {
-    if (error instanceof Refused && error.status === NOT_MODIFIED) return null
-    throw error
-  }
-  const blob = await response.blob()
-  if (!IMAGE_TYPES.has(blob.type.split(";")[0])) throw new Error(UNPREVIEWABLE)
-  return { blob, etag: response.headers.get("ETag") }
+  const target = imageNode(source, { tree, node })
+  const url = source.type === "media"
+    ? sessionHint(mediaUrl(source.sha256, target), session, target)
+    : sourceUrl(source, tree, node)
+  return retryRead(signal, async (send) => {
+    let response: Response
+    try {
+      response = await send(url, { signal, ...(etag !== null && { headers: { "If-None-Match": etag } }) })
+    } catch (error) {
+      if (error instanceof Refused && error.status === NOT_MODIFIED) return null
+      throw error
+    }
+    const blob = await response.blob()
+    if (!IMAGE_TYPES.has(blob.type.split(";")[0])) throw new Error(UNPREVIEWABLE)
+    return { blob, etag: response.headers.get("ETag") }
+  })
 }
 
 /** The bytes `source` names as an object URL, which the caller revokes. */

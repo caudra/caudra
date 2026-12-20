@@ -1,4 +1,4 @@
-import { fetchImage, type ImageRead, type ImageTarget } from "./client"
+import { fetchImage, imageNode, type ImageRead, type ImageTarget } from "./client"
 import { cyrb53 } from "@/lib/hash"
 import { mediaKey, type ImageSource } from "@/media/model"
 
@@ -8,7 +8,7 @@ const ABORTED = "The image read was cancelled."
 
 /** Reads `key`'s bytes, or null when the copy tagged `etag` is still current. */
 export type ImageLoad = (signal: AbortSignal, etag: string | null) => Promise<ImageRead | null>
-type Entry = ImageRead & { url: string | null; revalidating: boolean }
+type Entry = ImageRead & { url: string | null; revalidating?: AbortController }
 type Flight = { promise: Promise<Blob>; controller: AbortController; waiting: number }
 export type ImageStore = ReturnType<typeof imageStore>
 const aborted = () => new DOMException(ABORTED, "AbortError")
@@ -30,6 +30,7 @@ export function imageStore({ maxImages = MAX_IMAGES, maxBytes = MAX_BYTES } = {}
     const entry = entries.get(key)
     if (!entry) return
     entries.delete(key)
+    entry.revalidating?.abort()
     bytes -= entry.blob.size
     if (entry.url) URL.revokeObjectURL(entry.url)
   }
@@ -41,21 +42,21 @@ export function imageStore({ maxImages = MAX_IMAGES, maxBytes = MAX_BYTES } = {}
   }
   const keep = (key: string, read: ImageRead) => {
     drop(key)
-    entries.set(key, { ...read, url: null, revalidating: false })
+    entries.set(key, { ...read, url: null })
     bytes += read.blob.size
     evict(key)
     notify(key)
     return read.blob
   }
   const revalidate = (key: string, entry: Entry, load: ImageLoad) => {
-    entry.revalidating = true
-    load(new AbortController().signal, entry.etag)
+    entry.revalidating = new AbortController()
+    load(entry.revalidating.signal, entry.etag)
       .then((read) => {
         if (read && entries.get(key) === entry && read.etag !== entry.etag) keep(key, read)
       })
       .catch(() => undefined)
       .finally(() => {
-        entry.revalidating = false
+        entry.revalidating = undefined
       })
   }
   const wait = (key: string, flight: Flight, signal?: AbortSignal): Promise<Blob> => {
@@ -179,16 +180,17 @@ export type ImageScope = ImageTarget & { treeKey?: string }
 /** The store key of `source`: a worktree file or diff side also names the
  * node it is read from, and a file the worktree `treeKey` resolves it in;
  * inline bytes go by length and hash. */
-export function imageKey(source: ImageSource, { treeKey = "", node }: ImageScope = {}): string {
+export function imageKey(source: ImageSource, target: ImageScope = {}): string {
+  const node = imageNode(source, target)
   switch (source.type) {
     case "base64":
       return `base64:${source.media_type}:${source.data.length}:${hashOf(source, source.data)}`
     case "file":
-      return `file:${source.node ?? node ?? ""}:${treeKey}:${mediaKey({ kind: "image", title: "", source })}`
+      return `file:${target.treeKey ?? ""}:${mediaKey({ kind: "image", title: "", source: { ...source, node } })}`
     case "revision":
-      return `${source.node ?? node ?? ""}:${mediaKey({ kind: "image", title: "", source })}`
+      return mediaKey({ kind: "image", title: "", source: { ...source, node } })
     case "media":
-      return mediaKey({ kind: "image", title: "", source })
+      return `media:${node}:${source.sha256}`
   }
 }
 

@@ -2,6 +2,7 @@ import { createContext, useContext, useEffect, useRef, useState, type ReactNode 
 import { z } from "zod"
 import { useNear } from "#web/chat/near"
 import { DEVICE_TOKEN } from "@/store/shell"
+import { backoff } from "./client"
 
 export const MEDIA_UNAVAILABLE = "Media unavailable"
 export const MEDIA_TOO_LARGE = "This image is larger than 25 MiB"
@@ -76,15 +77,6 @@ export function createMediaResolver(source: MediaSource, options: { base?: strin
 }
 
 export type MediaRetryBudget = { expired: boolean; busy: boolean }
-function backoff(signal: AbortSignal) {
-  return new Promise<void>((resolve, reject) => {
-    if (signal.aborted) { reject(signal.reason); return }
-    const aborted = () => { clearTimeout(timer); reject(signal.reason) }
-    const timer = setTimeout(() => { signal.removeEventListener("abort", aborted); resolve() }, MEDIA_RETRY_MS)
-    signal.addEventListener("abort", aborted, { once: true })
-  })
-}
-
 export async function inspectRemoteMedia(resolver: MediaResolver, url: string, signal: AbortSignal, budget: MediaRetryBudget, wait = backoff): Promise<{ path: string; type: string } | null> {
   let path = ticketPathSchema.parse(await resolver.ticket(url))
   while (path) {
@@ -92,7 +84,7 @@ export async function inspectRemoteMedia(resolver: MediaResolver, url: string, s
     const response = await resolver.fetch(path, { headers: { Range: "bytes=0-0" }, signal, redirect: "error" })
     await response.body?.cancel()
     if (response.status === 404 && !budget.expired) { budget.expired = true; path = ticketPathSchema.parse(await resolver.ticket(url, true)); continue }
-    if (response.status === 503 && !budget.busy) { budget.busy = true; await wait(signal); continue }
+    if (response.status === 503 && !budget.busy) { budget.busy = true; await wait(signal, MEDIA_RETRY_MS); continue }
     if (response.status === 413) throw new Error(MEDIA_TOO_LARGE)
     if (response.status === 415) throw new Error(MEDIA_UNSUPPORTED)
     if (response.status === 503) throw new Error(MEDIA_BUSY)
