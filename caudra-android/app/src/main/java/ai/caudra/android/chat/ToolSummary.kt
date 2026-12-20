@@ -62,7 +62,7 @@ internal data class ToolSummary(
     val removed: Int?,
 ) {
     val headline get() = listOfNotNull(verb, target.takeIf(String::isNotBlank)).joinToString(" ")
-    val detail get() = state.takeUnless { tone == ToolTone.Running || tone == ToolTone.Done }
+    val detail get() = state.takeIf { tone == ToolTone.Approval || !tone.active && tone != ToolTone.Done }
 }
 
 internal val ToolCall.expandable: Boolean get() = body != null || output != null || deferred != null || script != null
@@ -71,7 +71,7 @@ internal val ToolCall.shell: Boolean get() = tool == "shell" || hints?.family ==
 internal fun ToolBody?.hasArtifact(): Boolean = when (this) {
     is ArtifactSource -> true
     is ToolBody.Media -> image != null
-    is ToolBody.Snippet -> calls.any { it.body.hasArtifact() }
+    is ToolBody.Snippet -> calls.any { it.inlinePreview() }
     is ToolBody.Calls -> calls.any { it.inlinePreview() }
     else -> false
 }
