@@ -73,10 +73,12 @@ test("controls and menu items show a hand, list rows an arrow, disabled actions 
   const file = page.getByRole("tree", { name: "Worktree files" }).getByRole("treeitem", { name: FILE, exact: true })
   await expect(file).toHaveCSS("cursor", ARROW)
   await file.click()
-  await page.getByRole("button", { name: /^Open Editors/ }).click()
+  await page.getByRole("button", { name: "Files menu" }).click()
+  await page.getByRole("menuitem", { name: "Open editors" }).click()
   const saveAll = page.getByRole("button", { name: "Save all", exact: true })
   await expect(saveAll).toBeDisabled()
   await expect(saveAll).toHaveCSS("cursor", REFUSED)
+  await page.keyboard.press("Escape")
 
   await page.getByRole("button", { name: "New tab", exact: true }).click()
   await page.getByTestId("new-terminal").click()
