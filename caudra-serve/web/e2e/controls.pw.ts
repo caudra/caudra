@@ -332,7 +332,7 @@ test("a prompt that would plan behind Build work asks how it goes in, and keeps 
     await holdRun(page, CANCEL_PROMPT, 1)
     await switchMode(page, PLAN_MODE)
     const kept = await refusedForChoice(page, answered, PLAN_QUEUE_PROMPT)
-    await expect(kept.dialog.getByRole("button")).toHaveText([PLAN_CHOICE_TEXTS.keepEditing, PLAN_CHOICE_TEXTS.queue, PLAN_CHOICE_TEXTS.stop])
+    await expect(kept.dialog.getByRole("button").and(page.locator(":not([data-fold-toggle])"))).toHaveText([PLAN_CHOICE_TEXTS.keepEditing, PLAN_CHOICE_TEXTS.queue, PLAN_CHOICE_TEXTS.stop])
     await expect(input).toHaveValue(PLAN_QUEUE_PROMPT)
     await shoot(page, info, PLAN_SHOTS, "01-plan-choice")
     await page.keyboard.press("Escape")
