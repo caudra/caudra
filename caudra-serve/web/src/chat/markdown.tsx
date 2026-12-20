@@ -33,6 +33,7 @@ import { holdMarkdownSource, MARKDOWN_SOURCE } from "#web/chat/selection-markdow
 import { rehypeSourceSpans, SOURCE_END, SOURCE_START, sourceAttributes } from "@/chat/source-spans"
 import { rehypeStreamReveal } from "@/chat/stream-reveal"
 import { rehypeTaskStates } from "#web/chat/task-states"
+import { useReducedMotion } from "#web/hooks/use-reduced-motion"
 import { cn } from "#web/lib/utils"
 import type { NodeId } from "@/lib/node"
 import { useMediaCwd, useMediaTarget } from "#web/media/context"
@@ -314,11 +315,11 @@ function proseRuns(text: string, base: number) {
 }
 
 /** One block of agent text, `base` characters into the whole it is part of. */
-const Block = memo(function Block({ text, base = 0, prefix, skipHtml = false, live = false }: { text: string; base?: number; prefix: string; skipHtml?: boolean; live?: boolean }) {
+const Block = memo(function Block({ text, base = 0, prefix, skipHtml = false, live }: { text: string; base?: number; prefix: string; skipHtml?: boolean; live?: "reveal" | "quiet" }) {
   const extraPlugins = useContext(MarkdownPlugins)
   const key = live || extraPlugins !== NO_PLUGINS ? null : blockKey(text, base, prefix, skipHtml)
-  const reveal = live && text.length <= MAX_REVEAL_CHARS
-  const runs = live && !reveal && extraPlugins === NO_PLUGINS ? proseRuns(text, base) : null
+  const reveal = live === "reveal" && text.length <= MAX_REVEAL_CHARS
+  const runs = live && text.length > MAX_REVEAL_CHARS && extraPlugins === NO_PLUGINS ? proseRuns(text, base) : null
   const parsed = useMemo(() => runs ?? (key === null ? undefined : parsedBlocks.get(key)) ?? ReactMarkdown({
     remarkPlugins: REMARK_PLUGINS,
     rehypePlugins: [rehypeTaskStates, ...extraPlugins, [rehypeSourceSpans, { base }], ...(reveal ? [rehypeStreamReveal] : [])],
@@ -426,6 +427,7 @@ export function Markdown({
     [html, whole, shown]
   )
   const bases = useMemo(() => blockBases(blocks), [blocks])
+  const live = useReducedMotion(streaming) ? "quiet" : "reveal"
   const follow = useContext(FollowOutput)
   const host = useRef<HTMLDivElement>(null)
   useLayoutEffect(() => {
@@ -451,7 +453,7 @@ export function Markdown({
               text={block}
               base={bases[index]}
               prefix={prefix}
-              live={streaming && index >= blocks.length - REVEAL_BLOCKS}
+              live={streaming && index >= blocks.length - REVEAL_BLOCKS ? live : undefined}
             />
           ))
         )}
