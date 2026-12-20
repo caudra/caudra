@@ -1,0 +1,318 @@
+package ai.caudra.android.chat
+
+import ai.caudra.android.workspace.Place
+import java.io.IOException
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.runTest
+import okhttp3.Protocol
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import okio.ByteString
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNotSame
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+private const val NODE = "node_0123456789abcdefghjkmnpqrs"
+private const val PATH = "/api/n/$NODE/incognito"
+private const val NODES = """[{"id":"$NODE","kind":"remote","online":true,"scopes":["sessions"],
+    "instances":[{"policy":{"paused":false,"allow_new_sessions":true}}]}]"""
+private const val PROJECTS = """[{"id":"p","root":"/project","name":"app"}]"""
+private const val PROTOCOL = "caudra.incognito"
+private const val ASK = """{"type":"permission","id":"1","tool":"read","detail":"file:\n\t[\"a\"]"}"""
+private const val DONE = """{"type":"done","answer":"final"}"""
+private val target = Place("app", "/project", "p", node = NODE)
+
+private class PrivateSocket(val listener: WebSocketListener) : WebSocket {
+    val sent = mutableListOf<JSONObject>()
+    var cancelled = false
+    var writable = true
+
+    override fun request(): Request = Request.Builder().url("http://localhost/").build()
+    override fun queueSize() = 0L
+    override fun send(text: String): Boolean {
+        if (!writable) return false
+        sent += JSONObject(text)
+        return true
+    }
+    override fun send(bytes: ByteString) = false
+    override fun close(code: Int, reason: String?) = false
+    override fun cancel() { cancelled = true }
+
+    fun open(protocol: String = PROTOCOL) {
+        val response = Response.Builder().request(request()).protocol(Protocol.HTTP_1_1).code(101).message("")
+            .header("Sec-WebSocket-Protocol", protocol).build()
+        listener.onOpen(this, response)
+    }
+
+    fun push(text: String) = listener.onMessage(this, text)
+}
+
+private class PrivateServer(private val scope: TestScope) {
+    val requests = mutableListOf<String>()
+    val sockets = mutableListOf<PrivateSocket>()
+    var projects = PROJECTS
+    var nodes = NODES
+    var ticket: suspend () -> String = { """{"ticket":"once"}""" }
+    val chat = PrivateChat(target, scope.backgroundScope, ::request, ::connect)
+    val state get() = chat.state.value
+
+    private suspend fun request(method: String, path: String): String {
+        requests += "$method $path"
+        return when (path) {
+            "/api/nodes" -> nodes
+            "/api/n/$NODE/projects" -> projects
+            "$PATH/ticket" -> ticket()
+            else -> throw AssertionError(path)
+        }
+    }
+
+    private suspend fun connect(path: String, protocols: List<String>, listener: WebSocketListener): WebSocket {
+        assertEquals("$PATH/connect", path)
+        assertEquals(listOf(PROTOCOL, "caudra.ticket.once"), protocols)
+        return PrivateSocket(listener).also { sockets += it }
+    }
+
+    fun submit(question: String = "question") {
+        chat.draft(question)
+        chat.send()
+        scope.testScheduler.runCurrent()
+    }
+
+    fun ask(question: String = "question"): PrivateSocket {
+        submit(question)
+        return sockets.last().also { it.open() }
+    }
+}
+
+class PrivateChatTest {
+    @Test fun exactNodeAndCapabilityVersionOnly() = runTest {
+        assertTrue(availablePrivate(target) { assertEquals(PATH, it); """{"version":1}""" })
+        for (reply in listOf("{}", "{version:1}", """{"version":"1"}""", """{"version":2}""", """{"version":1} {}""")) {
+            assertFalse(availablePrivate(target) { reply })
+        }
+        assertFalse(availablePrivate(target) { throw IOException() })
+        try {
+            availablePrivate(target) { throw CancellationException() }
+            throw AssertionError("Cancellation swallowed")
+        } catch (_: CancellationException) {
+            Unit
+        }
+    }
+
+    @Test fun rechecksCheckoutAndNodeBeforeEveryTicket() = runTest {
+        val server = PrivateServer(this)
+        server.ask().push(DONE)
+        assertEquals(listOf("GET /api/nodes", "GET /api/n/$NODE/projects", "POST $PATH/ticket"), server.requests)
+        server.projects = PROJECTS.replace("/project", "/moved")
+        server.submit()
+        assertNotNull(server.state.turns.last().error)
+        server.projects = PROJECTS
+        server.nodes = "[]"
+        server.submit()
+        assertFalse(server.state.running)
+        assertEquals(1, server.requests.count { it.startsWith("POST") })
+        assertEquals(1, server.sockets.size)
+    }
+
+    @Test fun onlyCompletedExchangesReachTheNextSocket() = runTest {
+        val server = PrivateServer(this)
+        server.submit("  first  ")
+        val first = server.sockets.single()
+        assertTrue(first.sent.isEmpty())
+        first.open()
+        val body = first.sent.single()
+        assertEquals(setOf("version", "question", "cwd", "history"), body.keys().asSequence().toSet())
+        assertEquals(1, body.getInt("version"))
+        assertEquals("first", body.getString("question"))
+        assertEquals(target.root, body.getString("cwd"))
+        assertEquals(0, body.getJSONArray("history").length())
+        first.push("""{"type":"tool","name":"read"}""")
+        first.push("""{"type":"text","text":"partial"}""")
+        first.push("""{"type":"usage","input":3,"output":2,"cost":null}""")
+        assertEquals(PrivateTurn("first", "partial", listOf("read")), server.state.turns.single())
+        first.push(DONE)
+        assertTrue(first.cancelled)
+        assertNull(server.state.turns.single().error)
+        server.ask("failed").push("""{"type":"error","message":"refused"}""")
+        assertEquals("refused", server.state.turns.last().error)
+        server.ask("stopped")
+        server.chat.stop()
+        val last = server.ask("last")
+        val history = last.sent.single().getJSONArray("history")
+        assertEquals(1, history.length())
+        val pair = history.getJSONObject(0)
+        assertEquals(setOf("question", "answer"), pair.keys().asSequence().toSet())
+        assertEquals("first", pair.getString("question"))
+        assertEquals("final", pair.getString("answer"))
+        last.push(DONE)
+    }
+
+    @Test fun reviewBelongsToOnePermissionEvenWhenIdAndEvidenceRepeat() = runTest {
+        val server = PrivateServer(this)
+        val socket = server.ask()
+        socket.push(ASK)
+        val old = server.state.permissions.single()
+        socket.push(ASK)
+        val ask = server.state.permissions.single()
+        assertNotSame(old, ask)
+        assertTrue(ask.readable)
+        assertEquals("file:\n\t[\"a\"]", ask.detail)
+        server.chat.decide(old, allow = true, reviewed = true)
+        server.chat.decide(old, allow = false, reviewed = true)
+        server.chat.decide(ask, allow = true, reviewed = false)
+        assertEquals(1, socket.sent.size)
+        server.chat.decide(ask, allow = true, reviewed = true)
+        server.chat.decide(ask, allow = true, reviewed = true)
+        assertTrue(server.state.permissions.isEmpty())
+        assertEquals(2, socket.sent.size)
+        val decision = socket.sent.last()
+        assertEquals("permission", decision.getString("type"))
+        assertEquals("1", decision.getString("id"))
+        assertTrue(decision.getBoolean("allow"))
+        socket.push(DONE)
+    }
+
+    @Test fun unsafeOrBlankEvidenceCanOnlyBeDenied() = runTest {
+        val server = PrivateServer(this)
+        val socket = server.ask()
+        for (bad in listOf(ASK.replace("read", "re\\u202ead"), ASK.replace("file", "\\u0000"),
+            JSONObject(ASK).put("detail", " \n\t\u2800").toString())) {
+            socket.push(bad)
+            val ask = server.state.permissions.single()
+            assertFalse(ask.readable)
+            server.chat.decide(ask, allow = true, reviewed = true)
+            assertEquals(ask, server.state.permissions.single())
+            server.chat.decide(ask, allow = false, reviewed = false)
+            assertFalse(socket.sent.last().getBoolean("allow"))
+            assertTrue(server.state.permissions.isEmpty())
+        }
+        socket.push(DONE)
+    }
+
+    @Test fun interruptionKeepsDraftButDiscardsAuthorityAndNeverReplays() = runTest {
+        val server = PrivateServer(this)
+        val old = server.ask()
+        old.push(ASK)
+        val ask = server.state.permissions.single()
+        server.chat.draft("next")
+        server.chat.send()
+        server.chat.interrupt()
+        assertTrue(old.cancelled)
+        assertEquals("next", server.state.draft)
+        assertTrue(server.state.permissions.isEmpty())
+        assertNotNull(server.state.turns.single().error)
+        val current = server.ask("next")
+        assertEquals(0, current.sent.single().getJSONArray("history").length())
+        current.push(ASK)
+        server.chat.decide(ask, allow = true, reviewed = true)
+        old.push(DONE)
+        old.listener.onFailure(old, IOException("sensitive"), null)
+        assertTrue(server.state.running)
+        assertEquals(1, current.sent.size)
+        current.listener.onFailure(current, IOException("sensitive"), null)
+        testScheduler.runCurrent()
+        assertFalse(server.state.running)
+        assertFalse(server.state.turns.last().error!!.contains("sensitive"))
+        assertEquals(2, server.sockets.size)
+    }
+
+    @Test fun stopCancelsTicketAndClearRejectsLateOpen() = runTest {
+        val server = PrivateServer(this)
+        var cancelled = false
+        server.ticket = { try { awaitCancellation() } finally { cancelled = true } }
+        server.submit()
+        server.chat.stop()
+        testScheduler.runCurrent()
+        assertTrue(cancelled)
+        assertTrue(server.sockets.isEmpty())
+        server.ticket = { """{"ticket":"once"}""" }
+        server.submit()
+        val late = server.sockets.single()
+        server.chat.draft("discard")
+        server.chat.clear()
+        late.open()
+        late.push(ASK)
+        server.submit("stale")
+        assertEquals(1, server.sockets.size)
+        assertTrue(late.sent.isEmpty())
+        assertTrue(late.cancelled)
+        assertEquals(PrivateState(), server.state)
+    }
+
+    @Test fun failedDecisionInterruptsWithoutRetry() = runTest {
+        val server = PrivateServer(this)
+        val socket = server.ask()
+        socket.push(ASK)
+        socket.writable = false
+        server.chat.decide(server.state.permissions.single(), allow = true, reviewed = true)
+        testScheduler.runCurrent()
+        assertTrue(socket.cancelled)
+        assertTrue(server.state.permissions.isEmpty())
+        assertNotNull(server.state.turns.single().error)
+        assertEquals(1, server.sockets.size)
+    }
+
+    @Test fun scopeCancellationAbortsTheSocket() = runTest {
+        val server = PrivateServer(this)
+        val socket = server.ask()
+        socket.push(ASK)
+        backgroundScope.cancel()
+        testScheduler.runCurrent()
+        assertTrue(socket.cancelled)
+        assertFalse(server.state.running)
+        assertTrue(server.state.permissions.isEmpty())
+    }
+
+    @Test fun refusesBadTicketHandshakeAndMalformedUpdates() = runTest {
+        val server = PrivateServer(this)
+        server.ticket = { """{"ticket":"one, two"}""" }
+        server.submit()
+        assertTrue(server.sockets.isEmpty())
+        server.ticket = { """{"ticket":"once"}""" }
+        server.submit()
+        val wrong = server.sockets.single()
+        wrong.open("caudra.acp")
+        assertTrue(wrong.cancelled)
+        assertTrue(wrong.sent.isEmpty())
+        for (message in listOf(
+            """{"type":"unknown"}""", """{"type":"done","answer":123}""", """{"type":"done","answer":" "}""",
+            """{"type":"usage","input":1,"output":2}""", """{"type":"usage","input":"1","output":2,"cost":null}""",
+            """{"type":"tool","name":"read","extra":true}""", """{"type":"text","text":"first","text":"next"}""",
+            """{"type":"text","text":"bad\ud800"}""", """{"type":"permission","id":1,"tool":"read","detail":"file"}""",
+            "[".repeat(32_768), DONE + DONE,
+        )) {
+            val socket = server.ask()
+            socket.push(message)
+            assertTrue(socket.cancelled)
+            assertNotNull(server.state.turns.last().error)
+        }
+        val binary = server.ask()
+        binary.listener.onMessage(binary, ByteString.EMPTY)
+        assertTrue(binary.cancelled)
+    }
+
+    @Test fun oversizedUtf8QuestionAndHistoryStayInTheDraft() = runTest {
+        val server = PrivateServer(this)
+        val oversized = "é".repeat(32_769)
+        server.submit(oversized)
+        assertEquals(oversized, server.state.draft)
+        assertNotNull(server.state.error)
+        assertTrue(server.requests.isEmpty())
+        server.ask().push(JSONObject(DONE).put("answer", "x".repeat(1024 * 1024 - 64)).toString())
+        assertNull(server.state.turns.single().error)
+        server.submit("next")
+        assertEquals("next", server.state.draft)
+        assertNotNull(server.state.error)
+        assertEquals(1, server.sockets.size)
+    }
+}

@@ -1,0 +1,249 @@
+package ai.caudra.android
+
+import ai.caudra.android.chat.ChatDrafts
+import ai.caudra.android.chat.Outbox
+import ai.caudra.android.chat.PrivateChat
+import ai.caudra.android.network.Server
+import ai.caudra.android.network.ServerClient
+import ai.caudra.android.network.ServerError
+import ai.caudra.android.network.Session
+import ai.caudra.android.terminal.TerminalChoice
+import ai.caudra.android.terminal.runningTerminal
+import ai.caudra.android.workspace.Launches
+import ai.caudra.android.workspace.Place
+import ai.caudra.android.workspace.QueueApi
+import android.app.Application
+import android.content.Context
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.flow.onStart
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+internal data class HubState(
+    val ready: Boolean = false,
+    val servers: List<Server> = emptyList(),
+    val active: Server? = null,
+    val sessions: List<Session>? = null,
+    val offline: Boolean = false,
+    val saved: SavedSessions? = null,
+    val pairing: Boolean = false,
+    val busy: Boolean = false,
+    val problem: String? = null,
+    val last: String? = null,
+    val terminal: TerminalChoice? = null,
+    val incognito: PrivateChat? = null,
+    val showingPrivate: Boolean = false,
+)
+
+internal class HubModel(app: Application) : AndroidViewModel(app) {
+    private val preferences = app.getSharedPreferences("navigation", Context.MODE_PRIVATE)
+    private val cache = SessionCache(app)
+    private val outboxes = mutableMapOf<String, Outbox>()
+    private val launches = mutableMapOf<String, Launches>()
+    private val drafts = mutableMapOf<String, ChatDrafts>()
+    private val mutable = MutableStateFlow(HubState())
+    val state = mutable.asStateFlow()
+    lateinit var client: ServerClient
+        private set
+    private var observing: Job? = null
+    private var foreground = false
+
+    init {
+        viewModelScope.launch {
+            try {
+                val servers = withContext(Dispatchers.IO) {
+                    client = ServerClient(app, ::forgotten)
+                    client.servers()
+                }
+                select(servers.find { it.id == preferences.getString("server", null) } ?: servers.firstOrNull(), servers)
+            } catch (_: Exception) {
+                mutable.value = HubState(ready = true, problem = "This phone couldn’t unlock the saved connections.")
+            }
+        }
+    }
+
+    fun select(server: Server?, servers: List<Server> = state.value.servers) {
+        state.value.incognito?.clear()
+        stop()
+        preferences.edit().putString("server", server?.id).apply()
+        mutable.value = HubState(ready = true, servers = servers, active = server,
+            pairing = server == null, last = preferences.getString("last.${server?.id}", null))
+        refresh()
+    }
+
+    fun opened(session: Session) {
+        preferences.edit().putString("last.${state.value.active?.id}", session.key).apply()
+        mutable.update { it.copy(last = session.key) }
+    }
+
+    fun drafts(server: Server) = drafts.getOrPut(server.id) { ChatDrafts() }
+
+    fun openPrivate(place: Place? = null) {
+        val server = state.value.active ?: return
+        val chat = state.value.incognito ?: PrivateChat(client, server, place ?: return, viewModelScope)
+        mutable.update { it.copy(incognito = chat, showingPrivate = true) }
+    }
+
+    fun hidePrivate(discard: Boolean) {
+        val chat = state.value.incognito ?: return
+        if (discard) chat.clear() else chat.interrupt()
+        mutable.update { it.copy(incognito = chat.takeUnless { discard }, showingPrivate = false) }
+    }
+
+    fun outbox(server: Server) = outboxes.getOrPut(server.id) { Outbox(getApplication<Application>().noBackupFilesDir, server.id) }
+
+    fun launches(server: Server) = launches.getOrPut(server.id) {
+        val links = getApplication<Application>().getSharedPreferences("links-${server.id}", Context.MODE_PRIVATE)
+        Launches(QueueApi(client, server), links) { if (state.value.active == server) refresh() }
+    }
+
+    fun attached(id: Long) {
+        val server = state.value.active ?: return
+        preferences.edit().putLong("terminal.${server.id}", id).apply()
+    }
+
+    fun pairing(show: Boolean) {
+        if (state.value.busy) return
+        mutable.update { it.copy(pairing = show, problem = null) }
+        if (show) stop() else refresh()
+    }
+
+    fun pair(link: String) {
+        if (state.value.busy) return
+        mutable.update { it.copy(busy = true, problem = null) }
+        viewModelScope.launch {
+            try {
+                val (server, servers) = withContext(Dispatchers.IO) { client.pair(link) to client.servers() }
+                select(server, servers)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val failure = when {
+                    e is ServerError && e.status in setOf(400, 401, 403) -> "That code didn’t work. Get a fresh one on your computer."
+                    !link.contains("#code=") -> "Paste the whole sign-in link, including the code."
+                    else -> "Couldn’t verify this computer. Check the connection and try a fresh code."
+                }
+                mutable.update { it.copy(busy = false, problem = failure) }
+            }
+        }
+    }
+
+    fun forget(server: Server) {
+        stop()
+        mutable.update { it.copy(busy = true) }
+        viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) { client.forget(server) }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                mutable.update { it.copy(busy = false, problem = "Couldn’t remove the connection.") }
+                refresh()
+            }
+        }
+    }
+
+    private fun forgotten(server: Server) {
+        viewModelScope.launch {
+            preferences.edit().remove("last.${server.id}").remove("terminal.${server.id}").apply()
+            drafts.remove(server.id)?.clear()
+            launches(server).forget()
+            launches.remove(server.id)
+            val active = state.value.active?.id == server.id
+            val writer = observing.takeIf { active }
+            if (active) {
+                state.value.incognito?.clear()
+                mutable.value = HubState()
+            }
+            writer?.cancelAndJoin()
+            outbox(server).forget()
+            outboxes.remove(server.id)
+            withContext(Dispatchers.IO) { cache.remove(server) }
+            val known = client.servers()
+            if (active) select(known.firstOrNull(), known)
+            else mutable.update { it.copy(servers = known) }
+        }
+    }
+
+    fun foreground(value: Boolean) {
+        foreground = value
+        if (!::client.isInitialized) return
+        if (value) {
+            client.resumeNetwork()
+            refresh()
+        } else {
+            state.value.incognito?.interrupt()
+            observing?.cancel()
+            client.suspendNetwork()
+        }
+    }
+
+    private fun stop() {
+        state.value.incognito?.interrupt()
+        observing?.cancel()
+        if (::client.isInitialized) client.reset()
+    }
+
+    fun networkChanged() {
+        if (!foreground || state.value.active == null || state.value.pairing) return
+        stop()
+        refresh()
+    }
+
+    fun refresh() {
+        val server = state.value.active ?: return
+        if (!foreground || state.value.pairing) return
+        observing?.cancel()
+        observing = viewModelScope.launch {
+            launch {
+                try {
+                    outbox(server).load()
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    mutable.update { it.copy(problem = "Couldn’t open saved messages on this phone.") }
+                }
+            }
+            launch {
+                val last = preferences.getLong("terminal.${server.id}", -1)
+                val terminal = client.runningTerminal(server, last)
+                mutable.update { it.copy(terminal = terminal) }
+            }
+            if (state.value.saved == null) {
+                val copy = withContext(Dispatchers.IO) { cache.read(server) }
+                mutable.update { it.copy(saved = copy) }
+            }
+            client.updates(server).onStart { emit(Unit) }.conflate().catch {
+                mutable.update { it.copy(offline = true) }
+            }.collect {
+                try {
+                    val rows = withContext(Dispatchers.IO) { client.sessions(server) }
+                    launch {
+                        if (!launches(server).linkSaved(rows)) mutable.update { it.copy(problem = "Couldn’t link a session to its board card.") }
+                    }
+                    if (rows != state.value.sessions || state.value.offline) {
+                        val copy = SavedSessions(System.currentTimeMillis(), rows)
+                        mutable.update { it.copy(sessions = rows, saved = copy, offline = false) }
+                        withContext(Dispatchers.IO) { cache.write(server, copy) }
+                    }
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (_: Exception) {
+                    mutable.update { it.copy(offline = true) }
+                }
+            }
+        }
+    }
+
+    override fun onCleared() = stop()
+}

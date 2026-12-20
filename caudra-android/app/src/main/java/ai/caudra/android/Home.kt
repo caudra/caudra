@@ -1,0 +1,342 @@
+package ai.caudra.android
+
+import ai.caudra.android.network.Session
+import ai.caudra.android.workspace.Catalog
+import ai.caudra.android.workspace.Place
+import ai.caudra.android.workspace.PlaceRow
+import android.text.format.DateUtils
+import java.text.DateFormat
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowForward
+import androidx.compose.material.icons.rounded.ChatBubbleOutline
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.FrontHand
+import androidx.compose.material.icons.rounded.MoreVert
+import androidx.compose.material.icons.rounded.PushPin
+import androidx.compose.material.icons.rounded.PendingActions
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Terminal
+import androidx.compose.material3.Card
+import androidx.compose.material3.Button
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.CancellationException
+
+internal val Session.key get() = "$node/$id"
+private val Session.contextLabel get() = listOf(project, machine.takeUnless { node == "self" }.orEmpty())
+    .filter(String::isNotBlank).joinToString(" · ")
+
+internal enum class Filter(val label: String, val status: String?) {
+    All("All", null), Waiting("Needs you", "waiting"), Working("Working", "working"), Finished("Finished", "finished"), Recent("Recent", "idle")
+}
+
+internal data class Highlights(val lead: Session?, val sections: Map<Filter, List<Session>>)
+
+internal fun highlights(sessions: List<Session>, last: String?): Highlights {
+    val ordered = sessions.distinctBy { it.key }.sortedByDescending { it.updated }
+    val lead = ordered.firstOrNull { it.status == "waiting" } ?: ordered.firstOrNull { it.key == last } ?: ordered.firstOrNull()
+    val others = ordered.filterNot { it == lead }.groupBy { it.status }
+    return Highlights(lead, Filter.entries.mapNotNull { group -> others[group.status]?.let { group to it } }.toMap())
+}
+
+@Composable
+internal fun Home(sessions: List<Session>, last: String?, open: (Session) -> Unit, show: (Filter) -> Unit,
+    terminal: String? = null, resume: (() -> Unit)? = null) {
+    val (lead, sections) = remember(sessions, last) { highlights(sessions, last) }
+    val waiting = sessions.count { it.status == "waiting" }
+    LazyColumn(contentPadding = PaddingValues(start = 20.dp, end = 20.dp, bottom = 108.dp)) {
+        item("title") {
+            if (waiting == 0) Heading(if (lead == null) "Your first session" else "Pick up where you left off")
+            else Row(Modifier.clickable { show(Filter.Waiting) }, verticalAlignment = Alignment.CenterVertically) {
+                Heading(if (waiting == 1) "1 needs you" else "$waiting need you")
+                Icon(Icons.AutoMirrored.Rounded.ArrowForward, "See all waiting sessions", Modifier.padding(start = 12.dp))
+            }
+        }
+        if (lead == null) {
+            item { Text("Start a chat here. Caudra works on your computer and asks you here when it needs an answer.", color = MaterialTheme.colorScheme.onSurfaceVariant) }
+        } else {
+            item(lead.key) { Priority(lead) { open(lead) } }
+        }
+        fun section(group: Filter, rows: List<Session>) {
+            if (group != Filter.Waiting || rows.size > 2) item(group) {
+                Row(Modifier.fillMaxWidth().padding(top = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(if (group == Filter.Waiting) "Also waiting" else group.label, Modifier.weight(1f).semantics { heading() },
+                        style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                    TextButton({ show(group) }) { Text("See all") }
+                }
+            }
+            items(rows.take(3), key = { it.key }) { SessionRow(it, open) }
+        }
+        sections[Filter.Waiting]?.let { section(Filter.Waiting, it) }
+        if (terminal != null && resume != null) item("terminal") {
+            Row(Modifier.fillMaxWidth().clickable(onClick = resume).padding(vertical = 16.dp),
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Icon(Icons.Rounded.Terminal, null, tint = MaterialTheme.colorScheme.primary)
+                Column(Modifier.weight(1f)) {
+                    Text("Resume terminal", style = MaterialTheme.typography.titleMedium)
+                    Text(terminal, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                Icon(Icons.AutoMirrored.Rounded.ArrowForward, null)
+            }
+        }
+        sections.forEach { (group, rows) ->
+            if (group != Filter.Waiting) section(group, rows)
+        }
+    }
+}
+
+@Composable
+internal fun OfflineHome(copy: SavedSessions?, reconnect: () -> Unit) {
+    LazyColumn(contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp)) {
+        item {
+            Heading("You’re offline")
+            Text("Reconnect to see what’s happening on your computer.")
+            Button(reconnect, Modifier.padding(vertical = 16.dp)) { Text("Reconnect") }
+        }
+        if (copy != null && copy.rows.isNotEmpty()) {
+            item {
+                Text("Saved ${DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT).format(copy.saved)} · Read only",
+                    Modifier.padding(vertical = 12.dp).semantics { heading() }, style = MaterialTheme.typography.labelLarge)
+            }
+            items(copy.rows.sortedByDescending { it.updated }.take(MAX_SESSIONS)) { row ->
+                Column(Modifier.fillMaxWidth().padding(vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(row.title, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    if (row.project.isNotBlank()) Text(row.project, style = MaterialTheme.typography.labelMedium)
+                    if (row.preview.isNotBlank()) Text(row.preview, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun Heading(label: String) {
+    Text(label, Modifier.padding(top = 12.dp, bottom = 20.dp).semantics { heading() },
+        style = MaterialTheme.typography.headlineLarge, fontWeight = FontWeight.Bold)
+}
+
+@Composable
+private fun Priority(session: Session, open: () -> Unit) {
+    val waiting = session.status == "waiting"
+    val colors = MaterialTheme.colorScheme
+    Card(onClick = open, shape = RoundedCornerShape(28.dp), colors = CardDefaults.cardColors(
+        containerColor = if (waiting) colors.tertiaryContainer else colors.primaryContainer,
+        contentColor = if (waiting) colors.onTertiaryContainer else colors.onPrimaryContainer)) {
+        Column(Modifier.fillMaxWidth().padding(22.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(if (waiting) Icons.Rounded.FrontHand else Icons.Rounded.ChatBubbleOutline, null, Modifier.size(20.dp))
+                Spacer(Modifier.width(8.dp))
+                Text(session.contextLabel.ifBlank { "Session" }, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelLarge)
+                Timestamp(session)
+            }
+            Text(session.title, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold, maxLines = 3, overflow = TextOverflow.Ellipsis)
+            if (session.preview.isNotBlank() && session.preview != session.title) Text(session.preview, maxLines = 3, overflow = TextOverflow.Ellipsis)
+            Surface(color = if (waiting) colors.onTertiaryContainer else colors.primary,
+                contentColor = if (waiting) colors.tertiaryContainer else colors.onPrimary, shape = CircleShape,
+                modifier = Modifier.padding(top = 6.dp)) {
+                Row(Modifier.padding(horizontal = 20.dp, vertical = 14.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(if (waiting) "Review" else "Continue", style = MaterialTheme.typography.labelLarge)
+                    Icon(Icons.AutoMirrored.Rounded.ArrowForward, null, Modifier.padding(start = 12.dp).size(18.dp))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun Timestamp(session: Session) {
+    val now = System.currentTimeMillis()
+    if (session.updated > 0) Text(if (now - session.updated < DateUtils.MINUTE_IN_MILLIS) "Just now" else
+        DateUtils.getRelativeTimeSpanString(session.updated, now, DateUtils.MINUTE_IN_MILLIS, DateUtils.FORMAT_ABBREV_RELATIVE).toString(),
+        style = MaterialTheme.typography.labelMedium)
+}
+
+internal enum class SessionChange { Pin, Archive }
+
+@Composable
+private fun SessionRow(session: Session, open: (Session) -> Unit, change: ((Session, SessionChange) -> Unit)? = null, preview: Boolean = false) {
+    val colors = MaterialTheme.colorScheme
+    val (icon, label) = when (session.status) {
+        "waiting" -> Icons.Rounded.FrontHand to "Needs you"
+        "working" -> Icons.Rounded.PendingActions to "Working"
+        "finished" -> Icons.Rounded.Check to "Finished"
+        else -> Icons.Rounded.ChatBubbleOutline to "Chat"
+    }
+    Row(Modifier.fillMaxWidth().clickable { open(session) }.padding(vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        val waiting = session.status == "waiting"
+        Icon(icon, label, Modifier.background(if (waiting) colors.tertiaryContainer else colors.surfaceContainer, CircleShape).padding(10.dp).size(20.dp),
+            if (waiting) colors.onTertiaryContainer else colors.primary)
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Text(session.title, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            Text(session.contextLabel.ifBlank { label }, color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (preview && session.preview.isNotBlank() && session.preview != session.title) {
+                Text(session.preview, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
+        if (session.pinned) Icon(Icons.Rounded.PushPin, "Pinned", Modifier.size(18.dp), tint = colors.primary)
+        if (change == null || !session.canArrange) Timestamp(session)
+        else Box {
+            var menu by remember { mutableStateOf(false) }
+            IconButton({ menu = true }) { Icon(Icons.Rounded.MoreVert, "Actions for ${session.title}") }
+            DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                DropdownMenuItem(text = { Text(if (session.pinned) "Unpin" else "Pin") }, onClick = {
+                    menu = false
+                    change(session, SessionChange.Pin)
+                })
+                DropdownMenuItem(text = { Text("Archive") }, enabled = session.status != "waiting" && session.status != "working", onClick = {
+                    menu = false
+                    change(session, SessionChange.Archive)
+                })
+            }
+        }
+    }
+}
+
+private fun Session.matches(query: String) = query.isBlank() || listOf(title, preview, project, node, machine, cwd)
+    .any { it.contains(query.trim(), ignoreCase = true) }
+
+internal fun otherSessions(sessions: List<Session>, current: String, query: String) = sessions
+    .filter { it.key != current && it.matches(query) }.distinctBy { it.key }
+    .sortedWith(compareByDescending<Session> { it.status == "waiting" }.thenByDescending { it.pinned }.thenByDescending { it.updated })
+
+@Composable
+private fun SessionSearch(query: String, placeholder: String, change: (String) -> Unit) {
+    OutlinedTextField(query, change, Modifier.fillMaxWidth(), shape = CircleShape, singleLine = true,
+        placeholder = { Text(placeholder) }, leadingIcon = { Icon(Icons.Rounded.Search, null) },
+        trailingIcon = { if (query.isNotEmpty()) IconButton({ change("") }) { Icon(Icons.Rounded.Close, "Clear search") } })
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun SessionSwitcher(sessions: List<Session>, current: String, dismiss: () -> Unit, open: (Session) -> Unit) {
+    var query by remember { mutableStateOf("") }
+    val visible = remember(sessions, current, query) { otherSessions(sessions, current, query) }
+    ModalBottomSheet(onDismissRequest = dismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
+        Column(Modifier.padding(horizontal = 20.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Switch session", Modifier.weight(1f).semantics { heading() }, style = MaterialTheme.typography.titleLarge)
+                IconButton(dismiss) { Icon(Icons.Rounded.Close, "Close session list") }
+            }
+            SessionSearch(query, "Search sessions") { query = it }
+            LazyColumn(contentPadding = PaddingValues(vertical = 12.dp)) {
+                if (visible.isEmpty()) item { Text("No matching sessions", Modifier.padding(vertical = 20.dp)) }
+                items(visible, key = { it.key }) { SessionRow(it, open, preview = true) }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun Workspace(sessions: List<Session>, filter: Filter, changeFilter: (Filter) -> Unit, open: (Session) -> Unit,
+    change: ((Session, SessionChange) -> Unit)? = null, archived: (() -> Unit)? = null,
+    project: String? = null, select: (String?) -> Unit = {}, refresh: Int = 0, files: ((Place) -> Unit)? = null,
+    load: suspend () -> Catalog = { Catalog(emptyList()) }) {
+    var query by rememberSaveable { mutableStateOf("") }
+    var projects by rememberSaveable { mutableStateOf(false) }
+    var catalog by remember { mutableStateOf<Catalog?>(null) }
+    LaunchedEffect(refresh) {
+        catalog = try {
+            load()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            Catalog(emptyList(), incomplete = true)
+        }
+    }
+    val selected = catalog?.places?.find { it.key == project }
+    val locations = remember(sessions, catalog) { sessions.associate { it.key to catalog?.forSession(it) } }
+    val visible = remember(sessions, filter, query, project, locations) {
+        sessions.filter { (filter.status == null || it.status == filter.status) && (project == null || locations[it.key]?.key == project) &&
+            (locations[it.key]?.matches(query) == true || it.matches(query)) }
+            .sortedWith(compareByDescending<Session> { it.pinned }.thenBy { it.pinOrder ?: Long.MAX_VALUE }.thenByDescending { it.updated })
+    }
+    LazyColumn(contentPadding = PaddingValues(start = 20.dp, end = 20.dp, bottom = 108.dp)) {
+        item("search") {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.weight(1f)) { Heading(selected?.title ?: if (projects) "Projects" else "Sessions") }
+                if (archived != null) TextButton(archived) { Text("Archived") }
+            }
+            SessionSearch(query, "Search this workspace") { query = it }
+            Row(Modifier.horizontalScroll(rememberScrollState()).padding(vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilterChip(projects, { projects = !projects; select(null); changeFilter(Filter.All) },
+                    label = { Text("Projects") }, leadingIcon = { Icon(Icons.Rounded.FolderOpen, null, Modifier.size(18.dp)) })
+                Filter.entries.forEach { group ->
+                    FilterChip(!projects && group == filter, { projects = false; changeFilter(group) }, { Text(group.label) })
+                }
+            }
+            if (project != null) {
+                selected?.let { Text("${it.machine} · ${it.root}", style = MaterialTheme.typography.bodyMedium) }
+                if (selected == null && catalog != null) Text("This checkout is no longer available.")
+                Row {
+                    TextButton({ select(null); query = ""; changeFilter(Filter.All) }) { Text("All projects") }
+                    if (selected != null && selected.project.isNotBlank() && files != null) TextButton({ files(selected) }) {
+                        Icon(Icons.Rounded.FolderOpen, null, Modifier.size(18.dp))
+                        Text("Files", Modifier.padding(start = 8.dp))
+                    }
+                }
+            }
+        }
+        if (projects) {
+            val places = catalog?.places.orEmpty().filter { it.matches(query) }
+            val counts = locations.values.groupingBy { it?.key }.eachCount()
+            if (catalog?.incomplete == true) item { Text("Some projects couldn’t load. Refresh to try again.") }
+            if (catalog == null) item { Text("Finding projects…") }
+            else if (places.isEmpty()) item { Text("No matching projects") }
+            items(places, key = { it.key }) { place ->
+                PlaceRow(place, counts[place.key] ?: 0) {
+                    select(place.key)
+                    query = ""
+                    projects = false
+                }
+            }
+        } else if (visible.isEmpty()) item { Text("No matching sessions", color = MaterialTheme.colorScheme.onSurfaceVariant) }
+        else items(visible, key = { it.key }) { SessionRow(it, open, change) }
+    }
+}

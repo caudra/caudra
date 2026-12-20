@@ -294,6 +294,19 @@ web-e2e:
 
 MOBILE_DIR := caudra-mobile
 ANDROID_HOME ?= $(HOME)/Android/sdk
+ANDROID_BUILD_NUMBER ?= 1
+
+.PHONY: android-native android-native-dev android-native-test android-native-core
+android-native-core:
+	ANDROID_HOME=$(ANDROID_HOME) $(PYTHON) caudra-android/terminal-core/build.py $(foreach abi,$(MOBILE_ABI_LIST),--abi $(abi))
+
+android-native android-native-dev: android-native-core
+	cd caudra-android && ANDROID_HOME=$(ANDROID_HOME) ./gradlew -Pabis=$(MOBILE_ABIS) -PbuildNumber=$(ANDROID_BUILD_NUMBER) $(if $(filter android-native-dev,$@),assembleDev,assembleDebug)
+
+android-native-test:
+	$(PYTHON) caudra-android/terminal-core/build.py kotlin
+	cd caudra-android && ANDROID_HOME=$(ANDROID_HOME) ./gradlew :app:testDebugUnitTest :app:lintDebug
+
 MOBILE_ABIS ?= x86_64
 MOBILE_DEBUG_APK := $(MOBILE_DIR)/android/app/build/outputs/apk/debug/app-debug.apk
 MOBILE_DEV_APK := $(MOBILE_DIR)/android/app/build/outputs/apk/release/app-release.apk

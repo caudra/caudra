@@ -1,0 +1,220 @@
+package ai.caudra.android.chat
+
+import ai.caudra.android.CaudraTheme
+import ai.caudra.android.SessionSwitcher
+import ai.caudra.android.key
+import ai.caudra.android.network.Session
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.click
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
+import androidx.compose.ui.test.hasScrollAction
+import androidx.compose.ui.test.hasSetTextAction
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollToIndex
+import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTextReplacement
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipeUp
+import androidx.compose.ui.unit.dp
+import okio.Buffer
+import org.junit.Assert.assertEquals
+import org.junit.Rule
+import org.junit.Test
+
+class ConversationTest {
+    @get:Rule val ui = createComposeRule()
+
+    @Test fun replyActionsQuoteAndReviewWithoutChangingTheOriginalMessage() {
+        val reply = Message("a", Role.Agent, "first\nsecond\nthird")
+        val notes = mutableStateOf(emptyList<PassageNote>())
+        val sources = mutableStateOf<List<PassageSource>?>(null)
+        var draft = "Draft"
+        ui.setContent { CaudraTheme {
+            EntryRow(reply, { error("No output") }, true, { draft += "\n\n$it" }, { sources.value = it })
+            sources.value?.let {
+                PassageSheet(it, notes.value, { notes.value = it }, {
+                    draft += "\n\n" + compileReview(notes.value)
+                    sources.value = null
+                }, { sources.value = null })
+            }
+        } }
+        ui.onNodeWithContentDescription("Reply actions").performClick()
+        ui.onNodeWithText("Copy as Markdown").assertIsDisplayed()
+        ui.onNodeWithText("Cite in composer").performClick()
+        val citation = "Draft\n\n> first\n> second\n> third"
+        ui.runOnIdle { assertEquals(citation, draft) }
+        ui.onNodeWithContentDescription("Reply actions").performClick()
+        ui.onNodeWithText("Review passages").performClick()
+        ui.onNodeWithContentDescription("Line 3, third").performClick()
+        ui.onNodeWithText("Extend selection").performClick()
+        ui.onNodeWithContentDescription("Line 2, second").performClick()
+        ui.onNodeWithText("Lines 2–3").assertIsDisplayed()
+        ui.onNodeWithText("Add note").performClick()
+        ui.onNodeWithText("Save").assertIsNotEnabled()
+        ui.onNode(hasSetTextAction()).performTextInput("Explain")
+        ui.onNodeWithText("Save").performClick()
+        ui.onNodeWithText("Explain").performClick()
+        ui.onNode(hasSetTextAction()).performTextReplacement("Explain this")
+        ui.onNodeWithText("Save").performClick()
+        ui.runOnIdle {
+            assertEquals(citation, draft)
+            assertEquals(PassageNote("Reply", "second\nthird", "Explain this", 1, 2, "a"), notes.value.single())
+        }
+        ui.onNodeWithText("Send to composer").performClick()
+        ui.runOnIdle { assertEquals(citation + "\n\n" + compileReview(notes.value), draft) }
+    }
+
+    @Test fun standaloneReviewShowsQuotedLinesAndComments() {
+        val body = compileReview(listOf(PassageNote("Tool result", "before", "Try again", 0, 0)))
+        ui.setContent { CaudraTheme {
+            EntryRow(Message("u", Role.User, body), { error("No output") }, true, {}, {})
+        } }
+        ui.onNodeWithText("Tool result").assertIsDisplayed()
+        ui.onNodeWithText("before").assertIsDisplayed()
+        ui.onNodeWithText("Try again").assertIsDisplayed()
+        ui.onNodeWithText("<note", substring = true).assertDoesNotExist()
+    }
+
+    @Test fun switcherSearchSelectsTheRightComputerEvenWhenSessionIdsMatch() {
+        val here = Session("1", "self", "Check release", "Project", "Local notes", "idle", 0)
+        val other = here.copy(node = "other", machine = "Studio", preview = "Remote notes")
+        val selected = mutableStateOf<Session?>(null)
+        ui.setContent { CaudraTheme {
+            SessionSwitcher(listOf(here, other, here.copy(id = "2")), here.key, {}) { selected.value = it }
+        } }
+        ui.onNode(hasSetTextAction()).performTextInput("studio")
+        ui.onNodeWithText("Local notes").assertDoesNotExist()
+        ui.onNodeWithText("Remote notes").performClick()
+        ui.runOnIdle { assertEquals(other, selected.value) }
+    }
+
+    @Test fun loadingEarlierMessagesPreservesTheReadersPosition() {
+        val recent = List(25) { Message("u$it", Role.User, "Recent $it") }
+        val older = List(25) { Message("a$it", Role.User, "Earlier $it") }
+        val chat = mutableStateOf(ChatState(phase = Phase.Ready, entries = recent, history = History(50, "snapshot")))
+        ui.setContent { CaudraTheme {
+            Box(Modifier.height(340.dp)) {
+                Conversation(chat.value, rememberLazyListState(), false, {
+                    chat.value = chat.value.copy(entries = older + recent, history = null)
+                }, {}, {}) { error("No tool calls") }
+            }
+        } }
+        ui.onNodeWithText("Recent 24").assertIsDisplayed()
+        ui.onNode(hasScrollAction()).performScrollToIndex(recent.size)
+        val anchor = ui.onNodeWithText("Recent 0").assertIsDisplayed()
+        val before = anchor.getUnclippedBoundsInRoot().top
+        ui.onNodeWithText("Load earlier messages").performClick()
+        assertEquals(before, anchor.getUnclippedBoundsInRoot().top)
+        ui.onNode(hasScrollAction()).performScrollToIndex(recent.size + older.lastIndex)
+        ui.onNodeWithText("Earlier 0").assertIsDisplayed()
+        ui.onNodeWithText("Load earlier messages").assertDoesNotExist()
+    }
+
+    @Test fun deferredDiffLoadsOnDemandAndSwitchesSides() {
+        var calls = 0
+        val ref = OutputRef("call", "handle", 320000)
+        val output = """{"Diff":{"path":"demo","before":"Old contents","after":"Saved contents"}}"""
+        ui.setContent { CaudraTheme {
+            OutputReader("demo", ref) {
+                calls++
+                outputSections(Buffer().writeUtf8(output))
+            }
+        } }
+        ui.runOnIdle { assertEquals(0, calls) }
+        ui.onNodeWithText("Open output", substring = true).performClick()
+        ui.onNodeWithText("Old contents").assertIsDisplayed()
+        ui.onNodeWithText("After").performClick()
+        ui.onNodeWithText("Saved contents").assertIsDisplayed()
+        ui.onNodeWithContentDescription("Close output").performClick()
+        ui.onNodeWithText("Saved contents").assertDoesNotExist()
+        assertEquals(1, calls)
+    }
+
+    @Test fun attachedTextCanBeReviewedAndRemoved() {
+        val file = Attachment("notes", "notes.txt", "text/plain", "Preview this file", 17)
+        val files = mutableStateOf(listOf(file))
+        ui.setContent { CaudraTheme { AttachmentStrip(files.value) { files.value -= it } } }
+        ui.onNodeWithText(file.name).performClick()
+        ui.onNodeWithText(file.data).assertIsDisplayed()
+        ui.onNodeWithText("Close").performClick()
+        ui.onNodeWithContentDescription("Remove notes.txt").performClick()
+        ui.onNodeWithText(file.name).assertDoesNotExist()
+    }
+
+    @Test fun incognitoReviewBindsScrollToCurrentEvidence() {
+        val ask = mutableStateOf(PrivatePermission("read", "file_read", "first.txt"))
+        val decisions = mutableListOf<Pair<Boolean, Boolean>>()
+        ui.setContent { CaudraTheme {
+            Box(Modifier.height(480.dp)) {
+                PrivateReview(ask.value, "/project", {}) { allow, seen -> decisions += allow to seen }
+            }
+        } }
+        ui.onNodeWithText("Allow once").assertIsEnabled()
+        ui.runOnIdle { ask.value = PrivatePermission("read", "file_read", "another path\n".repeat(32)) }
+        ui.onNodeWithText("Scroll to review the full request").assertIsNotEnabled()
+        ui.onNodeWithText("Deny").assertIsDisplayed()
+        repeat(5) { ui.onNode(hasScrollAction()).performTouchInput { swipeUp() } }
+        ui.onNodeWithText("Allow once").performClick()
+        ui.runOnIdle { ask.value = PrivatePermission("read", "file_read", "bad\u202epath") }
+        ui.onNodeWithText("Allow once").assertDoesNotExist()
+        ui.onNodeWithText("Deny").performClick()
+        assertEquals(listOf(true, false), decisions.map { it.first })
+        assertEquals(true, decisions.first().second)
+    }
+
+    @Test fun streamingCodeAndLinkReviewStayNative() {
+        val url = "https://example.org/notes"
+        val source = mutableStateOf("[Read notes]($url)\n\n```kotlin\nval answer =")
+        ui.setContent { CaudraTheme { Markdown(source.value) } }
+        ui.onNodeWithText("val answer =").assertIsDisplayed()
+        ui.runOnIdle { source.value += " 42\n```" }
+        ui.onNodeWithText("val answer = 42").assertIsDisplayed()
+        ui.onNodeWithText("Copy code").assertIsDisplayed()
+        ui.onNodeWithText("Read notes").performTouchInput { click() }
+        ui.onNodeWithText(url).assertIsDisplayed()
+        ui.onNodeWithText("Cancel").performClick()
+        ui.onNodeWithText(url).assertDoesNotExist()
+    }
+
+    @Test fun searchStepsAcrossTheLoadedConversation() {
+        val rows = listOf(Message("a", Role.User, "Check the file"), Message("b", Role.Agent, "File saved"))
+        val selected = mutableStateOf("")
+        ui.setContent { CaudraTheme { ConversationSearch(ChatState(entries = rows), { selected.value = it }, {}, {}) } }
+        ui.onNodeWithContentDescription("Find in conversation").performTextInput("file")
+        ui.waitUntil(5_000) { selected.value == "a" }
+        ui.onNodeWithText("1/2").assertIsDisplayed()
+        ui.onNodeWithContentDescription("Next match").performClick()
+        ui.waitUntil(5_000) { selected.value == "b" }
+        ui.onNodeWithText("Agent: File saved").assertIsDisplayed()
+    }
+
+    @Test fun searchKeepsTheQueryWhileLoadingEarlierMatches() {
+        val recent = Message("recent", Role.User, "Check the file")
+        val older = Message("older", Role.Agent, "Draft saved")
+        val chat = mutableStateOf(ChatState(phase = Phase.Ready, entries = listOf(recent), history = History(50, "snapshot")))
+        val selected = mutableStateOf("")
+        ui.setContent { CaudraTheme {
+            ConversationSearch(chat.value, { selected.value = it }, {}) {
+                chat.value = chat.value.copy(entries = listOf(older, recent), history = null)
+            }
+        } }
+        ui.onNodeWithContentDescription("Find in conversation").performTextInput("draft")
+        ui.waitUntil(5_000) { ui.onAllNodesWithText("No matches in loaded messages").fetchSemanticsNodes().isNotEmpty() }
+        ui.onNodeWithText("No matches in loaded messages").assertIsDisplayed()
+        ui.onNodeWithText("Search earlier messages").performClick()
+        ui.waitUntil(5_000) { selected.value == older.key }
+        ui.onNodeWithText("Agent: Draft saved").assertIsDisplayed()
+        ui.onNodeWithText("Search earlier messages").assertDoesNotExist()
+    }
+}

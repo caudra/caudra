@@ -1,0 +1,14 @@
+<resources>
+    <string name="app_name">Caudra</string>
+    <string name="pair_title">Connect your computer</string>
+    <string name="pair_intro">Follow your chats and answer requests while you’re away.</string>
+    <string name="scan">Scan QR code</string>
+    <string name="paste">Paste link</string>
+    <string name="pair_help">Where do I find the code?</string>
+    <string name="pair_steps">On your computer, open Caudra and type /pair-phone. For first-time setup, run caudra mobile setup in a terminal.</string>
+    <string name="clean_install">Switching from the old app? Pair again here. Your drafts, pending sends, preferences and notification follows stay in the old app.</string>
+    <string name="new_session">New session</string>
+    <string name="home">Home</string>
+    <string name="workspace">Workspace</string>
+    <string name="apps">Apps</string>
+</resources>

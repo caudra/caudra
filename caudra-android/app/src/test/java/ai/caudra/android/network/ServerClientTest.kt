@@ -1,0 +1,392 @@
+package ai.caudra.android.network
+
+import java.io.IOException
+import java.util.Base64
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import javax.crypto.Mac
+import javax.crypto.spec.SecretKeySpec
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import okhttp3.mockwebserver.Dispatcher
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
+import okhttp3.mockwebserver.SocketPolicy
+import okio.Buffer
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotSame
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+private const val SERVER = "gYja-j5OURPp6xatEzXR4Q"
+private const val DEVICE = "AAAAAAAAAAAAAAAAAAAAAA"
+private const val KEY = "LaWmasF9pRmqPesYucuPqsdaDdHujKyWS43CiPTscb8"
+private const val TOKEN = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA"
+private const val LOGIN = """{"token":"$TOKEN","pairing":{"server":"$SERVER","device":"$DEVICE","key":"$KEY"}}"""
+private const val TICKET = "caudra.ticket.once"
+
+private fun node(index: Int) = JSONObject().put("id", "node_${index.toString().padStart(26, '0')}")
+    .put("kind", "remote").put("online", true).put("label", "Machine $index")
+    .put("scopes", JSONArray().put("sessions")).put("revoked_at", JSONObject.NULL)
+
+private class MemoryStore : ServerStore {
+    private var data = emptyList<String>()
+    override fun read() = data.map { Credentials.decode(JSONObject(it)) }
+    override fun write(records: List<Credentials>) {
+        data = records.map { it.encode().toString() }
+    }
+}
+
+private fun proof(request: RecordedRequest): MockResponse {
+    val challenge = JSONObject(request.body.clone().readUtf8())
+    val nonce = Base64.getUrlDecoder().decode(challenge.getString("nonce"))
+    val mac = Mac.getInstance("HmacSHA256")
+    mac.init(SecretKeySpec(Base64.getUrlDecoder().decode(KEY), mac.algorithm))
+    mac.update("caudra pairing proof v1\u0000$SERVER\u0000${request.getHeader("Origin")}\u0000".toByteArray())
+    mac.update(nonce)
+    val proof = Base64.getUrlEncoder().withoutPadding().encodeToString(mac.doFinal(byteArrayOf(0)))
+    return MockResponse().setBody("""{"proof":"$proof"}""")
+}
+
+class ServerClientTest {
+    private val host = MockWebServer()
+    private val store = MemoryStore()
+    private val forgotten = mutableListOf<Server>()
+    private val client = ServerClient(store) { forgotten.add(it) }
+    private val origin = host.url("/").toString().dropLast(1)
+    private val link = "$origin/#code=once"
+    private val server = Server(SERVER, "Desk")
+    private val tickets = AtomicInteger()
+    @Volatile private var challenge: (RecordedRequest) -> MockResponse = ::proof
+    @Volatile private var answer: (RecordedRequest) -> MockResponse = { MockResponse().setResponseCode(404) }
+
+    init {
+        host.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/auth/login" -> MockResponse().setBody(LOGIN)
+                "/auth/challenge" -> challenge(request)
+                "/api/info" -> MockResponse().setBody("""{"name":"Desk"}""")
+                "/api/addresses" -> MockResponse().setBody("""{"addresses":[]}""")
+                "/api/acp/ticket" -> MockResponse().setBody("""{"ticket":"once${tickets.incrementAndGet()}"}""")
+                else -> answer(request)
+            }
+        }
+    }
+
+    @After fun close() {
+        client.reset()
+        host.shutdown()
+    }
+
+    private fun take() = requireNotNull(host.takeRequest(2, TimeUnit.SECONDS))
+
+    @Test fun proofMatchesServeAndBindsOriginAndNonce() {
+        val at = "http://192.168.1.20:22837"
+        val credentials = Credentials.decode(JSONObject(LOGIN), at)
+        val proof = "VSnaIG1MzXN8nTFFzEk0vDE7jWrb5tXdF7Mpfd3f8Zk"
+        assertTrue(credentials.proves(at, ByteArray(32) { 9 }, proof))
+        assertFalse(credentials.proves(origin, ByteArray(32) { 9 }, proof))
+        assertFalse(credentials.proves(at, ByteArray(32) { 8 }, proof))
+        assertThrows(IOException::class.java) { Credentials.decode(JSONObject(LOGIN.replace(KEY, "bad")), at) }
+        assertThrows(IOException::class.java) { Credentials.decode(JSONObject().put("token", TOKEN), at) }
+    }
+
+    @Test fun acceptsOnlySignInLinksAndRelativeRequests() {
+        val parsed = pairingLink("  https://EXAMPLE.test:443/#code=one%2Duse\n")
+        assertEquals("https://example.test", parsed.origin)
+        assertEquals("one-use", parsed.code)
+        for (link in listOf("https://x/?code=a", "ftp://x/#code=a", "https://x/#code=a&code=b", "https://user@x/#code=a")) {
+            assertThrows(IOException::class.java) { pairingLink(link) }
+        }
+        for (path in listOf("//other/x", "https://other", "/\\other/x", "/api#fragment")) {
+            assertThrows(IllegalArgumentException::class.java) { relativeUrl(origin, path) }
+        }
+        val addresses = JSONArray("""[{"kind":"connect","url":"https://hub"},{"kind":"tailscale","url":"http://tail"},
+            {"kind":"direct","url":"http://lan"},{"kind":"direct","url":"http://user@host"}]""")
+        assertEquals(listOf("http://lan", "http://tail", "https://hub"), routes(addresses, "https://hub"))
+    }
+
+    @Test fun pairingStoresOnlyAfterProofAndConfinesToken() = runBlocking {
+        assertEquals(server, client.pair(link))
+        val login = take()
+        assertEquals("/auth/login", login.path)
+        assertNull(login.getHeader("Authorization"))
+        val body = JSONObject(login.body.readUtf8())
+        assertTrue(body.getBoolean("pairing"))
+        assertEquals("once", body.getString("code"))
+        val nonces = mutableSetOf<String>()
+        for (path in listOf("/api/info", "/api/addresses")) {
+            val probe = take()
+            assertNull(probe.getHeader("Authorization"))
+            assertEquals("/auth/challenge", probe.path)
+            assertEquals(origin, probe.getHeader("Origin"))
+            assertTrue(nonces.add(JSONObject(probe.body.readUtf8()).getString("nonce")))
+            val authenticated = take()
+            assertEquals(path, authenticated.path)
+            assertEquals(origin, authenticated.getHeader("Origin"))
+            assertEquals("Bearer $TOKEN", authenticated.getHeader("Authorization"))
+        }
+        assertEquals(listOf(server), ServerClient(store).servers())
+        assertEquals(origin, client.lastOrigin(server))
+        client.forget(server)
+        assertNull(client.lastOrigin(server))
+        assertTrue(ServerClient(store).servers().isEmpty())
+        assertEquals(listOf(server), forgotten)
+    }
+
+    @Test fun refusedChallengeRedirectAndConnectionReplacementCannotSpendToken() = runBlocking {
+        challenge = { MockResponse().setResponseCode(302).setHeader("Location", "$origin/other") }
+        assertTrue(runCatching { client.pair(link) }.isFailure)
+        challenge = { proof(it).setSocketPolicy(SocketPolicy.DISCONNECT_AT_END) }
+        assertTrue(runCatching { client.pair(link) }.isFailure)
+        assertTrue(client.servers().isEmpty())
+        assertEquals(4, host.requestCount)
+        repeat(4) { assertNull(take().getHeader("Authorization")) }
+    }
+
+    @Test fun onlyProvedAuthenticatedRefusalCanForgetServer() = runBlocking {
+        client.pair(link)
+        challenge = { MockResponse().setResponseCode(401) }
+        assertTrue(runCatching { client.request(server, "GET", "/api/check") }.isFailure)
+        assertEquals(listOf(server), client.servers())
+        challenge = ::proof
+        answer = { MockResponse().setResponseCode(401) }
+        assertTrue(runCatching { client.frameResource(server, origin, "/apps/frame/ticket") { it.code } }.isFailure)
+        assertEquals(listOf(server), client.servers())
+        assertTrue(forgotten.isEmpty())
+        assertTrue(runCatching { client.request(server, "GET", "/api/check") }.isFailure)
+        assertTrue(client.servers().isEmpty())
+        assertEquals(listOf(server), forgotten)
+    }
+
+    @Test fun pinnedRequestsAndStaleTicketsStayLocal() = runBlocking {
+        client.pair(link)
+        val ticket = JSONObject(client.request(server, "POST", "/api/acp/ticket")).getString("ticket")
+        val sent = host.requestCount
+        client.reset()
+        val listener = object : WebSocketListener() {}
+        assertTrue(runCatching { client.socket(server, "/api/acp", listOf("caudra.acp", "caudra.ticket.$ticket"), listener) }.isFailure)
+        assertTrue(runCatching { client.request(server, "POST", "/api/apps", expectedOrigin = "http://other") }.isFailure)
+        assertEquals(sent, host.requestCount)
+    }
+
+    @Test fun incognitoTicketIsBoundToOneNodeAndCannotBeReused() = runBlocking {
+        client.pair(link)
+        val path = "/api/n/self/incognito"
+        val protocols = listOf("caudra.incognito", TICKET)
+        val listener = object : WebSocketListener() {}
+        answer = { MockResponse().setBody("""{"ticket":"once"}""") }
+        client.request(server, "POST", "$path/ticket")
+        val sent = host.requestCount
+        for (route in listOf("/api/n/other/incognito/connect", "$path/connect")) {
+            assertTrue(runCatching { client.socket(server, route, protocols, listener) }.isFailure)
+        }
+        assertEquals(sent, host.requestCount)
+        client.request(server, "POST", "$path/ticket")
+        client.socket(server, "$path/connect", protocols, listener).cancel()
+        assertTrue(runCatching { client.socket(server, "$path/connect", protocols, listener) }.isFailure)
+    }
+
+    @Test fun frameRedemptionOmitsBearerAndLargeAppConflictsRemainReadable() = runBlocking {
+        client.pair(link)
+        val conflict = JSONObject().put("input", "x".repeat(512 * 1024)).toString()
+        answer = { request ->
+            if (request.path == "/apps/frame/once" && request.getHeader("Authorization") == null) {
+                MockResponse().setBody("document")
+            } else MockResponse().setResponseCode(409).setBody(conflict)
+        }
+        assertEquals("document", client.frameResource(server, origin, "/apps/frame/once") { it.text() })
+        val error = runCatching { client.request(server, "POST", "/api/apps/tool/call") }.exceptionOrNull() as ServerError
+        assertEquals(409, error.status)
+        assertEquals(conflict, error.body)
+    }
+
+    @Test fun eventsDrivePaginatedAcpListingWithoutPuttingTokenInSocket() = runBlocking {
+        client.pair(link)
+        val remote = node(1).getString("id")
+        answer = { request ->
+            if (request.path == "/api/nodes") {
+                MockResponse().setBody(JSONArray().put(node(1)).put(node(2).put("online", false)).toString())
+            } else if (request.path == "/api/events") {
+                MockResponse().setBody("event: snapshot\ndata: [{\"session\":\"a\",\"state\":{\"blocked\":null}}," +
+                    "{\"session\":\"a\",\"node\":\"$remote\",\"state\":\"working\"}]\n\n")
+                    .setHeader("Content-Length", 1024 * 1024)
+            } else MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+                override fun onMessage(webSocket: WebSocket, text: String) {
+                    val rpc = JSONObject(text)
+                    val id = rpc.getInt("id")
+                    val result = when (rpc.getString("method")) {
+                        "initialize" -> {
+                            val meta = rpc.getJSONObject("params").getJSONObject("clientCapabilities").optJSONObject("_meta")
+                            if (meta?.optInt("caudra/structuredOutput") == 1 && request.path == "/api/acp?node=self") {
+                                """{"protocolVersion":1,"agentCapabilities":{"_meta":{"caudra":{"features":["session/list/arrangement"]}}}}"""
+                            } else """{"protocolVersion":1}"""
+                        }
+                        "session/list" -> if (rpc.getJSONObject("params").optString("cursor") == "next") {
+                            """{"sessions":[{"sessionId":"b","cwd":"/tmp"},{"sessionId":"old","_meta":{"caudra":{"archivedAt":"2026-01-01"}}},{"sessionId":"private","_meta":{"caudra":{"incognito":true}}}]}"""
+                        } else """{"sessions":[{"sessionId":"a","cwd":"/work/project","title":null,
+                            "updatedAt":"1970-01-01T01:00:02.321500+01:00","_meta":{"caudra":{"firstPrompt":"Title","lastReply":"A reply"}}}],"nextCursor":"next"}"""
+                        else -> "{}"
+                    }
+                    webSocket.send("""{"jsonrpc":"2.0","id":$id,"result":$result}""")
+                }
+
+                override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                    webSocket.close(1000, null)
+                }
+            })
+        }
+        withTimeout(5_000) { client.updates(server).first() }
+        val rows = withTimeout(5_000) { client.sessions(server) }
+        assertEquals(listOf("a", "b", "a", "b"), rows.map { it.id })
+        val first = Session("a", "self", "Title", "project", "A reply", "waiting", 2321, "Desk", "/work/project")
+        assertEquals(first.copy(canArrange = true), rows.first())
+        assertEquals(first.copy(node = remote, machine = "Machine 1", status = "working"), rows[2])
+        val requests = List(host.requestCount) { take() }
+        val nodes = requests.single { it.path == "/api/nodes" }
+        assertEquals("Bearer $TOKEN", nodes.getHeader("Authorization"))
+        val prompts = requests.filter { it.path == "/auth/challenge" }
+        assertEquals(6, prompts.size)
+        assertTrue(prompts.all { it.getHeader("Authorization") == null })
+        val opened = requests.filter { it.path!!.startsWith("/api/acp?") }
+        assertEquals(setOf("/api/acp?node=self", "/api/acp?node=$remote"), opened.map { it.path }.toSet())
+        assertTrue(opened.all { it.getHeader("Origin") == origin && it.getHeader("Authorization") == null })
+        assertEquals(setOf("caudra.acp, ${TICKET}1", "caudra.acp, ${TICKET}2"),
+            opened.map { it.getHeader("Sec-WebSocket-Protocol") }.toSet())
+    }
+
+    @Test fun linkedListingSkipsUnreachableOrUnauthorizedMachinesAndDeduplicates() = runTest {
+        val nodes = JSONArray().put(node(1)).put(node(1)).put(node(2).put("kind", "local"))
+            .put(node(3).put("online", false)).put(node(4).put("scopes", JSONArray().put("terminal")))
+            .put(node(5).put("revoked_at", 123)).put(node(6).put("incompatible", true))
+            .put(node(7).put("id", "self&session=private"))
+        val seen = mutableListOf<String>()
+        linkedSessions({ nodes.toString() }) { _, name -> seen.add(name); emptyList() }
+        assertEquals(listOf("Machine 1"), seen)
+        assertTrue(linkedSessions({ throw IOException() }) { _, _ -> error("unexpected node") }.isEmpty())
+        assertTrue(linkedSessions({ "invalid" }) { _, _ -> error("unexpected node") }.isEmpty())
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun linkedListingHasOneDeadlineAndKeepsCompletedNodesInServerOrder() = runTest {
+        var active = 0
+        var peak = 0
+        val nodes = JSONArray((1..8).map(::node)).toString()
+        val rows = linkedSessions({ nodes }) { id, label ->
+            peak = maxOf(peak, ++active)
+            try {
+                when (label) {
+                    "Machine 1" -> awaitCancellation()
+                    "Machine 2" -> throw IOException()
+                    "Machine 3" -> delay(500)
+                    else -> delay(50)
+                }
+                listOf(Session("session", id, "", "", "", "idle", 0, label))
+            } finally {
+                active--
+            }
+        }
+        assertEquals(3, peak)
+        assertEquals(0, active)
+        assertEquals(2_000L, testScheduler.currentTime)
+        assertEquals((3..8).map { "Machine $it" }, rows.map { it.machine })
+    }
+
+    @Test fun localTerminalStatusFollowsTheServerListingWithoutChangingItsIdentity() = runTest {
+        val terminal = node(1).put("kind", "local")
+        val local = terminal.getString("id")
+        val remote = node(2).getString("id")
+        val states = SessionStates()
+        val row = Session("a", "self", "Title", "", "", "idle", 0)
+        val other = row.copy(node = remote)
+        val rows = listOf(row, other)
+        var host: String? = null
+        linkedSessions({ JSONArray().put(terminal).put(node(2)).toString() }, { host = it }) { _, _ -> emptyList() }
+        assertEquals(local, host)
+        val held = JSONObject().put("session", "a").put("node", local).put("state", "working")
+            .put("held_by", JSONObject().put("node", local))
+        states.accept("snapshot", JSONArray().put(held).toString())
+        assertEquals(listOf(row.copy(status = "working", host = local), other), states.applyTo(rows, host))
+        assertEquals(rows, states.applyTo(rows))
+        states.accept("status", held.put("state", JSONObject.NULL).toString())
+        assertEquals(row.copy(host = local), states.applyTo(rows, host).first())
+        assertTrue(states.accept("status", """{"session":"a","node":"self","state":"working"}"""))
+        assertEquals(row.copy(status = "working"), states.applyTo(rows, host).first())
+        states.accept("status", held.toString())
+        states.accept("status", held.put("offline", true).toString())
+        assertEquals(rows, states.applyTo(rows, host))
+        states.accept("status", held.put("offline", false).put("held_by", JSONObject().put("node", remote)).toString())
+        assertEquals(rows, states.applyTo(rows, host))
+    }
+
+    @Test fun eventsReplaceSnapshotsAndIgnoreUnrelatedUpdates() {
+        val source = Buffer().writeUtf8(": keep-alive\r\n\r\nevent: snapshot\r\ndata: [\r\ndata: {\"session\":\"a\",\"state\":\"working\"}]\r\n\r\n" +
+            "event: unknown\ndata: {}\n\nevent: status\ndata: {\"session\":\"a\",\"state\":\"done\"}\n\nevent: snapshot\ndata: []\n\nevent: renew\ndata: {}\n\n")
+        val states = SessionStates()
+        val row = Session("a", "self", "Title", "", "", "idle", 0)
+        val seen = mutableListOf<String>()
+        assertTrue(readEvents(source) { name, data ->
+            if (states.accept(name, data)) seen += states.applyTo(listOf(row)).single().status
+        })
+        assertEquals(listOf("working", "finished", "idle"), seen)
+    }
+
+    @Test fun appClocksFollowSnapshotsChangesAndRemovalsAcrossReset() = runBlocking {
+        client.pair(link)
+        val clocks = client.appClocks(server)
+        suspend fun deliver(events: String) {
+            answer = { MockResponse().setBody(events + "event: sessions\ndata: {}\n\n") }
+            withTimeout(5_000) { client.updates(server).first() }
+        }
+        val snapshot = "event: apps\ndata: [{\"app\":\"one\",\"revision\":\"v1\",\"state_clock\":1}]\n\n"
+        deliver(snapshot)
+        assertEquals(mapOf("one" to AppClock("v1", 1)), clocks.value)
+        deliver("event: apps_changed\ndata: {\"app\":\"one\",\"revision\":\"v1\",\"state_clock\":1,\"activity_clock\":2,\"health_clock\":3}\n\n")
+        assertEquals(AppClock("v1", 1, 2, 3), clocks.value["one"])
+        deliver("event: apps_changed\ndata: {\"app\":\"two\",\"revision\":\"v2\",\"state_clock\":5}\n\n" +
+            "event: apps_changed\ndata: {\"app\":\"one\",\"revision\":null,\"state_clock\":null}\n\n")
+        assertEquals(mapOf("one" to AppClock(null, null), "two" to AppClock("v2", 5)), clocks.value)
+        deliver(snapshot)
+        assertEquals(setOf("one"), clocks.value.keys)
+        client.reset()
+        assertTrue(clocks.value.isEmpty())
+        assertSame(clocks, client.appClocks(server))
+        deliver(snapshot)
+        assertEquals(AppClock("v1", 1), clocks.value["one"])
+        client.forget(server)
+        assertTrue(clocks.value.isEmpty())
+        assertNotSame(clocks, client.appClocks(server))
+    }
+
+    @Test fun suspensionBlocksNewWorkAndInvalidatesEarlierTicketsUntilExplicitResume() = runBlocking {
+        client.pair(link)
+        client.request(server, "POST", "/api/acp/ticket")
+        val sent = host.requestCount
+        val listener = object : WebSocketListener() {}
+        val protocols = listOf("caudra.acp", "${TICKET}1")
+        client.suspendNetwork()
+        client.reset()
+        assertTrue(runCatching { client.pair(link) }.exceptionOrNull() is IOException)
+        assertTrue(runCatching { client.request(server, "GET", "/api/info") }.exceptionOrNull() is IOException)
+        assertTrue(runCatching { client.socket(server, "/api/acp", protocols, listener) }.exceptionOrNull() is IOException)
+        client.resumeNetwork()
+        assertTrue(runCatching { client.socket(server, "/api/acp", protocols, listener) }.exceptionOrNull() is IOException)
+        assertEquals(sent, host.requestCount)
+        assertEquals("Desk", JSONObject(client.request(server, "GET", "/api/info")).getString("name"))
+    }
+}
