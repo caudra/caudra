@@ -4,9 +4,11 @@ import { FRAME_WAIT_MS, frameScheduler } from "@/lib/frame"
 
 function env(frames: boolean) {
   const frame: (() => void)[] = []
+  const cancelled: number[] = []
   const timers: { run: () => void; ms: number; cancelled: boolean }[] = []
   const schedule = frameScheduler({
-    requestFrame: frames ? (run) => void frame.push(run) : null,
+    requestFrame: frames ? (run) => frame.push(run) - 1 : null,
+    cancelFrame: (id) => cancelled.push(id),
     setTimeout: (run, ms) => {
       const timer = { run, ms, cancelled: false }
       timers.push(timer)
@@ -15,7 +17,7 @@ function env(frames: boolean) {
       }
     },
   })
-  return { schedule, frame, timers }
+  return { schedule, frame, timers, cancelled }
 }
 
 test("a flush runs once at the next frame, and its wait is called off", () => {
@@ -31,10 +33,11 @@ test("a flush runs once at the next frame, and its wait is called off", () => {
 })
 
 test("a flush runs after the wait when no frame comes, and a late frame runs nothing", () => {
-  const { schedule, frame, timers } = env(true)
+  const { schedule, frame, timers, cancelled } = env(true)
   let runs = 0
   schedule(() => runs++)
   timers[0].run()
+  expect(cancelled).toEqual([0])
   expect(runs).toBe(1)
   frame[0]()
   expect(runs).toBe(1)

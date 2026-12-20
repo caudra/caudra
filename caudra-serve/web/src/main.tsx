@@ -61,7 +61,7 @@ const store = createAppStore({
   tabStorage: sessionStorage,
   openSocket: (ticket, target) => openAcpSocket(socketUrl(location, target), ticket),
   route: routerSessionRoute(router, localStorage),
-  schedule: frameScheduler({ requestFrame: (run) => requestAnimationFrame(run), setTimeout: later }),
+  schedule: frameScheduler({ requestFrame: (run) => requestAnimationFrame(run), cancelFrame: (id) => cancelAnimationFrame(id), setTimeout: later }),
   newPromptId: randomId,
   setTimeout: later,
   notify: toastNotifier,
