@@ -114,6 +114,7 @@ private fun Sections(sections: List<OutputSection>) {
                     val chunk = section.chunks[index].removeSuffix("\n")
                     val style = MaterialTheme.typography.bodySmall
                     if (section.patch) Text(remember(chunk, palette) { patchText(chunk, palette) }, style = style, fontFamily = FontFamily.Monospace)
+                    else if (section.shell) Text(shellText(visible(chunk), output = true), style = style, fontFamily = FontFamily.Monospace)
                     else Text(chunk, style = style, fontFamily = FontFamily.Monospace)
                 }
                 item { Spacer(Modifier.padding(8.dp)) }

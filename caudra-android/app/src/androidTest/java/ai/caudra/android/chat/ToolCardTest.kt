@@ -11,6 +11,7 @@ import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 
@@ -32,9 +33,29 @@ class ToolCardTest {
         header.assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "Exit 101, collapsed"))
         ui.onNodeWithText(STDERR).assertDoesNotExist()
         header.performClick()
+        ui.onNodeWithText("Standard output").assertIsDisplayed()
         ui.onNodeWithText("Standard error").assertIsDisplayed()
         ui.onNodeWithText(STDERR).assertIsDisplayed()
         ui.onNodeWithText("Copy command").assertIsDisplayed()
+    }
+
+    @Test fun commandPreviewHighlightsSyntaxWithoutOfferingToCopyAnIncompleteCommand() {
+        val source = "sh <<'SH'\nprintf '%s' \"\${name}\" | head -n 2 # check\nSH"
+        show(ToolCall("tool:c", "shell", "execute", ToolStatus.Pending, tool = "shell", script = source, scriptPreview = true))
+        ui.onNodeWithText("Command preview").assertIsDisplayed()
+        ui.onNodeWithText("Copy command").assertDoesNotExist()
+        val command = ui.onNodeWithText(source).fetchSemanticsNode().config[SemanticsProperties.Text].single()
+        assertEquals(source, command.text)
+        assertTrue(command.spanStyles.map { it.item.color }.distinct().size >= 5)
+    }
+
+    @Test fun nestedCommandsKeepTheirReadableLabelAndTheirSyntax() {
+        val source = "grep -n 'build' Makefile"
+        val nested = NestedCall("shell", "shell", ToolStatus.Done, source, null, null)
+        show(ToolCall("tool:b", "batch", "other", ToolStatus.Done, body = ToolBody.Calls(listOf(nested), null)))
+        ui.onNodeWithText("Shell command").performClick()
+        val command = ui.onNodeWithText(source).fetchSemanticsNode().config[SemanticsProperties.Text].single()
+        assertEquals(3, command.spanStyles.map { it.item.color }.distinct().size)
     }
 
     @Test fun editsOpenWithTheirDiffAndSpokenCounts() {

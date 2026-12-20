@@ -43,7 +43,7 @@ private val OWN_TOOLS = setOf(
     "work_assignment", "view_image", "image_generate", "code",
 )
 
-internal data class ShownTarget(val heading: String, val target: Clipped<String>, val lineCount: Int, val details: List<String>)
+internal data class ShownTarget(val heading: String, val target: Clipped<String>, val lineCount: Int, val details: List<String>, val command: Boolean)
 
 internal data class ShownScope(val scope: Clipped<String>, val lineCount: Int, val workdir: String?)
 
@@ -137,7 +137,8 @@ private fun targetOf(value: Any?): ReadTarget? {
     }
     val details = detailsOf(attributes) ?: return null
     val clipped = clipText(target)
-    return ReadTarget(ShownTarget("$verb $noun", clipped, lineCountOf(clipped), details), access, kind, target, attributes[WORKDIR_ATTRIBUTE])
+    val shown = ShownTarget("$verb $noun", clipped, lineCountOf(clipped), details, kind == COMMAND_KIND)
+    return ReadTarget(shown, access, kind, target, attributes[WORKDIR_ATTRIBUTE])
 }
 
 private fun shownTarget(target: ReadTarget, shared: String?): ShownTarget =
@@ -271,7 +272,7 @@ private fun scopeParts(scope: String): Pair<String, String?> {
 
 private fun titleOf(tool: String?, serverTitle: String?, asked: String?): String = when {
     tool == null -> serverTitle ?: UNTITLED_ASK
-    tool in OWN_TOOLS -> asked ?: "Allow $tool?"
+    tool in OWN_TOOLS -> asked ?: "Allow ${toolName(tool)}?"
     serverTitle == null -> "Allow $tool?"
     else -> "$tool: $serverTitle"
 }

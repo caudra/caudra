@@ -176,10 +176,10 @@ private fun Muted(text: String) {
 }
 
 @Composable
-private fun Shown(text: String) {
+private fun Shown(text: String, shell: Boolean = false) {
     val colors = MaterialTheme.colorScheme
     Text(
-        text,
+        if (shell) shellText(text) else AnnotatedString(text),
         Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(colors.surfaceContainerHigh).padding(10.dp),
         style = MaterialTheme.typography.bodySmall.merge(LEFT_TO_RIGHT),
         fontFamily = FontFamily.Monospace,
@@ -187,9 +187,9 @@ private fun Shown(text: String) {
 }
 
 @Composable
-private fun ClippedBlock(clipped: Clipped<String>, lineCount: Int? = null) {
+private fun ClippedBlock(clipped: Clipped<String>, lineCount: Int? = null, shell: Boolean = false) {
     lineCount?.let(::linesNote)?.let { Muted(it) }
-    Shown(clipped.shown)
+    Shown(clipped.shown, shell)
     if (!clipped.uncut) Muted(cutNote(clipped.hidden, clipped.uncounted))
 }
 
@@ -224,7 +224,7 @@ private fun diffText(lines: List<DiffLine>): AnnotatedString {
 private fun ActionView(action: PermissionAction) {
     when (action) {
         is PermissionAction.Command -> {
-            ClippedBlock(action.command, action.lineCount)
+            ClippedBlock(action.command, action.lineCount, shell = true)
             action.workdir?.let { Workdir(it) }
         }
         is PermissionAction.Diff -> {
@@ -294,12 +294,12 @@ private fun PermissionCard(ask: PermissionAsk, seen: Boolean, controller: ChatCo
         review.notes?.let { ClippedBlock(it) }
         if (review.scopes.isNotEmpty()) Muted(SCOPES)
         review.scopes.forEach { scope ->
-            ClippedBlock(scope.scope, scope.lineCount)
+            ClippedBlock(scope.scope, scope.lineCount, shell = review.action is PermissionAction.Command)
             scope.workdir?.let { Workdir(it) }
         }
         review.targets.forEach { target ->
             Muted(target.heading)
-            ClippedBlock(target.target, target.lineCount)
+            ClippedBlock(target.target, target.lineCount, shell = target.command)
             target.details.forEach { Muted(it) }
         }
     }

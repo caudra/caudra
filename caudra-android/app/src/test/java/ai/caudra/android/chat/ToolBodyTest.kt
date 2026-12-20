@@ -49,6 +49,23 @@ class ToolBodyTest {
         assertEquals("test result: FAILED", call.output)
     }
 
+    @Test fun aDraftIsReplacedByTheOriginalCommandAndCutStreamsAreMarked() {
+        val meta = JSONObject().put("toolName", "shell").put("card", JSONObject(SHELL_CARD))
+        transcript.apply(update("pending", meta.put("preview", JSONObject().put("body", "echo \"name")), "shell"))
+        assertTrue(call().scriptPreview)
+        assertTrue(call().opensByDefault())
+        val source = "echo \"name\""
+        transcript.apply(update("in_progress", input = JSONObject().put("command", source)))
+        assertFalse(call().scriptPreview)
+        val output = JSONObject("""{"Shell":{"stdout":"ü","stdout_utf8_bytes":99,"stdout_capture_truncated":true,"exit_code":0,"duration_ms":410}}""")
+        transcript.apply(update("completed", JSONObject().put("output", output)))
+        assertEquals(source, call().script)
+        assertEquals("Exit 0 · 0.4s", call().summary().detail)
+        assertEquals(listOf("stdout truncated: kept the last 2 bytes of 99 bytes"), (call().body as ToolBody.Shell).cuts)
+        transcript.apply(update(input = JSONObject().put("command", "x".repeat(MAX_SCRIPT_CHARS + 1))))
+        assertTrue(call().scriptPreview)
+    }
+
     @Test fun patchesNumberLinesFromTheirHunksAndCountChanges() {
         val changes = body(PATCH_OUTPUT) as ToolBody.Changes
         val file = changes.files.single()

@@ -54,7 +54,7 @@ internal data class OutputRef(val call: String, val handle: String, val bytes: I
     }
 }
 
-internal data class OutputSection(val name: String, val chunks: List<String>, val patch: Boolean = false)
+internal data class OutputSection(val name: String, val chunks: List<String>, val patch: Boolean = false, val shell: Boolean = false)
 
 private fun String.splitOutput(): List<String> = buildList {
     var start = 0
@@ -132,9 +132,9 @@ private fun JsonReader.mcpText(): String = buildString {
 
 internal fun outputSections(buffer: Buffer): List<OutputSection> {
     val sections = mutableListOf<OutputSection>()
-    fun section(label: String, text: String, diff: Boolean = false) {
+    fun section(label: String, text: String, diff: Boolean = false, shell: Boolean = false) {
         require(sections.size < MAX_SECTIONS)
-        sections.add(OutputSection(label, text.splitOutput(), diff))
+        sections.add(OutputSection(label, text.splitOutput(), diff, shell))
     }
     JsonReader(buffer.inputStream().reader()).use { reader ->
         reader.beginObject()
@@ -176,8 +176,8 @@ internal fun outputSections(buffer: Buffer): List<OutputSection> {
                     reader.endArray()
                     section("Contents", lines)
                 }
-                kind == "Shell" && field == "stdout" -> section("Standard output", reader.nextString())
-                kind == "Shell" && field == "stderr" -> section("Standard error", reader.nextString())
+                kind == "Shell" && field == "stdout" -> section("Standard output", reader.nextString(), shell = true)
+                kind == "Shell" && field == "stderr" -> section("Standard error", reader.nextString(), shell = true)
                 kind == "GrepResult" && field == "entries" -> section("Matches", reader.grepText())
                 kind == "Mcp" && field == "blocks" -> section("Output", reader.mcpText())
                 kind == "Code" && field in CODE_SECTIONS && reader.peek() == JsonToken.STRING -> section(CODE_SECTIONS.getValue(field), reader.nextString())

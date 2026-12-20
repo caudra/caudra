@@ -93,6 +93,7 @@ private const val COLLAPSED = "collapsed"
 private const val NO_OUTPUT = "No output"
 private const val LIVE_OUTPUT = "Output so far"
 private const val STANDARD_ERROR = "Standard error"
+private const val STANDARD_OUTPUT = "Standard output"
 private const val SHOW_RAW = "Show raw"
 private const val SHOW_FILTERED = "Show filtered"
 private const val OUTPUT_LIMIT = "Stopped after printing more than the output limit."
@@ -176,6 +177,7 @@ private fun searchCounts(body: ToolBody.Search): String {
 }
 
 private fun toolIcon(call: ToolCall): ImageVector = when {
+    call.shell -> Icons.Rounded.Terminal
     call.tool == "todo_write" -> Icons.Rounded.Checklist
     call.tool == "batch" -> Icons.Rounded.Layers
     call.tool in SNIPPET_TOOLS -> Icons.Rounded.Code
@@ -224,12 +226,13 @@ private fun CardHeader(call: ToolCall, summary: ToolSummary, open: Boolean, togg
     val colors = MaterialTheme.colorScheme
     val state = if (toggle == null) summary.state else "${summary.state}, ${if (open) EXPANDED else COLLAPSED}"
     val tap = if (toggle == null) Modifier else Modifier.clickable(onClickLabel = if (open) HIDE_DETAILS else SHOW_DETAILS, role = Role.Button, onClick = toggle)
+    val command = if (call.shell && call.script != null) shellText(summary.target) else null
     val headline = buildAnnotatedString {
         summary.verb?.let {
             withStyle(SpanStyle(fontWeight = FontWeight.SemiBold, color = colors.onSurface)) { append(it) }
             if (summary.target.isNotEmpty()) append(' ')
         }
-        append(summary.target)
+        if (command == null) append(summary.target) else withStyle(SpanStyle(fontFamily = FontFamily.Monospace)) { append(command) }
     }
     val detailColor = when (summary.tone) {
         ToolTone.Warning -> warningColor()
@@ -250,7 +253,7 @@ private fun CardHeader(call: ToolCall, summary: ToolSummary, open: Boolean, togg
                 headline,
                 style = MaterialTheme.typography.bodyMedium,
                 color = colors.onSurfaceVariant,
-                maxLines = if (open) 3 else 1,
+                maxLines = if (command != null) 1 else if (open) 3 else 1,
                 overflow = TextOverflow.Ellipsis,
             )
             summary.detail?.let { Text(it, style = MaterialTheme.typography.labelSmall, color = detailColor, maxLines = 1, overflow = TextOverflow.Ellipsis) }
@@ -289,15 +292,16 @@ private fun DiffCount(added: Int, removed: Int) {
 private fun CardBody(call: ToolCall, read: suspend (OutputRef) -> List<OutputSection>) {
     val body = call.body
     val snippet = call.tool in SNIPPET_TOOLS
-    Surface(Modifier.fillMaxWidth().padding(start = BODY_INDENT), shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surfaceContainerLow) {
+    Surface(Modifier.fillMaxWidth().padding(start = if (call.shell) 0.dp else BODY_INDENT), shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surfaceContainerLow) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             call.script?.takeUnless { body is ToolBody.Snippet && body.source != null }?.let {
-                CodeBlock(Block.Code(if (snippet) SNIPPET else COMMAND, it), if (snippet) COPY_SNIPPET else COPY_COMMAND)
+                if (call.shell) SelectionContainer { ShellCommand(it, call.scriptPreview) }
+                else CodeBlock(Block.Code(if (snippet) SNIPPET else COMMAND, it), if (snippet) COPY_SNIPPET else COPY_COMMAND)
             }
             when {
                 call.deferred != null -> OutputReader(call.summary().headline, call.deferred, read)
                 body != null -> SelectionContainer { Column(verticalArrangement = Arrangement.spacedBy(10.dp)) { BodyView(body, 0) } }
-                call.output != null && call.previewOnly && call.status == ToolStatus.Running -> LiveTail(call.output)
+                call.output != null && call.previewOnly && call.status == ToolStatus.Running -> LiveTail(call.output, call.liveLines)
                 call.output != null -> SelectionContainer { TextLines(remember(call.output) { clipOf(call.output) }, mono = true) }
             }
         }
@@ -305,13 +309,31 @@ private fun CardBody(call: ToolCall, read: suspend (OutputRef) -> List<OutputSec
 }
 
 @Composable
-private fun LiveTail(output: String) {
+private fun ShellCommand(command: String, preview: Boolean) {
+    val colors = MaterialTheme.colorScheme
+    Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp), color = colors.surfaceContainerHigh) {
+        Column(Modifier.padding(horizontal = 12.dp).padding(bottom = 12.dp)) {
+            DisableSelection {
+                Row(Modifier.fillMaxWidth().heightIn(min = 40.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(if (preview) "Command preview" else COMMAND, Modifier.weight(1f), style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
+                    if (!preview) CopyCode(COPY_COMMAND, command)
+                }
+            }
+            Text(shellText(command), style = MaterialTheme.typography.bodySmall.merge(MONO))
+        }
+    }
+}
+
+@Composable
+private fun LiveTail(output: String, lines: Int?) {
     val tail = remember(output) { tailOf(output) }
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         CircularProgressIndicator(Modifier.size(10.dp), strokeWidth = 1.5.dp)
         Muted(LIVE_OUTPUT)
     }
-    MonoBlock(tail.lines.takeLast(TAIL_LINES).joinToString("\n"))
+    val last = tail.lines.takeLast(TAIL_LINES)
+    if (lines != null && lines > last.size) Muted("Last ${last.size} of $lines lines")
+    SelectionContainer { MonoBlock(last.joinToString("\n"), shell = true) }
 }
 
 @Composable
@@ -324,7 +346,7 @@ private fun BodyView(body: ToolBody, depth: Int) {
         }
         is ToolBody.Changes -> ChangesView(body)
         is ToolBody.Search -> SearchView(body)
-        is ToolBody.Shell -> ShellView(body)
+        is ToolBody.Shell -> ShellView(body, nested = depth > 0)
         is ToolBody.Todos -> TodoView(body.items)
         is ToolBody.Tasks -> TasksView(body.items)
         is ToolBody.Calls -> CallsView(body.calls, body.note, depth)
@@ -372,18 +394,19 @@ private fun Peek(count: Int, hidden: Int, limit: Int = PEEK_LINES, fromEnd: Bool
 }
 
 @Composable
-private fun MonoBlock(text: String, modifier: Modifier = Modifier) {
+private fun MonoBlock(text: String, modifier: Modifier = Modifier, shell: Boolean = false) {
     Surface(modifier.fillMaxWidth(), shape = RoundedCornerShape(10.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh) {
-        Text(text, Modifier.padding(horizontal = 10.dp, vertical = 8.dp), style = MaterialTheme.typography.bodySmall.merge(MONO))
+        Text(if (shell) shellText(text, output = true) else AnnotatedString(text), Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+            style = MaterialTheme.typography.bodySmall.merge(MONO))
     }
 }
 
 @Composable
-private fun TextLines(clip: Clip, mono: Boolean, fromEnd: Boolean = false) {
+private fun TextLines(clip: Clip, mono: Boolean, shell: Boolean = false) {
     if (clip.lines.isEmpty()) return
-    Peek(clip.lines.size, clip.hidden, fromEnd = fromEnd) { from, to ->
+    Peek(clip.lines.size, clip.hidden, fromEnd = shell) { from, to ->
         val text = clip.lines.subList(from, to).joinToString("\n")
-        if (mono) MonoBlock(text) else Text(text, style = MaterialTheme.typography.bodyMedium)
+        if (mono) MonoBlock(text, shell = shell) else Text(text, style = MaterialTheme.typography.bodyMedium)
     }
 }
 
@@ -495,28 +518,34 @@ private fun SearchView(body: ToolBody.Search) {
 }
 
 @Composable
-private fun ShellView(body: ToolBody.Shell) {
+private fun ShellView(body: ToolBody.Shell, nested: Boolean) {
     var raw by rememberSaveable { mutableStateOf(false) }
+    if (nested) body.exitLabel()?.let { Heading(it, warningColor()) }
     body.workdir?.let { PathRow(it, Icons.Rounded.Folder, null) }
     body.saved?.let { saved ->
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Muted("Filtered · $saved% smaller")
+            Text("Filtered · $saved% smaller", Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
             More(if (raw) SHOW_FILTERED else SHOW_RAW) { raw = !raw }
         }
     }
     val filtered = body.filtered?.takeUnless { raw }
     when {
-        filtered != null -> TextLines(filtered, mono = true, fromEnd = true)
+        filtered != null && filtered.lines.isEmpty() -> Muted("No output after filtering")
+        filtered != null -> TextLines(filtered, mono = true, shell = true)
         body.stdout.lines.isEmpty() && body.stderr.lines.isEmpty() -> Muted(NO_OUTPUT)
         else -> {
-            TextLines(body.stdout, mono = true, fromEnd = true)
+            if (body.stdout.lines.isNotEmpty()) {
+                Heading(STANDARD_OUTPUT)
+                TextLines(body.stdout, mono = true, shell = true)
+            }
             if (body.stderr.lines.isNotEmpty()) {
                 Heading(STANDARD_ERROR, MaterialTheme.colorScheme.error)
-                TextLines(body.stderr, mono = true, fromEnd = true)
+                TextLines(body.stderr, mono = true, shell = true)
             }
         }
     }
-    if (body.limited) Muted(OUTPUT_LIMIT)
+    body.cuts.forEach { Muted(it, warningColor()) }
+    if (body.limited) Muted(OUTPUT_LIMIT, warningColor())
 }
 
 @Composable
@@ -603,7 +632,9 @@ private fun NestedRow(call: NestedCall, depth: Int) {
             }
         }
         if (shown) Column(Modifier.padding(start = 28.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            call.script?.let { MonoBlock(it) }
+            call.script?.let {
+                if (call.name == "shell" || call.body is ToolBody.Shell) ShellCommand(it, call.scriptPreview) else MonoBlock(it)
+            }
             call.body?.let { BodyView(it, depth + 1) }
             call.error?.let { Muted(it, colors.error) }
         }

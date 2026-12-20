@@ -72,6 +72,7 @@ import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
@@ -241,7 +242,7 @@ internal fun CodeBlock(block: Block.Code, copyLabel: String? = null) {
             }
             val scroll = if (wrap) Modifier else Modifier.horizontalScroll(rememberScrollState())
             Text(
-                block.text,
+                if (shellLanguage(block.language)) shellText(block.text) else AnnotatedString(block.text),
                 scroll.padding(horizontal = 14.dp, vertical = 4.dp),
                 style = MaterialTheme.typography.bodySmall,
                 fontFamily = FontFamily.Monospace,
@@ -252,7 +253,7 @@ internal fun CodeBlock(block: Block.Code, copyLabel: String? = null) {
 }
 
 @Composable
-private fun CopyCode(label: String, text: String) {
+internal fun CopyCode(label: String, text: String) {
     val copy = copyText()
     TextButton({ copy(label, text) }, enabled = text.isNotEmpty()) { Text(label) }
 }

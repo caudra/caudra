@@ -60,6 +60,8 @@ internal data class ToolCall(
     val durationMs: Long? = null,
     val script: String? = null,
     val body: ToolBody? = null,
+    val scriptPreview: Boolean = false,
+    val liveLines: Int? = null,
 ) : Entry
 
 internal fun blockText(block: JSONObject?): String = when (block?.text("type")) {
@@ -251,7 +253,7 @@ internal class Transcript(private val page: String = "") {
                 if (call.status == ToolStatus.Done || call.status == ToolStatus.Failed) return
                 val tail = event.text("tail")?.takeIf { it.isNotBlank() } ?: return
                 val output = if (tail.length <= OUTPUT_LIMIT) tail else "…\n" + tail.takeLast(OUTPUT_LIMIT - 2)
-                replace(position, call.copy(output = output, previewOnly = true))
+                replace(position, call.copy(output = output, previewOnly = true, liveLines = event.optInt("lines").takeIf { it > 0 }))
             }
         }
     }
@@ -298,7 +300,9 @@ internal class Transcript(private val page: String = "") {
         val arguments = update.opt("rawInput") as? JSONObject
         val hints = meta?.optJSONObject("card")?.let(CardHints::parse) ?: existing?.hints
         val preview = meta?.optJSONObject("preview")
-        val drafted = preview?.text("body")?.takeIf { hints?.script == true }
+        val drafted = preview?.text("body")?.takeIf { hints?.script == true && (existing?.script == null || existing.scriptPreview) }
+        val source = arguments?.text("command") ?: arguments?.text("code")
+        val script = (source ?: drafted)?.let(::scriptText)
         fun carried(name: String, previous: String?) = if (meta?.has(name) == true) meta.text(name) else previous
         val call = ToolCall(
             key = key,
@@ -318,7 +322,9 @@ internal class Transcript(private val page: String = "") {
             outcome = carried("outcome", existing?.outcome),
             annotation = carried("annotation", existing?.annotation),
             durationMs = (meta?.opt("durationMs") as? Number)?.toLong() ?: existing?.durationMs,
-            script = (arguments?.text("command") ?: arguments?.text("code") ?: drafted)?.let(::scriptText) ?: existing?.script,
+            script = script ?: existing?.script,
+            scriptPreview = if (script == null) existing?.scriptPreview == true else script != source,
+            liveLines = existing?.liveLines.takeIf { output == null && structured == null },
             body = when {
                 structured == null -> preview?.let(::previewBody) ?: contentBody(update.optJSONArray("content")) ?: existing?.body
                 structured.opt("deferred") == true -> null

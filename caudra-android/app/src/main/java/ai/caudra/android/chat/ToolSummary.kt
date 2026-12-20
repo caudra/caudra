@@ -62,21 +62,26 @@ internal data class ToolSummary(
 }
 
 internal val ToolCall.expandable: Boolean get() = body != null || output != null || deferred != null || script != null
+internal val ToolCall.shell: Boolean get() = tool == "shell" || hints?.family == "shell" || body is ToolBody.Shell || kind == "execute" && tool == null
 
 internal fun ToolCall.opensByDefault(): Boolean = when {
     status == ToolStatus.Failed -> true
     hints?.collapsed == true -> false
     body is ToolBody.Todos || body is ToolBody.Changes || body is ToolBody.Calls -> true
+    shell && (status == ToolStatus.Pending || status == ToolStatus.Running) -> true
     else -> status == ToolStatus.Running && hints?.window == true
 }
 
+internal fun ToolBody.Shell.exitLabel(): String? = when {
+    timedOut -> "Timed out"
+    signal != null -> "Signal $signal"
+    exit != null && exit != 0 -> "Exit $exit"
+    limited -> "Output limit reached"
+    else -> null
+}
+
 internal fun ToolCall.problem(): String? = when (val body = body) {
-    is ToolBody.Shell -> when {
-        body.timedOut -> "Timed out"
-        body.signal != null -> "Signal ${body.signal}"
-        body.exit != null && body.exit != 0 -> "Exit ${body.exit}"
-        else -> null
-    }
+    is ToolBody.Shell -> body.exitLabel()
     is ToolBody.Changes -> if (body.applied) null else "Not applied"
     is ToolBody.Fields -> if (body.failed) "Returned an error" else null
     is ToolBody.Search -> if (body.matches == 0 && body.scanned == null) "Nothing found" else null
@@ -85,7 +90,8 @@ internal fun ToolCall.problem(): String? = when (val body = body) {
 
 internal fun ToolCall.summary(): ToolSummary {
     val problem = problem()
-    val name = tool ?: hints?.family?.takeIf { it in ACTIONS } ?: title.takeIf { it in ACTIONS || it in TOOL_NAMES || kind == "other" && TOOL_ID.matches(it) }
+    val name = if (shell) "shell" else tool ?: hints?.family?.takeIf { it in ACTIONS }
+        ?: title.takeIf { it in ACTIONS || it in TOOL_NAMES || kind == "other" && TOOL_ID.matches(it) }
     val verbs = ACTIONS[name] ?: hints?.verbs
     val verb = verbs?.let { verb(it) } ?: hints?.label?.takeUnless { namesTool(it, name) }
     val target = target(name, verb)
@@ -105,8 +111,10 @@ internal fun ToolCall.summary(): ToolSummary {
         ToolStatus.Failed -> if (outcome == "cancelled") ToolTone.Warning else ToolTone.Failed
     }
     val qualifier = state.takeUnless { status == ToolStatus.Running || (status == ToolStatus.Done && problem == null) }
-    val took = durationMs?.takeIf { status == ToolStatus.Done || status == ToolStatus.Failed }?.let(::elapsed)
-    val detail = listOfNotNull(qualifier, annotation?.let(::resultHolds), took).joinToString(SEPARATOR)
+    val result = body as? ToolBody.Shell
+    val took = (durationMs ?: result?.durationMs)?.takeIf { status == ToolStatus.Done || status == ToolStatus.Failed }?.let(::elapsed)
+    val exit = if (qualifier == null && result?.exit == 0) "Exit 0" else qualifier
+    val detail = listOfNotNull(exit, annotation?.let(::resultHolds), took).distinct().joinToString(SEPARATOR)
     val changes = body as? ToolBody.Changes
     return ToolSummary(
         verb = if (target.isBlank() && name != null) toolName(name) else verb,
@@ -137,6 +145,9 @@ private fun ToolCall.verb(verbs: Verbs): String {
 
 private fun ToolCall.target(name: String?, action: String?): String {
     if (body is ToolBody.Todos || name == "todo_write") return "task list"
+    if (name == "shell" && script != null && !scriptPreview) {
+        script.lineSequence().firstOrNull { it.isNotBlank() && !it.trimStart().startsWith('#') }?.let { return oneLine(it) }
+    }
     val prefix = listOfNotNull(action, hints?.verbs?.let { verb(it) }, name).firstOrNull { title.startsWith("$it ") }
     val titled = if (prefix == null) title.trim() else title.drop(prefix.length).trim()
     val unnamed = titled.isEmpty() || title == UNNAMED_TITLE || title == action || title == hints?.label || namesTool(titled, name)

@@ -1,5 +1,6 @@
 package ai.caudra.android.chat
 
+import ai.caudra.android.apps.byteSize
 import ai.caudra.android.apps.visibleText
 import org.json.JSONArray
 import org.json.JSONObject
@@ -9,7 +10,7 @@ private const val MAX_ITEMS = 100
 private const val MAX_LINES = 400
 private const val MAX_LINE_CHARS = 2000
 private const val MAX_LABEL_CHARS = 240
-private const val MAX_SCRIPT_CHARS = 8192
+internal const val MAX_SCRIPT_CHARS = 8192
 private const val CONTEXT_LINES = 3
 private const val PERCENT = 100
 private const val ELLIPSIS = "…"
@@ -43,7 +44,10 @@ internal data class TaskItem(val label: String, val state: String, val result: S
 
 internal data class Field(val label: String, val value: String)
 
-internal data class NestedCall(val name: String, val summary: String, val status: ToolStatus, val script: String?, val body: ToolBody?, val error: String?)
+internal data class NestedCall(
+    val name: String, val summary: String, val status: ToolStatus, val script: String?, val body: ToolBody?, val error: String?,
+    val scriptPreview: Boolean = false,
+)
 
 internal data class Verbs(val plain: String, val present: String, val past: String)
 
@@ -90,6 +94,8 @@ internal sealed interface ToolBody {
         val timedOut: Boolean,
         val workdir: String?,
         val limited: Boolean,
+        val durationMs: Long? = null,
+        val cuts: List<String> = emptyList(),
     ) : ToolBody
     data class Todos(val items: List<Todo>) : ToolBody
     data class Tasks(val items: List<TaskItem>) : ToolBody
@@ -336,8 +342,15 @@ private fun search(value: JSONObject): ToolBody.Search {
     return ToolBody.Search(files, matches, entries.length(), value.optJSONObject("capped")?.count("files_scanned"), hidden)
 }
 
+private fun JSONObject.streamCut(stream: String): String? {
+    if (!optBoolean("${stream}_capture_truncated") && !optBoolean("${stream}_preview_truncated")) return null
+    val printed = optLong("${stream}_utf8_bytes")
+    val kept = text(stream).orEmpty().toByteArray().size.toLong()
+    return if (printed > kept) "$stream truncated: kept the last ${byteSize(kept)} of ${byteSize(printed)}" else "$stream truncated"
+}
+
 private fun shell(value: JSONObject): ToolBody.Shell {
-    val filter = value.optJSONObject("filter")
+    val filter = value.optJSONObject("filter")?.takeIf { value.text("model_text") != null }
     val saved = filter?.let {
         val before = it.count("unfiltered_utf8_bytes") ?: 0
         val after = it.count("filtered_utf8_bytes") ?: 0
@@ -353,6 +366,8 @@ private fun shell(value: JSONObject): ToolBody.Shell {
         timedOut = value.opt("timed_out") == true,
         workdir = value.text("relative_workdir")?.takeIf { it.isNotEmpty() && it != SESSION_WORKDIR }?.let(::oneLine),
         limited = value.opt("output_limit_exceeded") == true,
+        durationMs = (value.opt("duration_ms") as? Number)?.toLong(),
+        cuts = listOfNotNull(value.streamCut("stdout"), value.streamCut("stderr")),
     )
 }
 
@@ -379,11 +394,14 @@ private fun nestedStatus(status: String?): ToolStatus = when (status) {
 
 private fun batchCall(entry: JSONObject, depth: Int): NestedCall {
     val input = entry.optJSONObject("input")?.let { it.optJSONObject("Script") ?: it.optJSONObject("Code") }
+    val source = input?.text("code")
+    val script = source?.let(::scriptText)
     return NestedCall(
         name = oneLine(entry.text("tool").orEmpty()),
         summary = oneLine(entry.text("summary").orEmpty()),
         status = nestedStatus(entry.text("status")),
-        script = input?.text("code")?.let(::scriptText),
+        script = script,
+        scriptPreview = script != source,
         body = entry.optJSONObject("output")?.takeIf { depth < MAX_DEPTH }?.let { toolBody(it, depth + 1) },
         error = null,
     )
