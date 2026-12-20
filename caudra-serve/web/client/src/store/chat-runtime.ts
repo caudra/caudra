@@ -332,7 +332,11 @@ export function createChatRuntime(
       },
       questionResolved: (resolved) => dispatch({ type: "QuestionResolved", ...over, resolved }),
       permissionResolved: (resolved) => dispatch({ type: "PermissionResolved", ...over, resolved }),
-      boundary: ({ sessionId, runId, cwd }) => dispatch({ type: "BoundaryCrossed", ...over, sessionId, runId: runId ?? null, ...(cwd === undefined ? {} : { cwd }) }),
+      boundary: ({ sessionId, runId, cwd, reason }) => dispatch({
+        type: "BoundaryCrossed", ...over, sessionId, runId: runId ?? null,
+        ...(cwd === undefined ? {} : { cwd }),
+        ...(reason === "replayOverflow" && { refresh: true }),
+      }),
     }
   }
 

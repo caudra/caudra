@@ -25,6 +25,7 @@ import {
   type OwnerQueueItem,
 } from "@/acp/controls"
 import { MOVE_CHAIN_LIMIT, type QueueMove } from "@/composer/lanes"
+import { ASSISTANT_LABEL, type ReviewNote } from "@/chat/review"
 import { pasteLabel } from "@/composer/pastes"
 import { controlsOf, NO_CONTROLS, noticeOf, sessionFeatures, shownQueue, type QueueNotice } from "@/store"
 import { ADDED_TO_STASH } from "@/store/composer"
@@ -480,6 +481,27 @@ test("a boundary mutes controls, loads the session again, and keeps the draft", 
   expect(controlsOf(store.getState(), SESSION).runId).toBe(NEXT_RUN)
   expect(sessionFeatures(store.getState(), SESSION)).toEqual([QUEUE_LANES_FEATURE])
   expect(store.getState().drafts[SESSION]).toEqual(draft(HALF_WRITTEN))
+})
+
+test("refreshing a partial turn keeps review notes and unanswered deferred questions", async () => {
+  const [store, agent] = await opened()
+  const note: ReviewNote = {
+    id: "note", label: ASSISTANT_LABEL, quote: CITED, comment: HALF_WRITTEN, range: [0, 0],
+    source: { key: CITED, label: ASSISTANT_LABEL, text: CITED },
+  }
+  store.getState().saveReviewNote(SESSION, note)
+  const pending = question(ASKED, QUESTION_ID)
+  const delivery = { kind: "deferred", task_id: QUESTION_ID, docked: true }
+  agent.push({ ...pending, params: { ...pending.params, question: { ...pending.params.question, delivery } } })
+  await until(() => store.getState().sessions[SESSION].asks.length === 1)
+
+  agent.push({ method: SESSION_BOUNDARY, params: { sessionId: SESSION, reason: "replayOverflow" } })
+  await until(() => agent.requests("session/load").length === 1 && store.getState().sessions[SESSION].readiness === "ready")
+  expect(store.getState().reviewNotes[SESSION]).toEqual([note])
+  expect(store.getState().sessions[SESSION].asks).toMatchObject([{ requestId: ASKED, delivery }])
+  store.getState().answer(ASKED, questionReply([["Yes"]]))
+  await until(() => agent.replies.length === 1)
+  expect(agent.replies[0]).toMatchObject({ id: ASKED })
 })
 
 test("a boundary that moved the session loads it again from where it works now", async () => {

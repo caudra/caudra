@@ -122,7 +122,7 @@ export type Inbound = Over &
     | { type: "RunSeen"; sessionId: string; runId: number }
     | { type: "RevertPending"; sessionId: string; pending: boolean }
     | { type: "GoalStateChanged"; sessionId: string; state: GoalState }
-    | { type: "BoundaryCrossed"; sessionId: string; runId: number | null; cwd?: string }
+    | { type: "BoundaryCrossed"; sessionId: string; runId: number | null; cwd?: string; refresh?: boolean }
     | { type: "Rewound"; sessionId: string; messageId: string }
     | { type: "SessionClosed"; sessionId: string; worktree: string }
     | { type: "HostEnded"; sessionId: string }
