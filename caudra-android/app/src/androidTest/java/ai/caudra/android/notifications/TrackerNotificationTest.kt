@@ -17,6 +17,8 @@ import androidx.test.platform.app.InstrumentationRegistry
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -36,6 +38,7 @@ private const val GENERATION = 11L
 private const val FIRST = "first"
 private const val SECOND = "second"
 private const val PRIVATE_STEP = "Private task"
+private const val PUSH_SPACING_MS = 650L
 
 class TrackerNotificationTest {
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
@@ -47,6 +50,7 @@ class TrackerNotificationTest {
     private val second = liveTag(instance, NODE, SECOND)
     private val expires = System.currentTimeMillis() / 1000 + 300
     private var restoreMode: String? = null
+    private var nextPush = 0L
 
     @Before fun grantNotifications() {
         if (Build.VERSION.SDK_INT >= 33) instrumentation.uiAutomation.grantRuntimePermission(app.packageName, Manifest.permission.POST_NOTIFICATIONS)
@@ -75,20 +79,86 @@ class TrackerNotificationTest {
         val promoted = single.flags and Notification.FLAG_PROMOTED_ONGOING != 0
         if (expected != null) assertEquals(expected, promoted)
         post(SECOND, state = "blocked")
-        val both = await("two eligible") { first in it && second in it }
-        assertEquals(2, both.size)
-        for (card in both.values) {
-            assertNull(card.group)
-            assertTrue(card.hasPromotableCharacteristics())
-            if (promoted) assertTrue(card.flags and Notification.FLAG_PROMOTED_ONGOING != 0)
-            assertDetailed(card)
-        }
-        post(SECOND, state = "ended", rev = 3)
+        val combined = combined()
+        assertNull(combined.group)
+        assertNull(combined.sortKey)
+        assertFalse(combined.isSummary)
+        assertTrue(combined.hasPromotableCharacteristics())
+        if (promoted) assertTrue(combined.flags and Notification.FLAG_PROMOTED_ONGOING != 0)
+        assertEquals("2 active sessions", combined.extras.getString(Notification.EXTRA_TITLE))
+        assertEquals("1 waiting for you", combined.extras.getString(Notification.EXTRA_TEXT))
+        assertEquals(Notification.VISIBILITY_PRIVATE, combined.visibility)
+        assertEquals("2 active sessions", combined.publicVersion.extras.getString(Notification.EXTRA_TITLE))
+        assertNotNull(combined.contentIntent)
+        assertNotEquals(single.contentIntent, combined.contentIntent)
+        assertNotNull(combined.deleteIntent)
+        val list = runBlocking { TrackerDeck.sessions(app).first() }
+        assertEquals(listOf(SECOND, FIRST), list.map { it.snapshot.session })
+        assertTrue(list.first().waiting)
+        post(SECOND, rev = 3)
+        await("attention resolved") { it[ACTIVE_TAG]?.extras?.getString(Notification.EXTRA_TEXT) == "All working" }
+        post(SECOND, state = "ended", rev = 4)
         val remaining = await("single after end") { it.keys == setOf(first) }.getValue(first)
         assertDetailed(remaining)
+        assertEquals(single.contentIntent, remaining.contentIntent)
+        assertEquals(single.actions.last().actionIntent, remaining.actions.last().actionIntent)
         assertNull(remaining.group)
         if (promoted) assertTrue(remaining.flags and Notification.FLAG_PROMOTED_ONGOING != 0)
     }
+
+    @Test fun oldCombinedSwipeOnlyDismissesItsOwnGenerations() {
+        assumeTrue(Build.VERSION.SDK_INT >= 36 && manager.canPostPromotedNotifications())
+        post(FIRST)
+        post(SECOND)
+        val swipe = combined().deleteIntent
+        post(SECOND, generation = GENERATION + 1)
+        val updated = combined()
+        assertNotEquals(swipe, updated.deleteIntent)
+        send(swipe)
+        val survivor = await("replaced follow survived") { it.keys == setOf(second) }.getValue(second)
+        assertDetailed(survivor)
+        assertEquals(listOf(Unfollow(instance, NODE, FIRST, GENERATION)), pending())
+        assertTrue(store.record(instance, NODE, SECOND)!!.following)
+        post(FIRST, rev = 3)
+        assertEquals(setOf(second), active().keys)
+    }
+
+    @Test fun combinedExpiryRestoresTheDetailedSurvivorWithoutUnpinning() {
+        assumeTrue(Build.VERSION.SDK_INT >= 36 && manager.canPostPromotedNotifications())
+        post(FIRST)
+        post(SECOND, until = System.currentTimeMillis() / 1000 + 4)
+        val combined = combined()
+        val survivor = await("combined expiry") { it.keys == setOf(first) }.getValue(first)
+        assertTrue(survivor.timeoutAfter > combined.timeoutAfter)
+        assertDetailed(survivor)
+        assertTrue(store.record(instance, NODE, SECOND)!!.following)
+        assertTrue(pending().isEmpty())
+    }
+
+    @Test fun sameSessionOnTwoComputersStaysDistinctAndForgettingOneRestoresTheOther() {
+        assumeTrue(Build.VERSION.SDK_INT >= 36 && manager.canPostPromotedNotifications())
+        val other = "trackers-${UUID.randomUUID()}"
+        try {
+            post(FIRST)
+            post(FIRST, owner = other, state = "blocked")
+            combined()
+            val rows = runBlocking { TrackerDeck.sessions(app).first() }
+            assertEquals(listOf(other, instance), rows.map { it.instance })
+            assertFalse(TrackerDeck.review(app, rows.first().copy(snapshot = rows.first().snapshot.copy(url = "/n/self/s/other"))))
+            store.forget(other)
+            val survivor = await("computer removed") { it.keys == setOf(first) }.getValue(first)
+            assertDetailed(survivor)
+            assertFalse(TrackerDeck.review(app, rows.first()))
+            TrackerDeck.unpin(app, rows.first())
+            assertTrue(store.record(instance, NODE, FIRST)!!.following)
+            assertTrue(pending().isEmpty())
+        } finally {
+            PushNotifications.cancel(app, other)
+            store.forget(other)
+        }
+    }
+
+    private fun combined() = await("combined") { it.keys == setOf(ACTIVE_TAG) }.getValue(ACTIVE_TAG)
 
     @Test fun expandableFallbackRetainsReviewAndUnpinAndRestoresTheDetailedTracker() {
         val cards = group()
@@ -172,13 +242,16 @@ class TrackerNotificationTest {
         return ParcelFileDescriptor.AutoCloseInputStream(output).bufferedReader().use { it.readText() }
     }
 
-    private fun post(session: String, generation: Long = GENERATION, rev: Long = 2, state: String = "working", until: Long = expires) {
-        LiveCards.arm(app, instance, NODE, session, generation)
+    private fun post(session: String, generation: Long = GENERATION, rev: Long = 2, state: String = "working", until: Long = expires, owner: String = instance) {
+        val throttle = nextPush - SystemClock.elapsedRealtime()
+        if (throttle > 0) SystemClock.sleep(throttle)
+        nextPush = SystemClock.elapsedRealtime() + PUSH_SPACING_MS
+        LiveCards.arm(app, owner, NODE, session, generation)
         val payload = JSONObject().put("kind", "live").put("v", 1).put("node", NODE).put("session", session)
             .put("name", "Private $session").put("url", "caudra://n/$NODE/s/$session").put("state", state).put("reason", "permission")
             .put("gen", generation).put("rev", rev).put("expires", until).put("subagents", 2)
             .put("todos", JSONObject("""{"items":[{"text":"$PRIVATE_STEP","status":"in_progress"}],"first":0,"done":0,"cancelled":0,"total":1,"focus":0}"""))
-        LiveCards.receive(app, payload, instance)
+        LiveCards.receive(app, payload, owner)
     }
 
     private fun assertDetailed(card: Notification) {
@@ -204,7 +277,8 @@ class TrackerNotificationTest {
 
     private val Notification.isSummary get() = flags and Notification.FLAG_GROUP_SUMMARY != 0
 
-    private fun active() = manager.activeNotifications.filter { it.tag?.startsWith("$instance:") == true }.associate { requireNotNull(it.tag) to it.notification }
+    private fun active() = manager.activeNotifications.filter { it.tag == ACTIVE_TAG || it.tag?.startsWith("$instance:") == true }
+        .associate { requireNotNull(it.tag) to it.notification }
 
     private fun pending() = store.pendingUnfollows().filter { it.instance == instance }
 
