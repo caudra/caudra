@@ -1,4 +1,5 @@
 import type { AvailableCommand } from "@agentclientprotocol/sdk"
+import { ClipboardPasteIcon, ListCollapseIcon, SquarePenIcon } from "lucide-react"
 import { useLayoutEffect, useMemo, useRef, useState } from "react"
 import { toast } from "sonner"
 
@@ -28,7 +29,7 @@ import { MessageList } from "#web/chat/message-list"
 import { cn } from "#web/lib/utils"
 import { SidePanel, SidePanelFooter } from "#web/components/side-panel"
 import { Button } from "#web/components/ui/button"
-import { Textarea } from "#web/components/ui/textarea"
+import { ComposerFrame, ComposerInput, ComposerStop, ComposerSubmit } from "#web/composer/frame"
 import { Highlights, useChipField, useLocalDraft, withChips } from "#web/composer/chip-field"
 import { SuggestionPopup, useSuggestionKeys } from "#web/composer/suggestion-popup"
 import { useClickOutside } from "#web/hooks/use-click-outside"
@@ -98,9 +99,33 @@ export default function BtwPanel({ sessionId }: { sessionId: string }) {
   const suggested = features.includes(BTW_SUGGEST_FEATURE) && about?.questions !== undefined
   const summarizes = features.includes(BTW_SUMMARIZE_FEATURE) && (origin !== "question" || suggested)
   const refusal = summaryRefusal(thread, origin, suggested, taskId)
-  const result = btwResult(thread, origin, about?.requestId)
-  const usable = result !== null && (result.origin !== "question" || result.suggestion !== null)
-  const unmatched = result?.origin === "question" && result.suggestion === null
+  const footer = useMemo(() => {
+    const result = btwResult(thread, origin, about?.requestId)
+    if (!result) return undefined
+    const form = result.origin === "question"
+
+    function useResult() {
+      const composer = panel.current?.closest(CHAT)?.querySelector<HTMLElement>(COMPOSER)
+      const filled = takeBtwResult(sessionId)
+      if (!form) moveKeyboardTo(composer)
+      else {
+        if (filled !== null) toast(filled === 0 ? NOTHING_FILLED : filledAnswers(filled))
+        if (opener.current?.isConnected) moveKeyboardTo(opener.current)
+      }
+    }
+
+    return (
+      <div className="px-4 pb-3 lg:pr-8" data-copy-skip>
+        {form && result.suggestion === null ? (
+          <p className="text-xs text-muted-foreground" role="status" data-testid="btw-unmatched">{NO_SUGGESTION}</p>
+        ) : (
+          <Button type="button" variant="secondary" size="sm" className="pointer-coarse:min-h-11" onClick={useResult} data-testid="btw-use">
+            <ClipboardPasteIcon />{form ? RESULT_ACTIONS.question : RESULT_ACTIONS.chat}
+          </Button>
+        )}
+      </div>
+    )
+  }, [thread, origin, about?.requestId, takeBtwResult, sessionId])
 
   useLayoutEffect(() => {
     if (!open) return
@@ -134,15 +159,10 @@ export default function BtwPanel({ sessionId }: { sessionId: string }) {
     else if (about?.questions) void askBtw(sessionId, "", about.taskId, about.context, { suggest: about.questions, requestId: about.requestId })
   }
 
-  function use() {
-    if (result === null) return
-    const composer = panel.current?.closest(CHAT)?.querySelector<HTMLElement>(COMPOSER)
-    const filled = takeBtwResult(sessionId)
-    if (result.origin !== "question") moveKeyboardTo(composer)
-    else {
-      if (filled !== null) toast(filled === 0 ? NOTHING_FILLED : filledAnswers(filled))
-      if (opener.current?.isConnected) moveKeyboardTo(opener.current)
-    }
+  function stop() {
+    void stopBtw(sessionId).catch((error: unknown) =>
+      toast.error(error instanceof Error ? error.message : "Could not stop the side question.")
+    )
   }
 
   function ask() {
@@ -173,27 +193,37 @@ export default function BtwPanel({ sessionId }: { sessionId: string }) {
       data-testid="btw-panel"
       title={SIDE_QUESTION}
       description={SIDE_DESCRIPTION}
+      actions={newThreads && (
+        <Button type="button" variant="ghost" title={NEW_THREAD} aria-label={NEW_THREAD}
+          className="h-11 px-2 @max-[26rem]:size-11" disabled={running || thread.exchanges.length === 0}
+          onClick={() => receiveBtw(sessionId, { type: "new-thread" })}>
+          <SquarePenIcon /><span className="@max-[26rem]:sr-only">{NEW_THREAD}</span>
+        </Button>
+      )}
       closeLabel="Close side question"
       onClose={close}
       className={cn(CLEAR_OF_TURNS, thread.exchanges.length > 0 && FILLED_SHEET)}
     >
       <ServicesContext value={services}>
-        <MessageList transcript={transcript} sessionId={sessionId} scope={scope} label={SIDE_THREAD} running={running} />
+        <MessageList transcript={transcript} sessionId={sessionId} scope={scope} label={SIDE_THREAD} running={running} footer={footer} />
       </ServicesContext>
       {waiting && <p className="shrink-0 px-4 pb-2 text-xs text-muted-foreground" role="status">{ANSWERING}</p>}
       <p className="sr-only" role="alert">{failure}</p>
-      <SidePanelFooter className="relative @container">
+      <SidePanelFooter className="relative @container" data-keyboard-surface>
         {trigger && <SuggestionPopup kind="command" {...palette.popup} />}
         <form
-          className="flex flex-col gap-2 border-t p-4"
+          className="composer-form flex flex-col gap-1 border-t"
           onSubmit={(event) => {
             event.preventDefault()
             ask()
           }}
         >
-          <div className="composer-field rounded-lg border border-input">
+          <ComposerFrame actions={running
+            ? <ComposerStop label="Stop" onClick={stop} />
+            : <ComposerSubmit label={ASK} disabled={!ready || !draft.text.trim()} />
+          }>
             <Highlights ref={backdrop} text={draft.text} tokens={withChips(draft, [])} caret={chips.caret} />
-            <Textarea
+            <ComposerInput
               ref={chips.fieldRef}
               dir="auto"
               value={draft.text}
@@ -233,77 +263,23 @@ export default function BtwPanel({ sessionId }: { sessionId: string }) {
               placeholder={about === undefined ? SIDE_PLACEHOLDER : ASK_ABOUT_FORM}
               aria-label={SIDE_QUESTION}
               {...palette.field}
-              className="composer-input border-0 bg-transparent p-1 shadow-none"
+              enterKeyHint="send"
               data-testid="btw-input"
             />
             {chips.nodes}
-          </div>
+          </ComposerFrame>
           {chips.editor}
           {running && draft.text.trim() && (
             <p className="text-xs text-muted-foreground" role="status" data-testid="btw-busy">
               {BTW_STILL_ANSWERING}
             </p>
           )}
-          {unmatched && (
-            <p className="text-xs text-muted-foreground" role="status" data-testid="btw-unmatched">
-              {NO_SUGGESTION}
-            </p>
-          )}
-          <div className="flex flex-wrap justify-end gap-2">
-            {newThreads && (
-              <Button
-                type="button"
-                variant="ghost"
-                className="min-h-11"
-                disabled={running || thread.exchanges.length === 0}
-                onClick={() => receiveBtw(sessionId, { type: "new-thread" })}
-              >
-                {NEW_THREAD}
-              </Button>
-            )}
-            {running && (
-              <Button
-                type="button"
-                variant="outline"
-                className="min-h-11"
-                data-keeps-keyboard
-                onClick={() =>
-                  void stopBtw(sessionId).catch((error: unknown) =>
-                    toast.error(
-                      error instanceof Error ? error.message : "Could not stop the side question."
-                    )
-                  )
-                }
-              >
-                Stop
-              </Button>
-            )}
-            {summarizes && (
-              <Button
-                type="button"
-                variant="outline"
-                className="min-h-11"
-                disabled={!ready || running || refusal !== null}
-                onClick={summarize}
-                data-testid="btw-summarize"
-              >
-                {SUMMARY_ACTIONS[origin]}
-              </Button>
-            )}
-            {usable && (
-              <Button type="button" variant="secondary" className="min-h-11" onClick={use} data-testid="btw-use">
-                {RESULT_ACTIONS[result.origin]}
-              </Button>
-            )}
-            <Button
-              type="submit"
-              className="min-h-11"
-              data-keeps-keyboard
-              disabled={!ready || running || !draft.text.trim()}
-            >
-              {ASK}
+          {summarizes && (
+            <Button type="button" variant="ghost" size="sm" className="self-start text-muted-foreground pointer-coarse:min-h-11"
+              disabled={!ready || running || refusal !== null} onClick={summarize} data-testid="btw-summarize">
+              <ListCollapseIcon />{SUMMARY_ACTIONS[origin]}
             </Button>
-          </div>
+          )}
         </form>
       </SidePanelFooter>
     </SidePanel>

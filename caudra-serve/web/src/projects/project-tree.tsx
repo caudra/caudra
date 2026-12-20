@@ -69,10 +69,12 @@ import {
   remoteMachines,
   StoreContext,
   useApp,
+  watchFields,
   type AppState,
 } from "@/store"
 
 export const PROJECTS_LABEL = "Projects"
+const useProjectRow = watchFields("group", "refusals", "refusalBlockers", "dismissRefusal", "chatIn", "createWorktree", "terminals")
 export const ScopePickedContext = createContext<() => void>(() => undefined)
 export const ALL_PROJECTS = "All projects"
 export { ADD_PROJECT }
@@ -109,7 +111,7 @@ const MENU_OPEN = "has-data-[state=open]:opacity-100"
 
 /** Whether `row` is the project or worktree row picked now. */
 function usePicked(row: SessionGroup): boolean {
-  return useApp((state) => state.group !== null && scopeKey(state.group) === scopeKey(row))
+  return useProjectRow((state) => state.group !== null && scopeKey(state.group) === scopeKey(row))
 }
 
 export function usePick(): (group: SessionGroup | null) => void {
@@ -204,7 +206,7 @@ interface RefusedAt {
 /** Links to what a refusal names: its sessions, the changed files of the
  * checkout `at`, and the terminals still listed. */
 function BlockerLinks({ blockers, at }: { blockers: Blocker[]; at: RefusedAt }) {
-  const terminals = useApp((state) => state.terminals)
+  const terminals = useProjectRow((state) => state.terminals)
   const links = blockers.flatMap((blocker): { key: string; name: string; title?: string; jump: Jump }[] => {
     switch (blocker.kind) {
       case "session":
@@ -238,9 +240,9 @@ function BlockerLinks({ blockers, at }: { blockers: Blocker[]; at: RefusedAt }) 
 
 /** What a node refused for `row`, until dismissed, with links to what it names. */
 function Refusal({ row, at }: { row: string; at?: RefusedAt }) {
-  const refusal = useApp((state) => state.refusals[row])
-  const blockers = useApp((state) => state.refusalBlockers[row])
-  const dismiss = useApp((state) => state.dismissRefusal)
+  const refusal = useProjectRow((state) => state.refusals[row])
+  const blockers = useProjectRow((state) => state.refusalBlockers[row])
+  const dismiss = useProjectRow((state) => state.dismissRefusal)
   if (refusal === undefined) {
     return null
   }
@@ -314,7 +316,7 @@ function InlineForm({
 function useFolded(row: SessionGroup, descendants: Worktree[], unfolded: boolean) {
   const key = `${FOLDED_KEY}${scopeKey(row)}`
   const [chosen, setChosen] = useState(() => localStorage.getItem(key))
-  const group = useApp(state => state.group?.sessions)
+  const group = useProjectRow(state => state.group?.sessions)
   const pickedBelow = group && descendants.some(tree => worktreeGroup(tree).sessions === group) ? group : null
   const [seen, setSeen] = useState(pickedBelow)
   const [revealing, setRevealing] = useState(false)
@@ -361,7 +363,7 @@ function WorktreeRow({ node, reachable }: { node: WorktreeNode; reachable: boole
   const { worktree, children } = node
   const picked = usePicked(worktreeGroup(worktree))
   const pick = usePick()
-  const chatIn = useApp((state) => state.chatIn)
+  const chatIn = useProjectRow((state) => state.chatIn)
   const openBoard = useOpenBoard()
   const [removing, setRemoving] = useState(false)
   const descendants = children.flatMap(subtree)
@@ -412,10 +414,10 @@ function WorktreeRow({ node, reachable }: { node: WorktreeNode; reachable: boole
 
 function ProjectRow({ project, reachable, duplicate }: { project: Project; reachable: boolean; duplicate: boolean }) {
   const store = useContext(StoreContext)!
-  const current = useApp((state) => state.group?.sessions)
+  const current = useProjectRow((state) => state.group?.sessions)
   const pick = usePick()
-  const chatIn = useApp((state) => state.chatIn)
-  const createWorktree = useApp((state) => state.createWorktree)
+  const chatIn = useProjectRow((state) => state.chatIn)
+  const createWorktree = useProjectRow((state) => state.createWorktree)
   const openBoard = useOpenBoard()
   const [creating, setCreating] = useState(false)
   const [removing, setRemoving] = useState(false)

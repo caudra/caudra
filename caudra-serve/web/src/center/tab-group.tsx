@@ -91,7 +91,7 @@ import { NO_PROJECTS, PLACE_SEPARATOR } from "@/projects/api"
 import { sessionTitle, UNTITLED_SESSION } from "#web/chat/chat-pane"
 import { ATTENTION_LABELS, sessionAttention, sessionMode } from "@/sessions/organization"
 import { MODE_TONES } from "#web/sessions/session-row"
-import { machineLabel, NO_STATUS, projectsOf, terminalKey, useApp } from "@/store"
+import { machineLabel, NO_STATUS, projectsOf, terminalKey, useApp, watchFields } from "@/store"
 import { computerTerminalLabel, terminalLabel } from "@/terminal/api"
 import { PROGRESS_FAILED, PROGRESS_PAUSED, progressLabel, type Progress } from "@/terminal/signals"
 import { useHostedWorkbench } from "#web/workbench/editors"
@@ -102,6 +102,8 @@ import { useCommitDetail } from "#web/workbench/source-control/commit-detail"
 import { keyOf, useWorktree } from "#web/workbench/use-worktree"
 
 export const EXITED = "Exited"
+const useTabDetails = watchFields("integrations", "projectTree", "nodeProjects", "changeRequestTitles", "terminals", "nodeListing", "info", "group", "terminalStatus", "browserPages", "untitled")
+const useTabLayout = watchFields("center", "focusCenterTab", "keepCenterTab", "unpinCenterTab")
 export const NEEDS_ATTENTION = "Rang the bell"
 export const SYNC_MARK = "sync"
 export const SYNC_NOTE = "Shows the latest screen rather than every byte"
@@ -196,39 +198,39 @@ function OtherWorktree({ name, tree }: { name: string; tree: string }) {
 
 /** What a tab shows of itself: an icon, a name, and a note on its state. */
 export function useTabFace(tab: CenterTab): TabFace {
-  const requestSigil = useApp(state => tab.kind === "change-request" ? requestNames(descriptorForHost(state.integrations, tab.host)?.capabilities).sigil : "")
-  const requestNoun = useApp(state => {
+  const requestSigil = useTabDetails(state => tab.kind === "change-request" ? requestNames(descriptorForHost(state.integrations, tab.host)?.capabilities).sigil : "")
+  const requestNoun = useTabDetails(state => {
     if (tab.kind !== "pull-requests" || !state.integrations) return "Change requests"
     const repos = collectRepositories([...(state.projectTree ?? []), ...Object.values(state.nodeProjects).flat()], state.integrations)
     const noun = searchNoun(scopedRepositories(repos, tab))
     return `${noun.charAt(0).toUpperCase()}${noun.slice(1)}s`
   })
-  const requestTitle = useApp(state => tab.kind === "change-request" ? state.changeRequestTitles[tabId(tab)] : undefined)
-  const terminal = useApp((state) =>
+  const requestTitle = useTabDetails(state => tab.kind === "change-request" ? state.changeRequestTitles[tabId(tab)] : undefined)
+  const terminal = useTabDetails((state) =>
     tab.kind === "terminal" ? state.terminals.find((listed) => listed.id === tab.id && nodeOf(listed) === tab.node) : undefined
   )
-  const machine = useApp((state) => (tab.kind === "terminal" || tab.kind === "chat" || tab.kind === "computer" ? machineLabel(state, tab.node) : null))
+  const machine = useTabDetails((state) => (tab.kind === "terminal" || tab.kind === "chat" || tab.kind === "computer" ? machineLabel(state, tab.node) : null))
   const chatTitle = useApp((state) =>
     tab.kind === "chat" ? (state.sessions[tab.session]?.title ?? state.listed?.find((row) => row.id === tab.session)?.title ?? null) : null
   )
   const chatCwd = useApp((state) =>
     tab.kind === "chat" ? (state.sessions[tab.session]?.cwd ?? state.listed?.find((row) => row.id === tab.session)?.cwd ?? null) : null
   )
-  const projectRoot = useApp((state) =>
+  const projectRoot = useTabDetails((state) =>
     tab.kind === "browser" || tab.kind === "browser-new" ? (projectsOf(state, tab.node)?.find((project) => project.id === tab.project)?.root ?? null) : null
   )
   const pill = useApp((state) => (tab.kind === "chat" ? sessionAttention(state, tab.session) : null))
   const mode = useApp((state) => (tab.kind === "chat" ? sessionMode(state, tab.session) : "build"))
-  const scopeName = useApp((state) => (tab.kind === "home" && state.group !== null ? baseName(state.group.root) : null))
-  const status = useApp((state) => (tab.kind === "terminal" ? state.terminalStatus[terminalKey(tab.id, tab.node)] : undefined)) ?? NO_STATUS
-  const page = useApp((state) =>
+  const scopeName = useTabDetails((state) => (tab.kind === "home" && state.group !== null ? baseName(state.group.root) : null))
+  const status = useTabDetails((state) => (tab.kind === "terminal" ? state.terminalStatus[terminalKey(tab.id, tab.node)] : undefined)) ?? NO_STATUS
+  const page = useTabDetails((state) =>
     tab.kind === "browser" ? state.browserPages[browserProjectKey(tab.node, tab.project)]?.find((listed) => listed.id === tab.page) : undefined
   )
   const hosted = useHostedWorkbench(isWorktreeTab(tab) ? worktreeKey(tab) : null)
   const commit = useCommitDetail(tab.kind === "commit" ? (hosted?.client ?? null) : null, tab.kind === "commit" ? tab.id : null)
   const worktreeName = hosted ? baseName(hosted.worktree.root) : null
   const privateRunning = useIncognito((chats) => (tab.kind === "incognito" ? (chats[tab.id]?.running ?? false) : false))
-  const drafts = useApp((state) => state.untitled)
+  const drafts = useTabDetails((state) => state.untitled)
   const written = useSyncExternalStore(drafts.subscribe, () => tab.kind === "untitled" && drafts.text(tab.nonce) !== "")
   switch (tab.kind) {
     case "home":
@@ -508,16 +510,16 @@ type TabLayout = "strip" | "fill" | "row"
  * list of every tab. Choosing it runs `chosen`. */
 function TabButton({ id, group, shown, distinguish, insertBefore = false, layout = "strip", chosen }: { id: TabId; group: GroupId; shown: boolean; distinguish?: boolean; insertBefore?: boolean; layout?: TabLayout; chosen?: () => void }) {
   const { flat } = useCenter()
-  const tab = useApp((state) => state.center.tabs[id])!
+  const tab = useTabLayout((state) => state.center.tabs[id])!
   const face = useTabFace(tab)
   const waiting = useWaiting(tab.kind === "chat" && !shown ? tab.session : null)
   const fixed = id === HOME_TAB
   const iconOnly = face.iconOnly && layout === "strip"
-  const focus = useApp((state) => state.focusCenterTab)
+  const focus = useTabLayout((state) => state.focusCenterTab)
   const preview = usePreview(id)
-  const keep = useApp((state) => state.keepCenterTab)
-  const pinned = useApp((state) => isPinned(state.center, id))
-  const unpin = useApp((state) => state.unpinCenterTab)
+  const keep = useTabLayout((state) => state.keepCenterTab)
+  const pinned = useTabLayout((state) => isPinned(state.center, id))
+  const unpin = useTabLayout((state) => state.unpinCenterTab)
   const close = useCloseTabs()
   const [coarse] = useState(() => matchMedia(COARSE_POINTER).matches)
   const dragging = useDragged() !== null

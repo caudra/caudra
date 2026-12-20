@@ -2,13 +2,13 @@ import { execFile } from "node:child_process"
 import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
-import { expect, test, type Page } from "@playwright/test"
+import { expect, test, type Locator, type Page } from "@playwright/test"
 
 import { lastLogged, loggedSince } from "./actions"
 import { trayRows } from "./queue"
 import { heldBy, startTui, watchLinkStatuses, type Tui } from "./tui"
 import { targetKey } from "../client/src/nodes/routing"
-import { HOLD_PROMPT, HOLD_STATUS, IMAGE_PROMPT, IMAGE_REPLY, MEDIA_FIXTURE, NODE_NOTE, NODE_NOTE_TEXT, NODE_PROMPT, NODE_REPLY, TUI_IMAGE_PROMPT } from "./model"
+import { HOLD_PROMPT, HOLD_STATUS, IMAGE_PROMPT, IMAGE_REPLY, NODE_NOTE, NODE_NOTE_TEXT, NODE_PROMPT, NODE_REPLY, TUI_IMAGE_PROMPT, TUI_JPEG } from "./model"
 
 const exec = promisify(execFile)
 const DEVICE_TOKEN = "caudra-device-token"
@@ -191,6 +191,13 @@ test("a same-state TUI accepts linked control, hides private tabs, and offers Mo
   }
 })
 
+async function expectJpeg(stage: Locator) {
+  await expect.poll(() => stage.locator("canvas").evaluate((canvas: HTMLCanvasElement) => {
+    const [red, , blue] = canvas.getContext("2d")!.getImageData(0, 0, 1, 1).data
+    return [canvas.width, canvas.height, red > blue]
+  })).toEqual([1080, 960, true])
+}
+
 test("a linked TUI shows its viewed image before the turn ends", async ({ page }, info) => {
   test.skip(process.platform !== "linux", "The native PTY fixture requires Linux")
   const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
@@ -200,8 +207,19 @@ test("a linked TUI shows its viewed image before the turn ends", async ({ page }
   await expect(page.getByTestId("new-session-flow")).toBeVisible()
   const root = join(runtime.project, `image-tui-${info.project.name}`)
   await mkdir(root, { recursive: true })
-  const image = await page.evaluate(() => document.createElement("canvas").toDataURL().split(",")[1])
-  await writeFile(join(root, MEDIA_FIXTURE), Buffer.from(image, "base64"))
+  const image = await page.evaluate((large) => {
+    const canvas = document.createElement("canvas")
+    canvas.width = 1080
+    canvas.height = 960
+    const context = canvas.getContext("2d")!
+    const step = large ? 2 : 19
+    for (let x = 0; x < canvas.width; x += step) {
+      context.fillStyle = x % (step * 2) ? "#15217e" : "#ce500e"
+      context.fillRect(x, 0, step, canvas.height)
+    }
+    return canvas.toDataURL("image/jpeg").split(",")[1]
+  }, info.project.name === "phone")
+  await writeFile(join(root, TUI_JPEG), Buffer.from(image, "base64"))
   const active: Tui[] = []
   const start = async (name: string, prompt: string) => {
     const tui = await startTui(runtime, root, join(process.env.E2E_ARTIFACTS!, `${name}-${info.project.name}`), ["--prompt", prompt])
@@ -215,12 +233,40 @@ test("a linked TUI shows its viewed image before the turn ends", async ({ page }
     const first = await start("first-config", IMAGE_PROMPT)
     const second = await start("image-config", TUI_IMAGE_PROMPT)
     expect(second.node).toBe(first.node)
+    const reads: URL[] = []
+    const media = /\/api\/n\/[^/]+\/media\/[a-f0-9]{64}(?:\?|$)/
+    page.on("request", (request) => {
+      if (request.method() === "GET" && media.test(request.url())) reads.push(new URL(request.url()))
+    })
     await page.goto(`/sessions/${second.session}`)
     await expect(page.getByText(HOLD_STATUS, { exact: true })).toBeVisible()
     const call = page.locator('[data-tool="view_image"]')
     const toggle = call.locator(".tool-toggle")
     if (await toggle.getAttribute("aria-expanded") === "false") await toggle.click()
-    await expect(call.locator("img")).toBeVisible()
+    const thumbnail = call.locator("img")
+    await expect.poll(() => thumbnail.evaluate((img: HTMLImageElement) => [img.naturalWidth, img.naturalHeight])).toEqual([1080, 960])
+    await thumbnail.click()
+    await expectJpeg(page.getByRole("dialog"))
+    await page.getByRole("button", { name: "Open in Artifacts" }).click()
+    const panel = page.getByTestId("media-panel")
+    await expectJpeg(panel)
+    expect(reads).toHaveLength(1)
+    expect(reads[0].pathname).toContain(`/n/${second.held_by!.node}/`)
+    expect(reads[0].searchParams.get("session")).toBe(second.session)
+    expect(reads[0].searchParams.get("in_session")).toBe(second.session)
+    await fetch(`${runtime.modelOrigin}/release`, { method: "POST" })
+    await expect(page.getByTestId("chat")).toHaveAttribute("data-busy", "false")
+    let attempts = 0
+    await page.route(media, (route) => {
+      if (route.request().method() !== "GET") return route.continue()
+      attempts++
+      if (attempts === 1) return route.abort("connectionreset")
+      if (attempts === 2) return route.fulfill({ status: 502, body: "Bad Gateway" })
+      return route.continue()
+    })
+    await page.reload()
+    await expectJpeg(panel)
+    expect(attempts).toBe(3)
   } finally {
     await fetch(`${runtime.modelOrigin}/release`, { method: "POST" })
     await Promise.all(active.map((tui) => tui.stop()))

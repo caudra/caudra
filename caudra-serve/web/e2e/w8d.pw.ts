@@ -19,6 +19,7 @@ import { unreportedEditsExplanation } from "../src/changes/tree"
 import { startSession } from "./actions"
 
 const exec = promisify(execFile)
+const MIN_TOUCH_TARGET = 44
 
 async function shot(page: Page, name: string) {
   await page.screenshot({ path: join(process.env.E2E_ARTIFACTS!, `${name}.png`), animations: "disabled" })
@@ -85,9 +86,15 @@ test("side questions answer beside the conversation in every tab and never join 
 
   await openSide()
   await side.fill(BTW_QUESTION)
-  await side.press("Enter")
+  const editor = panel.locator(".composer-editor")
+  const ask = editor.getByRole("button", { name: "Ask", exact: true })
+  if (phone) {
+    const box = (await ask.boundingBox())!
+    expect(Math.min(box.width, box.height)).toBeGreaterThanOrEqual(MIN_TOUCH_TARGET)
+  }
+  await ask.click()
   await expect(exchanges.last()).toHaveAttribute("data-outcome", "answered")
-  await panel.getByRole("button", { name: "New thread" }).click()
+  await panel.locator("header").getByRole("button", { name: "New thread" }).click()
   await expect(exchanges).toHaveCount(0)
   await side.press("Escape")
   await expect(panel).toHaveCount(0)
@@ -133,8 +140,15 @@ test("side questions answer beside the conversation in every tab and never join 
   await side.fill(BTW_HOLD)
   await side.press("Enter")
   await expect(panel.getByText(BTW_HOLD_TEXT, { exact: true })).toBeVisible()
-  await panel.getByRole("button", { name: "Stop", exact: true }).click()
+  await expect(ask).toHaveCount(0)
+  await side.fill(BTW_FOLLOWUP)
+  await side.press("Enter")
+  await expect(panel.getByTestId("btw-busy")).toBeVisible()
+  await shot(page, `${info.project.name}-w8d-btw-running`)
+  await editor.getByRole("button", { name: "Stop", exact: true }).click()
   await expect(exchanges.last()).toHaveAttribute("data-outcome", "cancelled")
+  await expect(ask).toBeEnabled()
+  await expect(side).toHaveValue(BTW_FOLLOWUP)
   await expect(panel.getByTestId("notice").last()).toContainText(BTW_STOPPED)
   await dark(page, true)
   await shot(page, `${info.project.name}-w8d-btw-dark`)
@@ -191,7 +205,10 @@ test("side questions show their tool calls and take the panel's commands", async
   await panel.getByRole("button", { name: SUMMARY_ACTIONS.chat, exact: true }).click()
   await expect(panel.getByText(BTW_SUMMARY_ANSWER, { exact: true })).toBeVisible()
   await expect(exchanges.last()).toHaveAttribute("data-outcome", "answered")
-  await panel.getByRole("button", { name: RESULT_ACTIONS.chat, exact: true }).click()
+  const use = panel.getByTestId("message-list").getByRole("button", { name: RESULT_ACTIONS.chat, exact: true })
+  await expect(use).toBeInViewport()
+  await shot(page, `${info.project.name}-w8d-btw-result`)
+  await use.click()
   await expect(panel).toHaveCount(0)
   await expect(input).toHaveValue(`${W8D_PROMPT}\n\n${BTW_SUMMARY_ANSWER}`)
   if (!phone) await expect(input).toBeFocused()

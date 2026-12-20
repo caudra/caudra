@@ -366,7 +366,7 @@ impl AcpConnector for SharedHost {
         if self.policy.is_some() || self.stopping() {
             return None;
         }
-        self.holders.as_ref()?.media(hash, served, shown_in)
+        self.holders.as_ref()?.media(hash, served, shown_in, self)
     }
 
     fn session_hosts(

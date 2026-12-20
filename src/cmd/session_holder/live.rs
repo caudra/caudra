@@ -4,9 +4,11 @@ use std::time::Instant;
 use caudra_acp::{AcpHost, Open, TabParams, reported_edit_counts};
 use caudra_agent::session::live_media::{self, Served};
 use caudra_agent::session::persist::SessionWriter;
+use caudra_serve::HostSessions;
 use caudra_storage::StateDir;
 use caudra_storage::id::SessionId;
 use caudra_storage::media::MediaHash;
+use caudra_storage::sessions::SessionDatabase;
 use color_eyre::Result;
 use color_eyre::eyre::ensure;
 use futures_lite::future;
@@ -45,6 +47,7 @@ impl Holders {
         hash: &MediaHash,
         served: Served,
         shown_in: Option<SessionId>,
+        host: &impl HostSessions,
     ) -> Option<Vec<SessionId>> {
         let mut records = Record::all(&self.dir).ok()?;
         records.retain(|record| record.state == State::Running);
@@ -64,6 +67,16 @@ impl Holders {
             };
             if let Ok(Some(Value::Bool(true))) = self.query(&record, query) {
                 publishers.push(record.session);
+                if host
+                    .session_visibility()
+                    .snapshot(&self.storage)
+                    .is_ok_and(|visible| visible.contains(record.session))
+                    && SessionDatabase::open_read_only(&self.storage)
+                        .and_then(|database| database.saved_among([record.session]))
+                        .is_ok_and(|saved| !saved.is_empty())
+                {
+                    break;
+                }
             }
         }
         Some(publishers)

@@ -1,13 +1,14 @@
 import { MessageCircleQuestionIcon } from "lucide-react"
-import { useState, type ReactNode } from "react"
+import { useContext, useState, type ReactNode } from "react"
 
 import { BTW_TASKS_FEATURE } from "@/acp/controls"
+import { btwRunning, EMPTY_THREAD } from "@/btw/reducer"
+import { ASK } from "@/btw/words"
 import { ASK_DETAIL } from "@/chat/children/words"
 import type { RowAction } from "#web/components/surfaces/list-card"
-import { Button } from "#web/components/ui/button"
 import { Dialog, DialogBody, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "#web/components/ui/dialog"
-import { Textarea } from "#web/components/ui/textarea"
-import { sessionFeatures, useApp } from "@/store"
+import { ComposerFrame, ComposerInput, ComposerSubmit } from "#web/composer/frame"
+import { sessionFeatures, StoreContext, useApp, type AppState } from "@/store"
 
 export const ASK_ABOUT_TASK = "Ask about this task"
 export const ASK_FIELD = "Side question about this task"
@@ -20,34 +21,36 @@ export function useAsksAboutTasks(sessionId: string): boolean {
 /** A side question about task `taskId` that does not interrupt it, which
  * opens the side panel to its answer. `asked` runs once it is sent. */
 export function AskAboutTaskField({ sessionId, taskId, ready, asked }: { sessionId: string; taskId: string; ready: boolean; asked?: () => void }) {
-  const askBtw = useApp((state) => state.askBtw)
-  const setBtwOpen = useApp((state) => state.setBtwOpen)
+  const store = useContext(StoreContext)!
   const [question, setQuestion] = useState("")
   const text = question.trim()
+  const canAsk = (state: AppState) => ready && text !== "" && !btwRunning(state.btwThreads[sessionId] ?? EMPTY_THREAD)
+  const enabled = useApp(canAsk)
+
+  function ask() {
+    const state = store.getState()
+    if (!canAsk(state)) return
+    setQuestion("")
+    state.setBtwOpen(sessionId)
+    void state.askBtw(sessionId, text, taskId)
+    asked?.()
+  }
+
   return (
-    <>
-      <Textarea
+    <ComposerFrame actions={<ComposerSubmit type="button" label={ASK} disabled={!enabled} onClick={ask} />}>
+      <ComposerInput
         value={question}
         onChange={(event) => setQuestion(event.target.value)}
-        aria-label={ASK_FIELD}
-        placeholder="Ask without interrupting it"
-        className="text-base md:text-sm"
-      />
-      <Button
-        type="button"
-        variant="outline"
-        className="min-h-11 self-start"
-        disabled={!ready || !text}
-        onClick={() => {
-          setQuestion("")
-          setBtwOpen(sessionId)
-          void askBtw(sessionId, text, taskId)
-          asked?.()
+        onKeyDown={(event) => {
+          if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing) return
+          event.preventDefault()
+          ask()
         }}
-      >
-        Ask
-      </Button>
-    </>
+        aria-label={ASK_FIELD}
+        enterKeyHint="send"
+        placeholder="Ask without interrupting it"
+      />
+    </ComposerFrame>
   )
 }
 
@@ -65,7 +68,7 @@ export function useAskAboutTask(sessionId: string, taskId: string, ready: boolea
           <DialogDescription>{ASK_DETAIL}</DialogDescription>
         </DialogHeader>
         <DialogBody className="flex flex-col gap-2">
-          <AskAboutTaskField sessionId={sessionId} taskId={taskId} ready={ready} asked={() => setAsking(false)} />
+          <AskAboutTaskField sessionId={sessionId} taskId={taskId} ready={asks && ready} asked={() => setAsking(false)} />
         </DialogBody>
       </DialogContent>
     </Dialog>

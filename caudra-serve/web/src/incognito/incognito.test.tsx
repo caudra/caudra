@@ -221,6 +221,35 @@ test("a turn streams its answer and tools, asks once for each permission, and ta
   expect(store.getState().incognito.getState()[id]!.turns).toHaveLength(2)
 })
 
+test("Enter sends a follow-up once, only after the current turn ends", async () => {
+  const { store, sockets } = setup()
+  const { view } = chatTab(store)
+  const { container } = render(store, view)
+  await settle()
+  const turn = sockets[0]!
+  act(() => turn.open())
+  const field = container.querySelector<HTMLTextAreaElement>(`[aria-label="${FOLLOW_UP}"]`)!
+  const enter = (options: KeyboardEventInit = {}) => field.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true, ...options }))
+
+  write(field, FOLLOW_UP_TEXT)
+  act(() => { enter() })
+  expect(field.value).toBe(FOLLOW_UP_TEXT)
+  expect(button(container, STOP)).toBeDefined()
+  act(() => turn.say({ type: "done", answer: ANSWER }))
+  for (const options of [{ shiftKey: true }, { isComposing: true }]) {
+    act(() => { expect(enter(options)).toBe(true) })
+  }
+  expect(field.value).toBe(FOLLOW_UP_TEXT)
+  act(() => {
+    enter()
+    enter()
+  })
+  await settle()
+  expect(field.value).toBe("")
+  expect(sockets).toHaveLength(2)
+  expect(button(container, STOP)).toBeDefined()
+})
+
 test("stopping ends the turn, and closing discards the chat with its tab", async () => {
   const { store } = setup()
   const { id, tab, view } = chatTab(store)

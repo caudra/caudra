@@ -45,7 +45,6 @@ use crate::workbench::sheets::{
     self, CONVERSION_WAIT, CONVERSIONS, CONVERSIONS_BUSY, Converted, blocking_with,
 };
 
-#[cfg(test)]
 pub(crate) const PREFIX: &str = "/media/";
 pub(crate) const PATH: &str = "/media/{sha256}";
 pub(crate) const FRAME_PATH: &str = "/media/{sha256}/frame";
@@ -611,18 +610,24 @@ async fn open(
 ) -> Result<MediaFile, Refusal> {
     let served = delivery.served();
     let named = |held| stored_reference(&state, &hash, served, shown_in, held);
-    if !named(Vec::new()).await? {
-        let _admitted = QUEUED_SAVES_ADMISSION
-            .try_acquire()
-            .map_err(|_| StatusCode::NOT_FOUND)?;
-        let host = Arc::clone(&state.host);
-        let target = hash.clone();
-        let (written, held) = tokio::join!(
-            queued_saves_written(&state.state_dir),
-            spawn_blocking(move || host.held_media(&target, served, shown_in)),
-        );
-        let held = held.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        if !(written || held.is_some()) || !named(held.unwrap_or_default()).await? {
+    if !named(None).await? {
+        let (written, held) = if let Ok(_admitted) = QUEUED_SAVES_ADMISSION.try_acquire() {
+            let host = Arc::clone(&state.host);
+            let target = hash.clone();
+            let (written, held) = tokio::join!(
+                queued_saves_written(&state.state_dir),
+                spawn_blocking(move || host.held_media(&target, served, shown_in)),
+            );
+            (
+                written,
+                held.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+            )
+        } else {
+            (false, None)
+        };
+        if (shown_in.is_none() && !written && held.is_none())
+            || !named(Some(held.unwrap_or_default())).await?
+        {
             return Err(StatusCode::NOT_FOUND.into());
         }
     }
@@ -654,13 +659,23 @@ async fn stored_reference(
     hash: &MediaHash,
     served: Served,
     shown_in: Option<SessionId>,
-    held: Vec<SessionId>,
+    held: Option<Vec<SessionId>>,
 ) -> Result<bool, StatusCode> {
     let (state, hash) = (Arc::clone(state), hash.clone());
     spawn_blocking(move || {
+        let started = Instant::now();
         let database =
             SessionDatabase::open_read_only(&state.state_dir).map_err(|_| StatusCode::NOT_FOUND)?;
-        referenced(&state, &database, &hash, served, shown_in, held)
+        let recheck = held.is_some();
+        let granted = referenced(&state, &database, &hash, served, shown_in, held)?;
+        tracing::debug!(
+            hinted = shown_in.is_some(),
+            recheck,
+            granted,
+            elapsed_ms = started.elapsed().as_millis(),
+            "checked media visibility"
+        );
+        Ok(granted)
     })
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
@@ -675,16 +690,17 @@ fn referenced(
     hash: &MediaHash,
     served: Served,
     shown_in: Option<SessionId>,
-    held: Vec<SessionId>,
+    held: Option<Vec<SessionId>>,
 ) -> Result<bool, StatusCode> {
     let visible = state
         .host
         .session_visibility()
         .snapshot(&state.state_dir)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let hinted_only = shown_in.is_some() && held.is_none();
     let granted = live_media::publishers(&state.state_dir, hash, served)
         .into_iter()
-        .chain(held)
+        .chain(held.into_iter().flatten())
         .filter(|session| visible.contains(*session));
     if !database
         .saved_among(granted)
@@ -697,6 +713,7 @@ fn referenced(
     match shown.map(|session| saved_session_shows(database, session, hash, served)) {
         Some(Ok(true)) => Ok(true),
         Some(Err(error)) => Err(error),
+        _ if hinted_only => Ok(false),
         _ => saved_sessions_show(database, hash, served, |id| visible.contains(id)),
     }
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
@@ -1450,17 +1467,7 @@ mod tests {
         assert_eq!(reply.status, status);
     }
 
-    #[test_case(HTML, FRAME_TICKET; "html")]
-    #[test_case(SVG, SVG_FRAME_TICKET; "svg")]
-    fn frame_requests_can_skip_listing_all_sessions(body: &str, minting: &str) {
-        let server = TestServer::start();
-        let media = MediaStore::new(&server.state_dir)
-            .put(body.as_bytes())
-            .unwrap();
-        let path = format!("{SELF_PREFIX}{PREFIX}{}", media.sha256);
-        let id = save(&server, rendered(media));
-        let hint = format!("{SESSION_FIELD}={id}");
-
+    fn break_session_listing(server: &TestServer) {
         rusqlite::Connection::open(server.state_dir.path().join(SESSIONS_DB_FILE))
             .unwrap()
             .execute_batch(
@@ -1471,6 +1478,19 @@ mod tests {
                      token_usage, metadata FROM sessions;",
             )
             .unwrap();
+    }
+
+    #[test_case(HTML, FRAME_TICKET; "html")]
+    #[test_case(SVG, SVG_FRAME_TICKET; "svg")]
+    fn frame_requests_can_skip_listing_all_sessions(body: &str, minting: &str) {
+        let server = TestServer::start();
+        let media = MediaStore::new(&server.state_dir)
+            .put(body.as_bytes())
+            .unwrap();
+        let path = format!("{SELF_PREFIX}{PREFIX}{}", media.sha256);
+        let id = save(&server, rendered(media));
+        let hint = format!("{SESSION_FIELD}={id}");
+        break_session_listing(&server);
 
         let minting = format!("{minting}?{hint}");
         let url = ticket(&server, &path, &minting, &server.device_token());
@@ -1611,8 +1631,9 @@ mod tests {
 
     /// A session hands its clients a rendered page before its writer stores the call, so a
     /// viewer that opens the page at once asks for a ticket the database cannot grant yet.
-    #[test]
-    fn a_frame_ticket_waits_for_the_queued_save_that_renders_the_page() {
+    #[test_case(false; "without_a_hint")]
+    #[test_case(true; "the_hinted_save_precedes_a_global_search")]
+    fn a_frame_ticket_waits_for_the_queued_save_that_renders_the_page(hinted: bool) {
         let server = TestServer::start();
         let media = MediaStore::new(&server.state_dir)
             .put(HTML.as_bytes())
@@ -1635,15 +1656,17 @@ mod tests {
         );
         let token = server.device_token();
         let writer = SessionWriter::shared(&server.state_dir);
+        let mut path = format!("{path}/{FRAME_TICKET}");
+        if hinted {
+            break_session_listing(&server);
+            path.push_str(&format!("?{SESSION_FIELD}={}", session.id));
+        }
         let pause = writer.pause();
         writer.send(Arc::new(session));
         let (replied, reply) = flume::bounded(1);
         let reply = thread::scope(|scope| {
             scope.spawn(|| {
-                let reply =
-                    server.send(Method::POST, &format!("{path}/{FRAME_TICKET}"), |request| {
-                        request.bearer_auth(&token)
-                    });
+                let reply = server.send(Method::POST, &path, |request| request.bearer_auth(&token));
                 replied.send(reply).unwrap();
             });
             let answered_first = Selector::new()

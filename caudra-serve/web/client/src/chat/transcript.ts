@@ -9,7 +9,7 @@ import { boxesOutput, printing } from "@/chat/output-box"
 import { EMPTY_TRANSCRIPT } from "@/chat/reducer"
 import { rowDeriver, type TimelineRow } from "@/chat/timeline"
 import type { ChatItem, ChatSession, ToolCallState, ToolItem, Transcript } from "@/chat/types"
-import { StoreContext } from "@/store"
+import { StoreContext, subscribeWhen, type AppState, type AppStore } from "@/store"
 
 /** A transcript a view reads piece by piece: each reader hears every change
  * and draws again only when the piece it picked did. */
@@ -57,11 +57,18 @@ export function useEarlierHistory({ id, history, readiness }: ChatSession) {
   }, [store, id, history, readiness])
 }
 
+function transcriptSource(store: AppStore, pick: (state: AppState) => Transcript): TranscriptSource {
+  return {
+    get: () => pick(store.getState()),
+    subscribe: subscribeWhen(store, (next, previous) => pick(next) !== pick(previous)),
+  }
+}
+
 /** The transcript of the store's session `sessionId`. */
 export function useSessionTranscript(sessionId: string): TranscriptSource {
   const store = useContext(StoreContext)!
   return useMemo(
-    () => ({ subscribe: store.subscribe, get: () => store.getState().sessions[sessionId] ?? EMPTY_TRANSCRIPT }),
+    () => transcriptSource(store, state => state.sessions[sessionId] ?? EMPTY_TRANSCRIPT),
     [store, sessionId]
   )
 }
@@ -71,10 +78,9 @@ export function useSessionTranscript(sessionId: string): TranscriptSource {
  * none is shown. */
 export function useWatchedTranscript(inline?: string): TranscriptSource {
   const store = useContext(StoreContext)!
-  return useMemo(() => {
-    const watched = () => (inline === undefined ? store.getState().watching : store.getState().inlineWatches[inline])
-    return { subscribe: store.subscribe, get: () => watched()?.transcript ?? EMPTY_TRANSCRIPT }
-  }, [store, inline])
+  return useMemo(() => transcriptSource(store, state =>
+    (inline === undefined ? state.watching : state.inlineWatches[inline])?.transcript ?? EMPTY_TRANSCRIPT
+  ), [store, inline])
 }
 
 /** The side thread of the session `sessionId` as one conversation, the same
@@ -88,7 +94,7 @@ export function useBtwTranscript(sessionId: string): TranscriptSource {
       if (shown?.thread !== thread) shown = { thread, transcript: btwTranscript(thread, shown?.transcript ?? null) }
       return shown.transcript
     }
-    return { subscribe: store.subscribe, get }
+    return { subscribe: subscribeWhen(store, (next, previous) => next.btwThreads[sessionId] !== previous.btwThreads[sessionId]), get }
   }, [store, sessionId])
 }
 

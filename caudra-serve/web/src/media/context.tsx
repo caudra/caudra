@@ -4,7 +4,9 @@ import {
   Suspense,
   useCallback,
   useContext,
+  useEffect,
   useMemo,
+  useReducer,
   useState,
   useSyncExternalStore,
   type ReactNode
@@ -13,9 +15,10 @@ import {
 import { itemsOf } from "@/chat/reducer"
 import type { TranscriptSource } from "@/chat/transcript"
 import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
-import { projectsOf, sessionNode, StoreContext } from "@/store"
+import { machineReachable, projectsOf, sessionNode, StoreContext, type AppState } from "@/store"
 import { selectedWorktree } from "@/workbench/model"
 import { sessionMedia, type MediaItem } from "@/media/model"
+import { InterruptedRead } from "./client"
 import "./media.css"
 
 const Lightbox = lazy(() => import("./lightbox"))
@@ -83,7 +86,34 @@ export function useMediaCwd(): string | null {
 export function useMediaTarget(sessionId: string | null = null): { node: NodeId } {
   const store = useContext(StoreContext)
   const id = useMedia()?.sessionId ?? sessionId
-  return { node: store ? sessionNode(store.getState(), id) : SELF_NODE }
+  const node = useSyncExternalStore(
+    store?.subscribe ?? NO_SUBSCRIPTION,
+    () => store ? sessionNode(store.getState(), id) : SELF_NODE,
+    () => SELF_NODE
+  )
+  return { node }
+}
+
+export function useMediaRetry(error: unknown, node: NodeId, session?: string) {
+  const store = useContext(StoreContext)
+  const [attempt, retry] = useReducer((value: number) => value + 1, 0)
+  const interrupted = error instanceof InterruptedRead
+  useEffect(() => {
+    if (!interrupted) return
+    const online = (state: AppState) => state.connection === "online" && machineReachable(state, node, session)
+    const unsubscribe = store?.subscribe((state, previous) => {
+      if (online(state) && !online(previous)) retry()
+    })
+    window.addEventListener("online", retry)
+    return () => {
+      unsubscribe?.()
+      window.removeEventListener("online", retry)
+    }
+  }, [interrupted, node, session, store])
+  const button = interrupted ? (
+    <button type="button" className="media-action" onPointerDown={(event) => event.stopPropagation()} onClick={retry}>Retry</button>
+  ) : null
+  return { attempt, button }
 }
 
 /** The worktree of the session showing the media: the session of the
