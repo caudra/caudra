@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.SemanticsMatcher
@@ -154,6 +155,39 @@ class ConversationTest {
         ui.onNodeWithContentDescription("Jump to latest").performClick()
         ui.onNodeWithText(row.preview).assertIsDisplayed()
         ui.runOnIdle { assertEquals(listOf(row), seen) }
+    }
+
+    @Test fun draggingAwayFromALongReplyKeepsTheSameParagraphWhileItGrows() {
+        fun reply(end: Int) = Message("agent:live", Role.Agent, (1..end).joinToString("\n\n") { "Paragraph $it" })
+        val chat = mutableStateOf(ChatState(Phase.Ready, entries = listOf(reply(30)), running = true))
+        ui.setContent { CaudraTheme {
+            Box(Modifier.height(360.dp)) {
+                Conversation(chat.value, rememberLazyListState(), false, {}, {}, {}) { emptyList() }
+            }
+        } }
+        ui.onNodeWithText("Paragraph 30").assertIsDisplayed()
+        val list = ui.onNode(hasScrollAction())
+        list.performTouchInput {
+            down(Offset(centerX, height / 5f))
+            moveBy(Offset(0f, height / 3f))
+        }
+        val jump = ui.onNodeWithContentDescription("Jump to latest").assertIsDisplayed()
+        val anchor = ui.onNodeWithText("Paragraph 24").assertIsDisplayed()
+        val top = anchor.getUnclippedBoundsInRoot().top
+        for (end in 31..36) {
+            ui.runOnIdle { chat.value = chat.value.copy(entries = listOf(reply(end))) }
+            assertEquals(top, anchor.getUnclippedBoundsInRoot().top)
+        }
+        list.performTouchInput {
+            moveBy(Offset(0f, 20.dp.toPx()))
+            advanceEventTime(200)
+            up()
+        }
+        assertEquals(true, anchor.getUnclippedBoundsInRoot().top > top)
+        jump.performClick()
+        ui.runOnIdle { chat.value = chat.value.copy(entries = listOf(reply(38))) }
+        ui.onNodeWithText("Paragraph 38").assertIsDisplayed()
+        jump.assertDoesNotExist()
     }
 
     @Test fun streamingToolsStayCompactAndNeverPullTheReaderOutOfHistory() {
