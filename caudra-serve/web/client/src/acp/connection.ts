@@ -46,10 +46,13 @@ import {
   INTERRUPTION_ENDED,
   MODELS_LIST,
   MODELS_CHANGED,
+  MODE_BUILD,
+  MODE_PLAN,
   REQUEST_RESOLVED,
   REQUEST_REFUSED,
   SESSION_CLOSE,
   SESSION_CLOSED,
+  SESSION_DEFAULTS,
   SESSION_DELETE,
   SESSION_DELIVERY,
   SESSION_UNSHOWN,
@@ -57,6 +60,7 @@ import {
   STEER_DELIVERY,
   TURN_ENDED,
   TURN_STARTED,
+  type StartMode,
 } from "@/acp/wire"
 import type { Ask, RequestId } from "@/chat/types"
 import { readCatalog, type ModelCatalog } from "@/composer/catalog"
@@ -122,6 +126,8 @@ const CLIENT_TITLE = "Caudra web"
 const renamedSchema = z.object({ sessionId: z.string(), title: z.string() })
 const renameResultSchema = z.object({ title: z.string() })
 const forkedSchema = z.object({ sessionId: z.string(), _meta: z.unknown().optional() })
+const sessionDefaultsSchema = z.object({ mode: z.enum([MODE_PLAN, MODE_BUILD]) })
+export type SessionDefaults = z.infer<typeof sessionDefaultsSchema>
 export const refusedRequestSchema = z.object({ sessionId: z.string(), requestId: z.union([z.string(), z.number(), z.null()]), kind: z.enum(["paused", "policy_denied"]), message: z.string() })
 const deliveryNoticeSchema = z.object({ sessionId: z.string(), kind: z.enum(["retrying", "recovered", STOP_FAILED_KIND]), message: z.string() })
 const editorSaveSchema = z.object({ paths: z.array(z.string()), named: z.string().optional(), file: z.string().optional() })
@@ -250,8 +256,10 @@ export interface AcpChannel {
   stopChild: (sessionId: string, id: string, kind: "subagent" | "task") => Promise<unknown>
   listModels: () => Promise<ModelCatalog | null>
   initialize: () => Promise<InitializeResponse>
-  /** Opens a session in `cwd`, on `model` when given, else the server's default. */
-  newSession: (cwd: string, model?: string) => Promise<NewSessionResponse>
+  /** Opens a session in `cwd`, on `model` and in `mode` when given, else the server's defaults. */
+  newSession: (cwd: string, model?: string, mode?: StartMode) => Promise<NewSessionResponse>
+  /** The mode a session started in `cwd` without naming one opens in. */
+  sessionDefaults: (cwd: string) => Promise<SessionDefaults>
   loadSession: (sessionId: string, cwd: string) => Promise<LoadSessionResponse>
   sessionTranscript: (sessionId: string, cursor: number, snapshotId: string) => Promise<SessionPage>
   /** The server's sessions, newest first, a page at a time; only those in
@@ -567,8 +575,11 @@ export function connectAcp(socket: AcpSocket, events: AcpEvents): AcpChannel {
       return initialized
     },
     listModels: async () => readCatalog(await agent.request(MODELS_LIST, {})),
-    newSession: (cwd, model) =>
-      agent.request("session/new", { cwd, mcpServers: [], ...(model === undefined ? {} : { _meta: { caudra: { model } } }) }),
+    newSession: (cwd, model, mode) => {
+      const caudra = { ...(model === undefined ? {} : { model }), ...(mode === undefined ? {} : { mode }) }
+      return agent.request("session/new", { cwd, mcpServers: [], ...(Object.keys(caudra).length === 0 ? {} : { _meta: { caudra } }) })
+    },
+    sessionDefaults: async (cwd) => sessionDefaultsSchema.parse(await agent.request(SESSION_DEFAULTS, { cwd })),
     loadSession: (sessionId, cwd) =>
       agent.request("session/load", { sessionId, cwd, mcpServers: [], _meta: { caudra: { transcript: { tail: true } } } }),
     sessionTranscript: async (sessionId, cursor, snapshotId) =>

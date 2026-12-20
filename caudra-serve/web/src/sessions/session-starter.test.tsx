@@ -2,11 +2,13 @@ import { afterEach, expect, mock, spyOn, test } from "bun:test"
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
+import { MODE_BUILD, MODE_PLAN, type StartMode } from "@/acp/wire"
 import type { ChatPlacement } from "@/center/model"
 import type { Draft } from "@/composer/draft"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import type { Project } from "@/projects/api"
 import SessionStarter, { CHOOSE_PLACE } from "#web/sessions/session-starter"
+import { DEFAULT_MODE_NOTE, START_MODE_FEATURE } from "@/sessions/start"
 import { createAppStore, StoreContext } from "@/store"
 
 const STARTED = "s-started"
@@ -34,7 +36,7 @@ function mountStarter({ cwd, sends, projectTree = [APP], setup }: { cwd?: string
     newPromptId: () => crypto.randomUUID(),
     setTimeout: () => () => undefined,
   })
-  const newSession = mock(async (_cwd: string, _model?: string, _node?: NodeId, _placement?: ChatPlacement): Promise<string | null> => {
+  const newSession = mock(async (_cwd: string, _model?: string, _node?: NodeId, _placement?: ChatPlacement, _mode?: StartMode): Promise<string | null> => {
     store.setState({ activeSessionId: STARTED })
     return STARTED
   })
@@ -250,6 +252,69 @@ test("the picker that opened for want of a place stays open when a place arrives
   act(() => store.setState({ projectTree: [APP] }))
 
   expect([chip(container).getAttribute("aria-expanded"), chip(container).getAttribute("title")]).toEqual(["true", APP.root])
+})
+
+const modeChip = (container: HTMLElement) => container.querySelector<HTMLElement>('[data-testid="starter-mode"]')
+const OTHER = { ...APP, id: "other", root: "/work/other" }
+
+function offerModes(store: ReturnType<typeof createAppStore>, defaults: (cwd: string) => StartMode | null) {
+  const sessionDefaults = mock(async (cwd: string) => {
+    const mode = defaults(cwd)
+    return mode && { mode }
+  })
+  return act(async () => store.setState({ serverFeatures: [START_MODE_FEATURE], sessionDefaults }))
+}
+
+const enter = (element: HTMLElement) => act(async () => { element.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })) })
+const modeOptions = () => [...document.querySelectorAll<HTMLElement>('[role="option"]')]
+
+async function chooseMode(container: HTMLElement, name: string) {
+  await enter(modeChip(container)!)
+  await enter(modeOptions().find(option => option.textContent?.startsWith(name))!)
+}
+
+test("the mode chip offers the directory's default, and the mode chosen there is the one the session starts in", async () => {
+  const { store, container, newSession } = mountStarter({ cwd: APP.root })
+  await offerModes(store, () => MODE_PLAN)
+  expect(modeChip(container)?.textContent).toBe("Plan")
+
+  await enter(modeChip(container)!)
+  expect(modeOptions().map(option => option.textContent?.includes(DEFAULT_MODE_NOTE))).toEqual([true, false])
+  await enter(modeOptions()[1]!)
+  expect(modeChip(container)?.textContent).toBe("Build")
+  await start(container)
+
+  expect(newSession.mock.calls).toEqual([[APP.root, undefined, SELF_NODE, PLACEMENT, MODE_BUILD]])
+})
+
+test("leaving the mode alone starts the session in whatever the directory's default is", async () => {
+  const { store, container, newSession } = mountStarter({ cwd: APP.root })
+  await offerModes(store, () => MODE_PLAN)
+  await start(container)
+  expect(newSession.mock.calls).toEqual([[APP.root, undefined, SELF_NODE, PLACEMENT, undefined]])
+})
+
+test("a mode chosen for one directory gives way to the next directory's default", async () => {
+  const { store, container } = mountStarter()
+  act(() => store.setState({ projectTree: [OTHER, APP] }))
+  await offerModes(store, cwd => cwd === APP.root ? MODE_BUILD : MODE_PLAN)
+  await chooseMode(container, "Plan")
+  expect(modeChip(container)?.textContent).toBe("Plan")
+
+  await act(async () => store.setState({ group: { root: OTHER.root, sessions: "other" } }))
+  await act(async () => store.setState({ group: { root: APP.root, sessions: "app" } }))
+
+  expect(modeChip(container)?.textContent).toBe("Build")
+})
+
+test.each<[string, string[], StartMode | null]>([
+  ["a machine that takes no mode at start", [], MODE_PLAN],
+  ["a default the machine does not tell", [START_MODE_FEATURE], null],
+])("no mode chip shows for %s", async (_case, features, mode) => {
+  const { store, container } = mountStarter({ cwd: APP.root })
+  await offerModes(store, () => mode)
+  await act(async () => store.setState({ serverFeatures: features }))
+  expect(modeChip(container)).toBeNull()
 })
 
 test("a missing provider account blocks submit; a failed check on focus unblocks it", async () => {

@@ -24,6 +24,18 @@ Caudra checks extra directories the editor requests, but grants access only to t
 | `-32001` (session in use) | Another process owns the session you tried to load or resume. Connect to its [linked owner](/docs/serve/nodes/), close it there, or [move it to the server](/docs/serve/composer/#take-over-a-session). |
 | `-32602` (invalid params) | `the directory <path> does not exist`. For local new, load, resume, or fork requests, specify an existing directory on this machine. |
 
+## Start mode
+
+A new session opens in build mode unless the client asks for another mode. Where the feature list includes `session/new/mode`:
+
+| Request | Result |
+| --- | --- |
+| `_meta.caudra.mode` on `session/new` | Opens the session in `plan` or `build`. Any other value returns `invalid_params`. |
+| `clientCapabilities._meta["caudra/defaultMode"]: true` in `initialize` | A `session/new` without `_meta.caudra.mode` opens in [`ui.default_mode`](/docs/configuration/#ui) for its directory, project config included. The web UI and the app set this flag. |
+| `_caudra/session/defaults` with `{"cwd": "<absolute path>"}` | Answers `{"mode": "plan"}` or `{"mode": "build"}`, the mode that a `session/new` in that directory opens in without `_meta.caudra.mode`. A relative path returns `invalid_params`. |
+
+The `session/new` response lists the mode the session opened in. A session that cannot switch to plan mode fails to start rather than opening in build mode.
+
 ## List and rename sessions
 
 `session/list` returns local sessions in pages of 100 with a cursor and an optional directory filter.

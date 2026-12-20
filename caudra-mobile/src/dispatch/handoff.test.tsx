@@ -175,7 +175,7 @@ test("a card from another machine sends the reviewed prompt in its checkout and 
 
   await waitFor(() => expect(mockLeave).toHaveBeenCalled())
   expect(newSession).toHaveBeenCalledTimes(1)
-  expect(newSession).toHaveBeenCalledWith(REMOTE_MAIN.root, undefined, REMOTE, "route")
+  expect(newSession).toHaveBeenCalledWith(REMOTE_MAIN.root, undefined, REMOTE, "route", undefined)
   expect(asked.every((path) => path.startsWith(`/api/n/${REMOTE}/worktrees/main/board`))).toBe(true)
   expect(submitDraft).toHaveBeenCalledWith(STARTED, { text: launchDraft([shown.cards[0]!], shown.lanes), attachments: [] }, "queue")
   expect(store.getState().cardLinks[STARTED]).toMatchObject({ worktree: ON_LAPTOP, card: CARD })
@@ -243,7 +243,7 @@ test("a card changed during creation keeps the edited prompt and the new checkou
   await waitFor(() => expect(mockLeave).toHaveBeenCalled())
   expect(freshWorktree).toHaveBeenCalledTimes(1)
   expect(freshWorktree).toHaveBeenCalledWith(REMOTE, { source: REMOTE_MAIN.id, project: REMOTE_APP.id, expected_branch: REMOTE_MAIN.branch })
-  expect(newSession).toHaveBeenCalledWith(REMOTE_FEATURE.root, undefined, REMOTE, "route")
+  expect(newSession).toHaveBeenCalledWith(REMOTE_FEATURE.root, undefined, REMOTE, "route", undefined)
   expect(submitDraft).toHaveBeenCalledWith(STARTED, { text: prompt, attachments: [] }, "queue")
   expect(store.getState().cardLinks[STARTED]).toMatchObject({ worktree: ON_LAPTOP, card: CARD })
 })
@@ -425,7 +425,7 @@ test("a card offers only its own project's checkouts", async () => {
   await fireEvent.press(screen.getByTestId(`worktree-${REMOTE_FEATURE.id}`))
   await fireEvent.press(screen.getByTestId("start-session"))
 
-  await waitFor(() => expect(newSession).toHaveBeenCalledWith(REMOTE_FEATURE.root, undefined, REMOTE, "route"))
+  await waitFor(() => expect(newSession).toHaveBeenCalledWith(REMOTE_FEATURE.root, undefined, REMOTE, "route", undefined))
 })
 
 test("an issue starts with its title, link and body, and owes no card a link", async () => {
@@ -442,7 +442,7 @@ test("an issue starts with its title, link and body, and owes no card a link", a
 
   await waitFor(() => expect(mockLeave).toHaveBeenCalled())
   expect(issue).toHaveBeenCalledWith(CONNECTION, ISSUE.key, REPO)
-  expect(newSession).toHaveBeenCalledWith(LOCAL_MAIN.root, undefined, SELF_NODE, "route")
+  expect(newSession).toHaveBeenCalledWith(LOCAL_MAIN.root, undefined, SELF_NODE, "route", undefined)
   expect(store.getState().drafts[STARTED]?.text).toBe(issueDraft(ISSUE))
   expect(submit).not.toHaveBeenCalled()
   expect(store.getState().cardLinks).toEqual({})

@@ -53,6 +53,9 @@ pub(crate) const CLIENT_PLAN_CHOICE: &str = "caudra/planChoice";
 pub(crate) const CLIENT_NATIVE_QUESTIONS: &str = "caudra/nativeQuestions";
 /// The client `_meta` flag of a page that opens an app's UI when the agent's `apps.open` asks.
 pub(crate) const CLIENT_APPS_OPEN: &str = "caudra/appsOpen";
+/// The client `_meta` flag that has a `session/new` naming no mode open in `ui.default_mode`
+/// rather than in Build.
+pub(crate) const CLIENT_DEFAULT_MODE: &str = "caudra/defaultMode";
 /// The client `_meta` flag of a page that shows a computer's terminal when the agent's
 /// `computer.open` asks.
 pub(crate) const CLIENT_COMPUTERS_OPEN: &str = "caudra/computersOpen";
@@ -121,6 +124,9 @@ pub(crate) struct ClientProfile {
     /// Whether the client announced `caudra/computerDesktopsOpen`: it shows a computer's desktop
     /// when asked.
     pub(crate) computer_desktops_open: bool,
+    /// Whether the client announced `caudra/defaultMode`: a session it starts without naming a
+    /// mode opens in `ui.default_mode`, as the TUI's do.
+    pub(crate) default_mode: bool,
 }
 
 /// The session updates ACP lets an agent send only to a client that said it
@@ -189,6 +195,7 @@ impl ClientProfile {
             apps_open: flag(CLIENT_APPS_OPEN),
             computers_open: flag(CLIENT_COMPUTERS_OPEN),
             computer_desktops_open: flag(CLIENT_COMPUTER_DESKTOPS_OPEN),
+            default_mode: flag(CLIENT_DEFAULT_MODE),
         }
     }
 

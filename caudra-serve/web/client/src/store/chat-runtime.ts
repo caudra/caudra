@@ -572,7 +572,7 @@ export function createChatRuntime(
       case "NewSession":
         over(
           effect.channel,
-          (through) => through.newSession(effect.cwd, effect.model),
+          (through) => through.newSession(effect.cwd, effect.model, effect.mode),
           (opened) => ({ type: "NewSessionAnswered", request: effect.request, sessionId: opened.sessionId, configOptions: opened.configOptions ?? [], meta: opened._meta }),
           (error) => ({ type: "NewSessionFailed", request: effect.request, channel: effect.channel, error })
         )

@@ -139,7 +139,7 @@ async function startServer(runtime: Runtime, dir: string, relay: Relay): Promise
   }
   await writeFile(env.CAUDRA_CONNECT_CA_FILE!, relay.root_pem)
   await copyFile(join(runtime.env.XDG_CONFIG_HOME!, runtime.env.CAUDRA_NAMESPACE!, "providers.toml"), join(config, "providers.toml"))
-  await writeFile(join(config, "caudra.toml"), `version = 7\n[provider]\ndefault_model = "scripted/scripted"\nallowed_models = ["scripted/*"]\n[models]\nrefresh = false\n[telemetry]\nenabled = false\n[connect]\nenabled = true\nrelay = "${relay.relay_url}"\ndevice_zone = "${DEVICE_ZONE}"\nhttp3 = true\n`)
+  await writeFile(join(config, "caudra.toml"), `version = 7\n[provider]\ndefault_model = "scripted/scripted"\nallowed_models = ["scripted/*"]\n[models]\nrefresh = false\n[telemetry]\nenabled = false\n[ui]\ndefault_mode = "build"\n[connect]\nenabled = true\nrelay = "${relay.relay_url}"\ndevice_zone = "${DEVICE_ZONE}"\nhttp3 = true\n`)
   await copyFile(join(runtime.project, FIXTURE), join(project, FIXTURE))
   const process = child(runtime.binary, ["serve", "--port", "0", "--yolo"], { env, cwd: project })
   process.stderr!.on("data", (chunk) => { void appendFile(join(dir, SERVER_LOG), chunk) })

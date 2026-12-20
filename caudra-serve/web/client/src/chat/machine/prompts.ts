@@ -53,7 +53,7 @@ export function sendStart(ctx: Ctx, request: string) {
   const start = ctx.m.starts[request]!
   const channel = openChannel(ctx.m, start.key)!
   ctx.m.starts = { ...ctx.m.starts, [request]: { ...start, sentOn: channel } }
-  emit(ctx, { type: "NewSession", key: start.key, channel, request, cwd: start.cwd, ...(start.model === undefined ? {} : { model: start.model }) })
+  emit(ctx, { type: "NewSession", key: start.key, channel, request, cwd: start.cwd, ...(start.model === undefined ? {} : { model: start.model }), ...(start.mode === undefined ? {} : { mode: start.mode }) })
 }
 
 export function failStart(ctx: Ctx, request: string, failure: string | null) {
@@ -69,7 +69,7 @@ function startedNewSession(ctx: Ctx, msg: Extract<Msg, { type: "StartedNewSessio
   const key = keyOf(target)
   ctx.m.starts = {
     ...ctx.m.starts,
-    [msg.request]: { key, target, node: msg.node, cwd: msg.cwd, placement: msg.placement, attempt: 1, sentOn: null, waiting: false, ...(msg.model === undefined ? {} : { model: msg.model }) },
+    [msg.request]: { key, target, node: msg.node, cwd: msg.cwd, placement: msg.placement, attempt: 1, sentOn: null, waiting: false, ...(msg.model === undefined ? {} : { model: msg.model }), ...(msg.mode === undefined ? {} : { mode: msg.mode }) },
   }
   if (openChannel(ctx.m, key) !== null) sendStart(ctx, msg.request)
   else kick(ctx, key, target)
