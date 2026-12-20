@@ -7,6 +7,10 @@ import ai.caudra.android.network.Server
 import ai.caudra.android.network.ServerClient
 import ai.caudra.android.network.ServerError
 import ai.caudra.android.network.Session
+import ai.caudra.android.notifications.NotificationTarget
+import ai.caudra.android.notifications.PushManager
+import ai.caudra.android.notifications.notificationTarget
+import ai.caudra.android.share.Shares
 import ai.caudra.android.terminal.TerminalChoice
 import ai.caudra.android.terminal.runningTerminal
 import ai.caudra.android.workspace.Launches
@@ -28,6 +32,9 @@ import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+
+internal data class NotificationLink(val server: Server, val target: NotificationTarget)
 
 internal data class HubState(
     val ready: Boolean = false,
@@ -43,6 +50,7 @@ internal data class HubState(
     val terminal: TerminalChoice? = null,
     val incognito: PrivateChat? = null,
     val showingPrivate: Boolean = false,
+    val notification: NotificationLink? = null,
 )
 
 internal class HubModel(app: Application) : AndroidViewModel(app) {
@@ -55,6 +63,9 @@ internal class HubModel(app: Application) : AndroidViewModel(app) {
     val state = mutable.asStateFlow()
     lateinit var client: ServerClient
         private set
+    lateinit var push: PushManager
+        private set
+    val shares = Shares(app, viewModelScope)
     private var observing: Job? = null
     private var foreground = false
 
@@ -65,21 +76,38 @@ internal class HubModel(app: Application) : AndroidViewModel(app) {
                     client = ServerClient(app, ::forgotten)
                     client.servers()
                 }
+                push = PushManager(app, viewModelScope, client, ::openNotification)
                 select(servers.find { it.id == preferences.getString("server", null) } ?: servers.firstOrNull(), servers)
+                push.foreground(foreground)
             } catch (_: Exception) {
                 mutable.value = HubState(ready = true, problem = "This phone couldn’t unlock the saved connections.")
             }
         }
     }
 
-    fun select(server: Server?, servers: List<Server> = state.value.servers) {
+    fun select(server: Server?, servers: List<Server> = state.value.servers, notification: NotificationLink? = null) {
+        if (state.value.active != server) shares.resetPicker()
         state.value.incognito?.clear()
         stop()
         preferences.edit().putString("server", server?.id).apply()
         mutable.value = HubState(ready = true, servers = servers, active = server,
-            pairing = server == null, last = preferences.getString("last.${server?.id}", null))
+            pairing = server == null, last = preferences.getString("last.${server?.id}", null), notification = notification)
+        push.select(server)
         refresh()
     }
+
+    fun takeNotification() {
+        if (::push.isInitialized) push.takeOpened()
+    }
+
+    private fun openNotification(instance: String, path: String) {
+        val server = state.value.servers.firstOrNull { it.id == instance } ?: return
+        val destination = notificationTarget(path) ?: return
+        if (state.value.busy || state.value.pairing || shares.active) return
+        mutable.update { it.copy(notification = NotificationLink(server, destination)) }
+    }
+
+    fun consumedNotification() = mutable.update { it.copy(notification = null) }
 
     fun opened(session: Session) {
         preferences.edit().putString("last.${state.value.active?.id}", session.key).apply()
@@ -124,6 +152,7 @@ internal class HubModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             try {
                 val (server, servers) = withContext(Dispatchers.IO) { client.pair(link) to client.servers() }
+                push.paired(server)
                 select(server, servers)
             } catch (e: CancellationException) {
                 throw e
@@ -143,6 +172,7 @@ internal class HubModel(app: Application) : AndroidViewModel(app) {
         mutable.update { it.copy(busy = true) }
         viewModelScope.launch {
             try {
+                withTimeoutOrNull(3000L) { push.unsubscribeBeforeForget(server) }
                 withContext(Dispatchers.IO) { client.forget(server) }
             } catch (cancel: CancellationException) {
                 throw cancel
@@ -155,6 +185,8 @@ internal class HubModel(app: Application) : AndroidViewModel(app) {
 
     private fun forgotten(server: Server) {
         viewModelScope.launch {
+            push.forget(server)
+            shares.forget(server)
             preferences.edit().remove("last.${server.id}").remove("terminal.${server.id}").apply()
             drafts.remove(server.id)?.clear()
             launches(server).forget()
@@ -177,11 +209,13 @@ internal class HubModel(app: Application) : AndroidViewModel(app) {
 
     fun foreground(value: Boolean) {
         foreground = value
-        if (!::client.isInitialized) return
+        if (!::push.isInitialized) return
         if (value) {
             client.resumeNetwork()
+            push.foreground(true)
             refresh()
         } else {
+            push.foreground(false)
             state.value.incognito?.interrupt()
             observing?.cancel()
             client.suspendNetwork()
@@ -245,5 +279,8 @@ internal class HubModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    override fun onCleared() = stop()
+    override fun onCleared() {
+        shares.close()
+        stop()
+    }
 }

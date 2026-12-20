@@ -1,6 +1,7 @@
 package ai.caudra.android.network
 
 import android.content.Context
+import java.io.File
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
@@ -16,11 +17,15 @@ import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import okio.BufferedSink
 import okio.ByteString
+import okio.source
 import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
@@ -189,6 +194,13 @@ class ServerClient internal constructor(private val store: ServerStore, private 
 
     suspend fun origin(server: Server): String = pick(generation, credentials(server), null).origin
 
+    internal suspend fun pushBinding(server: Server): String? {
+        val pair = credentials(server)
+        if (!pair.last.startsWith("https://")) return null
+        val route = pick(generation, pair, pair.last)
+        return pair.encode().getJSONObject("pairing").put("origin", route.origin).put("token", pair.token).toString()
+    }
+
     internal suspend fun <T> frameResource(
         server: Server, origin: String, path: String, read: (Response) -> T,
     ): T {
@@ -201,11 +213,11 @@ class ServerClient internal constructor(private val store: ServerStore, private 
 
     private suspend fun <T> authorized(
         epoch: Generation, server: Server, method: String, path: String, body: JSONObject? = null,
-        expectedOrigin: String? = null, read: (Response) -> T,
+        expectedOrigin: String? = null, binary: RequestBody? = null, read: (Response) -> T,
     ): T {
         val pair = credentials(server)
         val route = pick(epoch, pair, expectedOrigin)
-        val payload = body?.payload() ?: if (method in listOf("POST", "PUT", "PATCH")) "".toRequestBody() else null
+        val payload = binary ?: body?.payload() ?: if (method in listOf("POST", "PUT", "PATCH")) "".toRequestBody() else null
         val request = requestAt(route.origin, path).header("Authorization", "Bearer ${pair.token}")
             .method(method, payload).build()
         try {
@@ -223,6 +235,21 @@ class ServerClient internal constructor(private val store: ServerStore, private 
 
     internal suspend fun <T> readResource(server: Server, path: String, read: (Response) -> T): T =
         authorized(generation, server, "GET", path, read = read)
+
+    internal suspend fun upload(server: Server, path: String, file: File, size: Long) {
+        val body = object : RequestBody() {
+            override fun isOneShot() = true
+            override fun contentType() = "application/octet-stream".toMediaType()
+            override fun contentLength() = size
+            override fun writeTo(sink: BufferedSink) {
+                if (!file.isFile || file.length() != size) throw IOException("The shared file changed.")
+                file.source().use { sink.writeAll(it) }
+            }
+        }
+        authorized(generation, server, "PUT", path, binary = body) { response ->
+            if (response.code != 201 || json(response.text()).optLong("bytes", -1) != size) throw IOException("Upload not confirmed.")
+        }
+    }
 
     internal suspend fun createWorktree(server: Server, path: String, body: JSONObject): String =
         authorized(generation, server, "POST", path, body) { response ->

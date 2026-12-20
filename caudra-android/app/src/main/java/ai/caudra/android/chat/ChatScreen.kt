@@ -5,6 +5,8 @@ import ai.caudra.android.key
 import ai.caudra.android.network.Server
 import ai.caudra.android.network.ServerClient
 import ai.caudra.android.network.Session
+import ai.caudra.android.notifications.FollowControl
+import ai.caudra.android.notifications.PushManager
 import ai.caudra.android.review.ReviewScreen
 import ai.caudra.android.workspace.Destination
 import ai.caudra.android.workspace.Fresh
@@ -125,8 +127,9 @@ private const val COMPOSER_MAX_LINES = 8
 private const val DRAFT_SEPARATOR = "\n\n"
 private val MAX_CONTENT_WIDTH = 820.dp
 
-private class ServerLink(private val client: ServerClient, private val server: Server) : ChatLink {
+private class ServerLink(private val client: ServerClient, private val server: Server, private val push: PushManager) : ChatLink {
     override val machine get() = server.name
+    override suspend fun beforePrompt(node: String, session: String) { push.beforePrompt(server, node, session) }
     override suspend fun fresh(path: String, body: JSONObject) = client.createWorktree(server, path, body)
 
     override suspend fun request(method: String, path: String, body: JSONObject?): String = client.request(server, method, path, body)
@@ -149,7 +152,7 @@ internal class ChatDrafts {
 internal fun ChatScreen(
     client: ServerClient, server: Server, session: Session?, live: List<Session>, drafts: ChatDrafts,
     outbox: Outbox, onBack: () -> Unit, onCreated: (Session) -> Unit, open: (Session) -> Unit,
-    destination: String?, last: String?, launches: Launches, handoff: Launch? = null,
+    destination: String?, last: String?, launches: Launches, push: PushManager, handoff: Launch? = null,
     startPrivate: ((Place) -> Unit)? = null,
 ) {
     var queueId by rememberSaveable { mutableStateOf<String?>(null) }
@@ -163,7 +166,7 @@ internal fun ChatScreen(
     val host = (listed ?: session)?.host
     val controller = remember(client, server.id, session?.key, host) {
         val opening = session?.let { Opening(it.id, it.node, it.title, host) } ?: created?.let { Opening(it, createdNode, "", host) }
-        ChatController(ServerLink(client, server), opening, outbox, target = target, recent = live.find { it.key == last },
+        ChatController(ServerLink(client, server, push), opening, outbox, target = target, recent = live.find { it.key == last },
             initialFresh = branch?.let { Fresh(it, base) }, handoff = handoff)
     }
     DisposableEffect(controller) {
@@ -238,7 +241,7 @@ internal fun ChatScreen(
     if (pendingQueue != null) {
         val api = remember(client, server) { QueueApi(client, server) }
         ProjectQueue(pendingQueue, api, launches, { launches.route = null; queueId = null }) { launch, leave ->
-            ChatScreen(client, server, null, live, drafts, outbox, leave, onCreated, open, pendingQueue.place.key, last, launches, launch)
+            ChatScreen(client, server, null, live, drafts, outbox, leave, onCreated, open, pendingQueue.place.key, last, launches, push, launch)
         }
         return
     }
@@ -270,6 +273,8 @@ internal fun ChatScreen(
             onReview = current?.let { { reviewing = true } },
             onNext = next?.let { { open(it) } },
             onSwitch = if (canSwitch) ({ switching = true }) else null,
+            session = latest,
+            follow = { if (latest != null && state.phase == Phase.Ready) FollowControl(push, server, latest) },
         )
         if (latest != null) image?.let { path ->
             ChatImage(path, { loadImage(client, server, latest, path) }) { image = null }
@@ -311,6 +316,8 @@ private fun Chat(
     onReview: (() -> Unit)?,
     onNext: (() -> Unit)?,
     onSwitch: (() -> Unit)?,
+    session: Session?,
+    follow: @Composable () -> Unit,
 ) {
     Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
         Column(
@@ -343,7 +350,7 @@ private fun Chat(
                 }, close = { passages = null })
             }
             Header(state, project ?: state.place?.context, if (searching) ({ searching = false }) else onBack, onReview,
-                if (canSearch) ({ searching = !searching }) else null, onSwitch)
+                if (canSearch) ({ searching = !searching }) else null, onSwitch, follow)
             if (searching && canSearch) ConversationSearch(state, showEntry = { key ->
                 val index = state.entries.indexOfFirst { it.key == key }
                 if (index >= 0) list.requestScrollToItem(state.entries.lastIndex - index + if (state.running) 1 else 0)
@@ -357,7 +364,7 @@ private fun Chat(
                             Icon(Icons.Rounded.Tune, "Session controls", Modifier.size(18.dp))
                             Text(controls.summary, Modifier.padding(start = 8.dp), color = if (controls.elevated) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary)
                         }
-                        if (settings) ControlsSheet(controls, !state.canSend, { settings = false }, controller::configure)
+                        if (settings) ControlsSheet(controls, !state.canSend, { settings = false }, controller::configure, session)
                     }
                     if (onNext != null && ask == null) TextButton(onNext) { Text("Next waiting") }
                 }
@@ -416,7 +423,7 @@ private fun Chat(
 }
 
 @Composable
-private fun Header(state: ChatState, place: String?, onBack: () -> Unit, onReview: (() -> Unit)?, onSearch: (() -> Unit)?, onSwitch: (() -> Unit)?) {
+private fun Header(state: ChatState, place: String?, onBack: () -> Unit, onReview: (() -> Unit)?, onSearch: (() -> Unit)?, onSwitch: (() -> Unit)?, follow: @Composable () -> Unit) {
     val colors = MaterialTheme.colorScheme
     val status = when {
         state.phase == Phase.Connecting -> CONNECTING
@@ -449,6 +456,7 @@ private fun Header(state: ChatState, place: String?, onBack: () -> Unit, onRevie
                 )
             }
         }
+        follow()
         onSearch?.let { IconButton(it) { Icon(Icons.Rounded.Search, "Find in chat") } }
         onReview?.let { IconButton(it) { Icon(Icons.Rounded.RateReview, REVIEW_CHANGES) } }
     }

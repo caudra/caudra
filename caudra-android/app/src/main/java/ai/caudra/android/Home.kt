@@ -1,6 +1,7 @@
 package ai.caudra.android
 
 import ai.caudra.android.network.Session
+import ai.caudra.android.notifications.SilenceIcon
 import ai.caudra.android.workspace.Catalog
 import ai.caudra.android.workspace.Place
 import ai.caudra.android.workspace.PlaceRow
@@ -26,6 +27,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
+import androidx.compose.material.icons.rounded.Archive
 import androidx.compose.material.icons.rounded.ChatBubbleOutline
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
@@ -54,19 +56,35 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import kotlin.math.sign
 import kotlinx.coroutines.CancellationException
+
+private val SWIPE_DISTANCE = 96.dp
+private const val ARCHIVE = "Archive"
+private const val PIN = "Pin"
+private const val UNPIN = "Unpin"
 
 internal val Session.key get() = "$node/$id"
 private val Session.contextLabel get() = listOf(project, machine.takeUnless { node == "self" }.orEmpty())
@@ -173,6 +191,7 @@ private fun Priority(session: Session, open: () -> Unit) {
                 Icon(if (waiting) Icons.Rounded.FrontHand else Icons.Rounded.ChatBubbleOutline, null, Modifier.size(20.dp))
                 Spacer(Modifier.width(8.dp))
                 Text(session.contextLabel.ifBlank { "Session" }, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelLarge)
+                SilenceIcon(session)
                 Timestamp(session)
             }
             Text(session.title, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold, maxLines = 3, overflow = TextOverflow.Ellipsis)
@@ -199,8 +218,60 @@ private fun Timestamp(session: Session) {
 
 internal enum class SessionChange { Pin, Archive }
 
+internal fun openingFilter(sessions: List<Session>) = if (sessions.any { it.status == "waiting" }) Filter.Waiting else Filter.All
+
+private val Session.archivable get() = status != "waiting" && status != "working"
+private val Session.pinLabel get() = if (pinned) UNPIN else PIN
+
+private class SwipeAction(val label: String, val icon: ImageVector, val run: () -> Unit)
+
+@Composable
+private fun SwipeRow(left: SwipeAction?, right: SwipeAction?, content: @Composable () -> Unit) {
+    val slide = rememberSlide()
+    val distance = with(LocalDensity.current) { SWIPE_DISTANCE.toPx() }
+    val actions by rememberUpdatedState(left to right)
+    val side by remember { derivedStateOf { slide.offset.sign } }
+    val armed by remember(distance) { derivedStateOf { swipeSide(slide.offset, distance, actions.first != null, actions.second != null) != null } }
+    val haptics = LocalHapticFeedback.current
+    LaunchedEffect(armed) { if (armed) haptics.performHapticFeedback(HapticFeedbackType.GestureThresholdActivate) }
+    val colors = MaterialTheme.colorScheme
+    Box(Modifier.clipToBounds()) {
+        (if (side < 0) left else if (side > 0) right else null)?.let { action ->
+            Row(Modifier.matchParentSize().background(if (armed) colors.primaryContainer else colors.surfaceContainer).clearAndSetSemantics {}
+                .padding(horizontal = 16.dp), Arrangement.spacedBy(8.dp, if (side < 0) Alignment.End else Alignment.Start), Alignment.CenterVertically) {
+                val tint = if (armed) colors.onPrimaryContainer else colors.onSurfaceVariant
+                Icon(action.icon, null, Modifier.size(20.dp), tint)
+                Text(action.label, color = tint, style = MaterialTheme.typography.labelLarge)
+            }
+        }
+        val swipes = left != null || right != null
+        Box(Modifier.graphicsLayer { translationX = swipeShown(slide.offset, left != null, right != null) }
+            .then(if (swipes) Modifier.background(colors.surface).pointerInput(distance) {
+                detectSideSwipe({ slide.move(slide.offset + it) }) { lifted ->
+                    val (leftAction, rightAction) = actions
+                    val chosen = if (lifted) swipeSide(slide.offset, distance, leftAction != null, rightAction != null) else null
+                    slide.settle(0f)
+                    when (chosen) {
+                        SwipeSide.Left -> leftAction?.run?.invoke()
+                        SwipeSide.Right -> rightAction?.run?.invoke()
+                        null -> Unit
+                    }
+                }
+            } else Modifier)) { content() }
+    }
+}
+
 @Composable
 private fun SessionRow(session: Session, open: (Session) -> Unit, change: ((Session, SessionChange) -> Unit)? = null, preview: Boolean = false) {
+    val arrange = change?.takeIf { session.canArrange }
+    SwipeRow(
+        arrange?.takeIf { session.archivable }?.let { act -> SwipeAction(ARCHIVE, Icons.Rounded.Archive) { act(session, SessionChange.Archive) } },
+        arrange?.let { act -> SwipeAction(session.pinLabel, Icons.Rounded.PushPin) { act(session, SessionChange.Pin) } },
+    ) { SessionRowContent(session, open, arrange, preview) }
+}
+
+@Composable
+private fun SessionRowContent(session: Session, open: (Session) -> Unit, arrange: ((Session, SessionChange) -> Unit)?, preview: Boolean) {
     val colors = MaterialTheme.colorScheme
     val (icon, label) = when (session.status) {
         "waiting" -> Icons.Rounded.FrontHand to "Needs you"
@@ -220,19 +291,20 @@ private fun SessionRow(session: Session, open: (Session) -> Unit, change: ((Sess
                 Text(session.preview, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
+        SilenceIcon(session)
         if (session.pinned) Icon(Icons.Rounded.PushPin, "Pinned", Modifier.size(18.dp), tint = colors.primary)
-        if (change == null || !session.canArrange) Timestamp(session)
+        if (arrange == null) Timestamp(session)
         else Box {
             var menu by remember { mutableStateOf(false) }
             IconButton({ menu = true }) { Icon(Icons.Rounded.MoreVert, "Actions for ${session.title}") }
             DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                DropdownMenuItem(text = { Text(if (session.pinned) "Unpin" else "Pin") }, onClick = {
+                DropdownMenuItem(text = { Text(session.pinLabel) }, onClick = {
                     menu = false
-                    change(session, SessionChange.Pin)
+                    arrange(session, SessionChange.Pin)
                 })
-                DropdownMenuItem(text = { Text("Archive") }, enabled = session.status != "waiting" && session.status != "working", onClick = {
+                DropdownMenuItem(text = { Text(ARCHIVE) }, enabled = session.archivable, onClick = {
                     menu = false
-                    change(session, SessionChange.Archive)
+                    arrange(session, SessionChange.Archive)
                 })
             }
         }
@@ -277,9 +349,9 @@ internal fun SessionSwitcher(sessions: List<Session>, current: String, dismiss: 
 internal fun Workspace(sessions: List<Session>, filter: Filter, changeFilter: (Filter) -> Unit, open: (Session) -> Unit,
     change: ((Session, SessionChange) -> Unit)? = null, archived: (() -> Unit)? = null,
     project: String? = null, select: (String?) -> Unit = {}, refresh: Int = 0, files: ((Place) -> Unit)? = null,
-    load: suspend () -> Catalog = { Catalog(emptyList()) }) {
+    initialProjects: Boolean = false, load: suspend () -> Catalog = { Catalog(emptyList()) }) {
     var query by rememberSaveable { mutableStateOf("") }
-    var projects by rememberSaveable { mutableStateOf(false) }
+    var projects by rememberSaveable { mutableStateOf(initialProjects) }
     var catalog by remember { mutableStateOf<Catalog?>(null) }
     LaunchedEffect(refresh) {
         catalog = try {

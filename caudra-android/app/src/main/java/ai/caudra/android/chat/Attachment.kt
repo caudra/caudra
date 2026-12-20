@@ -4,6 +4,7 @@ import android.content.ContentResolver
 import android.net.Uri
 import android.provider.OpenableColumns
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.io.IOException
 import java.io.InputStream
 import java.nio.ByteBuffer
@@ -112,6 +113,12 @@ internal suspend fun readAttachment(resolver: ContentResolver, uri: Uri): Attach
 }
 
 internal fun readAttachment(name: String?, input: InputStream): Attachment = attachment(name, input.readAtMost(MAX_ATTACHMENT_BYTES + 1))
+
+internal fun sharedAttachment(name: String, file: File): Attachment {
+    val bytes = file.inputStream().use { it.readAtMost(MAX_ATTACHMENT_BYTES + 1) }
+    if (bytes.size <= MAX_ATTACHMENT_BYTES && imageType(bytes) != null) imageBounds(bytes)
+    return attachment(name, bytes)
+}
 
 private fun attachment(name: String?, bytes: ByteArray): Attachment {
     val image = imageType(bytes)

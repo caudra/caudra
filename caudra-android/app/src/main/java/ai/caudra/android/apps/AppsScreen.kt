@@ -63,12 +63,12 @@ import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.map
 
 @Composable
-fun AppsScreen(client: ServerClient, server: Server) {
-    key(server.id) { Catalog(client, server) }
+fun AppsScreen(client: ServerClient, server: Server, requested: String? = null, consumed: () -> Unit = {}) {
+    key(server.id) { Catalog(client, server, requested, consumed) }
 }
 
 @Composable
-private fun Catalog(client: ServerClient, server: Server) {
+private fun Catalog(client: ServerClient, server: Server, requested: String?, consumed: () -> Unit) {
     val api = remember(client, server) { AppsApi(client, server) }
     val lifecycle by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
     var selected by rememberSaveable { mutableStateOf<String?>(null) }
@@ -79,6 +79,12 @@ private fun Catalog(client: ServerClient, server: Server) {
     var search by rememberSaveable { mutableStateOf("") }
     val grid = rememberLazyGridState()
     if (lifecycle != Lifecycle.State.RESUMED) return
+    LaunchedEffect(requested, apps) {
+        if (requested != null && apps != null) {
+            selected = apps?.firstOrNull { it.name == requested }?.versionPath
+            consumed()
+        }
+    }
     val app = selected?.let { path -> apps?.firstOrNull { it.versionPath == path } }
     if (app != null) {
         key(app.name, app.revision) { AppPage(api, app, close = { selected = null }) }

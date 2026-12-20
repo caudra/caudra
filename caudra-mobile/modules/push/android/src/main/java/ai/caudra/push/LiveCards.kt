@@ -152,7 +152,9 @@ internal object LiveCards {
 
   private fun post(context: Context, snapshot: LiveSnapshot, instance: String, tag: String, now: Long, countsOnly: Boolean) {
     val manager = NotificationManagerCompat.from(context)
-    manager.createNotificationChannel(NotificationChannel(CHANNEL, CHANNEL_NAME, NotificationManager.IMPORTANCE_LOW))
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+      manager.createNotificationChannel(NotificationChannel(CHANNEL, CHANNEL_NAME, NotificationManager.IMPORTANCE_LOW))
+    }
     val text = cardText(snapshot, countsOnly)
     val open = PushNotifications.openIntent(context, snapshot.url, instance)
     val public = NotificationCompat.Builder(context, CHANNEL)
@@ -179,7 +181,7 @@ internal object LiveCards {
       .setTimeoutAfter(timeoutMillis(snapshot, now))
     if (usesProgressStyle(Build.VERSION.SDK_INT)) builder.setShortCriticalText(text.chip).setStyle(progressStyle(context, snapshot.todos))
     else builder.setStyle(NotificationCompat.BigTextStyle().bigText(text.text)).setProgress(snapshot.todos?.total ?: 0, snapshot.todos?.done ?: 0, snapshot.todos == null)
-    runCatching { manager.notify(tag, NOTIFICATION_ID, builder.build()) }.onFailure { Log.e(TAG, "could not post the live card", it) }
+    runCatching { manager.post(tag, builder) }.onFailure { Log.e(TAG, "could not post the live card", it) }
   }
 
   private fun progressStyle(context: Context, todos: LiveTodos?): NotificationCompat.ProgressStyle {

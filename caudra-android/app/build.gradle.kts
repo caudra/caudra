@@ -3,6 +3,16 @@ plugins {
     alias(libs.plugins.compose)
 }
 
+val googlePush = providers.environmentVariable("MOBILE_GOOGLE_PUSH").orElse("1").get() == "1"
+val pushSources = file("../../caudra-mobile/modules/push/android/src")
+val pushCore = tasks.register<Sync>("pushCore") {
+    from(pushSources.resolve("main/java")) {
+        include("ai/caudra/push/*.kt")
+        exclude("**/PushModule.kt")
+    }
+    into(layout.buildDirectory.dir("generated/push"))
+}
+
 android {
     namespace = "ai.caudra.android"
     compileSdk = 37
@@ -20,8 +30,12 @@ android {
         jniLibs.directories.add("../terminal-core/generated/jniLibs")
         resources.directories.add("../terminal-core/generated/resources")
         kotlin.directories.add("../terminal-core/generated/kotlin")
+        kotlin.directories.add("build/generated/push")
     }
-    sourceSets.named("test") { resources.directories.add("../terminal-core/generated/host") }
+    sourceSets.named("test") {
+        resources.directories.add("../terminal-core/generated/host")
+        kotlin.directories.add(pushSources.resolve("test/java").path)
+    }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -34,9 +48,16 @@ android {
             applicationIdSuffix = ".dev"
         }
     }
+    if (googlePush) buildTypes.forEach { sourceSets.getByName(it.name).manifest.srcFile("src/embedded/AndroidManifest.xml") }
 }
 
+tasks.named("preBuild") { dependsOn(pushCore) }
+
 dependencies {
+    implementation(libs.core)
+    implementation(libs.biometric)
+    implementation(libs.unifiedpush)
+    if (googlePush) implementation(libs.embedded)
     implementation(platform(libs.bom))
     implementation(libs.material)
     implementation(libs.icons)

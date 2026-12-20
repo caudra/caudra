@@ -62,6 +62,7 @@ private const val HELD = "Another process has this session open. Check its link 
 
 interface ChatLink {
     val machine: String get() = ""
+    suspend fun beforePrompt(node: String, session: String) = Unit
     suspend fun fresh(path: String, body: JSONObject): String
     suspend fun request(method: String, path: String, body: JSONObject? = null): String
     suspend fun socket(path: String, protocols: List<String>, listener: WebSocketListener): WebSocket
@@ -733,6 +734,8 @@ internal class ChatController(
         val attempt = entry.copy(delivery = Delivery.Uncertain)
         try {
             val submit = connection.peer.preparePrompt(entry, worker)
+            if (current !== connection || entry.messageId in connection.received) return
+            withTimeoutOrNull(1500L) { link.beforePrompt(entry.node, entry.session) }
             if (current !== connection || entry.messageId in connection.received) return
             if (!change { outbox.replace(entry, attempt) }) return
             if (current !== connection || !state.value.canSend || controls != state.value.controls || entry.messageId in connection.received) {

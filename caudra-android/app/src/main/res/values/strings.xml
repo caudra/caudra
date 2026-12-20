@@ -1,4 +1,5 @@
 <resources>
+    <color name="caudra_accent">#315BFF</color>
     <string name="app_name">Caudra</string>
     <string name="pair_title">Connect your computer</string>
     <string name="pair_intro">Follow your chats and answer requests while you’re away.</string>

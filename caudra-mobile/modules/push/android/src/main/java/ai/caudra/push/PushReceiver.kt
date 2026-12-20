@@ -251,6 +251,14 @@ internal fun delivery(payload: JSONObject, foreground: Boolean): Delivery = when
 internal fun NotificationCompat.Builder.caudraIcon(context: Context): NotificationCompat.Builder =
   setSmallIcon(R.drawable.ic_stat_caudra).setColor(ContextCompat.getColor(context, R.color.caudra_accent))
 
+internal fun NotificationManagerCompat.post(tag: String, builder: NotificationCompat.Builder): Boolean = try {
+  notify(tag, NOTIFICATION_ID, builder.build())
+  true
+} catch (_: SecurityException) {
+  Log.w(TAG, "notification permission was revoked")
+  false
+}
+
 internal object PushNotifications {
   fun cancel(context: Context, instance: String) {
     val manager = context.getSystemService(NotificationManager::class.java)
@@ -362,7 +370,7 @@ internal object PushNotifications {
       .setGroupAlertBehavior(NotificationCompat.GROUP_ALERT_CHILDREN)
       .setContentIntent(openIntent(context, HOME_PATH, instance))
       .setAutoCancel(true)
-    NotificationManagerCompat.from(context).notify(summaryTag(instance), NOTIFICATION_ID, summary.build())
+    NotificationManagerCompat.from(context).post(summaryTag(instance), summary)
   }
 
   fun permitted(context: Context): Boolean {
@@ -376,7 +384,9 @@ internal object PushNotifications {
     if (!permitted(context)) return false
     val manager = NotificationManagerCompat.from(context)
     val channel = alertChannel(payload)
-    manager.createNotificationChannel(NotificationChannel(channel.id, channel.name, channel.importance))
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+      manager.createNotificationChannel(NotificationChannel(channel.id, channel.name, channel.importance))
+    }
     val (shown, locked) = alertTexts(payload)
     val path = payload.optString("url")
     val detail = runCatching { alertDetail(payload) }.getOrElse { AlertDetail(shown.body) }
@@ -400,8 +410,7 @@ internal object PushNotifications {
       notification.addExtras(bundleOf(EXTRA_SEQ to seq)).setGroup(instance)
       summarize(context, instance, channel.id, locked.title)
     }
-    manager.notify(tag, NOTIFICATION_ID, notification.build())
-    return true
+    return manager.post(tag, notification)
   }
 
   fun openIntent(context: Context, path: String, instance: String): PendingIntent {

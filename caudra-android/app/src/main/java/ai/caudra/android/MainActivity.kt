@@ -7,15 +7,21 @@ import ai.caudra.android.files.ProjectFiles
 import ai.caudra.android.inbox.Inbox
 import ai.caudra.android.network.Server
 import ai.caudra.android.network.Session
+import ai.caudra.android.notifications.NotificationTarget
+import ai.caudra.android.notifications.Notifications
+import ai.caudra.android.notifications.WithAlertSettings
+import ai.caudra.android.share.ShareDestination
 import ai.caudra.android.terminal.Terminals
 import ai.caudra.android.workspace.ArchivedSessions
 import ai.caudra.android.workspace.Place
 import ai.caudra.android.workspace.SessionActions
 import ai.caudra.android.workspace.catalog
+import android.content.Intent
 import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.Network
 import android.os.Bundle
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -69,6 +75,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
@@ -109,6 +116,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        if (savedInstanceState == null) receive(intent)
         setContent {
             CaudraTheme {
                 val state by model.state.collectAsStateWithLifecycle()
@@ -116,10 +124,25 @@ class MainActivity : ComponentActivity() {
                 when {
                     !state.ready || (state.busy && !state.pairing) -> Loading()
                     state.pairing -> Pairing(state.busy, state.problem, server?.let { { model.pairing(false) } }, model::pair)
-                    server != null -> key(server.id) { Dashboard(model, state, server) }
+                    server != null -> key(server.id) { WithAlertSettings(model.client, server) { Dashboard(model, state, server) } }
                     else -> Surface(Modifier.fillMaxSize()) { Text(state.problem.orEmpty(), Modifier.safeDrawingPadding().padding(24.dp)) }
                 }
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        receive(intent)
+        model.takeNotification()
+    }
+
+    private fun receive(incoming: Intent) {
+        if (incoming.action != Intent.ACTION_SEND && incoming.action != Intent.ACTION_SEND_MULTIPLE) return
+        setIntent(Intent(Intent.ACTION_MAIN))
+        if (incoming.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY == 0) {
+            model.consumedNotification()
+            model.shares.receive(incoming)
         }
     }
 
@@ -140,7 +163,7 @@ private enum class Tab(val title: Int, val icon: ImageVector) {
     Home(R.string.home, Icons.Rounded.Home), Workspace(R.string.workspace, Icons.Rounded.Workspaces), Apps(R.string.apps, Icons.Rounded.Apps)
 }
 
-private enum class Overlay { Terminals, ResumeTerminal, Inbox, Archived }
+private enum class Overlay { Terminals, ResumeTerminal, Inbox, Archived, Notifications }
 private data class Conversation(val session: Session?)
 
 private val fileLocation = listSaver<Place?, String>(
@@ -172,6 +195,9 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server) {
     var workspaceTarget by rememberSaveable { mutableStateOf<String?>(null) }
     var files by rememberSaveable(stateSaver = fileLocation) { mutableStateOf<Place?>(null) }
     var projectRefresh by remember { mutableIntStateOf(0) }
+    var projects by rememberSaveable { mutableStateOf(false) }
+    var appLink by remember { mutableStateOf<String?>(null) }
+    var sharedDraft by rememberSaveable { mutableIntStateOf(0) }
     val outbox = model.outbox(server)
     val pending by outbox.entries.collectAsStateWithLifecycle()
     val held = remember(pending) {
@@ -188,6 +214,17 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server) {
     val holder = rememberSaveableStateHolder()
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
+    fun workspace(showProjects: Boolean) {
+        overlay = null
+        selected = null
+        holder.removeState(Tab.Workspace)
+        projects = showProjects
+        workspaceTarget = null
+        filter = if (projects) Filter.All else openingFilter(state.sessions.orEmpty())
+        tab = Tab.Workspace
+    }
+    var terminalList by remember { mutableIntStateOf(0) }
+    fun terminals() { terminalList++; overlay = Overlay.Terminals }
     val actions = remember { SessionActions(model.client, server) }
     var saving by remember { mutableStateOf(false) }
     fun change(row: Session, action: SessionChange, undo: Boolean = false) {
@@ -223,6 +260,18 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server) {
             }
         }
     }
+    val share by model.shares.state.collectAsStateWithLifecycle()
+    if (state.showingPrivate || files != null) {
+        LaunchedEffect(share != null, state.notification) {
+            val action = when {
+                share != null -> "choose where to share"
+                state.notification != null -> "open the notification"
+                else -> return@LaunchedEffect
+            }
+            val screen = if (state.showingPrivate) "incognito chat" else "the file explorer"
+            Toast.makeText(model.getApplication(), "Leave $screen to $action.", Toast.LENGTH_LONG).show()
+        }
+    }
     if (state.showingPrivate && state.incognito != null) {
         Incognito(state.incognito, model::hidePrivate)
         return
@@ -232,12 +281,51 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server) {
         ProjectFiles(model.client, server, checkout) { files = null; projectRefresh++ }
         return
     }
+    if (share != null) {
+        ShareDestination(model, state, server, share!!, { session, place ->
+            overlay = null
+            menu = false
+            destinationKey = place?.key
+            if (session != null) model.opened(session)
+            selected = session?.key.orEmpty()
+            sharedDraft++
+        }, { projectRefresh++ })
+        return
+    }
+    LaunchedEffect(state.notification, state.sessions, state.offline) {
+        val link = state.notification ?: return@LaunchedEffect
+        if (link.server != server) {
+            if (link.server in state.servers) model.select(link.server, notification = link) else model.consumedNotification()
+            return@LaunchedEffect
+        }
+        val target = link.target
+        if (target is NotificationTarget.Chat && state.sessions == null && !state.offline) return@LaunchedEffect
+        model.consumedNotification()
+        menu = false
+        overlay = null
+        tab = Tab.Home
+        selected = null
+        when (target) {
+            is NotificationTarget.Chat -> {
+                val row = state.sessions?.find { it.id == target.session && it.node == target.node }
+                    ?: state.sessions?.find { it.id == target.session && it.host == target.node }
+                if (row == null) scope.launch { snackbar.showSnackbar("This chat isn’t available on this computer.") }
+                else { model.opened(row); selected = row.key }
+            }
+            is NotificationTarget.App -> { tab = Tab.Apps; appLink = target.name }
+            NotificationTarget.Inbox -> overlay = Overlay.Inbox
+            NotificationTarget.Home -> Unit
+        }
+    }
     val destination = overlay
     if (destination != null) {
         BackHandler { overlay = null }
         when (destination) {
-            Overlay.Terminals, Overlay.ResumeTerminal -> Terminals(model.client, server,
-                state.terminal.takeIf { destination == Overlay.ResumeTerminal }, model::attached) { overlay = null; model.refresh() }
+            Overlay.Terminals, Overlay.ResumeTerminal -> NavigationGestures(!state.offline, { workspace(false) }, { workspace(true) }, ::terminals) {
+                key(destination, terminalList) { Terminals(model.client, server,
+                    state.terminal.takeIf { destination == Overlay.ResumeTerminal }, model::attached) { overlay = null; model.refresh() } }
+            }
+            Overlay.Notifications -> Notifications(model.push, server.label(state.servers)) { overlay = null }
             Overlay.Inbox -> Inbox(model.client, server) { overlay = null }
             Overlay.Archived -> ArchivedSessions(model.client, server, { overlay = null }, model::refresh)
         }
@@ -285,17 +373,18 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server) {
                                 holder.SaveableStateProvider(tab) {
                                     val sessions = state.sessions
                                     when {
-                                        tab == Tab.Apps -> AppsScreen(model.client, server)
+                                        tab == Tab.Apps -> AppsScreen(model.client, server, appLink) { appLink = null }
                                         state.offline -> OfflineHome(state.saved, model::refresh)
                                         sessions == null -> Loading()
                                         tab == Tab.Home -> Home(sessions, state.last, open, {
                                             holder.removeState(Tab.Workspace)
                                             workspaceTarget = null
+                                            projects = false
                                             filter = it
                                             select(Tab.Workspace)
                                         }, state.terminal?.title) { overlay = Overlay.ResumeTerminal }
                                         else -> Workspace(sessions, filter, { filter = it }, open, { row, action -> change(row, action) },
-                                            { overlay = Overlay.Archived }, workspaceTarget, { workspaceTarget = it }, projectRefresh, { files = it }) {
+                                            { overlay = Overlay.Archived }, workspaceTarget, { workspaceTarget = it }, projectRefresh, { files = it }, initialProjects = projects) {
                                             catalog(server.name) { model.client.request(server, "GET", it) }
                                         }
                                     }
@@ -321,10 +410,12 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server) {
                 }
                 conversation?.let { chat ->
                     Box(Modifier.weight(if (wide) 1.5f else 1f)) {
-                        key(selected, destinationKey) {
-                            ChatScreen(model.client, server, chat.session, if (state.offline) emptyList() else state.sessions.orEmpty(),
-                                model.drafts(server), outbox, close, model::opened, open, destinationKey, state.last, model.launches(server),
-                                startPrivate = if (state.incognito == null) ({ place -> close(); model.openPrivate(place) }) else null)
+                        NavigationGestures(!state.offline && !menu, { workspace(false) }, { workspace(true) }, ::terminals) {
+                            key(selected, destinationKey, sharedDraft) {
+                                ChatScreen(model.client, server, chat.session, if (state.offline) emptyList() else state.sessions.orEmpty(),
+                                    model.drafts(server), outbox, close, model::opened, open, destinationKey, state.last, model.launches(server), model.push,
+                                    startPrivate = if (state.incognito == null) ({ place -> close(); model.openPrivate(place) }) else null)
+                            }
                         }
                     }
                 }
@@ -332,7 +423,7 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server) {
         }
     }
     if (menu) Servers(state.servers, server, model.client::lastOrigin, { menu = false }, { menu = false; model.select(it) },
-        { menu = false; model.pairing(true) }, { menu = false; model.forget(server) })
+        { menu = false; model.pairing(true) }, { menu = false; model.forget(server) }, { menu = false; overlay = Overlay.Notifications })
 }
 
 @Composable
@@ -352,7 +443,7 @@ private fun QueuedChats(held: List<Session>, open: (Session) -> Unit) {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun Servers(servers: List<Server>, current: Server, lastOrigin: (Server) -> String?, dismiss: () -> Unit, select: (Server) -> Unit, add: () -> Unit, forget: () -> Unit) {
+private fun Servers(servers: List<Server>, current: Server, lastOrigin: (Server) -> String?, dismiss: () -> Unit, select: (Server) -> Unit, add: () -> Unit, forget: () -> Unit, notifications: () -> Unit) {
     var confirm by remember { mutableStateOf(false) }
     ModalBottomSheet(onDismissRequest = dismiss) {
         Column(Modifier.verticalScroll(rememberScrollState())) {
@@ -366,6 +457,7 @@ private fun Servers(servers: List<Server>, current: Server, lastOrigin: (Server)
                     if (current.id == server.id) Icon(Icons.Rounded.Check, "Selected")
                 }
             }
+            TextButton(notifications, Modifier.padding(horizontal = 16.dp)) { Text("Notifications") }
             TextButton(add, Modifier.padding(horizontal = 16.dp)) { Text("Connect another computer") }
             TextButton({ confirm = true }, Modifier.padding(16.dp)) { Text("Forget this computer", color = MaterialTheme.colorScheme.error) }
         }

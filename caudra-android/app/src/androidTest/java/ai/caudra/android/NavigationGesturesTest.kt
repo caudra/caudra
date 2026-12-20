@@ -1,0 +1,123 @@
+package ai.caudra.android
+
+import ai.caudra.android.chat.EntryRow
+import ai.caudra.android.chat.Message
+import ai.caudra.android.chat.Role
+import ai.caudra.android.network.Session
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.material3.Text
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.test.TouchInjectionScope
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipe
+import androidx.compose.ui.test.swipeUp
+import androidx.compose.ui.unit.dp
+import org.junit.Assert.assertEquals
+import org.junit.Rule
+import org.junit.Test
+
+private const val CONTENT = "content"
+private const val SWIPE_MILLIS = 300L
+
+class NavigationGesturesTest {
+    @get:Rule val ui = createComposeRule()
+
+    private val opened = mutableListOf<EdgeTarget>()
+    private val enabled = mutableStateOf(true)
+
+    private fun showChat() = ui.setContent {
+        CaudraTheme {
+            NavigationGestures(enabled.value, { opened += EdgeTarget.Sessions }, { opened += EdgeTarget.Projects }, { opened += EdgeTarget.Terminals }) {
+                LazyColumn(Modifier.fillMaxSize().testTag(CONTENT)) { items(100) { Text("Row $it") } }
+            }
+        }
+    }
+
+    private fun TouchInjectionScope.turn(start: Offset, along: Float, inward: Float) {
+        down(start)
+        moveBy(Offset(0f, along * 40.dp.toPx()))
+        moveBy(Offset(inward * 60.dp.toPx(), 0f))
+    }
+
+    @Test fun lShapedStrokesPreviewThenOpenTheirDestination() {
+        showChat()
+        val content = ui.onNodeWithTag(CONTENT)
+        content.performTouchInput { turn(Offset(1f, centerY), -1f, 1f) }
+        ui.onNodeWithText(EdgeTarget.Sessions.label).assertIsDisplayed()
+        ui.runOnIdle { assertEquals(emptyList<EdgeTarget>(), opened) }
+        content.performTouchInput { up() }
+        ui.onNodeWithText(EdgeTarget.Sessions.label).assertDoesNotExist()
+        content.performTouchInput { turn(Offset(1f, centerY), 1f, 1f); up() }
+        content.performTouchInput { turn(Offset(width - 1f, centerY), -1f, -1f); up() }
+        ui.runOnIdle { assertEquals(listOf(EdgeTarget.Sessions, EdgeTarget.Projects, EdgeTarget.Terminals), opened) }
+    }
+
+    @Test fun backingOutCancelsAndOrdinaryTouchesNeverNavigate() {
+        showChat()
+        val content = ui.onNodeWithTag(CONTENT)
+        content.performTouchInput { turn(Offset(1f, centerY), -1f, 1f); moveBy(Offset(-50.dp.toPx(), 0f)); up() }
+        content.performTouchInput { swipeUp() }
+        content.performTouchInput { swipe(Offset(1f, centerY), Offset(centerX, centerY), SWIPE_MILLIS) }
+        content.performTouchInput { down(Offset(1f, centerY)); up() }
+        ui.onNodeWithText("Row 0").assertDoesNotExist()
+        ui.runOnIdle { assertEquals(emptyList<EdgeTarget>(), opened) }
+    }
+
+    @Test fun aSecondFingerOrADisabledScreenNeverNavigates() {
+        showChat()
+        val content = ui.onNodeWithTag(CONTENT)
+        content.performTouchInput {
+            down(0, Offset(1f, centerY))
+            down(1, center)
+            moveBy(0, Offset(0f, -40.dp.toPx()))
+            moveBy(0, Offset(60.dp.toPx(), 0f))
+            up(1)
+            up(0)
+        }
+        content.performTouchInput { turn(Offset(1f, centerY), -1f, 1f) }
+        ui.runOnIdle { enabled.value = false }
+        content.performTouchInput { up() }
+        ui.runOnIdle { assertEquals(emptyList<EdgeTarget>(), opened) }
+    }
+
+    @Test fun sessionRowsArchiveLeftAndPinRightOnlyWhereAllowed() {
+        val changes = mutableListOf<Pair<String, SessionChange>>()
+        val idle = Session("1", "self", "Idle session", "", "", "idle", 2L, canArrange = true)
+        val working = idle.copy(id = "2", title = "Working session", status = "working", updated = 1L)
+        ui.setContent {
+            CaudraTheme {
+                Workspace(listOf(idle, working), Filter.All, {}, {}, { row, change -> changes += row.title to change })
+            }
+        }
+        fun drag(title: String, distance: Float) = ui.onNodeWithText(title).performTouchInput {
+            swipe(center, center + Offset(distance * 120.dp.toPx(), 0f), SWIPE_MILLIS)
+        }
+        drag(idle.title, -1f)
+        drag(idle.title, 1f)
+        drag(working.title, -1f)
+        ui.onNodeWithText(idle.title).performTouchInput { swipe(center, center - Offset(40.dp.toPx(), 0f), SWIPE_MILLIS) }
+        ui.runOnIdle {
+            assertEquals(listOf(idle.title to SessionChange.Archive, idle.title to SessionChange.Pin), changes)
+        }
+    }
+
+    @Test fun shortSwipeLeftRevealsMoreForTheRowActions() {
+        val reply = "A reply to act on"
+        ui.setContent { CaudraTheme { Box { EntryRow(Message("a", Role.Agent, reply), { error("No output") }, true, {}, {}) } } }
+        ui.onNodeWithText(reply).performTouchInput { swipe(center, center - Offset(20.dp.toPx(), 0f), SWIPE_MILLIS) }
+        ui.onNodeWithText("More").assertDoesNotExist()
+        ui.onNodeWithText(reply).performTouchInput { swipe(center, center - Offset(70.dp.toPx(), 0f), SWIPE_MILLIS) }
+        ui.onNodeWithText("More").performClick()
+        ui.onNodeWithText("Copy as Markdown").assertIsDisplayed()
+    }
+}

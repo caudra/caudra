@@ -39,7 +39,7 @@ private const val EVENT_LIMIT = 4L * 1024 * 1024
 private const val LIST_TIMEOUT_MS = 30_000L
 private const val LINKED_BUDGET_MS = 2_000L
 private const val LINKED_WORKERS = 3
-private val nodeId = Regex("node_[0-7][0-9a-hjkmnp-tv-z]{25}|[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]")
+internal val nodeId = Regex("node_[0-7][0-9a-hjkmnp-tv-z]{25}|[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]")
 private val whitespace = Regex("\\s+")
 private val timestamp = Regex("""(.{19})(?:\.(\d+))?(Z|[+-]\d\d:\d\d)""")
 

@@ -1,5 +1,9 @@
 package ai.caudra.android.chat
 
+import ai.caudra.android.detectSideSwipe
+import ai.caudra.android.rememberSlide
+import ai.caudra.android.revealOffset
+import ai.caudra.android.revealed
 import android.content.ClipData
 import android.os.Build
 import android.widget.Toast
@@ -9,11 +13,13 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -38,6 +44,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -46,6 +53,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -56,13 +64,18 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
@@ -89,6 +102,8 @@ private const val COPY_SHOWN_CODE = "Copy shown code"
 private const val MAX_CODE_COLUMNS = 2048
 private const val MAX_ACTION_CHARS = 128 * 1024
 private const val ACTION_TOO_LARGE = "This message is too long. Select a shorter passage instead."
+private const val MORE = "More"
+private val REVEAL_WIDTH = 88.dp
 
 @Composable
 internal fun EntryRow(
@@ -106,56 +121,83 @@ internal fun EntryRow(
     }
     val user = entry is Message && entry.role == Role.User
     val sources = remember(entry) { entry.passageSources() }
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = if (user) Arrangement.End else Arrangement.Start) {
-        if (user) RowActions(entry, sources, enabled, cite, review)
-        Box(Modifier.weight(1f, fill = !user).heightIn(min = 48.dp), contentAlignment = Alignment.CenterStart) {
-            when (entry) {
-                is Message -> when (entry.role) {
-                    Role.User -> UserMessage(entry.text)
-                    Role.Agent -> Markdown(entry.text)
-                    Role.Thought -> Thought(entry.text)
+    var menu by remember { mutableStateOf(false) }
+    RevealRow(sources.isNotEmpty(), { menu = true }) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = if (user) Arrangement.End else Arrangement.Start) {
+            if (user) RowActions(entry, sources, enabled, cite, review, menu) { menu = it }
+            Box(Modifier.weight(1f, fill = !user).heightIn(min = 48.dp), contentAlignment = Alignment.CenterStart) {
+                when (entry) {
+                    is Message -> when (entry.role) {
+                        Role.User -> UserMessage(entry.text)
+                        Role.Agent -> Markdown(entry.text)
+                        Role.Thought -> Thought(entry.text)
+                    }
+                    is ToolCall -> ToolRow(entry, read)
+                    is Compaction -> Unit
                 }
-                is ToolCall -> ToolRow(entry, read)
-                is Compaction -> Unit
             }
+            if (!user) RowActions(entry, sources, enabled, cite, review, menu) { menu = it }
         }
-        if (!user) RowActions(entry, sources, enabled, cite, review)
     }
 }
 
 @Composable
-private fun RowActions(entry: Entry, sources: List<PassageSource>, enabled: Boolean, cite: (String) -> Unit, review: (List<PassageSource>) -> Unit) {
-    if (sources.isEmpty()) return
+private fun RevealRow(active: Boolean, more: () -> Unit, content: @Composable () -> Unit) {
+    val slide = rememberSlide()
+    val reveal = with(LocalDensity.current) { REVEAL_WIDTH.toPx() }
     var open by remember { mutableStateOf(false) }
+    val moved by remember { derivedStateOf { slide.offset < 0f } }
+    fun rest(next: Boolean) {
+        open = next
+        slide.settle(if (next) -reveal else 0f)
+    }
+    Box(Modifier.clipToBounds()) {
+        if (moved) FilledTonalButton({ rest(false); more() },
+            Modifier.align(Alignment.CenterEnd).width(REVEAL_WIDTH).padding(start = 8.dp).then(if (open) Modifier else Modifier.clearAndSetSemantics {}),
+            contentPadding = PaddingValues(horizontal = 8.dp)) {
+            Icon(Icons.Rounded.MoreHoriz, null, Modifier.size(18.dp))
+            Text(MORE, Modifier.padding(start = 4.dp), maxLines = 1)
+        }
+        Box(Modifier.graphicsLayer { translationX = slide.offset }.background(MaterialTheme.colorScheme.background)
+            .then(if (active) Modifier.pointerInput(reveal) {
+                detectSideSwipe({ slide.move(revealOffset(slide.offset, it, reveal)) }) { lifted -> rest(if (lifted) revealed(slide.offset, reveal) else open) }
+            } else Modifier)) { content() }
+    }
+}
+
+@Composable
+private fun RowActions(entry: Entry, sources: List<PassageSource>, enabled: Boolean, cite: (String) -> Unit, review: (List<PassageSource>) -> Unit,
+    open: Boolean, show: (Boolean) -> Unit) {
+    if (sources.isEmpty()) return
     val copy = copyText()
     val context = LocalContext.current
     val label = if (entry is ToolCall) "Tool" else sources.first().label
     Box {
-        IconButton({ open = true }) {
+        IconButton({ show(true) }) {
             Icon(Icons.Rounded.MoreHoriz, "$label actions", Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
         }
-        if (open) DropdownMenu(true, { open = false }) {
+        if (open) DropdownMenu(true, { show(false) }) {
             sources.forEach { source ->
                 val action = when (source.label) {
                     "Tool call" -> "Copy input"
                     "Tool result" -> "Copy output"
                     else -> "Copy"
                 }
-                DropdownMenuItem({ Text(action) }, { open = false; copy(action, source.text) })
+                DropdownMenuItem({ Text(action) }, { show(false); copy(action, source.text) })
             }
             if (entry is Message && entry.role == Role.Agent) {
                 DropdownMenuItem({ Text("Copy as Markdown") }, {
-                    open = false
+                    show(false)
                     copy("Markdown", if (entry.text.length <= MAX_ACTION_CHARS) closeOpenBlocks(entry.text) else entry.text)
                 })
             }
             if (entry is Message) DropdownMenuItem({ Text("Cite in composer") }, {
-                open = false
+                show(false)
                 if (entry.text.length > MAX_ACTION_CHARS) Toast.makeText(context, ACTION_TOO_LARGE, Toast.LENGTH_LONG).show()
                 else cite(quoteMessage(entry.text))
             }, enabled = enabled)
             DropdownMenuItem({ Text("Review passages") }, {
-                open = false
+                show(false)
                 if (sources.any { it.text.length > MAX_ACTION_CHARS }) Toast.makeText(context, ACTION_TOO_LARGE, Toast.LENGTH_LONG).show()
                 else review(sources)
             }, enabled = enabled)

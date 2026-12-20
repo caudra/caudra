@@ -1,5 +1,7 @@
 package ai.caudra.android.chat
 
+import ai.caudra.android.network.Session
+import ai.caudra.android.notifications.SessionAlerts
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -67,16 +69,19 @@ private fun settingsHiddenNote(count: Int): String = "$count more settings not s
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun ControlsSheet(controls: ChatControls, busy: Boolean, dismiss: () -> Unit, change: (String, String) -> Unit) {
+internal fun ControlsSheet(controls: ChatControls, busy: Boolean, dismiss: () -> Unit, change: (String, String) -> Unit, session: Session? = null) {
+    var notifications by remember(session?.node, session?.id) { mutableStateOf(false) }
     var openId by rememberSaveable { mutableStateOf<String?>(null) }
     var raising by remember { mutableStateOf<Pair<String, String>?>(null) }
     val open = openId?.let(controls::option)
     ModalBottomSheet(onDismissRequest = dismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
-        BackHandler(open != null) { openId = null }
+        BackHandler(open != null || notifications) { openId = null; notifications = false }
         Column(Modifier.fillMaxWidth().imePadding()) {
             if (busy) LinearProgressIndicator(modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp))
-            if (open == null) {
-                Overview(controls, busy) { openId = it }
+            if (notifications && session != null) {
+                SessionAlerts(session) { notifications = false }
+            } else if (open == null) {
+                Overview(controls, busy, if (session == null) null else ({ notifications = true })) { openId = it }
             } else {
                 Choices(controls, open, busy, { openId = null }) { value ->
                     if (controls.elevates(open.id, value)) raising = open.id to value
@@ -123,11 +128,12 @@ private fun RaiseDialog(option: ControlOption, choice: ControlChoice, busy: Bool
 }
 
 @Composable
-private fun Overview(controls: ChatControls, busy: Boolean, open: (String) -> Unit) {
+private fun Overview(controls: ChatControls, busy: Boolean, notifications: (() -> Unit)?, open: (String) -> Unit) {
     LazyColumn(Modifier.fillMaxWidth(), contentPadding = PaddingValues(horizontal = 20.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)) {
         item { Text(CONTROLS_TITLE, style = MaterialTheme.typography.titleLarge) }
         if (controls.elevated) item { ElevatedBanner(controls) }
+        if (notifications != null) item { TextButton(notifications) { Text("Notifications") } }
         item { ControlNote(SETTINGS_NOTE) }
         controls.pendingMode?.let { pending -> item { ControlNote(pending.text) } }
         items(controls.options, key = { it.id }) { option ->
