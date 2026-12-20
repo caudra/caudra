@@ -1,5 +1,6 @@
 package ai.caudra.android.terminal
 
+import ai.caudra.android.terminalSizes
 import ai.caudra.terminal.CellSide
 import ai.caudra.terminal.ClipboardPolicy
 import ai.caudra.terminal.Frame
@@ -43,7 +44,7 @@ private const val MAX_ROWS = 500
 
 internal enum class Latch { Off, Next, Locked }
 
-internal class TerminalView(context: Context, private val link: TerminalLink) : View(context) {
+internal class TerminalView(context: Context, private val link: TerminalLink, initialSize: Int) : View(context) {
     private val grid = TerminalGrid(context)
     private var size = TerminalSize(80u, 24u, 1u, 1u)
     private fun newEmulator() = TerminalEmulator(
@@ -54,7 +55,7 @@ internal class TerminalView(context: Context, private val link: TerminalLink) : 
     private var frame: Frame? = null
     private var dirty = true
     private var closed = false
-    private var fontSize = 13f
+    private var fontSize = initialSize.toFloat()
     private var cursorOn = true
     private var deadAccent = 0
     private var focused = false
@@ -322,7 +323,7 @@ internal class TerminalView(context: Context, private val link: TerminalLink) : 
     private var distance = 0f
     private val zoom = ScaleGestureDetector(context, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
         override fun onScale(detector: ScaleGestureDetector): Boolean {
-            fontSize = (fontSize * detector.scaleFactor).coerceIn(7f, 32f)
+            fontSize = (fontSize * detector.scaleFactor).coerceIn(terminalSizes.first.toFloat(), terminalSizes.last.toFloat())
             resize()
             return true
         }

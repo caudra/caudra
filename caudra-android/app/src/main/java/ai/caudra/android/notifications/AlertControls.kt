@@ -19,7 +19,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.NotificationsOff
-import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -32,7 +31,6 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -97,32 +95,34 @@ private fun Settings(content: @Composable (AlertSettings, Alerts) -> Unit) {
 internal fun DeliverySettings() {
     Settings { settings, alerts ->
         val policy = alerts.policy
-        var enabled by remember(policy) { mutableStateOf(policy.quiet != null) }
-        var start by remember(policy) { mutableIntStateOf(policy.quiet?.start ?: START) }
-        var end by remember(policy) { mutableIntStateOf(policy.quiet?.end ?: END) }
-        var completion by remember(policy) { mutableStateOf(policy.completion) }
-        val zone = TimeZone.getDefault().id
-        Preference("Quiet hours", enabled, !settings.busy) { enabled = it }
+        val quiet = policy.quiet
+        var invalid by remember(policy) { mutableStateOf(false) }
+        Preference("Quiet hours", quiet != null, !settings.busy) { enabled ->
+            settings.save(policy.copy(quiet = if (enabled) Hours(START, END, TimeZone.getDefault().id) else null))
+        }
         Text("Requests for your input still come through. Finished turns and errors wait for a summary when quiet hours end.", style = MaterialTheme.typography.bodyMedium)
-        if (enabled) {
-            Clock("From", start, !settings.busy) { start = it }
-            Clock("Until", end, !settings.busy) { end = it }
-            Text("Phone time zone: $zone", style = MaterialTheme.typography.bodyMedium)
-            if (start == end) Text("Choose two different times.", color = MaterialTheme.colorScheme.error)
+        if (quiet != null) {
+            fun hours(start: Int, end: Int) {
+                invalid = start == end
+                if (!invalid) settings.save(policy.copy(quiet = quiet.copy(start = start, end = end)))
+            }
+            Clock("From", quiet.start, !settings.busy) { hours(it, quiet.end) }
+            Clock("Until", quiet.end, !settings.busy) { hours(quiet.start, it) }
+            Text("Time zone: ${quiet.zone}", style = MaterialTheme.typography.bodyMedium)
+            if (invalid) Text("Choose two different times.", color = MaterialTheme.colorScheme.error)
         }
         Text("Finished turns", style = MaterialTheme.typography.titleMedium)
         Column(Modifier.selectableGroup()) {
             Completion.entries.forEach { option ->
-                Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).selectable(completion == option, !settings.busy, Role.RadioButton) { completion = option },
+                Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).selectable(policy.completion == option, !settings.busy, Role.RadioButton) {
+                    if (policy.completion != option) settings.save(policy.copy(completion = option))
+                },
                     verticalAlignment = Alignment.CenterVertically) {
-                    RadioButton(completion == option, null, enabled = !settings.busy)
+                    RadioButton(policy.completion == option, null, enabled = !settings.busy)
                     Text(option.label, Modifier.padding(start = 12.dp))
                 }
             }
         }
-        val next = Policy(if (enabled && start != end) Hours(start, end, zone) else null, completion)
-        val changed = next != policy && (!enabled || start != end)
-        Button({ settings.save(next) }, enabled = changed && !settings.busy) { Text("Save notification settings") }
     }
 }
 

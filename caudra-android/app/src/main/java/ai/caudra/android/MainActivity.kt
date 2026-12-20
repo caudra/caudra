@@ -80,6 +80,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -134,14 +135,16 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         if (savedInstanceState == null) receive(intent)
         setContent {
-            CaudraTheme {
-                val state by model.state.collectAsStateWithLifecycle()
-                val server = state.active
-                when {
-                    !state.ready || (state.busy && !state.pairing) -> Loading()
-                    state.pairing -> Pairing(state.busy, state.problem, server?.let { { model.pairing(false) } }, model::pair)
-                    server != null -> key(server.id) { WithAlertSettings(model.client, server) { Dashboard(model, state, server) } }
-                    else -> Surface(Modifier.fillMaxSize()) { Text(state.problem.orEmpty(), Modifier.safeDrawingPadding().padding(24.dp)) }
+            CompositionLocalProvider(LocalPhone provides model.phone.value) {
+                AppTheme(window) {
+                    val state by model.state.collectAsStateWithLifecycle()
+                    val server = state.active
+                    when {
+                        !state.ready || (state.busy && !state.pairing) -> Loading()
+                        state.pairing -> Pairing(state.busy, state.problem, server?.let { { model.pairing(false) } }, model::pair)
+                        server != null -> key(server.id) { WithAlertSettings(model.client, server) { Dashboard(model, state, server) } }
+                        else -> Surface(Modifier.fillMaxSize()) { Text(state.problem.orEmpty(), Modifier.safeDrawingPadding().padding(24.dp)) }
+                    }
                 }
             }
         }
@@ -201,7 +204,7 @@ private enum class Tab(val title: Int, val icon: ImageVector) {
     Home(R.string.home, Icons.Rounded.Home), Workspace(R.string.workspace, Icons.Rounded.Workspaces), Apps(R.string.apps, Icons.Rounded.Apps)
 }
 
-private enum class Overlay { Terminals, ResumeTerminal, Inbox, Archived, Notifications }
+private enum class Overlay { Terminals, ResumeTerminal, Inbox, Archived, Notifications, Settings }
 private data class Conversation(val session: Session?)
 
 internal fun HubState.resolve(server: Server, node: String, id: String, blocker: String? = null): Session? {
@@ -405,7 +408,16 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server) {
                 key(destination, terminalList) { Terminals(model.client, server,
                     state.terminal.takeIf { destination == Overlay.ResumeTerminal }, model::attached) { overlay = null; model.refresh() } }
             }
-            Overlay.Notifications -> Notifications(model.push, server.label(state.servers)) { overlay = null }
+            Overlay.Settings, Overlay.Notifications -> {
+                val status by model.push.status.collectAsStateWithLifecycle()
+                val name = server.label(state.servers)
+                SettingsScreen(
+                    computer = name, offline = state.offline, origin = model.client.lastOrigin(server), push = status,
+                    previews = state.keepPreviews, update = model.phone::update, keep = { model.previews(server, it) },
+                    reconnect = model::refresh, forget = { model.forget(server) }, alerts = destination == Overlay.Notifications,
+                    close = { overlay = null },
+                ) { Notifications(model.push, name) }
+            }
             Overlay.Inbox -> holder.SaveableStateProvider(Overlay.Inbox) {
                 Inbox(model.client, server, { request ->
                     val row = model.state.value.resolve(server, request.node, request.session, request.blocker)
@@ -519,7 +531,7 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server) {
         }
     }
     if (menu) Servers(state.servers, server, model.client::lastOrigin, { menu = false }, { menu = false; model.select(it) },
-        { menu = false; model.pairing(true) }, { menu = false; model.forget(server) }, { menu = false; overlay = Overlay.Notifications })
+        { menu = false; model.pairing(true) }, { menu = false; overlay = Overlay.Settings })
 }
 
 @Composable
@@ -539,27 +551,25 @@ private fun QueuedChats(held: List<Session>, open: (Session) -> Unit) {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun Servers(servers: List<Server>, current: Server, lastOrigin: (Server) -> String?, dismiss: () -> Unit, select: (Server) -> Unit, add: () -> Unit, forget: () -> Unit, notifications: () -> Unit) {
-    var confirm by remember { mutableStateOf(false) }
+private fun Servers(servers: List<Server>, current: Server, lastOrigin: (Server) -> String?, dismiss: () -> Unit, select: (Server) -> Unit, add: () -> Unit, settings: () -> Unit) {
     ModalBottomSheet(onDismissRequest = dismiss) {
         Column(Modifier.verticalScroll(rememberScrollState())) {
-            Text("Computers", Modifier.padding(horizontal = 24.dp), style = MaterialTheme.typography.headlineSmall)
+            Row(Modifier.fillMaxWidth().padding(horizontal = 24.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text("Computers", Modifier.weight(1f), style = MaterialTheme.typography.headlineSmall)
+                TextButton(settings) { Text("Settings") }
+            }
             servers.forEach { server ->
                 TextButton({ if (current.id == server.id) dismiss() else select(server) }, Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
                     Column(Modifier.weight(1f)) {
                         Text(server.label(servers), style = MaterialTheme.typography.titleMedium)
-                        lastOrigin(server)?.let { Text(it, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium) }
+                        if (servers.any { it.id != server.id && it.name == server.name }) {
+                            lastOrigin(server)?.let { Text(it, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium) }
+                        }
                     }
                     if (current.id == server.id) Icon(Icons.Rounded.Check, "Selected")
                 }
             }
-            TextButton(notifications, Modifier.padding(horizontal = 16.dp)) { Text("Notifications") }
             TextButton(add, Modifier.padding(horizontal = 16.dp)) { Text("Connect another computer") }
-            TextButton({ confirm = true }, Modifier.padding(16.dp)) { Text("Forget this computer", color = MaterialTheme.colorScheme.error) }
         }
     }
-    if (confirm) AlertDialog(onDismissRequest = { confirm = false }, title = { Text("Forget ${current.label(servers)}?") },
-        text = { Text("This removes the connection, drafts and queued messages from this phone. You’ll need a new code to connect again.") },
-        confirmButton = { TextButton(forget) { Text("Forget") } },
-        dismissButton = { TextButton({ confirm = false }) { Text("Cancel") } })
 }

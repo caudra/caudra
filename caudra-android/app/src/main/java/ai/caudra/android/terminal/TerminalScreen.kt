@@ -1,5 +1,6 @@
 package ai.caudra.android.terminal
 
+import ai.caudra.android.LocalPhone
 import android.view.HapticFeedbackConstants
 import android.view.KeyEvent
 import androidx.compose.foundation.background
@@ -72,7 +73,8 @@ private const val REPEAT_MS = 75L
 @Composable
 fun TerminalScreen(link: TerminalLink, onBack: () -> Unit, switch: () -> Unit) = key(link) {
     val context = LocalContext.current
-    val terminal = remember { TerminalView(context, link) }
+    val size = LocalPhone.current.terminalSize
+    val terminal = remember { TerminalView(context, link, size) }
     var composing by remember { mutableStateOf(false) }
     var draft by remember { mutableStateOf("") }
     val keyboard = WindowInsets.ime.getBottom(LocalDensity.current) > 0

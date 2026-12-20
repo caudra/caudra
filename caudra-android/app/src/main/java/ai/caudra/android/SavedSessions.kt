@@ -4,6 +4,7 @@ import ai.caudra.android.network.Server
 import ai.caudra.android.network.Session
 import android.content.Context
 import android.util.AtomicFile
+import androidx.core.content.edit
 import java.io.File
 import java.io.IOException
 import org.json.JSONArray
@@ -42,17 +43,32 @@ internal data class SavedSessions(val saved: Long, val rows: List<Session>) {
 
 internal class SessionCache(context: Context) {
     private val directory = context.noBackupFilesDir
+    private val privacy = context.getSharedPreferences("offline-previews", Context.MODE_PRIVATE)
     private fun file(server: Server) = AtomicFile(File(directory, "recent-${server.id}.json"))
 
-    @Synchronized fun remove(server: Server) = file(server).delete()
+    fun enabled(server: Server) = privacy.getBoolean(server.id, true)
+
+    fun setEnabled(server: Server, enabled: Boolean) {
+        privacy.edit { putBoolean(server.id, enabled) }
+    }
+
+    @Synchronized fun clearDisabled(server: Server) {
+        if (!enabled(server)) file(server).delete()
+    }
+
+    @Synchronized fun remove(server: Server) {
+        privacy.edit { remove(server.id) }
+        file(server).delete()
+    }
 
     @Synchronized fun read(server: Server): SavedSessions? = try {
-        SavedSessions.decode(file(server).readFully().decodeToString())
+        if (enabled(server)) SavedSessions.decode(file(server).readFully().decodeToString()) else null
     } catch (_: IOException) {
         null
     }
 
     @Synchronized fun write(server: Server, copy: SavedSessions) {
+        if (!enabled(server)) return
         val target = file(server)
         val bytes = copy.encode().encodeToByteArray()
         try {

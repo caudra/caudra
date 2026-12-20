@@ -47,6 +47,7 @@ internal data class HubState(
     val live: Boolean = false,
     val seen: Seen? = null,
     val saved: SavedSessions? = null,
+    val keepPreviews: Boolean = true,
     val pairing: Boolean = false,
     val busy: Boolean = false,
     val problem: String? = null,
@@ -60,6 +61,7 @@ internal data class HubState(
 internal class HubModel(app: Application) : AndroidViewModel(app) {
     private val preferences = app.getSharedPreferences("navigation", Context.MODE_PRIVATE)
     private val cache = SessionCache(app)
+    val phone = PhonePreferences(app)
     private val outboxes = mutableMapOf<String, Outbox>()
     private val launches = mutableMapOf<String, Launches>()
     private val drafts = mutableMapOf<String, ChatDrafts>()
@@ -96,7 +98,8 @@ internal class HubModel(app: Application) : AndroidViewModel(app) {
         stop()
         preferences.edit().putString("server", server?.id).apply()
         mutable.value = HubState(ready = true, servers = servers, active = server,
-            pairing = server == null, last = preferences.getString("last.${server?.id}", null), link = notification)
+            pairing = server == null, last = preferences.getString("last.${server?.id}", null), link = notification,
+            keepPreviews = server == null || cache.enabled(server))
         push.select(server)
         refresh()
     }
@@ -189,6 +192,13 @@ internal class HubModel(app: Application) : AndroidViewModel(app) {
                 mutable.update { it.copy(busy = false, problem = failure) }
             }
         }
+    }
+
+    fun previews(server: Server, enabled: Boolean) {
+        if (state.value.active != server || state.value.keepPreviews == enabled) return
+        cache.setEnabled(server, enabled)
+        mutable.update { it.copy(keepPreviews = enabled, saved = null) }
+        if (enabled) refresh() else viewModelScope.launch(Dispatchers.IO) { cache.clearDisabled(server) }
     }
 
     fun forget(server: Server) {
@@ -288,9 +298,9 @@ internal class HubModel(app: Application) : AndroidViewModel(app) {
                 val terminal = client.runningTerminal(server, last)
                 mutable.update { it.copy(terminal = terminal) }
             }
-            if (state.value.saved == null) {
+            if (state.value.keepPreviews && state.value.saved == null) {
                 val copy = withContext(Dispatchers.IO) { cache.read(server) }
-                mutable.update { it.copy(saved = copy) }
+                mutable.update { if (it.keepPreviews) it.copy(saved = copy) else it }
             }
             var revision = 0L
             client.updates(server).catch {
@@ -308,6 +318,7 @@ internal class HubModel(app: Application) : AndroidViewModel(app) {
                 launch {
                     if (!launches(server).linkSaved(rows)) mutable.update { it.copy(problem = "Couldn’t link a session to its board card.") }
                 }
+                if (!state.value.keepPreviews) return@collect
                 val copy = SavedSessions(System.currentTimeMillis(), rows)
                 mutable.update { it.copy(saved = copy) }
                 withContext(Dispatchers.IO) { cache.write(server, copy) }

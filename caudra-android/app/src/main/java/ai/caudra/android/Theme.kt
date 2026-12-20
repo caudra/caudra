@@ -1,11 +1,14 @@
 package ai.caudra.android
 
+import android.view.Window
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.graphics.Color
+import androidx.core.view.WindowCompat
 
 private val daylight = lightColorScheme(
     primary = Color(0xFF6142CE), onPrimary = Color.White,
@@ -27,6 +30,22 @@ private val night = darkColorScheme(
     surfaceContainerHigh = Color(0xFF302D3A), onSurface = Color(0xFFF1EFF8),
     onSurfaceVariant = Color(0xFFC6C2D3), outlineVariant = Color(0xFF45434F),
 )
+
+@Composable
+internal fun AppTheme(window: Window, content: @Composable () -> Unit) {
+    val dark = when (LocalPhone.current.theme) {
+        ThemeChoice.System -> isSystemInDarkTheme()
+        ThemeChoice.Light -> false
+        ThemeChoice.Dark -> true
+    }
+    LaunchedEffect(window, dark) {
+        WindowCompat.getInsetsController(window, window.decorView).apply {
+            isAppearanceLightStatusBars = !dark
+            isAppearanceLightNavigationBars = !dark
+        }
+    }
+    CaudraTheme(dark, content)
+}
 
 @Composable
 fun CaudraTheme(dark: Boolean = isSystemInDarkTheme(), content: @Composable () -> Unit) {
