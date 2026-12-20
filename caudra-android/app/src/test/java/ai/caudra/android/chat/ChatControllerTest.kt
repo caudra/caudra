@@ -1025,6 +1025,61 @@ class ChatControllerTest {
         chat.close()
     }
 
+    @Test fun anIncompleteTailFallsBackUntilEveryPageIsKnown() = runTest {
+        server.tail()
+        server.replay = listOf(planUpdate(JSONArray().put(todoItem(PLAN_STEP, "pending"))))
+        val chat = controller()
+        chat.start()
+        runCurrent()
+        assertNull(chat.state.value.progress)
+        chat.earlier()
+        runCurrent()
+        server.answer(server.sentFor(SESSION_TRANSCRIPT).single(), page())
+        advanceUntilIdle()
+        assertEquals(listOf(PLAN_STEP), todoTexts(chat.state.value.progress))
+        chat.close()
+    }
+
+    @Test fun anEarlierPageHoldsTheListAnIncompleteTailLacks() = runTest {
+        server.tail()
+        server.replay = listOf(planUpdate(JSONArray().put(todoItem(PLAN_STEP, "pending"))))
+        val chat = controller()
+        chat.start()
+        runCurrent()
+        chat.earlier()
+        runCurrent()
+        server.answer(server.sentFor(SESSION_TRANSCRIPT).single(), page().put("updates", JSONArray().put(todoWritten("todos-1", firstList()))))
+        advanceUntilIdle()
+        assertEquals(contents(firstList()), todoTexts(chat.state.value.progress))
+        chat.close()
+    }
+
+    @Test fun theNewestListSurvivesEarlierPagesAndOtherSessionsUntilClearedOrReloaded() = runTest {
+        server.tail()
+        server.replay = listOf(todoWritten("todos-2", secondList()))
+        val chat = controller()
+        chat.start()
+        runCurrent()
+        assertEquals(contents(secondList()), todoTexts(chat.state.value.progress))
+        chat.earlier()
+        runCurrent()
+        server.answer(server.sentFor(SESSION_TRANSCRIPT).single(), page().put("updates", JSONArray().put(todoWritten("todos-1", firstList()))))
+        advanceUntilIdle()
+        assertEquals(contents(secondList()), todoTexts(chat.state.value.progress))
+        server.push(server.update(todoWritten("child-todos", firstList()), session = "$SESSION/child"))
+        runCurrent()
+        assertEquals(contents(secondList()), todoTexts(chat.state.value.progress))
+        server.push(server.update(todoWritten("todos-3", JSONArray())))
+        runCurrent()
+        assertEquals(0, chat.state.value.progress?.total)
+        server.settings.remove("_meta")
+        server.replay = listOf(planUpdate(JSONArray().put(todoItem(PLAN_STEP, "pending"))))
+        chat.reconnect()
+        advanceUntilIdle()
+        assertEquals(listOf(PLAN_STEP), todoTexts(chat.state.value.progress))
+        chat.close()
+    }
+
     @Test fun loadsASessionThenStreamsAPromptToItsEnd() = runTest {
         server.replay = listOf(chunk("user_message_chunk", "hi", "m1"), chunk("agent_message_chunk", "hello", "m2"))
         val chat = controller()

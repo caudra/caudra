@@ -196,6 +196,8 @@ class ToolCardTest {
     @Test fun todoListsShowProgressAndItems() {
         val todos = ToolBody.Todos(listOf(Todo("Verify the output", TodoState.Active, true), Todo("Ship", TodoState.Done, false)))
         show(ToolCall("tool:t", "todo_write", "other", ToolStatus.Done, tool = "todo_write", body = todos))
+        ui.onNodeWithText("Verify the output").assertDoesNotExist()
+        ui.onNodeWithText("task list", substring = true).performClick()
         ui.onNodeWithText("1 of 2 done").assertIsDisplayed()
         ui.onNodeWithText("Verify the output").assertIsDisplayed()
     }

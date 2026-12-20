@@ -31,6 +31,8 @@ import androidx.compose.material.icons.rounded.Archive
 import androidx.compose.material.icons.rounded.ChatBubbleOutline
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.CloudOff
+import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.FrontHand
 import androidx.compose.material.icons.rounded.MoreVert
@@ -85,29 +87,65 @@ private val SWIPE_DISTANCE = 96.dp
 private const val ARCHIVE = "Archive"
 private const val PIN = "Pin"
 private const val UNPIN = "Unpin"
+private const val PREVIEW_ROWS = 3
 
 internal val Session.key get() = "$node/$id"
 private val Session.contextLabel get() = listOf(project, machine.takeUnless { node == "self" }.orEmpty())
     .filter(String::isNotBlank).joinToString(" · ")
 
-internal enum class Filter(val label: String, val status: String?) {
-    All("All", null), Waiting("Needs you", "waiting"), Working("Working", "working"), Finished("Finished", "finished"), Recent("Recent", "idle")
+internal enum class Filter(val label: String) {
+    All("All"), Waiting("Needs you"), Working("Working"), Finished("Finished"), Recent("Recent")
 }
+
+internal val Session.group get() = when (status) {
+    "waiting", "failed" -> Filter.Waiting
+    "working" -> Filter.Working
+    "finished" -> Filter.Finished
+    else -> Filter.Recent
+}
+
+private val Session.reason get() = when (status) {
+    "waiting" -> when (blocker) {
+        "permission" -> "Permission needed"
+        "secret" -> "Secret needed"
+        "question" -> "Question to answer"
+        "auth" -> "Sign-in required"
+        "plan" -> "Plan ready"
+        else -> "Needs you"
+    }
+    "failed" -> "Turn failed"
+    "unavailable" -> "Status unavailable"
+    "working" -> if (mode == "plan") "Planning" else "Working"
+    else -> null
+}
+
+private val Session.steps get() = progress?.active?.takeIf { status == "working" || status == "waiting" }
+
+internal val attentionOrder = compareBy<Session> {
+    when {
+        it.status == "waiting" -> if (it.blocker == "plan") 1 else 0
+        it.status == "failed" -> 2
+        else -> 3
+    }
+}.thenBy { it.waitingSince ?: Long.MAX_VALUE }.thenBy { it.key }
 
 internal data class Highlights(val lead: Session?, val sections: Map<Filter, List<Session>>)
 
 internal fun highlights(sessions: List<Session>, last: String?): Highlights {
     val ordered = sessions.distinctBy { it.key }.sortedByDescending { it.updated }
-    val lead = ordered.firstOrNull { it.status == "waiting" } ?: ordered.firstOrNull { it.key == last } ?: ordered.firstOrNull()
-    val others = ordered.filterNot { it == lead }.groupBy { it.status }
-    return Highlights(lead, Filter.entries.mapNotNull { group -> others[group.status]?.let { group to it } }.toMap())
+    val lead = ordered.filter { it.group == Filter.Waiting }.minWithOrNull(attentionOrder)
+        ?: ordered.firstOrNull { it.key == last } ?: ordered.firstOrNull()
+    val others = ordered.filterNot { it == lead }.groupBy { it.group }
+    return Highlights(lead, Filter.entries.mapNotNull { group -> others[group]?.let {
+        group to if (group == Filter.Waiting) it.sortedWith(attentionOrder) else it
+    } }.toMap())
 }
 
 @Composable
 internal fun Home(sessions: List<Session>, last: String?, open: (Session) -> Unit, show: (Filter) -> Unit,
     terminal: String? = null, resume: (() -> Unit)? = null) {
     val (lead, sections) = remember(sessions, last) { highlights(sessions, last) }
-    val waiting = sessions.count { it.status == "waiting" }
+    val waiting = sessions.count { it.group == Filter.Waiting }
     LazyColumn(contentPadding = PaddingValues(start = 20.dp, end = 20.dp, bottom = 108.dp)) {
         item("title") {
             if (waiting == 0) Heading(if (lead == null) "Your first session" else "Pick up where you left off")
@@ -124,12 +162,12 @@ internal fun Home(sessions: List<Session>, last: String?, open: (Session) -> Uni
         fun section(group: Filter, rows: List<Session>) {
             if (group != Filter.Waiting || rows.size > 2) item(group) {
                 Row(Modifier.fillMaxWidth().padding(top = 16.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text(if (group == Filter.Waiting) "Also waiting" else group.label, Modifier.weight(1f).semantics { heading() },
+                    Text(if (group == Filter.Waiting) "Also needs you" else group.label, Modifier.weight(1f).semantics { heading() },
                         style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                    TextButton({ show(group) }) { Text("See all") }
+                    if (rows.size > PREVIEW_ROWS) TextButton({ show(group) }) { Text("See all") }
                 }
             }
-            items(rows.take(3), key = { it.key }) { SessionRow(it, open) }
+            items(rows.take(PREVIEW_ROWS), key = { it.key }) { SessionRow(it, open, grouped = true) }
         }
         sections[Filter.Waiting]?.let { section(Filter.Waiting, it) }
         if (terminal != null && resume != null) item("terminal") {
@@ -181,21 +219,25 @@ private fun Heading(label: String) {
 
 @Composable
 private fun Priority(session: Session, open: () -> Unit) {
-    val waiting = session.status == "waiting"
+    val waiting = session.group == Filter.Waiting
     val colors = MaterialTheme.colorScheme
-    Card(onClick = open, shape = RoundedCornerShape(28.dp), colors = CardDefaults.cardColors(
+    val steps = session.steps
+    Card(shape = RoundedCornerShape(28.dp), colors = CardDefaults.cardColors(
         containerColor = if (waiting) colors.tertiaryContainer else colors.primaryContainer,
         contentColor = if (waiting) colors.onTertiaryContainer else colors.onPrimaryContainer)) {
-        Column(Modifier.fillMaxWidth().padding(22.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Column(Modifier.fillMaxWidth().clickable(onClick = open).padding(20.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(if (waiting) Icons.Rounded.FrontHand else Icons.Rounded.ChatBubbleOutline, null, Modifier.size(20.dp))
+                Icon(if (session.status == "failed") Icons.Rounded.ErrorOutline else if (waiting) Icons.Rounded.FrontHand else Icons.Rounded.ChatBubbleOutline, null, Modifier.size(20.dp))
                 Spacer(Modifier.width(8.dp))
                 Text(session.contextLabel.ifBlank { "Session" }, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelLarge)
                 SilenceIcon(session)
                 Timestamp(session)
             }
             Text(session.title, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold, maxLines = 3, overflow = TextOverflow.Ellipsis)
-            if (session.preview.isNotBlank() && session.preview != session.title) Text(session.preview, maxLines = 3, overflow = TextOverflow.Ellipsis)
+            session.reason?.let { Text(it, style = MaterialTheme.typography.titleMedium) }
+            if (steps == null && !waiting && session.preview.isNotBlank() && session.preview != session.title) {
+                Text(session.preview, maxLines = 3, overflow = TextOverflow.Ellipsis)
+            }
             Surface(color = if (waiting) colors.onTertiaryContainer else colors.primary,
                 contentColor = if (waiting) colors.tertiaryContainer else colors.onPrimary, shape = CircleShape,
                 modifier = Modifier.padding(top = 6.dp)) {
@@ -205,6 +247,7 @@ private fun Priority(session: Session, open: () -> Unit) {
                 }
             }
         }
+        if (steps != null) Box(Modifier.padding(start = 20.dp, end = 20.dp, bottom = 16.dp)) { StepLine(steps) }
     }
 }
 
@@ -218,9 +261,9 @@ private fun Timestamp(session: Session) {
 
 internal enum class SessionChange { Pin, Archive }
 
-internal fun openingFilter(sessions: List<Session>) = if (sessions.any { it.status == "waiting" }) Filter.Waiting else Filter.All
+internal fun openingFilter(sessions: List<Session>) = if (sessions.any { it.group == Filter.Waiting }) Filter.Waiting else Filter.All
 
-private val Session.archivable get() = status != "waiting" && status != "working"
+private val Session.archivable get() = status != "waiting" && status != "working" && status != "unavailable"
 private val Session.pinLabel get() = if (pinned) UNPIN else PIN
 
 private class SwipeAction(val label: String, val icon: ImageVector, val run: () -> Unit)
@@ -262,32 +305,45 @@ private fun SwipeRow(left: SwipeAction?, right: SwipeAction?, content: @Composab
 }
 
 @Composable
-private fun SessionRow(session: Session, open: (Session) -> Unit, change: ((Session, SessionChange) -> Unit)? = null, preview: Boolean = false) {
+private fun SessionRow(session: Session, open: (Session) -> Unit, change: ((Session, SessionChange) -> Unit)? = null,
+    preview: Boolean = false, grouped: Boolean = false) {
     val arrange = change?.takeIf { session.canArrange }
     SwipeRow(
         arrange?.takeIf { session.archivable }?.let { act -> SwipeAction(ARCHIVE, Icons.Rounded.Archive) { act(session, SessionChange.Archive) } },
         arrange?.let { act -> SwipeAction(session.pinLabel, Icons.Rounded.PushPin) { act(session, SessionChange.Pin) } },
-    ) { SessionRowContent(session, open, arrange, preview) }
+    ) {
+        Column {
+            SessionRowContent(session, open, arrange, preview, grouped)
+            if (!preview) session.steps?.let {
+                Box(Modifier.padding(start = 52.dp, bottom = 8.dp)) { StepLine(it) }
+            }
+        }
+    }
 }
 
 @Composable
-private fun SessionRowContent(session: Session, open: (Session) -> Unit, arrange: ((Session, SessionChange) -> Unit)?, preview: Boolean) {
+private fun SessionRowContent(session: Session, open: (Session) -> Unit, arrange: ((Session, SessionChange) -> Unit)?, preview: Boolean, grouped: Boolean) {
     val colors = MaterialTheme.colorScheme
     val (icon, label) = when (session.status) {
         "waiting" -> Icons.Rounded.FrontHand to "Needs you"
+        "failed" -> Icons.Rounded.ErrorOutline to "Turn failed"
+        "unavailable" -> Icons.Rounded.CloudOff to "Status unavailable"
         "working" -> Icons.Rounded.PendingActions to "Working"
         "finished" -> Icons.Rounded.Check to "Finished"
         else -> Icons.Rounded.ChatBubbleOutline to "Chat"
     }
     Row(Modifier.fillMaxWidth().clickable { open(session) }.padding(vertical = 14.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-        val waiting = session.status == "waiting"
-        Icon(icon, label, Modifier.background(if (waiting) colors.tertiaryContainer else colors.surfaceContainer, CircleShape).padding(10.dp).size(20.dp),
+        val waiting = session.group == Filter.Waiting
+        Icon(icon, label.takeIf { session.reason == null }, Modifier.background(if (waiting) colors.tertiaryContainer else colors.surfaceContainer, CircleShape).padding(10.dp).size(20.dp),
             if (waiting) colors.onTertiaryContainer else colors.primary)
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
             Text(session.title, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
-            Text(session.contextLabel.ifBlank { label }, color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            if (preview && session.preview.isNotBlank() && session.preview != session.title) {
+            val reason = session.reason.takeUnless { grouped && session.status == "working" && session.mode != "plan" }
+            if (reason != null) Text(reason, color = if (waiting) colors.onSurface else colors.onSurfaceVariant,
+                style = MaterialTheme.typography.labelLarge)
+            if (session.contextLabel.isNotEmpty()) Text(session.contextLabel, color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (preview && !waiting && session.preview.isNotBlank() && session.preview != session.title) {
                 Text(session.preview, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
@@ -316,7 +372,11 @@ private fun Session.matches(query: String) = query.isBlank() || listOf(title, pr
 
 internal fun otherSessions(sessions: List<Session>, current: String, query: String) = sessions
     .filter { it.key != current && it.matches(query) }.distinctBy { it.key }
-    .sortedWith(compareByDescending<Session> { it.status == "waiting" }.thenByDescending { it.pinned }.thenByDescending { it.updated })
+    .sortedWith(sessionOrder)
+
+private val sessionOrder = compareByDescending<Session> { it.group == Filter.Waiting }
+    .thenComparator { a, b -> if (a.group == Filter.Waiting) attentionOrder.compare(a, b) else 0 }
+    .thenByDescending { it.pinned }.thenBy { it.pinOrder ?: Long.MAX_VALUE }.thenByDescending { it.updated }
 
 @Composable
 private fun SessionSearch(query: String, placeholder: String, change: (String) -> Unit) {
@@ -365,9 +425,9 @@ internal fun Workspace(sessions: List<Session>, filter: Filter, changeFilter: (F
     val selected = catalog?.places?.find { it.key == project }
     val locations = remember(sessions, catalog) { sessions.associate { it.key to catalog?.forSession(it) } }
     val visible = remember(sessions, filter, query, project, locations) {
-        sessions.filter { (filter.status == null || it.status == filter.status) && (project == null || locations[it.key]?.key == project) &&
+        sessions.filter { (filter == Filter.All || it.group == filter) && (project == null || locations[it.key]?.key == project) &&
             (locations[it.key]?.matches(query) == true || it.matches(query)) }
-            .sortedWith(compareByDescending<Session> { it.pinned }.thenBy { it.pinOrder ?: Long.MAX_VALUE }.thenByDescending { it.updated })
+            .sortedWith(sessionOrder)
     }
     LazyColumn(contentPadding = PaddingValues(start = 20.dp, end = 20.dp, bottom = 108.dp)) {
         item("search") {

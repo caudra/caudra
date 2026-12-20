@@ -27,9 +27,7 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
-import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -45,6 +43,7 @@ internal data class HubState(
     val active: Server? = null,
     val sessions: List<Session>? = null,
     val offline: Boolean = false,
+    val live: Boolean = false,
     val saved: SavedSessions? = null,
     val pairing: Boolean = false,
     val busy: Boolean = false,
@@ -230,6 +229,7 @@ internal class HubModel(app: Application) : AndroidViewModel(app) {
             push.foreground(false)
             state.value.incognito?.interrupt()
             observing?.cancel()
+            loseStatus()
             client.suspendNetwork()
         }
     }
@@ -237,7 +237,14 @@ internal class HubModel(app: Application) : AndroidViewModel(app) {
     private fun stop() {
         state.value.incognito?.interrupt()
         observing?.cancel()
+        loseStatus()
         if (::client.isInitialized) client.reset()
+    }
+
+    private fun loseStatus() {
+        mutable.update { state -> state.copy(live = false, sessions = state.sessions?.map {
+            it.copy(status = "unavailable", blocker = null, mode = null, progress = null, waitingSince = null)
+        }) }
     }
 
     fun networkChanged() {
@@ -269,25 +276,25 @@ internal class HubModel(app: Application) : AndroidViewModel(app) {
                 val copy = withContext(Dispatchers.IO) { cache.read(server) }
                 mutable.update { it.copy(saved = copy) }
             }
-            client.updates(server).onStart { emit(Unit) }.conflate().catch {
-                mutable.update { it.copy(offline = true) }
-            }.collect {
-                try {
-                    val rows = withContext(Dispatchers.IO) { client.sessions(server) }
-                    if (state.value.offline) push.sync()
-                    launch {
-                        if (!launches(server).linkSaved(rows)) mutable.update { it.copy(problem = "Couldn’t link a session to its board card.") }
-                    }
-                    if (rows != state.value.sessions || state.value.offline) {
-                        val copy = SavedSessions(System.currentTimeMillis(), rows)
-                        mutable.update { it.copy(sessions = rows, saved = copy, offline = false) }
-                        withContext(Dispatchers.IO) { cache.write(server, copy) }
-                    }
-                } catch (cancel: CancellationException) {
-                    throw cancel
-                } catch (_: Exception) {
-                    mutable.update { it.copy(offline = true) }
+            var revision = 0L
+            client.updates(server).catch {
+                mutable.update { it.copy(offline = true, live = false) }
+            }.collect { feed ->
+                val rows = feed.rows
+                if (rows == null) {
+                    mutable.update { it.copy(offline = true, live = false) }
+                    return@collect
                 }
+                if (state.value.offline) push.sync()
+                mutable.update { it.copy(sessions = rows, offline = false, live = feed.live) }
+                if (feed.revision == revision) return@collect
+                revision = feed.revision
+                launch {
+                    if (!launches(server).linkSaved(rows)) mutable.update { it.copy(problem = "Couldn’t link a session to its board card.") }
+                }
+                val copy = SavedSessions(System.currentTimeMillis(), rows)
+                mutable.update { it.copy(saved = copy) }
+                withContext(Dispatchers.IO) { cache.write(server, copy) }
             }
         }
     }

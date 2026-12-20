@@ -16,6 +16,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody
@@ -323,8 +324,7 @@ class ServerClient internal constructor(private val store: ServerStore, private 
         }
     }
 
-    suspend fun sessions(server: Server, archived: Boolean = false): List<Session> = coroutineScope {
-        val epoch = generation
+    private suspend fun listing(epoch: Generation, server: Server, archived: Boolean = false) = coroutineScope {
         suspend fun list(node: String, label: String): List<Session> {
             val ticket = json(request(epoch, server, "POST", "/api/acp/ticket")).getString("ticket")
             epoch.checkActive()
@@ -333,39 +333,61 @@ class ServerClient internal constructor(private val store: ServerStore, private 
 
         val local = async { list("self", server.name) }
         var host: String? = null
-        val remote = linkedSessions({ request(epoch, server, "GET", "/api/nodes") }, { host = it }, ::list)
-        val rows = local.await() + remote
-        synchronized(this@ServerClient) {
+        var online = false
+        val remote = linkedSessions({ request(epoch, server, "GET", "/api/nodes") }, { node, active ->
+            host = node
+            online = active
+        }, ::list)
+        SessionListing(local.await() + remote, host, online).also { epoch.checkActive() }
+    }
+
+    suspend fun sessions(server: Server, archived: Boolean = false): List<Session> {
+        val epoch = generation
+        val page = listing(epoch, server, archived)
+        return synchronized(this) {
             epoch.checkActive()
-            if (archived) rows else epoch.states[server.id]?.applyTo(rows, host) ?: rows
+            if (archived) page.rows else epoch.states[server.id]?.project(page) ?: page.rows
         }
     }
 
-    fun updates(server: Server): Flow<Unit> = channelFlow {
+    fun updates(server: Server): Flow<SessionFeed> = channelFlow {
         val epoch = generation
-        val states = synchronized(this@ServerClient) { epoch.states.getOrPut(server.id) { SessionStates() } }
-        var backoff = 1000L
-        while (isActive && epoch.active) {
-            try {
-                val renew = authorized(epoch, server, "GET", "/api/events") { response ->
-                    readEvents(response.body!!.source()) { name, data ->
-                        epoch.checkActive()
-                        if (name == "apps" || name == "apps_changed") updateApps(epoch, server, name, data)
-                        else if (states.accept(name, data)) trySend(Unit)
-                        backoff = 1000L
-                    }
-                }
-                if (renew) continue
-            } catch (_: IOException) {
-                if (!epoch.active) {
-                    if (server !in servers()) trySend(Unit)
-                    return@channelFlow
-                }
-                states.clear()
-                trySend(Unit)
+        val states = SessionStates()
+        synchronized(this@ServerClient) {
+            epoch.checkActive()
+            epoch.states[server.id] = states
+        }
+        val observer = launch(Dispatchers.IO) {
+            states.watch({ listing(epoch, server) }) { feed ->
+                if (epoch.active && isActive) trySend(feed)
             }
-            delay(backoff)
-            backoff = (backoff * 2).coerceAtMost(MAX_BACKOFF_MS)
+        }
+        var backoff = 1000L
+        try {
+            while (isActive && epoch.active) {
+                val renew = try {
+                    authorized(epoch, server, "GET", "/api/events") { response ->
+                        readEvents(response.body!!.source()) { name, data ->
+                            epoch.checkActive()
+                            ensureActive()
+                            if (name == "apps" || name == "apps_changed") updateApps(epoch, server, name, data)
+                            else states.accept(name, data)
+                            backoff = 1000L
+                        }
+                    }
+                } catch (_: IOException) {
+                    false
+                }
+                if (!epoch.active) break
+                states.disconnected()
+                if (renew) continue
+                delay(backoff)
+                backoff = (backoff * 2).coerceAtMost(MAX_BACKOFF_MS)
+            }
+        } finally {
+            observer.cancel()
+            synchronized(this@ServerClient) { epoch.states.remove(server.id, states) }
+            if (!epoch.active && isActive) trySend(SessionFeed(null, false, 0))
         }
     }.conflate()
 }

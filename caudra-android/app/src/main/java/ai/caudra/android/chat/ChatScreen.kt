@@ -1,6 +1,10 @@
 package ai.caudra.android.chat
 
+import ai.caudra.android.Filter
 import ai.caudra.android.SessionSwitcher
+import ai.caudra.android.StepLine
+import ai.caudra.android.attentionOrder
+import ai.caudra.android.group
 import ai.caudra.android.key
 import ai.caudra.android.network.Server
 import ai.caudra.android.network.ServerClient
@@ -117,7 +121,6 @@ private const val RECONNECT = "Reconnect"
 private const val RECONNECT_DELAY = 5_000L
 private const val CONNECTING = "Connecting…"
 private const val OFFLINE = "Offline"
-private const val WORKING = "Working…"
 private const val STOPPING = "Stopping…"
 private const val PLACEHOLDER = "Message Caudra"
 private const val WELCOME_TITLE = "Start a new session"
@@ -276,7 +279,7 @@ internal fun ChatScreen(
         LocalDiagrams provides diagrams, LocalArtifacts provides artifacts,
     ) {
         Chat(
-            state = state,
+            state = if (state.progress == null && listed?.status == "working") state.copy(progress = listed.progress) else state,
             draft = draft,
             onDraft = ::edit,
             notes = drafts.notes[route].orEmpty(),
@@ -315,7 +318,7 @@ internal fun ChatScreen(
 }
 
 internal fun nextWaiting(live: List<Session>, route: String): Session? = live.asSequence()
-    .filter { it.status == "waiting" && it.key != route }.maxByOrNull { it.updated }
+    .filter { it.group == Filter.Waiting && it.key != route }.minWithOrNull(attentionOrder)
 
 @Composable
 private fun Chat(
@@ -403,7 +406,7 @@ private fun Chat(
                     state.sessionId == null && state.entries.isEmpty() -> Welcome(state, controller, queue, startPrivate)
                     state.entries.isEmpty() && state.phase == Phase.Connecting -> Centered { CircularProgressIndicator() }
                     state.entries.isEmpty() && state.phase is Phase.Offline -> Centered { Text(if (state.phase.held) "Session in use" else "Reconnect to load this conversation.") }
-                    state.entries.isEmpty() && state.history == null -> Centered { Text("Send a message to get started.") }
+                    state.entries.isEmpty() && state.history == null && !state.running -> Centered { Text("Send a message to get started.") }
                     else -> Conversation(state, list, searching, controller::earlier, { insert(it) }, { passages = it }, controller::output)
                 }
             }
@@ -453,7 +456,6 @@ private fun Header(state: ChatState, place: String?, onBack: () -> Unit, onRevie
         state.phase == Phase.Connecting -> CONNECTING
         state.phase is Phase.Offline -> if (state.phase.held) "In use" else OFFLINE
         state.stopping -> STOPPING
-        state.running -> WORKING
         else -> place.orEmpty()
     }
     Row(
@@ -495,7 +497,10 @@ internal fun Conversation(
     val newest = state.entries.lastOrNull()?.key
     val start = rememberStreamStart(newest, state.entries.size, state.running && state.phase == Phase.Ready)
     ConversationList(list, searching, newest, state.running) {
-        if (state.running) item(key = WORKING_KEY) { Working(state.stopping) }
+        if (state.running) item(key = WORKING_KEY) {
+            val steps = state.progress?.active
+            if (steps != null && !state.stopping && state.phase == Phase.Ready) StepLine(steps) else Working(state.stopping)
+        }
         items(state.entries.asReversed(), key = { it.key }, contentType = { it::class }) {
             val streaming = state.running && it.key == newest
             EntryRow(it, read, !state.sending, cite, review, streaming = streaming, start = if (streaming) start else null)
@@ -513,7 +518,7 @@ internal fun Conversation(
 internal fun ConversationList(list: LazyListState, searching: Boolean, newest: String?, running: Boolean, content: LazyListScope.() -> Unit) {
     val scope = rememberCoroutineScope()
     var following by rememberSaveable { mutableStateOf(!list.canScrollBackward) }
-    LaunchedEffect(list, list.isScrollInProgress, searching) {
+    LaunchedEffect(list, list.isScrollInProgress, list.canScrollBackward, searching) {
         if (!list.isScrollInProgress) following = !list.canScrollBackward
     }
     LaunchedEffect(newest, running) {

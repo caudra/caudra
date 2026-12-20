@@ -23,6 +23,11 @@ internal data class History(val cursor: Int, val snapshot: String, val loading: 
     }
 
     companion object {
+        fun partial(result: JSONObject): Boolean {
+            val meta = result.optJSONObject("_meta")?.optJSONObject("caudra") ?: return false
+            return "session/transcript" in meta.strings("features") && meta.optJSONObject("transcript")?.opt("start") != 0
+        }
+
         fun fromLoad(result: JSONObject): History? {
             val meta = result.optJSONObject("_meta")?.optJSONObject("caudra") ?: return null
             if ("session/transcript" !in meta.strings("features")) return null

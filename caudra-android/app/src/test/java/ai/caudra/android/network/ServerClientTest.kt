@@ -12,7 +12,10 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withTimeout
 import okhttp3.WebSocket
@@ -269,11 +272,12 @@ class ServerClientTest {
                 }
             })
         }
-        withTimeout(5_000) { client.updates(server).first() }
-        val rows = withTimeout(5_000) { client.sessions(server) }
+        val feed = withTimeout(5_000) { client.updates(server).first { it.live } }
+        val rows = requireNotNull(feed.rows)
         assertEquals(listOf("a", "b", "a", "b"), rows.map { it.id })
         val first = Session("a", "self", "Title", "project", "A reply", "waiting", 2321, "Desk", "/work/project")
-        assertEquals(first.copy(canArrange = true), rows.first())
+        assertTrue(requireNotNull(rows.first().waitingSince) > 0)
+        assertEquals(first.copy(canArrange = true, blocker = "unknown", waitingSince = rows.first().waitingSince), rows.first())
         assertEquals(first.copy(node = remote, machine = "Machine 1", status = "working"), rows[2])
         val requests = List(host.requestCount) { take() }
         val nodes = requests.single { it.path == "/api/nodes" }
@@ -298,6 +302,32 @@ class ServerClientTest {
         assertEquals(listOf("Machine 1"), seen)
         assertTrue(linkedSessions({ throw IOException() }) { _, _ -> error("unexpected node") }.isEmpty())
         assertTrue(linkedSessions({ "invalid" }) { _, _ -> error("unexpected node") }.isEmpty())
+    }
+
+    @Test fun cleanEventStreamEofDoesNotMakeASuccessfulListingLive() = runBlocking {
+        client.pair(link)
+        answer = { request ->
+            when (request.path) {
+                "/api/events" -> MockResponse().setBody("event: snapshot\ndata: [{\"session\":\"a\",\"state\":\"working\"}]\n\n")
+                "/api/nodes" -> MockResponse().setBody("[]")
+                "/api/acp?node=self" -> MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+                    override fun onMessage(webSocket: WebSocket, text: String) {
+                        val id = JSONObject(text).getInt("id")
+                        val result = if (id == 1) """{"protocolVersion":1}""" else """{"sessions":[{"sessionId":"a"}]}"""
+                        webSocket.send("""{"jsonrpc":"2.0","id":$id,"result":$result}""")
+                    }
+
+                    override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                        webSocket.close(1000, null)
+                    }
+                })
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        val feed = withTimeout(5_000) { client.updates(server).first() }
+        assertFalse(feed.live)
+        assertEquals("unavailable", feed.rows?.single()?.status)
+        assertEquals(1, tickets.get())
     }
 
     @OptIn(ExperimentalCoroutinesApi::class)
@@ -334,7 +364,10 @@ class ServerClientTest {
         val other = row.copy(node = remote)
         val rows = listOf(row, other)
         var host: String? = null
-        linkedSessions({ JSONArray().put(terminal).put(node(2)).toString() }, { host = it }) { _, _ -> emptyList() }
+        linkedSessions({ JSONArray().put(terminal).put(node(2)).toString() }, { id, online ->
+            assertTrue(online)
+            host = id
+        }) { _, _ -> emptyList() }
         assertEquals(local, host)
         val held = JSONObject().put("session", "a").put("node", local).put("state", "working")
             .put("held_by", JSONObject().put("node", local))
@@ -347,9 +380,10 @@ class ServerClientTest {
         assertEquals(row.copy(status = "working"), states.applyTo(rows, host).first())
         states.accept("status", held.toString())
         states.accept("status", held.put("offline", true).toString())
-        assertEquals(rows, states.applyTo(rows, host))
+        assertEquals(listOf(row.copy(status = "unavailable", host = local), other), states.applyTo(rows, host))
+        assertEquals(listOf(row.copy(status = "unavailable"), other), states.applyTo(rows, host, online = false))
         states.accept("status", held.put("offline", false).put("held_by", JSONObject().put("node", remote)).toString())
-        assertEquals(rows, states.applyTo(rows, host))
+        assertEquals(listOf(row.copy(status = "unavailable"), other), states.applyTo(rows, host))
     }
 
     @Test fun eventsReplaceSnapshotsAndIgnoreUnrelatedUpdates() {
@@ -362,6 +396,131 @@ class ServerClientTest {
             if (states.accept(name, data)) seen += states.applyTo(listOf(row)).single().status
         })
         assertEquals(listOf("working", "finished", "idle"), seen)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun statusAndTodoBurstsReuseTheListingAndTrackTheFirstWait() = runTest {
+        val states = SessionStates { testScheduler.currentTime }
+        val row = Session("a", "self", "Title", "", "", "idle", 0)
+        val feeds = mutableListOf<SessionFeed>()
+        var lists = 0
+        backgroundScope.launch { states.watch({ lists++; SessionListing(listOf(row)) }, feeds::add) }
+        states.accept("snapshot", "[]")
+        states.accept("sessions", "{}")
+        runCurrent()
+        assertTrue(feeds.isEmpty())
+        advanceTimeBy(500)
+        assertEquals(SessionFeed(listOf(row), true, 1), feeds.single())
+        val waiting = JSONObject("""{"session":"a","state":{"blocked":"auth"},"mode":"plan"}""")
+        states.accept("status", waiting.toString())
+        advanceTimeBy(200)
+        repeat(50) { index ->
+            val todos = JSONObject("""{"first":0,"done":0,"cancelled":0,"total":1,"focus":0,"items":[{"text":"Step $index","status":"in_progress"}]}""")
+            states.accept("status", waiting.put("todos", todos).toString())
+        }
+        advanceTimeBy(500)
+        val current = requireNotNull(feeds.last().rows).single()
+        assertEquals("Step 49", current.progress?.current?.text)
+        assertEquals(row.copy(status = "waiting", waitingSince = 500, mode = "plan", blocker = "auth", progress = current.progress), current)
+        states.accept("status", """{"session":"a","state":{"blocked":"secret"}}""")
+        runCurrent()
+        assertEquals(row.copy(status = "waiting", waitingSince = 1200, blocker = "secret"), feeds.last().rows?.single())
+        for ((state, label) in listOf("working" to "working", "error" to "failed", "done" to "finished", "idle" to "idle")) {
+            states.accept("status", """{"session":"a","state":"$state"}""")
+            advanceTimeBy(500)
+            assertEquals(SessionFeed(listOf(row.copy(status = label)), true, 1), feeds.last())
+        }
+        assertEquals(1, lists)
+        states.accept("status", """{"session":"new","state":"working"}""")
+        advanceTimeBy(500)
+        assertEquals(2, lists)
+        states.accept("status", """{"session":"new","state":"working","saved":true}""")
+        advanceTimeBy(500)
+        assertEquals(3, lists)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun movedLocalHolderRelistsWithoutAffectingTheSameIdOnAnotherMachine() = runTest {
+        val local = node(1).getString("id")
+        val remote = node(2).getString("id")
+        val row = Session("a", "self", "Title", "", "", "idle", 0)
+        val other = row.copy(node = remote)
+        val states = SessionStates()
+        val feeds = mutableListOf<SessionFeed>()
+        backgroundScope.launch { states.watch({ SessionListing(listOf(row, other), local) }, feeds::add) }
+        val held = """{"session":"a","node":"$local","held_by":{"node":"$local"},"state":"working"}"""
+        states.accept("snapshot", """[$held,{"session":"a","node":"$remote","state":"error"}]""")
+        advanceTimeBy(500)
+        val terminal = row.copy(status = "working", host = local)
+        val failed = other.copy(status = "failed")
+        assertEquals(SessionFeed(listOf(terminal, failed), true, 1), feeds.last())
+        states.accept("status", """{"session":"a","node":"self","state":"done"}""")
+        advanceTimeBy(500)
+        assertEquals(SessionFeed(listOf(row.copy(status = "finished"), failed), true, 2), feeds.last())
+        states.accept("status", held)
+        advanceTimeBy(500)
+        assertEquals(SessionFeed(listOf(terminal, failed), true, 3), feeds.last())
+        states.accept("status", """{"session":"a","node":"$remote","state":"idle"}""")
+        advanceTimeBy(500)
+        assertEquals(SessionFeed(listOf(terminal, other), true, 3), feeds.last())
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun streamLossMasksActivityButKeepsTheHostUntilResynchronized() = runTest {
+        val local = node(1).getString("id")
+        val row = Session("a", "self", "Title", "", "", "idle", 0)
+        val page = SessionListing(listOf(row), local)
+        val states = SessionStates()
+        val feeds = mutableListOf<SessionFeed>()
+        backgroundScope.launch { states.watch({ page }, feeds::add) }
+        states.accept("snapshot", """[{"session":"a","node":"$local","held_by":{"node":"$local"},"state":{"blocked":"question"},"mode":"build"}]""")
+        advanceTimeBy(500)
+        assertEquals("question", feeds.single().rows?.single()?.blocker)
+        states.disconnected()
+        runCurrent()
+        val stale = listOf(row.copy(host = local, status = "unavailable"))
+        assertEquals(SessionFeed(stale, false, 1), feeds.last())
+        assertEquals(stale, states.project(page))
+        assertFalse(states.accept("status", """{"session":"a","state":"working"}"""))
+        states.accept("sessions", "{}")
+        advanceTimeBy(500)
+        assertEquals(SessionFeed(stale, false, 2), feeds.last())
+        states.accept("snapshot", "[]")
+        runCurrent()
+        assertEquals(SessionFeed(stale, false, 2), feeds.last())
+        advanceTimeBy(500)
+        assertEquals(SessionFeed(listOf(row), true, 3), feeds.last())
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun newerMetadataDiscardsAnInFlightListingAndUsesTheLatestStatus() = runTest {
+        val row = Session("a", "self", "Title", "", "", "idle", 0)
+        val states = SessionStates()
+        val feeds = mutableListOf<SessionFeed>()
+        var lists = 0
+        backgroundScope.launch {
+            states.watch({
+                when (++lists) {
+                    1 -> throw IOException()
+                    2 -> {
+                        states.accept("sessions", "{}")
+                        SessionListing(listOf(row.copy(title = "Stale")))
+                    }
+                    else -> {
+                        states.accept("status", """{"session":"a","state":"error"}""")
+                        SessionListing(listOf(row))
+                    }
+                }
+            }, feeds::add)
+        }
+        states.accept("snapshot", """[{"session":"a","state":"working"}]""")
+        advanceTimeBy(500)
+        assertEquals(SessionFeed(null, false, 0), feeds.single())
+        states.accept("node", "{}")
+        advanceTimeBy(500)
+        assertEquals(3, lists)
+        assertEquals(SessionFeed(listOf(row.copy(status = "failed")), true, 1), feeds.last())
+        assertTrue(feeds.none { it.rows?.single()?.title == "Stale" })
     }
 
     @Test fun appClocksFollowSnapshotsChangesAndRemovalsAcrossReset() = runBlocking {

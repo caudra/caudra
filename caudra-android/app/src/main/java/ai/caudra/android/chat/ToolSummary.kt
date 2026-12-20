@@ -80,7 +80,8 @@ internal fun ToolCall.opensByDefault(): Boolean = when {
     body.hasArtifact() -> true
     body is ToolBody.Media && body.image != null -> true
     hints?.collapsed == true -> false
-    body is ToolBody.Todos || body is ToolBody.Changes || body is ToolBody.Calls -> true
+    body is ToolBody.Todos -> status != ToolStatus.Done
+    body is ToolBody.Changes || body is ToolBody.Calls -> true
     shell && (status == ToolStatus.Pending || status == ToolStatus.Running) -> true
     else -> status == ToolStatus.Running && hints?.window == true
 }

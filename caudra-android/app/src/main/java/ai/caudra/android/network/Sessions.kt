@@ -1,11 +1,17 @@
 package ai.caudra.android.network
 
+import ai.caudra.android.TodoProgress
 import java.io.IOException
 import java.text.ParsePosition
 import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Response
@@ -30,11 +36,22 @@ data class Session(
     val pinOrder: Long? = null,
     val canArrange: Boolean = false,
     val host: String? = null,
+    val blocker: String? = null,
+    val mode: String? = null,
+    val progress: TodoProgress? = null,
+    val waitingSince: Long? = null,
 )
+
+data class SessionFeed(val rows: List<Session>?, val live: Boolean, val revision: Long)
+
+internal data class SessionListing(val rows: List<Session>, val local: String? = null, val online: Boolean = true)
 
 private const val SELF = "self"
 private const val IDLE = "idle"
+private const val UNAVAILABLE = "unavailable"
 private const val LIST_FAILED = "Could not read the session list."
+private const val LIST_COALESCE_MS = 100L
+private const val LIST_RETRY_MS = 5_000L
 private const val EVENT_LIMIT = 4L * 1024 * 1024
 private const val LIST_TIMEOUT_MS = 30_000L
 private const val LINKED_BUDGET_MS = 2_000L
@@ -138,7 +155,8 @@ internal suspend fun ServerClient.listSessions(server: Server, node: String, mac
 
 private fun JSONObject.sessionNode(kind: String): String? {
     val id = textField("id") ?: return null
-    if (!nodeId.matches(id) || opt("kind") != kind || opt("online") != true ||
+    val online = opt("online") as? Boolean ?: return null
+    if (!nodeId.matches(id) || opt("kind") != kind || (!online && kind != "local") ||
         !isNull("revoked_at") || optBoolean("incompatible")) return null
     val scopes = optJSONArray("scopes") ?: return null
     return id.takeIf { (0 until scopes.length()).any { scopes.opt(it) == "sessions" } }
@@ -161,14 +179,16 @@ internal fun remoteMachines(nodes: JSONArray, forCreation: Boolean = false) = bu
 
 internal suspend fun linkedSessions(
     discover: suspend () -> String,
-    local: (String?) -> Unit = {},
+    local: (String?, Boolean) -> Unit = { _, _ -> },
     list: suspend (String, String) -> List<Session>,
 ): List<Session> {
     val results = mutableListOf<List<Session>>()
     withTimeoutOrNull(LINKED_BUDGET_MS) {
         val nodes = try {
             val directory = JSONArray(discover())
-            local((0 until directory.length()).mapNotNull { directory.optJSONObject(it)?.sessionNode("local") }.singleOrNull())
+            val terminal = (0 until directory.length()).mapNotNull { directory.optJSONObject(it) }
+                .singleOrNull { it.sessionNode("local") != null }
+            local(terminal?.textField("id"), terminal?.opt("online") == true)
             remoteMachines(directory)
         } catch (_: IOException) {
             return@withTimeoutOrNull
@@ -194,50 +214,159 @@ internal suspend fun linkedSessions(
     return results.flatten()
 }
 
-internal class SessionStates {
-    private data class Status(val label: String, val linked: Boolean)
-    private val states = mutableMapOf<Pair<String, String>, Status>()
+private data class Holder(val kind: String?, val instance: String?, val tenure: Long?)
 
-    @Synchronized fun clear() = states.clear()
+private data class Status(
+    val order: Long,
+    val holder: Holder?,
+    val saved: Boolean,
+    val label: String,
+    val blocker: String?,
+    val waitingSince: Long?,
+    val mode: String?,
+    val progress: TodoProgress?,
+)
 
-    @Synchronized fun applyTo(rows: List<Session>, local: String? = null) = rows.map { row ->
-        val host = local?.takeIf { row.node == SELF && states[it to row.id]?.linked == true }
-        states[(host ?: row.node) to row.id]?.let { row.copy(status = it.label, host = host) } ?: row
+internal class SessionStates(private val now: () -> Long = System::currentTimeMillis) {
+    private var states = mutableMapOf<Pair<String, String>, Status>()
+    private val requests = MutableStateFlow(0L)
+    private val changes = Channel<Unit>(Channel.CONFLATED)
+    private var order = 0L
+    private var revision = 0L
+    private var listing: SessionListing? = null
+    private var known = emptySet<Pair<String, String>>()
+    private var last: SessionFeed? = null
+    private var connected = false
+    private var live = false
+
+    @Synchronized fun applyTo(rows: List<Session>, local: String? = null, online: Boolean = true) = rows.map { row ->
+        val direct = states[row.node to row.id]
+        val terminal = if (row.node == SELF && local != null) states[local to row.id] else null
+        val state = if (terminal != null && terminal.order > (direct?.order ?: 0)) terminal else direct
+        when {
+            state == null -> row
+            state === terminal && state.holder == null -> if (state.label == IDLE) row else row.copy(status = UNAVAILABLE)
+            state === terminal && !online -> row.copy(status = UNAVAILABLE)
+            else -> row.copy(status = state.label, host = local.takeIf { state === terminal }, blocker = state.blocker,
+                waitingSince = state.waitingSince, mode = state.mode, progress = state.progress)
+        }
     }
 
-    private fun update(row: JSONObject, replace: Boolean = false): Boolean {
-        val key = (row.textField("node") ?: SELF) to row.getString("session")
-        val moved = replace && states.keys.removeAll { it.second == key.second && it.first != key.first }
+    @Synchronized fun project(page: SessionListing): List<Session> {
+        val rows = applyTo(page.rows, page.local, page.online)
+        return if (live) rows else rows.map { it.unavailable() }
+    }
+
+    private fun update(row: JSONObject, snapshot: MutableMap<Pair<String, String>, Status>? = null) {
+        val node = if (!row.has("node")) SELF else row.textField("node") ?: throw JSONException("node")
+        if (node != SELF && !nodeId.matches(node)) throw JSONException("node")
+        val key = node to (row.textField("session") ?: throw JSONException("session"))
+        val before = states[key]
+        val held = row.optJSONObject("held_by")
+        val linked = node != SELF && held != null && held.textField("node") == node
+        val holder = when {
+            linked -> Holder(held.textField("kind"), held.textField("instance"), (held.opt("tenure") as? Number)?.toLong())
+            node == SELF && row.textField("holder") == "terminal" -> Holder("terminal", null, null)
+            else -> null
+        }
+        val unavailable = row.optBoolean("offline") || (!row.isNull("held_by") && !linked)
         val state = row.opt("state")
-        val status = when {
-            row.optBoolean("offline") -> IDLE
-            state is JSONObject && state.has("blocked") -> "waiting"
+        val blocker = if (!unavailable && state is JSONObject && state.has("blocked")) {
+            when (val kind = state.textField("blocked")) {
+                "permission", "question", "auth", "secret", "plan" -> kind
+                else -> "unknown"
+            }
+        } else null
+        val label = when {
+            unavailable -> UNAVAILABLE
+            blocker != null -> "waiting"
             state == "working" -> "working"
-            state == "done" || state == "error" -> "finished"
+            state == "error" -> "failed"
+            state == "done" -> "finished"
             else -> IDLE
         }
-        val linked = !row.optBoolean("offline") && row.optJSONObject("held_by")?.textField("node") == key.first
-        if (status == IDLE && !linked) return states.remove(key) != null || moved
-        val next = Status(status, linked)
-        return states.put(key, next) != next || moved
+        val since = blocker?.let { before?.takeIf { it.blocker == blocker && it.holder == holder }?.waitingSince ?: now() }
+        val mode = if (unavailable) null else row.textField("mode")?.takeIf { it == "build" || it == "plan" }
+        val progress = if (unavailable) null else TodoProgress.fromSummary(row.optJSONObject("todos"))
+        val saved = row.opt("saved") == true
+        (snapshot ?: states)[key] = Status(++order, holder, saved, label, blocker, since, mode, progress)
+        if (snapshot != null) return
+        val local = listing?.local
+        val alias = when (node) {
+            SELF -> local
+            local -> SELF
+            else -> null
+        }
+        val aliasKey = alias?.let { it to key.second }
+        val moved = aliasKey != null && states.remove(aliasKey) != null
+        val unknown = before == null && key !in known && aliasKey !in known
+        if (moved || unknown || before?.holder != holder || (before?.label == UNAVAILABLE) != unavailable ||
+            (before != null && before.saved != saved)) requests.value++
     }
 
-    @Synchronized fun accept(name: String, data: String): Boolean = try {
-        when (name) {
-            "snapshot" -> {
-                val rows = JSONArray(data)
-                states.clear()
-                for (i in 0 until rows.length()) update(rows.getJSONObject(i))
-                true
+    @Synchronized fun accept(name: String, data: String): Boolean {
+        try {
+            when (name) {
+                "snapshot" -> {
+                    val rows = JSONArray(data)
+                    val snapshot = mutableMapOf<Pair<String, String>, Status>()
+                    for (i in 0 until rows.length()) update(rows.getJSONObject(i), snapshot)
+                    states = snapshot
+                    connected = true
+                    live = false
+                    requests.value++
+                }
+                "status" -> if (connected) update(JSONObject(data)) else return false
+                "sessions", "node", "nodes" -> requests.value++
+                else -> return false
             }
-            "status" -> update(JSONObject(data), replace = true)
-            "sessions", "node", "nodes" -> true
-            else -> false
+        } catch (_: JSONException) {
+            throw IOException("Could not read a session update.")
         }
-    } catch (_: JSONException) {
-        throw IOException("Could not read a session update.")
+        changes.trySend(Unit)
+        return true
+    }
+
+    @Synchronized fun disconnected() {
+        if (!connected) return
+        connected = false
+        live = false
+        changes.trySend(Unit)
+    }
+
+    @Synchronized private fun listed(request: Long, result: SessionListing?) {
+        if (request != requests.value) return
+        listing = result
+        known = result?.rows?.mapTo(mutableSetOf()) { it.node to it.id }.orEmpty()
+        if (result != null) revision++ else last = SessionFeed(null, false, revision)
+        live = result != null && connected
+        changes.trySend(Unit)
+    }
+
+    @Synchronized private fun feed(): SessionFeed? {
+        val page = listing ?: return last
+        val stale = last?.takeIf { !live && it.revision == revision }?.rows
+        val rows = stale?.map { it.unavailable() } ?: project(page)
+        return SessionFeed(rows, live, revision).also { last = it }
+    }
+
+    suspend fun watch(list: suspend () -> SessionListing, publish: (SessionFeed) -> Unit) = coroutineScope {
+        launch {
+            requests.collectLatest { request ->
+                delay(LIST_COALESCE_MS)
+                while (true) {
+                    val result = try { list() } catch (_: IOException) { null }
+                    listed(request, result)
+                    if (result != null) break
+                    delay(LIST_RETRY_MS)
+                }
+            }
+        }
+        for (change in changes) feed()?.let(publish)
     }
 }
+
+private fun Session.unavailable() = copy(status = UNAVAILABLE, blocker = null, waitingSince = null, mode = null, progress = null)
 
 internal fun readEvents(source: BufferedSource, receive: (String, String) -> Unit): Boolean {
     var name = ""

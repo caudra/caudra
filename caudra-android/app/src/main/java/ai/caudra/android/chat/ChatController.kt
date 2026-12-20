@@ -1,5 +1,6 @@
 package ai.caudra.android.chat
 
+import ai.caudra.android.TodoProgress
 import ai.caudra.android.network.ServerError
 import ai.caudra.android.network.Session
 import ai.caudra.android.workspace.Fresh
@@ -102,6 +103,7 @@ internal data class ChatState(
     val queueReady: Boolean = false,
     val retrySafe: Boolean = false,
     val owner: OwnerQueue? = null,
+    val progress: TodoProgress? = null,
 ) {
     val canQueue get() = phase == Phase.Ready && running && !stopping && !sending && !configuring &&
         asks.isEmpty() && held.isEmpty() && owner?.features?.contains("queue/messageId") == true
@@ -173,6 +175,7 @@ internal class ChatController(
     private var retryable = true
     private var changing = false
     private var managing = false
+    private var complete = true
     private val mutableState = MutableStateFlow(ChatState(sessionId = sessionId, title = opening?.title?.takeIf { it.isNotBlank() } ?: NEW_TITLE,
         fresh = initialFresh.takeIf { handoff == null || handoff.destination == handoff.shown.item.place.key },
         source = handoff?.shown.takeIf { opening == null }, changedSource = handoff?.changed))
@@ -716,8 +719,10 @@ internal class ChatController(
             } else null
             if (current === opened) {
                 val entries = transcript.snapshot()
+                complete = loaded == null || !History.partial(loaded)
+                val progress = transcript.progress(complete)
                 mutableState.update { it.copy(phase = Phase.Ready, retrySafe = PROMPT_RETRY in features, attachments = attachments,
-                    entries = entries, title = renamed ?: transcript.title ?: it.title,
+                    entries = entries, title = renamed ?: transcript.title ?: it.title, progress = progress,
                     controls = loaded?.let(::controls), history = loaded?.let(History::fromLoad)) }
                 if (loaded != null) sessionFeatures(opened, loaded)
                 drain()
@@ -752,8 +757,10 @@ internal class ChatController(
                 val (page, previous) = withContext(worker) { history.page(result) }
                 if (connection !== current) return@launch
                 transcript.prepend(page)
+                if (previous == null) complete = true
                 val entries = transcript.snapshot()
-                mutableState.update { it.copy(entries = entries, history = previous) }
+                val progress = transcript.progress(complete)
+                mutableState.update { it.copy(entries = entries, history = previous, progress = progress) }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
@@ -1040,9 +1047,10 @@ internal class ChatController(
         side.active?.flush()
         if (state.value.phase == Phase.Connecting) return
         val title = renamed ?: transcript.title
-        if (!transcript.changed && (title == null || title == state.value.title)) return
+        val progress = transcript.progress(complete)
+        if (!transcript.changed && (title == null || title == state.value.title) && progress === state.value.progress) return
         val entries = if (transcript.changed) transcript.snapshot() else state.value.entries
-        mutableState.update { it.copy(entries = entries, title = title ?: it.title) }
+        mutableState.update { it.copy(entries = entries, title = title ?: it.title, progress = progress) }
     }
 
     private fun lost(connection: Connection?, reason: String, held: Boolean = false) {

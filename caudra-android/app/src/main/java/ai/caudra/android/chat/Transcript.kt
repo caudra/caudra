@@ -1,6 +1,8 @@
 package ai.caudra.android.chat
 
+import ai.caudra.android.TodoProgress
 import java.net.URLDecoder
+import java.util.TreeMap
 import org.json.JSONObject
 
 private const val USER_CHUNK = "user_message_chunk"
@@ -9,6 +11,10 @@ private const val THOUGHT_CHUNK = "agent_thought_chunk"
 private const val TOOL_CALL = "tool_call"
 private const val TOOL_CALL_UPDATE = "tool_call_update"
 private const val SESSION_INFO = "session_info_update"
+private const val PLAN = "plan"
+private const val TODO_LIST = "TodoList"
+private const val BATCH = "Batch"
+private const val SUCCESS = "Success"
 private const val TOOL_KEY_PREFIX = "tool:"
 private const val DEFAULT_TOOL_TITLE = "Tool call"
 private const val DEFAULT_TOOL_KIND = "other"
@@ -170,12 +176,25 @@ private fun toolOutput(update: JSONObject): String? {
     return text.takeIf { it.isNotBlank() }
 }
 
+private fun committed(entry: JSONObject?): TodoProgress? = entry?.takeIf { it.text("status") == SUCCESS }
+    ?.optJSONObject("output")?.optJSONArray(TODO_LIST)?.let { TodoProgress.fromList(it) }
+
+private fun batchList(batch: JSONObject?): TodoProgress? {
+    val entries = batch?.optJSONArray("entries") ?: return null
+    for (index in entries.length() - 1 downTo 0) committed(entries.optJSONObject(index))?.let { return it }
+    return null
+}
+
 internal class Transcript(private val page: String = "") {
     private val entries = ArrayList<Entry>()
     private val positions = HashMap<String, Int>()
     private val prompts = HashMap<String, Prompt>()
     private var imageEcho: ToolImage.Stored? = null
     private var minted = 0
+    private val writers = HashMap<String, TodoProgress?>()
+    private val batchWrites = HashMap<String, TreeMap<Int, TodoProgress>>()
+    private var latest: String? = null
+    private var plan: TodoProgress? = null
 
     var title: String? = null
         private set
@@ -188,10 +207,16 @@ internal class Transcript(private val page: String = "") {
         return entries.toList()
     }
 
+    fun progress(complete: Boolean): TodoProgress? = latest?.let(writers::get) ?: plan.takeIf { complete }
+
     fun clear() {
         entries.clear()
         positions.clear()
         prompts.clear()
+        writers.clear()
+        batchWrites.clear()
+        latest = null
+        plan = null
         imageEcho = null
         title = null
         changed = true
@@ -199,11 +224,15 @@ internal class Transcript(private val page: String = "") {
 
     fun prepend(earlier: Transcript) {
         val prefix = earlier.entries.filterNot { positions.containsKey(it.key) }
-        if (prefix.isEmpty()) return
-        entries.addAll(0, prefix)
-        earlier.prompts.forEach { (key, prompt) -> prompts.putIfAbsent(key, prompt) }
-        entries.forEachIndexed { index, entry -> positions[entry.key] = index }
-        changed = true
+        if (prefix.isNotEmpty()) {
+            entries.addAll(0, prefix)
+            earlier.prompts.forEach { (key, prompt) -> prompts.putIfAbsent(key, prompt) }
+            entries.forEachIndexed { index, entry -> positions[entry.key] = index }
+            changed = true
+        }
+        earlier.writers.forEach { (key, list) -> if (key !in writers) writers[key] = list }
+        if (earlier.latest != null) latest = newestWriter()
+        if (plan == null) plan = earlier.plan
     }
 
     fun sent(messageId: String, text: String, labels: List<String> = emptyList()) {
@@ -234,6 +263,7 @@ internal class Transcript(private val page: String = "") {
             THOUGHT_CHUNK -> chunk(Role.Thought, update)
             TOOL_CALL, TOOL_CALL_UPDATE -> tool(update)
             SESSION_INFO -> update.text("title")?.let { title = it }
+            PLAN -> update.optJSONArray("entries")?.let { TodoProgress.fromList(it, plan = true) }?.let { plan = it }
             "compaction_update" -> if (update.optJSONObject("_meta")?.optJSONObject("caudra")?.opt("transcriptSeam") == true) {
                 val key = "compaction:${update.text("compactionId") ?: return}"
                 if (key !in positions) put(Compaction(key))
@@ -257,6 +287,13 @@ internal class Transcript(private val page: String = "") {
                 if (call.status == ToolStatus.Done || call.status == ToolStatus.Failed) return
                 val body = call.body.progress(event, path) ?: return
                 replace(position, call.copy(body = body))
+                val index = event.opt("index") as? Int
+                val list = if (event.text("type") == "batch_progress") committed(event.optJSONObject("entry")) else null
+                if (path.isEmpty() && index != null && list != null) {
+                    val written = batchWrites.getOrPut(call.key) { TreeMap() }
+                    written[index] = list
+                    write(call.key, written.lastEntry().value)
+                }
             }
             "stream_reset" -> {
                 val id = event.text("messageId") ?: return
@@ -358,7 +395,30 @@ internal class Transcript(private val page: String = "") {
         if (call.status == ToolStatus.Done && structured?.has("Image") == true) {
             imageEcho = (call.body as? ToolBody.Media)?.image as? ToolImage.Stored
         }
+        when {
+            structured == null -> Unit
+            structured.has(TODO_LIST) -> write(key, structured.optJSONArray(TODO_LIST)
+                ?.takeIf { call.status == ToolStatus.Done && call.outcome != "cancelled" && meta.text("provenance") != "abandoned" }
+                ?.let { TodoProgress.fromList(it) })
+            structured.has(BATCH) -> {
+                batchWrites.remove(key)
+                write(key, batchList(structured.optJSONObject(BATCH)))
+            }
+        }
     }
+
+    private fun write(key: String, list: TodoProgress?) {
+        writers[key] = list
+        val newest = latest
+        latest = when {
+            list == null -> if (newest == key) newestWriter() else newest
+            newest == null || positions.getValue(key) >= positions.getValue(newest) -> key
+            else -> newest
+        }
+    }
+
+    private fun newestWriter(): String? =
+        writers.entries.filter { it.value != null }.maxByOrNull { positions.getValue(it.key) }?.key
 
     private fun put(entry: Entry) {
         positions[entry.key] = entries.size
