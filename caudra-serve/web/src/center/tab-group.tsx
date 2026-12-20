@@ -188,6 +188,12 @@ function diffLabel({ target, revision = "", base = "" }: Extract<CenterTab, { ki
   }
 }
 
+function OtherWorktree({ name, tree }: { name: string; tree: string }) {
+  const current = useWorktree()
+  if (!current || keyOf(current) === tree) return null
+  return <span className="max-w-24 truncate text-xs text-muted-foreground" data-testid="tab-worktree">{name}</span>
+}
+
 /** What a tab shows of itself: an icon, a name, and a note on its state. */
 export function useTabFace(tab: CenterTab): TabFace {
   const requestSigil = useApp(state => tab.kind === "change-request" ? requestNames(descriptorForHost(state.integrations, tab.host)?.capabilities).sigil : "")
@@ -219,7 +225,6 @@ export function useTabFace(tab: CenterTab): TabFace {
     tab.kind === "browser" ? state.browserPages[browserProjectKey(tab.node, tab.project)]?.find((listed) => listed.id === tab.page) : undefined
   )
   const hosted = useHostedWorkbench(isWorktreeTab(tab) ? worktreeKey(tab) : null)
-  const current = useWorktree()
   const commit = useCommitDetail(tab.kind === "commit" ? (hosted?.client ?? null) : null, tab.kind === "commit" ? tab.id : null)
   const worktreeName = hosted ? baseName(hosted.worktree.root) : null
   const privateRunning = useIncognito((chats) => (tab.kind === "incognito" ? (chats[tab.id]?.running ?? false) : false))
@@ -343,7 +348,6 @@ export function useTabFace(tab: CenterTab): TabFace {
       const documents = hosted?.workbench.documents
       const document = tab.kind !== "diff" && documents && Object.hasOwn(documents, tab.path) ? documents[tab.path] : undefined
       const edited = document !== undefined && dirty(document)
-      const elsewhere = hosted && current && keyOf(current) !== worktreeKey(tab) ? baseName(hosted.worktree.root) : null
       const name = tab.kind === "diff" && tab.from ? `${baseName(tab.from)} → ${baseName(tab.path)}` : baseName(tab.path)
       return {
         icon: <FileTypeIcon path={tab.path} className="size-3.5 shrink-0" />,
@@ -351,7 +355,7 @@ export function useTabFace(tab: CenterTab): TabFace {
         title: tab.kind === "diff" && tab.from ? `${tab.from} → ${tab.path}` : tab.path,
         extra: (
           <>
-            {elsewhere !== null && <span className="max-w-24 truncate text-xs text-muted-foreground" data-testid="tab-worktree">{elsewhere}</span>}
+            {worktreeName !== null && <OtherWorktree name={worktreeName} tree={worktreeKey(tab)} />}
             {edited && <span role="img" aria-label={UNSAVED} className="size-2 shrink-0 rounded-full bg-foreground" />}
           </>
         ),
