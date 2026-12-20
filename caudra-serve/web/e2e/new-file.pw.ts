@@ -168,7 +168,11 @@ test("the New menu makes Markdown, spreadsheet and drawing files, never over one
   expect(await readFile(join(root, MARKDOWN), "utf8")).toBe(REPLACEMENT)
 
   await chooseTab(page, (scope) => scope.getByTestId("home-tab"))
-  const files = page.getByTestId("home-page").filter({ visible: true }).getByTestId("home-file")
+  const recent = page.getByTestId("home-page").filter({ visible: true }).getByTestId("home-files")
+  await expect(recent.getByTestId("home-summary")).toHaveText(`${CREATED.length} files`)
+  await recent.locator("summary").click()
+  await expect(recent).toHaveAttribute("open", "")
+  const files = recent.getByTestId("home-file")
   await expect(files).toHaveCount(CREATED.length)
   expect(await files.evaluateAll((rows) => rows.map((row) => row.getAttribute("data-path")))).toEqual(CREATED.map(([, name]) => name).reverse())
 })
