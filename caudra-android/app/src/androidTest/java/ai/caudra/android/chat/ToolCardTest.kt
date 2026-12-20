@@ -1,15 +1,24 @@
 package ai.caudra.android.chat
 
 import ai.caudra.android.CaudraTheme
+import android.graphics.Bitmap
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.hasClickAction
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onFirst
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import java.io.ByteArrayOutputStream
+import kotlin.io.encoding.Base64
+import okio.Buffer
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -24,6 +33,54 @@ class ToolCardTest {
 
     private fun show(call: ToolCall, read: suspend (OutputRef) -> List<OutputSection> = { error("No deferred output") }) {
         ui.setContent { CaudraTheme { ToolCard(call, read) } }
+    }
+
+    private fun png(): String {
+        val bitmap = Bitmap.createBitmap(1600, 800, Bitmap.Config.ARGB_8888)
+        val stream = ByteArrayOutputStream()
+        bitmap.compress(Bitmap.CompressFormat.PNG, 100, stream)
+        bitmap.recycle()
+        return Base64.encode(stream.toByteArray())
+    }
+
+    @Test fun imageResultsZoomAndReturnToTheirPreview() {
+        val caption = "Build times"
+        val body = ToolBody.Media(caption, ToolImage.Inline(png()))
+        show(ToolCall("tool:i", "chart.png", "read", ToolStatus.Done, tool = "view_image", body = body))
+        val preview = hasText(caption) and hasClickAction()
+        ui.waitUntil(5000) { ui.onAllNodes(preview).fetchSemanticsNodes().isNotEmpty() }
+        ui.onNode(preview).assertIsDisplayed().performClick()
+        ui.waitUntil(5000) { ui.onAllNodesWithContentDescription("Zoom in").fetchSemanticsNodes().isNotEmpty() }
+        ui.onNodeWithContentDescription("Zoom out").assertIsNotEnabled()
+        ui.onNodeWithContentDescription("Zoom in").performClick()
+        ui.onNodeWithContentDescription("Zoom out").assertIsEnabled()
+        ui.onNodeWithText("Fit image").performClick()
+        ui.onNodeWithContentDescription("Zoom out").assertIsNotEnabled()
+        ui.onNodeWithContentDescription("Close image").performClick()
+        ui.onNode(preview).assertIsDisplayed()
+    }
+
+    @Test fun aCorruptImageKeepsItsCaptionWithoutOpeningTheViewer() {
+        val body = ToolBody.Media("Bad image", ToolImage.Inline("bm90IGEgcG5n"))
+        show(ToolCall("tool:i", "bad.png", "read", ToolStatus.Done, tool = "view_image", body = body))
+        ui.waitUntil(5000) { ui.onAllNodes(hasText("Retry")).fetchSemanticsNodes().isNotEmpty() }
+        ui.onNodeWithText("Bad image").assertIsDisplayed()
+        ui.onNodeWithText("Retry").performClick()
+        ui.onNodeWithContentDescription("Close image").assertDoesNotExist()
+    }
+
+    @Test fun deferredImagesUseTheSamePreviewWhenOpened() {
+        val encoded = png()
+        val result = """{"Image":{"source":{"type":"base64","media_type":"image/png","data":"$encoded"},"text":"Timeline"}}"""
+        val ref = OutputRef("i", "handle", result.length)
+        show(ToolCall("tool:i", "chart.png", "read", ToolStatus.Done, deferred = ref, tool = "view_image")) {
+            outputSections(Buffer().writeUtf8(result))
+        }
+        ui.onNodeWithText("chart.png", substring = true).performClick()
+        ui.onNodeWithText("Open output", substring = true).performClick()
+        val preview = hasText("Timeline") and hasClickAction()
+        ui.waitUntil(5000) { ui.onAllNodes(preview).fetchSemanticsNodes().isNotEmpty() }
+        ui.onNode(preview).assertIsDisplayed()
     }
 
     @Test fun finishedShellCardStaysFoldedUntilTappedThenShowsStreamsApart() {

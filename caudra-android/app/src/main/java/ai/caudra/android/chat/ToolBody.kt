@@ -19,7 +19,6 @@ private const val SESSION_WORKDIR = "."
 private const val SCRIPT_LIVE = "script"
 private val CONTROL = Regex("[\\u0000-\\u0008\\u000b-\\u001f\\u007f-\\u009f]")
 private val HUNK = Regex("""^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@""")
-private val MEDIA_KINDS = setOf("Image", "SavedImage", "HtmlRender", "SvgRender")
 private val DOCUMENT_KINDS = setOf("Typst", "Pdf", "Docs", "Sheet", "Drawing", "Graph")
 
 internal data class Clip(val lines: List<String>, val hidden: Int) {
@@ -103,7 +102,7 @@ internal sealed interface ToolBody {
     data class Snippet(val source: String?, val calls: List<NestedCall>, val printed: Clip?, val returned: Clip?, val ending: String?) : ToolBody
     data class Entries(val path: String, val names: List<String>, val hidden: Int, val outline: Clip?) : ToolBody
     data class Fields(val title: String?, val fields: List<Field>, val text: Clip?, val failed: Boolean) : ToolBody
-    data class Media(val caption: String) : ToolBody
+    data class Media(val caption: String, val image: ToolImage? = null) : ToolBody
 }
 
 internal fun visible(text: String): String = visibleText(CONTROL.replace(text.replace("\r\n", "\n"), REPLACEMENT))
@@ -199,7 +198,8 @@ internal fun toolBody(output: JSONObject, depth: Int = 0): ToolBody? {
         "Environment" -> fields?.let(::environment)
         "Memory" -> fields?.let(::memory)
         "Answers" -> answers(value)
-        in MEDIA_KINDS -> ToolBody.Media(oneLine(fields?.text("title") ?: fields?.text("path") ?: fields?.text("text") ?: kind))
+        "Image", "SavedImage" -> fields?.let { imageResult(kind, it) }
+        "HtmlRender", "SvgRender" -> ToolBody.Media(oneLine(fields?.text("title") ?: fields?.text("path") ?: fields?.text("text") ?: kind))
         in DOCUMENT_KINDS -> fields?.let { ToolBody.Fields(it.text("path")?.let(::oneLine), emptyList(), it.clipped("text"), false) }
         else -> fallback(value)
     }
@@ -222,10 +222,19 @@ internal fun previewBody(preview: JSONObject): ToolBody? {
 
 internal fun contentBody(content: JSONArray?): ToolBody? {
     if (content == null) return null
-    val files = (0 until minOf(content.length(), MAX_ITEMS)).mapNotNull { content.optJSONObject(it) }
-        .filter { it.text("type") == "diff" && it.text("newText") != null }
+    val blocks = (0 until minOf(content.length(), MAX_ITEMS)).mapNotNull { content.optJSONObject(it) }
+    val files = blocks.filter { it.text("type") == "diff" && it.text("newText") != null }
         .map { diffChange(it.text("path").orEmpty(), it.text("oldText").orEmpty(), it.text("newText").orEmpty()) }
-    return if (files.isEmpty()) null else ToolBody.Changes(files, applied = true, proposed = false)
+    if (files.isNotEmpty()) return ToolBody.Changes(files, applied = true, proposed = false)
+    for (item in blocks) {
+        if (item.text("type") != "content") continue
+        val block = item.optJSONObject("content") ?: continue
+        if (block.text("type") != "image" || block.text("mimeType") !in IMAGE_TYPES) continue
+        val media = block.optJSONObject("_meta")?.optJSONObject("caudra")?.optJSONObject("media")
+        val image = if (media != null) storedImage(media) else inlineImage(block.text("mimeType"), block.text("data"))
+        if (image != null) return ToolBody.Media("Image", image)
+    }
+    return null
 }
 
 private fun written(value: JSONObject): FileChange {

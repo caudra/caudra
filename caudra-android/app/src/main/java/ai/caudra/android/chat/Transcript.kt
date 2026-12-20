@@ -174,6 +174,7 @@ internal class Transcript(private val page: String = "") {
     private val entries = ArrayList<Entry>()
     private val positions = HashMap<String, Int>()
     private val prompts = HashMap<String, Prompt>()
+    private var imageEcho: ToolImage.Stored? = null
     private var minted = 0
 
     var title: String? = null
@@ -191,6 +192,7 @@ internal class Transcript(private val page: String = "") {
         entries.clear()
         positions.clear()
         prompts.clear()
+        imageEcho = null
         title = null
         changed = true
     }
@@ -224,8 +226,10 @@ internal class Transcript(private val page: String = "") {
     }
 
     fun apply(update: JSONObject) {
+        val echo = imageEcho
+        imageEcho = null
         when (update.text("sessionUpdate")) {
-            USER_CHUNK -> user(update)
+            USER_CHUNK -> user(update, echo)
             AGENT_CHUNK -> chunk(Role.Agent, update)
             THOUGHT_CHUNK -> chunk(Role.Thought, update)
             TOOL_CALL, TOOL_CALL_UPDATE -> tool(update)
@@ -258,9 +262,14 @@ internal class Transcript(private val page: String = "") {
         }
     }
 
-    private fun user(update: JSONObject) {
+    private fun user(update: JSONObject, echo: ToolImage.Stored?) {
         val id = update.text("messageId")?.takeIf { it.isNotEmpty() }
         val key = if (id == null) "${Role.User.prefix}#$page${minted++}" else "${Role.User.prefix}:$id"
+        if (echo != null && id != null && key !in prompts) {
+            val block = update.optJSONObject("content")
+            if (block?.text("type") == "image" && block.text("data") == "" &&
+                block.optJSONObject("_meta")?.optJSONObject("caudra")?.optJSONObject("media")?.let(::storedImage) == echo) return
+        }
         val prompt = prompts[key] ?: Prompt()
         prompt.apply(update)
         showPrompt(key, prompt)
@@ -332,6 +341,9 @@ internal class Transcript(private val page: String = "") {
             },
         )
         if (position == null) put(call) else replace(position, call)
+        if (call.status == ToolStatus.Done && structured?.has("Image") == true) {
+            imageEcho = (call.body as? ToolBody.Media)?.image as? ToolImage.Stored
+        }
     }
 
     private fun put(entry: Entry) {

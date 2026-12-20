@@ -292,7 +292,8 @@ private fun DiffCount(added: Int, removed: Int) {
 private fun CardBody(call: ToolCall, read: suspend (OutputRef) -> List<OutputSection>) {
     val body = call.body
     val snippet = call.tool in SNIPPET_TOOLS
-    Surface(Modifier.fillMaxWidth().padding(start = if (call.shell) 0.dp else BODY_INDENT), shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surfaceContainerLow) {
+    val wide = call.shell || body is ToolBody.Media && body.image != null
+    Surface(Modifier.fillMaxWidth().padding(start = if (wide) 0.dp else BODY_INDENT), shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surfaceContainerLow) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             call.script?.takeUnless { body is ToolBody.Snippet && body.source != null }?.let {
                 if (call.shell) SelectionContainer { ShellCommand(it, call.scriptPreview) }
@@ -353,7 +354,7 @@ private fun BodyView(body: ToolBody, depth: Int) {
         is ToolBody.Snippet -> SnippetView(body, depth)
         is ToolBody.Entries -> EntriesView(body)
         is ToolBody.Fields -> FieldsView(body)
-        is ToolBody.Media -> PathRow(body.caption, Icons.Rounded.Image, null)
+        is ToolBody.Media -> if (body.image != null) ToolImagePreview(body) else PathRow(body.caption, Icons.Rounded.Image, null)
     }
 }
 
@@ -599,17 +600,18 @@ private fun CallsView(calls: List<NestedCall>, note: String?, depth: Int) {
         return
     }
     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-        calls.forEachIndexed { index, call -> key(index) { NestedRow(call, depth) } }
+        calls.forEachIndexed { index, call -> key(index) { NestedRow(call, depth, showPreview = index == 0) } }
     }
 }
 
 @Composable
-private fun NestedRow(call: NestedCall, depth: Int) {
+private fun NestedRow(call: NestedCall, depth: Int, showPreview: Boolean) {
     val colors = MaterialTheme.colorScheme
     val expandable = call.body != null || call.script != null || call.error != null
-    var open by rememberSaveable { mutableStateOf(call.status == ToolStatus.Failed) }
+    var choice by rememberSaveable { mutableStateOf<Boolean?>(null) }
+    val open = choice ?: (call.status == ToolStatus.Failed || showPreview && call.body is ToolBody.Media && call.body.image != null)
     val shown = expandable && open
-    val tap = if (expandable) Modifier.clickable(onClickLabel = if (shown) HIDE_DETAILS else SHOW_DETAILS, role = Role.Button) { open = !open } else Modifier
+    val tap = if (expandable) Modifier.clickable(onClickLabel = if (shown) HIDE_DETAILS else SHOW_DETAILS, role = Role.Button) { choice = !open } else Modifier
     val state = nestedState(call.status).let { if (expandable) "$it, ${if (shown) EXPANDED else COLLAPSED}" else it }
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         DisableSelection {

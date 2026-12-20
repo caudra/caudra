@@ -54,7 +54,9 @@ internal data class OutputRef(val call: String, val handle: String, val bytes: I
     }
 }
 
-internal data class OutputSection(val name: String, val chunks: List<String>, val patch: Boolean = false, val shell: Boolean = false)
+internal data class OutputSection(
+    val name: String, val chunks: List<String>, val patch: Boolean = false, val shell: Boolean = false, val media: ToolBody.Media? = null,
+)
 
 private fun String.splitOutput(): List<String> = buildList {
     var start = 0
@@ -130,6 +132,22 @@ private fun JsonReader.mcpText(): String = buildString {
     endArray()
 }
 
+private fun JsonReader.imageFields(source: Boolean = false): JSONObject {
+    val fields = JSONObject()
+    beginObject()
+    while (hasNext()) {
+        val name = nextName()
+        when (name) {
+            "text", "path", "type", "media_type", "sha256", "data" -> if (peek() == JsonToken.STRING) fields.put(name, nextString()) else skipValue()
+            "bytes" -> if (peek() == JsonToken.NUMBER) fields.put(name, nextInt()) else skipValue()
+            "source", "media" -> if (!source) fields.put(name, imageFields(source = true)) else skipValue()
+            else -> skipValue()
+        }
+    }
+    endObject()
+    return fields
+}
+
 internal fun outputSections(buffer: Buffer): List<OutputSection> {
     val sections = mutableListOf<OutputSection>()
     fun section(label: String, text: String, diff: Boolean = false, shell: Boolean = false) {
@@ -139,6 +157,12 @@ internal fun outputSections(buffer: Buffer): List<OutputSection> {
     JsonReader(buffer.inputStream().reader()).use { reader ->
         reader.beginObject()
         val kind = reader.nextName()
+        if (kind == "Image" || kind == "SavedImage") {
+            val media = imageResult(kind, reader.imageFields())
+            reader.endObject()
+            require(reader.peek() == JsonToken.END_DOCUMENT)
+            return listOf(OutputSection("Image", listOf(media.caption), media = media.takeIf { it.image != null }))
+        }
         reader.beginObject()
         while (reader.hasNext()) {
             val field = reader.nextName()

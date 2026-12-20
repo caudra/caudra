@@ -61,7 +61,7 @@ import java.net.URLDecoder
 import kotlinx.coroutines.CancellationException
 import okhttp3.Response
 
-private const val MAX_IMAGE_BYTES = 8L * 1024 * 1024
+internal const val MAX_IMAGE_BYTES = 8L * 1024 * 1024
 private const val MAX_IMAGE_PIXELS = 4_194_304L
 private const val MAX_DIMENSION = 32_768
 private const val DISPLAY_LIMIT = 4096
@@ -75,6 +75,10 @@ internal fun localImageSource(src: String): String? {
     } catch (_: IllegalArgumentException) {
         return null
     }
+    return rasterPath(path)
+}
+
+internal fun rasterPath(path: String): String? {
     if (path.startsWith("//") || ':' in path || '\\' in path || '\uFFFD' in path || !safeText(path)) return null
     return path.takeIf { it.substringAfterLast('.', "").lowercase() in rasterExtensions }
 }
@@ -96,13 +100,13 @@ internal fun imagePath(path: String, root: String, cwd: String): String? {
     return relative.joinToString("/").takeIf { it.isNotEmpty() }
 }
 
-private fun decodeImage(response: Response): ImageBitmap {
+internal fun imageBytes(response: Response, hash: String?): ByteArray {
     require(response.code == 200)
     val source = requireNotNull(response.body).source()
     require(!source.request(MAX_IMAGE_BYTES + 1))
     val bytes = source.readByteArray()
-    require(sha256(bytes) == response.header("x-caudra-content-hash"))
-    return decodeImage(bytes)
+    require(sha256(bytes) == hash)
+    return bytes
 }
 
 internal fun imageBounds(bytes: ByteArray): BitmapFactory.Options {
@@ -112,12 +116,12 @@ internal fun imageBounds(bytes: ByteArray): BitmapFactory.Options {
     return options
 }
 
-internal fun decodeImage(bytes: ByteArray): ImageBitmap {
+internal fun decodeImage(bytes: ByteArray, limit: Int = DISPLAY_LIMIT): ImageBitmap {
     val options = imageBounds(bytes)
     options.inJustDecodeBounds = false
     options.inSampleSize = 1
     fun sampled(side: Int) = (side - 1) / options.inSampleSize + 1
-    while (sampled(maxOf(options.outWidth, options.outHeight)) > DISPLAY_LIMIT ||
+    while (sampled(maxOf(options.outWidth, options.outHeight)) > limit ||
         sampled(options.outWidth).toLong() * sampled(options.outHeight) > MAX_IMAGE_PIXELS) {
         options.inSampleSize *= 2
     }
@@ -130,7 +134,9 @@ internal suspend fun loadImage(client: ServerClient, server: Server, session: Se
     val place = requireNotNull(catalog.forSession(session))
     val relative = requireNotNull(imagePath(path, place.root, session.cwd))
     val id = pathSegment(requireNotNull(place.workbenchId()))
-    return client.readResource(server, "$prefix/worktrees/$id/read?path=${pathSegment(relative)}", ::decodeImage)
+    return client.readResource(server, "$prefix/worktrees/$id/read?path=${pathSegment(relative)}") {
+        decodeImage(imageBytes(it, it.header("x-caudra-content-hash")))
+    }
 }
 
 @Composable

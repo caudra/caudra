@@ -1,10 +1,17 @@
 package ai.caudra.android.chat
 
+import ai.caudra.android.files.sha256
+import okhttp3.Protocol
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.json.JSONArray
 import org.json.JSONObject
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -27,6 +34,66 @@ class ToolBodyTest {
         .apply { meta?.let { put("_meta", JSONObject().put("caudra", it)) } }
 
     private fun body(json: String) = toolBody(JSONObject(json))
+
+    @Test fun storedImagesOpenEvenWhenTheToolNormallyCollapses() {
+        val hash = "a3".repeat(32)
+        val output = JSONObject("""{"Image":{"text":"chart.png\n1100 × 580","source":{"type":"media","media_type":"image/png","sha256":"$hash","bytes":9328}}}""")
+        transcript.apply(update("completed", JSONObject().put("toolName", "view_image").put("card", JSONObject().put("collapsed", true)).put("output", output)))
+        val media = call().body as ToolBody.Media
+        assertTrue(call().opensByDefault())
+        assertEquals("chart.png 1100 × 580", media.caption)
+        val stored = media.image as ToolImage.Stored
+        assertEquals(ToolImage.Stored(hash, 9328), stored)
+        assertEquals("/api/n/self/media/$hash?in_session=abc", stored.path(SELF_NODE, "abc"))
+        assertEquals("/api/n/build%20host/media/$hash?in_session=a%26b&session=a%26b", stored.path("build host", "a&b"))
+    }
+
+    @Test fun aSavedImageNeverSubstitutesCurrentContentsForAnInvalidSnapshot() {
+        val hash = "ab".repeat(32)
+        fun saved(path: String, extra: String = "") = (body("""{"SavedImage":{"path":"$path"$extra}}""") as ToolBody.Media).image
+        assertEquals(ToolImage.File("a.png"), saved("a.png"))
+        assertEquals(ToolImage.File("a%20b.png"), saved("a%20b.png"))
+        assertNull(saved("https://example.org/a.png"))
+        assertNull(saved("a.svg"))
+        assertEquals(ToolImage.Stored(hash, 42), saved("a.png", ""","media":{"sha256":"$hash","bytes":42}"""))
+        assertNull(saved("a.png", ""","media":{"sha256":"../file","bytes":42}"""))
+        assertNull(saved("a.png", ""","media":{"sha256":"$hash","bytes":${MAX_IMAGE_BYTES + 1}}"""))
+        assertNull(saved("a.png", ""","media":null"""))
+    }
+
+    @Test fun onlyAnImmediateMatchingStoredEchoIsHiddenOnReplay() {
+        val hash = "ab".repeat(32)
+        val output = JSONObject("""{"Image":{"text":"[image: my chart.png 51KB 1100x580]","source":{"type":"media","media_type":"image/png","sha256":"$hash","bytes":42}}}""")
+        val result = update("completed", JSONObject().put("toolName", "view_image").put("output", output))
+        fun chunk(id: String, size: Int) = JSONObject("""{"sessionUpdate":"user_message_chunk","messageId":"$id","content":{"type":"image","data":"","mimeType":"image/png","_meta":{"caudra":{"media":{"sha256":"$hash","bytes":$size}}}}}""")
+        transcript.apply(result)
+        transcript.apply(chunk("echo", 42))
+        assertEquals("my chart.png · 1100 × 580 · 51KB", (call().body as ToolBody.Media).caption)
+        transcript.apply(chunk("separate", 42))
+        transcript.apply(result)
+        transcript.apply(chunk("different", 43))
+        assertEquals(listOf("Image", "Image"), transcript.snapshot().filterIsInstance<Message>().map { it.text })
+    }
+
+    @Test fun nestedAndUnstructuredImagesOnlyAcceptInlineRasterData() {
+        val output = """{"Image":{"source":{"type":"base64","media_type":"image/jpeg","data":"YQ=="}}}"""
+        val calls = body("""{"Batch":{"entries":[{"tool":"view_image","status":"Success","output":$output}]}}""") as ToolBody.Calls
+        val media = calls.calls.single().body as ToolBody.Media
+        assertEquals("YQ==", (media.image as ToolImage.Inline).data)
+        val blocks = JSONArray("""[{"type":"content","content":{"type":"image","mimeType":"image/png","data":"Yg=="}}]""")
+        assertEquals("Yg==", ((contentBody(blocks) as ToolBody.Media).image as ToolImage.Inline).data)
+        assertNull((body(output.replace("image/jpeg", "image/svg+xml")) as ToolBody.Media).image)
+        assertNull((body(output.replace("base64", "url")) as ToolBody.Media).image)
+    }
+
+    @Test fun storedBytesMustMatchTheTranscriptHashNotTheResponseHeader() {
+        val bytes = "snapshot".encodeToByteArray()
+        val hash = sha256(bytes)
+        fun response() = Response.Builder().request(Request.Builder().url("https://example.org/").build())
+            .protocol(Protocol.HTTP_1_1).code(200).message("OK").header("x-caudra-content-hash", hash).body(bytes.toResponseBody()).build()
+        assertArrayEquals(bytes, imageBytes(response(), hash))
+        assertThrows(IllegalArgumentException::class.java) { imageBytes(response(), sha256("other".encodeToByteArray())) }
+    }
 
     @Test fun shellResultKeepsStreamsApartAndReportsItsExitInTheSummary() {
         transcript.apply(update("in_progress", JSONObject().put("toolName", "shell").put("card", JSONObject(SHELL_CARD)), "cargo test",

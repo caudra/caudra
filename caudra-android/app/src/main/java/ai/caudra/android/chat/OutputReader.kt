@@ -102,7 +102,8 @@ private fun Sections(sections: List<OutputSection>) {
             }, label = { Text(item.name, maxLines = 1) })
         }
     }
-    if (section.chunks.isEmpty()) Text("No output")
+    if (section.media != null) LazyColumn { item { ToolImagePreview(section.media) } }
+    else if (section.chunks.isEmpty()) Text("No output")
     else {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             TextButton({ scope.launch { list.scrollToItem(0) } }, enabled = list.canScrollBackward) { Text("Start of output") }
