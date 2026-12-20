@@ -3,12 +3,14 @@ package ai.caudra.android.notifications
 import ai.caudra.push.LiveCards
 import ai.caudra.push.LiveStore
 import ai.caudra.push.PushNotifications
+import ai.caudra.push.PushStore
 import ai.caudra.push.liveTag
 import android.Manifest
 import android.app.Notification
 import android.app.NotificationManager
 import android.os.Build
 import androidx.test.platform.app.InstrumentationRegistry
+import java.util.UUID
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
@@ -16,6 +18,18 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class NotificationTest {
+    @Test fun anExplicitDeclineSurvivesReopeningWithoutDecidingForAnotherComputer() {
+        val app = InstrumentationRegistry.getInstrumentation().targetContext
+        val id = UUID.randomUUID().toString()
+        val store = PushStore(app)
+        assertTrue(!store.hasChoice(id))
+        store.allow(id, false)
+        val reopened = PushStore(app)
+        assertTrue(reopened.hasChoice(id))
+        assertTrue(!reopened.allowed(id))
+        assertTrue(!reopened.hasChoice("other-$id"))
+    }
+
     @Test fun alertAndLiveProgressHavePrivateTextAndSeparateActions() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val app = instrumentation.targetContext

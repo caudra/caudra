@@ -7,6 +7,7 @@ import ai.caudra.android.files.ProjectFiles
 import ai.caudra.android.inbox.Inbox
 import ai.caudra.android.network.Server
 import ai.caudra.android.network.Session
+import ai.caudra.android.notifications.NotificationSetup
 import ai.caudra.android.notifications.NotificationTarget
 import ai.caudra.android.notifications.Notifications
 import ai.caudra.android.notifications.WithAlertSettings
@@ -365,6 +366,9 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server) {
         return
     }
     val close = { selected = null; model.refresh() }
+    if (tab == Tab.Home && selected == null && !menu && state.notification == null && !state.offline && state.sessions != null) {
+        NotificationSetup(model.push, server.label(state.servers)) { overlay = Overlay.Notifications }
+    }
     val start: (String?) -> Unit = { destinationKey = it; selected = "" }
     val open: (Session) -> Unit = { model.opened(it); selected = it.key }
     val select: (Tab) -> Unit = { tab = it; selected = null }

@@ -1,5 +1,7 @@
 package ai.caudra.android.notifications
 
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
@@ -7,6 +9,36 @@ import org.junit.Test
 
 class PushManagerTest {
     private val fields = mapOf("endpoint" to "push", "auth" to "proof", "p256dh" to "public", "instance" to "private")
+
+    @Test fun offerNamesTheSavedOrOnlyInstalledServiceBeforeGoogle() {
+        val google = PushChannel("own", "Google", true, false)
+        val first = PushChannel("one", "One", false, false)
+        val second = PushChannel("two", "Two", false, false)
+        assertNull(defaultChannel(emptyList()))
+        assertEquals(google, defaultChannel(listOf(google)))
+        assertEquals(first, defaultChannel(listOf(google, first)))
+        assertNull(defaultChannel(listOf(google, first, second)))
+        val saved = google.copy(saved = true)
+        assertEquals(saved, defaultChannel(listOf(first, second, saved)))
+    }
+
+    @Test fun onlySilenceRetriesRegistration() = runTest {
+        val times = mutableListOf<Long>()
+        assertEquals(true, awaitRegistration {
+            times.add(testScheduler.currentTime)
+            if (times.size < 4) awaitCancellation()
+            true
+        })
+        assertEquals(listOf(0L, 10_000L, 30_000L, 70_000L), times)
+        var refusals = 0
+        assertEquals(false, awaitRegistration { refusals++; false })
+        assertEquals(1, refusals)
+    }
+
+    @Test fun reportsPlayServicesCodesWithoutEchoingArbitraryMessages() {
+        assertEquals(true, registrationFailure("GOOGLE:PHONE_REGISTRATION_ERROR").contains("PHONE_REGISTRATION_ERROR"))
+        assertEquals(registrationFailure(null), registrationFailure("GOOGLE:untrusted details"))
+    }
 
     @Test fun onlyKnownNotificationDestinationsCanOpen() {
         val chat = NotificationTarget.Chat("self", "ses_example")

@@ -77,6 +77,8 @@ internal class PushStore(context: Context) {
 
   fun allowed(instance: String): Boolean = preferences.getBoolean(ALLOWED + instance, false)
 
+  fun hasChoice(instance: String): Boolean = preferences.contains(ALLOWED + instance)
+
   fun allowedInstances(): List<String> =
     preferences.all.filter { (key, value) -> key.startsWith(ALLOWED) && value == true }.keys.map { it.removePrefix(ALLOWED) }
 

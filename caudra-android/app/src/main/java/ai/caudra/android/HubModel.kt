@@ -262,6 +262,7 @@ internal class HubModel(app: Application) : AndroidViewModel(app) {
             }.collect {
                 try {
                     val rows = withContext(Dispatchers.IO) { client.sessions(server) }
+                    if (state.value.offline) push.sync()
                     launch {
                         if (!launches(server).linkSaved(rows)) mutable.update { it.copy(problem = "Couldn’t link a session to its board card.") }
                     }

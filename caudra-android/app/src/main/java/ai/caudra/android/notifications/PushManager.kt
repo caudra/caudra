@@ -17,11 +17,14 @@ import ai.caudra.push.PREFERENCES
 import ai.caudra.push.PushEvents
 import ai.caudra.push.PushNotifications
 import ai.caudra.push.PushStore
+import ai.caudra.push.SESSIONS_CHANNEL
 import ai.caudra.push.catchUpAfter
 import ai.caudra.push.parseMissed
 import ai.caudra.push.pushChannels
 import android.app.Application
+import android.app.NotificationManager
 import android.content.Context
+import android.os.Build
 import android.os.Bundle
 import androidx.core.app.NotificationManagerCompat
 import java.util.UUID
@@ -49,6 +52,9 @@ private const val PUSH = "/api/devices/self/push"
 private const val FOLLOWS = "/api/devices/self/follows"
 private const val VAPID = "/api/push/vapid"
 private const val REQUEST_MS = 15_000L
+private const val ARRIVAL_MS = 60_000L
+private const val REGISTRATION_WAIT_MS = 10_000L
+private const val REGISTRATION_RETRIES = 3
 private const val NOTE = "Caudra notifies you when a session needs you"
 private const val CHOOSE_SERVICE = "Choose an installed push service."
 private const val REGISTRATION_FAILED = "The push service couldn’t register this phone. Try again or choose another service."
@@ -59,6 +65,7 @@ internal data class PushChannel(val id: String, val name: String, val google: Bo
 
 internal data class PushStatus(
     val serverId: String? = null,
+    val offer: Boolean = false,
     val enabled: Boolean = false,
     val registered: Boolean = false,
     val loading: Boolean = false,
@@ -69,6 +76,27 @@ internal data class PushStatus(
 )
 
 private class PushProblem(val detail: String) : Exception()
+
+internal fun defaultChannel(channels: List<PushChannel>): PushChannel? {
+    channels.firstOrNull { it.saved }?.let { return it }
+    val installed = channels.filterNot { it.google }
+    return if (installed.isEmpty()) channels.firstOrNull() else installed.singleOrNull()
+}
+
+internal fun Context.sessionsBlocked() = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+    getSystemService(NotificationManager::class.java).getNotificationChannel(SESSIONS_CHANNEL)?.importance == NotificationManager.IMPORTANCE_NONE
+
+internal fun registrationFailure(reason: String?): String {
+    if (reason == null || !reason.matches(Regex("GOOGLE:[A-Z0-9_]{1,64}"))) return REGISTRATION_FAILED
+    return "Google Play services refused to register this phone (${reason.substringAfter(':')}). Try again or choose another service."
+}
+
+internal suspend fun awaitRegistration(request: suspend () -> Boolean): Boolean {
+    for (attempt in 0..REGISTRATION_RETRIES) {
+        withTimeoutOrNull(REGISTRATION_WAIT_MS shl attempt) { request() }?.let { return it }
+    }
+    return false
+}
 
 internal fun subscriptionBody(google: Boolean, field: (String) -> String?): JSONObject? {
     val body = JSONObject().put("kind", if (google) "fcm" else "unifiedpush").put("live", 1)
@@ -184,6 +212,13 @@ internal class PushManager(
         }
     }
 
+    fun decline() {
+        val server = selected ?: return
+        if (!status.value.offer || store.hasChoice(server.id)) return
+        store.allow(server.id, false)
+        mutable.value = status.value.copy(offer = false)
+    }
+
     fun enable(channelId: String) {
         val server = selected ?: return
         jobs.cancelChildren()
@@ -199,7 +234,7 @@ internal class PushManager(
             }
             store.allow(id, true)
             CatchUpJob.periodic(app)
-            mutable.value = status.value.copy(enabled = true, registered = false, channels = channels())
+            mutable.value = status.value.copy(offer = false, enabled = true, registered = false, channels = channels())
             synchronize()
         }
     }
@@ -278,10 +313,19 @@ internal class PushManager(
         val server = selected ?: return
         if (!AppVisibility.visible) return
         collectRemovals()
-        mutable.value = status.value.copy(channels = runCatching { channels() }.getOrDefault(emptyList()))
+        val offer = !store.hasChoice(server.id) && NotificationManagerCompat.from(app).areNotificationsEnabled()
+        mutable.value = status.value.copy(offer = false, channels = runCatching { channels() }.getOrDefault(emptyList()))
         readFollows(server)
-        if (!status.value.loading && (store.allowed(server.id) || needsDelete(server.id))) run(server) { synchronize() }
+        if (status.value.loading) return
+        if (store.allowed(server.id) || needsDelete(server.id)) run(server) { synchronize() }
+        else if (offer) run(server) {
+            publicKey()
+            mutable.value = status.value.copy(offer = true)
+        }
     }
+
+    private suspend fun Server.publicKey(): String = (JSONObject(call("GET", VAPID)).opt("public_key") as? String)
+        ?.takeIf { it.isNotBlank() } ?: throw PushProblem(UNAVAILABLE)
 
     private suspend fun Server.synchronize() {
         mutable.value = status.value.copy(registered = false)
@@ -294,13 +338,16 @@ internal class PushManager(
             throw PushProblem("Allow Caudra notifications in Android settings.")
         }
         if (status.value.channels.none { it.saved }) throw PushProblem(CHOOSE_SERVICE)
-        val key = JSONObject(call("GET", VAPID)).opt("public_key") as? String
-        if (key.isNullOrBlank()) throw PushProblem(UNAVAILABLE)
+        val key = publicKey()
         store.takeFailure(id)
         registration.value = null
-        UnifiedPush.register(app, id, NOTE, key)
-        if (store.subscription(id) == null && withTimeoutOrNull(REQUEST_MS) { registration.first { it != null } } != true) {
-            throw PushProblem(REGISTRATION_FAILED)
+        val ready = awaitRegistration {
+            UnifiedPush.register(app, id, NOTE, key)
+            store.subscription(id) != null || registration.first { it != null } == true
+        }
+        if (!ready) {
+            if (registration.value == false) throw PushProblem(registrationFailure(store.takeFailure(id)))
+            throw PushProblem("The push service didn’t answer. Check that it can run in the background, then try again.")
         }
         upload()
         flush()
@@ -312,6 +359,10 @@ internal class PushManager(
         val subscription = store.subscription(id) ?: throw PushProblem(REGISTRATION_FAILED)
         val body = subscriptionBody(channel.google, subscription::getString) ?: throw PushProblem(REGISTRATION_FAILED)
         call("PUT", PUSH, body)
+        val held = JSONObject(call("GET", PUSH))
+        if (held.has("endpoint") && held.opt("endpoint") != body.getString("endpoint")) {
+            throw PushProblem("The computer didn’t save this phone’s subscription. Register again.")
+        }
         submitted = subscription
         mutable.value = status.value.copy(registered = true)
         val binding = withTimeoutOrNull(REQUEST_MS) { client.pushBinding(this@upload) }
@@ -341,10 +392,18 @@ internal class PushManager(
         run(server) {
             val token = UUID.randomUUID().toString()
             val result = JSONObject(call("POST", "$PUSH/test", JSONObject().put("probe", token)))
-            if (result.getString("status") != "accepted") {
-                throw PushProblem("The push service didn’t accept the test. Try registering again.")
+            when (result.getString("status")) {
+                "accepted" -> mutable.value = status.value.copy(message = "Sent. Waiting up to a minute for this phone to receive the test…")
+                "gone" -> {
+                    mutable.value = status.value.copy(registered = false)
+                    submitted = null
+                    store.clear(id)
+                    UnifiedPush.unregister(app, id)
+                    throw PushProblem("This subscription expired. Register this phone again.")
+                }
+                else -> throw PushProblem("The push service didn’t accept the test. Try registering again.")
             }
-            if (store.takeProbe(id) != token && withTimeoutOrNull(REQUEST_MS) { probe.first { it == token } } == null) {
+            if (store.takeProbe(id) != token && withTimeoutOrNull(ARRIVAL_MS) { probe.first { it == token } } == null) {
                 throw PushProblem("The push service accepted the test, but it hasn’t reached this phone.")
             }
             mutable.value = status.value.copy(message = "This phone received the test notification.")
@@ -446,13 +505,17 @@ internal class PushManager(
                 ensureActive()
                 val detail = when {
                     e is PushProblem -> e.detail
+                    e is ServerError && e.status == 409 && e.body.contains("not_registered") -> {
+                        mutable.value = status.value.copy(registered = false)
+                        "This phone isn’t registered on the computer. Choose a push service to register again."
+                    }
                     e is ServerError && e.status == 409 && e.body.contains("too_many_follows") -> "Unpin a session before following another."
                     e is ServerError && e.status == 409 -> UNAVAILABLE
                     e is ServerError && e.status == 429 -> "Wait a moment before sending another test."
                     e is ServerError -> "The server returned HTTP ${e.status}."
                     else -> "Couldn’t update notifications. Check your connection and try again."
                 }
-                mutable.value = status.value.copy(error = detail)
+                mutable.value = status.value.copy(error = detail, message = null)
             } finally {
                 if (selected?.id == server.id && status.value.loading) {
                     readFollows(server)
