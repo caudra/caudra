@@ -2283,7 +2283,7 @@ pub(crate) mod tests {
         match reading {
             Some(read) => {
                 received.queue.drain().for_each(drop);
-                read.attach(&late, Vec::new(), None).unwrap();
+                read.attach(&late, Vec::new(), None, None).unwrap();
             }
             None => {
                 received.queue.drain().for_each(drop);

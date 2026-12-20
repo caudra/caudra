@@ -153,8 +153,7 @@ export interface Restoration {
   channel: number
   /** The reconnect it belongs to, whose replays run one at a time. */
   batch: number | null
-  /** The page's cwd may predate a removal that moved the session. */
-  ask: boolean
+  refresh: boolean
   stage: Stage
   /** The session's cwd and title as the load started. */
   cwd: string | null

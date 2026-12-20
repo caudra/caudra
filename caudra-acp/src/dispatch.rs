@@ -988,7 +988,12 @@ impl Server {
                         reading.observe(&connection, lines, through, observer)?;
                         return ext_response(&answer);
                     }
-                    let unsent = reading.attach(&connection, lines, through)?;
+                    let unsent = reading.attach(
+                        &connection,
+                        lines,
+                        through,
+                        transcript.as_ref().map(|_| &session),
+                    )?;
                     cancel_unsent(state, &unsent);
                     let mut response = load_response(state, self.model_specs.get(), &client);
                     if plan_choice {
@@ -1967,7 +1972,7 @@ mod tests {
     };
     use crate::outbound::{
         AskKind, BOUNDARY_METHOD, Frame, LOAD_ADMITTED_BYTES, REQUEST_REFUSED,
-        REQUEST_RESOLVED_METHOD, Rendering,
+        REQUEST_RESOLVED_METHOD, Rendering, UNSHOWN_METHOD,
     };
     use crate::policy::{ABOVE_CAP, NEW_SESSIONS_OFF, OUTSIDE_ROOTS, RUNS_CODE, RemotePolicy};
     use crate::prompt_queue::QUEUE_CHANGED;
@@ -1981,6 +1986,7 @@ mod tests {
         allow_once, assert_turn_of, caller, effort_model, history_items, mcp_form, no_server, owe,
         owed_request, permission_manager, project_dir, selected_permission, settled, state_dir,
     };
+    use crate::transcript::{META_TRANSCRIPT, TAIL_MAX_BYTES};
     use crate::translate::META_NAMESPACE;
     use crate::turn::{
         DELIVERY_INTERRUPT, DELIVERY_QUEUE, DELIVERY_STEER, META_DELIVERY, META_PROMPT_ID,
@@ -4220,6 +4226,49 @@ mod tests {
                 "{second:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_structured_tail_load_limits_the_unsaved_part_of_an_active_turn() {
+        let mut test = TestServer::with_session();
+        store_history(test.session().headless().session_id.id());
+        let saved = test.session().headless().saved_run.clone();
+        test.session().outbound.keep_runs(saved.clone());
+        let large = "x".repeat(TAIL_MAX_BYTES);
+        for text in [large.as_str(), STEER_TEXT] {
+            test.session().outbound.run_update(
+                &test.sid,
+                Some(TURN_RUN),
+                crate::translate::user_text(text, STEER_PROMPT_ID),
+                None,
+                None,
+            );
+        }
+        let (id, frames) = test.connect();
+        let connection = test.server.connections.get_mut(&id).unwrap();
+        connection.client.as_mut().unwrap().structured = true;
+        connection.outbound.structured(true);
+        let mut request = load(PROMPT_ID, &test.sid);
+        request["params"]["_meta"] = json!({META_NAMESPACE: {META_TRANSCRIPT: {"tail": true}}});
+        test.server.server.handle_message(id, request);
+        test.settle_next();
+        let replay = through_answer(&frames, PROMPT_ID);
+        assert!(
+            replay.last().unwrap()["result"]["_meta"][META_NAMESPACE][META_TRANSCRIPT].is_object()
+        );
+        assert!(replay.iter().any(|frame| frame["method"] == UNSHOWN_METHOD));
+        let texts: Vec<_> = replay
+            .iter()
+            .filter_map(|frame| frame["params"]["update"]["content"]["text"].as_str())
+            .collect();
+        assert!(texts.contains(&STEER_TEXT));
+        assert!(!texts.contains(&large.as_str()));
+        saved.begin().stored(TURN_RUN);
+        assert!(
+            frames
+                .drain()
+                .any(|frame| frame.message()["method"] == BOUNDARY_METHOD)
+        );
     }
 
     #[test]

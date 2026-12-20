@@ -17,6 +17,7 @@ import {
   eventArray,
   flush,
   keyOf,
+  openAsks,
   openChannel,
   parked,
   patchSession,
@@ -115,7 +116,7 @@ function redeliverAsks(ctx: Ctx, sessionId: string, events: ChatEvent[]) {
  * `ask` says the page's cwd may predate a removal that moved the session, so
  * the load asks the server where it works now. A load in `batch` replays only
  * once the loads of its batch before it have replayed theirs. */
-export function startLoad(ctx: Ctx, sessionId: string, ask: boolean, batch: number | null = null) {
+export function startLoad(ctx: Ctx, sessionId: string, ask: boolean, { batch = null, refresh = false }: { batch?: number | null; refresh?: boolean } = {}) {
   const session = ctx.m.sessions[sessionId]
   const key = session === undefined ? null : sessionKey(ctx.m, sessionId)
   const channel = key === null ? null : openChannel(ctx.m, key)
@@ -126,7 +127,7 @@ export function startLoad(ctx: Ctx, sessionId: string, ask: boolean, batch: numb
     key,
     channel,
     batch,
-    ask,
+    refresh,
     stage: "loading",
     cwd: session.cwd,
     title: session.title,
@@ -161,7 +162,7 @@ export function loadAll(ctx: Ctx, key: string, channel: number) {
       !ctx.m.tooBig[sessionId] &&
       ctx.m.latest[sessionId]?.channel !== channel
     ) {
-      startLoad(ctx, sessionId, true, batch)
+      startLoad(ctx, sessionId, true, { batch })
     }
   }
 }
@@ -254,9 +255,15 @@ function loadAnswered(ctx: Ctx, restoration: Restoration, { configOptions, meta,
   const held = takeHeld(ctx, restoration)
   if (isCurrent(ctx, restoration)) {
     letGoHandedOver(ctx, sessionId, false)
+    if (!restoration.refresh) emit(ctx, { type: "DiscardReview", sessionId })
     enqueue(ctx, sessionId, { type: "reset" })
     enqueue(ctx, sessionId, { type: "interruption", told: interrupted(meta), open: interruptionOpen(meta) })
     for (const event of held) enqueue(ctx, sessionId, event)
+    if (restoration.refresh) {
+      for (const ask of openAsks(ctx.m, sessionId)) {
+        if (!held.some((event) => event.type === "ask" && event.ask.requestId === ask.requestId)) enqueue(ctx, sessionId, { type: "ask", ask })
+      }
+    }
     enqueue(ctx, sessionId, { type: "config", configOptions, omitted: omittedCount(meta) })
     enqueue(ctx, sessionId, { type: "mode-in-force", mode: modeInForce(modesMeta) })
     enqueue(ctx, sessionId, { type: "ready" })
@@ -472,8 +479,8 @@ function releaseSession(ctx: Ctx, request: string, sessionId: string) {
 
 /** Reloads a session the server says changed under the page, when its
  * socket is open. */
-function reload(ctx: Ctx, key: string, sessionId: string) {
-  if (openChannel(ctx.m, key) !== null && ctx.m.sessions[sessionId]) startLoad(ctx, sessionId, false)
+function reload(ctx: Ctx, key: string, sessionId: string, refresh = false) {
+  if (openChannel(ctx.m, key) !== null && ctx.m.sessions[sessionId]) startLoad(ctx, sessionId, false, { refresh })
 }
 
 /** Following an owner keeps the address on the session the page shows,
@@ -622,9 +629,9 @@ export function handleLoad(ctx: Ctx, msg: Msg): boolean {
       patchSession(ctx, msg.sessionId, { failure: msg.error.message })
       return true
     case "BoundaryCrossed":
-      emit(ctx, { type: "SeeRun", sessionId: msg.sessionId, runId: msg.runId })
+      if (!msg.refresh) emit(ctx, { type: "SeeRun", sessionId: msg.sessionId, runId: msg.runId })
       if (msg.cwd !== undefined) relocated(ctx, msg.sessionId, msg.cwd)
-      reload(ctx, msg.key, msg.sessionId)
+      reload(ctx, msg.key, msg.sessionId, msg.refresh)
       return true
     case "Rewound": {
       flush(ctx)

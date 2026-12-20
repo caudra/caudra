@@ -2715,7 +2715,7 @@ struct Saved {
     /// Odd while a run is on its way to storage.
     revision: AtomicU64,
     settled: Condvar,
-    on_saved: OnceLock<Box<dyn Fn() + Send + Sync>>,
+    on_saved: OnceLock<Box<dyn Fn(u64) + Send + Sync>>,
 }
 
 /// A run on its way to storage. Dropping it unstored settles the fence with
@@ -2777,7 +2777,7 @@ impl SavedRun {
 
     /// Calls `saved` each time storage took a run, after the lock is
     /// released. Only the first call sets it.
-    pub fn on_saved(&self, saved: impl Fn() + Send + Sync + 'static) {
+    pub fn on_saved(&self, saved: impl Fn(u64) + Send + Sync + 'static) {
         let _ = self.0.on_saved.set(Box::new(saved));
     }
 }
@@ -2790,7 +2790,7 @@ impl StoringRun {
         };
         saved.settle(Some(run_id));
         if let Some(on_saved) = saved.0.on_saved.get() {
-            on_saved();
+            on_saved(run_id);
         }
     }
 }

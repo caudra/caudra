@@ -42,7 +42,7 @@ pub(crate) const SESSION_TRANSCRIPT_FEATURE: &str = "session/transcript";
 pub(crate) const META_TRANSCRIPT: &str = "transcript";
 const TAIL_FIELD: &str = "tail";
 /// About how many bytes of updates a tail holds before it starts later.
-const TAIL_MAX_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const TAIL_MAX_BYTES: usize = 2 * 1024 * 1024;
 /// Marks, in `_meta.caudra`, the update a replay shows where a compaction
 /// started the stretch after it.
 pub(crate) const META_SEAM: &str = "transcriptSeam";

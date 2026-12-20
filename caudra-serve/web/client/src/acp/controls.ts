@@ -374,6 +374,7 @@ export function cancelText(outcome: CancelOutcome): string | null {
 
 export const boundarySchema = z.object({
   sessionId: z.string(),
+  reason: z.string().optional(),
   sequence: count.optional(),
   epoch: count.optional(),
   historyRevision: count.optional(),
