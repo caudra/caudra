@@ -82,6 +82,8 @@
             || (builtins.match ".*/caudra-typst/(skill|templates)/.*" path != null)
             || (builtins.match ".*/caudra-graph/presets/.*" path != null)
             || (builtins.match ".*/caudra-agent/src/code/drawing/(skill/.*|text-metrics\\.json)" path != null)
+            || (lib.hasSuffix "/caudra-agent/src/tools/native/computer/SKILL.md" path)
+            || (builtins.match ".*/caudra-agent/src/tools/native/html_render/[^/]*\\.css" path != null)
             || (
               builtins.match ".*/caudra-(emil|knowledge-work|mattpocock|pstack)/(upstream|translated|caudra|apps)/.*" path
               != null
