@@ -2,6 +2,7 @@ package ai.caudra.android.chat
 
 import ai.caudra.android.CaudraTheme
 import android.graphics.Bitmap
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.semantics.SemanticsActions
@@ -40,7 +41,7 @@ import org.junit.Test
 private const val STDERR = "error: test failed"
 private const val DETAILS = "Execution details"
 private val RUN = Verbs("Run", "Running", "Ran")
-private val SHELL_HINTS = CardHints(null, RUN, window = true, collapsed = false, script = true)
+private val SHELL_HINTS = CardHints(null, RUN, script = true)
 
 class ToolCardTest {
     @get:Rule val ui = createComposeRule()
@@ -116,6 +117,7 @@ class ToolCardTest {
         val child = NestedCall("shell", "cargo test", ToolTone.Done, "cargo test", shell, null)
         val call = ToolCall("c", "batch", "other", ToolStatus.Done, body = ToolBody.Calls(listOf(child), null), durationMs = 1200)
         ui.setContent { CaudraTheme { EntryRow(call, { error("No output") }, false, {}, {}) } }
+        ui.onNodeWithText("1 tool call").performClick()
         val header = ui.onNodeWithText(child.heading())
         header.performClick()
         ui.onNodeWithText("passed").assertIsDisplayed()
@@ -153,6 +155,7 @@ class ToolCardTest {
     @Test fun commandPreviewHighlightsSyntaxWithoutOfferingToCopyAnIncompleteCommand() {
         val source = "sh <<'SH'\nprintf '%s' \"\${name}\" | head -n 2 # check\nSH"
         show(ToolCall("tool:c", "shell", "execute", ToolStatus.Pending, tool = "shell", script = source, scriptPreview = true))
+        ui.onNodeWithText("sh <<'SH'", substring = true).performClick()
         ui.onNodeWithText("Command preview").assertIsDisplayed()
         ui.onNodeWithText("Copy command").assertDoesNotExist()
         val command = ui.onNodeWithText(source).fetchSemanticsNode().config[SemanticsProperties.Text].single()
@@ -164,6 +167,7 @@ class ToolCardTest {
         val source = "grep -n 'build' Makefile"
         val nested = NestedCall("shell", "shell", ToolTone.Done, source, null, null)
         show(ToolCall("tool:b", "batch", "other", ToolStatus.Done, body = ToolBody.Calls(listOf(nested), null)))
+        ui.onNodeWithText("1 tool call").performClick()
         ui.onNodeWithText("Shell command").performClick()
         val command = ui.onNodeWithText(source).fetchSemanticsNode().config[SemanticsProperties.Text].single()
         assertEquals(3, command.spanStyles.map { it.item.color }.distinct().size)
@@ -178,6 +182,7 @@ class ToolCardTest {
             NestedCall("file_glob", "", ToolTone.Queued, null, null, null, index = 3),
         )
         show(ToolCall("tool:b", "batch", "other", ToolStatus.Running, body = ToolBody.Calls(calls, null)))
+        ui.onNodeWithText("4 tool calls").performClick()
         for ((index, call) in calls.withIndex()) {
             val label = if (index == 0) "Done, collapsed" else call.tone.label
             ui.onNodeWithText(call.heading()).assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, label))
@@ -186,9 +191,11 @@ class ToolCardTest {
         ui.onNode(SemanticsMatcher.keyIsDefined(SemanticsProperties.ProgressBarRangeInfo)).assertDoesNotExist()
     }
 
-    @Test fun editsOpenWithTheirDiffAndSpokenCounts() {
+    @Test fun editsKeepSpokenCountsAndOpenTheirDiffOnRequest() {
         val file = FileChange("src/answer.ts", 1, 1, listOf(PatchLine(Mark.Removed, "answer = 41", 2), PatchLine(Mark.Added, "answer = 42", 2)), 0, false)
         show(ToolCall("tool:e", "src/answer.ts", "edit", ToolStatus.Done, body = ToolBody.Changes(listOf(file), applied = true, proposed = false)))
+        ui.onNodeWithText("answer = 42").assertDoesNotExist()
+        ui.onNodeWithText("src/answer.ts").performClick()
         ui.onNodeWithText("answer = 42").assertIsDisplayed()
         ui.onAllNodesWithContentDescription("1 line added, 1 removed", useUnmergedTree = true).onFirst().assertExists()
     }
@@ -202,10 +209,28 @@ class ToolCardTest {
         ui.onNodeWithText("Verify the output").assertIsDisplayed()
     }
 
-    @Test fun runningCommandShowsItsLiveTail() {
-        show(ToolCall("tool:r", "cargo build", "execute", ToolStatus.Running, "Compiling a\nCompiling b", previewOnly = true, tool = "shell", hints = SHELL_HINTS))
+    @Test fun theReadersExpansionChoiceSurvivesStreamingAndCompletion() {
+        val live = ToolCall("tool:r", "cargo build", "execute", ToolStatus.Running, "Compiling a\nCompiling b", previewOnly = true, tool = "shell", hints = SHELL_HINTS)
+        val call = mutableStateOf(live)
+        ui.setContent { CaudraTheme { ToolCard(call.value) { error("No deferred output") } } }
+        ui.onNodeWithText("Output so far").assertDoesNotExist()
+        ui.onNodeWithText("Running cargo build").performClick()
         ui.onNodeWithText("Output so far").assertIsDisplayed()
         ui.onNodeWithText("Compiling b", substring = true).assertIsDisplayed()
+        ui.runOnIdle { call.value = live.copy(status = ToolStatus.Done, output = "Finished", previewOnly = false) }
+        ui.onNodeWithText("Finished").assertIsDisplayed()
+        ui.onNodeWithText("Ran cargo build").performClick()
+        ui.runOnIdle { call.value = call.value.copy(output = "Final result") }
+        ui.onNodeWithText("Final result").assertDoesNotExist()
+    }
+
+    @Test fun expandedToolAnswersUseNativeHeadingsAndCode() {
+        val answer = proseOf("## Findings\n\n```kotlin\nval answer = 42\n```")
+        show(ToolCall("tool:r", "Review changes", "other", ToolStatus.Done, tool = "task", body = ToolBody.Text(answer, true)))
+        ui.onNodeWithText("Review changes", substring = true).performClick()
+        ui.onNodeWithText("Findings").assertIsDisplayed()
+        ui.onNodeWithText("val answer = 42").assertIsDisplayed()
+        ui.onNodeWithText("```", substring = true).assertDoesNotExist()
     }
 
     @Test fun deferredResultsLoadOnlyWhenOpened() {

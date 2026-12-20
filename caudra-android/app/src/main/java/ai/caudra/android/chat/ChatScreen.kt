@@ -35,6 +35,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.navigationBars
@@ -383,7 +384,7 @@ private fun Chat(
                 if (canSearch) ({ searching = !searching }) else null, onSwitch, follow)
             if (searching && canSearch) ConversationSearch(state, showEntry = { key ->
                 val index = state.entries.indexOfFirst { it.key == key }
-                if (index >= 0) list.requestScrollToItem(state.entries.lastIndex - index + if (state.running) 1 else 0)
+                if (index >= 0) list.requestScrollToItem(state.entries.size - index)
             }, close = { searching = false }, earlier = controller::earlier)
             val controls = state.controls
             var settings by remember { mutableStateOf(false) }
@@ -540,11 +541,10 @@ internal fun Conversation(
 ) {
     val newest = state.entries.lastOrNull()?.key
     val start = rememberStreamStart(newest, state.entries.size, state.running && state.phase == Phase.Ready)
-    ConversationList(list, searching, newest, state.running) {
-        if (state.running) item(key = WORKING_KEY) {
-            val steps = state.progress?.active
-            if (steps != null && !state.stopping && state.phase == Phase.Ready) StepLine(steps) else Working(state.stopping)
-        }
+    ConversationList(list, state.running, working = {
+        val steps = state.progress?.active
+        if (steps != null && !state.stopping && state.phase == Phase.Ready) StepLine(steps) else Working(state.stopping)
+    }) {
         items(state.entries.asReversed(), key = { it.key }, contentType = { it::class }) {
             val streaming = state.running && it.key == newest
             EntryRow(it, read, !state.sending, cite, review, streaming = streaming, start = if (streaming) start else null)
@@ -559,26 +559,24 @@ internal fun Conversation(
 }
 
 @Composable
-internal fun ConversationList(list: LazyListState, searching: Boolean, newest: String?, running: Boolean, content: LazyListScope.() -> Unit) {
+internal fun ConversationList(list: LazyListState, running: Boolean, working: @Composable () -> Unit, content: LazyListScope.() -> Unit) {
     val scope = rememberCoroutineScope()
-    var following by rememberSaveable { mutableStateOf(!list.canScrollBackward) }
-    LaunchedEffect(list, list.isScrollInProgress, list.canScrollBackward, searching) {
-        if (!list.isScrollInProgress) following = !list.canScrollBackward
-    }
-    LaunchedEffect(newest, running) {
-        if (!searching && following && !list.isScrollInProgress) list.scrollToItem(0)
-    }
     Box(Modifier.fillMaxSize()) {
         LazyColumn(
             Modifier.fillMaxSize(),
             state = list,
             reverseLayout = true,
-            contentPadding = PaddingValues(horizontal = 20.dp, vertical = 16.dp),
+            contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
-            content = content,
-        )
-        if (!following) FilledTonalIconButton(
-            onClick = { scope.launch { list.scrollToItem(0); following = true } },
+        ) {
+            item(key = WORKING_KEY) {
+                if (running) Box(Modifier.padding(bottom = 16.dp)) { working() }
+                else Spacer(Modifier.height(2.dp))
+            }
+            content()
+        }
+        if (list.canScrollBackward) FilledTonalIconButton(
+            onClick = { scope.launch { list.scrollToItem(0) } },
             modifier = Modifier.align(Alignment.BottomEnd).padding(12.dp),
         ) { Icon(Icons.Rounded.ArrowDownward, "Jump to latest") }
     }

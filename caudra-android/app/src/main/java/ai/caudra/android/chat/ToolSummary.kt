@@ -70,21 +70,15 @@ internal val ToolCall.shell: Boolean get() = tool == "shell" || hints?.family ==
 
 internal fun ToolBody?.hasArtifact(): Boolean = when (this) {
     is ArtifactSource -> true
+    is ToolBody.Media -> image != null
     is ToolBody.Snippet -> calls.any { it.body.hasArtifact() }
-    is ToolBody.Calls -> calls.any { it.body.hasArtifact() }
+    is ToolBody.Calls -> calls.any { it.inlinePreview() }
     else -> false
 }
 
-internal fun ToolCall.opensByDefault(): Boolean = when {
-    status == ToolStatus.Failed -> true
-    body.hasArtifact() -> true
-    body is ToolBody.Media && body.image != null -> true
-    hints?.collapsed == true -> false
-    body is ToolBody.Todos -> status != ToolStatus.Done
-    body is ToolBody.Changes || body is ToolBody.Calls -> true
-    shell && (status == ToolStatus.Pending || status == ToolStatus.Running) -> true
-    else -> status == ToolStatus.Running && hints?.window == true
-}
+internal fun NestedCall.inlinePreview(): Boolean = (index == 0 || body !is ToolBody.Media) && body.hasArtifact()
+
+internal fun ToolCall.opensByDefault(): Boolean = body.hasArtifact()
 
 internal fun ToolBody?.problem(): String? = when (this) {
     is ToolBody.Shell -> when {
@@ -94,11 +88,18 @@ internal fun ToolBody?.problem(): String? = when (this) {
         exit != null && exit != 0 -> "Command failed"
         else -> null
     }
-    is ToolBody.Snippet -> if (timedOut) TIMED_OUT else null
+    is ToolBody.Snippet -> if (timedOut) TIMED_OUT else calls.problem()
+    is ToolBody.Calls -> calls.problem()
     is ToolBody.Changes -> if (applied) null else "Not applied"
     is ToolBody.Fields -> if (failed) "Returned an error" else null
     is ToolBody.Search -> if (matches == 0 && scanned == null) "Nothing found" else null
     else -> null
+}
+
+private fun List<NestedCall>.problem(): String? {
+    val failed = count { it.tone == ToolTone.Failed }
+    if (failed > 0) return "$failed failed"
+    return firstOrNull { it.tone == ToolTone.Warning }?.state
 }
 
 internal fun ToolCall.summary(): ToolSummary {
@@ -150,6 +151,9 @@ private fun ToolCall.verb(verbs: Verbs): String {
 
 private fun ToolCall.target(name: String?, action: String?): String {
     if (body is ToolBody.Todos || name == "todo_write") return "task list"
+    if (body is ToolBody.Calls && body.calls.isNotEmpty() && (title.equals("batch", true) || title == UNNAMED_TITLE)) {
+        return if (body.calls.size == 1) "1 tool call" else "${body.calls.size} tool calls"
+    }
     if (name == "shell" && script != null && !scriptPreview) {
         script.lineSequence().firstOrNull { it.isNotBlank() && !it.trimStart().startsWith('#') }?.let { return oneLine(it) }
     }

@@ -1,6 +1,5 @@
 package ai.caudra.android.chat
 
-import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -92,6 +91,9 @@ private const val COPY_COMMAND = "Copy command"
 private const val COPY_SNIPPET = "Copy snippet"
 private const val RETURNED_ERROR = "Returned an error"
 private const val URGENT = "High"
+private const val SHOW_RESULT = "Show result"
+private const val HIDE_RESULT = "Hide result"
+private const val REPORT = "Report"
 private const val ADDED_MARK = "+"
 private const val REMOVED_MARK = "−"
 private val SNIPPET_TOOLS = setOf("code", "python_execution")
@@ -164,7 +166,7 @@ internal fun ToolCard(call: ToolCall, read: suspend (OutputRef) -> List<OutputSe
     val summary = remember(call) { call.summary() }
     var choice by rememberSaveable(call.key) { mutableStateOf<Boolean?>(null) }
     val open = call.expandable && (choice ?: call.opensByDefault())
-    Column(Modifier.fillMaxWidth().animateContentSize(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
         CardHeader(call, summary, open, if (call.expandable) ({ choice = !open }) else null)
         if (open) CardBody(call, read)
     }
@@ -226,7 +228,7 @@ private fun DiffCount(added: Int, removed: Int) {
 private fun CardBody(call: ToolCall, read: suspend (OutputRef) -> List<OutputSection>) {
     val body = call.body
     val snippet = call.tool in SNIPPET_TOOLS
-    val wide = call.shell || body.hasArtifact() || body is ToolBody.Media && body.image != null
+    val wide = call.shell || body.hasArtifact()
     Surface(Modifier.fillMaxWidth().padding(start = if (wide) 0.dp else BODY_INDENT), shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surfaceContainerLow) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             call.script?.takeUnless { body is ToolBody.Snippet && (body.source != null || body.hasArtifact()) }?.let {
@@ -237,6 +239,7 @@ private fun CardBody(call: ToolCall, read: suspend (OutputRef) -> List<OutputSec
                 call.deferred != null -> OutputReader(call.summary().headline, call.deferred, read)
                 body != null -> SelectionContainer { Column(verticalArrangement = Arrangement.spacedBy(10.dp)) { BodyView(body, call.script) } }
                 call.output != null && call.previewOnly && call.status == ToolStatus.Running -> LiveTail(call.output, call.liveLines)
+                call.output != null && call.narrativeOutput() -> Prose(remember(call.output) { proseOf(jsonOrProse(call.output)) })
                 call.output != null -> SelectionContainer { TextLines(remember(call.output) { clipOf(call.output) }, mono = true) }
             }
         }
@@ -275,7 +278,7 @@ private fun LiveTail(output: String, lines: Int?) {
 private fun BodyView(body: ToolBody, script: String?) {
     when (body) {
         is ArtifactSource -> DisableSelection { ArtifactPreview(body) }
-        is ToolBody.Text -> TextLines(body.text, mono = !body.prose)
+        is ToolBody.Text -> if (body.prose) Prose(body.text) else TextLines(body.text, mono = true)
         is ToolBody.Read -> {
             PathRow(body.path, Icons.Rounded.Description, rangeLine(body.start, body.text.lines.size + body.text.hidden, body.total))
             NumberedLines(body.text, body.start)
@@ -289,6 +292,7 @@ private fun BodyView(body: ToolBody, script: String?) {
         is ToolBody.Snippet -> SnippetView(body, script)
         is ToolBody.Entries -> EntriesView(body)
         is ToolBody.Fields -> FieldsView(body)
+        is ToolBody.Sections -> SectionsView(body.sections)
         is ToolBody.Media -> if (body.image != null) ToolImagePreview(body) else PathRow(body.caption, Icons.Rounded.Image, null)
     }
 }
@@ -343,6 +347,41 @@ private fun TextLines(clip: Clip, mono: Boolean, shell: Boolean = false) {
     Peek(clip.lines.size, clip.hidden, fromEnd = shell) { from, to ->
         val text = clip.lines.subList(from, to).joinToString("\n")
         if (mono) MonoBlock(text, shell = shell) else Text(text, style = MaterialTheme.typography.bodyMedium)
+    }
+}
+
+@Composable
+private fun Prose(clip: Clip) {
+    if (clip.lines.isEmpty()) return
+    Markdown(remember(clip) { clip.text })
+    if (clip.hidden > 0) Muted(notShown(clip.hidden))
+}
+
+@Composable
+private fun Toggle(title: String, open: Boolean, toggle: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    DisableSelection {
+        Row(
+            Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp))
+                .semantics(mergeDescendants = true) { stateDescription = if (open) EXPANDED else COLLAPSED }
+                .clickable(onClickLabel = if (open) HIDE_DETAILS else SHOW_DETAILS, role = Role.Button, onClick = toggle).heightIn(min = 48.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(title, Modifier.weight(1f), style = MaterialTheme.typography.labelMedium.merge(MONO), maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
+            Icon(if (open) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore, null, Modifier.size(16.dp), tint = colors.onSurfaceVariant)
+        }
+    }
+}
+
+@Composable
+private fun SectionsView(sections: List<ProseSection>) {
+    sections.forEachIndexed { index, section ->
+        key(index) {
+            var open by rememberSaveable { mutableStateOf(sections.size == 1) }
+            Toggle(section.title, open) { open = !open }
+            if (open) Prose(section.text)
+        }
     }
 }
 
@@ -510,14 +549,27 @@ private fun TodoView(items: List<Todo>) {
 
 @Composable
 private fun TasksView(items: List<TaskItem>) {
-    items.forEach { task ->
+    items.forEachIndexed { index, task ->
         Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(task.label, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 if (task.state.isNotEmpty()) Pill(task.state)
             }
-            task.result?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 3, overflow = TextOverflow.Ellipsis) }
+            if (task.result != null || task.reports.isNotEmpty()) key(index) { TaskResult(task, items.size == 1) }
         }
+    }
+}
+
+@Composable
+private fun TaskResult(task: TaskItem, single: Boolean) {
+    var open by rememberSaveable { mutableStateOf(single) }
+    if (!open) task.preview?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis) }
+    More(if (open) HIDE_RESULT else SHOW_RESULT) { open = !open }
+    if (!open) return
+    task.result?.let { Prose(it) }
+    task.reports.forEach {
+        Heading(REPORT)
+        Prose(it)
     }
 }
 
@@ -538,7 +590,7 @@ private fun NestedRow(call: NestedCall) {
     val expandable = call.body != null || call.script != null || call.error != null
     var choice by rememberSaveable { mutableStateOf<Boolean?>(null) }
     val artifact = call.body.hasArtifact()
-    val open = choice ?: (artifact || call.tone == ToolTone.Failed || call.index == 0 && call.body is ToolBody.Media && call.body.image != null)
+    val open = choice ?: call.inlinePreview()
     val shown = expandable && open
     val tap = if (expandable) Modifier.clickable(onClickLabel = if (shown) HIDE_DETAILS else SHOW_DETAILS, role = Role.Button) { choice = !open } else Modifier
     val label = call.state
@@ -620,5 +672,5 @@ private fun FieldsView(body: ToolBody.Fields) {
             Text(field.value, Modifier.weight(1f - LABEL_SHARE), style = MaterialTheme.typography.bodySmall)
         }
     }
-    body.text?.let { TextLines(it, mono = false) }
+    body.text?.let { if (body.prose) Prose(it) else TextLines(it, mono = false) }
 }

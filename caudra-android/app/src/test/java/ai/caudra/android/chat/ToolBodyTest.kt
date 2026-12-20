@@ -79,6 +79,7 @@ class ToolBodyTest {
         val output = """{"Image":{"source":{"type":"base64","media_type":"image/jpeg","data":"YQ=="}}}"""
         val calls = body("""{"Batch":{"entries":[{"tool":"view_image","status":"Success","output":$output}]}}""") as ToolBody.Calls
         val media = calls.calls.single().body as ToolBody.Media
+        assertTrue(ToolCall("tool:b", "batch", "other", ToolStatus.Done, body = calls).opensByDefault())
         assertEquals("YQ==", (media.image as ToolImage.Inline).data)
         val blocks = JSONArray("""[{"type":"content","content":{"type":"image","mimeType":"image/png","data":"Yg=="}}]""")
         assertEquals("Yg==", ((contentBody(blocks) as ToolBody.Media).image as ToolImage.Inline).data)
@@ -126,7 +127,7 @@ class ToolBodyTest {
         val meta = JSONObject().put("toolName", "shell").put("card", JSONObject(SHELL_CARD))
         transcript.apply(update("pending", meta.put("preview", JSONObject().put("body", "echo \"name")), "shell"))
         assertTrue(call().scriptPreview)
-        assertTrue(call().opensByDefault())
+        assertFalse(call().opensByDefault())
         val source = "echo \"name\""
         transcript.apply(update("in_progress", input = JSONObject().put("command", source)))
         assertFalse(call().scriptPreview)
@@ -179,7 +180,7 @@ class ToolBodyTest {
         assertTrue(changes.applied)
         val failed = ToolCall("tool:c", "src/answer.ts", "edit", ToolStatus.Done, body = changes.copy(applied = false))
         assertEquals("Not applied", failed.body.problem())
-        assertTrue(failed.opensByDefault())
+        assertFalse(failed.opensByDefault())
     }
 
     @Test fun beforeAndAfterDiffsFoldLongUnchangedRuns() {
@@ -250,6 +251,9 @@ class ToolBodyTest {
         progress(2, "shell", "Running")
         assertEquals(ToolTone.Warning, calls().last().tone)
         transcript.apply(update("completed", JSONObject().put("output", JSONObject(BATCH_OUTPUT))))
+        assertFalse(call().opensByDefault())
+        assertEquals(ToolTone.Warning, call().summary().tone)
+        assertEquals("1 failed", call().summary().state)
         progress(2, "shell", "Running")
         assertEquals(listOf("file_read", "shell"), calls().map { it.name })
     }
@@ -260,7 +264,7 @@ class ToolBodyTest {
             .put("preview", JSONObject().put("todos", todos).put("complete", false))))
         assertEquals(ToolBody.Todos(listOf(Todo("Verify the output", TodoState.Active, true))), call().body)
         assertEquals("Drafting", call().summary().state)
-        assertTrue(call().opensByDefault())
+        assertFalse(call().opensByDefault())
         todos.getJSONObject(0).put("status", "completed")
         transcript.apply(update("completed", JSONObject().put("stage", JSONObject.NULL).put("output", JSONObject().put("TodoList", todos))))
         assertEquals(ToolBody.Todos(listOf(Todo("Verify the output", TodoState.Done, true))), call().body)
@@ -289,7 +293,7 @@ class ToolBodyTest {
         transcript.apply(update("failed"))
         assertEquals("Denied", call().summary().state)
         assertEquals(ToolTone.Failed, call().summary().tone)
-        assertTrue(call().opensByDefault())
+        assertFalse(call().opensByDefault())
     }
 
     @Test fun toolHeadingsUseActionsAndKeepLiteralSearchTargets() {

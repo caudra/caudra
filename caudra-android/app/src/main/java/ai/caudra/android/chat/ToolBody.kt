@@ -16,6 +16,9 @@ private const val PERCENT = 100
 private const val ELLIPSIS = "…"
 private const val REPLACEMENT = "\uFFFD"
 private const val SCRIPT_LIVE = "script"
+private const val SHELL_KIND = "shell"
+private const val MAX_REPORTS = 20
+private val TEXT_BLOCKS = setOf("text", "excerpt")
 private val CONTROL = Regex("[\\u0000-\\u0008\\u000b-\\u001f\\u007f-\\u009f]")
 private val HUNK = Regex("""^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@""")
 private val DOCUMENT_KINDS = setOf("Typst", "Pdf", "Docs", "Sheet", "Drawing", "Graph")
@@ -38,7 +41,9 @@ internal enum class TodoState { Pending, Active, Done, Cancelled }
 
 internal data class Todo(val text: String, val state: TodoState, val urgent: Boolean)
 
-internal data class TaskItem(val label: String, val state: String, val result: String?, val durationMs: Long? = null)
+internal data class TaskItem(
+    val label: String, val state: String, val preview: String?, val result: Clip?, val durationMs: Long? = null, val reports: List<Clip> = emptyList(),
+)
 
 internal data class Field(val label: String, val value: String)
 
@@ -52,8 +57,6 @@ internal data class Verbs(val plain: String, val present: String, val past: Stri
 internal data class CardHints(
     val label: String?,
     val verbs: Verbs?,
-    val window: Boolean,
-    val collapsed: Boolean,
     val script: Boolean,
     val family: String? = null,
 ) {
@@ -68,8 +71,6 @@ internal data class CardHints(
             return CardHints(
                 label = card.text("label")?.takeIf { it.isNotBlank() }?.let(::oneLine),
                 verbs = verbs,
-                window = card.opt("window") == true,
-                collapsed = card.opt("collapsed") == true,
                 script = card.text("live") == SCRIPT_LIVE,
                 family = card.text("family"),
             )
@@ -104,7 +105,8 @@ internal sealed interface ToolBody {
         val durationMs: Long? = null, val timedOut: Boolean = false, val timeoutSeconds: Int? = null,
     ) : ToolBody
     data class Entries(val path: String, val names: List<String>, val hidden: Int, val outline: Clip?) : ToolBody
-    data class Fields(val title: String?, val fields: List<Field>, val text: Clip?, val failed: Boolean) : ToolBody
+    data class Fields(val title: String?, val fields: List<Field>, val text: Clip?, val failed: Boolean, val prose: Boolean = false) : ToolBody
+    data class Sections(val sections: List<ProseSection>) : ToolBody
     data class Media(val caption: String, val image: ToolImage? = null) : ToolBody
 }
 
@@ -164,6 +166,17 @@ private fun JSONObject.firstObjects(name: String, limit: Int = MAX_ITEMS): List<
 
 private fun JSONObject.clipped(name: String): Clip? = text(name)?.takeIf { it.isNotEmpty() }?.let { clipOf(it) }
 
+private fun JSONObject.prose(name: String): Clip? = text(name)?.takeIf(String::isNotBlank)?.let(::proseOf)
+
+private fun sections(items: List<JSONObject>, title: String, body: String): ToolBody.Sections? =
+    items.mapNotNull { item -> item.prose(body)?.let { ProseSection(oneLine(item.text(title).orEmpty()), it) } }
+        .takeIf { it.isNotEmpty() }?.let { ToolBody.Sections(it) }
+
+private fun document(value: JSONObject): ToolBody.Fields {
+    val markdown = value.text("action") == "read" && value.text("to") == "markdown"
+    return ToolBody.Fields(value.text("path")?.let(::oneLine), emptyList(), if (markdown) value.prose("text") else value.clipped("text"), false, prose = markdown)
+}
+
 private fun compact(value: Any?): String = when (value) {
     null, JSONObject.NULL -> "null"
     is String -> oneLine(value)
@@ -182,8 +195,9 @@ internal fun toolBody(output: JSONObject, depth: Int = 0): ToolBody? {
     val fields = value as? JSONObject
     return when (kind) {
         "Plain", "ReadDir" -> fields?.clipped("text")?.let { ToolBody.Text(it, false) }
-        "Markdown" -> fields?.clipped("text")?.let { ToolBody.Text(it, true) }
-        "Skill" -> fields?.clipped("body")?.let { ToolBody.Text(it, true) }
+        "Markdown" -> fields?.prose("text")?.let { ToolBody.Text(it, true) }
+        "Skill" -> fields?.let { skill -> skill.prose("body")?.let { ToolBody.Fields(skill.text("location")?.let(::oneLine), emptyList(), it, false, prose = true) } }
+        "Instructions" -> fields?.let { sections(it.firstObjects("blocks"), "path", "content") }
         "ReadCode" -> fields?.let {
             ToolBody.Read(oneLine(it.text("path").orEmpty()), it.count("start_line") ?: 1, clipLines(it.optJSONArray("lines")), it.count("total_lines") ?: 0)
         }
@@ -205,7 +219,7 @@ internal fun toolBody(output: JSONObject, depth: Int = 0): ToolBody? {
         "Answers" -> answers(value)
         "Image", "SavedImage" -> fields?.let { imageResult(kind, it) }
         "HtmlRender", "SvgRender" -> fields?.let { artifactSource(kind, it) } ?: ToolBody.Media("Preview unavailable")
-        in DOCUMENT_KINDS -> fields?.let { ToolBody.Fields(it.text("path")?.let(::oneLine), emptyList(), it.clipped("text"), false) }
+        in DOCUMENT_KINDS -> fields?.let(::document)
         else -> fallback(value)
     }
 }
@@ -396,10 +410,27 @@ private fun todos(array: JSONArray): List<Todo> = (0 until minOf(array.length(),
     Todo(oneLine(it.text("content").orEmpty()), state, it.text("priority") == "high")
 }
 
-private fun tasks(array: JSONArray): ToolBody.Tasks = ToolBody.Tasks((0 until minOf(array.length(), MAX_ITEMS)).mapNotNull { array.optJSONObject(it) }.map {
-    TaskItem(oneLine(it.text("label") ?: it.text("task_id").orEmpty()), oneLine(it.text("state").orEmpty().replace('_', ' ')),
-        it.text("result_preview")?.takeIf(String::isNotBlank)?.let(::oneLine), it.millis())
-})
+private fun tasks(array: JSONArray): ToolBody.Tasks = ToolBody.Tasks((0 until minOf(array.length(), MAX_ITEMS)).mapNotNull { array.optJSONObject(it) }.map(::task))
+
+private fun task(card: JSONObject): TaskItem {
+    val result = card.optJSONObject("result")?.let { taskResult(it, card.text("kind") == SHELL_KIND) }
+        ?: card.text("result_preview")?.takeIf(String::isNotBlank)?.let { codeFence(JSON_LANGUAGE, it) }
+    val reports = card.strings("reports").filter(String::isNotBlank).take(MAX_REPORTS)
+    return TaskItem(
+        label = oneLine(card.text("label") ?: card.text("task_id").orEmpty()),
+        state = oneLine(card.text("state").orEmpty().replace('_', ' ')),
+        preview = (result ?: reports.firstOrNull())?.let(::plainPreview),
+        result = result?.let(::proseOf),
+        durationMs = card.millis(),
+        reports = reports.map(::proseOf),
+    )
+}
+
+private fun taskResult(outcome: JSONObject, shell: Boolean): String? = when (val output = outcome.opt("output")) {
+    is String -> output.takeIf(String::isNotBlank)?.let { if (shell) codeFence("", it) else it }
+    null, JSONObject.NULL -> outcome.text("error")?.takeIf(String::isNotBlank)
+    else -> jsonFence(output)
+}
 
 internal fun ToolBody?.progress(event: JSONObject, path: List<Int>, depth: Int = 0): ToolBody? {
     val calls = when (this) {
@@ -515,7 +546,9 @@ private fun index(value: JSONObject): ToolBody.Entries {
 }
 
 private fun mcp(value: JSONObject): ToolBody.Fields {
-    val text = value.firstObjects("blocks").mapNotNull { block ->
+    val blocks = value.firstObjects("blocks")
+    val prose = blocks.isNotEmpty() && blocks.all { it.text("kind") in TEXT_BLOCKS }
+    val text = blocks.mapNotNull { block ->
         when (block.text("kind")) {
             "text", "excerpt" -> block.text("text")
             "resource" -> block.text("text") ?: block.text("uri")
@@ -531,7 +564,8 @@ private fun mcp(value: JSONObject): ToolBody.Fields {
         null, JSONObject.NULL -> emptyList()
         else -> listOf(Field("Result", compact(structured)))
     }
-    return ToolBody.Fields(value.text("title")?.let(::oneLine), fields, text.takeIf(String::isNotEmpty)?.let { clipOf(it) }, value.opt("is_error") == true)
+    val shown = text.takeIf(String::isNotBlank)?.let { if (prose) proseOf(jsonOrProse(it)) else clipOf(it) }
+    return ToolBody.Fields(value.text("title")?.let(::oneLine), fields, shown, value.opt("is_error") == true, prose)
 }
 
 private fun environment(value: JSONObject): ToolBody.Fields {
@@ -542,7 +576,8 @@ private fun environment(value: JSONObject): ToolBody.Fields {
     return ToolBody.Fields(value.text("headline")?.let(::oneLine), facts + commands, value.clipped("summary"), false)
 }
 
-private fun memory(value: JSONObject): ToolBody.Fields {
+private fun memory(value: JSONObject): ToolBody? {
+    if (value.text("kind") == "notes") sections(value.firstObjects("notes"), "name", "body")?.let { return it }
     val lines = when (value.text("kind")) {
         "lines" -> value.firstObjects("lines", MAX_LINES).map { it.text("text").orEmpty() }
         "hits" -> value.firstObjects("hits", MAX_LINES).map { listOfNotNull(it.text("name"), it.text("heading"), it.text("line")).joinToString(" · ") }

@@ -26,6 +26,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performCustomAccessibilityActionWithLabel
 import androidx.compose.ui.test.performScrollToIndex
+import androidx.compose.ui.test.performScrollToKey
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.performTouchInput
@@ -142,6 +143,38 @@ class ConversationTest {
         ui.runOnIdle { assertEquals(listOf(row), seen) }
     }
 
+    @Test fun streamingToolsStayCompactAndNeverPullTheReaderOutOfHistory() {
+        val older = List(40) { Message("m$it", Role.Agent, "Reply $it") }
+        val draft = ToolCall("tool:1", "shell", "execute", ToolStatus.Pending, tool = "shell",
+            scriptPreview = true, script = "echo start\n".repeat(32))
+        val live = draft.copy(status = ToolStatus.Running, scriptPreview = false, output = "line\n".repeat(24), previewOnly = true)
+        val done = live.copy(status = ToolStatus.Done, previewOnly = false)
+        val chat = mutableStateOf(ChatState(Phase.Ready, entries = older + draft, running = true))
+        ui.setContent { CaudraTheme {
+            Box(Modifier.height(360.dp)) {
+                Conversation(chat.value, rememberLazyListState(), false, {}, {}, {}) { emptyList() }
+            }
+        } }
+        val neighbor = ui.onNodeWithText("Reply 39").assertIsDisplayed()
+        val top = neighbor.getUnclippedBoundsInRoot().top
+        for (call in listOf(live, done)) {
+            ui.runOnIdle { chat.value = chat.value.copy(entries = older + call) }
+            assertEquals(top, neighbor.getUnclippedBoundsInRoot().top)
+        }
+        ui.onNode(hasScrollAction()).performScrollToKey("m20")
+        val anchor = ui.onNodeWithText("Reply 20").assertIsDisplayed()
+        val before = anchor.getUnclippedBoundsInRoot().top
+        repeat(5) { tick ->
+            ui.runOnIdle { chat.value = chat.value.copy(running = tick % 2 == 0,
+                entries = chat.value.entries + done.copy(key = "new:$tick")) }
+            assertEquals(before, anchor.getUnclippedBoundsInRoot().top)
+        }
+        ui.onNodeWithContentDescription("Jump to latest").performClick()
+        ui.runOnIdle { chat.value = chat.value.copy(running = false, entries = chat.value.entries + Message("answer", Role.Agent, "Finished")) }
+        ui.onNodeWithText("Finished").assertIsDisplayed()
+        ui.onNodeWithContentDescription("Jump to latest").assertDoesNotExist()
+    }
+
     @Test fun loadingEarlierMessagesPreservesTheReadersPosition() {
         val recent = List(25) { Message("u$it", Role.User, "Recent $it") }
         val older = List(25) { Message("a$it", Role.User, "Earlier $it") }
@@ -154,12 +187,12 @@ class ConversationTest {
             }
         } }
         ui.onNodeWithText("Recent 24").assertIsDisplayed()
-        ui.onNode(hasScrollAction()).performScrollToIndex(recent.size)
+        ui.onNode(hasScrollAction()).performScrollToKey("history:50")
         val anchor = ui.onNodeWithText("Recent 0").assertIsDisplayed()
         val before = anchor.getUnclippedBoundsInRoot().top
         ui.onNodeWithText("Load earlier messages").performClick()
         assertEquals(before, anchor.getUnclippedBoundsInRoot().top)
-        ui.onNode(hasScrollAction()).performScrollToIndex(recent.size + older.lastIndex)
+        ui.onNode(hasScrollAction()).performScrollToKey("a0")
         ui.onNodeWithText("Earlier 0").assertIsDisplayed()
         ui.onNodeWithText("Load earlier messages").assertDoesNotExist()
     }
