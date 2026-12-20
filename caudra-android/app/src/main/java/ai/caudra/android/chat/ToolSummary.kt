@@ -68,8 +68,16 @@ internal data class ToolSummary(
 internal val ToolCall.expandable: Boolean get() = body != null || output != null || deferred != null || script != null
 internal val ToolCall.shell: Boolean get() = tool == "shell" || hints?.family == "shell" || body is ToolBody.Shell || kind == "execute" && tool == null
 
+internal fun ToolBody?.hasArtifact(): Boolean = when (this) {
+    is ArtifactSource -> true
+    is ToolBody.Snippet -> calls.any { it.body.hasArtifact() }
+    is ToolBody.Calls -> calls.any { it.body.hasArtifact() }
+    else -> false
+}
+
 internal fun ToolCall.opensByDefault(): Boolean = when {
     status == ToolStatus.Failed -> true
+    body.hasArtifact() -> true
     body is ToolBody.Media && body.image != null -> true
     hints?.collapsed == true -> false
     body is ToolBody.Todos || body is ToolBody.Changes || body is ToolBody.Calls -> true
@@ -168,6 +176,7 @@ private fun ToolCall.target(name: String?, action: String?): String {
 }
 
 internal fun NestedCall.heading(): String {
+    if (body is ArtifactSource) return if (body.svg) "SVG" else "Interactive HTML"
     val label = toolName(name)
     val detail = summary.removePrefix("$name ")
     return if (detail.isBlank() || namesTool(detail, name) || detail == label) label else "$label · $detail"

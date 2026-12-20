@@ -226,16 +226,16 @@ private fun DiffCount(added: Int, removed: Int) {
 private fun CardBody(call: ToolCall, read: suspend (OutputRef) -> List<OutputSection>) {
     val body = call.body
     val snippet = call.tool in SNIPPET_TOOLS
-    val wide = call.shell || body is ToolBody.Media && body.image != null
+    val wide = call.shell || body.hasArtifact() || body is ToolBody.Media && body.image != null
     Surface(Modifier.fillMaxWidth().padding(start = if (wide) 0.dp else BODY_INDENT), shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surfaceContainerLow) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            call.script?.takeUnless { body is ToolBody.Snippet && body.source != null }?.let {
+            call.script?.takeUnless { body is ToolBody.Snippet && (body.source != null || body.hasArtifact()) }?.let {
                 if (call.shell) SelectionContainer { ShellCommand(it, call.scriptPreview) }
                 else CodeBlock(Block.Code(if (snippet) SNIPPET else COMMAND, it), if (snippet) COPY_SNIPPET else COPY_COMMAND)
             }
             when {
                 call.deferred != null -> OutputReader(call.summary().headline, call.deferred, read)
-                body != null -> SelectionContainer { Column(verticalArrangement = Arrangement.spacedBy(10.dp)) { BodyView(body, 0) } }
+                body != null -> SelectionContainer { Column(verticalArrangement = Arrangement.spacedBy(10.dp)) { BodyView(body, 0, call.script) } }
                 call.output != null && call.previewOnly && call.status == ToolStatus.Running -> LiveTail(call.output, call.liveLines)
                 call.output != null -> SelectionContainer { TextLines(remember(call.output) { clipOf(call.output) }, mono = true) }
             }
@@ -272,8 +272,9 @@ private fun LiveTail(output: String, lines: Int?) {
 }
 
 @Composable
-private fun BodyView(body: ToolBody, depth: Int) {
+private fun BodyView(body: ToolBody, depth: Int, script: String?) {
     when (body) {
+        is ArtifactSource -> DisableSelection { ArtifactPreview(body) }
         is ToolBody.Text -> TextLines(body.text, mono = !body.prose)
         is ToolBody.Read -> {
             PathRow(body.path, Icons.Rounded.Description, rangeLine(body.start, body.text.lines.size + body.text.hidden, body.total))
@@ -285,7 +286,7 @@ private fun BodyView(body: ToolBody, depth: Int) {
         is ToolBody.Todos -> TodoView(body.items)
         is ToolBody.Tasks -> TasksView(body.items)
         is ToolBody.Calls -> CallsView(body.calls, body.note, depth)
-        is ToolBody.Snippet -> SnippetView(body, depth)
+        is ToolBody.Snippet -> SnippetView(body, depth, script)
         is ToolBody.Entries -> EntriesView(body)
         is ToolBody.Fields -> FieldsView(body)
         is ToolBody.Media -> if (body.image != null) ToolImagePreview(body) else PathRow(body.caption, Icons.Rounded.Image, null)
@@ -543,7 +544,8 @@ private fun NestedRow(call: NestedCall, depth: Int) {
     val colors = MaterialTheme.colorScheme
     val expandable = call.body != null || call.script != null || call.error != null
     var choice by rememberSaveable { mutableStateOf<Boolean?>(null) }
-    val open = choice ?: (call.tone == ToolTone.Failed || call.index == 0 && call.body is ToolBody.Media && call.body.image != null)
+    val artifact = call.body.hasArtifact()
+    val open = choice ?: (artifact || call.tone == ToolTone.Failed || call.index == 0 && call.body is ToolBody.Media && call.body.image != null)
     val shown = expandable && open
     val tap = if (expandable) Modifier.clickable(onClickLabel = if (shown) HIDE_DETAILS else SHOW_DETAILS, role = Role.Button) { choice = !open } else Modifier
     val label = if (call.tone == ToolTone.Warning) call.body.problem() ?: call.tone.label else call.tone.label
@@ -569,20 +571,28 @@ private fun NestedRow(call: NestedCall, depth: Int) {
                 if (expandable) Icon(if (shown) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore, null, Modifier.size(16.dp), tint = colors.onSurfaceVariant)
             }
         }
-        if (shown) Column(Modifier.padding(start = 40.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            call.script?.let {
+        if (shown) Column(Modifier.padding(start = if (artifact) 0.dp else GUTTER), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            call.script?.takeUnless { artifact && call.body is ToolBody.Snippet }?.let {
                 if (call.name == "shell" || call.body is ToolBody.Shell) ShellCommand(it, call.scriptPreview) else MonoBlock(it)
             }
-            call.body?.let { BodyView(it, depth + 1) }
+            call.body?.let { BodyView(it, depth + 1, call.script) }
             call.error?.let { Muted(it, colors.error) }
         }
     }
 }
 
 @Composable
-private fun SnippetView(body: ToolBody.Snippet, depth: Int) {
-    body.source?.let { CodeBlock(Block.Code(SNIPPET, it), COPY_SNIPPET) }
-    CallsView(body.calls, null, depth)
+private fun SnippetView(body: ToolBody.Snippet, depth: Int, script: String?) {
+    val artifact = body.hasArtifact()
+    if (artifact) {
+        CallsView(body.calls, null, depth)
+        body.ending?.let { Muted(it, MaterialTheme.colorScheme.error) }
+        var show by rememberSaveable { mutableStateOf(false) }
+        More(if (show) "Hide code and output" else "Show code and output") { show = !show }
+        if (!show) return
+    }
+    (body.source ?: script?.takeIf { artifact })?.let { CodeBlock(Block.Code(SNIPPET, it), COPY_SNIPPET) }
+    if (!artifact) CallsView(body.calls, null, depth)
     body.printed?.let {
         Heading(PRINTED)
         TextLines(it, mono = true)
@@ -591,7 +601,7 @@ private fun SnippetView(body: ToolBody.Snippet, depth: Int) {
         Heading(RETURNED)
         TextLines(it, mono = true)
     }
-    body.ending?.let { Muted(it, MaterialTheme.colorScheme.error) }
+    if (!artifact) body.ending?.let { Muted(it, MaterialTheme.colorScheme.error) }
 }
 
 @Composable

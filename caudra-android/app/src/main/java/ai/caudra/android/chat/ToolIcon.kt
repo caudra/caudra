@@ -96,7 +96,7 @@ internal fun toolIcon(name: String?, kind: String? = null, body: ToolBody? = nul
     "docs" -> Icons.Rounded.FileOpen
     "drawing" -> Icons.Rounded.Draw
     "graph" -> Icons.Rounded.Hub
-    "html_render" -> Icons.Rounded.Html
+    "html_render" -> if (body is ArtifactSource && body.svg) Icons.Rounded.Draw else Icons.Rounded.Html
     "image_generate" -> Icons.Rounded.AddPhotoAlternate
     "view_image" -> Icons.Rounded.Image
     "list_sessions" -> Icons.Rounded.Forum
@@ -124,6 +124,7 @@ internal fun toolIcon(name: String?, kind: String? = null, body: ToolBody? = nul
     "structured_output" -> Icons.Rounded.DataObject
     else -> when {
         name?.startsWith("mcp__") == true -> Icons.Rounded.Extension
+        body is ArtifactSource -> if (body.svg) Icons.Rounded.Draw else Icons.Rounded.Html
         body is ToolBody.Media -> Icons.Rounded.Image
         body is ToolBody.Shell || kind == "execute" -> Icons.Rounded.Terminal
         body is ToolBody.Calls -> Icons.Rounded.Layers

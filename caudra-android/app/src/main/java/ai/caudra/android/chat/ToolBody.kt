@@ -199,7 +199,7 @@ internal fun toolBody(output: JSONObject, depth: Int = 0): ToolBody? {
         "Memory" -> fields?.let(::memory)
         "Answers" -> answers(value)
         "Image", "SavedImage" -> fields?.let { imageResult(kind, it) }
-        "HtmlRender", "SvgRender" -> ToolBody.Media(oneLine(fields?.text("title") ?: fields?.text("path") ?: fields?.text("text") ?: kind))
+        "HtmlRender", "SvgRender" -> fields?.let { artifactSource(kind, it) } ?: ToolBody.Media("Preview unavailable")
         in DOCUMENT_KINDS -> fields?.let { ToolBody.Fields(it.text("path")?.let(::oneLine), emptyList(), it.clipped("text"), false) }
         else -> fallback(value)
     }

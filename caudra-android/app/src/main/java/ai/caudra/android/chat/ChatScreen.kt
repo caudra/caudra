@@ -268,7 +268,13 @@ internal fun ChatScreen(
         latest?.let { ToolImages(client, server, it.host ?: it.node, it.id) }
     }
     val diagrams = rememberDiagrams(route)
-    CompositionLocalProvider(LocalChatImage provides showImage.takeIf { latest != null }, LocalToolImages provides images, LocalDiagrams provides diagrams) {
+    val artifacts = remember(client, server.id, latest?.key, latest?.host) {
+        latest?.let { Artifacts(client, server, it.host ?: it.node, it.id) }
+    }
+    CompositionLocalProvider(
+        LocalChatImage provides showImage.takeIf { latest != null }, LocalToolImages provides images,
+        LocalDiagrams provides diagrams, LocalArtifacts provides artifacts,
+    ) {
         Chat(
             state = state,
             draft = draft,
