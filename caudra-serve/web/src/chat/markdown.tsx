@@ -55,6 +55,8 @@ const MathText = lazy(() => import("#web/chat/math"))
 const HtmlMarkdown = lazy(() => import("#web/chat/html-markdown"))
 /** How many parsed blocks `parsedBlocks` keeps. */
 const MAX_PARSED_BLOCKS = 500
+const REVEAL_BLOCKS = 2
+const MAX_REVEAL_CHARS = 4096
 
 /** Blocks of settled chat Markdown as they parsed, by `blockKey`, the
  * latest drawn last, so a row drawn again once a list recycled it, or its
@@ -278,18 +280,18 @@ function InlineCode({ children, className, node }: { children?: ReactNode; class
 type Density = "compact" | "document"
 
 /** One block of agent text, `base` characters into the whole it is part of. */
-const Block = memo(function Block({ text, base = 0, prefix, skipHtml = false }: { text: string; base?: number; prefix: string; skipHtml?: boolean }) {
+const Block = memo(function Block({ text, base = 0, prefix, skipHtml = false, live = false }: { text: string; base?: number; prefix: string; skipHtml?: boolean; live?: boolean }) {
   const extraPlugins = useContext(MarkdownPlugins)
-  const streaming = useContext(Streaming)
-  const key = streaming || extraPlugins !== NO_PLUGINS ? null : blockKey(text, base, prefix, skipHtml)
+  const key = live || extraPlugins !== NO_PLUGINS ? null : blockKey(text, base, prefix, skipHtml)
+  const reveal = live && text.length <= MAX_REVEAL_CHARS
   const parsed = useMemo(() => (key === null ? undefined : parsedBlocks.get(key)) ?? ReactMarkdown({
     remarkPlugins: REMARK_PLUGINS,
-    rehypePlugins: [rehypeTaskStates, ...extraPlugins, [rehypeSourceSpans, { base }], ...(streaming ? [rehypeStreamReveal] : [])],
+    rehypePlugins: [rehypeTaskStates, ...extraPlugins, [rehypeSourceSpans, { base }], ...(reveal ? [rehypeStreamReveal] : [])],
     remarkRehypeOptions: { clobberPrefix: prefix },
     components: COMPONENTS,
     skipHtml,
     children: text,
-  }), [key, extraPlugins, base, prefix, skipHtml, text, streaming])
+  }), [key, extraPlugins, base, prefix, skipHtml, text, reveal])
   useEffect(() => { if (key !== null) rememberBlock(key, parsed) }, [key, parsed])
   return <BlockSource value={text}>{parsed}</BlockSource>
 })
@@ -391,7 +393,7 @@ export function Markdown({
   useLayoutEffect(() => {
     if (!html) holdMarkdownSource(host.current!, blocks.join(""))
   }, [html, blocks])
-  useLayoutEffect(follow, [follow, blocks])
+  useLayoutEffect(follow, [follow, whole])
   useEffect(() => {
     const observer = new ResizeObserver(follow)
     observer.observe(host.current!)
@@ -405,7 +407,15 @@ export function Markdown({
             <HtmlMarkdown text={onTaskToggle ? clipped : shown} prefix={prefix} page={page !== undefined} onTaskToggle={onTaskToggle} />
           </Suspense>
         ) : (
-          blocks.map((block, index) => <Block key={index} text={block} base={bases[index]} prefix={prefix} />)
+          blocks.map((block, index) => (
+            <Block
+              key={index}
+              text={block}
+              base={bases[index]}
+              prefix={prefix}
+              live={streaming && index >= blocks.length - REVEAL_BLOCKS}
+            />
+          ))
         )}
       </div></Streaming>
       <More hidden={hidden} uncounted={uncounted} onMore={() => setPages(pages + 1)} />

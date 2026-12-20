@@ -14,7 +14,7 @@
 }
 
 .markdown[data-streaming] [data-stream-word] {
-  animation: stream-word-reveal 200ms ease-out both;
+  animation: stream-word-reveal 200ms ease-out;
 }
 
 @keyframes thought-activity {
