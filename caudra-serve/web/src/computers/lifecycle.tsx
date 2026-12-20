@@ -14,6 +14,7 @@ import { StatusPill } from "#web/components/surfaces/status-pill"
 import { Button } from "#web/components/ui/button"
 import { useClock } from "#web/hooks/use-now"
 import { useOpenAdminTerminal, useOpenTemplate } from "./address"
+import { AdminPill } from "./admin-access"
 import { sentence } from "./parts"
 
 /** The template `computer` comes from, as `node` last answered. */
@@ -44,7 +45,7 @@ function PreviewLeft({ deadline }: { deadline: number }) {
   return <StatusPill size="sm" tone={soon ? "warn" : "muted"} icon={TimerIcon} label={label} ticks title={endsAt(deadline)} data-testid="computer-left" />
 }
 
-/** How `computer` relates to its template, and how long a preview has left. */
+/** How `computer` relates to its template, how long a preview has left, and whether it restricts administrator access. */
 export function KindPills({ node, computer }: { node: NodeId; computer: Computer }) {
   const template = useTemplateOf(node, computer)
   const pill = kindPill(computer, template)
@@ -53,6 +54,7 @@ export function KindPills({ node, computer }: { node: NodeId; computer: Computer
     <>
       {pill && <StatusPill size="sm" tone={pill.tone} label={pill.label} data-testid="computer-kind" data-kind={computer.lifecycle?.kind} />}
       {deadline !== null && <PreviewLeft deadline={deadline} />}
+      <AdminPill computer={computer} />
     </>
   )
 }

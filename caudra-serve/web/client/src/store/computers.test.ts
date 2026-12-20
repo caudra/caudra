@@ -377,7 +377,7 @@ test("templates are read with the computers only while watched, once per watch",
   const unwatch = app.getState().watchTemplates(SELF_NODE)
   await settle()
   expect(sent.filter(({ path }) => path === TEMPLATES)).toHaveLength(1)
-  expect(nodeComputers(app.getState(), SELF_NODE).templates).toEqual({ state: "ready", templates: READY_TEMPLATES.templates, launches: false, initialHome: false })
+  expect(nodeComputers(app.getState(), SELF_NODE).templates).toEqual({ state: "ready", templates: READY_TEMPLATES.templates, launches: false, initialHome: false, admin: false })
   unwatch()
   await app.getState().refreshComputers(SELF_NODE)
   expect(sent.filter(({ path }) => path === TEMPLATES)).toHaveLength(1)

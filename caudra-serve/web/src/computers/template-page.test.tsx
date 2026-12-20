@@ -3,6 +3,7 @@ import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-rout
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
+import { ADMIN_RESTRICTED, ADMIN_RESTRICTED_PILL, adminText } from "@/computers/admin"
 import { computerPath, computersPath, type Computer, type Lifecycle, type RuntimeStatus, type Template, type TemplateSystem } from "@/computers/api"
 import {
   blockedBy,
@@ -277,4 +278,46 @@ test("New computer offers the templates of the chosen machine, and one chosen li
   await settled()
   expect(sent).toMatchObject([{ path: TEMPLATES, method: "POST", body: { protocol: 1, action: "link", name: LINKED, template: TEMPLATE_ID, version: 1, follow: true } }])
   expect(testId("computer-create-dialog")).toBeNull()
+})
+
+test("a draft sets the administrator access of the versions sealed next, which a node without the admin protocol never offers", async () => {
+  const draft = { ...computer(DRAFT, lifecycle("draft")), admin: "allowed" as const }
+  const { sent } = await mount("template", [draft], { ...ready(template([], null)), admin: 1 }, (path) => (path === TEMPLATES ? Response.json({ computer: { ...draft, admin: "restricted" } }) : undefined))
+  const card = testId("template-admin-card")!
+  expect(card.textContent).toContain(adminText(draft)!)
+  await act(async () => testId("template-admin", card)!.click())
+  const dialog = testId("computer-admin-dialog")!
+  expect(testId("computer-admin-stop-first", dialog)).toBeNull()
+  await act(async () => testId("template-choice-restricted", dialog)!.click())
+  await act(async () => testId("computer-admin-submit", dialog)!.click())
+  await settled()
+  expect(sent).toEqual([{ path: TEMPLATES, method: "POST", body: { protocol: 1, action: "admin", id: TEMPLATE_ID, admin: "restricted" } }])
+  expect(testId("computer-admin-dialog")).toBeNull()
+  act(() => mounted.pop()!.unmount())
+
+  await mount("template", [draft], ready(template([], null)))
+  expect(testId("template-draft")).not.toBeNull()
+  expect(testId("template-admin-card")).toBeNull()
+})
+
+test("a refused administrator access change stays open on why", async () => {
+  const draft = { ...computer(DRAFT, lifecycle("draft")), admin: "allowed" as const }
+  const refusal = "restricting administrator access needs an image that runs its programs as a user other than root"
+  await mount("template", [draft], { ...ready(template([], null)), admin: 1 }, (path) => (path === TEMPLATES ? Response.json({ error: refusal, reason: "invalid" }, { status: 400 }) : undefined))
+  await act(async () => testId("template-admin")!.click())
+  await act(async () => testId("template-choice-restricted")!.click())
+  await act(async () => testId("computer-admin-submit")!.click())
+  await settled()
+  expect(testId("computer-admin-failed")!.textContent).toContain("Restricting administrator access needs an image")
+  expect(testId("computer-admin-dialog")).not.toBeNull()
+})
+
+test("versions and candidates that restrict administrator access say so, and Publish names it", async () => {
+  const shown = template([{ ...system(1, "published", 1), admin: "restricted" }, { ...system(2, "published", 2), admin: "allowed" }, { ...system(3, "tested", null), admin: "restricted" }], 2)
+  await mount("template", [computer(DRAFT, lifecycle("draft"), "stopped")], { ...ready(shown), admin: 1 })
+  expect([1, 2].map((number) => testId("template-system-admin", version(number))?.textContent ?? null)).toEqual([ADMIN_RESTRICTED_PILL, null])
+  const candidate = testId("template-candidate")!
+  expect(testId("template-system-admin", candidate)!.textContent).toBe(ADMIN_RESTRICTED_PILL)
+  await act(async () => testId("template-publish", candidate)!.click())
+  expect(testId("template-publish-admin")!.textContent).toBe(ADMIN_RESTRICTED)
 })

@@ -1,8 +1,9 @@
 import { useState, type ReactNode } from "react"
 import { Link, useNavigate, useParams } from "@tanstack/react-router"
-import { ArrowLeftIcon, FlaskConicalIcon, FolderOpenIcon, HistoryIcon, HouseIcon, LayersIcon, LoaderCircleIcon, PackageCheckIcon, PlusIcon, RotateCcwIcon, TimerIcon, Trash2Icon, UploadIcon } from "lucide-react"
+import { ArrowLeftIcon, FlaskConicalIcon, FolderOpenIcon, HistoryIcon, HouseIcon, LayersIcon, LoaderCircleIcon, PackageCheckIcon, PlusIcon, RotateCcwIcon, ShieldIcon, ShieldOffIcon, TimerIcon, Trash2Icon, UploadIcon } from "lucide-react"
 import { toast } from "sonner"
 
+import { ADMIN_ACCESS, ADMIN_RESTRICTED_PILL, adminSupported, adminText, CHANGE } from "@/computers/admin"
 import type { Computer, Template, TemplateSystem } from "@/computers/api"
 import { EDIT_INITIAL_HOME, hasInitialHome, INITIAL_HOME, INITIAL_HOME_DETAIL, INITIAL_HOME_STOPPED, initialHomeTitle, systemHomeTitle, VIEW_INITIAL_HOME } from "@/computers/initial-home"
 import { launchesOf, sourceKey, START_DISPOSABLE, START_DISPOSABLE_ITEM } from "@/computers/launches"
@@ -70,6 +71,7 @@ import { Button } from "#web/components/ui/button"
 import { PageHeader } from "#web/fleet/layout"
 import { ResourceActions } from "#web/hub-provider-accounts/providers-page"
 import { COMPUTERS_PATH, TEMPLATES_TAB, useOpenComputerDesktop } from "./address"
+import { AdminDialog } from "./admin-dialog"
 import { ComputerCard, OFFLINE_LISTED, OFFLINE_UNLISTED } from "./computer-card"
 import { InitialHomeSheet } from "./initial-home-sheet"
 import { DraftNotice } from "./lifecycle"
@@ -115,6 +117,8 @@ function DraftSection({ node, template, draft: listed, editHome }: { node: NodeI
   const { busy, run } = useChange(node)
   const [asking, setAsking] = useState<{ draft: Computer; revision: number } | null>(null)
   const [stopping, setStopping] = useState(false)
+  const [changingAdmin, setChangingAdmin] = useState(false)
+  const restricts = useApp((state) => adminSupported(nodeComputers(state, node).templates))
   const draft = asking?.draft ?? listed
   if (!draft) return <Section title={DRAFT} testId="template-draft"><Notice tone="warning">{DRAFT_MISSING}</Notice></Section>
   const up = isUp(draft)
@@ -169,8 +173,29 @@ function DraftSection({ node, template, draft: listed, editHome }: { node: NodeI
           data-testid="template-initial-home-card"
         />
       )}
+      {restricts && draft.admin !== undefined && (
+        <ListCard
+          as="div"
+          icon={ShieldIcon}
+          title={ADMIN_ACCESS}
+          meta={adminText(draft)}
+          aside={
+            <Button size="sm" variant="outline" disabled={sealing || draft.state === "creating"} className="pointer-coarse:min-h-11" onClick={() => setChangingAdmin(true)} data-testid="template-admin">
+              <ShieldIcon aria-hidden />
+              {CHANGE}
+            </Button>
+          }
+          data-testid="template-admin-card"
+        />
+      )}
+      {changingAdmin && <AdminDialog node={node} computer={draft} close={() => setChangingAdmin(false)} />}
     </Section>
   )
+}
+
+/** Says computers that start from `system` run with administrator access restricted. */
+function SystemAdminPill({ system }: { system: TemplateSystem }) {
+  return system.admin === "restricted" && <StatusPill size="sm" tone="muted" icon={ShieldOffIcon} label={ADMIN_RESTRICTED_PILL} data-testid="template-system-admin" />
 }
 
 /** A sealed system that is no version yet: try it in a preview, publish it once tried, or discard it. */
@@ -196,6 +221,7 @@ function CandidateRow({ node, template, system, publish, viewHome }: { node: Nod
       pills={
         <>
           <StatusPill size="sm" tone={tone} label={label} data-testid="template-system-state" data-state={system.state} />
+          <SystemAdminPill system={system} />
           <ResourceActions>
             {tryable && (
               <Button size="sm" variant="outline" disabled={busy !== null} aria-busy={busy === "preview"} className="pointer-coarse:min-h-11" onClick={() => void preview()} data-testid="template-preview">
@@ -254,6 +280,7 @@ function VersionRow({ node, template, system, others, link, dispose, viewHome }:
       pills={
         <>
           {current && <StatusPill size="sm" tone="ok" label={CURRENT} data-testid="template-current" />}
+          <SystemAdminPill system={system} />
           <ResourceActions>
             <RowMenu label={`Actions for ${versionText(system.version)}`} testId="template-version-menu" actions={[
               { label: NEW_LINKED, icon: PlusIcon, movesFocus: true, onSelect: () => link(system.version), testId: "template-version-link" },

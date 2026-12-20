@@ -3,6 +3,7 @@ import { cn } from "cn"
 import { CopyIcon, DownloadIcon, FileDownIcon, LayersIcon, LoaderCircleIcon, MonitorIcon, PencilRulerIcon, PinIcon, PinOffIcon, PlayIcon, RotateCcwIcon, ScalingIcon, ShieldIcon, SquareIcon, SquareTerminalIcon, Trash2Icon, XIcon, type LucideIcon } from "lucide-react"
 import { toast } from "sonner"
 
+import { adminEditable, CHANGE_ADMIN } from "@/computers/admin"
 import type { Computer, ComputerImage, ComputerRefusal, FailedCreate, RuntimeStatus } from "@/computers/api"
 import { CHANGE_SIZE, nextStartText } from "@/computers/size"
 import { CLONE, DISCARD_DISPOSABLE_DETAIL, KEEP_COPY, SAVE_FILES } from "@/computers/launches"
@@ -136,8 +137,9 @@ function desktopOpens(computer: Pick<Computer, "state" | "capabilities" | "deskt
  * last. A computer from a template says what a stop resets, a preview has no stop and is discarded, a draft leads to its
  * template and admin terminal, and a linked computer pins or follows. While a confirmation is open, it shows and acts on
  * the computer as it was listed when the confirmation opened, so confirming never reaches a later boot or another
- * computer that took the name. Answers once the computer is gone through `removed`. */
-export function ComputerActions({ node, computer: listed, layout, removed, changeSize }: { node: NodeId; computer: Computer; layout: "row" | "header"; removed?: () => void; changeSize?: () => void }) {
+ * computer that took the name. Answers once the computer is gone through `removed`. A draft or an independent computer
+ * on a node that tells its administrator access offers `changeAdmin` in its menu. */
+export function ComputerActions({ node, computer: listed, layout, removed, changeSize, changeAdmin }: { node: NodeId; computer: Computer; layout: "row" | "header"; removed?: () => void; changeSize?: () => void; changeAdmin?: () => void }) {
   const [asking, setAsking] = useState<{ confirm: "remove" | "reset"; reviewed: Computer } | null>(null)
   const computer = asking?.reviewed ?? listed
   const ask = (confirm: "remove" | "reset" | null) => setAsking(confirm && { confirm, reviewed: listed })
@@ -257,6 +259,7 @@ export function ComputerActions({ node, computer: listed, layout, removed, chang
           : []),
         ...keepActions,
         ...(changeSize ? [{ label: CHANGE_SIZE, icon: ScalingIcon, movesFocus: true, onSelect: changeSize, testId: "computer-change-size" }] : []),
+        ...(changeAdmin && adminEditable(computer) ? [{ label: CHANGE_ADMIN, icon: ShieldIcon, movesFocus: true, onSelect: changeAdmin, testId: "computer-change-admin" }] : []),
         { label: removeLabel, icon: Trash2Icon, destructive: true, movesFocus: true, disabled: busy !== null, onSelect: () => ask("remove"), testId: "computer-remove" },
       ]} />
       {confirm()}

@@ -2,6 +2,7 @@ import { useEffect, useId, useState, type FormEvent, type ReactNode } from "reac
 import { PlusIcon } from "lucide-react"
 import { cn } from "cn"
 
+import { adminSupported } from "@/computers/admin"
 import type { ComputerImage, CreateComputer, ImageArchive } from "@/computers/api"
 import { policyOf } from "@/computers/firewall"
 import { GIB_NUMBER, sizeValue } from "@/computers/size"
@@ -16,6 +17,7 @@ import { Select, SelectContent, SelectItem, SelectSeparator, SelectTrigger, Sele
 import { Field } from "#web/env/env-sections"
 import { formatBytes } from "#web/lib/bytes"
 import { MachineMark } from "#web/nodes/machine-mark"
+import { RestrictAdminField } from "./admin-access"
 import { FailedRead, sentence } from "./parts"
 import { useStartingFirewall } from "./launch-network"
 
@@ -162,6 +164,8 @@ export function ImageForm({ node, name, setName, busy, setBusy, before, leave }:
   const imagesError = useApp((state) => nodeComputers(state, node).imagesError)
   const readImages = useApp((state) => state.readComputerImages)
   const create = useApp((state) => state.createComputer)
+  const restricts = useApp((state) => adminSupported(nodeComputers(state, node).templates))
+  const [restricted, setRestricted] = useState(false)
   const [chosen, setChosen] = useState<string | null>(null)
   const [reference, setReference] = useState("")
   const [archivePath, setArchivePath] = useState("")
@@ -192,6 +196,7 @@ export function ImageForm({ node, name, setName, busy, setBusy, before, leave }:
       ...(sizes.cpus && { cpus: sizes.cpus }),
       ...(sizes.memory && { memory_mib: sizes.memory }),
       ...(sizes.disk && { disk_gib: sizes.disk }),
+      ...(restricts && restricted && { admin: "restricted" as const }),
     }
     setBusy(true)
     setFailure(null)
@@ -265,6 +270,7 @@ export function ImageForm({ node, name, setName, busy, setBusy, before, leave }:
           {sizeField(MEMORY, memory, setMemory, "memory", "computer-create-memory")}
           {sizeField(DISK, disk, setDisk, "disk", "computer-create-disk")}
         </div>
+        {restricts && <RestrictAdminField checked={restricted} change={setRestricted} disabled={busy} testId="computer-create-restrict-admin" />}
         {editor}
         <p className="text-xs text-muted-foreground" data-testid="computer-create-summary">
           This computer keeps its system and home after a stop. {firewall ? "" : network === "public" ? "It can reach the public internet." : network === "none" ? "It has no network device." : "It uses this machine's default network settings."}

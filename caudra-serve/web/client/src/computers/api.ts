@@ -42,6 +42,10 @@ const progressSchema = z.object({
 })
 const availabilitySchema = z.enum(["local", "download", "unavailable"])
 const networkSchema = z.enum(["public", "none"])
+export const ADMIN_ACCESS_VALUES = ["allowed", "restricted"] as const
+/** Whether programs that run as a computer's user may become root: `AdminAccess` in
+ * `caudra-computer/src/registry/admin.rs`. */
+const adminSchema = z.enum(ADMIN_ACCESS_VALUES)
 const desktopSchema = z.discriminatedUnion("state", [
   z.object({ state: z.literal("starting") }),
   z.object({ state: z.literal("ready") }),
@@ -128,6 +132,8 @@ const computerSchema = z.object({
   home_gib: z.number().nullish(),
   /** Older nodes, whose computers are all independent, name none. */
   lifecycle: lifecycleSchema.nullish(),
+  /** Older nodes, which cannot restrict it, name none. */
+  admin: adminSchema.optional(),
 }).transform(({ next_start, revision, capabilities, ...computer }) => ({
   ...computer,
   next_start: next_start ?? null,
@@ -202,6 +208,8 @@ const systemSchema = z.object({
   published_ms: z.number().nullable(),
   /** The computers that need it, as people name them. */
   references: z.array(z.string()),
+  /** What computers that start from it get, null when the node could not read it. Older nodes name none. */
+  admin: adminSchema.nullish(),
 })
 const templateSchema = z.object({
   /** The ID of its draft computer. */
@@ -220,11 +228,15 @@ const templatesSchema = z.object({
   /** The launch protocol the node speaks, absent on one that starts no disposable or clone. */
   launches: z.number().optional(),
   initial_home: z.number().optional(),
+  /** The admin protocol the node speaks, absent on one that cannot restrict administrator access. */
+  admin: z.number().optional(),
   templates: z.array(templateSchema),
 })
 /** The launch protocol this page speaks: `PROTOCOL` in `caudra-serve/src/computers/launches.rs`. */
 export const LAUNCH_PROTOCOL = 1
 export const INITIAL_HOME_PROTOCOL = 1
+/** The admin protocol this page speaks: `ADMIN_PROTOCOL` in `caudra-computer/src/registry/templates/actions.rs`. */
+export const ADMIN_PROTOCOL = 1
 const launchAnswerSchema = z.object({ computer: computerSchema.optional() })
 /** A foreground task's output so far: `Job::view` in `caudra-serve/src/computers/launches.rs`. */
 const taskSchema = z.object({
@@ -247,6 +259,7 @@ const templateAnswerSchema = z.object({
 
 export type ComputerState = z.infer<typeof stateSchema>
 export type ComputerNetwork = z.infer<typeof networkSchema>
+export type AdminAccess = z.infer<typeof adminSchema>
 export type Computer = z.infer<typeof computerSchema>
 export type ComputerImage = z.infer<typeof imageSchema>
 export type ImageAvailability = z.infer<typeof availabilitySchema>
@@ -270,9 +283,9 @@ export type TemplateAnswer = z.infer<typeof templateAnswerSchema>
 
 export type TaskOutput = z.infer<typeof taskSchema>
 
-/** What a node says of templates: its Caudra predates them, its runtime cannot make them, or the ones it has, and whether
- * it starts disposables and clones in this page's launch protocol. */
-export type TemplateCatalog = { state: "outdated" } | { state: "unsupported" } | { state: "ready"; templates: Template[]; launches: boolean; initialHome: boolean }
+/** What a node says of templates: its Caudra predates them, its runtime cannot make them, or the ones it has, whether
+ * it starts disposables and clones in this page's launch protocol, and whether it restricts administrator access. */
+export type TemplateCatalog = { state: "outdated" } | { state: "unsupported" } | { state: "ready"; templates: Template[]; launches: boolean; initialHome: boolean; admin: boolean }
 
 /** The computer and boot an action was asked for, which the node refuses once it booted again or another took the name. */
 export interface Fence {
@@ -286,8 +299,9 @@ export interface TemplateSize {
   home_gib: number
 }
 
-/** A change to the templates of a node. Each but `pin` is made from the template's `revision`, and `pin` from the linked
- * computer's lifecycle revision. */
+/** A change to the templates of a node. Each but `pin` and `admin` is made from the template's `revision`, and `pin` from
+ * the linked computer's lifecycle revision. `admin` sets the administrator access of a draft, or of an independent
+ * computer while it is stopped. */
 export type TemplateAction =
   | ({ action: "draft"; name: string; image: string; digest: string } & TemplateSize)
   | ({ action: "link"; name: string; template: string; version: number; follow: boolean; firewall?: FirewallPolicy } & TemplateSize)
@@ -297,9 +311,11 @@ export type TemplateAction =
   | { action: "retire"; template: string; revision: number; system: number }
   | { action: "revert"; template: string; revision: number; version: number }
   | { action: "pin"; id: string; revision: number; version: number | null }
+  | { action: "admin"; id: string; admin: AdminAccess }
 
-/** Where a disposable computer starts from: a published template version, or a base image on the machine. */
-export type DisposableSource = { kind: "template"; template: string; version: number } | { kind: "image"; image: string; digest: string }
+/** Where a disposable computer starts from: a published template version, whose administrator access it takes, or a base
+ * image on the machine. */
+export type DisposableSource = { kind: "template"; template: string; version: number } | { kind: "image"; image: string; digest: string; admin?: AdminAccess }
 
 /** A disposable computer's source, size, lifetime in minutes, and the firewall it starts with, offline when left out. */
 export type DisposableRequest = { source: DisposableSource; minutes: number; firewall?: FirewallPolicy } & TemplateSize
@@ -341,6 +357,8 @@ export interface CreateComputer {
   project?: string
   /** An absolute path of an image archive on the node's machine, loaded first as `image`. */
   archive?: string
+  /** Allowed when left out. */
+  admin?: AdminAccess
 }
 
 /** Why a node refused a computer call: its words, and the `reason` to branch on, null when it gave none. */
@@ -442,7 +460,7 @@ async function templateCatalog(answer: Promise<unknown>): Promise<TemplateCatalo
   }
   const parsed = templatesSchema.safeParse(body)
   if (!parsed.success) return { state: "outdated" }
-  return parsed.data.supported ? { state: "ready", templates: parsed.data.templates, launches: parsed.data.launches === LAUNCH_PROTOCOL, initialHome: parsed.data.initial_home === INITIAL_HOME_PROTOCOL } : { state: "unsupported" }
+  return parsed.data.supported ? { state: "ready", templates: parsed.data.templates, launches: parsed.data.launches === LAUNCH_PROTOCOL, initialHome: parsed.data.initial_home === INITIAL_HOME_PROTOCOL, admin: parsed.data.admin === ADMIN_PROTOCOL } : { state: "unsupported" }
 }
 
 function decoded(base64: string): Uint8Array {

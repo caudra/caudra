@@ -13,10 +13,13 @@ A computer is a Linux microVM with its own disk. `caudra serve` runs it, and the
 - `computer.terminal(name)` opens a login shell for work that keeps running, such as a server, a REPL or a program that asks questions. Type into it with `computer.send(terminal, keys)` and read it with `computer.since(terminal, cursor)`, or with `computer.screen(terminal)` for a full-screen program.
 - `shell` runs on this machine, never in a computer. Run work meant for a computer through `exec` or a terminal.
 - Use `exec` and terminals for shell work, even on a computer with a desktop. They are faster and their output is text.
+- Commands run as the image's user, `ubuntu` in Caudra's images. For administrator work, such as `apt-get install`, use `sudo -n`, which fails instead of waiting for a password.
+- When `computer.get(name)` shows `admin: "restricted"`, `sudo` and every other set-user-ID program are off. Install into the home directory instead, or ask the user to allow administrator access.
 
 ## Move files
 
 - `computer.read(name, path)` and `computer.write(name, path, text)` read and write text files in the computer.
+- Reads, writes and uploads run as the image's user. To write a file only root may change, run `sudo -n tee` through `exec`.
 - `computer.upload(name, local, path)` copies a project file in, and `computer.download(name, path, local)` copies a file out into the project, up to 16 MiB each.
 
 ## Use the desktop

@@ -1,5 +1,6 @@
 import { z } from "zod"
 
+import { ADMIN_ACCESS_VALUES } from "@/computers/api"
 import { firewallPolicySchema, presetRefSchema } from "@/computers/firewall"
 import { nodeIdSchema } from "@/lib/node"
 import type { TokenStorage } from "@/store/shell"
@@ -21,6 +22,8 @@ const shortcutSchema = z.object({
   home_gib: z.number().int().positive(),
   firewall: firewallPolicySchema,
   presets: z.array(presetRefSchema).optional(),
+  /** Asked of a disposable from an image. A template version sets its own. */
+  admin: z.enum(ADMIN_ACCESS_VALUES).optional(),
 })
 
 /** A saved way to start a disposable computer, which starts a fresh one each time. */
@@ -30,7 +33,7 @@ export const SHORTCUT = "Shortcut"
 export const NO_SHORTCUT = "None"
 export const SAVE_SHORTCUT = "Save as shortcut"
 export const SHORTCUT_NAME = "Shortcut name"
-export const SHORTCUT_HINT = "Kept in this browser. It saves the source, view, lifetime, size and network, never a command."
+export const SHORTCUT_HINT = "Kept in this browser. It saves the source, view, lifetime, size, network and administrator access, never a command."
 export const SHORTCUT_NAME_PROBLEM = `Enter a name of 1 to ${MAX_SHORTCUT_NAME} characters.`
 export const REMOVE_SHORTCUT = "Remove shortcut"
 export const SHORTCUT_FRESH = "Each start makes a fresh computer."

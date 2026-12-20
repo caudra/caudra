@@ -3,6 +3,7 @@ import { cn } from "cn"
 import { FolderOpenIcon, LoaderCircleIcon, PencilRulerIcon, PlusIcon, UploadIcon } from "lucide-react"
 import { toast } from "sonner"
 
+import { ADMIN_ACCESS, adminLabel } from "@/computers/admin"
 import type { Computer, ComputerRefusal, Template, TemplateAnswer, TemplateSize } from "@/computers/api"
 import { OFFLINE_POLICY } from "@/computers/firewall"
 import {
@@ -456,6 +457,7 @@ export function PublishDialog({ node, template, system: systemId, linked, close,
               )}
               <DetailRow name={NOT_INCLUDED}>{viewHome ? DRAFT_HOME_EXCLUDED : HOME_EXCLUDED}</DetailRow>
               {system && <DetailRow name={SIZE}>{capacityText(system.size_bytes)}</DetailRow>}
+              {system?.admin && <DetailRow name={ADMIN_ACCESS}><span data-testid="template-publish-admin">{adminLabel(system.admin)}</span></DetailRow>}
             </DetailList>
             <Notice tone="warning">{viewHome ? INITIAL_HOME_SECRETS : SECRETS_WARNING}</Notice>
             <section aria-labelledby={`${id}-who`} className="flex flex-col gap-1 text-sm">

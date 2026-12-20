@@ -1,3 +1,5 @@
+#[path = "templates/admin.rs"]
+mod admin;
 #[path = "templates/firewall.rs"]
 mod firewall;
 #[path = "templates/initial_home.rs"]

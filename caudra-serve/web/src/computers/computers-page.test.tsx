@@ -4,6 +4,7 @@ import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { linkedNode, listing, LINKED } from "@/chat/machine/fixtures"
+import { ADMIN_RESTRICTED_PILL, ADMIN_STOP_FIRST } from "@/computers/admin"
 import { computerPath, computersPath, type Computer, type ComputerImage, type RuntimeStatus, type TransferProgress } from "@/computers/api"
 import type { LinkedNode } from "@/nodes/api"
 import { createAppStore, StoreContext } from "@/store"
@@ -439,6 +440,44 @@ test("a computer is created on the only machine with its kernel installed", asyn
   await act(async () => testId("computer-create-submit")!.click())
   await settled()
   expect(sent).toEqual([{ path: LINKED_LIST, method: "POST", body: { name: LINKED_NAME, image: LINKED_IMAGE } }])
+})
+
+test.each([
+  ["restricted", true, { admin: "restricted" }],
+  ["left allowed", false, {}],
+])("a create on a node that restricts administrator access sends it only when %s", async (_, restrict, asked) => {
+  const { sent } = await mount(server({ computers: [], runtime: INSTALLED }, (path, method) => {
+    if (path === `${LIST}/_templates`) return Response.json({ protocol: 1, supported: true, admin: 1, templates: [] })
+    if (path === LIST && method === "POST") return Response.json(computer(NAME, "creating"), { status: 202 })
+    return undefined
+  }), "/hub/computers?create=true")
+  await act(async () => type(testId("computer-create-reference") as HTMLInputElement, LINKED_IMAGE))
+  await act(async () => type(testId("computer-create-name") as HTMLInputElement, NAME))
+  if (restrict) await act(async () => testId("computer-create-restrict-admin")!.click())
+  await act(async () => testId("computer-create-submit")!.click())
+  await settled()
+  expect(sent).toEqual([{ path: LIST, method: "POST", body: { name: NAME, image: LINKED_IMAGE, ...asked } }])
+})
+
+test("a node that cannot restrict administrator access offers no such option", async () => {
+  await mount(server({ computers: [], runtime: INSTALLED }, (path) => (path === `${LIST}/_templates` ? Response.json({ protocol: 1, supported: true, templates: [] }) : undefined)), "/hub/computers?create=true")
+  expect(testId("computer-create-dialog")).not.toBeNull()
+  expect(testId("computer-create-restrict-admin")).toBeNull()
+})
+
+test.each([
+  ["running restricted computer", { admin: "restricted" }, "running", true, true],
+  ["computer from a node that does not tell its administrator access", {}, "stopped", false, false],
+] as const)("a %s shows it in its row, and its menu offers to change it accordingly", async (_, admin, state, pill, offered) => {
+  await mount(server({ computers: [{ ...computer(NAME, state), ...admin }], runtime: INSTALLED }))
+  const row = testId("computer-row")!
+  expect(testId("computer-admin-restricted", row)?.textContent ?? null).toBe(pill ? ADMIN_RESTRICTED_PILL : null)
+  await act(async () => testId("computer-menu", row)!.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true })))
+  expect(testId("computer-change-admin") !== null).toBe(offered)
+  if (!offered) return
+  await act(async () => testId("computer-change-admin")!.click())
+  expect(testId("computer-admin-stop-first")!.textContent).toBe(ADMIN_STOP_FIRST)
+  expect(testId("computer-admin-submit")!.hasAttribute("disabled")).toBe(true)
 })
 
 function within(parent: HTMLElement, text: string): HTMLElement {

@@ -2,7 +2,8 @@ import { useEffect, useId, useRef, useState, type FormEvent } from "react"
 import { ChevronDownIcon, LoaderCircleIcon, TimerIcon } from "lucide-react"
 import { toast } from "sonner"
 
-import type { ComputerRefusal, DisposableRequest, LaunchAction } from "@/computers/api"
+import { adminSupported, versionAdminText } from "@/computers/admin"
+import type { ComputerRefusal, DisposableRequest, DisposableSource, LaunchAction } from "@/computers/api"
 import { OFFLINE_POLICY, widens, type FirewallPolicy, type PresetRef } from "@/computers/firewall"
 import {
   AT_THE_LATEST,
@@ -56,6 +57,7 @@ import { Field } from "#web/env/env-sections"
 import { useFocusReturn } from "#web/hooks/use-focus-return"
 import { useClock } from "#web/hooks/use-now"
 import { useOpenComputerDesktop, useOpenComputerTerminal, useShowComputers } from "./address"
+import { RestrictAdminField } from "./admin-access"
 import { CANCEL, MachineSelect } from "./create-dialog"
 import { LaunchNetwork, SaveShortcut, ShortcutPicker } from "./launch-network"
 import { sentence } from "./parts"
@@ -156,6 +158,8 @@ export function StartDisposableSheet({ machines, start, close }: { machines: Nod
   const openDesktop = useOpenComputerDesktop()
   const openTerminal = useOpenComputerTerminal()
   const showComputers = useShowComputers()
+  const restricts = useApp((state) => adminSupported(nodeComputers(state, node).templates))
+  const [restricted, setRestricted] = useState(false)
   const [chosen, setChosen] = useState<string | null>(start?.source ?? null)
   const option = chosen === null ? sources.find((candidate) => candidate.key === recentSource()) ?? sources[0] : sources.find((candidate) => candidate.key === chosen)
   useEffect(() => {
@@ -194,6 +198,8 @@ export function StartDisposableSheet({ machines, start, close }: { machines: Nod
   }, [])
   const deadline = useClock((now) => Math.ceil((now + minutes * MINUTE_MS) / MINUTE_MS) * MINUTE_MS)
   const sized = size && sizeOf(size)
+  const fromImage = option?.source.kind === "image"
+  const admin = restricts && fromImage && restricted ? { admin: "restricted" as const } : {}
   const needsFirewall = !firewalls && chosenPolicy.mode !== "offline"
   const ready = read && !busy && unavailable === null && !gone && !needsFirewall && option !== undefined && sized !== null && (view !== "task" || command.trim() !== "") && (consented || !widens(OFFLINE_POLICY, policy))
   const choose = (key: string) => {
@@ -212,12 +218,13 @@ export function StartDisposableSheet({ machines, start, close }: { machines: Nod
     setAsked(next.view)
     setMinutes(LIFETIMES.some((value) => value === next.minutes) ? next.minutes : DEFAULT_LIFETIME)
     setTyped(typedSize(next))
+    setRestricted(next.admin === "restricted")
     setPolicy(next.firewall, next.presets)
   }
   const keep = (name: string) => {
     if (!option || !sized || view === "task") return
     try {
-      setShortcuts(keepShortcut(localStorage, { name, node, source: option.key, view, minutes, ...sized, firewall: policy, presets }))
+      setShortcuts(keepShortcut(localStorage, { name, node, source: option.key, view, minutes, ...sized, firewall: policy, presets, ...admin }))
       toast.success(shortcutSaved(name))
     } catch {
       toast.error(SHORTCUT_NOT_KEPT)
@@ -234,7 +241,8 @@ export function StartDisposableSheet({ machines, start, close }: { machines: Nod
   const submit = async (event: FormEvent) => {
     event.preventDefault()
     if (!ready || !option || !sized) return
-    const request: DisposableRequest = { source: option.source, minutes, ...sized, ...(firewalls && { firewall: policy }) }
+    const source: DisposableSource = option.source.kind === "image" ? { ...option.source, ...admin } : option.source
+    const request: DisposableRequest = { source, minutes, ...sized, ...(firewalls && { firewall: policy }) }
     const action: LaunchAction = view === "task" ? { action: "run", request, command: commandArgv(command) } : { action: "start", ...request }
     setBusy(true)
     setFailure(null)
@@ -279,6 +287,8 @@ export function StartDisposableSheet({ machines, start, close }: { machines: Nod
             {option && unavailable === null && !gone && (
               <>
                 <ViewChoice view={view} choose={setAsked} desktop={option.desktop} disabled={busy} />
+                {restricts && fromImage && <RestrictAdminField checked={restricted} change={setRestricted} disabled={busy} testId="disposable-restrict-admin" />}
+                {restricts && option.admin !== null && <p className="text-xs text-muted-foreground" data-testid="disposable-version-admin">{versionAdminText(option.admin)}</p>}
                 {view === "task" && (
                   <Field id={`${id}-command`} label={COMMAND} hint={COMMAND_HINT} problem={null}>
                     <Textarea id={`${id}-command`} value={command} disabled={busy} rows={2} autoCapitalize="none" spellCheck={false} aria-describedby={`${id}-command-hint`} onChange={(event) => setCommand(event.target.value)} className="min-h-11 font-mono" data-testid="disposable-command" />

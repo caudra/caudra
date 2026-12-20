@@ -53,6 +53,25 @@ Each computer owns its files. The choice you make at creation determines which o
 
 Existing computers stay independent. A linked computer loses changes outside `/home` even on an idle stop or a restart for a size change. Install software for repeated use in the template. Files in the linked computer's home can still change how that software runs.
 
+## Administrator access
+
+In both catalog images, the `ubuntu` user runs `sudo` without a password, and no account has a password to log in with. Terminals, commands and the agent's calls run as `ubuntu`. Agents use `sudo -n` for administrator work, such as installing packages.
+
+**Administrator access** decides whether programs in a computer can become root:
+
+| Setting | Effect |
+|---|---|
+| Allowed | The default. The image decides. Both catalog images allow `sudo`. |
+| Restricted | Each start turns off `sudo`, `su` and every other set-user-ID program. Terminals, commands, and file reads and writes run as the image's user. If Caudra cannot turn them off, the computer stops. |
+
+- Restrict access in **New computer** or **Start disposable** when you start from an image, or pass `--restrict-admin` to `caudra computer create`, `disposable` or `run`. The image must run its programs as a user other than root.
+- To change an independent computer, stop it and choose **Administrator access…**, or run `caudra computer admin NAME restricted`.
+- A template draft is never restricted, so `Admin terminal` keeps working. Set the access in the draft, and the versions you seal from it next keep it. Linked computers and disposables take the access from their version, and clones keep the setting of the computer they copy.
+- Existing computers and versions keep allowed access.
+
+> [!WARNING]
+> While access is allowed, any program that runs as `ubuntu` can become root, including one that a file in `/home` starts at login. A linked computer keeps `/home` across starts, so such a file regains root at each start, even though the system is fresh. Restrict access when you do not trust what runs in the computer. Releases before 0.3.0-preview.2 ignore the setting of an independent computer and refuse to start a restricted template version.
+
 ## Publish a template
 
 A template gives computers on one machine a common starting system without sharing a home.
@@ -212,9 +231,9 @@ Each row shows the computer's state, image and creator. `Open desktop` appears w
 
 ## Agents
 
-The agent can use `computer.images({ published: true })` to find published versions. With approval, `computer.create` can pin a linked computer to a version or start a disposable for that session. Both start offline. Only you can edit a draft, publish a version, clone disks, keep a disposable or widen its firewall.
+The agent can use `computer.images({ published: true })` to find published versions. With approval, `computer.create` can pin a linked computer to a version or start a disposable for that session. Both start offline. Only you can edit a draft, publish a version, change administrator access, clone disks, keep a disposable or widen its firewall.
 
-The agent drives computers with the `computer` module of [`code`](/docs/code/#modules). `exec` runs a command to its end and returns its output, filtered as `shell` output is. `terminal` opens a shell the agent types into with `send` and reads with `since` or `screen`. `read`, `write`, `upload`, and `download` move files in and out. `await help("computer")` returns every call with its signature.
+The agent drives computers with the `computer` module of [`code`](/docs/code/#modules). `exec` runs a command to its end and returns its output, filtered as `shell` output is. `terminal` opens a shell the agent types into with `send` and reads with `since` or `screen`. `read`, `write`, `upload`, and `download` move files in and out as the image's user. `await help("computer")` returns every call with its signature.
 
 On an image with a desktop, such as `desktop-ubuntu`, the agent can also use the desktop. `screenshot` saves a picture of the screen on your machine for the agent to look at. `click`, `double_click`, `move`, `drag`, and `scroll` point at places in that screenshot, `type` and `key` send keystrokes, and `clipboard` reads or sets the clipboard. The agent takes a screenshot before its first click or keystroke, since those go through the connection the screenshot opened. The agent still runs shell work with `exec` and terminals, which are faster and return text. On an image without a desktop, these calls fail with "image has no desktop".
 
