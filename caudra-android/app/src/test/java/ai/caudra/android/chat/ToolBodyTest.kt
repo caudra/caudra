@@ -99,7 +99,7 @@ class ToolBodyTest {
         transcript.apply(update("in_progress", JSONObject().put("toolName", "shell").put("card", JSONObject(SHELL_CARD)), "cargo test",
             JSONObject().put("command", "cargo test\n  --lib")))
         assertEquals("Running", call().summary().verb)
-        assertEquals(ToolTone.Busy, call().summary().tone)
+        assertEquals(ToolTone.Running, call().summary().tone)
         transcript.apply(update("completed", JSONObject().put("output", JSONObject(SHELL_OUTPUT)).put("durationMs", 8100).put("annotation", "2 lines · ~40 tokens")))
         val call = call()
         val shell = call.body as ToolBody.Shell
@@ -149,7 +149,7 @@ class ToolBodyTest {
         )
         assertTrue(changes.applied)
         val failed = ToolCall("tool:c", "src/answer.ts", "edit", ToolStatus.Done, body = changes.copy(applied = false))
-        assertEquals("Not applied", failed.problem())
+        assertEquals("Not applied", failed.body.problem())
         assertTrue(failed.opensByDefault())
     }
 
@@ -169,14 +169,14 @@ class ToolBodyTest {
         assertEquals(listOf(false, false), search.files[0].lines.map { it.gap })
         assertEquals(listOf(SearchLine(133, "const followOutput", true, false), SearchLine(222, "<FollowOutput/>", true, true)), search.files[1].lines)
         val empty = ToolCall("tool:c", "x", "search", ToolStatus.Done, body = body("""{"GrepResult":{"entries":[]}}"""))
-        assertEquals("Nothing found", empty.problem())
+        assertEquals("Nothing found", empty.body.problem())
         val capped = body("""{"GrepResult":{"entries":[],"capped":{"files_scanned":10,"files_listed":3}}}""") as ToolBody.Search
         assertEquals(10, capped.scanned)
     }
 
     @Test fun batchesNestTheirCallsWithStatusesScriptsAndBodies() {
         val calls = (body(BATCH_OUTPUT) as ToolBody.Calls).calls
-        assertEquals(listOf("file_read" to ToolStatus.Done, "shell" to ToolStatus.Failed), calls.map { it.name to it.status })
+        assertEquals(listOf("file_read" to ToolTone.Done, "shell" to ToolTone.Failed), calls.map { it.name to it.tone })
         assertEquals(ToolBody.Text(Clip(listOf("# Caudra"), 0), false), calls[0].body)
         assertEquals("cargo fmt --check", calls[1].script)
         assertEquals("Read file · README.md", calls[0].heading())
@@ -190,6 +190,39 @@ class ToolBodyTest {
             current = current.calls.single().body
         }
         assertEquals(4, depth)
+    }
+
+    @Test fun queuedApprovalRunningAndCancelledCallsHaveSeparateStates() {
+        transcript.apply(update("pending"))
+        assertEquals(ToolTone.Queued, call().summary().tone)
+        transcript.apply(update("in_progress", JSONObject().put("stage", "awaitingApproval")))
+        assertEquals(ToolTone.Approval, call().summary().tone)
+        transcript.apply(update("in_progress", JSONObject().put("stage", JSONObject.NULL)))
+        assertEquals(ToolTone.Running, call().summary().tone)
+        transcript.apply(update("failed", JSONObject().put("outcome", "cancelled")))
+        assertEquals(ToolTone.Cancelled, call().summary().tone)
+        assertEquals("Cancelled", call().summary().state)
+    }
+
+    @Test fun sparseBatchProgressKeepsNestedToolIdentityAndSettledWarnings() {
+        transcript.apply(update("in_progress", JSONObject().put("toolName", "batch")))
+        fun progress(index: Int, name: String, status: String, id: String = "c", output: String? = null) {
+            val entry = JSONObject().put("tool", name).put("status", status).put("output", output?.let(::JSONObject))
+            transcript.event(JSONObject().put("event", JSONObject().put("id", id).put("type", "batch_progress").put("index", index).put("entry", entry)))
+        }
+        fun calls() = (call().body as ToolBody.Calls).calls
+        progress(2, "shell", "AwaitingApproval")
+        progress(0, "batch", "Running")
+        progress(0, "file_glob", "Pending", "c:0")
+        assertEquals(listOf(0, 2), calls().map { it.index })
+        assertEquals(listOf(ToolTone.Running, ToolTone.Approval), calls().map { it.tone })
+        assertEquals(ToolTone.Queued, (calls().first().body as ToolBody.Calls).calls.single().tone)
+        progress(2, "shell", "Success", output = SHELL_OUTPUT)
+        progress(2, "shell", "Running")
+        assertEquals(ToolTone.Warning, calls().last().tone)
+        transcript.apply(update("completed", JSONObject().put("output", JSONObject(BATCH_OUTPUT))))
+        progress(2, "shell", "Running")
+        assertEquals(listOf("file_read", "shell"), calls().map { it.name })
     }
 
     @Test fun todoPreviewsBecomeTheResultInPlace() {

@@ -40,14 +40,18 @@ private val TOOL_NAMES = mapOf(
     "execution_environment" to "Execution environment", "tool_output" to "Retrieve output", "image_generate" to "Generate image",
 )
 private val OUTCOMES = mapOf(
-    "cancelled" to "Cancelled",
     "timeout" to "Timed out",
     "denied" to "Denied",
     "not_found" to "Not found",
     "invalid_input" to "Invalid input",
 )
 
-internal enum class ToolTone { Busy, Done, Warning, Failed }
+internal enum class ToolTone(val label: String) {
+    Queued("Queued"), Drafting("Drafting"), Approval("Approval needed"), Running("Running"),
+    Done("Done"), Warning("Warning"), Failed("Failed"), Cancelled("Cancelled");
+
+    val active get() = this == Queued || this == Drafting || this == Approval || this == Running
+}
 
 internal data class ToolSummary(
     val verb: String?,
@@ -81,37 +85,35 @@ internal fun ToolBody.Shell.exitLabel(): String? = when {
     else -> null
 }
 
-internal fun ToolCall.problem(): String? = when (val body = body) {
-    is ToolBody.Shell -> body.exitLabel()
-    is ToolBody.Changes -> if (body.applied) null else "Not applied"
-    is ToolBody.Fields -> if (body.failed) "Returned an error" else null
-    is ToolBody.Search -> if (body.matches == 0 && body.scanned == null) "Nothing found" else null
+internal fun ToolBody?.problem(): String? = when (this) {
+    is ToolBody.Shell -> exitLabel()
+    is ToolBody.Changes -> if (applied) null else "Not applied"
+    is ToolBody.Fields -> if (failed) "Returned an error" else null
+    is ToolBody.Search -> if (matches == 0 && scanned == null) "Nothing found" else null
     else -> null
 }
 
 internal fun ToolCall.summary(): ToolSummary {
-    val problem = problem()
+    val problem = body.problem()
     val name = if (shell) "shell" else tool ?: hints?.family?.takeIf { it in ACTIONS }
         ?: title.takeIf { it in ACTIONS || it in TOOL_NAMES || kind == "other" && TOOL_ID.matches(it) }
     val verbs = ACTIONS[name] ?: hints?.verbs
     val verb = verbs?.let { verb(it) } ?: hints?.label?.takeUnless { namesTool(it, name) }
     val target = target(name, verb)
-    val state = when (status) {
-        ToolStatus.Pending -> when (stage) {
-            DRAFTING -> "Drafting"
-            AWAITING_APPROVAL -> "Approval needed"
-            else -> "Waiting"
-        }
-        ToolStatus.Running -> "Running"
-        ToolStatus.Done -> problem ?: "Done"
-        ToolStatus.Failed -> OUTCOMES[outcome] ?: problem ?: "Failed"
+    val tone = when {
+        status == ToolStatus.Failed -> if (outcome == "cancelled") ToolTone.Cancelled else ToolTone.Failed
+        status == ToolStatus.Done -> if (problem == null) ToolTone.Done else ToolTone.Warning
+        stage == AWAITING_APPROVAL -> ToolTone.Approval
+        stage == DRAFTING -> ToolTone.Drafting
+        status == ToolStatus.Running -> ToolTone.Running
+        else -> ToolTone.Queued
     }
-    val tone = when (status) {
-        ToolStatus.Pending, ToolStatus.Running -> ToolTone.Busy
-        ToolStatus.Done -> if (problem == null) ToolTone.Done else ToolTone.Warning
-        ToolStatus.Failed -> if (outcome == "cancelled") ToolTone.Warning else ToolTone.Failed
+    val state = when (tone) {
+        ToolTone.Failed -> OUTCOMES[outcome] ?: problem ?: tone.label
+        ToolTone.Warning -> problem ?: tone.label
+        else -> tone.label
     }
-    val qualifier = state.takeUnless { status == ToolStatus.Running || (status == ToolStatus.Done && problem == null) }
+    val qualifier = state.takeUnless { tone == ToolTone.Running || tone == ToolTone.Done }
     val result = body as? ToolBody.Shell
     val took = (durationMs ?: result?.durationMs)?.takeIf { status == ToolStatus.Done || status == ToolStatus.Failed }?.let(::elapsed)
     val exit = if (qualifier == null && result?.exit == 0) "Exit 0" else qualifier

@@ -113,7 +113,10 @@ private fun PrivateConversation(chat: PrivateChat, hide: (Boolean) -> Unit) {
                             Surface(Modifier.align(Alignment.End), shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.primaryContainer) {
                                 SelectionContainer { Text(turn.question, Modifier.padding(16.dp)) }
                             }
-                            for (tool in turn.tools) Text(toolName(tool), style = MaterialTheme.typography.labelLarge)
+                            for (tool in turn.tools) Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                ToolIcon(toolIcon(tool))
+                                Text(toolName(tool), style = MaterialTheme.typography.labelLarge)
+                            }
                             if (turn.answer.isNotEmpty()) Markdown(turn.answer, privateChat = true, streaming = state.running && turn === state.turns.lastOrNull())
                             turn.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                         }
@@ -156,7 +159,10 @@ internal fun PrivateReview(ask: PrivatePermission, root: String, stop: () -> Uni
             Text("Review request", style = MaterialTheme.typography.headlineSmall)
             if (readable) {
                 Text(root)
-                Text(ask.tool, style = MaterialTheme.typography.titleMedium)
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    ToolIcon(toolIcon(ask.tool, "permission"), ToolTone.Approval)
+                    Text(ask.tool, style = MaterialTheme.typography.titleMedium)
+                }
                 SelectionContainer { Text(ask.detail, fontFamily = FontFamily.Monospace) }
             } else Text("Caudra can’t show this request safely. Deny it or stop the reply.", color = MaterialTheme.colorScheme.error)
         }

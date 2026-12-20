@@ -108,11 +108,28 @@ class ToolCardTest {
 
     @Test fun nestedCommandsKeepTheirReadableLabelAndTheirSyntax() {
         val source = "grep -n 'build' Makefile"
-        val nested = NestedCall("shell", "shell", ToolStatus.Done, source, null, null)
+        val nested = NestedCall("shell", "shell", ToolTone.Done, source, null, null)
         show(ToolCall("tool:b", "batch", "other", ToolStatus.Done, body = ToolBody.Calls(listOf(nested), null)))
         ui.onNodeWithText("Shell command").performClick()
         val command = ui.onNodeWithText(source).fetchSemanticsNode().config[SemanticsProperties.Text].single()
         assertEquals(3, command.spanStyles.map { it.item.color }.distinct().size)
+    }
+
+    @Test fun batchRowsAnnounceEachStateOnceAndKeepDiffCounts() {
+        val file = FileChange("a", 2, 1, emptyList(), 0, false)
+        val calls = listOf(
+            NestedCall("file_edit", "a", ToolTone.Done, null, ToolBody.Changes(listOf(file), true, false), null),
+            NestedCall("webfetch", "", ToolTone.Running, null, null, null, index = 1),
+            NestedCall("shell", "", ToolTone.Approval, null, null, null, index = 2),
+            NestedCall("file_glob", "", ToolTone.Queued, null, null, null, index = 3),
+        )
+        show(ToolCall("tool:b", "batch", "other", ToolStatus.Running, body = ToolBody.Calls(calls, null)))
+        for ((index, call) in calls.withIndex()) {
+            val label = if (index == 0) "Done, collapsed" else call.tone.label
+            ui.onNodeWithText(call.heading()).assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, label))
+        }
+        ui.onAllNodesWithContentDescription("2 lines added, 1 removed", useUnmergedTree = true).onFirst().assertExists()
+        ui.onNode(SemanticsMatcher.keyIsDefined(SemanticsProperties.ProgressBarRangeInfo)).assertDoesNotExist()
     }
 
     @Test fun editsOpenWithTheirDiffAndSpokenCounts() {

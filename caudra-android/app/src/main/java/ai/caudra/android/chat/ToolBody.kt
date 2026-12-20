@@ -5,7 +5,7 @@ import ai.caudra.android.apps.visibleText
 import org.json.JSONArray
 import org.json.JSONObject
 
-private const val MAX_DEPTH = 3
+internal const val MAX_DEPTH = 3
 private const val MAX_ITEMS = 100
 private const val MAX_LINES = 400
 private const val MAX_LINE_CHARS = 2000
@@ -44,8 +44,8 @@ internal data class TaskItem(val label: String, val state: String, val result: S
 internal data class Field(val label: String, val value: String)
 
 internal data class NestedCall(
-    val name: String, val summary: String, val status: ToolStatus, val script: String?, val body: ToolBody?, val error: String?,
-    val scriptPreview: Boolean = false,
+    val name: String, val summary: String, val tone: ToolTone, val script: String?, val body: ToolBody?, val error: String?,
+    val scriptPreview: Boolean = false, val index: Int = 0,
 )
 
 internal data class Verbs(val plain: String, val present: String, val past: String)
@@ -191,7 +191,7 @@ internal fun toolBody(output: JSONObject, depth: Int = 0): ToolBody? {
         "Shell" -> fields?.let(::shell)
         "TodoList" -> (value as? JSONArray)?.let { ToolBody.Todos(todos(it)) }
         "Tasks" -> (value as? JSONArray)?.let(::tasks)
-        "Batch" -> fields?.let { ToolBody.Calls(it.firstObjects("entries").map { entry -> batchCall(entry, depth) }, it.text("text")?.takeIf(String::isNotBlank)?.let(::oneLine)) }
+        "Batch" -> fields?.let { ToolBody.Calls(it.firstObjects("entries").mapIndexed { i, entry -> batchCall(entry, depth, i) }, it.text("text")?.takeIf(String::isNotBlank)?.let(::oneLine)) }
         "Code" -> fields?.let { snippet(it, depth) }
         "Index" -> fields?.let(::index)
         "Mcp" -> fields?.let(::mcp)
@@ -216,7 +216,7 @@ internal fun previewBody(preview: JSONObject): ToolBody? {
     if (preview.has("deferred")) return null
     preview.optJSONArray("todos")?.let { return ToolBody.Todos(todos(it)) }
     if (preview.optJSONArray("patch") != null) return ToolBody.Changes(preview.firstObjects("patch").map(::patchChange), applied = true, proposed = true)
-    if (preview.optJSONArray("roster") != null) return ToolBody.Calls(preview.firstObjects("roster").map { batchCall(it, 0) }, null)
+    if (preview.optJSONArray("roster") != null) return ToolBody.Calls(preview.firstObjects("roster").mapIndexed { i, entry -> batchCall(entry, 0, i) }, null)
     return null
 }
 
@@ -394,37 +394,74 @@ private fun tasks(array: JSONArray): ToolBody.Tasks = ToolBody.Tasks((0 until mi
     TaskItem(oneLine(it.text("label") ?: it.text("task_id").orEmpty()), oneLine(it.text("state").orEmpty().replace('_', ' ')), it.text("result_preview")?.takeIf(String::isNotBlank)?.let(::oneLine))
 })
 
-private fun nestedStatus(status: String?): ToolStatus = when (status) {
-    "Running", "running" -> ToolStatus.Running
-    "Success", "success" -> ToolStatus.Done
-    "Error", "error", "refused" -> ToolStatus.Failed
-    else -> ToolStatus.Pending
+internal fun ToolBody?.progress(event: JSONObject, path: List<Int>, depth: Int = 0): ToolBody? {
+    val calls = when (this) {
+        is ToolBody.Calls -> calls
+        is ToolBody.Snippet -> calls
+        null -> emptyList()
+        else -> return null
+    }
+    val index = path.getOrNull(depth) ?: (event.opt("index") as? Int) ?: return null
+    if (index !in 0 until MAX_ITEMS) return null
+    val slot = calls.binarySearchBy(index) { it.index }
+    val previous = calls.getOrNull(slot)
+    val next = when {
+        depth < path.size -> {
+            if (previous == null || !previous.tone.active) return null
+            previous.copy(body = previous.body.progress(event, path, depth + 1) ?: return null)
+        }
+        event.text("type") == "batch_progress" -> batchCall(event.optJSONObject("entry") ?: return null, depth, index)
+        else -> codeCall(event.optJSONObject("call") ?: return null, depth, index)
+    }
+    if (previous != null && !previous.tone.active && next.tone.active) return null
+    val changed = calls.toMutableList()
+    if (slot < 0) changed.add(-slot - 1, next) else changed[slot] = next
+    return when (this) {
+        is ToolBody.Calls -> copy(calls = changed)
+        is ToolBody.Snippet -> copy(calls = changed)
+        else -> if (event.text("type") == "batch_progress") ToolBody.Calls(changed, null)
+            else ToolBody.Snippet(null, changed, null, null, null)
+    }
 }
 
-private fun batchCall(entry: JSONObject, depth: Int): NestedCall {
+private fun nestedTone(status: String?, body: ToolBody?): ToolTone = when (status) {
+    "Drafting" -> ToolTone.Drafting
+    "AwaitingApproval" -> ToolTone.Approval
+    "Running", "running" -> ToolTone.Running
+    "Success", "success" -> if (body.problem() == null) ToolTone.Done else ToolTone.Warning
+    "Error", "error", "refused" -> ToolTone.Failed
+    "Cancelled", "cancelled" -> ToolTone.Cancelled
+    else -> ToolTone.Queued
+}
+
+private fun batchCall(entry: JSONObject, depth: Int, index: Int): NestedCall {
     val input = entry.optJSONObject("input")?.let { it.optJSONObject("Script") ?: it.optJSONObject("Code") }
     val source = input?.text("code")
     val script = source?.let(::scriptText)
+    val body = entry.optJSONObject("output")?.takeIf { depth < MAX_DEPTH }?.let { toolBody(it, depth + 1) }
     return NestedCall(
+        index = index,
         name = oneLine(entry.text("tool").orEmpty()),
         summary = oneLine(entry.text("summary").orEmpty()),
-        status = nestedStatus(entry.text("status")),
+        tone = nestedTone(entry.text("status"), body),
         script = script,
         scriptPreview = script != source,
-        body = entry.optJSONObject("output")?.takeIf { depth < MAX_DEPTH }?.let { toolBody(it, depth + 1) },
+        body = body,
         error = null,
     )
 }
 
-private fun codeCall(call: JSONObject, depth: Int): NestedCall {
+private fun codeCall(call: JSONObject, depth: Int, index: Int): NestedCall {
     val hosted = call.optJSONObject("hosted")
     val output = hosted?.optJSONObject("output") ?: call.optJSONObject("output")?.let { JSONObject().put("Mcp", it) }
+    val body = output?.takeIf { depth < MAX_DEPTH }?.let { toolBody(it, depth + 1) }
     return NestedCall(
+        index = index,
         name = oneLine(hosted?.text("tool") ?: listOfNotNull(call.text("server"), call.text("tool")).joinToString(".")),
         summary = oneLine(call.text("title") ?: hosted?.text("source").orEmpty()),
-        status = nestedStatus(call.text("status")),
+        tone = nestedTone(call.text("status"), body),
         script = null,
-        body = output?.takeIf { depth < MAX_DEPTH }?.let { toolBody(it, depth + 1) },
+        body = body,
         error = (call.text("error") ?: call.text("failure"))?.let(::oneLine),
     )
 }
@@ -442,7 +479,7 @@ private fun snippet(value: JSONObject, depth: Int): ToolBody.Snippet {
     }
     return ToolBody.Snippet(
         source = value.text("code")?.takeIf(String::isNotBlank)?.let(::scriptText),
-        calls = value.firstObjects("calls").map { codeCall(it, depth) },
+        calls = value.firstObjects("calls").mapIndexed { i, entry -> codeCall(entry, depth, i) },
         printed = value.clipped("stdout"),
         returned = value.clipped("result"),
         ending = ending?.let(::oneLine),

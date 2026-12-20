@@ -244,6 +244,20 @@ internal class Transcript(private val page: String = "") {
     fun event(params: JSONObject) {
         val event = params.optJSONObject("event") ?: return
         when (event.text("type")) {
+            "batch_progress", "code_progress" -> {
+                var id = event.text("id") ?: return
+                val path = ArrayDeque<Int>()
+                while (TOOL_KEY_PREFIX + id !in positions) {
+                    if (path.size >= MAX_DEPTH || ':' !in id) return
+                    path.addFirst(id.substringAfterLast(':').toIntOrNull() ?: return)
+                    id = id.substringBeforeLast(':')
+                }
+                val position = positions.getValue(TOOL_KEY_PREFIX + id)
+                val call = entries[position] as ToolCall
+                if (call.status == ToolStatus.Done || call.status == ToolStatus.Failed) return
+                val body = call.body.progress(event, path) ?: return
+                replace(position, call.copy(body = body))
+            }
             "stream_reset" -> {
                 val id = event.text("messageId") ?: return
                 val agent = "${Role.Agent.prefix}:$id"

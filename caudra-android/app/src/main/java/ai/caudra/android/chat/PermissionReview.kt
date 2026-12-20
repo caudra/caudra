@@ -61,6 +61,7 @@ internal data class PermissionPreview(val image: String?, val keys: String?)
 
 internal data class PermissionReview(
     val faithful: Boolean,
+    val tool: String?,
     val title: String,
     val place: String?,
     val targets: List<ShownTarget>,
@@ -336,6 +337,7 @@ internal fun permissionReview(toolCall: JSONObject, replaced: Boolean, optionNam
     val shownTargets = reached.filterNot { repeatsAction(it, found?.command, actionWorkdir) }
     return PermissionReview(
         faithful = faithful,
+        tool = tool,
         title = titleOf(tool, serverTitle, question(reached, shownTargets.count { it.kind == COMMAND_KIND })),
         place = place,
         targets = shownTargets.map { shownTarget(it, shared) },

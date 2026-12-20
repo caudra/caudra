@@ -17,31 +17,16 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.DisableSelection
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.AccountTree
-import androidx.compose.material.icons.rounded.Build
 import androidx.compose.material.icons.rounded.Cancel
-import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
-import androidx.compose.material.icons.rounded.Checklist
-import androidx.compose.material.icons.rounded.Code
-import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Description
-import androidx.compose.material.icons.rounded.Edit
-import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
-import androidx.compose.material.icons.rounded.Extension
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Image
-import androidx.compose.material.icons.rounded.Language
-import androidx.compose.material.icons.rounded.Layers
-import androidx.compose.material.icons.rounded.Psychology
 import androidx.compose.material.icons.rounded.RadioButtonChecked
 import androidx.compose.material.icons.rounded.RadioButtonUnchecked
-import androidx.compose.material.icons.rounded.Search
-import androidx.compose.material.icons.rounded.Terminal
-import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -77,7 +62,6 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
-import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 
 private const val PEEK_LINES = 40
@@ -111,7 +95,6 @@ private const val URGENT = "High"
 private const val ADDED_MARK = "+"
 private const val REMOVED_MARK = "−"
 private val SNIPPET_TOOLS = setOf("code", "python_execution")
-private const val MCP_PREFIX = "mcp__"
 private const val GAP_MARK = "⋯"
 private val ADDED_LIGHT = Color(0xFF15803D)
 private val ADDED_DARK = Color(0xFF86EFAC)
@@ -123,7 +106,7 @@ private val WARNING_LIGHT = Color(0xFFB45309)
 private val WARNING_DARK = Color(0xFFFBBF24)
 private val MONO = TextStyle(fontFamily = FontFamily.Monospace, textDirection = TextDirection.Ltr)
 private val GUTTER = 40.dp
-private val BODY_INDENT = 42.dp
+private val BODY_INDENT = 44.dp
 
 internal data class DiffPalette(val added: Color, val removed: Color, val addedBackground: Color, val removedBackground: Color, val muted: Color)
 
@@ -143,7 +126,7 @@ internal fun diffPalette(): DiffPalette {
 }
 
 @Composable
-private fun warningColor() = if (dark()) WARNING_DARK else WARNING_LIGHT
+internal fun warningColor() = if (dark()) WARNING_DARK else WARNING_LIGHT
 
 internal fun patchText(text: String, palette: DiffPalette): AnnotatedString = buildAnnotatedString {
     text.split('\n').forEachIndexed { index, line ->
@@ -176,40 +159,6 @@ private fun searchCounts(body: ToolBody.Search): String {
     return "${counted(body.matches, "match", "matches")} in ${counted(body.fileCount, "file", "files")}$capped"
 }
 
-private fun toolIcon(call: ToolCall): ImageVector = when {
-    call.shell -> Icons.Rounded.Terminal
-    call.tool == "todo_write" -> Icons.Rounded.Checklist
-    call.tool == "batch" -> Icons.Rounded.Layers
-    call.tool in SNIPPET_TOOLS -> Icons.Rounded.Code
-    call.tool == "task" || call.tool == "task_control" -> Icons.Rounded.AccountTree
-    call.tool == "file_index" -> Icons.Rounded.FolderOpen
-    call.tool == "view_image" || call.body is ToolBody.Media -> Icons.Rounded.Image
-    call.tool?.startsWith(MCP_PREFIX) == true -> Icons.Rounded.Extension
-    else -> when (call.kind) {
-        "read" -> Icons.Rounded.Description
-        "edit" -> Icons.Rounded.Edit
-        "delete" -> Icons.Rounded.Delete
-        "search" -> Icons.Rounded.Search
-        "execute" -> Icons.Rounded.Terminal
-        "think" -> Icons.Rounded.Psychology
-        "fetch" -> Icons.Rounded.Language
-        else -> Icons.Rounded.Build
-    }
-}
-
-private fun nestedTone(status: ToolStatus) = when (status) {
-    ToolStatus.Pending, ToolStatus.Running -> ToolTone.Busy
-    ToolStatus.Done -> ToolTone.Done
-    ToolStatus.Failed -> ToolTone.Failed
-}
-
-private fun nestedState(status: ToolStatus) = when (status) {
-    ToolStatus.Pending -> "Waiting"
-    ToolStatus.Running -> "Running"
-    ToolStatus.Done -> "Done"
-    ToolStatus.Failed -> "Failed"
-}
-
 @Composable
 internal fun ToolCard(call: ToolCall, read: suspend (OutputRef) -> List<OutputSection>) {
     val summary = remember(call) { call.summary() }
@@ -235,7 +184,7 @@ private fun CardHeader(call: ToolCall, summary: ToolSummary, open: Boolean, togg
         if (command == null) append(summary.target) else withStyle(SpanStyle(fontFamily = FontFamily.Monospace)) { append(command) }
     }
     val detailColor = when (summary.tone) {
-        ToolTone.Warning -> warningColor()
+        ToolTone.Warning, ToolTone.Approval -> warningColor()
         ToolTone.Failed -> colors.error
         else -> colors.onSurfaceVariant
     }
@@ -245,9 +194,7 @@ private fun CardHeader(call: ToolCall, summary: ToolSummary, open: Boolean, togg
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Box(Modifier.size(30.dp).clip(CircleShape).background(colors.surfaceContainerHigh), contentAlignment = Alignment.Center) {
-            Icon(toolIcon(call), null, Modifier.size(16.dp), tint = colors.onSurfaceVariant)
-        }
+        ToolIcon(toolIcon(call.tool ?: call.hints?.family ?: call.title, call.kind, call.body), summary.tone)
         Column(Modifier.weight(1f)) {
             Text(
                 headline,
@@ -259,20 +206,7 @@ private fun CardHeader(call: ToolCall, summary: ToolSummary, open: Boolean, togg
             summary.detail?.let { Text(it, style = MaterialTheme.typography.labelSmall, color = detailColor, maxLines = 1, overflow = TextOverflow.Ellipsis) }
         }
         if (summary.added != null && summary.removed != null) DiffCount(summary.added, summary.removed)
-        StatusMark(summary.tone, 14.dp)
         if (toggle != null) Icon(if (open) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore, null, Modifier.size(18.dp), tint = colors.onSurfaceVariant)
-    }
-}
-
-@Composable
-private fun StatusMark(tone: ToolTone, size: Dp) {
-    val colors = MaterialTheme.colorScheme
-    val icon = Modifier.size(size + 4.dp)
-    when (tone) {
-        ToolTone.Busy -> CircularProgressIndicator(Modifier.size(size), strokeWidth = 2.dp)
-        ToolTone.Done -> Icon(Icons.Rounded.Check, null, icon, tint = colors.primary)
-        ToolTone.Warning -> Icon(Icons.Rounded.WarningAmber, null, icon, tint = warningColor())
-        ToolTone.Failed -> Icon(Icons.Rounded.ErrorOutline, null, icon, tint = colors.error)
     }
 }
 
@@ -600,19 +534,20 @@ private fun CallsView(calls: List<NestedCall>, note: String?, depth: Int) {
         return
     }
     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-        calls.forEachIndexed { index, call -> key(index) { NestedRow(call, depth, showPreview = index == 0) } }
+        calls.forEach { call -> key(call.index) { NestedRow(call, depth) } }
     }
 }
 
 @Composable
-private fun NestedRow(call: NestedCall, depth: Int, showPreview: Boolean) {
+private fun NestedRow(call: NestedCall, depth: Int) {
     val colors = MaterialTheme.colorScheme
     val expandable = call.body != null || call.script != null || call.error != null
     var choice by rememberSaveable { mutableStateOf<Boolean?>(null) }
-    val open = choice ?: (call.status == ToolStatus.Failed || showPreview && call.body is ToolBody.Media && call.body.image != null)
+    val open = choice ?: (call.tone == ToolTone.Failed || call.index == 0 && call.body is ToolBody.Media && call.body.image != null)
     val shown = expandable && open
     val tap = if (expandable) Modifier.clickable(onClickLabel = if (shown) HIDE_DETAILS else SHOW_DETAILS, role = Role.Button) { choice = !open } else Modifier
-    val state = nestedState(call.status).let { if (expandable) "$it, ${if (shown) EXPANDED else COLLAPSED}" else it }
+    val label = if (call.tone == ToolTone.Warning) call.body.problem() ?: call.tone.label else call.tone.label
+    val state = if (expandable) "$label, ${if (shown) EXPANDED else COLLAPSED}" else label
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         DisableSelection {
             Row(
@@ -621,7 +556,7 @@ private fun NestedRow(call: NestedCall, depth: Int, showPreview: Boolean) {
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Box(Modifier.size(20.dp), contentAlignment = Alignment.Center) { StatusMark(nestedTone(call.status), 12.dp) }
+                ToolIcon(toolIcon(call.name, body = call.body), call.tone)
                 Text(
                     remember(call.name, call.summary) { call.heading() },
                     Modifier.weight(1f),
@@ -630,10 +565,11 @@ private fun NestedRow(call: NestedCall, depth: Int, showPreview: Boolean) {
                     maxLines = if (shown) 3 else 1,
                     overflow = TextOverflow.Ellipsis,
                 )
+                if (call.body is ToolBody.Changes) DiffCount(call.body.files.sumOf { it.added }, call.body.files.sumOf { it.removed })
                 if (expandable) Icon(if (shown) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore, null, Modifier.size(16.dp), tint = colors.onSurfaceVariant)
             }
         }
-        if (shown) Column(Modifier.padding(start = 28.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (shown) Column(Modifier.padding(start = 40.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             call.script?.let {
                 if (call.name == "shell" || call.body is ToolBody.Shell) ShellCommand(it, call.scriptPreview) else MonoBlock(it)
             }

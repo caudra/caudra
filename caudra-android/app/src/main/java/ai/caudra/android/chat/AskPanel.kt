@@ -27,7 +27,6 @@ import androidx.compose.material.icons.rounded.CheckBox
 import androidx.compose.material.icons.rounded.CheckBoxOutlineBlank
 import androidx.compose.material.icons.rounded.RadioButtonChecked
 import androidx.compose.material.icons.rounded.RadioButtonUnchecked
-import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material3.Button
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
@@ -53,7 +52,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.luminance
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
@@ -122,10 +120,7 @@ internal fun AskPanel(ask: Ask, waiting: Int, controller: ChatController) {
         Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(24.dp), color = MaterialTheme.colorScheme.surfaceContainer) {
             Column(Modifier.padding(horizontal = 20.dp, vertical = 8.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
-                        if (ask is PermissionAsk) AskHeading(Icons.Rounded.Shield, PERMISSION_NEEDED, waiting)
-                        else AskHeading(Icons.AutoMirrored.Rounded.Help, QUESTION_ASKED, waiting)
-                    }
+                    Column(Modifier.weight(1f)) { AskHeading((ask as? PermissionAsk)?.review, waiting) }
                     if (ask is PermissionAsk) {
                         OutlinedButton({ ask.denyOnce?.let { controller.select(ask, it, false) } ?: controller.dismiss(ask) }) { Text(DENY) }
                     } else {
@@ -150,10 +145,18 @@ internal fun AskPanel(ask: Ask, waiting: Int, controller: ChatController) {
 }
 
 @Composable
-private fun AskHeading(icon: ImageVector, label: String, waiting: Int) {
+private fun AskHeading(review: PermissionReview?, waiting: Int) {
     val colors = MaterialTheme.colorScheme
+    val label = if (review == null) QUESTION_ASKED else PERMISSION_NEEDED
     Row(verticalAlignment = Alignment.CenterVertically) {
-        Icon(icon, null, Modifier.size(18.dp), tint = colors.primary)
+        if (review != null) {
+            val kind = when (review.action) {
+                is PermissionAction.Command -> "execute"
+                is PermissionAction.Diff -> "edit"
+                null -> "permission"
+            }
+            ToolIcon(toolIcon(review.tool, kind), ToolTone.Approval)
+        } else Icon(Icons.AutoMirrored.Rounded.Help, null, Modifier.size(18.dp), tint = colors.primary)
         Text(label, Modifier.weight(1f).padding(start = 8.dp), style = MaterialTheme.typography.labelLarge, color = colors.primary)
         if (waiting > 1) Text("$waiting$WAITING_SUFFIX", style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
     }
