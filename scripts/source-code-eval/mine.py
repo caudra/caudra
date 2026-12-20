@@ -17,7 +17,7 @@ from pathlib import Path
 
 # name -> (clone url, branch or None for the default branch, languages)
 REPOS = {
-    "caudra": ("file:///home/ubuntu/workspace/caudra", "main", {"rust", "ts"}),
+    "caudra": (Path(__file__).resolve().parents[2].as_uri(), "main", {"rust", "ts"}),
     "zed": ("https://github.com/zed-industries/zed", None, {"rust"}),
     "codex": ("https://github.com/openai/codex", None, {"rust", "ts"}),
     "opencode": ("https://github.com/anomalyco/opencode", None, {"ts"}),
