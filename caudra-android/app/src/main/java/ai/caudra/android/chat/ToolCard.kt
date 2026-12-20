@@ -295,7 +295,7 @@ private fun CardBody(call: ToolCall, read: suspend (OutputRef) -> List<OutputSec
                 CodeBlock(Block.Code(if (snippet) SNIPPET else COMMAND, it), if (snippet) COPY_SNIPPET else COPY_COMMAND)
             }
             when {
-                call.deferred != null -> OutputReader(call.title, call.deferred, read)
+                call.deferred != null -> OutputReader(call.summary().headline, call.deferred, read)
                 body != null -> SelectionContainer { Column(verticalArrangement = Arrangement.spacedBy(10.dp)) { BodyView(body, 0) } }
                 call.output != null && call.previewOnly && call.status == ToolStatus.Running -> LiveTail(call.output)
                 call.output != null -> SelectionContainer { TextLines(remember(call.output) { clipOf(call.output) }, mono = true) }
@@ -592,10 +592,7 @@ private fun NestedRow(call: NestedCall, depth: Int) {
             ) {
                 Box(Modifier.size(20.dp), contentAlignment = Alignment.Center) { StatusMark(nestedTone(call.status), 12.dp) }
                 Text(
-                    buildAnnotatedString {
-                        withStyle(SpanStyle(fontWeight = FontWeight.SemiBold, color = colors.onSurface)) { append(call.name) }
-                        if (call.summary.isNotEmpty()) append(" ${call.summary}")
-                    },
+                    remember(call.name, call.summary) { call.heading() },
                     Modifier.weight(1f),
                     style = MaterialTheme.typography.bodySmall,
                     color = colors.onSurfaceVariant,

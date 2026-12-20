@@ -302,7 +302,8 @@ internal class Transcript(private val page: String = "") {
         fun carried(name: String, previous: String?) = if (meta?.has(name) == true) meta.text(name) else previous
         val call = ToolCall(
             key = key,
-            title = update.text("title")?.takeIf { it.isNotBlank() } ?: existing?.title ?: DEFAULT_TOOL_TITLE,
+            title = update.text("title")?.takeIf { it.isNotBlank() } ?: preview?.text("preview")?.takeIf { it.isNotBlank() }
+                ?: existing?.title ?: DEFAULT_TOOL_TITLE,
             kind = update.text("kind") ?: existing?.kind ?: DEFAULT_TOOL_KIND,
             status = ToolStatus.of(update.text("status")) ?: existing?.status ?: ToolStatus.Pending,
             output = output?.boundedOutput() ?: existing?.output,

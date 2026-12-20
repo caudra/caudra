@@ -80,7 +80,7 @@ internal fun findInConversation(entries: List<Entry>, query: String, selected: S
     for (entry in entries) {
         var text = when (entry) {
             is Message -> entry.text
-            is ToolCall -> entry.title
+            is ToolCall -> entry.summary().headline
             is Compaction -> continue
         }
         var offset = text.indexOf(needle, ignoreCase = true)
@@ -108,7 +108,7 @@ internal fun findInConversation(entries: List<Entry>, query: String, selected: S
             Role.Agent -> "Agent"
             Role.Thought -> "Thinking"
         }
-        is ToolCall -> if (source == current.title) "Tool" else "Tool output"
+        is ToolCall -> if (source == current.output) "Tool output" else "Tool"
     }
     val end = start + needle.length
     val left = (start - LEADING_CONTEXT).coerceAtLeast(0)

@@ -53,6 +53,7 @@ internal data class CardHints(
     val window: Boolean,
     val collapsed: Boolean,
     val script: Boolean,
+    val family: String? = null,
 ) {
     companion object {
         fun parse(card: JSONObject): CardHints {
@@ -68,6 +69,7 @@ internal data class CardHints(
                 window = card.opt("window") == true,
                 collapsed = card.opt("collapsed") == true,
                 script = card.text("live") == SCRIPT_LIVE,
+                family = card.text("family"),
             )
         }
     }

@@ -113,7 +113,7 @@ private fun PrivateConversation(chat: PrivateChat, hide: (Boolean) -> Unit) {
                             Surface(Modifier.align(Alignment.End), shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.primaryContainer) {
                                 SelectionContainer { Text(turn.question, Modifier.padding(16.dp)) }
                             }
-                            for (tool in turn.tools) Text(tool, style = MaterialTheme.typography.labelLarge)
+                            for (tool in turn.tools) Text(toolName(tool), style = MaterialTheme.typography.labelLarge)
                             if (turn.answer.isNotEmpty()) Markdown(turn.answer, privateChat = true, streaming = state.running && turn === state.turns.lastOrNull())
                             turn.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                         }

@@ -14,7 +14,31 @@ private const val DRAFTING = "drafting"
 private const val AWAITING_APPROVAL = "awaitingApproval"
 private val ESTIMATE = Regex("""^~[\d.,]+[kmb]? tokens?$""")
 private val NAME_PARTS = Regex("""[_.\-\s]+""")
-private val TARGET_ARGUMENTS = listOf("symbol", "task", "filePath", "pattern", "query", "url", "path", "command")
+private val TOOL_ID = Regex("""[a-z][a-z0-9]*_[a-z0-9_]+""")
+private val TARGET_ARGUMENTS = listOf("symbol", "description", "task", "filePath", "pattern", "query", "url", "path", "command")
+private val ACTIONS = mapOf(
+    "file_read" to Verbs("Read", "Reading", "Read"),
+    "file_grep" to Verbs("Search files", "Searching files", "Searched files"),
+    "file_glob" to Verbs("Find files", "Finding files", "Looked for files"),
+    "file_write" to Verbs("Write", "Writing", "Wrote"),
+    "file_edit" to Verbs("Edit", "Editing", "Edited"),
+    "file_apply_patch" to Verbs("Patch", "Patching", "Patched"),
+    "file_index" to Verbs("Index", "Indexing", "Indexed"),
+    "websearch" to Verbs("Search the web", "Searching the web", "Searched the web"),
+    "webfetch" to Verbs("Fetch", "Fetching", "Fetched"),
+    "source_code_refs" to Verbs("Trace references", "Tracing references", "Traced references"),
+    "source_code_context" to Verbs("Search code", "Searching code", "Searched code"),
+    "shell" to Verbs("Run", "Running", "Ran"),
+    "code" to Verbs("Run code", "Running code", "Ran code"),
+    "todo_write" to Verbs("Update", "Updating", "Updated"),
+    "view_image" to Verbs("View", "Viewing", "Viewed"),
+)
+private val TOOL_NAMES = mapOf(
+    "file_read" to "Read file", "file_write" to "Write file", "file_edit" to "Edit file", "file_index" to "Index file",
+    "file_apply_patch" to "Apply patch", "shell" to "Shell command", "view_image" to "View image", "todo_write" to "Update task list",
+    "task_control" to "Manage tasks", "request_secret" to "Request a secret", "python_execution" to "Run Python",
+    "execution_environment" to "Execution environment", "tool_output" to "Retrieve output", "image_generate" to "Generate image",
+)
 private val OUTCOMES = mapOf(
     "cancelled" to "Cancelled",
     "timeout" to "Timed out",
@@ -33,7 +57,9 @@ internal data class ToolSummary(
     val tone: ToolTone,
     val added: Int?,
     val removed: Int?,
-)
+) {
+    val headline get() = listOfNotNull(verb, target.takeIf(String::isNotBlank)).joinToString(" ")
+}
 
 internal val ToolCall.expandable: Boolean get() = body != null || output != null || deferred != null || script != null
 
@@ -59,7 +85,10 @@ internal fun ToolCall.problem(): String? = when (val body = body) {
 
 internal fun ToolCall.summary(): ToolSummary {
     val problem = problem()
-    val verb = verb()
+    val name = tool ?: hints?.family?.takeIf { it in ACTIONS } ?: title.takeIf { it in ACTIONS || it in TOOL_NAMES || kind == "other" && TOOL_ID.matches(it) }
+    val verbs = ACTIONS[name] ?: hints?.verbs
+    val verb = verbs?.let { verb(it) } ?: hints?.label?.takeUnless { namesTool(it, name) }
+    val target = target(name, verb)
     val state = when (status) {
         ToolStatus.Pending -> when (stage) {
             DRAFTING -> "Drafting"
@@ -80,8 +109,8 @@ internal fun ToolCall.summary(): ToolSummary {
     val detail = listOfNotNull(qualifier, annotation?.let(::resultHolds), took).joinToString(SEPARATOR)
     val changes = body as? ToolBody.Changes
     return ToolSummary(
-        verb = verb,
-        target = target(verb),
+        verb = if (target.isBlank() && name != null) toolName(name) else verb,
+        target = target,
         state = state,
         detail = detail.ifEmpty { null },
         tone = tone,
@@ -90,8 +119,14 @@ internal fun ToolCall.summary(): ToolSummary {
     )
 }
 
-private fun ToolCall.verb(): String? {
-    val verbs = hints?.verbs ?: return hints?.label
+internal fun toolName(name: String): String {
+    TOOL_NAMES[name]?.let { return it }
+    ACTIONS[name]?.let { return it.plain }
+    val parts = oneLine(name).removePrefix("mcp__").split("__", limit = 2)
+    return parts.joinToString(SEPARATOR) { it.replace('_', ' ').replaceFirstChar(Char::uppercase) }.ifBlank { UNNAMED_TITLE }
+}
+
+private fun ToolCall.verb(verbs: Verbs): String {
     return when (status) {
         ToolStatus.Pending -> if (stage == DRAFTING) verbs.present else verbs.plain
         ToolStatus.Running -> verbs.present
@@ -100,11 +135,28 @@ private fun ToolCall.verb(): String? {
     }
 }
 
-private fun ToolCall.target(verb: String?): String {
-    if (body is ToolBody.Todos) return "task list"
-    val titled = (if (verb != null && title.startsWith("$verb ")) title.substring(verb.length + 1) else title).trim()
-    val unnamed = titled.isEmpty() || title == UNNAMED_TITLE || title == verb || title == hints?.label || namesTool(titled, tool)
-    return oneLine(if (unnamed) argumentTarget(input) ?: titled else titled)
+private fun ToolCall.target(name: String?, action: String?): String {
+    if (body is ToolBody.Todos || name == "todo_write") return "task list"
+    val prefix = listOfNotNull(action, hints?.verbs?.let { verb(it) }, name).firstOrNull { title.startsWith("$it ") }
+    val titled = if (prefix == null) title.trim() else title.drop(prefix.length).trim()
+    val unnamed = titled.isEmpty() || title == UNNAMED_TITLE || title == action || title == hints?.label || namesTool(titled, name)
+    val target = if (unnamed) argumentTarget(input) ?: script?.takeIf { name == "shell" } ?: when (body) {
+        is ToolBody.Read -> body.path
+        is ToolBody.Changes -> body.files.singleOrNull()?.path
+        else -> null
+    } else titled
+    val text = oneLine(target ?: return if (name == null && action == null) titled else "")
+    return when (name) {
+        "file_grep", "websearch", "source_code_context", "source_code_refs" -> if (text.startsWith("for ")) text else "for $text"
+        "file_glob" -> "matching $text"
+        else -> text
+    }
+}
+
+internal fun NestedCall.heading(): String {
+    val label = toolName(name)
+    val detail = summary.removePrefix("$name ")
+    return if (detail.isBlank() || namesTool(detail, name) || detail == label) label else "$label · $detail"
 }
 
 private fun namesTool(text: String, tool: String?): Boolean {

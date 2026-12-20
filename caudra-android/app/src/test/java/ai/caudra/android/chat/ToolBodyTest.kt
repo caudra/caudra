@@ -95,6 +95,8 @@ class ToolBodyTest {
         assertEquals(listOf("file_read" to ToolStatus.Done, "shell" to ToolStatus.Failed), calls.map { it.name to it.status })
         assertEquals(ToolBody.Text(Clip(listOf("# Caudra"), 0), false), calls[0].body)
         assertEquals("cargo fmt --check", calls[1].script)
+        assertEquals("Read file · README.md", calls[0].heading())
+        assertEquals("Shell command · cargo fmt --check", calls[1].heading())
         var nested = JSONObject(BATCH_OUTPUT)
         repeat(6) { nested = JSONObject().put("Batch", JSONObject().put("entries", JSONArray().put(JSONObject().put("tool", "batch").put("status", "Success").put("summary", "").put("output", nested)))) }
         var depth = 0
@@ -142,6 +144,19 @@ class ToolBodyTest {
         assertEquals("Denied", call().summary().state)
         assertEquals(ToolTone.Failed, call().summary().tone)
         assertTrue(call().opensByDefault())
+    }
+
+    @Test fun toolHeadingsUseActionsAndKeepLiteralSearchTargets() {
+        val grep = ToolCall("tool:g", "file_grep", "search", ToolStatus.Running, input = """{"pattern":"file","path":"src"}""")
+        assertEquals("Searching files for file", grep.summary().headline)
+        assertEquals("Searched files for file", grep.copy(status = ToolStatus.Done).summary().headline)
+        assertEquals("Search files", grep.copy(input = null).summary().headline)
+        assertEquals("GitHub · List issues", toolName("GitHub__list_issues"))
+        assertEquals("Read file", toolName("file_read"))
+        assertEquals("File greo", toolName("file_greo"))
+        val call = ToolCall("tool:m", "mock_run", "other", ToolStatus.Done, tool = "mock_run")
+        assertEquals("Mock run", call.summary().headline)
+        assertEquals("src/a_b.kt", call.copy(title = "src/a_b.kt").summary().headline)
     }
 
     @Test fun unknownKindsFallBackToFieldsAndUntrustedTextCannotHideOrReorder() {
