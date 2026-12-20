@@ -99,6 +99,22 @@ class ConversationTest {
         ui.runOnIdle { assertEquals(other, selected.value) }
     }
 
+    @Test fun onlyTheLiveReplyGetsTemporaryMarkdownClosers() {
+        val chat = mutableStateOf(ChatState(phase = Phase.Ready, running = true, entries = listOf(
+            Message("older", Role.Agent, "Keep **literal"),
+            Message("question", Role.User, "My **input"),
+            Message("reply", Role.Agent, "Some **bold"),
+        )))
+        ui.setContent { CaudraTheme {
+            Conversation(chat.value, rememberLazyListState(), false, {}, {}, {}) { error("No tool calls") }
+        } }
+        ui.onNodeWithText("Keep **literal").assertIsDisplayed()
+        ui.onNodeWithText("My **input").assertIsDisplayed()
+        ui.onNodeWithText("Some bold").assertIsDisplayed()
+        ui.runOnIdle { chat.value = chat.value.copy(running = false) }
+        ui.onNodeWithText("Some **bold").assertIsDisplayed()
+    }
+
     @Test fun loadingEarlierMessagesPreservesTheReadersPosition() {
         val recent = List(25) { Message("u$it", Role.User, "Recent $it") }
         val older = List(25) { Message("a$it", Role.User, "Earlier $it") }

@@ -43,22 +43,4 @@ class TextTest {
         assertEquals("[\n  \"a/b\",\n  {\n    \"k\": null\n  }\n]", jsStringify(JSONArray().put("a/b").put(JSONObject().put("k", JSONObject.NULL))))
         assertEquals("\"\\u0001\\n\"", jsQuote("\u0001\n"))
     }
-
-    @Test fun repliesSplitIntoProseHeadingsAndCode() {
-        val parsed = blocks("# Title\nSome `code` and **bold**\n```kotlin\nval x = 1\n```\nafter\n```\nopen")
-        assertEquals(
-            listOf(
-                Block.Heading("Title"),
-                Block.Prose("Some `code` and **bold**"),
-                Block.Code("kotlin", "val x = 1"),
-                Block.Prose("after"),
-                Block.Code("", "open"),
-            ),
-            parsed,
-        )
-        assertEquals(
-            listOf(Span("Some ", Style.Plain), Span("code", Style.Code), Span(" and ", Style.Plain), Span("bold", Style.Bold), Span(" **", Style.Plain)),
-            spans("Some `code` and **bold** **"),
-        )
-    }
 }

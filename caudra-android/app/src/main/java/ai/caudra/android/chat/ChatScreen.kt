@@ -487,7 +487,7 @@ internal fun Conversation(
         ) {
             if (state.running) item(key = WORKING_KEY) { Working(state.stopping) }
             items(state.entries.asReversed(), key = { it.key }, contentType = { it::class }) {
-                EntryRow(it, read, !state.sending, cite, review)
+                EntryRow(it, read, !state.sending, cite, review, streaming = state.running && it.key == newest)
             }
             val history = state.history
             if (!searching && history != null && state.phase == Phase.Ready) item(key = "history:${history.cursor}") {

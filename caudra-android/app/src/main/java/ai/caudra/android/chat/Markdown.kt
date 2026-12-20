@@ -2,36 +2,100 @@ package ai.caudra.android.chat
 
 import java.net.URI
 import java.net.URISyntaxException
+import org.commonmark.ext.autolink.AutolinkExtension
+import org.commonmark.ext.autolink.AutolinkType
+import org.commonmark.ext.footnotes.FootnoteDefinition
+import org.commonmark.ext.footnotes.FootnoteReference
+import org.commonmark.ext.footnotes.FootnotesExtension
+import org.commonmark.ext.gfm.strikethrough.Strikethrough
+import org.commonmark.ext.gfm.strikethrough.StrikethroughExtension
+import org.commonmark.ext.gfm.tables.TableBlock
+import org.commonmark.ext.gfm.tables.TableCell
+import org.commonmark.ext.gfm.tables.TableHead
+import org.commonmark.ext.gfm.tables.TableRow
+import org.commonmark.ext.gfm.tables.TablesExtension
+import org.commonmark.ext.task.list.items.TaskListItemMarker
+import org.commonmark.ext.task.list.items.TaskListItemsExtension
+import org.commonmark.node.BlockQuote
+import org.commonmark.node.Code
+import org.commonmark.node.Emphasis
+import org.commonmark.node.FencedCodeBlock
+import org.commonmark.node.HardLineBreak
+import org.commonmark.node.Heading
+import org.commonmark.node.HtmlBlock
+import org.commonmark.node.HtmlInline
+import org.commonmark.node.Image
+import org.commonmark.node.IndentedCodeBlock
+import org.commonmark.node.Link
+import org.commonmark.node.ListBlock
+import org.commonmark.node.ListItem
+import org.commonmark.node.Node
+import org.commonmark.node.OrderedList
+import org.commonmark.node.Paragraph
+import org.commonmark.node.SoftLineBreak
+import org.commonmark.node.StrongEmphasis
+import org.commonmark.node.Text
+import org.commonmark.node.ThematicBreak
+import org.commonmark.parser.Parser
 
 private const val MAX_SPANS = 512
 private const val MAX_URL = 2048
-private val HEADING = Regex(""" {0,3}(#{1,6})[ \t]+(\S.*)""")
-private val ITEM = Regex("""( *)([-*+]|\d{1,9}[.)])[ \t]+(\S.*)""")
-private val RULE = Regex(""" {0,3}(?:-{3,}|_{3,}|\*{3,})[ \t]*""")
-private val INLINE = Regex(
-    listOf(
-        """\\[\\`*_~\[\]]""",
-        """``[^`\r\n]+``|`[^`\r\n]+`""",
-        """!?\[([^\[\]\r\n]+)\]\(([^()\s]+)\)""",
-        """<https?://[^<>\s]+>""",
-        """(?<!\*)\*\*(?!\s)[^*\r\n]+(?<!\s)\*\*""",
-        """(?<!\*)\*(?!\s)[^*\r\n]+(?<!\s)\*(?!\*)""",
-        """(?<![\p{L}\p{N}_])__(?!\s)[^_\r\n]+(?<!\s)__(?![\p{L}\p{N}_])""",
-        """(?<![\p{L}\p{N}_])_(?!\s)[^_\r\n]+(?<!\s)_(?![\p{L}\p{N}_])""",
-        """~~(?!\s)[^~\r\n]+(?<!\s)~~""",
-    ).joinToString("|"),
-)
+private const val MAX_OPEN_BLOCKS = 24
+private const val MAX_TABLE_CELLS = 2048
+private const val IMAGE = "Image"
+private const val LINE_BREAK = "\n"
+private val TASK_STATE = Regex("""^\[([o/-])][ \t]+""")
+private val PARSER: Parser = Parser.builder()
+    .extensions(
+        listOf(
+            TablesExtension.builder().maxCells(MAX_TABLE_CELLS).build(),
+            StrikethroughExtension.create(),
+            AutolinkExtension.builder().linkTypes(AutolinkType.URL, AutolinkType.WWW).build(),
+            TaskListItemsExtension.create(),
+            FootnotesExtension.create(),
+        ),
+    )
+    .maxOpenBlockParsers(MAX_OPEN_BLOCKS)
+    .build()
 
 internal sealed interface Block {
-    data class Prose(val text: String) : Block
-    data class Heading(val text: String, val level: Int = 1) : Block
-    data class Item(val marker: String, val text: String, val indent: Int) : Block
-    data class Quote(val text: String) : Block
-    data object Rule : Block
+    data class Paragraph(val spans: List<Span>) : Block
+    data class Heading(val spans: List<Span>, val level: Int = 1) : Block
     data class Code(val language: String, val text: String) : Block
+    data class Quote(val blocks: List<Block>) : Block
+    data class Items(val ordered: Boolean, val start: Int, val items: List<MarkdownItem>) : Block
+    data class Table(val alignments: List<Align>, val header: List<List<Span>>, val rows: List<List<List<Span>>>) : Block
+    data object Rule : Block
+    data class Note(val number: Int, val blocks: List<Block>) : Block
 }
 
-internal enum class Style { Plain, Bold, Italic, Strike, Code, Link, Image }
+internal data class MarkdownItem(val task: Task?, val blocks: List<Block>)
+
+internal enum class Task { Open, Done, Doing, Cancelled }
+
+internal enum class Align { Start, Center, End }
+
+@JvmInline
+internal value class Marks(private val bits: Int) {
+    operator fun plus(other: Marks) = Marks(bits or other.bits)
+    operator fun contains(other: Marks) = bits and other.bits == other.bits
+
+    companion object {
+        val None = Marks(0)
+        val Bold = Marks(1)
+        val Italic = Marks(2)
+        val Strike = Marks(4)
+        val Code = Marks(8)
+        val Note = Marks(16)
+    }
+}
+
+internal sealed interface Target {
+    data class Web(val url: String) : Target
+    data class Picture(val source: String) : Target
+}
+
+internal data class Span(val text: String, val marks: Marks = Marks.None, val target: Target? = null)
 
 internal fun closeOpenBlocks(text: String): String {
     var fence = ""
@@ -46,8 +110,6 @@ internal fun closeOpenBlocks(text: String): String {
     return if (fence.isEmpty()) text else text + (if (text.endsWith('\n')) "" else "\n") + fence
 }
 
-internal data class Span(val text: String, val style: Style, val url: String? = null)
-
 internal fun markdownPage(text: String, pages: Int): String {
     val page = cut(text, pages * SHOWN_CHARS)
     var lines = pages * SHOWN_LINES
@@ -59,65 +121,13 @@ internal fun markdownPage(text: String, pages: Int): String {
     return page
 }
 
-internal fun blocks(markdown: String): List<Block> {
-    val result = ArrayList<Block>()
-    val body = StringBuilder()
-    var fence = ""
-    var language = ""
-    fun endProse() {
-        if (body.isNotEmpty()) result += Block.Prose(body.substring(0, body.lastIndex))
-        body.clear()
+internal fun parseMarkdown(text: String): List<Block> {
+    val root = try {
+        PARSER.parse(text)
+    } catch (_: IllegalArgumentException) {
+        return listOf(Block.Paragraph(listOf(Span(text))))
     }
-    fun endCode() {
-        result += Block.Code(language, body.substring(0, body.lastIndex.coerceAtLeast(0)))
-        body.clear()
-        fence = ""
-    }
-    for (line in markdown.lineSequence()) {
-        val trimmed = line.trimStart(' ')
-        val indented = line.length - trimmed.length > 3
-        if (fence.isNotEmpty()) {
-            if (!indented && trimmed.startsWith(fence) && trimmed.trimEnd().all { it == fence[0] }) endCode()
-            else body.appendLine(line)
-            continue
-        }
-        if (!indented && (trimmed.startsWith("```") || trimmed.startsWith("~~~"))) {
-            val marker = trimmed.takeWhile { it == trimmed[0] }
-            val info = trimmed.drop(marker.length).trim()
-            if (marker[0] != '`' || '`' !in info) {
-                endProse()
-                fence = marker
-                language = info
-                continue
-            }
-        }
-        val heading = HEADING.matchEntire(line)
-        val item = ITEM.matchEntire(line)
-        when {
-            line.isBlank() -> endProse()
-            heading != null -> {
-                val (marks, title) = heading.destructured
-                endProse()
-                result += Block.Heading(title, marks.length)
-            }
-            item != null -> {
-                val (spaces, marker, content) = item.destructured
-                endProse()
-                result += Block.Item(marker, content, spaces.length)
-            }
-            !indented && trimmed.startsWith('>') -> {
-                endProse()
-                result += Block.Quote(trimmed.drop(1).removePrefix(" "))
-            }
-            RULE.matches(line) -> {
-                endProse()
-                result += Block.Rule
-            }
-            else -> body.appendLine(line)
-        }
-    }
-    if (fence.isNotEmpty()) endCode() else endProse()
-    return result
+    return Converter().document(root)
 }
 
 private fun externalUrl(value: String): Boolean {
@@ -132,40 +142,202 @@ private fun externalUrl(value: String): Boolean {
         (url.port == -1 || url.port in 1..65535) && safeText(url.path) && "/remote-media/" !in url.path
 }
 
-internal fun spans(text: String): List<Span> {
-    val result = ArrayList<Span>()
-    var index = 0
-    for (match in INLINE.findAll(text)) {
-        if (result.size >= MAX_SPANS) break
-        val token = match.value
-        val span = when (token[0]) {
-            '\\' -> Span(token.drop(1), Style.Plain)
-            '!', '[', '<' -> {
-                val url = match.groups[2]?.value ?: token.substring(1, token.lastIndex)
-                val label = match.groups[1]?.value ?: url
-                if (label.isBlank() || !safeText(label)) continue
-                val image = token[0] == '!'
-                val title = if (image) "Image: $label" else label
-                when {
-                    externalUrl(url) -> Span(title, Style.Link, url)
-                    image -> localImageSource(url)?.let { Span(title, Style.Image, it) } ?: Span(title, Style.Italic)
-                    else -> continue
-                }
-            }
-            else -> {
-                val width = if (token[0] == token[1]) 2 else 1
-                val style = when (token[0]) {
-                    '`' -> Style.Code
-                    '~' -> Style.Strike
-                    else -> if (width == 2) Style.Bold else Style.Italic
-                }
-                Span(token.substring(width, token.length - width), style)
-            }
-        }
-        if (index < match.range.first) result += Span(text.substring(index, match.range.first), Style.Plain)
-        result += span
-        index = match.range.last + 1
+private fun safeLabel(text: String) = text.lineSequence().all(::safeText)
+
+private class Spans {
+    val list = ArrayList<Span>()
+
+    fun add(text: String, marks: Marks, target: Target?) {
+        if (text.isEmpty()) return
+        val full = list.size >= MAX_SPANS
+        val styled = if (full) Marks.None else marks
+        val linked = if (full) null else target
+        val last = list.lastOrNull()
+        if (last != null && last.marks == styled && last.target == linked) list[list.lastIndex] = last.copy(text = last.text + text)
+        else list += Span(text, styled, linked)
     }
-    if (index < text.length) result += Span(text.substring(index), Style.Plain)
-    return result
+
+    fun unlink(from: Int) {
+        for (i in from until list.size) list[i] = list[i].copy(target = null)
+    }
+}
+
+private class Converter {
+    private val notes = HashMap<String, FootnoteDefinition>()
+    private val numbers = HashMap<String, Int>()
+    private val order = ArrayList<String>()
+
+    fun document(root: Node): List<Block> {
+        collectNotes(root)
+        val result = blocks(root)
+        var index = 0
+        while (index < order.size) {
+            val note = notes[order[index++]] ?: continue
+            result += Block.Note(index, blocks(note))
+        }
+        return result
+    }
+
+    private fun collectNotes(parent: Node) {
+        var node = parent.firstChild
+        while (node != null) {
+            if (node is FootnoteDefinition) notes.putIfAbsent(node.label.lowercase(), node)
+            if (node !is Paragraph && node !is Heading) collectNotes(node)
+            node = node.next
+        }
+    }
+
+    private fun blocks(parent: Node): ArrayList<Block> {
+        val result = ArrayList<Block>()
+        var node = parent.firstChild
+        while (node != null) {
+            block(node)?.let(result::add)
+            node = node.next
+        }
+        return result
+    }
+
+    private fun block(node: Node): Block? = when (node) {
+        is Paragraph -> Block.Paragraph(spans(node))
+        is Heading -> Block.Heading(spans(node), node.level)
+        is FencedCodeBlock -> Block.Code(node.info.orEmpty().trim().substringBefore(' '), node.literal.removeSuffix(LINE_BREAK))
+        is IndentedCodeBlock -> Block.Code("", node.literal.removeSuffix(LINE_BREAK))
+        is HtmlBlock -> Block.Paragraph(listOf(Span(node.literal.removeSuffix(LINE_BREAK))))
+        is BlockQuote -> Block.Quote(blocks(node))
+        is ListBlock -> list(node)
+        is ThematicBreak -> Block.Rule
+        is TableBlock -> table(node)
+        else -> null
+    }
+
+    private fun list(node: ListBlock): Block {
+        val items = ArrayList<MarkdownItem>()
+        var child = node.firstChild
+        while (child != null) {
+            if (child is ListItem) items += item(child)
+            child = child.next
+        }
+        return Block.Items(node is OrderedList, (node as? OrderedList)?.markerStartNumber ?: 1, items)
+    }
+
+    private fun item(node: ListItem): MarkdownItem {
+        val task = (node.firstChild as? TaskListItemMarker)?.let { if (it.isChecked) Task.Done else Task.Open } ?: customTask(node)
+        val blocks = blocks(node)
+        if (task != Task.Cancelled) return MarkdownItem(task, blocks)
+        return MarkdownItem(task, blocks.map { if (it is Block.Paragraph) Block.Paragraph(it.spans.map { span -> span.copy(marks = span.marks + Marks.Strike) }) else it })
+    }
+
+    private fun customTask(node: ListItem): Task? {
+        val text = (node.firstChild as? Paragraph)?.firstChild as? Text ?: return null
+        val match = TASK_STATE.find(text.literal) ?: return null
+        text.literal = text.literal.substring(match.range.last + 1)
+        return if (match.groupValues[1] == "-") Task.Cancelled else Task.Doing
+    }
+
+    private fun table(node: TableBlock): Block {
+        val rows = ArrayList<List<List<Span>>>()
+        var alignments = emptyList<Align>()
+        var header = emptyList<List<Span>>()
+        var section = node.firstChild
+        while (section != null) {
+            var row = section.firstChild
+            while (row != null) {
+                if (row is TableRow) {
+                    val cells = ArrayList<List<Span>>()
+                    val aligns = ArrayList<Align>()
+                    var cell = row.firstChild
+                    while (cell != null) {
+                        if (cell is TableCell) {
+                            cells += spans(cell)
+                            aligns += when (cell.alignment) {
+                                TableCell.Alignment.CENTER -> Align.Center
+                                TableCell.Alignment.RIGHT -> Align.End
+                                else -> Align.Start
+                            }
+                        }
+                        cell = cell.next
+                    }
+                    if (section is TableHead && header.isEmpty()) {
+                        header = cells
+                        alignments = aligns
+                    } else rows += cells
+                }
+                row = row.next
+            }
+            section = section.next
+        }
+        val columns = header.size
+        return Block.Table(alignments, header, rows.map { row -> List(columns) { row.getOrElse(it) { emptyList() } } })
+    }
+
+    private fun spans(parent: Node): List<Span> {
+        val out = Spans()
+        children(parent, Marks.None, null, out)
+        return out.list
+    }
+
+    private fun children(parent: Node, marks: Marks, target: Target?, out: Spans) {
+        var node = parent.firstChild
+        while (node != null) {
+            inline(node, marks, target, out)
+            node = node.next
+        }
+    }
+
+    private fun inline(node: Node, marks: Marks, target: Target?, out: Spans) {
+        when (node) {
+            is Text -> out.add(node.literal, marks, target)
+            is Code -> out.add(node.literal, marks + Marks.Code, target)
+            is HtmlInline -> out.add(node.literal, marks, target)
+            is SoftLineBreak, is HardLineBreak -> out.add(LINE_BREAK, marks, target)
+            is Emphasis -> children(node, marks + Marks.Italic, target, out)
+            is StrongEmphasis -> children(node, marks + Marks.Bold, target, out)
+            is Strikethrough -> children(node, marks + Marks.Strike, target, out)
+            is Link -> {
+                val start = out.list.size
+                val web = if (target == null && externalUrl(node.destination)) Target.Web(node.destination) else null
+                children(node, marks, target ?: web, out)
+                if (web != null && !out.list.subList(start, out.list.size).all { safeLabel(it.text) }) out.unlink(start)
+            }
+            is Image -> image(node, marks, target, out)
+            is FootnoteReference -> out.add("[${number(node.label)}]", marks + Marks.Note, null)
+            else -> children(node, marks, target, out)
+        }
+    }
+
+    private fun image(node: Image, marks: Marks, target: Target?, out: Spans) {
+        val alt = StringBuilder().also { altText(node, it) }.toString()
+        val label = if (alt.isBlank()) IMAGE else "$IMAGE: $alt"
+        val own = when {
+            !safeLabel(alt) -> null
+            externalUrl(node.destination) -> Target.Web(node.destination)
+            else -> localImageSource(node.destination)?.let(Target::Picture)
+        }
+        when {
+            target != null -> out.add(label, marks, target)
+            own != null -> out.add(label, marks, own)
+            else -> out.add(alt, marks, null)
+        }
+    }
+
+    private fun altText(parent: Node, out: StringBuilder) {
+        var node = parent.firstChild
+        while (node != null) {
+            when (node) {
+                is Text -> out.append(node.literal)
+                is Code -> out.append(node.literal)
+                is SoftLineBreak, is HardLineBreak -> out.append(' ')
+                else -> altText(node, out)
+            }
+            node = node.next
+        }
+    }
+
+    private fun number(label: String): Int {
+        val key = label.lowercase()
+        return numbers.getOrPut(key) {
+            order += key
+            order.size
+        }
+    }
 }

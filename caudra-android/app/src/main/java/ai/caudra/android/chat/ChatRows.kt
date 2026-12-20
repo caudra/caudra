@@ -25,7 +25,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.DisableSelection
 import androidx.compose.foundation.text.selection.SelectionContainer
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Build
 import androidx.compose.material.icons.rounded.Check
@@ -40,7 +39,6 @@ import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.material.icons.rounded.Psychology
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Terminal
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -55,7 +53,6 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -65,8 +62,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
-import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
@@ -74,22 +69,9 @@ import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.semantics.clearAndSetSemantics
-import androidx.compose.ui.semantics.heading
-import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.AnnotatedString
-import androidx.compose.ui.text.LinkAnnotation
-import androidx.compose.ui.text.SpanStyle
-import androidx.compose.ui.text.TextLinkStyles
-import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.font.FontStyle
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.text.withLink
-import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
@@ -97,8 +79,6 @@ import kotlinx.coroutines.launch
 private const val THINKING = "Thinking"
 private const val WORKING = "Working…"
 private const val STOPPING = "Stopping…"
-private const val COPY_CODE = "Copy code"
-private const val COPY_SHOWN_CODE = "Copy shown code"
 private const val MAX_CODE_COLUMNS = 2048
 private const val MAX_ACTION_CHARS = 128 * 1024
 private const val ACTION_TOO_LARGE = "This message is too long. Select a shorter passage instead."
@@ -112,6 +92,7 @@ internal fun EntryRow(
     enabled: Boolean,
     cite: (String) -> Unit,
     review: (List<PassageSource>) -> Unit,
+    streaming: Boolean = false,
 ) {
     if (entry is Compaction) {
         Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
@@ -129,8 +110,8 @@ internal fun EntryRow(
                 when (entry) {
                     is Message -> when (entry.role) {
                         Role.User -> UserMessage(entry.text)
-                        Role.Agent -> Markdown(entry.text)
-                        Role.Thought -> Thought(entry.text)
+                        Role.Agent -> Markdown(entry.text, streaming = streaming)
+                        Role.Thought -> Thought(entry.text, streaming)
                     }
                     is ToolCall -> ToolRow(entry, read)
                     is Compaction -> Unit
@@ -236,110 +217,7 @@ private fun UserMessage(text: String) {
 }
 
 @Composable
-internal fun Markdown(text: String, modifier: Modifier = Modifier, privateChat: Boolean = false) {
-    var pages by rememberSaveable { mutableIntStateOf(1) }
-    val shown = remember(text, pages) { markdownPage(text, pages) }
-    val parts = remember(shown) { blocks(shown) }
-    val more = shown.length < text.length
-    val colors = MaterialTheme.colorScheme
-    val type = MaterialTheme.typography
-    SelectionContainer(modifier) {
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            parts.forEach { block ->
-                when (block) {
-                    is Block.Prose -> Text(prose(block.text, privateChat), style = type.bodyLarge)
-                    is Block.Heading -> Text(
-                        prose(block.text, privateChat), Modifier.semantics { heading() },
-                        style = when (block.level) {
-                            1 -> type.headlineSmall
-                            2 -> type.titleLarge
-                            else -> type.titleMedium
-                        },
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    is Block.Item -> Row(
-                        Modifier.padding(start = (block.indent.coerceAtMost(12) * 6).dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Text(if (block.marker.length == 1) "•" else block.marker, style = type.bodyLarge)
-                        Text(prose(block.text, privateChat), style = type.bodyLarge)
-                    }
-                    is Block.Quote -> Text(
-                        prose(block.text, privateChat),
-                        Modifier.drawBehind {
-                            drawLine(colors.outlineVariant, Offset.Zero, Offset(0f, size.height), 4.dp.toPx())
-                        }.padding(start = 12.dp),
-                        style = type.bodyLarge,
-                        color = colors.onSurfaceVariant,
-                    )
-                    Block.Rule -> HorizontalDivider()
-                    is Block.Code -> CodeBlock(block, if (more && block === parts.last()) COPY_SHOWN_CODE else COPY_CODE)
-                }
-            }
-            if (more) DisableSelection { TextButton({ pages++ }) { Text("Show more") } }
-        }
-    }
-}
-
-@Composable
-private fun prose(text: String, privateChat: Boolean): AnnotatedString {
-    val code = MaterialTheme.colorScheme.surfaceContainerHigh
-    val link = MaterialTheme.colorScheme.primary
-    val image = LocalChatImage.current
-    var review by remember { mutableStateOf<String?>(null) }
-    review?.let { ReviewLink(it) { review = null } }
-    return remember(text, code, link, privateChat, image) {
-        buildAnnotatedString {
-            spans(text).forEach { span ->
-                when (span.style) {
-                    Style.Plain -> append(span.text)
-                    Style.Bold -> withStyle(SpanStyle(fontWeight = FontWeight.SemiBold)) { append(span.text) }
-                    Style.Italic -> withStyle(SpanStyle(fontStyle = FontStyle.Italic)) { append(span.text) }
-                    Style.Strike -> withStyle(SpanStyle(textDecoration = TextDecoration.LineThrough)) { append(span.text) }
-                    Style.Code -> withStyle(SpanStyle(fontFamily = FontFamily.Monospace, background = code)) { append(span.text) }
-                    Style.Link, Style.Image -> if (privateChat || span.style == Style.Image && image == null) append(span.text) else {
-                        val styles = TextLinkStyles(SpanStyle(color = link, textDecoration = TextDecoration.Underline))
-                        withLink(LinkAnnotation.Clickable("review", styles) {
-                            if (span.style == Style.Image) image?.invoke(requireNotNull(span.url)) else review = span.url
-                        }) { append(span.text) }
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun ReviewLink(url: String, dismiss: () -> Unit) {
-    val handler = LocalUriHandler.current
-    var failed by remember(url) { mutableStateOf(false) }
-    AlertDialog(
-        onDismissRequest = dismiss,
-        title = { Text("Open link in another app?") },
-        text = {
-            Column(Modifier.verticalScroll(rememberScrollState())) {
-                SelectionContainer { Text(url, fontFamily = FontFamily.Monospace) }
-                if (failed) Text("Could not open this link.", color = MaterialTheme.colorScheme.error)
-            }
-        },
-        confirmButton = {
-            TextButton({
-                try {
-                    handler.openUri(url)
-                    dismiss()
-                } catch (_: IllegalArgumentException) {
-                    failed = true
-                } catch (_: SecurityException) {
-                    failed = true
-                }
-            }) { Text("Open") }
-        },
-        dismissButton = { TextButton(dismiss) { Text("Cancel") } },
-    )
-}
-
-@Composable
-private fun CodeBlock(block: Block.Code, copyLabel: String? = null) {
+internal fun CodeBlock(block: Block.Code, copyLabel: String? = null) {
     val colors = MaterialTheme.colorScheme
     val wrap = remember(block.text) { block.text.lineSequence().any { it.length > MAX_CODE_COLUMNS } }
     Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp), color = colors.surfaceContainer) {
@@ -389,7 +267,7 @@ private fun copyText(): (String, String) -> Unit {
 }
 
 @Composable
-private fun Thought(text: String) {
+private fun Thought(text: String, streaming: Boolean) {
     val colors = MaterialTheme.colorScheme
     var open by rememberSaveable { mutableStateOf(false) }
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -402,7 +280,7 @@ private fun Thought(text: String) {
             Text(THINKING, style = MaterialTheme.typography.labelLarge, color = colors.onSurfaceVariant)
             Icon(if (open) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore, null, Modifier.size(18.dp), tint = colors.onSurfaceVariant)
         }
-        if (open) Markdown(text, Modifier.padding(start = 26.dp))
+        if (open) Markdown(text, Modifier.padding(start = 26.dp), streaming = streaming)
     }
 }
 

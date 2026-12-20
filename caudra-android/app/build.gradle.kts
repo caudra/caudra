@@ -26,6 +26,7 @@ android {
         versionName = "0.1.$versionCode"
     }
     buildFeatures { compose = true }
+    packaging { resources { merges += "META-INF/LICENSE.txt" } }
     sourceSets.named("main") {
         jniLibs.directories.add("../terminal-core/generated/jniLibs")
         resources.directories.add("../terminal-core/generated/resources")
@@ -77,6 +78,12 @@ dependencies {
     implementation(libs.cameraLifecycle)
     implementation(libs.cameraView)
     implementation(libs.zxing)
+    implementation(libs.commonmark)
+    implementation(libs.commonmarkTables)
+    implementation(libs.commonmarkStrikethrough)
+    implementation(libs.commonmarkAutolink)
+    implementation(libs.commonmarkTasks)
+    implementation(libs.commonmarkFootnotes)
     implementation(libs.okhttp)
     implementation(libs.jna) { artifact { type = "aar" } }
     testImplementation(libs.jna)
