@@ -14,6 +14,7 @@ const NOT_FOUND = 404
 const NO_TEMPLATE_ROUTE = new Set([400, NOT_FOUND, 405])
 const TEMPLATES = "_templates"
 const LAUNCHES = "_launches"
+const INITIAL_HOME = "_initial_home"
 /** The refusal reason for a node whose Caudra predates a requested feature. */
 export const OUTDATED = "outdated"
 const NO_SIZE_ROUTES = "this machine's Caudra cannot change a computer's size"
@@ -218,10 +219,12 @@ const templatesSchema = z.object({
   supported: z.boolean(),
   /** The launch protocol the node speaks, absent on one that starts no disposable or clone. */
   launches: z.number().optional(),
+  initial_home: z.number().optional(),
   templates: z.array(templateSchema),
 })
 /** The launch protocol this page speaks: `PROTOCOL` in `caudra-serve/src/computers/launches.rs`. */
 export const LAUNCH_PROTOCOL = 1
+export const INITIAL_HOME_PROTOCOL = 1
 const launchAnswerSchema = z.object({ computer: computerSchema.optional() })
 /** A foreground task's output so far: `Job::view` in `caudra-serve/src/computers/launches.rs`. */
 const taskSchema = z.object({
@@ -269,7 +272,7 @@ export type TaskOutput = z.infer<typeof taskSchema>
 
 /** What a node says of templates: its Caudra predates them, its runtime cannot make them, or the ones it has, and whether
  * it starts disposables and clones in this page's launch protocol. */
-export type TemplateCatalog = { state: "outdated" } | { state: "unsupported" } | { state: "ready"; templates: Template[]; launches: boolean }
+export type TemplateCatalog = { state: "outdated" } | { state: "unsupported" } | { state: "ready"; templates: Template[]; launches: boolean; initialHome: boolean }
 
 /** The computer and boot an action was asked for, which the node refuses once it booted again or another took the name. */
 export interface Fence {
@@ -383,6 +386,7 @@ export interface ComputersApi {
   task: (id: string, cancel: boolean) => Promise<TaskOutput>
   /** The bytes of the regular file at absolute `path` in computer `name` at boot `fence`. */
   exportFile: (name: string, fence: Fence, path: string) => Promise<Uint8Array>
+  initialHome: (body: object) => Promise<unknown>
 }
 
 export function computersPath(node: NodeId = SELF_NODE): string {
@@ -438,7 +442,7 @@ async function templateCatalog(answer: Promise<unknown>): Promise<TemplateCatalo
   }
   const parsed = templatesSchema.safeParse(body)
   if (!parsed.success) return { state: "outdated" }
-  return parsed.data.supported ? { state: "ready", templates: parsed.data.templates, launches: parsed.data.launches === LAUNCH_PROTOCOL } : { state: "unsupported" }
+  return parsed.data.supported ? { state: "ready", templates: parsed.data.templates, launches: parsed.data.launches === LAUNCH_PROTOCOL, initialHome: parsed.data.initial_home === INITIAL_HOME_PROTOCOL } : { state: "unsupported" }
 }
 
 function decoded(base64: string): Uint8Array {
@@ -484,5 +488,6 @@ export function computersApi(fetch: Fetch, storage: TokenStorage, node: NodeId):
     launch: async (action) => launchAnswerSchema.parse(await launch(action)).computer ?? null,
     task: async (id, cancel) => taskSchema.parse(await launch({ action: cancel ? "cancel" : "job", id })),
     exportFile: async (name, fence, path) => decoded(exportSchema.parse(await launch({ action: "export", name, ...fence, path })).data),
+    initialHome: (body) => post(`${base}/${INITIAL_HOME}`, body),
   }
 }

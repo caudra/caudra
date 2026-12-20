@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use serde_json::{Value, json};
 use tokio::sync::Notify;
 use tokio::sync::mpsc::{Receiver, Sender, channel};
 use tokio::time::sleep;
@@ -455,6 +456,39 @@ impl ComputerBackend for FakeBackend {
 
     async fn launch(&self, spec: &FreshSpec) -> Result<ComputerInfo, BackendError> {
         self.state().launch(spec)
+    }
+
+    async fn initial_home(&self, name: &str, request: Vec<u8>) -> Result<Bytes, BackendError> {
+        self.with_running(name, |_| Ok(()))?;
+        let body: Value = serde_json::from_slice(&request)
+            .map_err(|error| BackendError::Invalid(error.to_string()))?;
+        let files = if body["area"] == "draft" {
+            [("notes.txt", "Tm90ZXMK", 6), (".ssh", "", 0)]
+        } else {
+            [
+                ("README.txt", "V2VsY29tZQo=", 8),
+                (".bashrc", "IyBTaGVsbAo=", 8),
+            ]
+        };
+        let mut entries = Vec::new();
+        for (path, content, size) in files {
+            if content.is_empty() {
+                entries.push(json!({"path":path,"kind":"excluded","size":0,"token":"","executable":false,"warning":"Private keys"}));
+            } else {
+                if body["action"] == "read" && body["path"] == path && body["token"] == path {
+                    return Ok(Bytes::from(json!({"content":content}).to_string()));
+                }
+                entries.push(
+                    json!({"path":path,"kind":"file","size":size,"token":path,"executable":false}),
+                );
+            }
+        }
+        if body["action"] != "list" {
+            return Err(BackendError::Invalid(
+                "This test computer only lists and reads example files.".into(),
+            ));
+        }
+        Ok(Bytes::from(json!({"entries":entries}).to_string()))
     }
 
     fn supports_firewall(&self) -> bool {

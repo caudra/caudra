@@ -1,9 +1,10 @@
 import { useState, type ReactNode } from "react"
 import { Link, useNavigate, useParams } from "@tanstack/react-router"
-import { ArrowLeftIcon, FlaskConicalIcon, HistoryIcon, LayersIcon, LoaderCircleIcon, PackageCheckIcon, PlusIcon, RotateCcwIcon, TimerIcon, Trash2Icon, UploadIcon } from "lucide-react"
+import { ArrowLeftIcon, FlaskConicalIcon, FolderOpenIcon, HistoryIcon, HouseIcon, LayersIcon, LoaderCircleIcon, PackageCheckIcon, PlusIcon, RotateCcwIcon, TimerIcon, Trash2Icon, UploadIcon } from "lucide-react"
 import { toast } from "sonner"
 
 import type { Computer, Template, TemplateSystem } from "@/computers/api"
+import { EDIT_INITIAL_HOME, hasInitialHome, INITIAL_HOME, INITIAL_HOME_DETAIL, INITIAL_HOME_STOPPED, initialHomeTitle, systemHomeTitle, VIEW_INITIAL_HOME } from "@/computers/initial-home"
 import { launchesOf, sourceKey, START_DISPOSABLE, START_DISPOSABLE_ITEM } from "@/computers/launches"
 import {
   ALL_TEMPLATES,
@@ -70,6 +71,7 @@ import { PageHeader } from "#web/fleet/layout"
 import { ResourceActions } from "#web/hub-provider-accounts/providers-page"
 import { COMPUTERS_PATH, TEMPLATES_TAB, useOpenComputerDesktop } from "./address"
 import { ComputerCard, OFFLINE_LISTED, OFFLINE_UNLISTED } from "./computer-card"
+import { InitialHomeSheet } from "./initial-home-sheet"
 import { DraftNotice } from "./lifecycle"
 import { FailedRead, sentence } from "./parts"
 import { StartDisposableSheet } from "./start-disposable"
@@ -108,7 +110,7 @@ function Section({ title, count, children, testId }: { title: string; count?: nu
 
 /** The draft as a computer row, with sealing its system as a candidate, which stops it first after saying what that
  * ends. Confirming seals the draft and template as they were when asked. */
-function DraftSection({ node, template, draft: listed }: { node: NodeId; template: Template; draft: Computer | undefined }) {
+function DraftSection({ node, template, draft: listed, editHome }: { node: NodeId; template: Template; draft: Computer | undefined; editHome?: () => void }) {
   const stop = useApp((state) => state.stopComputer)
   const { busy, run } = useChange(node)
   const [asking, setAsking] = useState<{ draft: Computer; revision: number } | null>(null)
@@ -152,12 +154,27 @@ function DraftSection({ node, template, draft: listed }: { node: NodeId; templat
           </Button>
         </ConfirmAction>
       </div>
+      {editHome && (
+        <ListCard
+          as="div"
+          icon={HouseIcon}
+          title={INITIAL_HOME}
+          meta={draft.state === "running" ? INITIAL_HOME_DETAIL : INITIAL_HOME_STOPPED}
+          aside={
+            <Button size="sm" variant="outline" disabled={draft.state !== "running" || sealing} className="pointer-coarse:min-h-11" onClick={editHome} data-testid="template-initial-home">
+              <FolderOpenIcon aria-hidden />
+              {EDIT_INITIAL_HOME}
+            </Button>
+          }
+          data-testid="template-initial-home-card"
+        />
+      )}
     </Section>
   )
 }
 
 /** A sealed system that is no version yet: try it in a preview, publish it once tried, or discard it. */
-function CandidateRow({ node, template, system, publish }: { node: NodeId; template: Template; system: TemplateSystem; publish: () => void }) {
+function CandidateRow({ node, template, system, publish, viewHome }: { node: NodeId; template: Template; system: TemplateSystem; publish: () => void; viewHome?: () => void }) {
   const { busy, run } = useChange(node)
   const openDesktop = useOpenComputerDesktop()
   const navigate = useNavigate()
@@ -193,6 +210,7 @@ function CandidateRow({ node, template, system, publish }: { node: NodeId; templ
               </Button>
             )}
             <RowMenu label={candidateActions(system.sealed_ms)} testId="template-system-menu" actions={[
+              ...(viewHome ? [{ label: VIEW_INITIAL_HOME, icon: HouseIcon, movesFocus: true, onSelect: viewHome, testId: "template-initial-home-view" }] : []),
               { label: DISCARD, icon: Trash2Icon, destructive: true, movesFocus: true, disabled: busy !== null || used, onSelect: () => setDiscarding(true), testId: "template-discard" },
             ]} />
           </ResourceActions>
@@ -224,7 +242,7 @@ function CandidateRow({ node, template, system, publish }: { node: NodeId; templ
 
 /** A published version: whether computers start from it now, who needs it, and making it current, starting a computer
  * from it, or deleting it once nothing needs it. */
-function VersionRow({ node, template, system, others, link, dispose }: { node: NodeId; template: Template; system: TemplateSystem & { version: number }; others: number; link: (version: number) => void; dispose?: (version: number) => void }) {
+function VersionRow({ node, template, system, others, link, dispose, viewHome }: { node: NodeId; template: Template; system: TemplateSystem & { version: number }; others: number; link: (version: number) => void; dispose?: (version: number) => void; viewHome?: () => void }) {
   const { busy, run } = useChange(node)
   const [asking, setAsking] = useState<"current" | "delete" | null>(null)
   const current = template.current === system.version
@@ -240,6 +258,7 @@ function VersionRow({ node, template, system, others, link, dispose }: { node: N
             <RowMenu label={`Actions for ${versionText(system.version)}`} testId="template-version-menu" actions={[
               { label: NEW_LINKED, icon: PlusIcon, movesFocus: true, onSelect: () => link(system.version), testId: "template-version-link" },
               ...(dispose ? [{ label: START_DISPOSABLE_ITEM, icon: TimerIcon, movesFocus: true, onSelect: () => dispose(system.version), testId: "template-version-disposable" }] : []),
+              ...(viewHome ? [{ label: VIEW_INITIAL_HOME, icon: HouseIcon, movesFocus: true, onSelect: viewHome, testId: "template-initial-home-view" }] : []),
               ...(current ? [] : [{ label: `${MAKE_CURRENT}…`, icon: HistoryIcon, movesFocus: true, disabled: busy !== null, onSelect: () => setAsking("current"), testId: "template-make-current" }]),
               { label: DELETE_VERSION, icon: Trash2Icon, destructive: true, movesFocus: true, disabled: busy !== null || used, onSelect: () => setAsking("delete"), testId: "template-delete-version" },
             ]} />
@@ -317,7 +336,12 @@ function TemplateView({ node, template, listing }: { node: NodeId; template: Tem
   const [publishing, setPublishing] = useState<number | null>(null)
   const [disposing, setDisposing] = useState<number | null>(null)
   const launches = useApp((state) => launchesOf(nodeComputers(state, node).templates))
+  const initialHome = useApp((state) => hasInitialHome(nodeComputers(state, node).templates))
+  const [home, setHome] = useState<TemplateSystem | "draft" | null>(null)
+  const [reviewed, setReviewed] = useState<{ system: number; summary: string } | null>(null)
   const { draft, linked, previews } = computersOf(template, listing)
+  const viewHome = (system: TemplateSystem | undefined) => (initialHome && system ? () => setHome(system) : undefined)
+  const draftBoot = draft?.lifecycle?.boot
   const candidates = candidatesOf(template)
   const versions = versionsOf(template)
   const deleting = pendingDeletionOf(template)
@@ -343,11 +367,11 @@ function TemplateView({ node, template, listing }: { node: NodeId; template: Tem
           </>
         }
       />
-      <DraftSection node={node} template={template} draft={draft} />
+      <DraftSection node={node} template={template} draft={draft} editHome={initialHome && draftBoot !== undefined ? () => setHome("draft") : undefined} />
       <Section title={CANDIDATES} count={candidates.length} testId="template-candidates">
         {candidates.length === 0 ? <EmptyState compact>{NO_CANDIDATES}</EmptyState> : (
           <ul className="flex flex-col gap-2">
-            {candidates.map((system) => <CandidateRow key={system.id} node={node} template={template} system={system} publish={() => setPublishing(system.id)} />)}
+            {candidates.map((system) => <CandidateRow key={system.id} node={node} template={template} system={system} publish={() => setPublishing(system.id)} viewHome={viewHome(system)} />)}
           </ul>
         )}
       </Section>
@@ -359,7 +383,7 @@ function TemplateView({ node, template, listing }: { node: NodeId; template: Tem
       <Section title={VERSIONS} count={versions.length} testId="template-versions">
         {versions.length === 0 ? <EmptyState compact>{NO_VERSIONS}</EmptyState> : (
           <ul className="flex flex-col gap-2">
-            {versions.map((system) => <VersionRow key={system.id} node={node} template={template} system={system} others={versions.length - 1} link={setLinking} dispose={launches ? setDisposing : undefined} />)}
+            {versions.map((system) => <VersionRow key={system.id} node={node} template={template} system={system} others={versions.length - 1} link={setLinking} dispose={launches ? setDisposing : undefined} viewHome={viewHome(system)} />)}
           </ul>
         )}
       </Section>
@@ -375,7 +399,12 @@ function TemplateView({ node, template, listing }: { node: NodeId; template: Tem
       </Section>
       {linking !== undefined && <LinkedComputerDialog node={node} template={template} draft={draft} version={linking ?? undefined} close={() => setLinking(undefined)} />}
       {disposing !== null && <StartDisposableSheet machines={[node]} start={{ node, source: sourceKey({ kind: "template", template: template.id, version: disposing }) }} close={() => setDisposing(null)} />}
-      {publishing !== null && <PublishDialog node={node} template={template} system={publishing} linked={linked} close={() => setPublishing(null)} />}
+      {publishing !== null && <PublishDialog node={node} template={template} system={publishing} linked={linked} close={() => setPublishing(null)} viewHome={viewHome(template.systems.find((system) => system.id === publishing))} summary={reviewed?.system === publishing ? reviewed.summary : undefined} />}
+      {home === "draft" && draftBoot !== undefined && <InitialHomeSheet node={node} template={template} source={{ boot: draftBoot }} title={initialHomeTitle(template.name)} close={() => setHome(null)} />}
+      {home !== null && home !== "draft" && <InitialHomeSheet node={node} template={template} source={{ system: home.id }} title={systemHomeTitle(template.name, home.version)} close={(summary) => {
+        if (summary) setReviewed({ system: home.id, summary })
+        setHome(null)
+      }} />}
     </>
   )
 }

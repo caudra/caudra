@@ -39,6 +39,7 @@ const runtimeOf = async (): Promise<Runtime> => JSON.parse(await readFile(proces
 async function signIn(page: Page, runtime: Runtime) {
   const { stdout } = await promisify(execFile)(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
   await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
+  await page.waitForFunction((key) => localStorage.getItem(key) !== null, DEVICE_TOKEN)
 }
 
 async function shot(page: Page, state: string, testInfo: TestInfo) {
@@ -138,6 +139,11 @@ test("a person makes a template, publishes a tried version and links a computer 
     await candidate.getByTestId("template-publish").click()
     const publish = page.getByTestId("template-publish-dialog")
     await publish.getByTestId("template-publish-notes").fill(NOTES)
+    await publish.getByTestId("template-publish-view-home").click()
+    await expect(page.getByTestId("initial-home-entries")).toBeVisible()
+    await page.keyboard.press("Escape")
+    await expect(publish.getByTestId("template-publish-home-summary")).toContainText("2 files listed")
+    await expect(publish.getByTestId("template-publish-notes")).toHaveValue(NOTES)
     await shot(page, "publish", testInfo)
     await page.route(TEMPLATES, stale)
     await publish.getByTestId("template-publish-submit").click()

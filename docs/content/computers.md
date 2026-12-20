@@ -75,6 +75,19 @@ stateDiagram-v2
 
 The draft can stay stopped. Keep its base image on the machine. A missing image or incompatible version prevents a start rather than switching the computer to another version. You cannot turn a personal computer into a template or base one template on another.
 
+### Set up the initial home
+
+`Initial home` sets the files a new computer gets in `/home/ubuntu`. For example, add a `.bashrc` or a starter project. Each computer gets its own copy at creation. Updating the template never replaces those files in an existing home.
+
+1. Start the draft and choose `Edit Initial home`. Create a file, upload one or edit a text file. The editor works directly in `/etc/skel`.
+2. To reuse settings from the draft, choose `Import from draft /home`. Select files or folders in `/home/ubuntu` and choose `Review`. Check what runs at login and look for secrets. Existing files stay as they are unless you choose `Replace`.
+3. After sealing, choose `View Initial home` to check the files in the sealed version. This starts a temporary offline computer and needs a free running slot. You still need to test the version in a preview.
+
+The editor skips files over 64 KiB, links and common sources of private data such as `.ssh`. Import up to 300 entries at a time. If files change during review, refresh the list and review them again.
+
+> [!WARNING]
+> Files marked `Excluded` in `/etc/skel` still go to new computers. Check them in `Admin terminal` before sealing. The editor cannot detect every secret.
+
 ### Choose the next system version
 
 `Follow new versions` gives a linked computer the current version the next time it starts. `Stay on this version` pins it. Later, use the computer's row menu to pin its version or follow the template again. To use a different template, create a new computer from it and copy the files you need.

@@ -79,7 +79,7 @@ pub use observe::desktop_element_call;
 pub(crate) use service::ComputerService;
 use service::{ArchiveView, ImageView, RuntimeStatus};
 #[cfg(test)]
-pub(crate) use templates::PATH as TEMPLATES_PATH;
+pub(crate) use templates::{INITIAL_HOME_PATH, PATH as TEMPLATES_PATH};
 pub(crate) use unavailable::{COMPUTERS_PATH, DESKTOP_TICKET_PATH};
 use unavailable::{ErrorReply, REASON_UNAVAILABLE, UNAVAILABLE_MESSAGE};
 #[cfg(test)]
@@ -628,6 +628,11 @@ pub(crate) fn routes() -> Router<Arc<NodeState>> {
     Router::new()
         .route(COMPUTERS_PATH, get(list).post(create))
         .route(templates::PATH, get(templates::list).post(templates::apply))
+        .route(
+            templates::INITIAL_HOME_PATH,
+            post(templates::initial_home)
+                .layer(DefaultBodyLimit::max(templates::INITIAL_HOME_LIMIT)),
+        )
         .route(launches::PATH, post(launches::apply))
         .route(firewall::PATH, get(firewall::list).post(firewall::apply))
         .route(IMAGES_PATH, get(images))
@@ -1175,7 +1180,7 @@ mod tests {
     use caudra_config::ComputersConfig;
     use futures_util::{SinkExt, StreamExt};
     use http::Method;
-    use http::header::{CONTENT_TYPE, ORIGIN, SEC_WEBSOCKET_PROTOCOL};
+    use http::header::{CACHE_CONTROL, CONTENT_TYPE, ORIGIN, SEC_WEBSOCKET_PROTOCOL};
     use serde_json::{Value, json};
     use tempfile::TempDir;
     use test_case::test_case;
@@ -1189,6 +1194,7 @@ mod tests {
     use crate::acp_socket::TICKET_PROTOCOL_PREFIX;
     use crate::auth::HubCaller;
     use crate::devices::DeviceId;
+    use crate::routes::NO_STORE;
     use crate::terminal::{
         OUTPUT_TAG, TERMINAL_CONNECT_PATH, TERMINAL_PATH, TERMINAL_PROTOCOL, TERMINAL_TICKET_PATH,
         TERMINALS_PATH as OWN_TERMINALS_PATH,
@@ -1801,6 +1807,51 @@ mod tests {
         assert_eq!(rows[0]["id"], copy["id"]);
     }
 
+    fn initial_home_draft(rig: &Rig, id: &str, boot: u64, revision: &Value) -> Value {
+        let post = |body| rig.as_secret(Method::POST, INITIAL_HOME_PATH, Some(body));
+        let list = json!({"protocol":templates::INITIAL_HOME_PROTOCOL,"template":id,"revision":revision,"boot":boot,"action":"list","area":"initial"});
+        for field in ["protocol", "revision", "boot"] {
+            let mut stale = list.clone();
+            stale[field] = json!(stale[field].as_u64().unwrap() + 1);
+            assert_eq!(post(stale).status, StatusCode::CONFLICT);
+        }
+        let mut unknown = list.clone();
+        unknown["root"] = json!(GUEST_ROOT);
+        assert_eq!(post(unknown).status, StatusCode::UNPROCESSABLE_ENTITY);
+        let reply = post(list.clone());
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        assert_eq!(reply.headers[CACHE_CONTROL], NO_STORE);
+        assert!(
+            json_of(&reply)["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| entry["path"] == ".bashrc")
+        );
+        list
+    }
+
+    fn initial_home_candidate(rig: &Rig, mut list: Value, system: &Value, revision: &Value) {
+        let post = |body| rig.as_secret(Method::POST, INITIAL_HOME_PATH, Some(body));
+        list["revision"] = revision.clone();
+        list["system"] = system.clone();
+        assert_eq!(post(list.clone()).status, StatusCode::BAD_REQUEST);
+        list.as_object_mut().unwrap().remove("boot");
+        let inspected = post(list.clone());
+        assert_eq!(inspected.status, StatusCode::OK, "{}", inspected.body);
+        let file = &json_of(&inspected)["entries"][0];
+        list["area"] = json!("draft");
+        assert_eq!(post(list.clone()).status, StatusCode::BAD_REQUEST);
+        list.as_object_mut().unwrap().remove("area");
+        list["action"] = json!("remove");
+        list["path"] = file["path"].clone();
+        list["token"] = file["token"].clone();
+        assert_eq!(post(list.clone()).status, StatusCode::BAD_REQUEST);
+        list["action"] = json!("read");
+        list["area"] = json!("initial");
+        assert!(json_of(&post(list))["content"].is_string());
+    }
+
     #[test]
     fn template_requests_check_the_protocol_and_the_reviewed_boot() {
         let rig = Rig::start();
@@ -1832,6 +1883,10 @@ mod tests {
         let draft = &json_of(&made)["computer"];
         let id = draft["id"].as_str().unwrap();
         let boot = draft["lifecycle"]["boot"].as_u64().unwrap();
+        let listing = || json_of(&rig.as_secret(Method::GET, templates::PATH, None));
+        let revision = || listing()["templates"][0]["revision"].clone();
+        assert_eq!(listing()["initial_home"], templates::INITIAL_HOME_PROTOCOL);
+        let home = initial_home_draft(&rig, id, boot, &revision());
         let incomplete = json!({"protocol":TEMPLATE_PROTOCOL,"action":"pin","id":id,"revision":draft["lifecycle"]["revision"]});
         assert_eq!(request(incomplete).status, StatusCode::UNPROCESSABLE_ENTITY);
         let admin = |generation| {
@@ -1852,13 +1907,21 @@ mod tests {
         };
         assert_eq!(stop(boot + 1).status, StatusCode::CONFLICT);
         assert_eq!(stop(boot).status, StatusCode::OK);
-        let listing = || json_of(&rig.as_secret(Method::GET, templates::PATH, None));
-        let revision = || listing()["templates"][0]["revision"].clone();
+        assert_eq!(
+            rig.as_secret(Method::POST, INITIAL_HOME_PATH, Some(home.clone()))
+                .status,
+            StatusCode::CONFLICT
+        );
         let seal = request(
             json!({"protocol":TEMPLATE_PROTOCOL,"action":"seal","template":id,"revision":revision()}),
         );
         assert_eq!(seal.status, StatusCode::OK, "{}", seal.body);
         let system = json_of(&seal)["system"].clone();
+        initial_home_candidate(&rig, home, &system, &revision());
+        assert_eq!(
+            listing()["templates"][0]["systems"][0]["state"],
+            "candidate"
+        );
         let preview = request(
             json!({"protocol":TEMPLATE_PROTOCOL,"action":"preview","template":id,"revision":revision(),"system":system}),
         );

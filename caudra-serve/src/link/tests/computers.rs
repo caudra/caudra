@@ -9,6 +9,8 @@ use std::time::Instant;
 
 use axum::body::{Body, to_bytes};
 use axum::extract::Request;
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use caudra_agent::tools::native::computer::wire::{
     AGENT_PATH, AgentCall, AgentReply, AgentRequest, ExecReply, PROTOCOL_VERSION, PointerButton,
     ScreenshotReply,
@@ -35,8 +37,9 @@ use crate::acp_socket::{NODE_FIELD, TICKET_PROTOCOL_PREFIX};
 use crate::computer_reach::{LINKED_UNREACHABLE, forwarded};
 use crate::computers::{
     COMPUTER_PATH, COMPUTERS_PATH, ComputerService, DESKTOP_ANOTHER_RUN, DESKTOP_CONNECT_PATH,
-    DESKTOP_PROTOCOL, DESKTOP_TICKET_PATH, IMAGES_PATH, NAME_PLACEHOLDER, SIZE_PATH,
-    SIZE_PLAN_PATH, STOP_PATH, TEMPLATES_PATH, TERMINALS_PATH as COMPUTER_TERMINALS_PATH,
+    DESKTOP_PROTOCOL, DESKTOP_TICKET_PATH, IMAGES_PATH, INITIAL_HOME_PATH, NAME_PLACEHOLDER,
+    SIZE_PATH, SIZE_PLAN_PATH, STOP_PATH, TEMPLATES_PATH,
+    TERMINALS_PATH as COMPUTER_TERMINALS_PATH,
 };
 use crate::events::COMPUTERS_EVENT;
 use crate::link::SESSION_HEADER;
@@ -294,6 +297,31 @@ fn a_linked_node_keeps_drafts_private_and_refuses_a_stale_seal() {
     assert_eq!(create.status, StatusCode::OK, "{}", create.body);
     let draft = &json_of(&create)["computer"];
     assert_eq!(draft["lifecycle"]["kind"], "draft");
+    let catalog = get(TEMPLATES_PATH);
+    let home = |body| {
+        linked
+            .rig
+            .send(Method::POST, &linked.path(INITIAL_HOME_PATH), Some(body))
+    };
+    let mut list = json!({"protocol":catalog["initial_home"],"template":draft[ID_FIELD],
+        "revision":catalog["templates"][0]["revision"],"boot":draft["lifecycle"]["boot"],"action":"list","area":"draft"});
+    let files = home(list.clone());
+    assert_eq!(files.status, StatusCode::OK, "{}", files.body);
+    assert!(
+        json_of(&files)["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["kind"] == "excluded")
+    );
+    list.as_object_mut().unwrap().remove("area");
+    list["action"] = json!("write");
+    list["path"] = json!(NAME);
+    list["content"] = json!(STANDARD.encode(vec![0; 64 * 1024]));
+    list["expected"] = Value::Null;
+    list["executable"] = json!(false);
+    list["boot"] = json!(draft["lifecycle"]["boot"].as_u64().unwrap() + 1);
+    assert_eq!(home(list).status, StatusCode::CONFLICT);
     assert_eq!(
         agent(&linked, Via::Session, AgentRequest::List).unwrap(),
         json!([])

@@ -59,6 +59,7 @@ pub use templates::cloning::{CloneRequest, PendingClone, pending_clone};
 pub use templates::disposable::{
     DEFAULT_LIFETIME_MINUTES, DisposableRequest, DisposableSource, MAX_LIFETIME_MINUTES,
 };
+pub use templates::initial_home::InitialHomeRequest;
 pub use templates::jobs::ForegroundJob;
 use templates::runtime;
 pub use templates::{DraftRequest, LinkedRequest};
@@ -2607,6 +2608,7 @@ mod tests {
     };
     use caudra_storage::id::ComputerId;
     use rusqlite::Connection;
+    use serde_json::{from_value, json};
     use tempfile::TempDir;
     use test_case::test_case;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -2625,8 +2627,8 @@ mod tests {
     use crate::archive::write_test_images;
     use crate::backend::{
         BackendError, Cancel, Command, ComputerBackend, ComputerState, CreateSpec, END_SHELL,
-        ExecEvent, ExecSpec, FileRead, ImageInfo, ProcessSpec, PtyEvent, PtySize, PtySpec,
-        PublishedPort, Resize, ResizeEffect, Size, SizeField, collect,
+        ExecEvent, ExecSpec, FileRead, FreshSource, ImageInfo, ProcessSpec, PtyEvent, PtySize,
+        PtySpec, PublishedPort, Resize, ResizeEffect, Size, SizeField, collect,
     };
     use crate::catalog::{Availability, Catalog, CatalogImage, USER_LABEL, VNC_LABEL};
     use crate::desktop::DesktopError;
@@ -3164,6 +3166,56 @@ mod tests {
             .publish_template(id, revision, system, String::new())
             .await
             .unwrap()
+    }
+
+    #[test_case(true; "launch_fails")]
+    #[test_case(false; "launch_succeeds")]
+    fn initial_home_inspector_uses_a_temporary_offline_disk(fail: bool) {
+        let mut fixture = Fixture::new();
+        fixture.backend = Arc::new(FakeBackend::with_capacity_lock(
+            fixture.state.path().join(CAPACITY_LOCK),
+        ));
+        block_on(async {
+            let (computers, id) = draft(&fixture).await;
+            computers.stop(NAME, Some(&id)).await.unwrap();
+            let revision = computers.template(id).await.unwrap().revision;
+            let system = computers.seal_template(id, revision).await.unwrap();
+            let revision = computers.template(id).await.unwrap().revision;
+            let request = || {
+                from_value(json!({"template":id,"revision":revision,"system":system,"action":"list","area":"initial"})).unwrap()
+            };
+            let (_, lock) = computers.access(NAME, Some(&id)).await.unwrap();
+            assert!(matches!(
+                computers.initial_home(request()).await,
+                Err(RegistryError::Busy(_))
+            ));
+            drop(lock);
+            let backend = &fixture.backend;
+            if fail {
+                backend.fail_next_create();
+            }
+            assert_eq!(computers.initial_home(request()).await.is_err(), fail);
+            let spec = backend.launches().pop().unwrap();
+            assert!(matches!(spec.source, FreshSource::Capture(_)));
+            assert_eq!(spec.policy, Policy::offline());
+            assert!(spec.desktop.is_none());
+            assert!(spec.max_duration.is_some());
+            assert_ne!(spec.name, id.to_string());
+            assert_eq!(spec.home.as_ref(), Some(&spec.name));
+            assert!(matches!(
+                backend.info(&spec.name).await,
+                Err(BackendError::NotFound(_))
+            ));
+            backend.create_home(&spec.name, HOME_GIB).await.unwrap();
+            backend.launch(&spec).await.unwrap();
+            computers.initial_home(request()).await.unwrap();
+            assert_eq!(backend.list().await.unwrap().len(), 1);
+            backend
+                .verify_home(&id.to_string(), &id.to_string())
+                .await
+                .unwrap();
+            assert_eq!(computers.template(id).await.unwrap().revision, revision);
+        });
     }
 
     async fn marker(computers: &Computers, file: &str) -> Vec<u8> {
