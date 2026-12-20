@@ -1,0 +1,20 @@
+<animated-vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt">
+    <aapt:attr name="android:drawable">
+        <vector android:width="288dp" android:height="288dp" android:viewportWidth="36" android:viewportHeight="36">
+            <group android:translateX="10" android:translateY="10">
+                <path android:fillColor="@color/launch_grid" android:pathData="M1 1h2v2h-2zM13 1h2v2h-2zM7 4h2v2h-2zM10 4h2v2h-2zM13 4h2v2h-2zM7 7h2v2h-2zM13 7h2v2h-2zM7 10h2v2h-2zM10 10h2v2h-2zM13 10h2v2h-2zM1 13h2v2h-2zM13 13h2v2h-2z" />
+                <path android:fillColor="@color/launch_ink" android:pathData="M4 1h2v2h-2zM7 1h2v2h-2zM10 1h2v2h-2zM1 4h2v2h-2zM4 4h2v2h-2zM1 7h2v2h-2zM4 7h2v2h-2zM1 10h2v2h-2zM4 10h2v2h-2zM4 13h2v2h-2zM7 13h2v2h-2zM10 13h2v2h-2z" />
+                <group android:name="cursor">
+                    <path android:fillColor="@color/caudra_accent" android:pathData="M10 7h2v2h-2z" />
+                </group>
+            </group>
+        </vector>
+    </aapt:attr>
+    <target android:name="cursor">
+        <aapt:attr name="android:animation">
+            <objectAnimator android:propertyName="translateX" android:valueFrom="3" android:valueTo="0"
+                android:valueType="floatType" android:duration="240" android:interpolator="@android:interpolator/fast_out_slow_in" />
+        </aapt:attr>
+    </target>
+</animated-vector>

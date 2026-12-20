@@ -1,0 +1,16 @@
+<resources>
+    <color name="launcher_background">#14151A</color>
+    <color name="launch_surface">#FAF9FF</color>
+    <color name="launch_ink">#14151A</color>
+    <color name="launch_grid">#E9E7F1</color>
+
+    <style name="Theme.Caudra" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/launch_surface</item>
+    </style>
+
+    <style name="Theme.Caudra.Starting" parent="Theme.SplashScreen">
+        <item name="windowSplashScreenBackground">@color/launch_surface</item>
+        <item name="windowSplashScreenAnimatedIcon">@drawable/launch_mark</item>
+        <item name="postSplashScreenTheme">@style/Theme.Caudra</item>
+    </style>
+</resources>

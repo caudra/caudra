@@ -55,7 +55,9 @@ tasks.named("preBuild") { dependsOn(pushCore) }
 
 dependencies {
     implementation(libs.core)
+    implementation(libs.splashscreen)
     implementation(libs.biometric)
+    implementation(libs.fragment)
     implementation(libs.unifiedpush)
     if (googlePush) implementation(libs.embedded)
     implementation(platform(libs.bom))

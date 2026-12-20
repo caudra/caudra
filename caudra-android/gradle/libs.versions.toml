@@ -11,7 +11,9 @@ compose = { id = "org.jetbrains.kotlin.plugin.compose", version.ref = "kotlin" }
 
 [libraries]
 core = { module = "androidx.core:core-ktx", version = "1.17.0" }
+splashscreen = { module = "androidx.core:core-splashscreen", version = "1.2.0" }
 biometric = { module = "androidx.biometric:biometric", version = "1.1.0" }
+fragment = { module = "androidx.fragment:fragment", version = "1.8.9" }
 unifiedpush = { module = "org.unifiedpush.android:connector", version = "3.0.9" }
 embedded = { module = "org.unifiedpush.android:embedded-fcm-distributor", version = "3.0.0" }
 jna = { module = "net.java.dev.jna:jna", version = "5.19.1" }
