@@ -6,7 +6,9 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
@@ -147,6 +149,22 @@ class ServerClientTest {
         assertNull(client.lastOrigin(server))
         assertTrue(ServerClient(store).servers().isEmpty())
         assertEquals(listOf(server), forgotten)
+    }
+
+    @Test fun pushSetupUsesTheProvedConnectionWhileTheCallingThreadIsBusy() = runBlocking {
+        client.pair(link)
+        repeat(host.requestCount) { take() }
+        answer = { MockResponse().setBody("{}") }
+        val path = "/api/push/vapid"
+        val pending = async(start = CoroutineStart.UNDISPATCHED) { client.request(server, "GET", path) }
+        val challenge = take()
+        assertEquals("/auth/challenge", challenge.path)
+        assertNull(challenge.getHeader("Authorization"))
+        val setup = take()
+        assertEquals(path, setup.path)
+        assertEquals(challenge.sequenceNumber + 1, setup.sequenceNumber)
+        assertEquals("Bearer $TOKEN", setup.getHeader("Authorization"))
+        assertEquals("{}", pending.await())
     }
 
     @Test fun refusedChallengeRedirectAndConnectionReplacementCannotSpendToken() = runBlocking {

@@ -214,24 +214,22 @@ class ServerClient internal constructor(private val store: ServerStore, private 
     private suspend fun <T> authorized(
         epoch: Generation, server: Server, method: String, path: String, body: JSONObject? = null,
         expectedOrigin: String? = null, binary: RequestBody? = null, read: (Response) -> T,
-    ): T {
+    ): T = withContext(Dispatchers.IO) {
         val pair = credentials(server)
         val route = pick(epoch, pair, expectedOrigin)
         val payload = binary ?: body?.payload() ?: if (method in listOf("POST", "PUT", "PATCH")) "".toRequestBody() else null
         val request = requestAt(route.origin, path).header("Authorization", "Bearer ${pair.token}")
             .method(method, payload).build()
         try {
-            val result = route.client.send(request, read)
-            epoch.checkActive()
-            return result
+            route.client.send(request, read)
         } catch (error: ServerError) {
-            synchronized(this) {
+            synchronized(this@ServerClient) {
                 epoch.checkActive()
                 if (error.status == 401) forget(server)
             }
             throw error
         }
-    }
+    }.also { epoch.checkActive() }
 
     internal suspend fun <T> readResource(server: Server, path: String, read: (Response) -> T): T =
         authorized(generation, server, "GET", path, read = read)
