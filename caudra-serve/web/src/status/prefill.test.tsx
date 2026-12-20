@@ -143,7 +143,7 @@ describe("a progress frame", () => {
     expect(renders.composer).toBeGreaterThan(before.composer)
   })
 
-  test("of a streaming reply shows the reply and never draws the composer again", () => {
+  test("of a streaming reply updates the text without redrawing the list or composer", () => {
     const { store, container, session } = paneOf(NO_PREFILL, reduce(ready(), [{ type: "update", update: REPLY_CHUNK }]))
     const before = counted()
 
@@ -151,6 +151,7 @@ describe("a progress frame", () => {
 
     expect(container.textContent).toContain(`${REPLY}${REPLY}`)
     expect(counted().composer).toBe(before.composer)
+    expect(counted().lists).toBe(before.lists)
   })
 
   test("of a child draws the child's meter again and nothing else of either conversation", () => {
