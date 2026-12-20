@@ -3,7 +3,7 @@ import { expect, test, type Page } from "@playwright/test"
 import { execFile } from "node:child_process"
 import { join } from "node:path"
 import { promisify } from "node:util"
-import { expectSessionsTab, showProjectsTab, startSession } from "./actions"
+import { expectSessionList, showProjectList, startSession } from "./actions"
 import { runtime, signIn } from "./linked-machine"
 import { ASK_REGION, WEB_ASK_NOTE_PROMPT, WEB_ASK_REPLY } from "./model"
 import { hideSidebarSheet } from "./settings"
@@ -91,11 +91,11 @@ test("Needs you counts across projects and keeps updating while collapsed", asyn
   await page.getByTestId("clear-search").click()
 
   await toggle.click()
-  const tree = await showProjectsTab(page)
+  const tree = await showProjectList(page)
   await expect(waiting).toBeHidden()
   await expect(count).toHaveText("5")
   await tree.getByTestId("project").filter({ hasText: FIRST }).click()
-  await expectSessionsTab(page)
+  await expectSessionList(page)
   await expect(row).toHaveAttribute("data-session-id", first)
   await row.click()
   await expect(page).toHaveURL((url) => url.pathname.endsWith(`/sessions/${first}`))
@@ -149,6 +149,6 @@ test("the last answer removes Needs you from the sidebar or phone drawer", async
   if (phone) await hideSidebarSheet(page)
   await answer(page)
   if (phone) await drawer.click()
-  await expectSessionsTab(page)
+  await expectSessionList(page)
   await expect(section).toHaveCount(0)
 })

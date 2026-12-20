@@ -36,11 +36,9 @@ const SHOW_MORE_BUTTON = '[data-testid="show-more-sessions"]'
 const SCOPE = '[data-testid="scope"]'
 const SCOPE_LABEL = '[data-testid="scope-label"]'
 const SCOPE_PROJECTS = '[data-testid="scope-projects"]'
-const PROJECTS_TAB = '[data-testid="sidebar-projects"]'
-const SESSIONS_TAB = '[data-testid="sidebar-sessions"]'
+const SWITCHER = '[data-testid="scope-switcher"]'
 const GRAPH = '[data-testid="scope-graph"]'
 const CHOICE = '[data-testid="graph-worktree"]'
-const NEW_CHAT = '[data-testid="scope-new-chat"]'
 const SCOPE_ELSEWHERE = '[data-testid="scope-elsewhere"]'
 const ACTIVITY = '[data-testid="activity"]'
 const DRAWER_TOGGLE = '[data-testid="drawer-toggle"]'
@@ -169,7 +167,7 @@ function click(container: HTMLElement, selector: string) {
   act(() => (element as HTMLElement).click())
 }
 
-test("global attention stays outside both tabs and keeps its live count while folded", () => {
+test("global attention stays above both lists and keeps its live count while folded", () => {
   const store = onlineStore()
   const container = document.createElement("div")
   document.body.append(container)
@@ -184,13 +182,12 @@ test("global attention stays outside both tabs and keeps its live count while fo
   }
   show(2)
   const section = container.querySelector('[data-testid="needs-you"]')!
-  expect(section.closest('[role="tabpanel"]')).toBeNull()
-  expect(section.nextElementSibling?.querySelector(SESSIONS_TAB)).not.toBeNull()
+  expect(section.nextElementSibling?.matches(SCOPE_PROJECTS)).toBe(true)
   click(container, '[data-testid="needs-you-group-held"]')
   expect(visit).toHaveBeenCalledTimes(1)
   const toggle = '[data-testid="needs-you-toggle"]'
   click(container, toggle)
-  act(() => container.querySelector<HTMLElement>(PROJECTS_TAB)!.focus())
+  click(container, SWITCHER)
   show(1)
   expect(section.querySelector(toggle)?.getAttribute("aria-expanded")).toBe("false")
   expect(section.querySelector('[data-testid="needs-you-count"]')?.textContent).toBe("1")
@@ -554,12 +551,13 @@ test("folding a busy project keeps the open graph and pages only the selected wo
   expect(rowIds(container)).toEqual(ids(sessions.slice(0, size)))
   click(container, SHOW_MORE_BUTTON)
   await settle()
-  expect(container.querySelector(SESSIONS_TAB)?.getAttribute("aria-selected")).toBe("true")
+  expect(container.querySelector(SWITCHER)?.getAttribute("aria-expanded")).toBe("false")
   expect(container.querySelector(SCOPE_PROJECTS)?.closest("[hidden]")).not.toBeNull()
   expect(container.querySelector(SCOPE_LABEL)?.textContent).toContain(selected.branch)
   click(container, GRAPH)
-  act(() => container.querySelector<HTMLElement>(PROJECTS_TAB)!.focus())
-  expect(container.querySelector(PROJECTS_TAB)?.getAttribute("aria-selected")).toBe("true")
+  click(container, SWITCHER)
+  expect(container.querySelector(SWITCHER)?.getAttribute("aria-expanded")).toBe("true")
+  expect(container.querySelector(SWITCHER)?.getAttribute("aria-controls")).toBe(container.querySelector(SCOPE_PROJECTS)?.id)
   expect(first?.closest("[hidden]")).not.toBeNull()
   const layout = store.getState().center
   expect(activeTab(layout)).toBe(tabId({ kind: "graph", ...worktreeRefOf(selected) }))
@@ -576,7 +574,7 @@ test("folding a busy project keeps the open graph and pages only the selected wo
   expect(requests).toEqual([group.sessions, `${group.sessions}?cursor=${size}`])
 })
 
-test("All projects offers New chat and distinguishes matching worktrees without fetching or picking a project", async () => {
+test("All projects distinguishes matching worktrees without fetching or picking a project", async () => {
   const requests: string[] = []
   const store = onlineStore("open", async path => {
     requests.push(path)
@@ -588,8 +586,6 @@ test("All projects offers New chat and distinguishes matching worktrees without 
   store.setState({ listSessions: paged([]), projectTree: [PROJECT], refreshNodes: async () => {}, nodeListing: listing(machine), nodeProjects: { [machine.id]: [remote] } })
   const container = mountSidebar(store)
   await settle()
-  click(container, NEW_CHAT)
-  expect(SHELL.newSession).toHaveBeenCalledTimes(1)
   const choices = await graphChoices(container)
   expect(choices).toHaveLength(2)
   expect(choices[1]?.textContent).toContain(machine.label)
@@ -602,7 +598,7 @@ test("All projects offers New chat and distinguishes matching worktrees without 
   expect(requests.filter(path => path.endsWith("/projects"))).toEqual([])
 })
 
-test("Graph explains an empty list and keeps both actions visible offline", async () => {
+test("Graph explains an empty list and stays visible offline", async () => {
   const store = onlineStore()
   store.setState({ listSessions: paged([]), projectTree: [] })
   const container = mountSidebar(store)
@@ -610,7 +606,22 @@ test("Graph explains an empty list and keeps both actions visible offline", asyn
   expect(await graphChoices(container)).toHaveLength(0)
   expect(document.querySelector('[role="menu"]')?.textContent).toContain(NO_WORKTREES)
   act(() => store.setState({ connection: "unreachable" }))
-  for (const action of [GRAPH, NEW_CHAT]) expect(container.querySelector<HTMLButtonElement>(action)?.disabled).toBe(true)
+  expect(container.querySelector<HTMLButtonElement>(GRAPH)?.disabled).toBe(true)
+})
+
+test("a lone checkout's row picks its project, and Graph opens that checkout without a menu", async () => {
+  const store = onlineStore()
+  store.setState({ listSessions: paged([LISTED]), projectTree: [PROJECT], pickProject: group => store.setState({ group }) })
+  const container = mountSidebar(store)
+  await settle()
+  click(container, SWITCHER)
+  expect(container.querySelector(`${SCOPE_PROJECTS} [data-testid="worktree"]`)).toBeNull()
+  click(container, `${SCOPE_PROJECTS} [data-testid="project"]`)
+  await settle()
+  expect(store.getState().group).toEqual(projectGroup(PROJECT))
+  click(container, GRAPH)
+  expect(document.querySelector('[role="menu"]')).toBeNull()
+  expect(activeTab(store.getState().center)).toBe(tabId({ kind: "graph", ...worktreeRefOf(PROJECT.worktrees![0]!) }))
 })
 
 test("the inline navigator keeps one scoped list, and Graph and Overview reuse the selected worktree's tabs", async () => {
@@ -623,9 +634,9 @@ test("the inline navigator keeps one scoped list, and Graph and Overview reuse t
   await settle()
   expect(container.querySelector(SCOPE_LABEL)).toBeNull()
   expect(container.querySelector(GRAPH)?.textContent).toBe("Graph")
-  act(() => container.querySelector<HTMLElement>(PROJECTS_TAB)!.focus())
+  click(container, SWITCHER)
   click(container, `${SCOPE_PROJECTS} [data-testid="project"]`)
-  expect(document.activeElement).toBe(container.querySelector(SESSIONS_TAB)!)
+  expect(document.activeElement === container.querySelector(SWITCHER)).toBe(true)
   await settle()
   expect(store.getState().group).toEqual(projectGroup(PROJECT))
   const choices = await graphChoices(container)
@@ -634,13 +645,15 @@ test("the inline navigator keeps one scoped list, and Graph and Overview reuse t
   const graphId = tabId({ kind: "graph", ...worktreeRefOf(linked) })
   expect(activeTab(store.getState().center)).toBe(graphId)
   expect(store.getState().group).toEqual(projectGroup(PROJECT))
-  act(() => container.querySelector<HTMLElement>(PROJECTS_TAB)!.focus())
+  click(container, SWITCHER)
   click(container, `${SCOPE_PROJECTS} [data-testid="worktree"] button[title="${DOCS}"]`)
-  expect(container.querySelector(SESSIONS_TAB)?.getAttribute("aria-selected")).toBe("true")
+  expect(container.querySelector(SWITCHER)?.getAttribute("aria-expanded")).toBe("false")
   await settle()
   expect(container.querySelectorAll(SIDEBAR_CONTENT)).toHaveLength(1)
   expect(container.querySelector(SCOPE_LABEL)?.textContent).toBe(`${PROJECT.name}${PLACE_SEPARATOR}${linked.branch}`)
-  click(container, NEW_CHAT)
+  expect(buttonNames(container, '[data-testid="active-scope"]')).toEqual([`Switch project or worktree. ${SCOPE_WORDS} ${PROJECT.name}${PLACE_SEPARATOR}${linked.branch}`, "Graph"])
+  const docsRow = container.querySelector(`${SCOPE_PROJECTS} button[title="${DOCS}"]`)!.closest('[data-testid="worktree"]')!
+  act(() => docsRow.querySelector<HTMLElement>('[data-testid="worktree-new-chat"]')!.click())
   expect(chatIn).toHaveBeenCalledWith(worktreeGroup(linked))
   click(container, GRAPH)
   expect(activeTab(store.getState().center)).toBe(graphId)
@@ -665,7 +678,7 @@ test.each([
   })
   const container = mountSidebar(store, open)
   await settle()
-  const scope = () => container.querySelector(open ? '[data-testid="active-scope"]' : SCOPE)!
+  const scope = () => container.querySelector(open ? SWITCHER : SCOPE)!
   expect(scope().getAttribute("aria-label")).toContain(`${SCOPE_WORDS} ${ALL_PROJECTS}`)
 
   act(() => store.getState().pickProject(projectGroup(PROJECT)))

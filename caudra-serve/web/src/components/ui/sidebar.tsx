@@ -25,7 +25,7 @@ import {
 import { PanelLeftIcon } from "lucide-react"
 
 const SIDEBAR_WIDTH = "16rem"
-const SIDEBAR_WIDTH_MOBILE = "18rem"
+const SIDEBAR_WIDTH_MOBILE = "min(19rem, 100vw - 1.5rem)"
 const SIDEBAR_WIDTH_ICON = "3rem"
 
 type SidebarContextProps = {
@@ -130,6 +130,7 @@ function Sidebar({
   side = "left",
   variant = "sidebar",
   collapsible = "offcanvas",
+  onEscapeKeyDown,
   className,
   children,
   dir,
@@ -138,6 +139,7 @@ function Sidebar({
   side?: "left" | "right"
   variant?: "sidebar" | "floating" | "inset"
   collapsible?: "offcanvas" | "icon" | "none"
+  onEscapeKeyDown?: (event: KeyboardEvent) => void
 }) {
   const { isMobile, state, openMobile, setOpenMobile } = useSidebar()
   const returnFocus = useFocusReturn(isMobile && openMobile)
@@ -167,7 +169,7 @@ function Sidebar({
           data-sidebar="sidebar"
           data-slot="sidebar"
           data-mobile="true"
-          className="w-(--sidebar-width) bg-sidebar p-0 text-sidebar-foreground [&>button]:hidden"
+          className="min-w-(--sidebar-width) bg-sidebar p-0 text-sidebar-foreground [&>button]:hidden"
           style={
             {
               "--sidebar-width": SIDEBAR_WIDTH_MOBILE,
@@ -175,6 +177,7 @@ function Sidebar({
           }
           side={side}
           foldable={false}
+          onEscapeKeyDown={onEscapeKeyDown}
           onCloseAutoFocus={returnFocus}
         >
           <SheetHeader className="sr-only">

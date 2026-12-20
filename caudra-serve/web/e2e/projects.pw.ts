@@ -7,7 +7,7 @@ import { promisify } from "node:util"
 import { PLACE_SEPARATOR } from "../client/src/projects/api"
 import { ADD, CREATE_AND, INIT_GIT, OPEN, PROJECT_BADGE } from "../src/projects/folder-words"
 import { SMOKE_PROMPT, SMOKE_REPLY } from "./model"
-import { expectSessionsTab, showProjectsTab, startSession } from "./actions"
+import { expectSessionList, showProjectList, startSession, unfold } from "./actions"
 
 const exec = promisify(execFile)
 const FILE = "notes.txt"
@@ -58,9 +58,12 @@ test("a refusal and the removal dialog link what they name, and removing a proje
   const editor = page.getByRole("textbox", { name: `Editor for ${FILE}`, exact: true })
   await expect(editor).toBeVisible()
 
-  const row = (await showProjectsTab(page)).getByTestId("project-item").filter({ has: page.getByTestId("project").filter({ hasText: name }) })
+  const row = (await showProjectList(page)).getByTestId("project-item").filter({ has: page.getByTestId("project").filter({ hasText: name }) })
   const worktree = row.getByTestId("worktree").filter({ hasText: BRANCH })
+  await expect(row.getByTestId("project-worktrees")).toHaveText("2 worktrees")
+  await unfold(row)
   await expect(worktree).toBeVisible()
+  await expect(row.getByTestId("main-checkout")).toContainText("primary")
   await worktree.getByRole("button").first().click({ button: "right" })
   await page.getByRole("menuitem", { name: "Remove…", exact: true }).click()
   await page.getByTestId("remove-worktree-dialog").getByTestId("confirm-remove").click()
@@ -68,7 +71,7 @@ test("a refusal and the removal dialog link what they name, and removing a proje
   await row.getByTestId("refusal-blockers").getByRole("button", { name: CHANGED, exact: true }).click()
   await expect(page.getByRole("tab", { name: new RegExp(CHANGED), selected: true })).toBeVisible()
 
-  await row.hover()
+  await row.getByTestId("project").hover()
   await row.getByTestId("project-actions").click()
   await page.getByTestId("remove-project").click()
   const dialog = page.getByTestId("remove-project-dialog")
@@ -77,7 +80,7 @@ test("a refusal and the removal dialog link what they name, and removing a proje
   await expect(dialog).toHaveCount(0)
   await expect(page.locator('[data-testid="terminal-tab"][aria-selected="true"]')).toBeVisible()
 
-  await row.hover()
+  await row.getByTestId("project").hover()
   await row.getByTestId("project-actions").click()
   await page.getByTestId("remove-project").click()
   await expect(dialog).toContainText("Sessions to archive (1)")
@@ -90,8 +93,8 @@ test("a refusal and the removal dialog link what they name, and removing a proje
   await expect(page).toHaveURL((url) => url.pathname === "/")
   await expect(editor).toHaveCount(0)
   await expect(page.locator(".xterm")).toHaveCount(0)
-  await page.getByTestId("sidebar-sessions").click()
-  await expectSessionsTab(page)
+  await page.getByTestId("scope-switcher").click()
+  await expectSessionList(page)
   await page.getByText("Archived", { exact: true }).click()
   await expect(page.locator(`[data-testid="session-row"][data-session-id="${session.split("/").at(-1)}"]`)).toBeVisible()
   expect(errors).toEqual([])
@@ -109,7 +112,7 @@ test("the folder browser adds the folder it shows as a project and picks it, and
 
   const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
   await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
-  await (await showProjectsTab(page)).getByTestId("add-project").first().click()
+  await (await showProjectList(page)).getByTestId("add-project").first().click()
   const picker = page.getByTestId("folder-picker")
   const path = picker.getByTestId("folder-path")
   await path.fill(parent)
@@ -144,7 +147,7 @@ test("the folder browser creates a typed path or a new folder, makes it a reposi
 
   const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
   await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
-  const addProject = async () => (await showProjectsTab(page)).getByTestId("add-project").first().click()
+  const addProject = async () => (await showProjectList(page)).getByTestId("add-project").first().click()
   await addProject()
   const picker = page.getByTestId("folder-picker")
   const path = picker.getByTestId("folder-path")

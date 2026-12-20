@@ -14,7 +14,7 @@ import {
   SMOKE_PROMPT,
   SMOKE_REPLY,
 } from "./model"
-import { expectSessionsTab, openPlacePicker, sessionAfter, showProjectsTab, startSession } from "./actions"
+import { expectSessionList, openPlacePicker, sessionAfter, showProjectList, startSession } from "./actions"
 import { captureSessionSocket, closeSession } from "./session-socket"
 
 const exec = promisify(execFile)
@@ -84,13 +84,21 @@ test("manage conversations, search messages, fork and finish a background turn",
     await picker.locator(`[data-cwd="${root}"]`).click()
   }
   const firstPath = new URL(page.url()).pathname
+  const originalEffort = await chatOf(first).getByTestId("picker-effort").textContent()
   await choosePlace()
+  const effort = flow.getByRole("combobox", { name: "Effort" })
+  await expect(effort).toHaveText("Effort: Default")
+  await effort.click()
+  await expect(page.getByRole("option", { name: "Default", exact: true })).toBeVisible()
+  const levels = await page.getByRole("option").allTextContents()
+  const selected = levels.find(level => level !== "Default" && level !== originalEffort)!
+  await page.getByRole("option", { name: selected, exact: true }).click()
+  await expect(effort).toHaveText(`Effort: ${selected}`)
+  await flow.getByTestId("starter-prompt").fill(IMAGE_PROMPT)
   await flow.getByTestId("new-session").click()
   await sessionAfter(page, firstPath)
   const second = routed()
-  input = chatOf(second).getByTestId("prompt")
-  await input.fill(IMAGE_PROMPT)
-  await input.press("Enter")
+  await expect(chatOf(second).getByTestId("picker-effort")).toHaveText(selected)
   await expect(chatOf(second).getByText(IMAGE_REPLY, { exact: true })).toBeVisible()
   await expect(chatOf(second)).toHaveAttribute("data-busy", "false")
   await closeSession(page, first)
@@ -112,7 +120,7 @@ test("manage conversations, search messages, fork and finish a background turn",
     }
   }
   const pickProject = async () => {
-    await showProjectsTab(page)
+    await showProjectList(page)
     await page.screenshot({
       path: join(process.env.E2E_ARTIFACTS!, `${info.project.name}-sessions-scope.png`),
       animations: "disabled",
@@ -121,7 +129,7 @@ test("manage conversations, search messages, fork and finish a background turn",
       .getByTestId("project")
       .filter({ hasText: `sessions-${info.project.name}` })
       .click()
-    await expectSessionsTab(page)
+    await expectSessionList(page)
     await expect(page.getByTestId("scope-label")).toContainText(`sessions-${info.project.name}`)
   }
   const row = (id: string) => page.locator(`[data-testid="session-row"][data-session-id="${id}"]`)
@@ -328,15 +336,15 @@ test("manage conversations, search messages, fork and finish a background turn",
   const worktreeRow = page.getByTestId("project-item").filter({ has: projectRow }).getByTestId("worktree").filter({ hasText: branch }).locator("button").first()
   const pickRow = async (target: Locator) => {
     await sidebar()
-    await showProjectsTab(page)
+    await showProjectList(page)
     await target.click()
   }
   await pickRow(projectRow)
-  await expectSessionsTab(page)
+  await expectSessionList(page)
   await expect(row(inWorktree).getByTestId("session-place")).toContainText(branch)
   await expect(row(first)).toBeVisible()
   await pickRow(worktreeRow)
-  await expectSessionsTab(page)
+  await expectSessionList(page)
   await expect(row(inWorktree)).toBeVisible()
   await expect(row(first)).toHaveCount(0)
 
@@ -352,7 +360,7 @@ test("manage conversations, search messages, fork and finish a background turn",
   await expect(page).toHaveURL(new RegExp(`/sessions/${inWorktree}`))
   if (phone) await expect(page.getByRole("dialog", { name: "Sidebar", exact: true })).not.toBeVisible()
   await sidebar()
-  await expectSessionsTab(page)
+  await expectSessionList(page)
   await expect(row(fork)).toBeVisible()
   const watcher = phone ? null : await page.context().newPage()
   const watched = watcher?.locator(`[data-testid="session-row"][data-session-id="${fork}"]`)

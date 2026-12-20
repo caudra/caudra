@@ -24,6 +24,7 @@ const SESSION = "s1"
 const UNAVAILABLE = '[data-testid="workbench-unavailable"]'
 const CHOICE = '[data-testid="worktree-choice"]'
 const WORKTREE_ROW = '[data-testid="worktree"]'
+const FOLD_PROJECT = '[data-testid="fold-project"]'
 const CHANGES_OUTSIDE_GIT = '[data-testid="changes-outside-git"]'
 const ALL_SURFACES = { panel: true, caudra: true, center: true }
 const QUICK_OPEN_INPUT = 'input[aria-label="File name"]'
@@ -44,6 +45,7 @@ const mounted: Root[] = []
 afterEach(() => {
   for (const root of mounted.splice(0)) act(() => root.unmount())
   document.body.replaceChildren()
+  localStorage.clear()
   globalThis.fetch = realFetch
 })
 
@@ -98,6 +100,8 @@ test("with nothing picked, the panel says why and lists the worktrees to pick", 
 
   const unavailable = document.querySelector(UNAVAILABLE)!
   expect(unavailable.textContent).toContain(PICK_WORKTREE)
+  expect(unavailable.querySelector(WORKTREE_ROW)).toBeNull()
+  clickRow(`${UNAVAILABLE} ${FOLD_PROJECT}`)
   expect(unavailable.querySelector(`${WORKTREE_ROW} button[title="${LINKED}"]`)).not.toBeNull()
   expect(unavailable.querySelector('[data-testid="all-projects"]')).toBeNull()
 })
@@ -107,6 +111,7 @@ test("picking a worktree in the panel leaves the open session for that worktree"
   const router = routerAt(`/sessions/${SESSION}?panel=${PANEL}`)
   await mount(store, router, <WorkbenchPanel />)
 
+  clickRow(`${UNAVAILABLE} ${FOLD_PROJECT}`)
   clickRow(`${UNAVAILABLE} ${WORKTREE_ROW} button[title="${LINKED}"]`)
   await settle()
 
@@ -170,6 +175,7 @@ test("Quick open with no worktree lists the worktrees, and a pick turns it into 
 
   expect(document.body.textContent).toContain(PICK_WORKTREE)
   expect(document.querySelector(QUICK_OPEN_INPUT)).toBeNull()
+  clickRow(`${CHOICE} ${FOLD_PROJECT}`)
   clickRow(`${CHOICE} ${WORKTREE_ROW} button[title="${LINKED}"]`)
   await settle()
 

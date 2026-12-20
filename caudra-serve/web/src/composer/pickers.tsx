@@ -38,6 +38,8 @@ export const omittedNote = (count: number, groups: boolean) =>
 export const omittedSettingsNote = (count: number) => `${count} more settings not shown in the browser`
 export const SESSION_OPTIONS = "Session options"
 const RAISING_OPTIONS: ReadonlySet<string> = new Set([MODE_OPTION, PERMISSIONS_OPTION])
+const STARTER_PICKER = "min-w-0 shrink border-transparent bg-transparent px-2 text-[0.8125rem] font-medium text-muted-foreground hover:bg-muted hover:text-foreground aria-expanded:bg-muted aria-expanded:text-foreground dark:bg-transparent dark:hover:bg-muted/50 pointer-coarse:min-h-11"
+const DEFAULT_EFFORT = "use-model-default"
 
 type Choice = { value: string; name: string; description?: string | null }
 
@@ -146,7 +148,7 @@ export function ModeChoice({ value, fallback, disabled, choose }: {
   return (
     <Select value={value} disabled={disabled} onValueChange={mode => choose(mode as StartMode)}>
       <SelectTrigger
-        className="min-w-0 shrink border-transparent bg-transparent px-2 text-[0.8125rem] font-medium text-muted-foreground hover:bg-muted hover:text-foreground aria-expanded:bg-muted aria-expanded:text-foreground dark:bg-transparent dark:hover:bg-muted/50 pointer-coarse:min-h-11"
+        className={STARTER_PICKER}
         aria-label="Mode"
         data-testid="starter-mode"
       >
@@ -166,6 +168,25 @@ export function ModeChoice({ value, fallback, disabled, choose }: {
             </SelectItem>
           )
         })}
+      </SelectContent>
+    </Select>
+  )
+}
+
+export function EffortChoice({ efforts, value, disabled, choose }: {
+  efforts: string[]
+  value?: string
+  disabled: boolean
+  choose: (effort: string | undefined) => void
+}) {
+  return (
+    <Select value={value ?? DEFAULT_EFFORT} disabled={disabled} onValueChange={choice => choose(choice === DEFAULT_EFFORT ? undefined : choice)}>
+      <SelectTrigger className={STARTER_PICKER} aria-label="Effort" title={`Effort: ${value ?? "Default"}`} data-testid="starter-effort">
+        <SelectValue>Effort: {value ?? "Default"}</SelectValue>
+      </SelectTrigger>
+      <SelectContent position="popper" align="start">
+        <SelectItem value={DEFAULT_EFFORT}>Default</SelectItem>
+        {efforts.map(effort => <SelectItem key={effort} value={effort}>{effort}</SelectItem>)}
       </SelectContent>
     </Select>
   )

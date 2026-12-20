@@ -5,6 +5,7 @@ import {
   GitBranchIcon,
   GitBranchPlusIcon,
   KanbanIcon,
+  LayoutPanelTopIcon,
   MessageSquarePlusIcon,
   PlusIcon,
   Trash2Icon,
@@ -90,9 +91,14 @@ const HIDE = "Hide"
 const WORKTREES_UNDER = "worktrees under"
 const WITH_WORKTREES_UNDER = "With the worktrees under it"
 const ACTIONS_FOR = "Actions for"
-/** Where this browser remembers a worktree row whose worktrees it hides. */
+export const DETACHED = "detached HEAD"
+export const PRIMARY = "primary"
+export const WORKTREES = "worktrees"
+export const SHOW_CHECKOUT_TABS = "Show checkout tabs"
+export const SHOW_PROJECT_TABS = "Show project tabs"
 const FOLDED_KEY = "caudra-sidebar-folded-"
 const FOLDED = "folded"
+const UNFOLDED = "open"
 /** How deep worktrees under worktrees indent before they line up, as the sidebar is narrow. */
 const MAX_INDENT_DEPTH = 3
 
@@ -169,7 +175,7 @@ function RowMenus({
       <ContextMenuTrigger asChild>
         <div className={cn("group/row flex items-center", HOLD_FOR_MENU, pin !== null && "project-pin")} style={pin === null ? undefined : { top: `var(--project-pin-${pin}, auto)` }}>
           {children}
-          <div className={cn("flex shrink-0", ON_ROW, MENU_OPEN)}>
+          <div className={cn("row-menu flex shrink-0", ON_ROW, MENU_OPEN)}>
             <RowMenu label={label} actions={actions} testId={testId} />
           </div>
         </div>
@@ -305,21 +311,24 @@ function InlineForm({
   )
 }
 
-function useFolded(row: SessionGroup, descendants: Worktree[]) {
+function useFolded(row: SessionGroup, descendants: Worktree[], unfolded: boolean) {
   const key = `${FOLDED_KEY}${scopeKey(row)}`
-  const [folded, setFolded] = useState(() => localStorage.getItem(key) !== null)
+  const [chosen, setChosen] = useState(() => localStorage.getItem(key))
   const group = useApp(state => state.group?.sessions)
   const pickedBelow = group && descendants.some(tree => worktreeGroup(tree).sessions === group) ? group : null
-  const [revealed, setRevealed] = useState<string | null>(null)
-  if (pickedBelow !== revealed) {
-    setRevealed(pickedBelow)
-    if (pickedBelow !== null) setFolded(false)
+  const [seen, setSeen] = useState(pickedBelow)
+  const [revealing, setRevealing] = useState(false)
+  if (pickedBelow !== seen) {
+    setSeen(pickedBelow)
+    setRevealing(pickedBelow !== null)
   }
   const fold = (next: boolean) => {
-    setFolded(next)
-    if (next) localStorage.setItem(key, FOLDED)
-    else localStorage.removeItem(key)
+    const choice = next ? FOLDED : UNFOLDED
+    setChosen(choice)
+    setRevealing(false)
+    localStorage.setItem(key, choice)
   }
+  const folded = !revealing && (chosen === null ? !unfolded : chosen !== UNFOLDED)
   return { folded, fold, containsActive: folded && pickedBelow !== null }
 }
 
@@ -356,7 +365,7 @@ function WorktreeRow({ node, reachable }: { node: WorktreeNode; reachable: boole
   const openBoard = useOpenBoard()
   const [removing, setRemoving] = useState(false)
   const descendants = children.flatMap(subtree)
-  const { folded, fold, containsActive } = useFolded(worktreeGroup(worktree), descendants)
+  const { folded, fold, containsActive } = useFolded(worktreeGroup(worktree), descendants, true)
   const shown = folded ? [worktree, ...descendants] : [worktree]
   const activity = usePlacesActivity(nodeOf(worktree), shown.map((tree) => tree.root))
   const newChat = () => void chatIn(worktreeGroup(worktree))
@@ -401,10 +410,9 @@ function WorktreeRow({ node, reachable }: { node: WorktreeNode; reachable: boole
   )
 }
 
-/** A project, the main checkout of its repository, and its linked
- * worktrees under it. */
 function ProjectRow({ project, reachable, duplicate }: { project: Project; reachable: boolean; duplicate: boolean }) {
-  const picked = usePicked(projectGroup(project))
+  const store = useContext(StoreContext)!
+  const current = useApp((state) => state.group?.sessions)
   const pick = usePick()
   const chatIn = useApp((state) => state.chatIn)
   const createWorktree = useApp((state) => state.createWorktree)
@@ -412,23 +420,31 @@ function ProjectRow({ project, reachable, duplicate }: { project: Project; reach
   const [creating, setCreating] = useState(false)
   const [removing, setRemoving] = useState(false)
   const [publishing, setPublishing] = useState<Destination | null>(null)
+  const whole = projectGroup(project)
+  const trees = project.worktrees ?? []
+  const main = trees.find(worktree => worktree.main)
+  const sole = trees.length === 1 && main?.root === project.root ? main : undefined
+  const checkout = sole && worktreeGroup(sole)
+  const checkoutPicked = checkout !== undefined && current === checkout.sessions
+  const picked = checkoutPicked || current === whole.sessions
   const linked = worktreeForest(project)
-  const main = project.worktrees?.find(worktree => worktree.main)
-  const { folded, fold, containsActive } = useFolded(projectGroup(project), project.worktrees ?? [])
+  const foldable = sole === undefined && trees.length > 0
+  const active = picked || trees.some(tree => worktreeGroup(tree).sessions === current)
+  const { folded, fold, containsActive } = useFolded(whole, trees, active)
   const publishable = reachable ? main : undefined
   const destinations = usePublishDestinations(publishable)
   const activity = useProjectActivity(project)
   const forming = creating && reachable
-  const expanded = !folded && (main !== undefined || linked.length > 0 || forming)
-  const newChat = () => void chatIn(projectGroup(project))
-  const startCreating = () => {
-    fold(false)
-    setCreating(true)
-  }
+  const expanded = foldable && !folded
+  const other = checkoutPicked ? whole : checkout
+  const newChat = () => void chatIn(whole)
   const actions: RowAction[] = [
     ...(project.worktrees === null
       ? []
-      : [{ label: `${NEW_WORKTREE}…`, icon: GitBranchPlusIcon, disabled: !reachable, movesFocus: true, onSelect: startCreating, testId: "new-worktree" }]),
+      : [{ label: `${NEW_WORKTREE}…`, icon: GitBranchPlusIcon, disabled: !reachable, movesFocus: true, onSelect: () => setCreating(true), testId: "new-worktree" }]),
+    ...(other
+      ? [{ label: checkoutPicked ? SHOW_PROJECT_TABS : SHOW_CHECKOUT_TABS, icon: LayoutPanelTopIcon, visible: () => store.getState().scopeShownAt(other) !== undefined, onSelect: () => pick(other) }]
+      : []),
     ...(main ? [{ label: OPEN_BOARD, icon: KanbanIcon, disabled: !reachable, onSelect: () => openBoard(main) }] : []),
     { label: COPY_PATH, icon: CopyIcon, onSelect: () => copy(project.root, PATH) },
     ...destinations.map((destination) => ({
@@ -448,11 +464,11 @@ function ProjectRow({ project, reachable, duplicate }: { project: Project; reach
         newChat={{ label: NEW_CHAT, icon: MessageSquarePlusIcon, disabled: !reachable, onSelect: newChat }}
         actions={actions}
       >
-        {(main || linked.length > 0) && <FoldButton project name={project.name} folded={folded} fold={fold} />}
+        {foldable ? <FoldButton project name={project.name} folded={folded} fold={fold} /> : <span aria-hidden className="size-6 shrink-0 max-md:size-11 pointer-coarse:size-11" />}
         <SidebarMenuButton
           isActive={picked || containsActive}
           aria-current={picked ? "true" : containsActive ? "location" : undefined}
-          onClick={() => pick(projectGroup(project))}
+          onClick={() => pick(checkout && checkoutPicked ? checkout : whole)}
           title={project.root}
           className="min-w-0 flex-1 gap-1.5 px-1.5 pointer-coarse:h-10"
           data-testid="project"
@@ -463,6 +479,21 @@ function ProjectRow({ project, reachable, duplicate }: { project: Project; reach
             {project.name}
             {duplicate && <span className="ml-1 text-xs text-muted-foreground">{baseName(parentPath(project.root) ?? project.root)}</span>}
           </span>
+          {sole && (
+            <span className="@container min-w-0 flex-1" data-testid="project-branch">
+              <span className="flex items-center gap-0.5 text-xs font-normal text-muted-foreground @max-[3rem]:sr-only">
+                <GitBranchIcon className="size-3!" />
+                <span className="truncate">{sole.branch ?? DETACHED}</span>
+              </span>
+            </span>
+          )}
+          {foldable && (
+            <span className="flex shrink-0 items-center gap-0.5 text-xs font-normal text-muted-foreground tabular-nums" data-testid="project-worktrees">
+              <GitBranchIcon className="size-3!" />
+              {trees.length}
+              <span className="sr-only"> {WORKTREES}</span>
+            </span>
+          )}
           <ActivityMark activity={activity} />
         </SidebarMenuButton>
         <RowButton label={`${NEW_CHAT} in ${project.name}`} testId="project-new-chat" disabled={!reachable} onClick={newChat}>
@@ -470,10 +501,10 @@ function ProjectRow({ project, reachable, duplicate }: { project: Project; reach
         </RowButton>
       </RowMenus>
       {removing && reachable && <RemoveProjectDialog project={project} close={() => setRemoving(false)} />}
-      {expanded && (
-        <SidebarMenuSub data-project-level={2} data-testid="worktrees" className="mr-0 ml-3 gap-0 pr-0 pl-1">
-          {main && <MainCheckout tree={main} />}
-          {linked.map((node) => (
+      {(expanded || forming) && (
+        <SidebarMenuSub data-project-level={2} data-testid="worktrees" className="mr-0 ml-6 gap-0 pr-0 pl-1 max-md:ml-11 pointer-coarse:ml-11">
+          {expanded && main && <MainCheckout tree={main} />}
+          {expanded && linked.map((node) => (
             <WorktreeRow key={node.worktree.id} node={node} reachable={reachable} />
           ))}
           {forming && (
@@ -507,7 +538,8 @@ function MainCheckout({ tree }: { tree: Worktree }) {
       <SidebarMenuSubButton asChild isActive={picked} className="w-full gap-1.5 px-1.5 pointer-coarse:h-10">
         <button type="button" title={tree.root} aria-current={picked || undefined} onClick={() => pick(group)}>
           <GitBranchIcon />
-          <span className="truncate">{worktreeName(tree)}</span>
+          <span className="truncate">{tree.branch ?? DETACHED}</span>
+          <span className="shrink-0 text-xs text-muted-foreground">{PRIMARY}</span>
           <ActivityMark activity={activity} />
         </button>
       </SidebarMenuSubButton>
@@ -534,6 +566,7 @@ function MachineProjects({ node, alone, all }: { node: NodeId; alone: boolean; a
   const reachable = useApp((state) => machineReachable(state, node))
   const allPicked = useApp((state) => state.group === null)
   const pick = usePick()
+  const picked = useContext(ScopePickedContext)
   const [adding, setAdding] = useState(false)
   const [cloning, setCloning] = useState<string | null>(null)
   const own = node === SELF_NODE
@@ -560,7 +593,7 @@ function MachineProjects({ node, alone, all }: { node: NodeId; alone: boolean; a
         {adding && reachable && (
           <AddProjectPicker
             node={node}
-            selected={(_, listed) => { if (listed) pick(listed) }}
+            selected={(_, listed) => listed ? pick(listed) : picked()}
             close={() => setAdding(false)}
             extra={(shown) => (
               <CloneFromService

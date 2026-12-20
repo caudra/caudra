@@ -7,7 +7,7 @@ description: "Start sessions, follow a conversation, and read tool output in the
 
 1. Write a prompt or leave the box empty for a blank chat.
 2. Check the mode, model, and folder around the prompt. To work on a separate Git branch, turn on `New worktree`.
-3. Choose `Start and send` to send the prompt or `Open chat` to start without one. On desktop, `Enter` starts the session and `Shift+Enter` adds a line. On a phone, `Return` adds a line.
+3. Choose `Start and send` to send the prompt or `Start session` to start without one. On desktop, `Enter` starts the session and `Shift+Enter` adds a line. On a phone, `Return` adds a line.
 
 Caudra offers the tab's own folder first, then the selected sidebar row, the focused chat's directory, or the checkout you used last.
 
@@ -16,6 +16,7 @@ Caudra offers the tab's own folder first, then the selected sidebar row, the foc
 | Switch folders | Open `Choose a place` and search by machine, project, branch, or path. Select a result to use it |
 | Add a project | Choose `Browse folders…` and select a folder or type its path |
 | Change models | If the machine supports model selection, choose a model in place of the default. If the provider has no account on the server, choose `Connect` |
+| Set reasoning effort | If the model offers `Effort`, choose a level for the first prompt or leave `Default` to use the usual setting. If Caudra cannot confirm your choice, it keeps the prompt as a draft in the new chat |
 | Change the mode | Choose `Plan` or `Build`. The chip starts on the folder's [`ui.default_mode`](/docs/configuration/#ui), which is `plan` unless you set it, and marks it `Default`. Starting from a project's `New chat` or from `New session` in an `Add to session` menu uses the default |
 
 With `New worktree` on, Caudra creates the worktree only when you start the session:
@@ -105,7 +106,7 @@ To archive or delete several sessions together, hold `Command` on Mac or `Ctrl` 
 
 ### Pick a project or worktree
 
-The sidebar starts at `All projects`. In `Projects`, pick a [project or worktree](/docs/serve/projects/) to switch to its sessions. Its name stays beside `Graph` in both views. See [Layout](/docs/serve/web-ui/#layout) for the sidebar buttons.
+Select `All projects` or the current name beside `Graph` in the sidebar. Pick a [project or worktree](/docs/serve/projects/) to see its sessions. See [Layout](/docs/serve/web-ui/#layout) for the sidebar buttons.
 
 | Pick | Lists |
 |---|---|

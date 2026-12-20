@@ -13,7 +13,8 @@ Expand a folder to load its contents. Chains of single folders share a row. `Fil
 
 - Git status letters mark changed files and parent folders. Ignored entries such as `node_modules` appear gray but open normally. Reopen an ignored folder or choose `Refresh` to see changes inside it.
 - Other dotfiles and folders such as `.github` appear normally. The tree excludes `.git`.
-- Open a row's menu with the action button that appears when you point at the row, with a right click, or by touching and holding the row. The tree's own menu opens with `+`, or with a right click or long press on the space below the rows.
+- Open a row's menu with its action button, a right click, or a long press.
+- Use `+` to create or upload at the project root. Open the three-dot `Files menu` for other tree actions, or right-click or long-press below the rows for the full menu.
 
 | Menu | Actions |
 | --- | --- |
@@ -49,7 +50,7 @@ For existing files, choose once whether to replace or skip them. The progress ca
 
 ### Project and Caudra folders
 
-Switch between `Project` and `Caudra` above the tree. The browser remembers the choice and folder sizes. Drag dividers to resize and select a title to collapse a folder.
+In the `Files menu`, choose `Project` or `Caudra` under `Files to show`. The browser remembers the choice and folder sizes. Drag dividers to resize and select a title to collapse a folder.
 
 `Caudra` includes the TUI workbench folders plus `Downloads`. Open and save files normally except in read-only folders.
 
@@ -92,11 +93,11 @@ A dot on a tab marks unsaved edits, and `Save` appears in the tab bar. `Save` or
 
 ### Open Editors
 
-`Open Editors` at the top of `Files` lists file, diff, and merge tabs across worktrees in tab order. Multiple panes appear as `Group 1`, `Group 2`, and so on. A preview tab's name shows in italics, a dot marks unsaved edits, and the title counts the tabs with unsaved edits.
+Choose `Open editors` in the `Files menu` to list file, diff, and merge tabs across worktrees in tab order. Multiple panes appear as `Group 1`, `Group 2`, and so on. A preview tab's name shows in italics, a dot marks unsaved edits, and the title counts the tabs with unsaved edits.
 
 - Select a row to show its tab or right-click for the tab menu. Navigate with arrow keys, `Home`, and `End`.
 - `Save all` saves files and working tree diffs. Use `Complete Merge` for merge results. `Close saved` closes unpinned tabs without unsaved edits.
-- The section starts collapsed except on phones with these tabs open. Drag its lower divider to resize. This browser remembers the size.
+- `Save all` and `Close saved` also appear in the `Files menu`.
 
 ### Minimap and line wrapping
 

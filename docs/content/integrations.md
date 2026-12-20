@@ -247,7 +247,7 @@ Results come in three groups: `Authored`, `Review requested`, and `Others`. Each
 
 GitHub and GitLab issue searches cover the repository of the current worktree. When the worktree has no remote on the connection's host, the dialog says so and does not search.
 
-Select an issue to read its description and comments. To add it as text to an [existing session](/docs/serve/composer/#add-to-a-session), choose `Add to` and the session's title. For a new session, choose `Start a session`, [choose where to work](/docs/serve/chat/), then select `Open chat`. The issue appears in the composer for review before you send it.
+Select an issue to read its description and comments. To add it as text to an [existing session](/docs/serve/composer/#add-to-a-session), choose `Add to` and the session's title. For a new session, choose `Start a session`, [choose where to work](/docs/serve/chat/), then select `Start session`. The issue appears in the composer for review before you send it.
 
 ## Repositories
 

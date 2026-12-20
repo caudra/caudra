@@ -363,7 +363,7 @@ test("connects an issue tracker, attaches an issue and switches to repository is
     await places.getByRole("searchbox").press("Escape")
     await expect(chip).toHaveAttribute("aria-expanded", "false")
     if (info.project.name === "desktop") await expect(chip).toBeFocused()
-    await starter.getByRole("button", { name: "Open chat", exact: true }).click()
+    await starter.getByRole("button", { name: "Start session", exact: true }).click()
     await expect(picker).not.toBeVisible()
     const chat = page.getByTestId("chat").filter({ visible: true })
     await expect(chat.getByTestId("attachment-chip")).toContainText("octo/hello#3")

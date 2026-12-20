@@ -7,13 +7,14 @@ import { promisify } from "node:util"
 import { PHONE_LAYOUT_PX } from "../src/lib/breakpoints"
 import { SIDEBAR_RAIL_PX } from "../src/lib/layout"
 import { APP_MENU } from "../src/lib/menu-labels"
-import { expectSessionsTab, showProjectsTab, startSession } from "./actions"
+import { expectSessionList, showProjectList, startSession } from "./actions"
+import { appAction } from "./menus"
 
 const exec = promisify(execFile)
 const WIDTH_SLACK_PX = 1
 const BANNER_LINE_PX = 34
 const EDGE_SLACK_PX = 1
-const SCOPE_ACTIONS = ["scope-graph", "scope-new-chat", "scope-overview"]
+const SCOPE_ACTIONS = ["scope-graph", "scope-overview"]
 
 async function expectScopeActions(scope: Locator | Page) {
   for (const id of SCOPE_ACTIONS) await expect(scope.getByTestId(id)).toBeVisible()
@@ -35,19 +36,22 @@ test("no screen has a top bar: a phone's tab bar ends in a menu of the page's bu
     await expect(page.getByRole("tablist", { name: "Open tabs", exact: true }).locator("..").getByRole("button", { name: APP_MENU, exact: true })).toBeVisible()
     await page.getByTestId("drawer-toggle").filter({ visible: true }).click()
     const drawer = page.getByRole("dialog")
-    await expectSessionsTab(drawer)
+    await expectSessionList(drawer)
     await expect(drawer.getByTestId("scope-projects")).toHaveCount(1)
     await expectScopeActions(drawer)
     await expect(drawer.getByTestId("scope-graph")).toHaveText("Graph")
-    const tree = await showProjectsTab(drawer)
+    const tree = await showProjectList(drawer)
     await expect(drawer.getByTestId("session-search")).toHaveCount(1)
     await expectScopeActions(drawer)
     await tree.getByTestId("all-projects").click()
     await expect(drawer).toHaveCount(1)
-    await expectSessionsTab(drawer)
+    await expectSessionList(drawer)
     await expectScopeActions(drawer)
-    await drawer.getByTestId("scope-new-chat").click()
+    await page.keyboard.press("Escape")
     await expect(drawer).toHaveCount(0)
+    await appAction(page, "New session")
+    await expect(page.getByRole("heading", { name: "New session", exact: true })).toBeVisible()
+    await expect(page.getByTestId("new-session-flow").filter({ visible: true })).toBeVisible()
     return
   }
   const brand = page.getByRole("heading", { name: "Caudra", exact: true })
@@ -57,13 +61,13 @@ test("no screen has a top bar: a phone's tab bar ends in a menu of the page's bu
   const toggle = page.getByRole("button", { name: "Toggle Sidebar", exact: true })
   const search = page.getByTestId("session-search")
   const open = await width()
-  await expectSessionsTab(page)
+  await expectSessionList(page)
   await expectScopeActions(page)
-  const tree = await showProjectsTab(page)
+  const tree = await showProjectList(page)
   await expect(search).toHaveCount(1)
   await expectScopeActions(page)
   await tree.getByTestId("all-projects").click()
-  await expectSessionsTab(page)
+  await expectSessionList(page)
   const place = await toggle.boundingBox()
 
   await toggle.click()
@@ -72,8 +76,7 @@ test("no screen has a top bar: a phone's tab bar ends in a menu of the page's bu
   await expect(toggle).toBeFocused()
   await expect(search).toBeHidden()
   await expect(page.getByTestId("scope-projects")).toBeHidden()
-  await expect(page.getByTestId("sidebar-projects")).toBeHidden()
-  await expect(page.getByTestId("sidebar-sessions")).toBeHidden()
+  await expect(page.getByTestId("scope-switcher")).toBeHidden()
   await expect(page.getByTestId("scope-graph")).toHaveAccessibleName("Graph")
   await expect(brand).toHaveClass(/sr-only/)
   await page.screenshot({ path: join(process.env.E2E_ARTIFACTS!, `${info.project.name}-rail.png`), animations: "disabled" })
@@ -97,17 +100,18 @@ test("no screen has a top bar: a phone's tab bar ends in a menu of the page's bu
 
   await page.getByTestId("scope").click()
   await expect.poll(async () => Math.abs((await width()) - open)).toBeLessThan(WIDTH_SLACK_PX)
-  await expect(sidebar.getByTestId("sidebar-projects")).toHaveAttribute("aria-selected", "true")
+  const switcher = sidebar.getByTestId("scope-switcher")
+  await expect(switcher).toHaveAttribute("aria-expanded", "true")
   await expect(sidebar.getByTestId("scope-projects")).toBeVisible()
   await expect(search).toBeHidden()
   await expectScopeActions(sidebar)
-  await expect(toggle).toBeFocused()
+  await expect(switcher).toBeFocused()
   await page.keyboard.press("Control+b")
   await expect.poll(width).toBe(SIDEBAR_RAIL_PX)
   await page.keyboard.press("Control+b")
   await expect.poll(async () => Math.abs((await width()) - open)).toBeLessThan(WIDTH_SLACK_PX)
-  await sidebar.getByTestId("sidebar-sessions").click()
-  await expectSessionsTab(sidebar)
+  await switcher.click()
+  await expectSessionList(sidebar)
 
   const edge = page.getByRole("separator", { name: "Resize sidebar" })
   await edge.focus()
