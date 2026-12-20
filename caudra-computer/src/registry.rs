@@ -36,7 +36,10 @@ use crate::backend::{
     CreateSpec, ExecEvent, ExecRun, ExecSpec, FileRead, FileSlice, GuestFile, ImageInfo, LogTail,
     ProcessSpec, PtyJob, PtySpec, PublishedPort, Resize, ResizeEffect, Size, SizeField,
 };
-use crate::catalog::{Availability, Catalog, CatalogError, CatalogImage, ImageCapabilities};
+use crate::catalog::{
+    Availability, Catalog, CatalogError, CatalogImage, ImageCapabilities, memory_warning,
+    recommended_memory_mib,
+};
 use crate::desktop::secret::{self, SecretError};
 use crate::desktop::{DesktopError, DesktopTarget, rfb};
 use crate::firewall::Policy;
@@ -245,6 +248,8 @@ pub struct SizePlan {
     pub running: bool,
     pub effects: Vec<(SizeField, ResizeEffect)>,
     pub conflicts: Vec<String>,
+    /// The memory its image recommends, as [`Computer::recommended_memory_mib`].
+    pub recommended_memory_mib: Option<u32>,
 }
 
 /// What a new computer asks for. Unset fields take the `[computers]` defaults.
@@ -323,6 +328,8 @@ pub struct Computer {
     pub progress: Option<Progress>,
     /// The size it runs with, while it runs.
     pub running: Option<Size>,
+    /// The memory its image recommends: its own label, else the catalog's until it is pulled.
+    pub recommended_memory_mib: Option<u32>,
 }
 
 #[derive(Serialize)]
@@ -334,6 +341,11 @@ pub enum NetworkDevice {
 }
 
 impl Computer {
+    /// The warning for running with less memory than its image recommends.
+    pub fn memory_warning(&self) -> Option<String> {
+        memory_warning(self.recommended_memory_mib, self.size().memory_mib)
+    }
+
     pub fn network_device(&self) -> NetworkDevice {
         if self.lifecycle.firewall_revision > 0 {
             return NetworkDevice::Managed;
@@ -687,6 +699,15 @@ impl Computers {
             .await
             .is_some();
         image.availability(local)
+    }
+
+    /// The memory catalog image `image` recommends: the label of its copy on this machine, else
+    /// the catalog's.
+    pub async fn recommended_memory_mib(&self, image: &CatalogImage) -> Option<u32> {
+        self.local_image(&image.pull_reference(), &image.reference)
+            .await
+            .and_then(|(_, local)| recommended_memory_mib(&local.labels))
+            .or(image.recommended_memory_mib)
     }
 
     /// The reference this machine has an image under, `reference` or else `tag`, and what it
@@ -1617,14 +1638,27 @@ impl Computers {
             .is_some_and(ComputerState::is_up)
             .then(|| self.desktop_state(record.id))
             .flatten();
+        let settings = decode(&record)?;
+        let recommended_memory_mib = self.recommended_memory_of(&settings);
         Ok(Computer {
-            settings: decode(&record)?,
+            settings,
             lifecycle,
             progress: self.creates.borrow().get(&record.id).cloned(),
             record,
             state,
             desktop,
             running: info.and_then(|info| info.running),
+            recommended_memory_mib,
+        })
+    }
+
+    /// The memory the image of a computer with `settings` recommends: its own label, else the
+    /// catalog's.
+    fn recommended_memory_of(&self, settings: &ComputerSettings) -> Option<u32> {
+        settings.capabilities.recommended_memory_mib.or_else(|| {
+            let id = settings.image_id.as_deref()?;
+            let image = self.catalog.images().iter().find(|image| image.id == id)?;
+            image.recommended_memory_mib
         })
     }
 
@@ -1654,6 +1688,7 @@ impl Computers {
             running,
             effects: Vec::new(),
             conflicts: Vec::new(),
+            recommended_memory_mib: self.recommended_memory_of(&settings),
         };
         match self.size_changes(name, &settings, resize) {
             Ok(resize) if state.kind == ComputerKind::Linked && !running => {
@@ -2689,7 +2724,9 @@ mod tests {
         ExecEvent, ExecSpec, FileRead, FreshSource, ImageInfo, ProcessSpec, PtyEvent, PtySize,
         PtySpec, PublishedPort, Resize, ResizeEffect, Size, SizeField, collect,
     };
-    use crate::catalog::{Availability, Catalog, CatalogImage, USER_LABEL, VNC_LABEL};
+    use crate::catalog::{
+        Availability, Catalog, CatalogImage, MEMORY_LABEL, USER_LABEL, VNC_LABEL,
+    };
     use crate::desktop::DesktopError;
     use crate::fake::{
         CannedExec, FAILED_CREATE, FAILED_MOVE, FAKE_MACHINE_CPUS, FAKE_MACHINE_MEMORY_MIB,
@@ -2747,6 +2784,9 @@ mod tests {
     const DEFAULT_CPUS: u32 = 2;
     const DEFAULT_MEMORY_MIB: u32 = 4096;
     const DEFAULT_DISK_GIB: u32 = 16;
+    /// Below [`DEFAULT_MEMORY_MIB`], and [`LABEL_MEMORY_MIB`] above it.
+    const CATALOG_MEMORY_MIB: u32 = 2048;
+    const LABEL_MEMORY_MIB: u32 = 8192;
     const DISK_ONLY_GROWS: &str = "disk only grows";
     const CPU_LIMIT: &str = "a computer has 1 to";
     /// A size limit low enough that `[computers]` sets it below its defaults.
@@ -3097,6 +3137,7 @@ mod tests {
             desktop: false,
             arch: Vec::new(),
             size_bytes: None,
+            recommended_memory_mib: None,
             configured: false,
         };
         if loaded {
@@ -3136,6 +3177,49 @@ mod tests {
         });
     }
 
+    #[test_case(None, CATALOG_MEMORY_MIB, false ; "the_catalogs_while_the_image_has_no_label")]
+    #[test_case(Some(LABEL_MEMORY_MIB), LABEL_MEMORY_MIB, true ; "the_images_own_label_wins")]
+    fn a_computer_recommends_the_memory_its_image_labels(
+        label: Option<u32>,
+        expected: u32,
+        warned: bool,
+    ) {
+        let fixture = Fixture::new();
+        let image = CatalogImage {
+            recommended_memory_mib: Some(CATALOG_MEMORY_MIB),
+            ..pinned_image()
+        };
+        let labels = label
+            .map(|mib| (MEMORY_LABEL.to_owned(), mib.to_string()))
+            .into_iter()
+            .collect();
+        fixture.backend.add_image(
+            &image.pull_reference(),
+            ImageInfo {
+                labels,
+                ..ImageInfo::default()
+            },
+        );
+        block_on(async {
+            let mut computers = fixture.open().await;
+            computers.catalog = Catalog::of(vec![image.clone()]);
+
+            let offered = computers.recommended_memory_mib(&image).await;
+            let created = computers.create(request(NAME, OTHER)).await.unwrap();
+            let resize = Resize {
+                cpus: Some(DEFAULT_CPUS + 1),
+                ..Resize::default()
+            };
+            let plan = computers.plan_resize(NAME, None, resize).await.unwrap();
+
+            assert_eq!(offered, Some(expected));
+            assert_eq!(created.settings.memory_mib, DEFAULT_MEMORY_MIB);
+            assert_eq!(created.recommended_memory_mib, Some(expected));
+            assert_eq!(created.memory_warning().is_some(), warned);
+            assert_eq!(plan.recommended_memory_mib, Some(expected));
+        });
+    }
+
     /// A VM of [`NAME`] the backend has without a record, as another program made it.
     fn foreign_vm() -> CreateSpec {
         CreateSpec {
@@ -3161,6 +3245,7 @@ mod tests {
             desktop: false,
             arch: Vec::new(),
             size_bytes: None,
+            recommended_memory_mib: None,
             configured: false,
         }
     }

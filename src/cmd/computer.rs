@@ -58,7 +58,7 @@ mod linux {
         ProcessSpec, PtyAttachment, PtyEvent, PtySize, PtySpec, Resize, ResizeEffect, Size,
         SizeField,
     };
-    use caudra_computer::catalog::Catalog;
+    use caudra_computer::catalog::{Catalog, memory_warning};
     use caudra_computer::machine::Machine;
     use caudra_computer::microsandbox::{MicrosandboxBackend, OpenError};
     use caudra_computer::name;
@@ -280,7 +280,11 @@ mod linux {
                         );
                         return Ok(ExitCode::from(INTERRUPTED_EXIT));
                     }
-                    created => println!("Created {}.", created?.record.name),
+                    created => {
+                        let created = created?;
+                        println!("Created {}.", created.record.name);
+                        warn_of_memory(created.memory_warning());
+                    }
                 }
             }
             ComputerAction::Start { ref name } => {
@@ -348,6 +352,9 @@ mod linux {
                 }
                 for line in plan_lines(&plan.size, &resize, &plan.effects) {
                     println!("{line}");
+                }
+                if let Some(memory_mib) = resize.memory_mib {
+                    warn_of_memory(memory_warning(plan.recommended_memory_mib, memory_mib));
                 }
                 if let Some(conflict) = plan.conflicts.first() {
                     bail!(conflict.clone());
@@ -431,6 +438,12 @@ mod linux {
             }
         }
         Ok(ExitCode::SUCCESS)
+    }
+
+    pub(super) fn warn_of_memory(warning: Option<String>) {
+        if let Some(warning) = warning {
+            eprintln!("warning: {warning}");
+        }
     }
 
     /// What `caudra computer rm` says of a running computer it left alone.
@@ -1343,6 +1356,7 @@ mod linux {
                     .map(|effect| (SizeField::Cpus, *effect))
                     .collect(),
                 conflicts: Vec::new(),
+                recommended_memory_mib: None,
             }
         }
 

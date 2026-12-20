@@ -9,6 +9,8 @@ use caudra_config::computers::ComputerImageEntry;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::backend;
+
 const BUILTIN_CATALOG: &str = include_str!("../../computer-images/catalog.json");
 const CATALOG_VERSION: u32 = 1;
 pub const VNC_LABEL: &str = "ai.caudra.computer.vnc";
@@ -22,10 +24,15 @@ pub const TITLE_LABEL: &str = "ai.caudra.computer.title";
 /// when run with `--windows`.
 pub const WINDOWS_LABEL: &str = "ai.caudra.computer.windows";
 pub const WINDOWS_ON: &str = "1";
+/// The memory in MiB the image's programs need to run well. A computer with less still starts,
+/// with a warning.
+pub const MEMORY_LABEL: &str = "ai.caudra.computer.memory";
 const MAX_A11Y_PATH_BYTES: usize = 1024;
 /// `useradd` refuses longer names.
 const MAX_USER_BYTES: usize = 32;
 const MAX_TITLE_CHARS: usize = 80;
+/// The default of `[computers] max_memory_mib`.
+const MAX_RECOMMENDED_MEMORY_MIB: u32 = 256 * 1024;
 
 #[derive(Debug, Error)]
 pub enum CatalogError {
@@ -54,6 +61,10 @@ pub struct CatalogImage {
     pub arch: Vec<String>,
     #[serde(default)]
     pub size_bytes: Option<u64>,
+    /// What its [`MEMORY_LABEL`] says, known before the image is pulled. A computer's own label
+    /// wins.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommended_memory_mib: Option<u32>,
     /// From `[computers] images`, whose reference the user stands behind.
     #[serde(skip)]
     pub configured: bool,
@@ -105,6 +116,7 @@ impl From<&ComputerImageEntry> for CatalogImage {
             desktop: false,
             arch: Vec::new(),
             size_bytes: None,
+            recommended_memory_mib: None,
             configured: true,
         }
     }
@@ -209,6 +221,8 @@ pub struct ImageCapabilities {
     pub title: Option<String>,
     #[serde(default, skip_serializing_if = "Not::not")]
     pub windows: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommended_memory_mib: Option<u32>,
 }
 
 impl ImageCapabilities {
@@ -220,6 +234,7 @@ impl ImageCapabilities {
             user: label(labels, USER_LABEL, user_name),
             title: label(labels, TITLE_LABEL, title),
             windows: label(labels, WINDOWS_LABEL, windows).is_some(),
+            recommended_memory_mib: recommended_memory_mib(labels),
         }
     }
 
@@ -267,6 +282,27 @@ fn user_name(value: &str) -> Option<String> {
     .then(|| value.to_owned())
 }
 
+/// What a well-formed [`MEMORY_LABEL`] among `labels` recommends.
+pub(crate) fn recommended_memory_mib(labels: &BTreeMap<String, String>) -> Option<u32> {
+    label(labels, MEMORY_LABEL, memory_mib)
+}
+
+fn memory_mib(value: &str) -> Option<u32> {
+    value
+        .parse::<u32>()
+        .ok()
+        .filter(|mib| (1..=MAX_RECOMMENDED_MEMORY_MIB).contains(mib))
+}
+
+/// What a computer with `memory_mib` of memory is told when its image recommends more.
+pub fn memory_warning(recommended_mib: Option<u32>, memory_mib: u32) -> Option<String> {
+    let recommended = recommended_mib.filter(|recommended| memory_mib < *recommended)?;
+    Some(format!(
+        "Browsers and other large apps may crash with less than {} of memory.",
+        backend::memory(recommended)
+    ))
+}
+
 fn windows(value: &str) -> Option<()> {
     (value == WINDOWS_ON).then_some(())
 }
@@ -288,7 +324,8 @@ mod tests {
 
     use super::{
         A11Y_LABEL, Availability, Catalog, CatalogImage, ImageCapabilities, MAX_A11Y_PATH_BYTES,
-        MAX_TITLE_CHARS, MAX_USER_BYTES, TITLE_LABEL, USER_LABEL, VNC_LABEL, WINDOWS_LABEL,
+        MAX_RECOMMENDED_MEMORY_MIB, MAX_TITLE_CHARS, MAX_USER_BYTES, MEMORY_LABEL, TITLE_LABEL,
+        USER_LABEL, VNC_LABEL, WINDOWS_LABEL, memory_warning,
     };
 
     const DESKTOP_ID: &str = "desktop-ubuntu";
@@ -297,6 +334,14 @@ mod tests {
     const MINE_REF: &str = "ghcr.io/me/desk:1";
     const DIGEST: &str = "sha256:0123";
     const A11Y: &str = "/usr/local/bin/caudra-a11y";
+    const DESKTOP_MEMORY_MIB: u32 = 2048;
+    const ODD_MEMORY_MIB: u32 = 1536;
+    const LESS_MEMORY_MIB: u32 = 1024;
+    const MORE_MEMORY_MIB: u32 = 4096;
+    const TWO_GIB_WARNING: &str =
+        "Browsers and other large apps may crash with less than 2 GiB of memory.";
+    const ODD_WARNING: &str =
+        "Browsers and other large apps may crash with less than 1536 MiB of memory.";
 
     fn entry(id: &str, reference: &str) -> ComputerImageEntry {
         ComputerImageEntry {
@@ -337,6 +382,20 @@ mod tests {
         let dev = catalog.resolve(DEV_ID);
         assert_eq!(dev.reference, MINE_REF);
         assert_eq!(dev.catalog_id.as_deref(), Some(DEV_ID));
+    }
+
+    #[test_case(DESKTOP_ID, Some(DESKTOP_MEMORY_MIB); "the_desktop_before_it_is_pulled")]
+    #[test_case(DEV_ID, None; "an_image_without_a_recommendation")]
+    #[test_case(MINE_ID, None; "a_configured_image")]
+    fn the_catalog_recommends_memory_before_a_pull(id: &str, expected: Option<u32>) {
+        let catalog = Catalog::new(&[entry(MINE_ID, MINE_REF)]).unwrap();
+        let image = catalog
+            .images()
+            .iter()
+            .find(|image| image.id == id)
+            .unwrap();
+
+        assert_eq!(image.recommended_memory_mib, expected);
     }
 
     #[test_case(None, false, false, Availability::Unavailable; "an_unpublished_image_not_loaded")]
@@ -404,12 +463,14 @@ mod tests {
 
     #[test]
     fn well_formed_labels_declare_a_desktop() {
+        let memory = DESKTOP_MEMORY_MIB.to_string();
         let capabilities = ImageCapabilities::from_labels(&labels(&[
             (VNC_LABEL, "5901"),
             (A11Y_LABEL, A11Y),
             (USER_LABEL, "ubuntu"),
             (TITLE_LABEL, " Ubuntu desktop "),
             (WINDOWS_LABEL, "1"),
+            (MEMORY_LABEL, memory.as_str()),
             ("org.opencontainers.image.title", "ignored"),
         ]));
         assert_eq!(
@@ -420,6 +481,7 @@ mod tests {
                 user: Some("ubuntu".to_owned()),
                 title: Some("Ubuntu desktop".to_owned()),
                 windows: true,
+                recommended_memory_mib: Some(DESKTOP_MEMORY_MIB),
             }
         );
         assert!(capabilities.has_desktop());
@@ -435,6 +497,11 @@ mod tests {
     #[test_case(TITLE_LABEL, "   "; "blank_title")]
     #[test_case(TITLE_LABEL, "a\u{1b}[31mred"; "title_with_escape")]
     #[test_case(WINDOWS_LABEL, "yes"; "windows_not_one")]
+    #[test_case(MEMORY_LABEL, "0"; "memory_zero")]
+    #[test_case(MEMORY_LABEL, "-2048"; "memory_negative")]
+    #[test_case(MEMORY_LABEL, "2GiB"; "memory_with_a_unit")]
+    #[test_case(MEMORY_LABEL, "1.5"; "memory_fractional")]
+    #[test_case(MEMORY_LABEL, "4294967296"; "memory_past_u32")]
     fn malformed_labels_are_ignored(key: &str, value: &str) {
         let capabilities = ImageCapabilities::from_labels(&labels(&[(key, value)]));
         assert_eq!(capabilities, ImageCapabilities::default());
@@ -450,5 +517,25 @@ mod tests {
         };
         let capabilities = ImageCapabilities::from_labels(&labels(&[(key, &value)]));
         assert_eq!(capabilities, ImageCapabilities::default());
+    }
+
+    #[test]
+    fn a_recommendation_past_the_most_memory_is_ignored() {
+        let past = (MAX_RECOMMENDED_MEMORY_MIB + 1).to_string();
+        let capabilities = ImageCapabilities::from_labels(&labels(&[(MEMORY_LABEL, &past)]));
+        assert_eq!(capabilities, ImageCapabilities::default());
+    }
+
+    #[test_case(Some(DESKTOP_MEMORY_MIB), LESS_MEMORY_MIB, Some(TWO_GIB_WARNING); "less_than_recommended")]
+    #[test_case(Some(ODD_MEMORY_MIB), LESS_MEMORY_MIB, Some(ODD_WARNING); "a_recommendation_in_mib")]
+    #[test_case(Some(DESKTOP_MEMORY_MIB), DESKTOP_MEMORY_MIB, None; "exactly_recommended")]
+    #[test_case(Some(DESKTOP_MEMORY_MIB), MORE_MEMORY_MIB, None; "more_than_recommended")]
+    #[test_case(None, LESS_MEMORY_MIB, None; "no_recommendation")]
+    fn less_memory_than_recommended_is_warned_about(
+        recommended: Option<u32>,
+        memory: u32,
+        expected: Option<&str>,
+    ) {
+        assert_eq!(memory_warning(recommended, memory).as_deref(), expected);
     }
 }

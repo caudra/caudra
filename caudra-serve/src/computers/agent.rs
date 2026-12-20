@@ -79,6 +79,7 @@ const NOT_READY: &str = "the computer has expired or is changing state";
 /// The field of a `get` answer holding the desktop's control generation, which the agent's
 /// input calls carry back.
 const CONTROL_FIELD: &str = "control";
+const MEMORY_WARNING_FIELD: &str = "memory_warning";
 /// How long killing a command may take before the server gives up on it.
 const KILL_BUDGET: Duration = Duration::from_secs(10);
 
@@ -311,6 +312,9 @@ async fn view(
         let computers = service.computers().await?;
         let review = review(&computers, computer).await?;
         view["review"] = json!(review);
+        if let Some(warning) = computer.memory_warning() {
+            view[MEMORY_WARNING_FIELD] = warning.into();
+        }
     }
     Ok(view)
 }
@@ -1210,7 +1214,9 @@ mod tests {
     use caudra_browser::codrive::{RunEvent, RunStep, StepStatus};
     use caudra_browser::wire::decode_frame;
     use caudra_computer::backend::{BackendError, Command, ImageInfo};
-    use caudra_computer::catalog::{A11Y_LABEL, USER_LABEL, VNC_LABEL, WINDOWS_LABEL, WINDOWS_ON};
+    use caudra_computer::catalog::{
+        A11Y_LABEL, MEMORY_LABEL, USER_LABEL, VNC_LABEL, WINDOWS_LABEL, WINDOWS_ON,
+    };
     use caudra_computer::desktop::a11y::{
         self, A11yError, HELPER_VERSION, MAX_HELPER_BYTES, Stale, TREE_VERSION,
     };
@@ -1253,8 +1259,9 @@ mod tests {
     };
     use super::super::viewer::view;
     use super::{
-        CHANGED, Capture, ComputerRefusal, NEEDS_BOOT, NEWLINE, PRIVATE_COMPUTER, SESSION_REQUIRED,
-        STALE_BOOT, USER_FIREWALL, USER_LAUNCHES, USER_TEMPLATES, since,
+        CHANGED, Capture, ComputerRefusal, MEMORY_WARNING_FIELD, NEEDS_BOOT, NEWLINE,
+        PRIVATE_COMPUTER, SESSION_REQUIRED, STALE_BOOT, USER_FIREWALL, USER_LAUNCHES,
+        USER_TEMPLATES, since,
     };
     use crate::computer_reach::computer_reach;
     use crate::link::{
@@ -1294,6 +1301,10 @@ mod tests {
     const POLL: Duration = Duration::from_millis(10);
     const IMAGE_USER: &str = "ubuntu";
     const VNC_PORT: &str = "5901";
+    const RECOMMENDED_MEMORY_MIB: u32 = 2048;
+    const LOW_MEMORY_MIB: u32 = 1024;
+    const LOW_MEMORY_WARNING: &str =
+        "Browsers and other large apps may crash with less than 2 GiB of memory.";
     const HALF_WIDTH: u32 = FAKE_WIDTH as u32 / 2;
     const HALF_HEIGHT: u32 = FAKE_HEIGHT as u32 / 2;
     const UNKNOWN_SHOT: &str = "shot-999";
@@ -2544,6 +2555,47 @@ mod tests {
         assert_eq!(created["state"], RUNNING);
         assert_eq!(created["created_by"], SESSION);
         assert_eq!(listed, json!([created]));
+    }
+
+    #[test_case(LOW_MEMORY_MIB, Some(LOW_MEMORY_WARNING) ; "less_than_its_image_recommends")]
+    #[test_case(RECOMMENDED_MEMORY_MIB, None ; "what_its_image_recommends")]
+    fn an_agent_is_warned_of_less_memory_than_the_image_recommends(
+        memory_mib: u32,
+        warning: Option<&str>,
+    ) {
+        let rig = Rig::start();
+        rig.backend().add_image(
+            IMAGE,
+            ImageInfo {
+                labels: BTreeMap::from([(
+                    MEMORY_LABEL.to_owned(),
+                    RECOMMENDED_MEMORY_MIB.to_string(),
+                )]),
+                ..ImageInfo::default()
+            },
+        );
+        rig.call(AgentRequest::Create {
+            name: NAME.to_owned(),
+            image: IMAGE.to_owned(),
+            cpus: None,
+            memory_mib: Some(memory_mib),
+            disk_gib: None,
+            network: None,
+            restrict_admin: false,
+        })
+        .unwrap();
+
+        let got = rig
+            .call(AgentRequest::Get {
+                name: NAME.to_owned(),
+            })
+            .unwrap();
+
+        assert_eq!(
+            got["capabilities"]["recommended_memory_mib"],
+            RECOMMENDED_MEMORY_MIB
+        );
+        assert_eq!(got[MEMORY_WARNING_FIELD].as_str(), warning);
     }
 
     #[test]

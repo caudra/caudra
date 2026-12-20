@@ -94,6 +94,8 @@ const PROGRESS_EVERY: Duration = Duration::from_secs(1);
 pub(crate) struct RuntimeStatus {
     pub installed: bool,
     pub default_network: ComputerNetwork,
+    /// The memory a new computer gets when its create names none.
+    pub default_memory_mib: u32,
     /// What a consent downloads, while the kernel is missing.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub download: Option<String>,
@@ -126,6 +128,9 @@ pub(crate) struct ArchiveView {
     references: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     title: Option<String>,
+    /// Its memory label, else the catalog image's recommendation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recommended_memory_mib: Option<u32>,
     /// The catalog image of the same repository, which a create from it names.
     #[serde(skip_serializing_if = "Option::is_none")]
     image_id: Option<String>,
@@ -744,6 +749,7 @@ impl ComputerService {
         Ok(RuntimeStatus {
             installed: false,
             default_network: self.config.network,
+            default_memory_mib: self.config.memory_mib,
             download: Some(url),
             install: started,
             failed: self.failed(),
@@ -757,18 +763,22 @@ impl ComputerService {
         let computers = self.computers().await.ok();
         let mut views = Vec::with_capacity(catalog.images().len());
         for image in catalog.images() {
-            let availability = match &computers {
-                Some(computers) => computers.availability(image).await,
-                None => image.availability(false),
-            };
-            views.push(ImageView {
-                image: image.clone(),
-                availability,
-                local_digest: match &computers {
-                    Some(computers) => computers.template_digest(image).await,
-                    None => None,
+            let view = match &computers {
+                Some(computers) => ImageView {
+                    image: CatalogImage {
+                        recommended_memory_mib: computers.recommended_memory_mib(image).await,
+                        ..image.clone()
+                    },
+                    availability: computers.availability(image).await,
+                    local_digest: computers.template_digest(image).await,
                 },
-            });
+                None => ImageView {
+                    image: image.clone(),
+                    availability: image.availability(false),
+                    local_digest: None,
+                },
+            };
+            views.push(view);
         }
         Ok(views)
     }
@@ -783,17 +793,17 @@ impl ComputerService {
         let summary = spawn_blocking(move || archive::inspect(&path)).await??;
         let matched = catalog.images().iter().find_map(|image| {
             let chosen = summary.choose(&archive, &image.reference).ok()?;
-            Some((image.id.clone(), chosen.index))
+            Some((image, chosen.index))
         });
-        let shown = matched.as_ref().map_or(0, |(_, index)| *index);
+        let shown = summary.images.get(matched.map_or(0, |(_, index)| index));
         Ok(ArchiveView {
             size_bytes: summary.size_bytes,
             references: summary.references(),
-            title: summary
-                .images
-                .get(shown)
-                .and_then(|image| image.title.clone()),
-            image_id: matched.map(|(id, _)| id),
+            title: shown.and_then(|image| image.title.clone()),
+            recommended_memory_mib: shown
+                .and_then(|image| image.recommended_memory_mib)
+                .or_else(|| matched?.0.recommended_memory_mib),
+            image_id: matched.map(|(image, _)| image.id.clone()),
         })
     }
 
@@ -924,6 +934,7 @@ impl ComputerService {
         RuntimeStatus {
             installed: download.is_none(),
             default_network: self.config.network,
+            default_memory_mib: self.config.memory_mib,
             download,
             install: self.install.borrow().clone(),
             failed: self.failed(),
@@ -978,8 +989,11 @@ pub(super) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 mod tests {
     use std::future::Future;
 
+    use caudra_computer::archive::write_labeled_archive;
+    use caudra_computer::catalog::MEMORY_LABEL;
     use caudra_computer::firewall::Policy;
     use caudra_computer::registry::{CreateRequest, FirewallAction, USER_CREATOR};
+    use caudra_config::computers::ComputerImageEntry;
     use caudra_storage::computers::FirewallSource;
     use tempfile::TempDir;
     use test_case::test_case;
@@ -990,6 +1004,13 @@ mod tests {
     const IDLE_MINUTES: u32 = 30;
     const NAME: &str = "dev";
     const IMAGE: &str = "ubuntu:24.04";
+    const DESKTOP_ID: &str = "desktop-ubuntu";
+    const ARCHIVED_DESKTOP: &str = "caudra/computer-desktop-ubuntu:local";
+    const CONFIGURED_ID: &str = "mine";
+    const CONFIGURED_REF: &str = "registry.example/mine:1";
+    const ARCHIVE: &str = "image.tar";
+    /// More than the catalog's desktop recommends.
+    const LABELED_MEMORY_MIB: u32 = 4096;
 
     struct Rig {
         _state: TempDir,
@@ -1263,5 +1284,82 @@ mod tests {
 
         assert_eq!(idle_stopped, [NAME]);
         assert_eq!(after.map(ComputerState::is_up), Some(false));
+    }
+
+    /// The built-in catalog's desktop image, which recommends less than [`LABELED_MEMORY_MIB`].
+    fn catalog_desktop() -> CatalogImage {
+        let catalog = Catalog::new(&[]).unwrap();
+        let desktop = catalog.images().iter().find(|image| image.id == DESKTOP_ID);
+        let desktop = desktop.unwrap().clone();
+        assert!(
+            desktop
+                .recommended_memory_mib
+                .is_some_and(|mib| mib < LABELED_MEMORY_MIB)
+        );
+        desktop
+    }
+
+    fn memory_labeled(mib: u32) -> ImageInfo {
+        ImageInfo {
+            labels: BTreeMap::from([(MEMORY_LABEL.to_owned(), mib.to_string())]),
+            ..ImageInfo::default()
+        }
+    }
+
+    #[test]
+    fn an_image_on_this_machine_recommends_the_memory_its_label_says() {
+        let state = TempDir::new().unwrap();
+        let configured = ComputerImageEntry {
+            id: CONFIGURED_ID.to_owned(),
+            reference: CONFIGURED_REF.to_owned(),
+            title: None,
+            description: None,
+        };
+        let service = ComputerService::new(
+            StateDir::from_path(state.path().to_owned()),
+            ComputersConfig {
+                images: vec![configured],
+                ..ComputersConfig::default()
+            },
+            NodeChanges::default(),
+            CancellationToken::new(),
+        );
+        let backend = service.fake_backend().unwrap();
+        backend.add_image(
+            &catalog_desktop().pull_reference(),
+            memory_labeled(LABELED_MEMORY_MIB),
+        );
+        backend.add_image(CONFIGURED_REF, memory_labeled(LABELED_MEMORY_MIB));
+
+        let images = run(service.images()).unwrap();
+
+        let recommended = |id: &str| {
+            let view = images.iter().find(|view| view.image.id == id).unwrap();
+            view.image.recommended_memory_mib
+        };
+        assert_eq!(recommended(DESKTOP_ID), Some(LABELED_MEMORY_MIB));
+        assert_eq!(recommended(CONFIGURED_ID), Some(LABELED_MEMORY_MIB));
+    }
+
+    #[test_case(None ; "the_catalogs_without_a_label")]
+    #[test_case(Some(LABELED_MEMORY_MIB) ; "its_own_label")]
+    fn an_archive_recommends_memory(label: Option<u32>) {
+        let rig = Rig::missing(false);
+        let directory = TempDir::new().unwrap();
+        let archive = directory.path().join(ARCHIVE);
+        let memory = label.map(|mib| mib.to_string());
+        let labels: Vec<(&str, &str)> = memory
+            .iter()
+            .map(|mib| (MEMORY_LABEL, mib.as_str()))
+            .collect();
+        write_labeled_archive(&archive, ARCHIVED_DESKTOP, &labels).unwrap();
+
+        let inspected = run(rig.service.inspect_archive(archive)).unwrap();
+
+        assert_eq!(inspected.image_id.as_deref(), Some(DESKTOP_ID));
+        assert_eq!(
+            inspected.recommended_memory_mib,
+            label.or(catalog_desktop().recommended_memory_mib)
+        );
     }
 }

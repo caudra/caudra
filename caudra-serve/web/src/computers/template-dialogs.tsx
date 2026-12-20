@@ -58,7 +58,7 @@ import { Field } from "#web/env/env-sections"
 import { useFocusReturn } from "#web/hooks/use-focus-return"
 import { When } from "#web/apps/manage/parts"
 import { CANCEL, CPUS, DISK, MachineSelect, MEMORY, NAME, NAME_HINT, ON_THIS_MACHINE } from "./create-dialog"
-import { FailedRead, sentence } from "./parts"
+import { FailedRead, MemoryNotice, sentence } from "./parts"
 import { useStartingFirewall } from "./launch-network"
 
 const MIB_PER_GIB = 1024
@@ -272,6 +272,7 @@ export function NewTemplateDialog({ machines, close, created }: { machines: Node
               <Input id={`${id}-name`} autoFocus value={name} disabled={busy} autoComplete="off" autoCapitalize="none" spellCheck={false} onChange={(event) => setName(event.target.value)} className="font-mono pointer-coarse:min-h-11" data-testid="template-new-name" />
             </Field>
             <SizeFields draft={size} change={setSize} disabled={busy} />
+            <MemoryNotice recommendedMib={base?.recommended_memory_mib} memoryMib={amount("memory", size.memory)} />
             <p className="text-xs text-muted-foreground">{`${OFFLINE_START} ${HOME_EXCLUDED}`}</p>
             {busy && <p role="status" className="text-xs text-muted-foreground">{KEEPS_STARTING}</p>}
             {failure && <Notice tone="danger" role="alert" data-testid="template-new-failed"><ServerText message={failure} /></Notice>}
@@ -363,6 +364,7 @@ export function LinkedForm({ node, template, draft, version: initial, name, setN
           <Input id={`${id}-name`} autoFocus value={name} disabled={busy} autoComplete="off" autoCapitalize="none" spellCheck={false} onChange={(event) => setName(event.target.value)} className="font-mono pointer-coarse:min-h-11" data-testid={`${testId}-name`} />
         </Field>
         <SizeFields draft={size} change={setSize} disabled={busy} />
+        <MemoryNotice recommendedMib={draft?.capabilities.recommended_memory_mib} memoryMib={amount("memory", size.memory)} />
         {network.editor ?? <p className="text-xs text-muted-foreground">{OFFLINE_START}</p>}
         {busy && <p role="status" className="text-xs text-muted-foreground">{KEEPS_STARTING}</p>}
         {failure && <Notice tone="danger" role="alert" data-testid={`${testId}-failed`}><ServerText message={failure} /></Notice>}

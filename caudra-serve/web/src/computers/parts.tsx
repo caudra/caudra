@@ -5,7 +5,7 @@ import { toast } from "sonner"
 
 import { adminEditable, CHANGE_ADMIN } from "@/computers/admin"
 import type { Computer, ComputerImage, ComputerRefusal, FailedCreate, RuntimeStatus } from "@/computers/api"
-import { CHANGE_SIZE, nextStartText } from "@/computers/size"
+import { CHANGE_SIZE, memoryWarning, nextStartText } from "@/computers/size"
 import { CLONE, DISCARD_DISPOSABLE_DETAIL, KEEP_COPY, SAVE_FILES } from "@/computers/launches"
 import { ADMIN_TERMINAL, DISCARD, DISCARD_DETAIL, DISCARD_PREVIEW, discardTitle, EDIT_TEMPLATE, followLabel, isPreview, kindOf, OPEN_TEMPLATE, pinLabel, pinText, removeDraftDetail, runningVersion } from "@/computers/templates"
 import { canStart, COMPUTER_STATE, imageText, isRunning, isUp, stopTitle } from "@/computers/text"
@@ -73,6 +73,12 @@ export function ComputerStatePill({ computer, className }: { computer: Pick<Comp
 export function NextStartPill({ computer }: { computer: Pick<Computer, "cpus" | "memory_mib" | "disk_gib" | "next_start"> }) {
   const label = nextStartText(computer)
   return label && <StatusPill size="sm" tone="warn" label={label} data-testid="computer-next-start" />
+}
+
+/** Warns when `memoryMib` is less than an image recommends. The computer still gets it. */
+export function MemoryNotice({ recommendedMib, memoryMib }: { recommendedMib: number | undefined; memoryMib: number | null | undefined }) {
+  const warning = memoryWarning(recommendedMib, memoryMib)
+  return warning && <Notice tone="warning" data-testid="computer-memory-warning">{warning}</Notice>
 }
 
 /** Why a read failed, with a button that reads again. */

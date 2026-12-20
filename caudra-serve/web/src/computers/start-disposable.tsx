@@ -41,6 +41,7 @@ import {
   type SourceOption,
 } from "@/computers/launches"
 import { dropShortcut, keepShortcut, readShortcuts, SHORTCUT_GONE, SHORTCUT_NOT_KEPT, shortcutSaved, type LaunchShortcut } from "@/computers/shortcuts"
+import { sizeValue } from "@/computers/size"
 import { CURRENT, readyText, templatesOf } from "@/computers/templates"
 import { useWatchTemplates } from "@/headless/use-computers"
 import { useNodeFirewalls } from "@/headless/use-firewalls"
@@ -60,7 +61,7 @@ import { useOpenComputerDesktop, useOpenComputerTerminal, useShowComputers } fro
 import { RestrictAdminField } from "./admin-access"
 import { CANCEL, MachineSelect } from "./create-dialog"
 import { LaunchNetwork, SaveShortcut, ShortcutPicker } from "./launch-network"
-import { sentence } from "./parts"
+import { MemoryNotice, sentence } from "./parts"
 import { ChoiceCards, KEEPS_STARTING, SizeFields, sizeOf, typedSize, type SizeDraft } from "./template-dialogs"
 
 const MINUTE_MS = 60_000
@@ -321,6 +322,7 @@ export function StartDisposableSheet({ machines, start, close }: { machines: Nod
                     {size && <SizeFields draft={size} change={setTyped} disabled={busy} />}
                   </CollapsibleContent>
                 </Collapsible>
+                <MemoryNotice recommendedMib={option.recommendedMemoryMib} memoryMib={size && sizeValue("memory_mib", size.memory)} />
                 <SaveShortcut save={keep} disabled={busy || view === "task" || sized === null} />
               </>
             )}

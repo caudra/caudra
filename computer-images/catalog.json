@@ -9,7 +9,8 @@
       "description": "Ubuntu 24.04 with XFCE, Chromium, a terminal and a text editor, shared over VNC",
       "desktop": true,
       "arch": ["amd64"],
-      "size_bytes": 1071830139
+      "size_bytes": 1071830139,
+      "recommended_memory_mib": 2048
     },
     {
       "id": "dev-ubuntu",

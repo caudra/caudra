@@ -125,7 +125,13 @@ const computerSchema = z.object({
   created_by: z.string(),
   created_ms: z.number(),
   used_ms: z.number(),
-  capabilities: z.object({ desktop: z.boolean(), a11y: z.boolean(), user: z.string().nullable() }),
+  capabilities: z.object({
+    desktop: z.boolean(),
+    a11y: z.boolean(),
+    user: z.string().nullable(),
+    /** The memory its image recommends: its own label, else the catalog's. Older nodes name none. */
+    recommended_memory_mib: z.number().optional(),
+  }),
   /** How the desktop of a running desktop computer stands, when this server booted it. */
   desktop: desktopSchema.optional(),
   /** The size of its private `/home` disk, when it has one. Older nodes name none. */
@@ -149,6 +155,8 @@ const imageSchema = z.object({
   desktop: z.boolean(),
   arch: z.array(z.string()),
   size_bytes: z.number().nullable(),
+  /** The memory a computer from it needs to run well, known before the image is pulled. */
+  recommended_memory_mib: z.number().optional(),
   /** Older nodes try to pull a missing image on create and do not report what is cached. */
   availability: availabilitySchema.default("download"),
   /** The digest of the copy on this machine, only when a template can start from it. */
@@ -168,6 +176,8 @@ const failedCreateSchema = z.object({
 const runtimeSchema = z.object({
   installed: z.boolean(),
   default_network: networkSchema.optional(),
+  /** The memory a create that names none gets. Older nodes leave it out. */
+  default_memory_mib: z.number().optional(),
   /** Where the kernel a consent downloads comes from, while it is missing. */
   download: z.string().optional(),
   install: z.discriminatedUnion("state", [
@@ -185,6 +195,8 @@ const archiveSchema = z.object({
   size_bytes: z.number(),
   references: z.array(z.string()),
   title: z.string().optional(),
+  /** Its memory label, else the catalog image's recommendation. */
+  recommended_memory_mib: z.number().optional(),
   /** The catalog image from the same repository. */
   image_id: z.string().optional(),
 })

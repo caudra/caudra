@@ -18,7 +18,7 @@ import { Field } from "#web/env/env-sections"
 import { formatBytes } from "#web/lib/bytes"
 import { MachineMark } from "#web/nodes/machine-mark"
 import { RestrictAdminField } from "./admin-access"
-import { FailedRead, sentence } from "./parts"
+import { FailedRead, MemoryNotice, sentence } from "./parts"
 import { useStartingFirewall } from "./launch-network"
 
 export const NEW_COMPUTER = "New computer"
@@ -161,6 +161,7 @@ export function ImageForm({ node, name, setName, busy, setBusy, before, leave }:
   const id = useId()
   const images = useApp((state) => nodeComputers(state, node).images)
   const network = useApp((state) => nodeComputers(state, node).runtime?.default_network)
+  const defaultMemory = useApp((state) => nodeComputers(state, node).runtime?.default_memory_mib)
   const imagesError = useApp((state) => nodeComputers(state, node).imagesError)
   const readImages = useApp((state) => state.readComputerImages)
   const create = useApp((state) => state.createComputer)
@@ -183,6 +184,7 @@ export function ImageForm({ node, name, setName, busy, setBusy, before, leave }:
   const listed = images?.find((candidate) => candidate.id === image)
   const unavailable = listed?.availability === "unavailable"
   const source = custom ? reference.trim() : fromArchive ? (archive && archiveImage(archive)) ?? "" : image
+  const recommended = fromArchive ? archive?.recommended_memory_mib : images?.find((candidate) => candidate.id === source)?.recommended_memory_mib
   const { firewall, ready: allowed, editor } = useStartingFirewall(node, network === "public" ? INTERNET : null, [source, archivePath, name], busy)
   const ready = allowed && !busy && !unavailable && name.trim() !== "" && source !== "" && Object.values(sizes).every((value) => value !== null)
   const submit = async (event: FormEvent) => {
@@ -270,6 +272,7 @@ export function ImageForm({ node, name, setName, busy, setBusy, before, leave }:
           {sizeField(MEMORY, memory, setMemory, "memory", "computer-create-memory")}
           {sizeField(DISK, disk, setDisk, "disk", "computer-create-disk")}
         </div>
+        <MemoryNotice recommendedMib={recommended} memoryMib={sizes.memory === undefined ? defaultMemory : sizes.memory} />
         {restricts && <RestrictAdminField checked={restricted} change={setRestricted} disabled={busy} testId="computer-create-restrict-admin" />}
         {editor}
         <p className="text-xs text-muted-foreground" data-testid="computer-create-summary">

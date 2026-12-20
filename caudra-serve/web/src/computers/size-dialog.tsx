@@ -62,7 +62,7 @@ import { Input } from "#web/components/ui/input"
 import { MachineMark } from "#web/nodes/machine-mark"
 import { useOpenSession } from "#web/router"
 import { CANCEL } from "./create-dialog"
-import { ComputerLogs, sentence } from "./parts"
+import { ComputerLogs, MemoryNotice, sentence } from "./parts"
 
 /** How long the fields rest before the machine plans the change. */
 const PLAN_AFTER_MS = 300
@@ -356,6 +356,7 @@ function SizeDialog({ node, computer, close }: { node: NodeId; computer: Compute
               )}
               {conflicts.map((conflict) => <Notice key={conflict} tone="danger" data-testid="computer-size-conflict"><ServerText message={sentence(conflict)} /></Notice>)}
               {actions.unavailable && <Notice tone="warning" data-testid="computer-size-live-only">{actions.unavailable}</Notice>}
+              <MemoryNotice recommendedMib={computer.capabilities.recommended_memory_mib} memoryMib={problems.memory_mib ? null : (change.memory_mib ?? base.size.memory_mib)} />
               {warnings.map((warning) => <Notice key={warning} tone="warning" data-testid="computer-size-machine">{warning}</Notice>)}
               {planRefusal && !outdated && <Notice tone="danger" role="alert"><ServerText message={sentence(planRefusal.error)} /></Notice>}
             </DialogBody>

@@ -40,6 +40,16 @@ The new computer shows in the list as soon as the machine accepts it, with a pro
 
 An independent computer created from an image gets 2 virtual CPUs, 4 GiB of memory, a 16 GiB disk and `public` internet access by default. [`[computers]`](/docs/configuration/#computers) changes these defaults. Its `max_running` limits how many computers can run on one machine, 4 by default. Drafts, previews and disposables count too. At the limit, Caudra names the running computers so you can stop one first.
 
+### Memory an image recommends
+
+An image recommends a memory size in MiB with the label `ai.caudra.computer.memory`, such as `ai.caudra.computer.memory="2048"`. `desktop-ubuntu` recommends 2 GiB. With less than 2 GiB, Chromium may fail to open pages, showing error code 11. When a computer gets less than its image recommends, Caudra warns and still creates or resizes it:
+
+- `New computer`, `New template`, `Start disposable`, and `Change size…` show the warning under the size fields.
+- `caudra computer create` and `caudra computer set` print it as a `warning:` line.
+- An agent's `computer.get` returns it in `memory_warning`.
+
+A valid label on the image overrides the catalog's recommendation. Caudra ignores a label that is not a whole number from 1 to 262144.
+
 ## Choose what survives a stop
 
 Each computer owns its files. The choice you make at creation determines which ones you get back.

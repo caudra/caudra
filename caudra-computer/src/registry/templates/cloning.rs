@@ -837,6 +837,7 @@ mod tests {
                 desktop: false,
                 arch: Vec::new(),
                 size_bytes: None,
+                recommended_memory_mib: None,
                 configured: false,
             }]);
             computers

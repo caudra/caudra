@@ -17,6 +17,7 @@ import {
   grownDisk,
   interruptsLead,
   machineWarnings,
+  memoryWarning,
   nextStartText,
   rebasedDraft,
   resizedText,
@@ -153,6 +154,18 @@ test.each([
   ["asks more CPUs than it has", 0, { ...BASE, cpus: 8 }, ["atlas has 8 CPUs. Other running computers already use 2."]],
 ] as const)("the machine warns when a size %s", (_, memoryInUse, wanted, expected) => {
   expect(machineWarnings(MACHINE, plan([], memoryInUse), wanted)).toEqual([...expected])
+})
+
+test.each([
+  ["less than recommended", 2048, 1024, "Browsers and other large apps may crash with less than 2 GiB of memory."],
+  ["less than a recommendation in MiB", 1536, 1024, "Browsers and other large apps may crash with less than 1536 MiB of memory."],
+  ["exactly as recommended", 2048, 2048, null],
+  ["more than recommended", 2048, 4096, null],
+  ["with no recommendation", undefined, 256, null],
+  ["with no memory asked", 2048, undefined, null],
+  ["with memory that is no number", 2048, null, null],
+] as const)("memory %s warns only when too little", (_, recommended, memory, expected) => {
+  expect(memoryWarning(recommended, memory)).toBe(expected)
 })
 
 test("a change made elsewhere shows theirs and yours", () => {

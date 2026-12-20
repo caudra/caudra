@@ -6,6 +6,7 @@ import { createRoot, type Root } from "react-dom/client"
 import { linkedNode, listing, LINKED } from "@/chat/machine/fixtures"
 import { ADMIN_RESTRICTED_PILL, ADMIN_STOP_FIRST } from "@/computers/admin"
 import { computerPath, computersPath, type Computer, type ComputerImage, type RuntimeStatus, type TransferProgress } from "@/computers/api"
+import { memoryWarning } from "@/computers/size"
 import type { LinkedNode } from "@/nodes/api"
 import { createAppStore, StoreContext } from "@/store"
 import { TooltipProvider } from "#web/components/ui/tooltip"
@@ -31,6 +32,10 @@ const INSTALLED: RuntimeStatus = { installed: true, install: { state: "idle" }, 
 const KERNEL_BYTES = 22 * 1024 * 1024
 const IMAGE_BYTES = 1_071_830_139
 const REFUSED_IMAGE = "ghcr.io/caudra/computer-desktop-ubuntu:latest"
+const RECOMMENDED_MIB = 2048
+const LOW_MEMORY_WARNING = memoryWarning(RECOMMENDED_MIB, RECOMMENDED_MIB / 2)
+/** Shows as 1.465 GiB, which reads back as no whole MiB. */
+const UNROUND_MIB = 1500
 const REFUSED = `the registry refused image \`${REFUSED_IMAGE}\`: it does not exist, or it is private`
 
 function progress(phase: TransferProgress["phase"], done: number, total: number | null, overrides: Partial<TransferProgress> = {}): TransferProgress {
@@ -478,6 +483,50 @@ test.each([
   await act(async () => testId("computer-change-admin")!.click())
   expect(testId("computer-admin-stop-first")!.textContent).toBe(ADMIN_STOP_FIRST)
   expect(testId("computer-admin-submit")!.hasAttribute("disabled")).toBe(true)
+})
+
+test.each([
+  ["less than it recommends", "1", undefined, LOW_MEMORY_WARNING],
+  ["what it recommends", "2", undefined, null],
+  ["nothing, on a node that does not tell its default", "", undefined, null],
+  ["nothing, which takes a default less than it recommends", "", RECOMMENDED_MIB / 2, LOW_MEMORY_WARNING],
+  ["nothing, which takes a default as large as it recommends", "", RECOMMENDED_MIB, null],
+])("the new computer dialog with memory %s warns only when it is too little, and still creates", async (_, memory, defaultMemory, warning) => {
+  const desktop = { ...catalogImage("desktop-ubuntu", "Ubuntu desktop", "local"), recommended_memory_mib: RECOMMENDED_MIB }
+  const runtime: RuntimeStatus = { ...INSTALLED, default_memory_mib: defaultMemory }
+  await mount(server({ computers: [], runtime }, (path) => (path === IMAGES ? Response.json([desktop]) : undefined)), "/hub/computers?create=true")
+  await act(async () => type(testId("computer-create-name") as HTMLInputElement, NAME))
+  await act(async () => type(testId("computer-create-memory") as HTMLInputElement, memory))
+  expect(testId("computer-memory-warning")?.textContent ?? null).toBe(warning)
+  expect(testId("computer-create-submit")!.hasAttribute("disabled")).toBe(false)
+})
+
+/** Opens Change size for a stopped computer of `memoryMib` whose image recommends {@link RECOMMENDED_MIB}. */
+async function changeSizeOf(memoryMib: number) {
+  const sized: Computer = { ...computer(NAME, "stopped"), memory_mib: memoryMib, capabilities: { desktop: true, a11y: false, user: "ubuntu", recommended_memory_mib: RECOMMENDED_MIB } }
+  await mount(server({ computers: [sized], runtime: INSTALLED }))
+  await act(async () => testId("computer-menu")!.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true })))
+  await act(async () => testId("computer-change-size")!.click())
+}
+
+test.each([
+  ["less than its image recommends", "1", LOW_MEMORY_WARNING],
+  ["what its image recommends", "2", null],
+  ["that is no number", "lots", null],
+])("Change size with memory %s warns only when it is too little", async (_, memory, warning) => {
+  await changeSizeOf(RECOMMENDED_MIB * 2)
+  expect(testId("computer-memory-warning")).toBeNull()
+  await act(async () => type(testId("computer-size-memory_mib") as HTMLInputElement, memory))
+  expect(testId("computer-memory-warning")?.textContent ?? null).toBe(warning)
+})
+
+test("Change size warns of memory in MiB that its GiB field rounds, untouched or while only CPUs change", async () => {
+  const warning = memoryWarning(RECOMMENDED_MIB, UNROUND_MIB)
+  await changeSizeOf(UNROUND_MIB)
+  expect(warning).not.toBeNull()
+  expect(testId("computer-memory-warning")?.textContent).toBe(warning!)
+  await act(async () => type(testId("computer-size-cpus") as HTMLInputElement, "3"))
+  expect(testId("computer-memory-warning")?.textContent).toBe(warning!)
 })
 
 function within(parent: HTMLElement, text: string): HTMLElement {

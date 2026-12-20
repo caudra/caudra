@@ -252,6 +252,13 @@ export function machineWarnings(machine: string, plan: Pick<SizePlan, "machine" 
   return warnings
 }
 
+/** Why `memoryMib` may be too little for an image that recommends `recommendedMib`, null when it is enough or either is
+ * unknown. A warning only: the computer still gets the memory asked for. */
+export function memoryWarning(recommendedMib: number | undefined, memoryMib: number | null | undefined): string | null {
+  if (recommendedMib === undefined || memoryMib == null || memoryMib >= recommendedMib) return null
+  return `Browsers and other large apps may crash with less than ${memoryText(recommendedMib)} of memory.`
+}
+
 export function updateCaudraOn(machine: string): string {
   return `Update Caudra on ${machine} to change size.`
 }

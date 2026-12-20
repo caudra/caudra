@@ -463,6 +463,9 @@ struct CapabilitiesView<'a> {
     desktop: bool,
     a11y: bool,
     user: Option<&'a str>,
+    /// The memory its image recommends, which it runs with less of only with a warning.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recommended_memory_mib: Option<u32>,
 }
 
 impl<'a> From<&'a Computer> for ComputerView<'a> {
@@ -497,6 +500,7 @@ impl<'a> From<&'a Computer> for ComputerView<'a> {
                 desktop: settings.capabilities.has_desktop(),
                 a11y: settings.capabilities.a11y.is_some(),
                 user: settings.capabilities.user.as_deref(),
+                recommended_memory_mib: computer.recommended_memory_mib,
             },
             admin: settings.admin,
             desktop: computer.desktop.as_ref().map(DesktopView::from),
@@ -2219,7 +2223,7 @@ mod tests {
         assert_eq!(json_of(&installed)["installed"], true);
         assert_eq!(
             json_of(&runtime),
-            json!({ "installed": true, "default_network": ComputersConfig::default().network, "install": { "state": "idle" }, "failed": [] })
+            json!({ "installed": true, "default_network": ComputersConfig::default().network, "default_memory_mib": ComputersConfig::default().memory_mib, "install": { "state": "idle" }, "failed": [] })
         );
     }
 

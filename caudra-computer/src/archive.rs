@@ -12,7 +12,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use thiserror::Error;
 
-use crate::catalog::{TITLE_LABEL, repository_name};
+use crate::catalog::{TITLE_LABEL, recommended_memory_mib, repository_name};
 
 const DOCKER_MANIFEST: &str = "manifest.json";
 const OCI_INDEX: &str = "index.json";
@@ -62,6 +62,8 @@ pub struct ArchiveImage {
     pub references: Vec<String>,
     /// Its title label.
     pub title: Option<String>,
+    /// What its memory label recommends, when well formed.
+    pub recommended_memory_mib: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -275,13 +277,17 @@ fn images(file: &File) -> Option<Vec<ArchiveImage>> {
     Some(
         named
             .into_iter()
-            .map(|(references, config)| ArchiveImage {
-                references,
-                title: config
+            .map(|(references, config)| {
+                let mut labels = config
                     .and_then(|config| read.get(&config))
                     .and_then(|bytes| parse::<ImageConfigFile>(bytes))
                     .and_then(|file| file.config.labels)
-                    .and_then(|mut labels| labels.remove(TITLE_LABEL)),
+                    .unwrap_or_default();
+                ArchiveImage {
+                    references,
+                    recommended_memory_mib: recommended_memory_mib(&labels),
+                    title: labels.remove(TITLE_LABEL),
+                }
             })
             .collect(),
     )
@@ -298,11 +304,39 @@ pub fn write_test_archive(path: &Path, reference: &str, title: &str) -> io::Resu
 /// title, for tests.
 #[cfg(debug_assertions)]
 pub fn write_test_images(path: &Path, images: &[(&str, &str)]) -> io::Result<()> {
+    write_images(
+        path,
+        images
+            .iter()
+            .map(|(reference, title)| (*reference, serde_json::json!({ TITLE_LABEL: title }))),
+    )
+}
+
+/// Writes a `docker save` archive at `path` of one image without layers, named `reference` and
+/// labeled `labels`, for tests.
+#[cfg(debug_assertions)]
+pub fn write_labeled_archive(
+    path: &Path,
+    reference: &str,
+    labels: &[(&str, &str)],
+) -> io::Result<()> {
+    let labels: serde_json::Map<String, serde_json::Value> = labels
+        .iter()
+        .map(|(key, value)| ((*key).to_owned(), (*value).into()))
+        .collect();
+    write_images(path, [(reference, labels.into())])
+}
+
+#[cfg(debug_assertions)]
+fn write_images<'a>(
+    path: &Path,
+    images: impl IntoIterator<Item = (&'a str, serde_json::Value)>,
+) -> io::Result<()> {
     let mut files = Vec::new();
     let mut manifest = Vec::new();
-    for (index, (reference, title)) in images.iter().enumerate() {
+    for (index, (reference, labels)) in images.into_iter().enumerate() {
         let config_path = blob(&format!("{TEST_CONFIG_DIGEST}{index}"));
-        let config = serde_json::json!({ "config": { "Labels": { TITLE_LABEL: title } } });
+        let config = serde_json::json!({ "config": { "Labels": labels } });
         manifest.push(
             serde_json::json!({ "Config": config_path, "RepoTags": [reference], "Layers": [] }),
         );
@@ -385,9 +419,10 @@ mod tests {
 
     use super::{
         Archive, ArchiveError, ArchiveImage, ArchiveSummary, Chosen, OCI_IMAGE_NAME, OCI_INDEX,
-        TEST_CONFIG_DIGEST, TITLE_LABEL, blob, inspect, write_tar, write_test_archive,
-        write_test_images,
+        TEST_CONFIG_DIGEST, TITLE_LABEL, blob, inspect, write_labeled_archive, write_tar,
+        write_test_archive, write_test_images,
     };
+    use crate::catalog::MEMORY_LABEL;
 
     const REFERENCE: &str = "caudra/computer-desktop-ubuntu:local";
     const OTHER_TAG: &str = "caudra/computer-desktop-ubuntu:other";
@@ -398,6 +433,7 @@ mod tests {
     const REPLACEMENT: &[u8] = b"another file now";
     const MANIFEST_DIGEST: &str = "sha256:a0";
     const ARCHIVE: &str = "image.tar";
+    const LABELED_MEMORY_MIB: u32 = 3072;
 
     /// An archive of one image, as `docker save` writes it or as an OCI layout.
     enum Layout {
@@ -446,9 +482,22 @@ mod tests {
                 images: vec![ArchiveImage {
                     references: vec![REFERENCE.to_owned()],
                     title: Some(TITLE.to_owned()),
+                    recommended_memory_mib: None,
                 }],
             }
         );
+    }
+
+    #[test_case(&LABELED_MEMORY_MIB.to_string(), Some(LABELED_MEMORY_MIB); "a_whole_number")]
+    #[test_case("2GiB", None; "a_malformed_one")]
+    fn an_archive_tells_the_memory_its_label_recommends(label: &str, expected: Option<u32>) {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join(ARCHIVE);
+        write_labeled_archive(&path, REFERENCE, &[(MEMORY_LABEL, label)]).unwrap();
+
+        let summary = inspect(&path).unwrap();
+
+        assert_eq!(summary.images[0].recommended_memory_mib, expected);
     }
 
     /// An archive of the desktop image under [`REFERENCE`], then the dev image, then the

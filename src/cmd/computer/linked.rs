@@ -12,6 +12,7 @@ use caudra_agent::tools::native::computer::wire::{
     AgentCall, AgentReply, AgentRequest, ExecReply, MAX_EXEC_TIMEOUT_SECS, MAX_FILE_BYTES,
     PROTOCOL_VERSION,
 };
+use caudra_computer::catalog::memory_warning;
 use caudra_computer::registry::{
     AdminAccess, LifecycleView, RegistryError, TEMPLATE_PROTOCOL, TemplateAction,
 };
@@ -29,7 +30,7 @@ use tokio::runtime::Builder;
 use super::linux::{
     Copy, DESKTOP_UNKNOWN, NO_DESKTOP, TOO_LARGE_TO_COPY, admin_access, admin_text, copy_ends,
     desktop_text, exit_code, guest_target, list_row, print_table, read_upload, running_hint,
-    started_text, within_copy, write_all, write_download,
+    started_text, warn_of_memory, within_copy, write_all, write_download,
 };
 use super::{firewall, launches, templates};
 use crate::cli::{ComputerAction, ComputerNetworkArg};
@@ -48,6 +49,7 @@ const IMAGE_ID_FIELD: &str = "image_id";
 const CPUS_FIELD: &str = "cpus";
 const MEMORY_FIELD: &str = "memory_mib";
 const CAPABILITIES_FIELD: &str = "capabilities";
+const RECOMMENDED_MEMORY_FIELD: &str = "recommended_memory_mib";
 const DESKTOP_FIELD: &str = "desktop";
 const REASON_FIELD: &str = "reason";
 const COMPUTER_FIELD: &str = "computer";
@@ -114,7 +116,10 @@ pub(super) fn run(action: ComputerAction, node: String) -> Result<ExitCode> {
             templates::print_linked(&action, answer, json, &node)?
         }
         ComputerAction::List { json } => print_list(&answer, json)?,
-        ComputerAction::Create { name, .. } => println!("Created {name}."),
+        ComputerAction::Create { name, .. } => {
+            println!("Created {name}.");
+            warn_of_memory(created_memory_warning(&answer));
+        }
         ComputerAction::Start { name } => println!("{}", started(&name, &answer)),
         ComputerAction::Stop { name } => println!("Stopped {name}."),
         ComputerAction::Rm { name, .. } => println!("Removed {name}."),
@@ -273,6 +278,16 @@ fn print_list(answer: &Value, json: bool) -> Result<()> {
     print_table(&rows)
 }
 
+/// The warning for `computer` the linked machine answered, when it has less memory than its image
+/// recommends.
+fn created_memory_warning(computer: &Value) -> Option<String> {
+    let mib = |value: &Value| value.as_u64().and_then(|mib| u32::try_from(mib).ok());
+    memory_warning(
+        mib(&computer[CAPABILITIES_FIELD][RECOMMENDED_MEMORY_FIELD]),
+        mib(&computer[MEMORY_FIELD])?,
+    )
+}
+
 /// What a start of computer `name` says, from the computer the linked machine answered.
 fn started(name: &str, computer: &Value) -> String {
     let desktop = &computer[DESKTOP_FIELD];
@@ -325,7 +340,8 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::{
-        NO_IMAGE, NO_KERNEL, NO_SHELL, TOO_LARGE_TO_COPY, admin_request, call, decoded, request,
+        NO_IMAGE, NO_KERNEL, NO_SHELL, TOO_LARGE_TO_COPY, admin_request, call,
+        created_memory_warning, decoded, request,
     };
     use crate::cli::{Cli, Command, ComputerAction, ComputerImageAction, CopyEnd};
 
@@ -339,6 +355,18 @@ mod tests {
     const NOT_TEMPLATE: &str = "expected a template command on the linked machine";
     const TARGET: &str = "pc_01m232df0he19brhpvqh0g0vnj:5:3";
     const NOT_FIREWALL: &str = "expected a firewall command on the linked machine";
+    const LOW_MEMORY_WARNING: &str =
+        "Browsers and other large apps may crash with less than 2 GiB of memory.";
+
+    #[test_case(json!({"memory_mib":1024, "capabilities":{"recommended_memory_mib":2048}}), Some(LOW_MEMORY_WARNING); "less_than_recommended")]
+    #[test_case(json!({"memory_mib":2048, "capabilities":{"recommended_memory_mib":2048}}), None; "as_recommended")]
+    #[test_case(json!({"memory_mib":1024, "capabilities":{}}), None; "from_a_machine_that_recommends_nothing")]
+    fn a_linked_create_warns_of_less_memory_than_recommended(
+        computer: Value,
+        expected: Option<&str>,
+    ) {
+        assert_eq!(created_memory_warning(&computer).as_deref(), expected);
+    }
 
     #[test_case(&["list"], json!({"action":"list"}); "list")]
     #[test_case(&["check", "example.org", "--protocol", "udp", "--port", "443", "--policy", "internet"], json!({"action":"check", "policy":{"version":1,"mode":"internet","rules":[]}, "destination":"example.org", "protocol_name":"udp", "port":443}); "check_on_destination_host")]
