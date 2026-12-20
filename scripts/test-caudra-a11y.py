@@ -6,13 +6,12 @@ import ast
 import contextlib
 import importlib.abc
 import importlib.machinery
-import importlib.util
 import io
 import json
 import sys
 import types
 import unittest
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -251,9 +250,8 @@ class Refused(importlib.abc.MetaPathFinder):
 def load_helper() -> types.ModuleType:
     """The helper as a module, with no bytecode written beside it."""
     loader = importlib.machinery.SourceFileLoader("caudra_a11y", str(HELPER))
-    spec = importlib.util.spec_from_loader("caudra_a11y", loader)
-    assert spec is not None
-    helper = importlib.util.module_from_spec(spec)
+    helper = types.ModuleType(loader.name)
+    helper.__file__ = loader.path
     with mock.patch.object(sys, "dont_write_bytecode", True):
         loader.exec_module(helper)
     return helper
@@ -262,7 +260,7 @@ def load_helper() -> types.ModuleType:
 @contextlib.contextmanager
 def helper_on(
     server: Display, extra: dict[str, types.ModuleType]
-) -> Iterator[types.ModuleType]:
+) -> Generator[types.ModuleType]:
     with mock.patch.dict(sys.modules, fake_xlib(server) | extra):
         yield load_helper()
 

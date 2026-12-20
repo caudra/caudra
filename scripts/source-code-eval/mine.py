@@ -48,16 +48,49 @@ MIN_SUBJECT_WORDS = 4
 MAX_TASK_CHARS = 2000
 
 CODE_EXTENSIONS = {
-    ".rs", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".py", ".go", ".java", ".kt", ".c",
-    ".h", ".cc", ".cpp", ".hpp", ".rb", ".swift", ".cs", ".php", ".lua", ".zig", ".scala",
+    ".rs",
+    ".ts",
+    ".tsx",
+    ".js",
+    ".jsx",
+    ".mjs",
+    ".cjs",
+    ".py",
+    ".go",
+    ".java",
+    ".kt",
+    ".c",
+    ".h",
+    ".cc",
+    ".cpp",
+    ".hpp",
+    ".rb",
+    ".swift",
+    ".cs",
+    ".php",
+    ".lua",
+    ".zig",
+    ".scala",
 }
-EXCLUDED_SEGMENTS = {"vendor", "third_party", "node_modules", "generated", "fixtures", "testdata"}
+EXCLUDED_SEGMENTS = {
+    "vendor",
+    "third_party",
+    "node_modules",
+    "generated",
+    "fixtures",
+    "testdata",
+}
 TEST_SEGMENTS = {"test", "tests", "__tests__", "testing", "e2e"}
 TEST_NAME = re.compile(r"(_tests?\.|\.tests?\.|\.spec\.|^tests?[_.]|^conftest\.py$)")
 SKIPPED_PREFIXES = ("merge", "revert", "bump", "chore(deps)", "release")
 VERSION_SUBJECT = re.compile(r"^v\d")
-CHORE_SUBJECT = re.compile(r"\b(format|fmt|lint|clippy|typo|rename|bump|release|changelog)\b", re.I)
-TRAILER = re.compile(r"^\s*([A-Za-z][A-Za-z-]*-by|Change-Id|Co-authored-by|Signed-off-by):", re.I)
+CHORE_SUBJECT = re.compile(
+    r"\b(format|fmt|lint|clippy|typo|rename|bump|release|changelog)\b", re.IGNORECASE
+)
+TRAILER = re.compile(
+    r"^\s*([A-Za-z][A-Za-z-]*-by|Change-Id|Co-authored-by|Signed-off-by):",
+    re.IGNORECASE,
+)
 PULL_REF = re.compile(r"\s*\(#\d+\)")
 HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+\d+(?:,\d+)? @@")
 
@@ -76,7 +109,10 @@ def clone_dir(repo: str) -> Path:
 
 def git(repo_dir: Path, *args: str) -> str:
     return subprocess.run(
-        ["git", "-C", str(repo_dir), *args], check=True, capture_output=True, text=True,
+        ["git", "-C", str(repo_dir), *args],
+        check=True,
+        capture_output=True,
+        text=True,
         errors="replace",
     ).stdout
 
@@ -97,7 +133,8 @@ def ensure_clone(repo: str, depth: int) -> Path:
 
 def frozen_splits() -> tuple[dict[str, str], str]:
     hashed = {
-        repo: "heldout" if hashlib.sha256((SPLIT_SALT + repo).encode()).digest()[0] < HELDOUT_BELOW
+        repo: "heldout"
+        if hashlib.sha256((SPLIT_SALT + repo).encode()).digest()[0] < HELDOUT_BELOW
         else "dev"
         for repo in REPOS
     }
@@ -118,7 +155,9 @@ def is_code(path: str) -> bool:
 
 def is_test(path: str) -> bool:
     parts = path.split("/")
-    return bool(TEST_SEGMENTS.intersection(parts[:-1])) or bool(TEST_NAME.search(parts[-1]))
+    return bool(TEST_SEGMENTS.intersection(parts[:-1])) or bool(
+        TEST_NAME.search(parts[-1])
+    )
 
 
 def describes_change(subject: str) -> bool:
@@ -156,7 +195,11 @@ def old_side_ranges(diff: str) -> list[list[int]]:
 def commits(repo_dir: Path):
     """Yields (sha, parents, message, {path: changed lines}) oldest first."""
     log = git(
-        repo_dir, "log", "--no-merges", "--no-renames", "--numstat",
+        repo_dir,
+        "log",
+        "--no-merges",
+        "--no-renames",
+        "--numstat",
         f"--format={RECORD}%H{FIELD}%P{FIELD}%B{FIELD}",
     )
     entries = []
@@ -188,45 +231,66 @@ def mine_repo(repo: str, repo_dir: Path, split: str) -> tuple[list[dict], int]:
         if sum(changed[path] for path in production) > MAX_CHANGED_LINES:
             continue
         parent = parents[0]
-        statuses = git(repo_dir, "diff", "--no-renames", "--name-status", parent, sha, "--", *production)
+        statuses = git(
+            repo_dir,
+            "diff",
+            "--no-renames",
+            "--name-status",
+            parent,
+            sha,
+            "--",
+            *production,
+        )
         gold = sorted(
-            path for status, _, path in
-            (line.partition("\t") for line in statuses.splitlines())
+            path
+            for status, _, path in (
+                line.partition("\t") for line in statuses.splitlines()
+            )
             if status == "M"
         )
         if not gold:
             continue
         hunks = {
-            path: old_side_ranges(git(repo_dir, "diff", "-U0", "--no-renames", parent, sha, "--", path))
+            path: old_side_ranges(
+                git(repo_dir, "diff", "-U0", "--no-renames", parent, sha, "--", path)
+            )
             for path in gold
         }
-        candidates.append({
-            "id": f"{repo}@{sha[:12]}",
-            "repo": repo,
-            "split": split,
-            "parent": parent,
-            "commit": sha,
-            "task": task_text(message),
-            "gold_files": gold,
-            "hunks": hunks,
-        })
+        candidates.append(
+            {
+                "id": f"{repo}@{sha[:12]}",
+                "repo": repo,
+                "split": split,
+                "parent": parent,
+                "commit": sha,
+                "task": task_text(message),
+                "gold_files": gold,
+                "hunks": hunks,
+            }
+        )
     return candidates, walked
 
 
 def pick(candidates: list[dict], per_repo: int) -> list[dict]:
-    chosen = set(
-        instance["id"] for instance in
-        sorted(candidates, key=lambda i: hashlib.sha256(i["id"].encode()).hexdigest())[:per_repo]
-    )
+    chosen = {
+        instance["id"]
+        for instance in sorted(
+            candidates, key=lambda i: hashlib.sha256(i["id"].encode()).hexdigest()
+        )[:per_repo]
+    }
     return [instance for instance in candidates if instance["id"] in chosen]
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repos", help="comma-separated subset of: " + ",".join(REPOS))
-    parser.add_argument("--depth", type=int, default=DEFAULT_DEPTH, help="clone depth for new clones")
+    parser.add_argument(
+        "--depth", type=int, default=DEFAULT_DEPTH, help="clone depth for new clones"
+    )
     parser.add_argument("--per-repo", type=int, default=DEFAULT_PER_REPO)
-    parser.add_argument("--out", type=Path, help="default: <cache>/datasets/mined.jsonl")
+    parser.add_argument(
+        "--out", type=Path, help="default: <cache>/datasets/mined.jsonl"
+    )
     args = parser.parse_args()
 
     selected = args.repos.split(",") if args.repos else list(REPOS)
@@ -237,8 +301,13 @@ def main() -> None:
 
     out = args.out or cache_dir() / "datasets" / "mined.jsonl"
     out.parent.mkdir(parents=True, exist_ok=True)
-    lock = {"salt": SPLIT_SALT, "split_method": method, "depth": args.depth,
-            "per_repo": args.per_repo, "repos": {}}
+    lock = {
+        "salt": SPLIT_SALT,
+        "split_method": method,
+        "depth": args.depth,
+        "per_repo": args.per_repo,
+        "repos": {},
+    }
     instances = []
     for repo in selected:
         repo_dir = ensure_clone(repo, args.depth)
@@ -253,14 +322,20 @@ def main() -> None:
             "candidates": len(candidates),
             "instances": len(picked),
         }
-        print(f"{repo:<14} {splits[repo]:<8} walked {walked:>4}  candidates {len(candidates):>4}  "
-              f"picked {len(picked):>3}", file=sys.stderr)
+        print(
+            f"{repo:<14} {splits[repo]:<8} walked {walked:>4}  candidates {len(candidates):>4}  "
+            f"picked {len(picked):>3}",
+            file=sys.stderr,
+        )
 
     with out.open("w") as handle:
         for instance in instances:
             handle.write(json.dumps(instance) + "\n")
     out.with_suffix(".lock").write_text(json.dumps(lock, indent=2) + "\n")
-    print(f"wrote {len(instances)} instances to {out} (split by {method})", file=sys.stderr)
+    print(
+        f"wrote {len(instances)} instances to {out} (split by {method})",
+        file=sys.stderr,
+    )
 
 
 if __name__ == "__main__":
