@@ -1,4 +1,9 @@
 set -eu
+uid=$(id -u -- "$1")
+if [ "$uid" = 0 ]; then
+    echo "restrict-admin: $1 is root" >&2
+    exit 1
+fi
 while read -r _ _ _ _ target options _; do
     case ",$options," in
         *,nosuid,*) ;;

@@ -2,7 +2,7 @@ import { useEffect, useId, useRef, useState, type FormEvent } from "react"
 import { ChevronDownIcon, LoaderCircleIcon, TimerIcon } from "lucide-react"
 import { toast } from "sonner"
 
-import { adminSupported, versionAdminText } from "@/computers/admin"
+import { ADMIN_UNSUPPORTED, ALLOW_ADMIN, adminSupported, versionAdminText } from "@/computers/admin"
 import type { ComputerRefusal, DisposableRequest, DisposableSource, LaunchAction } from "@/computers/api"
 import { OFFLINE_POLICY, widens, type FirewallPolicy, type PresetRef } from "@/computers/firewall"
 import {
@@ -201,7 +201,8 @@ export function StartDisposableSheet({ machines, start, close }: { machines: Nod
   const fromImage = option?.source.kind === "image"
   const admin = restricts && fromImage && restricted ? { admin: "restricted" as const } : {}
   const needsFirewall = !firewalls && chosenPolicy.mode !== "offline"
-  const ready = read && !busy && unavailable === null && !gone && !needsFirewall && option !== undefined && sized !== null && (view !== "task" || command.trim() !== "") && (consented || !widens(OFFLINE_POLICY, policy))
+  const needsAdmin = read && !restricts && fromImage && restricted
+  const ready = read && !busy && unavailable === null && !gone && !needsFirewall && !needsAdmin && option !== undefined && sized !== null && (view !== "task" || command.trim() !== "") && (consented || !widens(OFFLINE_POLICY, policy))
   const choose = (key: string) => {
     setPicked(node)
     setConsentedFor(null)
@@ -288,6 +289,9 @@ export function StartDisposableSheet({ machines, start, close }: { machines: Nod
               <>
                 <ViewChoice view={view} choose={setAsked} desktop={option.desktop} disabled={busy} />
                 {restricts && fromImage && <RestrictAdminField checked={restricted} change={setRestricted} disabled={busy} testId="disposable-restrict-admin" />}
+                {needsAdmin && (
+                  <Notice tone="warning" action={<Button type="button" variant="outline" disabled={busy} onClick={() => setRestricted(false)} data-testid="disposable-allow-admin">{ALLOW_ADMIN}</Button>} data-testid="disposable-admin-unsupported">{ADMIN_UNSUPPORTED}</Notice>
+                )}
                 {restricts && option.admin !== null && <p className="text-xs text-muted-foreground" data-testid="disposable-version-admin">{versionAdminText(option.admin)}</p>}
                 {view === "task" && (
                   <Field id={`${id}-command`} label={COMMAND} hint={COMMAND_HINT} problem={null}>

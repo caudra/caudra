@@ -1224,7 +1224,7 @@ mod tests {
     use caudra_computer::desktop::{DesktopError, NO_SESSION};
     use caudra_computer::fake::{CannedExec, FakeBackend, FakeFile};
     use caudra_computer::registry::{
-        ADMIN_PROTOCOL, AGENT_CREATOR, RegistryError, TEMPLATE_PROTOCOL,
+        ADMIN_PROTOCOL, AGENT_CREATOR, AdminAccess, RegistryError, TEMPLATE_PROTOCOL,
     };
     use caudra_config::LinkService;
     use caudra_config::computers::is_observation_id;
@@ -2978,13 +2978,13 @@ mod tests {
         })
         .unwrap();
         let allowed = from_user(AgentRequest::Templates {
-            request: json!({"protocol": TEMPLATE_PROTOCOL, "action": "admin", "id": created["id"], "admin": "allowed"}),
+            request: json!({"protocol": TEMPLATE_PROTOCOL, "action": "admin", "id": created["id"], "admin": AdminAccess::Allowed}),
         })
         .unwrap();
 
-        assert_eq!(created["admin"], "restricted");
+        assert_eq!(created["admin"], json!(AdminAccess::Restricted));
         assert_eq!(listed["admin"], ADMIN_PROTOCOL);
-        assert_eq!(allowed["computer"]["admin"], "allowed");
+        assert_eq!(allowed["computer"]["admin"], json!(AdminAccess::Allowed));
     }
 
     #[test]

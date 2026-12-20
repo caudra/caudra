@@ -34,7 +34,7 @@ use crate::catalog::TITLE_LABEL;
 use crate::firewall::Policy;
 use crate::machine::Machine;
 use crate::progress::{Layers, Meter, Moved, Phase, Progress, Report};
-use crate::registry::restrict_spec;
+use crate::registry::restricts_admin;
 
 pub const BACKEND_KIND: &str = "fake";
 const PREPARE_HOME: &str = include_str!("../../computer-images/prepare-home.sh");
@@ -745,7 +745,7 @@ impl ComputerBackend for FakeBackend {
     async fn exec(&self, name: &str, spec: &ExecSpec) -> Result<Box<dyn ExecRun>, BackendError> {
         let private_home = self.with_running(name, |computer| Ok(computer.home.is_some()))?;
         let (program, args) = spec.command.program_and_args()?;
-        let restricts = spec.command == restrict_spec().command;
+        let restricts = restricts_admin(&spec.command);
         let output = self
             .state()
             .commands

@@ -19,8 +19,8 @@ use crate::name;
 use crate::progress::{Phase, Progress};
 use crate::registry::guest::root_script;
 use crate::registry::{
-    Computer, ComputerSettings, Computers, Creating, DesktopState, OperationLock, RegistryError,
-    VNC_PASSWORD_GUEST_PATH, check_size, decode, gone,
+    AdminAccess, Computer, ComputerSettings, Computers, Creating, DesktopState, OperationLock,
+    RegistryError, VNC_PASSWORD_GUEST_PATH, check_size, decode, gone,
 };
 
 const CLONE_GROUP: &str = "clone";
@@ -164,16 +164,21 @@ impl Computers {
         if running == Some(true) && !request.stop {
             return Err(RegistryError::Running(source.name));
         }
-        let from = match running {
-            Some(_) => CloneFrom::Root {
-                group: format!("{CLONE_GROUP}-{}", ComputerId::generate().body()),
-            },
-            None => CloneFrom::System {
-                system: self.next_system(source.id).await?,
-            },
+        let (from, admin) = match running {
+            Some(_) => (
+                CloneFrom::Root {
+                    group: format!("{CLONE_GROUP}-{}", ComputerId::generate().body()),
+                },
+                None,
+            ),
+            None => {
+                let system = self.next_system(source.id).await?;
+                let admin = SystemDisk::read(&self.system(system).await?)?.admin;
+                (CloneFrom::System { system }, Some(admin))
+            }
         };
         let plan = ClonePlan {
-            record: self.clone_record(&source, state.kind, &request.name)?,
+            record: self.clone_record(&source, state.kind, &request.name, admin)?,
             from,
         };
         self.absent(&plan.record.name).await?;
@@ -366,17 +371,23 @@ impl Computers {
             .ok_or_else(|| LifecycleError::Changed(TEMPLATE_VERSION).into())
     }
 
+    /// The record of a copy of `source` named `name`, which takes its administrator access from
+    /// `version`'s when it copies a template version rather than `source`'s own disk.
     fn clone_record(
         &self,
         source: &ComputerRecord,
         kind: ComputerKind,
         name: &str,
+        version: Option<AdminAccess>,
     ) -> Result<ComputerRecord, RegistryError> {
         let mut settings = decode(source)?;
         if kind != ComputerKind::Independent && settings.home_gib.is_none() {
             return Err(RegistryError::Invalid(MISSING_HOME.to_owned()));
         }
         self.check_copy(&settings)?;
+        if let Some(admin) = version {
+            settings.admin = admin;
+        }
         settings.network = ComputerNetwork::None;
         settings.revision = 0;
         settings.volatile_desktop = true;
@@ -749,8 +760,8 @@ mod tests {
     use crate::desktop::secret;
     use crate::fake::{CannedExec, FakeBackend};
     use crate::registry::{
-        Computer, Computers, CreateRequest, DraftRequest, LinkedRequest, RegistryError,
-        USER_CREATOR,
+        AdminAccess, Computer, Computers, CreateRequest, DraftRequest, LinkedRequest,
+        RegistryError, USER_CREATOR,
     };
 
     const BASE: &str = "dev-ubuntu";
@@ -892,18 +903,22 @@ mod tests {
             .unwrap()
     }
 
-    async fn linked(computers: &Computers) -> Computer {
-        let (template, system) = sealed(computers).await;
+    async fn publish(computers: &Computers, template: ComputerId, system: SystemId) -> u32 {
         let preview = preview(computers, template, system).await;
         computers
             .remove(&preview.record.name, true, Some(&preview.record.id))
             .await
             .unwrap();
         let revision = computers.template(template).await.unwrap().revision;
-        let version = computers
+        computers
             .publish_template(template, revision, system, String::new())
             .await
-            .unwrap();
+            .unwrap()
+    }
+
+    async fn linked(computers: &Computers) -> Computer {
+        let (template, system) = sealed(computers).await;
+        let version = publish(computers, template, system).await;
         let linked = computers
             .new_linked(LinkedRequest {
                 name: LINKED.to_owned(),
@@ -968,6 +983,44 @@ mod tests {
         assert_eq!(read(&computers, LINKED, ROOT_FILE).await, FIRST);
         computers.remove(LINKED, true, Some(&id)).await.unwrap();
         assert_eq!(read(&computers, COPY, HOME_FILE).await, FIRST);
+    }
+
+    #[test_case(&[AdminAccess::Restricted]; "restricted_by_the_next_version")]
+    #[test_case(&[AdminAccess::Restricted, AdminAccess::Allowed]; "allowed_again_by_the_next_version")]
+    #[tokio::test]
+    async fn a_stopped_linked_copy_takes_administrator_access_from_the_version_it_copies(
+        versions: &[AdminAccess],
+    ) {
+        let fixture = Fixture::new();
+        let computers = fixture.open().await;
+        let linked = linked(&computers).await;
+        let id = Some(&linked.record.id);
+        let template = linked.lifecycle.template.unwrap();
+        computers.stop(LINKED, id).await.unwrap();
+        for admin in versions {
+            computers.start(LINKED, id).await.unwrap();
+            computers.stop(LINKED, id).await.unwrap();
+            computers.set_admin(DRAFT, &template, *admin).await.unwrap();
+            let revision = computers.template(template).await.unwrap().revision;
+            let system = computers.seal_template(template, revision).await.unwrap();
+            publish(&computers, template, system).await;
+        }
+        let source = computers.get(LINKED).await.unwrap();
+
+        let copy = computers
+            .clone_computer(request(&source, false))
+            .await
+            .unwrap();
+
+        let expected = *versions.last().unwrap();
+        assert_ne!(source.settings.admin, expected);
+        assert_eq!(copy.settings.admin, expected);
+        assert_eq!(
+            fixture
+                .backend
+                .restricted(&runtime(&copy.record, &copy.lifecycle)),
+            !expected.is_allowed()
+        );
     }
 
     #[tokio::test]
@@ -1301,7 +1354,7 @@ mod tests {
         let source = computers.get(WORK).await.unwrap();
         let plan = ClonePlan {
             record: computers
-                .clone_record(&source.record, ComputerKind::Independent, COPY)
+                .clone_record(&source.record, ComputerKind::Independent, COPY, None)
                 .unwrap(),
             from: CloneFrom::Root {
                 group: GROUP.to_owned(),

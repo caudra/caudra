@@ -40,12 +40,17 @@ for _ in $(seq 60); do
   sleep 1
 done
 if [ -z "$renderer" ]; then cat "$dir/log"; exit 1; fi
-test "$(readlink /proc/$renderer/ns/user)" != "$(readlink /proc/self/ns/user)"
-test "$(readlink /proc/$renderer/ns/pid)" != "$(readlink /proc/self/ns/pid)"
+for ns in user pid; do
+  theirs=$(readlink /proc/$renderer/ns/$ns)
+  ours=$(readlink /proc/self/ns/$ns)
+  test -n "$theirs" && test "$theirs" != "$ours"
+done
 grep -q '^Seccomp:[[:space:]]*2$' /proc/$renderer/status
 kill $browser
 "#;
 const IMAGE_UID: &str = "1000\n";
+const SUDO: &str = "sudo -n true";
+const PRINT_UID: &str = "id -u";
 
 #[test_case(DESKTOP_IMAGE_ENV, "desktop-ubuntu"; "desktop_ubuntu")]
 #[test_case(DEV_IMAGE_ENV, "dev-ubuntu"; "dev_ubuntu")]
@@ -61,7 +66,7 @@ async fn exercise(computers: &Computers, image: &str, tag: &str, _: &StateDir) -
     computers
         .set_admin(DRAFT, &template, AdminAccess::Restricted)
         .await?;
-    ensure!(run_script(computers, DRAFT, "sudo -n true").await?.code == 0);
+    ensure!(run_script(computers, DRAFT, SUDO).await?.code == 0);
     publish(computers, template, 1).await?;
 
     let linked = computers
@@ -107,7 +112,7 @@ async fn exercise(computers: &Computers, image: &str, tag: &str, _: &StateDir) -
 async fn restricted(computers: &Computers, name: &str) -> Result<()> {
     let checked = run_script(computers, name, RESTRICTED).await?;
     ensure!(checked.code == 0, "{checked:?}");
-    let as_root = run_as(computers, name, "id -u", ROOT).await?;
+    let as_root = run_as(computers, name, PRINT_UID, ROOT).await?;
     ensure!(as_root.stdout == IMAGE_UID.as_bytes(), "{as_root:?}");
     if computers.get(name).await?.record.desktop_port.is_some() {
         ready_desktop(computers, name).await?;

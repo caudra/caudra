@@ -510,7 +510,7 @@ impl Computers {
         } else {
             self.prepare_control(&name, fresh).await?;
         }
-        self.enforce_admin(&name, state.kind, &settings).await?;
+        self.enforce_admin(&name, state, &settings).await?;
         self.boot_volatile_desktop(record, state.boot, &settings, &name, port)
             .await?;
         check_deadline(state, now_millis())
@@ -629,11 +629,10 @@ impl Computers {
             let port = self
                 .start_with_policy(record, &state, desktop, policy.as_ref())
                 .await?;
-            if let Err(error) = self
-                .enforce_admin(&record.name, state.kind, &settings)
-                .await
-            {
-                self.backend.stop(&record.name).await?;
+            if let Err(error) = self.enforce_admin(&record.name, &state, &settings).await {
+                if let Err(stop) = self.backend.stop(&record.name).await {
+                    tracing::warn!(computer = %record.name, error = %stop, "a computer whose administrator access could not be restricted kept running");
+                }
                 return Err(error);
             }
             Ok(port)
@@ -910,8 +909,8 @@ impl Computers {
         expected: u64,
     ) -> Result<SystemId, RegistryError> {
         let _lifecycle = self.lifecycle.lock().await;
-        let record = self.draft_record(template).await?;
-        let (_, _lock) = self.lease(&record.name, Some(&template)).await?;
+        let found = self.draft_record(template).await?;
+        let (record, _lock) = self.lease(&found.name, Some(&template)).await?;
         let series = self.template(template).await?;
         if series.revision != expected {
             return Err(LifecycleError::Changed(TEMPLATE_VERSION).into());

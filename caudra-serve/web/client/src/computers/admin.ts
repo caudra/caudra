@@ -16,6 +16,8 @@ export const DRAFT_ADMIN_DETAIL = "Applies to the versions you seal next. The dr
 export const NEXT_START_DETAIL = "Applies from its next start."
 export const FROM_VERSION = "Set by its template version."
 export const ADMIN_STOP_FIRST = "Stop the computer to change this."
+export const ADMIN_UNSUPPORTED = "This machine cannot restrict administrator access. Update Caudra there, or start with administrator access allowed."
+export const ALLOW_ADMIN = "Allow administrator access"
 export const SAVE = "Save"
 export const SAVING = "Saving…"
 

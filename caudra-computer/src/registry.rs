@@ -1,7 +1,7 @@
 //! Caudra's computers: its records in `caudra.db` joined with the VMs the backend runs. A record
 //! is the source of truth for who made a computer and how; the backend says whether it runs.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::{File, TryLockError, remove_file};
 use std::future::Future;
@@ -50,8 +50,10 @@ mod network;
 mod templates;
 
 pub use admin::AdminAccess;
+#[cfg(test)]
+use admin::restrict_spec;
 #[cfg(debug_assertions)]
-pub(crate) use admin::restrict_spec;
+pub(crate) use admin::restricts_admin;
 pub use network::{FIREWALL_PROTOCOL, FirewallAction, FirewallTarget};
 pub use templates::actions::{
     ADMIN_PROTOCOL, LifecycleView, SystemView, TEMPLATE_PROTOCOL, TemplateAction, TemplateResult,
@@ -286,7 +288,8 @@ pub struct ComputerSettings {
     /// Counts the changes of its size, so an edit made from an older one is refused.
     #[serde(default)]
     pub revision: u64,
-    /// For a template draft, what the versions sealed from it next take.
+    /// Whether its user may become root. A template draft is never restricted itself: the
+    /// versions sealed from it next take its setting.
     #[serde(default, skip_serializing_if = "AdminAccess::is_allowed")]
     pub admin: AdminAccess,
 }
@@ -539,6 +542,8 @@ pub struct Computers {
     creates: Creates,
     /// What cancels each create under way, by the computer's name.
     cancels: Mutex<HashMap<String, Canceller>>,
+    /// The boots of restricted computers whose restriction this process enforced.
+    restricted_boots: Mutex<HashSet<(ComputerId, u64)>>,
 }
 
 /// The operations under way on each computer, by name, and when the last one on each ended.
@@ -642,6 +647,7 @@ impl Computers {
             activity: Arc::default(),
             creates: Creates::default(),
             cancels: Mutex::default(),
+            restricted_boots: Mutex::default(),
         };
         let missing: Vec<String> = computers
             .list()
@@ -965,7 +971,8 @@ impl Computers {
             ),
             (port, _) => port,
         };
-        self.enforce_admin(&name, ComputerKind::Independent, &settings)
+        let state = self.lifecycle(computer).await.map_err(Unmade::after_vm)?;
+        self.enforce_admin(&name, &state, &settings)
             .await
             .map_err(Unmade::after_vm)?;
         if let Some((policy, revision)) = firewall {
@@ -973,12 +980,7 @@ impl Computers {
                 .verify_policy(&name, &policy, spec.ports.first())
                 .await
                 .map_err(Unmade::after_vm)?;
-            let boot = self
-                .lifecycle(computer)
-                .await
-                .map_err(Unmade::after_vm)?
-                .boot;
-            self.confirm_policy(computer, boot, revision)
+            self.confirm_policy(computer, state.boot, revision)
                 .await
                 .map_err(Unmade::after_vm)?;
         }
@@ -1281,8 +1283,17 @@ impl Computers {
         let desktop = settings
             .as_ref()
             .and_then(|settings| settings.capabilities.vnc_port.zip(record.desktop_port));
-        let state = self.backend.info(name).await.map_err(gone(name))?.state;
-        let port = match (state.is_up(), self.desktop_state(record.id)) {
+        let up = self
+            .backend
+            .info(name)
+            .await
+            .map_err(gone(name))?
+            .state
+            .is_up();
+        if up && let Some(settings) = &settings {
+            self.ensure_admin(name, &state, settings).await?;
+        }
+        let port = match (up, self.desktop_state(record.id)) {
             (true, Some(DesktopState::Starting)) => return self.touch(name).await,
             (true, Some(DesktopState::Ready)) => match record.desktop_port {
                 Some(port) if rfb::greets(port).await.is_ok() => return self.touch(name).await,
@@ -2103,6 +2114,8 @@ impl Computers {
             process.cwd = Some(GUEST_ROOT.to_owned());
         } else if process.user.is_none() || settings.admin.restricts(state.kind) {
             settings.admin.check(&settings.capabilities)?;
+            self.ensure_admin(&runtime(&record, &state), &state, &settings)
+                .await?;
             if let Some(home) = settings.home() {
                 process.cwd.get_or_insert(home);
             }
@@ -3640,7 +3653,7 @@ mod tests {
             computers.create(restricted_request()).await.unwrap();
             computers.stop(NAME, None).await.unwrap();
             fixture.backend.on_exec(
-                restrict_spec().command,
+                restrict_spec(IMAGE_USER).command,
                 CannedExec {
                     code: EXIT_CODE,
                     ..CannedExec::default()
@@ -3656,6 +3669,36 @@ mod tests {
                 fixture.backend.info(NAME).await.unwrap().state,
                 ComputerState::Stopped
             );
+        });
+    }
+
+    #[test_case(true; "a_command")]
+    #[test_case(false; "a_start")]
+    fn a_restricted_boot_another_process_left_unfinished_is_restricted_before_use(command: bool) {
+        let fixture = Fixture::new();
+        user_image(&fixture, Some(IMAGE_USER));
+        block_on(async {
+            fixture
+                .open()
+                .await
+                .create(restricted_request())
+                .await
+                .unwrap();
+            fixture.backend.stop(NAME).await.unwrap();
+            fixture.backend.start(NAME).await.unwrap();
+            assert!(!fixture.backend.restricted(NAME));
+            let computers = fixture.open().await;
+
+            if command {
+                computers
+                    .prepare(NAME, &mut ProcessSpec::default(), None, None, false)
+                    .await
+                    .unwrap();
+            } else {
+                computers.start(NAME, None).await.unwrap();
+            }
+
+            assert!(fixture.backend.restricted(NAME));
         });
     }
 

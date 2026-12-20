@@ -4,8 +4,10 @@ import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { computerPath, computersPath, LAUNCH_PROTOCOL, type Computer, type Lifecycle, type RuntimeStatus, type Template, type TemplateSystem } from "@/computers/api"
-import { versionAdminText } from "@/computers/admin"
-import { CLONE_UNSUPPORTED, commandArgv, copyName, launchesOutdated, pendingCloneText } from "@/computers/launches"
+import { ADMIN_UNSUPPORTED, versionAdminText } from "@/computers/admin"
+import { OFFLINE_POLICY } from "@/computers/firewall"
+import { CLONE_UNSUPPORTED, commandArgv, copyName, launchesOutdated, pendingCloneText, sourceKey } from "@/computers/launches"
+import { keepShortcut } from "@/computers/shortcuts"
 import { SELF_NODE } from "@/lib/node"
 import { createAppStore, StoreContext } from "@/store"
 import { TooltipProvider } from "#web/components/ui/tooltip"
@@ -24,6 +26,7 @@ const DISPOSABLE = "disposable-1a2b3c4d"
 const COPY = "kept"
 const COMMAND = "pytest -x tests/ | tail -n 5"
 const OUTPUT = "62 passed"
+const SHORTCUT_NAME = "locked-down"
 const HOUR_MS = 60 * 60_000
 const PAGES = { computers: "/hub/computers", disposable: "/hub/computers?disposable=true", create: "/hub/computers?create=true" }
 
@@ -278,6 +281,26 @@ test("a disposable from a template version says what administrator access the ve
   await act(async () => testId("disposable-start")!.click())
   await settled()
   expect(launches(sent)[0]!.source).toEqual({ kind: "template", template: TEMPLATE_ID, version: 2 })
+})
+
+test("a shortcut that restricts administrator access starts nothing on a node that cannot, until access is allowed", async () => {
+  const source = sourceKey({ kind: "image", image: BASE_IMAGE.id, digest: BASE_IMAGE.local_digest })
+  keepShortcut(localStorage, { name: SHORTCUT_NAME, node: SELF_NODE, source, view: "terminal", minutes: 60, size: { cpus: 2, memory_mib: 4096, disk_gib: 16 }, home_gib: 4, firewall: OFFLINE_POLICY, admin: "restricted" })
+  const { sent } = await mount("disposable", [], { ...SUPPORTED, templates: [] }, () => ({ computer: disposable() }), [BASE_IMAGE])
+  await openMenu(testId("disposable-shortcut")!)
+  await act(async () => document.querySelector<HTMLElement>(`[role="option"]`)!.click())
+  expect(testId("disposable-admin-unsupported")!.textContent).toBe(ADMIN_UNSUPPORTED)
+  await act(async () => testId("disposable-start")!.click())
+  await settled()
+  expect(launches(sent)).toEqual([])
+
+  await act(async () => testId("disposable-allow-admin")!.click())
+  await act(async () => testId("disposable-start")!.click())
+  await settled()
+
+  expect(testId("disposable-admin-unsupported")).toBeNull()
+  expect(launches(sent)).toMatchObject([{ action: "start", source: { kind: "image", image: BASE_IMAGE.id } }])
+  expect((launches(sent)[0]!.source as Record<string, unknown>).admin).toBeUndefined()
 })
 
 test("a node that cannot restrict administrator access offers no such option for a disposable", async () => {

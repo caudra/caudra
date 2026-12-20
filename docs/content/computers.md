@@ -62,7 +62,7 @@ In both catalog images, the `ubuntu` user runs `sudo` without a password, and no
 | Setting | Effect |
 |---|---|
 | Allowed | The default. The image decides. Both catalog images allow `sudo`. |
-| Restricted | Each start turns off `sudo`, `su` and every other set-user-ID program. Terminals, commands, and file reads and writes run as the image's user. If Caudra cannot turn them off, the computer stops. |
+| Restricted | Each start turns off `sudo`, `su` and every other set-user-ID program. Terminals, commands, and file reads and writes run as the image's user. If Caudra cannot turn them off, it stops the computer, or deletes it if it was just created. |
 
 - Restrict access in **New computer** or **Start disposable** when you start from an image, or pass `--restrict-admin` to `caudra computer create`, `disposable` or `run`. The image must run its programs as a user other than root.
 - To change an independent computer, stop it and choose **Administrator access…**, or run `caudra computer admin NAME restricted`.
@@ -70,7 +70,11 @@ In both catalog images, the `ubuntu` user runs `sudo` without a password, and no
 - Existing computers and versions keep allowed access.
 
 > [!WARNING]
-> While access is allowed, any program that runs as `ubuntu` can become root, including one that a file in `/home` starts at login. A linked computer keeps `/home` across starts, so such a file regains root at each start, even though the system is fresh. Restrict access when you do not trust what runs in the computer. Releases before 0.3.0-preview.2 ignore the setting of an independent computer and refuse to start a restricted template version.
+> While access is allowed, any program that runs as `ubuntu` can become root, including one that a file in `/home` starts at login. A linked computer keeps `/home` across starts, so such a file regains root at each start, even though the system is fresh. Restrict access when you do not trust what runs in the computer.
+>
+> Restricting access does not undo what root already changed. A computer that ran with access allowed, and a version sealed from a draft, are only as trustworthy as what ran as root in them.
+>
+> Releases before 0.3.0-preview.2 start a restricted independent computer with access allowed, and forget the setting if they change the computer's size. They refuse to start a restricted template version.
 
 ## Publish a template
 
