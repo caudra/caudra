@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.DisableSelection
@@ -32,6 +33,7 @@ import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.material.icons.rounded.Psychology
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -71,6 +73,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
@@ -87,6 +90,7 @@ private const val MAX_CODE_COLUMNS = 2048
 private const val MAX_ACTION_CHARS = 128 * 1024
 private const val ACTION_TOO_LARGE = "This message is too long. Select a shorter passage instead."
 private const val MORE = "More"
+private const val EXECUTION_DETAILS = "Execution details"
 private val REVEAL_WIDTH = 88.dp
 
 @Composable
@@ -106,10 +110,13 @@ internal fun EntryRow(
         return
     }
     val sources = remember(entry) { entry.passageSources() }
-    val label = sources.firstOrNull()?.let { if (entry is ToolCall) "Tool" else it.label }
+    val label = if (entry is ToolCall) "Tool" else sources.firstOrNull()?.label
+    var inspecting by remember(entry.key) { mutableStateOf(false) }
+    val details: (() -> Unit)? = if (entry is ToolCall) ({ inspecting = true }) else null
+    if (inspecting && entry is ToolCall) ExecutionDetails(entry) { inspecting = false }
     val user = entry is Message && entry.role == Role.User
     val copy = copyText()
-    RevealRow(label, { close -> RowActions(entry, sources, enabled, cite, review, copy, close) }) {
+    RevealRow(label, details, { close -> RowActions(entry, sources, enabled, cite, review, copy, details, close) }) {
         Box(Modifier.fillMaxWidth().heightIn(min = 48.dp), contentAlignment = if (user) Alignment.CenterEnd else Alignment.CenterStart) {
             when (entry) {
                 is Message -> when (entry.role) {
@@ -125,7 +132,7 @@ internal fun EntryRow(
 }
 
 @Composable
-private fun RevealRow(label: String?, menu: @Composable (() -> Unit) -> Unit, content: @Composable () -> Unit) {
+private fun RevealRow(label: String?, details: (() -> Unit)?, menu: @Composable (() -> Unit) -> Unit, content: @Composable () -> Unit) {
     val slide = rememberSlide()
     val reveal = with(LocalDensity.current) { REVEAL_WIDTH.toPx() }
     var open by remember { mutableStateOf(false) }
@@ -142,7 +149,10 @@ private fun RevealRow(label: String?, menu: @Composable (() -> Unit) -> Unit, co
         return true
     }
     val actions = if (label == null) Modifier else Modifier.semantics {
-        customActions = listOf(CustomAccessibilityAction("$label actions", ::more))
+        customActions = buildList {
+            add(CustomAccessibilityAction("$label actions", ::more))
+            if (details != null) add(CustomAccessibilityAction(EXECUTION_DETAILS) { details(); true })
+        }
     }.onKeyEvent {
         it.type == KeyEventType.KeyDown && (it.key == Key.Menu || (it.isShiftPressed && it.key == Key.F10)) && more()
     }.focusable()
@@ -168,10 +178,11 @@ private fun RevealRow(label: String?, menu: @Composable (() -> Unit) -> Unit, co
 @Composable
 private fun RowActions(
     entry: Entry, sources: List<PassageSource>, enabled: Boolean, cite: (String) -> Unit,
-    review: (List<PassageSource>) -> Unit, copy: (String, String) -> Unit, close: () -> Unit,
+    review: (List<PassageSource>) -> Unit, copy: (String, String) -> Unit, details: (() -> Unit)?, close: () -> Unit,
 ) {
     val context = LocalContext.current
     DropdownMenu(true, close) {
+        if (details != null) DropdownMenuItem({ Text(EXECUTION_DETAILS) }, { close(); details() })
         sources.forEach { source ->
             val action = when (source.label) {
                 "Tool call" -> "Copy input"
@@ -191,12 +202,39 @@ private fun RowActions(
             if (entry.text.length > MAX_ACTION_CHARS) Toast.makeText(context, ACTION_TOO_LARGE, Toast.LENGTH_LONG).show()
             else cite(quoteMessage(entry.text))
         }, enabled = enabled)
-        DropdownMenuItem({ Text("Review passages") }, {
+        if (sources.isNotEmpty()) DropdownMenuItem({ Text("Review passages") }, {
             close()
             if (sources.any { it.text.length > MAX_ACTION_CHARS }) Toast.makeText(context, ACTION_TOO_LARGE, Toast.LENGTH_LONG).show()
             else review(sources)
         }, enabled = enabled)
     }
+}
+
+@Composable
+private fun ExecutionDetails(call: ToolCall, close: () -> Unit) {
+    val sections = remember(call) { call.executionDetails() }
+    AlertDialog(
+        onDismissRequest = close,
+        title = { Text(EXECUTION_DETAILS) },
+        text = {
+            LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                items(sections.size) { index ->
+                    val section = sections[index]
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (index > 0) HorizontalDivider()
+                        Text(section.title, Modifier.semantics { heading() }, style = MaterialTheme.typography.titleSmall)
+                        section.fields.forEach { field ->
+                            Column(Modifier.fillMaxWidth().semantics(mergeDescendants = true) {}) {
+                                Text(field.label, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Text(field.value, style = MaterialTheme.typography.bodyMedium)
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton(close) { Text("Close") } },
+    )
 }
 
 @Composable

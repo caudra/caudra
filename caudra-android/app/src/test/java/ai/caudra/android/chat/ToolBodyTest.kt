@@ -95,7 +95,7 @@ class ToolBodyTest {
         assertThrows(IllegalArgumentException::class.java) { imageBytes(response(), sha256("other".encodeToByteArray())) }
     }
 
-    @Test fun shellResultKeepsStreamsApartAndReportsItsExitInTheSummary() {
+    @Test fun shellResultKeepsStreamsApartAndReportsItsExitOnlyInExecutionDetails() {
         transcript.apply(update("in_progress", JSONObject().put("toolName", "shell").put("card", JSONObject(SHELL_CARD)), "cargo test",
             JSONObject().put("command", "cargo test\n  --lib")))
         assertEquals("Running", call().summary().verb)
@@ -110,7 +110,13 @@ class ToolBodyTest {
         assertEquals("crates/web", shell.workdir)
         assertEquals("cargo test\n  --lib", call.script)
         val summary = call.summary()
-        assertEquals(ToolSummary("Ran", "cargo test", "Exit 101", "Exit 101 · 2 lines · 8.1s", ToolTone.Warning, null, null), summary)
+        assertEquals(ToolSummary("Ran", "cargo test", "Command failed", ToolTone.Warning, null, null), summary)
+        assertEquals("Command failed", summary.detail)
+        assertEquals(listOf(
+            Field("Status", "Command failed"), Field("Duration", "8.1s"), Field("Exit code", "101"),
+            Field("Working directory", "crates/web"), Field("Timeout", "2m 0s"), Field("Filtering", "75% smaller"),
+            Field("Result", "2 lines · ~40 tokens"),
+        ), call.executionDetails().single().fields)
         assertTrue(call.expandable)
         assertFalse(call.opensByDefault())
         assertEquals("test result: FAILED", call.output)
@@ -127,10 +133,33 @@ class ToolBodyTest {
         val output = JSONObject("""{"Shell":{"stdout":"ü","stdout_utf8_bytes":99,"stdout_capture_truncated":true,"exit_code":0,"duration_ms":410}}""")
         transcript.apply(update("completed", JSONObject().put("output", output)))
         assertEquals(source, call().script)
-        assertEquals("Exit 0 · 0.4s", call().summary().detail)
+        assertNull(call().summary().detail)
+        assertTrue(Field("Duration", "0.4s") in call().executionDetails().single().fields)
         assertEquals(listOf("stdout truncated: kept the last 2 bytes of 99 bytes"), (call().body as ToolBody.Shell).cuts)
         transcript.apply(update(input = JSONObject().put("command", "x".repeat(MAX_SCRIPT_CHARS + 1))))
         assertTrue(call().scriptPreview)
+    }
+
+    @Test fun executionDetailsFollowNestedBatchAndCodeCallsWithoutMixingTheirTimes() {
+        val code = """{"Code":{"duration_ms":1500,"outcome":{"status":"timed_out","after_secs":2},"calls":[{"server":"data","tool":"read","status":"success","duration_ms":30}]}}"""
+        val batch = JSONObject("""{"Batch":{"entries":[{"tool":"shell","status":"Error","summary":"test","output":$SHELL_OUTPUT},{"tool":"code","status":"Error","output":$code}]}}""")
+        val call = ToolCall("c", "batch", "other", ToolStatus.Done, body = toolBody(batch), durationMs = 9000)
+        val sections = call.executionDetails()
+        assertEquals(listOf("9.0s", "8.1s", "1.5s", "<0.1s"), sections.map { row -> row.fields.single { it.label == "Duration" }.value })
+        assertEquals("1 · Shell command · test", sections[1].title)
+        assertEquals("2.1 · Data.read", sections[3].title)
+        assertEquals(listOf(Field("Status", "Timed out"), Field("Duration", "1.5s"), Field("Timeout", "2s")), sections[2].fields)
+    }
+
+    @Test fun timeoutStatusDoesNotRequireTimingDataOrRepeatInTheOutput() {
+        val snippet = body("""{"Code":{"outcome":{"status":"timed_out"}}}""") as ToolBody.Snippet
+        val call = ToolCall("c", "code", "other", ToolStatus.Failed, body = snippet)
+        assertEquals("Timed out", call.summary().detail)
+        assertNull(snippet.ending)
+        assertEquals(listOf(Field("Status", "Timed out")), call.executionDetails().single().fields)
+        val shell = body(SHELL_OUTPUT) as ToolBody.Shell
+        assertEquals("Stopped by signal", shell.copy(signal = 9).problem())
+        assertEquals("Timed out", shell.copy(signal = 9, timedOut = true).problem())
     }
 
     @Test fun patchesNumberLinesFromTheirHunksAndCountChanges() {

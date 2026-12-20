@@ -235,7 +235,7 @@ private fun CardBody(call: ToolCall, read: suspend (OutputRef) -> List<OutputSec
             }
             when {
                 call.deferred != null -> OutputReader(call.summary().headline, call.deferred, read)
-                body != null -> SelectionContainer { Column(verticalArrangement = Arrangement.spacedBy(10.dp)) { BodyView(body, 0, call.script) } }
+                body != null -> SelectionContainer { Column(verticalArrangement = Arrangement.spacedBy(10.dp)) { BodyView(body, call.script) } }
                 call.output != null && call.previewOnly && call.status == ToolStatus.Running -> LiveTail(call.output, call.liveLines)
                 call.output != null -> SelectionContainer { TextLines(remember(call.output) { clipOf(call.output) }, mono = true) }
             }
@@ -272,7 +272,7 @@ private fun LiveTail(output: String, lines: Int?) {
 }
 
 @Composable
-private fun BodyView(body: ToolBody, depth: Int, script: String?) {
+private fun BodyView(body: ToolBody, script: String?) {
     when (body) {
         is ArtifactSource -> DisableSelection { ArtifactPreview(body) }
         is ToolBody.Text -> TextLines(body.text, mono = !body.prose)
@@ -282,11 +282,11 @@ private fun BodyView(body: ToolBody, depth: Int, script: String?) {
         }
         is ToolBody.Changes -> ChangesView(body)
         is ToolBody.Search -> SearchView(body)
-        is ToolBody.Shell -> ShellView(body, nested = depth > 0)
+        is ToolBody.Shell -> ShellView(body)
         is ToolBody.Todos -> TodoView(body.items)
         is ToolBody.Tasks -> TasksView(body.items)
-        is ToolBody.Calls -> CallsView(body.calls, body.note, depth)
-        is ToolBody.Snippet -> SnippetView(body, depth, script)
+        is ToolBody.Calls -> CallsView(body.calls, body.note)
+        is ToolBody.Snippet -> SnippetView(body, script)
         is ToolBody.Entries -> EntriesView(body)
         is ToolBody.Fields -> FieldsView(body)
         is ToolBody.Media -> if (body.image != null) ToolImagePreview(body) else PathRow(body.caption, Icons.Rounded.Image, null)
@@ -454,16 +454,9 @@ private fun SearchView(body: ToolBody.Search) {
 }
 
 @Composable
-private fun ShellView(body: ToolBody.Shell, nested: Boolean) {
+private fun ShellView(body: ToolBody.Shell) {
     var raw by rememberSaveable { mutableStateOf(false) }
-    if (nested) body.exitLabel()?.let { Heading(it, warningColor()) }
-    body.workdir?.let { PathRow(it, Icons.Rounded.Folder, null) }
-    body.saved?.let { saved ->
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("Filtered · $saved% smaller", Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
-            More(if (raw) SHOW_FILTERED else SHOW_RAW) { raw = !raw }
-        }
-    }
+    if (body.filtered != null) More(if (raw) SHOW_FILTERED else SHOW_RAW) { raw = !raw }
     val filtered = body.filtered?.takeUnless { raw }
     when {
         filtered != null && filtered.lines.isEmpty() -> Muted("No output after filtering")
@@ -480,7 +473,7 @@ private fun ShellView(body: ToolBody.Shell, nested: Boolean) {
             }
         }
     }
-    body.cuts.forEach { Muted(it, warningColor()) }
+    if (body.cuts.isNotEmpty()) Muted("Output truncated", warningColor())
     if (body.limited) Muted(OUTPUT_LIMIT, warningColor())
 }
 
@@ -529,18 +522,18 @@ private fun TasksView(items: List<TaskItem>) {
 }
 
 @Composable
-private fun CallsView(calls: List<NestedCall>, note: String?, depth: Int) {
+private fun CallsView(calls: List<NestedCall>, note: String?) {
     if (calls.isEmpty()) {
         note?.let { Muted(it) }
         return
     }
     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-        calls.forEach { call -> key(call.index) { NestedRow(call, depth) } }
+        calls.forEach { call -> key(call.index) { NestedRow(call) } }
     }
 }
 
 @Composable
-private fun NestedRow(call: NestedCall, depth: Int) {
+private fun NestedRow(call: NestedCall) {
     val colors = MaterialTheme.colorScheme
     val expandable = call.body != null || call.script != null || call.error != null
     var choice by rememberSaveable { mutableStateOf<Boolean?>(null) }
@@ -548,7 +541,7 @@ private fun NestedRow(call: NestedCall, depth: Int) {
     val open = choice ?: (artifact || call.tone == ToolTone.Failed || call.index == 0 && call.body is ToolBody.Media && call.body.image != null)
     val shown = expandable && open
     val tap = if (expandable) Modifier.clickable(onClickLabel = if (shown) HIDE_DETAILS else SHOW_DETAILS, role = Role.Button) { choice = !open } else Modifier
-    val label = if (call.tone == ToolTone.Warning) call.body.problem() ?: call.tone.label else call.tone.label
+    val label = call.state
     val state = if (expandable) "$label, ${if (shown) EXPANDED else COLLAPSED}" else label
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         DisableSelection {
@@ -559,14 +552,13 @@ private fun NestedRow(call: NestedCall, depth: Int) {
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 ToolIcon(toolIcon(call.name, body = call.body), call.tone)
-                Text(
-                    remember(call.name, call.summary) { call.heading() },
-                    Modifier.weight(1f),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = colors.onSurfaceVariant,
-                    maxLines = if (shown) 3 else 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                Column(Modifier.weight(1f)) {
+                    Text(call.heading(), style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,
+                        maxLines = if (shown) 3 else 1, overflow = TextOverflow.Ellipsis)
+                    if (call.tone == ToolTone.Warning || call.tone == ToolTone.Failed) {
+                        Text(label, style = MaterialTheme.typography.labelSmall, color = if (call.tone == ToolTone.Failed) colors.error else warningColor())
+                    }
+                }
                 if (call.body is ToolBody.Changes) DiffCount(call.body.files.sumOf { it.added }, call.body.files.sumOf { it.removed })
                 if (expandable) Icon(if (shown) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore, null, Modifier.size(16.dp), tint = colors.onSurfaceVariant)
             }
@@ -575,24 +567,24 @@ private fun NestedRow(call: NestedCall, depth: Int) {
             call.script?.takeUnless { artifact && call.body is ToolBody.Snippet }?.let {
                 if (call.name == "shell" || call.body is ToolBody.Shell) ShellCommand(it, call.scriptPreview) else MonoBlock(it)
             }
-            call.body?.let { BodyView(it, depth + 1, call.script) }
+            call.body?.let { BodyView(it, call.script) }
             call.error?.let { Muted(it, colors.error) }
         }
     }
 }
 
 @Composable
-private fun SnippetView(body: ToolBody.Snippet, depth: Int, script: String?) {
+private fun SnippetView(body: ToolBody.Snippet, script: String?) {
     val artifact = body.hasArtifact()
     if (artifact) {
-        CallsView(body.calls, null, depth)
+        CallsView(body.calls, null)
         body.ending?.let { Muted(it, MaterialTheme.colorScheme.error) }
         var show by rememberSaveable { mutableStateOf(false) }
         More(if (show) "Hide code and output" else "Show code and output") { show = !show }
         if (!show) return
     }
     (body.source ?: script?.takeIf { artifact })?.let { CodeBlock(Block.Code(SNIPPET, it), COPY_SNIPPET) }
-    if (!artifact) CallsView(body.calls, null, depth)
+    if (!artifact) CallsView(body.calls, null)
     body.printed?.let {
         Heading(PRINTED)
         TextLines(it, mono = true)

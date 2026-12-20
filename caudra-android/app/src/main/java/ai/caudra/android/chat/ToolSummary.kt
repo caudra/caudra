@@ -4,6 +4,7 @@ import java.util.Locale
 import org.json.JSONException
 import org.json.JSONObject
 
+private const val TIMED_OUT = "Timed out"
 private const val UNNAMED_TITLE = "Tool call"
 private const val SEPARATOR = " · "
 private const val MILLIS_PER_SECOND = 1000.0
@@ -12,7 +13,6 @@ private const val SHORT_SECONDS = 10
 private const val SECONDS_PER_MINUTE = 60
 private const val DRAFTING = "drafting"
 private const val AWAITING_APPROVAL = "awaitingApproval"
-private val ESTIMATE = Regex("""^~[\d.,]+[kmb]? tokens?$""")
 private val NAME_PARTS = Regex("""[_.\-\s]+""")
 private val TOOL_ID = Regex("""[a-z][a-z0-9]*_[a-z0-9_]+""")
 private val TARGET_ARGUMENTS = listOf("symbol", "description", "task", "filePath", "pattern", "query", "url", "path", "command")
@@ -40,7 +40,7 @@ private val TOOL_NAMES = mapOf(
     "execution_environment" to "Execution environment", "tool_output" to "Retrieve output", "image_generate" to "Generate image",
 )
 private val OUTCOMES = mapOf(
-    "timeout" to "Timed out",
+    "timeout" to TIMED_OUT,
     "denied" to "Denied",
     "not_found" to "Not found",
     "invalid_input" to "Invalid input",
@@ -57,12 +57,12 @@ internal data class ToolSummary(
     val verb: String?,
     val target: String,
     val state: String,
-    val detail: String?,
     val tone: ToolTone,
     val added: Int?,
     val removed: Int?,
 ) {
     val headline get() = listOfNotNull(verb, target.takeIf(String::isNotBlank)).joinToString(" ")
+    val detail get() = state.takeUnless { tone == ToolTone.Running || tone == ToolTone.Done }
 }
 
 internal val ToolCall.expandable: Boolean get() = body != null || output != null || deferred != null || script != null
@@ -85,16 +85,15 @@ internal fun ToolCall.opensByDefault(): Boolean = when {
     else -> status == ToolStatus.Running && hints?.window == true
 }
 
-internal fun ToolBody.Shell.exitLabel(): String? = when {
-    timedOut -> "Timed out"
-    signal != null -> "Signal $signal"
-    exit != null && exit != 0 -> "Exit $exit"
-    limited -> "Output limit reached"
-    else -> null
-}
-
 internal fun ToolBody?.problem(): String? = when (this) {
-    is ToolBody.Shell -> exitLabel()
+    is ToolBody.Shell -> when {
+        timedOut -> TIMED_OUT
+        limited -> "Output limit reached"
+        signal != null -> "Stopped by signal"
+        exit != null && exit != 0 -> "Command failed"
+        else -> null
+    }
+    is ToolBody.Snippet -> if (timedOut) TIMED_OUT else null
     is ToolBody.Changes -> if (applied) null else "Not applied"
     is ToolBody.Fields -> if (failed) "Returned an error" else null
     is ToolBody.Search -> if (matches == 0 && scanned == null) "Nothing found" else null
@@ -121,17 +120,11 @@ internal fun ToolCall.summary(): ToolSummary {
         ToolTone.Warning -> problem ?: tone.label
         else -> tone.label
     }
-    val qualifier = state.takeUnless { tone == ToolTone.Running || tone == ToolTone.Done }
-    val result = body as? ToolBody.Shell
-    val took = (durationMs ?: result?.durationMs)?.takeIf { status == ToolStatus.Done || status == ToolStatus.Failed }?.let(::elapsed)
-    val exit = if (qualifier == null && result?.exit == 0) "Exit 0" else qualifier
-    val detail = listOfNotNull(exit, annotation?.let(::resultHolds), took).distinct().joinToString(SEPARATOR)
     val changes = body as? ToolBody.Changes
     return ToolSummary(
         verb = if (target.isBlank() && name != null) toolName(name) else verb,
         target = target,
         state = state,
-        detail = detail.ifEmpty { null },
         tone = tone,
         added = changes?.files?.sumOf { it.added },
         removed = changes?.files?.sumOf { it.removed },
@@ -197,11 +190,40 @@ private fun argumentTarget(input: String?): String? {
     return TARGET_ARGUMENTS.firstNotNullOfOrNull { key -> arguments.text(key)?.takeIf { it.isNotBlank() } }
 }
 
-internal fun resultHolds(annotation: String): String? {
-    val at = annotation.lastIndexOf(SEPARATOR)
-    val last = if (at < 0) annotation else annotation.substring(at + SEPARATOR.length)
-    if (!ESTIMATE.matches(last)) return oneLine(annotation).ifEmpty { null }
-    return if (at < 0) null else oneLine(annotation.substring(0, at))
+internal val NestedCall.state: String get() = when (tone) {
+    ToolTone.Warning, ToolTone.Failed -> body.problem() ?: tone.label
+    else -> tone.label
+}
+
+internal data class Execution(val title: String, val fields: List<Field>)
+
+internal fun ToolCall.executionDetails(): List<Execution> = buildList {
+    fun collect(title: String, state: String, duration: Long?, annotation: String?, body: ToolBody?, path: String) {
+        val shell = body as? ToolBody.Shell
+        val snippet = body as? ToolBody.Snippet
+        add(Execution(title, buildList {
+            add(Field("Status", state))
+            (duration ?: shell?.durationMs ?: snippet?.durationMs)?.let { add(Field("Duration", elapsed(it))) }
+            shell?.exit?.let { add(Field("Exit code", it.toString())) }
+            shell?.signal?.let { add(Field("Signal", it.toString())) }
+            shell?.workdir?.let { add(Field("Working directory", it)) }
+            shell?.timeoutMs?.let { add(Field("Timeout", elapsed(it))) }
+            snippet?.timeoutSeconds?.let { add(Field("Timeout", "${it}s")) }
+            shell?.saved?.let { add(Field("Filtering", "$it% smaller")) }
+            shell?.cuts?.forEach { add(Field("Capture", it)) }
+            annotation?.takeIf(String::isNotBlank)?.let { add(Field("Result", oneLine(it))) }
+        }))
+        val children = (body as? ToolBody.Calls)?.calls ?: snippet?.calls.orEmpty()
+        for (child in children) {
+            val number = "$path${child.index + 1}"
+            collect("$number · ${child.heading()}", child.state, child.durationMs, child.annotation, child.body, "$number.")
+        }
+        if (body is ToolBody.Tasks) body.items.forEachIndexed { index, task ->
+            if (task.durationMs != null) collect("$path${index + 1} · ${task.label}", task.state, task.durationMs, null, null, "")
+        }
+    }
+    val summary = summary()
+    collect(summary.headline, summary.state, durationMs, annotation, body, "")
 }
 
 internal fun elapsed(millis: Long): String {

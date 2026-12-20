@@ -15,7 +15,6 @@ private const val CONTEXT_LINES = 3
 private const val PERCENT = 100
 private const val ELLIPSIS = "…"
 private const val REPLACEMENT = "\uFFFD"
-private const val SESSION_WORKDIR = "."
 private const val SCRIPT_LIVE = "script"
 private val CONTROL = Regex("[\\u0000-\\u0008\\u000b-\\u001f\\u007f-\\u009f]")
 private val HUNK = Regex("""^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@""")
@@ -39,13 +38,13 @@ internal enum class TodoState { Pending, Active, Done, Cancelled }
 
 internal data class Todo(val text: String, val state: TodoState, val urgent: Boolean)
 
-internal data class TaskItem(val label: String, val state: String, val result: String?)
+internal data class TaskItem(val label: String, val state: String, val result: String?, val durationMs: Long? = null)
 
 internal data class Field(val label: String, val value: String)
 
 internal data class NestedCall(
     val name: String, val summary: String, val tone: ToolTone, val script: String?, val body: ToolBody?, val error: String?,
-    val scriptPreview: Boolean = false, val index: Int = 0,
+    val scriptPreview: Boolean = false, val index: Int = 0, val durationMs: Long? = null, val annotation: String? = null,
 )
 
 internal data class Verbs(val plain: String, val present: String, val past: String)
@@ -95,11 +94,15 @@ internal sealed interface ToolBody {
         val limited: Boolean,
         val durationMs: Long? = null,
         val cuts: List<String> = emptyList(),
+        val timeoutMs: Long? = null,
     ) : ToolBody
     data class Todos(val items: List<Todo>) : ToolBody
     data class Tasks(val items: List<TaskItem>) : ToolBody
     data class Calls(val calls: List<NestedCall>, val note: String?) : ToolBody
-    data class Snippet(val source: String?, val calls: List<NestedCall>, val printed: Clip?, val returned: Clip?, val ending: String?) : ToolBody
+    data class Snippet(
+        val source: String?, val calls: List<NestedCall>, val printed: Clip?, val returned: Clip?, val ending: String?,
+        val durationMs: Long? = null, val timedOut: Boolean = false, val timeoutSeconds: Int? = null,
+    ) : ToolBody
     data class Entries(val path: String, val names: List<String>, val hidden: Int, val outline: Clip?) : ToolBody
     data class Fields(val title: String?, val fields: List<Field>, val text: Clip?, val failed: Boolean) : ToolBody
     data class Media(val caption: String, val image: ToolImage? = null) : ToolBody
@@ -151,6 +154,8 @@ private fun clipLines(array: JSONArray?): Clip {
 }
 
 private fun JSONObject.count(name: String): Int? = (opt(name) as? Number)?.toInt()
+
+private fun JSONObject.millis(name: String = "duration_ms") = (opt(name) as? Number)?.toLong()?.takeIf { it >= 0 }
 
 private fun JSONObject.firstObjects(name: String, limit: Int = MAX_ITEMS): List<JSONObject> {
     val array = optJSONArray(name) ?: return emptyList()
@@ -373,9 +378,10 @@ private fun shell(value: JSONObject): ToolBody.Shell {
         exit = value.count("exit_code"),
         signal = value.count("signal"),
         timedOut = value.opt("timed_out") == true,
-        workdir = value.text("relative_workdir")?.takeIf { it.isNotEmpty() && it != SESSION_WORKDIR }?.let(::oneLine),
+        workdir = value.text("relative_workdir")?.takeIf(String::isNotBlank)?.let(::visible),
         limited = value.opt("output_limit_exceeded") == true,
-        durationMs = (value.opt("duration_ms") as? Number)?.toLong(),
+        durationMs = value.millis(),
+        timeoutMs = value.millis("timeout_ms"),
         cuts = listOfNotNull(value.streamCut("stdout"), value.streamCut("stderr")),
     )
 }
@@ -391,7 +397,8 @@ private fun todos(array: JSONArray): List<Todo> = (0 until minOf(array.length(),
 }
 
 private fun tasks(array: JSONArray): ToolBody.Tasks = ToolBody.Tasks((0 until minOf(array.length(), MAX_ITEMS)).mapNotNull { array.optJSONObject(it) }.map {
-    TaskItem(oneLine(it.text("label") ?: it.text("task_id").orEmpty()), oneLine(it.text("state").orEmpty().replace('_', ' ')), it.text("result_preview")?.takeIf(String::isNotBlank)?.let(::oneLine))
+    TaskItem(oneLine(it.text("label") ?: it.text("task_id").orEmpty()), oneLine(it.text("state").orEmpty().replace('_', ' ')),
+        it.text("result_preview")?.takeIf(String::isNotBlank)?.let(::oneLine), it.millis())
 })
 
 internal fun ToolBody?.progress(event: JSONObject, path: List<Int>, depth: Int = 0): ToolBody? {
@@ -442,6 +449,8 @@ private fun batchCall(entry: JSONObject, depth: Int, index: Int): NestedCall {
     return NestedCall(
         index = index,
         name = oneLine(entry.text("tool").orEmpty()),
+        durationMs = entry.millis(),
+        annotation = entry.text("annotation"),
         summary = oneLine(entry.text("summary").orEmpty()),
         tone = nestedTone(entry.text("status"), body),
         script = script,
@@ -458,6 +467,8 @@ private fun codeCall(call: JSONObject, depth: Int, index: Int): NestedCall {
     return NestedCall(
         index = index,
         name = oneLine(hosted?.text("tool") ?: listOfNotNull(call.text("server"), call.text("tool")).joinToString(".")),
+        durationMs = call.millis(),
+        annotation = hosted?.text("annotation"),
         summary = oneLine(call.text("title") ?: hosted?.text("source").orEmpty()),
         tone = nestedTone(call.text("status"), body),
         script = null,
@@ -468,13 +479,13 @@ private fun codeCall(call: JSONObject, depth: Int, index: Int): NestedCall {
 
 private fun snippet(value: JSONObject, depth: Int): ToolBody.Snippet {
     val outcome = value.optJSONObject("outcome") ?: JSONObject()
-    val ending = when (outcome.text("status")) {
+    val status = outcome.text("status")
+    val ending = when (status) {
         "cancelled" -> "Cancelled"
         "raised" -> "Threw ${outcome.text("kind").orEmpty()}: ${outcome.text("message").orEmpty()}"
         "rejected" -> "Did not pass the type check: ${outcome.text("message").orEmpty()}"
         "limited" -> "Stopped at a limit: ${outcome.text("message").orEmpty()}"
         "unavailable" -> "Could not run: ${outcome.text("message").orEmpty()}"
-        "timed_out" -> "Timed out after ${outcome.count("after_secs") ?: 0}s"
         else -> null
     }
     return ToolBody.Snippet(
@@ -483,6 +494,9 @@ private fun snippet(value: JSONObject, depth: Int): ToolBody.Snippet {
         printed = value.clipped("stdout"),
         returned = value.clipped("result"),
         ending = ending?.let(::oneLine),
+        durationMs = value.millis(),
+        timedOut = status == "timed_out",
+        timeoutSeconds = outcome.count("after_secs"),
     )
 }
 

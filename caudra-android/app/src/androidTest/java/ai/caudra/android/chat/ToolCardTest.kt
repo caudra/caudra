@@ -2,13 +2,18 @@ package ai.caudra.android.chat
 
 import ai.caudra.android.CaudraTheme
 import android.graphics.Bitmap
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.hasClickAction
+import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
@@ -16,6 +21,14 @@ import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performCustomAccessibilityActionWithLabel
+import androidx.compose.ui.test.performKeyInput
+import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.pressKey
+import androidx.compose.ui.test.swipe
+import androidx.compose.ui.unit.dp
 import java.io.ByteArrayOutputStream
 import kotlin.io.encoding.Base64
 import okio.Buffer
@@ -25,6 +38,7 @@ import org.junit.Rule
 import org.junit.Test
 
 private const val STDERR = "error: test failed"
+private const val DETAILS = "Execution details"
 private val RUN = Verbs("Run", "Running", "Ran")
 private val SHELL_HINTS = CardHints(null, RUN, window = true, collapsed = false, script = true)
 
@@ -87,13 +101,53 @@ class ToolCardTest {
         val shell = ToolBody.Shell(Clip(listOf("27 passed"), 0), Clip(listOf(STDERR), 0), null, null, 101, null, false, null, false)
         show(ToolCall("tool:c", "cargo test", "execute", ToolStatus.Done, "27 passed", tool = "shell", hints = SHELL_HINTS, script = "cargo test", body = shell))
         val header = ui.onNodeWithText("Ran cargo test", substring = true)
-        header.assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "Exit 101, collapsed"))
+        header.assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "Command failed, collapsed"))
         ui.onNodeWithText(STDERR).assertDoesNotExist()
         header.performClick()
         ui.onNodeWithText("Standard output").assertIsDisplayed()
         ui.onNodeWithText("Standard error").assertIsDisplayed()
         ui.onNodeWithText(STDERR).assertIsDisplayed()
         ui.onNodeWithText("Copy command").assertIsDisplayed()
+        ui.onNodeWithText("101", substring = true).assertDoesNotExist()
+    }
+
+    @Test fun swipingAnExpandedNestedCallShowsItsMetadataOnlyInExecutionDetails() {
+        val shell = ToolBody.Shell(clipOf("passed"), clipOf(""), null, null, 0, null, false, "crates/web", false, durationMs = 12)
+        val child = NestedCall("shell", "cargo test", ToolTone.Done, "cargo test", shell, null)
+        val call = ToolCall("c", "batch", "other", ToolStatus.Done, body = ToolBody.Calls(listOf(child), null), durationMs = 1200)
+        ui.setContent { CaudraTheme { EntryRow(call, { error("No output") }, false, {}, {}) } }
+        val header = ui.onNodeWithText(child.heading())
+        header.performClick()
+        ui.onNodeWithText("passed").assertIsDisplayed()
+        for (text in listOf("crates/web", "Exit 0", "<0.1s", "1.2s", DETAILS)) ui.onNodeWithText(text, substring = true).assertDoesNotExist()
+        header.performTouchInput { swipe(center, center - Offset(80.dp.toPx(), 0f)) }
+        ui.onNodeWithText("More").performClick()
+        ui.onNodeWithText(DETAILS).performClick()
+        ui.onNodeWithText("1.2s").assertIsDisplayed()
+        for (text in listOf("1 · ${child.heading()}", "<0.1s", "Exit code", "0", "crates/web")) {
+            ui.onNode(hasScrollAction()).performScrollToNode(hasText(text))
+            ui.onNodeWithText(text).assertIsDisplayed()
+        }
+        ui.onNodeWithText("Close").performClick()
+        ui.onNodeWithText("passed").assertIsDisplayed()
+        ui.onNodeWithText("crates/web").assertDoesNotExist()
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test fun metadataOnlySideToolSupportsTalkBackAndShiftF10WithoutCopyableText() {
+        val call = ToolCall("c", "file_read", "read", ToolStatus.Failed, outcome = "timeout", durationMs = 3200)
+        ui.setContent { CaudraTheme { EntryRow(call, { error("No output") }, false, {}, {}) } }
+        ui.onNodeWithText("Timed out").assertIsDisplayed()
+        ui.onNodeWithText("3.2s", substring = true).assertDoesNotExist()
+        val row = ui.onNode(SemanticsMatcher.keyIsDefined(SemanticsActions.CustomActions))
+        row.performCustomAccessibilityActionWithLabel(DETAILS)
+        ui.onNodeWithText("3.2s").assertIsDisplayed()
+        ui.onNodeWithText("Close").performClick()
+        row.performSemanticsAction(SemanticsActions.RequestFocus)
+        row.performKeyInput { keyDown(Key.ShiftLeft); pressKey(Key.F10); keyUp(Key.ShiftLeft) }
+        ui.onNodeWithText("Review passages").assertDoesNotExist()
+        ui.onNodeWithText(DETAILS).performClick()
+        ui.onNodeWithText("3.2s").assertIsDisplayed()
     }
 
     @Test fun commandPreviewHighlightsSyntaxWithoutOfferingToCopyAnIncompleteCommand() {
