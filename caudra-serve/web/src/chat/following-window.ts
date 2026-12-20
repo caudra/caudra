@@ -29,9 +29,11 @@ function atEnd(node: HTMLElement): boolean {
 export function useStickToEnd<T extends HTMLElement>(content: unknown, live: boolean) {
   const ref = useRef<T>(null)
   const following = useRef(true)
+  const wasLive = useRef(false)
   useLayoutEffect(() => {
     const node = ref.current
-    if (live && following.current && node) node.scrollTop = node.scrollHeight
+    if ((live || wasLive.current) && following.current && node) node.scrollTop = node.scrollHeight
+    wasLive.current = live
   }, [content, live])
   const onScroll = useCallback((event: UIEvent<T>) => {
     following.current = atEnd(event.currentTarget)

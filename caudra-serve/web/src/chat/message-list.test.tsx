@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test"
+import { afterEach, beforeEach, describe, expect, jest, spyOn, test } from "bun:test"
 import type { SessionUpdate } from "@agentclientprotocol/sdk"
 import { readFileSync } from "node:fs"
 import { act, type ReactNode } from "react"
@@ -155,6 +155,51 @@ describe("what a change to the transcript draws again", () => {
 
     expect(container.textContent).toContain(`word${BURST - 1}`)
     expect(committed()).toEqual({ list: 0, rows: { "agent:a2": BURST } })
+  })
+
+  test.each([
+    ["long paragraph", "Text. ".repeat(700), 100],
+    ["reply with several paragraphs", "A short paragraph. ".repeat(36) + "\n\nNext", 50],
+    ["footnote", "Reply.[^1]\n\n[^1]: Source.\n\nParagraph", 150],
+  ] as const)("a live %s paints a burst together, then shows its final chunk without waiting", (_, start, interval) => {
+    jest.useFakeTimers()
+    try {
+      const { store, container } = shown(reduce(working(), [{ type: "turn-started", promptId: "p1" }, reply("live", start)]))
+      const burst = Array.from({ length: BURST }, (_, i) => ` word${i}`)
+      for (const word of burst) publish(store, [reply("live", word)])
+      expect(committed()).toEqual({ list: 0, rows: {} })
+      act(() => jest.advanceTimersByTime(interval))
+      expect(container.textContent).toContain(burst.join("").trim())
+      expect(committed()).toEqual({ list: 0, rows: { "agent:live": 1 } })
+      publish(store, [reply("live", " **done**")])
+      publish(store, [{ type: "turn-ended", promptId: "p1", stopReason: "end_turn", error: null }])
+      expect(container.textContent).toContain(`${burst.join("").trim()} done`)
+    } finally {
+      jest.useRealTimers()
+    }
+  })
+
+  test("a hidden page skips live reply paints and catches up on return, even with a pending paint", () => {
+    const hidden = Object.getOwnPropertyDescriptor(document, "hidden")
+    const hide = (value: boolean) => {
+      Object.defineProperty(document, "hidden", { configurable: true, value })
+      act(() => void document.dispatchEvent(new Event("visibilitychange")))
+    }
+    jest.useFakeTimers()
+    try {
+      const { store, container } = shown(reduce(working(), [{ type: "turn-started", promptId: "p1" }, reply("live", "Already here. ".repeat(32))]))
+      publish(store, [reply("live", "Before hiding.")])
+      hide(true)
+      publish(store, [reply("live", " While hidden.")])
+      act(() => jest.advanceTimersByTime(200))
+      expect(container.textContent).not.toContain("While hidden.")
+      hide(false)
+      expect(container.textContent).toContain("Before hiding. While hidden.")
+    } finally {
+      if (hidden) Object.defineProperty(document, "hidden", hidden)
+      else Reflect.deleteProperty(document, "hidden")
+      jest.useRealTimers()
+    }
   })
 
   test("a call that settles commits its own card, and no other call's", () => {

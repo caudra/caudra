@@ -4,6 +4,7 @@ import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { chatTab, DEFAULT_LAYOUT, tabId } from "@/center/model"
+import { emptySession, reduce } from "@/chat/reducer"
 import { SidebarProvider } from "#web/components/ui/sidebar"
 import type { SessionStatus } from "@/events/stream"
 import { SELF_NODE, type NodeId } from "@/lib/node"
@@ -885,6 +886,27 @@ test("a project marks what the sessions of all its checkouts do, a worktree what
   expect([...container.querySelectorAll(WORKTREE_ROW)].map(marked)).toEqual([
     { testid: "activity", attention: "approval", count: "1", subagents: String(SUBAGENTS), said: `Approval, ${subagentsLabel(SUBAGENTS)}` },
   ])
+})
+
+test("activity rows share a session's placement while its turn changes and follow it when it moves", async () => {
+  const { store, container } = await unfolded([APP, NOT_GIT])
+  const id = OPEN_SESSION
+  const cwd = mock(() => LINKED)
+  const row = { id, title: null, name: id, get cwd() { return cwd() } }
+  const marks = () => [...container.querySelectorAll(`${PROJECT_ROW}, ${WORKTREE_ROW}`)].map(row => row.querySelector(ACTIVITY)?.getAttribute("data-attention") ?? null)
+  act(() => store.setState({ known: { [id]: row }, unseenSessions: { [id]: true } }))
+  expect(marks()).toEqual(["unseen", "unseen", null])
+  expect(cwd).toHaveBeenCalledTimes(1)
+
+  const running = reduce(emptySession(id, LINKED), [{ type: "turn-started", promptId: "p1" }])
+  act(() => store.setState({ sessions: { [id]: running } }))
+  expect(marks()).toEqual(["working", "working", null])
+  expect(cwd).toHaveBeenCalledTimes(1)
+
+  act(() => store.setState({ known: { [id]: { ...row, cwd: NOTES } } }))
+  expect(marks()).toEqual([null, null, "working"])
+  act(() => store.setState({ unseenSessions: {} }))
+  expect(marks()).toEqual([null, null, null])
 })
 
 const MAKER = "maker"
