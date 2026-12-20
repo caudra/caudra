@@ -5190,7 +5190,7 @@ mod tests {
                 .drain()
                 .map(|frame| frame.message()["params"]["update"]["content"]["text"].clone())
                 .collect();
-            assert_eq!(kept, [TITLE, END_MARKER]);
+            assert_eq!(kept, [format!("{TITLE}{END_MARKER}")]);
         });
     }
 
@@ -5314,7 +5314,7 @@ mod tests {
                 .map(|frame| frame.message()["params"]["update"]["content"]["text"].clone())
                 .collect();
             assert_eq!(shown.len(), 2, "the opener is shown the subagent's call");
-            assert_eq!(kept, [TITLE, END_MARKER]);
+            assert_eq!(kept, [format!("{TITLE}{END_MARKER}")]);
         });
     }
 
