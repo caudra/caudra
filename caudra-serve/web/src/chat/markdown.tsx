@@ -22,7 +22,7 @@ import remarkGfm from "remark-gfm"
 import remarkMath from "remark-math"
 import { CodeBlock } from "#web/chat/code-block"
 
-import { clipText } from "@/chat/budget"
+import { clipText, SHOWN_CHARS } from "@/chat/budget"
 import { DocsLinks, followDocsLink } from "#web/docs/links"
 import { FollowOutput } from "#web/chat/follow-output"
 import { mathDelimiters, remarkMathGuards } from "@/chat/math-syntax"
@@ -55,6 +55,7 @@ const MathText = lazy(() => import("#web/chat/math"))
 const HtmlMarkdown = lazy(() => import("#web/chat/html-markdown"))
 /** How many parsed blocks `parsedBlocks` keeps. */
 const MAX_PARSED_BLOCKS = 500
+const MAX_PARSED_CHARS = 2 * SHOWN_CHARS
 const REVEAL_BLOCKS = 2
 const MAX_REVEAL_CHARS = 4096
 
@@ -62,6 +63,7 @@ const MAX_REVEAL_CHARS = 4096
  * latest drawn last, so a row drawn again once a list recycled it, or its
  * tab showed again, skips the parse. */
 const parsedBlocks = new Map<string, ReactNode>()
+let parsedChars = 0
 
 /** What a block parses from. The footnote prefix counts only where the
  * block may hold a footnote, the one place it shows. */
@@ -69,9 +71,14 @@ const blockKey = (text: string, base: number, prefix: string, skipHtml: boolean)
   [base, skipHtml, text.includes("[^") ? prefix : "", text].join("\n")
 
 function rememberBlock(key: string, parsed: ReactNode) {
-  parsedBlocks.delete(key)
+  if (key.length > MAX_PARSED_CHARS) return
+  if (!parsedBlocks.delete(key)) parsedChars += key.length
   parsedBlocks.set(key, parsed)
-  if (parsedBlocks.size > MAX_PARSED_BLOCKS) parsedBlocks.delete(parsedBlocks.keys().next().value!)
+  while (parsedChars > MAX_PARSED_CHARS || parsedBlocks.size > MAX_PARSED_BLOCKS) {
+    const oldest = parsedBlocks.keys().next().value!
+    parsedBlocks.delete(oldest)
+    parsedChars -= oldest.length
+  }
 }
 
 /** `children`, drawn for `node` by a component of ours, in a box that carries
