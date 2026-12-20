@@ -1,7 +1,8 @@
 import { lazy, Suspense, useEffect, useRef, useState, type ReactNode, type RefObject } from "react"
 import { FileSearchIcon, MoreHorizontalIcon, SearchIcon } from "lucide-react"
 
-import { AppMenu, DrawerToggle } from "#web/components/shell"
+import { AppMenu, DrawerToggle, Tipped } from "#web/components/shell"
+import { Button } from "#web/components/ui/button"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuRadioGroup, DropdownMenuRadioItem, DropdownMenuSeparator, DropdownMenuTrigger } from "#web/components/ui/dropdown-menu"
 import { HelpButton } from "#web/docs/help-button"
 import { mediaQueryHook, usePhoneLayout } from "#web/hooks/use-mobile"
@@ -79,10 +80,13 @@ function FilesMenu({ children, trigger }: { children?: ReactNode; trigger?: RefO
   const [editors, setEditors] = useState(false)
   return <>
     <DropdownMenu>
-      <DropdownMenuTrigger ref={trigger} asChild><Action label="Files menu" className={HEADER_BUTTON}><MoreHorizontalIcon className="size-4" /></Action></DropdownMenuTrigger>
+      <Tipped tip="Files menu" side="bottom">
+        <DropdownMenuTrigger ref={trigger} asChild>
+          <Button variant="ghost" size="icon-xs" aria-label="Files menu" className={HEADER_BUTTON}><MoreHorizontalIcon className="size-4" /></Button>
+        </DropdownMenuTrigger>
+      </Tipped>
       <DropdownMenuContent align="end" className="w-56" onCloseAutoFocus={event => {
         if (editors) event.preventDefault()
-        else if (trigger?.current && document.activeElement === document.body) trigger.current.focus()
       }}>
         {children}
         <EditorItems show={() => setEditors(true)} />
@@ -99,6 +103,11 @@ function WorktreePanel({ hosted }: { hosted: HostedWorkbench }) {
   const shownFile = useShownFile(worktree)
   const [caudraView, setCaudraView] = useCaudraFilesView()
   const menu = useRef<HTMLButtonElement>(null)
+  const switchingView = useRef(false)
+  useEffect(() => {
+    if (switchingView.current) menu.current?.focus()
+    switchingView.current = false
+  }, [caudraView])
   const phone = usePhoneLayout()
   const narrow = useNarrowPhone() && panel === "files"
   const compact = useCompactPhone() && panel === "files"
@@ -124,7 +133,10 @@ function WorktreePanel({ hosted }: { hosted: HostedWorkbench }) {
         {narrow && <DropdownMenuItem onSelect={quick}><FileSearchIcon />Quick open</DropdownMenuItem>}
         {compact && <DropdownMenuItem onSelect={searchProject}><SearchIcon />Search</DropdownMenuItem>}
         <DropdownMenuLabel>Files to show</DropdownMenuLabel>
-        <DropdownMenuRadioGroup aria-label="Files to show" value={caudraView ? CAUDRA : PROJECT} onValueChange={value => setCaudraView(value === CAUDRA)}>
+        <DropdownMenuRadioGroup aria-label="Files to show" value={caudraView ? CAUDRA : PROJECT} onValueChange={value => {
+          switchingView.current = (value === CAUDRA) !== caudraView
+          setCaudraView(value === CAUDRA)
+        }}>
           <DropdownMenuRadioItem value={PROJECT}>Project</DropdownMenuRadioItem>
           <DropdownMenuRadioItem value={CAUDRA}>Caudra</DropdownMenuRadioItem>
         </DropdownMenuRadioGroup>
