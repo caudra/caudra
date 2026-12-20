@@ -25,7 +25,7 @@ import {
 } from "@/projects/api"
 import { CONNECTION, DESCRIPTOR } from "#web/integrations/testing"
 import { PUBLISH_TO } from "#web/integrations/repositories/publish"
-import { COPY_PATH, OPEN_BOARD, ProjectTree } from "#web/projects/project-tree"
+import { COPY_PATH, DETACHED, OPEN_BOARD, PRIMARY, ProjectTree, SHOW_CHECKOUT_TABS, SHOW_PROJECT_TABS, WORKTREES } from "#web/projects/project-tree"
 import { MADE_BY } from "@/projects/forest"
 import { ATTENTION_LABELS } from "@/sessions/organization"
 import { removalPreview, REMOVAL_EFFECT, SESSIONS_TO_ARCHIVE, TABS_TO_CLOSE, TERMINALS_TO_CLOSE, WORKING, WORKING_REFUSES, WORKTREE_REMOVAL_EFFECT, type RemovalState } from "#web/projects/remove-project"
@@ -246,6 +246,13 @@ async function choose(within: ParentNode, menu: string, item: string) {
 }
 
 const projectItem = (container: HTMLElement, id: string) => container.querySelector(`[data-project-id="${id}"]`)!.closest("li")!
+const FOLD_PROJECT = '[data-testid="fold-project"]'
+const PROJECT_BRANCH = '[data-testid="project-branch"]'
+const WORKTREE_LIST = '[data-testid="worktrees"]'
+
+function unfold(container: HTMLElement, id = APP.id) {
+  act(() => projectItem(container, id).querySelector<HTMLElement>(FOLD_PROJECT)!.click())
+}
 
 async function shown(projects: Project[], change?: Answer, router?: AppRouter) {
   const store = projectsStore(listing(projects, change))
@@ -254,16 +261,29 @@ async function shown(projects: Project[], change?: Answer, router?: AppRouter) {
   return { ...store, container }
 }
 
-test("a repository lists its linked worktrees under it, and a directory outside git has no worktree section", async () => {
-  const { container } = await shown([APP, NOT_GIT])
+async function unfolded(projects: Project[], change?: Answer, router?: AppRouter) {
+  const page = await shown(projects, change, router)
+  unfold(page.container)
+  return page
+}
 
+test("a repository folds its checkouts under a count until unfolded, the primary first, and a directory outside git has no worktree section", async () => {
+  const { container } = await shown([APP, NOT_GIT])
+  const app = projectItem(container, APP.id)
+  expect(app.querySelector(WORKTREE_LIST)).toBeNull()
+  expect(app.querySelector('[data-testid="project-worktrees"]')?.textContent).toBe(`${APP.worktrees!.length} ${WORKTREES}`)
+
+  unfold(container)
   const projects = [...container.querySelectorAll(PROJECT_ROW)].map((row) => row.getAttribute("title"))
   const worktrees = [...container.querySelectorAll(WORKTREE_ROW)].map((row) => row.textContent)
   const notGit = projectItem(container, NOT_GIT.id)
 
   expect(projects).toEqual([MAIN, NOTES])
+  expect(app.querySelector('[data-testid="main-checkout"]')?.textContent).toBe(`main${PRIMARY}`)
   expect(worktrees).toEqual([BRANCH])
-  expect(notGit.querySelector('[data-testid="worktrees"]')).toBeNull()
+  expect(notGit.querySelector(WORKTREE_LIST)).toBeNull()
+  expect(notGit.querySelector(FOLD_PROJECT)).toBeNull()
+  expect(notGit.querySelector(PROJECT_BRANCH)).toBeNull()
   await openMenu(notGit, PROJECT_MENU)
   expect(menuItem(COPY_PATH)).toBeDefined()
   expect(document.querySelector('[data-testid="new-worktree"]')).toBeNull()
@@ -280,7 +300,7 @@ test("an empty list says there are no projects only once it arrives", async () =
 })
 
 test("picking a worktree lists the sessions in its directory, and its new chat opens there", async () => {
-  const { store, container, newSession } = await shown([APP])
+  const { store, container, newSession } = await unfolded([APP])
 
   click(container, `${WORKTREE_ROW} button[title="${LINKED}"]`)
   expect(store.getState().group).toEqual(LINKED_GROUP)
@@ -297,7 +317,7 @@ test.each([
   ["every project", ALL_PROJECTS_ROW, null],
 ])("picking %s leaves the open session, in the panel it showed", async (_, row, group) => {
   const router = routerAt(`/sessions/${OPEN_SESSION}?panel=${PANEL}`)
-  const { store, container } = await shown([APP], undefined, router)
+  const { store, container } = await unfolded([APP], undefined, router)
   if (group === null) act(() => store.getState().pickProject(APP_GROUP))
 
   click(container, row)
@@ -311,7 +331,7 @@ test.each([
 
 test("picking a row again shows the session its tabs focused, and a session opened outside the row picks the row of it shown last, else the innermost", async () => {
   const router = routerAt(HOME)
-  const { store, container } = await shown([APP], undefined, router)
+  const { store, container } = await unfolded([APP], undefined, router)
   const listed = (id: string, cwd: string): ListedSession => ({ id, cwd, title: null, name: id })
   act(() => store.setState({ known: { [OPEN_SESSION]: listed(OPEN_SESSION, LINKED), [OTHER_SESSION]: listed(OTHER_SESSION, MAIN) } }))
 
@@ -425,7 +445,7 @@ function rightClick(element: Element) {
 }
 
 test("removing a worktree asks in a dialog first, and Cancel removes nothing", async () => {
-  const { container, changes } = await shown([APP])
+  const { container, changes } = await unfolded([APP])
 
   await choose(container, WORKTREE_MENU, "remove-worktree")
   const asked = document.body.querySelector(WORKTREE_DIALOG)!
@@ -441,7 +461,7 @@ test.each([
   ["a project", PROJECT_ROW, ["New session", "New worktree…", OPEN_BOARD, "Copy path", "Remove…"]],
   ["a worktree", `${WORKTREE_ROW} button`, ["New session", OPEN_BOARD, "Copy path", "Remove…"]],
 ])("a right click on %s row lists its commands", async (_, row, labels) => {
-  const { container } = await shown([APP])
+  const { container } = await unfolded([APP])
 
   rightClick(container.querySelector(row)!)
 
@@ -452,7 +472,7 @@ test.each([
   ["a project", PROJECT_MENU, ["New worktree…", OPEN_BOARD, COPY_PATH, "Remove…"]],
   ["a worktree", WORKTREE_MENU, [OPEN_BOARD, COPY_PATH, "Remove…"]],
 ])("the ⋯ menu of %s row lists its commands but the new session its row shows", async (_, menu, labels) => {
-  const { container } = await shown([APP])
+  const { container } = await unfolded([APP])
 
   await openMenu(container, menu)
 
@@ -476,7 +496,7 @@ test.each([
   ["a project row opens the board of its main checkout", PROJECT_ROW, APP.worktrees![0]!.id],
   ["a worktree row opens its own board", `${WORKTREE_ROW} button`, APP.worktrees![1]!.id],
 ])("%s", async (_, row, worktree) => {
-  const { container, store } = await shown([APP])
+  const { container, store } = await unfolded([APP])
 
   rightClick(container.querySelector(row)!)
   act(() => menuItem(OPEN_BOARD)!.click())
@@ -487,7 +507,7 @@ test.each([
 })
 
 test("a worktree row's menu asks before removing it, as its button does", async () => {
-  const { container, changes } = await shown([APP])
+  const { container, changes } = await unfolded([APP])
 
   rightClick(container.querySelector(`${WORKTREE_ROW} button`)!)
   act(() => menuItem("Remove…")!.click())
@@ -497,13 +517,15 @@ test("a worktree row's menu asks before removing it, as its button does", async 
   expect(changes()).toEqual([{ path: worktreePath("login"), method: "DELETE", body: null }])
 })
 
-test("a project row's menu opens the new worktree form", async () => {
+test("a folded project's menu opens the new worktree form without revealing its checkouts", async () => {
   const { container } = await shown([APP])
 
   rightClick(container.querySelector(PROJECT_ROW)!)
   act(() => menuItem("New worktree…")!.click())
 
   expect(container.querySelector('[data-testid="new-worktree-form"]')).not.toBeNull()
+  expect(container.querySelector(WORKTREE_ROW)).toBeNull()
+  expect(container.querySelector(FOLD_PROJECT)?.getAttribute("aria-expanded")).toBe("false")
 })
 
 test("removing the picked worktree picks every project again", async () => {
@@ -817,7 +839,7 @@ test("a machine's refusal shows on its own row, never on the server's row of the
 })
 
 test("a project marks what the sessions of all its checkouts do, a worktree what its own do, how many share it, and what they run", async () => {
-  const { store, container } = await shown([APP, NOT_GIT])
+  const { store, container } = await unfolded([APP, NOT_GIT])
   const listed = (id: string, cwd: string) => ({ id, cwd, title: null, name: id })
   const status = (session: string, state: SessionStatus["state"], more = 0, shells?: number): SessionStatus => ({
     session,
@@ -891,10 +913,10 @@ const nested = (list: Element | null): unknown[] =>
   [...(list?.children ?? [])].map((row) => [row.querySelector('[data-sidebar="menu-sub-button"]')!.textContent, nested(row.querySelector(`:scope > ${UNDER}`))])
 
 test("a worktree a session added sits under the linked worktree the session works in, or at the top from the main checkout, and names the session", async () => {
-  const { container } = await shown([NESTING])
+  const { container } = await unfolded([NESTING])
 
-  expect(nested(container.querySelector('[data-testid="worktrees"]'))).toEqual([
-    ["main", []],
+  expect(nested(container.querySelector(WORKTREE_LIST))).toEqual([
+    [`main${PRIMARY}`, []],
     [BRANCH, [[NESTED_BRANCH, []]]],
     [FROM_MAIN_BRANCH, []],
   ])
@@ -906,7 +928,7 @@ test("a worktree a session added sits under the linked worktree the session work
 })
 
 test.each([[32, 400, 3], [44, 400, 3], [44, 240, 2]])("revealing a nested worktree reserves its ancestors at row height %i and viewport %i", async (height, viewport, pinned) => {
-  const { store, container } = await shown([NESTING])
+  const { store, container } = await unfolded([NESTING])
   const nav = container.querySelector<HTMLElement>(".project-nav")!
   const header = nav.querySelector<HTMLElement>(".project-pin")!
   const target = rowOf(container, NESTED).querySelector<HTMLElement>(`button[title="${NESTED}"]`)!
@@ -923,7 +945,7 @@ test.each([[32, 400, 3], [44, 400, 3], [44, 240, 2]])("revealing a nested worktr
 })
 
 test("folding a pinned branch keeps the fold control in place and releases its slot", async () => {
-  const { container } = await shown([NESTING])
+  const { container } = await unfolded([NESTING])
   const nav = container.querySelector<HTMLElement>(".project-nav")!
   const item = rowOf(container, LINKED)
   const pin = item.querySelector<HTMLElement>(".project-pin")!
@@ -938,7 +960,7 @@ test("folding a pinned branch keeps the fold control in place and releases its s
 
 test("folding either ancestor and reselecting a worktree keep its chat, list and layout intact", async () => {
   const router = routerAt(HOME)
-  const { store, container } = await shown([NESTING], undefined, router)
+  const { store, container } = await unfolded([NESTING], undefined, router)
   const target = `${WORKTREE_ROW} button[title="${NESTED}"]`
   click(container, target)
   act(() => store.getState().placeChat(chatTab(OPEN_SESSION, SELF_NODE), "retarget"))
@@ -958,7 +980,7 @@ test("folding either ancestor and reselecting a worktree keep its chat, list and
 })
 
 test("a worktree's maker chip says what the session does now and opens it", async () => {
-  const { store, container } = await shown([NESTING])
+  const { store, container } = await unfolded([NESTING])
   const open = mock((_target: unknown, _placement?: unknown) => undefined)
   act(() =>
     store.setState({
@@ -975,7 +997,7 @@ test("a worktree's maker chip says what the session does now and opens it", asyn
 })
 
 test("a folded worktree hides the worktrees under it, marks what they do too, stays folded, and shows them once one is picked", async () => {
-  const { store, container } = await shown([NESTING])
+  const { store, container } = await unfolded([NESTING])
   act(() =>
     store.setState({
       known: { [NESTED_SESSION]: { id: NESTED_SESSION, cwd: NESTED, title: null, name: NESTED_SESSION } },
@@ -994,4 +1016,128 @@ test("a folded worktree hides the worktrees under it, marks what they do too, st
 
   act(() => store.getState().pickProject(worktreeGroup(NESTING.worktrees![2]!)))
   expect(rowOf(remounted, LINKED).querySelector(`${UNDER} button[title="${NESTED}"]`)).not.toBeNull()
+})
+
+const SOLO_ROOT = "/work/solo"
+const TRUNK = "trunk"
+const SOLO_MAIN = worktree("solo-main", SOLO_ROOT, TRUNK, true)
+const SOLO: Project = { id: "solo", root: SOLO_ROOT, name: "solo", worktrees: [SOLO_MAIN], sessions: [] }
+const SOLO_CHECKOUT = worktreeGroup(SOLO_MAIN)
+const OTHER: Project = {
+  id: "other",
+  root: "/work/other",
+  name: "other",
+  worktrees: [worktree("other-main", "/work/other", "main", true), worktree("other-topic", "/work/other.worktrees/topic", "topic", false)],
+  sessions: [],
+}
+const NEW_WORKTREE_FORM = '[data-testid="new-worktree-form"]'
+const LEGACY_FOLDED_KEY = "caudra-sidebar-folded-"
+const LEGACY_FOLDED = "folded"
+
+const projectRow = (container: HTMLElement, id: string) => container.querySelector<HTMLElement>(`[data-project-id="${id}"]`)!
+const unfoldedOf = (container: HTMLElement, id: string) => projectItem(container, id).querySelector(WORKTREE_LIST) !== null
+
+test("a lone main checkout shares its project's row, names its branch, and stands for either scope", async () => {
+  const { store, container } = await shown([APP, SOLO])
+  const item = projectItem(container, SOLO.id)
+  const row = projectRow(container, SOLO.id)
+
+  expect([item.querySelector(FOLD_PROJECT), item.querySelector(WORKTREE_LIST), item.querySelector(PROJECT_BRANCH)?.textContent]).toEqual([null, null, TRUNK])
+  act(() => store.getState().pickProject(SOLO_CHECKOUT))
+  expect(row.getAttribute("aria-current")).toBe("true")
+  act(() => row.click())
+  expect(store.getState().group).toEqual(SOLO_CHECKOUT)
+  act(() => store.getState().pickProject(APP_GROUP))
+  expect(row.getAttribute("aria-current")).toBeNull()
+  act(() => row.click())
+  expect(store.getState().group).toEqual(projectGroup(SOLO))
+  expect(row.getAttribute("aria-current")).toBe("true")
+})
+
+test("a lone checkout in detached HEAD says so rather than naming a branch", async () => {
+  const { container } = await shown([{ ...SOLO, worktrees: [{ ...SOLO_MAIN, branch: null }] }])
+
+  expect(projectItem(container, SOLO.id).querySelector(PROJECT_BRANCH)?.textContent).toBe(DETACHED)
+})
+
+test("a lone checkout's menu offers the other scope only once it keeps tabs of its own", async () => {
+  const { store, container } = await shown([SOLO])
+  const item = projectItem(container, SOLO.id)
+  await openMenu(item, PROJECT_MENU)
+  expect([menuItem(SHOW_CHECKOUT_TABS), menuItem(SHOW_PROJECT_TABS)]).toEqual([undefined, undefined])
+  act(() => document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })))
+
+  act(() => store.getState().pickProject(SOLO_CHECKOUT))
+  act(() => store.getState().pickProject(projectGroup(SOLO)))
+  await openMenu(item, PROJECT_MENU)
+  expect(menuItem(SHOW_PROJECT_TABS)).toBeUndefined()
+  act(() => menuItem(SHOW_CHECKOUT_TABS)!.click())
+
+  expect(store.getState().group).toEqual(SOLO_CHECKOUT)
+})
+
+test("a new worktree of a lone checkout opens the form on its row, then lists both under a fold, and the row goes back once one is left", async () => {
+  const created = worktree("solo-topic", `${SOLO_ROOT}.worktrees/topic`, NEW_BRANCH, false)
+  const { store, container, changes } = await shown([SOLO], () => Response.json(created, { status: 201 }))
+  act(() => store.getState().pickProject(SOLO_CHECKOUT))
+
+  await choose(container, PROJECT_MENU, "new-worktree")
+  type(container, NEW_WORKTREE_FORM, NEW_BRANCH)
+  await settle()
+  act(() => store.getState().hearProjects(SELF_NODE, [{ ...SOLO, worktrees: [SOLO_MAIN, created] }]))
+  const item = projectItem(container, SOLO.id)
+
+  expect(changes()).toEqual([{ path: projectWorktreesPath(SOLO.id), method: "POST", body: { branch: NEW_BRANCH } }])
+  expect(store.getState().group).toEqual(worktreeGroup(created))
+  expect([item.querySelector(PROJECT_BRANCH), item.querySelector(FOLD_PROJECT)?.getAttribute("aria-expanded")]).toEqual([null, "true"])
+  expect(item.querySelector('[data-testid="main-checkout"]')?.textContent).toBe(`${TRUNK}${PRIMARY}`)
+  expect([...item.querySelectorAll(WORKTREE_ROW)].map((row) => row.textContent)).toEqual([NEW_BRANCH])
+
+  act(() => store.getState().hearProjects(SELF_NODE, [SOLO]))
+
+  expect([item.querySelector(FOLD_PROJECT), item.querySelector(WORKTREE_LIST), item.querySelector(PROJECT_BRANCH)?.textContent]).toEqual([null, null, TRUNK])
+})
+
+test("only the active project starts unfolded, and a chevron's choice outlasts picking elsewhere and a remount", async () => {
+  const { store, container } = await shown([APP, OTHER])
+  expect([unfoldedOf(container, APP.id), unfoldedOf(container, OTHER.id)]).toEqual([false, false])
+
+  act(() => store.getState().pickProject(APP_GROUP))
+  expect([unfoldedOf(container, APP.id), unfoldedOf(container, OTHER.id)]).toEqual([true, false])
+  act(() => store.getState().pickProject(projectGroup(OTHER)))
+  expect([unfoldedOf(container, APP.id), unfoldedOf(container, OTHER.id)]).toEqual([false, true])
+  unfold(container, APP.id)
+  unfold(container, OTHER.id)
+  expect([unfoldedOf(container, APP.id), unfoldedOf(container, OTHER.id)]).toEqual([true, false])
+  expect(projectRow(container, OTHER.id).getAttribute("aria-current")).toBe("true")
+
+  for (const root of mounted.splice(0)) act(() => root.unmount())
+  const remounted = mount(store)
+  expect([unfoldedOf(remounted, APP.id), unfoldedOf(remounted, OTHER.id)]).toEqual([true, false])
+})
+
+test("a project an earlier version folded stays folded while active", async () => {
+  localStorage.setItem(`${LEGACY_FOLDED_KEY}${APP_GROUP.sessions}`, LEGACY_FOLDED)
+  const { store, container } = await shown([APP])
+
+  act(() => store.getState().pickProject(APP_GROUP))
+
+  expect(unfoldedOf(container, APP.id)).toBe(false)
+})
+
+test("a newly picked worktree shows under a folded project until the pick moves on, and folding it again keeps it folded", async () => {
+  const { store, container } = await unfolded([APP])
+  unfold(container)
+  const row = projectRow(container, APP.id)
+
+  act(() => store.getState().pickProject(LINKED_GROUP))
+  expect([unfoldedOf(container, APP.id), row.getAttribute("aria-current")]).toEqual([true, null])
+  act(() => store.getState().pickProject(null))
+  expect(unfoldedOf(container, APP.id)).toBe(false)
+  act(() => store.getState().pickProject(LINKED_GROUP))
+  unfold(container)
+  expect([unfoldedOf(container, APP.id), row.getAttribute("aria-current")]).toEqual([false, "location"])
+
+  for (const root of mounted.splice(0)) act(() => root.unmount())
+  expect(unfoldedOf(mount(store), APP.id)).toBe(false)
 })

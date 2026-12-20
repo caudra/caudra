@@ -11,12 +11,12 @@ On a screen 1024 pixels wide or more, the sidebar, the center tabs, and the righ
 
 - The sidebar's first row has the sidebar toggle, `Search everything`, and `New session`.
 - The sidebar opens on [Sessions](/docs/serve/chat/#sessions-in-the-sidebar). Switch to `Projects` and pick a [project or worktree](/docs/serve/projects/#the-projects-list) to see its sessions. With focus on either tab, use the left and right arrow keys to switch.
-- The current selection, `Graph` and `New chat` stay above both lists. `Overview` and the `Apps` launcher sit beside `Settings` at the bottom.
+- The current selection and `Graph` stay above both lists. `Overview` and the `Apps` launcher sit beside `Settings` at the bottom.
 - The button at the end of the tab bar, in the top right pane when the tabs are split, opens and closes the right panel.
 
 | Button | Effect |
 |---|---|
-| `New chat` | Starts a session in the picked row. With `All projects` picked, it opens a `New session` tab |
+| `New session` | Opens a tab where you can choose a folder and write the first prompt. To start a blank chat directly, use `New chat` on a project or worktree row |
 | `Graph` | Opens the [graph tab](/docs/serve/changes/#graph-tab) of the picked worktree, or of a project with one checkout. For a project with several checkouts, or `All projects`, it opens `Choose a worktree`, which lists each worktree with its project, its path, and, on a linked node, the machine. Without a Git project, it says to add one |
 | `Overview` | Shows the picked row's [Home](#home) |
 

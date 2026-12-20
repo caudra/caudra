@@ -8,12 +8,13 @@ import { PHONE_LAYOUT_PX } from "../src/lib/breakpoints"
 import { SIDEBAR_RAIL_PX } from "../src/lib/layout"
 import { APP_MENU } from "../src/lib/menu-labels"
 import { expectSessionsTab, showProjectsTab, startSession } from "./actions"
+import { appAction } from "./menus"
 
 const exec = promisify(execFile)
 const WIDTH_SLACK_PX = 1
 const BANNER_LINE_PX = 34
 const EDGE_SLACK_PX = 1
-const SCOPE_ACTIONS = ["scope-graph", "scope-new-chat", "scope-overview"]
+const SCOPE_ACTIONS = ["scope-graph", "scope-overview"]
 
 async function expectScopeActions(scope: Locator | Page) {
   for (const id of SCOPE_ACTIONS) await expect(scope.getByTestId(id)).toBeVisible()
@@ -46,8 +47,11 @@ test("no screen has a top bar: a phone's tab bar ends in a menu of the page's bu
     await expect(drawer).toHaveCount(1)
     await expectSessionsTab(drawer)
     await expectScopeActions(drawer)
-    await drawer.getByTestId("scope-new-chat").click()
+    await page.keyboard.press("Escape")
     await expect(drawer).toHaveCount(0)
+    await appAction(page, "New session")
+    await expect(page.getByRole("heading", { name: "New session", exact: true })).toBeVisible()
+    await expect(page.getByTestId("new-session-flow").filter({ visible: true })).toBeVisible()
     return
   }
   const brand = page.getByRole("heading", { name: "Caudra", exact: true })

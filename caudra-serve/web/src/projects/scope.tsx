@@ -1,8 +1,8 @@
-import { FolderIcon, GitGraphIcon, HouseIcon, MessageSquarePlusIcon } from "lucide-react"
+import { FolderIcon, GitGraphIcon, HouseIcon } from "lucide-react"
 import { useShallow } from "zustand/react/shallow"
 
 import { HOME_TAB } from "@/center/model"
-import { Tipped, useShell } from "#web/components/shell"
+import { Tipped } from "#web/components/shell"
 import { Button } from "#web/components/ui/button"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuTrigger } from "#web/components/ui/dropdown-menu"
 import { useSidebar } from "#web/components/ui/sidebar"
@@ -137,28 +137,7 @@ export function Scope({ rail, expand }: { rail: boolean; expand: () => void }) {
         <ActivityMark activity={elsewhere} prefix={ELSEWHERE} />
       </div>
       {graph}
-      <NewChat />
     </section>
-  )
-}
-
-function NewChat() {
-  const { setOpenMobile } = useSidebar()
-  const { newSession } = useShell()
-  const chatIn = useApp(state => state.chatIn)
-  const group = useApp(state => state.group)
-  const reachable = useApp(state => state.connection === "online" && machineReachable(state, nodeOf(group)))
-  const startChat = () => {
-    if (group) void chatIn(group)
-    else newSession()
-    setOpenMobile(false)
-  }
-  return (
-    <Tipped tip="New chat" side="bottom">
-      <Button variant="ghost" size="sm" aria-label="New chat" className="min-w-8 gap-1 px-1 pointer-coarse:min-h-11 pointer-coarse:min-w-11" disabled={!reachable} onClick={startChat} data-testid="scope-new-chat">
-        <MessageSquarePlusIcon />
-      </Button>
-    </Tipped>
   )
 }
 

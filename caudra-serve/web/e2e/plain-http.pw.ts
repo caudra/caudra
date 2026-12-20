@@ -58,7 +58,7 @@ test("cite, grab and screenshot add to the composer on a page served over plain 
     await expect(page.getByTestId("attachment-chip").filter({ hasText: "Screenshot of" })).toHaveCount(1)
     await shot(page, `${info.project.name}-plain-http-chips`)
 
-    await (await showProjectsTab(page)).getByTestId("project").filter({ hasText: /^plain-http$/ }).click({ button: "right" })
+    await (await showProjectsTab(page)).getByTestId("project").filter({ hasText: /^plain-http/ }).click({ button: "right" })
     await page.getByRole("menuitem", { name: "Copy path", exact: true }).click()
     await expect(page.locator("[data-sonner-toast]").filter({ hasText: "Path copied" })).toBeVisible()
     await input.fill("")

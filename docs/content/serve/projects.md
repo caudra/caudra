@@ -18,10 +18,12 @@ Branch switches and worktrees added or removed through Git or `/worktree` appear
 
 Open `Projects` in the sidebar to see the main checkout and linked worktrees of each project. When two projects share a name, each row adds the name of the folder that holds it.
 
-- Pick a row to list its [sessions](/docs/serve/chat/#pick-a-project-or-worktree). As you scroll, the machine, project and parent worktrees stay at the top as space allows.
+- A project with one checkout shows its branch beside the project name. If the project and checkout have separate saved tabs, use `Show project tabs` or `Show checkout tabs` in the row menu to switch.
+- For several checkouts, the number beside the branch icon counts them all. Expand the project to see the primary checkout and linked worktrees. Inactive projects start folded. This browser remembers which ones you open or fold.
+- Pick a project to see [sessions](/docs/serve/chat/#pick-a-project-or-worktree) across its checkouts or a worktree to see just its sessions. As you scroll, the machine, project and parent worktrees stay at the top as space allows.
 - Pick `Sessions` to return to the session list without changing projects.
-- `New chat`, `Graph`, and `Overview` use the picked row, as [Layout](/docs/serve/web-ui/#layout) describes.
-- Each row has a button to start a session there. At widths of 768 pixels or more, hover or focus the row to show its buttons.
+- `Graph` and `Overview` use the picked row, as [Layout](/docs/serve/web-ui/#layout) describes.
+- Use `New chat` on a project or linked worktree to start a session there. Hover or focus the row to show its buttons with a mouse or keyboard.
 
 Open `⋯`, right-click, or touch and hold for row commands.
 

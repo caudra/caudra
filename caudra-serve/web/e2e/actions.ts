@@ -80,6 +80,12 @@ export async function showProjectsTab(scope: Page | Locator): Promise<Locator> {
   return tree
 }
 
+export async function unfold(item: Locator): Promise<void> {
+  const chevron = item.getByTestId("fold-project")
+  if ((await chevron.getAttribute("aria-expanded")) !== "true") await chevron.click()
+  await expect(chevron).toHaveAttribute("aria-expanded", "true")
+}
+
 export async function expectSessionsTab(scope: Page | Locator): Promise<void> {
   await expect(scope.getByTestId("sidebar-sessions")).toHaveAttribute("aria-selected", "true")
   await expect(scope.getByTestId("sidebar-projects")).toHaveAttribute("aria-selected", "false")

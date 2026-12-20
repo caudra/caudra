@@ -7,7 +7,7 @@ import { promisify } from "node:util"
 import { PLACE_SEPARATOR } from "../client/src/projects/api"
 import { ADD, CREATE_AND, INIT_GIT, OPEN, PROJECT_BADGE } from "../src/projects/folder-words"
 import { SMOKE_PROMPT, SMOKE_REPLY } from "./model"
-import { expectSessionsTab, showProjectsTab, startSession } from "./actions"
+import { expectSessionsTab, showProjectsTab, startSession, unfold } from "./actions"
 
 const exec = promisify(execFile)
 const FILE = "notes.txt"
@@ -60,7 +60,10 @@ test("a refusal and the removal dialog link what they name, and removing a proje
 
   const row = (await showProjectsTab(page)).getByTestId("project-item").filter({ has: page.getByTestId("project").filter({ hasText: name }) })
   const worktree = row.getByTestId("worktree").filter({ hasText: BRANCH })
+  await expect(row.getByTestId("project-worktrees")).toHaveText("2 worktrees")
+  await unfold(row)
   await expect(worktree).toBeVisible()
+  await expect(row.getByTestId("main-checkout")).toContainText("primary")
   await worktree.getByRole("button").first().click({ button: "right" })
   await page.getByRole("menuitem", { name: "Remove…", exact: true }).click()
   await page.getByTestId("remove-worktree-dialog").getByTestId("confirm-remove").click()
