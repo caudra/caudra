@@ -1,14 +1,16 @@
 import { useEffect, useState } from "react"
 
-import { MODE_BUILD, MODE_PLAN, type StartMode } from "@/acp/wire"
+import { EFFORT_OPTION, MODE_BUILD, MODE_PLAN, MODEL_OPTION, type StartMode } from "@/acp/wire"
 import type { ChatPlacement } from "@/center/model"
 import type { ModelCatalog } from "@/composer/catalog"
-import { hasPrompt, type Attachment } from "@/composer/draft"
+import { hasPrompt, joinedDrafts, type Attachment } from "@/composer/draft"
+import { optionChoices, pickerOptions } from "@/controls/model"
 import { Refused } from "@/lib/api"
 import { SELF_NODE, type NodeId } from "@/lib/node"
+import { sessionTarget } from "@/nodes/routing"
 import { checkoutAt, type FreshWorktree } from "@/projects/api"
 import type { SessionPlace } from "@/sessions/place"
-import { featuresOf, modelsOf, newSessionRefusal, projectsOf, remoteMachines, useApp, type AppState, type AppStore } from "@/store"
+import { chatConnectionOf, featuresOf, modelsOf, newSessionRefusal, noticeOf, projectsOf, remoteMachines, sessionWritable, useApp, type AppState, type AppStore } from "@/store"
 import { SignedOut } from "@/store/shell"
 
 export type { FreshWorktree } from "@/projects/api"
@@ -54,6 +56,7 @@ export function useStartMode(node: NodeId, cwd: string | undefined): StartMode |
 
 export interface StartOptions {
   model?: string
+  effort?: string
   /** The mode it opens in, else the node's default. */
   mode?: StartMode
   placement?: ChatPlacement
@@ -98,15 +101,61 @@ export function placeRefusal(state: AppState, node: NodeId): string | null {
   return machine === undefined ? "This machine is unavailable. Choose another machine." : newSessionRefusal(machine)
 }
 
+function openingRemote(state: AppState, session: string) {
+  const target = sessionTarget(state, session)
+  if (target.node === SELF_NODE || state.connection !== "online") return false
+  const connection = chatConnectionOf(state, target)
+  return connection === "connecting" || (connection === "open" && state.sessions[session]?.readiness === "loading")
+}
+
+function currentEffort(state: AppState, session: string, model: string | undefined, effort: string) {
+  const chat = state.sessions[session]
+  if (state.connection !== "online" || chat?.readiness !== "ready" || !sessionWritable(state, session)) return
+  const options = pickerOptions(chat.configOptions)
+  if (!model || options.find(option => option.id === MODEL_OPTION)?.currentValue !== model) return
+  if (!optionChoices(options, EFFORT_OPTION).some(choice => choice.value === effort)) return
+  return options.find(option => option.id === EFFORT_OPTION)?.currentValue
+}
+
+async function requestEffort(store: AppStore, session: string, model: string | undefined, effort: string, proceed: StartOptions["proceed"]) {
+  if (openingRemote(store.getState(), session)) {
+    await new Promise<void>(resolve => {
+      const unsubscribe = store.subscribe(state => {
+        if (openingRemote(state, session)) return
+        unsubscribe()
+        resolve()
+      })
+    })
+  }
+  if (proceed?.(session) === false) return false
+  const state = store.getState()
+  const current = currentEffort(state, session, model, effort)
+  if (current === undefined) return false
+  if (current === effort) return true
+  return state.setOption(session, EFFORT_OPTION, effort).then(result => result.status === "ok", () => false)
+}
+
 /** Starts a session at `place` and shows it as `placement` says. Resolves to
  * the session's id, and rejects with why it did not start. */
-export async function startSession(store: AppStore, place: SessionPlace, { model, mode, placement, text = "", attachments = [], sends = true, proceed }: StartOptions = {}): Promise<string> {
-  const refusal = placeRefusal(store.getState(), place.node)
+export async function startSession(store: AppStore, place: SessionPlace, { model, effort, mode, placement, text = "", attachments = [], sends = true, proceed }: StartOptions = {}): Promise<string> {
+  const before = store.getState()
+  const refusal = placeRefusal(before, place.node)
   if (refusal !== null) throw new Error(refusal)
-  const session = await store.getState().newSession(place.cwd, model, place.node, placement, mode)
-  const state = store.getState()
-  if (session === null) throw new Error(state.chatError ?? START_FAILED)
+  const session = await before.newSession(place.cwd, model, place.node, placement, mode)
+  if (session === null) throw new Error(store.getState().chatError ?? START_FAILED)
   const draft = { text: text.trim(), attachments }
-  if (hasPrompt(draft) && !(sends && proceed?.(session) !== false && state.submitDraft(session, draft, "queue"))) state.setDraft(session, draft)
+  if (effort !== undefined) {
+    const expectedModel = model ?? startModels(before, place.node)?.defaultModel
+    const accepted = await requestEffort(store, session, expectedModel, effort, proceed)
+    const state = store.getState()
+    if (!accepted || currentEffort(state, session, expectedModel, effort) !== effort) {
+      state.patchControls(session, { queueNotice: noticeOf(`Could not confirm ${effort} effort. Check the model and effort before sending.`) })
+      sends = false
+    }
+  }
+  if (!hasPrompt(draft)) return session
+  const state = store.getState()
+  if (state.drafts[session]) state.updateOutsideDraft(session, existing => joinedDrafts(existing, draft))
+  else if (!(sends && proceed?.(session) !== false && state.submitDraft(session, draft, "queue"))) state.setDraft(session, draft)
   return session
 }

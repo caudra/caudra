@@ -1,13 +1,15 @@
 import { expect, mock, test } from "bun:test"
 
 import type { ChatPlacement } from "@/center/model"
+import { emptySession } from "@/chat/reducer"
 import { textAttachment, type Draft } from "@/composer/draft"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import { testNodeId } from "@/test/ids"
 import type { LinkedNode } from "@/nodes/api"
-import { MODE_PLAN, type StartMode } from "@/acp/wire"
+import { OPTION_APPLIED, OPTION_UNAVAILABLE, type OptionOutcome } from "@/acp/controls"
+import { EFFORT_OPTION, MODEL_OPTION, MODE_PLAN, type StartMode } from "@/acp/wire"
 import { preparePlace, START_FAILED, startModels, startModes, startSession, UncertainCreation } from "@/sessions/start"
-import { createAppStore, OFFLINE, type AppState } from "@/store"
+import { controlsOf, createAppStore, OFFLINE, type AppState } from "@/store"
 
 const STARTED = "s-started"
 const EARLIER = "s-earlier"
@@ -15,6 +17,9 @@ const SECOND = "s-second"
 const CWD = "/work/app"
 const OTHER_CWD = "/work/docs"
 const MODEL = "scripted/scripted"
+const PLACE = { node: SELF_NODE, cwd: CWD }
+const HIGH = "high"
+const LOW = "low"
 const PROMPT = "Fix the failing build"
 const OTHER_PROMPT = "Update the docs"
 const REFUSED = "The directory is outside the shared roots"
@@ -62,6 +67,74 @@ test("a session that finishes opening after leaving keeps the message unsent", a
   expect(await reading).toBe(STARTED)
   expect(submitDraft).not.toHaveBeenCalled()
   expect(setDraft).toHaveBeenCalledWith(STARTED, { text: PROMPT, attachments: [] })
+})
+
+function startedChat(effort = LOW, model = MODEL, offered = [LOW, HIGH]) {
+  const chat = emptySession(STARTED, CWD)
+  chat.readiness = "ready"
+  chat.configOptions = [
+    { type: "select", id: MODEL_OPTION, name: "Model", currentValue: model, options: [{ value: model, name: model }] },
+    { type: "select", id: EFFORT_OPTION, name: "Effort", currentValue: effort, options: offered.map(value => ({ value, name: value })) },
+  ]
+  return { [STARTED]: chat }
+}
+
+function withEffort(sessions = startedChat()) {
+  const app = storeAnswering({ activeSessionId: STARTED, chatConnection: "open", sessions })
+  const answer = Promise.withResolvers<OptionOutcome>()
+  const setOption = mock<AppState["setOption"]>(() => answer.promise)
+  app.store.setState({ connection: "online", serverFeatures: ["session/new/model"], modelCatalog: CATALOG, setOption })
+  return { ...app, setOption, answer }
+}
+
+test.each<[string, string | undefined]>([["default", undefined], ["already selected", HIGH]])("no option request for %s effort", async (_, effort) => {
+  const { store, submitDraft, setOption } = withEffort(startedChat(HIGH))
+  await startSession(store, PLACE, { text: PROMPT, effort })
+  expect(setOption).not.toHaveBeenCalled()
+  expect(submitDraft).toHaveBeenCalledTimes(1)
+})
+
+test.each<[string, ReturnType<typeof startedChat>, OptionOutcome | null]>([
+  ["different Plan model", startedChat(LOW, "plan/model"), null],
+  ["unsupported", startedChat(LOW, MODEL, [LOW]), null],
+  ["refused", startedChat(), { status: "refused", reason: REFUSED }],
+  ["unavailable", startedChat(), OPTION_UNAVAILABLE],
+  ["unconfirmed", startedChat(), OPTION_APPLIED],
+  ["disconnected", startedChat(), OPTION_APPLIED],
+  ["rejected", startedChat(), OPTION_UNAVAILABLE],
+])("%s effort keeps the prompt and files with a notice on the created chat", async (reason, sessions, outcome) => {
+  const { store, newSession, submitDraft, setDraft, setOption, answer } = withEffort(sessions)
+  const attachments = [textAttachment(OTHER_PROMPT)]
+  const started = startSession(store, PLACE, { mode: MODE_PLAN, text: PROMPT, effort: HIGH, attachments })
+  await Promise.resolve()
+  store.setState({ activeSessionId: SECOND })
+  if (reason === "disconnected") store.setState({ sessions: startedChat(HIGH), chatConnection: "reconnecting" })
+  if (reason === "rejected") answer.reject(new Error(REFUSED))
+  else if (outcome) answer.resolve(outcome)
+  expect(await started).toBe(STARTED)
+  expect(newSession).toHaveBeenCalledTimes(1)
+  expect(setOption).toHaveBeenCalledTimes(outcome ? 1 : 0)
+  expect(submitDraft).not.toHaveBeenCalled()
+  expect(setDraft).toHaveBeenCalledWith(STARTED, { text: PROMPT, attachments })
+  expect(controlsOf(store.getState(), STARTED).queueNotice?.text).toContain("effort")
+  expect(controlsOf(store.getState(), SECOND).queueNotice).toBeNull()
+})
+
+test.each(["left", "draft only", "edited", "empty"])("confirmed effort respects the handoff: %s", async handoff => {
+  const { store, setOption, answer, submitDraft, setDraft } = withEffort()
+  let present = true
+  const started = startSession(store, PLACE, { text: handoff === "empty" ? "" : PROMPT, effort: HIGH, sends: handoff !== "draft only", proceed: () => present })
+  await Promise.resolve()
+  expect(setOption).toHaveBeenCalledWith(STARTED, EFFORT_OPTION, HIGH)
+  if (handoff === "left") present = false
+  if (handoff === "edited") store.setState({ drafts: { [STARTED]: { text: OTHER_PROMPT, attachments: [] } } })
+  store.setState({ sessions: startedChat(HIGH) })
+  answer.resolve(OPTION_APPLIED)
+  await started
+  expect(submitDraft).not.toHaveBeenCalled()
+  if (handoff === "empty") expect(setDraft).not.toHaveBeenCalled()
+  else expect(setDraft).toHaveBeenCalledWith(STARTED, { text: handoff === "edited" ? `${OTHER_PROMPT}\n${PROMPT}` : PROMPT, attachments: [] })
+  expect(controlsOf(store.getState(), STARTED).queueNotice).toBeNull()
 })
 
 test("a fresh checkout uses the selected node and never starts a session by itself", async () => {

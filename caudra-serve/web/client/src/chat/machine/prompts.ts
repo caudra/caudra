@@ -370,6 +370,7 @@ export function handlePrompt(ctx: Ctx, msg: Msg): boolean {
     }
     case "OptionAnswered":
       enqueue(ctx, msg.sessionId, { type: "config", configOptions: msg.configOptions, omitted: omittedCount(msg.meta) })
+      ctx.urgent = true
       emit(ctx, { type: "Done", request: msg.request, option: OPTION_APPLIED })
       return true
     case "OptionFailed":
