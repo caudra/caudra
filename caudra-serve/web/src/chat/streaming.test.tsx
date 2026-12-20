@@ -139,6 +139,14 @@ describe("safe streaming boundaries", () => {
     expect(host.textContent).toBe("Ship the fix now")
   })
 
+  test("catching up a long reply reveals only recent words without trimming the reply", () => {
+    const host = document.createElement("div")
+    const long = "Long paragraph. ".repeat(500)
+    host.innerHTML = renderToStaticMarkup(<Markdown streaming text={`Earlier.\n\n${long}\n\nLatest words.`} />)
+    expect(host.querySelectorAll("p")[1]!.textContent).toBe(long.trim())
+    expect([...host.querySelectorAll(STREAM_WORD_SELECTOR)].map((word) => word.textContent)).toEqual(["Latest", "words."])
+  })
+
   test("a streaming link and inline code keep their text whole", () => {
     const html = renderToStaticMarkup(<Markdown streaming text="Open https://example.com/a and run `cargo test` now" />)
     expect(html).toContain(">https://example.com/a</a>")

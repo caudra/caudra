@@ -4,7 +4,6 @@ import { useDefaultLayout } from "react-resizable-panels"
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "#web/components/ui/resizable"
 
 import type { EditRequest } from "@/acp/changes"
-import { useTurnEndRefresh } from "@/changes/turn-end-refresh"
 
 import { Composer } from "#web/composer/composer"
 import { HeldPrompts } from "#web/composer/held-prompts"
@@ -23,10 +22,9 @@ import { revealKeys, type CallSite } from "@/chat/reveal"
 import { NO_TODOS, todosOf } from "@/chat/todos/model"
 import { TodoPanel } from "#web/chat/todos/panel"
 import { SessionControlsPanel, type ControlsSection } from "#web/controls/button"
-import { ServicesContext, useEarlierHistory, useSessionTranscript, type ChatServices } from "@/chat/transcript"
+import { ServicesContext, useEarlierHistory, usePicked, useSessionTranscript, type ChatServices } from "@/chat/transcript"
 import { TurnFooter } from "#web/chat/turn/footer"
-import { lastPrompt } from "@/chat/turns"
-import type { ChatSession, SessionFields, Transcript } from "@/chat/types"
+import type { ChatSession, Transcript } from "@/chat/types"
 import { Notice } from "#web/components/surfaces/notice"
 import { useSideViewMode } from "#web/components/surfaces/side-view"
 import { Button } from "#web/components/ui/button"
@@ -34,7 +32,6 @@ import { Input } from "#web/components/ui/input"
 import { closedNotice, REOPEN } from "@/headless/composer"
 import { sessionOn } from "@/nodes/routing"
 import { HeldBanner } from "#web/sessions/held-banner"
-import { RenameSessionDialog } from "#web/sessions/rename-dialog"
 import { StoppedBanner } from "#web/sessions/stopped-banner"
 import { OpenHooks } from "#web/status/activity-chips"
 import { StatusStrip } from "#web/status/strip"
@@ -176,7 +173,6 @@ export const MACHINE_NOTICES: Partial<Record<Reach, string>> = {
 
 function Session({ session }: { session: ChatSession }) {
   const running = session.turn !== null
-  const fields: SessionFields = useSessionExcept(session.id, STREAMED_KEYS) ?? session
   const writable = useApp((state) => sessionWritable(state, session.id))
   const ready = writable && session.readiness === "ready"
   const outputPage = useApp((state) => state.outputPage)
@@ -205,18 +201,18 @@ function Session({ session }: { session: ChatSession }) {
     [session.id]
   )
   const revealing = useApp((state) => state.chatReveal[session.id])
+  const target = useApp((state) => revealing && "reopen" in revealing ? state.sessions[session.id] : undefined)
   const revealedInChat = useApp((state) => state.revealedInChat)
   const reveal = useMemo<CallSite | null>(() => {
     if (revealing === undefined) return null
     if (!("reopen" in revealing)) return revealing.lane === null ? revealing : null
     const { reopen } = revealing
-    return { lane: null, keys: revealKeys(session, reopen), expand: reopen.kind === "shell" && reopen.shell?.subagent === undefined }
-  }, [session, revealing])
+    return target ? { lane: null, keys: revealKeys(target, reopen), expand: reopen.kind === "shell" && reopen.shell?.subagent === undefined } : null
+  }, [target, revealing])
   const revealed = useCallback(() => revealedInChat(session.id), [revealedInChat, session.id])
   useEffect(() => {
     if (reveal?.keys.length === 0 && session.readiness !== "loading") revealed()
   }, [reveal, session.readiness, revealed])
-  useTurnEndRefresh(session.id, lastPrompt(session.turns), running)
   const [controls, setControls] = useState<{ section?: ControlsSection } | null>(null)
   const actions = useMemo(
     () => <ChatActions sessionId={session.id} node={session.node} cwd={session.cwd} openControls={() => setControls({})} />,
@@ -242,10 +238,11 @@ function Session({ session }: { session: ChatSession }) {
   const todoPanel = useId()
   const [statusSlot, setStatusSlot] = useState<HTMLDivElement | null>(null)
   const [queueSlot, setQueueSlot] = useState<HTMLSpanElement | null>(null)
-  const todos = child === null ? todosOf(session, null) : NO_TODOS
+  const todos = useApp((state) => child === null ? todosOf(state.sessions[session.id], null) : NO_TODOS)
+  const items = usePicked(transcript, ({ entities }) => session.asks.length ? entities : session.entities)
   const seat = (
     <fieldset disabled={!writable} className="contents">
-      <AttentionSeat sessionId={session.id} asks={session.asks} subagents={session.subagents} items={session.entities} answer={answer} openChild={(subagentId) => openChild(session.id, subagentId)} shownChild={child} />
+      <AttentionSeat sessionId={session.id} asks={session.asks} subagents={session.subagents} items={items} answer={answer} openChild={(subagentId) => openChild(session.id, subagentId)} shownChild={child} />
       <PlanReady sessionId={session.id} />
     </fieldset>
   )
@@ -265,9 +262,6 @@ function Session({ session }: { session: ChatSession }) {
       <div ref={setPane} className="flex min-h-0 flex-1 flex-col" data-testid="chat" data-session-id={session.id} data-busy={running}>
         <SideQuestionPanel sessionId={session.id} />
         {controls && <SessionControlsPanel sessionId={session.id} section={controls.section} close={() => setControls(null)} />}
-        <RenameSessionDialog
-          session={{ id: session.id, cwd: session.cwd ?? "", title: session.title, name: session.title || UNTITLED_SESSION, node: session.node }}
-        />
         <ResizablePanelGroup orientation="horizontal" className="relative min-h-0 flex-1" defaultLayout={layout.defaultLayout} onLayoutChanged={split ? layout.onLayoutChanged : undefined}>
           <ResizablePanel id={MAIN_PANEL} minSize={split ? "420px" : 0} className="flex min-h-0 flex-col" inert={covered} data-testid="parent-lane">
             <ServicesContext value={services}>
@@ -290,7 +284,7 @@ function Session({ session }: { session: ChatSession }) {
               {!seatInChild && seat}
               <HeldPrompts sessionId={session.id} />
             </div>
-            <Composer session={fields} ready={ready} statusRef={setStatusSlot} queueSummaryIn={queueSlot} />
+            <Composer session={session} ready={ready} statusRef={setStatusSlot} queueSummaryIn={queueSlot} />
             {statusSlot &&
               createPortal(
                 <OpenHooks value={openHooks}>
@@ -321,19 +315,15 @@ function changedOnlyIn(shown: ChatSession, next: ChatSession, ignored: ReadonlyS
   return keys.length === Object.keys(shown).length && keys.every((key) => ignored.has(key) || shown[key] === next[key])
 }
 
-/** `sessionId`'s session, the same object while only `ignored` changes. */
-function useSessionExcept(sessionId: string, ignored: ReadonlySet<keyof ChatSession>): ChatSession | null {
+/** `sessionId`'s session, the same object across progress frames, so they never draw the pane again. */
+function useShownSession(sessionId: string): ChatSession | null {
   const shown = useRef<ChatSession | null>(null)
   return useApp((state) => {
     const next = state.sessions[sessionId] ?? null
-    if (next === null || shown.current === null || !changedOnlyIn(shown.current, next, ignored)) shown.current = next
+    if (shown.current === next) return next
+    if (next === null || shown.current === null || !changedOnlyIn(shown.current, next, STREAMED_KEYS)) shown.current = next
     return shown.current
   })
-}
-
-/** `sessionId`'s session, the same object across progress frames, so they never draw the pane again. */
-function useShownSession(sessionId: string): ChatSession | null {
-  return useSessionExcept(sessionId, PREFILL_KEYS)
 }
 
 /** The chat of `sessionId`, with what keeps it from working now. */

@@ -10,7 +10,9 @@ import { CloseTabsDialog } from "#web/center/close-tabs"
 import { CenterContext, useCenter, type TabBarEdges } from "#web/center/context"
 import { activeTab, focusedSession, groupOf, isIncognitoTab, type CenterTab, type ChatTab, type LayoutNode, type TabId } from "@/center/model"
 import { TabGroupView } from "#web/center/tab-group"
-import { ChatPane } from "#web/chat/chat-pane"
+import { useTurnEndRefresh } from "@/changes/turn-end-refresh"
+import { ChatPane, UNTITLED_SESSION } from "#web/chat/chat-pane"
+import { lastPrompt } from "@/chat/turns"
 import { MainPane, NewChat } from "#web/components/main-pane"
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "#web/components/ui/resizable"
 import { useIncognito } from "@/incognito"
@@ -18,6 +20,7 @@ import { useIntelKeys } from "#web/intel/keys"
 import { nodeOf } from "@/lib/node"
 import { isSignedIn } from "#web/lib/server-status"
 import { followFocusedChat, useOnFleetPage } from "#web/router"
+import { RenameSessionDialog } from "#web/sessions/rename-dialog"
 import { linkedMachines, servesTerminals, useApp } from "@/store"
 
 const Home = lazy(() => import("#web/home/home"))
@@ -101,6 +104,17 @@ function TerminalContent({ tab, focused }: { tab: Extract<CenterTab, { kind: "te
   )
 }
 
+function ChatTabServices({ sessionId }: { sessionId: string }) {
+  const session = useApp(useShallow((state) => {
+    const session = state.sessions[sessionId]
+    if (!session) return null
+    const { id, cwd, title, node, turns, turn } = session
+    return { id, cwd: cwd ?? "", title, node, name: title || UNTITLED_SESSION, prompt: lastPrompt(turns), running: turn !== null }
+  }))
+  useTurnEndRefresh(sessionId, session?.prompt ?? null, session?.running ?? false)
+  return session && <RenameSessionDialog session={session} />
+}
+
 /** A chat tab's session, loaded once its tab shows when the address does
  * not name it. */
 function ChatContent({ tab, shown }: { tab: ChatTab; shown: boolean }) {
@@ -112,7 +126,10 @@ function ChatContent({ tab, shown }: { tab: ChatTab; shown: boolean }) {
   }, [shown, online, loaded, tab, openInBackground])
   return (
     <MainPane>
-      <ChatPane sessionId={tab.session} />
+      <ChatTabServices sessionId={tab.session} />
+      <Activity mode={shown ? "visible" : "hidden"}>
+        <ChatPane sessionId={tab.session} />
+      </Activity>
     </MainPane>
   )
 }

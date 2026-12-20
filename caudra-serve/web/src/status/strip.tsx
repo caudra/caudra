@@ -1,4 +1,5 @@
 import { memo, useLayoutEffect, useRef, type ReactNode, type Ref } from "react"
+import { useShallow } from "zustand/react/shallow"
 
 import { contextPercent } from "@/provider-accounts/usage"
 import { Clock } from "#web/chat/clock-leaf"
@@ -91,8 +92,8 @@ export const StatusStrip = memo(function StatusStrip({
   queueRef?: Ref<HTMLSpanElement>
   actions?: ReactNode
 }) {
-  const activity = activityOf(session)
-  const startedAt = session.turn === null ? null : (lastTurn(session.turns)?.startedAt ?? null)
+  const activity = useApp(useShallow((state) => activityOf(state.sessions[session.id] ?? session)))
+  const startedAt = useApp((state) => session.turn === null ? null : (lastTurn((state.sessions[session.id] ?? session).turns)?.startedAt ?? null))
   const { usage, totals } = session
   const reported = usage !== null || totals.reports > 0
   return (
