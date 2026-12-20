@@ -12,6 +12,33 @@ class HomeTest {
     private val other = last.copy(node = "other", updated = 4L)
     private val waiting = last.copy(id = "2", status = "waiting", updated = 1L)
 
+    @Test fun launcherShowsThreeDistinctRecentChatsWithoutPreviews() {
+        val latest = waiting.copy(id = "3", title = "  Fix\nthe\tbuild", preview = "private", updated = 5L)
+        val state = HubState(active = Server("desk", "Desk"), sessions = listOf(waiting, last, other, latest, latest))
+        val shortcuts = state.recentShortcuts()
+        assertEquals(listOf("Fix the build", "2. A", "3. A"), shortcuts.map { it.label })
+        assertEquals(listOf(latest, other, last), shortcuts.map { state.shortcutSession(it.id) })
+        assertEquals(emptyList<ChatShortcut>(), state.copy(active = null).recentShortcuts())
+    }
+
+    @Test fun launcherBoundsTitlesAndSkipsInvalidSessionKeys() {
+        val unsafe = last.copy(id = "a/b", updated = 6L)
+        val split = last.copy(title = "a".repeat(47) + "\uD834\uDD1E")
+        val state = HubState(active = Server("desk", "Desk"), sessions = listOf(unsafe, split))
+        assertEquals("a".repeat(47), state.recentShortcuts().single().label)
+        assertNull(state.shortcutSession("desk/self/a/b"))
+    }
+
+    @Test fun oldShortcutCannotOpenTheSameSessionOnAnotherServerOrNode() {
+        val state = HubState(active = Server("one", "Desk"), sessions = listOf(last))
+        val id = state.recentShortcuts().single().id
+        assertNull(state.copy(active = Server("two", "Desk")).shortcutSession(id))
+        assertNull(state.copy(sessions = listOf(other)).shortcutSession(id))
+        assertNull(state.copy(sessions = null).shortcutSession(id))
+        val moved = last.copy(host = "holder", title = "Renamed")
+        assertEquals(moved, state.copy(sessions = listOf(moved)).shortcutSession(id))
+    }
+
     @Test fun matchingComputerNamesStayDistinctAfterRepairingInAnotherOrder() {
         val first = Server("abcdef123", "Desk")
         val second = Server("abcdef234", "Desk")

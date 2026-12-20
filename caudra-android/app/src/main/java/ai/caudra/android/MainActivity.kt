@@ -158,7 +158,7 @@ class MainActivity : ComponentActivity() {
         lifecycleScope.launch {
             model.state.first { it.ready }
             lifecycle.withResumed {
-                if (model.shares.active || model.state.value.notification != null) return@withResumed
+                if (model.shares.active || model.state.value.link != null) return@withResumed
                 val preferences = getSharedPreferences("navigation", MODE_PRIVATE)
                 if (preferences.getBoolean(NOTIFICATION_PROMPTED, false)) return@withResumed
                 preferences.edit().putBoolean(NOTIFICATION_PROMPTED, true).apply()
@@ -172,12 +172,16 @@ class MainActivity : ComponentActivity() {
 
     private fun receive(incoming: Intent) {
         if (incoming.action == Intent.ACTION_MAIN || incoming.action == null) return requestStartupNotifications()
+        if (incoming.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) return
+        if (incoming.action == shortcutAction) {
+            setIntent(Intent(Intent.ACTION_MAIN))
+            incoming.getStringExtra(SHORTCUT_ID)?.let(model::openShortcut)
+            return
+        }
         if (incoming.action != Intent.ACTION_SEND && incoming.action != Intent.ACTION_SEND_MULTIPLE) return
         setIntent(Intent(Intent.ACTION_MAIN))
-        if (incoming.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY == 0) {
-            model.consumedNotification()
-            model.shares.receive(incoming)
-        }
+        model.consumedLink()
+        model.shares.receive(incoming)
     }
 
     override fun onStart() {
@@ -231,7 +235,7 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server) {
     var projectRefresh by remember { mutableIntStateOf(0) }
     var projects by rememberSaveable { mutableStateOf(false) }
     var appLink by remember { mutableStateOf<String?>(null) }
-    var sharedDraft by rememberSaveable { mutableIntStateOf(0) }
+    var draftGeneration by rememberSaveable { mutableIntStateOf(0) }
     val outbox = model.outbox(server)
     val pending by outbox.entries.collectAsStateWithLifecycle()
     val held = remember(pending) {
@@ -296,10 +300,11 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server) {
     }
     val share by model.shares.state.collectAsStateWithLifecycle()
     if (state.showingPrivate || files != null) {
-        LaunchedEffect(share != null, state.notification) {
+        LaunchedEffect(share != null, state.link) {
             val action = when {
                 share != null -> "choose where to share"
-                state.notification != null -> "open the notification"
+                state.link is ShortcutLink -> "open the shortcut"
+                state.link != null -> "open the notification"
                 else -> return@LaunchedEffect
             }
             val screen = if (state.showingPrivate) "incognito chat" else "the file explorer"
@@ -322,19 +327,37 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server) {
             destinationKey = place?.key
             if (session != null) model.opened(session)
             selected = session?.key.orEmpty()
-            sharedDraft++
+            draftGeneration++
         }, { projectRefresh++ })
         return
     }
-    LaunchedEffect(state.notification, state.sessions, state.offline) {
-        val link = state.notification ?: return@LaunchedEffect
+    LaunchedEffect(state.link, state.sessions, state.offline) {
+        val link = state.link ?: return@LaunchedEffect
+        if (link is ShortcutLink) {
+            if (state.sessions == null && !state.offline) return@LaunchedEffect
+            model.consumedLink()
+            val row = if (link.id == NEW_SESSION) null else state.shortcutSession(link.id)
+            if (state.offline || (link.id != NEW_SESSION && row == null)) {
+                val message = if (state.offline) "Reconnect to open this shortcut." else "This chat isn’t available on this computer."
+                Toast.makeText(model.getApplication(), message, Toast.LENGTH_LONG).show()
+                return@LaunchedEffect
+            }
+            menu = false
+            overlay = null
+            tab = Tab.Home
+            destinationKey = null
+            if (row != null) model.opened(row) else draftGeneration++
+            selected = row?.key.orEmpty()
+            return@LaunchedEffect
+        }
+        if (link !is NotificationLink) return@LaunchedEffect
         if (link.server != server) {
-            if (link.server in state.servers) model.select(link.server, notification = link) else model.consumedNotification()
+            if (link.server in state.servers) model.select(link.server, notification = link) else model.consumedLink()
             return@LaunchedEffect
         }
         val target = link.target
         if (target is NotificationTarget.Chat && state.sessions == null && !state.offline) return@LaunchedEffect
-        model.consumedNotification()
+        model.consumedLink()
         menu = false
         overlay = null
         tab = Tab.Home
@@ -366,7 +389,7 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server) {
         return
     }
     val close = { selected = null; model.refresh() }
-    if (tab == Tab.Home && selected == null && !menu && state.notification == null && !state.offline && state.sessions != null) {
+    if (tab == Tab.Home && selected == null && !menu && state.link == null && !state.offline && state.sessions != null) {
         NotificationSetup(model.push, server.label(state.servers)) { overlay = Overlay.Notifications }
     }
     val start: (String?) -> Unit = { destinationKey = it; selected = "" }
@@ -448,7 +471,7 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server) {
                 conversation?.let { chat ->
                     Box(Modifier.weight(if (wide) 1.5f else 1f)) {
                         NavigationGestures(!state.offline && !menu, { workspace(false) }, { workspace(true) }, ::terminals) {
-                            key(selected, destinationKey, sharedDraft) {
+                            key(selected, destinationKey, draftGeneration) {
                                 ChatScreen(model.client, server, chat.session, if (state.offline) emptyList() else state.sessions.orEmpty(),
                                     model.drafts(server), outbox, close, model::opened, open, destinationKey, state.last, model.launches(server), model.push,
                                     startPrivate = if (state.incognito == null) ({ place -> close(); model.openPrivate(place) }) else null)

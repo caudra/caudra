@@ -28,13 +28,16 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
-internal data class NotificationLink(val server: Server, val target: NotificationTarget)
+internal sealed interface LaunchLink
+internal data class NotificationLink(val server: Server, val target: NotificationTarget) : LaunchLink
+internal data class ShortcutLink(val id: String) : LaunchLink
 
 internal data class HubState(
     val ready: Boolean = false,
@@ -50,7 +53,7 @@ internal data class HubState(
     val terminal: TerminalChoice? = null,
     val incognito: PrivateChat? = null,
     val showingPrivate: Boolean = false,
-    val notification: NotificationLink? = null,
+    val link: LaunchLink? = null,
 )
 
 internal class HubModel(app: Application) : AndroidViewModel(app) {
@@ -70,6 +73,7 @@ internal class HubModel(app: Application) : AndroidViewModel(app) {
     private var foreground = false
 
     init {
+        viewModelScope.launch(Dispatchers.IO) { app.publishShortcuts(state) }
         viewModelScope.launch {
             try {
                 val servers = withContext(Dispatchers.IO) {
@@ -91,7 +95,7 @@ internal class HubModel(app: Application) : AndroidViewModel(app) {
         stop()
         preferences.edit().putString("server", server?.id).apply()
         mutable.value = HubState(ready = true, servers = servers, active = server,
-            pairing = server == null, last = preferences.getString("last.${server?.id}", null), notification = notification)
+            pairing = server == null, last = preferences.getString("last.${server?.id}", null), link = notification)
         push.select(server)
         refresh()
     }
@@ -104,10 +108,18 @@ internal class HubModel(app: Application) : AndroidViewModel(app) {
         val server = state.value.servers.firstOrNull { it.id == instance } ?: return
         val destination = notificationTarget(path) ?: return
         if (state.value.busy || state.value.pairing || shares.active) return
-        mutable.update { it.copy(notification = NotificationLink(server, destination)) }
+        mutable.update { it.copy(link = NotificationLink(server, destination)) }
     }
 
-    fun consumedNotification() = mutable.update { it.copy(notification = null) }
+    fun openShortcut(id: String) {
+        viewModelScope.launch {
+            state.first { it.ready }
+            if (state.value.busy || state.value.pairing || shares.active) return@launch
+            mutable.update { it.copy(link = ShortcutLink(id)) }
+        }
+    }
+
+    fun consumedLink() = mutable.update { it.copy(link = null) }
 
     fun opened(session: Session) {
         preferences.edit().putString("last.${state.value.active?.id}", session.key).apply()
