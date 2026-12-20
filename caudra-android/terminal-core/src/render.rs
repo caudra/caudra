@@ -87,6 +87,7 @@ pub struct Cursor {
 pub struct TextRun {
     pub column: u16,
     pub columns: u16,
+    pub single_cell: bool,
     pub text: String,
     pub foreground: u32,
     pub background: u32,
@@ -140,7 +141,7 @@ struct Run {
     column: usize,
     columns: usize,
     text: String,
-    wide: bool,
+    isolated: bool,
     style: Style,
 }
 
@@ -148,7 +149,7 @@ impl Run {
     /// Whether blank cells of this run look the same as the line's background fill.
     fn is_plain(&self, background: u32) -> bool {
         let style = &self.style;
-        !self.wide
+        !self.isolated
             && style.background == background
             && !style.selected
             && style.underline == Underline::None
@@ -174,6 +175,7 @@ impl Run {
         TextRun {
             column: to_u16(self.column),
             columns: to_u16(self.columns),
+            single_cell: self.isolated || self.columns == 1,
             text: self.text,
             foreground: style.foreground,
             background: style.background,
@@ -257,6 +259,7 @@ impl State {
             let selected =
                 selection.is_some_and(|range| range.contains(Point::new(line, Column(column))));
             let wide = cell.flags.contains(Flags::WIDE_CHAR);
+            let isolated = wide || cell.zerowidth().is_some_and(|marks| !marks.is_empty());
             let character = if cell.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER) {
                 BLANK
             } else {
@@ -270,7 +273,7 @@ impl State {
                     });
             if let Some(run) = current
                 .as_mut()
-                .filter(|run| styled_like_previous && !wide && !run.wide)
+                .filter(|run| styled_like_previous && !isolated && !run.isolated)
             {
                 run.columns += 1;
                 push_cell(&mut run.text, character, cell);
@@ -278,7 +281,7 @@ impl State {
             }
             let style = self.style(cell, selected);
             match current.as_mut() {
-                Some(run) if !wide && !run.wide && run.style == style => {
+                Some(run) if !isolated && !run.isolated && run.style == style => {
                     run.columns += 1;
                     push_cell(&mut run.text, character, cell);
                 }
@@ -290,7 +293,7 @@ impl State {
                         column,
                         columns: if wide { 2 } else { 1 },
                         text,
-                        wide,
+                        isolated,
                         style,
                     });
                 }

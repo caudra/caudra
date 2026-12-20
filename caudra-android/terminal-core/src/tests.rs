@@ -122,16 +122,26 @@ fn attributes_map_to_run_fields() {
 #[test]
 fn runs_split_by_style_and_wide_characters() {
     let terminal = terminal();
-    terminal.feed("ab\x1b[31mc\x1b[0m漢e\u{0301}".as_bytes().to_vec());
+    terminal.feed(
+        "ab\x1b[31mc\x1b[0m漢\u{fe00}e\u{0301}fg"
+            .as_bytes()
+            .to_vec(),
+    );
     let frame = terminal.render(false);
-    let runs: Vec<(u16, u16, &str)> = frame.lines[0]
+    let runs: Vec<_> = frame.lines[0]
         .runs
         .iter()
-        .map(|run| (run.column, run.columns, run.text.as_str()))
+        .map(|run| (run.column, run.columns, run.single_cell, run.text.as_str()))
         .collect();
     assert_eq!(
         runs,
-        [(0, 2, "ab"), (2, 1, "c"), (3, 2, "漢"), (5, 1, "e\u{0301}")]
+        [
+            (0, 2, false, "ab"),
+            (2, 1, true, "c"),
+            (3, 2, true, "漢\u{fe00}"),
+            (5, 1, true, "e\u{0301}"),
+            (6, 2, false, "fg")
+        ]
     );
 }
 

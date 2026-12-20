@@ -44,7 +44,7 @@ private const val MAX_ROWS = 500
 internal enum class Latch { Off, Next, Locked }
 
 internal class TerminalView(context: Context, private val link: TerminalLink) : View(context) {
-    private val grid = TerminalGrid()
+    private val grid = TerminalGrid(context)
     private var size = TerminalSize(80u, 24u, 1u, 1u)
     private fun newEmulator() = TerminalEmulator(
         TerminalConfig(size, SCROLLBACK, defaultTheme(), ClipboardPolicy.COPY_ONLY, false),

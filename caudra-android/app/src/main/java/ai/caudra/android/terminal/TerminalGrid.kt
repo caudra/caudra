@@ -1,30 +1,69 @@
 package ai.caudra.android.terminal
 
+import ai.caudra.android.R
 import ai.caudra.terminal.CursorShape
 import ai.caudra.terminal.Frame
 import ai.caudra.terminal.FrameLine
 import ai.caudra.terminal.TextRun
 import ai.caudra.terminal.Underline
+import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Paint
-import android.graphics.Typeface
-import kotlin.math.ceil
+import android.graphics.text.TextRunShaper
+import android.os.Build
+import androidx.annotation.RequiresApi
+import androidx.core.content.res.ResourcesCompat
 import kotlin.math.hypot
 import kotlin.math.roundToInt
 
 private const val SELECTION = 0x668A80FF
+private val printable = ('!'..'~').joinToString("")
+
+@RequiresApi(31)
+private class AsciiGlyphs(paint: Paint) {
+    private val shaped = TextRunShaper.shapeTextRun(printable, 0, printable.length, 0, printable.length, 0f, 0f, false, paint)
+    private val font = shaped.getFont(0)
+    private val ids = IntArray(printable.length) { shaped.getGlyphId(it) }
+    private var glyphs = IntArray(0)
+    private var positions = FloatArray(0)
+
+    fun reserve(count: Int) {
+        if (count > glyphs.size) {
+            glyphs = IntArray(count)
+            positions = FloatArray(count * 2)
+        }
+    }
+
+    fun put(index: Int, char: Char, x: Float, y: Float) {
+        glyphs[index] = ids[char - '!']
+        positions[index * 2] = x
+        positions[index * 2 + 1] = y
+    }
+
+    fun draw(canvas: Canvas, count: Int, paint: Paint) {
+        canvas.drawGlyphs(glyphs, 0, positions, 0, count, font, paint)
+    }
+}
 
 internal data class Handle(val row: UShort, val column: UShort, val x: Float, val y: Float) {
     fun distance(px: Float, py: Float) = hypot(x - px, y - py)
 }
 
-internal class TerminalGrid {
-    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { typeface = Typeface.MONOSPACE }
+internal class TerminalGrid(context: Context) {
+    private val regular = requireNotNull(ResourcesCompat.getFont(context, R.font.jetbrains_mono_nl))
+    private val bold = requireNotNull(ResourcesCompat.getFont(context, R.font.jetbrains_mono_nl_bold))
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        typeface = regular
+        textSize = 100f
+    }
+    private val ascii = if (Build.VERSION.SDK_INT >= 31) AsciiGlyphs(paint) else null
+    private val asciiBold = if (Build.VERSION.SDK_INT >= 31) AsciiGlyphs(Paint(paint).apply { typeface = bold }) else null
+    private val advance = paint.measureText("M") / paint.textSize
+    private lateinit var glyphs: TerminalGlyphs
     private var lines = emptyArray<FrameLine?>()
     var cellWidth = 1
         private set
-    var cellHeight = 1
-        private set
+    val cellHeight get() = cellWidth * 2
     private var baseline = 0f
     var start: Handle? = null
         private set
@@ -32,15 +71,15 @@ internal class TerminalGrid {
         private set
 
     fun measure(size: Float) {
-        paint.textSize = size
-        paint.textScaleX = 1f
-        paint.isFakeBoldText = false
+        val width = (size * advance).roundToInt().coerceAtLeast(4)
+        if (width == cellWidth) return
+        cellWidth = width
+        glyphs = TerminalGlyphs(width)
+        paint.typeface = regular
+        paint.textSize = width / advance
         paint.textSkewX = 0f
-        cellWidth = paint.measureText("M").roundToInt().coerceAtLeast(1)
-        val metrics = paint.fontMetrics
-        cellHeight = ceil(metrics.bottom - metrics.top).toInt().coerceAtLeast(1)
-        baseline = -metrics.top
-        paint.strokeWidth = (size / 16).coerceAtLeast(1f)
+        baseline = ((cellHeight - paint.ascent() - paint.descent()) / 2).roundToInt().toFloat()
+        paint.strokeWidth = (paint.textSize / 16).coerceAtLeast(1f)
     }
 
     fun update(frame: Frame) {
@@ -124,10 +163,8 @@ internal class TerminalGrid {
             CursorShape.HIDDEN -> Unit
         }
         if (preedit.isEmpty()) return
-        paint.textScaleX = 1f
+        paint.typeface = regular
         paint.textSkewX = 0f
-        paint.isFakeBoldText = false
-        paint.isStrikeThruText = false
         val width = paint.measureText(preedit)
         val origin = x.coerceAtMost(canvas.width - width)
         paint.color = background
@@ -139,14 +176,51 @@ internal class TerminalGrid {
     }
 
     private fun drawRun(canvas: Canvas, run: TextRun, y: Float, color: Int) {
-        if (run.text.isEmpty()) return
+        val text = run.text
+        if (text.isEmpty()) return
         paint.color = color
-        paint.isFakeBoldText = run.bold
+        paint.typeface = if (run.bold) bold else regular
         paint.textSkewX = if (run.italic) -0.25f else 0f
-        paint.isStrikeThruText = run.strikeout
-        paint.textScaleX = 1f
-        val measured = paint.measureText(run.text)
-        if (measured > 0) paint.textScaleX = cellWidth * run.columns.toFloat() / measured
-        canvas.drawText(run.text, run.column.toFloat() * cellWidth, y + baseline, paint)
+        val left = run.column.toFloat() * cellWidth
+        val width = run.columns.toInt() * cellWidth
+        if (run.strikeout) canvas.drawLine(left, y + cellWidth, left + width, y + cellWidth, paint)
+        if (run.singleCell && (text.length > 1 || run.columns.toInt() > 1)) {
+            drawCell(canvas, text, 0, text.length, left, y, width)
+            return
+        }
+        val batch = if (run.bold) asciiBold else ascii
+        if (Build.VERSION.SDK_INT >= 31) batch?.reserve(text.length)
+        var count = 0
+        var x = left
+        var index = 0
+        while (index < text.length) {
+            val start = index
+            when (val char = text[index++]) {
+                ' ' -> Unit
+                in '!'..'~' -> if (Build.VERSION.SDK_INT >= 31 && batch != null) {
+                    batch.put(count++, char, x, y + baseline)
+                } else {
+                    canvas.drawText(text, start, index, x, y + baseline, paint)
+                }
+                in '─'..'▟', in '\u2800'..'\u28ff' -> glyphs.draw(canvas, char, x, y, paint)
+                else -> {
+                    if (char.isHighSurrogate()) index++
+                    drawCell(canvas, text, start, index, x, y, cellWidth)
+                }
+            }
+            x += cellWidth
+        }
+        if (Build.VERSION.SDK_INT >= 31 && count > 0) batch?.draw(canvas, count, paint)
+    }
+
+    private fun drawCell(canvas: Canvas, text: String, start: Int, end: Int, x: Float, y: Float, width: Int) {
+        val measured = paint.measureText(text, start, end)
+        val size = paint.textSize
+        val scale = if (measured > width) width / measured else 1f
+        if (scale < 1f) paint.textSize = size * scale
+        val origin = x + (width - measured * scale) / 2
+        val base = y + cellWidth + (baseline - cellWidth) * scale
+        canvas.drawText(text, start, end, origin, base, paint)
+        if (scale < 1f) paint.textSize = size
     }
 }
