@@ -1,4 +1,4 @@
-import { createContext, useContext } from "react"
+import { createContext, useContext, useSyncExternalStore } from "react"
 import { useStore } from "zustand"
 import { devtools } from "zustand/middleware"
 import { createStore, type StoreApi } from "zustand/vanilla"
@@ -282,6 +282,37 @@ export function createAppStore(storeDeps: StoreDeps): AppStore {
 }
 
 export const StoreContext = createContext<AppStore | null>(null)
+
+export function subscribeWhen(store: AppStore, changed: (next: AppState, previous: AppState) => boolean) {
+  const readers = new Set<() => void>()
+  let stop: (() => void) | undefined
+  return (read: () => void) => {
+    stop ??= store.subscribe((next, previous) => {
+      if (changed(next, previous)) for (const notify of readers) notify()
+    })
+    readers.add(read)
+    return () => {
+      readers.delete(read)
+      if (readers.size === 0) {
+        stop?.()
+        stop = undefined
+      }
+    }
+  }
+}
+
+export function watchFields<K extends keyof AppState>(...keys: K[]) {
+  const subscriptions = new WeakMap<AppStore, ReturnType<typeof subscribeWhen>>()
+  return function useFields<T>(select: (state: Pick<AppState, K>) => T): T {
+    const store = useContext(StoreContext)!
+    let subscribe = subscriptions.get(store)
+    if (!subscribe) {
+      subscribe = subscribeWhen(store, (next, previous) => keys.some(key => next[key] !== previous[key]))
+      subscriptions.set(store, subscribe)
+    }
+    return useSyncExternalStore(subscribe, () => select(store.getState()), () => select(store.getInitialState()))
+  }
+}
 
 export function useApp<T>(select: (state: AppState) => T): T {
   const store = useContext(StoreContext)

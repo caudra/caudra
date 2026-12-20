@@ -4,7 +4,7 @@ import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, Dia
 import { Input } from "#web/components/ui/input"
 import { baseName } from "@/lib/paths"
 import type { Worktree } from "@/projects/api"
-import { useApp } from "@/store"
+import { useApp, watchFields } from "@/store"
 import { useWorkbenchClient } from "#web/workbench/use-worktree"
 import { IntegrationFailure } from "../parts"
 import type { Owner, RepositorySummary } from "@/integrations/schema"
@@ -14,11 +14,12 @@ export type Destination = ReturnType<typeof publishConnections>[number]
 type Published = { repository: RepositorySummary; remote: string; added: boolean }
 
 export const PUBLISH_TO = "Publish to"
+const useDestinations = watchFields("integrations", "refreshIntegrations")
 
 /** Where `tree` can be published, none while there is no tree to publish. */
 export function usePublishDestinations(tree: Worktree | undefined): Destination[] {
-  const data = useApp(state => state.integrations)
-  const refresh = useApp(state => state.refreshIntegrations)
+  const data = useDestinations(state => state.integrations)
+  const refresh = useDestinations(state => state.refreshIntegrations)
   const wanted = tree !== undefined
   useEffect(() => { if (wanted) void refresh() }, [wanted, refresh])
   return tree ? publishConnections(data, tree.remote) : []

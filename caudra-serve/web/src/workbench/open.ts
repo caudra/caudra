@@ -1,8 +1,10 @@
+import { useContext } from "react"
+
 import { worktreeRef, type CenterTab, type CompareSide, type DiffTarget, type TabId, type WorktreeRef } from "@/center/model"
 import { usePhoneLayout } from "#web/hooks/use-mobile"
 import type { Worktree } from "@/projects/api"
 import { usePanel, useShowPanel } from "#web/router"
-import { useApp, type AppState } from "@/store"
+import { StoreContext, useApp, type AppState } from "@/store"
 import type { CompareOptions, DiffOptions, OpenFileOptions, Placing } from "@/store/center"
 import { folderHolding } from "@/workbench/model"
 import { workbenchClientIn, worktreeRefOf } from "./use-worktree"
@@ -47,31 +49,24 @@ export function useRevealFolder() {
 export function useOpenInTab(source?: TabId) {
   const phone = usePhoneLayout()
   const { setPanel } = usePanel()
-  const openFile = useApp(state => state.openFile)
-  const openDiff = useApp(state => state.openDiff)
-  const openGraph = useApp(state => state.openGraph)
-  const openCommit = useApp(state => state.openCommit)
-  const openMerge = useApp(state => state.openMerge)
-  const openCompare = useApp(state => state.openCompare)
-  const openCenterTab = useApp(state => state.openCenterTab)
-  const revealInFiles = useApp(state => state.revealInFiles)
+  const store = useContext(StoreContext)!
   const where: Placing = phone ? { side: false } : source === undefined ? {} : { source }
   const show = () => { if (phone) setPanel("chat") }
   return {
-    file: (worktree: WorktreeRef, path: string, options?: OpenFileOptions) => { openFile(worktree, path, { ...options, ...where }); show() },
+    file: (worktree: WorktreeRef, path: string, options?: OpenFileOptions) => { store.getState().openFile(worktree, path, { ...options, ...where }); show() },
     /** Opens the file and selects it in the Files tree, which a desktop shows at once. */
-    reveal: (worktree: WorktreeRef, path: string, intent?: OpenIntent) => { openFile(worktree, path, { ...intent, ...where }); revealInFiles(worktree, path); setPanel(phone ? "chat" : "files") },
+    reveal: (worktree: WorktreeRef, path: string, intent?: OpenIntent) => { store.getState().openFile(worktree, path, { ...intent, ...where }); store.getState().revealInFiles(worktree, path); setPanel(phone ? "chat" : "files") },
     /** Selects a folder in the Files tree without opening anything. */
-    revealFolder: (worktree: WorktreeRef, path: string) => { revealInFiles(worktree, path); setPanel("files") },
-    diff: (worktree: WorktreeRef, path: string, target: DiffTarget, options?: DiffOptions) => { openDiff(worktree, path, target, { ...options, ...where }); show() },
-    graph: (worktree: WorktreeRef, commit?: string) => { openGraph(worktree, commit); show() },
-    board: (worktree: WorktreeRef) => { openCenterTab({ kind: "board", ...worktreeRef(worktree) }, { focus: true }); show() },
-    commit: (worktree: WorktreeRef, id: string, intent?: OpenIntent) => { openCommit(worktree, id, { ...intent, ...where }); show() },
-    merge: (worktree: WorktreeRef, path: string, conflict?: number) => { openMerge(worktree, path, conflict); show() },
+    revealFolder: (worktree: WorktreeRef, path: string) => { store.getState().revealInFiles(worktree, path); setPanel("files") },
+    diff: (worktree: WorktreeRef, path: string, target: DiffTarget, options?: DiffOptions) => { store.getState().openDiff(worktree, path, target, { ...options, ...where }); show() },
+    graph: (worktree: WorktreeRef, commit?: string) => { store.getState().openGraph(worktree, commit); show() },
+    board: (worktree: WorktreeRef) => { store.getState().openCenterTab({ kind: "board", ...worktreeRef(worktree) }, { focus: true }); show() },
+    commit: (worktree: WorktreeRef, id: string, intent?: OpenIntent) => { store.getState().openCommit(worktree, id, { ...intent, ...where }); show() },
+    merge: (worktree: WorktreeRef, path: string, conflict?: number) => { store.getState().openMerge(worktree, path, conflict); show() },
     /** Opens what `head` changed against `base`: two folders or whole revisions in a compare tab. */
-    compare: (worktree: WorktreeRef, base: CompareSide, head: CompareSide, options?: CompareOptions) => { openCompare(worktree, base, head, { ...options, ...where }); show() },
+    compare: (worktree: WorktreeRef, base: CompareSide, head: CompareSide, options?: CompareOptions) => { store.getState().openCompare(worktree, base, head, { ...options, ...where }); show() },
     /** Shows one file as merging commit `head` into commit `base` would leave it. */
-    mergePreview: (worktree: WorktreeRef, preview: MergePreview) => { openCenterTab({ kind: "merge-preview", ...worktreeRef(worktree), ...preview }, { focus: true }); show() },
+    mergePreview: (worktree: WorktreeRef, preview: MergePreview) => { store.getState().openCenterTab({ kind: "merge-preview", ...worktreeRef(worktree), ...preview }, { focus: true }); show() },
   }
 }
 
