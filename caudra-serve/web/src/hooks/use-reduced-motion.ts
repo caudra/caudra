@@ -9,8 +9,10 @@ function subscribe(onChange: () => void) {
 }
 
 const reduced = () => matchMedia(REDUCED_MOTION).matches
+const inactive = () => false
+const skip = () => () => {}
 
 /** Whether the reader asked for reduced motion, which animations that CSS cannot turn off follow. */
-export function useReducedMotion(): boolean {
-  return useSyncExternalStore(subscribe, reduced, reduced)
+export function useReducedMotion(enabled = true): boolean {
+  return useSyncExternalStore(enabled ? subscribe : skip, enabled ? reduced : inactive, inactive)
 }

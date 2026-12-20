@@ -101,6 +101,16 @@ describe("safe streaming boundaries", () => {
     expect(renderToStaticMarkup(<Markdown streaming text={"| A | B |\n| --- | --- |\n| x"} />)).toContain("<table>")
   })
 
+  test.each(["End.", "A **word** in `text` ", "[a link](https://example.com)", "A `two word` span", "A **bold phrase**", "www.example.com", "\n# Heading"])("long live prose preserves the full parse and source offsets: %s", tail => {
+    const text = `Intro.\n\n${"A **word** in `text` ".repeat(220)}${tail}`
+    const paragraph = (streaming: boolean) => {
+      const host = document.createElement("div")
+      host.innerHTML = renderToStaticMarkup(<Markdown streaming={streaming} text={streaming ? text : streamingText(text)} />)
+      return host.querySelectorAll("p")[1]!.outerHTML
+    }
+    expect(paragraph(true)).toBe(paragraph(false))
+  })
+
   test("frozen block DOM and React renders stay untouched across tail deltas", () => {
     const host = document.createElement("div")
     document.body.append(host)

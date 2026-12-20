@@ -113,6 +113,12 @@ describe("copying one reply", () => {
     expect(selectionMarkdown(whole(list), list)).toBe(MIXED)
   })
 
+  test("a selection across a long streaming paragraph preserves inline Markdown", async () => {
+    const middle = "Check **this** in `src/main.rs` now. ".repeat(150)
+    const list = await mount(<Reply text={`Earlier.\n\nBefore Start ${middle}End later.`} streaming />)
+    expect(selectionMarkdown(between(pointIn(list, "Start"), pointIn(list, "End", 3)), list)).toBe(`Start ${middle}End`)
+  })
+
   test("a sweep through a streaming reply that stops inside a word keeps the emphasis before it", async () => {
     const list = await mount(<Reply text="Some **bold** words" streaming />)
     expect(selectionMarkdown(between(pointIn(list, "Some"), pointIn(list, "words", 2)), list)).toBe("Some **bold** wo")

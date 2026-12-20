@@ -330,6 +330,11 @@ test("streaming follows, releases across late media sizes, resumes, and saved te
   const word = page.locator(".markdown[data-streaming] [data-stream-word]").last()
   await expect(word).toHaveCSS("animation-name", /^stream-(word-)?reveal$/)
   await expect(word).toHaveCSS("animation-fill-mode", "none")
+  await page.emulateMedia({ reducedMotion: "reduce" })
+  await expect(word).toHaveCount(0)
+  await expect(page.getByText("Tail marker.", { exact: true })).toBeVisible()
+  await page.emulateMedia({ reducedMotion: "no-preference" })
+  await expect(word).toBeVisible()
   await atEnd(page)
   await page.getByTestId("stop").click()
   await expect(page.getByTestId("chat")).toHaveAttribute("data-busy", "false")
@@ -360,6 +365,31 @@ test("a hidden chat receives a reply without drawing it and returns with the dra
   await expect(page.getByTestId("message-list")).toContainText(text)
   await atEnd(page)
   await page.getByTestId("stop").click()
+})
+
+test("a reply that finishes in a hidden page only builds its Markdown on return", async ({ page }) => {
+  await start(page)
+  const hidden = (value: boolean) => page.evaluate(value => {
+    if (value) Object.defineProperty(document, "hidden", { configurable: true, value })
+    else Reflect.deleteProperty(document, "hidden")
+    document.dispatchEvent(new Event("visibilitychange"))
+  }, value)
+  const marker = "Last hidden word"
+  const list = page.getByTestId("message-list")
+  const draft = "Draft kept through the turn"
+  await page.getByTestId("prompt").fill(draft)
+  await hidden(true)
+  const seq = await lastLogged(page)
+  await say(page, `${"A **word** in `text` ".repeat(300)}**${marker}**`)
+  await expect.poll(async () => (await loggedSince(page, seq)).some(entry => entry.msg.sessionUpdate === "agent_message_chunk")).toBe(true)
+  await page.getByTestId("stop").click()
+  await expect(page.getByTestId("chat")).toHaveAttribute("data-busy", "false")
+  await paint(page)
+  await expect(list).not.toContainText(marker)
+  await hidden(false)
+  await expect(list.locator("strong").filter({ hasText: marker })).toBeVisible()
+  await expect(page.getByTestId("prompt")).toHaveValue(draft)
+  await atEnd(page)
 })
 
 test("thousands of code lines keep completed DOM unchanged per delta", async ({ page }, info) => {
