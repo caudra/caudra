@@ -311,6 +311,11 @@ jobs:
       - name: Install Rust toolchain
         run: rustup toolchain install 1.100.1 --profile minimal --target ${{ matrix.target }}
 
+      # Cargo checks out git dependencies with libgit2, which refuses oxc's deepest paths without it.
+      - name: Allow long paths in git checkouts
+        if: runner.os == 'Windows'
+        run: git config --global core.longpaths true
+
       - name: Provision macOS installer shells
         if: runner.os == 'macOS'
         shell: bash

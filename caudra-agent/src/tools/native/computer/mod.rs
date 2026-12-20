@@ -2785,7 +2785,7 @@ async fn download(ctx: &ToolContext, transfer: &Transfer, aim: &Aim<'_>) -> Resu
     Ok(json!({ "path": local, "bytes": size }))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) mod testing {
     use std::collections::VecDeque;
     use std::future::pending;

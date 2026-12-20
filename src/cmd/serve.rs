@@ -186,6 +186,7 @@ impl HostSessions for SharedHost {
     /// and counts an answer that comes once the stop began as none.
     fn open_sessions(&self) -> Option<Vec<OpenSession>> {
         let asked = self.host().as_ref().map(AcpHost::sessions);
+        #[cfg_attr(not(unix), expect(unused_mut))]
         let mut open = smol::block_on(asked?);
         #[cfg(unix)]
         if let Some(holders) = &self.holders {
@@ -775,6 +776,7 @@ pub fn restart(migrate: bool) -> Result<ExitCode> {
         eprintln!("{NOT_RUNNING}");
         return Ok(ExitCode::FAILURE);
     };
+    #[cfg_attr(not(unix), expect(unused_mut))]
     let mut result = if migrate {
         Instance::restart_with_migration(&storage, &running, RESTART_BUDGET)
     } else {

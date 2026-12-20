@@ -6,6 +6,7 @@ use std::env;
 use std::ffi::OsString;
 use std::fs::{self, Permissions};
 use std::io::{self, PipeReader, PipeWriter, Read, Write};
+#[cfg(target_os = "linux")]
 use std::mem;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
@@ -55,6 +56,7 @@ const PASTE_FRAME_BYTES: usize = 64 * 1024;
 const PASTE_FRAMES: usize = 16;
 /// Twice the output a holder once let a client fall behind by before it
 /// dropped it.
+#[cfg(target_os = "linux")]
 const FLOOD_BYTES: u64 = 16 * 1024 * 1024;
 #[cfg(target_os = "linux")]
 const WRITTEN_FIELD: &str = "wchar:";
