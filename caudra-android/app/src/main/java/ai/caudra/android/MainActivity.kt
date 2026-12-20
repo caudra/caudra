@@ -16,15 +16,19 @@ import ai.caudra.android.workspace.ArchivedSessions
 import ai.caudra.android.workspace.Place
 import ai.caudra.android.workspace.SessionActions
 import ai.caudra.android.workspace.catalog
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.Network
+import android.os.Build
 import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
 import androidx.compose.foundation.layout.Box
@@ -93,11 +97,19 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.withResumed
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+
+private const val NOTIFICATION_PROMPTED = "notificationPermissionRequested"
 
 class MainActivity : ComponentActivity() {
     private val model by viewModels<HubModel>()
+    private val notifications = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted && model.state.value.active != null) model.push.sync()
+    }
     private val connectivity by lazy { getSystemService(ConnectivityManager::class.java) }
     private val changes = object : ConnectivityManager.NetworkCallback() {
         private var addresses: Pair<Network, LinkProperties>? = null
@@ -137,7 +149,25 @@ class MainActivity : ComponentActivity() {
         model.takeNotification()
     }
 
+    private fun requestStartupNotifications() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        lifecycleScope.launch {
+            model.state.first { it.ready }
+            lifecycle.withResumed {
+                if (model.shares.active || model.state.value.notification != null) return@withResumed
+                val preferences = getSharedPreferences("navigation", MODE_PRIVATE)
+                if (preferences.getBoolean(NOTIFICATION_PROMPTED, false)) return@withResumed
+                preferences.edit().putBoolean(NOTIFICATION_PROMPTED, true).apply()
+                val permission = Manifest.permission.POST_NOTIFICATIONS
+                if (checkSelfPermission(permission) != PackageManager.PERMISSION_GRANTED && !shouldShowRequestPermissionRationale(permission)) {
+                    notifications.launch(permission)
+                }
+            }
+        }
+    }
+
     private fun receive(incoming: Intent) {
+        if (incoming.action == Intent.ACTION_MAIN || incoming.action == null) return requestStartupNotifications()
         if (incoming.action != Intent.ACTION_SEND && incoming.action != Intent.ACTION_SEND_MULTIPLE) return
         setIntent(Intent(Intent.ACTION_MAIN))
         if (incoming.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY == 0) {
