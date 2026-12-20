@@ -303,7 +303,7 @@ internal fun ChatScreen(
             onSwitch = if (canSwitch) ({ switching = true }) else null,
             session = latest,
             presented = presented.takeIf { listed != null && !reviewing && !switching && image == null },
-            follow = { if (latest != null && state.phase == Phase.Ready) FollowControl(push, server, latest) },
+            follow = { if (latest != null && state.phase == Phase.Ready) FollowControl(latest) },
         )
         if (latest != null) image?.let { path ->
             ChatImage(path, { loadImage(client, server, latest, path) }) { image = null }

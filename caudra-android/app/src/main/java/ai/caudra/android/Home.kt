@@ -1,6 +1,8 @@
 package ai.caudra.android
 
 import ai.caudra.android.network.Session
+import ai.caudra.android.notifications.FollowAction
+import ai.caudra.android.notifications.LocalSessionFollows
 import ai.caudra.android.notifications.SilenceIcon
 import ai.caudra.android.workspace.Catalog
 import ai.caudra.android.workspace.Place
@@ -9,6 +11,7 @@ import android.text.format.DateUtils
 import java.text.DateFormat
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -36,6 +39,7 @@ import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.FrontHand
 import androidx.compose.material.icons.rounded.MoreVert
+import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.PendingActions
 import androidx.compose.material.icons.rounded.Search
@@ -58,6 +62,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -223,13 +228,15 @@ private fun Heading(label: String) {
 
 @Composable
 private fun Priority(session: Session, open: () -> Unit) {
+    val follow = LocalSessionFollows.current?.action(session)
+    val menu = remember(session.key, session.host) { mutableStateOf(false) }
     val waiting = session.group == Filter.Waiting
     val colors = MaterialTheme.colorScheme
     val steps = session.steps
     Card(shape = RoundedCornerShape(28.dp), colors = CardDefaults.cardColors(
         containerColor = if (waiting) colors.tertiaryContainer else colors.primaryContainer,
         contentColor = if (waiting) colors.onTertiaryContainer else colors.onPrimaryContainer)) {
-        Column(Modifier.fillMaxWidth().clickable(onClick = open).padding(20.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Column(Modifier.fillMaxWidth().sessionClicks(open, menu.takeIf { follow != null }).padding(20.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(if (session.status == "failed") Icons.Rounded.ErrorOutline else if (waiting) Icons.Rounded.FrontHand else Icons.Rounded.ChatBubbleOutline, null, Modifier.size(20.dp))
                 Spacer(Modifier.width(8.dp))
@@ -242,13 +249,15 @@ private fun Priority(session: Session, open: () -> Unit) {
             if (steps == null && !waiting && session.hasReply && session.preview != session.title) {
                 Text(session.preview, maxLines = 3, overflow = TextOverflow.Ellipsis)
             }
-            Surface(color = if (waiting) colors.onTertiaryContainer else colors.primary,
-                contentColor = if (waiting) colors.tertiaryContainer else colors.onPrimary, shape = CircleShape,
-                modifier = Modifier.padding(top = 6.dp)) {
-                Row(Modifier.padding(horizontal = 20.dp, vertical = 14.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text(if (waiting) "Review" else "Continue", style = MaterialTheme.typography.labelLarge)
-                    Icon(Icons.AutoMirrored.Rounded.ArrowForward, null, Modifier.padding(start = 12.dp).size(18.dp))
+            Row(Modifier.fillMaxWidth().padding(top = 6.dp), Arrangement.SpaceBetween, Alignment.CenterVertically) {
+                Surface(color = if (waiting) colors.onTertiaryContainer else colors.primary,
+                    contentColor = if (waiting) colors.tertiaryContainer else colors.onPrimary, shape = CircleShape) {
+                    Row(Modifier.padding(horizontal = 20.dp, vertical = 14.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text(if (waiting) "Review" else "Continue", style = MaterialTheme.typography.labelLarge)
+                        Icon(Icons.AutoMirrored.Rounded.ArrowForward, null, Modifier.padding(start = 12.dp).size(18.dp))
+                    }
                 }
+                if (follow != null) SessionActions(session, menu, follow)
             }
         }
         if (steps != null) Box(Modifier.padding(start = 20.dp, end = 20.dp, bottom = 16.dp)) { StepLine(steps) }
@@ -269,6 +278,39 @@ internal fun openingFilter(sessions: List<Session>) = if (sessions.any { it.grou
 
 private val Session.archivable get() = status != "waiting" && status != "working" && status != "unavailable"
 private val Session.pinLabel get() = if (pinned) UNPIN else PIN
+
+private fun Modifier.sessionClicks(open: () -> Unit, menu: MutableState<Boolean>?) =
+    if (menu == null) clickable(onClick = open)
+    else combinedClickable(onClick = open, onLongClickLabel = "Session actions", onLongClick = { menu.value = true })
+
+@Composable
+private fun SessionActions(session: Session, menu: MutableState<Boolean>, follow: FollowAction?,
+    arrange: ((Session, SessionChange) -> Unit)? = null) {
+    Box {
+        IconButton({ menu.value = true }) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (follow?.following == true) Icon(Icons.Rounded.NotificationsActive, "Following live progress", Modifier.size(16.dp))
+                Icon(Icons.Rounded.MoreVert, "Actions for ${session.title}")
+            }
+        }
+        DropdownMenu(expanded = menu.value, onDismissRequest = { menu.value = false }) {
+            if (follow != null) DropdownMenuItem(text = { Text(follow.label) }, enabled = follow.enabled, onClick = {
+                menu.value = false
+                follow.click()
+            })
+            if (arrange != null) {
+                DropdownMenuItem(text = { Text(session.pinLabel) }, onClick = {
+                    menu.value = false
+                    arrange(session, SessionChange.Pin)
+                })
+                DropdownMenuItem(text = { Text(ARCHIVE) }, enabled = session.archivable, onClick = {
+                    menu.value = false
+                    arrange(session, SessionChange.Archive)
+                })
+            }
+        }
+    }
+}
 
 private class SwipeAction(val label: String, val icon: ImageVector, val run: () -> Unit)
 
@@ -327,6 +369,8 @@ private fun SessionRow(session: Session, open: (Session) -> Unit, change: ((Sess
 
 @Composable
 private fun SessionRowContent(session: Session, open: (Session) -> Unit, arrange: ((Session, SessionChange) -> Unit)?, preview: Boolean, grouped: Boolean) {
+    val follow = LocalSessionFollows.current?.action(session)
+    val menu = remember(session.key, session.host) { mutableStateOf(false) }.takeIf { follow != null || arrange != null }
     val colors = MaterialTheme.colorScheme
     val (icon, label) = when (session.status) {
         "waiting" -> Icons.Rounded.FrontHand to "Needs you"
@@ -336,7 +380,7 @@ private fun SessionRowContent(session: Session, open: (Session) -> Unit, arrange
         "finished" -> Icons.Rounded.Check to "Finished"
         else -> Icons.Rounded.ChatBubbleOutline to "Chat"
     }
-    Row(Modifier.fillMaxWidth().clickable { open(session) }.padding(vertical = 14.dp),
+    Row(Modifier.fillMaxWidth().sessionClicks({ open(session) }, menu).padding(vertical = 14.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
         val waiting = session.group == Filter.Waiting
         Icon(icon, label.takeIf { session.reason == null }, Modifier.background(if (waiting) colors.tertiaryContainer else colors.surfaceContainer, CircleShape).padding(10.dp).size(20.dp),
@@ -353,20 +397,9 @@ private fun SessionRowContent(session: Session, open: (Session) -> Unit, arrange
         }
         SilenceIcon(session)
         if (session.pinned) Icon(Icons.Rounded.PushPin, "Pinned", Modifier.size(18.dp), tint = colors.primary)
-        if (arrange == null) Timestamp(session)
-        else Box {
-            var menu by remember { mutableStateOf(false) }
-            IconButton({ menu = true }) { Icon(Icons.Rounded.MoreVert, "Actions for ${session.title}") }
-            DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                DropdownMenuItem(text = { Text(session.pinLabel) }, onClick = {
-                    menu = false
-                    arrange(session, SessionChange.Pin)
-                })
-                DropdownMenuItem(text = { Text(ARCHIVE) }, enabled = session.archivable, onClick = {
-                    menu = false
-                    arrange(session, SessionChange.Archive)
-                })
-            }
+        Column(horizontalAlignment = Alignment.End) {
+            if (arrange == null) Timestamp(session)
+            if (menu != null) SessionActions(session, menu, follow, arrange)
         }
     }
 }

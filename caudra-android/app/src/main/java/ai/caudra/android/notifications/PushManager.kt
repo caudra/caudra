@@ -407,8 +407,24 @@ internal class PushManager(
         }
     }
 
-    fun follow(server: Server, node: String, session: String) {
-        if (store.allowed(server.id)) run(server) { arm(node, session) }
+    fun setFollowing(server: Server, node: String, session: String, follow: Boolean, report: (String) -> Unit) {
+        if (status.value.loading) return
+        run(server, onError = report) {
+            val held = live.record(id, node, session)?.takeIf { it.following }
+            if (!follow) {
+                if (held != null) LiveCards.dismiss(app, id, node, session, held.generation)
+                flush()
+            } else if (held == null && status.value.registered && store.allowed(id)) {
+                arm(node, session)
+                if (live.record(id, node, session)?.following == true) {
+                    report("Following this turn or the next one that starts within two minutes.")
+                }
+            }
+        }
+    }
+
+    fun checkFollows(server: Server) {
+        if (!status.value.loading && status.value.registered) run(server) { reconcile() }
     }
 
     suspend fun beforePrompt(server: Server, node: String, session: String) = withContext(Dispatchers.Main.immediate) {
@@ -432,14 +448,11 @@ internal class PushManager(
             LiveCards.arm(app, id, node, session, generation)
         } catch (e: Exception) {
             if (!following) LiveCards.disarm(app, id, node, session)
+            if (e is ServerError && e.status == 404) throw PushProblem(
+                if (node == "self") "Session not found. Refresh the session list and try again."
+                else "To follow this session, it must be open on the linked computer."
+            )
             throw e
-        }
-    }
-
-    fun unfollow(server: Server, node: String, session: String) {
-        run(server) {
-            val held = live.record(id, node, session)?.takeIf { it.following } ?: return@run
-            LiveCards.dismiss(app, id, node, session, held.generation)
         }
     }
 
@@ -489,7 +502,8 @@ internal class PushManager(
         return result ?: throw PushProblem("The server didn’t answer. Try again.")
     }
 
-    private fun run(server: Server, skip: () -> Boolean = { false }, action: suspend Server.() -> Unit) = work.async {
+    private fun run(server: Server, skip: () -> Boolean = { false }, onError: ((String) -> Unit)? = null,
+        action: suspend Server.() -> Unit) = work.async {
         serial.withLock {
             ensureActive()
             if (selected?.id != server.id || !AppVisibility.visible || skip()) return@withLock
@@ -506,13 +520,14 @@ internal class PushManager(
                         mutable.value = status.value.copy(registered = false)
                         "This phone isn’t registered on the computer. Choose a push service to register again."
                     }
-                    e is ServerError && e.status == 409 && e.body.contains("too_many_follows") -> "Unpin a session before following another."
+                    e is ServerError && e.status == 409 && e.body.contains("too_many_follows") -> "You can follow eight sessions. Unfollow one to add another."
                     e is ServerError && e.status == 409 -> UNAVAILABLE
                     e is ServerError && e.status == 429 -> "Wait a moment before sending another test."
                     e is ServerError -> "The server returned HTTP ${e.status}."
                     else -> "Couldn’t update notifications. Check your connection and try again."
                 }
                 mutable.value = status.value.copy(error = detail, message = null)
+                onError?.invoke(detail)
             } finally {
                 if (selected?.id == server.id && status.value.loading) {
                     readFollows(server)

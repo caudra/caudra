@@ -837,7 +837,7 @@ internal class ChatController(
         try {
             val submit = connection.peer.preparePrompt(entry, worker)
             if (current !== connection || entry.messageId in connection.received) return
-            withTimeoutOrNull(1500L) { link.beforePrompt(entry.node, entry.session) }
+            withTimeoutOrNull(1500L) { link.beforePrompt(host ?: entry.node, entry.session) }
             if (current !== connection || entry.messageId in connection.received) return
             if (!change { outbox.replace(entry, attempt) }) return
             if (current !== connection || !state.value.canSend || controls != state.value.controls || entry.messageId in connection.received) {

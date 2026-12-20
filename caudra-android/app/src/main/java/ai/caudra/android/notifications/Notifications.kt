@@ -14,6 +14,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -30,16 +31,21 @@ import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.NotificationsNone
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -52,6 +58,9 @@ import androidx.compose.ui.unit.dp
 import androidx.core.app.NotificationManagerCompat
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.delay
+
+private const val FOLLOW_CHECK_MS = 2 * 60_000L
 
 internal sealed interface NotificationTarget {
     data class Chat(val node: String, val session: String) : NotificationTarget
@@ -73,16 +82,64 @@ internal fun notificationTarget(path: String): NotificationTarget? {
     return NotificationTarget.Chat(match.groupValues[1], match.groupValues[2])
 }
 
+internal class FollowAction(val label: String, val following: Boolean, val enabled: Boolean, val click: () -> Unit)
+
+internal class SessionFollows(
+    private val server: Server,
+    private val status: PushStatus,
+    private val setup: () -> Unit,
+    private val change: (String, String, Boolean) -> Unit,
+) {
+    fun action(session: Session): FollowAction? {
+        if (status.serverId != server.id) return null
+        val node = session.host ?: session.node
+        val following = (node to session.id) in status.follows
+        if (!status.registered && !following) return FollowAction("Set up notifications to follow", false, !status.loading, setup)
+        return FollowAction(if (following) "Unfollow live progress" else "Follow live progress", following, !status.loading) {
+            change(node, session.id, !following)
+        }
+    }
+}
+
+internal val LocalSessionFollows = compositionLocalOf<SessionFollows?> { null }
+
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun FollowControl(push: PushManager, server: Server, session: Session) {
+internal fun WithSessionFollows(push: PushManager, server: Server, content: @Composable () -> Unit) {
     val status by push.status.collectAsStateWithLifecycle()
-    if (!status.registered || status.serverId != server.id) return
-    val followed = (session.node to session.id) in status.follows
-    IconButton({
-        if (followed) push.unfollow(server, session.node, session.id) else push.follow(server, session.node, session.id)
-    }, enabled = !status.loading) {
-        if (followed) Icon(Icons.Rounded.NotificationsActive, "Unpin", tint = MaterialTheme.colorScheme.primary)
-        else Icon(Icons.Rounded.NotificationsNone, "Follow")
+    val context = LocalContext.current.applicationContext
+    var setup by remember(server) { mutableStateOf(false) }
+    val follows = remember(push, server, status) {
+        SessionFollows(server, status, { setup = true }) { node, session, follow ->
+            push.setFollowing(server, node, session, follow) { Toast.makeText(context, it, Toast.LENGTH_LONG).show() }
+        }
+    }
+    if (status.serverId == server.id && status.registered && status.follows.isNotEmpty()) LaunchedEffect(push, server) {
+        while (true) {
+            delay(FOLLOW_CHECK_MS)
+            push.checkFollows(server)
+        }
+    }
+    CompositionLocalProvider(LocalSessionFollows provides follows, content = content)
+    if (setup && status.serverId == server.id) ModalBottomSheet(onDismissRequest = { setup = false }) {
+        Column(Modifier.verticalScroll(rememberScrollState()).padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Text("Notifications for ${server.name}", style = MaterialTheme.typography.titleLarge)
+            if (status.registered) Text("Notifications are on. Press and hold a session, then choose Follow live progress.")
+            else {
+                status.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                if (status.loading) LinearProgressIndicator(Modifier.fillMaxWidth()) else Registration(push, status)
+            }
+            TextButton({ setup = false }) { Text("Close") }
+        }
+    }
+}
+
+@Composable
+internal fun FollowControl(session: Session) {
+    val action = LocalSessionFollows.current?.action(session) ?: return
+    IconButton(action.click, enabled = action.enabled) {
+        if (action.following) Icon(Icons.Rounded.NotificationsActive, action.label, tint = MaterialTheme.colorScheme.primary)
+        else Icon(Icons.Rounded.NotificationsNone, action.label)
     }
 }
 
@@ -156,10 +213,49 @@ internal fun LiveProgressSettings() {
     }
     HorizontalDivider()
     Text("Live progress", style = MaterialTheme.typography.titleMedium)
-    Text("For computers with alerts on, use the bell in a chat to follow its progress in Android notifications.", style = MaterialTheme.typography.bodyMedium)
+    Text("Press and hold a session or tap the bell in a chat to follow one turn in Android notifications. If the session is idle, the turn must start within two minutes. You can follow up to eight sessions per computer.", style = MaterialTheme.typography.bodyMedium)
     Preference("Follow turns I start on this phone", follow) { follow = it; store.followTurns = it }
     Preference("Show counts instead of task text in new updates", counts) { counts = it; store.countsOnly = it }
     if (promotion == "blocked") TextButton({ context.settings(true) }) { Text("Allow live updates in Android settings") }
+}
+
+@Composable
+private fun Registration(push: PushManager, status: PushStatus) {
+    val context = LocalContext.current
+    var change by remember { mutableStateOf<PushChannel?>(null) }
+    var channel by remember(status.serverId) { mutableStateOf<String?>(null) }
+    var denied by remember { mutableStateOf(false) }
+    val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        denied = !granted
+        if (granted && status.serverId == push.status.value.serverId) channel?.let(push::enable)
+        channel = null
+    }
+    fun enable(option: PushChannel) {
+        when {
+            status.serverId != push.status.value.serverId -> return
+            NotificationManagerCompat.from(context).areNotificationsEnabled() -> push.enable(option.id)
+            Build.VERSION.SDK_INT >= 33 && !denied -> {
+                channel = option.id
+                permission.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+            else -> context.settings()
+        }
+    }
+    if (denied) TextButton({ context.settings() }) { Text("Allow notifications in Android settings") }
+    if (status.channels.isEmpty()) {
+        Text("No push service found. Install a UnifiedPush distributor such as ntfy, then check again.")
+        OutlinedButton(push::sync) { Text("Check again") }
+    } else {
+        Text("Get alerts when a session needs you or finishes. The push service carries encrypted alerts for all computers on this phone.")
+        val switching = status.channels.any { it.saved }
+        status.channels.forEach { option ->
+            Button({ if (switching && !option.saved) change = option else enable(option) }) { Text("Use ${option.name}") }
+        }
+    }
+    change?.let { option ->
+        ConfirmSetting("Switch to ${option.name}?", "This changes the push service for every computer on this phone. Alerts may pause while they reconnect.",
+            "Switch", { change = null }) { enable(option) }
+    }
 }
 
 @Composable
@@ -169,29 +265,10 @@ internal fun Notifications(push: PushManager, computer: String) {
     var allowed by remember { mutableStateOf(false) }
     var blocked by remember { mutableStateOf(false) }
     var disable by remember { mutableStateOf(false) }
-    var change by remember { mutableStateOf<PushChannel?>(null) }
-    var channel by remember { mutableStateOf<String?>(null) }
-    var denied by remember { mutableStateOf(false) }
-    val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        allowed = granted
-        denied = !granted
-        if (granted) channel?.let(push::enable)
-        channel = null
-    }
     LifecycleResumeEffect(Unit) {
         allowed = NotificationManagerCompat.from(context).areNotificationsEnabled()
         blocked = context.sessionsBlocked()
         onPauseOrDispose { }
-    }
-    fun enable(option: PushChannel) {
-        when {
-            allowed -> push.enable(option.id)
-            Build.VERSION.SDK_INT >= 33 && !denied -> {
-                channel = option.id
-                permission.launch(Manifest.permission.POST_NOTIFICATIONS)
-            }
-            else -> context.settings()
-        }
     }
     val service = status.channels.find { it.saved }
     if (status.loading) LinearProgressIndicator(Modifier.fillMaxWidth())
@@ -199,23 +276,13 @@ internal fun Notifications(push: PushManager, computer: String) {
         Text("Android is blocking alerts in the Sessions category.")
         OutlinedButton({ context.settings(sessions = true) }) { Text("Allow session alerts") }
     }
-    if (!allowed && (denied || status.enabled)) Text("Android is blocking notifications. Allow them in system settings.")
+    if (!allowed && status.enabled) Text("Android is blocking notifications. Allow them in system settings.")
     status.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
     status.message?.let { Text(it) }
     if (status.registered) {
         Text("Session alerts via ${service?.name ?: "the push service"}", style = MaterialTheme.typography.titleMedium)
         DeliverySettings()
-    } else if (!status.loading) {
-        if (status.channels.isEmpty()) {
-            Text("No push service found. Install a UnifiedPush distributor such as ntfy, then check again.")
-            OutlinedButton(push::sync) { Text("Check again") }
-        } else {
-            Text("Get alerts when a session needs you or finishes. The push service carries encrypted alerts for all computers on this phone.")
-            status.channels.forEach { option ->
-                Button({ if (service != null && !option.saved) change = option else enable(option) }) { Text("Use ${option.name}") }
-            }
-        }
-    }
+    } else if (!status.loading) Registration(push, status)
     if (status.enabled) TextButton({ disable = true }) { Text("Turn off for this computer") }
     HorizontalDivider()
     TextButton({ context.settings() }) { Text("Android notification settings") }
@@ -226,10 +293,6 @@ internal fun Notifications(push: PushManager, computer: String) {
     }
     if (disable) ConfirmSetting("Turn off alerts for $computer?", "This also removes its live progress cards. Other computers won’t change.",
         "Turn off", { disable = false }, push::disable)
-    change?.let { option ->
-        ConfirmSetting("Switch to ${option.name}?", "This changes the push service for every computer on this phone. Alerts may pause while they reconnect.",
-            "Switch", { change = null }) { enable(option) }
-    }
 }
 
 @Composable

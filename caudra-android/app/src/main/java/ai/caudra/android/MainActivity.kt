@@ -11,6 +11,7 @@ import ai.caudra.android.notifications.NotificationSetup
 import ai.caudra.android.notifications.NotificationTarget
 import ai.caudra.android.notifications.Notifications
 import ai.caudra.android.notifications.WithAlertSettings
+import ai.caudra.android.notifications.WithSessionFollows
 import ai.caudra.android.share.ShareDestination
 import ai.caudra.android.terminal.Terminals
 import ai.caudra.android.workspace.ArchivedSessions
@@ -142,7 +143,11 @@ class MainActivity : ComponentActivity() {
                     when {
                         !state.ready || (state.busy && !state.pairing) -> Loading()
                         state.pairing -> Pairing(state.busy, state.problem, server?.let { { model.pairing(false) } }, model::pair)
-                        server != null -> key(server.id) { WithAlertSettings(model.client, server) { Dashboard(model, state, server) } }
+                        server != null -> key(server.id) {
+                            WithAlertSettings(model.client, server) {
+                                WithSessionFollows(model.push, server) { Dashboard(model, state, server) }
+                            }
+                        }
                         else -> Surface(Modifier.fillMaxSize()) { Text(state.problem.orEmpty(), Modifier.safeDrawingPadding().padding(24.dp)) }
                     }
                 }
