@@ -128,9 +128,10 @@ fun TerminalScreen(link: TerminalLink, onBack: () -> Unit, switch: () -> Unit) =
                 }
             }
             AndroidView(
-                factory = { terminal.apply { requestFocus() } },
+                factory = { terminal },
                 modifier = Modifier.fillMaxWidth().weight(1f),
             )
+            LaunchedEffect(terminal) { terminal.requestFocus() }
             if (composing) {
                 val focus = remember { FocusRequester() }
                 LaunchedEffect(focus) { focus.requestFocus() }
