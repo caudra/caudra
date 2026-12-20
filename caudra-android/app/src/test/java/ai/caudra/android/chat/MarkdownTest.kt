@@ -139,8 +139,8 @@ class MarkdownTest {
         val note = Marks.Note
         assertEquals(
             listOf(
-                Block.Paragraph(listOf(Span("Claim"), Span("[1]", note), Span(" and"), Span("[2]", note), Span("."))),
-                Block.Note(1, listOf(Block.Paragraph(listOf(Span("Second"), Span("[2]", note), Span("."))))),
+                Block.Paragraph(listOf(Span("Claim"), Span("[1]", note, Target.Note(1)), Span(" and"), Span("[2]", note, Target.Note(2)), Span("."))),
+                Block.Note(1, listOf(Block.Paragraph(listOf(Span("Second"), Span("[2]", note, Target.Note(2)), Span("."))))),
                 Block.Note(2, listOf(paragraph("First."))),
             ),
             parseMarkdown("Claim[^b] and[^A].\n\n[^a]: First.\n\n[^b]: Second[^a].\n\n[^unused]: Never."),

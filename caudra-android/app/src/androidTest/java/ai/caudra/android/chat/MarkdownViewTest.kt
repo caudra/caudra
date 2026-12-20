@@ -5,6 +5,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.click
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -47,6 +48,17 @@ class MarkdownViewTest {
         ui.onNodeWithText("Some bold te").assertIsDisplayed()
         ui.runOnIdle { streaming.value = false }
         ui.onNodeWithText("Some **bold te").assertIsDisplayed()
+    }
+
+    @Test fun footnoteOpensInPlaceAndReturnsToTheReference() {
+        ui.setContent { CaudraTheme { Markdown("[^source]\n\n[^source]: **Evidence**") } }
+        val reference = ui.onNodeWithText("[1]")
+        val before = reference.getUnclippedBoundsInRoot()
+        reference.performTouchInput { click() }
+        ui.onNodeWithText("Footnote 1").assertIsDisplayed()
+        ui.onNodeWithText("Close").performClick()
+        ui.onNodeWithText("Footnote 1").assertDoesNotExist()
+        assertEquals(before, reference.getUnclippedBoundsInRoot())
     }
 
     @Test fun tasksShowTheirStateAndLinksAskBeforeOpening() {

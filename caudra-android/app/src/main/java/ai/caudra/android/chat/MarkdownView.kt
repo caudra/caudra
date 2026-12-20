@@ -6,6 +6,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
@@ -19,10 +20,12 @@ import androidx.compose.material.icons.rounded.CheckBoxOutlineBlank
 import androidx.compose.material.icons.rounded.DisabledByDefault
 import androidx.compose.material.icons.rounded.IndeterminateCheckBox
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -86,7 +89,7 @@ private val MAX_CELL_WIDTH = 280.dp
 private class Ink(
     private val privateChat: Boolean,
     private val image: ((String) -> Unit)?,
-    private val review: MutableState<String?>,
+    private val review: MutableState<Target?>,
     private val code: Color,
     private val note: Color,
     private val link: TextLinkStyles,
@@ -104,9 +107,11 @@ private class Ink(
         if (style == null) append(text) else withStyle(style) { append(text) }
     }
 
-    private fun follow(target: Target) = when (target) {
-        is Target.Web -> review.value = target.url
-        is Target.Picture -> image?.invoke(target.source)
+    private fun follow(target: Target) {
+        if (target is Target.Picture) {
+            review.value = null
+            image?.invoke(target.source)
+        } else review.value = target
     }
 
     private fun style(marks: Marks): SpanStyle? {
@@ -133,8 +138,8 @@ internal fun Markdown(text: String, modifier: Modifier = Modifier, privateChat: 
     val splitter = remember { MarkdownChunks() }
     val chunks = remember(shown) { splitter.split(shown) }
     val more = shown.length < text.length
-    val review = remember { mutableStateOf<String?>(null) }
-    review.value?.let { ReviewLink(it) { review.value = null } }
+    val review = remember { mutableStateOf<Target?>(null) }
+    (review.value as? Target.Web)?.let { ReviewLink(it.url) { review.value = null } }
     val colors = MaterialTheme.colorScheme
     val image = LocalChatImage.current
     val ink = remember(privateChat, image, colors.surfaceContainerHigh, colors.primary) {
@@ -149,7 +154,12 @@ internal fun Markdown(text: String, modifier: Modifier = Modifier, privateChat: 
                 key(index) {
                     val blocks = remember(chunk, live) { parseMarkdown(if (live) streamingText(chunk) else chunk) }
                     blocks.forEachIndexed { at, block ->
-                        if (block is Block.Note && blocks.getOrNull(at - 1) !is Block.Note) HorizontalDivider()
+                        if (block is Block.Note) {
+                            if (blocks.getOrNull(at - 1) !is Block.Note) HorizontalDivider()
+                            if ((review.value as? Target.Note)?.number == block.number) {
+                                Footnote(block, ink) { review.value = null }
+                            }
+                        }
                         MarkdownBlock(block, ink, 0, if (more && last && at == blocks.lastIndex) COPY_SHOWN_CODE else COPY_CODE)
                     }
                 }
@@ -295,6 +305,22 @@ private fun MarkdownTable(table: Block.Table, ink: Ink) {
                     x += widths[column]
                 }
                 y += heights[row]
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun Footnote(note: Block.Note, ink: Ink, dismiss: () -> Unit) {
+    ModalBottomSheet(onDismissRequest = dismiss) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp)) {
+            Text("Footnote ${note.number}", Modifier.weight(1f).semantics { heading() }, style = MaterialTheme.typography.titleLarge)
+            TextButton(dismiss) { Text("Close") }
+        }
+        SelectionContainer {
+            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(20.dp), verticalArrangement = Arrangement.spacedBy(BLOCK_GAP)) {
+                Blocks(note.blocks, ink, 0)
             }
         }
     }

@@ -93,6 +93,7 @@ internal value class Marks(private val bits: Int) {
 internal sealed interface Target {
     data class Web(val url: String) : Target
     data class Picture(val source: String) : Target
+    data class Note(val number: Int) : Target
 }
 
 internal data class Span(val text: String, val marks: Marks = Marks.None, val target: Target? = null)
@@ -300,7 +301,10 @@ private class Converter {
                 if (web != null && !out.list.subList(start, out.list.size).all { safeLabel(it.text) }) out.unlink(start)
             }
             is Image -> image(node, marks, target, out)
-            is FootnoteReference -> out.add("[${number(node.label)}]", marks + Marks.Note, null)
+            is FootnoteReference -> {
+                val index = number(node.label)
+                out.add("[$index]", marks + Marks.Note, Target.Note(index))
+            }
             else -> children(node, marks, target, out)
         }
     }
