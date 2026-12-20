@@ -107,7 +107,7 @@ test("a finished plan waits under Needs you, and Implement plan runs it in Build
   await expect(panel.getByText(BTW_ANSWER, { exact: true })).toBeVisible()
   await refine.click()
   await expect(panel.getByText(BTW_REFINE_ANSWER, { exact: true })).toBeVisible()
-  await panel.getByRole("button", { name: RESULT_ACTIONS.plan, exact: true }).click()
+  await panel.getByRole("button", { name: RESULT_ACTIONS.chat, exact: true }).click()
   await expect(panel).toHaveCount(0)
   const input = chatOf(page, session).getByTestId("prompt")
   await expect(input).toHaveValue(BTW_REFINE_ANSWER)

@@ -1,7 +1,7 @@
 import { memo, useEffect, useLayoutEffect, useRef } from "react"
 import ReactMarkdown from "react-markdown"
 import remarkGfm from "remark-gfm"
-import { CopyIcon, SquareIcon, VenetianMaskIcon, WrenchIcon, XIcon } from "lucide-react"
+import { CopyIcon, VenetianMaskIcon, WrenchIcon, XIcon } from "lucide-react"
 
 import type { CenterTab, TabId } from "@/center/model"
 import { streamingText } from "@/chat/markdown-blocks"
@@ -9,7 +9,7 @@ import { AT_END_PX } from "@/chat/follow"
 import { safePreview } from "@/headless/asks"
 import { useCloseTabs } from "#web/center/close-tabs"
 import { Button } from "#web/components/ui/button"
-import { Textarea } from "#web/components/ui/textarea"
+import { ComposerFrame, ComposerInput, ComposerStop, ComposerSubmit } from "#web/composer/frame"
 import { DISCLOSURE, INCOGNITO, useIncognito, type PrivateChat, type PrivateTurn } from "@/incognito"
 import { copy } from "#web/lib/clipboard"
 import { baseName } from "@/lib/paths"
@@ -103,6 +103,7 @@ export default function IncognitoTab({ id, tab, focused }: { id: TabId; tab: Ext
   }, [])
   if (chat === undefined) return null
   const live = chat.running
+  const canSend = !live && chat.draft.trim() !== ""
   return (
     <div className="flex min-h-0 flex-1 flex-col" data-testid="incognito-chat">
       <header className="flex min-w-0 items-center gap-2 border-b px-4 py-2">
@@ -137,6 +138,7 @@ export default function IncognitoTab({ id, tab, focused }: { id: TabId; tab: Ext
         className="mx-auto grid w-full max-w-3xl gap-2 px-4 pb-4"
         onSubmit={(event) => {
           event.preventDefault()
+          if (!canSend) return
           following.current = true
           chats.send(chat.id)
         }}
@@ -147,35 +149,30 @@ export default function IncognitoTab({ id, tab, focused }: { id: TabId; tab: Ext
             {chat.error}
           </p>
         )}
-        <Textarea
-          ref={prompt}
-          aria-label={FOLLOW_UP}
-          placeholder={FOLLOW_UP}
-          autoComplete="off"
-          spellCheck={false}
-          className="max-h-60"
-          value={chat.draft}
-          onChange={(event) => chats.draft(chat.id, event.target.value)}
-          onKeyDown={(event) => {
-            if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing) return
-            event.preventDefault()
-            following.current = true
-            chats.send(chat.id)
-          }}
-          data-testid="incognito-prompt"
-        />
-        <div className="flex gap-2">
-          {live ? (
-            <Button type="button" variant="outline" className="pointer-coarse:min-h-11" onClick={() => chats.stop(chat.id)}>
-              <SquareIcon aria-hidden />
-              {STOP}
-            </Button>
+        <ComposerFrame
+          actions={live ? (
+            <ComposerStop label={STOP} onClick={() => chats.stop(chat.id)} />
           ) : (
-            <Button type="submit" className="pointer-coarse:min-h-11" disabled={chat.draft.trim() === ""}>
-              {SEND}
-            </Button>
+            <ComposerSubmit label={SEND} disabled={!canSend} />
           )}
-        </div>
+        >
+          <ComposerInput
+            ref={prompt}
+            aria-label={FOLLOW_UP}
+            enterKeyHint="send"
+            placeholder={FOLLOW_UP}
+            autoComplete="off"
+            spellCheck={false}
+            value={chat.draft}
+            onChange={(event) => chats.draft(chat.id, event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing) return
+              event.preventDefault()
+              event.currentTarget.form?.requestSubmit()
+            }}
+            data-testid="incognito-prompt"
+          />
+        </ComposerFrame>
       </form>
     </div>
   )

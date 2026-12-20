@@ -1,13 +1,13 @@
-import { useState } from "react"
-import { SendIcon } from "lucide-react"
+import { useId, useState } from "react"
+import { EyeIcon, SendIcon } from "lucide-react"
 
 import { MESSAGING } from "@/store/messaging"
 import { Refused } from "@/lib/api"
 import { randomId } from "@/lib/random-id"
+import { ComposerAction, ComposerFrame, ComposerInput } from "#web/composer/frame"
 import { Button } from "#web/components/ui/button"
 import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "#web/components/ui/dialog"
 import { Input } from "#web/components/ui/input"
-import { Textarea } from "#web/components/ui/textarea"
 import { useMailRequest, type Audience, type MessagingProps } from "./model"
 
 const FIELD = "h-9 w-full min-w-0 rounded-md border bg-background px-2 text-sm"
@@ -38,6 +38,7 @@ export function Compose({ data, search, close, refresh, kind: initialKind, targe
   const [receipt, setReceipt] = useState<Receipt>()
   const [error, setError] = useState<string>()
   const [busy, setBusy] = useState(false)
+  const messageField = useId()
   const machine = (id: string) => data.machines.find(node => node.node === id)?.machine ?? id
   const options = [
     ...data.agents.map(({ agent, alias }) => ({ id: agent.id, name: alias ? `@${alias.alias}` : agent.id, node: agent.node })),
@@ -109,7 +110,14 @@ export function Compose({ data, search, close, refresh, kind: initialKind, targe
               {kind === "topic" && <label>Topic<Input list="compose-topics" value={target} onChange={event => setTarget(event.target.value)} placeholder="ci.failures" />
                 <datalist id="compose-topics">{data.topics.filter(topic => !topic.archived).map(topic => <option key={topic.name} value={topic.name} />)}</datalist>
               </label>}
-              <label>Message<Textarea rows={5} value={text} onChange={event => setText(event.target.value)} /></label>
+              <div>
+                <label htmlFor={messageField}>Message</label>
+                <ComposerFrame actions={
+                  <ComposerAction icon={EyeIcon} label={busy ? "Working…" : "Preview delivery"} disabled={!text.trim() || (kind !== "broadcast" && !target)} onClick={() => void submit()} />
+                }>
+                  <ComposerInput id={messageField} value={text} onChange={event => setText(event.target.value)} />
+                </ComposerFrame>
+              </div>
               {kind !== "direct" && <p className="text-muted-foreground">This reaches subscribers on all machines, regardless of your filter.</p>}
             </fieldset>
           )}
@@ -117,8 +125,8 @@ export function Compose({ data, search, close, refresh, kind: initialKind, targe
         </DialogBody>
         <DialogFooter>
           <Button variant="outline" disabled={busy} onClick={preview && !receipt ? edit : close}>{receipt ? "Done" : preview ? "Edit" : "Cancel"}</Button>
-          {!receipt && <Button disabled={busy || !text.trim() || (kind !== "broadcast" && !target) || preview?.paused} onClick={() => void submit()}>
-            {preview && <SendIcon />}{busy ? "Working…" : preview ? "Confirm and send" : "Preview delivery"}
+          {preview && !receipt && <Button disabled={busy || preview.paused} onClick={() => void submit()}>
+            <SendIcon />{busy ? "Working…" : "Confirm and send"}
           </Button>}
         </DialogFooter>
       </DialogContent>

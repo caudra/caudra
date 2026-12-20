@@ -196,8 +196,8 @@ A side question asks the model about the conversation without adding to it. To a
 - The model answers from the conversation so far, with read-only tools, and the answer never joins the conversation.
 - The answer's text, reasoning, and tool calls stream into the panel of every tab on the session. The panel shows the thread as one conversation, with each question as a prompt and tool calls as cards. Its row menus offer only copy, review, and cite actions.
 - A question asked in another tab, on another device, or with `/btw` in the TUI that holds the session shows there too, under `Asked from` and who asked it. The TUI shows the questions a browser asks the same way.
-- A follow-up continues the side conversation, and `New thread` starts it again without the earlier questions.
-- One side question runs at a time, and `Stop` ends it.
+- A follow-up continues the side conversation. Select `New thread` beside Close to start without the earlier questions.
+- While the model answers, `Stop` replaces `Ask` in the message box. You can draft a follow-up, but you need to send it yourself once the answer ends. Stopping the side answer keeps your draft and leaves the main chat running.
 - A session that has not sent a prompt yet refuses side questions.
 
 Type `/` in the panel to list its commands:
@@ -213,13 +213,13 @@ Other commands do not run in side questions, and the panel keeps what you typed.
 
 ### Summaries from side questions
 
-Once a side question has an answer, the panel offers one summary button that fits where you opened it. Using the result fills a draft or form without sending it.
+The button below the message box depends on where you opened the side question. Use the button beneath the result to fill a draft or form without sending it.
 
 | Opened from | Button | Result |
 |---|---|---|
 | The chat | `Summarize for chat` | A message that stands on its own, worded as your message to the agent. `Use in chat` adds it to the message box after any draft and closes the panel |
 | `Ask about this` on a question form | `Suggest an answer` | Answers to the form. Caudra checks the reply against the form's questions and options, and asks once more when it does not match. `Apply to form` picks the suggested options, fills in typed answers, and returns to the form |
-| `Ask about the plan` on the `Plan complete` card | `Refine plan` | Instructions for revising the plan. `Use` adds them to the message box and closes the panel |
+| `Ask about the plan` on the `Plan complete` card | `Refine plan` | Instructions for revising the plan. `Use in chat` adds them to the message box and closes the panel |
 
 - If the second answer still does not match the form, the panel says so, and you can still copy it.
 - Forms from an MCP server and secret prompts offer no suggestion.

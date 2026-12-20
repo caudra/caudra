@@ -3,7 +3,6 @@ import { useContext, useEffect, useId, useLayoutEffect, useRef, useState, type K
 import { toast } from "sonner"
 
 import type { OwnerQueue, TaskQueueChange } from "@/acp/controls"
-import "#web/composer/composer.css"
 import {
   DISMISS_LABEL,
   EDIT_CANCEL,
@@ -37,10 +36,10 @@ import {
 } from "@/composer/task-lanes"
 import { QUEUE_ACTION_ICONS } from "#web/composer/queue-tray"
 import { focusDropped, useAnnouncer } from "#web/composer/use-announcer"
+import { ComposerAction, ComposerFrame, ComposerInput } from "#web/composer/frame"
 import { Button } from "#web/components/ui/button"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuTrigger } from "#web/components/ui/dropdown-menu"
 import { MenuActions } from "#web/components/ui/menu-parts"
-import { Textarea } from "#web/components/ui/textarea"
 import { controlsOf, shownTaskQueue, StoreContext, taskMovesFull, useApp, type TaskNotice } from "@/store"
 
 const CHANGE_FAILED = "Could not change the waiting guidance."
@@ -352,30 +351,28 @@ function EditRow({ sessionId, row }: { sessionId: string; row: number }) {
     }
   }
   return (
-    <li {...{ [ROW_ATTRIBUTE]: row }} className="queue-row flex-col items-stretch" aria-current="true" data-testid="task-guidance-editor">
-      <Textarea
-        aria-label={TASK_ACTION_LABELS.edit}
-        value={text}
-        autoFocus
-        className="min-h-11 text-base md:text-sm"
-        onChange={(event) => setTaskEditText(sessionId, event.target.value)}
-        onKeyDown={(event) => {
-          if (event.key !== "Escape") return
-          event.preventDefault()
-          event.stopPropagation()
-          cancelTaskEdit(sessionId)
-        }}
-      />
-      <div className="flex gap-2">
-        <Button type="button" size="sm" className="min-h-11 md:min-h-8" disabled={saving || !text.trim()} onClick={() => void save()}>
-          <CheckIcon />
-          {EDIT_SAVE}
-        </Button>
-        <Button type="button" size="sm" variant="outline" className="min-h-11 md:min-h-8" onClick={() => cancelTaskEdit(sessionId)}>
-          <XIcon />
-          {EDIT_CANCEL}
-        </Button>
-      </div>
+    <li {...{ [ROW_ATTRIBUTE]: row }} className="queue-row" aria-current="true" data-testid="task-guidance-editor">
+      <ComposerFrame
+        actions={
+          <>
+            <ComposerAction variant="ghost" icon={XIcon} label={EDIT_CANCEL} onClick={() => cancelTaskEdit(sessionId)} />
+            <ComposerAction icon={CheckIcon} label={EDIT_SAVE} disabled={saving || !text.trim()} onClick={() => void save()} />
+          </>
+        }
+      >
+        <ComposerInput
+          aria-label={TASK_ACTION_LABELS.edit}
+          value={text}
+          autoFocus
+          onChange={(event) => setTaskEditText(sessionId, event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key !== "Escape") return
+            event.preventDefault()
+            event.stopPropagation()
+            cancelTaskEdit(sessionId)
+          }}
+        />
+      </ComposerFrame>
     </li>
   )
 }
