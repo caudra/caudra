@@ -4,8 +4,8 @@ import { useLayoutEffect, useReducer, useRef, useState } from "react"
 import { sendActionOf } from "@/composer/send-keys"
 import { GUIDANCE_RETURNED_TEXT, RETURNED_SEPARATOR } from "@/composer/task-lanes"
 import { GuideSendButton } from "#web/composer/send-button"
+import { ComposerFrame, ComposerInput } from "#web/composer/frame"
 import { Button } from "#web/components/ui/button"
-import { Textarea } from "#web/components/ui/textarea"
 import { controlsOf, returnedOf, useApp } from "@/store"
 import { errorMessage } from "@/lib/error-message"
 import { GuidanceTray } from "./guidance-tray"
@@ -95,34 +95,27 @@ export function Guide({ sessionId, taskId, reason, draft }: { sessionId: string;
           submit(false)
         }}
       >
-        <div className="composer-editor">
-          <div className="composer-field">
-            <Textarea
-              ref={field}
-              value={text}
-              rows={1}
-              aria-label={GUIDE_FIELD}
-              disabled={unavailable || busy || confirming}
-              className="composer-input child-composer-input border-0 bg-transparent p-1 shadow-none focus-visible:ring-0"
-              placeholder={GUIDE_PLACEHOLDER}
-              enterKeyHint="send"
-              onChange={(event) => {
-                setText(event.target.value)
-                setRestored(false)
-                dispatch({ type: "edit" })
-              }}
-              onKeyDown={(event) => {
-                const action = event.nativeEvent.isComposing ? null : sendActionOf(event)
-                if (action === null) return
-                event.preventDefault()
-                submit(action === "replace")
-              }}
-            />
-          </div>
-          <div className="composer-primary @max-[30rem]:[&_button[type=submit]>span]:sr-only">
-            <GuideSendButton disabled={unavailable || busy || confirming || !text.trim()} sending={busy} replace={() => submit(true)} />
-          </div>
-        </div>
+        <ComposerFrame actions={<GuideSendButton disabled={unavailable || busy || confirming || !text.trim()} sending={busy} replace={() => submit(true)} />}>
+          <ComposerInput
+            ref={field}
+            value={text}
+            aria-label={GUIDE_FIELD}
+            disabled={unavailable || busy || confirming}
+            placeholder={GUIDE_PLACEHOLDER}
+            enterKeyHint="send"
+            onChange={(event) => {
+              setText(event.target.value)
+              setRestored(false)
+              dispatch({ type: "edit" })
+            }}
+            onKeyDown={(event) => {
+              const action = event.nativeEvent.isComposing ? null : sendActionOf(event)
+              if (action === null) return
+              event.preventDefault()
+              submit(action === "replace")
+            }}
+          />
+        </ComposerFrame>
         <div className="mt-1 text-xs [overflow-wrap:anywhere] empty:hidden">
           {reason !== null ? (
             <p className="text-muted-foreground" data-testid="child-composer-reason">

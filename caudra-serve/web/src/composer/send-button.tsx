@@ -3,6 +3,7 @@ import type { ReactNode } from "react"
 
 import { MENU_LABELS, NEXT_LABEL, SEND_KEYS, SEND_LABEL, SEND_SHORTCUTS, SEND_TIPS, type SendAction } from "@/composer/send-keys"
 import { QUEUE_ACTION_ICONS } from "#web/composer/queue-tray"
+import { ComposerSubmit } from "#web/composer/frame"
 import { Button } from "#web/components/ui/button"
 import {
   DropdownMenu,
@@ -76,10 +77,7 @@ export function SendButton({
 }) {
   if (!defers)
     return (
-      <Button type="submit" className="h-8 shrink-0 pointer-coarse:h-11" disabled={disabled} data-testid="send" data-keeps-keyboard title={SEND_LABEL} aria-keyshortcuts={SEND_SHORTCUTS.next}>
-        <ArrowUpIcon />
-        <span data-label>{SEND_LABEL}</span>
-      </Button>
+      <ComposerSubmit label={SEND_LABEL} disabled={disabled} data-testid="send" aria-keyshortcuts={SEND_SHORTCUTS.next} />
     )
   return (
     <SplitSend
@@ -117,10 +115,7 @@ export function GuideSendButton({ disabled, sending, replace }: { disabled: bool
       menuLabel={MORE_WAYS_TO_GUIDE}
       menuTestId="guide-send-menu"
       main={
-        <Button type="submit" className="h-8 rounded-r-none pointer-coarse:h-11" disabled={disabled} data-testid="guide-send" data-keeps-keyboard aria-keyshortcuts={SEND_SHORTCUTS.next}>
-          <ArrowUpIcon />
-          <span>{sending ? SENDING_GUIDANCE : SEND_GUIDANCE}</span>
-        </Button>
+        <ComposerSubmit label={sending ? SENDING_GUIDANCE : SEND_GUIDANCE} className="rounded-r-none" disabled={disabled} data-testid="guide-send" aria-keyshortcuts={SEND_SHORTCUTS.next} />
       }
       items={<SendMenuItem icon={QUEUE_ACTION_ICONS.replace} label={REPLACE} action="replace" tip={REPLACE_TIP} onSelect={replace} />}
     />

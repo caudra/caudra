@@ -1,6 +1,6 @@
 import { LegendList, type LegendListRef } from "@legendapp/list/react"
 import { ChevronDownIcon, ChevronUpIcon, XIcon } from "lucide-react"
-import { createContext, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react"
+import { createContext, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactElement, type ReactNode } from "react"
 
 import { DISMISS } from "@/chat/ask-words"
 import { CITE_CONVERSATION } from "#web/chat/cite-source"
@@ -202,6 +202,7 @@ export const MessageList = memo(function MessageList({
   label = CONVERSATION,
   running = false,
   turnFooter,
+  footer,
   reveal,
   expand = false,
   onRevealed,
@@ -217,6 +218,7 @@ export const MessageList = memo(function MessageList({
   running?: boolean
   /** What shows under the last row of the turn the prompt `messageId` started. */
   turnFooter?: (messageId: string) => ReactNode
+  footer?: ReactElement
   /** Items to scroll to, the last one shown, and then to call `onRevealed`.
    * Where none is shown, the list reads up to `REVEAL_PAGES` earlier pages for
    * them, then says the call is unavailable and calls `onRevealed`. */
@@ -609,6 +611,7 @@ export const MessageList = memo(function MessageList({
           initialScrollAtEnd={restored < 0}
           initialScrollIndex={restored < 0 ? undefined : { index: restored, viewOffset: opened.position!.offset }}
           ListHeaderComponent={earlier === null ? LIST_TOP : <EarlierTrigger earlier={earlier} />}
+          ListFooterComponent={footer}
           estimatedHeaderSize={earlier === null ? LIST_TOP_PX : EARLIER_HEADER_PX}
           onStartReached={earlier === null || earlier.reading || earlier.failed ? undefined : earlier.read}
           onStartReachedThreshold={1}

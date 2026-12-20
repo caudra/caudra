@@ -157,8 +157,13 @@ test("a question typed while the last one is answered says why it waits, then as
   expect(askBtw).not.toHaveBeenCalled()
   expect(container.querySelector<HTMLTextAreaElement>(INPUT)!.value).toBe(NEXT)
   expect(container.querySelector(BUSY)?.textContent).toBe(BTW_STILL_ANSWERING)
+  const editor = container.querySelector(".composer-editor")!
+  expect(editor.querySelector('button[aria-label="Stop"]')).not.toBeNull()
+  expect(editor.querySelector('button[type="submit"]')).toBeNull()
   act(() => store.getState().receiveBtw(SESSION, { type: "ended", ended: ANSWERED }))
   expect(container.querySelector(BUSY)).toBeNull()
+  expect(editor.querySelector('button[aria-label="Stop"]')).toBeNull()
+  expect(button(editor, ASK)?.disabled).toBe(false)
   press(container)
   expect(askBtw.mock.calls).toEqual([[SESSION, NEXT, undefined]])
 })
@@ -472,7 +477,8 @@ test.each<BtwOrigin>(["chat", "plan"])("a summary for the %s goes after the mess
   summarized(store, origin, ANSWERED)
   const session = store.getState().sessions[SESSION]
 
-  act(() => button(input.closest("aside")!, RESULT_ACTIONS[origin])!.click())
+  const list = input.closest("aside")!.querySelector('[data-testid="message-list"]')!
+  act(() => button(list, RESULT_ACTIONS.chat)!.click())
 
   expect(store.getState().drafts[SESSION]).toEqual({ ...MAIN, text: `${MAIN.text}\n\n${ANSWERED.answer}` })
   expect(store.getState().btwOpen).toBeNull()
