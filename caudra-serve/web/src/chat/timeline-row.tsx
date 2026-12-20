@@ -75,9 +75,25 @@ function replyInterval(text: string) {
 function useReplyText(id: string, streaming: boolean) {
   const source = useContext(TranscriptContext)
   const read = useCallback(() => messageOf(source.get(), id)?.text ?? "", [source, id])
+  const visible = useMemo(() => {
+    let shown: { text: string; streaming: boolean } | null = null
+    return (live: boolean) => {
+      if (document.hidden) return shown
+      const text = read()
+      if (text !== shown?.text || live !== shown.streaming) shown = { text, streaming: live }
+      return shown
+    }
+  }, [read])
   const subscribe = useMemo(() => {
-    if (!streaming) return source.subscribe
     return (notify: () => void) => {
+      if (!streaming) {
+        const stop = source.subscribe(notify)
+        document.addEventListener("visibilitychange", notify)
+        return () => {
+          stop()
+          document.removeEventListener("visibilitychange", notify)
+        }
+      }
       let drawn = read()
       let last = performance.now()
       let timer: ReturnType<typeof setTimeout> | undefined
@@ -105,14 +121,15 @@ function useReplyText(id: string, streaming: boolean) {
       }
     }
   }, [source, read, streaming])
-  return useSyncExternalStore(subscribe, read, read)
+  return useSyncExternalStore(subscribe, () => visible(streaming), () => ({ text: read(), streaming }))
 }
 
 /** The one reader of a message's text, so a chunk of it redraws nothing else. */
 const MessageText = memo(function MessageText({ id }: { id: string }) {
-  const streaming = useStreaming(id)
-  const text = useReplyText(id, streaming)
+  const reply = useReplyText(id, useStreaming(id))
   const role = useTranscript((shown) => messageOf(shown, id)?.role)
+  if (!reply) return null
+  const { text, streaming } = reply
   if (role !== "user") return <Markdown text={text} streaming={streaming} paced={streaming} />
   return reviewParts(text).map((part, index) => part.notes ? <ReviewCard key={index} notes={part.notes} /> : <Markdown key={index} text={part.text} streaming={streaming} />)
 })

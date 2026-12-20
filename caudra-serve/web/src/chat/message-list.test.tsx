@@ -221,6 +221,13 @@ describe("what a change to the transcript draws again", () => {
       expect(container.textContent).not.toContain("While hidden.")
       hide(false)
       expect(container.textContent).toContain("Before hiding. While hidden.")
+      hide(true)
+      publish(store, [reply("live", " **Finished.**"), { type: "turn-ended", promptId: "p1", stopReason: "end_turn", error: null }])
+      expect(container.textContent).not.toContain("Finished.")
+      expect(container.textContent).toContain("While hidden.")
+      hide(false)
+      expect(container.querySelector("[data-testid=agent-message] strong")?.textContent).toBe("Finished.")
+      expect(container.querySelector(".markdown[data-streaming]")).toBeNull()
     } finally {
       if (hidden) Object.defineProperty(document, "hidden", hidden)
       else Reflect.deleteProperty(document, "hidden")
