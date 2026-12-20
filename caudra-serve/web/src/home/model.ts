@@ -16,6 +16,22 @@ export type HomeState = Pick<
 export const RECENT_SESSIONS = 8
 const MS_PER_SECOND = 1000
 
+export function homeSessionRows() {
+  let shown: HomeState["sessions"] = {}
+  return (next: HomeState["sessions"]) => {
+    if (next === shown) return shown
+    const ids = Object.keys(shown)
+    const incoming = Object.keys(next)
+    if (ids.length !== incoming.length || ids.some((id, index) => {
+      if (id !== incoming[index]) return true
+      const a = shown[id]!
+      const b = next[id]!
+      return a !== b && (a.cwd !== b.cwd || a.title !== b.title || a.node !== b.node || a.asks !== b.asks || a.turn !== b.turn || a.failure !== b.failure)
+    })) shown = next
+    return shown
+  }
+}
+
 /** Every machine's listed projects, the server's own first. */
 function homeProjects(state: HomeState): Project[] {
   return [SELF_NODE, ...remoteMachines(state).map((machine) => machine.id)].flatMap((node) => projectsOf(state, node) ?? [])
