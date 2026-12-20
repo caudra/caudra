@@ -1,5 +1,6 @@
 package ai.caudra.push
 
+import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -21,6 +22,8 @@ private const val TAG = "CaudraLive"
 private const val CHANNEL = "caudra.live"
 private const val CHANNEL_NAME = "Live progress"
 private const val NOTIFICATION_ID = 0
+private const val REVIEW_FIRST = "0"
+private const val WORKING_NEXT = "1"
 private const val UNFOLLOWS = "live.unfollows"
 private const val FOLLOW_TURNS = "live.followTurns"
 private const val COUNTS_ONLY = "live.countsOnly"
@@ -31,6 +34,8 @@ private const val SWIPED_REQUEST = 2
 private const val EXTRA_NODE = "ai.caudra.push.NODE"
 private const val EXTRA_SESSION = "ai.caudra.push.SESSION"
 private const val EXTRA_GENERATION = "ai.caudra.push.GENERATION"
+private const val EXTRA_REVISION = "ai.caudra.push.REVISION"
+private const val EXTRA_WAITING = "ai.caudra.push.WAITING"
 private const val EXTRA_EXPIRES = "ai.caudra.push.EXPIRES"
 private const val DISMISS_SCHEME = "caudra-live"
 private const val REVIEW = "Review"
@@ -60,11 +65,20 @@ internal class LiveStore(context: Context) {
     next
   }
 
-  fun follows(instance: String): List<Bundle> = preferences.all.keys.mapNotNull { key ->
+  private fun <T : Any> following(instance: String, map: (String, String, FollowRecord) -> T): List<T> = preferences.all.mapNotNull { (key, value) ->
     val (owner, node, session) = parseRecordKey(key) ?: return@mapNotNull null
-    val record = FollowRecord.parse(preferences.getString(key, null))?.takeIf { owner == instance && it.following } ?: return@mapNotNull null
+    if (owner != instance) return@mapNotNull null
+    val record = FollowRecord.parse(value as? String)?.takeIf { it.following } ?: return@mapNotNull null
+    map(node, session, record)
+  }
+
+  fun follows(instance: String): List<Bundle> = following(instance) { node, session, record ->
     bundleOf("node" to node, "session" to session, "gen" to record.generation.toDouble())
   }
+
+  fun recordsByTag(instance: String): Map<String, FollowRecord> = following(instance) { node, session, record ->
+    liveTag(instance, node, session) to record
+  }.toMap()
 
   /** The unfollows still to send, each kept until JavaScript acknowledges that its server took it. */
   fun pendingUnfollows(): List<Unfollow> = parseUnfollows(preferences.getString(UNFOLLOWS, null))
@@ -100,18 +114,20 @@ internal object LiveCards {
       return
     }
     val store = LiveStore(context)
-    val now = System.currentTimeMillis()
     val tag = liveTag(instance, snapshot.node, snapshot.session)
     synchronized(LOCK) {
+      val now = System.currentTimeMillis()
       val record = store.record(instance, snapshot.node, snapshot.session)
       when (val admission = admit(record, snapshot, now / MILLIS_PER_SECOND)) {
         is Admission.Show -> {
           store.update(instance, snapshot.node, snapshot.session) { admission.record }
-          if (PushNotifications.permitted(context)) post(context, snapshot, instance, tag, now, store.countsOnly)
+          if (PushNotifications.permitted(context)) {
+            reconcile(context, instance, tag to card(context, snapshot, instance, now, store.countsOnly))
+          }
         }
         Admission.End -> {
           store.update(instance, snapshot.node, snapshot.session) { dismissed(it, snapshot.generation) }
-          NotificationManagerCompat.from(context).cancel(tag, NOTIFICATION_ID)
+          remove(context, instance, tag)
           PushEvents.emit("followEnded", followEvent(instance, snapshot.node, snapshot.session, snapshot.generation))
         }
         is Admission.Refuse -> Log.i(TAG, "refused a live push: ${admission.refusal}")
@@ -126,31 +142,37 @@ internal object LiveCards {
   fun dismiss(context: Context, instance: String, node: String, session: String, generation: Long) {
     val store = LiveStore(context)
     synchronized(LOCK) {
-      if (!dismissalApplies(store.record(instance, node, session), generation)) {
+      val record = store.record(instance, node, session) ?: return
+      if (!dismissalApplies(record, generation)) {
         Log.i(TAG, "ignored the dismissal of a replaced live card")
         return
       }
-      NotificationManagerCompat.from(context).cancel(liveTag(instance, node, session), NOTIFICATION_ID)
       store.update(instance, node, session) { dismissed(it, generation) }
       store.queueUnfollow(Unfollow(instance, node, session, generation))
+      remove(context, instance, liveTag(instance, node, session))
     }
     PushEvents.emit("unfollowed", followEvent(instance, node, session, generation))
   }
 
   /** Arms the follow of [generation], which a live push must match before it shows. */
-  fun arm(context: Context, instance: String, node: String, session: String, generation: Long) {
-    LiveStore(context).update(instance, node, session) { armed(it, generation) }
+  fun arm(context: Context, instance: String, node: String, session: String, generation: Long) = synchronized(LOCK) {
+    val store = LiveStore(context)
+    val previous = store.record(instance, node, session)
+    store.update(instance, node, session) { armed(it, generation) }
+    if (previous != null && previous.following && previous.generation < generation) remove(context, instance, liveTag(instance, node, session))
   }
 
   fun disarm(context: Context, instance: String, node: String, session: String) = synchronized(LOCK) {
     LiveStore(context).update(instance, node, session, ::disarmed)
-    NotificationManagerCompat.from(context).cancel(liveTag(instance, node, session), NOTIFICATION_ID)
+    remove(context, instance, liveTag(instance, node, session))
   }
+
+  fun expired(context: Context, instance: String) = synchronized(LOCK) { reconcile(context, instance) }
 
   private fun followEvent(instance: String, node: String, session: String, generation: Long): Bundle =
     bundleOf("instance" to instance, "node" to node, "session" to session, "gen" to generation.toDouble())
 
-  private fun post(context: Context, snapshot: LiveSnapshot, instance: String, tag: String, now: Long, countsOnly: Boolean) {
+  private fun card(context: Context, snapshot: LiveSnapshot, instance: String, now: Long, countsOnly: Boolean): Notification {
     val manager = NotificationManagerCompat.from(context)
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
       manager.createNotificationChannel(NotificationChannel(CHANNEL, CHANNEL_NAME, NotificationManager.IMPORTANCE_LOW))
@@ -168,6 +190,12 @@ internal object LiveCards {
       .setContentText(text.text)
       .setSubText(text.subText)
       .setCategory(NotificationCompat.CATEGORY_PROGRESS)
+      .addExtras(bundleOf(
+        EXTRA_GENERATION to snapshot.generation,
+        EXTRA_REVISION to snapshot.rev,
+        EXTRA_EXPIRES to snapshot.expires,
+        EXTRA_WAITING to (snapshot.state == LiveState.BLOCKED),
+      ))
       .setOngoing(true)
       .setOnlyAlertOnce(true)
       .setShowWhen(false)
@@ -181,7 +209,84 @@ internal object LiveCards {
       .setTimeoutAfter(timeoutMillis(snapshot, now))
     if (usesProgressStyle(Build.VERSION.SDK_INT)) builder.setShortCriticalText(text.chip).setStyle(progressStyle(context, snapshot.todos))
     else builder.setStyle(NotificationCompat.BigTextStyle().bigText(text.text)).setProgress(snapshot.todos?.total ?: 0, snapshot.todos?.done ?: 0, snapshot.todos == null)
-    runCatching { manager.post(tag, builder) }.onFailure { Log.e(TAG, "could not post the live card", it) }
+    return builder.build()
+  }
+
+  private fun remove(context: Context, instance: String, tag: String) {
+    NotificationManagerCompat.from(context).cancel(tag, NOTIFICATION_ID)
+    reconcile(context, instance)
+  }
+
+  private fun reconcile(context: Context, instance: String, replacement: Pair<String, Notification>? = null) {
+    val manager = context.getSystemService(NotificationManager::class.java)
+    val group = "$instance:live:summary"
+    val active = try {
+      manager.activeNotifications
+    } catch (_: RuntimeException) {
+      Log.w(TAG, "Could not read active notifications")
+      replacement?.let { (tag, card) ->
+        runCatching { manager.notify(tag, NOTIFICATION_ID, card) }.onFailure { Log.w(TAG, "Could not show live progress") }
+      }
+      return
+    }
+    val records = LiveStore(context).recordsByTag(instance)
+    val now = System.currentTimeMillis()
+    val cards = mutableMapOf<String, Notification>()
+    for (posted in active) {
+      val tag = posted.tag ?: continue
+      val record = records[tag] ?: continue
+      val card = posted.notification
+      if (record.generation != card.extras.getLong(EXTRA_GENERATION) || record.rev != card.extras.getLong(EXTRA_REVISION)) continue
+      if (card.expiresAt > now) cards[tag] = card
+    }
+    if (replacement != null) cards += replacement
+    val promotionAllowed = Build.VERSION.SDK_INT >= 36 && manager.canPostPromotedNotifications()
+    val fallback = cards.filterNot { (_, card) ->
+      Build.VERSION.SDK_INT >= 36 && (card.flags and Notification.FLAG_PROMOTED_ONGOING != 0 || promotionAllowed && card.hasPromotableCharacteristics())
+    }
+    val grouped = fallback.size > 1
+    val summary = active.firstOrNull { it.tag == group }
+    if (!grouped && summary != null) manager.cancel(group, NOTIFICATION_ID)
+    if (!PushNotifications.permitted(context)) return
+    runCatching {
+      for ((tag, card) in cards) {
+        val target = group.takeIf { grouped && tag in fallback }
+        if (tag != replacement?.first && card.group == target) continue
+        val notification = if (card.group == target) card else {
+          val builder = Notification.Builder.recoverBuilder(context, card).setGroup(target)
+            .setSortKey(target?.let { if (card.waiting) REVIEW_FIRST else WORKING_NEXT })
+          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) builder.setTimeoutAfter(card.expiresAt - now)
+          builder.build()
+        }
+        manager.notify(tag, NOTIFICATION_ID, notification)
+      }
+      if (grouped) summarize(context, group, fallback.values, now)
+    }.onFailure { Log.w(TAG, "Could not update live progress") }
+  }
+
+  private val Notification.expiresAt: Long get() = extras.getLong(EXTRA_EXPIRES) * MILLIS_PER_SECOND
+  private val Notification.waiting: Boolean get() = extras.getBoolean(EXTRA_WAITING)
+
+  private fun summarize(context: Context, group: String, cards: Collection<Notification>, now: Long) {
+    val waiting = cards.count { it.waiting }
+    val title = "${cards.size} live sessions"
+    val text = if (waiting == 0) "Working" else "$waiting waiting for you"
+    val public = NotificationCompat.Builder(context, CHANNEL).caudraIcon(context).setContentTitle(title).setContentText(text).build()
+    val summary = NotificationCompat.Builder(context, CHANNEL)
+      .caudraIcon(context)
+      .setGroup(group)
+      .setGroupSummary(true)
+      .setGroupAlertBehavior(NotificationCompat.GROUP_ALERT_CHILDREN)
+      .setOnlyAlertOnce(true)
+      .setShowWhen(false)
+      .setOngoing(true)
+      .setContentTitle(title)
+      .setContentText(text)
+      .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+      .setPublicVersion(public)
+      .setContentIntent((cards.firstOrNull { it.waiting } ?: cards.first()).contentIntent)
+      .setTimeoutAfter(cards.maxOf { it.expiresAt } - now)
+    NotificationManagerCompat.from(context).post(group, summary)
   }
 
   private fun progressStyle(context: Context, todos: LiveTodos?): NotificationCompat.ProgressStyle {
@@ -221,6 +326,7 @@ class LiveDismissReceiver : BroadcastReceiver() {
     if (generation <= 0) return
     if (intent.action == ACTION_SWIPED && timedOut(intent.getLongExtra(EXTRA_EXPIRES, 0), System.currentTimeMillis())) {
       Log.i(TAG, "a live card timed out")
+      LiveCards.expired(context, instance)
       return
     }
     LiveCards.dismiss(context, instance, node, session, generation)

@@ -103,7 +103,7 @@ internal fun admit(record: FollowRecord?, snapshot: LiveSnapshot, nowSeconds: Lo
 
 /** The record once a follow of [generation] succeeded: never older than one already seen. */
 internal fun armed(record: FollowRecord?, generation: Long): FollowRecord =
-  record?.copy(generation = maxOf(record.generation, generation)) ?: FollowRecord(generation)
+  record?.takeIf { it.generation >= generation } ?: FollowRecord(generation, dismissed = record?.dismissed ?: 0)
 
 /** The record once the card of [generation] was unpinned or swiped away. */
 internal fun dismissed(record: FollowRecord?, generation: Long): FollowRecord =
@@ -116,7 +116,7 @@ internal fun dismissed(record: FollowRecord?, generation: Long): FollowRecord =
 internal fun disarmed(record: FollowRecord?): FollowRecord? = record?.takeIf { it.generation > 0 }?.let { dismissed(it, it.generation) }
 
 /** Whether dismissing the card of [generation] applies, rather than reaching a newer follow that replaced it. */
-internal fun dismissalApplies(record: FollowRecord?, generation: Long): Boolean = record == null || record.generation <= generation
+internal fun dismissalApplies(record: FollowRecord?, generation: Long): Boolean = record == null || record.following && record.generation == generation
 
 /**
  * Whether Android removed the card because its timeout ran out rather than because the user swiped it: both send the

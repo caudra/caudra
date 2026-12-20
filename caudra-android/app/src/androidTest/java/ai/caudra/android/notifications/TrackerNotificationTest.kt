@@ -1,0 +1,228 @@
+package ai.caudra.android.notifications
+
+import ai.caudra.push.LiveCards
+import ai.caudra.push.LiveStore
+import ai.caudra.push.PushNotifications
+import ai.caudra.push.Unfollow
+import ai.caudra.push.liveTag
+import android.Manifest
+import android.app.Notification
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.os.Build
+import android.os.ParcelFileDescriptor
+import android.os.SystemClock
+import android.util.Log
+import androidx.test.platform.app.InstrumentationRegistry
+import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import org.json.JSONObject
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
+import org.junit.Before
+import org.junit.Test
+
+private const val LOG = "TrackerTest"
+private const val PROMOTION = "POST_PROMOTED_NOTIFICATIONS"
+private const val NODE = "self"
+private const val GENERATION = 11L
+private const val FIRST = "first"
+private const val SECOND = "second"
+private const val PRIVATE_STEP = "Private task"
+
+class TrackerNotificationTest {
+    private val instrumentation = InstrumentationRegistry.getInstrumentation()
+    private val app = instrumentation.targetContext
+    private val manager = app.getSystemService(NotificationManager::class.java)
+    private val store = LiveStore(app)
+    private val instance = "trackers-${UUID.randomUUID()}"
+    private val first = liveTag(instance, NODE, FIRST)
+    private val second = liveTag(instance, NODE, SECOND)
+    private val expires = System.currentTimeMillis() / 1000 + 300
+    private var restoreMode: String? = null
+
+    @Before fun grantNotifications() {
+        if (Build.VERSION.SDK_INT >= 33) instrumentation.uiAutomation.grantRuntimePermission(app.packageName, Manifest.permission.POST_NOTIFICATIONS)
+    }
+
+    @After fun cleanup() {
+        try {
+            PushNotifications.cancel(app, instance)
+            store.forget(instance)
+        } finally {
+            restoreMode?.let { mode ->
+                appOps("set", mode)
+                assertTrue(manager.canPostPromotedNotifications())
+            }
+        }
+    }
+
+    @Test fun promotionSurvivesASecondTrackerAndItsRemoval() {
+        val expected = InstrumentationRegistry.getArguments().getString("expectPromoted")?.toBooleanStrictOrNull()
+        val allowed = Build.VERSION.SDK_INT >= 36 && manager.canPostPromotedNotifications()
+        if (expected == true) assertTrue(allowed) else assumeTrue(allowed)
+        post(FIRST)
+        val single = await("single") { first in it }.getValue(first)
+        assertNull(single.group)
+        if (expected == true) assertTrue(single.hasPromotableCharacteristics()) else assumeTrue(single.hasPromotableCharacteristics())
+        val promoted = single.flags and Notification.FLAG_PROMOTED_ONGOING != 0
+        if (expected != null) assertEquals(expected, promoted)
+        post(SECOND, state = "blocked")
+        val both = await("two eligible") { first in it && second in it }
+        assertEquals(2, both.size)
+        for (card in both.values) {
+            assertNull(card.group)
+            assertTrue(card.hasPromotableCharacteristics())
+            if (promoted) assertTrue(card.flags and Notification.FLAG_PROMOTED_ONGOING != 0)
+            assertDetailed(card)
+        }
+        post(SECOND, state = "ended", rev = 3)
+        val remaining = await("single after end") { it.keys == setOf(first) }.getValue(first)
+        assertDetailed(remaining)
+        assertNull(remaining.group)
+        if (promoted) assertTrue(remaining.flags and Notification.FLAG_PROMOTED_ONGOING != 0)
+    }
+
+    @Test fun expandableFallbackRetainsReviewAndUnpinAndRestoresTheDetailedTracker() {
+        val cards = group()
+        val working = cards.getValue(first)
+        val waiting = cards.getValue(second)
+        val summary = cards.values.single { it.isSummary }
+        assertNotNull(summary.group)
+        assertEquals(summary.group, working.group)
+        assertEquals(summary.group, waiting.group)
+        assertTrue(requireNotNull(waiting.sortKey) < requireNotNull(working.sortKey))
+        assertEquals(waiting.contentIntent, summary.contentIntent)
+        assertEquals("2 live sessions", summary.extras.getString(Notification.EXTRA_TITLE))
+        assertEquals("1 waiting for you", summary.extras.getString(Notification.EXTRA_TEXT))
+        assertEquals(Notification.VISIBILITY_PRIVATE, summary.visibility)
+        assertEquals("2 live sessions", summary.publicVersion.extras.getString(Notification.EXTRA_TITLE))
+        assertNotEquals(working.contentIntent, waiting.contentIntent)
+        assertNotEquals(working.deleteIntent, waiting.deleteIntent)
+        assertDetailed(working)
+        assertDetailed(waiting)
+        send(waiting.actions.last().actionIntent)
+        val survivor = await("unpin") { it.keys == setOf(first) && it[first]?.group == null }.getValue(first)
+        assertEquals(working.contentIntent, survivor.contentIntent)
+        assertEquals(working.deleteIntent, survivor.deleteIntent)
+        assertEquals(working.actions.last().actionIntent, survivor.actions.last().actionIntent)
+        assertDetailed(survivor)
+        assertEquals(listOf(Unfollow(instance, NODE, SECOND, GENERATION)), pending())
+        post(SECOND, rev = 3)
+        assertFalse(store.record(instance, NODE, SECOND)!!.following)
+        assertEquals(setOf(first), active().keys)
+    }
+
+    @Test fun childExpiryRestoresTheSurvivorWithoutUnfollowingEitherSession() {
+        assumeTrue(Build.VERSION.SDK_INT >= 26)
+        val grouped = group(shortLived = true)
+        val summary = grouped.values.single { it.isSummary }
+        assertTrue(summary.timeoutAfter > grouped.getValue(second).timeoutAfter)
+        val survivor = await("expiry") { it.keys == setOf(first) && it[first]?.group == null }.getValue(first)
+        assertDetailed(survivor)
+        assertTrue(survivor.timeoutAfter < grouped.getValue(first).timeoutAfter)
+        assertTrue(pending().isEmpty())
+        assertTrue(store.record(instance, NODE, SECOND)!!.following)
+        LiveCards.disarm(app, instance, NODE, FIRST)
+        await("disarm") { it.isEmpty() }
+    }
+
+    @Test fun androidForwardsGroupRemovalToEachGenerationAndOldDeletesCannotUnpinANewFollow() {
+        assumeTrue(Build.VERSION.SDK_INT >= 26)
+        val grouped = group()
+        val oldDelete = grouped.getValue(first).deleteIntent
+        val summary = grouped.entries.single { it.value.isSummary }
+        manager.notify(summary.key, 0, Notification.Builder.recoverBuilder(app, summary.value).setTimeoutAfter(500).build())
+        await("system group removal") { it.isEmpty() && pending().size == 2 }
+        assertEquals(setOf(FIRST, SECOND).map { Unfollow(instance, NODE, it, GENERATION) }.toSet(), pending().toSet())
+        post(FIRST, generation = GENERATION + 1, rev = 1)
+        val fresh = await("rearmed") { it.keys == setOf(first) }.getValue(first)
+        assertNotEquals(oldDelete, fresh.deleteIntent)
+        send(oldDelete)
+        assertTrue(store.record(instance, NODE, FIRST)!!.following)
+        assertEquals(fresh.deleteIntent, active().getValue(first).deleteIntent)
+        assertEquals(2, pending().size)
+    }
+
+    private fun group(shortLived: Boolean = false): Map<String, Notification> {
+        if (Build.VERSION.SDK_INT >= 36 && manager.canPostPromotedNotifications()) {
+            assumeTrue("Cannot change promotion while other live cards are active", manager.activeNotifications.none { it.notification.channelId == "caudra.live" })
+            val mode = appOps("get")
+            restoreMode = Regex("Uid mode: $PROMOTION: (\\w+)").find(mode)?.groupValues?.get(1) ?: "default"
+            appOps("set", "ignore")
+            assertFalse(manager.canPostPromotedNotifications())
+        }
+        post(FIRST)
+        val single = await("fallback single") { first in it }.getValue(first)
+        assertNull(single.group)
+        assertDetailed(single)
+        post(SECOND, state = "blocked", until = if (shortLived) System.currentTimeMillis() / 1000 + 4 else expires)
+        return await("fallback group") { cards -> cards.size == 3 && cards.values.all { it.group != null } }
+    }
+
+    private fun appOps(command: String, mode: String = ""): String {
+        val output = instrumentation.uiAutomation.executeShellCommand("cmd appops $command --uid ${app.packageName} $PROMOTION $mode")
+        return ParcelFileDescriptor.AutoCloseInputStream(output).bufferedReader().use { it.readText() }
+    }
+
+    private fun post(session: String, generation: Long = GENERATION, rev: Long = 2, state: String = "working", until: Long = expires) {
+        LiveCards.arm(app, instance, NODE, session, generation)
+        val payload = JSONObject().put("kind", "live").put("v", 1).put("node", NODE).put("session", session)
+            .put("name", "Private $session").put("url", "caudra://n/$NODE/s/$session").put("state", state).put("reason", "permission")
+            .put("gen", generation).put("rev", rev).put("expires", until).put("subagents", 2)
+            .put("todos", JSONObject("""{"items":[{"text":"$PRIVATE_STEP","status":"in_progress"}],"first":0,"done":0,"cancelled":0,"total":1,"focus":0}"""))
+        LiveCards.receive(app, payload, instance)
+    }
+
+    private fun assertDetailed(card: Notification) {
+        if (card.group == null) assertNull(card.sortKey)
+        assertTrue(card.flags and Notification.FLAG_ONGOING_EVENT != 0)
+        assertEquals(Notification.VISIBILITY_PRIVATE, card.visibility)
+        assertEquals("Step 1 of 1", card.publicVersion.extras.getString(Notification.EXTRA_TEXT))
+        assertFalse(card.publicVersion.extras.getString(Notification.EXTRA_TITLE).orEmpty().contains("Private"))
+        assertEquals(if (store.countsOnly) "Step 1 of 1" else "Step 1 of 1: $PRIVATE_STEP", card.extras.getString(Notification.EXTRA_TEXT))
+        assertTrue(card.extras.getString(Notification.EXTRA_SUB_TEXT).orEmpty().contains("2 subagents"))
+        if (Build.VERSION.SDK_INT >= 36) assertEquals(Notification.ProgressStyle::class.java.name, card.extras.getString(Notification.EXTRA_TEMPLATE))
+        assertNotNull(card.deleteIntent)
+        assertNotNull(card.contentIntent)
+        assertEquals(listOf("Review", "Unpin"), card.actions.map { it.title.toString() })
+        assertEquals(card.contentIntent, card.actions.first().actionIntent)
+    }
+
+    private fun send(intent: PendingIntent) {
+        val received = CountDownLatch(1)
+        intent.send(app, 0, null, { _, _, _, _, _ -> received.countDown() }, null)
+        assertTrue(received.await(5, TimeUnit.SECONDS))
+    }
+
+    private val Notification.isSummary get() = flags and Notification.FLAG_GROUP_SUMMARY != 0
+
+    private fun active() = manager.activeNotifications.filter { it.tag?.startsWith("$instance:") == true }.associate { requireNotNull(it.tag) to it.notification }
+
+    private fun pending() = store.pendingUnfollows().filter { it.instance == instance }
+
+    private fun await(label: String, ready: (Map<String, Notification>) -> Boolean): Map<String, Notification> {
+        val deadline = SystemClock.elapsedRealtime() + 15_000
+        var cards = active()
+        while (!ready(cards) && SystemClock.elapsedRealtime() < deadline) {
+            instrumentation.waitForIdleSync()
+            cards = active()
+        }
+        val evidence = cards.values.map { card ->
+            val promoted = Build.VERSION.SDK_INT >= 36 && card.flags and Notification.FLAG_PROMOTED_ONGOING != 0
+            val eligible = Build.VERSION.SDK_INT >= 36 && card.hasPromotableCharacteristics()
+            "grouped=${card.group != null} summary=${card.isSummary} eligible=$eligible promoted=$promoted actions=${card.actions?.size ?: 0}"
+        }
+        val message = "API ${Build.VERSION.SDK_INT} $label: $evidence"
+        Log.i(LOG, message)
+        assertTrue(message, ready(cards))
+        return cards
+    }
+}
