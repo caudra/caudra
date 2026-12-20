@@ -19,6 +19,7 @@ const BODY = "[data-slot$='-body']"
 const FOLDED_BAR_MAX_PX = 120
 const DRAFT = "half-typed label"
 const LIGHT_SCRIM = "rgba(0, 0, 0, 0.04)"
+const CLOCK_TICKS = 20
 const exec = promisify(execFile)
 
 type Runtime = { binary: string; env: Record<string, string>; project: string }
@@ -177,9 +178,32 @@ test("a session row's card stays open while the pointer moves onto it, and close
   await expect(card).toHaveCount(0)
 })
 
+test("replacing clock text outside a dialog does not invalidate page styles on every tick", async ({ page }) => {
+  await page.goto("/")
+  const cdp = await page.context().newCDPSession(page)
+  await cdp.send("Performance.enable")
+  const recalculations = async () => (await cdp.send("Performance.getMetrics")).metrics.find(({ name }) => name === "RecalcStyleCount")!.value
+  const clock = await page.evaluateHandle(() => {
+    const clock = document.createElement("span")
+    clock.textContent = "0"
+    document.body.append(clock)
+    void clock.offsetHeight
+    return clock
+  })
+  const before = await recalculations()
+  await clock.evaluate((element, ticks) => {
+    for (let tick = 1; tick <= ticks; tick++) {
+      element.textContent = String(tick)
+      void getComputedStyle(document.body).color
+    }
+  }, CLOCK_TICKS)
+  expect(await recalculations() - before).toBeLessThan(CLOCK_TICKS / 2)
+})
+
 test("a card's dialog folds to its title over a lighter scrim and unfolds where its description was scrolled", async ({ page }, info) => {
   const dialog = await tallCard(page, `fold-card-${info.project.name}`)
   const body = dialog.locator(BODY)
+  await expect(dialog.getByTestId("card-preview")).toContainText(`Step ${DESCRIPTION_LINES}`)
   await body.evaluate((element) => element.scrollTo(0, element.scrollHeight))
   const scrolled = await body.evaluate((element) => element.scrollTop)
   expect(scrolled).toBeGreaterThan(0)
