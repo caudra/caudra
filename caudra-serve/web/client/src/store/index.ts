@@ -236,7 +236,7 @@ export function createAppStore(storeDeps: StoreDeps): AppStore {
     ...createNotificationsSlice(deps.fetch, deps.storage, notify)(...slice),
     ...createOfflineSlice(deps.snapshotCache)(...slice),
     ...createWebhooksSlice(deps.fetch, deps.storage)(...slice),
-    ...createInboxSlice(deps.fetch, deps.storage, deps.setTimeout)(...slice),
+    ...createInboxSlice(deps.fetch, deps.storage)(...slice),
     ...createMessagingSlice(deps.fetch, deps.storage)(...slice),
     ...createWatchSlice(deps)(...slice),
   }), { enabled: deps.dev ?? false, name: DEVTOOLS_NAME }))

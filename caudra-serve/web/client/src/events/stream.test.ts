@@ -8,6 +8,7 @@ import {
   BROWSER_EVENT,
   COMPUTERS_EVENT,
   DEVICES_EVENT,
+  INBOX_EVENT,
   INFO_EVENT,
   NODE_EVENT,
   NODES_EVENT,
@@ -56,6 +57,7 @@ test.each([
   [BROWSER_EVENT, NEWS, { kind: BROWSER_EVENT, browser: NEWS }],
   [DEVICES_EVENT, { clock: 4 }, { kind: DEVICES_EVENT, clock: 4 }],
   [COMPUTERS_EVENT, { node: SELF_NODE, clock: 5 }, { kind: COMPUTERS_EVENT, node: SELF_NODE, clock: 5 }],
+  [INBOX_EVENT, { version: 6 }, { kind: INBOX_EVENT, version: 6 }],
 ])("a %s event is told", (name, data, told) => {
   expect(parseEvents(frame(name, data)).events).toEqual([told as StreamEvent])
 })

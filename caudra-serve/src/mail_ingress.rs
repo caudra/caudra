@@ -30,7 +30,6 @@ use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
 
 use crate::auth::{is_token, require_ingress_origin};
-use crate::inbox::MAX_INBOX_STREAMS;
 use crate::link::now_ms;
 use crate::mail_stream::{self, MAX_EVENT_STREAMS};
 use crate::routes::AppState;
@@ -66,8 +65,6 @@ pub(crate) struct MailIngress {
     pub(crate) state: StateDir,
     pub(crate) router: MailRouter<SqliteMailStore>,
     pub(crate) node: SenderNode,
-    /// A slot for each inbox event stream open.
-    pub(crate) inbox_streams: Arc<Semaphore>,
     /// A slot for each mail event stream open.
     pub(crate) event_streams: Arc<Semaphore>,
 }
@@ -86,7 +83,6 @@ impl MailIngress {
             state,
             router,
             node,
-            inbox_streams: Arc::new(Semaphore::new(MAX_INBOX_STREAMS)),
             event_streams: Arc::new(Semaphore::new(MAX_EVENT_STREAMS)),
         }
     }

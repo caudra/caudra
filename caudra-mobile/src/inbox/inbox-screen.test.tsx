@@ -2,7 +2,7 @@ import { beforeEach, expect, jest, test } from "@jest/globals"
 import { act, fireEvent, render, screen } from "@testing-library/react-native"
 import { router, useIsFocused } from "expo-router"
 
-import { commissionPath, COMMISSIONS_PATH, INBOX_EVENTS_PATH, INBOX_PATH, itemPath, REVISION_CONFLICT, workPath, type CommissionView, type HeldReview, type InboxItem } from "@/inbox/api"
+import { commissionPath, COMMISSIONS_PATH, INBOX_PATH, itemPath, REVISION_CONFLICT, workPath, type CommissionView, type HeldReview, type InboxItem } from "@/inbox/api"
 import { COMMISSION_DECIDED, COMMISSION_DISMISSED, HELD_DECIDED, WORK_REVIEWED } from "@/inbox/model"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
 import type { PageLocation } from "@/store/connect"
@@ -56,17 +56,12 @@ beforeEach(() => {
 /** A hub holding `items`, answering a commission POST with `posted` when given, recording each request. */
 function hub(items: InboxItem[], posted?: () => Response, more = { commission: 0, commission_failed: 0, work_review: 0 }) {
   const asked: Asked[] = []
-  const streams: AbortSignal[] = []
   const store: AppStore = createAppStore({
     fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
       const path = String(input)
       const method = init?.method ?? "GET"
       asked.push({ method, path, ...(init?.body ? { body: JSON.parse(String(init.body)) } : {}) })
       if (path === INBOX_PATH) return Response.json({ items, next: null, more })
-      if (path === INBOX_EVENTS_PATH) {
-        streams.push(init!.signal!)
-        return new Promise<Response>(() => undefined)
-      }
       if (path === itemPath(ROW, "review")) return Response.json(REVIEW)
       if (path === itemPath(ROW, "decision")) return Response.json({ result: "queued" })
       if (path === workPath(WORK_NAME)) return Response.json({ state: "pending" })
@@ -84,7 +79,7 @@ function hub(items: InboxItem[], posted?: () => Response, more = { commission: 0
     setTimeout: () => () => undefined,
     page: PAGE,
   })
-  return { store, asked, streams }
+  return { store, asked }
 }
 
 async function shown(store: AppStore) {
@@ -202,17 +197,19 @@ test("Show more appends the next commission page and stops at the last page", as
   expect(screen.queryByTestId("commissions-more")).toBeNull()
 })
 
-test.each([["blur", useIsFocused], ["background", useForeground]] as const)("the inbox closes its events stream on %s and opens it again, reading the inbox, when shown", async (_, visibility) => {
-  const { store, asked, streams } = hub([AWAITING])
+test.each([["blur", useIsFocused], ["background", useForeground]] as const)("the inbox stops hearing the hub's changes on %s and reads itself again when shown", async (_, visibility) => {
+  const { store, asked } = hub([AWAITING])
   const redraw = await shown(store)
-  expect(streams.map((stream) => stream.aborted)).toEqual([false])
+  const reads = () => asked.filter(({ path }) => path === INBOX_PATH)
+  await act(async () => store.getState().hearInbox(1))
+  expect(reads()).toHaveLength(2)
 
   jest.mocked(visibility).mockReturnValue(false)
   await redraw()
-  expect(streams.map((stream) => stream.aborted)).toEqual([true])
+  await act(async () => store.getState().hearInbox(2))
+  expect(reads()).toHaveLength(2)
 
   jest.mocked(visibility).mockReturnValue(true)
   await redraw()
-  expect(streams.map((stream) => stream.aborted)).toEqual([true, false])
-  expect(asked.filter(({ path }) => path === INBOX_PATH)).toHaveLength(2)
+  expect(reads()).toHaveLength(3)
 })

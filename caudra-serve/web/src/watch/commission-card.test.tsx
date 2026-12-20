@@ -8,7 +8,8 @@ import { toolOutputSchema, type ToolOutput } from "@/acp/structured"
 import { emptySession, reduce } from "@/chat/reducer"
 import { fixedTranscript } from "@/chat/transcript"
 import type { ToolItem } from "@/chat/types"
-import { COMMISSIONS_PATH, commissionPath, INBOX_EVENTS_PATH, type CommissionView } from "@/inbox/api"
+import { EVENTS_PATH } from "@/events/stream"
+import { COMMISSIONS_PATH, commissionPath, type CommissionView } from "@/inbox/api"
 import { STATE_LABELS, UNTRUSTED } from "@/inbox/model"
 import { SELF_NODE } from "@/lib/node"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
@@ -89,7 +90,7 @@ function hubStore(answers: Record<string, unknown>): AppStore {
   })
 }
 
-/** A hub holding the commission as `view` says, which streams its changes,
+/** A hub holding the commission as `view` says, whose page events stream tells its changes,
  * and whose assignee's session the agent serves to observers. */
 class LiveHub {
   view: CommissionView
@@ -107,7 +108,7 @@ class LiveHub {
 
   fetch: Fetch = async (input) => {
     const path = String(input)
-    if (path === INBOX_EVENTS_PATH) {
+    if (path === EVENTS_PATH) {
       this.streams++
       return new Response(new ReadableStream<Uint8Array>({ start: (opened) => void (this.stream = opened) }))
     }
@@ -119,7 +120,7 @@ class LiveHub {
   }
 
   store(): AppStore {
-    return createAppStore({
+    const store = createAppStore({
       page: TEST_PAGE,
       fetch: this.fetch,
       storage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
@@ -130,6 +131,8 @@ class LiveHub {
       newPromptId: () => crypto.randomUUID(),
       setTimeout: () => () => undefined,
     })
+    store.getState().followEvents()
+    return store
   }
 }
 
