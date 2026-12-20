@@ -16,9 +16,11 @@ class ProtocolTest {
     private val peer = RpcPeer { written += JSONObject(it); true }
     private fun RpcPeer.receive(text: String) = parseFrame(text)?.let { receive(it) }
 
-    @Test fun nativeQuestionsRequireStructuredOutput() {
+    @Test fun nativeQuestionsAndChildSessionsRequireStructuredOutput() {
         val meta = initializeParams().getJSONObject("clientCapabilities").getJSONObject("_meta")
-        assertEquals(2, meta.length())
+        assertEquals(4, meta.length())
+        assertTrue(meta.getBoolean("caudra/childWork"))
+        assertTrue(meta.getBoolean("caudra/childSessions"))
         assertEquals(1, meta.getInt("caudra/structuredOutput"))
         assertTrue(meta.getBoolean("caudra/nativeQuestions"))
     }

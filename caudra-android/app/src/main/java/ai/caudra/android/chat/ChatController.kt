@@ -143,7 +143,9 @@ private class Connection(val socket: WebSocket, val frames: Channel<Frame>) {
     val answered = mutableSetOf<RpcId>()
     val received = mutableSetOf<String>()
     val forms = mutableMapOf<QuestionAsk, SideForm>()
+    val childAsks = mutableMapOf<Ask, ChildRef>()
     var hostFeatures = emptyList<String>()
+    var childSessions = false
     var queueFeatures = emptyList<String>()
     var activePrompt: String? = null
     var admission: Admission? = null
@@ -165,6 +167,7 @@ internal class ChatController(
     private val newId: () -> String = { UUID.randomUUID().toString() },
 ) {
     private val scope = CoroutineScope(SupervisorJob() + dispatcher)
+    val children = ChildWork(scope)
     private val transcript = Transcript()
     private var node = opening?.node?.takeIf { it.isNotBlank() } ?: SELF_NODE
     private val host = opening?.host?.takeIf { node == SELF_NODE }
@@ -287,6 +290,7 @@ internal class ChatController(
         val meta = result.optJSONObject("_meta")?.optJSONObject("caudra")
         val features = meta?.strings("features").orEmpty()
         side.features = if (meta?.has("features") == true) features else connection.hostFeatures
+        if (connection.childSessions) children.ready(side.features)
         if ("queue/lanes" !in features) return
         connection.queueFeatures = features
         scope.launch {
@@ -417,15 +421,18 @@ internal class ChatController(
         }
     }
 
-    suspend fun output(ref: OutputRef): List<OutputSection> {
+    suspend fun output(ref: OutputRef): List<OutputSection> = output(ref, null)
+
+    suspend fun output(ref: OutputRef, child: Child?): List<OutputSection> {
         val connection = checkNotNull(current)
         val id = checkNotNull(sessionId)
         fun verify() {
             check(current === connection && id == sessionId && state.value.phase == Phase.Ready)
             fun contains(entries: List<Entry>) = entries.any { it is ToolCall && it.deferred == ref }
-            check(contains(state.value.entries) || side.exchanges.any { contains(it.entries) })
+            if (child == null) check(contains(state.value.entries) || side.exchanges.any { contains(it.entries) })
+            else check(children.state.value.any { it.ref == child.ref && contains(it.entries) })
         }
-        val buffer = ref.fetch(id) { params ->
+        val buffer = ref.fetch(child?.sessionId ?: id) { params ->
             verify()
             connection.peer.request(OUTPUT_METHOD, params)
         }
@@ -669,7 +676,8 @@ internal class ChatController(
 
     private fun answer(ask: Ask, result: JSONObject): Boolean {
         val connection = current ?: return false
-        if (state.value.phase != Phase.Ready || ask.sessionId != sessionId || ask !in state.value.asks) return false
+        if (state.value.phase != Phase.Ready || ask !in state.value.asks) return false
+        if (ask.sessionId != sessionId && children.owner(ask.sessionId) != (connection.childAsks[ask] ?: return false)) return false
         withoutAsk(ask.id)
         if (!connection.peer.respond(ask.id, result)) {
             mutableState.update { it.copy(notice = ANSWER_NOT_SENT) }
@@ -710,11 +718,14 @@ internal class ChatController(
             }
             if (current !== opened) return
             val capabilities = init.optJSONObject("agentCapabilities")
-            val features = capabilities?.optJSONObject("_meta")?.optJSONObject("caudra")?.strings("features").orEmpty()
+            val extensions = capabilities?.optJSONObject("_meta")?.optJSONObject("caudra")
+            val features = extensions?.strings("features").orEmpty()
+            opened.childSessions = extensions?.opt("childSessions") == true && extensions.opt("childWork") == true
             opened.hostFeatures = features
             val attachments = AttachmentSupport.parse(capabilities?.optJSONObject("promptCapabilities"), "prompt/pdf" in features)
             val loaded = if (id != null && cwd != null) {
                 transcript.clear()
+                if (opened.childSessions) children.attach(ChildRpc(opened.peer::request), id)
                 opened.peer.request(SESSION_LOAD, loadParams(id, cwd))
             } else null
             if (current === opened) {
@@ -899,6 +910,7 @@ internal class ChatController(
         if (connection !== current) throw ConnectionLost(CONNECTION_CLOSED)
         val id = result.getString("sessionId")
         sessionId = id
+        if (connection.childSessions) children.attach(ChildRpc(connection.peer::request), id)
         mutableState.update { it.copy(sessionId = id, controls = controls(result)) }
         sessionFeatures(connection, result)
         return id
@@ -962,6 +974,7 @@ internal class ChatController(
 
     private fun notified(connection: Connection, notification: Inbound.Notification) {
         val params = notification.params
+        if (connection.childSessions && children.receive(notification.method, params)) return
         when (notification.method) {
             SESSION_UPDATE -> if (ours(params)) params.optJSONObject("update")?.let { update ->
                 if (update.text("sessionUpdate") == "user_message_chunk") {
@@ -999,7 +1012,8 @@ internal class ChatController(
                 mutableState.update { it.copy(notice = params.text("message") ?: it.notice) }
             }
             QUESTION_RESOLVED -> params.text("requestId")?.let { nativeId ->
-                updateAsks(state.value.asks.filterNot { it is QuestionAsk && it.nativeId == nativeId })
+                val owner = params.text("sessionId") ?: sessionId
+                updateAsks(state.value.asks.filterNot { it is QuestionAsk && it.sessionId == owner && it.nativeId == nativeId })
             }
             SESSION_RENAMED -> if (ours(params)) renamed = params.text("title")
             SESSION_CLOSED -> if (ours(params)) {
@@ -1016,7 +1030,7 @@ internal class ChatController(
             connection.peer.refuse(request.id)
             return
         }
-        if (ask.sessionId != sessionId) return
+        val owner = if (ask.sessionId == sessionId) null else children.owner(ask.sessionId) ?: return
         val replaced = request.params.optJSONObject("_meta")?.optJSONObject("caudra")?.optBoolean("replaced") == true
         if (replaced && ask.id in connection.answered) {
             connection.peer.respond(ask.id, ask.dismissal)
@@ -1030,6 +1044,7 @@ internal class ChatController(
             val source = request.params.optJSONObject("question")?.optJSONObject("source") != null
             SideForm.from(ask, source)?.let { connection.forms[ask] = it }
         }
+        if (owner != null) connection.childAsks[ask] = owner
         updateAsks(state.value.asks.filterNot { it.id == ask.id } + ask)
     }
 
@@ -1039,12 +1054,18 @@ internal class ChatController(
 
     private fun updateAsks(asks: List<Ask>) {
         current?.forms?.keys?.removeAll { it !in asks }
+        current?.childAsks?.keys?.removeAll { it !in asks }
         side.about?.let { if (it.ask !== asks.firstOrNull()) side.hide() }
         mutableState.update { it.copy(asks = asks) }
     }
 
     private fun flush() {
         side.active?.flush()
+        children.flush()
+        current?.childAsks?.takeIf { it.isNotEmpty() }?.let { owners ->
+            val active = state.value.asks.filter { it !in owners || owners[it] == children.owner(it.sessionId) }
+            if (active.size != state.value.asks.size) updateAsks(active)
+        }
         if (state.value.phase == Phase.Connecting) return
         val title = renamed ?: transcript.title
         val progress = transcript.progress(complete)
@@ -1065,6 +1086,7 @@ internal class ChatController(
     private fun drop() {
         val connection = current ?: return
         current = null
+        children.detach()
         side.disconnect()
         if (connection.admission != null) mutableState.update { it.copy(sending = false, notice = QUEUE_UNKNOWN) }
         connection.peer.close(ConnectionLost(CONNECTION_CLOSED))

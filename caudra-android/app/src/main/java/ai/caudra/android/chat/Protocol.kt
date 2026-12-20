@@ -78,7 +78,8 @@ internal fun nodePrefix(node: String): String = "/api/n/${pathSegment(node)}"
 internal fun initializeParams(): JSONObject = JSONObject()
     .put("protocolVersion", PROTOCOL_VERSION)
     .put("clientCapabilities", JSONObject().put("_meta", JSONObject()
-        .put("caudra/structuredOutput", 1).put(NATIVE_QUESTIONS_CAPABILITY, true)))
+        .put("caudra/structuredOutput", 1).put(NATIVE_QUESTIONS_CAPABILITY, true)
+        .put(CHILD_WORK_CAPABILITY, true).put(CHILD_SESSIONS_CAPABILITY, true)))
     .put("clientInfo", JSONObject().put("name", CLIENT_NAME).put("title", CLIENT_TITLE).put("version", CLIENT_VERSION))
 
 internal fun newSessionParams(cwd: String): JSONObject = JSONObject().put("cwd", cwd).put("mcpServers", JSONArray())

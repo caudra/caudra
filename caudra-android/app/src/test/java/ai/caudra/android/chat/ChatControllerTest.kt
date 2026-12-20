@@ -43,6 +43,7 @@ private class FakeServer : ChatLink {
     var refuseNew = false
     var sessionHeld = false
     var retry = false
+    var childSessions = false
     var prompts = JSONObject()
     var settings = JSONObject("""{"configOptions":[{"id":"permissions","type":"select","currentValue":"ask","options":[]}]}""")
     var creation = JSONObject().put("sessionId", CREATED)
@@ -100,6 +101,7 @@ private class FakeServer : ChatLink {
         when (frame.optString("method")) {
             INITIALIZE -> {
                 val caps = if (retry) JSONObject("""{"_meta":{"caudra":{"features":["promptRetry"]}}}""") else JSONObject()
+                if (childSessions) caps.put("_meta", JSONObject("""{"caudra":{"childWork":true,"childSessions":true}}"""))
                 answer(frame, JSONObject().put("agentCapabilities", caps.put("promptCapabilities", prompts)))
             }
             SESSION_LOAD -> if (sessionHeld) {
@@ -143,6 +145,47 @@ class ChatControllerTest {
     }
 
     private fun ChatController.texts() = state.value.entries.map { (it as Message).text }
+
+    @Test fun replayKeepsChildMessagesAndRequestsSeparateFromTheParent() = runTest {
+        server.childSessions = true
+        server.holdLoad = true
+        val chat = controller()
+        chat.start()
+        runCurrent()
+        val capabilities = server.sentFor(INITIALIZE).single().getJSONObject("params").getJSONObject("clientCapabilities").getJSONObject("_meta")
+        assertTrue(capabilities.getBoolean("caudra/childSessions"))
+        assertTrue(capabilities.getBoolean("caudra/childWork"))
+        val child = "$SESSION/tsk_reader"
+        val spawn = JSONObject().put("sessionId", SESSION).put("subagentId", "tsk_reader").put("childSessionId", child)
+            .put("parentSessionId", SESSION).put("parentToolCallId", "delegate").put("description", "Find callers").put("startedAt", 1000)
+        server.push(JSONObject().put("method", SUBAGENT_SPAWNED).put("params", spawn))
+        val chunk = JSONObject("""{"sessionUpdate":"agent_message_chunk","messageId":"m","content":{"type":"text","text":"Child only"}}""")
+        server.push(server.update(chunk, child))
+        server.push(server.update(chunk.put("content", JSONObject().put("type", "text").put("text", "Parent only"))))
+        fun ask(session: String, id: Int) {
+            val params = permissionParams(shellCall()).put("sessionId", session).put("subagentId", "tsk_reader")
+            server.push(JSONObject().put("id", id).put("method", REQUEST_PERMISSION).put("params", params))
+        }
+        ask("other/tsk_reader", 5)
+        ask("$SESSION/unannounced", 6)
+        ask(child, 7)
+        runCurrent()
+        val permission = chat.state.value.asks.single() as PermissionAsk
+        assertFalse(chat.dismiss(permission))
+        server.answer(server.sentFor(SESSION_LOAD).single(), server.settings)
+        runCurrent()
+        assertEquals(listOf("Parent only"), chat.texts())
+        assertEquals("Child only", (chat.children.state.value.single().entries.single() as Message).text)
+        assertFalse(chat.select(permission, permission.allowOnce!!, reviewed = false))
+        assertTrue(chat.dismiss(permission))
+        assertEquals(7, server.answers().single().getInt("id"))
+        ask(child, 8)
+        runCurrent()
+        val stale = chat.state.value.asks.single()
+        chat.pause()
+        assertFalse(chat.dismiss(stale))
+        chat.close()
+    }
 
     private fun sideNotice(method: String, run: Int, body: JSONObject, session: String = SESSION) {
         val params = body.put("sessionId", session).put("asideId", run.toString()).put("runId", run).put("threadId", 1)

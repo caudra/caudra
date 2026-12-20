@@ -11,6 +11,7 @@ import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -102,6 +103,7 @@ internal fun EntryRow(
     review: (List<PassageSource>) -> Unit,
     streaming: Boolean = false,
     start: StreamStart? = null,
+    inPager: Boolean = false,
 ) {
     if (entry is Compaction) {
         Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
@@ -116,7 +118,7 @@ internal fun EntryRow(
     if (inspecting && entry is ToolCall) ExecutionDetails(entry) { inspecting = false }
     val user = entry is Message && entry.role == Role.User
     val copy = copyText()
-    RevealRow(label, details, { close -> RowActions(entry, sources, enabled, cite, review, copy, details, close) }) {
+    RevealRow(label, details, inPager, { close -> RowActions(entry, sources, enabled, cite, review, copy, details, close, inPager) }) {
         Box(Modifier.fillMaxWidth().heightIn(min = 48.dp), contentAlignment = if (user) Alignment.CenterEnd else Alignment.CenterStart) {
             when (entry) {
                 is Message -> when (entry.role) {
@@ -132,7 +134,7 @@ internal fun EntryRow(
 }
 
 @Composable
-private fun RevealRow(label: String?, details: (() -> Unit)?, menu: @Composable (() -> Unit) -> Unit, content: @Composable () -> Unit) {
+private fun RevealRow(label: String?, details: (() -> Unit)?, inPager: Boolean, menu: @Composable (() -> Unit) -> Unit, content: @Composable () -> Unit) {
     val slide = rememberSlide()
     val reveal = with(LocalDensity.current) { REVEAL_WIDTH.toPx() }
     var open by remember { mutableStateOf(false) }
@@ -167,7 +169,8 @@ private fun RevealRow(label: String?, details: (() -> Unit)?, menu: @Composable 
             if (menuOpen) menu { menuOpen = false }
         }
         Box(Modifier.graphicsLayer { translationX = slide.offset }.background(MaterialTheme.colorScheme.background)
-            .then(if (label != null) Modifier.pointerInput(reveal) {
+            .then(if (label != null) Modifier.pointerInput(reveal, inPager) {
+                if (inPager) return@pointerInput detectTapGestures(onLongPress = { more() })
                 detectSideSwipe({ slide.move(revealOffset(slide.offset, it, reveal)) }, { y ->
                     top = hintTop(y, size.height.toFloat(), 48.dp.toPx()).roundToInt()
                 }) { lifted -> rest(if (lifted) revealed(slide.offset, reveal) else open) }
@@ -178,7 +181,7 @@ private fun RevealRow(label: String?, details: (() -> Unit)?, menu: @Composable 
 @Composable
 private fun RowActions(
     entry: Entry, sources: List<PassageSource>, enabled: Boolean, cite: (String) -> Unit,
-    review: (List<PassageSource>) -> Unit, copy: (String, String) -> Unit, details: (() -> Unit)?, close: () -> Unit,
+    review: (List<PassageSource>) -> Unit, copy: (String, String) -> Unit, details: (() -> Unit)?, close: () -> Unit, inPager: Boolean,
 ) {
     val context = LocalContext.current
     DropdownMenu(true, close) {
@@ -197,6 +200,7 @@ private fun RowActions(
                 copy("Markdown", if (entry.text.length <= MAX_ACTION_CHARS) closeOpenBlocks(entry.text) else entry.text)
             })
         }
+        if (inPager) return@DropdownMenu
         if (entry is Message) DropdownMenuItem({ Text("Cite in composer") }, {
             close()
             if (entry.text.length > MAX_ACTION_CHARS) Toast.makeText(context, ACTION_TOO_LARGE, Toast.LENGTH_LONG).show()

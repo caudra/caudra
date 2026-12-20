@@ -33,6 +33,8 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -109,6 +111,7 @@ private val WARNING_DARK = Color(0xFFFBBF24)
 private val MONO = TextStyle(fontFamily = FontFamily.Monospace, textDirection = TextDirection.Ltr)
 private val GUTTER = 40.dp
 private val BODY_INDENT = 44.dp
+private val LocalCallPath = compositionLocalOf { "" }
 
 internal data class DiffPalette(val added: Color, val removed: Color, val addedBackground: Color, val removedBackground: Color, val muted: Color)
 
@@ -163,12 +166,18 @@ private fun searchCounts(body: ToolBody.Search): String {
 
 @Composable
 internal fun ToolCard(call: ToolCall, read: suspend (OutputRef) -> List<OutputSection>) {
+    val path = call.key.removePrefix(TOOL_KEY_PREFIX)
+    val agent = if (call.tool == "task") LocalDelegations.current?.get(path) else null
+    if (agent != null) {
+        AgentCard(agent)
+        return
+    }
     val summary = remember(call) { call.summary() }
     var choice by rememberSaveable(call.key) { mutableStateOf<Boolean?>(null) }
     val open = call.expandable && (choice ?: call.opensByDefault())
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
         CardHeader(call, summary, open, if (call.expandable) ({ choice = !open }) else null)
-        if (open) CardBody(call, read)
+        if (open) CompositionLocalProvider(LocalCallPath provides path) { CardBody(call, read) }
     }
 }
 
@@ -580,7 +589,13 @@ private fun CallsView(calls: List<NestedCall>, note: String?) {
         return
     }
     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-        calls.forEach { call -> key(call.index) { NestedRow(call) } }
+        val parent = LocalCallPath.current
+        calls.forEach { call -> key(call.index) {
+            val path = "$parent:${call.index}"
+            val agent = if (call.name == "task") LocalDelegations.current?.get(path) else null
+            if (agent != null) AgentCard(agent)
+            else CompositionLocalProvider(LocalCallPath provides path) { NestedRow(call) }
+        } }
     }
 }
 

@@ -136,7 +136,7 @@ private const val REPLY_PREVIEW_CHARS = 280
 private val replySpaces = Regex("\\s+")
 private const val COMPOSER_MAX_LINES = 8
 private const val DRAFT_SEPARATOR = "\n\n"
-private val MAX_CONTENT_WIDTH = 820.dp
+internal val MAX_CONTENT_WIDTH = 820.dp
 
 private class ServerLink(private val client: ServerClient, private val server: Server, private val push: PushManager) : ChatLink {
     override val machine get() = server.name
@@ -355,6 +355,17 @@ private fun Chat(
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             val list = rememberLazyListState()
+            val children by controller.children.state.collectAsStateWithLifecycle()
+            var inspection by remember(controller) { mutableStateOf<AgentInspection?>(null) }
+            val agents = remember(children, state.sessionId, controller) {
+                Delegations(children, state.sessionId) { child -> inspection = AgentInspection(child, list) }
+            }
+            inspection?.let { opened ->
+                AgentInspector(opened, children, state, controller) {
+                    opened.restore(list, state.entries)
+                    inspection = null
+                }
+            }
             val ask = state.asks.firstOrNull()?.takeIf { state.phase == Phase.Ready }
             var searching by remember(state.sessionId, ask) { mutableStateOf(false) }
             val canSearch = ask == null && state.entries.isNotEmpty() && state.source == null
@@ -390,7 +401,7 @@ private fun Chat(
             var settings by remember { mutableStateOf(false) }
             val side = controller.side
             val showSide = state.sessionId != null && (side.supported || side.exchanges.isNotEmpty() || side.draft.isNotEmpty())
-            if (presented != null && session?.unseen == true && !searching && !settings && !side.open && passages == null) {
+            if (presented != null && session?.unseen == true && inspection == null && !searching && !settings && !side.open && passages == null) {
                 VisibleResult(session, state, list, presented)
             }
             if (side.open && side.about == null) {
@@ -422,7 +433,9 @@ private fun Chat(
                     state.entries.isEmpty() && state.phase == Phase.Connecting -> Centered { CircularProgressIndicator() }
                     state.entries.isEmpty() && state.phase is Phase.Offline -> Centered { Text(if (state.phase.held) "Session in use" else "Reconnect to load this conversation.") }
                     state.entries.isEmpty() && state.history == null && !state.running -> Centered { Text("Send a message to get started.") }
-                    else -> Conversation(state, list, searching, controller::earlier, { insert(it) }, { passages = it }, controller::output)
+                    else -> CompositionLocalProvider(LocalDelegations provides agents) {
+                        Conversation(state, list, searching, controller::earlier, { insert(it) }, { passages = it }, controller::output)
+                    }
                 }
             }
             if (ask == null) Column(
