@@ -9,6 +9,9 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
@@ -21,6 +24,7 @@ import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performCustomAccessibilityActionWithLabel
 import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTextReplacement
@@ -35,6 +39,7 @@ import org.junit.Test
 class ConversationTest {
     @get:Rule val ui = createComposeRule()
 
+    @OptIn(ExperimentalTestApi::class)
     @Test fun replyActionsQuoteAndReviewWithoutChangingTheOriginalMessage() {
         val reply = Message("a", Role.Agent, "first\nsecond\nthird")
         val notes = mutableStateOf(emptyList<PassageNote>())
@@ -49,12 +54,14 @@ class ConversationTest {
                 }, { sources.value = null })
             }
         } }
-        ui.onNodeWithContentDescription("Reply actions").performClick()
+        ui.onNodeWithContentDescription("Reply actions").assertDoesNotExist()
+        val actions = ui.onNode(SemanticsMatcher.keyIsDefined(SemanticsActions.CustomActions))
+        actions.performCustomAccessibilityActionWithLabel("Reply actions")
         ui.onNodeWithText("Copy as Markdown").assertIsDisplayed()
         ui.onNodeWithText("Cite in composer").performClick()
         val citation = "Draft\n\n> first\n> second\n> third"
         ui.runOnIdle { assertEquals(citation, draft) }
-        ui.onNodeWithContentDescription("Reply actions").performClick()
+        actions.performCustomAccessibilityActionWithLabel("Reply actions")
         ui.onNodeWithText("Review passages").performClick()
         ui.onNodeWithContentDescription("Line 3, third").performClick()
         ui.onNodeWithText("Extend selection").performClick()

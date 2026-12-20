@@ -120,4 +120,19 @@ class NavigationGesturesTest {
         ui.onNodeWithText("More").performClick()
         ui.onNodeWithText("Copy as Markdown").assertIsDisplayed()
     }
+
+    @Test fun longMessagesRevealActionsWhereTheFingerSwiped() {
+        val message = Message("long", Role.User, "A line in a long message\n\n".repeat(80))
+        ui.setContent { CaudraTheme {
+            LazyColumn(Modifier.fillMaxSize().testTag(CONTENT)) {
+                item { EntryRow(message, { error("No output") }, true, {}, {}) }
+            }
+        } }
+        ui.onNodeWithTag(CONTENT).performTouchInput {
+            val start = Offset(center.x, 70.dp.toPx())
+            swipe(start, start - Offset(76.dp.toPx(), 0f), SWIPE_MILLIS)
+        }
+        ui.onNodeWithText("More").assertIsDisplayed().performClick()
+        ui.onNodeWithText("Cite in composer").assertIsDisplayed()
+    }
 }

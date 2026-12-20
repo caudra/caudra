@@ -194,7 +194,7 @@ internal fun sideClaim(travel: Offset, slop: Float) = when {
     else -> SideClaim.Wait
 }
 
-internal suspend fun PointerInputScope.detectSideSwipe(drag: (Float) -> Unit, end: (lifted: Boolean) -> Unit) = awaitEachGesture {
+internal suspend fun PointerInputScope.detectSideSwipe(drag: (Float) -> Unit, start: (Float) -> Unit = {}, end: (lifted: Boolean) -> Unit) = awaitEachGesture {
     val down = awaitFirstDown(requireUnconsumed = false)
     var travel = Offset.Zero
     while (true) {
@@ -206,6 +206,7 @@ internal suspend fun PointerInputScope.detectSideSwipe(drag: (Float) -> Unit, en
             SideClaim.Yield -> return@awaitEachGesture
             SideClaim.Claim -> {
                 change.consume()
+                start(down.position.y)
                 drag(travel.x)
                 break
             }
