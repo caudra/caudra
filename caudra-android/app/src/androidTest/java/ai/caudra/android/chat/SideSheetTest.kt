@@ -11,12 +11,47 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextInput
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 
 class SideSheetTest {
     @get:Rule val ui = createComposeRule()
+
+    @Test fun formSuggestionNeedsAnExplicitApplyAndNeverEditsChat() {
+        val params = JSONObject("""{"sessionId":"s","question":{"questions":[{"question":"Which region?","options":[{"label":"eu"}]}]}}""")
+        val request = parseAsk(Inbound.Request(RpcId.Number(7), NATIVE_QUESTION, params)) as QuestionAsk
+        val form = SideForm.from(request, source = false)!!
+        val state = ChatState(phase = Phase.Ready, asks = listOf(request))
+        val side = SideConversation().apply {
+            features = listOf("btw", "btw/clarify", "btw/suggest", "btw/summarize")
+            show(form)
+            val reply = JSONObject().put("asideId", "1")
+            accepted(SideQuestion("Why?", form = form), reply)
+            receive(BTW_ENDED, reply.put("outcome", "answered").put("answer", "Location matters"))
+        }
+        var applied = false
+        ui.setContent { CaudraTheme {
+            if (side.open) SideSheet(side, state, ask = {
+                assertEquals(SideAction.Suggest, it.action)
+                assertEquals(form, it.form)
+                val reply = JSONObject("""{"asideId":"2","outcome":"answered","answer":"Raw reply","suggestion":{"answers":[{"question":1,"pick":["eu"]}],"why":"Closest to users"}}""")
+                side.accepted(it, reply)
+                side.receive(BTW_ENDED, reply)
+                true
+            }, stop = {}, read = { error("No tool") }, reconnect = {}, insert = { error("Changed main draft") }, apply = { applied = true })
+        } }
+        ui.onNodeWithText("Suggest an answer").performClick()
+        ui.onNodeWithText("Use in chat").assertDoesNotExist()
+        ui.onNodeWithText("Raw reply").assertDoesNotExist()
+        ui.onNodeWithText("eu").assertIsDisplayed()
+        ui.onNodeWithText("Closest to users").assertIsDisplayed()
+        ui.onNodeWithText("Apply to form").assertIsDisplayed()
+        ui.runOnIdle { assertFalse(applied) }
+        ui.onNodeWithText("Apply to form").performClick()
+        ui.runOnIdle { assertTrue(applied) }
+    }
 
     @Test fun closingKeepsTheAnswerAndFollowUpWhileTheMainChatRuns() {
         val side = SideConversation().apply { features = listOf("btw", "btw/newThread") }

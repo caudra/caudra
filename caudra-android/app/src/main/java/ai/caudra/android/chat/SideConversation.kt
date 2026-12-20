@@ -6,7 +6,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import org.json.JSONObject
 
-private const val MAX_QUESTION_BYTES = 64 * 1024
+internal const val MAX_SIDE_BYTES = 64 * 1024
 private const val SIDE_FAILED = "The side question failed."
 private val SIDE_COMMAND = Regex("""/(btw|catchup|new|summarize)(?:\s+([\s\S]*))?""")
 private val SIDE_STEPS = setOf("session", "event", "thinking", "text")
@@ -15,18 +15,20 @@ internal const val SIDE_BUSY = "Wait for the side question to finish or stop it 
 internal const val SIDE_CATCH_UP = "Catch me up"
 internal const val SIDE_SUMMARY = "Summarize for chat"
 
-internal enum class SideAction { Ask, CatchUp, NewThread, Summarize }
+internal enum class SideAction { Ask, CatchUp, NewThread, Summarize, Suggest }
 
-internal data class SideQuestion(val text: String, val action: SideAction = SideAction.Ask) {
+internal data class SideQuestion(val text: String, val action: SideAction = SideAction.Ask, val form: SideForm? = null) {
     val label get() = when (action) {
         SideAction.CatchUp -> SIDE_CATCH_UP
         SideAction.Summarize -> SIDE_SUMMARY
+        SideAction.Suggest -> SUGGEST
         else -> text
     }
 
-    fun params(session: String, fresh: Boolean): JSONObject = JSONObject().put("sessionId", session).apply {
-        put("question", if (action == SideAction.CatchUp) "" else text)
-        if (fresh) put("newThread", true)
+    fun params(session: String, fresh: Boolean, tasks: Boolean): JSONObject = JSONObject().put("sessionId", session).apply {
+        put("question", if (action == SideAction.Ask || action == SideAction.NewThread) text else "")
+        if (fresh && form == null) put("newThread", true)
+        form?.include(this, action == SideAction.Suggest, tasks)
         when (action) {
             SideAction.CatchUp -> put("catchUp", JSONObject().put("focus", text))
             SideAction.Summarize -> put("summarize", JSONObject().put("target", "chat"))
@@ -60,7 +62,20 @@ internal class SideExchange(val id: String, params: JSONObject) {
         private set
     var error by mutableStateOf<String?>(null)
         private set
-    val aboutChat = !params.optBoolean("clarifying") && params.text("taskId") == null
+    val aboutChat get() = !clarifying && !task
+    private val task = params.text("taskId") != null
+    var clarifying by mutableStateOf(params.optBoolean("clarifying"))
+        private set
+    var formKey by mutableStateOf<Any?>(null)
+        private set
+    private var suggesting by mutableStateOf(false)
+    private var proposed by mutableStateOf<JSONObject?>(null)
+    val suggestion get() = proposed.takeIf { suggesting && outcome == SideOutcome.Answered }
+    val preview get() = proposed.takeIf { outcome == SideOutcome.Answered && formKey != null }
+    val visibleEntries get() = if (preview != null || suggesting && outcome == SideOutcome.Running) {
+        entries.filterNot { it is Message && it.role == Role.Agent }
+    } else entries
+    val missingSuggestion get() = suggesting && outcome == SideOutcome.Answered && proposed == null
     private var summary by mutableStateOf(false)
     private var answer by mutableStateOf<String?>(null)
     private var stream: Transcript? = Transcript()
@@ -71,10 +86,13 @@ internal class SideExchange(val id: String, params: JSONObject) {
         from = null
         runId = (reply.opt("runId") as? Number)?.toLong() ?: runId
         summary = request.action == SideAction.Summarize
+        formKey = request.form?.key
+        if (formKey != null) clarifying = true
+        suggesting = request.action == SideAction.Suggest
         if (request.action != SideAction.CatchUp || question == null) question = request.label
     }
 
-    fun used() { summary = false }
+    fun used() { summary = false; suggesting = false }
 
     fun receive(method: String, params: JSONObject) {
         if (outcome != SideOutcome.Running) return
@@ -105,6 +123,7 @@ internal class SideExchange(val id: String, params: JSONObject) {
                 if (outcome == SideOutcome.Failed) error = params.text("error") ?: SIDE_FAILED
                 val complete = params.text("answer")?.takeIf { it.isNotBlank() }
                 answer = complete
+                proposed = params.optJSONObject("suggestion")
                 flush()
                 if (complete != null && entries.none { it is Message && it.role == Role.Agent }) {
                     entries = entries + Message("answer", Role.Agent, complete)
@@ -128,7 +147,15 @@ internal class SideExchange(val id: String, params: JSONObject) {
 internal class SideConversation {
     private var connection = 0L
     val exchanges = mutableStateListOf<SideExchange>()
-    var draft by mutableStateOf("")
+    var about by mutableStateOf<SideForm?>(null)
+        private set
+    private var chatDraft by mutableStateOf("")
+    var draft: String
+        get() = about?.draft ?: chatDraft
+        set(value) {
+            val form = about
+            if (form == null) chatDraft = value else form.draft = value
+        }
     var open by mutableStateOf(false)
         private set
     var unread by mutableStateOf(false)
@@ -141,18 +168,22 @@ internal class SideConversation {
     var stopping by mutableStateOf<SideExchange?>(null)
     var features by mutableStateOf(emptyList<String>())
     val supported get() = "btw" in features
-    val canReset get() = "btw/newThread" in features
-    val canCatchUp get() = "btw/catchUp" in features
-    val canSummarize get() = "btw/summarize" in features && exchanges.any { it.aboutChat && it.outcome == SideOutcome.Answered }
+    val canReset get() = about == null && "btw/newThread" in features
+    val canCatchUp get() = about == null && "btw/catchUp" in features
+    val canSummarize get() = about == null && "btw/summarize" in features && exchanges.any { it.aboutChat && it.outcome == SideOutcome.Answered }
+    val canSuggest get() = about?.suggestable == true && "btw/suggest" in features &&
+        exchanges.any { it.formKey === about?.key && it.outcome == SideOutcome.Answered }
+    val visible get() = about?.let { form -> exchanges.filter { it.formKey === form.key } } ?: exchanges
     val active get() = exchanges.lastOrNull { it.outcome == SideOutcome.Running }
     val busy get() = sending || active != null
 
-    fun show() {
+    fun show(form: SideForm? = null) {
+        about = form
         open = true
         unread = false
     }
 
-    fun hide() { open = false }
+    fun hide() { open = false; about = null }
 
     fun reset() {
         if (!canReset || busy) return
@@ -166,10 +197,11 @@ internal class SideConversation {
         error = when {
             !supported -> SIDE_UNSUPPORTED
             busy -> SIDE_BUSY
-            (fresh || request.action == SideAction.NewThread) && !canReset -> "This session can’t start a new side thread."
+            (fresh && about == null || request.action == SideAction.NewThread) && !canReset -> "This session can’t start a new side thread."
             request.action == SideAction.CatchUp && !canCatchUp -> "This session doesn’t support catch-up."
             request.action == SideAction.Summarize && !canSummarize -> "There’s no side conversation to summarize yet."
-            request.text.toByteArray().size > MAX_QUESTION_BYTES -> "Keep the side question under 64 KB."
+            request.action == SideAction.Suggest && !canSuggest -> "Ask about the form before requesting a suggestion."
+            request.text.toByteArray().size > MAX_SIDE_BYTES -> "Keep the side question under 64 KB."
             else -> null
         }
         if (error != null) return false
@@ -180,15 +212,19 @@ internal class SideConversation {
 
     fun accepted(request: SideQuestion, reply: JSONObject) {
         pending = null
-        fresh = false
+        if (request.form == null) fresh = false
         exchange(reply).accepted(request, reply)
     }
 
     fun refused(reason: String) {
         val request = pending
-        if (request != null && draft.isEmpty()) draft = when (request.action) {
-            SideAction.CatchUp -> "/catchup ${request.text}".trimEnd()
-            else -> request.text
+        if (request != null) {
+            val form = request.form
+            if (form != null && form.draft.isEmpty()) form.draft = request.text
+            if (form == null && chatDraft.isEmpty()) chatDraft = when (request.action) {
+                SideAction.CatchUp -> "/catchup ${request.text}".trimEnd()
+                else -> request.text
+            }
         }
         pending = null
         error = reason
@@ -211,6 +247,7 @@ internal class SideConversation {
 
     fun disconnect() {
         connection++
+        if (about != null) hide()
         if (sending) refused("The connection closed before the server confirmed the side question.")
         exchanges.filter { it.outcome == SideOutcome.Running }.forEach { it.disconnect() }
         stopping = null

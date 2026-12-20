@@ -49,6 +49,7 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import org.json.JSONObject
 
 private const val SIDE_TITLE = "Side question"
 private const val SIDE_HEIGHT = 0.9f
@@ -63,7 +64,7 @@ internal fun SideButton(side: SideConversation) {
         side.draft.isNotEmpty() -> "Draft"
         else -> null
     }
-    IconButton(side::show, Modifier.semantics { if (status != null) stateDescription = status }) {
+    IconButton({ side.show() }, Modifier.semantics { if (status != null) stateDescription = status }) {
         BadgedBox(badge = { if (side.unread && !side.busy) Badge(containerColor = colors.primary) }) {
             Box(contentAlignment = Alignment.Center) {
                 if (side.busy) CircularProgressIndicator(Modifier.size(32.dp), strokeWidth = 2.dp)
@@ -77,12 +78,14 @@ internal fun SideButton(side: SideConversation) {
 @Composable
 internal fun SideSheet(
     side: SideConversation, state: ChatState, ask: (SideQuestion) -> Boolean, stop: () -> Unit,
-    read: suspend (OutputRef) -> List<OutputSection>, reconnect: () -> Unit, insert: (String) -> Boolean,
+    read: suspend (OutputRef) -> List<OutputSection>, reconnect: () -> Unit, insert: ((String) -> Boolean)? = null, apply: (() -> Unit)? = null,
 ) {
     val colors = MaterialTheme.colorScheme
     val ready = state.phase == Phase.Ready && side.supported
     val canAsk = ready && !side.busy
-    val last = side.exchanges.lastOrNull()
+    val form = side.about
+    val exchanges = side.visible
+    val last = exchanges.lastOrNull()
     ModalBottomSheet(onDismissRequest = side::hide, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
         containerColor = colors.background) {
         Column(Modifier.fillMaxWidth().fillMaxHeight(SIDE_HEIGHT).imePadding()) {
@@ -92,11 +95,12 @@ internal fun SideSheet(
                     Column(Modifier.verticalScroll(rememberScrollState()).padding(28.dp), horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         Icon(Icons.Rounded.ChatBubbleOutline, null, Modifier.size(32.dp), tint = colors.primary)
-                        Text("Ask about this chat without interrupting it. Side questions use read-only tools and stay out of chat history.",
+                        Text(if (form == null) "Ask about this chat without interrupting it. Side questions use read-only tools and stay out of chat history."
+                            else "Ask about the questions and choices on this form. Your draft answers stay on this phone.",
                             style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant, textAlign = TextAlign.Center)
                         if (side.canCatchUp) TextButton({ ask(SideQuestion("", SideAction.CatchUp)) }, enabled = canAsk) { Text(SIDE_CATCH_UP) }
                     }
-                } else SideThread(side, read)
+                } else SideThread(side, exchanges, read)
             }
             if (last != null) HorizontalDivider(color = colors.outlineVariant)
             Column(Modifier.padding(horizontal = 16.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -104,8 +108,13 @@ internal fun SideSheet(
                     state.phase is Phase.Offline -> TextButton(reconnect) { Text("Reconnect to ask a side question") }
                     state.phase == Phase.Connecting -> Text("Connecting…", style = MaterialTheme.typography.bodySmall)
                     !side.supported -> Text(SIDE_UNSUPPORTED, style = MaterialTheme.typography.bodySmall)
+                    form != null -> if (side.canSuggest && canAsk) {
+                        if (last?.suggestion != null && apply != null && last === side.exchanges.lastOrNull()) {
+                            TextButton(apply) { Text("Apply to form") }
+                        } else TextButton({ ask(SideQuestion("", SideAction.Suggest, form)) }) { Text(SUGGEST) }
+                    }
                     state.asks.isNotEmpty() -> TextButton(side::hide) { Text("Review request in chat") }
-                    last?.result != null -> TextButton({
+                    last?.result != null && insert != null -> TextButton({
                         if (insert(last.result.orEmpty())) {
                             last.used()
                             side.hide()
@@ -125,7 +134,9 @@ internal fun SideSheet(
                             }
                         } else FilledIconButton({
                             val text = side.draft.trim()
-                            if (ask(sideCommand(text, inSheet = true) ?: SideQuestion(text))) side.draft = ""
+                            val parsed = sideCommand(text, inSheet = true) ?: SideQuestion(text)
+                            val action = if (form != null && parsed.action == SideAction.Summarize) SideAction.Suggest else parsed.action
+                            if (ask(parsed.copy(action = action, form = form))) side.draft = ""
                         }, enabled = canAsk && side.draft.isNotBlank()) { Icon(Icons.Rounded.ArrowUpward, "Send side question") }
                     }
                 }
@@ -138,7 +149,8 @@ internal fun SideSheet(
 private fun SideHeader(side: SideConversation) {
     var discard by remember { mutableStateOf(false) }
     Row(Modifier.fillMaxWidth().padding(start = 20.dp, end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-        Text(SIDE_TITLE, Modifier.weight(1f), style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(if (side.about == null) SIDE_TITLE else "About this form", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge,
+            maxLines = 1, overflow = TextOverflow.Ellipsis)
         if (side.canReset && side.exchanges.isNotEmpty()) {
             IconButton(side::reset, enabled = !side.busy) { Icon(Icons.Rounded.Add, "New thread") }
             IconButton({ discard = true }, enabled = !side.busy) { Icon(Icons.Rounded.DeleteOutline, "Forget") }
@@ -154,32 +166,58 @@ private fun SideHeader(side: SideConversation) {
 }
 
 @Composable
-private fun SideThread(side: SideConversation, read: suspend (OutputRef) -> List<OutputSection>) {
-    val latest = side.exchanges.lastOrNull()
+private fun SideThread(side: SideConversation, exchanges: List<SideExchange>, read: suspend (OutputRef) -> List<OutputSection>) {
+    val latest = exchanges.lastOrNull()
     val newest = latest?.let { "${it.id}:${it.entries.lastOrNull()?.key}" }
     val colors = MaterialTheme.colorScheme
     ConversationList(rememberLazyListState(), false, newest, side.busy) {
         if (side.busy) item("working") { Working(side.stopping != null) }
-        for (exchange in side.exchanges.asReversed()) {
+        for (exchange in exchanges.asReversed()) {
             val id = exchange.id
             val status = when (exchange.outcome) {
                 SideOutcome.Cancelled -> "Stopped"
                 SideOutcome.Failed -> exchange.error
                 SideOutcome.Interrupted -> "The connection closed before the answer finished."
-                else -> null
+                else -> if (exchange.missingSuggestion) "The answer didn’t match the form. You can still copy it." else null
             }
             if (status != null) item("status:$id") {
                 Text(status, style = MaterialTheme.typography.bodyMedium, color = if (exchange.error != null) colors.error else colors.onSurfaceVariant)
             }
-            items(exchange.entries.asReversed(), key = { "entry:$id:${it.key}" }, contentType = { it::class }) {
+            exchange.preview?.let { suggestion ->
+                item("suggestion:$id") { SuggestionCard(suggestion, side.about) }
+            }
+            items(exchange.visibleEntries.asReversed(), key = { "entry:$id:${it.key}" }, contentType = { it::class }) {
                 EntryRow(it, read, false, {}, {}, streaming = exchange.outcome == SideOutcome.Running && it == exchange.entries.lastOrNull())
             }
             item("question:$id") {
                 Column(horizontalAlignment = Alignment.End, modifier = Modifier.fillMaxWidth()) {
+                    if (side.about == null && exchange.clarifying) Text("About a question form", style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
                     exchange.from?.let { Text("Asked from $it", style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant) }
                     val question = Message(id, Role.User, exchange.question ?: "Asked before you joined")
                     EntryRow(question, read, false, {}, {})
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SuggestionCard(suggestion: JSONObject, form: SideForm?) {
+    val colors = MaterialTheme.colorScheme
+    Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp), color = colors.surfaceContainerLow) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            for (answer in suggestion.objects("answers")) {
+                val number = answer.optInt("question")
+                val question = form?.ask?.questions?.getOrNull(number - 1)
+                Text(question?.header?.ifBlank { question.text } ?: "Question $number", style = MaterialTheme.typography.labelLarge, color = colors.primary)
+                for (label in answer.strings("pick")) {
+                    val description = question?.choices?.find { it.label == label }?.description
+                    Text(visible(if (description.isNullOrBlank()) label else "$label · $description"), style = MaterialTheme.typography.titleMedium)
+                }
+                answer.text("custom")?.takeIf(String::isNotBlank)?.let { Text(visible(it)) }
+            }
+            suggestion.text("why")?.takeIf(String::isNotBlank)?.let {
+                Text(visible(it), style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
             }
         }
     }

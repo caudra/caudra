@@ -41,6 +41,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -67,6 +68,7 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.flow.first
 
 private const val PERMISSION_NEEDED = "Permission needed"
@@ -110,8 +112,9 @@ private val REMOVED_BACKGROUND = Color(0x26EF4444)
 @Composable
 internal fun AskPanel(ask: Ask, waiting: Int, controller: ChatController) {
     key(ask) {
-        val scroll = remember { ScrollState(0) }
-        var seen by remember { mutableStateOf(false) }
+        var review by remember { mutableIntStateOf(0) }
+        val scroll = remember(review) { ScrollState(0) }
+        var seen by remember(review) { mutableStateOf(false) }
         LaunchedEffect(scroll) {
             snapshotFlow { scroll.viewportSize > 0 && scroll.maxValue != Int.MAX_VALUE && scroll.value == scroll.maxValue }.first { it }
             seen = true
@@ -134,7 +137,7 @@ internal fun AskPanel(ask: Ask, waiting: Int, controller: ChatController) {
                 Column(Modifier.weight(1f, fill = false).verticalScroll(scroll).padding(vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     when (ask) {
                         is PermissionAsk -> PermissionCard(ask, seen, controller)
-                        is QuestionAsk -> QuestionCard(ask, seen, controller)
+                        is QuestionAsk -> QuestionCard(ask, seen, controller) { review++ }
                         is UnsupportedAsk -> {
                             Text(ask.message, style = MaterialTheme.typography.bodyLarge)
                             Muted(UNSUPPORTED_REQUEST)
@@ -320,11 +323,26 @@ private fun PermissionCard(ask: PermissionAsk, seen: Boolean, controller: ChatCo
 }
 
 @Composable
-private fun QuestionCard(ask: QuestionAsk, seen: Boolean, controller: ChatController) {
+private fun QuestionCard(ask: QuestionAsk, seen: Boolean, controller: ChatController, reviewAgain: () -> Unit) {
     var drafts by remember { mutableStateOf(ask.questions.map { it.initialDraft() }) }
     var reviewing by remember { mutableStateOf(false) }
     val reply = ask.reply(drafts)
     if (ask.deferred) Muted("This question can wait. Dismissing it only hides it here.")
+    val form = controller.formFor(ask)
+    if (form != null) {
+        val side = controller.side
+        TextButton({ side.show(form) }) { Text("Ask about this") }
+        if (side.about === form) {
+            val state by controller.state.collectAsStateWithLifecycle()
+            SideSheet(side, state, controller::askSide, controller::stopSide, controller::output, controller::reconnect,
+                apply = {
+                    controller.applySuggestion(ask, drafts)?.let {
+                        drafts = it
+                        reviewAgain()
+                    }
+                })
+        }
+    }
     Evidence {
         ask.sender?.let { Muted("Requested by $it") }
         Text(ask.title, style = MaterialTheme.typography.titleMedium)

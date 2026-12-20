@@ -149,6 +149,124 @@ class ChatControllerTest {
         server.push(JSONObject().put("method", method).put("params", params))
     }
 
+    private fun TestScope.formChat(): ChatController {
+        server.settings.put("_meta", JSONObject("""{"caudra":{"features":["btw","btw/clarify","btw/suggest","btw/tasks","btw/summarize"]}}"""))
+        return controller().also { it.start(); runCurrent() }
+    }
+
+    private fun TestScope.question(chat: ChatController, fields: String, source: Boolean = false): QuestionAsk {
+        val question = JSONObject().put("request_id", "q").put("questions", JSONArray(fields))
+        if (source) question.put("source", JSONObject("""{"message":"Form","server":"Calendar"}"""))
+        val params = JSONObject().put("sessionId", SESSION).put("question", question).put("subagentId", "task")
+        server.push(JSONObject().put("id", 7).put("method", NATIVE_QUESTION).put("params", params))
+        runCurrent()
+        return chat.state.value.asks.single() as QuestionAsk
+    }
+
+    private fun TestScope.finishSide(run: Int, suggestion: String? = null): JSONObject {
+        val request = server.sentFor(BTW_ASK).last()
+        val result = JSONObject("""{"clarifying":true,"outcome":"answered","answer":"Explanation"}""")
+        if (suggestion != null) result.put("suggestion", JSONObject().put("answers", JSONArray(suggestion)))
+        sideNotice(BTW_ENDED, run, result)
+        server.answer(request, JSONObject().put("asideId", run.toString()).put("runId", run))
+        runCurrent()
+        return request.getJSONObject("params")
+    }
+
+    @Test fun clarifySendsOnlyDisplayedQuestionsAndAppliesSuggestionsToEditableDrafts() = runTest {
+        val chat = formChat()
+        val ask = question(chat, """[
+            {"header":"Region","question":"Which region?","options":[{"label":"eu","description":"Europe"},{"label":"us"}]},
+            {"question":"Flags?","multiple":true,"options":[{"label":"A"},{"label":"B"}]},
+            {"question":"Name?","answer":{"kind":"text"},"default":["private default"]},
+            {"question":"Count?","answer":{"kind":"number","integer":true,"maximum":3}}
+        ]""")
+        val form = chat.formFor(ask)!!
+        chat.side.draft = "unrelated side draft"
+        chat.side.show(form)
+        val drafts = listOf(QuestionDraft(listOf("us"), ""), QuestionDraft(listOf("A"), "private draft"),
+            ask.questions[2].initialDraft(), QuestionDraft(emptyList(), "1"))
+        assertTrue(chat.askSide(SideQuestion("What is best?", form = form)))
+        val clarify = finishSide(1)
+        assertEquals("task", clarify.getString("taskId"))
+        assertFalse(clarify.getJSONObject("clarify").has("questions"))
+        val context = clarify.getJSONObject("clarify").getString("context")
+        assertTrue(context.startsWith("About: 1/4 · Region\nWhich region?\n(single answer)\n- eu\n  Europe\n- us"))
+        assertFalse(context.contains("private"))
+        assertFalse(context.contains("draft"))
+        assertFalse(chat.side.canSummarize)
+        assertTrue(chat.askSide(SideQuestion("", SideAction.Suggest, form)))
+        val params = finishSide(2, """[{"question":1,"pick":["eu"]},{"question":2,"pick":["B","C"]},
+            {"question":3,"custom":"Example"},{"question":4,"custom":"4"},{"question":7,"custom":"extra"}]""")
+        assertTrue(params.getBoolean("suggest"))
+        assertEquals("", params.getString("question"))
+        assertFalse(params.has("summarize") || params.has("newThread") || params.has("catchUp"))
+        assertEquals(context, params.getJSONObject("clarify").getString("context"))
+        val descriptors = params.getJSONObject("clarify").objects("questions")
+        assertEquals(listOf("eu", "us"), descriptors.first().strings("labels"))
+        assertTrue(descriptors[1].getBoolean("multiple"))
+        assertTrue(descriptors[2].getBoolean("typed"))
+        assertEquals("private default", drafts[2].typed)
+        val applied = chat.applySuggestion(ask, drafts)!!
+        assertEquals(listOf(QuestionDraft(listOf("eu"), ""), QuestionDraft(listOf("A", "B"), "private draft"),
+            QuestionDraft(emptyList(), "Example"), drafts.last()), applied)
+        assertNull(chat.applySuggestion(ask, drafts))
+        assertEquals("unrelated side draft", chat.side.draft)
+        assertFalse(chat.submit(ask, applied, reviewed = false))
+        assertTrue(server.answers().isEmpty())
+        assertTrue(server.sentFor(SESSION_PROMPT).isEmpty())
+        assertEquals(ask, chat.state.value.asks.single())
+        chat.close()
+    }
+
+    @Test fun repeatedQuestionIdCannotInheritPendingOrCompletedSuggestions() = runTest {
+        val chat = formChat()
+        val fields = """[{"question":"Which?","options":[{"label":"eu"}]}]"""
+        val ask = question(chat, fields)
+        val old = chat.formFor(ask)!!
+        chat.side.show(old)
+        assertTrue(chat.askSide(SideQuestion("Why?", form = old)))
+        finishSide(1)
+        assertTrue(chat.askSide(SideQuestion("", SideAction.Suggest, old)))
+        val next = question(chat, fields)
+        assertFalse(chat.side.open)
+        val form = chat.formFor(next)!!
+        chat.side.show(form)
+        finishSide(2, """[{"question":1,"pick":["eu"]}]""")
+        val drafts = ask.questions.map { it.initialDraft() }
+        assertFalse(chat.side.canSuggest)
+        assertTrue(chat.side.visible.isEmpty())
+        assertNull(chat.applySuggestion(next, drafts))
+        assertNull(chat.applySuggestion(ask, drafts))
+        assertFalse(chat.askSide(SideQuestion("Stale", form = old)))
+        server.push(JSONObject("""{"method":"$QUESTION_RESOLVED","params":{"requestId":"q"}}"""))
+        runCurrent()
+        assertFalse(chat.side.open)
+        assertNull(chat.formFor(next))
+        assertTrue(server.answers().isEmpty())
+        chat.close()
+    }
+
+    @Test fun secretsAreNeverClarifiedAndServerFormsNeverOfferSuggestions() = runTest {
+        val chat = formChat()
+        val secret = question(chat, """[{"question":"Token?","answer":{"kind":"secret","name":"TOKEN"}}]""")
+        assertNull(chat.formFor(secret))
+        val mixed = question(chat, """[{"question":"Name?"},{"question":"Key?","answer":{"kind":"secret"}}]""")
+        assertNull(chat.formFor(mixed))
+        val ask = question(chat, """[{"question":"When?","answer":{"kind":"text"}}]""", source = true)
+        val form = chat.formFor(ask)!!
+        chat.side.show(form)
+        assertTrue(chat.askSide(SideQuestion("What format?", form = form)))
+        assertFalse(finishSide(1).has("taskId"))
+        assertFalse(chat.side.canSuggest)
+        assertFalse(chat.askSide(SideQuestion("", SideAction.Suggest, form)))
+        assertTrue(chat.dismiss(ask))
+        assertFalse(chat.side.open)
+        assertNull(chat.formFor(ask))
+        assertEquals(1, server.sentFor(BTW_ASK).size)
+        chat.close()
+    }
+
     @Test fun sideQuestionStreamsBesideMainTurnAndStopsOnlyItsOwnRun() = runTest {
         server.settings.put("_meta", JSONObject("""{"caudra":{"features":["btw","btw/shared"]}}"""))
         val chat = controller()

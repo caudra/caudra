@@ -140,6 +140,7 @@ private class Connection(val socket: WebSocket, val frames: Channel<Frame>) {
     val peer = RpcPeer { socket.send(it) }
     val answered = mutableSetOf<RpcId>()
     val received = mutableSetOf<String>()
+    val forms = mutableMapOf<QuestionAsk, SideForm>()
     var hostFeatures = emptyList<String>()
     var queueFeatures = emptyList<String>()
     var activePrompt: String? = null
@@ -543,11 +544,32 @@ internal class ChatController(
         return true
     }
 
+    fun formFor(ask: QuestionAsk): SideForm? {
+        if (state.value.asks.firstOrNull() !== ask || !side.supported || "btw/clarify" !in side.features) return null
+        return current?.forms?.get(ask)
+    }
+
+    fun applySuggestion(ask: QuestionAsk, drafts: List<QuestionDraft>): List<QuestionDraft>? {
+        val form = formFor(ask) ?: return null
+        val last = side.exchanges.lastOrNull() ?: return null
+        if (form !== side.about || last.formKey !== form.key || !side.canSuggest || side.busy) return null
+        val next = form.apply(drafts, last.suggestion ?: return null)
+        if (next == null) {
+            side.error = "The suggestion didn’t change any answers."
+            return null
+        }
+        last.used()
+        side.hide()
+        return next
+    }
+
     fun askSide(request: SideQuestion): Boolean {
         val connection = current ?: return false
         val id = sessionId ?: return false
+        val form = request.form
+        if (form !== side.about || form != null && formFor(form.ask) !== form) return false
         if (state.value.phase != Phase.Ready || !side.begin(request)) return false
-        val params = request.params(id, side.fresh)
+        val params = request.params(id, side.fresh, "btw/tasks" in side.features)
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
             try {
                 val reply = withTimeoutOrNull(PAGE_TIMEOUT_MS) { connection.peer.request(BTW_ASK, params) }
@@ -970,7 +992,7 @@ internal class ChatController(
                 mutableState.update { it.copy(notice = params.text("message") ?: it.notice) }
             }
             QUESTION_RESOLVED -> params.text("requestId")?.let { nativeId ->
-                mutableState.update { state -> state.copy(asks = state.asks.filterNot { it is QuestionAsk && it.nativeId == nativeId }) }
+                updateAsks(state.value.asks.filterNot { it is QuestionAsk && it.nativeId == nativeId })
             }
             SESSION_RENAMED -> if (ours(params)) renamed = params.text("title")
             SESSION_CLOSED -> if (ours(params)) {
@@ -997,11 +1019,21 @@ internal class ChatController(
             withoutAsk(ask.id)
             return
         }
-        mutableState.update { state -> state.copy(asks = state.asks.filterNot { it.id == ask.id } + ask) }
+        if (ask is QuestionAsk) {
+            val source = request.params.optJSONObject("question")?.optJSONObject("source") != null
+            SideForm.from(ask, source)?.let { connection.forms[ask] = it }
+        }
+        updateAsks(state.value.asks.filterNot { it.id == ask.id } + ask)
     }
 
     private fun withoutAsk(id: RpcId) {
-        mutableState.update { state -> state.copy(asks = state.asks.filterNot { it.id == id }) }
+        updateAsks(state.value.asks.filterNot { it.id == id })
+    }
+
+    private fun updateAsks(asks: List<Ask>) {
+        current?.forms?.keys?.removeAll { it !in asks }
+        side.about?.let { if (it.ask !== asks.firstOrNull()) side.hide() }
+        mutableState.update { it.copy(asks = asks) }
     }
 
     private fun flush() {

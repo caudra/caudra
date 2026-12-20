@@ -366,7 +366,9 @@ private fun Chat(
             var settings by remember { mutableStateOf(false) }
             val side = controller.side
             val showSide = state.sessionId != null && (side.supported || side.exchanges.isNotEmpty() || side.draft.isNotEmpty())
-            if (side.open) SideSheet(side, state, controller::askSide, controller::stopSide, controller::output, controller::reconnect, ::insert)
+            if (side.open && side.about == null) {
+                SideSheet(side, state, controller::askSide, controller::stopSide, controller::output, controller::reconnect, ::insert)
+            }
             if (!searching && (controls != null || onNext != null && ask == null || showSide)) {
                 Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                     if (controls != null) {
