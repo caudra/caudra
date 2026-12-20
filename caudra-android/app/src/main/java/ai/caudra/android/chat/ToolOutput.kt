@@ -14,6 +14,13 @@ private const val MAX_HANDLE = 256
 private const val TEXT_CHUNK = 2048
 private const val MAX_SECTIONS = 128
 private val pageFields = setOf("handle", "bytes", "offset", "nextOffset", "text")
+private val CODE_SECTIONS = mapOf("code" to "Source", "stdout" to "Printed", "result" to "Returned")
+private val INDEX_SECTIONS = mapOf("skeleton" to "Outline", "listing" to "Entries")
+private const val MATCH_MARK = ": "
+private const val CONTEXT_MARK = "- "
+private const val GROUP_BREAK = "  …\n"
+private const val LINE_INDENT = "  "
+private const val BLOCK_BREAK = "\n\n"
 
 internal data class OutputRef(val call: String, val handle: String, val bytes: Int) {
     companion object {
@@ -47,7 +54,7 @@ internal data class OutputRef(val call: String, val handle: String, val bytes: I
     }
 }
 
-internal data class OutputSection(val name: String, val chunks: List<String>)
+internal data class OutputSection(val name: String, val chunks: List<String>, val patch: Boolean = false)
 
 private fun String.splitOutput(): List<String> = buildList {
     var start = 0
@@ -63,11 +70,71 @@ private fun String.splitOutput(): List<String> = buildList {
     }
 }
 
+private fun JsonReader.grepText(): String = buildString {
+    beginArray()
+    while (hasNext()) {
+        beginObject()
+        var path = ""
+        val lines = StringBuilder()
+        while (hasNext()) when (nextName()) {
+            "path" -> path = nextString()
+            "groups" -> {
+                beginArray()
+                while (hasNext()) {
+                    beginObject()
+                    while (hasNext()) if (nextName() == "lines") {
+                        if (lines.isNotEmpty()) lines.append(GROUP_BREAK)
+                        grepLines(lines)
+                    } else skipValue()
+                    endObject()
+                }
+                endArray()
+            }
+            else -> skipValue()
+        }
+        endObject()
+        append(path).append('\n').append(lines)
+    }
+    endArray()
+}
+
+private fun JsonReader.grepLines(lines: StringBuilder) {
+    beginArray()
+    while (hasNext()) {
+        beginObject()
+        var number = 0L
+        var text = ""
+        var match = false
+        while (hasNext()) when (nextName()) {
+            "line_nr" -> number = nextLong()
+            "text" -> text = nextString()
+            "is_match" -> match = nextBoolean()
+            else -> skipValue()
+        }
+        endObject()
+        lines.append(LINE_INDENT).append(number).append(if (match) MATCH_MARK else CONTEXT_MARK).append(text).append('\n')
+    }
+    endArray()
+}
+
+private fun JsonReader.mcpText(): String = buildString {
+    beginArray()
+    while (hasNext()) {
+        beginObject()
+        while (hasNext()) if (nextName() == "text" && peek() == JsonToken.STRING) {
+            if (isNotEmpty()) append(BLOCK_BREAK)
+            append(nextString())
+        } else skipValue()
+        endObject()
+    }
+    endArray()
+}
+
 internal fun outputSections(buffer: Buffer): List<OutputSection> {
     val sections = mutableListOf<OutputSection>()
-    fun section(label: String, text: String) {
+    fun section(label: String, text: String, diff: Boolean = false) {
         require(sections.size < MAX_SECTIONS)
-        sections.add(OutputSection(label, text.splitOutput()))
+        sections.add(OutputSection(label, text.splitOutput(), diff))
     }
     JsonReader(buffer.inputStream().reader()).use { reader ->
         reader.beginObject()
@@ -92,7 +159,7 @@ internal fun outputSections(buffer: Buffer): List<OutputSection> {
                             else -> reader.skipValue()
                         }
                         reader.endObject()
-                        section(if (truncated) "$path (partial)" else path, patch)
+                        section(if (truncated) "$path (partial)" else path, patch, diff = true)
                     }
                     reader.endArray()
                 }
@@ -111,6 +178,10 @@ internal fun outputSections(buffer: Buffer): List<OutputSection> {
                 }
                 kind == "Shell" && field == "stdout" -> section("Standard output", reader.nextString())
                 kind == "Shell" && field == "stderr" -> section("Standard error", reader.nextString())
+                kind == "GrepResult" && field == "entries" -> section("Matches", reader.grepText())
+                kind == "Mcp" && field == "blocks" -> section("Output", reader.mcpText())
+                kind == "Code" && field in CODE_SECTIONS && reader.peek() == JsonToken.STRING -> section(CODE_SECTIONS.getValue(field), reader.nextString())
+                kind == "Index" && field in INDEX_SECTIONS && reader.peek() == JsonToken.STRING -> section(INDEX_SECTIONS.getValue(field), reader.nextString())
                 field == "text" && reader.peek() == JsonToken.STRING -> section("Output", reader.nextString())
                 else -> reader.skipValue()
             }

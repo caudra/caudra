@@ -24,24 +24,14 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.DisableSelection
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Build
-import androidx.compose.material.icons.rounded.Check
-import androidx.compose.material.icons.rounded.Delete
-import androidx.compose.material.icons.rounded.Description
-import androidx.compose.material.icons.rounded.Edit
-import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
-import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.material.icons.rounded.Psychology
-import androidx.compose.material.icons.rounded.Search
-import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -67,7 +57,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.isShiftPressed
@@ -84,7 +73,6 @@ import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import kotlin.math.roundToInt
@@ -127,7 +115,7 @@ internal fun EntryRow(
                     Role.Agent -> Markdown(entry.text, streaming = streaming)
                     Role.Thought -> Thought(entry.text, streaming)
                 }
-                is ToolCall -> ToolRow(entry, read)
+                is ToolCall -> ToolCard(entry, read)
                 is Compaction -> Unit
             }
         }
@@ -304,56 +292,5 @@ private fun Thought(text: String, streaming: Boolean) {
             Icon(if (open) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore, null, Modifier.size(18.dp), tint = colors.onSurfaceVariant)
         }
         if (open) Markdown(text, Modifier.padding(start = 26.dp), streaming = streaming)
-    }
-}
-
-private fun kindIcon(kind: String): ImageVector = when (kind) {
-    "read" -> Icons.Rounded.Description
-    "edit" -> Icons.Rounded.Edit
-    "delete" -> Icons.Rounded.Delete
-    "search" -> Icons.Rounded.Search
-    "execute" -> Icons.Rounded.Terminal
-    "think" -> Icons.Rounded.Psychology
-    "fetch" -> Icons.Rounded.Language
-    else -> Icons.Rounded.Build
-}
-
-@Composable
-private fun ToolRow(call: ToolCall, read: suspend (OutputRef) -> List<OutputSection>) {
-    var open by rememberSaveable(call.key) { mutableStateOf(false) }
-    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        val toggle = if (call.output == null) Modifier else Modifier.clickable { open = !open }
-        ToolHeader(call, toggle, open)
-        if (open && call.deferred != null) {
-            OutputReader(call.title, call.deferred, read)
-        } else if (open && call.output != null) {
-            SelectionContainer { CodeBlock(Block.Code("", call.output)) }
-        }
-    }
-}
-
-@Composable
-private fun ToolHeader(call: ToolCall, modifier: Modifier, open: Boolean) {
-    val colors = MaterialTheme.colorScheme
-    Row(modifier.heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-        Box(Modifier.size(30.dp).clip(CircleShape).background(colors.surfaceContainerHigh), contentAlignment = Alignment.Center) {
-            Icon(kindIcon(call.kind), null, Modifier.size(16.dp), tint = colors.onSurfaceVariant)
-        }
-        Text(
-            call.title,
-            Modifier.weight(1f),
-            style = MaterialTheme.typography.bodyMedium,
-            color = colors.onSurfaceVariant,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
-        when (call.status) {
-            ToolStatus.Pending, ToolStatus.Running -> CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
-            ToolStatus.Done -> Icon(Icons.Rounded.Check, null, Modifier.size(18.dp), tint = colors.primary)
-            ToolStatus.Failed -> Icon(Icons.Rounded.ErrorOutline, null, Modifier.size(18.dp), tint = colors.error)
-        }
-        if (call.output != null) {
-            Icon(if (open) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore, null, Modifier.size(18.dp), tint = colors.onSurfaceVariant)
-        }
     }
 }

@@ -93,6 +93,7 @@ private fun Sections(sections: List<OutputSection>) {
     val section = sections.getOrNull(current) ?: sections.first()
     val list = rememberLazyListState()
     val scope = rememberCoroutineScope()
+    val palette = diffPalette()
     if (sections.size > 1) LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         itemsIndexed(sections) { index, item ->
             FilterChip(selected = index == current, onClick = {
@@ -110,7 +111,10 @@ private fun Sections(sections: List<OutputSection>) {
         SelectionContainer {
             LazyColumn(state = list, modifier = Modifier.fillMaxSize()) {
                 items(section.chunks.size) { index ->
-                    Text(section.chunks[index].removeSuffix("\n"), style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
+                    val chunk = section.chunks[index].removeSuffix("\n")
+                    val style = MaterialTheme.typography.bodySmall
+                    if (section.patch) Text(remember(chunk, palette) { patchText(chunk, palette) }, style = style, fontFamily = FontFamily.Monospace)
+                    else Text(chunk, style = style, fontFamily = FontFamily.Monospace)
                 }
                 item { Spacer(Modifier.padding(8.dp)) }
             }

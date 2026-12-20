@@ -52,6 +52,14 @@ internal data class ToolCall(
     val deferred: OutputRef? = null,
     val input: String? = null,
     val previewOnly: Boolean = false,
+    val tool: String? = null,
+    val hints: CardHints? = null,
+    val stage: String? = null,
+    val outcome: String? = null,
+    val annotation: String? = null,
+    val durationMs: Long? = null,
+    val script: String? = null,
+    val body: ToolBody? = null,
 ) : Entry
 
 internal fun blockText(block: JSONObject?): String = when (block?.text("type")) {
@@ -284,8 +292,14 @@ internal class Transcript(private val page: String = "") {
         val key = TOOL_KEY_PREFIX + id
         val position = positions[key]
         val existing = position?.let { entries[it] } as? ToolCall
-        val structured = update.optJSONObject("_meta")?.optJSONObject("caudra")?.optJSONObject("output")
+        val meta = update.optJSONObject("_meta")?.optJSONObject("caudra")
+        val structured = meta?.optJSONObject("output")
         val output = toolOutput(update)
+        val arguments = update.opt("rawInput") as? JSONObject
+        val hints = meta?.optJSONObject("card")?.let(CardHints::parse) ?: existing?.hints
+        val preview = meta?.optJSONObject("preview")
+        val drafted = preview?.text("body")?.takeIf { hints?.script == true }
+        fun carried(name: String, previous: String?) = if (meta?.has(name) == true) meta.text(name) else previous
         val call = ToolCall(
             key = key,
             title = update.text("title")?.takeIf { it.isNotBlank() } ?: existing?.title ?: DEFAULT_TOOL_TITLE,
@@ -297,6 +311,18 @@ internal class Transcript(private val page: String = "") {
             deferred = if (structured != null) OutputRef.parse(id, structured) else existing?.deferred.takeIf { output == null },
             input = if (update.has("rawInput")) update.opt("rawInput")?.takeUnless { it == JSONObject.NULL }
                 ?.toString()?.takeIf { it.length <= OUTPUT_LIMIT } else existing?.input,
+            tool = meta?.text("toolName") ?: existing?.tool,
+            hints = hints,
+            stage = carried("stage", existing?.stage),
+            outcome = carried("outcome", existing?.outcome),
+            annotation = carried("annotation", existing?.annotation),
+            durationMs = (meta?.opt("durationMs") as? Number)?.toLong() ?: existing?.durationMs,
+            script = (arguments?.text("command") ?: arguments?.text("code") ?: drafted)?.let(::scriptText) ?: existing?.script,
+            body = when {
+                structured == null -> preview?.let(::previewBody) ?: contentBody(update.optJSONArray("content")) ?: existing?.body
+                structured.opt("deferred") == true -> null
+                else -> toolBody(structured)
+            },
         )
         if (position == null) put(call) else replace(position, call)
     }

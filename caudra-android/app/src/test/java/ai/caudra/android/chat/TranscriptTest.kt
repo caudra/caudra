@@ -154,7 +154,9 @@ class TranscriptTest {
         assertEquals("partial", (transcript.snapshot().single() as ToolCall).output)
         transcript.apply(result(JSONObject().put("Shell", JSONObject().put("model_text", "complete"))))
         transcript.event(live)
-        assertEquals(ToolCall("tool:c", "ls", "execute", ToolStatus.Done, "complete"), transcript.snapshot().single())
+        val call = transcript.snapshot().single() as ToolCall
+        assertEquals(ToolCall("tool:c", "ls", "execute", ToolStatus.Done, "complete"), call.copy(body = null))
+        assertTrue(call.body is ToolBody.Shell)
     }
 
     @Test fun outputIsBoundedAndDeferredHandlesStayHidden() {
