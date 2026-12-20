@@ -4,6 +4,8 @@ description: Document a business process — flowcharts, RACI, and SOPs. Use whe
 argument-hint: "<process name or description>"
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # /knowledge-work:operations-process-doc
 
 > See [CONNECTORS.md](../../CONNECTORS.md) for tool categories and `knowledge-work/caudra/tools.md` to check and use connected tools.

@@ -4,6 +4,8 @@ description: Find and explain company policies in plain language. Trigger with "
 argument-hint: "<policy topic — PTO, benefits, travel, expenses, etc.>"
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # /knowledge-work:human-resources-policy-lookup
 
 > See [CONNECTORS.md](../../CONNECTORS.md) for tool categories and `knowledge-work/caudra/tools.md` to check and use connected tools.

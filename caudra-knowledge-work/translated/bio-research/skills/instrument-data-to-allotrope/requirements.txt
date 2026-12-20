@@ -1,3 +1,4 @@
+# Modified by Caudra to adapt it to Caudra's tools, paths, and features.
 # Instrument Data to Allotrope Skill - Pinned Dependencies
 #
 # These versions are pinned for reproducibility and determinism.

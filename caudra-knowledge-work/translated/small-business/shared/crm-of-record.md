@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # One CRM of record
 
 The same rule the ledger follows, applied to the CRM: **a business has one

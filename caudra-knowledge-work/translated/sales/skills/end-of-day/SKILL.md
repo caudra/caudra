@@ -3,6 +3,8 @@ name: end-of-day
 description: The closing beat of the day - every call processed or explicitly skipped, the CRM brought current, commitments captured, and tomorrow's top three teed up. Use when the user says "end of day", "close out my day", "process today's calls", "EOD", or on an evening schedule. Companion bookend to daily-briefing.
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # End of Day
 
 **Rules (apply to every step of this skill):**

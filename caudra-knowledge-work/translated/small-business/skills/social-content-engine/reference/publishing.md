@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Publishing and staging
 
 Two paths, in order of preference. Whichever one runs, the post is **staged,

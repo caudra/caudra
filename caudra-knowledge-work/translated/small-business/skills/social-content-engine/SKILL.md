@@ -17,6 +17,8 @@ description: >
   to canva-creator; this skill owns the standing operation.
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Social Content Engine
 
 Keep the owner posting consistently, on brand, in their own voice, without them opening Canva.

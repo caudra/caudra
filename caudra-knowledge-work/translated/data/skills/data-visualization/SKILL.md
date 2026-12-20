@@ -4,6 +4,8 @@ description: Create effective data visualizations with Python (matplotlib, seabo
 user-invocable: false
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Data Visualization Skill
 
 Chart selection guidance, Python visualization code patterns, design principles, and accessibility considerations for creating effective data visualizations.

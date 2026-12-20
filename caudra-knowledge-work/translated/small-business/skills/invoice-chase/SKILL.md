@@ -12,6 +12,8 @@ description: >
   unpaid invoices.
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Invoice Chase
 
 ## Quick start

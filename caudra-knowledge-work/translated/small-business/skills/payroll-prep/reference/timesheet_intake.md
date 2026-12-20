@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Timesheet Intake
 
 Setting the period, the roster, and getting hours in from wherever they live.

@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # MCP Server Query Guide
 
 How to pull the right data from each MCP server for each mode (calling one is in

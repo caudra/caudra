@@ -4,6 +4,8 @@ description: Create a change management request with impact analysis and rollbac
 argument-hint: "<change description>"
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # /knowledge-work:operations-change-request
 
 > See [CONNECTORS.md](../../CONNECTORS.md) for tool categories and `knowledge-work/caudra/tools.md` to check and use connected tools.

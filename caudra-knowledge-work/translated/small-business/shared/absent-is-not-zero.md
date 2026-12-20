@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Absent is not zero
 
 The single most common way these skills produce a confident wrong answer.

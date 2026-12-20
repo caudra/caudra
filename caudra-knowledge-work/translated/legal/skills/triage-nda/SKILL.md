@@ -4,6 +4,8 @@ description: Rapidly triage an incoming NDA and classify it as GREEN (standard a
 argument-hint: "<NDA file or text>"
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # /knowledge-work:legal-triage-nda -- NDA Pre-Screening
 
 > See [CONNECTORS.md](../../CONNECTORS.md) for tool categories and `knowledge-work/caudra/tools.md` to check and use connected tools.

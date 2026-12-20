@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Reply drafting
 
 Read [the shared voice profile](../../../shared/voice-profile.md) first. Every draft here goes out under the owner's name, and voice drift between skills is the thing owners notice fastest.

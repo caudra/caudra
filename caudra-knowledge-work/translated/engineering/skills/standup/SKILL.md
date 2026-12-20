@@ -4,6 +4,8 @@ description: Generate a standup update from recent activity. Use when preparing 
 argument-hint: "[yesterday | today | blockers]"
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # /knowledge-work:engineering-standup
 
 > See [CONNECTORS.md](../../CONNECTORS.md) for tool categories and `knowledge-work/caudra/tools.md` to check and use connected tools.

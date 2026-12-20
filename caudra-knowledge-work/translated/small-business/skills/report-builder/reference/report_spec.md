@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Report Spec Format
 
 Every report resolves to this structure before any data is pulled. The spec is what gets saved, and it's what makes a report repeatable.

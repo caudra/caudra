@@ -14,6 +14,8 @@ description: >
   for it whenever outreach copy is the deliverable, even for a single message.
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Outreach Composer
 
 Write outreach the owner would actually send under their own name.

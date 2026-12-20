@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # HR Skills
 
 These skills help with recruiting, onboarding, performance management, policy guidance, and compensation analysis. They use your input or data from your HRIS, ATS, and other tools.

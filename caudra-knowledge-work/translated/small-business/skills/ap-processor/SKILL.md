@@ -16,6 +16,8 @@ description: >
   instead of a guess.
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # AP Processor
 
 Turn the bill pile into coded entries and one payment decision.

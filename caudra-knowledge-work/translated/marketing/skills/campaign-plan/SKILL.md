@@ -4,6 +4,8 @@ description: Generate a full campaign brief with objectives, audience, messaging
 argument-hint: "<campaign objective or product>"
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Campaign Plan
 
 > For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which tools are available as `knowledge-work/caudra/tools.md` describes.

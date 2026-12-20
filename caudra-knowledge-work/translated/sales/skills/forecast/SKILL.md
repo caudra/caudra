@@ -4,6 +4,8 @@ description: Generate the commit / best-case / pipeline narrative for a forecast
 argument-hint: "<period>"
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Forecast
 
 **Rules (apply to every step of this skill):**

@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Canva Connect API Reference
 
 Base URL: `https://api.canva.com/rest/v1`  

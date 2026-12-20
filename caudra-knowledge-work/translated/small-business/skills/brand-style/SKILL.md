@@ -14,6 +14,8 @@ description: >
   hand them.
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Brand Style
 
 One place the owner controls how everything looks and how everything is

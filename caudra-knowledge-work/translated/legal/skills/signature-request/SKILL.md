@@ -4,6 +4,8 @@ description: Prepare and route a document for e-signature — run a pre-signatur
 argument-hint: "<document or contract to send>"
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # /knowledge-work:legal-signature-request -- E-Signature Routing
 
 > See [CONNECTORS.md](../../CONNECTORS.md) for tool categories and `knowledge-work/caudra/tools.md` to check and use connected tools.

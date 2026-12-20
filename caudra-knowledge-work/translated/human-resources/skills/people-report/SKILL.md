@@ -4,6 +4,8 @@ description: Generate headcount, attrition, diversity, or org health reports. Us
 argument-hint: "<report type — headcount, attrition, diversity, org health>"
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # /knowledge-work:human-resources-people-report
 
 > See [CONNECTORS.md](../../CONNECTORS.md) for tool categories and `knowledge-work/caudra/tools.md` to check and use connected tools.

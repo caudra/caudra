@@ -11,6 +11,8 @@ description: >
 compatibility: "Requires one or more of: a ledger MCP (MYOB, NetSuite, QuickBooks, Xero, Zoho Books), PayPal MCP, Shopify MCP, Square MCP, Stripe MCP, an attached CSV or CSV path. Build the XLSX with the sheet module of the code tool."
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Cash Flow Snapshot
 
 Produces a 30/60/90-day cash flow forecast with percentage-variance confidence

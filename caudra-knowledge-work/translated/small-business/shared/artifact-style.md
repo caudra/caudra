@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Artifact style — the house look
 
 **Shared across every small-business skill.** One visual system so every page a skill produces

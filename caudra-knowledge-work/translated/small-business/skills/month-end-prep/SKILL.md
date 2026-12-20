@@ -15,6 +15,8 @@ description: >
   month."
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Month End Prep
 
 In Plan mode, put intended writes in the session plan and wait for Build mode. A delegated task returns its draft instead of writing the plan.

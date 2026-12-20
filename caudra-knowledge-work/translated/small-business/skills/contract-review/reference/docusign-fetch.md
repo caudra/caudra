@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # DocuSign: fetching contracts for review
 
 Use the DocuSign MCP server to pull envelopes awaiting signature.

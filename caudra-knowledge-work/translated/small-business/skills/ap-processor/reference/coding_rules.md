@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Coding Rules
 
 Getting each bill to the right account, class, and job.

@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Review responses
 
 Every response is drafted for approval and posted only after the owner reads

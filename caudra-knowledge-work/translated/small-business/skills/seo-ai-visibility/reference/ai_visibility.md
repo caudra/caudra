@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # AI Visibility
 
 The AI half of being found: can assistants reach the site, read it, and state its facts correctly.

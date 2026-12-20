@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Document format preference — default and override for every small-business skill
 
 **Scope:** skills that hand the owner a document meant to leave the

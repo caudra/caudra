@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Audit Checklist
 
 Everything to check on a crawl, and how to rank what comes back.

@@ -3,6 +3,8 @@ name: customer-voice
 description: Surface what customers are actually saying - direct attributed quotes on a topic across call transcripts and email, across your accounts. Use when the user asks "what are customers saying about [topic]", "pull quotes on [objection/feature/competitor]", "voice of customer on [X]", or "what's coming up in calls".
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Customer Voice
 
 **Rules (apply to every step of this skill):**

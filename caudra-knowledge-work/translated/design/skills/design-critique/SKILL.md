@@ -4,6 +4,8 @@ description: Get structured design feedback on usability, hierarchy, and consist
 argument-hint: "<Figma URL, screenshot, or description>"
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # /knowledge-work:design-design-critique
 
 > For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which tools are available as `knowledge-work/caudra/tools.md` describes.

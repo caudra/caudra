@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # QuickBooks — Reconciliation Reference
 
 ## Reports to pull

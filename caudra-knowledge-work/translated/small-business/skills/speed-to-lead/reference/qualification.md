@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Qualification
 
 The owner's criteria, stored once as the `memory` note `qualification-criteria.md` and reused every run. **Read this page and that note before asking anything.** Re-interviewing the owner about their criteria on every run makes a skill built for speed feel slow.

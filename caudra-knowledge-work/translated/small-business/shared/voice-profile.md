@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Voice Profile
 
 **Shared across every small-business skill.** The owner's writing voice, learned once from real samples and reused by every skill that writes anything in their name.

@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Gotchas
 
 Known failure modes for the business-pulse skill. Good / Bad pairs.

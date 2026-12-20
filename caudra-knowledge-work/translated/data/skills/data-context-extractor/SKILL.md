@@ -15,6 +15,8 @@ description: >
   terminology, metrics definitions, and common query patterns.
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Data Context Extractor
 
 A meta-skill that extracts company-specific data knowledge from analysts and generates tailored data analysis skills.

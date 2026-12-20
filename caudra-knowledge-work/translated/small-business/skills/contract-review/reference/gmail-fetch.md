@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Gmail: finding contract attachments
 
 Use the Gmail MCP server to find contract attachments in recent email.

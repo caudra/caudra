@@ -4,6 +4,8 @@ description: Run a WCAG 2.1 AA accessibility audit on a design or page. Trigger 
 argument-hint: "<Figma URL, URL, or description>"
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # /knowledge-work:design-accessibility-review
 
 > For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which tools are available as `knowledge-work/caudra/tools.md` describes.

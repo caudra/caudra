@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Onboarding
 
 From "they said yes" to the end of the first 30 days.

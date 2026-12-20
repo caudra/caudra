@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Data Preparation for scvi-tools
 
 This reference covers how to properly prepare AnnData objects for use with scvi-tools models.

@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Output Template
 
 Present the sequence for approval before anything queues. The owner reads message one closely and skims the rest — structure the output for that.

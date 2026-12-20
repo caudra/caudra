@@ -4,6 +4,8 @@ description: Design and draft multi-email sequences with full copy, timing, bran
 argument-hint: "[sequence type]"
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Email Sequence
 
 > For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which tools are available as `knowledge-work/caudra/tools.md` describes.

@@ -3,6 +3,8 @@ name: recruiting-pipeline
 description: Track and manage recruiting pipeline stages. Trigger with "recruiting update", "candidate pipeline", "how many candidates", "hiring status", or when the user discusses sourcing, screening, interviewing, or extending offers.
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Recruiting Pipeline
 
 Help manage the recruiting pipeline from sourcing through offer acceptance.

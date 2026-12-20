@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # More sources
 
 Additional data legs into the same forecast model. The logic is unchanged — these widen what it can see.

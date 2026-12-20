@@ -15,6 +15,8 @@ description: >
 compatibility: "Works from pasted or forwarded text alone. Atlassian, HubSpot, Mail, PayPal, Shopify, Square, Stripe, Zoho Desk all optional and deepen the workflow."
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Ticket Deflector
 
 ## Quick start

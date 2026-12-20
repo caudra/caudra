@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Thresholds
 
 Red/yellow/green cutoffs for each section of the pulse. These are SMB defaults — the owner's actual targets and plan override them. Offer to save the owner's own cutoffs with the `memory` tool (a note such as `pulse-thresholds.md`), and read that note before applying the defaults below.

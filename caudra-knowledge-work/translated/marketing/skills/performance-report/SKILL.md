@@ -4,6 +4,8 @@ description: Build a marketing performance report with key metrics, trend analys
 argument-hint: "<time period or campaign>"
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Performance Report
 
 > For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which tools are available as `knowledge-work/caudra/tools.md` describes.

@@ -4,6 +4,8 @@ description: Combines search results from multiple sources into coherent, dedupl
 user-invocable: false
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Knowledge Synthesis
 
 The last mile of enterprise search. Takes raw results from multiple sources and produces a coherent, trustworthy answer.

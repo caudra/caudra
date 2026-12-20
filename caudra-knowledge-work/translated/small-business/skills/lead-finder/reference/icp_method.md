@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Deriving the Ideal Customer Profile
 
 The profile comes from customers who already pay, not from the owner's description. Owners describe aspiration; the data describes reality, and the two are usually different in an important way.

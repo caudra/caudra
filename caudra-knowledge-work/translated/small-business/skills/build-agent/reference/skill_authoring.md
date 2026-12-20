@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Skill Authoring
 
 The structure a built skill has to follow to work like every other small-business skill. `caudra-docs/skills`, loaded with the `skill` tool, has how Caudra finds and reads it.

@@ -4,6 +4,8 @@ description: Generate an onboarding checklist and first-week plan for a new hire
 argument-hint: "<new hire name and role>"
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # /knowledge-work:human-resources-onboarding
 
 > See [CONNECTORS.md](../../CONNECTORS.md) for tool categories and `knowledge-work/caudra/tools.md` to check and use connected tools.

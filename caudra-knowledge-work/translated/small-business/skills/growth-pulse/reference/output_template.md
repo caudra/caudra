@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Output Template
 
 One page. The story first, the numbers underneath, three actions at the end.

@@ -4,6 +4,8 @@ description: Write or review UX copy — microcopy, error messages, empty states
 argument-hint: "<context or copy to review>"
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # /knowledge-work:design-ux-copy
 
 > For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which tools are available as `knowledge-work/caudra/tools.md` describes.

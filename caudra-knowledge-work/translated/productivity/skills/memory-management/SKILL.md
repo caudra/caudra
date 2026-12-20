@@ -4,6 +4,8 @@ description: Two-tier memory system that gives the agent workplace context. Deco
 user-invocable: false
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Memory Management
 
 Memory helps you understand the user's workplace language.

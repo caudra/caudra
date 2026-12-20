@@ -4,6 +4,8 @@ description: Search across all connected sources in one query. Trigger with "fin
 argument-hint: "<query>"
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Search Command
 
 > For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which tools are available as `knowledge-work/caudra/tools.md` describes.

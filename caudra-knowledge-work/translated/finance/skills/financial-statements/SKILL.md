@@ -4,6 +4,8 @@ description: Generate financial statements (income statement, balance sheet, cas
 argument-hint: "<frequency> <period>"
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # /knowledge-work:finance-financial-statements
 
 > See [CONNECTORS.md](../../CONNECTORS.md) for tool categories and `knowledge-work/caudra/tools.md` to check and use connected tools.

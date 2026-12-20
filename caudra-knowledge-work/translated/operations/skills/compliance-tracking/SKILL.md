@@ -3,6 +3,8 @@ name: compliance-tracking
 description: Track compliance requirements and audit readiness. Trigger with "compliance", "audit prep", "SOC 2", "ISO 27001", "GDPR", "regulatory requirement", or when the user needs help tracking, preparing for, or documenting compliance activities.
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Compliance Tracking
 
 Help track compliance requirements, prepare for audits, and maintain regulatory readiness.

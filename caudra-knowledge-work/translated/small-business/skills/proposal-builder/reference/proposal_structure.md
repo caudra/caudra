@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Proposal Structure
 
 Use the owner's own template when one exists. This structure is the fallback, and it is also what to offer to save as their template if they have never had one.

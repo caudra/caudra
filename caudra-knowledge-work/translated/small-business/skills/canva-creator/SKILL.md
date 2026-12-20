@@ -15,6 +15,8 @@ description: >
   knowledge-work/small-business/social-content-engine instead; it owns the standing calendar.
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Canva Creator
 
 ## Scope

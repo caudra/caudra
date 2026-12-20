@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Worked example — Okonkwo Mechanical, July
 
 Ray Okonkwo runs Okonkwo Mechanical, an HVAC company with four techs. Canva

@@ -4,6 +4,8 @@ description: Draft an offer letter with comp details and terms. Use when a candi
 argument-hint: "<role and level>"
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # /knowledge-work:human-resources-draft-offer
 
 > See [CONNECTORS.md](../../CONNECTORS.md) for tool categories and `knowledge-work/caudra/tools.md` to check and use connected tools.

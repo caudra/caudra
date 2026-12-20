@@ -4,6 +4,8 @@ description: Create a competitive analysis brief for one or more competitors or 
 argument-hint: "<competitor or feature area>"
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Competitive Brief
 
 > For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which tools are available as `knowledge-work/caudra/tools.md` describes.

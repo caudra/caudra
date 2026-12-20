@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Pricing Method
 
 Price from what this owner has actually charged. Not from a general estimate, not from an industry average, and never from a plausible-sounding number.

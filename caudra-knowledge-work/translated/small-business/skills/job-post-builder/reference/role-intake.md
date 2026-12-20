@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Role Intake
 
 Everything Phase 1 needs to collect before any research or writing starts.

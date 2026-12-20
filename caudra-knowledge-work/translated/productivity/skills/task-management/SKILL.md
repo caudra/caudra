@@ -4,6 +4,8 @@ description: Simple task management using a shared TASKS.md file. Reference this
 user-invocable: false
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Task Management
 
 These skills track tasks in a `TASKS.md` file that both you and the user can edit. If the user means a Caudra card, use `board` in `code` for this repository instead. Ask if the destination is unclear. Never mirror changes between the two without approval. Move finished cards to review and leave Done to the user unless asked.

@@ -9,8 +9,14 @@ use regex::Regex;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::{Library, MANIFEST, MARKDOWN, TRANSLATIONS, files, frontmatter, normalize, skill_of};
+use crate::{
+    CHANGE_NOTICE, Library, MANIFEST, MARKDOWN, TRANSLATIONS, after_notice, body, files,
+    frontmatter, normalize, skill_of,
+};
 
+/// A shebang or doctype may come before the notice.
+const NOTICE_LINES: usize = 2;
+const UNMARKED_MSG: &str = "a file Caudra changed must start with";
 const NAME_MISMATCH_MSG: &str = "a skill's frontmatter name must be its directory";
 const DANGLING_MSG: &str = "a relative link must resolve to a page";
 const ORPHAN_MSG: &str = "a translation's upstream file is gone; delete or move it";
@@ -115,6 +121,47 @@ pub fn every_translation_follows_its_upstream_file(
     }
     let listed: BTreeSet<&str> = recorded.keys().map(String::as_str).collect();
     assert_eq!(listed, translations, "{UNLISTED_MSG}");
+}
+
+/// In an Apache-2.0 pack, every file Caudra changed says so at its top, as the license asks of a
+/// modified file: each translation that differs from its upstream file, and each upstream file
+/// whose links the sync rewrote. A Markdown page carries the notice as the first line of its
+/// body, which serving drops, any other file on its first line or the one after a shebang or
+/// doctype.
+pub fn every_changed_file_carries_the_change_notice(
+    library: &Library,
+    upstream: &'static Dir<'static>,
+    translated: &'static Dir<'static>,
+) {
+    let unmarked = format!(
+        "{UNMARKED_MSG} `{CHANGE_NOTICE}`; `make sync-{}` adds it, to a translation on `--mark`",
+        library.name()
+    );
+    let manifest = json(upstream, MANIFEST);
+    let rewritten = manifest["sources"]
+        .as_object()
+        .into_iter()
+        .flat_map(|sources| sources.keys())
+        .map(|path| upstream.get_file(path).unwrap());
+    let translations = files(translated).into_iter().filter(|file| {
+        let path = file.path();
+        path.to_str() != Some(TRANSLATIONS)
+            && upstream
+                .get_file(path)
+                .is_none_or(|base| base.contents() != file.contents())
+    });
+    for file in rewritten.chain(translations) {
+        let path = file.path().to_str().unwrap();
+        let text = file.contents_utf8().unwrap();
+        let marked = match path.ends_with(MARKDOWN) {
+            true => after_notice(body(text)).is_some(),
+            false => text
+                .lines()
+                .take(NOTICE_LINES)
+                .any(|line| line.contains(CHANGE_NOTICE)),
+        };
+        assert!(marked, "{unmarked}: {path}");
+    }
 }
 
 /// Every line of a served page that matches `term`, as `page:line: text`. `skipped` pages are not

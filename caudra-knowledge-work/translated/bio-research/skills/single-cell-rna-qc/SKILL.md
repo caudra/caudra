@@ -3,6 +3,8 @@ name: single-cell-rna-qc
 description: Performs quality control on single-cell RNA-seq data (.h5ad or .h5 files) using scverse best practices with MAD-based filtering and comprehensive visualizations. Use when users request QC analysis, filtering low-quality cells, assessing data quality, or following scverse/scanpy best practices for single-cell analysis.
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Single-Cell RNA-seq Quality Control
 
 Automated QC workflow for single-cell RNA-seq data following scverse best practices.

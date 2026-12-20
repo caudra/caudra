@@ -4,6 +4,8 @@ description: Structure a performance review with self-assessment, manager templa
 argument-hint: "<employee name or review cycle>"
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # /knowledge-work:human-resources-performance-review
 
 > See [CONNECTORS.md](../../CONNECTORS.md) for tool categories and `knowledge-work/caudra/tools.md` to check and use connected tools.

@@ -4,6 +4,8 @@ description: Run a compliance check on a proposed action, product feature, or bu
 argument-hint: "<action or initiative to check>"
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # /knowledge-work:legal-compliance-check -- Compliance Review
 
 > See [CONNECTORS.md](../../CONNECTORS.md) for tool categories and `knowledge-work/caudra/tools.md` to check and use connected tools.

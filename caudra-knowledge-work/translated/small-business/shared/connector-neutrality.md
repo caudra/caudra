@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Vendor neutrality — a rule for every small-business skill
 
 Scope: **every skill, command, reference file, and onboarding flow.** This is

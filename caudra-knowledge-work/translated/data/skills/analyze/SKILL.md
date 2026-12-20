@@ -4,6 +4,8 @@ description: Answer data questions -- from quick lookups to full analyses. Use w
 argument-hint: "<question>"
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # /knowledge-work:data-analyze - Answer Data Questions
 
 > For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which tools are available as `knowledge-work/caudra/tools.md` describes.

@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Small Business — Your AI Business Assistant
 
 **By Anthropic**

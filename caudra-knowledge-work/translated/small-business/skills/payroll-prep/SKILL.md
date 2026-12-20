@@ -16,6 +16,8 @@ description: >
   cash-flow-snapshot when the owner is worried about whether payroll clears.
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Payroll Prep
 
 Get the hours right before anyone gets paid.

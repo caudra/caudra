@@ -4,6 +4,8 @@ description: Reconcile accounts by comparing GL balances to subledgers, bank sta
 argument-hint: "<account> [period]"
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Reconciliation
 
 **Important**: This skill assists with reconciliation workflows but does not provide financial advice. All reconciliations should be reviewed by qualified financial professionals before sign-off.

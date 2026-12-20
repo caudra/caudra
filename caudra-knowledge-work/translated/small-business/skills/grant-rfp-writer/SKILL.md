@@ -15,6 +15,8 @@ description: >
   grant," or "help me write the proposal narrative."
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Grant and RFP Writer
 
 Find the opportunities worth pursuing, kill the ones that are not, and draft the rest from what the organization has actually done.

@@ -13,6 +13,8 @@ description: >
   even when the owner names a single channel rather than growth overall.
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Growth Pulse
 
 One page that answers whether the growth engine is working, and what to do about it this week.

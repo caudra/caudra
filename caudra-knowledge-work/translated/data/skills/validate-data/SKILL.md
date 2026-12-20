@@ -4,6 +4,8 @@ description: QA an analysis before sharing -- methodology, accuracy, and bias ch
 argument-hint: "<analysis to review>"
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # /knowledge-work:data-validate-data - Validate Analysis Before Sharing
 
 > For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which tools are available as `knowledge-work/caudra/tools.md` describes.

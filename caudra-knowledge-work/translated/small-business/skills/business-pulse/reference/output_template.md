@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Output Template
 
 This is the exact structure every pulse must follow. Do not reorder sections. Omit a section only if its MCP server returned no data — never leave an empty header.

@@ -4,6 +4,8 @@ description: Generate SOX sample selections, testing workpapers, and control ass
 argument-hint: "<control area> [period]"
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # SOX Compliance Testing
 
 > See [CONNECTORS.md](../../CONNECTORS.md) for tool categories and `knowledge-work/caudra/tools.md` to check and use connected tools.

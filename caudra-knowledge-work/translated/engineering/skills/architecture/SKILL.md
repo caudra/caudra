@@ -4,6 +4,8 @@ description: Create or evaluate an architecture decision record (ADR). Use when 
 argument-hint: "<decision or system to design>"
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # /knowledge-work:engineering-architecture
 
 > See [CONNECTORS.md](../../CONNECTORS.md) for tool categories and `knowledge-work/caudra/tools.md` to check and use connected tools.

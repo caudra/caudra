@@ -14,6 +14,8 @@ description: >
   it whenever an unsupported system is blocking something else.
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Connect a Tool
 
 Turn an unsupported tool into a connected one.

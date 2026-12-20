@@ -4,6 +4,8 @@ description: Review code changes for security, performance, and correctness. Tri
 argument-hint: "<PR URL, diff, or file path>"
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # /knowledge-work:engineering-code-review
 
 > See [CONNECTORS.md](../../CONNECTORS.md) for tool categories and `knowledge-work/caudra/tools.md` to check and use connected tools.

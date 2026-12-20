@@ -3,6 +3,8 @@ name: inbox-sweep
 description: Batch-process unread customer emails - classify, prioritize, and draft replies. Use when the user asks "sweep my inbox", "what customer emails need a reply", "draft replies to my customer emails", or "what needs a response".
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Inbox Sweep
 
 **Rules (apply to every step of this skill):**

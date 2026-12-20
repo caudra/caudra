@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Data Sources
 
 Where sales and stock come from, and what has to be in the data before any of the math is trustworthy.

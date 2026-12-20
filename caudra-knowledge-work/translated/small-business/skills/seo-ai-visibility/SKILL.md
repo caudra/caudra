@@ -15,6 +15,8 @@ description: >
   listings," or "I asked an AI about my industry and we weren't in the answer."
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # SEO and AI Visibility
 
 Make the business findable by search engines and by AI assistants, using open, published standards. Nothing here is a trick.

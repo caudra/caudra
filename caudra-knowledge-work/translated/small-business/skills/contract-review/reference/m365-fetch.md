@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Microsoft 365: finding a contract
 
 Microsoft 365 is one MCP server covering two of this skill's sources — the

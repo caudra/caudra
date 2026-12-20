@@ -10,6 +10,8 @@ description: >
   "check the payment terms," or attaches, names by path, or forwards a contract or legal agreement.
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Contract Review
 
 ## Where this skill sits

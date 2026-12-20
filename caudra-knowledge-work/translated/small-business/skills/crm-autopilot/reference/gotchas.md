@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Gotchas
 
 Edge cases where the `knowledge-work/small-business/crm-autopilot` skill is most likely to produce bad CRM data. Each entry uses the Good / Bad pattern.

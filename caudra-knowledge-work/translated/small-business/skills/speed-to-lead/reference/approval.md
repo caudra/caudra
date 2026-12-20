@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Approval — every reply waits for the owner
 
 This skill drafts email under the owner's name. Nothing it drafts is sent until the owner approves it. There is no auto-send mode, and the owner cannot switch one on: an email in the owner's name is the owner's decision, every time.

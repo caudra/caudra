@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # GEO/SRA Data Acquisition
 
 Download raw sequencing data from NCBI GEO/SRA and prepare it for nf-core pipelines.

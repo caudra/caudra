@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Productivity
 
 Manage tasks, workplace memory, and a visual task board in Caudra.

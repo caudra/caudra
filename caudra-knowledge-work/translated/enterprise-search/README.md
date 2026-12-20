@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Enterprise Search
 
 Search across all your company's tools in one place — email, chat, documents, and wikis — without switching between apps.

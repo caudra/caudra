@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Marketing
 
 Marketing skills for Caudra. Content creation, campaign planning, brand voice management, competitive analysis, and performance reporting.

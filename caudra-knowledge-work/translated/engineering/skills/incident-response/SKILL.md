@@ -4,6 +4,8 @@ description: Run an incident response workflow — triage, communicate, and writ
 argument-hint: "<incident description or alert>"
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # /knowledge-work:engineering-incident-response
 
 > See [CONNECTORS.md](../../CONNECTORS.md) for tool categories and `knowledge-work/caudra/tools.md` to check and use connected tools.

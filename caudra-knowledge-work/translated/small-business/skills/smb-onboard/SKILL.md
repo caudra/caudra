@@ -10,6 +10,8 @@ description: >
   started," "what can you do," "I'm new to this," or is in their first session.
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # SMB Onboard
 
 ## Quick start

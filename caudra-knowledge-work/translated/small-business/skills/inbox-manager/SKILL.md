@@ -14,6 +14,8 @@ description: >
   readily as for a whole morning's backlog.
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Inbox Manager
 
 Turn the inbox into a short list of decisions, not a pile of mail.

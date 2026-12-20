@@ -4,6 +4,8 @@ description: Review and analyze product metrics with trend analysis and actionab
 argument-hint: "<time period or metric focus>"
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Metrics Review
 
 > For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which tools are available as `knowledge-work/caudra/tools.md` describes.

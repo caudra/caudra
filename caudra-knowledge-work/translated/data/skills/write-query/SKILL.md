@@ -4,6 +4,8 @@ description: Write optimized SQL for your dialect with best practices. Use when 
 argument-hint: "<description of what data you need>"
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # /knowledge-work:data-write-query - Write Optimized SQL
 
 > For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which tools are available as `knowledge-work/caudra/tools.md` describes.

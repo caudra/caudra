@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Finance & Accounting Skills
 
 These skills support month-end close, journal entry preparation, account reconciliation, financial statement generation, variance analysis, and SOX audit support.

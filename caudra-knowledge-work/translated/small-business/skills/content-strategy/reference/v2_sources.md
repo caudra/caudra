@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # More sources
 
 More signal behind the brief. The brief itself is unchanged in shape.

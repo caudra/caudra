@@ -14,6 +14,8 @@ description: >
   describe a routine, even without asking for automation.
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Build Agent
 
 Turn something the owner does every week into something they ask for by name.

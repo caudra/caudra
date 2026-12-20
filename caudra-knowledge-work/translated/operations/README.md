@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Operations Skills
 
 These skills help with vendor management, process documentation, change management, capacity planning, compliance tracking, and resource planning. They use your input or data from your ITSM, project tracker, and other tools.

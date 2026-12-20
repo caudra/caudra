@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Close Packet Format Reference
 
 The close packet is two files: an xlsx workbook and a one-page PDF summary.

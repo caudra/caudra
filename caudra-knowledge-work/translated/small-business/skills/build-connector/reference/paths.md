@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Build Paths
 
 Options in order of preference. Prefer the boring one — the owner cannot debug a clever integration that fails in November.

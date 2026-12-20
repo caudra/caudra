@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Routing the Offer Letter to DocuSign
 
 Phase 6 only, and only when the user chose DocuSign in Phase 1.

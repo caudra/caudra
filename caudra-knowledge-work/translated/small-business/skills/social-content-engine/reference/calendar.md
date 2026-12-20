@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # The standing calendar
 
 The calendar is what makes this a content operation rather than a one-off

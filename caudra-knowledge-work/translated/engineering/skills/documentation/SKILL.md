@@ -3,6 +3,8 @@ name: documentation
 description: Write and maintain technical documentation. Trigger with "write docs for", "document this", "create a README", "write a runbook", "onboarding guide", or when the user needs help with any form of technical writing — API docs, architecture docs, or operational runbooks.
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Technical Documentation
 
 Write clear, maintainable technical documentation for different audiences and purposes.

@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Currency, country, and financial year — a rule for every small-business skill
 
 Scope: **every skill that emits an amount, a date in prose, or a period

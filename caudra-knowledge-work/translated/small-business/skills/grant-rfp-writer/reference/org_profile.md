@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Organization profile
 
 Built once, read by every later step. Without it, every search is guesswork and every go/no-go is slow.

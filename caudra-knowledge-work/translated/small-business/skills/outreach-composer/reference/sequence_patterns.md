@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Sequence Patterns
 
 Structure and cadence by scenario. The rule underneath all of them: every message adds something new. A touch whose only content is "checking in" teaches the recipient to ignore the sender.

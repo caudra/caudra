@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # MCP server call shapes — parameters that are easy to get wrong
 
 **Shared across every small-business skill.** Each line below is a call that fails
