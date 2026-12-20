@@ -679,12 +679,14 @@ impl ComputerBackend for MicrosandboxBackend {
         name: &str,
         path: &str,
         read: FileRead,
+        user: Option<&str>,
     ) -> Result<FileSlice, BackendError> {
         let sandbox = self.running(name).await?;
         let fs = sandbox.fs();
         regular_file(path, &fs.stat(path).await.map_err(backend_error)?)?;
         let options = FsOpenOptions {
             read: true,
+            user: user.map(str::to_owned),
             ..FsOpenOptions::default()
         };
         let handle = fs.open_file(path, options).await.map_err(backend_error)?;
@@ -713,13 +715,21 @@ impl ComputerBackend for MicrosandboxBackend {
         name: &str,
         path: &str,
         contents: &[u8],
+        user: Option<&str>,
     ) -> Result<(), BackendError> {
         let sandbox = self.running(name).await?;
-        sandbox
-            .fs()
-            .write(path, contents)
-            .await
-            .map_err(backend_error)
+        let fs = sandbox.fs();
+        let options = FsOpenOptions {
+            write: true,
+            create: true,
+            truncate: true,
+            user: user.map(str::to_owned),
+            ..FsOpenOptions::default()
+        };
+        let handle = fs.open_file(path, options).await.map_err(backend_error)?;
+        let written = fs.write_handle(&handle, 0, contents).await;
+        let closed = fs.close_handle(handle).await;
+        written.and(closed).map_err(backend_error)
     }
 
     async fn copy_from_host(

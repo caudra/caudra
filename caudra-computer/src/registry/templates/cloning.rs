@@ -6,28 +6,25 @@ use caudra_storage::computers::{
 };
 use caudra_storage::id::ComputerId;
 use serde::{Deserialize, Serialize};
-use tokio::time::timeout;
 
 use super::{
     MISSING_HOME, SystemDisk, TEMPLATE_VERSION, UNSUPPORTED, check_deadline, claim, expired,
     private_record, runtime,
 };
-use crate::backend::{BackendError, Cancel, Capture, Command, ExecSpec, FreshSource, ProcessSpec};
+use crate::backend::{BackendError, Cancel, Capture, ExecSpec, FreshSource};
 use crate::desktop::secret;
 #[cfg(debug_assertions)]
 use crate::fake::BACKEND_KIND;
 use crate::name;
 use crate::progress::{Phase, Progress};
+use crate::registry::guest::root_script;
 use crate::registry::{
-    BOOT_SHELL, Computer, ComputerSettings, Computers, Creating, DESKTOP_BOOT_TIMEOUT,
-    DESKTOP_LAUNCH_WAIT, DesktopState, GUEST_ROOT, Launch, OperationLock, ROOT_USER, RegistryError,
-    VNC_PASSWORD_GUEST_PATH, check_size, decode, encode, gone, launch,
+    Computer, ComputerSettings, Computers, Creating, DesktopState, OperationLock, RegistryError,
+    VNC_PASSWORD_GUEST_PATH, check_size, decode, gone,
 };
 
 const CLONE_GROUP: &str = "clone";
 const COMPUTER: &str = "computer";
-const SETTINGS: &str = "computer's settings";
-const SHELL_FLAGS: &str = "-ec";
 const CONTROL_ARGV0: &str = "caudra-control";
 const FIRST_BOOT: &str = "first";
 const CREATION_BOOT: u64 = 1;
@@ -279,21 +276,8 @@ impl Computers {
         runtime: &str,
         first_boot: bool,
     ) -> Result<(), RegistryError> {
-        let failed = || RegistryError::Invalid(CONTROL_FAILED.to_owned());
-        let mut run = timeout(
-            DESKTOP_LAUNCH_WAIT,
-            self.backend.exec(runtime, &control_spec(first_boot)),
-        )
-        .await
-        .map_err(|_| failed())??;
-        match launch(run.as_mut()).await {
-            Launch {
-                code: Some(0),
-                cut: None,
-                ..
-            } => Ok(()),
-            _ => Err(failed()),
-        }
+        self.run_boot_step(runtime, &control_spec(first_boot), CONTROL_FAILED)
+            .await
     }
 
     pub(in crate::registry) async fn boot_volatile_desktop(
@@ -454,15 +438,7 @@ impl Computers {
         let mut settings = decode(&current)?;
         if current.desktop_port.is_some() && !volatile_desktop(&settings) {
             settings.volatile_desktop = true;
-            let encoded = encode(&current.name, &settings)?;
-            let (name, id) = (current.name.clone(), current.id);
-            let read = current.settings;
-            if !self
-                .with_store(move |store| store.set_settings_if(&name, id, &read, &encoded))
-                .await?
-            {
-                return Err(LifecycleError::Changed(SETTINGS).into());
-            }
+            self.replace_settings(&current, &settings).await?;
         }
         secret::remove(&self.secrets_dir()?, source.id)?;
         Ok(())
@@ -513,8 +489,9 @@ impl Computers {
             }
             still_wanted(&cancel, state, &copy.name)?;
             let copied = self.lifecycle(copy.id).await?;
-            self.boot_private(copy, &copied, Some(FreshSource::Capture(capture)), None)
-                .await?;
+            let admin = decode(copy)?.admin;
+            let fresh = (FreshSource::Capture(capture), admin);
+            self.boot_private(copy, &copied, Some(fresh), None).await?;
             still_wanted(&cancel, state, &copy.name)?;
             self.retire_disk_password(source).await?;
             let lease = copied.lease().ok_or(LifecycleError::Changed(COMPUTER))?;
@@ -741,26 +718,10 @@ fn still_wanted(cancel: &Cancel, source: &Lifecycle, name: &str) -> Result<(), R
 
 fn control_spec(first_boot: bool) -> ExecSpec {
     let mode = if first_boot { FIRST_BOOT } else { LATER_BOOT };
-    ExecSpec {
-        command: Command::Argv(
-            [
-                BOOT_SHELL,
-                SHELL_FLAGS,
-                CONTROL_SCRIPT,
-                CONTROL_ARGV0,
-                mode,
-                VNC_PASSWORD_GUEST_PATH,
-            ]
-            .map(str::to_owned)
-            .into(),
-        ),
-        process: ProcessSpec {
-            cwd: Some(GUEST_ROOT.to_owned()),
-            user: Some(ROOT_USER.to_owned()),
-            env: Vec::new(),
-        },
-        timeout: Some(DESKTOP_BOOT_TIMEOUT),
-    }
+    root_script(
+        CONTROL_SCRIPT,
+        &[CONTROL_ARGV0, mode, VNC_PASSWORD_GUEST_PATH],
+    )
 }
 
 #[cfg(test)]

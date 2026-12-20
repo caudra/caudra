@@ -11,8 +11,8 @@ use caudra_computer::backend::{Command, ComputerState, ExecEvent, FileRead};
 use caudra_computer::firewall::Mode;
 use caudra_computer::name;
 use caudra_computer::registry::{
-    CloneRequest, Computer, Computers, DisposableRequest, DisposableSource, LifecycleView,
-    RegistryError, USER_CREATOR,
+    AdminAccess, CloneRequest, Computer, Computers, DisposableRequest, DisposableSource,
+    LifecycleView, RegistryError, USER_CREATOR,
 };
 use caudra_storage::computers::ComputerKind;
 use caudra_storage::id::ComputerId;
@@ -94,7 +94,11 @@ impl TryFrom<DisposableArgs> for DisposableRequest {
 
     fn try_from(args: DisposableArgs) -> Result<Self, Self::Error> {
         let source = match (args.image, args.digest, args.template, args.version) {
-            (Some(image), Some(digest), None, None) => DisposableSource::Image { image, digest },
+            (Some(image), Some(digest), None, None) => DisposableSource::Image {
+                image,
+                digest,
+                admin: AdminAccess::restricted_if(args.restrict_admin),
+            },
             (None, None, Some(template), Some(version)) => {
                 DisposableSource::Template { template, version }
             }

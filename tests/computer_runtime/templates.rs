@@ -13,8 +13,8 @@ use std::time::Duration;
 use caudra_computer::backend::{Command as GuestCommand, Size};
 use caudra_computer::firewall::Policy;
 use caudra_computer::registry::{
-    CloneRequest, Computer, Computers, CreateRequest, DisposableRequest, DisposableSource,
-    DraftRequest, LinkedRequest, RegistryError, TemplateAction, USER_CREATOR,
+    AdminAccess, CloneRequest, Computer, Computers, CreateRequest, DisposableRequest,
+    DisposableSource, DraftRequest, LinkedRequest, RegistryError, TemplateAction, USER_CREATOR,
 };
 use caudra_storage::StateDir;
 use caudra_storage::auth::now_millis;
@@ -261,6 +261,7 @@ async fn copy_flow(computers: &Computers, image: &str, tag: &str, state: &StateD
         source: DisposableSource::Image {
             image: image.to_owned(),
             digest,
+            admin: AdminAccess::Allowed,
         },
         size: source.settings.size(),
         home_gib: HOME_GIB,

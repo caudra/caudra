@@ -44,13 +44,18 @@ use crate::machine::Machine;
 use crate::name::{self, NameError};
 use crate::progress::{Phase, Progress};
 
+mod admin;
 mod guest;
 mod network;
 mod templates;
 
+pub use admin::AdminAccess;
+#[cfg(debug_assertions)]
+pub(crate) use admin::restrict_spec;
 pub use network::{FIREWALL_PROTOCOL, FirewallAction, FirewallTarget};
 pub use templates::actions::{
-    LifecycleView, SystemView, TEMPLATE_PROTOCOL, TemplateAction, TemplateResult, TemplateView,
+    ADMIN_PROTOCOL, LifecycleView, SystemView, TEMPLATE_PROTOCOL, TemplateAction, TemplateResult,
+    TemplateView,
 };
 #[cfg(debug_assertions)]
 pub(crate) use templates::cloning::CONTROL_SCRIPT;
@@ -113,6 +118,7 @@ const STREAM_FAILED: &str = "its output stream failed";
 const NOTHING_TO_CHANGE: &str = "the new size is the computer's size already";
 const LIVE_ONLY: &str = "a disposable cannot restart. Choose a size it can use while running";
 const RESET_REQUIRED: &str = "save the size for the next start, then stop and start the computer. Stopping resets everything outside /home";
+const SETTINGS: &str = "computer's settings";
 
 #[derive(Debug, Error)]
 pub enum RegistryError {
@@ -255,6 +261,7 @@ pub struct CreateRequest {
     pub created_by: String,
     /// An image archive on this machine to load first, its first image named `image`.
     pub archive: Option<PathBuf>,
+    pub admin: AdminAccess,
 }
 
 /// The settings JSON of a computer's record.
@@ -279,6 +286,9 @@ pub struct ComputerSettings {
     /// Counts the changes of its size, so an edit made from an older one is refused.
     #[serde(default)]
     pub revision: u64,
+    /// For a template draft, what the versions sealed from it next take.
+    #[serde(default, skip_serializing_if = "AdminAccess::is_allowed")]
+    pub admin: AdminAccess,
 }
 
 impl ComputerSettings {
@@ -749,6 +759,7 @@ impl Computers {
             capabilities: ImageCapabilities::default(),
             desktop_command: Vec::new(),
             revision: 0,
+            admin: request.admin,
         };
         let mut spec = create_spec(&request.name, &image.reference, &settings, &self.config)?;
         if let Some(policy) = request.firewall {
@@ -954,6 +965,9 @@ impl Computers {
             ),
             (port, _) => port,
         };
+        self.enforce_admin(&name, ComputerKind::Independent, &settings)
+            .await
+            .map_err(Unmade::after_vm)?;
         if let Some((policy, revision)) = firewall {
             self.backend
                 .verify_policy(&name, &policy, spec.ports.first())
@@ -1900,6 +1914,25 @@ impl Computers {
         })
     }
 
+    /// Saves `settings` for computer `record`. Refused when another process changed its record
+    /// meanwhile.
+    pub(super) async fn replace_settings(
+        &self,
+        record: &ComputerRecord,
+        settings: &ComputerSettings,
+    ) -> Result<(), RegistryError> {
+        let encoded = encode(&record.name, settings)?;
+        let (name, id, read) = (record.name.clone(), record.id, record.settings.clone());
+        if self
+            .with_store(move |store| store.set_settings_if(&name, id, &read, &encoded))
+            .await?
+        {
+            Ok(())
+        } else {
+            Err(LifecycleError::Changed(SETTINGS).into())
+        }
+    }
+
     /// The end of the output the computer's commands wrote, at most `max_bytes`.
     pub async fn logs(&self, name: &str, max_bytes: usize) -> Result<LogTail, RegistryError> {
         let record = self.record(name).await?;
@@ -1971,10 +2004,9 @@ impl Computers {
     ) -> Result<FileSlice, RegistryError> {
         let _in_use = self.in_use(name);
         let _removal = self.removal.read().await;
-        let (record, _guard) = self.access(name, expected).await?;
-        let target = runtime(&record, &self.ready_at(&record, boot).await?);
+        let (target, user, _guard) = self.file_target(name, expected, boot).await?;
         self.backend
-            .read_file(&target, path, read)
+            .read_file(&target, path, read, user.as_deref())
             .await
             .map_err(gone(name))
     }
@@ -2000,12 +2032,25 @@ impl Computers {
     ) -> Result<(), RegistryError> {
         let _in_use = self.in_use(name);
         let _removal = self.removal.read().await;
-        let (record, _guard) = self.access(name, expected).await?;
-        let target = runtime(&record, &self.ready_at(&record, boot).await?);
+        let (target, user, _guard) = self.file_target(name, expected, boot).await?;
         self.backend
-            .write_file(&target, path, contents)
+            .write_file(&target, path, contents, user.as_deref())
             .await
             .map_err(gone(name))
+    }
+
+    /// The runtime that holds computer `name`'s files and the image user who reads and writes
+    /// them, as its commands run.
+    async fn file_target(
+        &self,
+        name: &str,
+        expected: Option<&ComputerId>,
+        boot: Option<u64>,
+    ) -> Result<(String, Option<String>, Option<OperationLock>), RegistryError> {
+        let (record, guard) = self.access(name, expected).await?;
+        let state = self.ready_at(&record, boot).await?;
+        let user = decode(&record)?.capabilities.user;
+        Ok((runtime(&record, &state), user, guard))
     }
 
     /// Starts a terminal job, with the same user defaults as [`Computers::exec`].
@@ -2056,10 +2101,11 @@ impl Computers {
             }
             process.user = Some(ROOT_USER.to_owned());
             process.cwd = Some(GUEST_ROOT.to_owned());
-        } else if process.user.is_none()
-            && let Some(home) = settings.home()
-        {
-            process.cwd.get_or_insert(home);
+        } else if process.user.is_none() || settings.admin.restricts(state.kind) {
+            settings.admin.check(&settings.capabilities)?;
+            if let Some(home) = settings.home() {
+                process.cwd.get_or_insert(home);
+            }
             process.user = settings.capabilities.user;
         }
         self.touch(name).await?;
@@ -2617,12 +2663,12 @@ mod tests {
     use tokio::time::timeout;
 
     use super::{
-        BOOT_SHELL, Computer, ComputerSettings, Computers, CreateRequest, DEFAULT_LIFETIME_MINUTES,
-        DETACH_ARGV0, DETACH_SCRIPT, DesktopState, DisposableRequest, DisposableSource,
-        DraftRequest, KILLED_START, LinkedRequest, MAX_BOOT_OUTPUT, MAX_CPUS_KEY, MAX_DISK_KEY,
-        MAX_IMAGE_REF_BYTES, MAX_MEMORY_KEY, MAX_PROJECT_BYTES, Opened, PORT_MOVES, RegistryError,
-        ResizePolicy, SHELL_SCRIPT_FLAG, USER_CREATOR, VNC_PASSWORD_FILE_ENV,
-        VNC_PASSWORD_GUEST_PATH, runtime,
+        AdminAccess, BOOT_SHELL, Computer, ComputerSettings, Computers, CreateRequest,
+        DEFAULT_LIFETIME_MINUTES, DETACH_ARGV0, DETACH_SCRIPT, DesktopState, DisposableRequest,
+        DisposableSource, DraftRequest, KILLED_START, LinkedRequest, MAX_BOOT_OUTPUT, MAX_CPUS_KEY,
+        MAX_DISK_KEY, MAX_IMAGE_REF_BYTES, MAX_MEMORY_KEY, MAX_PROJECT_BYTES, Opened, PORT_MOVES,
+        ROOT_USER, RegistryError, ResizePolicy, SHELL_SCRIPT_FLAG, USER_CREATOR,
+        VNC_PASSWORD_FILE_ENV, VNC_PASSWORD_GUEST_PATH, admin, restrict_spec, runtime,
     };
     use crate::archive::write_test_images;
     use crate::backend::{
@@ -3422,6 +3468,229 @@ mod tests {
         });
     }
 
+    fn linked(template: ComputerId, version: u32) -> LinkedRequest {
+        LinkedRequest {
+            name: OTHER.to_owned(),
+            template,
+            version,
+            follow: true,
+            firewall: None,
+            size: size(DEFAULT_CPUS, DEFAULT_MEMORY_MIB, DEFAULT_DISK_GIB),
+            home_gib: HOME_GIB,
+        }
+    }
+
+    async fn restricted(fixture: &Fixture, computers: &Computers, name: &str) -> bool {
+        let computer = computers.get(name).await.unwrap();
+        fixture
+            .backend
+            .restricted(&runtime(&computer.record, &computer.lifecycle))
+    }
+
+    #[test]
+    fn a_draft_passes_its_administrator_access_to_the_versions_sealed_next() {
+        let fixture = Fixture::new();
+        block_on(async {
+            let (computers, template) = draft(&fixture).await;
+            let restricted_draft = computers
+                .set_admin(NAME, &template, AdminAccess::Restricted)
+                .await
+                .unwrap();
+            assert_eq!(restricted_draft.settings.admin, AdminAccess::Restricted);
+            computers.start(NAME, Some(&template)).await.unwrap();
+            assert!(!restricted(&fixture, &computers, NAME).await);
+            let version = publish(&computers, template, FIRST).await;
+
+            let child = computers
+                .new_linked(linked(template, version))
+                .await
+                .unwrap();
+            assert_eq!(child.settings.admin, AdminAccess::Restricted);
+            assert!(restricted(&fixture, &computers, OTHER).await);
+            let throwaway = computers
+                .new_disposable(
+                    disposable(DisposableSource::Template { template, version }),
+                    USER_CREATOR,
+                )
+                .await
+                .unwrap();
+            assert_eq!(throwaway.settings.admin, AdminAccess::Restricted);
+            assert!(restricted(&fixture, &computers, &throwaway.record.name).await);
+            let refused = computers
+                .set_admin(OTHER, &child.record.id, AdminAccess::Allowed)
+                .await;
+            assert!(
+                matches!(refused, Err(RegistryError::Invalid(message)) if message == admin::FROM_VERSION)
+            );
+
+            computers.start(NAME, Some(&template)).await.unwrap();
+            computers
+                .set_admin(NAME, &template, AdminAccess::Allowed)
+                .await
+                .unwrap();
+            publish(&computers, template, SECOND).await;
+            computers.stop(OTHER, Some(&child.record.id)).await.unwrap();
+            computers
+                .start(OTHER, Some(&child.record.id))
+                .await
+                .unwrap();
+
+            assert_eq!(
+                computers.get(OTHER).await.unwrap().settings.admin,
+                AdminAccess::Allowed
+            );
+            assert!(!restricted(&fixture, &computers, OTHER).await);
+        });
+    }
+
+    fn user_image(fixture: &Fixture, user: Option<&str>) {
+        fixture.backend.add_image(
+            IMAGE,
+            ImageInfo {
+                digest: Some(DIGEST.to_owned()),
+                labels: user
+                    .map(|user| (USER_LABEL.to_owned(), user.to_owned()))
+                    .into_iter()
+                    .collect(),
+                command: Vec::new(),
+            },
+        );
+    }
+
+    fn restricted_request() -> CreateRequest {
+        CreateRequest {
+            admin: AdminAccess::Restricted,
+            ..request(NAME, IMAGE)
+        }
+    }
+
+    #[test]
+    fn a_restricted_computer_is_restricted_at_every_boot_and_changes_only_while_stopped() {
+        let fixture = Fixture::new();
+        user_image(&fixture, Some(IMAGE_USER));
+        block_on(async {
+            let computers = fixture.open().await;
+            let created = computers.create(restricted_request()).await.unwrap();
+            assert!(fixture.backend.restricted(NAME));
+            let id = created.record.id;
+            let running = computers.set_admin(NAME, &id, AdminAccess::Allowed).await;
+            assert!(
+                matches!(running, Err(RegistryError::Invalid(message)) if message == admin::STOP_FIRST)
+            );
+            computers.stop(NAME, None).await.unwrap();
+            computers.start(NAME, None).await.unwrap();
+            assert!(fixture.backend.restricted(NAME));
+
+            computers.stop(NAME, None).await.unwrap();
+            computers
+                .set_admin(NAME, &id, AdminAccess::Allowed)
+                .await
+                .unwrap();
+            computers.start(NAME, None).await.unwrap();
+
+            assert!(!fixture.backend.restricted(NAME));
+        });
+    }
+
+    #[test]
+    fn a_restricted_computer_runs_every_command_as_its_image_user() {
+        let fixture = Fixture::new();
+        user_image(&fixture, Some(IMAGE_USER));
+        block_on(async {
+            let computers = fixture.open().await;
+            computers.create(restricted_request()).await.unwrap();
+            let mut process = ProcessSpec {
+                user: Some(ROOT_USER.to_owned()),
+                ..ProcessSpec::default()
+            };
+
+            computers
+                .prepare(NAME, &mut process, None, None, false)
+                .await
+                .unwrap();
+
+            assert_eq!(process.user.as_deref(), Some(IMAGE_USER));
+            assert_eq!(process.cwd.as_deref(), Some(IMAGE_HOME));
+        });
+    }
+
+    #[test_case(None; "no_user")]
+    #[test_case(Some(ROOT_USER); "root")]
+    fn restricting_an_image_without_a_regular_user_is_refused(user: Option<&str>) {
+        let fixture = Fixture::new();
+        user_image(&fixture, user);
+        block_on(async {
+            let computers = fixture.open().await;
+
+            let refused = computers.create(restricted_request()).await;
+
+            assert!(
+                matches!(refused, Err(RegistryError::Invalid(message)) if message == admin::NEEDS_USER)
+            );
+            assert!(computers.get(NAME).await.is_err());
+        });
+    }
+
+    #[test]
+    fn a_restriction_that_fails_stops_the_computer() {
+        let fixture = Fixture::new();
+        user_image(&fixture, Some(IMAGE_USER));
+        block_on(async {
+            let computers = fixture.open().await;
+            computers.create(restricted_request()).await.unwrap();
+            computers.stop(NAME, None).await.unwrap();
+            fixture.backend.on_exec(
+                restrict_spec().command,
+                CannedExec {
+                    code: EXIT_CODE,
+                    ..CannedExec::default()
+                },
+            );
+
+            let refused = computers.start(NAME, None).await;
+
+            assert!(
+                matches!(refused, Err(RegistryError::Invalid(message)) if message == admin::RESTRICT_FAILED)
+            );
+            assert_eq!(
+                fixture.backend.info(NAME).await.unwrap().state,
+                ComputerState::Stopped
+            );
+        });
+    }
+
+    #[test]
+    fn files_are_read_and_written_as_the_image_user() {
+        let fixture = Fixture::new();
+        user_image(&fixture, Some(IMAGE_USER));
+        block_on(async {
+            let computers = fixture.open().await;
+            computers.create(request(NAME, IMAGE)).await.unwrap();
+            computers
+                .write_file(NAME, HOME_FILE, FIRST, None)
+                .await
+                .unwrap();
+            let read = FileRead {
+                offset: 0,
+                length: BOOT_CHUNK,
+                max_size: None,
+            };
+            computers
+                .read_file(NAME, HOME_FILE, read, None)
+                .await
+                .unwrap();
+
+            let user = Some(IMAGE_USER.to_owned());
+            assert_eq!(
+                fixture.backend.file_users(NAME),
+                [
+                    (HOME_FILE.to_owned(), user.clone()),
+                    (HOME_FILE.to_owned(), user)
+                ]
+            );
+        });
+    }
+
     fn disposable(source: DisposableSource) -> DisposableRequest {
         DisposableRequest {
             source,
@@ -3441,6 +3710,7 @@ mod tests {
             let mut request = disposable(DisposableSource::Image {
                 image: CATALOG_IMAGE.to_owned(),
                 digest: PUBLISHED_DIGEST.to_owned(),
+                admin: AdminAccess::Allowed,
             });
             request.firewall = policy.clone();
             let before = fixture.backend.launches().len();
@@ -3464,6 +3734,7 @@ mod tests {
                 DisposableSource::Image {
                     image: CATALOG_IMAGE.to_owned(),
                     digest: PUBLISHED_DIGEST.to_owned(),
+                    admin: AdminAccess::Allowed,
                 }
             } else {
                 let version = publish(&owner, template, FIRST).await;
@@ -3996,7 +4267,7 @@ mod tests {
             };
             let in_guest = fixture
                 .backend
-                .read_file(NAME, VNC_PASSWORD_GUEST_PATH, whole)
+                .read_file(NAME, VNC_PASSWORD_GUEST_PATH, whole, None)
                 .await
                 .unwrap();
             let specs = fixture.backend.creates();
@@ -4362,7 +4633,7 @@ mod tests {
     }
 
     #[test]
-    fn unreadable_settings_do_not_fail_a_start() {
+    fn unreadable_settings_refuse_a_start() {
         let fixture = Fixture::new();
         block_on(async {
             let computers = fixture.open().await;
@@ -4370,11 +4641,12 @@ mod tests {
             computers.stop(NAME, None).await.unwrap();
             fixture.database(UNREADABLE_SETTINGS);
 
-            computers.start(NAME, None).await.unwrap();
+            let refused = computers.start(NAME, None).await;
 
+            assert!(matches!(refused, Err(RegistryError::Settings { .. })));
             assert_eq!(
                 fixture.backend.info(NAME).await.unwrap().state,
-                ComputerState::Running
+                ComputerState::Stopped
             );
         });
     }

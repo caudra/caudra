@@ -7,11 +7,14 @@ use std::process::ExitCode;
 
 use base64::engine::general_purpose::STANDARD;
 use base64::{Engine, encoded_len};
+use caudra_agent::tools::native::computer::ComputerReach;
 use caudra_agent::tools::native::computer::wire::{
     AgentCall, AgentReply, AgentRequest, ExecReply, MAX_EXEC_TIMEOUT_SECS, MAX_FILE_BYTES,
     PROTOCOL_VERSION,
 };
-use caudra_computer::registry::{LifecycleView, RegistryError};
+use caudra_computer::registry::{
+    AdminAccess, LifecycleView, RegistryError, TEMPLATE_PROTOCOL, TemplateAction,
+};
 use caudra_config::computers::ComputerNetwork;
 use caudra_serve::computer_reach;
 use caudra_storage::StateDir;
@@ -24,9 +27,9 @@ use serde_json::Value;
 use tokio::runtime::Builder;
 
 use super::linux::{
-    Copy, DESKTOP_UNKNOWN, NO_DESKTOP, TOO_LARGE_TO_COPY, copy_ends, desktop_text, exit_code,
-    guest_target, list_row, print_table, read_upload, running_hint, started_text, within_copy,
-    write_all, write_download,
+    Copy, DESKTOP_UNKNOWN, NO_DESKTOP, TOO_LARGE_TO_COPY, admin_access, admin_text, copy_ends,
+    desktop_text, exit_code, guest_target, list_row, print_table, read_upload, running_hint,
+    started_text, within_copy, write_all, write_download,
 };
 use super::{firewall, launches, templates};
 use crate::cli::{ComputerAction, ComputerNetworkArg};
@@ -47,6 +50,9 @@ const MEMORY_FIELD: &str = "memory_mib";
 const CAPABILITIES_FIELD: &str = "capabilities";
 const DESKTOP_FIELD: &str = "desktop";
 const REASON_FIELD: &str = "reason";
+const COMPUTER_FIELD: &str = "computer";
+const ADMIN_FIELD: &str = "admin";
+const PROTOCOL_FIELD: &str = "protocol";
 
 #[derive(Deserialize)]
 struct Target {
@@ -66,20 +72,23 @@ pub(super) fn run(action: ComputerAction, node: String) -> Result<ExitCode> {
             .build()?
             .block_on(host.run(command));
     }
+    if let ComputerAction::Admin { name, access } = &action {
+        let id = target(reach.as_ref(), &node, name)?.id;
+        let asked = call(node, admin_request(id, admin_access(*access))?);
+        let answer = match future::block_on(reach.call(asked)) {
+            AgentReply::Ok(answer) => answer,
+            AgentReply::Error(refusal) => bail!(refusal),
+        };
+        let admin =
+            AdminAccess::deserialize(&answer[COMPUTER_FIELD][ADMIN_FIELD]).context(UNREADABLE)?;
+        println!("{}", admin_text(name, admin));
+        return Ok(ExitCode::SUCCESS);
+    }
     let mut asked = call(node.clone(), request(&action)?);
     if let Some(name) = asked.request.computer()
         && !matches!(asked.request, AgentRequest::Create { .. })
     {
-        let get = call(
-            node.clone(),
-            AgentRequest::Get {
-                name: name.to_owned(),
-            },
-        );
-        let target: Target = match future::block_on(reach.call(get)) {
-            AgentReply::Ok(value) => serde_json::from_value(value).context(UNREADABLE)?,
-            AgentReply::Error(refusal) => bail!(refusal),
-        };
+        let target = target(reach.as_ref(), &node, name)?;
         if let Some(lifecycle) = target.lifecycle {
             templates::warn(&action, lifecycle.kind);
             asked.boot = Some(lifecycle.boot);
@@ -97,7 +106,7 @@ pub(super) fn run(action: ComputerAction, node: String) -> Result<ExitCode> {
         (AgentReply::Error(refusal), _) => bail!(refusal),
     };
     match action {
-        ComputerAction::Launch(_) => unreachable!(),
+        ComputerAction::Launch(_) | ComputerAction::Admin { .. } => unreachable!(),
         ComputerAction::Firewall { action, json } => {
             return firewall::print(&action, &answer, json);
         }
@@ -129,6 +138,27 @@ pub(super) fn run(action: ComputerAction, node: String) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+/// Computer `name` on linked machine `node`, as the user sees it.
+fn target(reach: &dyn ComputerReach, node: &str, name: &str) -> Result<Target> {
+    let get = call(
+        node.to_owned(),
+        AgentRequest::Get {
+            name: name.to_owned(),
+        },
+    );
+    match future::block_on(reach.call(get)) {
+        AgentReply::Ok(value) => serde_json::from_value(value).context(UNREADABLE),
+        AgentReply::Error(refusal) => bail!(refusal),
+    }
+}
+
+/// Sets the administrator access of computer `id`. Machines that predate the setting refuse it.
+fn admin_request(id: ComputerId, admin: AdminAccess) -> Result<AgentRequest> {
+    let mut request = serde_json::to_value(TemplateAction::Admin { id, admin })?;
+    request[PROTOCOL_FIELD] = TEMPLATE_PROTOCOL.into();
+    Ok(AgentRequest::Templates { request })
+}
+
 /// `request` as a call to linked machine `node`, from the user rather than a session.
 pub(super) fn call(node: String, request: AgentRequest) -> AgentCall {
     AgentCall {
@@ -149,7 +179,7 @@ pub(super) fn call(node: String, request: AgentRequest) -> AgentCall {
 /// What `action` asks the linked machine, with the file a copy into a computer sends read.
 fn request(action: &ComputerAction) -> Result<AgentRequest> {
     Ok(match action {
-        ComputerAction::Launch(_) => unreachable!(),
+        ComputerAction::Launch(_) | ComputerAction::Admin { .. } => unreachable!(),
         ComputerAction::Firewall { action, .. } => firewall::linked(action)?,
         ComputerAction::Template { action, .. } => templates::linked(action)?,
         ComputerAction::List { .. } => AgentRequest::List,
@@ -160,6 +190,7 @@ fn request(action: &ComputerAction) -> Result<AgentRequest> {
             memory_mib,
             disk_gib,
             network,
+            restrict_admin,
         } => AgentRequest::Create {
             name: name.clone(),
             image: image.clone(),
@@ -170,6 +201,7 @@ fn request(action: &ComputerAction) -> Result<AgentRequest> {
                 ComputerNetworkArg::Public => ComputerNetwork::Public,
                 ComputerNetworkArg::None => ComputerNetwork::None,
             }),
+            restrict_admin: *restrict_admin,
         },
         ComputerAction::Start { name } => AgentRequest::Start { name: name.clone() },
         ComputerAction::Stop { name } => AgentRequest::Stop { name: name.clone() },
@@ -289,10 +321,12 @@ mod tests {
     use caudra_agent::tools::native::computer::wire::{
         AgentRequest, MAX_EXEC_TIMEOUT_SECS, MAX_FILE_BYTES,
     };
-    use caudra_computer::registry::{FIREWALL_PROTOCOL, TEMPLATE_PROTOCOL};
+    use caudra_computer::registry::{AdminAccess, FIREWALL_PROTOCOL, TEMPLATE_PROTOCOL};
     use serde_json::{Value, json};
 
-    use super::{NO_IMAGE, NO_KERNEL, NO_SHELL, TOO_LARGE_TO_COPY, call, decoded, request};
+    use super::{
+        NO_IMAGE, NO_KERNEL, NO_SHELL, TOO_LARGE_TO_COPY, admin_request, call, decoded, request,
+    };
     use crate::cli::{Cli, Command, ComputerAction, ComputerImageAction, CopyEnd};
 
     const NODE: &str = "4b1d-9c2e";
@@ -371,6 +405,18 @@ mod tests {
         assert_eq!(asked.node.as_deref(), Some(NODE));
         expected["protocol"] = TEMPLATE_PROTOCOL.into();
         assert_eq!(asked.request, AgentRequest::Templates { request: expected });
+    }
+
+    #[test]
+    fn administrator_access_is_set_by_computer_id() {
+        let request = admin_request(ID.parse().unwrap(), AdminAccess::Restricted).unwrap();
+
+        assert_eq!(
+            request,
+            AgentRequest::Templates {
+                request: json!({"protocol": TEMPLATE_PROTOCOL, "action": "admin", "id": ID, "admin": "restricted"})
+            }
+        );
     }
 
     #[test_case(ComputerAction::Rm { name: NAME.to_owned(), stop: true }, AgentRequest::Remove { name: NAME.to_owned(), stop: true } ; "rm_stop")]

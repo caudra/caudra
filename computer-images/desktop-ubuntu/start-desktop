@@ -21,28 +21,35 @@ if [ "$(id -u)" = 0 ]; then
     exec 9>/run/start-desktop.lock
     flock -w 60 9
     serving && exit 0
+    # The user's programs may have replaced this directory with a link, and root never follows one.
+    if [ -L /tmp/.X11-unix ] || [ "$(stat -c %u:%a /tmp/.X11-unix 2>/dev/null)" != 0:1777 ]; then
+        rm -rf /tmp/.X11-unix
+        mkdir -m1777 /tmp/.X11-unix
+    fi
     rm -f "$x_lock" /tmp/.X11-unix/X1
     install -d /run/dbus
     install -d -m700 -o ubuntu -g ubuntu "$XDG_RUNTIME_DIR"
-    install -d -m1777 /tmp/.X11-unix
     [ -s /etc/machine-id ] || dbus-uuidgen >/etc/machine-id
     if ! bus_answers --system; then
         rm -f /run/dbus/pid
         dbus-daemon --system --fork 9>&-
     fi
-    password=$(cat "${VNC_PASSWORD_FILE:?need VNC_PASSWORD_FILE}")
-    if [ -z "$password" ]; then
-        echo "start-desktop: $VNC_PASSWORD_FILE is empty" >&2
-        exit 1
-    fi
-    printf '%s\n' "$password" | tigervncpasswd -f >"$XDG_RUNTIME_DIR/passwd"
-    unset password VNC_PASSWORD_FILE
-    chmod 600 "$XDG_RUNTIME_DIR/passwd"
-    chown ubuntu:ubuntu "$XDG_RUNTIME_DIR/passwd"
+    # The user's half writes the password file itself, so root writes nothing in a directory the
+    # user owns.
+    exec 8<"${VNC_PASSWORD_FILE:?need VNC_PASSWORD_FILE}"
+    unset VNC_PASSWORD_FILE
     # setpriv execs in place, so the lock stays held until the VNC server is up.
     exec env HOME=/home/ubuntu USER=ubuntu LOGNAME=ubuntu \
         setpriv --reuid=ubuntu --regid=ubuntu --init-groups -- "$0"
 fi
+password=$(cat <&8)
+exec 8<&-
+if [ -z "$password" ]; then
+    echo "start-desktop: the VNC password is empty" >&2
+    exit 1
+fi
+(umask 077; printf '%s\n' "$password" | tigervncpasswd -f >"$XDG_RUNTIME_DIR/passwd")
+unset password
 cd "$HOME"
 touch .Xauthority
 chmod 600 .Xauthority

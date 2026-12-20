@@ -825,6 +825,16 @@ pub enum ComputerAction {
         /// What the computer may reach; [computers] network when left out
         #[arg(long, value_enum)]
         network: Option<ComputerNetworkArg>,
+        /// Turn off sudo and every other set-user-ID program at each start
+        #[arg(long)]
+        restrict_admin: bool,
+    },
+    /// Allow or restrict administrator access. A draft passes the setting to the versions sealed
+    /// from it; an independent computer must be stopped
+    Admin {
+        name: String,
+        #[arg(value_enum)]
+        access: ComputerAdminArg,
     },
     /// Edit and publish systems, then link computers that keep only /home between starts
     Template {
@@ -1157,6 +1167,12 @@ pub struct DisposableArgs {
         help = "Allow the reviewed destinations from launch, including uploads"
     )]
     pub confirm_network: bool,
+    #[arg(
+        long,
+        requires = "image",
+        help = "Turn off sudo and every other set-user-ID program. Template versions keep their own setting"
+    )]
+    pub restrict_admin: bool,
     #[command(flatten)]
     pub size: TemplateSize,
 }
@@ -1327,6 +1343,14 @@ pub enum ComputerNetworkArg {
     Public,
     /// No network
     None,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum ComputerAdminArg {
+    /// The image decides. Caudra's images give the ubuntu user passwordless sudo
+    Allowed,
+    /// Every command runs as the image's user, with sudo and other set-user-ID programs off
+    Restricted,
 }
 
 #[derive(Subcommand, Debug, PartialEq, Eq)]
@@ -3254,8 +3278,9 @@ mod tests {
     }
 
     #[test_case(&["caudra", "computer", "list", "--json"], ComputerAction::List { json: true } ; "list")]
-    #[test_case(&["caudra", "computer", "create", COMPUTER, "--image", COMPUTER_IMAGE], ComputerAction::Create { name: COMPUTER.to_owned(), image: COMPUTER_IMAGE.to_owned(), cpus: None, memory_mib: None, disk_gib: None, network: None } ; "create_with_defaults")]
-    #[test_case(&["caudra", "computer", "create", COMPUTER, "--image", COMPUTER_IMAGE, "--cpus", "4", "--memory-mib", "8192", "--disk-gib", "32", "--network", "none"], ComputerAction::Create { name: COMPUTER.to_owned(), image: COMPUTER_IMAGE.to_owned(), cpus: Some(4), memory_mib: Some(8192), disk_gib: Some(32), network: Some(ComputerNetworkArg::None) } ; "create_with_settings")]
+    #[test_case(&["caudra", "computer", "create", COMPUTER, "--image", COMPUTER_IMAGE], ComputerAction::Create { name: COMPUTER.to_owned(), image: COMPUTER_IMAGE.to_owned(), cpus: None, memory_mib: None, disk_gib: None, network: None, restrict_admin: false } ; "create_with_defaults")]
+    #[test_case(&["caudra", "computer", "create", COMPUTER, "--image", COMPUTER_IMAGE, "--cpus", "4", "--memory-mib", "8192", "--disk-gib", "32", "--network", "none", "--restrict-admin"], ComputerAction::Create { name: COMPUTER.to_owned(), image: COMPUTER_IMAGE.to_owned(), cpus: Some(4), memory_mib: Some(8192), disk_gib: Some(32), network: Some(ComputerNetworkArg::None), restrict_admin: true } ; "create_with_settings")]
+    #[test_case(&["caudra", "computer", "admin", COMPUTER, "restricted"], ComputerAction::Admin { name: COMPUTER.to_owned(), access: ComputerAdminArg::Restricted } ; "admin")]
     #[test_case(&["caudra", "computer", "start", COMPUTER], ComputerAction::Start { name: COMPUTER.to_owned() } ; "start")]
     #[test_case(&["caudra", "computer", "stop", COMPUTER], ComputerAction::Stop { name: COMPUTER.to_owned() } ; "stop")]
     #[test_case(&["caudra", "computer", "set", COMPUTER, "--cpus", "8", "--disk-gib", "64", "--next-start"], ComputerAction::Set { name: COMPUTER.to_owned(), cpus: Some(8), memory_mib: None, disk_gib: Some(64), restart: false, next_start: true, dry_run: false } ; "set")]

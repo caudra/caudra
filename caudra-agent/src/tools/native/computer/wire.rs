@@ -204,6 +204,10 @@ pub enum AgentRequest {
         disk_gib: Option<u32>,
         #[serde(default)]
         network: Option<ComputerNetwork>,
+        /// Turns off sudo and every other set-user-ID program. Servers that predate it refuse
+        /// the whole request rather than create the computer unrestricted.
+        #[serde(default, skip_serializing_if = "Not::not")]
+        restrict_admin: bool,
     },
     Get {
         name: String,

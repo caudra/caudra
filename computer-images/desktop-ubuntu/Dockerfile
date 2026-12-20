@@ -9,10 +9,11 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
     gsettings-desktop-schemas tigervnc-standalone-server tigervnc-tools \
     xdotool xclip xauth x11-xserver-utils xfonts-base mousepad procps \
     at-spi2-core python3-pyatspi python3-xlib gir1.2-atspi-2.0 libatk-adaptor libgail-common \
-    fonts-noto-core fonts-noto-color-emoji ca-certificates curl unzip \
+    fonts-noto-core fonts-noto-color-emoji ca-certificates curl unzip sudo \
     libasound2t64 libgbm1 libnss3 libgtk-3-0t64 libxss1 libxshmfence1 libvulkan1 \
     && rm -rf /var/lib/apt/lists/* \
     && truncate -s 0 /etc/machine-id \
+    && echo 'ubuntu ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/ubuntu && chmod 440 /etc/sudoers.d/ubuntu \
     && rm -f /var/lib/dbus/machine-id && ln -s /etc/machine-id /var/lib/dbus/machine-id \
     && ln -sf /usr/bin/Xtigervnc /usr/local/bin/Xvnc \
     && update-alternatives --set x-terminal-emulator /usr/bin/xfce4-terminal.wrapper \

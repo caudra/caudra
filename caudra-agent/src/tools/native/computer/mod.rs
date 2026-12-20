@@ -2498,6 +2498,7 @@ fn lifecycle(request: &AgentRequest) -> String {
             memory_mib,
             disk_gib,
             network,
+            ..
         } => {
             let setting = |value: Option<String>| value.unwrap_or_else(|| DEFAULT_SETTING.into());
             let network = network

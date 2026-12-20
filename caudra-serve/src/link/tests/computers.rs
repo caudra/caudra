@@ -227,6 +227,7 @@ fn create() -> AgentRequest {
         memory_mib: None,
         disk_gib: None,
         network: None,
+        restrict_admin: false,
     }
 }
 

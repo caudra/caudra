@@ -1373,6 +1373,7 @@ mod tests {
             memory_mib: None,
             disk_gib: None,
             network: None,
+            restrict_admin: false,
         };
         let created: Result<Value, String> = server
             .block_on(server.server.sessions_reach().call(AgentCall {

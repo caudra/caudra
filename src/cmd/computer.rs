@@ -64,8 +64,8 @@ mod linux {
     use caudra_computer::name;
     use caudra_computer::progress::{Phase, Progress};
     use caudra_computer::registry::{
-        Computer, Computers, CreateRequest, DesktopState, LifecycleView, NetworkDevice, Opened,
-        RegistryError, ResizePolicy, SizePlan, USER_CREATOR,
+        AdminAccess, Computer, Computers, CreateRequest, DesktopState, LifecycleView,
+        NetworkDevice, Opened, RegistryError, ResizePolicy, SizePlan, USER_CREATOR,
     };
     use caudra_computer::runtime::home;
     use caudra_computer::runtime::kernel::{self, KernelOffer, KernelStatus};
@@ -88,7 +88,9 @@ mod linux {
     use tokio::time;
 
     use super::{firewall, launches, templates};
-    use crate::cli::{Cli, ComputerAction, ComputerImageAction, ComputerNetworkArg, CopyEnd};
+    use crate::cli::{
+        Cli, ComputerAction, ComputerAdminArg, ComputerImageAction, ComputerNetworkArg, CopyEnd,
+    };
     use crate::progress::{BAR_REFRESH, style};
 
     const KERNEL_NOTICE: &str = "Computers boot a Linux kernel that Caudra downloads once: \
@@ -156,6 +158,7 @@ mod linux {
         home_gib: Option<u32>,
         lifecycle: LifecycleView,
         network: NetworkDevice,
+        admin: AdminAccess,
         desktop: bool,
         project: Option<&'a str>,
         created_by: &'a str,
@@ -178,6 +181,7 @@ mod linux {
                 home_gib: computer.settings.home_gib,
                 lifecycle: LifecycleView::from(&computer.lifecycle),
                 network: computer.network_device(),
+                admin: computer.settings.admin,
                 desktop: computer.settings.capabilities.has_desktop(),
                 project: computer.record.project.as_deref(),
                 created_by: &computer.record.created_by,
@@ -236,6 +240,7 @@ mod linux {
                 memory_mib,
                 disk_gib,
                 network,
+                restrict_admin,
             } => {
                 let cwd = env::current_dir().context("resolve working directory")?;
                 let request = CreateRequest {
@@ -252,6 +257,7 @@ mod linux {
                     firewall: None,
                     created_by: USER_CREATOR.to_owned(),
                     archive: None,
+                    admin: AdminAccess::restricted_if(restrict_admin),
                 };
                 name::validate(&request.name)?;
                 eprintln!(
@@ -311,6 +317,13 @@ mod linux {
                     Some(computer.lifecycle.boot),
                 ))?;
                 println!("Stopped {name}.");
+            }
+            ComputerAction::Admin { name, access } => {
+                let computer = runtime.block_on(async {
+                    let id = computers.get(&name).await?.record.id;
+                    computers.set_admin(&name, &id, admin_access(access)).await
+                })?;
+                println!("{}", admin_text(&name, computer.settings.admin));
             }
             ComputerAction::Set {
                 name,
@@ -446,6 +459,21 @@ mod linux {
 
     pub(super) fn started_text(name: &str, vm: &str, desktop: &str) -> String {
         format!("Started {name}: {vm}, {desktop}.")
+    }
+
+    pub(super) fn admin_access(access: ComputerAdminArg) -> AdminAccess {
+        match access {
+            ComputerAdminArg::Allowed => AdminAccess::Allowed,
+            ComputerAdminArg::Restricted => AdminAccess::Restricted,
+        }
+    }
+
+    pub(super) fn admin_text(name: &str, admin: AdminAccess) -> String {
+        let access = match admin {
+            AdminAccess::Allowed => "allowed",
+            AdminAccess::Restricted => "restricted",
+        };
+        format!("Administrator access in {name}: {access}.")
     }
 
     fn machine_text(machine: &Machine) -> String {
@@ -1078,7 +1106,8 @@ mod linux {
         use caudra_computer::fake::{CannedExec, FakeBackend};
         use caudra_computer::progress::{Phase, Progress};
         use caudra_computer::registry::{
-            Computers, CreateRequest, RegistryError, ResizePolicy, SizePlan, USER_CREATOR,
+            AdminAccess, Computers, CreateRequest, RegistryError, ResizePolicy, SizePlan,
+            USER_CREATOR,
         };
         use caudra_config::ComputersConfig;
         use caudra_storage::StateDir;
@@ -1501,6 +1530,7 @@ mod linux {
                     project: None,
                     created_by: USER_CREATOR.to_owned(),
                     archive: None,
+                    admin: AdminAccess::Allowed,
                 };
 
                 let created = create_unless_interrupted(&computers, request, interrupted).await;

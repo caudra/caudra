@@ -10,8 +10,8 @@ use caudra_storage::id::ComputerId;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    Computer, ComputerSettings, Computers, Creating, RegistryError, USER_CREATOR, check_size,
-    decode, encode, free_loopback_port, name, port_taken, secret,
+    AdminAccess, Computer, ComputerSettings, Computers, Creating, RegistryError, USER_CREATOR,
+    check_size, decode, encode, free_loopback_port, name, port_taken, secret,
 };
 use crate::backend::{
     BackendError, Capture, FreshSource, FreshSpec, PublishedPort, Size, pinned_image,
@@ -77,6 +77,10 @@ pub struct LinkedRequest {
 struct SystemDisk {
     capture: Capture,
     root_gib: u32,
+    /// Builds that predate the field refuse a version that restricts administrator access,
+    /// rather than start it unrestricted.
+    #[serde(default, skip_serializing_if = "AdminAccess::is_allowed")]
+    admin: AdminAccess,
 }
 
 impl SystemDisk {
@@ -142,12 +146,16 @@ impl Computers {
         name::validate(&request.name)?;
         self.check_disks(&request.size, request.home_gib)?;
         let home_gib = request.home_gib;
-        let record = self.base_record(request).await?;
+        let record = self.base_record(request, AdminAccess::Allowed).await?;
         self.reserve_private(record, None, home_gib, None, Policy::offline())
             .await
     }
 
-    async fn base_record(&self, request: DraftRequest) -> Result<ComputerRecord, RegistryError> {
+    async fn base_record(
+        &self,
+        request: DraftRequest,
+        admin: AdminAccess,
+    ) -> Result<ComputerRecord, RegistryError> {
         let base = self
             .catalog
             .images()
@@ -191,6 +199,7 @@ impl Computers {
                 Vec::new()
             },
             revision: 0,
+            admin,
         };
         let reference = pinned_image(&base.reference, &request.digest)?;
         private_record(
@@ -206,11 +215,13 @@ impl Computers {
         &self,
         name: &str,
         template: ComputerId,
+        system: SystemId,
         size: Size,
         home_gib: u32,
     ) -> Result<ComputerRecord, RegistryError> {
         let draft = self.draft_record(template).await?;
         let mut settings = decode(&draft)?;
+        settings.admin = SystemDisk::read(&self.system(system).await?)?.admin;
         settings.cpus = size.cpus;
         settings.memory_mib = size.memory_mib;
         settings.disk_gib = size.disk_gib;
@@ -246,10 +257,14 @@ impl Computers {
             }
         };
         self.check_disks(&request.size, request.home_gib)?;
+        let system = self
+            .published_system(request.template, request.version)
+            .await?;
         let mut record = self
             .child_record(
                 &request.name,
                 request.template,
+                system,
                 request.size,
                 request.home_gib,
             )
@@ -289,6 +304,7 @@ impl Computers {
         let mut settings = decode(&draft)?;
         settings.network = ComputerNetwork::None;
         settings.revision = 0;
+        settings.admin = SystemDisk::read(&candidate)?.admin;
         let home_gib = settings
             .home_gib
             .ok_or_else(|| RegistryError::Invalid(MISSING_HOME.to_owned()))?;
@@ -387,41 +403,48 @@ impl Computers {
         self.get(&record.name).await
     }
 
+    /// What a fresh boot of `record` starts from, and the administrator access it boots with.
     async fn source_for(
         &self,
         record: &ComputerRecord,
         lease: &Lease,
         expected: Option<u32>,
-    ) -> Result<FreshSource, RegistryError> {
+    ) -> Result<(FreshSource, AdminAccess), RegistryError> {
+        let settings = decode(record)?;
         let Some(id) = lease.system else {
-            return Ok(FreshSource::Draft {
-                image: record.image_ref.clone(),
-            });
+            let image = record.image_ref.clone();
+            return Ok((FreshSource::Draft { image }, settings.admin));
         };
         let system = self.system(id).await?;
         if expected.is_some() && expected != system.version {
             return Err(LifecycleError::Changed(TEMPLATE_VERSION).into());
         }
         let disk = SystemDisk::read(&system)?;
-        if disk.root_gib > decode(record)?.disk_gib {
+        if disk.root_gib > settings.disk_gib {
             return Err(RegistryError::Invalid(format!(
                 "the template needs {} GiB for its system. Increase the system disk or pin an earlier version",
                 disk.root_gib
             )));
         }
         self.backend.validate_capture(&disk.capture).await?;
-        Ok(FreshSource::Capture(disk.capture))
+        Ok((FreshSource::Capture(disk.capture), disk.admin))
     }
 
     async fn boot_private(
         &self,
         record: &ComputerRecord,
         state: &Lifecycle,
-        source: Option<FreshSource>,
+        source: Option<(FreshSource, AdminAccess)>,
         new_home_policy: Option<Policy>,
     ) -> Result<(), RegistryError> {
         let new_home = new_home_policy.is_some();
-        let settings = decode(record)?;
+        let mut settings = decode(record)?;
+        if let Some((_, admin)) = source
+            && admin != settings.admin
+        {
+            settings.admin = admin;
+            self.replace_settings(record, &settings).await?;
+        }
         let size = settings.size();
         if let Some(home) = settings.home_gib {
             self.check_disks(&size, home)?;
@@ -433,7 +456,7 @@ impl Computers {
         let fresh = source.is_some();
         let name = runtime(record, state);
         let mut port = record.desktop_port;
-        if let Some(source) = source {
+        if let Some((source, _)) = source {
             if port.is_some_and(port_taken) {
                 let display = record.name.clone();
                 port = Some(free_loopback_port()?);
@@ -487,6 +510,7 @@ impl Computers {
         } else {
             self.prepare_control(&name, fresh).await?;
         }
+        self.enforce_admin(&name, state.kind, &settings).await?;
         self.boot_volatile_desktop(record, state.boot, &settings, &name, port)
             .await?;
         check_deadline(state, now_millis())
@@ -600,9 +624,21 @@ impl Computers {
         let policy = self.boot_policy(record.id).await?;
         let lease = self.begin_operation(&state, Intent::Start, None).await?;
         state.boot = lease.boot;
-        let result = self
-            .start_with_policy(record, &state, desktop, policy.as_ref())
-            .await;
+        let result = async {
+            let settings = decode(record)?;
+            let port = self
+                .start_with_policy(record, &state, desktop, policy.as_ref())
+                .await?;
+            if let Err(error) = self
+                .enforce_admin(&record.name, state.kind, &settings)
+                .await
+            {
+                self.backend.stop(&record.name).await?;
+                return Err(error);
+            }
+            Ok(port)
+        }
+        .await;
         self.finish_operation(lease, result.is_ok()).await?;
         result
     }
@@ -937,14 +973,19 @@ impl Computers {
         lease: Lease,
         capture: Capture,
     ) -> Result<SystemId, RegistryError> {
-        let root_gib = decode(record)?.disk_gib;
+        let settings = decode(record)?;
+        let root_gib = settings.disk_gib;
         let parent = self
             .systems(record.id)
             .await?
             .last()
             .map(|system| system.id);
-        let artifact = serde_json::to_string(&SystemDisk { capture, root_gib })
-            .map_err(|error| RegistryError::Invalid(error.to_string()))?;
+        let artifact = serde_json::to_string(&SystemDisk {
+            capture,
+            root_gib,
+            admin: settings.admin,
+        })
+        .map_err(|error| RegistryError::Invalid(error.to_string()))?;
         let sealed = Sealed {
             artifact,
             parent,

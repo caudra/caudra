@@ -5,7 +5,7 @@ use axum::extract::State;
 use axum::extract::rejection::JsonRejection;
 use axum::response::{IntoResponse, Response};
 use caudra_computer::registry::{
-    InitialHomeRequest, TEMPLATE_PROTOCOL, TemplateAction, TemplateResult,
+    ADMIN_PROTOCOL, InitialHomeRequest, TEMPLATE_PROTOCOL, TemplateAction, TemplateResult,
 };
 use http::header::CACHE_CONTROL;
 use serde_json::{Value, json};
@@ -77,7 +77,7 @@ async fn run(
     };
     Ok(match result {
         TemplateResult::List(templates) => {
-            json!({"protocol": TEMPLATE_PROTOCOL, "supported": true, "launches": launches::PROTOCOL, "initial_home": INITIAL_HOME_PROTOCOL, "templates": templates})
+            json!({"protocol": TEMPLATE_PROTOCOL, "supported": true, "launches": launches::PROTOCOL, "initial_home": INITIAL_HOME_PROTOCOL, "admin": ADMIN_PROTOCOL, "templates": templates})
         }
         TemplateResult::Computer(computer) => {
             json!({"computer": ComputerView::from(computer.as_ref())})

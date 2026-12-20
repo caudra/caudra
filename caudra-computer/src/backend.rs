@@ -697,16 +697,23 @@ pub trait ComputerBackend: Send + Sync {
     ) -> Result<Box<dyn PtyAttachment>, BackendError>;
     /// The jobs still running.
     async fn jobs(&self, name: &str) -> Result<Vec<JobSummary>, BackendError>;
-    /// Reads part of a regular file, refusing any other kind of file and one past the read's
-    /// `max_size` before reading it.
+    /// Reads part of a regular file as guest user `user`, root when `None`, refusing any other
+    /// kind of file and one past the read's `max_size` before reading it.
     async fn read_file(
         &self,
         name: &str,
         path: &str,
         read: FileRead,
+        user: Option<&str>,
     ) -> Result<FileSlice, BackendError>;
-    async fn write_file(&self, name: &str, path: &str, contents: &[u8])
-    -> Result<(), BackendError>;
+    /// Creates or replaces a file as guest user `user`, root when `None`.
+    async fn write_file(
+        &self,
+        name: &str,
+        path: &str,
+        contents: &[u8],
+        user: Option<&str>,
+    ) -> Result<(), BackendError>;
     async fn copy_from_host(
         &self,
         name: &str,

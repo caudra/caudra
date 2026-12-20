@@ -45,8 +45,8 @@ use caudra_computer::machine::Machine;
 use caudra_computer::microsandbox::OpenError;
 use caudra_computer::progress::Progress;
 use caudra_computer::registry::{
-    Computer, CreateRequest, DesktopState, LifecycleView, NetworkDevice, RegistryError,
-    ResizePolicy, USER_CREATOR, size_limits,
+    AdminAccess, Computer, CreateRequest, DesktopState, LifecycleView, NetworkDevice,
+    RegistryError, ResizePolicy, USER_CREATOR, size_limits,
 };
 use caudra_computer::runtime::home::HomeError;
 use caudra_computer::runtime::kernel::KernelError;
@@ -431,6 +431,9 @@ struct ComputerView<'a> {
     created_ms: u64,
     used_ms: u64,
     capabilities: CapabilitiesView<'a>,
+    /// Whether programs running as its user may become root. A draft's passes to the versions
+    /// sealed from it next.
+    admin: AdminAccess,
     /// How the desktop of a running desktop computer stands, when this server booted it.
     #[serde(skip_serializing_if = "Option::is_none")]
     desktop: Option<DesktopView<'a>>,
@@ -495,6 +498,7 @@ impl<'a> From<&'a Computer> for ComputerView<'a> {
                 a11y: settings.capabilities.a11y.is_some(),
                 user: settings.capabilities.user.as_deref(),
             },
+            admin: settings.admin,
             desktop: computer.desktop.as_ref().map(DesktopView::from),
         }
     }
@@ -520,6 +524,8 @@ struct CreateBody {
     project: Option<String>,
     /// An image archive on this server's machine to load first, its first image named `image`.
     archive: Option<PathBuf>,
+    #[serde(default)]
+    admin: AdminAccess,
 }
 
 #[derive(Deserialize)]
@@ -730,6 +736,7 @@ async fn create(
         project: body.project,
         created_by: USER_CREATOR.to_owned(),
         archive: body.archive,
+        admin: body.admin,
     };
     accepted(service.begin_create(request).await?)
 }
@@ -1165,12 +1172,15 @@ async fn terminal_in(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::fs;
     use std::path::PathBuf;
     use std::thread;
     use std::time::{Duration, Instant};
 
     use caudra_computer::archive::write_test_archive;
+    use caudra_computer::backend::ImageInfo;
+    use caudra_computer::catalog::USER_LABEL;
     use caudra_computer::fake::{
         FAILED_CREATE, FAKE_MACHINE_CPUS, FAKE_MACHINE_MEMORY_MIB, OUT_OF_MEMORY,
     };
@@ -1205,6 +1215,7 @@ mod tests {
     const OTHER_NAME: &str = "other";
     const NOT_A_NAME: &str = "Not A Name";
     const IMAGE: &str = "docker.io/library/debian:stable";
+    const IMAGE_USER: &str = "ubuntu";
     const MALFORMED_IMAGE: &str = "docker.io/library/debian:not a tag";
     const RUNNING: &str = "running";
     const STOPPED: &str = "stopped";
@@ -1988,6 +1999,30 @@ mod tests {
                 "image_id": CATALOG_ID,
             })
         );
+    }
+
+    #[test]
+    fn a_create_can_restrict_administrator_access() {
+        let rig = Rig::start();
+        rig.server
+            .server
+            .computers()
+            .fake_backend()
+            .unwrap()
+            .add_image(
+                IMAGE,
+                ImageInfo {
+                    labels: BTreeMap::from([(USER_LABEL.to_owned(), IMAGE_USER.to_owned())]),
+                    ..ImageInfo::default()
+                },
+            );
+
+        let accepted = rig.create(json!({ "name": NAME, "image": IMAGE, "admin": "restricted" }));
+        let created = rig.settled(NAME);
+
+        assert_eq!(accepted.status, StatusCode::ACCEPTED, "{}", accepted.body);
+        assert_eq!(created["state"], RUNNING, "{created}");
+        assert_eq!(created["admin"], "restricted");
     }
 
     #[test]

@@ -266,6 +266,8 @@ impl FakeState {
             expires,
             policy: Some(policy),
             enforced: None,
+            restricted: false,
+            file_users: Vec::new(),
             spec: CreateSpec {
                 name: spec.name.clone(),
                 image,
@@ -473,7 +475,7 @@ mod tests {
         backend.create_home(SOURCE, 1).await?;
         backend.launch(&draft()).await?;
         for path in [PRIVATE, SYSTEM, VOLATILE] {
-            backend.write_file(SOURCE, path, FIRST).await?;
+            backend.write_file(SOURCE, path, FIRST, None).await?;
         }
         assert!(backend.capture(SOURCE, GROUP).await.is_err());
         assert!(backend.copy_home(SOURCE, TARGET).await.is_err());
@@ -501,19 +503,30 @@ mod tests {
         backend.verify_home(TARGET, TARGET).await?;
         assert!(backend.verify_home(TARGET, SOURCE).await.is_err());
         assert!(backend.ports_of(TARGET).is_empty());
-        assert!(backend.read_file(TARGET, VOLATILE, READ).await.is_err());
-        assert_eq!(backend.read_file(TARGET, PRIVATE, READ).await.is_ok(), copy);
+        assert!(
+            backend
+                .read_file(TARGET, VOLATILE, READ, None)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            backend.read_file(TARGET, PRIVATE, READ, None).await.is_ok(),
+            copy
+        );
         for path in [PRIVATE, SYSTEM] {
-            backend.write_file(TARGET, path, CHANGED).await?;
+            backend.write_file(TARGET, path, CHANGED, None).await?;
         }
         backend.stop(TARGET).await?;
         backend.verify_home(TARGET, TARGET).await?;
         assert!(backend.verify_home(TARGET, SOURCE).await.is_err());
         backend.remove(TARGET).await?;
         backend.launch(&child).await?;
-        assert_eq!(backend.read_file(TARGET, SYSTEM, READ).await?.bytes, FIRST);
         assert_eq!(
-            backend.read_file(TARGET, PRIVATE, READ).await?.bytes,
+            backend.read_file(TARGET, SYSTEM, READ, None).await?.bytes,
+            FIRST
+        );
+        assert_eq!(
+            backend.read_file(TARGET, PRIVATE, READ, None).await?.bytes,
             CHANGED
         );
         Ok(())
@@ -570,7 +583,7 @@ mod tests {
             files: vec![],
         };
         backend.create(&request, &|_| {}, &Cancel::never()).await?;
-        backend.write_file(SOURCE, PRIVATE, FIRST).await?;
+        backend.write_file(SOURCE, PRIVATE, FIRST, None).await?;
         backend.stop(SOURCE).await?;
         let stale = backend.capture(SOURCE, GROUP).await?;
         backend.remove_capture(&stale).await?;
@@ -588,7 +601,10 @@ mod tests {
         child.source = FreshSource::Capture(current.clone());
         backend.launch(&child).await?;
         backend.remove_capture(&current).await?;
-        assert_eq!(backend.read_file(TARGET, PRIVATE, READ).await?.bytes, FIRST);
+        assert_eq!(
+            backend.read_file(TARGET, PRIVATE, READ, None).await?.bytes,
+            FIRST
+        );
         Ok(())
     }
 
