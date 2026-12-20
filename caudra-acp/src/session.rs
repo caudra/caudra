@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use agent_client_protocol_schema::v1::{
-    AvailableCommand, CompactionId, CompactionStatus, ConfigOptionUpdate,
-    ContentBlock, EmbeddedResourceResource, Error as AcpError, ImageContent, Meta, PromptRequest,
+    AvailableCommand, CompactionId, CompactionStatus, ConfigOptionUpdate, ContentBlock,
+    EmbeddedResourceResource, Error as AcpError, ImageContent, Meta, PromptRequest,
     SessionConfigOption, SessionId, SessionInfoUpdate, SessionModeState, SessionUpdate, StopReason,
     ToolCallStatus,
 };
@@ -26,7 +26,8 @@ use caudra_agent::permissions::PermissionManager;
 use caudra_agent::session::changes::RevertPending;
 use caudra_agent::session::choice::Reasoning;
 use caudra_agent::session::control::{
-    CancelOutcome, CancelTarget, HookControl, PlanChoice, SessionModel, UnsupportedControl,
+    CancelOutcome, CancelTarget, HookControl, ModeSelected, PlanChoice, SessionModel,
+    UnsupportedControl,
 };
 use caudra_agent::session::restore_guard::TurnHold;
 use caudra_agent::session::scheduler::{
@@ -324,6 +325,15 @@ impl SessionState {
         self.model = model;
         self.thinking = thinking;
         self.fast = fast;
+    }
+
+    /// Takes the mode, plan and model a mode switch left the session on, and tells whoever shows
+    /// what the session does.
+    pub(crate) fn adopt_mode(&mut self, ModeSelected { mode, model }: ModeSelected) {
+        self.adopt_model(model);
+        self.plan = mode.plan_target();
+        self.current_mode.set(mode);
+        self.report_mode();
     }
 
     pub(crate) fn config_options(&self, model_specs: &[String]) -> Vec<SessionConfigOption> {
@@ -816,7 +826,7 @@ impl SessionState {
 }
 
 /// The ACP mode a session that is planning or not runs in.
-fn acp_mode_id(planning: bool) -> &'static str {
+pub(crate) fn acp_mode_id(planning: bool) -> &'static str {
     if planning {
         methods::MODE_PLAN
     } else {
