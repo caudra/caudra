@@ -26,7 +26,7 @@ Caudra then reads NDJSON from stdin and writes NDJSON to stdout, one JSON object
 | Session | Mode and persistence |
 | --- | --- |
 | One-shot `--print` | Always starts a new session in `build` mode. On exit, the session appears in session lists with its transcript and [retained tool outputs](/docs/sessions/#managed-tool-outputs). Resume with `caudra --session <ID>` using the JSON `session_id`. With `--ephemeral`, Caudra removes the temporary session on exit. |
-| TUI | Opens in plan mode unless [`ui.default_mode`](/docs/configuration/#ui) is `build`. Use the TUI or SDK for plan mode or session resume. |
+| TUI, web UI, and app | Opens in plan mode unless [`ui.default_mode`](/docs/configuration/#ui) is `build`. The web UI and the app can pick the other mode before starting. Use the TUI or SDK for plan mode or session resume. |
 | SDK `--permission-mode plan` | Like the TUI and ACP, saves plans under `projects/<project-id>/plans/<slug>.md` in the state directory. The plan survives mode switches. Remote plans belong to the client and use opaque references. A `--fork-session` fork starts without a plan. |
 
 ## Quick example

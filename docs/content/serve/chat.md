@@ -6,7 +6,7 @@ description: "Start sessions, follow a conversation, and read tool output in the
 [Home](/docs/serve/web-ui/#home) and every `New session` tab let you write the first prompt before choosing where to run it. Open `New session` from the sidebar or, below 1024 pixels wide, from `Menu` at the end of the tab bar.
 
 1. Write a prompt or leave the box empty for a blank chat.
-2. Check the folder and model below the prompt. To work on a separate Git branch, turn on `New worktree`.
+2. Check the mode, model, and folder around the prompt. To work on a separate Git branch, turn on `New worktree`.
 3. Choose `Start and send` to send the prompt or `Open chat` to start without one. On desktop, `Enter` starts the session and `Shift+Enter` adds a line. On a phone, `Return` adds a line.
 
 Caudra offers the tab's own folder first, then the selected sidebar row, the focused chat's directory, or the checkout you used last.
@@ -16,6 +16,7 @@ Caudra offers the tab's own folder first, then the selected sidebar row, the foc
 | Switch folders | Open `Choose a place` and search by machine, project, branch, or path. Select a result to use it |
 | Add a project | Choose `Browse folders…` and select a folder or type its path |
 | Change models | If the machine supports model selection, choose a model in place of the default. If the provider has no account on the server, choose `Connect` |
+| Change the mode | Choose `Plan` or `Build`. The chip starts on the folder's [`ui.default_mode`](/docs/configuration/#ui), which is `plan` unless you set it, and marks it `Default`. Starting from a project's `New chat` or from `New session` in an `Add to session` menu uses the default |
 
 With `New worktree` on, Caudra creates the worktree only when you start the session:
 

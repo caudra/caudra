@@ -36,6 +36,7 @@ Hide controls absent from the feature list for the current session.
 | `session/observe` | [`_caudra/session/observe`](/docs/acp/sessions/#observing-a-session-experimental) and `_caudra/commission/span` |
 | `session/list/arrangement` | `pinned`, `pinOrder`, and `archivedAt` on `session/list` entries, and its `archived` filter |
 | `session/new/model` | An explicit model spec in the new-session request's `_meta.caudra.model` |
+| `session/new/mode` | `plan` or `build` in the new-session request's `_meta.caudra.mode`, and [`_caudra/session/defaults`](/docs/acp/sessions/#start-mode) |
 | `models/favorite` | `_caudra/models/favorite` and `favorite` in the [model catalog](/docs/acp/#model-catalog) |
 | `prompt/pdf` | PDFs in prompts, as `application/pdf` blob resources |
 | `prompt/planChoice` | `_meta.caudra.planChoice` on `session/prompt`, for a client that sets `caudra/planChoice` |

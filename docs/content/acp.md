@@ -281,5 +281,6 @@ Choose capabilities for the UI you support:
 | [Task guidance queue](/docs/acp/subagents/#task-guidance-queue-experimental) (experimental) | With structured output, `clientCapabilities._meta["caudra/taskQueue"]: true` lets clients list, edit, reorder, delete, and recover unread guidance. |
 | [Questions](#permissions-and-questions) | Choose native questions, forms, or questions via permission requests. |
 | [Editor saves](/docs/acp/sessions/#editor-saves-experimental) (experimental) | Set `clientCapabilities._meta["caudra/editorSaves"]: true`. Answer `_caudra/editor/save` after saving the named files so `drawing` or `sheet` sees current edits. |
+| [Start mode](/docs/acp/sessions/#start-mode) | Set `clientCapabilities._meta["caudra/defaultMode"]: true` to open new sessions in `ui.default_mode` instead of build mode. Send `_meta.caudra.mode` on `session/new` to pick the mode. |
 
 For history, use `session/list` or run `caudra storage sessions --json` offline for `model`, `first_prompt`, and `last_prompt`. To continue in a terminal, send `session/close` and run `caudra --resume <id>` in the session directory. To keep the original open, use `session/fork` and resume the copy.

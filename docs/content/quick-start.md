@@ -134,7 +134,7 @@ Use a test repository to create a guide you can check against the code.
 
 Press `Tab` to switch modes and recall the model you last used in that mode. The switch takes effect immediately when idle. During a run, the [mode and model chips](/docs/commands/#modes-and-toggles) show a pending switch such as `[PLAN→BUILD]` until work ends or your next message starts.
 
-To start new sessions in build mode, set `default_mode = "build"` under [`[ui]`](/docs/configuration/#ui). Resumed sessions keep their mode.
+To start new sessions in build mode, set `default_mode = "build"` under [`[ui]`](/docs/configuration/#ui). The setting also covers sessions you start from the web UI and the app. Resumed sessions keep their mode.
 
 ### Answer a permission prompt
 
