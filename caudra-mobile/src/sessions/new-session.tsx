@@ -5,6 +5,7 @@ import { useSafeAreaInsets } from "react-native-safe-area-context"
 import { router, useFocusEffect } from "expo-router"
 import { useShallow } from "zustand/react/shallow"
 
+import type { StartMode } from "@/acp/wire"
 import { UNTITLED } from "@/center/model"
 import { modelGroups, type ModelCatalog } from "@/composer/catalog"
 import { EMPTY_DRAFT, hasPrompt, type Draft } from "@/composer/draft"
@@ -18,7 +19,7 @@ import { NO_PROJECTS, type Project, type Worktree } from "@/projects/api"
 import { MADE_BY, makerOf, worktreeOutline } from "@/projects/forest"
 import { attentionLabel, sessionAttention, sessionMode } from "@/sessions/organization"
 import { placeOptions } from "@/sessions/place"
-import { placeRefusal, preparePlace, START_FAILED, startModels, startSession, UncertainCreation, type FreshWorktree } from "@/sessions/start"
+import { DEFAULT_MODE_NOTE, placeRefusal, preparePlace, START_FAILED, START_MODES, startModels, startSession, UncertainCreation, useStartMode, type FreshWorktree } from "@/sessions/start"
 import { newSessionRefusal, projectsOf, remoteMachines, StoreContext, useApp, type AppStore, type TargetRef } from "@/store"
 import { shortRef } from "@/workbench/compare"
 import { BottomSheet, OptionRow, SheetTitle } from "~/asks/controls"
@@ -47,6 +48,7 @@ const MACHINE = "Machine"
 const PROJECT = "Project"
 const WORKTREE = "Worktree"
 const MODEL = "Model"
+const MODE = "Mode"
 const MESSAGE = "Message"
 const DETACHED = "Detached HEAD"
 const MAIN_CHECKOUT = "Main checkout"
@@ -69,7 +71,7 @@ const LOADING = "Loading…"
 const FOOTER_GAP_PX = 12
 const HANDOFF_NOTES: Partial<Record<HandoffOutcome["kind"], string>> = { busy: HANDOFF_BUSY, done: HANDOFF_DONE, interrupted: HANDOFF_INTERRUPTED }
 
-type Picking = "machine" | "project" | "worktree" | "model" | "details"
+type Picking = "machine" | "project" | "worktree" | "model" | "mode" | "details"
 
 const handoffs = new WeakMap<AppStore, ReturnType<typeof createHandoffs>>()
 
@@ -240,6 +242,9 @@ export function NewSession({ start: opening = BLANK_START, onIncognito }: { star
   const catalog = useApp((state) => startModels(state, node))
   const [model, setModel] = useState<string>()
   const modelGone = model !== undefined && !catalog?.models.some(candidate => candidate.id === model)
+  const [mode, setMode] = useState<StartMode>()
+  const defaultMode = useStartMode(node, cwd)
+  const shownMode = START_MODES.find(candidate => candidate.value === (mode ?? defaultMode))
   const [progress, setProgress] = useState<string>()
   const busy = progress !== undefined
   const [error, setError] = useState<string | null>(null)
@@ -287,7 +292,10 @@ export function NewSession({ start: opening = BLANK_START, onIncognito }: { star
   }, [reachable, node, refreshModels])
 
   function choose(nextNode: NodeId, project?: string, checkout?: string) {
-    if (node !== nextNode) setModel(undefined)
+    if (node !== nextNode) {
+      setModel(undefined)
+      setMode(undefined)
+    }
     setNode(nextNode)
     setPlace(project)
     setWorktree(checkout)
@@ -330,7 +338,7 @@ export function NewSession({ start: opening = BLANK_START, onIncognito }: { star
     } : undefined
     const startHere = () => {
       if (!proceed()) throw new Error(HANDOFF_INTERRUPTED)
-      return startSession(store, destination, { model, placement: "route", text, attachments: source ? [] : opening.draft.attachments, sends, proceed })
+      return startSession(store, destination, { model, mode, placement: "route", text, attachments: source ? [] : opening.draft.attachments, sends, proceed })
     }
     try {
       if (source === undefined) {
@@ -412,6 +420,14 @@ export function NewSession({ start: opening = BLANK_START, onIncognito }: { star
             </Pick>
           )}
           {catalog !== null && <IconButton testID="pick-model" icon={icons.model} label={`${MODEL}: ${modelLabel}`} chipLabel={modelLabel} chevron disabled={busy} onPress={() => setPicking("model")} />}
+          {shownMode && (
+            <Pick kind="mode" title={MODE} icon={icons[shownMode.value]} value={shownMode.name} disabled={busy} open={picking === "mode"} onPress={() => toggle("mode")}>
+              {START_MODES.map((candidate) => (
+                <ChoiceRow key={candidate.value} testID={`mode-${candidate.value}`} label={candidate.value === defaultMode ? `${candidate.name} · ${DEFAULT_MODE_NOTE}` : candidate.name}
+                  detail={candidate.description} selected={candidate.value === shownMode.value} onPress={() => { setMode(candidate.value); setPicking(null) }} />
+              ))}
+            </Pick>
+          )}
         </View>
         {choice && <View className="flex-row flex-wrap items-center gap-2">
           <IconButton testID="new-worktree" icon={fresh ? icons.check : icons.add} label={NEW_WORKTREE} chipLabel={NEW_WORKTREE}

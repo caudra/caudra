@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react"
 
-import type { StartMode } from "@/acp/wire"
+import { MODE_BUILD, MODE_PLAN, type StartMode } from "@/acp/wire"
 import type { ChatPlacement } from "@/center/model"
 import type { ModelCatalog } from "@/composer/catalog"
 import { hasPrompt, type Attachment } from "@/composer/draft"
@@ -16,6 +16,12 @@ export type { FreshWorktree } from "@/projects/api"
 export const START_FAILED = "Could not start the session"
 const START_MODEL_FEATURE = "session/new/model"
 export const START_MODE_FEATURE = "session/new/mode"
+export const DEFAULT_MODE_NOTE = "Default"
+/** The modes a session may start in, as the starter offers them. */
+export const START_MODES: readonly { value: StartMode; name: string; description: string }[] = [
+  { value: MODE_PLAN, name: "Plan", description: "Writes a plan and edits nothing else until you switch to Build" },
+  { value: MODE_BUILD, name: "Build", description: "Edits files and runs commands" },
+]
 
 /** The models a session on `node` may start on, or null while the node lists none or takes no model at start. */
 export function startModels(state: AppState, node: NodeId): ModelCatalog | null {

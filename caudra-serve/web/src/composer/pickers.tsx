@@ -30,6 +30,7 @@ import {
   SelectValue
 } from "#web/components/ui/select"
 import { sessionOn, type SocketTarget } from "@/nodes/routing"
+import { DEFAULT_MODE_NOTE, START_MODES } from "@/sessions/start"
 import { modelsOf, sessionNode, useApp } from "@/store"
 
 export const omittedNote = (count: number, groups: boolean) =>
@@ -37,11 +38,6 @@ export const omittedNote = (count: number, groups: boolean) =>
 export const omittedSettingsNote = (count: number) => `${count} more settings not shown in the browser`
 export const SESSION_OPTIONS = "Session options"
 const RAISING_OPTIONS: ReadonlySet<string> = new Set([MODE_OPTION, PERMISSIONS_OPTION])
-export const DEFAULT_MODE_NOTE = "Default"
-const START_MODES: { value: StartMode; name: string; description: string }[] = [
-  { value: MODE_PLAN, name: "Plan", description: "Writes a plan and edits nothing else until you switch to Build" },
-  { value: MODE_BUILD, name: "Build", description: "Edits files and runs commands" },
-]
 
 type Choice = { value: string; name: string; description?: string | null }
 
