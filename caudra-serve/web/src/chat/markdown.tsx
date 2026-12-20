@@ -30,7 +30,7 @@ import { fenceClosed, linkable, markdownBlocks, streamingText, wholeDocument } f
 import { Streaming } from "@/chat/streaming"
 import { More } from "#web/chat/show-more"
 import { holdMarkdownSource, MARKDOWN_SOURCE } from "#web/chat/selection-markdown"
-import { rehypeSourceSpans, SOURCE_START, sourceAttributes } from "@/chat/source-spans"
+import { rehypeSourceSpans, SOURCE_END, SOURCE_START, sourceAttributes } from "@/chat/source-spans"
 import { rehypeStreamReveal } from "@/chat/stream-reveal"
 import { rehypeTaskStates } from "#web/chat/task-states"
 import { cn } from "#web/lib/utils"
@@ -58,6 +58,9 @@ const MAX_PARSED_BLOCKS = 500
 const MAX_PARSED_CHARS = 2 * SHOWN_CHARS
 const REVEAL_BLOCKS = 2
 const MAX_REVEAL_CHARS = 4096
+const RUN_CHARS = 768
+const PROSE_START = /^\p{L}/u
+const PROSE_WORD = /^(?:[\p{L}\p{N}.,!?'’();-]+|(?:\*\*[\p{L}\p{N}-]+\*\*|`[^`\s\0]+`)[.,!?;]*)$/u
 
 /** Blocks of settled chat Markdown as they parsed, by `blockKey`, the
  * latest drawn last, so a row drawn again once a list recycled it, or its
@@ -286,19 +289,44 @@ function InlineCode({ children, className, node }: { children?: ReactNode; class
 
 type Density = "compact" | "document"
 
+const RUN_COMPONENTS: Components = { ...COMPONENTS, p: ({ children }) => children }
+
+const ProseRun = memo(function ProseRun({ text, base }: { text: string; base: number }) {
+  return <ReactMarkdown remarkPlugins={REMARK_PLUGINS} rehypePlugins={[[rehypeSourceSpans, { base }]]} components={RUN_COMPONENTS}>{text}</ReactMarkdown>
+})
+
+function proseRuns(text: string, base: number) {
+  if (!PROSE_START.test(text) || /www\./i.test(text)) return null
+  const runs: ReactNode[] = []
+  let start = 0
+  let offset = 0
+  for (const word of text.split(" ")) {
+    if (!PROSE_WORD.test(word)) return null
+    if (offset - start >= RUN_CHARS && PROSE_START.test(word)) {
+      runs.push(<ProseRun key={start} text={text.slice(start, offset - 1)} base={base + start} />, " ")
+      start = offset
+    }
+    offset += word.length + 1
+  }
+  if (!start) return null
+  runs.push(<ProseRun key={start} text={text.slice(start)} base={base + start} />)
+  return <p {...{ [SOURCE_START]: base, [SOURCE_END]: base + text.length }}>{runs}</p>
+}
+
 /** One block of agent text, `base` characters into the whole it is part of. */
 const Block = memo(function Block({ text, base = 0, prefix, skipHtml = false, live = false }: { text: string; base?: number; prefix: string; skipHtml?: boolean; live?: boolean }) {
   const extraPlugins = useContext(MarkdownPlugins)
   const key = live || extraPlugins !== NO_PLUGINS ? null : blockKey(text, base, prefix, skipHtml)
   const reveal = live && text.length <= MAX_REVEAL_CHARS
-  const parsed = useMemo(() => (key === null ? undefined : parsedBlocks.get(key)) ?? ReactMarkdown({
+  const runs = live && !reveal && extraPlugins === NO_PLUGINS ? proseRuns(text, base) : null
+  const parsed = useMemo(() => runs ?? (key === null ? undefined : parsedBlocks.get(key)) ?? ReactMarkdown({
     remarkPlugins: REMARK_PLUGINS,
     rehypePlugins: [rehypeTaskStates, ...extraPlugins, [rehypeSourceSpans, { base }], ...(reveal ? [rehypeStreamReveal] : [])],
     remarkRehypeOptions: { clobberPrefix: prefix },
     components: COMPONENTS,
     skipHtml,
     children: text,
-  }), [key, extraPlugins, base, prefix, skipHtml, text, reveal])
+  }), [runs, key, extraPlugins, base, prefix, skipHtml, text, reveal])
   useEffect(() => { if (key !== null) rememberBlock(key, parsed) }, [key, parsed])
   return <BlockSource value={text}>{parsed}</BlockSource>
 })
