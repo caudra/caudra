@@ -10,16 +10,19 @@ import org.junit.Test
 class PushManagerTest {
     private val fields = mapOf("endpoint" to "push", "auth" to "proof", "p256dh" to "public", "instance" to "private")
 
-    @Test fun offerNamesTheSavedOrOnlyInstalledServiceBeforeGoogle() {
+    @Test fun offerOnlyPreselectsASavedOrSoleService() {
         val google = PushChannel("own", "Google", true, false)
         val first = PushChannel("one", "One", false, false)
         val second = PushChannel("two", "Two", false, false)
         assertNull(defaultChannel(emptyList()))
         assertEquals(google, defaultChannel(listOf(google)))
-        assertEquals(first, defaultChannel(listOf(google, first)))
+        assertEquals(first, defaultChannel(listOf(first)))
+        assertNull(defaultChannel(listOf(google, first)))
         assertNull(defaultChannel(listOf(google, first, second)))
         val saved = google.copy(saved = true)
         assertEquals(saved, defaultChannel(listOf(first, second, saved)))
+        val savedExternal = first.copy(saved = true)
+        assertEquals(savedExternal, defaultChannel(listOf(google, savedExternal)))
     }
 
     @Test fun onlySilenceRetriesRegistration() = runTest {
@@ -54,8 +57,11 @@ class PushManagerTest {
 
     @Test fun registrationSendsOnlyTheSubscriptionAndLiveVersion() {
         for ((google, kind) in listOf(false to "unifiedpush", true to "fcm")) {
-            val body = requireNotNull(subscriptionBody(google, fields::get))
+            val endpoint = if (google) "https://fcm.googleapis.com/fcm/send/test" else "https://ntfy.example.org/up-test?up=1"
+            val subscription = fields + ("endpoint" to endpoint)
+            val body = requireNotNull(subscriptionBody(google, subscription::get))
             assertEquals(setOf("endpoint", "auth", "p256dh", "kind", "live"), body.keys().asSequence().toSet())
+            assertEquals(endpoint, body.getString("endpoint"))
             assertEquals(kind, body.getString("kind"))
             assertEquals(1, body.getInt("live"))
             assertEquals("public", body.getString("p256dh"))

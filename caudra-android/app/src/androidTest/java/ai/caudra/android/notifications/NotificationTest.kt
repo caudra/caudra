@@ -1,5 +1,6 @@
 package ai.caudra.android.notifications
 
+import ai.caudra.push.GOOGLE_CHANNEL_NAME
 import ai.caudra.push.LiveCards
 import ai.caudra.push.LiveStore
 import ai.caudra.push.PushNotifications
@@ -9,13 +10,32 @@ import android.Manifest
 import android.app.Notification
 import android.app.NotificationManager
 import android.os.Build
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
 import androidx.test.platform.app.InstrumentationRegistry
 import java.util.UUID
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+
+class NotificationOfferTest {
+    @get:Rule val ui = createComposeRule()
+
+    @Test fun firstSetupOffersGoogleAndNtfyWithoutChoosingForTheUser() {
+        val google = PushChannel("own", GOOGLE_CHANNEL_NAME, true, false)
+        val ntfy = PushChannel("io.heckel.ntfy", "ntfy", false, false)
+        val choices = mutableListOf<PushChannel?>()
+        ui.setContent { NotificationOffer("Desk", listOf(ntfy, google), { error("Unexpected decline") }) { choices.add(it) } }
+        ui.onNodeWithText("Turn on alerts").assertDoesNotExist()
+        ui.onNodeWithText("Use $GOOGLE_CHANNEL_NAME").performClick()
+        ui.onNodeWithText("Use ntfy").performClick()
+        ui.runOnIdle { assertEquals(listOf(google, ntfy), choices) }
+    }
+}
 
 class NotificationTest {
     @Test fun anExplicitDeclineSurvivesReopeningWithoutDecidingForAnotherComputer() {

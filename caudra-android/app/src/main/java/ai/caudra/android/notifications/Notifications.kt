@@ -109,30 +109,41 @@ private fun Context.settings(promotion: Boolean = false, sessions: Boolean = fal
 internal fun NotificationSetup(push: PushManager, computer: String, settings: () -> Unit) {
     val status by push.status.collectAsStateWithLifecycle()
     if (!status.offer) return
-    val service = defaultChannel(status.channels)
+    NotificationOffer(computer, status.channels, push::decline) { service ->
+        if (service != null) push.enable(service.id) else push.decline()
+        settings()
+    }
+}
+
+@Composable
+internal fun NotificationOffer(computer: String, channels: List<PushChannel>, decline: () -> Unit, select: (PushChannel?) -> Unit) {
+    val service = defaultChannel(channels)
+    val choosing = service == null && channels.isNotEmpty()
     val explanation = when {
         service != null -> "${service.name} will deliver encrypted alerts."
-        status.channels.isEmpty() -> "You’ll need to install a push service first."
-        else -> "Choose a push service to deliver encrypted alerts."
+        choosing -> "Choose a service to deliver encrypted alerts to this phone."
+        else -> "You’ll need to install a push service first."
     }
     AlertDialog(
-        onDismissRequest = push::decline,
+        onDismissRequest = decline,
         icon = { Icon(Icons.Rounded.NotificationsActive, null) },
         title = { Text("Get session alerts?") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text(computer, style = MaterialTheme.typography.titleMedium)
                 Text("Get notified when a session needs your input or finishes while you’re away. $explanation")
+                if (choosing) channels.forEach { option ->
+                    Button({ select(option) }, Modifier.fillMaxWidth()) { Text("Use ${option.name}") }
+                }
                 Text("To change this later, tap the computer name and choose Notifications.")
             }
         },
         confirmButton = {
-            Button({
-                if (service != null) push.enable(service.id) else push.decline()
-                settings()
-            }) { Text(if (service == null) "Set up notifications" else "Turn on alerts") }
+            if (!choosing) Button({ select(service) }) {
+                Text(if (service == null) "Set up notifications" else "Turn on alerts")
+            }
         },
-        dismissButton = { TextButton(push::decline) { Text("Not now") } },
+        dismissButton = { TextButton(decline) { Text("Not now") } },
     )
 }
 

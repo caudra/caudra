@@ -77,11 +77,8 @@ internal data class PushStatus(
 
 private class PushProblem(val detail: String) : Exception()
 
-internal fun defaultChannel(channels: List<PushChannel>): PushChannel? {
-    channels.firstOrNull { it.saved }?.let { return it }
-    val installed = channels.filterNot { it.google }
-    return if (installed.isEmpty()) channels.firstOrNull() else installed.singleOrNull()
-}
+internal fun defaultChannel(channels: List<PushChannel>): PushChannel? =
+    channels.firstOrNull { it.saved } ?: channels.singleOrNull()
 
 internal fun Context.sessionsBlocked() = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
     getSystemService(NotificationManager::class.java).getNotificationChannel(SESSIONS_CHANNEL)?.importance == NotificationManager.IMPORTANCE_NONE
