@@ -1,5 +1,5 @@
 import { createContext, useContext, useId, type ComponentProps, type ReactNode } from "react"
-import { EllipsisVerticalIcon, MaximizeIcon, MinimizeIcon, PanelLeftIcon, PlusIcon, SearchIcon } from "lucide-react"
+import { EllipsisVerticalIcon, MaximizeIcon, MessageSquarePlusIcon, MinimizeIcon, PanelLeftIcon, SearchIcon } from "lucide-react"
 
 import { Button } from "#web/components/ui/button"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "#web/components/ui/dropdown-menu"
@@ -123,7 +123,7 @@ export function NewSessionButton({ tip }: { tip?: TipSide }) {
   return (
     <Tipped tip={NEW_SESSION} side={tip}>
       <Button variant="ghost" size="icon-sm" aria-label={NEW_SESSION} disabled={!online} onClick={newSession}>
-        <PlusIcon />
+        <MessageSquarePlusIcon />
       </Button>
     </Tipped>
   )
@@ -147,7 +147,7 @@ export function AppMenu() {
           {SEARCH_EVERYTHING}
         </DropdownMenuItem>
         <DropdownMenuItem disabled={!online} onSelect={newSession}>
-          <PlusIcon />
+          <MessageSquarePlusIcon />
           {NEW_SESSION}
         </DropdownMenuItem>
         {fullscreen !== null && (

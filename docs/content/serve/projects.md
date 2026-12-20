@@ -16,14 +16,14 @@ Branch switches and worktrees added or removed through Git or `/worktree` appear
 
 ## The projects list
 
-Open `Projects` in the sidebar to see the main checkout and linked worktrees of each project. When two projects share a name, each row adds the name of the folder that holds it.
+Select `All projects` or the current name beside `Graph` in the sidebar to see each project's checkouts. When two projects share a name, each row adds the name of the folder that holds it.
 
 - A project with one checkout shows its branch beside the project name. If the project and checkout have separate saved tabs, use `Show project tabs` or `Show checkout tabs` in the row menu to switch.
 - For several checkouts, the number beside the branch icon counts them all. Expand the project to see the primary checkout and linked worktrees. Inactive projects start folded. This browser remembers which ones you open or fold.
 - Pick a project to see [sessions](/docs/serve/chat/#pick-a-project-or-worktree) across its checkouts or a worktree to see just its sessions. As you scroll, the machine, project and parent worktrees stay at the top as space allows.
 - Pick `Sessions` to return to the session list without changing projects.
 - `Graph` and `Overview` use the picked row, as [Layout](/docs/serve/web-ui/#layout) describes.
-- Use `New chat` on a project or linked worktree to start a session there. Hover or focus the row to show its buttons with a mouse or keyboard.
+- Use `New session` on a project or linked worktree to start a session there. Hover or focus the row to show its buttons with a mouse or keyboard.
 
 Open `⋯`, right-click, or touch and hold for row commands.
 
@@ -53,7 +53,7 @@ The arrow before a row's name hides the rows under it: a project's checkouts, or
 | Robot and count | Running subagents |
 | Dot | Running shell commands |
 
-`Sessions` under the list shows these marks for sessions outside the picked row that need you or are working. In the [collapsed sidebar](/docs/serve/web-ui/#collapsed-sidebar), the corner of the folder button shows the most pressing status.
+The project switcher shows these marks for sessions outside the picked row that need you or are working. In the [collapsed sidebar](/docs/serve/web-ui/#collapsed-sidebar), the corner of the folder button shows the most pressing status.
 
 When a session runs `git worktree add` in its shell, the new worktree's row has a chip with that session's status icon. Click the chip to open the session. The same Git hook [credits commits](/docs/serve/changes/#session-marks-and-commit-credit) to sessions.
 

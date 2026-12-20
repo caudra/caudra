@@ -10,13 +10,13 @@ The web UI has a sidebar for projects and sessions, [center tabs](#center-tabs) 
 On a screen 1024 pixels wide or more, the sidebar, the center tabs, and the right panel show side by side.
 
 - The sidebar's first row has the sidebar toggle, `Search everything`, and `New session`.
-- The sidebar opens on [Sessions](/docs/serve/chat/#sessions-in-the-sidebar). Switch to `Projects` and pick a [project or worktree](/docs/serve/projects/#the-projects-list) to see its sessions. With focus on either tab, use the left and right arrow keys to switch.
-- The current selection and `Graph` stay above both lists. `Overview` and the `Apps` launcher sit beside `Settings` at the bottom.
+- The sidebar opens on your [sessions](/docs/serve/chat/#sessions-in-the-sidebar). Select the name beside `Graph` to switch [projects or worktrees](/docs/serve/projects/#the-projects-list). Select `Sessions` or press `Esc` to go back without switching.
+- With the switcher focused, the left arrow opens the project list and the right arrow returns to sessions. `Graph` stays beside the switcher. `Overview` and the `Apps` launcher sit beside `Settings` at the bottom.
 - The button at the end of the tab bar, in the top right pane when the tabs are split, opens and closes the right panel.
 
 | Button | Effect |
 |---|---|
-| `New session` | Opens a tab where you can choose a folder and write the first prompt. To start a blank chat directly, use `New chat` on a project or worktree row |
+| `New session` | Opens a tab where you can choose a folder and write the first prompt. To start a blank chat directly, use `New session` on a project or worktree row |
 | `Graph` | Opens the [graph tab](/docs/serve/changes/#graph-tab) of the picked worktree, or of a project with one checkout. For a project with several checkouts, or `All projects`, it opens `Choose a worktree`, which lists each worktree with its project, its path, and, on a linked node, the machine. Without a Git project, it says to add one |
 | `Overview` | Shows the picked row's [Home](#home) |
 
@@ -47,7 +47,7 @@ On a screen 1024 pixels wide or more, the sidebar, the center tabs, and the righ
 
 A collapsed sidebar keeps the toggle, `Search everything`, `New session`, and `Settings` in a narrow rail.
 
-- Under the first three come `Graph`, which works as it does in the full sidebar, and a folder button. The folder button opens the sidebar on `Projects`. Its corner shows the most pressing [status](/docs/serve/events/#session-status) of the sessions outside the picked row.
+- Under the first three come `Graph`, which works as it does in the full sidebar, and a folder button. The folder button opens the project list. Its corner shows the most pressing [status](/docs/serve/events/#session-status) of the sessions outside the picked row.
 - Between the folder button and `Settings`, the rail shows an icon for each session in `Needs you`, `Pinned`, `Working`, and `Done`, in the list's order. When none of them holds the open session, a speech bubble icon at the end marks it.
 - A number at an icon's corner counts the session's running subagents, and a dot means it has shell commands running.
 - Point at an icon, or move the keyboard focus to it, to open the same card that a [row](/docs/serve/events/#session-status) shows. Select a subagent or the count of shell commands in the card to show it in the session's chat. Click the icon to open the session.

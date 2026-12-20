@@ -7,7 +7,7 @@ import { promisify } from "node:util"
 import { chatAction } from "./menus"
 import { openManage } from "./settings"
 import { PHONE_LAYOUT_PX } from "../src/lib/breakpoints"
-import { showProjectsTab, startSession } from "./actions"
+import { showProjectList, startSession } from "./actions"
 
 const SHORT_VIEWPORT_PX = 420
 const FILLER_PX = 2_000
@@ -136,9 +136,9 @@ test("the inline tree opens a project removal dialog that keeps its actions visi
   const { runtime, root } = await fixture(name)
   await signIn(page, runtime, root)
   await shorten(page)
-  const picker = await showProjectsTab(page)
+  const picker = await showProjectList(page)
   const row = picker.getByTestId("project-item").filter({ has: page.getByTestId("project").filter({ hasText: name }) })
-  await row.hover()
+  await row.getByTestId("project").hover()
   await row.getByTestId("project-actions").click()
   await page.getByTestId("remove-project").click()
   const dialog = page.getByTestId("remove-project-dialog")

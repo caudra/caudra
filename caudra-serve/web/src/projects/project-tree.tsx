@@ -566,6 +566,7 @@ function MachineProjects({ node, alone, all }: { node: NodeId; alone: boolean; a
   const reachable = useApp((state) => machineReachable(state, node))
   const allPicked = useApp((state) => state.group === null)
   const pick = usePick()
+  const picked = useContext(ScopePickedContext)
   const [adding, setAdding] = useState(false)
   const [cloning, setCloning] = useState<string | null>(null)
   const own = node === SELF_NODE
@@ -592,7 +593,7 @@ function MachineProjects({ node, alone, all }: { node: NodeId; alone: boolean; a
         {adding && reachable && (
           <AddProjectPicker
             node={node}
-            selected={(_, listed) => { if (listed) pick(listed) }}
+            selected={(_, listed) => listed ? pick(listed) : picked()}
             close={() => setAdding(false)}
             extra={(shown) => (
               <CloneFromService

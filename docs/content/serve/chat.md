@@ -106,7 +106,7 @@ To archive or delete several sessions together, hold `Command` on Mac or `Ctrl` 
 
 ### Pick a project or worktree
 
-The sidebar starts at `All projects`. In `Projects`, pick a [project or worktree](/docs/serve/projects/) to switch to its sessions. Its name stays beside `Graph` in both views. See [Layout](/docs/serve/web-ui/#layout) for the sidebar buttons.
+Select `All projects` or the current name beside `Graph` in the sidebar. Pick a [project or worktree](/docs/serve/projects/) to see its sessions. See [Layout](/docs/serve/web-ui/#layout) for the sidebar buttons.
 
 | Pick | Lists |
 |---|---|

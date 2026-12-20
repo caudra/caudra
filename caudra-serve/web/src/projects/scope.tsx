@@ -1,4 +1,5 @@
-import { FolderIcon, GitGraphIcon, HouseIcon } from "lucide-react"
+import type { Ref } from "react"
+import { ArrowLeftIcon, ChevronDownIcon, FolderIcon, GitGraphIcon, HouseIcon } from "lucide-react"
 import { useShallow } from "zustand/react/shallow"
 
 import { HOME_TAB } from "@/center/model"
@@ -64,7 +65,13 @@ function useElsewhere(): Activity {
   )
 }
 
-export function Scope({ rail, expand }: { rail: boolean; expand: () => void }) {
+export function Scope({ rail, switcher, projectsId, browsing, toggle }: {
+  rail: boolean
+  switcher: Ref<HTMLButtonElement>
+  projectsId: string
+  browsing: boolean
+  toggle: () => void
+}) {
   const { setOpenMobile } = useSidebar()
   const openInTab = useOpenInTab()
   const group = useApp(state => state.group)
@@ -93,10 +100,10 @@ export function Scope({ rail, expand }: { rail: boolean; expand: () => void }) {
       disabled={!reachable}
       data-testid="scope-graph"
       aria-label={GRAPH}
-      title={rail ? GRAPH : undefined}
+      title={rail ? GRAPH : `Graph: ${label}`}
       onClick={tree ? () => openGraph(tree) : undefined}
     >
-      <GitGraphIcon className={rail ? undefined : "hidden @[12rem]:block"} />{!rail && GRAPH}
+      <GitGraphIcon className={rail ? undefined : "hidden @[14rem]:block"} />{!rail && GRAPH}
     </Button>
   )
   const graph = tree ? graphButton : (
@@ -111,7 +118,7 @@ export function Scope({ rail, expand }: { rail: boolean; expand: () => void }) {
     <>
       {graph}
       <Tipped tip={said} side="right">
-        <Button variant="ghost" size="icon-sm" aria-label={`Show projects. ${said}`} data-testid="scope" onClick={expand}>
+        <Button variant="ghost" size="icon-sm" aria-label={`Show projects. ${said}`} data-testid="scope" onClick={toggle}>
           <span className="relative flex">
             <FolderIcon aria-hidden />
             {elsewhere.pill !== null && (
@@ -129,15 +136,23 @@ export function Scope({ rail, expand }: { rail: boolean; expand: () => void }) {
       </Tipped>
     </>
   )
+  const action = browsing ? "Back to sessions" : "Switch project or worktree"
   return (
-    <section aria-label={said} className="@container flex items-center gap-1 px-2 py-1" data-testid="active-scope">
-      <div className="flex min-w-0 flex-1 items-center gap-1 px-1 text-sm font-semibold" title={said}>
-        <span className="truncate" data-testid={group ? "scope-label" : undefined}>{label}</span>
+    <div className="@container flex shrink-0 items-center gap-1 px-2 py-1" data-testid="active-scope">
+      <Button ref={switcher} autoFocus={browsing} variant={browsing ? "ghost" : "outline"} className="min-w-0 flex-1 justify-start gap-1.5 px-2 font-semibold pointer-coarse:h-11"
+        data-testid="scope-switcher" aria-label={`${action}. ${said}`} title={`${action}. ${said}`} aria-controls={projectsId} aria-expanded={browsing}
+        onClick={toggle} onKeyDown={event => {
+          if (event.key !== (browsing ? "ArrowRight" : "ArrowLeft")) return
+          event.preventDefault()
+          toggle()
+        }}>
+        {browsing ? <><ArrowLeftIcon /><span className="truncate">Sessions</span></> : <span className="truncate" data-testid={group ? "scope-label" : undefined}>{label}</span>}
         {machine && <><MachineMark node={node} /><span className="max-w-1/3 shrink-0 truncate text-xs font-normal text-muted-foreground">{machine}</span></>}
         <ActivityMark activity={elsewhere} prefix={ELSEWHERE} />
-      </div>
+        {!browsing && <ChevronDownIcon className="ml-auto size-3.5 text-muted-foreground" />}
+      </Button>
       {graph}
-    </section>
+    </div>
   )
 }
 
