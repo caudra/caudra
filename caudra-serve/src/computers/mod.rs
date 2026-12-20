@@ -40,6 +40,7 @@ use caudra_computer::desktop::DesktopError;
 use caudra_computer::desktop::a11y::A11yError;
 use caudra_computer::desktop::control::HoldError;
 use caudra_computer::desktop::shots::ShotError;
+use caudra_computer::firewall::Policy;
 use caudra_computer::machine::Machine;
 use caudra_computer::microsandbox::OpenError;
 use caudra_computer::progress::Progress;
@@ -500,6 +501,13 @@ impl<'a> From<&'a Computer> for ComputerView<'a> {
 }
 
 #[derive(Deserialize)]
+#[serde(untagged)]
+enum StartingNetwork {
+    Device(ComputerNetwork),
+    Firewall(Policy),
+}
+
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CreateBody {
     name: String,
@@ -508,7 +516,7 @@ struct CreateBody {
     cpus: Option<u32>,
     memory_mib: Option<u32>,
     disk_gib: Option<u32>,
-    network: Option<ComputerNetwork>,
+    network: Option<StartingNetwork>,
     project: Option<String>,
     /// An image archive on this server's machine to load first, its first image named `image`.
     archive: Option<PathBuf>,
@@ -701,13 +709,19 @@ async fn create(
 ) -> Result<(StatusCode, Response), ComputerRefusal> {
     let Json(body) = body?;
     let service = service(&state)?;
+    let (network, firewall) = match body.network {
+        Some(StartingNetwork::Device(device)) => (Some(device), None),
+        Some(StartingNetwork::Firewall(policy)) => (None, Some(policy)),
+        None => (None, None),
+    };
     let request = CreateRequest {
         name: body.name,
         image: body.image,
         cpus: body.cpus,
         memory_mib: body.memory_mib,
         disk_gib: body.disk_gib,
-        network: body.network,
+        network,
+        firewall,
         project: body.project,
         created_by: USER_CREATOR.to_owned(),
         archive: body.archive,
@@ -1683,6 +1697,32 @@ mod tests {
     #[test_case(b"\tindented\n", "\tindented\n"; "a_tab")]
     fn logs_answer_plain_text(output: &[u8], plain: &str) {
         assert_eq!(plain_text(output), plain);
+    }
+
+    #[test]
+    fn image_launch_uses_the_reviewed_preset_rules() {
+        let rig = Rig::start();
+        let list = || json_of(&rig.as_secret(Method::GET, firewall::PATH, None));
+        let catalog = list();
+        let web = catalog["presets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|preset| preset["id"] == "web")
+            .unwrap();
+        let create =
+            |network| rig.create(json!({"name": NAME, "image": IMAGE, "network": network}));
+        assert!(
+            !create(json!({"version": 2, "mode": "restricted"}))
+                .status
+                .is_success()
+        );
+        let reply = create(web["policy"].clone());
+        assert_eq!(reply.status, StatusCode::ACCEPTED, "{}", reply.body);
+        rig.settled(NAME);
+        let view = &list()["computers"][0];
+        assert_eq!(view["status"], "live");
+        assert_eq!(view["policy"], web["policy"]);
     }
 
     #[test]

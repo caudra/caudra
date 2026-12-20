@@ -366,6 +366,7 @@ async fn registry_flow(
                 template,
                 version: 1,
                 follow,
+                firewall: None,
                 size: size.clone(),
                 home_gib: HOME_GIB,
             })

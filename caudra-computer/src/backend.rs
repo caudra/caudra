@@ -9,7 +9,6 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use caudra_config::computers::ComputerNetwork;
 use microsandbox_image::Reference;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -174,7 +173,7 @@ pub struct CreateSpec {
     pub cpus: u8,
     pub memory_mib: u32,
     pub disk_gib: u32,
-    pub network: ComputerNetwork,
+    pub firewall: Option<Policy>,
     pub ports: Vec<PublishedPort>,
     pub env: Vec<(String, String)>,
     /// Host files copied into the guest's root filesystem before it first boots.

@@ -246,7 +246,6 @@ fn computer_size(size: PtySize) -> ComputerSize {
 mod tests {
     use caudra_computer::backend::{Cancel, ComputerBackend, CreateSpec};
     use caudra_computer::fake::FakeBackend;
-    use caudra_config::computers::ComputerNetwork;
     use caudra_storage::id::ComputerId;
     use tokio::runtime::Builder;
 
@@ -272,7 +271,7 @@ mod tests {
                 cpus: CPUS,
                 memory_mib: MEMORY_MIB,
                 disk_gib: DISK_GIB,
-                network: ComputerNetwork::None,
+                firewall: None,
                 ports: Vec::new(),
                 env: Vec::new(),
                 files: Vec::new(),

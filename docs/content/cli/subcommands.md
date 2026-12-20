@@ -642,7 +642,7 @@ caudra computer template retire <template> --revision <n> --system <id>
 
 ### Disposables and clones
 
-`disposable` starts a [temporary computer](/docs/computers/#start-a-disposable). `run` ties its lifetime to a foreground program. Both default to 60 minutes offline. Use `--minutes` for 1 to 1440 minutes and `--policy` to change the starting firewall. Either command accepts a template and version or a local image and digest.
+`disposable` starts a [temporary computer](/docs/computers/#start-a-disposable). `run` ties its lifetime to a foreground program. Both default to 60 minutes offline. Use `--minutes` for 1 to 1440 minutes and `--policy` to change the starting firewall. Add `--confirm-network` to allow outbound connections. Either command accepts a template and version or a local image and digest.
 
 ```bash
 caudra computer disposable --template <id> --version <n> [--minutes <n>]
@@ -659,7 +659,9 @@ caudra computer discard-clone <source-id> --revision <n> --confirm
 
 ### Computer firewalls
 
-`caudra computer firewall list` shows the computer ID, boot number and firewall revision to use for a [firewall change](/docs/computers/#change-a-firewall). A policy is `offline`, `internet` or a JSON object.
+`caudra computer firewall list` shows the computer ID, boot number and firewall revision to use for a [firewall change](/docs/computers/#change-a-firewall). It also lists [built-in presets](/docs/computers/#choose-firewall-presets) and their rules. Pass `offline`, `internet`, a JSON object or versioned presets to `--policy`. In JSON, `@public` matches any public address.
+
+For example, `caudra computer firewall review --policy github@1+development@1` shows the combined rules. The CLI expands the versions it knows and refuses unknown versions. Use `caudra computer firewall create-profile packages --policy github@1+development@1` to save a separate copy. Allowed destinations can receive uploads.
 
 ```bash
 policy='{"version":1,"mode":"restricted","rules":[{"destination":"example.org","protocol":"tcp","port":443}]}'

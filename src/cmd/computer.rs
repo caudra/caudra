@@ -249,6 +249,7 @@ mod linux {
                         ComputerNetworkArg::None => ComputerNetwork::None,
                     }),
                     project: Some(local_project_id(&cwd)),
+                    firewall: None,
                     created_by: USER_CREATOR.to_owned(),
                     archive: None,
                 };
@@ -1496,6 +1497,7 @@ mod linux {
                     memory_mib: None,
                     disk_gib: None,
                     network: None,
+                    firewall: None,
                     project: None,
                     created_by: USER_CREATOR.to_owned(),
                     archive: None,

@@ -949,6 +949,7 @@ mod tests {
                 template,
                 version,
                 follow: true,
+                firewall: None,
                 size: SIZE,
                 home_gib: HOME_GIB,
             })

@@ -248,6 +248,7 @@ pub struct CreateRequest {
     pub memory_mib: Option<u32>,
     pub disk_gib: Option<u32>,
     pub network: Option<ComputerNetwork>,
+    pub firewall: Option<Policy>,
     pub project: Option<String>,
     /// [`USER_CREATOR`], [`AGENT_CREATOR`] or a session id.
     pub created_by: String,
@@ -749,6 +750,18 @@ impl Computers {
             revision: 0,
         };
         let mut spec = create_spec(&request.name, &image.reference, &settings, &self.config)?;
+        if let Some(policy) = request.firewall {
+            if request.created_by != USER_CREATOR
+                || !self.backend.supports_firewall()
+                || spec.firewall.is_none()
+            {
+                return Err(RegistryError::Invalid(
+                    "A starting firewall requires a user launch with a managed network device."
+                        .to_owned(),
+                ));
+            }
+            spec.firewall = Some(policy.normalize()?.policy);
+        }
         self.check_capacity(None).await?;
         let id = ComputerId::generate();
         let _lease = self.operation_lock(id, &request.name).await?;
@@ -911,16 +924,15 @@ impl Computers {
             Err(BackendError::NotFound(_)) => {}
             Err(error) => return Err(Unmade::before_vm(error)),
         }
-        let firewall =
-            if spec.network == ComputerNetwork::Public && self.backend.supports_firewall() {
-                Some(
-                    self.fresh_policy(computer, Some(Policy::internet()))
-                        .await
-                        .map_err(Unmade::before_vm)?,
-                )
-            } else {
-                None
-            };
+        let firewall = if spec.firewall.is_some() && self.backend.supports_firewall() {
+            Some(
+                self.fresh_policy(computer, spec.firewall.clone())
+                    .await
+                    .map_err(Unmade::before_vm)?,
+            )
+        } else {
+            None
+        };
         match self.backend.create(spec, &report, cancel).await {
             Ok(_) => {}
             Err(error @ BackendError::AlreadyExists(_)) => return Err(Unmade::before_vm(error)),
@@ -2269,7 +2281,7 @@ fn create_spec(
         cpus,
         memory_mib: settings.memory_mib,
         disk_gib: settings.disk_gib,
-        network: settings.network,
+        firewall: (settings.network == ComputerNetwork::Public).then(Policy::internet),
         ports: Vec::new(),
         env: Vec::new(),
         files: Vec::new(),
@@ -3071,7 +3083,7 @@ mod tests {
             cpus: 1,
             memory_mib: DEFAULT_MEMORY_MIB,
             disk_gib: DEFAULT_DISK_GIB,
-            network: ComputerNetwork::Public,
+            firewall: Some(Policy::internet()),
             ports: Vec::new(),
             env: Vec::new(),
             files: Vec::new(),
@@ -3176,7 +3188,14 @@ mod tests {
             let version = publish(&computers, template, FIRST).await;
             let size = size(DEFAULT_CPUS, DEFAULT_MEMORY_MIB, DEFAULT_DISK_GIB);
             let copy = computers
-                .independent_from_template(OTHER.to_owned(), template, version, size, HOME_GIB)
+                .independent_from_template(
+                    OTHER.to_owned(),
+                    template,
+                    version,
+                    size,
+                    HOME_GIB,
+                    Policy::offline(),
+                )
                 .await
                 .unwrap();
             assert_eq!(copy.lifecycle.kind, ComputerKind::Independent);
@@ -3210,20 +3229,23 @@ mod tests {
         block_on(async {
             let (computers, template) = draft(&fixture).await;
             let version = publish(&computers, template, FIRST).await;
-            let linked = computers
-                .new_linked_by(
-                    LinkedRequest {
-                        name: OTHER.to_owned(),
-                        template,
-                        version,
-                        follow: true,
-                        size: size(DEFAULT_CPUS, DEFAULT_MEMORY_MIB, DEFAULT_DISK_GIB),
-                        home_gib: HOME_GIB,
-                    },
-                    OTHER,
-                )
-                .await
-                .unwrap();
+            let mut request = LinkedRequest {
+                name: OTHER.to_owned(),
+                template,
+                version,
+                follow: true,
+                firewall: Some(Policy::from_presets("web@1").unwrap()),
+                size: size(DEFAULT_CPUS, DEFAULT_MEMORY_MIB, DEFAULT_DISK_GIB),
+                home_gib: HOME_GIB,
+            };
+            assert!(
+                computers
+                    .new_linked_by(request.clone(), OTHER)
+                    .await
+                    .is_err()
+            );
+            request.firewall = None;
+            let linked = computers.new_linked_by(request, OTHER).await.unwrap();
             assert_eq!(linked.record.created_by, OTHER);
             let id = linked.record.id;
             let boot = linked.lifecycle.boot;
@@ -3272,6 +3294,7 @@ mod tests {
                     template,
                     version,
                     follow,
+                    firewall: None,
                     size: size(DEFAULT_CPUS, DEFAULT_MEMORY_MIB, DEFAULT_DISK_GIB),
                     home_gib: HOME_GIB,
                 })

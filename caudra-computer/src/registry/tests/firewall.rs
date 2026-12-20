@@ -34,6 +34,35 @@ async fn online(computers: &Computers, name: &str) -> Computer {
 }
 
 #[test]
+fn image_create_installs_a_snapshot_before_boot_and_never_enables_a_disabled_device() {
+    let fixture = Fixture::new();
+    block_on(async {
+        let computers = fixture.open().await;
+        let mut create = request(NAME, IMAGE);
+        let policy = Policy::from_presets("github@1+development@1").unwrap();
+        create.firewall = Some(policy.clone());
+        create.network = Some(ComputerNetwork::None);
+        assert!(computers.create(create.clone()).await.is_err());
+        assert_eq!(fixture.backend.enforced_policy(NAME), None);
+        create.network = Some(ComputerNetwork::Public);
+        let computer = computers.create(create).await.unwrap();
+        assert_eq!(fixture.backend.enforced_policy(NAME), Some(policy.clone()));
+        let view = computers.network_view(&computer).await.unwrap();
+        assert_eq!(view["status"], LIVE);
+        assert_eq!(
+            from_value::<Policy>(view["policy"].clone()).unwrap(),
+            policy
+        );
+        let catalog = computers
+            .firewall_action(FirewallAction::List)
+            .await
+            .unwrap();
+        assert_eq!(catalog["profiles"].as_array().unwrap().len(), 0);
+        assert_eq!(catalog["presets"].as_array().unwrap().len(), 6);
+    });
+}
+
+#[test]
 fn a_firewall_change_cannot_cross_reviewed_dispatch() {
     let mut fixture = Fixture::new();
     fixture.backend = Arc::new(FakeBackend::with_capacity_lock(

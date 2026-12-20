@@ -4,6 +4,7 @@ import { LoaderCircleIcon, PencilRulerIcon, PlusIcon, UploadIcon } from "lucide-
 import { toast } from "sonner"
 
 import type { Computer, ComputerRefusal, Template, TemplateAnswer, TemplateSize } from "@/computers/api"
+import { OFFLINE_POLICY } from "@/computers/firewall"
 import {
   BASE,
   BASE_HINT,
@@ -40,6 +41,7 @@ import {
   versionText,
 } from "@/computers/templates"
 import { INDEPENDENT, INDEPENDENT_DETAIL, launchesOf } from "@/computers/launches"
+import { GIB_NUMBER, sizeValue } from "@/computers/size"
 import type { NodeId } from "@/lib/node"
 import { isComputerRefusal, nodeComputers, useApp } from "@/store"
 import { ServerText } from "#web/components/server-text"
@@ -55,6 +57,7 @@ import { useFocusReturn } from "#web/hooks/use-focus-return"
 import { When } from "#web/apps/manage/parts"
 import { CANCEL, CPUS, DISK, MachineSelect, MEMORY, NAME, NAME_HINT, ON_THIS_MACHINE } from "./create-dialog"
 import { FailedRead, sentence } from "./parts"
+import { useStartingFirewall } from "./launch-network"
 
 const MIB_PER_GIB = 1024
 const REASON_CHANGED = "changed"
@@ -83,7 +86,6 @@ export function refusalText(refusal: ComputerRefusal): string {
   return `${reason}${/[.!?]$/.test(reason) ? "" : "."} ${LATEST_SHOWN}`
 }
 
-/** A size as typed, each a whole number of CPUs or GiB. */
 export interface SizeDraft {
   cpus: string
   memory: string
@@ -95,21 +97,18 @@ type SizeKey = keyof SizeDraft
 
 const SIZE_LABELS: Record<SizeKey, string> = { cpus: CPUS, memory: MEMORY, disk: DISK, home: HOME_DISK }
 
-function whole(text: string): number | null {
-  const value = Number(text.trim())
-  return text.trim() !== "" && Number.isInteger(value) && value > 0 ? value : null
+function amount(key: SizeKey, text: string) {
+  return sizeValue(key === "memory" ? "memory_mib" : key === "cpus" ? "cpus" : "disk_gib", text)
 }
 
-/** The size `draft` asks for, null while a field holds no whole number above zero. */
 export function sizeOf(draft: SizeDraft): TemplateSize | null {
-  const [cpus, memory, disk, home] = [whole(draft.cpus), whole(draft.memory), whole(draft.disk), whole(draft.home)]
+  const [cpus, memory, disk, home] = [amount("cpus", draft.cpus), amount("memory", draft.memory), amount("disk", draft.disk), amount("home", draft.home)]
   if (cpus === null || memory === null || disk === null || home === null) return null
-  return { size: { cpus, memory_mib: memory * MIB_PER_GIB, disk_gib: disk }, home_gib: home }
+  return { size: { cpus, memory_mib: memory, disk_gib: disk }, home_gib: home }
 }
 
-/** `size` as typed, its memory in whole GiB. */
 export function typedSize({ size, home_gib }: TemplateSize): SizeDraft {
-  return { cpus: String(size.cpus), memory: String(Math.max(1, Math.round(size.memory_mib / MIB_PER_GIB))), disk: String(size.disk_gib), home: String(home_gib) }
+  return { cpus: String(size.cpus), memory: String(size.memory_mib / MIB_PER_GIB), disk: String(size.disk_gib), home: String(home_gib) }
 }
 
 /** The size of `computer` as typed, else the defaults. */
@@ -124,12 +123,13 @@ export function SizeFields({ draft, change, disabled }: { draft: SizeDraft; chan
   return (
     <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
       {(Object.keys(SIZE_LABELS) as SizeKey[]).map((key) => {
-        const invalid = whole(draft[key]) === null
+        const invalid = amount(key, draft[key]) === null
+        const memory = key === "memory"
         return (
-          <Field key={key} id={`${id}-${key}`} label={SIZE_LABELS[key]} problem={invalid ? WHOLE : null}>
+          <Field key={key} id={`${id}-${key}`} label={SIZE_LABELS[key]} problem={invalid ? (memory ? GIB_NUMBER : WHOLE) : null}>
             <Input
               id={`${id}-${key}`}
-              inputMode="numeric"
+              inputMode={memory ? "decimal" : "numeric"}
               value={draft[key]}
               disabled={disabled}
               aria-invalid={invalid}
@@ -313,18 +313,20 @@ export function LinkedForm({ node, template, draft, version: initial, name, setN
     if (answer.computer) toast.success(readyText(answer.computer.name))
     leave()
   })
-  const ready = !busy && version !== null && name.trim() !== "" && asked !== null
+  const network = useStartingFirewall(node, OFFLINE_POLICY, [template.id, version, follow, name], busy)
+  const ready = network.ready && !busy && version !== null && name.trim() !== "" && asked !== null
   const submit = (event: FormEvent) => {
     event.preventDefault()
     if (!ready) return
+    const request = { name: name.trim(), template: template.id, version, ...asked, ...(network.firewall && { firewall: network.firewall }) }
     if (follow === "independent") {
       void run(async () => {
-        const answer = await launch(node, { action: "independent", name: name.trim(), template: template.id, version, ...asked })
+        const answer = await launch(node, { action: "independent", ...request })
         return isComputerRefusal(answer) ? answer : { computer: answer ?? undefined }
       })
       return
     }
-    void run(() => change(node, { action: "link", name: name.trim(), template: template.id, version, follow: follow === "follow", ...asked }))
+    void run(() => change(node, { action: "link", follow: follow === "follow", ...request }))
   }
   return (
     <DialogForm onSubmit={submit} noValidate>
@@ -359,7 +361,7 @@ export function LinkedForm({ node, template, draft, version: initial, name, setN
           <Input id={`${id}-name`} autoFocus value={name} disabled={busy} autoComplete="off" autoCapitalize="none" spellCheck={false} onChange={(event) => setName(event.target.value)} className="font-mono pointer-coarse:min-h-11" data-testid={`${testId}-name`} />
         </Field>
         <SizeFields draft={size} change={setSize} disabled={busy} />
-        <p className="text-xs text-muted-foreground">{OFFLINE_START}</p>
+        {network.editor ?? <p className="text-xs text-muted-foreground">{OFFLINE_START}</p>}
         {busy && <p role="status" className="text-xs text-muted-foreground">{KEEPS_STARTING}</p>}
         {failure && <Notice tone="danger" role="alert" data-testid={`${testId}-failed`}><ServerText message={failure} /></Notice>}
       </DialogBody>

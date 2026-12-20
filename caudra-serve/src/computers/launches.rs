@@ -8,6 +8,7 @@ use axum::extract::rejection::JsonRejection;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use caudra_computer::backend::{Command, ExecEvent, Size};
+use caudra_computer::firewall::Policy;
 use caudra_computer::registry::{
     CloneRequest, Computer, Computers, DisposableRequest, ForegroundJob, RegistryError,
     USER_CREATOR,
@@ -43,6 +44,8 @@ enum Action {
         version: u32,
         size: Size,
         home_gib: u32,
+        #[serde(default = "Policy::offline")]
+        firewall: Policy,
     },
     Clone(CloneRequest),
     RetryClone {
@@ -232,11 +235,14 @@ pub(super) async fn request(
             version,
             size,
             home_gib,
+            firewall,
         } => {
             service
                 .mutate(move |computers| async move {
                     let computer = computers
-                        .independent_from_template(name, template, version, size, home_gib)
+                        .independent_from_template(
+                            name, template, version, size, home_gib, firewall,
+                        )
                         .await?;
                     Ok(json!({"computer":ComputerView::from(&computer)}))
                 })

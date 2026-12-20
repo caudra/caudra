@@ -3,6 +3,8 @@ import { PlusIcon } from "lucide-react"
 import { cn } from "cn"
 
 import type { ComputerImage, CreateComputer, ImageArchive } from "@/computers/api"
+import { policyOf } from "@/computers/firewall"
+import { GIB_NUMBER, sizeValue } from "@/computers/size"
 import type { NodeId } from "@/lib/node"
 import { isComputerRefusal, machineLabel, nodeComputers, useApp } from "@/store"
 import { ServerText } from "#web/components/server-text"
@@ -15,6 +17,7 @@ import { Field } from "#web/env/env-sections"
 import { formatBytes } from "#web/lib/bytes"
 import { MachineMark } from "#web/nodes/machine-mark"
 import { FailedRead, sentence } from "./parts"
+import { useStartingFirewall } from "./launch-network"
 
 export const NEW_COMPUTER = "New computer"
 export const NEW_COMPUTER_DETAIL = "It shows in the list right away and starts once its image is ready. Leave a size empty to use the server's default."
@@ -44,7 +47,7 @@ export const WHOLE_NUMBER = "Enter a whole number above zero, or leave it empty.
 /** The Select values of the custom image choices, which no catalog id takes. */
 const OTHER = " other"
 const ARCHIVE = " archive"
-const MIB_PER_GIB = 1024
+const INTERNET = policyOf("internet", [])
 /** How long the archive path rests before the machine reads it. */
 const INSPECT_AFTER_MS = 500
 const PATH_SEPARATOR = /[/\\]/
@@ -172,21 +175,22 @@ export function ImageForm({ node, name, setName, busy, setBusy, before, leave }:
   const custom = image === OTHER
   const { inspection, now } = useInspection(node, archivePath, fromArchive)
   const archive = inspection !== null && "archive" in inspection ? inspection.archive : null
-  const sizes = { cpus: size(cpus), memory: size(memory), disk: size(disk) }
+  const sizes = { cpus: size(cpus), memory: memory.trim() ? sizeValue("memory_mib", memory) : undefined, disk: size(disk) }
   const listed = images?.find((candidate) => candidate.id === image)
   const unavailable = listed?.availability === "unavailable"
   const source = custom ? reference.trim() : fromArchive ? (archive && archiveImage(archive)) ?? "" : image
-  const ready = !busy && !unavailable && name.trim() !== "" && source !== "" && Object.values(sizes).every((value) => value !== null)
+  const { firewall, ready: allowed, editor } = useStartingFirewall(node, network === "public" ? INTERNET : null, [source, archivePath, name], busy)
+  const ready = allowed && !busy && !unavailable && name.trim() !== "" && source !== "" && Object.values(sizes).every((value) => value !== null)
   const submit = async (event: FormEvent) => {
     event.preventDefault()
     if (!ready) return
     const request: CreateComputer = {
       name: name.trim(),
       image: source,
-      ...(network && { network }),
+      ...(network && { network: firewall ?? network }),
       ...(fromArchive && { archive: archivePath.trim() }),
       ...(sizes.cpus && { cpus: sizes.cpus }),
-      ...(sizes.memory && { memory_mib: sizes.memory * MIB_PER_GIB }),
+      ...(sizes.memory && { memory_mib: sizes.memory }),
       ...(sizes.disk && { disk_gib: sizes.disk }),
     }
     setBusy(true)
@@ -197,8 +201,8 @@ export function ImageForm({ node, name, setName, busy, setBusy, before, leave }:
     else leave()
   }
   const sizeField = (label: string, value: string, change: (next: string) => void, field: keyof typeof sizes, testId: string) => (
-    <Field id={`${id}-${field}`} label={label} problem={sizes[field] === null ? WHOLE_NUMBER : null}>
-      <Input id={`${id}-${field}`} inputMode="numeric" placeholder={DEFAULT} value={value} disabled={busy} aria-invalid={sizes[field] === null} onChange={(event) => change(event.target.value)} className="pointer-coarse:min-h-11" data-testid={testId} />
+    <Field id={`${id}-${field}`} label={label} problem={sizes[field] === null ? (field === "memory" ? GIB_NUMBER : WHOLE_NUMBER) : null}>
+      <Input id={`${id}-${field}`} inputMode={field === "memory" ? "decimal" : "numeric"} placeholder={DEFAULT} value={value} disabled={busy} aria-invalid={sizes[field] === null} onChange={(event) => change(event.target.value)} className="pointer-coarse:min-h-11" data-testid={testId} />
     </Field>
   )
   const archiveProblem = inspection !== null && "error" in inspection ? inspection.error : archive && archiveImage(archive) === undefined ? ARCHIVE_UNNAMED : null
@@ -261,8 +265,9 @@ export function ImageForm({ node, name, setName, busy, setBusy, before, leave }:
           {sizeField(MEMORY, memory, setMemory, "memory", "computer-create-memory")}
           {sizeField(DISK, disk, setDisk, "disk", "computer-create-disk")}
         </div>
+        {editor}
         <p className="text-xs text-muted-foreground" data-testid="computer-create-summary">
-          This computer keeps its system and home after a stop. {network === "public" ? "It can reach the public internet." : network === "none" ? "It has no network device." : "It uses this machine's default network settings."}
+          This computer keeps its system and home after a stop. {firewall ? "" : network === "public" ? "It can reach the public internet." : network === "none" ? "It has no network device." : "It uses this machine's default network settings."}
         </p>
         {failure && <Notice tone="danger" role="alert" data-testid="computer-create-failed"><ServerText message={sentence(failure)} /></Notice>}
       </DialogBody>

@@ -12,7 +12,7 @@ use super::{
     runtime,
 };
 use crate::backend::BackendError;
-use crate::firewall::{FirewallError, Mode, Policy, Protocol};
+use crate::firewall::{FirewallError, Mode, Policy, Protocol, presets};
 use crate::microsandbox::host_addresses;
 
 pub const FIREWALL_PROTOCOL: u32 = 1;
@@ -458,7 +458,7 @@ impl Computers {
                     computers.push(self.network_view(&computer).await?);
                 }
                 Ok(
-                    json!({"protocol":FIREWALL_PROTOCOL, "computers":computers, "profiles":profiles}),
+                    json!({"protocol":FIREWALL_PROTOCOL, "computers":computers, "profiles":profiles, "presets":presets()}),
                 )
             }
             FirewallAction::Review { policy } => Ok(json!(policy.normalize()?)),

@@ -23,7 +23,9 @@ A session on the server reaches a linked machine's computers when a `computer` c
 
 ## Create a computer
 
-In `New computer`, choose a machine and an image or [template](#publish-a-template). Names start with a lowercase letter and can also contain digits and hyphens. The catalog offers two images:
+In `New computer`, choose a machine. If it has a [published template](#publish-a-template), `Start from` lets you select the template and its version or start from an image. Otherwise you see only the image picker. Names start with a lowercase letter and can also contain digits and hyphens.
+
+The catalog offers two images:
 
 | Image | What it holds | Processors |
 |---|---|---|
@@ -65,7 +67,7 @@ stateDiagram-v2
   Published --> Draft: Prepare another version
 ```
 
-1. In `Templates`, choose `New template`. Use a local `dev-ubuntu` or `desktop-ubuntu` image you trust. Check its digest against your source. A matching local tag alone does not establish who built it.
+1. In `Templates`, choose `New template`. Use a local `dev-ubuntu` or `desktop-ubuntu` image you trust. Check its digest against your source. A matching local tag alone does not establish who built it. For memory, enter a size in GiB that equals a whole number of MiB, such as `0.5` for 512 MiB.
 2. Open `Admin terminal` in the draft to install packages as root. The draft starts offline. Give it [network access](#change-a-firewall) if needed. Its computers do not inherit that access.
 3. Keep secrets out of the system, including package credentials and private keys. Caudra excludes `/home` and uses temporary storage for `/root`, `/run`, `/tmp`, `/var/tmp` and `/var/log` in the draft. It cannot find all secrets you install elsewhere. Deleting a file does not guarantee its contents are gone from disk.
 4. Choose `Stop and seal`, or `Seal` if the draft is stopped. This ends work in the draft. Choose `Try in a preview` and test the software in the disposable computer that opens.
@@ -75,7 +77,9 @@ The draft can stay stopped. Keep its base image on the machine. A missing image 
 
 ### Choose the next system version
 
-`Follow new versions` gives a linked computer the current version the next time it starts. `Stay on this version` pins it. To switch all followers back, select an older version and choose `Make current`. Running computers keep their system until they stop. Neither action restores older files in `/home`.
+`Follow new versions` gives a linked computer the current version the next time it starts. `Stay on this version` pins it. Later, use the computer's row menu to pin its version or follow the template again. To use a different template, create a new computer from it and copy the files you need.
+
+To switch all followers back, select an older version and choose `Make current`. Running computers keep their system until they stop. Switching versions does not restore older files in `/home`.
 
 Before deleting a version, check which computers and later versions still need it. Stop computers using that system and move their pins first. If another version depends on it, remove that dependency first. `Finish deleting` retries an interrupted deletion.
 
@@ -120,6 +124,23 @@ Review changes before applying them. On a running computer, a confirmed change c
 
 To share rules, open `Firewalls` and choose `New profile`. Editing an individual computer affects only that computer. For a profile edit, review every affected computer and check each result. Some changes can succeed while others fail.
 
+### Choose firewall presets
+
+Open `Firewalls` to see the exact destinations, protocols and ports in each built-in preset. Choose presets under `Network` when starting a disposable or creating a computer from a template or an image with networking enabled. You can also apply presets to an existing computer.
+
+| Preset | Access |
+|---|---|
+| `Offline` | No outbound traffic or DNS |
+| `Web browsing` | TCP ports 80 and 443 on any public address, with DNS for any name |
+| `GitHub` | TCP port 443 on the listed GitHub hosts |
+| `Development` | TCP port 443 on selected package and toolchain hosts for npm, Python, Rust and Go |
+| `Ubuntu updates` | TCP ports 80 and 443 on the listed Ubuntu archive, security and ports hosts |
+| `Internet` | Public TCP and UDP, except ports reserved for name resolution |
+
+Combine presets to allow all their destinations. Choose `Offline` or `Internet` alone. `Web browsing` already covers every port in the other restricted presets. To customize a preset for several computers, choose `Duplicate as profile`.
+
+Presets have version numbers. A saved shortcut, profile or computer keeps its copy of the rules when a preset changes. Select the new version to review its rules. Confirm any wider access before applying it. A shortcut never saves your confirmation.
+
 ### When Caudra cannot confirm a firewall
 
 An unreachable machine has not confirmed a block. Reconnect and check the computer again. If the firewall is unknown, block access before granting more. Caudra tries to block traffic or stop the computer if it cannot verify a change.
@@ -131,7 +152,7 @@ After updating Caudra, stop and start computers still running the older runtime 
 The firewall blocks private networks, cloud metadata and the machine's own addresses. It controls DNS requests and blocks a name that resolves to a private address. Bear these limits in mind:
 
 - A hostname rule permits connections to addresses learned through DNS. Other sites on the same address can be reachable too.
-- Rules do not inspect URLs or decrypt traffic. A permitted service can receive data or carry encrypted DNS requests.
+- Rules restrict destinations and ports. They do not filter HTTP methods, inspect URLs or decrypt traffic. A permitted service can receive uploads or carry encrypted DNS requests.
 - A destination check cannot predict which addresses a name will resolve to. The firewall checks the machine's own addresses when the computer connects.
 
 ## Change the size of a computer
