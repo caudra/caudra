@@ -69,6 +69,7 @@ use crate::mail_ingress::{self, MailIngress};
 use crate::mail_stream;
 use crate::mail_tokens;
 use crate::manage::{self, settings};
+use crate::media;
 use crate::node::{
     Caller, FRAME_ROUTES, FRAMES_PREFIX, NODES_PREFIX, Node, NodeLookup, Nodes, SELF_NODE,
 };
@@ -140,6 +141,7 @@ pub(crate) const PAGE_SANDBOX: &str =
 /// What the hub adds to every reply of a node's interfaces, which no page
 /// renders.
 pub(crate) const INTERFACE_SANDBOX: &str = "sandbox; default-src 'none'";
+const MEDIA_READ_BUDGET: Duration = Duration::from_secs(30);
 /// The headers a node's reply keeps on the hub's origin: none of them
 /// redirects the browser, stores anything on the origin or clears it.
 const NODE_REPLY_HEADERS: [HeaderName; 25] = [
@@ -573,7 +575,13 @@ async fn delivered(
     let answered = async {
         match addressed(nodes, class, caller, request).await {
             Ok((node, request)) => {
-                let reply = node.http(request).await;
+                let reply = if matches!(*request.method(), Method::GET | Method::HEAD)
+                    && request.uri().path().starts_with(media::PREFIX)
+                {
+                    media_read(node, request).await
+                } else {
+                    node.http(request).await
+                };
                 let keys = audit
                     .as_ref()
                     .and_then(|audit| audited_keys(&reply, audit.operation));
@@ -592,6 +600,26 @@ async fn delivered(
         audit.log(response.status(), keys);
     }
     response
+}
+
+async fn media_read(node: Arc<dyn Node>, request: Request) -> Response {
+    let started = Instant::now();
+    let head = request.method() == Method::HEAD;
+    let hold = request
+        .extensions()
+        .get::<Lifetime>()
+        .map(|lifetime| lifetime.hold(MEDIA_READ_BUDGET));
+    let reply = node.http(request).await;
+    tracing::debug!(
+        head,
+        status = reply.status().as_u16(),
+        elapsed_ms = started.elapsed().as_millis(),
+        "received media headers"
+    );
+    match hold {
+        Some(hold) if !head && reply.status().is_success() => reply.map(|body| hold.through(body)),
+        _ => reply,
+    }
 }
 
 /// A request that manages a node, as the hub's audit log names it: who
@@ -1002,13 +1030,14 @@ async fn shutdown(State(state): State<Arc<AppState>>) -> StatusCode {
 
 #[cfg(test)]
 mod tests {
+    use std::convert::Infallible;
     use std::future::ready;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use std::sync::Mutex;
 
     use futures_lite::future;
-    use futures_util::FutureExt;
     use futures_util::future::BoxFuture;
+    use futures_util::{FutureExt, stream};
     use http::Method;
     use http::header::{
         ACCESS_CONTROL_ALLOW_ORIGIN, LINK, LOCATION, ORIGIN, SEC_WEBSOCKET_KEY,
@@ -1033,7 +1062,10 @@ mod tests {
     #[cfg(not(feature = "web-ui"))]
     use crate::test_server::PAGE_PATH;
     use crate::test_server::TestServer;
-    use crate::{LOOPBACK_ONLY, NO_REACHABLE_ADDRESS, REBIND_ADVICE, no_pair_line};
+    use crate::{
+        CONNECTION_LIFETIME, DRAIN_BUDGET, LOOPBACK_ONLY, NO_REACHABLE_ADDRESS, REBIND_ADVICE,
+        no_pair_line,
+    };
 
     const EPHEMERAL_FIELD: &str = "ephemeral";
     const HOST_FIELD: &str = "host";
@@ -1690,6 +1722,59 @@ mod tests {
             );
             ready(page.into_response()).boxed()
         }
+    }
+
+    struct SlowMedia;
+
+    impl Node for SlowMedia {
+        fn connect_acp(&self, _: AcpClient) -> Option<oneshot::Receiver<CloseCode>> {
+            None
+        }
+
+        fn http(&self, request: Request) -> BoxFuture<'static, Response> {
+            let body = if request.method() == Method::HEAD {
+                Body::empty()
+            } else {
+                Body::from_stream(stream::once(async {
+                    time::sleep(DRAIN_BUDGET * 3).await;
+                    Ok::<_, Infallible>(SOME_VALUE)
+                }))
+            };
+            ready(Response::new(body)).boxed()
+        }
+    }
+
+    #[test_case(Method::GET, true; "a_slow_image")]
+    #[test_case(Method::HEAD, false; "metadata_has_no_body")]
+    #[tokio::test(start_paused = true)]
+    async fn a_media_read_on_an_aged_connection_drains_after_its_body(method: Method, held: bool) {
+        let nodes = Nodes::of_self(Arc::new(SlowMedia));
+        let lifetime = Lifetime::starting_now(CONNECTION_LIFETIME);
+        let request = Request::builder()
+            .method(method)
+            .uri(format!("{SELF_PREFIX}{PREFIX}{MEDIA_HASH}"))
+            .extension(lifetime.clone())
+            .body(Body::empty())
+            .unwrap();
+        let caller = Caller {
+            principal: Some(Principal::Cli),
+            same_origin: true,
+            session: None,
+        };
+        time::advance(CONNECTION_LIFETIME - DRAIN_BUDGET).await;
+        let reply = delivered(&nodes, NodeClass::Interface, caller, request, None).await;
+        assert_eq!(reply.status(), StatusCode::OK);
+        lifetime.ended().await;
+        let reading = tokio::spawn(to_bytes(reply.into_body(), SOME_VALUE.len()));
+        let drained = time::timeout(DRAIN_BUDGET * 2, lifetime.drained(DRAIN_BUDGET)).await;
+        assert_eq!(drained.is_err(), held);
+        assert_eq!(
+            reading.await.unwrap().unwrap(),
+            if held { SOME_VALUE } else { "" }
+        );
+        time::timeout(DRAIN_BUDGET * 2, lifetime.drained(DRAIN_BUDGET))
+            .await
+            .unwrap();
     }
 
     /// A node that answers every request with its status and

@@ -6,11 +6,11 @@ import { drawMarks } from "#web/annotate/render"
 import { useCoarsePointer } from "#web/hooks/use-mobile"
 import { copiedImage } from "#web/lib/clipboard"
 import { useSwipePager } from "#web/lib/swipe-pager"
-import { downloadBlob, LOADING_IMAGE, mediaError } from "./client"
-import { useMediaSession, useMediaTarget, useMediaWorktree, useMediaWorktreeKey } from "./context"
+import { downloadBlob, imageNode, LOADING_IMAGE, mediaError } from "./client"
+import { useMediaRetry, useMediaSession, useMediaTarget, useMediaWorktree, useMediaWorktreeKey } from "./context"
 import { drawImage, imageCache, type DecodedImage, type ImageCache } from "./image-cache"
 import { imageKey, images as shared, readImage } from "./image-store"
-import { mediaKey, type ImageMedia } from "@/media/model"
+import type { ImageMedia } from "@/media/model"
 
 const MIN_ZOOM = 1
 const MAX_ZOOM = 8
@@ -52,9 +52,11 @@ export default function ImageViewer({
   const coarse = useCoarsePointer()
   const [own] = useState(imageCache)
   const cache = images ?? own
-  const key = mediaKey(item)
+  const scope = { tree: worktree(), treeKey, node, session }
+  const key = imageKey(item.source, scope)
   const [blob, setBlob] = useState<Blob | null>(() => cache.known(key)?.blob ?? null)
-  const [status, setStatus] = useState(blob ? "" : LOADING_IMAGE)
+  const [error, setError] = useState<unknown>(null)
+  const { attempt, button } = useMediaRetry(error, imageNode(item.source, scope), session)
   const [copyStatus, setCopyStatus] = useState("")
   const [transform, setTransform] = useState({ zoom: 1, x: 0, y: 0 })
   const pointers = useRef(new Map<number, Point>())
@@ -62,16 +64,15 @@ export default function ImageViewer({
   const shown = useRef({ item, neighbours })
   shown.current = { item, neighbours }
   const read = (image: ImageMedia): Read => (signal) =>
-    readImage(image.source, { tree: worktree(), treeKey, node, session }, signal)
+    readImage(image.source, scope, signal)
   const pager = useSwipePager({
     previous: !!neighbours,
     next: !!neighbours,
     enabled: transform.zoom === MIN_ZOOM,
     onTurn: (to) => move?.(to === "previous" ? -1 : 1)
   })
-  const previousKey = neighbours && mediaKey(neighbours.previous)
-  const nextKey = neighbours && mediaKey(neighbours.next)
-  const storeKey = imageKey(item.source, { treeKey, node })
+  const previousKey = neighbours && imageKey(neighbours.previous.source, scope)
+  const nextKey = neighbours && imageKey(neighbours.next.source, scope)
   const overlay = useRef(marks)
   overlay.current = marks
   /** The marks the canvas shows now. */
@@ -90,7 +91,7 @@ export default function ImageViewer({
       context.restore()
     }
     setBlob(image.blob)
-    setStatus("")
+    setError(null)
   }
   useEffect(() => {
     const known = cache.known(key)
@@ -105,40 +106,34 @@ export default function ImageViewer({
       if (live) paint(image)
     }
     const known = cache.known(key)
+    const kept = shared.peek(key)
+    let awaitingRead = !known && !kept
     if (known) show(known)
     else {
-      const kept = shared.peek(storeKey) ?? null
-      setBlob(kept)
-      setStatus(kept ? "" : LOADING_IMAGE)
+      setBlob(kept ?? null)
+      setError(null)
       cache.decoded(key, read(shown.current.item)).then(show, (error) => {
-        if (live) setStatus(mediaError(error))
+        awaitingRead = false
+        if (live) setError(error)
       })
     }
-    return () => {
-      live = false
-      if (canvas.current) canvas.current.width = 0
-    }
-  }, [key, cache, worktree, treeKey, node, session])
-  useEffect(() => {
-    let live = true
-    const unsubscribe = shared.subscribe(storeKey, () => {
-      const swapped = shared.peek(storeKey)
-      if (swapped)
-        cache.replace(key, swapped).then((image) => {
-          if (live) paint(image)
-        }, NOOP)
+    const unsubscribe = shared.subscribe(key, () => {
+      const swapped = shared.peek(key)
+      if (swapped && !awaitingRead) cache.replace(key, swapped).then(show, NOOP)
+      awaitingRead = false
     })
     return () => {
       live = false
       unsubscribe()
+      if (canvas.current) canvas.current.width = 0
     }
-  }, [storeKey, key, cache])
+  }, [key, cache, worktree, treeKey, node, session, attempt])
   useEffect(() => {
     cache.keep([key, previousKey, nextKey].filter((kept) => kept !== undefined))
     const beside = shown.current.neighbours
     if (beside && coarse)
       for (const image of [beside.previous, beside.next])
-        cache.decoded(mediaKey(image), read(image)).catch(NOOP)
+        cache.decoded(imageKey(image.source, scope), read(image)).catch(NOOP)
   }, [key, previousKey, nextKey, coarse, cache, worktree, treeKey, node, session])
   const zoom = (factor: number) =>
     setTransform((value) => ({ ...value, zoom: clampZoom(value.zoom * factor) }))
@@ -273,15 +268,16 @@ export default function ImageViewer({
               transform: `translate(${transform.x}px, ${transform.y}px) scale(${transform.zoom})`
             }}
           />
-          {status && (
+          {(error != null || !blob) && (
             <p className="media-placeholder" role="status">
-              {status}
+              {error != null ? mediaError(error) : LOADING_IMAGE}
+              {button}
             </p>
           )}
-          {pager.peeking && neighbours && (
+          {pager.peeking && neighbours && previousKey && nextKey && (
             <>
-              <ImagePeek item={neighbours.previous} side="previous" cache={cache} read={read(neighbours.previous)} />
-              <ImagePeek item={neighbours.next} side="next" cache={cache} read={read(neighbours.next)} />
+              <ImagePeek image={previousKey} side="previous" cache={cache} read={read(neighbours.previous)} />
+              <ImagePeek image={nextKey} side="next" cache={cache} read={read(neighbours.next)} />
             </>
           )}
         </div>
@@ -293,18 +289,17 @@ export default function ImageViewer({
 /** An image beside the one shown while a finger drags it, drawn no larger
  * than the stage shows it. Until it is read, the stage's background shows. */
 function ImagePeek({
-  item,
+  image: key,
   side,
   cache,
   read
 }: {
-  item: ImageMedia
+  image: string
   side: "previous" | "next"
   cache: ImageCache
   read: Read
 }) {
   const canvas = useRef<HTMLCanvasElement>(null)
-  const key = mediaKey(item)
   useLayoutEffect(() => {
     let live = true
     const element = canvas.current!

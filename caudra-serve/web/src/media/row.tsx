@@ -16,8 +16,8 @@ import { COPY_MARKDOWN } from "#web/chat/selection-markdown"
 import { useShowPanel } from "#web/router"
 import { ARTIFACTS_PANEL, artifactFileName, shownChoice } from "@/media/artifacts"
 import { parseImageCaption } from "./caption"
-import { LOADING_IMAGE, mediaError } from "./client"
-import { useMedia, useMediaSession, useMediaTarget, useMediaWorktree, useMediaWorktreeKey } from "./context"
+import { imageNode, LOADING_IMAGE, mediaError } from "./client"
+import { useMedia, useMediaRetry, useMediaSession, useMediaTarget, useMediaWorktree, useMediaWorktreeKey } from "./context"
 import { Download } from "./download"
 import { imageKey, images, readImage } from "./image-store"
 import { MEDIA_CAPABILITIES, mediaKey, type ImageMedia, type InlineMedia, type MediaItem } from "@/media/model"
@@ -43,13 +43,16 @@ export function ImageThumbnail({ item }: { item: ImageMedia }) {
   const { node } = useMediaTarget()
   const session = useMediaSession()
   const treeKey = useMediaWorktreeKey()
-  const key = imageKey(item.source, { treeKey, node })
+  const scope = { tree: worktree(), treeKey, node }
+  const key = imageKey(item.source, scope)
   const url = useSyncExternalStore(
     useCallback((listener: () => void) => images.subscribe(key, listener), [key]),
     () => images.url(key),
     () => undefined
   )
-  const [failure, setFailure] = useState<{ key: string; message: string } | null>(null)
+  const [failure, setFailure] = useState<{ key: string; error: unknown } | null>(null)
+  const error = !url && near && failure?.key === key ? failure.error : null
+  const { attempt, button } = useMediaRetry(error, imageNode(item.source, scope), session)
   const source = useRef(item.source)
   source.current = item.source
   const cached = url !== undefined
@@ -65,11 +68,12 @@ export function ImageThumbnail({ item }: { item: ImageMedia }) {
   useEffect(() => {
     if (cached || !near) return
     const controller = new AbortController()
+    setFailure(null)
     read(controller.signal).catch((error: unknown) => {
-      if (!controller.signal.aborted) setFailure({ key, message: mediaError(error) })
+      if (!controller.signal.aborted) setFailure({ key, error })
     })
     return () => controller.abort()
-  }, [key, cached, near, read])
+  }, [key, cached, near, read, attempt])
   return (
     <span ref={ref} className="my-2 block" {...{ [COPY_MARKDOWN]: item.source.type === "file" ? `![${item.title}](${item.source.path})` : undefined }}>
       <button
@@ -83,10 +87,11 @@ export function ImageThumbnail({ item }: { item: ImageMedia }) {
         ) : (
           <span className="media-placeholder">
             <ImageIcon className="mx-auto size-6" />
-            {failure?.key === key ? failure.message : LOADING_IMAGE}
+            {error ? mediaError(error) : LOADING_IMAGE}
           </span>
         )}
       </button>
+      {button}
     </span>
   )
 }

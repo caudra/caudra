@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, mock, spyOn, test, type Mock } from "bun:test"
+import { afterEach, beforeEach, expect, jest, mock, spyOn, test, type Mock } from "bun:test"
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
@@ -6,10 +6,10 @@ import { drag, hold, lift, settled, touch, type At, type Finger } from "#web/tes
 import { SELF_NODE } from "@/lib/node"
 import { testNodeId } from "@/test/ids"
 import { imageCache } from "./image-cache"
-import { images as shared, readImage } from "./image-store"
+import { imageKey, images as shared, readImage } from "./image-store"
 import { LOADING_IMAGE } from "./client"
 import ImageViewer, { type Neighbours } from "./image-viewer"
-import { mediaKey, type ImageMedia } from "@/media/model"
+import type { ImageMedia } from "@/media/model"
 
 declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean
@@ -28,6 +28,8 @@ const AROUND_THIRD: Neighbours = { previous: SECOND, next: FIRST }
 const AROUND_THIRD_OF_FOUR: Neighbours = { previous: SECOND, next: FOURTH }
 const COARSE_POINTER = "(pointer: coarse)"
 const NODE = testNodeId("node")
+const STORED = { kind: "image", title: "viewed.jpg", source: { type: "media", sha256: "a".repeat(64), bytes: 5 } } satisfies ImageMedia
+const PAST_BACKOFF = 2000
 const mounted: Root[] = []
 let drawn: Mock<(...args: unknown[]) => void>
 let restore: (() => void)[] = []
@@ -46,6 +48,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  jest.useRealTimers()
   for (const root of mounted.splice(0)) act(() => root.unmount())
   document.body.replaceChildren()
   shared.clear()
@@ -76,6 +79,61 @@ async function mount(item = SECOND, neighbours: Neighbours | undefined = AROUND_
   const show = (shown: ImageMedia, beside = neighbours) => act(() => root.render(viewer(shown, beside)))
   return { move, images, render, show }
 }
+
+test.each(["Retry", "reconnect"])("after three failures %s recovers the viewer once", async (recovery) => {
+  jest.useFakeTimers()
+  const busy = () => new Response("<h1>Gateway</h1>", { status: 503 })
+  const fetch = spyOn(globalThis, "fetch").mockResolvedValueOnce(busy()).mockResolvedValueOnce(busy()).mockResolvedValueOnce(busy())
+    .mockResolvedValueOnce(new Response(new Blob(["image"], { type: "image/jpeg" })))
+  restore.push(() => fetch.mockRestore())
+  const root = createRoot(document.body.appendChild(document.createElement("div")))
+  mounted.push(root)
+  await act(async () => root.render(<ImageViewer item={STORED} />))
+  for (let step = 0; step < 3; step++) await act(async () => jest.advanceTimersByTime(PAST_BACKOFF))
+  expect(fetch).toHaveBeenCalledTimes(3)
+  expect(stage().textContent).toContain("HTTP 503")
+  expect(stage().textContent).not.toContain("<h1>")
+  const retry = stage().querySelector("button")!
+  expect(retry.textContent).toBe("Retry")
+  await act(async () => {
+    if (recovery === "Retry") retry.click()
+    else window.dispatchEvent(new Event("online"))
+  })
+  expect(stage().querySelector("[role=status]")).toBeNull()
+  expect(drawn).toHaveBeenCalledTimes(1)
+  await act(async () => { window.dispatchEvent(new Event("online")) })
+  expect(fetch).toHaveBeenCalledTimes(4)
+})
+
+test("an undecodable image is not fetched or decoded twice", async () => {
+  const fetch = spyOn(globalThis, "fetch").mockResolvedValueOnce(new Response(new Blob(["image"], { type: "image/jpeg" })))
+  restore.push(() => fetch.mockRestore())
+  const decode = mock(async () => { throw new TypeError("Invalid image") })
+  Object.defineProperty(globalThis, "createImageBitmap", { configurable: true, value: decode })
+  const root = createRoot(document.body.appendChild(document.createElement("div")))
+  mounted.push(root)
+  await act(async () => root.render(<ImageViewer item={STORED} />))
+  await act(async () => { window.dispatchEvent(new Event("online")) })
+  expect(stage().textContent).toContain("Invalid image")
+  expect(decode).toHaveBeenCalledTimes(1)
+  expect(fetch).toHaveBeenCalledTimes(1)
+})
+
+test("a late response from a previous node cannot paint over the current image", async () => {
+  let finish!: (response: Response) => void
+  const first = new Promise<Response>((resolve) => { finish = resolve })
+  const jpeg = () => new Response(new Blob(["image"], { type: "image/jpeg" }))
+  const fetch = spyOn(globalThis, "fetch").mockReturnValueOnce(first).mockResolvedValueOnce(jpeg())
+  restore.push(() => fetch.mockRestore())
+  const root = createRoot(document.body.appendChild(document.createElement("div")))
+  mounted.push(root)
+  await act(async () => root.render(<ImageViewer item={STORED} />))
+  await act(async () => root.render(<ImageViewer item={{ ...STORED, source: { ...STORED.source, node: NODE } }} />))
+  expect(fetch.mock.calls[0][1]?.signal?.aborted).toBe(true)
+  await act(async () => finish(jpeg()))
+  expect(drawn).toHaveBeenCalledTimes(1)
+  expect(shared.peek(imageKey(STORED.source))).toBeUndefined()
+})
 
 test("a workbench image reads from its own node without a media provider", async () => {
   const fetch = spyOn(globalThis, "fetch").mockResolvedValue(new Response(new Blob(["image"], { type: "image/png" })))
@@ -206,6 +264,6 @@ test("an image read ahead is dropped once it is no longer beside the one shown",
   await render(THIRD, AROUND_THIRD_OF_FOUR)
   await reads()
 
-  expect(images.known(mediaKey(FIRST))).toBeUndefined()
-  for (const kept of [SECOND, THIRD, FOURTH]) expect(images.known(mediaKey(kept))).toBeDefined()
+  expect(images.known(imageKey(FIRST.source))).toBeUndefined()
+  for (const kept of [SECOND, THIRD, FOURTH]) expect(images.known(imageKey(kept.source))).toBeDefined()
 })
