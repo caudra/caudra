@@ -65,6 +65,8 @@ pub struct LinkedRequest {
     pub template: ComputerId,
     pub version: u32,
     pub follow: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub firewall: Option<Policy>,
     pub size: Size,
     pub home_gib: u32,
 }
@@ -233,6 +235,15 @@ impl Computers {
         owner: &str,
     ) -> Result<Computer, RegistryError> {
         name::validate(&request.name)?;
+        let firewall = match request.firewall {
+            None => Policy::offline(),
+            Some(policy) if owner == USER_CREATOR => policy.normalize()?.policy,
+            Some(_) => {
+                return Err(RegistryError::Invalid(
+                    "Only a user can set a linked computer's starting firewall.".to_owned(),
+                ));
+            }
+        };
         self.check_disks(&request.size, request.home_gib)?;
         let mut record = self
             .child_record(
@@ -252,7 +263,7 @@ impl Computers {
             Some(origin),
             request.home_gib,
             Some(request.version),
-            Policy::offline(),
+            firewall,
         )
         .await
     }

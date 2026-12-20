@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 
-import { OFFLINE_POLICY, policyOf } from "@/computers/firewall"
+import { combinePresets, OFFLINE_POLICY, policyOf, selectedPresets } from "@/computers/firewall"
 import { dropShortcut, keepShortcut, MAX_SHORTCUTS, readShortcuts, type LaunchShortcut } from "@/computers/shortcuts"
 import { testNodeId } from "@/test/ids"
 
@@ -27,6 +27,19 @@ test("a kept shortcut reads back first, replacing one of the same name", () => {
   keepShortcut(storage, SHORTCUT)
   expect(keepShortcut(storage, { ...SHORTCUT, name: " Python sandbox ", minutes: 15 })).toEqual([{ ...SHORTCUT, minutes: 15 }, { ...SHORTCUT, name: "Offline", firewall: OFFLINE_POLICY }])
   expect(readShortcuts(storage).map((shortcut) => shortcut.name)).toEqual([SHORTCUT.name, "Offline"])
+})
+
+test("a shortcut keeps reviewed rules and versions but never consent when a preset changes", () => {
+  const storage = memory()
+  const presets = [{ id: "development", version: 1 }]
+  const newer = { id: "development", version: 2, name: "Development", policy: { ...policyOf("internet", []), version: 1 as const } }
+  const entry = { ...SHORTCUT, presets, consented: true }
+  keepShortcut(storage, entry)
+  const saved = readShortcuts(storage)[0]!
+  expect(saved).toEqual({ ...SHORTCUT, presets })
+  expect(selectedPresets([newer], saved.presets!, saved.firewall)).toBeNull()
+  expect(selectedPresets([{ ...newer, version: 1 }], saved.presets!, saved.firewall)).toBeNull()
+  expect(combinePresets([newer])).not.toEqual(saved.firewall)
 })
 
 test("at most the newest shortcuts are kept", () => {

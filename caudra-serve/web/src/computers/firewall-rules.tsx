@@ -44,7 +44,14 @@ import {
   SERVICE_PORTS,
   serviceLabel,
   SERVICES,
-  serviceText,
+  combinePresets,
+  DESTINATION_LIMIT,
+  OFFLINE_POLICY,
+  selectedPresets,
+  widens,
+  type FirewallPreset,
+  type FirewallView,
+  type PresetRef,
   SUBDOMAINS,
   TOO_MANY_RULES,
   type FirewallDecision,
@@ -56,7 +63,7 @@ import {
   type ServiceName,
 } from "@/computers/firewall"
 import type { NodeId } from "@/lib/node"
-import { useApp } from "@/store"
+import { nodeFirewalls, useApp } from "@/store"
 import { ServerText } from "#web/components/server-text"
 import { Notice } from "#web/components/surfaces/notice"
 import { StatusPill } from "#web/components/surfaces/status-pill"
@@ -106,14 +113,14 @@ function ModeChoice({ mode, choose, disabled }: { mode: FirewallMode; choose: (m
 }
 
 /** The destinations Restricted allows, each with a button that stops allowing it. */
-function RuleList({ rules, remove, disabled }: { rules: FirewallRule[]; remove?: (index: number) => void; disabled: boolean }) {
+export function RuleList({ rules, remove, disabled }: { rules: FirewallRule[]; remove?: (index: number) => void; disabled: boolean }) {
   if (rules.length === 0) return <p className="rounded-lg border border-dashed p-3 text-xs text-muted-foreground" data-testid="firewall-no-rules">{NO_DESTINATIONS}</p>
   return (
     <ul aria-label={ALLOWED_DESTINATIONS} className="flex flex-col divide-y rounded-lg border" data-testid="firewall-rules">
       {rules.map((rule, index) => (
         <li key={`${rule.destination}|${rule.protocol}|${rule.port}|${rule.end_port}|${rule.subdomains}`} className="flex min-h-11 items-center gap-2 px-2.5 py-1.5 text-sm" data-testid="firewall-rule">
           <span className="min-w-0 flex-1 font-mono text-xs break-all">{destinationText(rule)}</span>
-          <StatusPill size="sm" label={serviceText(rule)} />
+          <StatusPill size="sm" label={`${rule.protocol.toUpperCase()} ${rule.port}${rule.end_port ? `–${rule.end_port}` : ""}`} />
           {remove && (
             <Button type="button" variant="ghost" size="icon-sm" className="pointer-coarse:size-11" aria-label={removeRuleLabel(rule)} disabled={disabled} onClick={() => remove(index)} data-testid="firewall-rule-remove">
               <XIcon />
@@ -307,21 +314,72 @@ export function Limits() {
   )
 }
 
-/** The mode, what it lets through, and Restricted's destinations with the form that adds one. Without `edit`, it only
- * shows `policy`. */
-export function PolicyEditor({ node, policy, edit, disabled }: { node: NodeId; policy: FirewallPolicy; edit?: (policy: FirewallPolicy) => void; disabled: boolean }) {
+export function useAccessReview(views: FirewallView[], policy: FirewallPolicy, source: string | null, disabled: boolean) {
+  const [accepted, accept] = useState<string | null>(null)
+  const wider = views.some((view) => widens(view.policy ?? OFFLINE_POLICY, policy))
+  const review = JSON.stringify([views.map(({ id, boot, revision }) => [id, boot, revision]), source, policy])
+  const confirmed = accepted === review
+  if (accepted !== null && (!confirmed || !wider)) accept(null)
+  const prompt = wider && (
+    <label className="flex min-h-11 shrink-0 items-start gap-2 rounded-lg border border-amber-500/30 bg-amber-500/5 p-2.5 text-sm">
+      <Checkbox className="mt-0.5" disabled={disabled} checked={confirmed} onCheckedChange={(checked) => accept(checked === true ? review : null)} data-testid="firewall-consent" />
+      {views.length === 1 ? "Allow this additional access." : `Allow this access for all ${views.length} computers.`}
+    </label>
+  )
+  return { ready: !wider || confirmed, prompt }
+}
+
+export type EditPolicy = (policy: FirewallPolicy, presets?: PresetRef[]) => void
+
+function PresetPicker({ catalog, policy, refs, edit, disabled }: { catalog: FirewallPreset[]; policy: FirewallPolicy; refs: PresetRef[]; edit: EditPolicy; disabled: boolean }) {
+  const selected = refs.length ? selectedPresets(catalog, refs, policy) : []
+  const toggle = (preset: FirewallPreset) => {
+    const next = preset.policy.mode === "restricted"
+      ? catalog.filter((item) => item.policy.mode === "restricted" && (item === preset ? !selected?.includes(item) : selected?.includes(item)))
+      : [preset]
+    edit(combinePresets(next), next.map(({ id, version }) => ({ id, version })))
+  }
+  return (
+    <fieldset className="min-w-0 space-y-1.5" disabled={disabled}>
+      <legend className="text-sm font-medium">Built-in presets</legend>
+      <p className="text-xs text-muted-foreground">Choose presets to replace the rules below with an editable copy. Offline and Internet apply alone.</p>
+      {!selected && <Notice tone="warning" data-testid="firewall-preset-changed">The saved presets ({refs.map((ref) => `${ref.id} v${ref.version}`).join(", ")}) changed or are unavailable. The saved rules still apply. Select a current preset to review its rules.</Notice>}
+      <div className="flex flex-wrap gap-1.5">
+        {catalog.map((preset) => (
+          <Button type="button" size="sm" key={preset.id} aria-pressed={selected?.includes(preset) ?? false} variant={selected?.includes(preset) ? "default" : "outline"} disabled={disabled} onClick={() => toggle(preset)} className="pointer-coarse:min-h-11" data-testid={`firewall-preset-${preset.id}`}>
+            {preset.name} <span className="text-xs opacity-80">v{preset.version}</span>
+          </Button>
+        ))}
+      </div>
+    </fieldset>
+  )
+}
+
+export function PolicyEditor({ node, policy, edit, disabled, presets }: { node: NodeId; policy: FirewallPolicy; edit?: EditPolicy; disabled: boolean; presets?: PresetRef[] }) {
   const id = useId()
+  const catalog = useApp((state) => nodeFirewalls(state, node).catalog)
+  const [selected, setSelected] = useState<PresetRef[]>([])
   const [rules, setRules] = useState(policy.rules)
+  const change: EditPolicy = (next, refs = []) => {
+    if (refs.length) setRules(next.rules)
+    if (presets) edit?.(next, refs)
+    else {
+      setSelected(refs)
+      edit?.(next)
+    }
+  }
   const kept = policy.mode === "restricted" ? policy.rules : rules
   const choose = (mode: FirewallMode) => {
     if (policy.mode === "restricted") setRules(policy.rules)
-    edit?.(policyOf(mode, mode === "restricted" ? kept : []))
+    change(policyOf(mode, mode === "restricted" ? kept : []))
   }
-  const setAll = (next: FirewallRule[]) => edit?.(policyOf("restricted", next))
+  const setAll = (next: FirewallRule[]) => change(policyOf("restricted", next))
   return (
     <>
+      {edit && catalog?.state === "ready" && (catalog.presets || !!presets?.length) && <PresetPicker catalog={catalog.presets ?? []} refs={presets ?? selected} policy={policy} edit={change} disabled={disabled} />}
       <ModeChoice mode={policy.mode} choose={choose} disabled={disabled || !edit} />
       <p className="text-sm" data-testid="firewall-effective">{effectiveText(policy)}</p>
+      {policy.mode !== "offline" && <p className="text-xs text-muted-foreground">{DESTINATION_LIMIT}</p>}
       {policy.mode === "restricted" && (
         <section aria-labelledby={`${id}-rules`} className="flex flex-col gap-2">
           <h3 id={`${id}-rules`} className="text-sm font-medium">{ALLOWED_DESTINATIONS}</h3>

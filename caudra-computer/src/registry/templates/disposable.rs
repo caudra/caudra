@@ -53,6 +53,7 @@ impl Computers {
         version: u32,
         size: Size,
         home_gib: u32,
+        firewall: Policy,
     ) -> Result<Computer, RegistryError> {
         name::validate(&name)?;
         self.check_disks(&size, home_gib)?;
@@ -63,7 +64,7 @@ impl Computers {
             Some(Origin::Independent { from: Some(system) }),
             home_gib,
             Some(version),
-            Policy::offline(),
+            firewall.normalize()?.policy,
         )
         .await
     }

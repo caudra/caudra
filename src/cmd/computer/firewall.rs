@@ -8,7 +8,7 @@ use caudra_computer::registry::{FIREWALL_PROTOCOL, FirewallAction, FirewallTarge
 use caudra_storage::computers::FirewallProfileId;
 use caudra_storage::id::ComputerId;
 use color_eyre::Result;
-use color_eyre::eyre::{Context, bail};
+use color_eyre::eyre::{Context, OptionExt, bail};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -18,7 +18,9 @@ const PROTOCOL: &str = "protocol";
 const LIVE: &str = "live";
 const NEXT_START: &str = "next_start";
 const UNKNOWN: &str = "unknown";
-const INVALID_POLICY: &str = "Use offline, internet or a firewall policy in JSON.";
+const INVALID_POLICY: &str =
+    "Use offline, internet, a versioned preset or a firewall policy in JSON.";
+const LIMITS: &str = "@public means any public address. Rules limit destinations and ports, not HTTP methods or uploads.";
 const DUPLICATE_TARGET: &str = "List each computer only once with --target.";
 const UNREADABLE: &str =
     "Cannot read the firewall result. Check `computer firewall list` before trying again.";
@@ -39,9 +41,10 @@ fn policy(input: &FirewallPolicy) -> Result<Policy> {
 }
 
 pub(super) fn parse_policy(input: &str) -> Result<Policy> {
-    match input {
+    match input.trim() {
         "offline" => Ok(Policy::offline()),
         "internet" => Ok(Policy::internet()),
+        keys if !keys.starts_with('{') && keys.contains('@') => Ok(Policy::from_presets(keys)?),
         json => serde_json::from_str(json).context(INVALID_POLICY),
     }
 }
@@ -173,6 +176,17 @@ fn print_computers(
         }
         let profiles = Vec::<Profile>::deserialize(&answer["profiles"]).context(UNREADABLE)?;
         if !json {
+            if let Some(presets) = answer["presets"].as_array() {
+                println!("{LIMITS}");
+                for preset in presets {
+                    let id = preset["id"].as_str().ok_or_eyre(UNREADABLE)?;
+                    let name = preset["name"].as_str().ok_or_eyre(UNREADABLE)?;
+                    println!(
+                        "Preset {id}@{}  {name}  {}",
+                        preset["version"], preset["policy"]
+                    );
+                }
+            }
             if computers.is_empty() && profiles.is_empty() {
                 println!("No computers or firewall profiles yet.");
             }
@@ -244,6 +258,7 @@ pub(super) fn print(command: &FirewallCommand, answer: &Value, json: bool) -> Re
         FirewallCommand::Review(_) => {
             let review = Review::deserialize(answer).context(UNREADABLE)?;
             if !json {
+                println!("{LIMITS}");
                 println!("{}", serde_json::to_string(&review.policy)?);
                 for warning in review.warnings {
                     let reason = match warning.kind {

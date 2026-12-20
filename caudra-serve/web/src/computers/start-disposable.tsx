@@ -3,7 +3,7 @@ import { ChevronDownIcon, LoaderCircleIcon, TimerIcon } from "lucide-react"
 import { toast } from "sonner"
 
 import type { ComputerRefusal, DisposableRequest, LaunchAction } from "@/computers/api"
-import { OFFLINE_POLICY, widens, type FirewallPolicy } from "@/computers/firewall"
+import { OFFLINE_POLICY, widens, type FirewallPolicy, type PresetRef } from "@/computers/firewall"
 import {
   AT_THE_LATEST,
   COMMAND,
@@ -169,10 +169,16 @@ export function StartDisposableSheet({ machines, start, close }: { machines: Nod
   const size = typed ?? (option ? typedSize(option.size) : null)
   const network = useNodeFirewalls(node)
   const firewalls = !network.error && network.catalog?.state === "ready"
-  const [chosenPolicy, setPolicy] = useState<FirewallPolicy>(OFFLINE_POLICY)
+  const [chosenPolicy, setChosenPolicy] = useState<FirewallPolicy>(OFFLINE_POLICY)
+  const [presets, setPresets] = useState<PresetRef[]>([])
   const policy = firewalls ? chosenPolicy : OFFLINE_POLICY
   const [consentedFor, setConsentedFor] = useState<string | null>(null)
-  const review = JSON.stringify([node, option?.key, view, minutes, policy, view === "task" ? command : null])
+  const setPolicy = (policy: FirewallPolicy, refs: PresetRef[] = []) => {
+    setConsentedFor(null)
+    setPresets(refs)
+    setChosenPolicy(policy)
+  }
+  const review = JSON.stringify([node, option?.key, view, minutes, policy, presets, view === "task" ? command : null])
   const consented = consentedFor === review
   const [shortcuts, setShortcuts] = useState(() => readShortcuts(localStorage))
   const [shortcut, setShortcut] = useState<LaunchShortcut | null>(null)
@@ -206,12 +212,12 @@ export function StartDisposableSheet({ machines, start, close }: { machines: Nod
     setAsked(next.view)
     setMinutes(LIFETIMES.some((value) => value === next.minutes) ? next.minutes : DEFAULT_LIFETIME)
     setTyped(typedSize(next))
-    setPolicy(next.firewall)
+    setPolicy(next.firewall, next.presets)
   }
   const keep = (name: string) => {
     if (!option || !sized || view === "task") return
     try {
-      setShortcuts(keepShortcut(localStorage, { name, node, source: option.key, view, minutes, ...sized, firewall: policy }))
+      setShortcuts(keepShortcut(localStorage, { name, node, source: option.key, view, minutes, ...sized, firewall: policy, presets }))
       toast.success(shortcutSaved(name))
     } catch {
       toast.error(SHORTCUT_NOT_KEPT)
@@ -280,7 +286,7 @@ export function StartDisposableSheet({ machines, start, close }: { machines: Nod
                 )}
                 {needsFirewall ? (
                   <Notice tone="warning" action={<Button type="button" variant="outline" disabled={busy} onClick={() => setPolicy(OFFLINE_POLICY)}>Use Offline</Button>}>This machine has not confirmed support for the selected firewall.</Notice>
-                ) : <LaunchNetwork node={node} policy={policy} choose={setPolicy} consented={consented} consent={(given) => setConsentedFor(given ? review : null)} firewalls={firewalls} disabled={busy} />}
+                ) : <LaunchNetwork key={shortcut?.name ?? node} node={node} policy={policy} presets={presets} choose={setPolicy} consented={consented} consent={(given) => setConsentedFor(given ? review : null)} firewalls={firewalls} disabled={busy} />}
                 <div className="flex flex-col gap-1 text-sm">
                   <span id={`${id}-ends`} className="font-medium">{view === "task" ? AT_THE_LATEST : ENDS_AFTER}</span>
                   <Select value={String(minutes)} disabled={busy} onValueChange={(value) => setMinutes(Number(value))}>

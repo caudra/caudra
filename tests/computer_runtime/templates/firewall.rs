@@ -128,12 +128,14 @@ async fn policies(computers: &Computers, image: &str, tag: &str, _: &StateDir) -
             template,
             version: 1,
             follow: true,
+            firewall: None,
             size,
             home_gib: HOME_GIB,
         })
         .await?;
     let row = listed(computers, FIRST).await?;
     ensure!(row["policy"] == json!(Policy::offline()), "{row}");
+    change(computers, FIRST, Policy::from_presets("web@1")?).await?;
     change(computers, FIRST, Policy::internet()).await?;
     let listener = TcpListener::bind(("127.0.0.1", 0))?;
     listener.set_nonblocking(true)?;
@@ -150,5 +152,11 @@ async fn policies(computers: &Computers, image: &str, tag: &str, _: &StateDir) -
         row["status"] == LIVE && row["policy"] == json!(restricted),
         "{row}"
     );
+    change(
+        computers,
+        FIRST,
+        Policy::from_presets("github@1+development@1")?,
+    )
+    .await?;
     change(computers, FIRST, Policy::offline()).await
 }

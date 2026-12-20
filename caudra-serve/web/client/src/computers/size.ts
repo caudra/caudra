@@ -77,7 +77,7 @@ export function draftOf(size: ComputerSize): SizeDraft {
 }
 
 /** What `text` asks field `field` to be, null when the server takes no such value. */
-function valueOf(field: SizeField, text: string): number | null {
+export function sizeValue(field: SizeField, text: string): number | null {
   const trimmed = text.trim()
   const number = Number(trimmed)
   if (trimmed === "" || !Number.isFinite(number)) return null
@@ -125,7 +125,7 @@ export function sizeEdit(draft: SizeDraft, base: ComputerSize, limits: ComputerS
   const problems: SizeEdit["problems"] = {}
   for (const field of SIZE_FIELDS) {
     if (draft[field].trim() === original[field]) continue
-    const value = valueOf(field, draft[field])
+    const value = sizeValue(field, draft[field])
     if (value === null) problems[field] = field === "memory_mib" ? GIB_NUMBER : WHOLE_NUMBER
     else if (field === "disk_gib" && value < base.disk_gib) problems[field] = DISK_ONLY_GROWS
     else if (limits !== null && value > limits[field]) problems[field] = atMost(field, limits[field])
@@ -141,7 +141,7 @@ export function isEmptyChange(change: SizeChange): boolean {
 /** `draft` with `field` moved by `steps` CPUs or GiB, never below one, nor the disk below `base`. A memory size that is no
  * whole GiB moves to the next whole GiB that way. */
 export function stepped(draft: SizeDraft, field: SizeField, steps: number, base: ComputerSize): SizeDraft {
-  const current = valueOf(field, draft[field]) ?? base[field]
+  const current = sizeValue(field, draft[field]) ?? base[field]
   if (field !== "memory_mib") {
     const floor = field === "disk_gib" ? base.disk_gib : 1
     return { ...draft, [field]: String(Math.max(floor, current + steps)) }
@@ -153,7 +153,7 @@ export function stepped(draft: SizeDraft, field: SizeField, steps: number, base:
 
 /** `draft` with its disk grown by {@link DISK_STEP_GIB}, or doubled. */
 export function grownDisk(draft: SizeDraft, base: ComputerSize, double: boolean): SizeDraft {
-  const current = valueOf("disk_gib", draft.disk_gib) ?? base.disk_gib
+  const current = sizeValue("disk_gib", draft.disk_gib) ?? base.disk_gib
   return { ...draft, disk_gib: String(double ? current * 2 : current + DISK_STEP_GIB) }
 }
 

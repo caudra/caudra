@@ -14,7 +14,6 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use caudra_config::computers::ComputerNetwork;
 use tokio::sync::Notify;
 use tokio::sync::mpsc::{Receiver, Sender, channel};
 use tokio::time::sleep;
@@ -534,7 +533,7 @@ impl ComputerBackend for FakeBackend {
         if let Some(image) = state.remote_images.remove(&spec.image) {
             state.images.insert(spec.image.clone(), image);
         }
-        let policy = (spec.network == ComputerNetwork::Public).then(Policy::internet);
+        let policy = spec.firewall.clone();
         let mut computer = FakeComputer {
             state: ComputerState::Running,
             booted: None,

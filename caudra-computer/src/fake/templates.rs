@@ -3,8 +3,6 @@ use std::mem;
 use std::path::Path;
 use std::time::Instant;
 
-use caudra_config::computers::ComputerNetwork;
-
 use super::{DISK_ONLY_GROWS, FAILED_CREATE, FakeBackend, FakeComputer, FakeFile, FakeState};
 use crate::backend::{
     BackendError, Capture, ComputerInfo, ComputerState, CreateSpec, FreshSource, FreshSpec,
@@ -66,7 +64,7 @@ impl FakeBackend {
 
 impl FakeComputer {
     fn policy_is_live(&self, desktop: Option<&PublishedPort>) -> Result<bool, BackendError> {
-        if self.policy.is_none() && self.spec.network == ComputerNetwork::None {
+        if self.policy.is_none() && self.spec.firewall.is_none() {
             return Err(BackendError::Invalid(NO_NETWORK_DEVICE.into()));
         }
         if !self.spec.ports.iter().eq(desktop) {
@@ -274,7 +272,7 @@ impl FakeState {
                 cpus,
                 memory_mib: spec.size.memory_mib,
                 disk_gib: spec.size.disk_gib,
-                network: ComputerNetwork::None,
+                firewall: None,
                 ports: spec.desktop.clone().into_iter().collect(),
                 env: Vec::new(),
                 files: Vec::new(),
@@ -566,7 +564,7 @@ mod tests {
             cpus: spec.validate()?,
             memory_mib: spec.size.memory_mib,
             disk_gib: spec.size.disk_gib,
-            network: ComputerNetwork::None,
+            firewall: None,
             ports: vec![],
             env: vec![],
             files: vec![],
@@ -711,7 +709,7 @@ mod tests {
             cpus: 1,
             memory_mib: 1024,
             disk_gib: 4,
-            network,
+            firewall: (network == ComputerNetwork::Public).then(Policy::internet),
             ports: vec![],
             env: vec![],
             files: vec![],

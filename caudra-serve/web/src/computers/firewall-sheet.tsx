@@ -58,7 +58,7 @@ import { Button } from "#web/components/ui/button"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "#web/components/ui/select"
 import { Sheet, SheetBody, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from "#web/components/ui/sheet"
 import { useFocusReturn } from "#web/hooks/use-focus-return"
-import { Checker, Limits, MODE_ICON, PolicyEditor, RefusalNotice } from "./firewall-rules"
+import { Checker, Limits, MODE_ICON, PolicyEditor, RefusalNotice, useAccessReview } from "./firewall-rules"
 import { FailedRead } from "./parts"
 
 const OWN = "own"
@@ -285,8 +285,9 @@ function FirewallEditor({ node, machine, computer, view, profiles, views, close 
   const blockedFollowers = followers.filter((follower) => followerProblem(follower, next) !== null)
   const failed = results?.some((result) => outcomeOf(result).tone === "error") ?? false
   const problem = target === null ? UNSUPPORTED_TARGET : unknown && next.mode !== "offline" ? NOT_OFFLINE_ONLY : null
-  const ready = busy === null && !conflict && !disabled && latest.status !== "busy" && problem === null && lines.length > 0 && blockedFollowers.length === 0 && !applyingElsewhere
   const pending = busy !== null || applyingElsewhere
+  const access = useAccessReview(shared ? followers : [latest], next, reviewedProfile, pending || conflict)
+  const ready = access.ready && !pending && !conflict && !disabled && latest.status !== "busy" && problem === null && lines.length > 0 && blockedFollowers.length === 0
 
   const settle = (answer: FirewallView[] | ComputerRefusal) => {
     if (isComputerRefusal(answer)) {
@@ -373,6 +374,7 @@ function FirewallEditor({ node, machine, computer, view, profiles, views, close 
         )}
         <PolicyEditor key={String(source)} node={node} policy={next} edit={attaching || disabled ? undefined : setDraft} disabled={pending} />
         {shared && <Followers followers={followers} policy={next} />}
+        {!disabled && access.prompt}
         {results && results.length > 1 && <ResultList results={results} label={CHANGES} />}
         {!disabled && <Checker node={node} policy={next} />}
         <Limits />

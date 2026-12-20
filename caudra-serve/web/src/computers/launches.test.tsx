@@ -10,6 +10,7 @@ import { createAppStore, StoreContext } from "@/store"
 import { TooltipProvider } from "#web/components/ui/tooltip"
 import { appRouter } from "#web/router"
 import { ComputersPage } from "./computers-page"
+import { sizeOf, typedSize } from "./template-dialogs"
 
 const LIST = computersPath()
 const RUNTIME = `${LIST}/runtime`
@@ -112,6 +113,16 @@ async function mount(page: keyof typeof PAGES, computers: Computer[], templates:
 
 const launches = (sent: Sent[]) => sent.filter((request) => request.path === LAUNCHES).map((request) => request.body)
 const disposable = (overrides: Partial<Lifecycle> = {}) => computer(DISPOSABLE, lifecycle("disposable", { system: 2, deadline_ms: Date.now() + HOUR_MS, ...overrides }))
+
+test("template sizes preserve fractional GiB and accept only whole MiB of memory", () => {
+  const draft = { cpus: "2", memory: "0.5", disk: "16", home: "8" }
+  const size = sizeOf(draft)!
+  expect(size.size.memory_mib).toBe(512)
+  expect(typedSize(size)).toEqual(draft)
+  expect(sizeOf({ ...draft, memory: "0.1" })).toBeNull()
+  expect(sizeOf({ ...draft, cpus: "0.5" })).toBeNull()
+  expect(sizeOf({ ...draft, home: "0.5" })).toBeNull()
+})
 
 test("Start disposable starts the current version with its draft's size, for an hour, and opens a terminal once ready", async () => {
   const { sent } = await mount("disposable", [computer(DRAFT, lifecycle("draft"), "stopped")], SUPPORTED, () => ({ computer: disposable() }))

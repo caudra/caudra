@@ -1,6 +1,6 @@
 import { z } from "zod"
 
-import { firewallPolicySchema } from "@/computers/firewall"
+import { firewallPolicySchema, presetRefSchema } from "@/computers/firewall"
 import { nodeIdSchema } from "@/lib/node"
 import type { TokenStorage } from "@/store/shell"
 
@@ -20,6 +20,7 @@ const shortcutSchema = z.object({
   size: z.object({ cpus: z.number().int().positive(), memory_mib: z.number().int().positive(), disk_gib: z.number().int().positive() }),
   home_gib: z.number().int().positive(),
   firewall: firewallPolicySchema,
+  presets: z.array(presetRefSchema).optional(),
 })
 
 /** A saved way to start a disposable computer, which starts a fresh one each time. */

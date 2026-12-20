@@ -999,7 +999,7 @@ pub enum FirewallProtocol {
 pub struct FirewallPolicy {
     #[arg(
         long,
-        help = r#"Use offline, internet or JSON such as '{"version":1,"mode":"restricted","rules":[{"destination":"example.org","protocol":"tcp","port":443}]}'"#
+        help = "Use offline, internet, a JSON policy or versioned presets such as github@1+development@1"
     )]
     pub policy: String,
 }
@@ -1149,9 +1149,14 @@ pub struct DisposableArgs {
     #[arg(
         long,
         default_value = "offline",
-        help = "Start with offline, internet or a firewall policy in JSON"
+        help = "Start with offline, internet, a JSON policy or versioned presets such as github@1+development@1"
     )]
     pub policy: String,
+    #[arg(
+        long,
+        help = "Allow the reviewed destinations from launch, including uploads"
+    )]
+    pub confirm_network: bool,
     #[command(flatten)]
     pub size: TemplateSize,
 }

@@ -14,7 +14,6 @@ use std::time::Instant;
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use caudra_config::computers::ComputerNetwork;
 use microsandbox::jobs::{JobEvent, JobReplay};
 use microsandbox::logs::LogOptions;
 use microsandbox::protocol::exec::{ExecFailed, ExecFailureKind};
@@ -408,10 +407,10 @@ impl ComputerBackend for MicrosandboxBackend {
             .max_cpus(max_cpus)
             .memory(spec.memory_mib)
             .max_memory(max_memory_mib);
-        builder = match spec.network {
-            ComputerNetwork::None => builder.disable_network(),
-            ComputerNetwork::Public => {
-                let policy = policy::compile_policy(&Policy::internet(), spec.ports.first())?;
+        builder = match &spec.firewall {
+            None => builder.disable_network(),
+            Some(firewall) => {
+                let policy = policy::compile_policy(firewall, spec.ports.first())?;
                 policy::with_policy(builder, policy)
             }
         };

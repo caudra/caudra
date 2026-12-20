@@ -287,7 +287,7 @@ export interface TemplateSize {
  * computer's lifecycle revision. */
 export type TemplateAction =
   | ({ action: "draft"; name: string; image: string; digest: string } & TemplateSize)
-  | ({ action: "link"; name: string; template: string; version: number; follow: boolean } & TemplateSize)
+  | ({ action: "link"; name: string; template: string; version: number; follow: boolean; firewall?: FirewallPolicy } & TemplateSize)
   | { action: "seal"; template: string; revision: number }
   | { action: "preview"; template: string; revision: number; system: number }
   | { action: "publish"; template: string; revision: number; system: number; notes: string }
@@ -307,7 +307,7 @@ export type DisposableRequest = { source: DisposableSource; minutes: number; fir
 export type LaunchAction =
   | ({ action: "start" } & DisposableRequest)
   | { action: "run"; request: DisposableRequest; command: string[] }
-  | ({ action: "independent"; name: string; template: string; version: number } & TemplateSize)
+  | ({ action: "independent"; name: string; template: string; version: number; firewall?: FirewallPolicy } & TemplateSize)
   | { action: "clone"; source: string; boot: number; revision: number; name: string; stop: boolean }
   | { action: "retry_clone"; source: string; revision: number }
   | { action: "discard_clone"; source: string; revision: number }
@@ -334,7 +334,7 @@ export interface CreateComputer {
   cpus?: number
   memory_mib?: number
   disk_gib?: number
-  network?: ComputerNetwork
+  network?: ComputerNetwork | FirewallPolicy
   project?: string
   /** An absolute path of an image archive on the node's machine, loaded first as `image`. */
   archive?: string

@@ -35,10 +35,15 @@ impl Policy {
                 policy = policy.egress(|r| r.deny().cidr(net.to_string()));
             }
         }
+        if self.mode == Mode::Internet
+            || entries
+                .iter()
+                .any(|entry| matches!(entry.target, Target::Public))
+        {
+            policy = policy.egress(|r| r.tcp().udp().port(DNS).allow_host());
+        }
         if self.mode == Mode::Internet {
-            policy = policy
-                .egress(|r| r.tcp().udp().port(DNS).allow_host())
-                .egress(|r| r.tcp().udp().port_range(1, u16::MAX).allow_public());
+            policy = policy.egress(|r| r.tcp().udp().port_range(1, u16::MAX).allow_public());
         }
         for entry in entries {
             let rule = entry.rule;
@@ -47,11 +52,12 @@ impl Policy {
                     Protocol::Tcp => r.tcp(),
                     Protocol::Udp => r.udp(),
                 };
-                let allow = service.port_range(rule.port, rule.end()).allow();
+                let service = service.port_range(rule.port, rule.end());
                 match entry.target {
-                    Target::Network(net) => allow.cidr(net.to_string()),
-                    Target::Name(name) if rule.subdomains => allow.domain_suffix(name),
-                    Target::Name(name) => allow.domain(name),
+                    Target::Public => service.allow_public(),
+                    Target::Network(net) => service.allow().cidr(net.to_string()),
+                    Target::Name(name) if rule.subdomains => service.allow().domain_suffix(name),
+                    Target::Name(name) => service.allow().domain(name),
                 }
             });
         }
