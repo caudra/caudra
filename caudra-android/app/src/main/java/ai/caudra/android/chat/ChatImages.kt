@@ -140,7 +140,7 @@ internal suspend fun loadImage(client: ServerClient, server: Server, session: Se
 }
 
 @Composable
-internal fun ChatImage(path: String, load: suspend () -> ImageBitmap, close: () -> Unit) {
+internal fun ChatImage(path: String, load: suspend () -> ImageBitmap, actions: @Composable () -> Unit = {}, close: () -> Unit) {
     var result by remember(path) { mutableStateOf<Result<ImageBitmap>?>(null) }
     LaunchedEffect(path) {
         result = try {
@@ -155,6 +155,7 @@ internal fun ChatImage(path: String, load: suspend () -> ImageBitmap, close: () 
         Column(Modifier.safeDrawingPadding().padding(12.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(path, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                actions()
                 IconButton(close) { Icon(Icons.Rounded.Close, "Close image") }
             }
             val bitmap = result?.getOrNull()

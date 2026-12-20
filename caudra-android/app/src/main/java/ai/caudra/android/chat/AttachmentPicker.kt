@@ -155,7 +155,7 @@ internal fun AttachmentStrip(files: List<Attachment>, enabled: Boolean = true, r
     val file = preview?.takeIf { it in files } ?: return
     val close = { preview = null }
     if (file.mime.startsWith("image/")) {
-        ChatImage(file.name, { withContext(Dispatchers.Default) { decodeImage(Base64.decode(file.data)) } }, close)
+        ChatImage(file.name, { withContext(Dispatchers.Default) { decodeImage(Base64.decode(file.data)) } }, close = close)
     } else {
         AlertDialog(onDismissRequest = close, title = { Text(file.name, maxLines = 2, overflow = TextOverflow.Ellipsis) }, text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {

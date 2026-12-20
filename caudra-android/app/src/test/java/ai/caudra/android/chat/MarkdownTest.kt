@@ -13,6 +13,19 @@ private fun paragraph(text: String) = Block.Paragraph(listOf(Span(text)))
 private fun inline(markdown: String) = (parseMarkdown(markdown).single() as Block.Paragraph).spans
 
 class MarkdownTest {
+    @Test fun mermaidUsesCompleteLinesUntilTheClosingFenceEvenWhileProseStreams() {
+        val source = "flowchart LR\n A --> B"
+        val open = "```mermaid\n$source"
+        fun first(text: String) = parseMarkdown(streamingText(text)).first() as Block.Code
+        assertTrue(first(open).openDiagram)
+        assertEquals("", settledLines(first(open).text))
+        assertEquals(source, settledLines(first("$open\n").text))
+        assertEquals(source, settledLines(first("$open\n B --").text))
+        val closed = "$open\n B --> C\n```"
+        assertEquals(Block.Code("mermaid", "$source\n B --> C"), first(closed))
+        assertEquals(first(closed), first("$closed\n\nMore text"))
+    }
+
     @Test fun headingsNestedListsQuotesAndRulesKeepTheirStructure() {
         val source = "## Steps\r\n3. first\r\n   - **next**\r\n> note\r\n\r\n---\r\n\r\n#not a heading\r\nlast line"
         assertEquals(

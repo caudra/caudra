@@ -61,7 +61,7 @@ private val PARSER: Parser = Parser.builder()
 internal sealed interface Block {
     data class Paragraph(val spans: List<Span>) : Block
     data class Heading(val spans: List<Span>, val level: Int = 1) : Block
-    data class Code(val language: String, val text: String) : Block
+    data class Code(val language: String, val text: String, val openDiagram: Boolean = false) : Block
     data class Quote(val blocks: List<Block>) : Block
     data class Items(val ordered: Boolean, val start: Int, val items: List<MarkdownItem>) : Block
     data class Table(val alignments: List<Align>, val header: List<List<Span>>, val rows: List<List<List<Span>>>) : Block
@@ -128,7 +128,7 @@ internal fun parseMarkdown(text: String): List<Block> {
     } catch (_: IllegalArgumentException) {
         return listOf(Block.Paragraph(listOf(Span(text))))
     }
-    return Converter().document(root)
+    return Converter(text.endsWith(LINE_BREAK)).document(root)
 }
 
 private fun externalUrl(value: String): Boolean {
@@ -163,7 +163,7 @@ private class Spans {
     }
 }
 
-private class Converter {
+private class Converter(private val endsWithBreak: Boolean) {
     private val notes = HashMap<String, FootnoteDefinition>()
     private val numbers = HashMap<String, Int>()
     private val order = ArrayList<String>()
@@ -201,7 +201,12 @@ private class Converter {
     private fun block(node: Node): Block? = when (node) {
         is Paragraph -> Block.Paragraph(spans(node))
         is Heading -> Block.Heading(spans(node), node.level)
-        is FencedCodeBlock -> Block.Code(node.info.orEmpty().trim().substringBefore(' '), node.literal.removeSuffix(LINE_BREAK))
+        is FencedCodeBlock -> {
+            val language = node.info.orEmpty().trim().substringBefore(' ')
+            val open = language == "mermaid" && node.closingFenceLength == null
+            val text = if (open && endsWithBreak) node.literal else node.literal.removeSuffix(LINE_BREAK)
+            Block.Code(language, text, open)
+        }
         is IndentedCodeBlock -> Block.Code("", node.literal.removeSuffix(LINE_BREAK))
         is HtmlBlock -> Block.Paragraph(listOf(Span(node.literal.removeSuffix(LINE_BREAK))))
         is BlockQuote -> Block.Quote(blocks(node))

@@ -1,3 +1,5 @@
+import java.security.MessageDigest
+
 plugins {
     alias(libs.plugins.android)
     alias(libs.plugins.compose)
@@ -11,6 +13,34 @@ val pushCore = tasks.register<Sync>("pushCore") {
         exclude("**/PushModule.kt")
     }
     into(layout.buildDirectory.dir("generated/push"))
+}
+
+val web = file("../../caudra-serve/web")
+val modules = web.resolve("node_modules")
+val diagramFiles = mapOf(
+    "pele/dist/pele.global.js" to "0b0a46c57a5a6971670c09f5ec4066705bd78505f90fd11adf6260325efa0910",
+    "dompurify/dist/purify.min.js" to "cd37898f9782adf54820c413191b5691803f0f137c799d6edcfd38523b4c2c31",
+    "pele/LICENSE" to "311bccc30de6f7b9cbfb64232bb0c911ccb2191abe316550813ae25b2c7925b9",
+    "dompurify/LICENSE" to "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+)
+val diagramModules = tasks.register<Exec>("diagramModules") {
+    workingDir(web)
+    onlyIf { diagramFiles.keys.any { !modules.resolve(it).isFile } }
+    commandLine("bun", "install", "--frozen-lockfile", "--ignore-scripts")
+}
+val diagramAssets = tasks.register<Sync>("diagramAssets") {
+    dependsOn(diagramModules)
+    inputs.property("files", diagramFiles)
+    inputs.files(diagramFiles.keys.map { modules.resolve(it) })
+    from(modules) {
+        include(diagramFiles.keys)
+        includeEmptyDirs = false
+        eachFile {
+            val hash = MessageDigest.getInstance("SHA-256").digest(file.readBytes()).toHexString()
+            check(hash == diagramFiles.getValue(path)) { "Unexpected $path. Install the web client’s locked dependencies." }
+        }
+    }
+    into(layout.buildDirectory.dir("generated/diagrams"))
 }
 
 android {
@@ -28,6 +58,7 @@ android {
     buildFeatures { compose = true }
     packaging { resources { merges += "META-INF/LICENSE.txt" } }
     sourceSets.named("main") {
+        assets.directories.add("build/generated/diagrams")
         jniLibs.directories.add("../terminal-core/generated/jniLibs")
         resources.directories.add("../terminal-core/generated/resources")
         kotlin.directories.add("../terminal-core/generated/kotlin")
@@ -52,7 +83,7 @@ android {
     if (googlePush) buildTypes.forEach { sourceSets.getByName(it.name).manifest.srcFile("src/embedded/AndroidManifest.xml") }
 }
 
-tasks.named("preBuild") { dependsOn(pushCore) }
+tasks.named("preBuild") { dependsOn(pushCore, diagramAssets) }
 
 dependencies {
     implementation(libs.core)

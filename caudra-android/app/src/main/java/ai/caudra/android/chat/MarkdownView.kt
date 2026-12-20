@@ -89,7 +89,7 @@ private val MIN_CELL_WIDTH = 48.dp
 private val MAX_CELL_WIDTH = 280.dp
 
 private class Ink(
-    private val privateChat: Boolean,
+    val privateChat: Boolean,
     private val image: ((String) -> Unit)?,
     private val review: MutableState<Target?>,
     private val code: Color,
@@ -163,7 +163,7 @@ internal fun Markdown(text: String, modifier: Modifier = Modifier, privateChat: 
                                 Footnote(block, ink) { review.value = null }
                             }
                         }
-                        CompositionLocalProvider(LocalReveal provides reveal) {
+                        CompositionLocalProvider(LocalReveal provides reveal, LocalDiagramStream provides live) {
                             MarkdownBlock(block, ink, 0, if (more && last && at == blocks.lastIndex) COPY_SHOWN_CODE else COPY_CODE)
                         }
                     }
@@ -188,7 +188,9 @@ private fun MarkdownBlock(block: Block, ink: Ink, depth: Int, copyLabel: String 
             }.copy(fontWeight = FontWeight.SemiBold),
             Modifier.semantics { heading() },
         )
-        is Block.Code -> CodeBlock(block, copyLabel)
+        is Block.Code -> if (block.language == "mermaid" && !ink.privateChat && copyLabel == COPY_CODE) {
+            Mermaid(block, LocalDiagramStream.current && block.openDiagram)
+        } else CodeBlock(block, copyLabel)
         is Block.Quote -> Quote(block, ink, depth)
         is Block.Items -> Items(block, ink, depth)
         is Block.Table -> MarkdownTable(block, ink)
