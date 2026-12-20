@@ -140,6 +140,7 @@ private class Connection(val socket: WebSocket, val frames: Channel<Frame>) {
     val peer = RpcPeer { socket.send(it) }
     val answered = mutableSetOf<RpcId>()
     val received = mutableSetOf<String>()
+    var hostFeatures = emptyList<String>()
     var queueFeatures = emptyList<String>()
     var activePrompt: String? = null
     var admission: Admission? = null
@@ -157,6 +158,7 @@ internal class ChatController(
     initialFresh: Fresh? = null,
     private val handoff: Launch? = null,
     private val worker: CoroutineDispatcher = Dispatchers.Default,
+    val side: SideConversation = SideConversation(),
     private val newId: () -> String = { UUID.randomUUID().toString() },
 ) {
     private val scope = CoroutineScope(SupervisorJob() + dispatcher)
@@ -202,6 +204,7 @@ internal class ChatController(
 
     fun close() {
         drop()
+        side.hide()
         scope.cancel()
     }
 
@@ -275,9 +278,11 @@ internal class ChatController(
         mutableState.update { it.copy(notice = null) }
     }
 
-    private fun watchQueue(connection: Connection, result: JSONObject) {
+    private fun sessionFeatures(connection: Connection, result: JSONObject) {
         val id = sessionId ?: return
-        val features = result.optJSONObject("_meta")?.optJSONObject("caudra")?.strings("features").orEmpty()
+        val meta = result.optJSONObject("_meta")?.optJSONObject("caudra")
+        val features = meta?.strings("features").orEmpty()
+        side.features = if (meta?.has("features") == true) features else connection.hostFeatures
         if ("queue/lanes" !in features) return
         connection.queueFeatures = features
         scope.launch {
@@ -312,6 +317,7 @@ internal class ChatController(
     }
 
     fun enqueue(text: String, clearDraft: () -> Unit) {
+        sideCommand(text)?.let { sendSideCommand(it, emptyList(), clearDraft); return }
         val connection = current ?: return
         val id = sessionId ?: return
         if (!state.value.canQueue || text.isBlank()) return
@@ -412,7 +418,8 @@ internal class ChatController(
         val id = checkNotNull(sessionId)
         fun verify() {
             check(current === connection && id == sessionId && state.value.phase == Phase.Ready)
-            check(state.value.entries.any { it is ToolCall && it.deferred == ref })
+            fun contains(entries: List<Entry>) = entries.any { it is ToolCall && it.deferred == ref }
+            check(contains(state.value.entries) || side.exchanges.any { contains(it.entries) })
         }
         val buffer = ref.fetch(id) { params ->
             verify()
@@ -469,6 +476,7 @@ internal class ChatController(
     }
 
     fun send(text: String, files: List<Attachment> = emptyList(), onQueued: (() -> Unit)? = null): Boolean {
+        sideCommand(text)?.let { return sendSideCommand(it, files, onQueued) }
         val prompt = text.trim()
         val draft = Draft(prompt, files)
         val connection = current
@@ -515,6 +523,70 @@ internal class ChatController(
             }
         }
         return true
+    }
+
+    private fun sendSideCommand(request: SideQuestion, files: List<Attachment>, clearDraft: (() -> Unit)?): Boolean {
+        val problem = when {
+            files.isNotEmpty() -> "Remove attachments before asking a side question."
+            sessionId == null -> "Open a session before asking a side question."
+            state.value.phase != Phase.Ready -> "Reconnect to ask a side question."
+            !side.supported -> SIDE_UNSUPPORTED
+            else -> null
+        }
+        if (problem != null) {
+            mutableState.update { it.copy(notice = problem) }
+            return false
+        }
+        side.show()
+        if (request.label.isNotBlank() && !askSide(request)) return false
+        clearDraft?.invoke()
+        return true
+    }
+
+    fun askSide(request: SideQuestion): Boolean {
+        val connection = current ?: return false
+        val id = sessionId ?: return false
+        if (state.value.phase != Phase.Ready || !side.begin(request)) return false
+        val params = request.params(id, side.fresh)
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                val reply = withTimeoutOrNull(PAGE_TIMEOUT_MS) { connection.peer.request(BTW_ASK, params) }
+                if (current !== connection) return@launch
+                if (reply == null || reply.text("asideId").isNullOrBlank()) {
+                    side.refused("The server didn’t confirm the side question.")
+                } else side.accepted(request, reply)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                if (current === connection) side.refused(reason(failure))
+            }
+        }
+        return true
+    }
+
+    fun stopSide() {
+        val connection = current ?: return
+        val id = sessionId ?: return
+        val active = side.active ?: return
+        if (side.stopping != null || side.sending || active.runId == null && active.from != null) return
+        side.stopping = active
+        val params = JSONObject().put("sessionId", id).put("runId", active.runId)
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                val reply = withTimeoutOrNull(PAGE_TIMEOUT_MS) { connection.peer.request(BTW_CANCEL, params) }
+                if (current === connection && side.stopping === active && reply?.optBoolean("cancelled") != true) {
+                    side.stopping = null
+                    side.error = "Couldn’t stop the side question."
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                if (current === connection && side.stopping === active) {
+                    side.stopping = null
+                    side.error = reason(failure)
+                }
+            }
+        }
     }
 
     fun manage(open: Boolean) {
@@ -614,6 +686,7 @@ internal class ChatController(
             if (current !== opened) return
             val capabilities = init.optJSONObject("agentCapabilities")
             val features = capabilities?.optJSONObject("_meta")?.optJSONObject("caudra")?.strings("features").orEmpty()
+            opened.hostFeatures = features
             val attachments = AttachmentSupport.parse(capabilities?.optJSONObject("promptCapabilities"), "prompt/pdf" in features)
             val loaded = if (id != null && cwd != null) {
                 transcript.clear()
@@ -624,7 +697,7 @@ internal class ChatController(
                 mutableState.update { it.copy(phase = Phase.Ready, retrySafe = PROMPT_RETRY in features, attachments = attachments,
                     entries = entries, title = renamed ?: transcript.title ?: it.title,
                     controls = loaded?.let(::controls), history = loaded?.let(History::fromLoad)) }
-                if (loaded != null) watchQueue(opened, loaded)
+                if (loaded != null) sessionFeatures(opened, loaded)
                 drain()
             }
         } catch (cancelled: CancellationException) {
@@ -798,7 +871,7 @@ internal class ChatController(
         val id = result.getString("sessionId")
         sessionId = id
         mutableState.update { it.copy(sessionId = id, controls = controls(result)) }
-        watchQueue(connection, result)
+        sessionFeatures(connection, result)
         return id
     }
 
@@ -874,6 +947,9 @@ internal class ChatController(
                 }
             }
             STRUCTURED_EVENT -> if (ours(params)) transcript.event(params)
+            BTW_STARTED, BTW_UPDATE, BTW_ENDED -> if (sessionId != null && params.text("sessionId") == sessionId) {
+                side.receive(notification.method, params)
+            }
             QUEUE_CHANGED -> if (params.text("sessionId") == sessionId) queueChanged(connection, params)
             TURN_STARTED -> if (ours(params)) {
                 val id = params.text("promptId")
@@ -929,6 +1005,7 @@ internal class ChatController(
     }
 
     private fun flush() {
+        side.active?.flush()
         if (state.value.phase == Phase.Connecting) return
         val title = renamed ?: transcript.title
         if (!transcript.changed && (title == null || title == state.value.title)) return
@@ -948,6 +1025,7 @@ internal class ChatController(
     private fun drop() {
         val connection = current ?: return
         current = null
+        side.disconnect()
         if (connection.admission != null) mutableState.update { it.copy(sending = false, notice = QUEUE_UNKNOWN) }
         connection.peer.close(ConnectionLost(CONNECTION_CLOSED))
         connection.frames.close()

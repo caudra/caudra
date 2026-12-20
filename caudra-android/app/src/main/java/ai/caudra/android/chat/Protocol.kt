@@ -36,6 +36,11 @@ internal const val QUESTION_RESOLVED = "_caudra/question/resolved"
 internal const val SESSION_RENAMED = "_caudra/session/renamed"
 internal const val SESSION_CLOSED = "_caudra/session/closed"
 internal const val SESSION_HOST_ENDED = "_caudra/session/hostEnded"
+internal const val BTW_ASK = "_caudra/btw/ask"
+internal const val BTW_CANCEL = "_caudra/btw/cancel"
+internal const val BTW_STARTED = "_caudra/btw/started"
+internal const val BTW_UPDATE = "_caudra/btw/update"
+internal const val BTW_ENDED = "_caudra/btw/ended"
 
 internal const val METHOD_NOT_FOUND = -32601
 internal const val NOT_SENT = "The connection to the server is closed."

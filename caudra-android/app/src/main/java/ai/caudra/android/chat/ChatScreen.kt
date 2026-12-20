@@ -43,6 +43,7 @@ import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -141,10 +142,12 @@ private class ServerLink(private val client: ServerClient, private val server: S
 internal class ChatDrafts {
     val messages = mutableMapOf<String, Draft>()
     val notes = mutableStateMapOf<String, List<PassageNote>>()
+    val sides = mutableMapOf<String, SideConversation>()
 
     fun clear() {
         messages.clear()
         notes.clear()
+        sides.clear()
     }
 }
 
@@ -167,7 +170,8 @@ internal fun ChatScreen(
     val controller = remember(client, server.id, session?.key, host) {
         val opening = session?.let { Opening(it.id, it.node, it.title, host) } ?: created?.let { Opening(it, createdNode, "", host) }
         ChatController(ServerLink(client, server, push), opening, outbox, target = target, recent = live.find { it.key == last },
-            initialFresh = branch?.let { Fresh(it, base) }, handoff = handoff)
+            initialFresh = branch?.let { Fresh(it, base) }, handoff = handoff,
+            side = opening?.let { drafts.sides["${it.node}/${it.id}"] } ?: SideConversation())
     }
     DisposableEffect(controller) {
         if (queue == null) controller.start()
@@ -210,6 +214,9 @@ internal fun ChatScreen(
     }
     val draftKey = if (handoff == null) "new:${destination.orEmpty()}" else "queue:${destination}:${handoff.shown.item.key}"
     val route = current?.key ?: draftKey
+    LaunchedEffect(controller, route) {
+        if (current != null) drafts.sides[route] = controller.side
+    }
     var draft by remember { mutableStateOf(drafts.messages[route] ?: Draft()) }
     val activeRoute by rememberUpdatedState(route)
     fun edit(value: Draft) {
@@ -357,16 +364,21 @@ private fun Chat(
             }, close = { searching = false }, earlier = controller::earlier)
             val controls = state.controls
             var settings by remember { mutableStateOf(false) }
-            if (!searching && (controls != null || onNext != null && ask == null)) {
+            val side = controller.side
+            val showSide = state.sessionId != null && (side.supported || side.exchanges.isNotEmpty() || side.draft.isNotEmpty())
+            if (side.open) SideSheet(side, state, controller::askSide, controller::stopSide, controller::output, controller::reconnect, ::insert)
+            if (!searching && (controls != null || onNext != null && ask == null || showSide)) {
                 Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                     if (controls != null) {
                         TextButton({ settings = true }, Modifier.weight(1f, fill = false)) {
                             Icon(Icons.Rounded.Tune, "Session controls", Modifier.size(18.dp))
-                            Text(controls.summary, Modifier.padding(start = 8.dp), color = if (controls.elevated) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary)
+                            Text(controls.summary, Modifier.padding(start = 8.dp), maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                color = if (controls.elevated) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary)
                         }
                         if (settings) ControlsSheet(controls, !state.canSend, { settings = false }, controller::configure, session)
                     }
                     if (onNext != null && ask == null) TextButton(onNext) { Text("Next waiting") }
+                    if (showSide) SideButton(side)
                 }
             }
             if (ask != null) {
@@ -468,13 +480,29 @@ internal fun Conversation(
     cite: (String) -> Unit, review: (List<PassageSource>) -> Unit,
     read: suspend (OutputRef) -> List<OutputSection>,
 ) {
+    val newest = state.entries.lastOrNull()?.key
+    ConversationList(list, searching, newest, state.running) {
+        if (state.running) item(key = WORKING_KEY) { Working(state.stopping) }
+        items(state.entries.asReversed(), key = { it.key }, contentType = { it::class }) {
+            EntryRow(it, read, !state.sending, cite, review, streaming = state.running && it.key == newest)
+        }
+        val history = state.history
+        if (!searching && history != null && state.phase == Phase.Ready) item(key = "history:${history.cursor}") {
+            Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                EarlierMessages(history, earlier)
+            }
+        }
+    }
+}
+
+@Composable
+internal fun ConversationList(list: LazyListState, searching: Boolean, newest: String?, running: Boolean, content: LazyListScope.() -> Unit) {
     val scope = rememberCoroutineScope()
     var following by rememberSaveable { mutableStateOf(!list.canScrollBackward) }
     LaunchedEffect(list, list.isScrollInProgress, searching) {
         if (!list.isScrollInProgress) following = !list.canScrollBackward
     }
-    val newest = state.entries.lastOrNull()?.key
-    LaunchedEffect(newest, state.running) {
+    LaunchedEffect(newest, running) {
         if (!searching && following && !list.isScrollInProgress) list.scrollToItem(0)
     }
     Box(Modifier.fillMaxSize()) {
@@ -484,18 +512,8 @@ internal fun Conversation(
             reverseLayout = true,
             contentPadding = PaddingValues(horizontal = 20.dp, vertical = 16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
-        ) {
-            if (state.running) item(key = WORKING_KEY) { Working(state.stopping) }
-            items(state.entries.asReversed(), key = { it.key }, contentType = { it::class }) {
-                EntryRow(it, read, !state.sending, cite, review, streaming = state.running && it.key == newest)
-            }
-            val history = state.history
-            if (!searching && history != null && state.phase == Phase.Ready) item(key = "history:${history.cursor}") {
-                Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                    EarlierMessages(history, earlier)
-                }
-            }
-        }
+            content = content,
+        )
         if (!following) FilledTonalIconButton(
             onClick = { scope.launch { list.scrollToItem(0); following = true } },
             modifier = Modifier.align(Alignment.BottomEnd).padding(12.dp),
@@ -555,13 +573,31 @@ private fun Offline(reason: String, reconnect: () -> Unit) {
 }
 
 @Composable
-private fun Notice(text: String, dismiss: () -> Unit) {
+internal fun Notice(text: String, dismiss: () -> Unit) {
     val colors = MaterialTheme.colorScheme
     Surface(shape = RoundedCornerShape(18.dp), color = colors.errorContainer) {
         Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(text, Modifier.weight(1f).padding(vertical = 12.dp), style = MaterialTheme.typography.bodyMedium, color = colors.onErrorContainer)
             IconButton(dismiss) { Icon(Icons.Rounded.Close, DISMISS, tint = colors.onErrorContainer) }
         }
+    }
+}
+
+@Composable
+internal fun ComposerInput(text: String, edit: (String) -> Unit, placeholder: String, readOnly: Boolean, modifier: Modifier, maxLines: Int = COMPOSER_MAX_LINES) {
+    val colors = MaterialTheme.colorScheme
+    Box(modifier.padding(horizontal = 8.dp, vertical = 12.dp)) {
+        BasicTextField(
+            value = text,
+            onValueChange = edit,
+            readOnly = readOnly,
+            modifier = Modifier.fillMaxWidth(),
+            textStyle = MaterialTheme.typography.bodyLarge.copy(color = colors.onSurface),
+            cursorBrush = SolidColor(colors.primary),
+            maxLines = maxLines,
+            keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
+        )
+        if (text.isEmpty()) Text(placeholder, style = MaterialTheme.typography.bodyLarge, color = colors.onSurfaceVariant)
     }
 }
 
@@ -575,20 +611,12 @@ private fun Composer(draft: Draft, onDraft: (Draft) -> Unit, state: ChatState, o
     Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(28.dp), color = colors.surfaceContainerHigh) {
         Row(Modifier.padding(6.dp), verticalAlignment = Alignment.Bottom) {
             AttachmentPicker(draft, state.attachments, !state.sending, loading, { loading = it }, onDraft, { problem = it })
-            Box(Modifier.weight(1f).padding(horizontal = 8.dp, vertical = 12.dp)) {
-                BasicTextField(
-                    value = draft.text,
-                    onValueChange = { onDraft(draft.copy(text = it)) },
-                    readOnly = state.sending,
-                    modifier = Modifier.fillMaxWidth(),
-                    textStyle = MaterialTheme.typography.bodyLarge.copy(color = colors.onSurface),
-                    cursorBrush = SolidColor(colors.primary),
-                    maxLines = COMPOSER_MAX_LINES,
-                    keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
-                )
-                if (draft.text.isEmpty()) Text(PLACEHOLDER, style = MaterialTheme.typography.bodyLarge, color = colors.onSurfaceVariant)
-            }
+            ComposerInput(draft.text, { onDraft(draft.copy(text = it)) }, PLACEHOLDER, state.sending, Modifier.weight(1f))
             when {
+                sideCommand(draft.text) != null && !state.sending -> {
+                    FilledIconButton(onClick = onSend, enabled = !loading) { Icon(Icons.Rounded.ChatBubbleOutline, "Ask on the side") }
+                    if (state.running) FilledTonalIconButton(onClick = onStop, enabled = !state.stopping) { Icon(Icons.Rounded.Stop, STOP) }
+                }
                 state.running -> {
                     if (state.canQueue && draft.text.isNotBlank() && draft.files.isEmpty() && !loading) {
                         FilledIconButton(onClick = onQueue) { Icon(Icons.Rounded.ListAlt, "Queue next") }
