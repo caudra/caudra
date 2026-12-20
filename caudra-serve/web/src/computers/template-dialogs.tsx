@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from "react"
 import { cn } from "cn"
-import { LoaderCircleIcon, PencilRulerIcon, PlusIcon, UploadIcon } from "lucide-react"
+import { FolderOpenIcon, LoaderCircleIcon, PencilRulerIcon, PlusIcon, UploadIcon } from "lucide-react"
 import { toast } from "sonner"
 
 import type { Computer, ComputerRefusal, Template, TemplateAnswer, TemplateSize } from "@/computers/api"
@@ -39,6 +39,7 @@ import {
   versionsOf,
   versionText,
 } from "@/computers/templates"
+import { DRAFT_HOME_EXCLUDED, INITIAL_HOME, INITIAL_HOME_PUBLISH, INITIAL_HOME_SECRETS, SYSTEM, SYSTEM_PUBLISH, VIEW } from "@/computers/initial-home"
 import { INDEPENDENT, INDEPENDENT_DETAIL, launchesOf } from "@/computers/launches"
 import type { NodeId } from "@/lib/node"
 import { isComputerRefusal, nodeComputers, useApp } from "@/store"
@@ -392,7 +393,7 @@ export function LinkedComputerDialog({ node, template, draft, version, close }: 
 
 /** Publishes the tried candidate `system` as the template's next version: its notes, what goes in and what does not,
  * and who updates and who stays. Stays open on why the node refused it. */
-export function PublishDialog({ node, template, system: systemId, linked, close }: { node: NodeId; template: Template; system: number; linked: Computer[]; close: () => void }) {
+export function PublishDialog({ node, template, system: systemId, linked, close, viewHome, summary }: { node: NodeId; template: Template; system: number; linked: Computer[]; close: () => void; viewHome?: () => void; summary?: string }) {
   const id = useId()
   const returnFocus = useFocusReturn(true)
   const change = useApp((state) => state.changeTemplates)
@@ -438,10 +439,23 @@ export function PublishDialog({ node, template, system: systemId, linked, close 
             </Field>
             <DetailList>
               {system && <DetailRow name={SOURCE}><span>Sealed <When at={system.sealed_ms} /></span></DetailRow>}
-              <DetailRow name={NOT_INCLUDED}>{HOME_EXCLUDED}</DetailRow>
+              <DetailRow name={SYSTEM}>{SYSTEM_PUBLISH}</DetailRow>
+              {viewHome && (
+                <DetailRow name={INITIAL_HOME}>
+                  <span className="flex flex-col items-start gap-1" data-testid="template-publish-initial-home">
+                    <span>{INITIAL_HOME_PUBLISH}</span>
+                    {summary && <span className="font-medium" data-testid="template-publish-home-summary">{summary}</span>}
+                    <Button type="button" size="xs" variant="outline" disabled={busy} className="pointer-coarse:min-h-11" onClick={viewHome} data-testid="template-publish-view-home">
+                      <FolderOpenIcon aria-hidden />
+                      {VIEW}
+                    </Button>
+                  </span>
+                </DetailRow>
+              )}
+              <DetailRow name={NOT_INCLUDED}>{viewHome ? DRAFT_HOME_EXCLUDED : HOME_EXCLUDED}</DetailRow>
               {system && <DetailRow name={SIZE}>{capacityText(system.size_bytes)}</DetailRow>}
             </DetailList>
-            <Notice tone="warning">{SECRETS_WARNING}</Notice>
+            <Notice tone="warning">{viewHome ? INITIAL_HOME_SECRETS : SECRETS_WARNING}</Notice>
             <section aria-labelledby={`${id}-who`} className="flex flex-col gap-1 text-sm">
               <h3 id={`${id}-who`} className="font-medium">{WHO_UPDATES}</h3>
               <ul className="flex list-disc flex-col gap-0.5 pl-5 text-xs" data-testid="template-publish-reach">

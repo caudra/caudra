@@ -14,28 +14,30 @@ export const PASTE_EDITOR_LABEL = "Pasted text"
 /** Text with line numbers, find, and its own undo, starting from `value`.
  * `path` names the file whose language colours it, if any. Without
  * `onChange` the text is read-only and the editor leaves focus where it is;
- * with it, the editor takes focus on mount. `view` holds the editor while it shows. */
+ * with it, the editor takes focus on mount unless `autoFocus` is false. `view` holds the editor while it shows. */
 export function PasteEditorBody({
   value,
   onChange,
   view,
   label = PASTE_EDITOR_LABEL,
-  path
+  path,
+  autoFocus = true
 }: {
   value: string
   onChange?: (value: string) => void
   view?: RefObject<EditorView | null>
   label?: string
   path?: string
+  autoFocus?: boolean
 }) {
   const host = useRef<HTMLDivElement>(null)
   const changed = useRef(onChange)
   changed.current = onChange
-  const initial = useRef({ value, editable: onChange !== undefined, label, path })
+  const initial = useRef({ value, editable: onChange !== undefined, label, path, autoFocus })
 
   useEffect(() => {
     if (!host.current) return
-    const { value, editable, label, path } = initial.current
+    const { value, editable, label, path, autoFocus } = initial.current
     const highlight = new Compartment()
     const syntax = new Compartment()
     const editor = new EditorView({
@@ -70,7 +72,7 @@ export function PasteEditorBody({
       })
     const unfollow = followTheme(editor, highlight)
     if (view) view.current = editor
-    if (editable) editor.focus()
+    if (editable && autoFocus) editor.focus()
     return () => {
       live = false
       unfollow()

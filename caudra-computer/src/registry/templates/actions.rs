@@ -240,6 +240,7 @@ impl Computers {
             return Err(LifecycleError::Changed("template").into());
         }
         let disk = SystemDisk::read(&saved)?;
+        self.clear_inspector(template).await?;
         let revision = if saved.state == SystemState::Retired {
             revision
         } else {

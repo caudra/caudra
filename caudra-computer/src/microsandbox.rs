@@ -2,6 +2,7 @@
 //! neither `MSB_HOME` nor the user's own `~/.microsandbox` settings take part.
 
 mod homes;
+mod initial_home;
 mod policy;
 mod templates;
 
@@ -364,6 +365,10 @@ impl ComputerBackend for MicrosandboxBackend {
 
     async fn launch(&self, spec: &FreshSpec) -> Result<ComputerInfo, BackendError> {
         self.launch_fresh(spec).await
+    }
+
+    async fn initial_home(&self, name: &str, request: Vec<u8>) -> Result<Bytes, BackendError> {
+        self.run_home_helper(name, request).await
     }
 
     fn supports_firewall(&self) -> bool {

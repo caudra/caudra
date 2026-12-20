@@ -1,5 +1,7 @@
 #[path = "templates/firewall.rs"]
 mod firewall;
+#[path = "templates/initial_home.rs"]
+mod initial_home;
 
 use std::env;
 use std::fs::File;
@@ -328,12 +330,7 @@ async fn publish(computers: &Computers, id: ComputerId, version: u32) -> Result<
     Ok(())
 }
 
-async fn registry_flow(
-    computers: &Computers,
-    image: &str,
-    tag: &str,
-    state: &StateDir,
-) -> Result<()> {
+async fn make_draft(computers: &Computers, image: &str, tag: &str) -> Result<(ComputerId, Size)> {
     let digest = computers
         .backend()
         .inspect_image(tag)
@@ -358,6 +355,16 @@ async fn registry_flow(
     if draft.record.desktop_port.is_some() {
         ready_desktop(computers, DRAFT).await?;
     }
+    Ok((template, size))
+}
+
+async fn registry_flow(
+    computers: &Computers,
+    image: &str,
+    tag: &str,
+    state: &StateDir,
+) -> Result<()> {
+    let (template, size) = make_draft(computers, image, tag).await?;
     publish(computers, template, 1).await?;
     for (name, follow) in [(FIRST, true), (SECOND, false)] {
         let linked = computers

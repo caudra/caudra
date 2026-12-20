@@ -23,6 +23,7 @@ use crate::progress::{Phase, Progress};
 pub(super) mod actions;
 pub(super) mod cloning;
 pub(super) mod disposable;
+pub(super) mod initial_home;
 pub(super) mod jobs;
 
 const SUPPORTED_BASES: [&str; 2] = ["desktop-ubuntu", "dev-ubuntu"];
@@ -702,6 +703,9 @@ impl Computers {
         record: &ComputerRecord,
         state: &Lifecycle,
     ) -> Result<(), RegistryError> {
+        if state.kind == ComputerKind::Draft {
+            self.clear_inspector(record.id).await?;
+        }
         self.end_boot(record, state, true).await?;
         if decode(record)?.home_gib.is_some() {
             self.backend.remove_home(&record.id.to_string()).await?;

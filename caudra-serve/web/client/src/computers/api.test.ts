@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 
-import { computerRefusal, computersApi, computersPath, LAUNCH_PROTOCOL, OUTDATED } from "@/computers/api"
+import { computerRefusal, computersApi, computersPath, INITIAL_HOME_PROTOCOL, LAUNCH_PROTOCOL, OUTDATED } from "@/computers/api"
 import type { TokenStorage } from "@/store/shell"
 import { testNodeId } from "@/test/ids"
 
@@ -77,7 +77,7 @@ test.each([400, 404, 405])("a node that answers %i for templates is too old for 
 test("templates in another protocol are read as an outdated node, never guessed at", async () => {
   expect(await node({ protocol: 2, supported: true, templates: [TEMPLATE] }).templates()).toEqual({ state: "outdated" })
   expect(await node({ protocol: 1, supported: false, templates: [] }).templates()).toEqual({ state: "unsupported" })
-  expect(await node({ protocol: 1, supported: true, templates: [TEMPLATE] }).templates()).toEqual({ state: "ready", templates: [TEMPLATE], launches: false })
+  expect(await node({ protocol: 1, supported: true, templates: [TEMPLATE] }).templates()).toEqual({ state: "ready", templates: [TEMPLATE], launches: false, initialHome: false })
 })
 
 test.each([
@@ -85,7 +85,15 @@ test.each([
   [LAUNCH_PROTOCOL, true],
   [LAUNCH_PROTOCOL + 1, false],
 ])("a node naming launch protocol %p starts disposables and clones: %p", async (launches, supported) => {
-  expect(await node({ protocol: 1, supported: true, launches, templates: [] }).templates()).toEqual({ state: "ready", templates: [], launches: supported })
+  expect(await node({ protocol: 1, supported: true, launches, templates: [] }).templates()).toEqual({ state: "ready", templates: [], launches: supported, initialHome: false })
+})
+
+test.each([
+  [undefined, false],
+  [INITIAL_HOME_PROTOCOL, true],
+  [INITIAL_HOME_PROTOCOL + 1, false],
+])("a node naming Initial home protocol %p edits Initial homes: %p", async (initial_home, supported) => {
+  expect(await node({ protocol: 1, supported: true, initial_home, templates: [] }).templates()).toEqual({ state: "ready", templates: [], launches: false, initialHome: supported })
 })
 
 test("launches name their protocol with the action's fields flat, and an export decodes the file", async () => {
