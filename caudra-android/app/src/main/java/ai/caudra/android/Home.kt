@@ -94,14 +94,13 @@ private val Session.contextLabel get() = listOf(project, machine.takeUnless { no
     .filter(String::isNotBlank).joinToString(" · ")
 
 internal enum class Filter(val label: String) {
-    All("All"), Waiting("Needs you"), Working("Working"), Finished("Finished"), Recent("Recent")
+    All("All"), Waiting("Needs you"), Working("Working"), Finished("New results"), Recent("Recent")
 }
 
 internal val Session.group get() = when (status) {
     "waiting", "failed" -> Filter.Waiting
     "working" -> Filter.Working
-    "finished" -> Filter.Finished
-    else -> Filter.Recent
+    else -> if (unseen) Filter.Finished else Filter.Recent
 }
 
 private val Session.reason get() = when (status) {
@@ -116,7 +115,7 @@ private val Session.reason get() = when (status) {
     "failed" -> "Turn failed"
     "unavailable" -> "Status unavailable"
     "working" -> if (mode == "plan") "Planning" else "Working"
-    else -> null
+    else -> if (unseen) "New result" else null
 }
 
 private val Session.steps get() = progress?.active?.takeIf { status == "working" || status == "waiting" }
@@ -162,7 +161,12 @@ internal fun Home(sessions: List<Session>, last: String?, open: (Session) -> Uni
         fun section(group: Filter, rows: List<Session>) {
             if (group != Filter.Waiting || rows.size > 2) item(group) {
                 Row(Modifier.fillMaxWidth().padding(top = 16.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text(if (group == Filter.Waiting) "Also needs you" else group.label, Modifier.weight(1f).semantics { heading() },
+                    val title = when (group) {
+                        Filter.Waiting -> "Also needs you"
+                        Filter.Finished -> "Finished since you looked"
+                        else -> group.label
+                    }
+                    Text(title, Modifier.weight(1f).semantics { heading() },
                         style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                     if (rows.size > PREVIEW_ROWS) TextButton({ show(group) }) { Text("See all") }
                 }
@@ -235,7 +239,7 @@ private fun Priority(session: Session, open: () -> Unit) {
             }
             Text(session.title, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold, maxLines = 3, overflow = TextOverflow.Ellipsis)
             session.reason?.let { Text(it, style = MaterialTheme.typography.titleMedium) }
-            if (steps == null && !waiting && session.preview.isNotBlank() && session.preview != session.title) {
+            if (steps == null && !waiting && session.hasReply && session.preview != session.title) {
                 Text(session.preview, maxLines = 3, overflow = TextOverflow.Ellipsis)
             }
             Surface(color = if (waiting) colors.onTertiaryContainer else colors.primary,
@@ -339,11 +343,11 @@ private fun SessionRowContent(session: Session, open: (Session) -> Unit, arrange
             if (waiting) colors.onTertiaryContainer else colors.primary)
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
             Text(session.title, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
-            val reason = session.reason.takeUnless { grouped && session.status == "working" && session.mode != "plan" }
+            val reason = session.reason.takeUnless { grouped && (session.unseen || session.status == "working" && session.mode != "plan") }
             if (reason != null) Text(reason, color = if (waiting) colors.onSurface else colors.onSurfaceVariant,
                 style = MaterialTheme.typography.labelLarge)
             if (session.contextLabel.isNotEmpty()) Text(session.contextLabel, color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            if (preview && !waiting && session.preview.isNotBlank() && session.preview != session.title) {
+            if ((preview || session.unseen) && !waiting && session.hasReply && session.preview != session.title) {
                 Text(session.preview, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }

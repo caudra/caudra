@@ -94,7 +94,7 @@ class ConversationTest {
     }
 
     @Test fun switcherSearchSelectsTheRightComputerEvenWhenSessionIdsMatch() {
-        val here = Session("1", "self", "Check release", "Project", "Local notes", "idle", 0)
+        val here = Session("1", "self", "Check release", "Project", "Local notes", "idle", 0, hasReply = true)
         val other = here.copy(node = "other", machine = "Studio", preview = "Remote notes")
         val selected = mutableStateOf<Session?>(null)
         ui.setContent { CaudraTheme {
@@ -120,6 +120,26 @@ class ConversationTest {
         ui.onNodeWithText("Some bold").assertIsDisplayed()
         ui.runOnIdle { chat.value = chat.value.copy(running = false) }
         ui.onNodeWithText("Some **bold").assertIsDisplayed()
+    }
+
+    @Test fun aResultArrivingWhileReadingEarlierHistoryWaitsForJumpToLatest() {
+        val row = Session("s", "self", "Chat", "", "Reply 29", "finished", 100, hasReply = true, unseen = true)
+        val entries = List(30) { Message("m$it", Role.Agent, "Reply $it") }
+        val chat = mutableStateOf(ChatState(Phase.Ready, row.id, entries = entries.dropLast(1)))
+        val seen = mutableListOf<Session>()
+        ui.setContent { CaudraTheme {
+            val list = rememberLazyListState()
+            Box(Modifier.height(340.dp)) {
+                VisibleResult(row, chat.value, list) { seen.add(it) }
+                Conversation(chat.value, list, false, {}, {}, {}) { emptyList() }
+            }
+        } }
+        ui.onNode(hasScrollAction()).performScrollToIndex(15)
+        ui.runOnIdle { chat.value = chat.value.copy(entries = entries) }
+        ui.runOnIdle { assertEquals(emptyList<Session>(), seen) }
+        ui.onNodeWithContentDescription("Jump to latest").performClick()
+        ui.onNodeWithText(row.preview).assertIsDisplayed()
+        ui.runOnIdle { assertEquals(listOf(row), seen) }
     }
 
     @Test fun loadingEarlierMessagesPreservesTheReadersPosition() {

@@ -50,6 +50,21 @@ class InboxTest {
         assertEquals("before%2F7", encode(requireNotNull(history.next)))
     }
 
+    @Test fun approvalOnlyRoutesToTheNamedSessionAndTheVerifiedHub() {
+        val node = "node_" + "0".repeat(26)
+        val rows = parsePage(Queue.Inbox, JSONObject("""{"items":[
+            {"kind":"approval","node":"$node","session":"s","block":"permission"},
+            {"kind":"approval","session":"s","block":"question"},
+            {"kind":"approval","node":"$node","session":"s"}
+        ]}""")).entries
+        val request = requireNotNull(rows.first().approval)
+        assertNull(rows.first().target)
+        assertEquals(Approval(node, "s", "permission"), request.onHub(null))
+        assertEquals(request, request.onHub("other"))
+        assertEquals(Approval("self", "s", "permission"), request.onHub(node))
+        assertTrue(rows.drop(1).all { it.approval == null })
+    }
+
     @Test fun heldDecisionUsesOnlyTheTokenAndRevisionOfTheFullReview() {
         val review = heldReview(held, mail)
         assertTrue(review.facts.any { "Possible instructions" in it.value })

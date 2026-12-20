@@ -92,10 +92,13 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -104,6 +107,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.compose.currentStateAsState
 import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
@@ -127,6 +131,8 @@ private const val WELCOME_TITLE = "Start a new session"
 private const val WELCOME_BODY = "Choose where the agent works, then send your first message."
 private const val LOADING_PLACES = "Finding projects…"
 private const val WORKING_KEY = "working"
+private const val REPLY_PREVIEW_CHARS = 280
+private val replySpaces = Regex("\\s+")
 private const val COMPOSER_MAX_LINES = 8
 private const val DRAFT_SEPARATOR = "\n\n"
 private val MAX_CONTENT_WIDTH = 820.dp
@@ -159,6 +165,7 @@ internal fun ChatScreen(
     client: ServerClient, server: Server, session: Session?, live: List<Session>, drafts: ChatDrafts,
     outbox: Outbox, onBack: () -> Unit, onCreated: (Session) -> Unit, open: (Session) -> Unit,
     destination: String?, last: String?, launches: Launches, push: PushManager, handoff: Launch? = null,
+    presented: (suspend (Session) -> Unit)? = null,
     startPrivate: ((Place) -> Unit)? = null,
 ) {
     var queueId by rememberSaveable { mutableStateOf<String?>(null) }
@@ -251,7 +258,7 @@ internal fun ChatScreen(
     if (pendingQueue != null) {
         val api = remember(client, server) { QueueApi(client, server) }
         ProjectQueue(pendingQueue, api, launches, { launches.route = null; queueId = null }) { launch, leave ->
-            ChatScreen(client, server, null, live, drafts, outbox, leave, onCreated, open, pendingQueue.place.key, last, launches, push, launch)
+            ChatScreen(client, server, null, live, drafts, outbox, leave, onCreated, open, pendingQueue.place.key, last, launches, push, launch, presented)
         }
         return
     }
@@ -294,6 +301,7 @@ internal fun ChatScreen(
             onNext = next?.let { { open(it) } },
             onSwitch = if (canSwitch) ({ switching = true }) else null,
             session = latest,
+            presented = presented.takeIf { listed != null && !reviewing && !switching && image == null },
             follow = { if (latest != null && state.phase == Phase.Ready) FollowControl(push, server, latest) },
         )
         if (latest != null) image?.let { path ->
@@ -337,6 +345,7 @@ private fun Chat(
     onNext: (() -> Unit)?,
     onSwitch: (() -> Unit)?,
     session: Session?,
+    presented: (suspend (Session) -> Unit)?,
     follow: @Composable () -> Unit,
 ) {
     Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
@@ -345,7 +354,7 @@ private fun Chat(
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             val list = rememberLazyListState()
-            val ask = state.asks.firstOrNull()
+            val ask = state.asks.firstOrNull()?.takeIf { state.phase == Phase.Ready }
             var searching by remember(state.sessionId, ask) { mutableStateOf(false) }
             val canSearch = ask == null && state.entries.isNotEmpty() && state.source == null
             var passages by remember(state.sessionId) { mutableStateOf<List<PassageSource>?>(null) }
@@ -369,7 +378,8 @@ private fun Chat(
                     }
                 }, close = { passages = null })
             }
-            Header(state, project ?: state.place?.context, if (searching) ({ searching = false }) else onBack, onReview,
+            val subtitle = if (session?.status == "failed" && !state.running) "Turn failed" else project ?: state.place?.context
+            Header(state, subtitle, if (searching) ({ searching = false }) else onBack, onReview,
                 if (canSearch) ({ searching = !searching }) else null, onSwitch, follow)
             if (searching && canSearch) ConversationSearch(state, showEntry = { key ->
                 val index = state.entries.indexOfFirst { it.key == key }
@@ -379,10 +389,14 @@ private fun Chat(
             var settings by remember { mutableStateOf(false) }
             val side = controller.side
             val showSide = state.sessionId != null && (side.supported || side.exchanges.isNotEmpty() || side.draft.isNotEmpty())
+            if (presented != null && session?.unseen == true && !searching && !settings && !side.open && passages == null) {
+                VisibleResult(session, state, list, presented)
+            }
             if (side.open && side.about == null) {
                 SideSheet(side, state, controller::askSide, controller::stopSide, controller::output, controller::reconnect, ::insert)
             }
-            if (!searching && (controls != null || onNext != null && ask == null || showSide)) {
+            val next = onNext.takeIf { state.phase == Phase.Ready && ask == null && !state.sending && session?.blocker == null }
+            if (!searching && (controls != null || next != null || showSide)) {
                 Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                     if (controls != null) {
                         TextButton({ settings = true }, Modifier.weight(1f, fill = false)) {
@@ -392,7 +406,7 @@ private fun Chat(
                         }
                         if (settings) ControlsSheet(controls, !state.canSend, { settings = false }, controller::configure, session)
                     }
-                    if (onNext != null && ask == null) TextButton(onNext) { Text("Next waiting") }
+                    if (next != null) TextButton(next) { Text("Next waiting") }
                     if (showSide) SideButton(side)
                 }
             }
@@ -444,6 +458,36 @@ private fun Chat(
                         onStop = controller::stop,
                     )
                 }
+            }
+        }
+    }
+}
+
+internal fun ChatState.resultKey(row: Session): String? {
+    if (sessionId != row.id || !row.unseen || !row.hasReply || phase != Phase.Ready || running || sending ||
+        asks.isNotEmpty() || source != null || pending.isNotEmpty()) return null
+    val message = entries.lastOrNull { it is Message && it.role != Role.Thought } as? Message ?: return null
+    if (message.role != Role.Agent) return null
+    val line = message.text.lineSequence().map { it.trimStart('#', '>').trim() }.firstOrNull { it.isNotBlank() } ?: return null
+    val end = line.offsetByCodePoints(0, minOf(REPLY_PREVIEW_CHARS, line.codePointCount(0, line.length)))
+    return message.key.takeIf { line.substring(0, end).replace(replySpaces, " ").trim() == row.preview }
+}
+
+@Composable
+internal fun VisibleResult(row: Session, state: ChatState, list: LazyListState, presented: suspend (Session) -> Unit) {
+    val lifecycle by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
+    if (lifecycle != Lifecycle.State.RESUMED || !LocalWindowInfo.current.isWindowFocused) return
+    val key = state.resultKey(row) ?: return
+    LaunchedEffect(row, list, key) {
+        snapshotFlow {
+            val layout = list.layoutInfo
+            !list.isScrollInProgress && !list.canScrollBackward && layout.visibleItemsInfo.any {
+                it.key == key && it.offset < layout.viewportEndOffset && it.offset + it.size > 0
+            }
+        }.collectLatest { visible ->
+            if (visible) {
+                withFrameNanos { }
+                presented(row)
             }
         }
     }

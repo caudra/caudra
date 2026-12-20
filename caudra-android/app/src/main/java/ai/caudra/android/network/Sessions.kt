@@ -40,6 +40,8 @@ data class Session(
     val mode: String? = null,
     val progress: TodoProgress? = null,
     val waitingSince: Long? = null,
+    val hasReply: Boolean = false,
+    val unseen: Boolean = false,
 )
 
 data class SessionFeed(val rows: List<Session>?, val live: Boolean, val revision: Long)
@@ -79,12 +81,13 @@ private class SessionPage(private val node: String, private val machine: String)
         val first = meta?.textField("firstPrompt")
         val title = row.textField("title") ?: first ?: id
         val prompt = (meta?.textField("lastPrompt") ?: first)?.takeUnless { it.equals(title, true) }
-        val preview = meta?.textField("lastReply") ?: prompt.orEmpty()
+        val reply = meta?.textField("lastReply")
+        val preview = reply ?: prompt.orEmpty()
         val cwd = row.textField("cwd").orEmpty()
         val project = cwd.trimEnd('/', '\\').substringAfterLast('/').substringAfterLast('\\')
         return Session(id, node, title, project, preview.replace(whitespace, " ").trim(), IDLE,
             millis(row.optString("updatedAt")), machine, cwd, meta?.opt("pinned") == true,
-            (meta?.opt("pinOrder") as? Number)?.toLong(), canArrange)
+            (meta?.opt("pinOrder") as? Number)?.toLong(), canArrange, hasReply = reply != null)
     }
 }
 
@@ -366,7 +369,7 @@ internal class SessionStates(private val now: () -> Long = System::currentTimeMi
     }
 }
 
-private fun Session.unavailable() = copy(status = UNAVAILABLE, blocker = null, waitingSince = null, mode = null, progress = null)
+internal fun Session.unavailable() = copy(status = UNAVAILABLE, blocker = null, waitingSince = null, mode = null, progress = null)
 
 internal fun readEvents(source: BufferedSource, receive: (String, String) -> Unit): Boolean {
     var name = ""

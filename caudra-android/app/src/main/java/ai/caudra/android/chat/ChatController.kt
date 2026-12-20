@@ -669,7 +669,7 @@ internal class ChatController(
 
     private fun answer(ask: Ask, result: JSONObject): Boolean {
         val connection = current ?: return false
-        if (ask.sessionId != sessionId || ask !in state.value.asks) return false
+        if (state.value.phase != Phase.Ready || ask.sessionId != sessionId || ask !in state.value.asks) return false
         withoutAsk(ask.id)
         if (!connection.peer.respond(ask.id, result)) {
             mutableState.update { it.copy(notice = ANSWER_NOT_SENT) }

@@ -275,7 +275,7 @@ class ServerClientTest {
         val feed = withTimeout(5_000) { client.updates(server).first { it.live } }
         val rows = requireNotNull(feed.rows)
         assertEquals(listOf("a", "b", "a", "b"), rows.map { it.id })
-        val first = Session("a", "self", "Title", "project", "A reply", "waiting", 2321, "Desk", "/work/project")
+        val first = Session("a", "self", "Title", "project", "A reply", "waiting", 2321, "Desk", "/work/project", hasReply = true)
         assertTrue(requireNotNull(rows.first().waitingSince) > 0)
         assertEquals(first.copy(canArrange = true, blocker = "unknown", waitingSince = rows.first().waitingSince), rows.first())
         assertEquals(first.copy(node = remote, machine = "Machine 1", status = "working"), rows[2])

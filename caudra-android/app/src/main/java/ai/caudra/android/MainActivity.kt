@@ -204,6 +204,13 @@ private enum class Tab(val title: Int, val icon: ImageVector) {
 private enum class Overlay { Terminals, ResumeTerminal, Inbox, Archived, Notifications }
 private data class Conversation(val session: Session?)
 
+internal fun HubState.resolve(server: Server, node: String, id: String, blocker: String? = null): Session? {
+    if (server != active || offline || node.isBlank() || id.isBlank() || (blocker != null && !live)) return null
+    val row = sessions?.singleOrNull { it.id == id && (it.node == node || it.host == node) } ?: return null
+    if (blocker != null && (blocker == "unknown" || row.status != "waiting" || row.blocker != blocker)) return null
+    return row
+}
+
 private val fileLocation = listSaver<Place?, String>(
     save = { if (it == null) emptyList() else listOf(it.label, it.root, it.project, it.tree.orEmpty(), it.branch.orEmpty(), it.node, it.machine) },
     restore = { Place(it[0], it[1], it[2], it[3].ifEmpty { null }, it[4].ifEmpty { null }, it[5], it[6]) },
@@ -249,10 +256,17 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server) {
         }
     }
     var overlay by rememberSaveable { mutableStateOf<Overlay?>(null) }
+    var fromInbox by rememberSaveable { mutableStateOf(false) }
+    val sessions = remember(state.sessions, state.live, state.seen) {
+        val seen = state.seen
+        if (!state.live || seen == null) state.sessions
+        else state.sessions?.map { if (seen.isNew(it)) it.copy(unseen = true) else it }
+    }
     val holder = rememberSaveableStateHolder()
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
     fun workspace(showProjects: Boolean) {
+        fromInbox = false
         overlay = null
         selected = null
         holder.removeState(Tab.Workspace)
@@ -333,6 +347,7 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server) {
     }
     LaunchedEffect(state.link, state.sessions, state.offline) {
         val link = state.link ?: return@LaunchedEffect
+        fromInbox = false
         if (link is ShortcutLink) {
             if (state.sessions == null && !state.offline) return@LaunchedEffect
             model.consumedLink()
@@ -364,8 +379,7 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server) {
         selected = null
         when (target) {
             is NotificationTarget.Chat -> {
-                val row = state.sessions?.find { it.id == target.session && it.node == target.node }
-                    ?: state.sessions?.find { it.id == target.session && it.host == target.node }
+                val row = state.resolve(server, target.node, target.session)
                 if (row == null) scope.launch { snackbar.showSnackbar("This chat isn’t available on this computer.") }
                 else { model.opened(row); selected = row.key }
             }
@@ -373,6 +387,15 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server) {
             NotificationTarget.Inbox -> overlay = Overlay.Inbox
             NotificationTarget.Home -> Unit
         }
+    }
+    fun showChat(row: Session) {
+        model.opened(row)
+        selected = row.key
+    }
+    fun open(row: Session) {
+        val target = model.state.value.resolve(server, row.node, row.id, row.blocker)
+        if (target?.node == row.node) showChat(target)
+        else Toast.makeText(model.getApplication(), "This session changed. Check the session list.", Toast.LENGTH_SHORT).show()
     }
     val destination = overlay
     if (destination != null) {
@@ -383,18 +406,31 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server) {
                     state.terminal.takeIf { destination == Overlay.ResumeTerminal }, model::attached) { overlay = null; model.refresh() } }
             }
             Overlay.Notifications -> Notifications(model.push, server.label(state.servers)) { overlay = null }
-            Overlay.Inbox -> Inbox(model.client, server) { overlay = null }
+            Overlay.Inbox -> holder.SaveableStateProvider(Overlay.Inbox) {
+                Inbox(model.client, server, { request ->
+                    val row = model.state.value.resolve(server, request.node, request.session, request.blocker)
+                    if (row != null) {
+                        fromInbox = true
+                        overlay = null
+                        showChat(row)
+                    }
+                    row != null
+                }) { overlay = null }
+            }
             Overlay.Archived -> ArchivedSessions(model.client, server, { overlay = null }, model::refresh)
         }
         return
     }
-    val close = { selected = null; model.refresh() }
+    val close = {
+        selected = null
+        if (fromInbox) { fromInbox = false; overlay = Overlay.Inbox }
+        model.refresh()
+    }
     if (tab == Tab.Home && selected == null && !menu && state.link == null && !state.offline && state.sessions != null) {
         NotificationSetup(model.push, server.label(state.servers)) { overlay = Overlay.Notifications }
     }
     val start: (String?) -> Unit = { destinationKey = it; selected = "" }
-    val open: (Session) -> Unit = { model.opened(it); selected = it.key }
-    val select: (Tab) -> Unit = { tab = it; selected = null }
+    val select: (Tab) -> Unit = { tab = it; selected = null; fromInbox = false }
     BackHandler(tab != Tab.Home || conversation != null) {
         if (conversation != null) close() else select(Tab.Home)
     }
@@ -427,23 +463,22 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server) {
                                 TextButton({ model.openPrivate() }, Modifier.padding(horizontal = 12.dp)) { Text("Resume incognito chat") }
                             }
                             if (tab == Tab.Home && conversation == null && held.isNotEmpty()) {
-                                QueuedChats(held, open)
+                                QueuedChats(held, ::showChat)
                             }
                             Box(Modifier.fillMaxSize()) {
                                 holder.SaveableStateProvider(tab) {
-                                    val sessions = state.sessions
                                     when {
                                         tab == Tab.Apps -> AppsScreen(model.client, server, appLink) { appLink = null }
                                         state.offline -> OfflineHome(state.saved, model::refresh)
                                         sessions == null -> Loading()
-                                        tab == Tab.Home -> Home(sessions, state.last, open, {
+                                        tab == Tab.Home -> Home(sessions, state.last, ::open, {
                                             holder.removeState(Tab.Workspace)
                                             workspaceTarget = null
                                             projects = false
                                             filter = it
                                             select(Tab.Workspace)
                                         }, state.terminal?.title) { overlay = Overlay.ResumeTerminal }
-                                        else -> Workspace(sessions, filter, { filter = it }, open, { row, action -> change(row, action) },
+                                        else -> Workspace(sessions, filter, { filter = it }, ::open, { row, action -> change(row, action) },
                                             { overlay = Overlay.Archived }, workspaceTarget, { workspaceTarget = it }, projectRefresh, { files = it }, initialProjects = projects) {
                                             catalog(server.name) { model.client.request(server, "GET", it) }
                                         }
@@ -472,8 +507,9 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server) {
                     Box(Modifier.weight(if (wide) 1.5f else 1f)) {
                         NavigationGestures(!state.offline && !menu, { workspace(false) }, { workspace(true) }, ::terminals) {
                             key(selected, destinationKey, draftGeneration) {
-                                ChatScreen(model.client, server, chat.session, if (state.offline) emptyList() else state.sessions.orEmpty(),
-                                    model.drafts(server), outbox, close, model::opened, open, destinationKey, state.last, model.launches(server), model.push,
+                                ChatScreen(model.client, server, chat.session, if (state.offline) emptyList() else sessions.orEmpty(),
+                                    model.drafts(server), outbox, close, model::opened, ::open, destinationKey, state.last, model.launches(server), model.push,
+                                    presented = if (menu || state.link != null || !state.live) null else ({ model.presented(server, it) }),
                                     startPrivate = if (state.incognito == null) ({ place -> close(); model.openPrivate(place) }) else null)
                             }
                         }

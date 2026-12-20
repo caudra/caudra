@@ -3,8 +3,10 @@ package ai.caudra.android.inbox
 import ai.caudra.android.network.Server
 import ai.caudra.android.network.ServerClient
 import ai.caudra.android.network.ServerError
+import ai.caudra.android.network.nodeId
 import java.io.IOException
 import java.net.URLEncoder
+import org.json.JSONException
 import org.json.JSONObject
 
 internal const val INBOX = "/api/inbox"
@@ -26,6 +28,10 @@ internal sealed interface Target {
     data class Work(val name: String, val group: String, val revision: Long) : Target
 }
 
+internal data class Approval(val node: String, val session: String, val blocker: String) {
+    fun onHub(ownNode: String?) = if (node == ownNode && nodeId.matches(node)) copy(node = "self") else this
+}
+
 internal data class Entry(
     val kind: Kind,
     val title: String,
@@ -34,6 +40,7 @@ internal data class Entry(
     val created: Long?,
     val target: Target?,
     val info: List<Fact> = emptyList(),
+    val approval: Approval? = null,
 )
 
 internal data class Page(
@@ -99,6 +106,9 @@ private fun JSONObject.entry(): Entry {
         else -> "Waiting for you"
     } else from
     val preview = if (kind == Kind.HELD) null else sender?.text("text")
+    val approval = if (kind == Kind.APPROVAL) text("node")?.let { node ->
+        text("session")?.let { session -> text("block")?.let { Approval(node, session, it) } }
+    } else null
     return Entry(kind, title ?: "Unknown recipient", subtitle, text("reason") ?: preview, number("created_ms"), target, buildList {
         subtitle?.let { add(Fact("Status", it)) }
         text("reason")?.let { add(Fact("Reason", it)) }
@@ -106,8 +116,7 @@ private fun JSONObject.entry(): Entry {
         number("attempts")?.takeIf { it > 0 }?.let { add(Fact("Attempts", it.toString())) }
         text("node")?.let { add(Fact("Machine", it)) }
         text("session")?.let { add(Fact("Session", it)) }
-        if (kind == Kind.APPROVAL) add(Fact("Next step", "Open the session to respond."))
-    })
+    }, approval)
 }
 
 internal fun parsePage(queue: Queue, data: JSONObject): Page {
@@ -131,7 +140,17 @@ internal class InboxApi(private val client: ServerClient, private val server: Se
 
     suspend fun list(queue: Queue, previous: Page?): Page {
         val suffix = previous?.next?.let { "?before=${encode(it)}" }.orEmpty()
-        val page = parsePage(queue, get(queue.path + suffix))
+        val parsed = parsePage(queue, get(queue.path + suffix))
+        val page = if (parsed.entries.none { it.approval != null }) parsed else {
+            val ownNode = try {
+                get("/api/info").text("node_id")
+            } catch (_: IOException) {
+                null
+            } catch (_: JSONException) {
+                null
+            }
+            parsed.copy(entries = parsed.entries.map { it.copy(approval = it.approval?.onHub(ownNode)) })
+        }
         return previous?.copy(entries = previous.entries + page.entries, next = page.next) ?: page
     }
 

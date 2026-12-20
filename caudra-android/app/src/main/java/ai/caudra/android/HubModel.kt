@@ -7,6 +7,7 @@ import ai.caudra.android.network.Server
 import ai.caudra.android.network.ServerClient
 import ai.caudra.android.network.ServerError
 import ai.caudra.android.network.Session
+import ai.caudra.android.network.unavailable
 import ai.caudra.android.notifications.NotificationTarget
 import ai.caudra.android.notifications.PushManager
 import ai.caudra.android.notifications.notificationTarget
@@ -44,6 +45,7 @@ internal data class HubState(
     val sessions: List<Session>? = null,
     val offline: Boolean = false,
     val live: Boolean = false,
+    val seen: Seen? = null,
     val saved: SavedSessions? = null,
     val pairing: Boolean = false,
     val busy: Boolean = false,
@@ -123,6 +125,17 @@ internal class HubModel(app: Application) : AndroidViewModel(app) {
     fun opened(session: Session) {
         preferences.edit().putString("last.${state.value.active?.id}", session.key).apply()
         mutable.update { it.copy(last = session.key) }
+    }
+
+    suspend fun presented(server: Server, row: Session) {
+        val before = state.value
+        if (!foreground || !before.live || before.active != server || before.seen?.isNew(row) != true) return
+        if (before.resolve(server, row.node, row.id) != row.copy(unseen = false)) return
+        val at = client.markSeen(server, row) ?: return
+        mutable.update { current ->
+            if (current.active != server || current.seen == null) current
+            else current.copy(seen = current.seen.acknowledge(row, at))
+        }
     }
 
     fun drafts(server: Server) = drafts.getOrPut(server.id) { ChatDrafts() }
@@ -242,9 +255,7 @@ internal class HubModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun loseStatus() {
-        mutable.update { state -> state.copy(live = false, sessions = state.sessions?.map {
-            it.copy(status = "unavailable", blocker = null, mode = null, progress = null, waitingSince = null)
-        }) }
+        mutable.update { state -> state.copy(live = false, sessions = state.sessions?.map { it.unavailable() }) }
     }
 
     fun networkChanged() {
@@ -258,6 +269,11 @@ internal class HubModel(app: Application) : AndroidViewModel(app) {
         if (!foreground || state.value.pairing) return
         observing?.cancel()
         observing = viewModelScope.launch {
+            launch {
+                val previous = state.value.seen
+                val seen = client.readSeen(server, previous)
+                mutable.update { if (it.active == server && it.seen === previous) it.copy(seen = seen) else it }
+            }
             launch {
                 try {
                     outbox(server).load()

@@ -17,6 +17,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToIndex
+import androidx.compose.ui.test.performScrollToKey
 import androidx.test.espresso.Espresso.pressBack
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -44,6 +45,30 @@ class StepLineTest {
         ui.runOnIdle { assertEquals(0, opens) }
         ui.onNodeWithText("Review").performScrollTo().performClick()
         ui.runOnIdle { assertEquals(1, opens) }
+    }
+
+    @Test fun aSecondDeviceReadMovesJustOneResultAndKeepsDecisionsFirst() {
+        val approval = row.copy(progress = null, waitingSince = 1)
+        val question = approval.copy(id = "q", title = "Region", blocker = "question", waitingSince = 2)
+        val failed = Session("f", "self", "Failed build", "", "", "failed", 100)
+        val working = failed.copy(id = "w", title = "Checks", updated = 200, status = "working", progress = progress)
+        val first = failed.copy(id = "a", title = "Build", status = "finished", preview = "Build passed", hasReply = true, unseen = true)
+        val other = first.copy(id = "b", title = "Deploy", preview = "Deployment complete")
+        val rows = mutableStateOf(listOf(working, first, failed, other, question, approval))
+        var opened: Session? = null
+        ui.setContent { CaudraTheme { Home(rows.value, working.key, { opened = it }, {}) } }
+        ui.onNodeWithText("Permission needed").performScrollTo().performClick()
+        ui.runOnIdle { assertEquals(approval, opened) }
+        val list = ui.onNode(hasScrollAction())
+        list.performScrollToKey(working.key)
+        ui.onNodeWithContentDescription("3 of 7 done. Run tests").assertIsDisplayed()
+        list.performScrollToKey(first.key)
+        ui.onNodeWithText(first.preview).assertIsDisplayed()
+        ui.runOnIdle { rows.value = rows.value.map { if (it == first) it.copy(unseen = false) else it } }
+        list.performScrollToKey(other.key)
+        ui.onNodeWithText(first.preview).assertDoesNotExist()
+        ui.onNodeWithText(other.preview).performClick()
+        ui.runOnIdle { assertEquals(other, opened) }
     }
 
     @Test fun failureIsNotACompletionAndStaleStepsDoNotShow() {
