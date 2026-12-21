@@ -242,15 +242,19 @@ impl Computers {
             async move {
                 let item = |progress| report(index, UpdateReport::Progress(progress));
                 let slot = if target.running {
-                    None
+                    Some(None)
+                } else if let Ok(permit) = slots.try_acquire() {
+                    Some(Some(permit))
                 } else {
                     item(UpdateProgress::of(UpdatePhase::Waiting));
-                    until_cancelled(cancel, slots.acquire()).await
+                    until_cancelled(cancel, slots.acquire())
+                        .await
+                        .and_then(Result::ok)
+                        .map(Some)
                 };
-                let result = if target.running || matches!(slot, Some(Ok(_))) {
-                    self.update(target, &item, cancel).await
-                } else {
-                    UpdateResult::Cancelled
+                let result = match slot {
+                    Some(_permit) => self.update(target, &item, cancel).await,
+                    None => UpdateResult::Cancelled,
                 };
                 report(index, UpdateReport::Finished(result.clone()));
                 result

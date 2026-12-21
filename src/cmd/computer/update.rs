@@ -208,7 +208,14 @@ fn finish(items: &[Item], skipped: &[UpdateSkip], json: bool) -> Result<ExitCode
         );
     } else {
         for item in items {
-            println!("{}", result_text(&item.target, item.result.as_ref()));
+            println!(
+                "{}",
+                result_text(
+                    &item.target,
+                    item.result.as_ref(),
+                    !item.restarted.is_empty()
+                )
+            );
             for restarted in &item.restarted {
                 match &restarted.error {
                     None => println!("Restarted {}.", restarted.name),
@@ -244,17 +251,16 @@ fn phase_text(phase: UpdatePhase) -> &'static str {
     }
 }
 
-fn result_text(target: &UpdateTarget, result: Option<&UpdateResult>) -> String {
+fn result_text(target: &UpdateTarget, result: Option<&UpdateResult>, restarted: bool) -> String {
     let name = &target.name;
     match result {
         Some(UpdateResult::Updated) => format!("Updated {name}."),
         Some(UpdateResult::UpToDate) => format!("{name} is up to date."),
-        Some(UpdateResult::Published { version }) if target.linked.is_empty() => {
+        Some(UpdateResult::Published { version }) if target.linked.is_empty() || restarted => {
             format!("Published version {version} of template {name}.")
         }
         Some(UpdateResult::Published { version }) => format!(
-            "Published version {version} of template {name}. {} get it at their next start.",
-            target.linked.join(", ")
+            "Published version {version} of template {name}. Its linked computers that follow the current version get it when they next start."
         ),
         Some(UpdateResult::Unpublished) => format!(
             "Upgraded template {name}'s draft. It was running, so no version was published. Seal and publish it when it is ready."
@@ -285,11 +291,20 @@ mod tests {
         }
     }
 
-    #[test_case(&[], UpdateResult::Published { version: VERSION }, "Published version 3 of template web."; "published_without_linked")]
-    #[test_case(&["dev", "docs"], UpdateResult::Published { version: VERSION }, "Published version 3 of template web. dev, docs get it at their next start."; "published_to_linked")]
-    #[test_case(&[], UpdateResult::UpToDate, "web is up to date."; "up_to_date")]
-    fn results_read_as_sentences(linked: &[&str], result: UpdateResult, expected: &str) {
-        assert_eq!(result_text(&target(linked), Some(&result)), expected);
+    #[test_case(&[], false, UpdateResult::Published { version: VERSION }, "Published version 3 of template web."; "published_without_linked")]
+    #[test_case(&["dev"], false, UpdateResult::Published { version: VERSION }, "Published version 3 of template web. Its linked computers that follow the current version get it when they next start."; "published_to_linked")]
+    #[test_case(&["dev"], true, UpdateResult::Published { version: VERSION }, "Published version 3 of template web."; "published_and_restarted")]
+    #[test_case(&[], false, UpdateResult::UpToDate, "web is up to date."; "up_to_date")]
+    fn results_read_as_sentences(
+        linked: &[&str],
+        restarted: bool,
+        result: UpdateResult,
+        expected: &str,
+    ) {
+        assert_eq!(
+            result_text(&target(linked), Some(&result), restarted),
+            expected
+        );
     }
 
     #[test_case(UpdateResult::Updated, vec![], ExitCode::SUCCESS; "updated")]
