@@ -1,3 +1,4 @@
+import { useState, type KeyboardEvent } from "react"
 import { useRouter, useRouterState } from "@tanstack/react-router"
 import { MonitorIcon, PlusIcon, TimerIcon } from "lucide-react"
 import { useShallow } from "zustand/react/shallow"
@@ -9,6 +10,7 @@ import { COMPUTERS_TAB, kindOf, NEW_TEMPLATE, TEMPLATES } from "@/computers/temp
 import { COMPUTERS_TITLE } from "@/computers/text"
 import { docsAddress } from "@/docs/address"
 import { useNodeComputers, useWatchTemplates } from "@/headless/use-computers"
+import { useComputerUpdate } from "@/headless/use-computer-updates"
 import { useNodeFirewalls } from "@/headless/use-firewalls"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import { machineLabel, nodeComputers, nodeOffline, remoteMachines, useApp, type AppState } from "@/store"
@@ -20,9 +22,11 @@ import { Tabs, TabsList, TabsTrigger } from "#web/components/ui/tabs"
 import { useDocsNavigation } from "#web/docs/navigation"
 import topics from "#web/docs/topics.json"
 import { PageHeader } from "#web/fleet/layout"
+import { isTextField } from "#web/lib/soft-keyboard"
 import { MachineMark } from "#web/nodes/machine-mark"
 import { computersSearch, COMPUTERS_PATH, FIREWALLS_TAB, TEMPLATES_TAB, useOpenTemplate, type ComputersSearch } from "./address"
 import { ComputerCard, OFFLINE, OFFLINE_LISTED, OFFLINE_UNLISTED } from "./computer-card"
+import { ComputersBulkBar, MachineBar } from "./computer-selection"
 import { NEW_COMPUTER } from "./create-dialog"
 import { FirewallsTab } from "./firewalls-tab"
 import { CreateComputerDialog } from "./new-computer-dialog"
@@ -31,6 +35,7 @@ import { NewTemplateDialog } from "./template-dialogs"
 import { StartDisposableSheet } from "./start-disposable"
 import { TaskCard } from "./task-card"
 import { TemplatesTab } from "./templates-tab"
+import { UpdateBanner, UpdateDialog, type UpdateRequest } from "./update-dialog"
 
 export { DESKTOP, OFFLINE, OFFLINE_LISTED, OFFLINE_UNLISTED } from "./computer-card"
 
@@ -51,6 +56,8 @@ function HowComputersWork() {
 }
 
 const NO_TASKS: LaunchedTask[] = []
+const NO_CHOICE: ReadonlySet<string> = new Set()
+const SELECT_ALL_KEY = "a"
 
 /** The tasks this page started on `node`, then those it lists that run one, which a reload left unnamed. */
 function tasksOf(started: LaunchedTask[], listing: Computer[]): LaunchedTask[] {
@@ -60,13 +67,25 @@ function tasksOf(started: LaunchedTask[], listing: Computer[]): LaunchedTask[] {
   return [...started, ...listed]
 }
 
-function ComputerList({ node, listing, failed = [], images, reachable }: { node: NodeId; listing: Computer[]; failed?: FailedCreate[]; images: ComputerImage[] | null; reachable: boolean }) {
+/** The computers chosen for the actions on many, and how to choose one. */
+interface ListSelection {
+  chosen: ReadonlySet<string>
+  choose: (id: string, on: boolean) => void
+}
+
+/** Whether a computer can be chosen for the actions on many: created, and not running a task. */
+function choosable(computer: Computer): boolean {
+  return computer.state !== "creating" && !computer.lifecycle?.task
+}
+
+function ComputerList({ node, listing, failed = [], images, reachable, selection }: { node: NodeId; listing: Computer[]; failed?: FailedCreate[]; images: ComputerImage[] | null; reachable: boolean; selection?: ListSelection }) {
   const started = useApp((state) => state.computerTasks[node] ?? NO_TASKS)
   const tasks = reachable ? tasksOf(started, listing) : []
+  const rowSelection = (computer: Computer) => selection && choosable(computer) ? { chosen: selection.chosen.has(computer.id), choose: (on: boolean) => selection.choose(computer.id, on) } : undefined
   return (
     <ul className="flex flex-col gap-2" data-testid="computers">
       {tasks.map((task) => <TaskCard key={task.id} node={node} task={task} computer={listing.find((computer) => computer.id === task.id)} />)}
-      {listing.filter((computer) => !tasks.some((task) => task.id === computer.id)).map((computer) => <ComputerCard key={computer.name} node={node} computer={computer} images={images} reachable={reachable} />)}
+      {listing.filter((computer) => !tasks.some((task) => task.id === computer.id)).map((computer) => <ComputerCard key={computer.name} node={node} computer={computer} images={images} reachable={reachable} selection={rowSelection(computer)} />)}
       {failed.map((create) => <FailedCreateCard key={create.name} node={node} failed={create} images={images} />)}
     </ul>
   )
@@ -82,6 +101,30 @@ function MachineComputers({ node, offline, unavailable }: { node: NodeId; offlin
   const installed = runtime?.installed ?? false
   const failed = runtime?.failed ?? []
   const hasTasks = useApp((state) => (state.computerTasks[node] ?? NO_TASKS).length > 0)
+  const machine = useApp((state) => machineLabel(state, node))
+  const update = useComputerUpdate(node, !offline && listing !== null && installed)
+  const dismissUpdate = useApp((state) => state.dismissComputerUpdate)
+  const [chosen, setChosen] = useState<ReadonlySet<string>>(NO_CHOICE)
+  /** The update the dialog asks for, null while it shows the job, absent while closed. */
+  const [updating, setUpdating] = useState<UpdateRequest | null | undefined>(undefined)
+  const selectable = listing?.filter(choosable) ?? []
+  const chosenNow = selectable.filter((computer) => chosen.has(computer.id))
+  const choose = (id: string, on: boolean) => {
+    const next = new Set(chosen)
+    if (on) next.add(id)
+    else next.delete(id)
+    setChosen(next)
+  }
+  const keys = (event: KeyboardEvent<HTMLDivElement>) => {
+    if (event.defaultPrevented || !(event.target instanceof Element) || !event.currentTarget.contains(event.target) || isTextField(event.target)) return
+    if (event.key === "Escape" && chosenNow.length > 0) {
+      event.preventDefault()
+      setChosen(NO_CHOICE)
+    } else if (event.key.toLowerCase() === SELECT_ALL_KEY && (event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey && selectable.length > 0) {
+      event.preventDefault()
+      setChosen(new Set(selectable.map((computer) => computer.id)))
+    }
+  }
   if (offline) {
     return (
       <>
@@ -98,7 +141,15 @@ function MachineComputers({ node, offline, unavailable }: { node: NodeId; offlin
       {runtime && <RuntimeCard node={node} runtime={runtime} />}
       {listing === null && !error && <p role="status" className="text-sm text-muted-foreground">{LOADING_COMPUTERS}</p>}
       {listing?.length === 0 && failed.length === 0 && !hasTasks && installed && <EmptyState icon={MonitorIcon} action={<HowComputersWork />} data-testid="computers-empty">{NO_COMPUTERS}</EmptyState>}
-      {listing && (listing.length + failed.length > 0 || hasTasks) && <ComputerList node={node} listing={listing} failed={failed} images={images} reachable />}
+      {listing && (listing.length + failed.length > 0 || hasTasks) && (
+        <div className="flex flex-col gap-2" onKeyDown={keys}>
+          {update && updating === undefined && <UpdateBanner update={update} show={() => setUpdating(null)} dismiss={() => dismissUpdate(node)} />}
+          {selectable.length > 0 && <MachineBar machine={machine} computers={selectable} chosen={chosen} choose={setChosen} updateAll={() => setUpdating({ names: null })} />}
+          <ComputerList node={node} listing={listing} failed={failed} images={images} reachable selection={{ chosen, choose }} />
+          {chosenNow.length > 0 && <ComputersBulkBar node={node} chosen={chosenNow} update={() => setUpdating({ names: chosenNow.map((computer) => computer.name) })} clear={() => setChosen(NO_CHOICE)} />}
+        </div>
+      )}
+      {updating !== undefined && <UpdateDialog node={node} machine={machine} request={updating} close={() => setUpdating(undefined)} />}
     </>
   )
 }

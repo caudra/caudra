@@ -7,6 +7,7 @@ import { linkedNode, listing, LINKED } from "@/chat/machine/fixtures"
 import { ADMIN_RESTRICTED_PILL, ADMIN_STOP_FIRST } from "@/computers/admin"
 import { computerPath, computersPath, type Computer, type ComputerImage, type RuntimeStatus, type TransferProgress } from "@/computers/api"
 import { memoryWarning } from "@/computers/size"
+import { UPDATES_ROUTE } from "@/computers/updates"
 import type { LinkedNode } from "@/nodes/api"
 import { createAppStore, StoreContext } from "@/store"
 import { TooltipProvider } from "#web/components/ui/tooltip"
@@ -36,6 +37,8 @@ const RECOMMENDED_MIB = 2048
 const LOW_MEMORY_WARNING = memoryWarning(RECOMMENDED_MIB, RECOMMENDED_MIB / 2)
 /** Shows as 1.465 GiB, which reads back as no whole MiB. */
 const UNROUND_MIB = 1500
+/** Where the page reads which update runs on each machine as it opens: a POST that changes nothing. */
+const UPDATES = `/${UPDATES_ROUTE}`
 const REFUSED = `the registry refused image \`${REFUSED_IMAGE}\`: it does not exist, or it is private`
 
 function progress(phase: TransferProgress["phase"], done: number, total: number | null, overrides: Partial<TransferProgress> = {}): TransferProgress {
@@ -92,7 +95,7 @@ async function mount(answer: Answer, address = "/hub/computers", nodes: LinkedNo
     fetch: async (requested, init) => {
       const path = String(requested)
       const method = init?.method ?? "GET"
-      if (method === "GET") read.push(path)
+      if (method === "GET" || path.endsWith(UPDATES)) read.push(path)
       else sent.push({ path, method, body: init?.body ? (JSON.parse(String(init.body)) as unknown) : null })
       return answer(path, method) ?? (path.endsWith("/computers/images") ? Response.json([]) : new Promise<Response>(() => undefined))
     },

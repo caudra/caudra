@@ -34,12 +34,14 @@ use crate::catalog::TITLE_LABEL;
 use crate::firewall::Policy;
 use crate::machine::Machine;
 use crate::progress::{Layers, Meter, Moved, Phase, Progress, Report};
-use crate::registry::restricts_admin;
+use crate::registry::{UPDATE_CHECK, UPDATE_DIRECT, restricts_admin, update_command};
 
 pub const BACKEND_KIND: &str = "fake";
 const PREPARE_HOME: &str = include_str!("../../computer-images/prepare-home.sh");
 pub const UNKNOWN_COMMAND_EXIT: i32 = 127;
 pub const UNKNOWN_COMMAND_STDERR: &str = "fake backend: no output was set for this command\n";
+/// What an update's system check reads from a fake computer's `/etc/os-release`.
+const FAKE_OS_ID: &[u8] = b"ubuntu\n";
 pub const FAILED_CREATE: &str = "fake backend: create failed as the test asked";
 pub const FAILED_MOVE: &str = "fake backend: the port move failed as the test asked";
 const NO_SUCH_FILE: &str = "fake backend: no such file";
@@ -757,6 +759,13 @@ impl ComputerBackend for FakeBackend {
             .get(&spec.command)
             .cloned()
             .or_else(|| restricts.then(CannedExec::default))
+            .or_else(|| {
+                (spec.command == update_command(UPDATE_CHECK)).then(|| CannedExec {
+                    stdout: FAKE_OS_ID.to_vec(),
+                    ..CannedExec::default()
+                })
+            })
+            .or_else(|| (spec.command == update_command(UPDATE_DIRECT)).then(CannedExec::default))
             .or_else(|| {
                 (matches!(
                     (program, args.as_slice()),

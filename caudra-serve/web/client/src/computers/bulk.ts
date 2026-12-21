@@ -1,0 +1,69 @@
+import type { Computer, ComputerRefusal } from "@/computers/api"
+import { kindOf } from "@/computers/templates"
+import { canStart, isUp } from "@/computers/text"
+
+export type PowerAction = "start" | "stop"
+
+/** What a start or stop came to on one computer. */
+export interface PowerOutcome {
+  name: string
+  outcome: "done" | "skipped" | "failed"
+  reason: string | null
+}
+
+export const SELECTED_COMPUTERS = "Selected computers"
+export const CLEAR_SELECTION = "Clear"
+export const SELECT_ALL = "Select all"
+export const ALREADY_RUNNING = "Already running"
+export const ALREADY_STOPPED = "Already stopped"
+export const DISCARD_INSTEAD = "Disposable computers are discarded, not stopped."
+export const NOT_READY = "Not created yet"
+const DONE_LABELS: Record<PowerAction, string> = { start: "Started", stop: "Stopped" }
+const OUTCOME_ORDER: PowerOutcome["outcome"][] = ["done", "failed", "skipped"]
+
+export function selectedLabel(count: number): string {
+  return `${count} selected`
+}
+
+export function selectComputer(name: string): string {
+  return `Select ${name}`
+}
+
+export function selectAllComputers(machine: string | null): string {
+  return machine === null ? "Select all computers" : `Select all computers on ${machine}`
+}
+
+export function stopTitle(count: number): string {
+  return count === 1 ? "Stop 1 computer?" : `Stop ${count} computers?`
+}
+
+/** What stopping computers resets when some are linked to a template, named in `linked`. */
+export function stopDetail(linked: readonly string[]): string {
+  return `Programs running in them end. Stopping ${linked.join(", ")} removes installed software and files outside /home, as they are linked to a template. Files in /home stay.`
+}
+
+/** Why `action` leaves `computer` as it is, null when it acts on it. */
+export function powerSkip(computer: Pick<Computer, "state" | "lifecycle">, action: PowerAction): string | null {
+  if (computer.state === "creating") return NOT_READY
+  if (action === "start") return canStart(computer) ? null : ALREADY_RUNNING
+  if (kindOf(computer) === "disposable") return DISCARD_INSTEAD
+  return isUp(computer) ? null : ALREADY_STOPPED
+}
+
+/** What a start or stop that `refusal` answered, null for none, came to on computer `name`. */
+export function powerOutcome(name: string, refusal: ComputerRefusal | null): PowerOutcome {
+  return refusal === null ? { name, outcome: "done", reason: null } : { name, outcome: "failed", reason: refusal.error }
+}
+
+export function outcomeLabel(action: PowerAction, outcome: PowerOutcome["outcome"]): string {
+  if (outcome === "done") return DONE_LABELS[action]
+  return outcome === "failed" ? "Failed" : "Skipped"
+}
+
+/** How many computers came out each way, such as "2 started, 1 failed". */
+export function powerSummary(action: PowerAction, outcomes: readonly PowerOutcome[]): string {
+  return OUTCOME_ORDER.flatMap((outcome) => {
+    const count = outcomes.filter((item) => item.outcome === outcome).length
+    return count === 0 ? [] : [`${count} ${outcomeLabel(action, outcome).toLowerCase()}`]
+  }).join(", ")
+}

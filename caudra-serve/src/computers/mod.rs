@@ -1193,7 +1193,7 @@ mod tests {
     use caudra_computer::name::RESERVED_NAMES;
     use caudra_computer::progress::Phase;
     use caudra_computer::registry::{
-        MAX_PROJECT_BYTES, TEMPLATE_PROTOCOL, UPDATE_CHECK, UPDATE_DIRECT, update_command,
+        MAX_PROJECT_BYTES, TEMPLATE_PROTOCOL, UPDATE_DIRECT, update_command,
     };
     use caudra_config::ComputersConfig;
     use futures_util::{SinkExt, StreamExt};
@@ -1262,7 +1262,6 @@ mod tests {
     const NEXT_START: &str = "next_start";
     const RESTART: &str = "restart";
     const DISK_ONLY_GROWS: &str = "a computer's disk only grows";
-    const OS_ID: &[u8] = b"ubuntu\n";
     const UPGRADE_LINE: &str = "Unpacking libc6";
 
     type Socket = WebSocketStream<TcpStream>;
@@ -1828,20 +1827,15 @@ mod tests {
         assert_eq!(rows[0]["id"], copy["id"]);
     }
 
-    /// Makes every computer of `rig` an Ubuntu whose upgrade prints [`UPGRADE_LINE`], and
-    /// then runs until it is killed when `hangs`.
-    fn upgradable(rig: &Rig, hangs: bool) {
+    /// Makes every computer's upgrade print [`UPGRADE_LINE`], then run until it is killed.
+    fn hanging_upgrade(rig: &Rig) {
         let backend = rig.server.server.computers().fake_backend().unwrap();
-        let canned = |stdout: &[u8], hangs| CannedExec {
-            stdout: stdout.to_vec(),
-            hangs,
+        let hanging = CannedExec {
+            stdout: UPGRADE_LINE.as_bytes().to_vec(),
+            hangs: true,
             ..CannedExec::default()
         };
-        backend.on_exec(update_command(UPDATE_CHECK), canned(OS_ID, false));
-        backend.on_exec(
-            update_command(UPDATE_DIRECT),
-            canned(UPGRADE_LINE.as_bytes(), hangs),
-        );
+        backend.on_exec(update_command(UPDATE_DIRECT), hanging);
     }
 
     fn update_request(rig: &Rig, mut body: Value) -> Reply {
@@ -1868,7 +1862,6 @@ mod tests {
     fn an_update_job_upgrades_each_computer_and_reports_until_it_ends() {
         let rig = Rig::start();
         rig.created(NAME);
-        upgradable(&rig, false);
         let unversioned = json!({"action": "plan"});
         assert_eq!(
             rig.as_secret(Method::POST, updates::PATH, Some(unversioned))
@@ -1897,7 +1890,7 @@ mod tests {
     fn a_running_update_refuses_another_until_it_is_cancelled() {
         let rig = Rig::start();
         rig.created(NAME);
-        upgradable(&rig, true);
+        hanging_upgrade(&rig);
         let start = || update_request(&rig, json!({"action": "start"}));
         let started = start();
         assert_eq!(started.status, StatusCode::OK, "{}", started.body);
