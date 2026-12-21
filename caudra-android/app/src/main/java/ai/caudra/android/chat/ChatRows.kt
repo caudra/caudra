@@ -107,6 +107,7 @@ internal fun EntryRow(
     streaming: Boolean = false,
     start: StreamStart? = null,
     inPager: Boolean = false,
+    find: FindHighlight? = null,
 ) {
     if (entry is Compaction) {
         Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
@@ -122,15 +123,17 @@ internal fun EntryRow(
     val user = entry is Message && entry.role == Role.User
     val copy = copyText()
     RevealRow(label, details, inPager, { close -> RowActions(entry, sources, enabled, cite, review, copy, details, close, inPager) }) {
-        Box(Modifier.fillMaxWidth().heightIn(min = 48.dp), contentAlignment = if (user) Alignment.CenterEnd else Alignment.CenterStart) {
-            when (entry) {
-                is Message -> when (entry.role) {
-                    Role.User -> UserMessage(entry.text)
-                    Role.Agent -> Markdown(entry.text, streaming = streaming, start = start)
-                    Role.Thought -> Thought(entry.text, streaming)
+        Box(Modifier.fillMaxWidth().heightIn(min = 48.dp).findRow(find), contentAlignment = if (user) Alignment.CenterEnd else Alignment.CenterStart) {
+            CompositionLocalProvider(LocalFindHighlight provides find) {
+                when (entry) {
+                    is Message -> when (entry.role) {
+                        Role.User -> UserMessage(entry.text)
+                        Role.Agent -> Markdown(entry.text, streaming = streaming, start = start)
+                        Role.Thought -> Thought(entry.text, streaming)
+                    }
+                    is ToolCall -> ToolCard(entry, read)
+                    is Compaction -> Unit
                 }
-                is ToolCall -> ToolCard(entry, read)
-                is Compaction -> Unit
             }
         }
     }
@@ -287,12 +290,15 @@ internal fun CodeBlock(block: Block.Code, copyLabel: String? = null) {
                 DisableSelection { CopyCode(copyLabel, block.text) }
             }
             val scroll = if (wrap) Modifier else Modifier.horizontalScroll(rememberScrollState())
+            val text = if (shellLanguage(block.language)) shellText(block.text) else AnnotatedString(block.text)
+            val found = highlighted(text)
             Text(
-                if (shellLanguage(block.language)) shellText(block.text) else AnnotatedString(block.text),
-                scroll.padding(horizontal = 14.dp, vertical = 4.dp),
+                found?.text ?: text,
+                scroll.padding(horizontal = 14.dp, vertical = 4.dp).then(found?.modifier ?: Modifier),
                 style = MaterialTheme.typography.bodySmall,
                 fontFamily = FontFamily.Monospace,
                 softWrap = wrap,
+                onTextLayout = found?.measure ?: {},
             )
         }
     }

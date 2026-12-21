@@ -1,5 +1,6 @@
 package ai.caudra.android
 
+import ai.caudra.android.chat.ReadPositions
 import ai.caudra.android.network.Server
 import ai.caudra.android.network.Session
 import android.content.Context
@@ -41,7 +42,7 @@ internal data class SavedSessions(val saved: Long, val rows: List<Session>) {
     }
 }
 
-internal class SessionCache(context: Context) {
+internal class SessionCache(private val context: Context) {
     private val directory = context.noBackupFilesDir
     private val privacy = context.getSharedPreferences("offline-previews", Context.MODE_PRIVATE)
     private fun file(server: Server) = AtomicFile(File(directory, "recent-${server.id}.json"))
@@ -58,6 +59,7 @@ internal class SessionCache(context: Context) {
 
     @Synchronized fun remove(server: Server) {
         privacy.edit { remove(server.id) }
+        ReadPositions(context, server).forget()
         file(server).delete()
     }
 
