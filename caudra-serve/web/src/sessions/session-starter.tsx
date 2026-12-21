@@ -221,7 +221,7 @@ export default function SessionStarter({
           {defaultMode && !incognito && <ModeChoice value={mode ?? defaultMode} fallback={defaultMode} disabled={busy || !target} choose={setMode} />}
           {catalog && catalog.models.length > 0 && <ModelChoice target={{ node }} catalog={catalog} value={model ?? catalog.defaultModel}
             disabled={busy || !target} starter choose={setModel} />}
-          {!incognito && selectedModel && selectedModel.efforts.length > 0 && <EffortChoice efforts={selectedModel.efforts} value={effort?.value}
+          {!incognito && selectedModel && selectedModel.efforts.length > 0 && <EffortChoice efforts={selectedModel.efforts} value={effort?.value} fallback={selectedModel.defaultEffort}
             disabled={busy || !target} choose={value => setEffort(value === undefined ? undefined : { model: selectedModel.id, value })} />}
           <Button type="submit" className="ml-auto rounded-xl px-3 pointer-coarse:min-h-11" disabled={!ready} data-testid="new-session" aria-live="polite">
             {busy ? <LoaderCircleIcon aria-hidden className="motion-safe:animate-spin" /> : <ActionIcon aria-hidden />}

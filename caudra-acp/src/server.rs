@@ -35,6 +35,7 @@ use caudra_providers::provider::fetch_all_models;
 use caudra_providers::provider_accounts::hub::follow_hub_providers;
 use caudra_storage::StateDir;
 use caudra_storage::id::{AgentId, MessageId, SessionId as CaudraSessionId, SessionRef};
+use caudra_storage::prefs::SelectionPrefs;
 use caudra_storage::sessions::{OpenSession, SessionLease};
 use color_eyre::eyre::{Context, eyre};
 use flume::{Receiver, Sender, WeakSender};
@@ -171,6 +172,8 @@ pub(crate) enum Incoming {
     ProvidersChanged,
     /// The favorite models as storage holds them now.
     Favorites(Vec<String>),
+    /// The levels last chosen per model, loaded off the loop.
+    SelectionLoaded(Arc<SelectionPrefs>),
     /// The agent moved the session's conversation onto another model.
     ModelRerouted {
         session: SessionId,
@@ -404,6 +407,8 @@ pub(crate) struct Server {
     pub(crate) model_specs: ModelSpecs,
     /// The models starred in the TUI or by a client, as last read.
     pub(crate) favorites: Vec<String>,
+    /// The levels last chosen per model, once loaded off the loop.
+    pub(crate) selection: Option<Arc<SelectionPrefs>>,
     /// What a new session opens on: the startup model, until a sign-in
     /// resolves it again.
     pub(crate) default_model: Model,
@@ -1225,6 +1230,7 @@ impl Server {
             ownership: SessionOwnership::Spawned,
             model_specs: ModelSpecs::new(discovery),
             favorites: Vec::new(),
+            selection: None,
             default_model: params.model.clone(),
             params: Arc::new(params),
             storage,
@@ -1243,6 +1249,7 @@ impl Server {
             agent_sessions: HashMap::new(),
         };
         server.reread_favorites();
+        server.load_selection();
         server
     }
 
@@ -1446,6 +1453,7 @@ impl Server {
             Incoming::ModelsRead(listing, specs) => self.settle_models(listing, specs),
             Incoming::ProvidersChanged => self.relist_models(),
             Incoming::Favorites(favorites) => self.follow_favorites(favorites),
+            Incoming::SelectionLoaded(selection) => self.follow_selection(selection),
             Incoming::ModelRerouted { session, spec } => self.follow_reroute(&session, &spec),
             Incoming::CommandsChanged(session) => {
                 if let Some(SessionSlot::Active(state)) = self.sessions.get_mut(&session) {

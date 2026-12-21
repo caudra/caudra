@@ -16,7 +16,7 @@ Caudra offers the tab's own folder first, then the selected sidebar row, the foc
 | Switch folders | Open `Choose a place` and search by machine, project, branch, or path. Select a result to use it |
 | Add a project | Choose `Browse folders…` and select a folder or type its path |
 | Change models | If the machine supports model selection, choose a model in place of the default. If the provider has no account on the server, choose `Connect` |
-| Set reasoning effort | If the model offers `Effort`, choose a level for the first prompt or leave `Default` to use the usual setting. If Caudra cannot confirm your choice, it keeps the prompt as a draft in the new chat |
+| Set reasoning effort | If the model offers `Effort`, choose a level for the first prompt or leave `Default`. The chip and `Default` name the level the session opens with: `always_thinking` when set, else the level last chosen for that model. If Caudra cannot confirm your choice, it keeps the prompt as a draft in the new chat |
 | Change the mode | Choose `Plan` or `Build`. The chip starts on the folder's [`ui.default_mode`](/docs/configuration/#ui), which is `plan` unless you set it, and marks it `Default`. Starting from a project's `New chat` or from `New session` in an `Add to session` menu uses the default |
 
 With `New worktree` on, Caudra creates the worktree only when you start the session:

@@ -87,11 +87,12 @@ test("manage conversations, search messages, fork and finish a background turn",
   const originalEffort = await chatOf(first).getByTestId("picker-effort").textContent()
   await choosePlace()
   const effort = flow.getByRole("combobox", { name: "Effort" })
-  await expect(effort).toHaveText("Effort: Default")
+  const resolved = (await effort.textContent())!.replace("Effort: ", "")
+  expect(resolved).not.toBe("Default")
   await effort.click()
-  await expect(page.getByRole("option", { name: "Default", exact: true })).toBeVisible()
+  await expect(page.getByRole("option", { name: `Default · ${resolved}`, exact: true })).toBeVisible()
   const levels = await page.getByRole("option").allTextContents()
-  const selected = levels.find(level => level !== "Default" && level !== originalEffort)!
+  const selected = levels.find(level => !level.startsWith("Default") && level !== originalEffort)!
   await page.getByRole("option", { name: selected, exact: true }).click()
   await expect(effort).toHaveText(`Effort: ${selected}`)
   await flow.getByTestId("starter-prompt").fill(IMAGE_PROMPT)

@@ -419,10 +419,7 @@ pub fn effort_config_option(
     thinking: &ThinkingConfig,
 ) -> Option<SessionConfigOption> {
     let choices = effort_levels(model);
-    let current = thinking
-        .matching_choice(model, &choices)
-        .or_else(|| choices.first())?
-        .to_string();
+    let current = current_effort(model, thinking, &choices)?.to_string();
     let options: Vec<SessionConfigSelectOption> = choices
         .iter()
         .map(|choice| SessionConfigSelectOption::new(choice.to_string(), choice.to_string()))
@@ -431,6 +428,17 @@ pub fn effort_config_option(
         SessionConfigOption::select(EFFORT_CONFIG_ID, EFFORT_NAME, current, options)
             .category(SessionConfigOptionCategory::ThoughtLevel),
     )
+}
+
+/// The choice among `choices` that sends what `thinking` sends, else the first.
+pub(crate) fn current_effort<'a>(
+    model: &Model,
+    thinking: &ThinkingConfig,
+    choices: &'a [ThinkingConfig],
+) -> Option<&'a ThinkingConfig> {
+    thinking
+        .matching_choice(model, choices)
+        .or_else(|| choices.first())
 }
 
 /// The levels the effort option offers on `model`, none when it cannot reason.

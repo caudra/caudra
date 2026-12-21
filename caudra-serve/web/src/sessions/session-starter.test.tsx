@@ -6,6 +6,7 @@ import { OPTION_UNAVAILABLE } from "@/acp/controls"
 import { MODE_BUILD, MODE_PLAN, type StartMode } from "@/acp/wire"
 import type { ChatPlacement } from "@/center/model"
 import type { Draft } from "@/composer/draft"
+import { DEFAULT_EFFORT_NAME } from "#web/composer/pickers"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import type { Project } from "@/projects/api"
 import SessionStarter, { CHOOSE_PLACE } from "#web/sessions/session-starter"
@@ -352,6 +353,23 @@ test("the starter offers the selected model's efforts and Default leaves the cha
   expect(newSession.mock.calls[0]?.[1]).toBe(SECOND_MODEL.id)
   expect(setOption).not.toHaveBeenCalled()
   expect(submitDraft).toHaveBeenCalledTimes(1)
+})
+
+test("Default names the effort the node opens the session on, and leaves it to the node", async () => {
+  const { store, container, newSession } = mountStarter({ cwd: APP.root })
+  const setOption = mock(async () => OPTION_UNAVAILABLE)
+  const resolved = MODEL.efforts[0]
+  act(() => store.setState({ serverFeatures: ["session/new/model"], modelCatalog: { ...CATALOG, models: [{ ...MODEL, defaultEffort: resolved }] }, setOption }))
+  expect(effortChip(container)?.textContent).toBe(`Effort: ${resolved}`)
+  await enter(effortChip(container)!)
+  expect(pickerOptions()[0]?.textContent).toBe(`${DEFAULT_EFFORT_NAME} · ${resolved}`)
+  await enter(pickerOptions().find(option => option.textContent === "high")!)
+  expect(effortChip(container)?.textContent).toBe("Effort: high")
+  await chooseEffort(container, `${DEFAULT_EFFORT_NAME} · ${resolved}`)
+  expect(effortChip(container)?.textContent).toBe(`Effort: ${resolved}`)
+  await start(container)
+  expect(newSession).toHaveBeenCalledTimes(1)
+  expect(setOption).not.toHaveBeenCalled()
 })
 
 test("the effort resets on catalog invalidation and stays out of incognito", async () => {

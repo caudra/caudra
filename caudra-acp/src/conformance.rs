@@ -45,6 +45,7 @@ fn initialize_json_for(terminal_auth: bool, structured: bool) -> Value {
         &[OFFLINE_SPEC.to_owned()],
         &Model::from_spec(SELECTED_SPEC).unwrap(),
         &[],
+        |_| ThinkingConfig::Off,
     );
     to_json(&methods::initialize_response(
         auth_method(terminal_auth),
@@ -144,6 +145,11 @@ fn initialize_carries_the_model_catalog() {
             assert!(model["provider"].is_string(), "{model}");
             assert!(model["contextWindow"].is_u64(), "{model}");
             assert!(model["efforts"].is_array(), "{model}");
+            assert_eq!(
+                model["defaultEffort"].is_string(),
+                !model["efforts"].as_array().unwrap().is_empty(),
+                "{model}"
+            );
             assert!(model["fast"].is_boolean(), "{model}");
         }
     });

@@ -136,7 +136,7 @@ export const favoriteCatalogSchema = z.strictObject({
   defaultModel: z.string(),
   models: z.array(z.strictObject({
     id: z.string(), name: z.string(), provider: z.string(), providerName: z.string().optional(), contextWindow: count,
-    efforts: z.array(z.string()), fast: z.boolean(), favorite: z.literal(true).optional(),
+    efforts: z.array(z.string()), defaultEffort: z.string().optional(), fast: z.boolean(), favorite: z.literal(true).optional(),
   })),
 })
 export const favoriteParamsSchema = z.strictObject({ modelId: z.string(), favorite: z.boolean() })
