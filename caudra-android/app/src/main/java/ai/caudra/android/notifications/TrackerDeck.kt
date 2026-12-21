@@ -1,5 +1,6 @@
 package ai.caudra.android.notifications
 
+import ai.caudra.android.TodoProgress
 import ai.caudra.android.label
 import ai.caudra.android.network.EncryptedFile
 import ai.caudra.android.network.EncryptedStore
@@ -56,10 +57,10 @@ internal data class TrackedSession(
     val instance: String,
     val snapshot: LiveSnapshot,
     val computer: String? = null,
-    val countsOnly: Boolean = false,
+    val progress: TodoProgress? = null,
 ) {
     val waiting get() = snapshot.state == LiveState.BLOCKED
-    val text get() = cardText(snapshot, countsOnly)
+    val text get() = cardText(snapshot, countsOnly = true)
     val follow get() = Unfollow(instance, snapshot.node, snapshot.session, snapshot.generation)
 }
 
@@ -98,7 +99,7 @@ internal object TrackerDeck {
         return (0 until entries.length()).mapNotNull { index ->
             val entry = entries.getJSONObject(index)
             val snapshot = parseLive(entry.getJSONObject(PAYLOAD)) ?: return@mapNotNull null
-            val item = TrackedSession(entry.getString(INSTANCE), snapshot, countsOnly = store.countsOnly)
+            val item = TrackedSession(entry.getString(INSTANCE), snapshot)
             if (current(store, item, now)) item to entry else null
         }.sortedByDescending { it.first.waiting }
     }
@@ -165,13 +166,17 @@ internal object TrackerDeck {
     fun sessions(context: Context): Flow<List<TrackedSession>> = flow {
         val servers = runCatching { EncryptedStore(context).read().map { it.server } }.getOrDefault(emptyList())
         val labels = servers.associate { it.id to it.label(servers) }
+        val store = LiveStore(context)
         while (true) {
             val revision = changes.value
             val now = System.currentTimeMillis()
-            val items = synchronized(this@TrackerDeck) {
-                active(context, saved(file(context)), now).map { it.first }
+            val entries = synchronized(this@TrackerDeck) { active(context, saved(file(context)), now) }
+            val countsOnly = store.countsOnly
+            val items = entries.map { (item, entry) ->
+                val progress = if (countsOnly) null else TodoProgress.fromSummary(entry.getJSONObject(PAYLOAD).optJSONObject("todos"))
+                item.copy(computer = labels[item.instance], progress = progress?.active)
             }
-            emit(items.map { it.copy(computer = labels[it.instance]) })
+            emit(items)
             val lifetime = items.minOfOrNull { timeoutMillis(it.snapshot, now) } ?: Long.MAX_VALUE
             withTimeoutOrNull(lifetime) { changes.first { it != revision } }
         }

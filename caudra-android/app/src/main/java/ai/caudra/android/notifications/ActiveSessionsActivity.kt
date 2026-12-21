@@ -3,6 +3,7 @@ package ai.caudra.android.notifications
 import ai.caudra.android.AppTheme
 import ai.caudra.android.LocalPhone
 import ai.caudra.android.PhonePreferences
+import ai.caudra.android.StepLine
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -25,7 +26,6 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
@@ -124,7 +124,7 @@ internal fun ActiveSessions(
                     else -> {
                         val mixed = sessions.distinctBy { it.instance }.size > 1
                         LazyColumn(contentPadding = PaddingValues(16.dp, 8.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                            items(sessions, key = { "${it.instance}\n${it.snapshot.node}\n${it.snapshot.session}" }) { item ->
+                            items(sessions, key = { "${it.instance}\n${it.snapshot.node}\n${it.snapshot.session}\n${it.snapshot.generation}" }) { item ->
                                 TrackedRow(item, item.computer.takeIf { mixed }, !acting, { act { gone = !review(item) } }) { act { unpin(item) } }
                             }
                         }
@@ -147,14 +147,9 @@ private fun TrackedRow(item: TrackedSession, computer: String?, enabled: Boolean
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(text.title, style = MaterialTheme.typography.titleMedium, maxLines = TITLE_LINES, overflow = TextOverflow.Ellipsis)
             computer?.let { Text(it, style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis) }
-            Text(text.text, style = MaterialTheme.typography.bodyMedium)
+            if (item.progress == null) Text(text.text, style = MaterialTheme.typography.bodyMedium)
             text.subText?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
-            item.snapshot.todos?.let { todos ->
-                LinearProgressIndicator(
-                    progress = { (todos.done + todos.cancelled).toFloat() / todos.total },
-                    modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
-                )
-            }
+            item.progress?.let { StepLine(it) }
             FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)) {
                 TextButton(unpin, Modifier.semantics { contentDescription = "Unpin ${text.title}" }, enabled) { Text("Unpin") }
                 val reviewLabel = Modifier.semantics { contentDescription = "Review ${text.title}" }

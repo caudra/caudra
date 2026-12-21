@@ -123,6 +123,23 @@ class TrackerNotificationTest {
         assertEquals(setOf(second), active().keys)
     }
 
+    @Test fun savedStepsRespectCountsOnlyWhenOpeningActiveSessions() {
+        assumeTrue(Build.VERSION.SDK_INT >= 36)
+        val original = store.countsOnly
+        fun tracked() = runBlocking { TrackerDeck.sessions(app).first().single { it.instance == instance } }
+        try {
+            store.countsOnly = false
+            post(FIRST)
+            assertEquals(PRIVATE_STEP, tracked().progress?.current?.text)
+            store.countsOnly = true
+            val hidden = tracked()
+            assertNull(hidden.progress)
+            assertEquals("Step 1 of 1", hidden.text.text)
+        } finally {
+            store.countsOnly = original
+        }
+    }
+
     @Test fun combinedExpiryRestoresTheDetailedSurvivorWithoutUnpinning() {
         assumeTrue(Build.VERSION.SDK_INT >= 36 && manager.canPostPromotedNotifications())
         post(FIRST)

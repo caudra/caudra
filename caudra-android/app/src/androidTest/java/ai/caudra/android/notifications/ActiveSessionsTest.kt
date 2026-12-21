@@ -1,11 +1,14 @@
 package ai.caudra.android.notifications
 
 import ai.caudra.android.CaudraTheme
+import ai.caudra.android.TodoProgress
 import ai.caudra.push.LiveSnapshot
 import ai.caudra.push.LiveState
 import ai.caudra.push.LiveTodo
 import ai.caudra.push.LiveTodos
 import ai.caudra.push.TodoStatus
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.test.assertHasNoClickAction
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isHeading
@@ -13,6 +16,8 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.test.espresso.Espresso.pressBack
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
@@ -70,6 +75,39 @@ class ActiveSessionsTest {
         show(listOf(blocked, working.copy(instance = blocked.instance)))
         ui.onNodeWithText(DESK).assertDoesNotExist()
         ui.onNodeWithText(LAPTOP).assertDoesNotExist()
+    }
+
+    @Test fun stepSheetFollowsTheSameSessionAcrossUpdatesAndClosesOnRefollow() {
+        val progress = requireNotNull(TodoProgress.fromSummary(JSONObject("""{
+            "items":[{"text":"Run suite","status":"cancelled"},{"text":"Bisect","status":"in_progress"},
+                {"text":"Verify","status":"pending"}],"done":3,"first":3,"total":7,"cancelled":1,"focus":4}""")))
+        val row = blocked.copy(snapshot = blocked.snapshot.copy(todos = working.snapshot.todos, shells = 1), progress = progress)
+        val sessions = mutableStateOf(listOf(row, working))
+        ui.setContent { CaudraTheme {
+            ActiveSessions(sessions.value, { error("Unexpected review") }, { error("Unexpected unpin") }, {})
+        } }
+        ui.onNodeWithText("$APPROVAL · 1 shell").assertIsDisplayed()
+        ui.onNodeWithContentDescription("3 of 7 done. Bisect").performClick()
+        ui.onNodeWithText("Steps 4–6 · 3 earlier, 1 later not shown").assertIsDisplayed()
+        ui.onNodeWithText("Step 4 of 7 · Cancelled").assertIsDisplayed()
+        ui.onNodeWithText("Step 5 of 7 · In progress").assertIsDisplayed()
+        val next = requireNotNull(TodoProgress.fromSummary(JSONObject("""{
+            "items":[{"text":"Verify","status":"pending"}],"done":4,"first":5,"total":7,"cancelled":1,"focus":5}""")))
+        val updated = row.copy(snapshot = row.snapshot.copy(rev = 2, state = LiveState.WORKING), progress = next)
+        ui.runOnIdle { sessions.value = listOf(working, updated) }
+        ui.onNodeWithText("Step 6 of 7 · Next").assertIsDisplayed()
+        pressBack()
+        ui.onNodeWithContentDescription("4 of 7 done. Next: Verify").performClick()
+        ui.onNodeWithText("Step 6 of 7 · Next").assertIsDisplayed()
+        ui.runOnIdle { sessions.value = listOf(working, updated.copy(snapshot = updated.snapshot.copy(generation = 4))) }
+        ui.onNodeWithText("Step 6 of 7 · Next").assertDoesNotExist()
+    }
+
+    @Test fun countsWithoutVisibleStepsNeverExposeTaskTextOrOpenASheet() {
+        show(listOf(working))
+        ui.onNodeWithText("Step 2 of 2").assertIsDisplayed().assertHasNoClickAction()
+        ui.onNodeWithText("Bisect", substring = true, useUnmergedTree = true).assertDoesNotExist()
+        ui.onNodeWithContentDescription("Bisect", substring = true).assertDoesNotExist()
     }
 
     @Test fun refusedReviewExplainsWithoutLeaving() {
