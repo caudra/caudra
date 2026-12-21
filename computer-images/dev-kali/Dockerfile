@@ -19,6 +19,7 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
     python3 python3-venv python3-pip nodejs npm golang-go rustc cargo yarnpkg \
     ripgrep jq unzip xz-utils procps sudo locales \
     && rm -rf /var/lib/apt/lists/* \
+    && ln -s /usr/bin/yarnpkg /usr/local/bin/yarn && yarn --version \
     && truncate -s 0 /etc/machine-id \
     && useradd --create-home --uid 1000 --user-group --shell /usr/bin/zsh kali \
     && echo 'kali ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/kali && chmod 440 /etc/sudoers.d/kali \
