@@ -306,6 +306,7 @@ internal fun ChatScreen(
             onNext = next?.let { { open(it) } },
             onSwitch = if (canSwitch) ({ switching = true }) else null,
             session = latest,
+            files = remember(client, server, latest?.key, latest?.cwd) { ComposerFiles(client, server, latest) },
             presented = presented.takeIf { listed != null && !reviewing && !switching && image == null },
             follow = { if (latest != null && state.phase == Phase.Ready) FollowControl(latest) },
         )
@@ -351,6 +352,7 @@ internal fun Chat(
     onSwitch: (() -> Unit)?,
     session: Session?,
     presented: (suspend (Session) -> Unit)?,
+    files: ComposerFiles? = null,
     follow: @Composable () -> Unit,
 ) {
     Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
@@ -471,6 +473,8 @@ internal fun Chat(
                         draft = draft,
                         onDraft = onDraft,
                         state = state,
+                        files = files,
+                        side = side,
                         onSend = { controller.send(draft.text, draft.files) { onDraft(Draft()) } },
                         onQueue = { controller.enqueue(draft.text) { onDraft(Draft()) } },
                         onStop = controller::stop,
@@ -707,12 +711,18 @@ internal fun Notice(text: String, dismiss: () -> Unit) {
 internal fun ComposerInput(
     text: String, edit: (String) -> Unit, placeholder: String, readOnly: Boolean, modifier: Modifier, maxLines: Int = COMPOSER_MAX_LINES,
     fieldModifier: Modifier = Modifier,
+) = ComposerInput(rememberComposerField(text, edit), placeholder, readOnly, modifier, maxLines, fieldModifier)
+
+@Composable
+private fun ComposerInput(
+    field: ComposerField, placeholder: String, readOnly: Boolean, modifier: Modifier, maxLines: Int = COMPOSER_MAX_LINES,
+    fieldModifier: Modifier = Modifier,
 ) {
     val colors = MaterialTheme.colorScheme
     Box(modifier.padding(horizontal = 8.dp, vertical = 12.dp)) {
         BasicTextField(
-            value = text,
-            onValueChange = edit,
+            value = field.value,
+            onValueChange = field.edit,
             readOnly = readOnly,
             modifier = fieldModifier.fillMaxWidth(),
             textStyle = MaterialTheme.typography.bodyLarge.copy(color = colors.onSurface),
@@ -720,21 +730,28 @@ internal fun ComposerInput(
             maxLines = maxLines,
             keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
         )
-        if (text.isEmpty()) Text(placeholder, style = MaterialTheme.typography.bodyLarge, color = colors.onSurfaceVariant)
+        if (field.value.text.isEmpty()) Text(placeholder, style = MaterialTheme.typography.bodyLarge, color = colors.onSurfaceVariant)
     }
 }
 
 @Composable
-private fun Composer(draft: Draft, onDraft: (Draft) -> Unit, state: ChatState, onSend: () -> Unit, onQueue: () -> Unit, onStop: () -> Unit) {
+internal fun Composer(
+    draft: Draft, onDraft: (Draft) -> Unit, state: ChatState, files: ComposerFiles?, side: SideConversation,
+    onSend: () -> Unit, onQueue: () -> Unit, onStop: () -> Unit,
+) {
     val colors = MaterialTheme.colorScheme
     var loading by remember { mutableStateOf(false) }
     var problem by remember { mutableStateOf<String?>(null) }
+    val field = rememberComposerField(draft.text) { onDraft(draft.copy(text = it)) }
     problem?.let { Notice(it) { problem = null } }
     if (draft.files.isNotEmpty()) AttachmentStrip(draft.files, enabled = !state.sending) { onDraft(draft.copy(files = draft.files - it)) }
+    if (!loading && !state.sending && state.phase == Phase.Ready && field.focused) {
+        ComposerSuggestions(field, state, files, side, draft.files.isNotEmpty())
+    }
     Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(28.dp), color = colors.surfaceContainerHigh) {
         Row(Modifier.padding(6.dp), verticalAlignment = Alignment.Bottom) {
             AttachmentPicker(draft, state.attachments, !state.sending, loading, { loading = it }, onDraft, { problem = it })
-            ComposerInput(draft.text, { onDraft(draft.copy(text = it)) }, PLACEHOLDER, state.sending, Modifier.weight(1f))
+            ComposerInput(field, PLACEHOLDER, state.sending, Modifier.weight(1f), fieldModifier = field.focusModifier)
             when {
                 sideCommand(draft.text) != null && !state.sending -> {
                     FilledIconButton(onClick = onSend, enabled = !loading) { Icon(Icons.Rounded.ChatBubbleOutline, "Ask on the side") }
