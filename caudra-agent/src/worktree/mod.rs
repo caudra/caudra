@@ -125,6 +125,11 @@ impl Backend {
         self.host.as_deref()
     }
 
+    /// Where git puts the checkouts this backend creates.
+    pub fn checkout_directory(&self) -> io::Result<PathBuf> {
+        checkout_directory(self.directory.as_deref())
+    }
+
     /// Git in `dir`, run as this backend runs the git of its worktree
     /// changes.
     pub fn git_in<'a>(&'a self, dir: &'a Path) -> Git<'a> {
@@ -451,12 +456,12 @@ fn planned_checkout_path(
     main_root: &Path,
     branch: &str,
 ) -> Result<PathBuf, WorktreeError> {
-    let directory = checkout_directory(backend.directory.as_deref()).map_err(|source| {
-        WorktreeError::Directory {
+    let directory = backend
+        .checkout_directory()
+        .map_err(|source| WorktreeError::Directory {
             path: PathBuf::from(WORKTREES_DIR),
             source,
-        }
-    })?;
+        })?;
     Ok(checkout_path(&directory, main_root, branch))
 }
 

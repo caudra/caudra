@@ -303,6 +303,7 @@ Linked to hub box
 The node serves each hub its sessions, projects, files, search, terminals, and browser, within its [link limits](#link-limits).
 
 - A hub starts sessions, adds projects, opens terminals, and opens `file:` URLs only under the node's roots. When no roots are set, the directory `caudra node` starts in is the root.
+- A hub also reaches the worktrees that git keeps in the node's [`worktrees.directory`](/docs/configuration/#worktrees), for repositories inside the roots. A worktree anywhere else stays out of reach.
 - Neither `..` nor a symlink can lead outside the roots.
 - DevTools does not open for a hub, because DevTools can read any file.
 - A session that a hub starts or changes runs in at most the limits' `max_permission_mode`, which is `auto` by default. A hub that asks for more gets an error with the reason, and `caudra serve --yolo` on the hub never raises it.
@@ -560,6 +561,7 @@ Once a node is paired, the list of projects groups them by machine: `This machin
 In `New session`, `Choose a place` groups projects and shared roots by machine. Check the machine name when two paths match. The node picks which of its processes starts the session.
 
 - `Browse folders…` opens the folder picker on that machine.
+- `New worktree` works on a node with roots too: the new worktree goes in the node's `worktrees.directory`, and hubs reach it while its repository lies inside the roots.
 - If `New worktree` fails for a checkout that still exists, check that the node runs a version of Caudra that supports [starting in a new worktree](/docs/serve/chat/).
 - If all of a machine's processes have paused control or refuse new sessions, the picker says why you cannot start there.
 - A TUI can create a native tab only in its current directory. It refuses another directory rather than starting a headless session.

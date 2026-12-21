@@ -81,6 +81,7 @@ The server picks the process by these rules:
 - Without `instance`, an announced session goes to the process that announced it. An offline owner gets `503 Service Unavailable` with `The session's instance is offline`.
 - For an unannounced saved session, a new session, or a node-level request, the server prefers `caudra node` among eligible processes. Otherwise it picks the one linked longest. An unannounced saved session never goes to a TUI unless you specify its `instance`.
 - The hub compares path components after it resolves `.` and `..`, so a root of `/foo` does not admit `/foobar`. The selected process resolves symlinks and checks its roots again.
+- A node's roots include the worktrees it keeps for repositories inside them. The `201` reply to `POST /projects/{id}/worktrees/fresh` reaches the browser only once the hub has the node's policy with the new worktree, or after 5 seconds.
 - A refusal never makes the server try another process.
 
 When no process admits a request, the server returns `403 Forbidden`, or `404 Not Found` for a session no process serves. The JSON refusal has a `kind`, an `error`, and `candidates`, which lists each process's `instance`, `process_kind`, `pid`, and `reason`.

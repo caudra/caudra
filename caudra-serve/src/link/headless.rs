@@ -36,6 +36,7 @@ use futures_util::stream::FuturesUnordered;
 use jiff::Timestamp;
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::watch;
+use tokio::task;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
@@ -71,7 +72,7 @@ use crate::instance::{SOCKET_DIRECTORY, SOCKET_FILE};
 use crate::manage::library;
 use crate::manage::mcp::McpSignIns;
 use crate::manage::provider_accounts::{self, ProviderAccountPools};
-use crate::node::{FRAMES_PREFIX, LocalNode, Node, NodeState};
+use crate::node::{ChangeCounts, FRAMES_PREFIX, LocalNode, Node, NodeState};
 use crate::node_instance::NodeClaim;
 use crate::projects::Changing;
 use crate::restart::Restarts;
@@ -678,6 +679,15 @@ impl LinkedProcess {
         let stop = CancellationToken::new();
         let roots = Arc::new(Roots::live(policy.clone()));
         let projects = Arc::new(projects.within(Arc::clone(&roots)));
+        let project_changes = projects.changes().subscribe();
+        if let Err(error) = projects.admit_checkouts() {
+            tracing::warn!(%error, "hubs may not reach this node's own worktrees");
+        }
+        runtime.spawn(admit_checkouts(
+            Arc::clone(&projects),
+            project_changes,
+            stop.clone(),
+        ));
         let (terminals, changing, browsers) = (
             projects.terminals(),
             projects.changing(),
@@ -1212,6 +1222,33 @@ pub(super) async fn reread_lent_mcp(
             server_sets = told,
             "told running sessions to read the MCP servers the hub lends again"
         );
+    }
+}
+
+/// Lets hubs reach the node's own worktrees again each time the projects
+/// change, until `stop`.
+async fn admit_checkouts(
+    projects: Arc<Projects>,
+    mut changes: watch::Receiver<ChangeCounts>,
+    stop: CancellationToken,
+) {
+    let mut seen = changes.borrow_and_update().projects;
+    loop {
+        tokio::select! {
+            changed = changes.changed() => if changed.is_err() {
+                return;
+            },
+            () = stop.cancelled() => return,
+        }
+        let told = changes.borrow_and_update().projects;
+        if told == seen {
+            continue;
+        }
+        seen = told;
+        let projects = Arc::clone(&projects);
+        if let Ok(Err(error)) = task::spawn_blocking(move || projects.admit_checkouts()).await {
+            tracing::warn!(%error, "hubs may not reach this node's own worktrees");
+        }
     }
 }
 

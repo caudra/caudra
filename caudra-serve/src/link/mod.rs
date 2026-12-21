@@ -156,7 +156,9 @@ use library_store::Catalog;
 pub(crate) use library_store::HubLibrary;
 pub use limits::{LimitDefaults, LimitsChange, change_limits, limit_lines, services_in_force};
 pub(crate) use limits::{NodeLimits, limits_in_force};
-pub(crate) use linked::{HUB_HEADER_PREFIX, PROTOCOL_HEADER, SESSION_HEADER};
+pub(crate) use linked::{
+    HUB_HEADER_PREFIX, POLICY_REVISION_HEADER, PROTOCOL_HEADER, SESSION_HEADER,
+};
 use linked::{HubLink, LinkedNode};
 use lists::{Heard, Watched, listed};
 use mail::{HubRouter, mail_only};
@@ -172,7 +174,9 @@ pub(crate) use policy::PAUSED;
 #[cfg(test)]
 pub(crate) use policy::POLICY_CHANGED;
 use policy::canonical_roots;
-pub(crate) use policy::{ChannelPolicy, LentRoots, PolicyAdmission, spawn, spawn_blocking};
+pub(crate) use policy::{
+    ChannelPolicy, CheckoutRoot, LentRoots, PolicyAdmission, spawn, spawn_blocking,
+};
 pub use policy::{LiveNodePolicy, PolicySnapshot};
 pub use quic::LinkTransport;
 pub(crate) use registry::Removal;
@@ -377,12 +381,22 @@ struct Attached {
     epoch: u64,
     link: HubLink,
     policy: PolicyView,
+    /// The revision of `policy`, for the answers that wait for one.
+    revision: watch::Sender<u64>,
     carries: Carries,
     /// What the process last said of how often the node's lists changed.
     heard: Option<Heard>,
 }
 
 impl Attached {
+    fn node(&self, auth: &Arc<Auth>) -> LinkedNode {
+        LinkedNode::new(
+            self.link.clone(),
+            Arc::clone(auth),
+            self.revision.subscribe(),
+        )
+    }
+
     /// Whether it lends the server its folders: a TUI, which links only on
     /// the hub's own machine, while its link carries channels.
     fn lends(&self) -> bool {
@@ -1240,10 +1254,7 @@ impl LinkHub {
                 Ok(attached) => attached,
                 Err(refusal) => return NodeLookup::Refused(refusal),
             };
-            let node: Arc<dyn Node> = Arc::new(LinkedNode::new(
-                attached.link.clone(),
-                Arc::clone(&self.auth),
-            ));
+            let node: Arc<dyn Node> = Arc::new(attached.node(&self.auth));
             let managed = linked.management == Management::Managing;
             return NodeLookup::Found(node, Scope::held(linked.scopes.clone(), managed));
         }
@@ -1644,6 +1655,7 @@ impl LinkHub {
             epoch,
             link: link.clone(),
             policy: hello.policy.clone().into(),
+            revision: watch::channel(hello.policy.revision.0).0,
             carries,
             heard: None,
         };
@@ -2189,6 +2201,7 @@ impl LinkHub {
         let lent = attached
             .lends()
             .then(|| (attached.epoch, policy.roots.clone()));
+        attached.revision.send_replace(policy.revision);
         attached.policy = policy;
         self.note_presence(id, Some(node), false);
         drop(linked);
