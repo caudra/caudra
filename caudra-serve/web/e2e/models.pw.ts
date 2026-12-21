@@ -1,4 +1,4 @@
-import { expect, test, type Locator, type Page } from "@playwright/test"
+import { expect, test, type Locator, type Page, type Response } from "@playwright/test"
 import { execFile } from "node:child_process"
 import { readFile } from "node:fs/promises"
 import { createServer, type Server } from "node:http"
@@ -97,9 +97,9 @@ async function remove(page: Page, card: Locator) {
 test("the Models tab adds, tests, picks, and removes a node's decision and embedding models, and the key never comes back", async ({ page }, info) => {
   const { origin, server } = await fakeModels()
   const answers: Promise<string>[] = []
-  page.on("response", (response) => {
-    const json = response.headers()["content-type"]?.startsWith("application/json") ?? false
-    if (json && new URL(response.url()).pathname.startsWith("/api/")) answers.push(response.text().catch(() => ""))
+  const body = async (response: Response | null) => response?.headers()["content-type"]?.startsWith("application/json") ? response.text() : ""
+  page.on("requestfinished", (request) => {
+    if (new URL(request.url()).pathname.startsWith("/api/")) answers.push(request.response().then(body).catch(() => ""))
   })
   const suffix = info.project.name
   const judge = `judge-${suffix}`
