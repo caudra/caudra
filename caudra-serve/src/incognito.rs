@@ -5,11 +5,13 @@ use std::pin::pin;
 use std::sync::Arc;
 use std::time::Instant;
 
-use axum::extract::{Request, State};
+use axum::extract::{Query, Request, State};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use caudra_agent::cancel::{CancelToken, CancelTrigger};
-use caudra_agent::incognito::{Decision, MAX_REQUEST_BYTES, Request as Turn, Update, VERSION};
+use caudra_agent::incognito::{
+    Decision, MAX_REQUEST_BYTES, Request as Turn, TEXT_ONLY_VERSION, Update, VERSION,
+};
 use caudra_link::CloseCode as LinkCloseCode;
 use caudra_link::control::ProcessKind;
 use caudra_storage::sessions::PermissionMode;
@@ -50,6 +52,14 @@ const HANDSHAKE: Handshake = Handshake {
     ticket_refused: "Open the socket with a fresh ticket from POST /api/n/<node>/incognito/ticket, offered as a caudra.ticket.<ticket> subprotocol\n",
 };
 const QUEUED_UPDATES: usize = 64;
+const CAPABILITY: Capability = Capability {
+    version: TEXT_ONLY_VERSION,
+    versions: None,
+};
+const LISTED_CAPABILITY: Capability = Capability {
+    version: TEXT_ONLY_VERSION,
+    versions: Some([TEXT_ONLY_VERSION, VERSION]),
+};
 
 type Socket = WebSocketStream<websocket::Socket>;
 
@@ -61,9 +71,18 @@ pub struct IncognitoTurn {
     pub max_permission_mode: Option<PermissionMode>,
 }
 
+/// Clients from before chat steps accept only `{"version":1}`, so `versions` appears only when
+/// asked for with `?versions`.
 #[derive(Serialize)]
 struct Capability {
     version: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    versions: Option<[u32; 2]>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct CapabilityQuery {
+    versions: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -86,8 +105,16 @@ enum Ending {
     Unsupported,
 }
 
-pub(crate) async fn capability(State(state): State<Arc<NodeState>>) -> Response {
-    unavailable(&state).unwrap_or_else(|| Json(Capability { version: VERSION }).into_response())
+pub(crate) async fn capability(
+    State(state): State<Arc<NodeState>>,
+    Query(query): Query<CapabilityQuery>,
+) -> Response {
+    let capability = if query.versions.is_some() {
+        LISTED_CAPABILITY
+    } else {
+        CAPABILITY
+    };
+    unavailable(&state).unwrap_or_else(|| Json(capability).into_response())
 }
 
 pub(crate) async fn ticket(State(state): State<Arc<NodeState>>) -> Response {
@@ -444,6 +471,7 @@ mod tests {
 
     const PAGE_SCHEME: &str = "http://";
     const TICKET_FIELD: &str = "ticket";
+    const LIST_VERSIONS: &str = "?versions";
     const TYPE_FIELD: &str = "type";
     const PERMISSION_ID: &str = "permission-1";
     const UNASKED_ID: &str = "permission-never-asked";
@@ -539,6 +567,7 @@ mod tests {
         let _ = events
             .send_async(Update::Done {
                 answer: ANSWER.to_owned(),
+                items: Vec::new(),
             })
             .await;
     }
@@ -651,8 +680,22 @@ mod tests {
 
         assert_eq!(status, expected, "{body}");
         if runs {
-            assert_eq!(body, json!({ "version": VERSION }).to_string());
+            assert_eq!(body, json!({ "version": TEXT_ONLY_VERSION }).to_string());
         }
+    }
+
+    #[test]
+    fn only_a_client_that_asks_sees_every_version() {
+        let rig = Rig::new(true);
+
+        let (status, body) = rig.api(Method::GET, &format!("{INCOGNITO_PATH}{LIST_VERSIONS}"));
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body,
+            json!({ "version": TEXT_ONLY_VERSION, "versions": [TEXT_ONLY_VERSION, VERSION] })
+                .to_string()
+        );
     }
 
     #[test]

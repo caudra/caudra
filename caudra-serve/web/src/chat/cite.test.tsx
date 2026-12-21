@@ -3,7 +3,7 @@ import { act, type ReactNode } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { CiteSelection } from "#web/chat/cite"
-import { editorSelectionContext, selectedContext, watchEditorSelection } from "#web/chat/cite-source"
+import { editorSelectionContext, selectedContext, UNCITED, watchEditorSelection } from "#web/chat/cite-source"
 import { CITE_LABEL } from "@/chat/cite-words"
 import { seated } from "#web/test/seat"
 
@@ -76,6 +76,15 @@ test("only the chat beside a selection offers to cite it, not one kept open behi
   await selectSource()
 
   expect(offers()).toHaveLength(1)
+})
+
+test("a conversation marked uncited offers nothing to cite", async () => {
+  render(<div {...{ [UNCITED]: "" }}>{source}</div>)
+
+  await selectSource()
+
+  expect(offers()).toEqual([])
+  expect(selectedContext()).toBeNull()
 })
 
 test("an editor that cites its own way names what the composer quotes, from the page's selection or the editor's", () => {

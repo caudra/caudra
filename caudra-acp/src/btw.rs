@@ -4,7 +4,7 @@
 //! session's owner runs it and tells every attached client.
 
 use std::ops::Not;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use agent_client_protocol_schema::v1::{Error as AcpError, SessionId, SessionUpdate};
@@ -12,12 +12,14 @@ use caudra_agent::agent::aside::{
     AsideChange, AsideEvent, AsideQuestion, AsideStep, AsideStepKind, SuggestForm, SuggestQuestion,
 };
 use caudra_agent::command::CustomCommand;
+use caudra_agent::incognito::{Steps, Update};
 use caudra_agent::session::control::{
     AsideAdmission, AsideAsk, AsidePrompt, AsideRefusal, AsideRequest, ControlError, Controller,
     SessionCommand,
 };
 use caudra_agent::tools::ToolRegistry;
 use caudra_agent::types::AgentEvent;
+use caudra_storage::paths;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -65,6 +67,7 @@ const MAX_QUESTION_OPTIONS: usize = 64;
 /// The `type` of a `_caudra/btw/update` that carries one of the run's `session/update`s.
 const SESSION_STEP: &str = "session";
 const EVENT_STEP: &str = "event";
+const INCOGNITO_SESSION: &str = "incognito";
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -410,23 +413,7 @@ impl AsideStream {
                     .1
             }
         };
-        let notification = match &*event {
-            AgentEvent::BatchProgress(_)
-            | AgentEvent::CodeProgress(_)
-            | AgentEvent::Decision(_)
-            | AgentEvent::DecisionPending(_)
-            | AgentEvent::DecisionSettled(_)
-            | AgentEvent::ToolAnnotation { .. }
-            | AgentEvent::ToolOutput { .. } => {
-                run.cards
-                    .event_notice(&event, projection.outbound, projection.sid, Some(aside_id))
-            }
-            _ => None,
-        };
-        let updates = match (&*event, &notification) {
-            (AgentEvent::ToolOutput { .. }, Some(_)) => Vec::new(),
-            _ => run.updates(projection, &event),
-        };
+        let (notification, updates) = run.step(projection, &event, Some(aside_id));
         let origin = Origin {
             run_id: aside_id,
             thread_id,
@@ -461,6 +448,33 @@ impl AsideRun {
             cards: structured::Stream::new(cwd),
             reply: None,
         }
+    }
+
+    /// The notice and the updates `event` makes, the notice naming `run`.
+    fn step(
+        &mut self,
+        projection: &AsideProjection,
+        event: &AgentEvent,
+        run: Option<u64>,
+    ) -> (Option<Value>, Vec<SessionUpdate>) {
+        let notification = match event {
+            AgentEvent::BatchProgress(_)
+            | AgentEvent::CodeProgress(_)
+            | AgentEvent::Decision(_)
+            | AgentEvent::DecisionPending(_)
+            | AgentEvent::DecisionSettled(_)
+            | AgentEvent::ToolAnnotation { .. }
+            | AgentEvent::ToolOutput { .. } => {
+                self.cards
+                    .event_notice(event, projection.outbound, projection.sid, run)
+            }
+            _ => None,
+        };
+        let updates = match (event, &notification) {
+            (AgentEvent::ToolOutput { .. }, Some(_)) => Vec::new(),
+            _ => self.updates(projection, event),
+        };
+        (notification, updates)
     }
 
     /// What `event` tells a client, as the session's own turn and a child session tell theirs.
@@ -530,6 +544,58 @@ impl AsideRun {
                     .collect()
             }
         }
+    }
+}
+
+/// An incognito chat's run, told as the steps a side question's run makes. Nothing attaches to
+/// it, so its notices name no session or run of their own.
+pub struct IncognitoSteps {
+    sid: SessionId,
+    registry: Arc<ToolRegistry>,
+    cwd: PathBuf,
+    home: Option<PathBuf>,
+    outbound: Outbound,
+    run: AsideRun,
+}
+
+impl IncognitoSteps {
+    pub fn new(registry: Arc<ToolRegistry>, cwd: &Path) -> Self {
+        Self {
+            sid: SessionId::new(INCOGNITO_SESSION),
+            registry,
+            cwd: cwd.to_path_buf(),
+            home: paths::home(),
+            outbound: Outbound::unattached(),
+            run: AsideRun::new(cwd, None),
+        }
+    }
+}
+
+impl Steps for IncognitoSteps {
+    fn steps(&mut self, event: &AgentEvent) -> Vec<Update> {
+        // The chat asks for permission in its own card, which no session's attention seat
+        // holds, so a call never shows it waits for one.
+        if matches!(
+            event,
+            AgentEvent::PermissionRequest(_) | AgentEvent::PermissionRequestResolved { .. }
+        ) {
+            return Vec::new();
+        }
+        let projection = AsideProjection {
+            sid: &self.sid,
+            registry: &self.registry,
+            cwd: &self.cwd,
+            home: self.home.as_deref(),
+            outbound: &self.outbound,
+        };
+        let (notification, updates) = self.run.step(&projection, event, None);
+        notification
+            .map(|notification| Update::Event { notification })
+            .into_iter()
+            .chain(updates.iter().map(|update| Update::Session {
+                update: json!(update),
+            }))
+            .collect()
     }
 }
 
@@ -1180,6 +1246,58 @@ mod tests {
             let (_, kept) = structured::bounded(&ToolOutput::Plain(read.into())).unwrap();
             assert_eq!(test.session().outbound.output(&page), kept);
         }));
+    }
+
+    /// An incognito run is told in the steps an aside's run is, its notices naming no session
+    /// a client could attach to and no run.
+    #[test]
+    fn an_incognito_run_steps_as_an_aside_run_does() {
+        let mut steps = IncognitoSteps::new(Arc::default(), Path::new(FIXTURE_CWD));
+        let told: Vec<Update> = answer(READ)
+            .iter()
+            .flat_map(|event| steps.steps(event))
+            .collect();
+        let kinds: Vec<&Value> = told
+            .iter()
+            .filter_map(|update| match update {
+                Update::Session { update } => Some(&update["sessionUpdate"]),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            [THOUGHT_CHUNK, TOOL_CALL, TOOL_CALL_UPDATE, MESSAGE_CHUNK]
+        );
+        let notices: Vec<&Value> = told
+            .iter()
+            .filter_map(|update| match update {
+                Update::Event { notification } => Some(notification),
+                _ => None,
+            })
+            .collect();
+        let [notice] = notices[..] else {
+            panic!("one notice, for the call's output: {notices:?}")
+        };
+        assert_eq!(notice["sessionId"], INCOGNITO_SESSION);
+        assert!(notice["runId"].is_null());
+    }
+
+    #[test]
+    fn an_incognito_call_never_shows_it_waits_for_permission() {
+        let mut steps = IncognitoSteps::new(Arc::default(), Path::new(FIXTURE_CWD));
+        steps.steps(&read_start());
+        let asked = crate::test_support::permission_request();
+        let answered = AgentEvent::PermissionRequestResolved {
+            request_id: asked.id.clone(),
+            source_request_id: asked.id.clone(),
+            by: None,
+        };
+        assert!(
+            steps
+                .steps(&AgentEvent::PermissionRequest(Box::new(asked)))
+                .is_empty()
+        );
+        assert!(steps.steps(&answered).is_empty());
     }
 
     #[test]

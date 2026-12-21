@@ -37,6 +37,7 @@ const INVALID_TOOL_JSON_EXCERPT: usize = 2_000;
 pub const MAX_TOOL_INPUT_BYTES: usize = 1024 * 1024;
 const HEADER_SAFE_REPLACEMENT: char = '-';
 const MEMORY_CACHE_KEY_PREFIX: &str = "memory/";
+const INCOGNITO_CACHE_KEY_PREFIX: &str = "incognito/";
 const PEER_MESSAGE_HEADER: &str = "<peer-message>\n\
 The host delivered this message from another Caudra session or a script on this machine, \
 or from a session on the machine sender_machine names, which the user's messaging settings \
@@ -2135,6 +2136,11 @@ impl CacheKey {
         Self(header_safe(&format!("{MEMORY_CACHE_KEY_PREFIX}{scope}")))
     }
 
+    /// One incognito chat, named by the page that holds its turns.
+    pub fn incognito(chat: &str) -> Self {
+        Self(header_safe(&format!("{INCOGNITO_CACHE_KEY_PREFIX}{chat}")))
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -2409,6 +2415,12 @@ mod tests {
     #[test_case("run 1/é\n", "run-1/--" ; "unsafe_bytes_become_dashes")]
     fn cache_key_is_always_a_valid_header_value(task_id: &str, expected: &str) {
         assert_eq!(CacheKey::task(None, task_id).as_str(), expected);
+    }
+
+    #[test_case("2f1a-9c", "incognito/2f1a-9c" ; "generated_ids_pass")]
+    #[test_case("chat 1\n", "incognito/chat-1-" ; "unsafe_bytes_become_dashes")]
+    fn cache_key_for_an_incognito_chat_is_its_own(chat: &str, expected: &str) {
+        assert_eq!(CacheKey::incognito(chat).as_str(), expected);
     }
 
     #[test_case(ProviderEvent::ToolAliases { aliases: None }, false ; "aliases_are_metadata")]

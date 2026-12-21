@@ -267,7 +267,7 @@ export function useTabFace(tab: CenterTab): TabFace {
       return { icon: <MessageSquarePlusIcon aria-hidden />, label: NEW_CHAT, data: { "data-testid": "chat-tab" }, place: [tab.cwd && baseName(tab.cwd)] }
     case "incognito":
       return {
-        icon: privateRunning ? <LoaderCircleIcon aria-hidden className="animate-spin motion-reduce:animate-none" /> : <VenetianMaskIcon aria-hidden />,
+        icon: privateRunning ? <LoaderCircleIcon aria-hidden className="animate-spin text-incognito motion-reduce:animate-none" /> : <VenetianMaskIcon aria-hidden className="text-incognito" />,
         label: INCOGNITO,
         data: { "data-testid": "incognito-tab", "data-running": privateRunning },
       }
@@ -534,6 +534,8 @@ function TabButton({ id, group, shown, distinguish, insertBefore = false, layout
             layout === "fill" && "min-w-0 flex-1",
             layout === "row" ? "border-b" : "border-b-2 border-r",
             layout === "row" ? shown && "bg-accent text-foreground" : shown ? "border-b-primary bg-accent text-foreground" : "border-b-transparent text-muted-foreground",
+            tab.kind === "incognito" && (shown ? "bg-incognito/15" : "bg-incognito/8"),
+            tab.kind === "incognito" && shown && layout !== "row" && "border-b-incognito",
             insertBefore && "shadow-[inset_2px_0_0_0_var(--primary)]"
           )}
         >

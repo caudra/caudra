@@ -1,0 +1,28 @@
+.incognito {
+  isolation: isolate;
+}
+.incognito-header {
+  border-bottom: 1px solid color-mix(in oklab, var(--incognito) 35%, var(--border));
+  background: color-mix(in oklab, var(--incognito) 10%, var(--background));
+}
+.incognito-watermark {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  width: min(16rem, 45%);
+  height: auto;
+  margin: auto;
+  color: var(--incognito);
+  opacity: 0.06;
+  pointer-events: none;
+}
+.incognito .composer {
+  border-top-color: color-mix(in oklab, var(--incognito) 35%, var(--border));
+}
+.incognito .composer-editor {
+  border-color: color-mix(in oklab, var(--incognito) 45%, var(--input));
+}
+.incognito .composer-editor:has(.composer-input:focus) {
+  border-color: var(--incognito);
+  box-shadow: 0 0 0 3px color-mix(in oklab, var(--incognito) 35%, transparent);
+}

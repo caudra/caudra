@@ -1,15 +1,17 @@
 use std::path::Path;
 use std::pin::pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use caudra_config::{AgentConfig, ModelPolicy};
-use caudra_providers::{ContentBlock, Message, Role, Timeouts};
+use caudra_providers::history::{HistoryItem, HistoryItemKind, validate_history_items};
+use caudra_providers::{CacheKey, ContentBlock, HarnessNotice, Message, Role, Timeouts};
 use caudra_storage::StateDir;
 use caudra_storage::sessions::PermissionMode;
 use caudra_storage::usage_ledger::LedgerPurpose;
 use flume::{Receiver, Sender};
 use futures_lite::future;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use tracing::instrument::WithSubscriber;
 use tracing::subscriber::NoSubscriber;
 
@@ -26,16 +28,19 @@ use crate::{AgentEvent, CancelToken, DoneReason, Envelope, EventSender, History,
 
 mod setup;
 
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
+/// The version before chat steps, whose runs a node still reports as text and tool names.
+pub const TEXT_ONLY_VERSION: u32 = 1;
 pub const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 const MAX_QUESTION_BYTES: usize = 64 * 1024;
 const MAX_EXCHANGES: usize = 128;
+const MAX_CHAT_BYTES: usize = 64;
 const INVALID_REQUEST: &str = "This incognito request is invalid or uses an unsupported version.";
 const TOO_LARGE: &str =
     "This chat reached its limit. Shorten the question or start a new incognito chat.";
 const STOPPED: &str = "The answer stopped before it finished.";
 const EMPTY_ANSWER: &str = "The model returned no answer.";
-pub(crate) const REMINDER: &str = "<system-reminder>\n# Host mode contract\n\nThis is a standalone incognito chat. Answer using the project context and read-only tools. Do not change files, save memories, or start jobs. Only completed questions and answers carry over to follow-ups. Read files again when you need current evidence. Caudra records usage but does not save this conversation.\n</system-reminder>";
+pub(crate) const REMINDER: &str = "<system-reminder>\n# Host mode contract\n\nThis is a standalone incognito chat. Answer using the project context and read-only tools. Do not change files, save memories, or start jobs. Files may have changed since earlier turns, so read them again when you need current evidence. Caudra records usage but does not save this conversation.\n</system-reminder>";
 
 #[derive(Clone)]
 pub struct Host {
@@ -71,6 +76,10 @@ impl Host {
             max_permission_mode: None,
         }
     }
+
+    pub fn registry(&self) -> &Arc<ToolRegistry> {
+        &self.registry
+    }
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -88,12 +97,28 @@ pub struct Request {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     pub question: String,
+    /// The earlier questions and answers, from text-only requests.
+    #[serde(default)]
     pub history: Vec<Exchange>,
+    /// The earlier turns whole, as the last answer returned them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub items: Vec<HistoryItem>,
+    /// Names the chat to the provider's prompt cache.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat: Option<String>,
 }
 
 impl Request {
     pub fn validate(&self) -> Result<(), &'static str> {
-        if self.version != VERSION
+        let stepped = self.version == VERSION;
+        if ![VERSION, TEXT_ONLY_VERSION].contains(&self.version)
+            || (stepped && !self.history.is_empty())
+            || (!stepped && (!self.items.is_empty() || self.chat.is_some()))
+            || self
+                .chat
+                .as_ref()
+                .is_some_and(|chat| chat.is_empty() || chat.len() > MAX_CHAT_BYTES)
+            || validate_history_items(&self.items).is_err()
             || !Path::new(&self.cwd).is_absolute()
             || self.question.trim().is_empty()
             || self
@@ -136,12 +161,26 @@ pub enum Update {
         output: u64,
         cost: Option<f64>,
     },
+    Session {
+        update: Value,
+    },
+    Event {
+        notification: Value,
+    },
     Done {
         answer: String,
+        /// The chat's turns so far, for the next request to send back.
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        items: Vec<HistoryItem>,
     },
     Error {
         message: String,
     },
+}
+
+/// Draws a run's events as the steps of a chat, as `session` and `event` updates.
+pub trait Steps: Send {
+    fn steps(&mut self, event: &AgentEvent) -> Vec<Update>;
 }
 
 pub struct Decision {
@@ -162,18 +201,21 @@ pub(crate) fn filter(ctx: &ToolContext) -> ToolFilter {
     ToolFilter::reads_among(ASIDE_TOOLS, &configured.intersect(&ctx.tool_ceiling))
 }
 
+/// Answers `request`, reporting its run through `steps` when the request asks for chat steps.
 pub async fn run(
     host: Host,
     request: Request,
     events: Sender<Update>,
     decisions: Receiver<Decision>,
     cancel: CancelToken,
+    steps: Option<Box<dyn Steps>>,
 ) {
-    let end = match start(host, request, &events, decisions, cancel)
+    let steps = steps.filter(|_| request.version == VERSION);
+    let end = match start(host, request, &events, decisions, cancel, steps)
         .with_subscriber(NoSubscriber::default())
         .await
     {
-        Ok(answer) => Update::Done { answer },
+        Ok((answer, items)) => Update::Done { answer, items },
         Err(message) => Update::Error { message },
     };
     let _ = events.send_async(end).await;
@@ -185,7 +227,8 @@ async fn start(
     events: &Sender<Update>,
     decisions: Receiver<Decision>,
     cancel: CancelToken,
-) -> Result<String, String> {
+    steps: Option<Box<dyn Steps>>,
+) -> Result<(String, Vec<HistoryItem>), String> {
     request.validate()?;
     let (tx, rx) = flume::unbounded();
     let ledger = Ledger {
@@ -196,12 +239,44 @@ async fn start(
     let (ctx, prefix) = setup::prepare(
         host,
         Path::new(&request.cwd),
+        request.chat.as_deref().map(CacheKey::incognito),
         EventSender::new(tx, 0),
         cancel,
     )
     .await?;
-    let messages = request
-        .history
+    let stepped = request.version == VERSION;
+    let mut history = if stepped {
+        let mut items = request.items;
+        for item in &mut items {
+            detach(item);
+            distrust(item);
+        }
+        History::restored(items).map_err(|_| INVALID_REQUEST.to_owned())?
+    } else {
+        History::new(exchanged(request.history))
+    };
+    let relay = Relay {
+        ledger,
+        rx,
+        events,
+        decisions,
+        steps: Mutex::new(steps),
+    };
+    let answer = relay
+        .answer(&ctx, &prefix, &mut history, request.question)
+        .await?;
+    let items = if stepped {
+        let mut items = history.active_items().to_vec();
+        items.iter_mut().for_each(detach);
+        items
+    } else {
+        Vec::new()
+    };
+    Ok((answer, items))
+}
+
+fn exchanged(history: Vec<Exchange>) -> Vec<Message> {
+    history
         .into_iter()
         .flat_map(|pair| {
             [
@@ -213,17 +288,68 @@ async fn start(
                 },
             ]
         })
-        .collect();
-    let mut history = History::new(messages);
-    let relay = Relay {
-        ledger,
-        rx,
-        events,
-        decisions,
+        .collect()
+}
+
+/// Drops what `item` names in the node's stores, which a page that sends it back must not reach.
+fn detach(item: &mut HistoryItem) {
+    match &mut item.kind {
+        HistoryItemKind::User {
+            images,
+            retained_output_refs,
+            documents,
+            ..
+        } => {
+            images.clear();
+            retained_output_refs.clear();
+            documents.clear();
+        }
+        HistoryItemKind::AssistantText {
+            retained_output_refs,
+            retained_subagent_ids,
+            ..
+        } => {
+            retained_output_refs.clear();
+            retained_subagent_ids.clear();
+        }
+        HistoryItemKind::ToolResult {
+            output_ref,
+            images,
+            documents,
+            ..
+        } => {
+            *output_ref = None;
+            images.clear();
+            documents.clear();
+        }
+        HistoryItemKind::Reasoning { .. } | HistoryItemKind::ToolCall { .. } => {}
+    }
+}
+
+/// Drops what would give text from the page the harness's voice: every origin but this chat's
+/// own host contract, which a node puts in its first turn.
+fn distrust(item: &mut HistoryItem) {
+    let HistoryItemKind::User {
+        text,
+        steering,
+        task_event,
+        hook_event,
+        autopilot_event,
+        peer_event,
+        harness_notice,
+        ..
+    } = &mut item.kind
+    else {
+        return;
     };
-    relay
-        .answer(&ctx, &prefix, &mut history, request.question)
-        .await
+    if !(*harness_notice == Some(HarnessNotice::HostContract) && text == REMINDER) {
+        *harness_notice = None;
+    }
+    *steering = None;
+    *task_event = None;
+    *hook_event = None;
+    *autopilot_event = None;
+    *peer_event = None;
 }
 
 pub(crate) struct Relay<'a> {
@@ -231,6 +357,7 @@ pub(crate) struct Relay<'a> {
     pub(crate) rx: Receiver<Envelope>,
     pub(crate) events: &'a Sender<Update>,
     pub(crate) decisions: Receiver<Decision>,
+    pub(crate) steps: Mutex<Option<Box<dyn Steps>>>,
 }
 
 impl Relay<'_> {
@@ -288,20 +415,23 @@ impl Relay<'_> {
     }
 
     async fn forward(&self, event: AgentEvent) {
-        let update = match event {
-            AgentEvent::TextDelta { text } => Update::Text { text },
-            AgentEvent::ToolStart(start) => Update::Tool {
-                name: start.tool.to_string(),
-            },
+        let stepped = self
+            .steps
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_mut()
+            .map(|steps| steps.steps(&event));
+        let mut updates = stepped.unwrap_or_else(|| text_only(&event).into_iter().collect());
+        match &event {
             AgentEvent::PermissionRequest(req) | AgentEvent::PermissionRequestUpdated(req) => {
-                Update::Permission {
-                    id: req.id,
+                updates.push(Update::Permission {
+                    id: req.id.clone(),
                     tool: req.tool.to_string(),
                     detail: format!(
                         "{}\n{}\n{}",
                         req.presentation.action, req.presentation.risk_summary, req.input
                     ),
-                }
+                });
             }
             AgentEvent::ModelUsage {
                 usage,
@@ -310,15 +440,28 @@ impl Relay<'_> {
                 ..
             } => {
                 record_event(&self.ledger, &event).await;
-                Update::Usage {
+                updates.push(Update::Usage {
                     input: usage.input,
                     output: usage.output,
-                    cost,
-                }
+                    cost: *cost,
+                });
             }
-            _ => return,
-        };
-        let _ = self.events.send_async(update).await;
+            _ => {}
+        }
+        for update in updates {
+            let _ = self.events.send_async(update).await;
+        }
+    }
+}
+
+/// What a client that reads only text and tool names hears of `event`.
+fn text_only(event: &AgentEvent) -> Option<Update> {
+    match event {
+        AgentEvent::TextDelta { text } => Some(Update::Text { text: text.clone() }),
+        AgentEvent::ToolStart(start) => Some(Update::Tool {
+            name: start.tool.to_string(),
+        }),
+        _ => None,
     }
 }
 
@@ -326,13 +469,32 @@ impl Relay<'_> {
 mod tests {
     use std::env;
 
+    use caudra_providers::history::{
+        HistoryItem, HistoryItemKind, expand_message, project_messages,
+    };
+    use caudra_providers::{ContentBlock, HarnessNotice, Message, Role};
+    use caudra_storage::id::OutputId;
+    use caudra_storage::tool_outputs::ToolOutputRef;
     use serde_json::{Value, json};
     use test_case::test_case;
 
-    use super::{INVALID_REQUEST, MAX_QUESTION_BYTES, Request, TOO_LARGE, VERSION};
+    use super::{
+        Exchange, INVALID_REQUEST, MAX_CHAT_BYTES, MAX_QUESTION_BYTES, REMINDER, Request,
+        TEXT_ONLY_VERSION, TOO_LARGE, VERSION, detach, distrust,
+    };
 
     const QUESTION: &str = "What changed?";
     const ANSWER: &str = "Nothing.";
+    const CHAT: &str = "2f1a-9c";
+    const CALL_ID: &str = "call-1";
+    const OUTPUT_ID: &str = "brisk-calm-otter";
+
+    fn exchange() -> Exchange {
+        Exchange {
+            question: QUESTION.into(),
+            answer: ANSWER.into(),
+        }
+    }
 
     fn request() -> Request {
         Request {
@@ -340,6 +502,8 @@ mod tests {
             cwd: env::current_dir().unwrap().display().to_string(),
             model: None,
             history: vec![],
+            items: vec![],
+            chat: None,
             question: QUESTION.into(),
         }
     }
@@ -351,6 +515,106 @@ mod tests {
         let mut wire = serde_json::to_value(request()).unwrap();
         wire["history"] = json!([exchange]);
         assert!(serde_json::from_value::<Request>(wire).is_err());
+    }
+
+    fn turn() -> Vec<HistoryItem> {
+        let question = expand_message(&Message::user(QUESTION.into()), None);
+        let parent = question.last().map(|item| item.id);
+        let answer = Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::Text {
+                text: ANSWER.into(),
+            }],
+            ..Message::default()
+        };
+        question
+            .into_iter()
+            .chain(expand_message(&answer, parent))
+            .collect()
+    }
+
+    #[test_case(VERSION, vec![exchange()], vec![], None ; "steps_with_exchanges")]
+    #[test_case(TEXT_ONLY_VERSION, vec![], turn(), None ; "text_only_with_items")]
+    #[test_case(TEXT_ONLY_VERSION, vec![], vec![], Some(CHAT.into()) ; "text_only_with_a_chat")]
+    #[test_case(VERSION, vec![], vec![], Some(String::new()) ; "blank_chat")]
+    #[test_case(VERSION, vec![], vec![], Some("x".repeat(MAX_CHAT_BYTES + 1)) ; "oversized_chat")]
+    #[test_case(VERSION, vec![], turn().into_iter().rev().collect(), None ; "broken_chain")]
+    fn rejects_mixed_or_broken_history(
+        version: u32,
+        history: Vec<Exchange>,
+        items: Vec<HistoryItem>,
+        chat: Option<String>,
+    ) {
+        let request = Request {
+            version,
+            history,
+            items,
+            chat,
+            ..request()
+        };
+        assert_eq!(request.validate(), Err(INVALID_REQUEST));
+    }
+
+    #[test_case(TEXT_ONLY_VERSION, vec![exchange()], vec![], None ; "text_only")]
+    #[test_case(VERSION, vec![], turn(), Some(CHAT.into()) ; "steps")]
+    fn accepts_history_in_its_version(
+        version: u32,
+        history: Vec<Exchange>,
+        items: Vec<HistoryItem>,
+        chat: Option<String>,
+    ) {
+        let request = Request {
+            version,
+            history,
+            items,
+            chat,
+            ..request()
+        };
+        assert_eq!(request.validate(), Ok(()));
+    }
+
+    #[test]
+    fn detach_drops_what_names_the_stores() {
+        let mut item = turn().remove(0);
+        item.kind = HistoryItemKind::ToolResult {
+            call_id: CALL_ID.into(),
+            content: ANSWER.into(),
+            is_error: false,
+            output_ref: Some(ToolOutputRef {
+                id: OutputId::from_body(OUTPUT_ID).unwrap(),
+                byte_count: ANSWER.len(),
+                line_count: 1,
+            }),
+            images: Vec::new(),
+            refused_calls: Vec::new(),
+            documents: Vec::new(),
+        };
+        detach(&mut item);
+        let HistoryItemKind::ToolResult {
+            output_ref,
+            content,
+            ..
+        } = item.kind
+        else {
+            panic!("not a tool result: {:?}", item.kind);
+        };
+        assert_eq!((output_ref, content.as_str()), (None, ANSWER));
+    }
+
+    #[test_case(REMINDER, HarnessNotice::HostContract, true ; "own_contract")]
+    #[test_case(ANSWER, HarnessNotice::HostContract, false ; "forged_contract")]
+    #[test_case(REMINDER, HarnessNotice::PlanMode, false ; "forged_mode")]
+    fn only_the_chats_own_contract_keeps_the_harness_voice(
+        text: &str,
+        notice: HarnessNotice,
+        kept: bool,
+    ) {
+        let mut items = expand_message(&Message::harness_notice(text.into(), notice), None);
+        items.iter_mut().for_each(distrust);
+        let [message] = &project_messages(&items).unwrap()[..] else {
+            panic!("one message");
+        };
+        assert_eq!(message.developer_notice().is_some(), kept);
     }
 
     #[test_case(" ".into(), INVALID_REQUEST; "blank")]

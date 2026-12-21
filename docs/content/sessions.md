@@ -395,7 +395,9 @@ See [Worktrees](/docs/worktrees/) for `/worktree` and the rules for moving back.
 
 Incognito starts a fresh, read-only chat without adding a session to your history. Run `caudra --incognito`, type `/incognito` to open a new terminal tab, or choose `Incognito` in `New session` on web or mobile.
 
-The model gets project instructions and existing memory. It can read files, look up past sessions and use read-only tools. It cannot change files, save memories or start background jobs. Each follow-up includes the completed questions and answers in this chat. No other tab supplies its conversation.
+The model gets project instructions and existing memory. It can read files, look up past sessions and use read-only tools. It cannot change files, save memories or start background jobs. Each follow-up includes the earlier turns of this chat. On web, those turns include each tool call and its result, and follow-ups reuse the [prompt cache](/docs/configuration/#the-prompt-cache). The terminal sends the completed questions and answers only. No other tab supplies its conversation.
+
+On web, an incognito chat shows thinking, tool calls and the answer as they stream, the same way a saved session does. A violet tab, header and composer border mark it as incognito.
 
 In the terminal, `F6` switches tabs, `Ctrl+N` opens another incognito chat, `Esc` stops the answer, `Ctrl+Y` copies it and `Ctrl+W` discards the chat. `/model provider/model` changes the model for this tab.
 

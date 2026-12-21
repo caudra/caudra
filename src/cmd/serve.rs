@@ -13,7 +13,8 @@ use std::time::{Duration, Instant};
 use caudra_acp::native::{LinkControllers, NativeLink};
 use caudra_acp::{
     AcpHost, AcpParams, Activity, ActivityChange, ActivitySink, ConnectionPolicy,
-    IdleClose as HostClose, NativeAttachment, Open, PolicySource, RemotePolicy, TabParams,
+    IdleClose as HostClose, IncognitoSteps, NativeAttachment, Open, PolicySource, RemotePolicy,
+    TabParams,
 };
 use caudra_agent::incognito::{self, Update};
 use caudra_agent::mcp::McpServerSet;
@@ -540,7 +541,15 @@ fn run_incognito(setup: &IncognitoSetup, turn: IncognitoTurn) {
     } = turn;
     match setup.host(Path::new(&request.cwd), max_permission_mode) {
         Ok((host, _runtime)) => {
-            smol::block_on(incognito::run(host, request, events, decisions, cancel));
+            let steps = IncognitoSteps::new(Arc::clone(host.registry()), Path::new(&request.cwd));
+            smol::block_on(incognito::run(
+                host,
+                request,
+                events,
+                decisions,
+                cancel,
+                Some(Box::new(steps)),
+            ));
         }
         Err(error) => {
             let message = format!("{error:#}");

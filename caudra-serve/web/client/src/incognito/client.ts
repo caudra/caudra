@@ -1,32 +1,51 @@
+import type { SessionUpdate } from "@agentclientprotocol/sdk"
 import { z } from "zod"
 import { createStore } from "zustand/vanilla"
 
 import type { ServerAddress } from "@/acp/socket"
+import { structuredEventNotificationSchema } from "@/acp/structured"
 import { TICKET_PROTOCOL_PREFIX } from "@/acp/wire"
+import { emptySession, reduce } from "@/chat/reducer"
+import { lastTurn } from "@/chat/turns"
+import type { ChatEvent, ChatSession } from "@/chat/types"
 import { signedIn } from "@/lib/api"
 import { nodePrefix, type NodeId } from "@/lib/node"
 import { randomId } from "@/lib/random-id"
 import { SignedOut, type Fetch, type TokenStorage } from "@/store/shell"
 import { openSocket, type Socket } from "@/transport/socket"
 
-const VERSION = 1
+/** The version that answers in text and tool names, which every node with incognito speaks. */
+const TEXT_ONLY = 1
+/** The version that answers in a chat's steps and hands back its turns whole. */
+const STEPS = 2
 const PROTOCOL = "caudra.incognito"
+/** Asks for every version, which older clients would refuse to see in the capability. */
+const LIST_VERSIONS = "?versions"
 const MAX_BYTES = 1024 * 1024
 const MAX_QUESTION_BYTES = 64 * 1024
 const MAX_EXCHANGES = 128
 const INTERRUPTED = "Disconnected. The question was not resent."
-const STOPPED = "Stopped"
 const FAILED = "Could not start this incognito turn. Check the connection and try again."
 const INVALID = "The machine sent an invalid response."
 const TOO_LARGE = "This chat reached its limit. Shorten the question or start a new incognito chat."
 const encoder = new TextEncoder()
+const capability = z.object({ version: z.number(), versions: z.array(z.number()).optional() })
 const permission = z.object({ type: z.literal("permission"), id: z.string(), tool: z.string(), detail: z.string() })
+const SESSION_UPDATES = ["agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update"] as const
+const UPDATES = new Set(["permission", "text", "tool", "session", "event", "usage", "done", "error"])
+/** Steps a newer node may tell that this page does not know, which it skips rather than failing the turn. */
+const STEPS_SKIPPED = new Set(["session", "event"])
 const update = z.discriminatedUnion("type", [
   permission,
   z.object({ type: z.literal("text"), text: z.string() }),
   z.object({ type: z.literal("tool"), name: z.string() }),
+  z.object({
+    type: z.literal("session"),
+    update: z.looseObject({ sessionUpdate: z.enum(SESSION_UPDATES) }).transform((update) => update as SessionUpdate)
+  }),
+  z.object({ type: z.literal("event"), notification: structuredEventNotificationSchema }),
   z.object({ type: z.literal("usage"), input: z.number(), output: z.number(), cost: z.number().nullable() }),
-  z.object({ type: z.literal("done"), answer: z.string() }),
+  z.object({ type: z.literal("done"), answer: z.string(), items: z.array(z.unknown()).optional() }),
   z.object({ type: z.literal("error"), message: z.string() }),
 ])
 
@@ -46,19 +65,23 @@ interface Target {
   model?: string
 }
 
-export interface PrivateTurn {
+interface Exchange {
   question: string
   answer: string
-  tools: string[]
-  error?: string
 }
+
+/** What the next turn sends back of the earlier ones: the node's own record of them, or, for a
+ * node that answers in text alone, each question with its answer. */
+type Memory = { version: typeof STEPS; chat: string; items: unknown[] } | { version: typeof TEXT_ONLY; exchanges: Exchange[] }
 
 export interface PrivateChat extends Target {
   id: string
   draft: string
   running: boolean
   permissions: z.infer<typeof permission>[]
-  turns: PrivateTurn[]
+  /** The chat as a session's transcript shows it. */
+  session: ChatSession
+  memory: Memory
   error?: string
 }
 
@@ -67,6 +90,8 @@ export type Incognito = ReturnType<typeof createIncognito>
 
 interface Run {
   abort: AbortController
+  promptId: string
+  question: string
   socket?: Socket
   release?: () => void
 }
@@ -78,9 +103,26 @@ export function openPrivateSocket(server: ServerAddress, ticket: string, node: N
   return openSocket(`${scheme}//${server.host}${path(node)}/connect`, [PROTOCOL, TICKET_PROTOCOL_PREFIX + ticket])
 }
 
+function skipped(frame: unknown): boolean {
+  const type = typeof frame === "object" && frame !== null && "type" in frame ? frame.type : undefined
+  return typeof type === "string" && (!UPDATES.has(type) || STEPS_SKIPPED.has(type))
+}
+
+function memoryFor(version: number | undefined): Memory {
+  return version === STEPS ? { version, chat: randomId(), items: [] } : { version: TEXT_ONLY, exchanges: [] }
+}
+
+function answered(session: ChatSession): boolean {
+  return (lastTurn(session.turns)?.items ?? []).some((key) => {
+    const item = session.entities[key]
+    return item?.type === "message" && item.role === "agent" && item.text !== ""
+  })
+}
+
 export function createIncognito(deps: Dependencies) {
   const state = createStore<PrivateChats>(() => ({}))
   const runs = new Map<string, Run>()
+  const versions = new Map<NodeId, number>()
   const request = signedIn(deps.fetch, deps.storage)
   const connect = deps.openIncognitoSocket ?? ((ticket, node) => openPrivateSocket(deps.server, ticket, node))
 
@@ -89,10 +131,9 @@ export function createIncognito(deps: Dependencies) {
     if (chat) state.setState({ [id]: { ...chat, ...change } })
   }
 
-  function last(id: string, change: Partial<PrivateTurn>, extra?: Partial<PrivateChat>) {
-    const turns = state.getState()[id].turns.slice()
-    turns[turns.length - 1] = { ...turns[turns.length - 1], ...change }
-    patch(id, { ...extra, turns })
+  function told(id: string, events: ChatEvent[], extra?: Partial<PrivateChat>) {
+    const chat = state.getState()[id]
+    if (chat) patch(id, { ...extra, session: reduce(chat.session, events, Date.now()) })
   }
 
   function release(id: string) {
@@ -104,20 +145,34 @@ export function createIncognito(deps: Dependencies) {
     run.socket?.close()
   }
 
-  function finish(id: string, change: Partial<PrivateTurn>) {
+  /** Ends the running turn: answered with `answer`, stopped, or failed with `error`. */
+  function finish(id: string, end: { answer?: string; items?: unknown[]; stopped?: boolean; error?: string }) {
+    const run = runs.get(id)
+    const chat = state.getState()[id]
     release(id)
-    last(id, change, { running: false, permissions: [] })
+    if (!run || !chat) return
+    const events: ChatEvent[] = []
+    if (end.answer && !answered(chat.session)) events.push({ type: "update", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: end.answer } } })
+    events.push({ type: "turn-ended", promptId: run.promptId, stopReason: end.stopped ? "cancelled" : end.error === undefined ? "end_turn" : null, error: end.error ?? null })
+    let memory = chat.memory
+    if (end.answer !== undefined) {
+      memory = memory.version === STEPS
+        ? { ...memory, items: end.items ?? memory.items }
+        : { ...memory, exchanges: [...memory.exchanges, { question: run.question, answer: end.answer }] }
+    }
+    told(id, events, { running: false, permissions: [], memory })
   }
 
   function receive(id: string, event: z.infer<typeof update>) {
     const chat = state.getState()[id]
-    const turn = chat.turns[chat.turns.length - 1]
     switch (event.type) {
-      case "text": return last(id, { answer: turn.answer + event.text })
-      case "tool": return last(id, { tools: [...turn.tools, event.name] })
+      case "text": return told(id, [{ type: "update", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: event.text } } }])
+      case "tool": return told(id, [{ type: "update", update: { sessionUpdate: "tool_call", toolCallId: randomId(), title: event.name, status: "completed" } }])
+      case "session": return told(id, [{ type: "update", update: event.update }])
+      case "event": return told(id, [{ type: "structured", notification: event.notification }])
       case "permission": return patch(id, { permissions: [...chat.permissions.filter(p => p.id !== event.id), event] })
       case "usage": return
-      case "done": return finish(id, { answer: event.answer })
+      case "done": return finish(id, { answer: event.answer, items: event.items })
       case "error": return finish(id, { error: event.message || FAILED })
     }
   }
@@ -139,7 +194,10 @@ export function createIncognito(deps: Dependencies) {
         if (!active()) return
         try {
           if (typeof data !== "string") throw new Error(INVALID)
-          receive(id, update.parse(JSON.parse(data)))
+          const frame: unknown = JSON.parse(data)
+          const parsed = update.safeParse(frame)
+          if (parsed.success) receive(id, parsed.data)
+          else if (!skipped(frame)) throw new Error(INVALID)
         } catch {
           finish(id, { error: INVALID })
         }
@@ -165,15 +223,19 @@ export function createIncognito(deps: Dependencies) {
     const chat = state.getState()[id]
     if (!chat || chat.running || !chat.draft.trim()) return
     const question = chat.draft.trim()
-    const history = chat.turns.filter(t => t.error === undefined).map(({ question, answer }) => ({ question, answer }))
-    const body = JSON.stringify({ version: VERSION, cwd: chat.cwd, model: chat.model, question, history })
-    if (history.length > MAX_EXCHANGES || encoder.encode(question).length > MAX_QUESTION_BYTES || encoder.encode(body).length > MAX_BYTES) {
+    const { memory } = chat
+    const earlier = memory.version === STEPS
+      ? { items: memory.items, chat: memory.chat }
+      : { history: memory.exchanges }
+    const body = JSON.stringify({ version: memory.version, cwd: chat.cwd, model: chat.model, question, ...earlier })
+    if ((memory.version === TEXT_ONLY && memory.exchanges.length > MAX_EXCHANGES) || encoder.encode(question).length > MAX_QUESTION_BYTES || encoder.encode(body).length > MAX_BYTES) {
       patch(id, { error: TOO_LARGE })
       return
     }
-    const run = { abort: new AbortController() }
+    const promptId = randomId()
+    const run = { abort: new AbortController(), promptId, question }
     runs.set(id, run)
-    patch(id, { draft: "", error: undefined, running: true, turns: [...chat.turns, { question, answer: "", tools: [] }] })
+    told(id, [{ type: "prompt-sent", promptId, text: question }, { type: "turn-started", promptId }], { draft: "", error: undefined, running: true })
     void startTurn(id, chat.node, body, run)
   }
 
@@ -181,10 +243,15 @@ export function createIncognito(deps: Dependencies) {
     getState: state.getState,
     getInitialState: state.getInitialState,
     subscribe: state.subscribe,
+    /** Whether `node` runs incognito chats, which also learns how it answers them. */
     async available(node: NodeId) {
       try {
-        const response = await request(path(node))
-        return (await response.json()).version === VERSION
+        const response = await request(`${path(node)}${LIST_VERSIONS}`)
+        const { version, versions: spoken = [version] } = capability.parse(await response.json())
+        const best = spoken.includes(STEPS) ? STEPS : spoken.includes(TEXT_ONLY) ? TEXT_ONLY : null
+        if (best === null) return false
+        versions.set(node, best)
+        return true
       } catch (error) {
         if (error instanceof SignedOut) deps.signedOut?.()
         return false
@@ -192,7 +259,8 @@ export function createIncognito(deps: Dependencies) {
     },
     start({ text = "", sends = true, ...target }: Target & { text?: string; sends?: boolean }) {
       const id = randomId()
-      state.setState({ [id]: { ...target, id, draft: text, running: false, turns: [], permissions: [] } })
+      const session = reduce(emptySession(id, target.cwd, target.node), [{ type: "ready" }])
+      state.setState({ [id]: { ...target, id, draft: text, running: false, permissions: [], session, memory: memoryFor(versions.get(target.node)) } })
       if (sends) send(id)
       return id
     },
@@ -208,7 +276,7 @@ export function createIncognito(deps: Dependencies) {
       } catch { finish(id, { error: INTERRUPTED }) }
     },
     stop(id: string) {
-      if (runs.has(id)) finish(id, { error: STOPPED })
+      if (runs.has(id)) finish(id, { stopped: true })
     },
     close(id: string) {
       release(id)

@@ -227,6 +227,7 @@ impl PrivateTab {
             events,
             answers,
             cancel,
+            None,
         ))
     }
 
@@ -267,11 +268,12 @@ impl PrivateTab {
                     self.usage.push_str(&format!(" · ${cost:.4}"));
                 }
             }
-            Update::Done { answer } => {
+            Update::Done { answer, .. } => {
                 run.exchange.answer = answer;
                 self.finish(None);
             }
             Update::Error { message } => self.finish(Some(message)),
+            Update::Session { .. } | Update::Event { .. } => {}
         }
     }
 
@@ -401,7 +403,7 @@ impl PrivateTab {
                 return Action::None;
             }
             _ => Action::Send(Request {
-                version: incognito::VERSION,
+                version: incognito::TEXT_ONLY_VERSION,
                 cwd: self.cwd.clone(),
                 model: self.model.clone(),
                 question: question.into(),
@@ -411,6 +413,8 @@ impl PrivateTab {
                     .filter(|turn| turn.error.is_none() && !turn.exchange.answer.trim().is_empty())
                     .map(|turn| turn.exchange.clone())
                     .collect(),
+                items: Vec::new(),
+                chat: None,
             }),
         };
         if let Action::Send(request) = &action
@@ -690,6 +694,7 @@ mod tests {
         events
             .send(Update::Done {
                 answer: ANSWER.into(),
+                items: Vec::new(),
             })
             .unwrap();
         assert!(tabs.drain());

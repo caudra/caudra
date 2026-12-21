@@ -170,16 +170,18 @@ pub(crate) async fn run_read_only(
     question: AsideQuestion,
     conversation: Conversation,
 ) -> Result<DoneReason, AsideError> {
-    let (purpose, contract, tool_filter) = match conversation {
+    let (purpose, contract, tool_filter, budget) = match conversation {
         Conversation::Aside => (
             LedgerPurpose::Btw,
             HostContract::Aside,
             aside_filter(ctx, &prefix.model),
+            Some(ASIDE_BUDGET),
         ),
         Conversation::Incognito => (
             LedgerPurpose::Incognito,
             HostContract::Incognito,
             crate::incognito::filter(ctx),
+            None,
         ),
     };
     let (agent_tx, agent_rx) = flume::unbounded();
@@ -239,7 +241,7 @@ pub(crate) async fn run_read_only(
     };
     let mut watch = Watch {
         purpose,
-        budget: ASIDE_BUDGET,
+        budget,
         spend: SpendFiler {
             events: ctx.event_tx.clone(),
             ledger: None,
@@ -282,12 +284,12 @@ fn aside_filter(ctx: &ToolContext, model: &Model) -> ToolFilter {
     )
 }
 
-/// Relays the run's events, settling each request's spend on the way. Once
-/// the run has made its tool calls, its further calls are refused; it is
-/// stopped when it goes on calling or past the token cap.
+/// Relays the run's events, settling each request's spend on the way. Under
+/// a budget, once the run has made its tool calls, its further calls are
+/// refused; it is stopped when it goes on calling or past the token cap.
 struct Watch {
     purpose: LedgerPurpose,
-    budget: RunBudget,
+    budget: Option<RunBudget>,
     spend: SpendFiler,
     allowance: CallAllowance,
     calling_after_cap: usize,
@@ -297,7 +299,9 @@ struct Watch {
 
 impl Watch {
     async fn take(&mut self, mut envelope: Envelope) {
-        self.budget.observe(&envelope.event);
+        if let Some(budget) = &mut self.budget {
+            budget.observe(&envelope.event);
+        }
         if let AgentEvent::TurnComplete(turn) = &mut envelope.event {
             if self.allowance.is_spent() && turn.message.has_tool_calls() {
                 self.calling_after_cap += 1;
@@ -305,16 +309,17 @@ impl Watch {
             turn.purpose = self.purpose;
             self.spend.report(turn, self.purpose).await;
         }
-        if self.budget.calls_spent() {
+        if self.budget.as_ref().is_some_and(RunBudget::calls_spent) {
             self.allowance.spend();
         }
         let _ = self.spend.events.send_envelope(envelope);
     }
 
     fn overrun(&self) -> Option<Overrun> {
+        let budget = self.budget.as_ref()?;
         if self.calling_after_cap >= MAX_CALLING_TURNS_AFTER_CAP {
             Some(Overrun::ToolCalls)
-        } else if self.budget.tokens() > MAX_ASIDE_TOKENS {
+        } else if budget.tokens() > MAX_ASIDE_TOKENS {
             Some(Overrun::Tokens)
         } else {
             None
@@ -1069,6 +1074,7 @@ mod tests {
             rx: fixture.events,
             events: &events,
             decisions: flume::unbounded().1,
+            steps: Mutex::new(None),
         };
         let mut history = History::default();
         let reply = smol::block_on(relay.answer(
@@ -1116,6 +1122,71 @@ mod tests {
                 );
             }
         }
+    }
+
+    const START_STEP: &str = "start";
+    const DONE_STEP: &str = "done";
+
+    /// Steps that name the calls they hear.
+    struct NamedSteps;
+
+    impl crate::incognito::Steps for NamedSteps {
+        fn steps(&mut self, event: &AgentEvent) -> Vec<Update> {
+            let step = match event {
+                AgentEvent::ToolStart(_) => START_STEP,
+                AgentEvent::ToolDone(_) => DONE_STEP,
+                _ => return Vec::new(),
+            };
+            vec![Update::Session {
+                update: json!(step),
+            }]
+        }
+    }
+
+    #[test]
+    fn incognito_steps_replace_tool_names() {
+        let root = TempDir::new().unwrap();
+        let fixture = Fixture::new(
+            calling(FILE_READ_TOOL_NAME, json!({}), 0),
+            PermissionMode::Yolo,
+        );
+        let (events, updates) = flume::unbounded();
+        let relay = Relay {
+            ledger: Ledger {
+                state: StateDir::from_path(root.path().join(STATE_DIR)),
+                cwd: PROJECT.into(),
+            },
+            rx: fixture.events,
+            events: &events,
+            decisions: flume::unbounded().1,
+            steps: Mutex::new(Some(Box::new(NamedSteps))),
+        };
+        smol::block_on(relay.answer(
+            &fixture.ctx,
+            &fixture.prefix,
+            &mut History::default(),
+            QUESTION.into(),
+        ))
+        .unwrap();
+        let updates: Vec<Update> = updates.try_iter().collect();
+        let stepped: HashSet<&str> = updates
+            .iter()
+            .filter_map(|update| match update {
+                Update::Session { update } => update.as_str(),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(stepped, HashSet::from([START_STEP, DONE_STEP]));
+        assert!(
+            !updates
+                .iter()
+                .any(|update| matches!(update, Update::Text { .. } | Update::Tool { .. }))
+        );
+        assert!(
+            updates
+                .iter()
+                .any(|update| matches!(update, Update::Usage { .. }))
+        );
     }
 
     #[test_case(FILE_READ_TOOL_NAME, json!({}), RAN ; "file_read")]
@@ -1541,6 +1612,45 @@ mod tests {
             matches!(error, AsideError::OverBudget(Overrun::ToolCalls)),
             "{error}"
         );
+    }
+
+    fn over_the_token_cap() -> Vec<StreamResponse> {
+        let mut responses = calling(FILE_READ_TOOL_NAME, json!({}), 0);
+        responses[0].usage.output = OVER_BUDGET;
+        responses
+    }
+
+    #[test_case(over_the_token_cap() ; "tokens")]
+    #[test_case(past_the_cap(reading(MAX_ASIDE_TOOL_CALLS), MAX_CALLING_TURNS_AFTER_CAP) ; "tool_calls")]
+    fn an_incognito_turn_runs_past_the_side_question_caps(responses: Vec<StreamResponse>) {
+        let root = TempDir::new().unwrap();
+        let expected_requests = responses.len();
+        let fixture = Fixture::new(responses, PermissionMode::Yolo);
+        let relay = Relay {
+            ledger: Ledger {
+                state: StateDir::from_path(root.path().join(STATE_DIR)),
+                cwd: PROJECT.into(),
+            },
+            rx: fixture.events,
+            events: &flume::unbounded().0,
+            decisions: flume::unbounded().1,
+            steps: Mutex::new(None),
+        };
+        let mut history = History::default();
+        let reply = smol::block_on(relay.answer(
+            &fixture.ctx,
+            &fixture.prefix,
+            &mut history,
+            QUESTION.into(),
+        ))
+        .unwrap();
+        assert_eq!(reply, ANSWER);
+        assert_eq!(fixture.requests.lock().unwrap().len(), expected_requests);
+        assert!(!history.as_slice().iter().any(|message| {
+            message.content.iter().any(|block| {
+                matches!(block, ContentBlock::ToolResult { content, .. } if content == ASIDE_TOOLS_SPENT)
+            })
+        }));
     }
 
     #[test]

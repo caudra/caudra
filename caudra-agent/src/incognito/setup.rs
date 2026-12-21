@@ -3,9 +3,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use caudra_config::AgentConfig;
-use caudra_providers::RequestOptions;
 use caudra_providers::model::{Model, ModelPurpose};
 use caudra_providers::provider::{Provider, custom_default, from_model_async, signed_in_defaults};
+use caudra_providers::{CacheKey, RequestOptions};
 use caudra_storage::StateDir;
 use caudra_storage::model::read_model;
 use caudra_storage::projects::project_document_dirs;
@@ -43,6 +43,7 @@ struct Project {
 pub(super) async fn prepare(
     host: Host,
     cwd: &Path,
+    cache_key: Option<CacheKey>,
     events: EventSender,
     cancel: CancelToken,
 ) -> Result<(ToolContext, RequestPrefix), String> {
@@ -127,7 +128,7 @@ pub(super) async fn prepare(
         system,
         tools,
         opts: ctx.opts.clone(),
-        cache_key: None,
+        cache_key,
         plan: None,
     };
     Ok((ctx, prefix))

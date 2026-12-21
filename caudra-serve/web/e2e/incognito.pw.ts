@@ -16,7 +16,6 @@ const INCOGNITO = "Incognito"
 const DISCLOSURE = "Read-only. Closing discards this chat. Caudra records usage and your provider receives the messages."
 const START_INCOGNITO = "Start incognito chat"
 const FOLLOW_UP = "Ask a follow-up"
-const COPY_ANSWER = "Copy answer"
 const SEND = "Send"
 const FOLLOW_UP_TEXT = "Say that once more for the private follow-up."
 const BUN = process.versions.bun === undefined ? "bun" : process.execPath
@@ -63,23 +62,20 @@ test("an incognito chat answers and takes follow-ups in a tab of its own, and no
 
   const chat = await startIncognito(page, root, SMOKE_PROMPT)
 
-  await expect(chat.getByTestId("incognito-answer")).toContainText(SMOKE_REPLY)
-  await expect(chat.getByTestId("incognito-tool").first()).toHaveText("file_read")
+  await expect(chat.getByTestId("message-list").getByText(SMOKE_REPLY)).toBeVisible()
+  await expect(chat.getByTestId("tool-card").first()).toContainText(FIXTURE)
   await expect(chat.getByTestId("incognito-disclosure")).toHaveText(DISCLOSURE)
   await expect(page).toHaveTitle(new RegExp(`^${INCOGNITO}`))
   expect(new URL(page.url()).pathname).toBe(before)
 
   await chat.getByRole("textbox", { name: FOLLOW_UP }).fill(FOLLOW_UP_TEXT)
   await chat.getByRole("button", { name: SEND }).click()
-  await expect(chat.getByTestId("incognito-turn")).toHaveCount(2)
-  await expect(chat.getByTestId("incognito-answer").nth(1)).toContainText(SMOKE_REPLY)
-  await page.context().grantPermissions(["clipboard-read", "clipboard-write"])
-  await chat.getByRole("button", { name: COPY_ANSWER }).first().click()
-  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(SMOKE_REPLY)
+  await expect(chat.getByTestId("user-message")).toHaveCount(2)
+  await expect(chat.getByTestId("message-list").getByText(SMOKE_REPLY)).toHaveCount(2)
 
   await chooseTab(page, (scope) => scope.getByTestId("home-tab"))
   await chooseTab(page, (scope) => scope.getByTestId("incognito-tab"))
-  await expect(chat.getByTestId("incognito-turn")).toHaveCount(2)
+  await expect(chat.getByTestId("user-message")).toHaveCount(2)
   const stored = await storedText(page)
   for (const text of [SMOKE_PROMPT, FOLLOW_UP_TEXT, SMOKE_REPLY, "incognito:"]) expect(stored).not.toContain(text)
 
@@ -109,8 +105,8 @@ test("the selected linked node runs the private read without opening a session",
     await flow.getByRole("button", { name: START_INCOGNITO }).click()
     await opened
     const chat = page.getByTestId("incognito-chat").filter({ visible: true })
-    await expect(chat.getByTestId("incognito-answer")).toContainText(SMOKE_REPLY)
-    await expect(chat.getByTestId("incognito-tool").first()).toHaveText("file_read")
+    await expect(chat.getByTestId("message-list").getByText(SMOKE_REPLY)).toBeVisible()
+    await expect(chat.getByTestId("tool-card").first()).toContainText(FIXTURE)
     expect(await storedText(page)).not.toContain(SMOKE_PROMPT)
     const file = join(machine.env.XDG_STATE_HOME!, machine.env.CAUDRA_NAMESPACE!, "caudra.db")
     const { stdout } = await exec(BUN, ["--eval", `

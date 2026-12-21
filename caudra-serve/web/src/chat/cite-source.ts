@@ -6,6 +6,8 @@ export const CITE_THINKING = "Thinking"
 export const CITE_CONVERSATION = "Conversation"
 export const NOTHING_TO_CITE = "Select text in the conversation or an open file first."
 const CITE_SOURCE = "[data-cite]"
+/** Marks a conversation whose text must not be quoted into a saved session's draft. */
+export const UNCITED = "data-uncited"
 const editors = new WeakMap<Element, CitedEditor>()
 const destinations = new WeakMap<Element, CiteDestination>()
 
@@ -102,7 +104,7 @@ export function citedRange(): Cited | null {
   const start = sourceOf(range.startContainer)
   const source = start && holds(start, range) ? start : sourceOf(range.commonAncestorContainer)
   const label = source?.dataset.cite
-  if (!source || !label) return null
+  if (!source || !label || source.closest(`[${UNCITED}]`)) return null
   const editor = editors.get(source)
   const context = editor ? editorContext(label, editor) : selectionContext(label, source, range, selection)
   return context && { range, context, destination: destinationOf(source) }

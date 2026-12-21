@@ -29,6 +29,7 @@
     --color-secondary: var(--secondary);
     --color-primary-foreground: var(--primary-foreground);
     --color-primary: var(--primary);
+    --color-incognito: var(--incognito);
     --color-popover-foreground: var(--popover-foreground);
     --color-popover: var(--popover);
     --color-card-foreground: var(--card-foreground);
@@ -114,6 +115,7 @@
     --graph-8: oklch(0.62 0.13 115);
     --graph-9: oklch(0.6 0.21 340);
     --graph-10: oklch(0.7 0.13 25);
+    --incognito: oklch(0.52 0.2 295);
 }
 
 .dark {
@@ -184,4 +186,5 @@
     --graph-8: oklch(0.76 0.13 115);
     --graph-9: oklch(0.7 0.19 340);
     --graph-10: oklch(0.8 0.11 25);
+    --incognito: oklch(0.72 0.15 295);
 }

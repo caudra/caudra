@@ -602,8 +602,8 @@ name = "incognito-request"
 path = "caudra-agent/src/incognito.rs"
 const = "VERSION"
 # The incognito chat request a browser or the phone app sends, which a hub
-# routes to a linked node another build may run. A node refuses another
-# version.
+# routes to a linked node another build may run. A node answers this
+# version and TEXT_ONLY_VERSION, and refuses any other.
 kind = "protocol"
 
 [[tracked]]
@@ -612,6 +612,11 @@ path = "caudra-graph/src/document.rs"
 const = "FORMAT_VERSION"
 # The manifest version of a `.cgraph` file.
 kind = "record"
+
+[[exempt]]
+path = "caudra-agent/src/incognito.rs"
+const = "TEXT_ONLY_VERSION"
+reason = "The incognito request version before chat steps, which nodes still answer and the TUI sends, fixed history tracked as VERSION"
 
 [[exempt]]
 path = "caudra-browser/src/render.rs"

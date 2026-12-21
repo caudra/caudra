@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test"
 
+import { itemsOf } from "@/chat/reducer"
 import { createIncognito } from "@/incognito/client"
 import { SELF_NODE } from "@/lib/node"
 import { Listeners, type Socket } from "@/transport/socket"
@@ -9,6 +10,10 @@ const SECRET = "incognito-canary-29a50bed"
 const REPLY = "A private answer"
 const TICKET = "private-turn"
 const FOLLOW_UP = "What else?"
+const TEXT_ONLY = { version: 1 }
+const STEPS = { version: 1, versions: [1, 2] }
+const CALL = "call-1"
+const ITEM = { kind: "user", text: SECRET }
 
 function socket() {
   const listeners = new Listeners()
@@ -28,7 +33,7 @@ function socket() {
   }
 }
 
-function setup(response?: (signal?: AbortSignal | null) => Promise<Response>) {
+function setup(response?: (signal?: AbortSignal | null) => Promise<Response>, capability: object = TEXT_ONLY) {
   const paths: string[] = []
   const writes: string[] = []
   let opening = Promise.withResolvers<ReturnType<typeof socket>>()
@@ -38,7 +43,7 @@ function setup(response?: (signal?: AbortSignal | null) => Promise<Response>) {
     fetch: async (path, init) => {
       paths.push(path)
       if (response) return response(init?.signal)
-      return Response.json(path.endsWith("/ticket") ? { ticket: TICKET } : { version: 1 })
+      return Response.json(path.endsWith("/ticket") ? { ticket: TICKET } : capability)
     },
     openIncognitoSocket: (ticket, node) => {
       expect(ticket).toBe(TICKET)
@@ -59,7 +64,7 @@ function setup(response?: (signal?: AbortSignal | null) => Promise<Response>) {
 test("an older machine cannot start a saved chat in place of a private one", async () => {
   const { chats, paths } = setup(async () => new Response(null, { status: 404 }))
   expect(await chats.available(SELF_NODE)).toBe(false)
-  expect(paths).toEqual(["/api/n/self/incognito"])
+  expect(paths).toEqual(["/api/n/self/incognito?versions"])
 })
 
 test("closing while waiting for a ticket aborts the request", () => {
@@ -101,7 +106,7 @@ test("only complete exchanges cross turns and they never enter storage or the pu
   chats.send(id)
   const second = await opened()
   expect(second.sent).toEqual([{ version: 1, cwd: PLACE.cwd, question: FOLLOW_UP, history: [{ question: SECRET, answer: REPLY }] }])
-  expect(paths).toEqual(["/api/n/self/incognito", "/api/n/self/incognito/ticket", "/api/n/self/incognito/ticket"])
+  expect(paths).toEqual(["/api/n/self/incognito?versions", "/api/n/self/incognito/ticket", "/api/n/self/incognito/ticket"])
   expect(writes).toEqual([])
   expect(JSON.stringify(chats)).not.toContain(SECRET)
   chats.close(id)
@@ -116,7 +121,7 @@ test("disconnect interrupts without replay and late frames cannot overwrite anot
   a.message({ type: "text", text: "partial" })
   chats.draft(id, FOLLOW_UP)
   a.connection.close()
-  expect(chats.getState()[id]?.turns[0]?.error).toBeTruthy()
+  expect(itemsOf(chats.getState()[id]!.session).at(-1)).toMatchObject({ type: "notice", ended: "error" })
   expect(chats.getState()[id]?.draft).toBe(FOLLOW_UP)
   expect(paths).toHaveLength(1)
   chats.send(id)
@@ -125,7 +130,30 @@ test("disconnect interrupts without replay and late frames cannot overwrite anot
   a.message({ type: "done", answer: SECRET })
   expect(chats.getState()[id]?.running).toBe(true)
   b.message({ type: "done", answer: REPLY })
-  expect(chats.getState()[id]?.turns[1]?.answer).toBe(REPLY)
+  expect(itemsOf(chats.getState()[id]!.session).at(-1)).toMatchObject({ type: "message", role: "agent", text: REPLY })
+})
+
+test("a machine that answers in steps streams them, skips the ones this page does not know, and gets its turns back whole", async () => {
+  const { chats, opened } = setup(undefined, STEPS)
+  expect(await chats.available(SELF_NODE)).toBe(true)
+  const id = chats.start({ ...PLACE, text: SECRET })
+  const first = await opened()
+  const [body] = first.sent as { chat: string }[]
+  expect(body as object).toEqual({ version: 2, cwd: PLACE.cwd, question: SECRET, items: [], chat: expect.any(String) })
+  first.message({ type: "session", update: { sessionUpdate: "tool_call", toolCallId: CALL, title: "Read README", kind: "read", status: "completed" } })
+  first.message({ type: "session", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "A private " } } })
+  first.message({ type: "session", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "answer" } } })
+  first.message({ type: "session", update: { sessionUpdate: "plan", entries: [] } })
+  first.message({ type: "a-later-step" })
+  expect(chats.getState()[id]?.running).toBe(true)
+  expect(itemsOf(chats.getState()[id]!.session).map((item) => item.type)).toEqual(["message", "tool", "message"])
+  first.message({ type: "done", answer: REPLY, items: [ITEM] })
+  const agent = itemsOf(chats.getState()[id]!.session).filter((item) => item.type === "message" && item.role === "agent")
+  expect(agent).toMatchObject([{ text: REPLY }])
+  chats.draft(id, FOLLOW_UP)
+  chats.send(id)
+  const second = await opened()
+  expect(second.sent).toEqual([{ version: 2, cwd: PLACE.cwd, question: FOLLOW_UP, items: [ITEM], chat: body!.chat }])
 })
 
 test("suspend keeps two drafts but sign-out clears them and pending requests", async () => {

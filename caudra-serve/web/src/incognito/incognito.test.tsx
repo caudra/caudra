@@ -3,6 +3,7 @@ import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { activeTab, tabId, type CenterTab } from "@/center/model"
+import { itemsOf } from "@/chat/reducer"
 import { UNAVAILABLE } from "@/incognito"
 import { nodePrefix, SELF_NODE, type NodeId } from "@/lib/node"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
@@ -114,7 +115,8 @@ test("an incognito chat starts where the new chat tab offers and takes its place
 
   const chats = Object.values(store.getState().incognito.getState())
   expect(chats).toHaveLength(1)
-  expect(chats[0]).toMatchObject({ node: SELF_NODE, cwd: ROOT, running: true, turns: [{ question: QUESTION }] })
+  expect(chats[0]).toMatchObject({ node: SELF_NODE, cwd: ROOT, running: true })
+  expect(itemsOf(chats[0]!.session)).toMatchObject([{ type: "message", role: "user", text: QUESTION }])
   expect(activeTab(store.getState().center)).toBe(tabId({ kind: "incognito", id: chats[0]!.id }))
   expect(store.getState().center.tabs[tabId(NEW_CHAT)]).toBeUndefined()
   expect(newSession).not.toHaveBeenCalled()
@@ -204,8 +206,11 @@ test("a turn streams its answer and tools, asks once for each permission, and ta
     turn.say({ type: "permission", id: "p1", tool: TOOL, detail: "README.md" })
     turn.say({ type: "text", text: ANSWER })
   })
-  expect(container.querySelector('[data-testid="incognito-tool"]')?.textContent).toBe(TOOL)
-  expect(container.querySelector('[data-testid="incognito-answer"]')?.textContent).toBe(ANSWER)
+  expect(itemsOf(store.getState().incognito.getState()[id]!.session)).toMatchObject([
+    { type: "message", role: "user", text: QUESTION },
+    { type: "tool", call: { title: TOOL } },
+    { type: "message", role: "agent", text: ANSWER },
+  ])
   expect(button(container, STOP)).toBeDefined()
   act(() => button(container, ALLOW_ONCE)!.click())
   act(() => turn.say({ type: "done", answer: ANSWER }))
@@ -218,7 +223,8 @@ test("a turn streams its answer and tools, asks once for each permission, and ta
   act(() => sockets[1]!.open())
 
   expect(sockets[1]!.sent).toEqual([expect.objectContaining({ question: FOLLOW_UP_TEXT, history: [{ question: QUESTION, answer: ANSWER }] })])
-  expect(store.getState().incognito.getState()[id]!.turns).toHaveLength(2)
+  const asked = itemsOf(store.getState().incognito.getState()[id]!.session).filter((item) => item.type === "message" && item.role === "user")
+  expect(asked).toMatchObject([{ text: QUESTION }, { text: FOLLOW_UP_TEXT }])
 })
 
 test("Enter sends a follow-up once, only after the current turn ends", async () => {
