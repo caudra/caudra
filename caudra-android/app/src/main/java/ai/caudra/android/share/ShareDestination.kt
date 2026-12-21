@@ -19,6 +19,7 @@ import ai.caudra.android.workspace.Catalog
 import ai.caudra.android.workspace.Place
 import ai.caudra.android.workspace.catalog
 import android.text.format.Formatter
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -63,6 +64,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
 
+private const val DIRECT_UNAVAILABLE = "This chat isn’t available. Choose where to add what you shared."
+
 internal enum class Step(val title: String) {
     Choose("Share to Caudra"), Computer("Choose a computer"), Chat("Add to chat"), Project("Choose a project"),
     Folder("Choose a folder"), Confirm("Review upload"),
@@ -101,6 +104,23 @@ internal fun ShareDestination(model: HubModel, state: HubState, server: Server, 
         }
     }
     BackHandler { back() }
+    val ready = share as? ShareState.Ready
+    val direct = ready?.let(state::directShare)
+    val context = LocalContext.current
+    LaunchedEffect(direct) {
+        fun chooseInstead(problem: String) {
+            model.shares.chooseDestination()
+            Toast.makeText(context, problem, Toast.LENGTH_LONG).show()
+        }
+        when (direct) {
+            is DirectShare.Chat -> {
+                val problem = addShare(model, server, requireNotNull(ready?.draft), direct.session, null)
+                if (problem == null) open(direct.session, null) else chooseInstead(problem)
+            }
+            DirectShare.Unavailable -> chooseInstead(ready?.reason ?: DIRECT_UNAVAILABLE)
+            else -> Unit
+        }
+    }
     if (stop && upload?.running == true) AlertDialog(onDismissRequest = { stop = false },
         title = { Text("Stop uploading?") }, text = { Text("Files already uploaded will stay in the folder. Check it before trying again.") },
         confirmButton = { TextButton({ model.shares.close(); refresh() }) { Text("Stop upload") } },
@@ -122,7 +142,7 @@ internal fun ShareDestination(model: HubModel, state: HubState, server: Server, 
                             Text(share.message)
                             Button(::back) { Text("Close") }
                         }
-                        share is ShareState.Reading -> {
+                        share is ShareState.Reading || ready?.target != null -> {
                             LinearProgressIndicator(Modifier.fillMaxWidth())
                             Text("Reading shared content…")
                             TextButton(::back) { Text("Cancel") }
@@ -236,27 +256,30 @@ private fun Choices(ready: ShareState.Ready, offline: Boolean, retry: () -> Unit
     }
 }
 
+private fun addShare(model: HubModel, server: Server, draft: Draft, row: Session?, place: Place?): String? {
+    val current = model.state.value
+    if (!model.shares.active || current.active != server || current.offline ||
+        (row != null && current.sessions.orEmpty().none { it.key == row.key })) {
+        return "This chat isn’t available. Check the connection and try again."
+    }
+    val key = row?.key ?: "new:${place?.key.orEmpty()}"
+    val drafts = model.drafts(server).messages
+    try {
+        drafts[key] = mergeShare(drafts[key] ?: Draft(), draft)
+    } catch (failure: AttachmentException) {
+        return failure.message
+    }
+    model.shares.close()
+    return null
+}
+
 @Composable
 private fun Chats(model: HubModel, state: HubState, server: Server, draft: Draft, place: Place?, sessions: List<Session>, open: (Session?, Place?) -> Unit) {
     var query by remember { mutableStateOf("") }
     var error by remember { mutableStateOf<String?>(null) }
     fun add(row: Session?) {
-        val current = model.state.value
-        if (!model.shares.active || current.active != server || current.offline ||
-            (row != null && current.sessions.orEmpty().none { it.key == row.key })) {
-            error = "This chat isn’t available. Check the connection and try again."
-            return
-        }
-        val key = row?.key ?: "new:${place?.key.orEmpty()}"
-        val drafts = model.drafts(server).messages
-        try {
-            drafts[key] = mergeShare(drafts[key] ?: Draft(), draft)
-        } catch (failure: AttachmentException) {
-            error = failure.message
-            return
-        }
-        model.shares.close()
-        open(row, place.takeIf { row == null })
+        error = addShare(model, server, draft, row, place)
+        if (error == null) open(row, place.takeIf { row == null })
     }
     Search(query, "Search chats") { query = it }
     if (place != null) Text("Uploaded to ${place.context}. Choose a draft for the paths.")

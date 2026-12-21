@@ -126,6 +126,19 @@ class NavigationGesturesTest {
         ui.onNodeWithContentDescription("Show session list").assertDoesNotExist()
     }
 
+    @Test fun draftMarkersYieldToApprovalsAndUnseenResults() {
+        val ordinary = Session("1", "self", "Idle session", "", "", "idle", 1L)
+        val waiting = ordinary.copy(id = "2", title = "Approval", status = "waiting", blocker = "permission")
+        val unseen = ordinary.copy(id = "3", title = "Updated", hasReply = true, unseen = true, preview = "Complete")
+        val rows = listOf(ordinary, waiting, unseen)
+        ui.setContent { CompositionLocalProvider(LocalDrafts provides rows.map { it.key }.toSet()) {
+            CaudraTheme { Workspace(rows, Filter.All, {}, {}) }
+        } }
+        ui.onNodeWithText("Draft").assertIsDisplayed()
+        ui.onNodeWithText("Permission needed").assertIsDisplayed()
+        ui.onNodeWithText("Complete").assertIsDisplayed()
+    }
+
     @Test fun expandingAnEmptyStatusSearchKeepsTheQueryAndProject() {
         val here = Place("App", "/app", "app")
         val match = Session("1", "self", "Release", "App", "Run **checks**", "idle", 1, cwd = here.root)

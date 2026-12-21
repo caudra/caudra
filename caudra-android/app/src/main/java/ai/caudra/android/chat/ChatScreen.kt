@@ -155,13 +155,11 @@ private class ServerLink(private val client: ServerClient, private val server: S
         client.socket(server, path, protocols, listener)
 }
 
-internal class ChatDrafts {
-    val messages = mutableMapOf<String, Draft>()
+internal class ChatDrafts(val messages: DraftStore) {
     val notes = mutableStateMapOf<String, List<PassageNote>>()
     val sides = mutableMapOf<String, SideConversation>()
 
     fun clear() {
-        messages.clear()
         notes.clear()
         sides.clear()
     }
@@ -238,7 +236,7 @@ internal fun ChatScreen(
     val activeRoute by rememberUpdatedState(route)
     fun edit(value: Draft) {
         draft = value
-        if (value.text.isEmpty() && value.files.isEmpty()) drafts.messages.remove(activeRoute) else drafts.messages[activeRoute] = value
+        drafts.messages[activeRoute] = value
     }
     LaunchedEffect(current?.id) {
         if (session == null && current != null && created == null) {

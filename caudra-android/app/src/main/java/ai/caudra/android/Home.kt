@@ -64,6 +64,7 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableState
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -99,6 +100,7 @@ private const val PREVIEW_ROWS = 3
 private const val MATCH_CONTEXT = 18
 
 internal val Session.key get() = "$node/$id"
+internal val LocalDrafts = compositionLocalOf { emptySet<String>() }
 private val Session.contextLabel get() = listOf(project, machine.takeUnless { node == "self" }.orEmpty())
     .filter(String::isNotBlank).joinToString(" · ")
 
@@ -250,7 +252,9 @@ private fun Priority(session: Session, open: () -> Unit) {
             }
             Text(previewText(session.title), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold, maxLines = 3, overflow = TextOverflow.Ellipsis)
             session.reason?.let { Text(it, style = MaterialTheme.typography.titleMedium) }
-            if (steps == null && !waiting && session.hasReply && session.preview != session.title) {
+            if (!waiting && !session.unseen && session.key in LocalDrafts.current) {
+                Text("Draft", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+            } else if (steps == null && !waiting && session.hasReply && session.preview != session.title) {
                 Text(previewText(session.preview), maxLines = 3, overflow = TextOverflow.Ellipsis)
             }
             Row(Modifier.fillMaxWidth().padding(top = 6.dp), Arrangement.SpaceBetween, Alignment.CenterVertically) {
@@ -408,6 +412,8 @@ private fun SessionRowContent(session: Session, open: (Session) -> Unit, arrange
                     append(value.substring(start))
                     addStyle(SpanStyle(background = colors.primaryContainer, color = colors.onPrimaryContainer), offset, offset + query.length)
                 }, style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            } else if (!waiting && !session.unseen && session.key in LocalDrafts.current) {
+                Text("Draft", style = MaterialTheme.typography.labelLarge, color = colors.primary)
             } else if ((preview || session.unseen) && !waiting && session.hasReply && session.preview != session.title) {
                 Text(previewText(session.preview), style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
