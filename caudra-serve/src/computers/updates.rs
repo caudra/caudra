@@ -15,6 +15,7 @@ use http::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::watch;
+use tokio::time::timeout;
 
 use super::service::lock;
 use super::{ComputerRefusal, ComputerService, service, versioned};
@@ -24,7 +25,7 @@ pub(crate) const PATH: &str = "/computers/_updates";
 pub(crate) const PROTOCOL: u32 = 1;
 const HISTORY: Duration = Duration::from_secs(10 * 60);
 const WRONG_PROTOCOL: &str = "update Caudra on both machines to update computers";
-const UNKNOWN_JOB: &str = "this update ended a while ago and is no longer listed";
+pub(super) const UNKNOWN_JOB: &str = "this update ended a while ago and is no longer listed";
 const RUNNING: &str = "an update is running already. Wait for it to end or cancel it";
 
 #[derive(Deserialize)]
@@ -68,6 +69,8 @@ pub(super) struct Updates {
 
 struct Job {
     plan: UpdatePlan,
+    /// The session whose agent started it, `None` for the user.
+    by: Option<String>,
     items: Vec<Item>,
     canceller: Canceller,
     finished: Option<Instant>,
@@ -163,7 +166,12 @@ pub(super) async fn request(
             names,
             restart_followers,
         } => {
-            let job = start(service, names, restart_followers).await?;
+            let plan = service
+                .computers()
+                .await?
+                .plan_update(names.as_deref())
+                .await?;
+            let job = start(service, plan, restart_followers, None).await?;
             status(service, job).await
         }
         Action::List => {
@@ -199,14 +207,15 @@ pub(super) async fn request(
     }
 }
 
-/// Starts updating computers `names`, else every computer, in a task of its own. Its job's id.
+/// Starts updating as `plan` plans it, in a task of its own, for the session `by` names or the
+/// user. Its job's id.
 pub(super) async fn start(
     service: &Arc<ComputerService>,
-    names: Option<Vec<String>>,
+    plan: UpdatePlan,
     restart_followers: bool,
+    by: Option<String>,
 ) -> Result<u64, ComputerRefusal> {
     let computers = service.computers().await?;
-    let plan = computers.plan_update(names.as_deref()).await?;
     let (canceller, cancel) = Cancel::new();
     let id = {
         let mut jobs = lock(&service.updates.jobs);
@@ -222,6 +231,7 @@ pub(super) async fn start(
             Job {
                 items: vec![Item::default(); plan.targets.len()],
                 plan: plan.clone(),
+                by,
                 canceller,
                 finished: None,
             },
@@ -277,6 +287,44 @@ async fn run(
     service.updates.finish(id);
     service.updates.prune();
     Arc::clone(&service).relist();
+}
+
+/// Refuses job `id` to session `by` unless it started the job, as though the job were unknown.
+/// The user, `None`, sees every job.
+pub(super) fn check_started_by(
+    service: &ComputerService,
+    id: u64,
+    by: Option<&str>,
+) -> Result<(), ComputerRefusal> {
+    let jobs = lock(&service.updates.jobs);
+    match (jobs.get(&id), by) {
+        (Some(_), None) => Ok(()),
+        (Some(job), Some(by)) if job.by.as_deref() == Some(by) => Ok(()),
+        _ => Err(unknown_job()),
+    }
+}
+
+/// Job `id` once it ends, or as it stands after `wait`.
+pub(super) async fn wait(
+    service: &Arc<ComputerService>,
+    id: u64,
+    wait: Duration,
+) -> Result<Value, ComputerRefusal> {
+    let mut ended = service.updates.ended.subscribe();
+    let done = || {
+        lock(&service.updates.jobs)
+            .get(&id)
+            .is_none_or(|job| job.finished.is_some())
+    };
+    let _ = timeout(wait, async {
+        while !done() {
+            if ended.changed().await.is_err() {
+                break;
+            }
+        }
+    })
+    .await;
+    status(service, id).await
 }
 
 /// Job `id` as it stands, with the followers of each template it published.

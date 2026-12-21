@@ -3079,10 +3079,18 @@ static COMPUTER: ToolBacking = ToolBacking {
         action("wait_for"),
         action("run"),
         action("step"),
+        action("update_plan"),
+        action("update"),
+        action("update_status"),
     ],
 };
 
 const COMPUTER_NAME: Param = Param::required(NAME_PARAM, Type::Str, "The computer's name.");
+const COMPUTER_NAMES: Param = Param::required(
+    "names",
+    Type::List(&Type::Str),
+    "The computers' names, such as `[\"box\"]`.",
+);
 /// Which linked machine a call acts on, which the module page explains once.
 const COMPUTER_NODE: Param = Param::optional(NODE_PARAM, Type::Str, Fallback::Null, "");
 /// What `computer.run` and `computer.step` take: a goal for a new run, or `resume` and what the
@@ -3775,6 +3783,42 @@ Example: `await computer.create(\"box\", \"ubuntu\")`, then `const run = await c
             replay_safe: false,
             read_first: false,
             page: "One decision and at most one action of a run toward `goal`, or of the run `resume` names. Returns what `run` returns, with `status: \"stepped\"` after an action, so you can check the desktop between steps and `resume` the same run with `run` or `step`.",
+        },
+        MemberDoc {
+            name: "update_plan",
+            params: &[COMPUTER_NAMES, COMPUTER_NODE],
+            returns: Type::Dict,
+            replay_safe: true,
+            read_first: false,
+            page: "Returns what `update` would do to `names`, without changing anything: `{ targets, skipped }`. Each target is `{ id, name, template, running, linked }`. A linked computer stands for its template, so the target is the template, with `template: true` and the linked computers you named in `linked`. `skipped` lists `{ name, reason }` for computers that are not updated, such as disposables and computers without network.",
+        },
+        MemberDoc {
+            name: "update",
+            params: &[
+                COMPUTER_NAMES,
+                COMPUTER_NODE,
+                Param::optional(
+                    "restart_followers",
+                    Type::Bool,
+                    Fallback::Null,
+                    "Restart each template's running linked computers once it published a new version.",
+                ),
+            ],
+            returns: Type::Dict,
+            replay_safe: false,
+            read_first: false,
+            page: "Upgrades the system packages of computers `names` as root, after the user agrees to the plan `update_plan` shows. A stopped computer starts for the upgrade and stops again. A template is upgraded and published as its next version, which its linked computers get when they next start, or right away with `restart_followers`. Only one update runs at a time on a machine. Waits up to 8 minutes, or what the snippet's `timeoutSec` leaves, and returns `{ job, finished, items, skipped }`. Each item is `{ target, progress, result, restarted, followers }`, where `result.result` is `updated`, `up_to_date`, `published` (with `version`), `unpublished` (the template's draft was running, so nothing was published), `skipped` (with `reason`), `failed` (with `error`) or `cancelled`. With `finished: false` the update goes on: call `update_status(job)` to wait again. The call is refused when the computers to update changed since the user agreed, so plan again.",
+        },
+        MemberDoc {
+            name: "update_status",
+            params: &[
+                Param::required("job", Type::Int, "The `job` an `update` returned."),
+                COMPUTER_NODE,
+            ],
+            returns: Type::Dict,
+            replay_safe: true,
+            read_first: false,
+            page: "Waits for update `job` as `update` does, and returns it the same way. A session sees only the jobs it started, and a job is kept for 10 minutes after it ends.",
         },
     ],
 };

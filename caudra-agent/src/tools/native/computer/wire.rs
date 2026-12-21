@@ -12,7 +12,7 @@ use serde_json::Value;
 use workcell_shell::RenderedStream;
 
 /// Raised whenever a request or a reply changes shape.
-pub const PROTOCOL_VERSION: u32 = 16;
+pub const PROTOCOL_VERSION: u32 = 17;
 const SHA256_HEX: usize = 64;
 /// Where a terminal posts an [`AgentCall`], with the server's secret, below the prefix of the
 /// server's own node.
@@ -456,6 +456,75 @@ pub enum AgentRequest {
         #[serde(default)]
         hold: Option<u64>,
     },
+    /// What updating computers `names` upgrades and skips, every computer for the user when
+    /// `names` is empty.
+    UpdatePlan {
+        names: Vec<String>,
+    },
+    /// Upgrades the packages of computers `names` as [`AgentRequest::UpdatePlan`] plans it, and
+    /// waits up to `wait_sec` for the job to end. A session's call carries the `plan` the user
+    /// approved, which the server refuses the call for once it plans otherwise.
+    Update {
+        names: Vec<String>,
+        #[serde(default)]
+        restart_followers: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        plan: Option<UpdatePlanReply>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wait_sec: Option<u64>,
+    },
+    /// Waits up to `wait_sec` for update job `job` to end, and answers it as it stands.
+    UpdateStatus {
+        job: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wait_sec: Option<u64>,
+    },
+    /// The user's request to the server's update jobs, as the web page sends it.
+    Updates {
+        request: Value,
+    },
+}
+
+/// What an update plan answers: the computers it upgrades and the ones it skips, with why.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdatePlanReply {
+    pub targets: Vec<UpdateTargetReply>,
+    pub skipped: Vec<UpdateSkipReply>,
+}
+
+impl UpdatePlanReply {
+    /// Whether `other` upgrades and skips the same computers in the same way, whichever of them
+    /// runs now.
+    pub fn same_as(&self, other: &Self) -> bool {
+        let shape = |plan: &Self| {
+            plan.targets
+                .iter()
+                .map(|target| UpdateTargetReply {
+                    running: false,
+                    ..target.clone()
+                })
+                .collect::<Vec<_>>()
+        };
+        self.skipped == other.skipped && shape(self) == shape(other)
+    }
+}
+
+/// A computer an update upgrades: an independent one, or a template's draft whose upgrade
+/// becomes the template's next version.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateTargetReply {
+    pub id: ComputerId,
+    pub name: String,
+    pub template: bool,
+    pub running: bool,
+    /// The linked computers named that get the template's update.
+    pub linked: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateSkipReply {
+    pub name: String,
+    pub reason: String,
 }
 
 /// Where a hold the agent waits on stands.
@@ -566,7 +635,11 @@ impl AgentRequest {
             | Self::Since { .. }
             | Self::Resize { .. }
             | Self::Close { .. }
-            | Self::Describe { .. } => None,
+            | Self::Describe { .. }
+            | Self::UpdatePlan { .. }
+            | Self::Update { .. }
+            | Self::UpdateStatus { .. }
+            | Self::Updates { .. } => None,
         }
     }
 
@@ -615,7 +688,11 @@ impl AgentRequest {
             | Self::AwaitHandBack { .. }
             | Self::AwaitControl { .. }
             | Self::Preview { .. }
-            | Self::ForgetWait { .. } => None,
+            | Self::ForgetWait { .. }
+            | Self::UpdatePlan { .. }
+            | Self::Update { .. }
+            | Self::UpdateStatus { .. }
+            | Self::Updates { .. } => None,
         }
     }
 }
@@ -940,4 +1017,82 @@ pub struct FoundReply {
     pub label: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use caudra_storage::id::ComputerId;
+    use serde_json::{Value, json};
+    use test_case::test_case;
+
+    use super::{AgentRequest, UpdatePlanReply, UpdateSkipReply, UpdateTargetReply};
+
+    const DRAFT: &str = "base";
+    const LINKED: &str = "box";
+    const OFFLINE: &str = "lab";
+    const NO_NETWORK: &str = "it has no network";
+    const JOB: u64 = 3;
+    const WAIT_SEC: u64 = 90;
+
+    fn plan(id: ComputerId, running: bool) -> UpdatePlanReply {
+        UpdatePlanReply {
+            targets: vec![UpdateTargetReply {
+                id,
+                name: DRAFT.to_owned(),
+                template: true,
+                running,
+                linked: vec![LINKED.to_owned()],
+            }],
+            skipped: vec![UpdateSkipReply {
+                name: OFFLINE.to_owned(),
+                reason: NO_NETWORK.to_owned(),
+            }],
+        }
+    }
+
+    #[test_case(json!({"action": "update_plan", "names": [LINKED]}) ; "a_plan")]
+    #[test_case(json!({"action": "update", "names": [LINKED], "restart_followers": true, "wait_sec": WAIT_SEC}) ; "an_update")]
+    #[test_case(json!({"action": "update_status", "job": JOB}) ; "a_status")]
+    #[test_case(json!({"action": "updates", "request": {"protocol": 1, "action": "list"}}) ; "the_users_passthrough")]
+    fn an_update_request_reads_back_as_written(written: Value) {
+        let request: AgentRequest = serde_json::from_value(written.clone()).unwrap();
+
+        assert_eq!(serde_json::to_value(&request).unwrap(), written);
+        assert_eq!((request.computer(), request.terminal()), (None, None));
+    }
+
+    #[test]
+    fn an_update_carries_its_approved_plan() {
+        let approved = plan(ComputerId::generate(), false);
+        let request = AgentRequest::Update {
+            names: vec![LINKED.to_owned()],
+            restart_followers: false,
+            plan: Some(approved.clone()),
+            wait_sec: None,
+        };
+
+        let read: AgentRequest =
+            serde_json::from_value(serde_json::to_value(&request).unwrap()).unwrap();
+
+        assert_eq!(read, request);
+    }
+
+    #[test]
+    fn a_plan_stays_the_same_whichever_computer_started_since() {
+        let id = ComputerId::generate();
+
+        assert!(plan(id, false).same_as(&plan(id, true)));
+    }
+
+    #[test_case(|plan| plan.targets[0].linked.clear() ; "a_linked_computer_less")]
+    #[test_case(|plan| plan.targets[0].template = false ; "no_longer_a_template")]
+    #[test_case(|plan| plan.targets[0].id = ComputerId::generate() ; "another_computer_under_its_name")]
+    #[test_case(|plan| plan.skipped.clear() ; "a_skip_less")]
+    fn a_plan_that_changes_what_it_updates_differs(change: fn(&mut UpdatePlanReply)) {
+        let approved = plan(ComputerId::generate(), false);
+        let mut planned = approved.clone();
+        change(&mut planned);
+
+        assert!(!approved.same_as(&planned));
+    }
 }

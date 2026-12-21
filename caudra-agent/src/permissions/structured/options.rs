@@ -158,10 +158,16 @@ pub enum ComputerAction {
     Gui,
     /// Screenshots and clipboard reads of the computer's desktop.
     ReadDesktop,
+    /// Upgrading an independent computer's packages.
+    Update,
+    /// Upgrading a template's packages and publishing them as its next version.
+    PublishTemplate,
+    /// Restarting a template's running linked computers once it published an update.
+    RestartFollowers,
 }
 
 impl ComputerAction {
-    const ALL: [Self; 11] = [
+    const ALL: [Self; 14] = [
         Self::Exec,
         Self::Send,
         Self::Write,
@@ -173,6 +179,9 @@ impl ComputerAction {
         Self::Download,
         Self::Gui,
         Self::ReadDesktop,
+        Self::Update,
+        Self::PublishTemplate,
+        Self::RestartFollowers,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -188,6 +197,9 @@ impl ComputerAction {
             Self::Download => "download",
             Self::Gui => "gui",
             Self::ReadDesktop => "read_desktop",
+            Self::Update => "update",
+            Self::PublishTemplate => "publish_template",
+            Self::RestartFollowers => "restart_followers",
         }
     }
 
@@ -215,6 +227,15 @@ impl ComputerAction {
             }
             Self::ReadDesktop => {
                 "screenshots, window titles (minimized and on other workspaces too) and clipboard reads of this computer's desktop"
+            }
+            Self::Update => {
+                "upgrading this computer's packages, starting and stopping it as needed"
+            }
+            Self::PublishTemplate => {
+                "publishing package updates of this template to the computers linked to it"
+            }
+            Self::RestartFollowers => {
+                "restarting this template's running linked computers after an update"
             }
         }
     }
