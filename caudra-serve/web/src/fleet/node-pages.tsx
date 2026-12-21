@@ -11,9 +11,9 @@ import { Button } from "#web/components/ui/button"
 import { Checkbox } from "#web/components/ui/checkbox"
 import { Input } from "#web/components/ui/input"
 import { Label } from "#web/components/ui/label"
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "#web/components/ui/select"
 import type { HelpTopic } from "#web/docs/help-button"
 import { PageHeader } from "#web/fleet/layout"
+import { NodePicker, sectionPath, useListedNodes } from "#web/fleet/node-picker"
 import { MESSAGING_PATH } from "#web/messaging/search"
 import { APPLY_SETTING, APPLY_STRATEGY } from "@/bulk/words"
 import { useFleetProviderAccounts } from "@/headless/use-provider-accounts"
@@ -22,14 +22,12 @@ import { LIBRARY_READ_OPERATION } from "@/library/api"
 import { MEMORY_READ_OPERATION } from "@/memory/api"
 import { nodeIdSchema, SELF_NODE, type NodeId } from "@/lib/node"
 import { LOADING_SETTINGS, matchingNodes, NODE_SECTION_LABELS, NODE_SECTIONS, selectAll, type NodeSection } from "@/nodes/fleet"
-import { MachineMark } from "#web/nodes/machine-mark"
 import { HubOverview, NodeList, NodeOverview, NODES_DETAIL, NodesProblem } from "#web/nodes/nodes-panel"
 import { PairDialog } from "#web/nodes/pair-dialog"
 import { useNodeParam, useNodeSection, useSettingsSection } from "#web/router"
 import { hubName, listedNodes, useApp } from "@/store"
 
 export const NO_SUCH_NODE = "No node with this id is paired with this server."
-export const NODE_PICKER = "Node"
 export const SEARCH_MACHINES = "Search nodes"
 export const CLEAR_SELECTION = "Clear"
 export const selectedCount = (count: number) => `${count} selected`
@@ -52,11 +50,6 @@ const SECTION_ICONS: Record<NodeSection, LucideIcon> = { overview: ServerIcon, u
 /** The operation a node lists for each section that only some nodes answer. */
 const SECTION_OPERATIONS: Partial<Record<NodeSection, string>> = { library: LIBRARY_READ_OPERATION, memory: MEMORY_READ_OPERATION }
 
-/** Where `section` of a node's pages lives. */
-function sectionPath(section: NodeSection) {
-  return `/nodes/$node/${section}` as const
-}
-
 /** The node the address names, null when it names none this server lists. */
 function useRoutedNode() {
   const param = useNodeParam()
@@ -64,14 +57,6 @@ function useRoutedNode() {
   const parsed = nodeIdSchema.safeParse(param)
   if (!parsed.success) return { id: null, node: undefined }
   return { id: parsed.data, node: listed.find((node) => node.id === parsed.data) }
-}
-
-/** Lists the nodes once, as the page opens; the event stream keeps them current after. */
-function useListedNodes() {
-  const refresh = useApp((state) => state.refreshNodes)
-  useEffect(() => {
-    void refresh()
-  }, [refresh])
 }
 
 /** Every machine with its state and quotas; each opens its own pages. Once another machine is paired, a search
@@ -144,36 +129,6 @@ export function NodesPage() {
       )}
       {applying && <BulkApply key={applying} start={applying} preset={[...chosen]} open={open} onOpenChange={setOpen} opener={opener} />}
     </>
-  )
-}
-
-/** Switches to another machine's page of the same section, and of the same settings section. */
-function NodePicker({ current, section }: { current: NodeId; section: NodeSection }) {
-  const navigate = useNavigate()
-  const hub = useApp(hubName)
-  const paired = useApp(listedNodes).filter((node) => node.kind === "remote")
-  const settingsSection = useSettingsSection()
-  const pick = (node: string) => {
-    if (section === "settings" && settingsSection !== undefined) void navigate({ to: "/nodes/$node/settings/$section", params: { node, section: settingsSection } })
-    else void navigate({ to: sectionPath(section), params: { node } })
-  }
-  return (
-    <Select value={current} onValueChange={pick}>
-      <SelectTrigger aria-label={NODE_PICKER} size="sm" className="min-w-0 max-w-full pointer-coarse:min-h-11" data-testid="node-picker">
-        <span className="text-muted-foreground">{current === SELF_NODE ? "Server node" : "Remote node"}</span>
-        <SelectValue className="min-w-0 truncate" />
-      </SelectTrigger>
-      <SelectContent>
-        <SelectItem value={SELF_NODE}><MachineMark node={SELF_NODE} />{hub}<AttentionMark path={`node:${SELF_NODE}`} compact /></SelectItem>
-        {paired.map((node) => (
-          <SelectItem key={node.id} value={node.id}>
-            <MachineMark node={node.id} />
-            {node.label}
-            <AttentionMark path={`node:${node.id}`} compact />
-          </SelectItem>
-        ))}
-      </SelectContent>
-    </Select>
   )
 }
 
@@ -309,8 +264,12 @@ export function NodeMcpPage() {
 }
 
 export function NodeMemoryPage() {
-  const { id } = useRoutedNode()
+  const { id, node } = useRoutedNode()
   if (id === null) return null
+  if (node?.kind === "remote" && (!node.online || !node.managed || node.revoked_at !== null)) {
+    const message = node.revoked_at !== null ? "This node was revoked." : !node.online ? "Reconnect this node to view its memory." : "This hub doesn't manage this node's memory."
+    return <EmptyState icon={BrainIcon} data-testid="memory-unavailable">{message}</EmptyState>
+  }
   return (
     <Suspense fallback={LOADING_SECTION}>
       <MemoryPage key={id} node={id} />

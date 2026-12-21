@@ -1,5 +1,7 @@
 import { expect, test, type Page } from "@playwright/test"
 import type { ChildProcess } from "node:child_process"
+import { mkdir } from "node:fs/promises"
+import { join } from "node:path"
 import { linkNode, nodeMachine, runtime, signIn, stop } from "./linked-machine"
 import { openServerPage } from "./settings"
 
@@ -16,6 +18,11 @@ const collectionRow = (page: Page, id: string) => page.locator(`[data-testid="me
 const noteRow = (page: Page, name: string) => page.locator(`[data-testid="memory-note"][data-name="${name}"]`)
 const TOKENS = /~\d[\d.]*[kM]? tokens?/
 const actions = (page: Page, id: string) => collectionRow(page, id).getByRole("button", { name: actionsFor(id) })
+
+async function viewMachine(page: Page, label: string) {
+  await page.getByTestId("node-picker").click()
+  await page.getByRole("option", { name: label, exact: true }).click()
+}
 
 /** Writes a note into the open collection through New note, which opens the note once saved. */
 async function newNote(page: Page, name: string, body: string) {
@@ -51,12 +58,51 @@ test("the hub's memory page creates a collection, edits and moves notes, and sha
   const moved = `deploys-${info.project.name}.md`
   const boxLabel = `memory box ${info.project.name}`
   const machine = await nodeMachine(hub, `memory-${info.project.name}`)
+  const project = `local-${info.project.name}`
+  for (const env of [hub.env, machine.env]) {
+    await mkdir(join(env.XDG_STATE_HOME!, env.CAUDRA_NAMESPACE!, "projects", `${project}-0123456789abcdef`, "memories"), { recursive: true, mode: 0o700 })
+  }
   let box: ChildProcess | undefined
   try {
     await signIn(page, hub)
     await openServerPage(page, "nodes")
     const linked = await linkNode(page, hub, machine, boxLabel)
     box = linked.node
+
+    await test.step("Local keeps the same project and note separate on the hub and node", async () => {
+      const local = page.getByTestId("memory-tab-local")
+      const openProject = page.getByTestId("memory-local").getByRole("link", { name: project, exact: true })
+      const name = "machine.md"
+      await page.goto("/hub/memory")
+      await page.getByTestId("memory-tab-shared").press("ArrowLeft")
+      await expect(local).toHaveAttribute("aria-selected", "true")
+      await openProject.click()
+      await newNote(page, name, FIRST_BODY)
+      await page.getByTestId("memory-note-back").click()
+      await page.getByTestId("memory-back").click()
+      await expect(local).toHaveAttribute("aria-selected", "true")
+      await viewMachine(page, boxLabel)
+      await expect(page.getByTestId("node-memory")).toBeVisible()
+      await page.reload()
+      await expect(local).toHaveAttribute("aria-selected", "true")
+      await expect(page.getByTestId("memory-new-collection-open")).toHaveCount(0)
+      await openProject.click()
+      await newNote(page, name, MOVED_BODY)
+      await page.getByTestId("memory-note-edit").click()
+      await expect(page.getByTestId("memory-note-page")).toContainText(boxLabel)
+      await page.getByTestId("memory-note-body").fill(EDITED_BODY)
+      await page.getByTestId("memory-note-save").click()
+      await expect(page.getByTestId("memory-note-text")).toContainText("after the checks pass")
+      await viewMachine(page, "This hub")
+      await expect(page).toHaveURL(/\/hub\/memory\?tab=local$/)
+      await page.goBack()
+      await expect(page.getByTestId("memory-note-text")).toContainText("after the checks pass")
+      await page.goForward()
+      await expect(local).toHaveAttribute("aria-selected", "true")
+      await openProject.click()
+      await noteRow(page, name).getByTestId("memory-note-link").click()
+      await expect(page.getByTestId("memory-note-text")).toContainText("Tag from main only.")
+    })
 
     await test.step("a new collection lists beside default", async () => {
       await page.goto("/hub/memory")
@@ -146,8 +192,9 @@ test("the hub's memory page creates a collection, edits and moves notes, and sha
     await test.step("the node mirrors a shared collection and shows it read-only", async () => {
       await setMember(page, team, linked.id, true)
       await expect(collectionRow(page, team).locator(`[data-testid="memory-member"][data-node="${linked.id}"]`)).toBeVisible()
-      await page.goto(`/nodes/${linked.id}/memory`)
+      await viewMachine(page, boxLabel)
       await expect(page.getByTestId("node-memory")).toBeVisible()
+      await expect(page.getByTestId("memory-tab-shared")).toHaveAttribute("aria-selected", "true")
       await expect(async () => {
         await page.reload()
         await expect(collectionRow(page, team).getByTestId("memory-mirrored")).toHaveText(SYNCED_FROM_HUB, { timeout: 2_000 })
@@ -170,6 +217,8 @@ test("the hub's memory page creates a collection, edits and moves notes, and sha
       await setMember(page, team, linked.id, false)
       await page.goto(`/nodes/${linked.id}/memory`)
       await expect(page.getByTestId("node-memory")).toBeVisible()
+      await expect(page.getByTestId("memory-tab-local")).toHaveAttribute("aria-selected", "true")
+      await page.getByTestId("memory-tab-shared").click()
       await expect(async () => {
         await page.reload()
         await expect(page.getByTestId("memory-shared")).toBeVisible({ timeout: 2_000 })
@@ -184,6 +233,17 @@ test("the hub's memory page creates a collection, edits and moves notes, and sha
       await page.getByTestId("memory-delete-notes-too").check()
       await confirm.click()
       await expect(collectionRow(page, team)).toHaveCount(0)
+      await expect(collectionRow(page, DEFAULT_COLLECTION)).toBeVisible()
+    })
+
+    await test.step("an offline node never falls back to the hub's notes", async () => {
+      await viewMachine(page, boxLabel)
+      await expect(page.getByTestId("node-memory")).toBeVisible()
+      await stop(box)
+      box = undefined
+      await expect(page.getByTestId("memory-unavailable")).toContainText("Reconnect")
+      await expect(page.getByTestId("memory-collection")).toHaveCount(0)
+      await viewMachine(page, "This hub")
       await expect(collectionRow(page, DEFAULT_COLLECTION)).toBeVisible()
     })
   } finally {

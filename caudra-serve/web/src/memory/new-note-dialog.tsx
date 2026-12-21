@@ -8,6 +8,7 @@ import { Input } from "#web/components/ui/input"
 import { Textarea } from "#web/components/ui/textarea"
 import { Field } from "#web/env/env-sections"
 import { BusyIcon } from "#web/memory/busy-icon"
+import { useMemoryMachine } from "#web/memory/links"
 import { useMemoryNote } from "@/headless/use-memory-note"
 import type { MemoryOwner } from "@/memory/api"
 import { CANCEL, CREATE, NEW_NOTE, NOTE_NAME, NOTE_NAME_HINT, NOTE_TEXT, SAVING } from "@/memory/text"
@@ -16,6 +17,7 @@ import { CANCEL, CREATE, NEW_NOTE, NOTE_NAME, NOTE_NAME_HINT, NOTE_TEXT, SAVING 
 export function NewNoteDialog({ owner, collection, onClose, onCreated }: { owner: MemoryOwner; collection: string; onClose: () => void; onCreated: (name: string) => void }) {
   const id = useId()
   const editor = useMemoryNote(owner, collection, null)
+  const machine = useMemoryMachine(owner)
   const submit = async (event: FormEvent) => {
     event.preventDefault()
     const outcome = await editor.save()
@@ -26,7 +28,7 @@ export function NewNoteDialog({ owner, collection, onClose, onCreated }: { owner
       <DialogContent className="sm:max-w-2xl max-sm:h-[calc(100dvh-2rem)]" data-testid="memory-new-note">
         <form className="contents" onSubmit={(event) => void submit(event)} noValidate>
           <DialogHeader>
-            <DialogTitle>{NEW_NOTE}</DialogTitle>
+            <DialogTitle>{NEW_NOTE} · {machine}</DialogTitle>
           </DialogHeader>
           <DialogBody className="flex flex-col gap-3">
             <Field id={`${id}-name`} label={NOTE_NAME} hint={NOTE_NAME_HINT} problem={editor.nameProblem}>
