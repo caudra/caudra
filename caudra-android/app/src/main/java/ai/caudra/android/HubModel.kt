@@ -8,8 +8,10 @@ import ai.caudra.android.network.ServerClient
 import ai.caudra.android.network.ServerError
 import ai.caudra.android.network.Session
 import ai.caudra.android.network.unavailable
+import ai.caudra.android.network.vault
 import ai.caudra.android.notifications.NotificationTarget
 import ai.caudra.android.notifications.PushManager
+import ai.caudra.android.notifications.TrackerApplication
 import ai.caudra.android.notifications.notificationTarget
 import ai.caudra.android.share.Shares
 import ai.caudra.android.terminal.TerminalChoice
@@ -28,7 +30,9 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -61,7 +65,7 @@ internal data class HubState(
 internal class HubModel(app: Application) : AndroidViewModel(app) {
     private val preferences = app.getSharedPreferences("navigation", Context.MODE_PRIVATE)
     private val cache = SessionCache(app)
-    val phone = PhonePreferences(app)
+    val phone = (app as TrackerApplication).phone
     private val outboxes = mutableMapOf<String, Outbox>()
     private val launches = mutableMapOf<String, Launches>()
     private val drafts = mutableMapOf<String, ChatDrafts>()
@@ -74,21 +78,31 @@ internal class HubModel(app: Application) : AndroidViewModel(app) {
     val shares = Shares(app, viewModelScope)
     private var observing: Job? = null
     private var foreground = false
+    private var started = false
 
     init {
         viewModelScope.launch(Dispatchers.IO) { app.publishShortcuts(state) }
         viewModelScope.launch {
-            try {
-                val servers = withContext(Dispatchers.IO) {
-                    client = ServerClient(app, ::forgotten)
-                    client.servers()
-                }
-                push = PushManager(app, viewModelScope, client, ::openNotification)
-                select(servers.find { it.id == preferences.getString("server", null) } ?: servers.firstOrNull(), servers)
-                push.foreground(foreground)
-            } catch (_: Exception) {
-                mutable.value = HubState(ready = true, problem = "This phone couldn’t unlock the saved connections.")
+            app.vault.access.map { it.locked }.distinctUntilChanged().collect { locked ->
+                if (!locked && !::push.isInitialized) load(app)
+                foreground(started)
             }
+        }
+    }
+
+    private suspend fun load(app: Application) {
+        try {
+            val servers = withContext(Dispatchers.IO) {
+                client = ServerClient(app, ::forgotten)
+                client.servers()
+            }
+            if (app.vault.access.value.locked) return
+            push = PushManager(app, viewModelScope, client, ::openNotification)
+            select(servers.find { it.id == preferences.getString("server", null) } ?: servers.firstOrNull(), servers)
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (_: Exception) {
+            mutable.value = HubState(ready = true, problem = "This phone couldn’t unlock the saved connections.")
         }
     }
 
@@ -105,7 +119,7 @@ internal class HubModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun takeNotification() {
-        if (::push.isInitialized) push.takeOpened()
+        if (foreground && ::push.isInitialized) push.takeOpened()
     }
 
     private fun openNotification(instance: String, path: String) {
@@ -235,6 +249,7 @@ internal class HubModel(app: Application) : AndroidViewModel(app) {
             outbox(server).forget()
             outboxes.remove(server.id)
             withContext(Dispatchers.IO) { cache.remove(server) }
+            getApplication<Application>().vault.access.first { !it.locked }
             val known = client.servers()
             if (active) select(known.firstOrNull(), known)
             else mutable.update { it.copy(servers = known) }
@@ -242,9 +257,10 @@ internal class HubModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun foreground(value: Boolean) {
-        foreground = value
+        started = value
         if (!::push.isInitialized) return
-        if (value) {
+        foreground = value && !getApplication<Application>().vault.access.value.locked
+        if (foreground) {
             client.resumeNetwork()
             push.foreground(true)
             refresh()

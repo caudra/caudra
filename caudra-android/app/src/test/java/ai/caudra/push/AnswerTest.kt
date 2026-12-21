@@ -24,10 +24,16 @@ class AnswerTest {
     assertEquals(listOf(AnswerAction("Deny", "r", "deny")), detail.actions)
   }
 
-  @Test fun questionCarriesTheOfferedIndex() {
-    val detail = alertDetail(JSONObject("""{"question":{"text":"Where?","request":"r","select":true,"options":[{"label":"Here"},{"label":"There"}]}}"""))
-    assertEquals(AnswerAction("There", "r", "option", 1), detail.actions.last())
-    assertTrue(detail.text.contains("Where?"))
+  @Test fun permissionEvidenceIsNotMarkdown() {
+    val detail = alertDetail(JSONObject("""{"body":"Review","permission":{"tool":"shell","command":"echo **/*.kt `[x](y)`","scope":"**here**","request":"r"}}"""))
+    assertEquals("Review\nshell: echo **/*.kt `[x](y)`\nScope: **here**", detail.spans.single().text)
+  }
+
+  @Test fun questionFormatsProseButKeepsTheOfferedLabelsAndIndices() {
+    val detail = alertDetail(JSONObject("""{"question":{"text":"**Where?**","request":"r","select":true,"options":[{"label":"Here"},{"label":"`There`","description":"Use *this*"}]}}"""))
+    assertEquals(AnswerAction("`There`", "r", "option", 1), detail.actions.last())
+    assertEquals("Where?\nHere\n`There`: Use this", detail.spans.joinToString("") { it.text })
+    assertEquals("**Where?**\nHere\n`There`: Use *this*", detail.confirmation)
   }
 
   @Test fun onlyDeviceCredentialSendsAndConflictIsNotSuccess() {
@@ -47,6 +53,6 @@ class AnswerTest {
   @Test fun fourOptionsOfferNoPartialSetOfButtons() {
     val detail = alertDetail(JSONObject("""{"question":{"text":"Where?","request":"r","select":true,"options":[{"label":"A"},{"label":"B"},{"label":"C"},{"label":"D"}]}}"""))
     assertTrue(detail.actions.isEmpty())
-    assertTrue(detail.text.endsWith("D"))
+    assertTrue(detail.confirmation.endsWith("D"))
   }
 }

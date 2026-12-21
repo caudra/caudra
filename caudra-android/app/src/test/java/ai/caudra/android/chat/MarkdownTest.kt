@@ -13,6 +13,25 @@ private fun paragraph(text: String) = Block.Paragraph(listOf(Span(text)))
 private fun inline(markdown: String) = (parseMarkdown(markdown).single() as Block.Paragraph).spans
 
 class MarkdownTest {
+    @Test fun previewsFlattenBlocksWithoutCarryingLinkTargets() {
+        val source = "## Status\n\n> *Ready*\n\n- [x] [Build]($URL)\n- ~~Skip~~\n\n| File |\n| --- |\n| `a.kt` |"
+        val spans = previewSpans(source)
+        assertEquals("Status · Ready · Done: Build • Skip · File · a.kt", spans.joinToString("") { it.text })
+        assertTrue(spans.all { it.target == null })
+        assertTrue(Span("Status", Marks.Bold) in spans)
+        assertTrue(Span("Ready", Marks.Italic) in spans)
+        assertTrue(Span("Skip", Marks.Strike) in spans)
+        assertTrue(Span("a.kt", Marks.Code) in spans)
+    }
+
+    @Test fun previewsKeepCodeLiteralAndHandleCutLinksAndSurrogatePairs() {
+        assertEquals(listOf(Span("**literal**", Marks.Code)), previewSpans("```sh\n**literal**\n```"))
+        assertEquals(listOf(Span("Read the guide")), previewSpans("Read the [guide]($URL…"))
+        assertEquals(listOf(Span("…")), previewSpans("[]($URL)"))
+        val prefix = "a".repeat(PREVIEW_SOURCE_CHARS - 1)
+        assertEquals(listOf(Span("$prefix…")), previewSpans("$prefix\uD834\uDD1E"))
+    }
+
     @Test fun mermaidUsesCompleteLinesUntilTheClosingFenceEvenWhileProseStreams() {
         val source = "flowchart LR\n A --> B"
         val open = "```mermaid\n$source"

@@ -1,5 +1,6 @@
 package ai.caudra.android.review
 
+import ai.caudra.android.chat.previewText
 import ai.caudra.android.network.Server
 import ai.caudra.android.network.ServerClient
 import ai.caudra.android.network.Session
@@ -259,7 +260,7 @@ private fun Receipt(
             item(key = "latest") {
                 SectionTitle(LATEST)
                 SelectionContainer {
-                    Text(session.preview, Modifier.padding(horizontal = 20.dp), style = MaterialTheme.typography.bodyMedium)
+                    Text(previewText(session.preview), Modifier.padding(horizontal = 20.dp), style = MaterialTheme.typography.bodyMedium)
                 }
             }
         }

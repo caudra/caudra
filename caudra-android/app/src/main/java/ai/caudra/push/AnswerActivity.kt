@@ -1,5 +1,7 @@
 package ai.caudra.push
 
+import ai.caudra.android.chat.Span
+import ai.caudra.android.chat.previewSpans
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
@@ -39,7 +41,13 @@ internal data class AnswerAction(val label: String, val request: String, val act
   }
 }
 
-internal data class AlertDetail(val text: String, val actions: List<AnswerAction> = emptyList())
+internal data class AlertDetail(
+  val spans: List<Span>,
+  val actions: List<AnswerAction> = emptyList(),
+  val confirmation: String = spans.joinToString("") { it.text },
+) {
+  constructor(text: String, actions: List<AnswerAction> = emptyList()) : this(listOf(Span(text)), actions, text)
+}
 
 internal fun alertDetail(payload: JSONObject): AlertDetail {
   val body = alertTexts(payload).shown.body
@@ -54,22 +62,31 @@ internal fun alertDetail(payload: JSONObject): AlertDetail {
   payload.optJSONObject("question")?.let { q ->
     val options = q.getJSONArray("options")
     val actions = mutableListOf<AnswerAction>()
-    val text = buildString {
-      append(q.getString("text"))
+    val spans = mutableListOf<Span>()
+    val confirmation = buildString {
+      fun part(text: String, markdown: Boolean = false) {
+        append(text)
+        if (markdown) spans.addAll(previewSpans(text)) else spans.add(Span(text))
+      }
+      part(q.getString("text"), markdown = true)
       for (i in 0 until minOf(PREVIEW_OPTIONS, options.length())) {
         val o = options.getJSONObject(i)
         val label = o.getString("label")
-        append("\n").append(label)
-        o.optString("description").takeIf(String::isNotEmpty)?.let { append(": ").append(it) }
+        part("\n$label")
+        o.optString("description").takeIf(String::isNotEmpty)?.let {
+          part(": ")
+          part(it, markdown = true)
+        }
         if (q.optBoolean("select") && options.length() <= ACTION_LIMIT) actions.add(AnswerAction(label, q.getString("request"), "option", i))
       }
     }
-    return AlertDetail(text, actions)
+    return AlertDetail(spans, actions, confirmation)
   }
-  val finished = payload.optJSONObject("finished") ?: return AlertDetail(body)
-  return AlertDetail(buildString {
-    append(body).append("\n").append(finished.optString("reply"))
-    finished.optJSONObject("changes")?.let { append("\n${it.getInt("files")} files, +${it.getInt("added")} / -${it.getInt("removed")}") }
+  val finished = payload.optJSONObject("finished") ?: return AlertDetail(previewSpans(body))
+  return AlertDetail(buildList {
+    add(Span("$body\n"))
+    addAll(previewSpans(finished.optString("reply")))
+    finished.optJSONObject("changes")?.let { add(Span("\n${it.getInt("files")} files, +${it.getInt("added")} / -${it.getInt("removed")}")) }
   })
 }
 
@@ -91,7 +108,7 @@ private fun sendAnswer(context: Context, instance: String, session: String, choi
 class AnswerActivity : FragmentActivity() {
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
-    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R || savedInstanceState != null) { finish(); return }
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R || savedInstanceState != null || notificationPreviews != Previews.Full) { finish(); return }
     val instance = intent.getStringExtra(EXTRA_INSTANCE) ?: return finish()
     val session = intent.getStringExtra(EXTRA_SESSION) ?: return finish()
     val choice = intent.getStringExtra(EXTRA_CHOICE) ?: return finish()

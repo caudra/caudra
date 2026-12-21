@@ -10,6 +10,9 @@ import android.Manifest
 import android.app.Notification
 import android.app.NotificationManager
 import android.os.Build
+import android.text.Spanned
+import android.text.style.StyleSpan
+import android.text.style.TypefaceSpan
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -61,6 +64,7 @@ class NotificationTest {
         val now = System.currentTimeMillis()
         val payload = JSONObject().put("url", "caudra://n/self/s/$session").put("id", session)
             .put("name", "Private project").put("title", "Working").put("body", "Turn finished")
+            .put("finished", JSONObject().put("reply", "**Passed**: [checks](https://example.org) on `main`"))
         try {
             assertTrue(PushNotifications.notify(app, payload, instance, "$instance:alert"))
             LiveCards.arm(app, instance, "self", session, now)
@@ -74,6 +78,11 @@ class NotificationTest {
             val alert = requireNotNull(posted["$instance:alert"])
             assertEquals("Private project", alert.extras.getString(Notification.EXTRA_TITLE))
             assertEquals("Working", alert.publicVersion.extras.getString(Notification.EXTRA_TITLE))
+            val expanded = alert.extras.getCharSequence(Notification.EXTRA_BIG_TEXT) as Spanned
+            assertEquals("Turn finished\nPassed: checks on main", expanded.toString())
+            assertTrue(expanded.getSpans(0, expanded.length, StyleSpan::class.java).isNotEmpty())
+            assertTrue(expanded.getSpans(0, expanded.length, TypefaceSpan::class.java).isNotEmpty())
+            assertTrue(!alert.publicVersion.extras.containsKey(Notification.EXTRA_BIG_TEXT))
             assertNotNull(alert.contentIntent)
             val card = requireNotNull(posted[tag])
             assertTrue(card.flags and Notification.FLAG_ONGOING_EVENT != 0)

@@ -74,15 +74,19 @@ private class Generation(@Volatile var active: Boolean = true) {
 }
 
 class ServerClient internal constructor(private val store: ServerStore, private val onForgot: (Server) -> Unit = {}) {
-    constructor(context: Context, onForgot: (Server) -> Unit) : this(EncryptedStore(context), onForgot)
+    constructor(context: Context, onForgot: (Server) -> Unit) : this(context.vault, onForgot)
 
-    private var records = store.read()
+    private val records get() = store.read()
     private val clocks = mutableMapOf<String, MutableStateFlow<Map<String, AppClock>>>()
     @Volatile private var generation = Generation()
 
     @Synchronized fun servers(): List<Server> = records.map { it.server }
 
-    @Synchronized internal fun lastOrigin(server: Server): String? = records.find { it.server.id == server.id }?.last
+    @Synchronized internal fun lastOrigin(server: Server): String? = try {
+        credentials(server).last
+    } catch (_: IOException) {
+        null
+    }
 
     @Synchronized internal fun appClocks(server: Server): StateFlow<Map<String, AppClock>> =
         clocks.getOrPut(server.id) { MutableStateFlow(emptyMap()) }
@@ -109,7 +113,6 @@ class ServerClient internal constructor(private val store: ServerStore, private 
     private fun replace(id: String, next: Credentials?) {
         val saved = listOfNotNull(next) + records.filterNot { it.server.id == id }
         store.write(saved)
-        records = saved
     }
 
     @Synchronized fun forget(server: Server) {

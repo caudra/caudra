@@ -42,7 +42,7 @@ internal enum class TodoState { Pending, Active, Done, Cancelled }
 internal data class Todo(val text: String, val state: TodoState, val urgent: Boolean)
 
 internal data class TaskItem(
-    val label: String, val state: String, val preview: String?, val result: Clip?, val durationMs: Long? = null, val reports: List<Clip> = emptyList(),
+    val label: String, val state: String, val preview: List<Span>?, val result: Clip?, val durationMs: Long? = null, val reports: List<Clip> = emptyList(),
 )
 
 internal data class Field(val label: String, val value: String)
@@ -419,7 +419,7 @@ private fun task(card: JSONObject): TaskItem {
     return TaskItem(
         label = oneLine(card.text("label") ?: card.text("task_id").orEmpty()),
         state = oneLine(card.text("state").orEmpty().replace('_', ' ')),
-        preview = (result ?: reports.firstOrNull())?.let(::plainPreview),
+        preview = (result ?: reports.firstOrNull())?.let { previewSpans(it).ifEmpty { null } },
         result = result?.let(::proseOf),
         durationMs = card.millis(),
         reports = reports.map(::proseOf),

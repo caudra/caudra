@@ -45,6 +45,18 @@ class QuietAlertTest {
     assertEquals(AlertText("1 session finished", ""), digest.locked)
   }
 
+  @Test fun restrictedAlertsNeverUseTheBodyOrDigestNamesEvenOnOlderServers() {
+    val payload = JSONObject("$finished}").put("name", "Private project")
+    val hidden = alertTexts(payload, Previews.Hidden)
+    assertEquals(AlertText("Caudra", "Open Caudra to review"), hidden.shown)
+    assertEquals(hidden.shown, hidden.locked)
+    val titles = alertTexts(payload, Previews.Titles)
+    assertEquals(AlertText("Private project", hidden.shown.body), titles.shown)
+    assertEquals(hidden.locked, titles.locked)
+    payload.put("id", "digest").put("names", "Another project")
+    assertEquals(hidden, alertTexts(payload, Previews.Titles))
+  }
+
   @Test fun onlyATestPushCarriesAProbe() {
     assertEquals("check-1", testProbe(JSONObject().put("id", "push-test").put("probe", "check-1")))
     assertNull(testProbe(JSONObject().put("id", "push-test")))

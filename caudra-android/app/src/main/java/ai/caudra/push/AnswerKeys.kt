@@ -1,5 +1,6 @@
 package ai.caudra.push
 
+import ai.caudra.android.network.vault
 import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
@@ -27,7 +28,13 @@ internal object AnswerKeys {
     return generator.generateKey()
   }
 
+  @Synchronized fun erase(context: Context) {
+    KeyStore.getInstance(KEYSTORE).apply { load(null); deleteEntry(KEY) }
+    check(context.deleteSharedPreferences(KEY))
+  }
+
   @Synchronized fun bind(context: Context, instance: String, binding: String?) {
+    if (context.vault.enabled) return
     val prefs = context.getSharedPreferences(KEY, Context.MODE_PRIVATE)
     val editor = prefs.edit().remove(instance)
     if (binding != null) {
@@ -40,7 +47,7 @@ internal object AnswerKeys {
   }
 
   @Synchronized fun read(context: Context, instance: String): JSONObject? {
-    if (!PushStore(context).allowed(instance)) return null
+    if (context.vault.enabled || !PushStore(context).allowed(instance)) return null
     val encoded = context.getSharedPreferences(KEY, Context.MODE_PRIVATE).getString(instance, null) ?: return null
     return runCatching {
       val bytes = Base64.decode(encoded, Base64.NO_WRAP)

@@ -1,11 +1,10 @@
 package ai.caudra.android.notifications
 
-import ai.caudra.android.AppTheme
+import ai.caudra.android.GuardedActivity
 import ai.caudra.android.LocalPhone
-import ai.caudra.android.PhonePreferences
 import ai.caudra.android.StepLine
+import ai.caudra.android.chat.previewText
 import android.os.Bundle
-import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.Arrangement
@@ -58,15 +57,15 @@ internal const val NO_ACTIVE_SESSIONS = "No sessions are showing live progress."
 internal const val SESSION_GONE = "That session’s progress is no longer available."
 private const val TITLE_LINES = 2
 
-class ActiveSessionsActivity : ComponentActivity() {
+class ActiveSessionsActivity : GuardedActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        val phone = PhonePreferences(this).value
+        val phone = (application as TrackerApplication).phone
         val sessions = TrackerDeck.sessions(applicationContext)
         setContent {
-            CompositionLocalProvider(LocalPhone provides phone) {
-                AppTheme(window) {
+            CompositionLocalProvider(LocalPhone provides phone.value) {
+                GuardedContent {
                     val current by sessions.collectAsStateWithLifecycle(null)
                     ActiveSessions(current, ::review, ::unpin, ::finish)
                 }
@@ -138,6 +137,7 @@ internal fun ActiveSessions(
 @Composable
 private fun TrackedRow(item: TrackedSession, computer: String?, enabled: Boolean, review: () -> Unit, unpin: () -> Unit) {
     val text = item.text
+    val title = previewText(text.title)
     val colors = MaterialTheme.colorScheme
     Surface(
         Modifier.fillMaxWidth(),
@@ -145,14 +145,14 @@ private fun TrackedRow(item: TrackedSession, computer: String?, enabled: Boolean
         color = if (item.waiting) colors.tertiaryContainer else colors.surfaceContainer,
     ) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text(text.title, style = MaterialTheme.typography.titleMedium, maxLines = TITLE_LINES, overflow = TextOverflow.Ellipsis)
+            Text(title, style = MaterialTheme.typography.titleMedium, maxLines = TITLE_LINES, overflow = TextOverflow.Ellipsis)
             computer?.let { Text(it, style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis) }
             if (item.progress == null) Text(text.text, style = MaterialTheme.typography.bodyMedium)
             text.subText?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
             item.progress?.let { StepLine(it) }
             FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)) {
-                TextButton(unpin, Modifier.semantics { contentDescription = "Unpin ${text.title}" }, enabled) { Text("Unpin") }
-                val reviewLabel = Modifier.semantics { contentDescription = "Review ${text.title}" }
+                TextButton(unpin, Modifier.semantics { contentDescription = "Unpin $title" }, enabled) { Text("Unpin") }
+                val reviewLabel = Modifier.semantics { contentDescription = "Review $title" }
                 if (item.waiting) {
                     FilledTonalButton(review, reviewLabel, enabled) { Text("Review") }
                 } else {

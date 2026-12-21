@@ -7,6 +7,7 @@ import ai.caudra.android.files.ProjectFiles
 import ai.caudra.android.inbox.Inbox
 import ai.caudra.android.network.Server
 import ai.caudra.android.network.Session
+import ai.caudra.android.network.vault
 import ai.caudra.android.notifications.NotificationSetup
 import ai.caudra.android.notifications.NotificationTarget
 import ai.caudra.android.notifications.Notifications
@@ -27,7 +28,6 @@ import android.net.Network
 import android.os.Build
 import android.os.Bundle
 import android.widget.Toast
-import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -109,7 +109,7 @@ import kotlinx.coroutines.launch
 
 private const val NOTIFICATION_PROMPTED = "notificationPermissionRequested"
 
-class MainActivity : ComponentActivity() {
+class MainActivity : GuardedActivity() {
     private val model by viewModels<HubModel>()
     private val notifications = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted && model.state.value.active != null) model.push.sync()
@@ -132,12 +132,12 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         val splash = installSplashScreen()
         super.onCreate(savedInstanceState)
-        splash.setKeepOnScreenCondition { !model.state.value.ready }
+        splash.setKeepOnScreenCondition { !vault.access.value.locked && !model.state.value.ready }
         enableEdgeToEdge()
         if (savedInstanceState == null) receive(intent)
         setContent {
             CompositionLocalProvider(LocalPhone provides model.phone.value) {
-                AppTheme(window) {
+                GuardedContent {
                     val state by model.state.collectAsStateWithLifecycle()
                     val server = state.active
                     when {

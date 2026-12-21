@@ -98,15 +98,11 @@ private class Ink(
 ) {
     fun text(spans: List<Span>): AnnotatedString = buildAnnotatedString {
         for (span in spans) {
-            val style = style(span.marks)
+            val style = span.marks.style(code, note)
             val target = span.target?.takeUnless { privateChat || it is Target.Picture && image == null }
             if (target == null) styled(style, span.text)
             else withLink(LinkAnnotation.Clickable(LINK_TAG, link) { follow(target) }) { styled(style, span.text) }
         }
-    }
-
-    private fun AnnotatedString.Builder.styled(style: SpanStyle?, text: String) {
-        if (style == null) append(text) else withStyle(style) { append(text) }
     }
 
     private fun follow(target: Target) {
@@ -115,21 +111,38 @@ private class Ink(
             image?.invoke(target.source)
         } else review.value = target
     }
+}
 
-    private fun style(marks: Marks): SpanStyle? {
-        if (marks == Marks.None) return null
-        val raised = Marks.Note in marks
-        val code = Marks.Code in marks
-        return SpanStyle(
-            color = if (raised) note else Color.Unspecified,
-            fontSize = if (raised) NOTE_SCALE.em else TextUnit.Unspecified,
-            fontWeight = if (Marks.Bold in marks) FontWeight.SemiBold else null,
-            fontStyle = if (Marks.Italic in marks) FontStyle.Italic else null,
-            fontFamily = if (code) FontFamily.Monospace else null,
-            baselineShift = if (raised) BaselineShift.Superscript else null,
-            background = if (code) this.code else Color.Unspecified,
-            textDecoration = if (Marks.Strike in marks) TextDecoration.LineThrough else null,
-        )
+private fun AnnotatedString.Builder.styled(style: SpanStyle?, text: String) {
+    if (style == null) append(text) else withStyle(style) { append(text) }
+}
+
+private fun Marks.style(background: Color, note: Color): SpanStyle? {
+    if (this == Marks.None) return null
+    val raised = Marks.Note in this
+    val code = Marks.Code in this
+    return SpanStyle(
+        color = if (raised) note else Color.Unspecified,
+        fontSize = if (raised) NOTE_SCALE.em else TextUnit.Unspecified,
+        fontWeight = if (Marks.Bold in this) FontWeight.SemiBold else null,
+        fontStyle = if (Marks.Italic in this) FontStyle.Italic else null,
+        fontFamily = if (code) FontFamily.Monospace else null,
+        baselineShift = if (raised) BaselineShift.Superscript else null,
+        background = if (code) background else Color.Unspecified,
+        textDecoration = if (Marks.Strike in this) TextDecoration.LineThrough else null,
+    )
+}
+
+@Composable
+internal fun previewText(source: String) = previewText(remember(source) { previewSpans(source) })
+
+@Composable
+internal fun previewText(spans: List<Span>): AnnotatedString {
+    val colors = MaterialTheme.colorScheme
+    return remember(spans, colors.surfaceContainerHigh, colors.primary) {
+        buildAnnotatedString {
+            for (span in spans) styled(span.marks.style(colors.surfaceContainerHigh, colors.primary), span.text)
+        }
     }
 }
 

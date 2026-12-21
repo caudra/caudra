@@ -7,11 +7,13 @@ import ai.caudra.push.LiveState
 import ai.caudra.push.LiveTodo
 import ai.caudra.push.LiveTodos
 import ai.caudra.push.TodoStatus
+import android.view.WindowManager.LayoutParams.FLAG_SECURE
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.test.assertHasNoClickAction
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isHeading
+import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
@@ -25,6 +27,26 @@ import org.junit.Test
 private const val DESK = "Desk"
 private const val LAPTOP = "Laptop"
 private const val APPROVAL = "Needs your approval"
+
+class ScreenSecurityTest {
+    @get:Rule val ui = createAndroidComposeRule<ActiveSessionsActivity>()
+
+    @Test fun changingPhonePrivacyProtectsTheOpenActivityAndItsReplacement() {
+        val phone = (ui.activity.application as TrackerApplication).phone
+        val initial = phone.value
+        fun secured() = ui.runOnIdle { ui.activity.window.attributes.flags and FLAG_SECURE != 0 }
+        try {
+            ui.runOnIdle { phone.update(initial.copy(screenSecurity = true)) }
+            assertEquals(true, secured())
+            ui.activityRule.scenario.recreate()
+            assertEquals(true, secured())
+            ui.runOnIdle { phone.update(initial.copy(screenSecurity = false)) }
+            assertEquals(false, secured())
+        } finally {
+            ui.runOnIdle { phone.update(initial) }
+        }
+    }
+}
 
 class ActiveSessionsTest {
     @get:Rule val ui = createComposeRule()

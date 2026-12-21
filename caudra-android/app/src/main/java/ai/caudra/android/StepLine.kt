@@ -1,6 +1,7 @@
 package ai.caudra.android
 
 import ai.caudra.android.chat.TodoState
+import ai.caudra.android.chat.previewText
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -54,7 +55,7 @@ private const val STEP_HEIGHT = 64
 @Composable
 internal fun StepLine(progress: TodoProgress) {
     val current = progress.current ?: return
-    val label = if (current.state == TodoState.Active) current.text else "Next: ${current.text}"
+    val label = previewText(if (current.state == TodoState.Active) current.text else "Next: ${current.text}")
     val count = "${progress.done} of ${progress.total} done"
     val large = LocalDensity.current.fontScale >= 1.5f
     var expanded by remember { mutableStateOf(false) }
@@ -153,7 +154,7 @@ private fun Steps(progress: TodoProgress, close: () -> Unit) {
                     .padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text("Step ${index + progress.first + 1} of ${progress.total} · $status", style = MaterialTheme.typography.labelMedium,
                         color = if (selected) colors.primary else colors.onSurfaceVariant)
-                    Text(item.text, style = MaterialTheme.typography.bodyLarge, fontWeight = if (selected) FontWeight.SemiBold else null)
+                    Text(previewText(item.text), style = MaterialTheme.typography.bodyLarge, fontWeight = if (selected) FontWeight.SemiBold else null)
                 }
             }
         }

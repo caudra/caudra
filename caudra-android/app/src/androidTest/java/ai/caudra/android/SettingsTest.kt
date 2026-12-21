@@ -3,6 +3,13 @@ package ai.caudra.android
 import ai.caudra.android.network.Server
 import ai.caudra.android.network.Session
 import ai.caudra.android.notifications.PushStatus
+import ai.caudra.push.LiveStore
+import ai.caudra.push.Previews
+import ai.caudra.push.PushNotifications
+import android.Manifest
+import android.app.Notification
+import android.app.NotificationManager
+import android.os.Build
 import androidx.compose.material3.Text
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.mutableStateOf
@@ -24,6 +31,7 @@ import androidx.compose.ui.test.performScrollTo
 import androidx.test.espresso.Espresso.pressBack
 import androidx.test.platform.app.InstrumentationRegistry
 import java.util.UUID
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -80,9 +88,57 @@ class SettingsTest {
         ui.runOnIdle { assertTrue(closed) }
     }
 
+    @Test fun privacyChangesClearOldAlertsOnlyAfterConfirmationAndKeepTheOpenAction() {
+        if (Build.VERSION.SDK_INT >= 33) InstrumentationRegistry.getInstrumentation().uiAutomation
+            .grantRuntimePermission(app.packageName, Manifest.permission.POST_NOTIFICATIONS)
+        val store = LiveStore(app)
+        val original = store.previews
+        val manager = app.getSystemService(NotificationManager::class.java)
+        val instance = UUID.randomUUID().toString()
+        val tag = "$instance:alert"
+        fun current() = manager.activeNotifications.find { it.tag == tag }?.notification
+        fun post() {
+            val payload = JSONObject().put("name", "Build").put("body", "Private reply").put("url", "caudra://n/self/s/session")
+            assertTrue(PushNotifications.notify(app, payload, instance, tag))
+            ui.waitUntil(5000) { current() != null }
+        }
+        try {
+            store.previews = Previews.Full
+            show()
+            open("Privacy")
+            ui.onNodeWithText("Screen security").assertIsOff().performClick().assertIsOn()
+            ui.runOnIdle { assertTrue(phone.value.screenSecurity) }
+            post()
+            val openSession = requireNotNull(current()?.contentIntent)
+            open("Session titles only")
+            ui.onNodeWithText("Cancel").performClick()
+            assertEquals(Previews.Full, store.previews)
+            assertEquals(openSession, current()?.contentIntent)
+            open("Session titles only")
+            ui.onNodeWithText("Clear and apply").performClick()
+            ui.waitUntil(5000) { current() == null }
+            assertEquals(Previews.Titles, LiveStore(app).previews)
+            post()
+            val titles = requireNotNull(current())
+            assertEquals("Build", titles.extras.getString(Notification.EXTRA_TITLE))
+            assertEquals("Open Caudra to review", titles.extras.getCharSequence(Notification.EXTRA_BIG_TEXT).toString())
+            assertEquals("Caudra", titles.publicVersion.extras.getString(Notification.EXTRA_TITLE))
+            assertTrue(titles.actions.isNullOrEmpty())
+            assertEquals(openSession, titles.contentIntent)
+            open("Hide titles and details")
+            ui.onNodeWithText("Clear and apply").performClick()
+            ui.waitUntil(5000) { current() == null }
+            post()
+            assertEquals("Caudra", current()?.extras?.getString(Notification.EXTRA_TITLE))
+        } finally {
+            PushNotifications.cancel(app, instance)
+            store.previews = original
+        }
+    }
+
     @Test fun removingLocalDataRequiresConfirmationAndReconnectIsOnlyForOffline() {
         show()
-        open("Privacy & storage")
+        open("Storage")
         ui.onNodeWithText("Keep offline previews").performClick()
         ui.onNodeWithText("Cancel").performClick()
         ui.onNodeWithText("Keep offline previews").assertIsOn().performClick()
@@ -114,7 +170,7 @@ class SettingsTest {
         val prefs = PhonePreferences(app)
         val initial = prefs.value
         try {
-            val next = PhoneOptions(ThemeChoice.Light, false, 18)
+            val next = PhoneOptions(ThemeChoice.Light, false, 18, screenSecurity = true)
             prefs.update(next)
             assertEquals(next, PhonePreferences(app).value)
             cache.write(one, copy)

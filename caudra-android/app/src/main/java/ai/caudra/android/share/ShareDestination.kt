@@ -4,6 +4,7 @@ import ai.caudra.android.HubModel
 import ai.caudra.android.HubState
 import ai.caudra.android.chat.AttachmentException
 import ai.caudra.android.chat.Draft
+import ai.caudra.android.chat.previewText
 import ai.caudra.android.files.FilesApi
 import ai.caudra.android.files.Kind
 import ai.caudra.android.files.ROOT
@@ -266,9 +267,9 @@ private fun Chats(model: HubModel, state: HubState, server: Server, draft: Draft
         if (state.sessions == null) item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
         else if (matches.isEmpty()) item { Text("No matching chats.") }
         items(matches, key = Session::key) { row ->
-            ListItem({ Text(row.title.ifBlank { "Untitled session" }) }, Modifier.clickable { add(row) },
+            ListItem({ Text(previewText(row.title.ifBlank { "Untitled session" })) }, Modifier.clickable { add(row) },
                 overlineContent = { Text(listOf(row.machine, row.project, row.id.takeLast(6)).filter(String::isNotBlank).joinToString(" · ")) },
-                supportingContent = { Text(row.preview, maxLines = 2, overflow = TextOverflow.Ellipsis) })
+                supportingContent = { Text(previewText(row.preview), maxLines = 2, overflow = TextOverflow.Ellipsis) })
         }
     }
 }

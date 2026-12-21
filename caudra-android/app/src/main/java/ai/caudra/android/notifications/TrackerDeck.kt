@@ -1,10 +1,13 @@
 package ai.caudra.android.notifications
 
+import ai.caudra.android.LockLifecycle
+import ai.caudra.android.PhonePreferences
 import ai.caudra.android.TodoProgress
 import ai.caudra.android.chat.TodoState
 import ai.caudra.android.label
 import ai.caudra.android.network.EncryptedFile
-import ai.caudra.android.network.EncryptedStore
+import ai.caudra.android.network.PairingVault
+import ai.caudra.android.network.vault
 import ai.caudra.push.EXTRA_INSTANCE
 import ai.caudra.push.EXTRA_PATH
 import ai.caudra.push.LIVE_CHANNEL
@@ -13,6 +16,7 @@ import ai.caudra.push.LivePresentation
 import ai.caudra.push.LiveSnapshot
 import ai.caudra.push.LiveState
 import ai.caudra.push.LiveStore
+import ai.caudra.push.Previews
 import ai.caudra.push.PushNotifications
 import ai.caudra.push.PushOpenActivity
 import ai.caudra.push.Unfollow
@@ -20,6 +24,8 @@ import ai.caudra.push.cardText
 import ai.caudra.push.caudraIcon
 import ai.caudra.push.encodeUnfollows
 import ai.caudra.push.liveTag
+import ai.caudra.push.notificationPreview
+import ai.caudra.push.notificationPreviews
 import ai.caudra.push.parseLive
 import ai.caudra.push.parseUnfollows
 import ai.caudra.push.post
@@ -102,14 +108,14 @@ private fun TextPaint.fit(text: String, width: Float, action: Boolean = false): 
     return if (boundary > clipped.length / 2) clipped.take(boundary) + "…" else clipped
 }
 
-private class Shade(context: Context, shown: List<TrackedSession>, countsOnly: Boolean) {
+private class Shade(context: Context, shown: List<TrackedSession>, hideTitles: Boolean) {
     private val metrics = context.resources.displayMetrics
     private val width = minOf(metrics.widthPixels - SHADE_INSETS_DP * metrics.density, MAX_LINE_DP * metrics.density)
     private val paint = TextPaint().apply { textSize = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, SHADE_TEXT_SP, metrics) }
     private val heading = TextPaint(paint).apply { typeface = Typeface.DEFAULT_BOLD }
-    private val names = shown.map { if (countsOnly) it.text.publicTitle else it.text.title }
+    private val names = shown.map { if (hideTitles) it.text.publicTitle else notificationPreview(it.text.title).toString() }
     private val labels = names.map { heading.fit(it, minOf(ACTION_DP * metrics.density, width / 2), action = true) }
-    private val numbered = countsOnly || labels.any { it.isBlank() } || labels.first().equals(labels.last(), ignoreCase = true)
+    private val numbered = hideTitles || labels.any { it.isBlank() } || labels.first().equals(labels.last(), ignoreCase = true)
 
     fun action(index: Int) = if (numbered) "Open ${index + 1}" else labels[index]
 
@@ -117,9 +123,9 @@ private class Shade(context: Context, shown: List<TrackedSession>, countsOnly: B
         shown.forEachIndexed { index, item ->
             if (index > 0) append('\n')
             val name = if (numbered) "${index + 1}. ${names[index]}" else names[index]
-            val review = if (item.waiting && !countsOnly) " · Review" else ""
+            val review = if (item.waiting && !hideTitles) " · Review" else ""
             val todos = item.snapshot.todos
-            val progress = item.progress.takeUnless { countsOnly }
+            val progress = item.progress
             val step = progress?.current
             val focus = progress?.focus ?: todos?.focus?.takeIf { it in 0 until todos.total }
             val position = if (todos != null && focus != null) {
@@ -136,11 +142,13 @@ private class Shade(context: Context, shown: List<TrackedSession>, countsOnly: B
                 append('\n')
                 val spoken = TtsSpan.TextBuilder("${progress.done} of ${progress.total} done").build()
                 inSpans(spoken) { append(marks) }
-                append("  ").append(paint.fit(step.text, width - paint.measureText("$marks  ")))
+                val available = width - paint.measureText("$marks  ")
+                val line = notificationPreview(step.text)
+                append("  ").append(if (line is String) paint.fit(line, available) else TextUtils.ellipsize(line, paint, available, TextUtils.TruncateAt.END))
             } else if (todos != null) {
                 append("\n${todos.done} of ${todos.total} done")
             } else {
-                val activity = item.text.subText ?: item.text.publicTitle.takeUnless { countsOnly }
+                val activity = item.text.subText ?: item.text.publicTitle.takeUnless { hideTitles }
                 if (activity != null) append('\n').append(paint.fit(activity, width))
             }
         }
@@ -148,6 +156,10 @@ private class Shade(context: Context, shown: List<TrackedSession>, countsOnly: B
 }
 
 class TrackerApplication : Application(), LivePresentation {
+    internal val phone by lazy { PhonePreferences(this) }
+    internal val vault by lazy { PairingVault(this) }
+    internal val protection by lazy { LockLifecycle(vault) }
+
     override fun presentLive(instance: String, payload: JSONObject?): Boolean {
         if (Build.VERSION.SDK_INT < 36) return false
         return try {
@@ -205,15 +217,15 @@ internal object TrackerDeck {
         }
         val now = System.currentTimeMillis()
         val store = LiveStore(context)
-        val countsOnly = store.countsOnly
-        val active = active(store, entries, now, countsOnly)
+        val previews = context.notificationPreviews
+        val active = active(store, entries, now, countsOnly = previews != Previews.Full)
         cache.write(JSONArray(active.map { it.second }))
         changes.value++
         val manager = context.getSystemService(NotificationManager::class.java)
         val sessions = active.map { it.first }
         val allowed = manager.canPostPromotedNotifications()
         if (allowed && sessions.size > 1) {
-            if (!PushNotifications.permitted(context) || !combine(context, sessions, now, countsOnly)) return false
+            if (!PushNotifications.permitted(context) || !combine(context, sessions, now, hideTitles = previews == Previews.Hidden)) return false
             for ((owner, snapshot) in sessions) {
                 manager.cancel(liveTag(owner, snapshot.node, snapshot.session), 0)
             }
@@ -232,13 +244,13 @@ internal object TrackerDeck {
     }
 
     @RequiresApi(36)
-    private fun combine(context: Context, sessions: List<TrackedSession>, now: Long, countsOnly: Boolean): Boolean {
+    private fun combine(context: Context, sessions: List<TrackedSession>, now: Long, hideTitles: Boolean): Boolean {
         val waiting = sessions.count { it.waiting }
         val title = "${sessions.size} active sessions"
         val text = if (waiting > 0) "$waiting waiting for you" else "All working"
         val shown = sessions.take(SHADE_SESSIONS)
         val more = sessions.size - shown.size
-        val shade = Shade(context, shown, countsOnly)
+        val shade = Shade(context, shown, hideTitles)
         val header = listOfNotNull(text.takeIf { waiting > 0 }, "+$more more".takeIf { more > 0 }).joinToString(" · ")
         val earliest = sessions.minBy { it.snapshot.expires }.snapshot
         val open = PendingIntent.getActivity(context, 0, Intent(context, ActiveSessionsActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
@@ -268,14 +280,14 @@ internal object TrackerDeck {
     }
 
     fun sessions(context: Context): Flow<List<TrackedSession>> = flow {
-        val servers = runCatching { EncryptedStore(context).read().map { it.server } }.getOrDefault(emptyList())
+        val servers = runCatching { context.vault.read().map { it.server } }.getOrDefault(emptyList())
         val labels = servers.associate { it.id to it.label(servers) }
         val store = LiveStore(context)
         while (true) {
             val revision = changes.value
             val now = System.currentTimeMillis()
             val items = synchronized(this@TrackerDeck) {
-                active(store, saved(file(context)), now, store.countsOnly).map { (item, _) -> item.copy(computer = labels[item.instance]) }
+                active(store, saved(file(context)), now, store.previews != Previews.Full).map { (item, _) -> item.copy(computer = labels[item.instance]) }
             }
             emit(items)
             val lifetime = items.minOfOrNull { timeoutMillis(it.snapshot, now) } ?: Long.MAX_VALUE
