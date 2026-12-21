@@ -31,6 +31,9 @@ jobs:
       profile: ${{ steps.runners.outputs.profile }}
       runners: ${{ steps.runners.outputs.runners }}
       attribution-layout: ${{ steps.source.outputs.attribution-layout }}
+      android-channel: ${{ steps.source.outputs.android-channel }}
+      android-asset: ${{ steps.source.outputs.android-asset }}
+      android-cert: ${{ steps.source.outputs.android-cert }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -47,6 +50,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           CAUDRA_EXPANDED_ATTRIBUTION: ${{ vars.CAUDRA_EXPANDED_ATTRIBUTION }}
+          ANDROID_PREVIEW_CERT_SHA256: ${{ vars.ANDROID_PREVIEW_CERT_SHA256 }}
+          ANDROID_STABLE_CERT_SHA256: ${{ vars.ANDROID_STABLE_CERT_SHA256 }}
 
   verify-rust:
     needs: validate
@@ -444,9 +449,113 @@ jobs:
           compression-level: 0
           overwrite: true
 
+  android:
+    name: Build or reuse Android APK
+    needs: [validate, create-release]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    outputs:
+      previous: ${{ steps.plan.outputs.previous }}
+      reuse: ${{ steps.plan.outputs.reuse }}
+      version: ${{ steps.plan.outputs.name }}
+      code: ${{ steps.plan.outputs.code }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Install Android verification tools
+        run: |
+          echo "JAVA_HOME=$JAVA_HOME_17_X64" >> "$GITHUB_ENV"
+          .github/scripts/retry.sh "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'build-tools;37.0.0'
+      - name: Compare with the last published APK for this channel
+        id: plan
+        run: python3 scripts/android_release.py plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ANDROID_CERT_SHA256: ${{ needs.validate.outputs.android-cert }}
+      - name: Build universal APK
+        if: steps.plan.outputs.reuse == 'false'
+        env:
+          ANDROID_CODE: ${{ steps.plan.outputs.code }}
+          BUN_VERSION: "1.4.3"
+        run: |
+          set -euo pipefail
+          .github/scripts/retry.sh "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-37.0' 'ndk;27.1.12297006'
+          .github/scripts/retry.sh rustup toolchain install 1.100.1 --profile minimal --target aarch64-linux-android,x86_64-linux-android
+          .github/scripts/retry.sh curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors -o bun.zip \
+            "https://github.com/oven-sh/bun/releases/download/bun-v${BUN_VERSION}/bun-linux-x64.zip"
+          unzip -o -j bun.zip bun-linux-x64/bun -d "$RUNNER_TEMP/bun"
+          export PATH="$RUNNER_TEMP/bun:$PATH"
+          python3 scripts/android_release.py build
+      - uses: actions/upload-artifact@v7
+        with:
+          name: android-candidate
+          path: android-candidate/app.apk
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+
+  sign-android:
+    name: Sign and verify Android APK
+    needs: [validate, android]
+    runs-on: ubuntu-24.04
+    environment: android-${{ needs.validate.outputs.android-channel }}
+    timeout-minutes: 15
+    outputs:
+      sha256: ${{ steps.verify.outputs.sha256 }}
+    env:
+      APK: android-signed/${{ needs.validate.outputs.android-asset }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: android-candidate
+          path: android-candidate
+      - name: Install Android verification tools
+        run: |
+          echo "JAVA_HOME=$JAVA_HOME_17_X64" >> "$GITHUB_ENV"
+          .github/scripts/retry.sh "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'build-tools;37.0.0'
+          mkdir android-signed
+      - name: Keep the previous signature
+        if: needs.android.outputs.reuse == 'true'
+        run: mv android-candidate/app.apk "$APK"
+      - name: Sign the new APK
+        if: needs.android.outputs.reuse == 'false'
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          store=$(mktemp "$RUNNER_TEMP/keystore.XXXXXXXX")
+          trap 'rm -f "$store"' EXIT
+          printf '%s' "${KEYSTORE:?Missing Android keystore}" | base64 --decode > "$store"
+          unset KEYSTORE
+          "$ANDROID_HOME/build-tools/37.0.0/apksigner" sign --ks "$store" --ks-type PKCS12 \
+            --ks-pass env:KEYSTORE_PASSWORD --v4-signing-enabled false --out "$APK" android-candidate/app.apk
+      - name: Verify the signed APK
+        id: verify
+        env:
+          ANDROID_CERT_SHA256: ${{ needs.validate.outputs.android-cert }}
+          ANDROID_VERSION: ${{ needs.android.outputs.version }}
+          ANDROID_CODE: ${{ needs.android.outputs.code }}
+          ANDROID_PREVIOUS: ${{ needs.android.outputs.previous }}
+        run: python3 scripts/android_release.py verify
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-android
+          path: ${{ env.APK }}
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+
   publish:
     name: Publish Release
-    needs: [validate, build-linux, build-other]
+    needs: [validate, build-linux, build-other, android, sign-android]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -470,6 +579,9 @@ jobs:
       - name: Stage, verify, and publish complete release
         run: python3 scripts/release.py publish --artifacts artifacts --layout "$ATTRIBUTION_LAYOUT"
         env:
+          ANDROID_SHA256: ${{ needs.sign-android.outputs.sha256 }}
+          ANDROID_VERSION: ${{ needs.android.outputs.version }}
+          ANDROID_PREVIOUS: ${{ needs.android.outputs.previous }}
           GH_TOKEN: ${{ github.token }}
           ATTRIBUTION_LAYOUT: ${{ needs.validate.outputs.attribution-layout }}
 

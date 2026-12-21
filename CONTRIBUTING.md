@@ -295,6 +295,17 @@ The hybrid profile requires the Ubicloud integration and account-level Premium R
 
 Release archives hold the `caudra` binary and its license bundle. Binary distribution clearance does not imply clearance to distribute every dependency source or build cache. Review the attribution evidence and unresolved exceptions before publication. Repository-level immutable releases and protected release tags are recommended operational settings, not guarantees made by the workflow.
 
+Each GitHub release includes one signed Android APK for ARM64 and x86_64. The two public channels have separate package IDs and keys. Neither uses the local `ai.caudra.android.dev` key.
+
+| Tags | Package | GitHub environment | Repository variable |
+| --- | --- | --- | --- |
+| Prereleases, including release candidates | `ai.caudra.android.preview` | `android-preview` | `ANDROID_PREVIEW_CERT_SHA256` |
+| Stable | `ai.caudra.android` | `android-stable` | `ANDROID_STABLE_CERT_SHA256` |
+
+Before the first release on each channel, protect its environment with tag restrictions and required reviewers. Back up a new single-key PKCS#12 keystore offline. Use the same password for the key and the store. Set the environment secrets `ANDROID_KEYSTORE_BASE64` and `ANDROID_KEYSTORE_PASSWORD`. Set the repository variable above to the signing certificate's SHA-256 fingerprint as 64 hex digits without separators. Losing the key prevents updates to installed copies.
+
+The first APK in each channel has `versionCode` 1. Each new APK increments it and takes its `versionName` from the tag without `v`. If the Android inputs match the last published APK in the channel, CI verifies and reuses that APK byte for byte. The release page lists its original version. Publish tags in increasing version order within each channel. If another APK ships during a build, rerun the whole workflow so it can recalculate the version code.
+
 The website deploys separately. `.github/workflows/website-docs.yml` keeps it current: after a successful `Rust` run on `main` it proposes the new docs commit to the website, and after a successful release it sends the release identity there. Production docs always come from the latest published release. The workflow needs the `WEBSITE_APP_ID` variable and the `WEBSITE_APP_PRIVATE_KEY` secret of the website GitHub App. Self-updates use the installer attached to the selected GitHub Release.
 
 ### Versions and persisted formats

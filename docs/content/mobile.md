@@ -7,7 +7,9 @@ Caudra Mobile signs in to a running [`caudra serve`](/docs/serve/) like a browse
 
 ## Install and upgrade on Android
 
-The Android APK is available to testers. A native iOS app is planned.
+Download `caudra-android-preview.apk` from the GitHub release assets for a preview or release candidate. Stable releases use `caudra-android.apk`. Each APK supports ARM64 and x86_64. A native iOS app is planned.
+
+Preview, stable, and local test builds install as separate apps. Pair each one you use. If a release has no Android changes, it includes the previous APK. Check the Android version on the release page before updating.
 
 - **Switching from the discontinued Expo app:** Install the new app alongside the old one and [pair each server](#pair-a-server) again. Your preferences and session follows stay in the old app. Turn off its notifications to avoid duplicate alerts. Finish any drafts and send any queued messages there before you uninstall it.
 - **Updating the native Android app:** Open the new APK on your phone. Install it over the existing app without uninstalling first. Android keeps the app's data when the package and signing key match.

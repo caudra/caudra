@@ -17,6 +17,8 @@ import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
+import android_release as ANDROID
+
 SPEC = importlib.util.spec_from_file_location(
     "release", Path(__file__).with_name("release.py")
 )
@@ -26,6 +28,9 @@ RELEASE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(RELEASE)
 
 TAG = "v0.2.0-preview.1"
+APK = "caudra-android-preview.apk"
+APK_BYTES = b"verified preview"
+APK_DIGEST = hashlib.sha256(APK_BYTES).hexdigest()
 COMMIT = "a" * 40
 OTHER_COMMIT = "b" * 40
 TITLE = "Caudra 0.2 Preview 1"
@@ -223,6 +228,7 @@ class ReleaseTests(unittest.TestCase):
         return files
 
     def seed_archives(self, layout="compact"):
+        (self.artifacts / APK).write_bytes(APK_BYTES)
         for target in RELEASE.TARGETS:
             files = {
                 f"licenses/{name}": data
@@ -278,11 +284,19 @@ class ReleaseTests(unittest.TestCase):
             self.fail(f"Unexpected release operation: {arguments}")
         return ""
 
-    def publish(self, layout="compact"):
+    def publish(self, layout="compact", published=(), previous="none", shipping=TAG):
         with (
+            patch.dict(
+                os.environ,
+                ANDROID_SHA256=APK_DIGEST,
+                ANDROID_PREVIOUS=previous,
+                ANDROID_VERSION=shipping[1:],
+            ),
             patch.object(RELEASE, "ROOT", self.root),
             patch.object(RELEASE, "api", side_effect=self.fake_api),
-            patch.object(RELEASE, "releases", side_effect=lambda: [self.remote]),
+            patch.object(
+                RELEASE, "releases", side_effect=lambda: [self.remote, *published]
+            ),
             patch.object(RELEASE, "gh", side_effect=self.fake_gh),
         ):
             RELEASE.publish(TAG, COMMIT, self.artifacts, layout)
@@ -789,7 +803,8 @@ class ReleaseTests(unittest.TestCase):
 
     def test_inventory_and_checksums_are_exact_and_deterministic(self):
         names = RELEASE.asset_names(TAG)
-        self.assertEqual(len(names), 12)
+        self.assertEqual(len(names), 13)
+        self.assertIn(APK, names)
         self.assertEqual(names, sorted(set(names)))
         self.assertEqual(sum(name.endswith("-symbols.tar.gz") for name in names), 5)
         self.assertIn(f"caudra-{TAG}-x86_64-pc-windows-msvc.zip", names)
@@ -815,7 +830,8 @@ class ReleaseTests(unittest.TestCase):
     def test_complete_preview_publication_verifies_downloaded_bytes(self):
         self.seed_archives()
         self.publish()
-        self.assertEqual(len(self.uploaded), 13)
+        self.assertEqual(len(self.uploaded), 14)
+        self.assertEqual(self.uploaded[APK], APK_BYTES)
         self.assertEqual(
             self.uploaded["install.sh"], (self.root / "install.sh").read_bytes()
         )
@@ -827,7 +843,8 @@ class ReleaseTests(unittest.TestCase):
             [
                 {
                     "name": TITLE,
-                    "body": RELEASE.release_notes(TAG),
+                    "body": RELEASE.release_notes(TAG)
+                    + f"\n**Android APK:** `{APK}` version {TAG[1:]}.\n",
                     "draft": False,
                     "prerelease": True,
                     "make_latest": "false",
@@ -838,6 +855,27 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, PUBLISHED_ERROR):
             self.publish()
         self.assertEqual(self.upload_calls, before)
+
+    def test_reuse_reports_the_first_shipping_version(self):
+        self.seed_archives()
+        first = "v0.1.0-preview.1"
+        self.publish(
+            published=[published_apk("v0.1.0-preview.2")],
+            previous=APK_DIGEST,
+            shipping=first,
+        )
+        self.assertIn(
+            f"version {first[1:]}. No Android changes", self.publications[0]["body"]
+        )
+
+    def test_stale_android_plan_and_swapped_apk_stop_before_upload(self):
+        self.seed_archives()
+        with self.assertRaisesRegex(ValueError, "changed during build"):
+            self.publish(published=[published_apk("v0.1.0-preview.1")])
+        (self.artifacts / APK).write_bytes(b"not verified")
+        with self.assertRaisesRegex(ValueError, "verified artifact"):
+            self.publish()
+        self.assertFalse(self.upload_calls)
 
     def test_published_or_immutable_retries_never_upload(self):
         self.seed_archives()
@@ -911,7 +949,143 @@ class ReleaseTests(unittest.TestCase):
             self.assertIn("--paginate", gh.call_args.args)
 
 
+def published_apk(tag, checksum=APK_DIGEST):
+    return {
+        "draft": False,
+        "prerelease": RELEASE.version(tag)[1] is not None,
+        "tag_name": tag,
+        "assets": [
+            {
+                "name": RELEASE.android_asset(tag),
+                "state": "uploaded",
+                "digest": f"sha256:{checksum}",
+            }
+        ],
+    }
+
+
+class AndroidReleaseTests(unittest.TestCase):
+    def test_android_inputs_ignore_the_tag_tests_and_other_channels(self):
+        def inputs(*paths, tag=TAG):
+            tracked = "\0".join(f"caudra-android/app/src/{path}" for path in paths)
+            with (
+                patch.object(subprocess, "check_output", return_value=tracked.encode()),
+                patch.object(ANDROID, "digest", return_value=APK_DIGEST),
+            ):
+                return ANDROID.fingerprint(tag)
+
+        baseline = inputs("main/Main.kt")
+        self.assertEqual(
+            baseline,
+            inputs(
+                "main/Main.kt",
+                "test/MainTest.kt",
+                "androidTest/MainTest.kt",
+                "dev/strings.xml",
+                "release/strings.xml",
+                tag="v0.2.0-rc.2",
+            ),
+        )
+        for path in (
+            "main/assets/help.md",
+            "preview/strings.xml",
+            "embedded/AndroidManifest.xml",
+        ):
+            self.assertNotEqual(baseline, inputs("main/Main.kt", path))
+        self.assertNotEqual(baseline, inputs("main/Main.kt", tag="v0.2.0"))
+
+    def test_build_tools_37_signer_must_match_the_pin(self):
+        line = f"V3.0 Signer: certificate SHA-256 digest: {APK_DIGEST}\n"
+        with (
+            patch.dict(os.environ, ANDROID_HOME="sdk", ANDROID_CERT_SHA256=APK_DIGEST),
+            patch.object(subprocess, "check_output", return_value=line) as verify,
+        ):
+            ANDROID.verify_signature(Path(APK))
+            for output in ("", line * 2, line.replace(APK_DIGEST, "a" * 64)):
+                verify.return_value = output
+                with self.assertRaisesRegex(ValueError, "signing certificate"):
+                    ANDROID.verify_signature(Path(APK))
+
+    def test_channels_use_independent_keys_and_assets(self):
+        self.assertEqual(RELEASE.android_asset("v1.0.0-rc.1"), APK)
+        self.assertEqual(RELEASE.android_asset("v1.0.0"), "caudra-android.apk")
+        with patch.dict(
+            os.environ,
+            ANDROID_PREVIEW_CERT_SHA256="a" * 64,
+            ANDROID_STABLE_CERT_SHA256="",
+        ):
+            self.assertEqual(RELEASE.android_certificate(TAG), "a" * 64)
+            with self.assertRaisesRegex(ValueError, "ANDROID_STABLE_CERT_SHA256"):
+                RELEASE.android_certificate("v1.0.0")
+            os.environ["ANDROID_STABLE_CERT_SHA256"] = "A" * 64
+            with self.assertRaisesRegex(ValueError, "separate"):
+                RELEASE.android_certificate(TAG)
+
+    def test_previous_apk_is_the_newest_published_in_channel(self):
+        prior = published_apk("v0.3.0-preview.10")
+        other = [published_apk("v0.3.0"), DRAFT, {**DRAFT, "draft": False}]
+        tag = "v0.3.0-preview.11"
+        self.assertEqual(RELEASE.previous_apk(tag, other), ("", "none"))
+        candidates = [prior, *other, published_apk("v0.3.0-preview.9")]
+        self.assertEqual(
+            RELEASE.previous_apk(tag, candidates), (prior["tag_name"], APK_DIGEST)
+        )
+        with self.assertRaisesRegex(ValueError, "already published"):
+            RELEASE.previous_apk("v0.3.0-preview.8", candidates)
+        with self.assertRaisesRegex(ValueError, "ambiguous"):
+            RELEASE.previous_apk(
+                tag, [{**prior, "body": RELEASE.ANDROID_PREFIX, "assets": []}]
+            )
+
+    def test_reuse_keeps_bytes_and_code_while_changes_increment_once(self):
+        def download(*args):
+            (Path(args[-1]) / APK).write_bytes(APK_BYTES)
+
+        for unchanged in (True, False):
+            with (
+                self.subTest(unchanged=unchanged),
+                tempfile.TemporaryDirectory() as tmp,
+                patch.dict(os.environ, ANDROID_CERT_SHA256="a" * 64),
+                patch.object(ANDROID, "CANDIDATE", Path(tmp) / "candidate.apk"),
+                patch.object(ANDROID, "releases", return_value=[published_apk(TAG)]),
+                patch.object(ANDROID, "gh", side_effect=download),
+                patch.object(ANDROID, "verify_signature") as verify,
+                patch.object(ANDROID, "identity", return_value=(TAG[1:], 7, "old")),
+                patch.object(
+                    ANDROID, "fingerprint", return_value="old" if unchanged else "new"
+                ),
+                patch.object(ANDROID, "output") as output,
+            ):
+                next_tag = "v0.2.0-preview.2"
+                ANDROID.plan(next_tag)
+                verify.assert_called_once()
+                output.assert_called_once_with(
+                    previous=APK_DIGEST,
+                    name=(TAG if unchanged else next_tag)[1:],
+                    code=7 if unchanged else 8,
+                    reuse=str(unchanged).lower(),
+                )
+                if unchanged:
+                    self.assertEqual(ANDROID.CANDIDATE.read_bytes(), APK_BYTES)
+                else:
+                    self.assertFalse(ANDROID.CANDIDATE.exists())
+
+
 class ReleaseWorkflowTests(unittest.TestCase):
+    def test_android_signs_on_a_fresh_runner_only_for_new_builds(self):
+        _, jobs = self.workflow("release")
+        self.assertIn("if: steps.plan.outputs.reuse == 'false'", jobs["android"])
+        self.assertNotIn("secrets.", jobs["android"])
+        signing = jobs["sign-android"]
+        self.assertIn(
+            "environment: android-${{ needs.validate.outputs.android-channel }}",
+            signing,
+        )
+        self.assertIn("if: needs.android.outputs.reuse == 'false'", signing)
+        self.assertNotIn("gradlew", signing)
+        self.assertIn("scripts/android_release.py verify", signing)
+        self.assertIn("needs.sign-android.outputs.sha256", jobs["publish"])
+
     def test_actions_use_node24_versions_and_ubuntu_is_pinned(self):
         versions = {
             "actions/cache/restore": CACHE_ACTION_VERSION,

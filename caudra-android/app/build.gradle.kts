@@ -45,12 +45,13 @@ android {
         ndk.abiFilters += providers.gradleProperty("abis").orElse("arm64-v8a,x86_64").get().split(',')
         targetSdk = 37
         versionCode = providers.gradleProperty("buildNumber").orElse("1").get().toInt()
-        versionName = "0.1.$versionCode"
+        versionName = providers.gradleProperty("shippingVersion").orElse("0.1.$versionCode").get()
     }
     buildFeatures { compose = true }
     packaging { resources { merges += "META-INF/LICENSE.txt" } }
     sourceSets.named("main") {
         assets.directories.add("build/generated/diagrams")
+        providers.gradleProperty("releaseAssets").orNull?.let { assets.directories.add(it) }
         jniLibs.directories.add("../terminal-core/generated/jniLibs")
         resources.directories.add("../terminal-core/generated/resources")
         kotlin.directories.add("../terminal-core/generated/kotlin")
@@ -64,6 +65,11 @@ android {
     }
     buildTypes {
         debug { applicationIdSuffix = ".debug" }
+        create("preview") {
+            initWith(getByName("release"))
+            matchingFallbacks += "release"
+            applicationIdSuffix = ".preview"
+        }
         create("dev") {
             initWith(getByName("release"))
             matchingFallbacks += "release"
