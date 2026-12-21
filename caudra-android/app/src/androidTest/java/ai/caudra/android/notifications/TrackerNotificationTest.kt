@@ -93,7 +93,6 @@ class TrackerNotificationTest {
         assertNull(combined.publicVersion.extras.getCharSequence(Notification.EXTRA_BIG_TEXT))
         assertTrue(combined.publicVersion.actions.isNullOrEmpty())
         assertEquals(Notification.BigTextStyle::class.java.name, combined.extras.getString(Notification.EXTRA_TEMPLATE))
-        assertEquals(listOf("Open 1", "Open 2"), combined.actions.map { it.title.toString() })
         assertEquals(open(SECOND), combined.actions.first().actionIntent)
         assertEquals(single.contentIntent, combined.actions.last().actionIntent)
         assertNotNull(combined.contentIntent)
@@ -123,12 +122,12 @@ class TrackerNotificationTest {
             post(THIRD)
             val initial = await("more sessions") { it[ACTIVE_TAG]?.extras?.getString(Notification.EXTRA_SUB_TEXT) == "+1 more" }.getValue(ACTIVE_TAG)
             assertEquals(listOf(open(FIRST), open(SECOND)), initial.actions.map { it.actionIntent })
-            assertEquals("1. Private first\n2 subagents · 1 shell\n2. Private second\n0/1 done · $PRIVATE_STEP", initial.summary)
+            assertEquals("Private first\n2 subagents · 1 shell\nPrivate second · Step 1/1\n▶  $PRIVATE_STEP", initial.summary)
             post(FIRST, rev = 3)
-            val changed = await("new steps") { it[ACTIVE_TAG]?.summary?.startsWith("1. Private first\n0/1 done") == true }.getValue(ACTIVE_TAG)
+            val changed = await("new steps") { it[ACTIVE_TAG]?.summary?.count { mark -> mark == '▶' } == 2 }.getValue(ACTIVE_TAG)
             assertEquals(listOf(open(FIRST), open(SECOND)), changed.actions.map { it.actionIntent })
             post(THIRD, rev = 3, state = "blocked")
-            val attention = await("priority") { it[ACTIVE_TAG]?.summary?.startsWith("1. Private third") == true }.getValue(ACTIVE_TAG)
+            val attention = await("priority") { it[ACTIVE_TAG]?.summary?.startsWith("Private third · Review") == true }.getValue(ACTIVE_TAG)
             assertEquals(listOf(open(THIRD), open(FIRST)), attention.actions.map { it.actionIntent })
             assertFalse(SECOND in attention.summary)
             assertEquals("1 waiting for you · +1 more", attention.extras.getString(Notification.EXTRA_SUB_TEXT))
@@ -136,7 +135,8 @@ class TrackerNotificationTest {
             post(THIRD, rev = 4, state = "blocked")
             val hidden = await("counts only") { it[ACTIVE_TAG]?.summary?.startsWith("1. Needs your approval") == true }.getValue(ACTIVE_TAG)
             assertFalse("Private" in hidden.summary)
-            assertTrue("0/1 done · Step 1" in hidden.summary)
+            assertTrue("0 of 1 done" in hidden.summary)
+            assertFalse('▶' in hidden.summary)
             assertEquals(listOf("Open 1", "Open 2"), hidden.actions.map { it.title.toString() })
             send(hidden.deleteIntent)
             await("all dismissed") { it.isEmpty() }
@@ -147,6 +147,29 @@ class TrackerNotificationTest {
     }
 
     private val Notification.summary get() = extras.getCharSequence(Notification.EXTRA_BIG_TEXT).toString()
+
+    @Test fun compactStepsPreserveGapsAndCancellationAndNumberAmbiguousActions() {
+        assumeTrue(Build.VERSION.SDK_INT >= 36 && manager.canPostPromotedNotifications())
+        val original = store.countsOnly
+        try {
+            store.countsOnly = false
+            val partial = JSONObject("""{"first":13,"done":14,"cancelled":1,"total":42,"focus":15,"items":[
+                {"text":"Build","status":"completed"},{"text":"Upload","status":"cancelled"},
+                {"text":"Verify","status":"in_progress"},{"text":"Publish","status":"pending"}]}""")
+            val next = JSONObject("""{"first":0,"done":0,"cancelled":0,"total":1,"focus":0,"items":[{"text":"Run","status":"pending"}]}""")
+            post(FIRST, title = "Release", todos = partial)
+            post(SECOND, title = "Muse", todos = next)
+            val card = combined()
+            assertEquals(listOf("Release", "Muse"), card.actions.map { it.title.toString() })
+            assertEquals("Release · Step 16/42\n…●×▶○…  Verify\nMuse · Next 1/1\n○  Run", card.summary)
+            post(SECOND, rev = 3, title = "Release", todos = next)
+            val duplicate = await("same name") { it[ACTIVE_TAG]?.summary?.startsWith("1. Release") == true }.getValue(ACTIVE_TAG)
+            assertEquals(listOf("Open 1", "Open 2"), duplicate.actions.map { it.title.toString() })
+            assertEquals(listOf(open(FIRST), open(SECOND)), duplicate.actions.map { it.actionIntent })
+        } finally {
+            store.countsOnly = original
+        }
+    }
 
     private fun open(session: String, owner: String = instance) = PushNotifications.openIntent(app, "caudra://n/$NODE/s/$session", owner)
 
@@ -313,14 +336,14 @@ class TrackerNotificationTest {
 
     private fun post(
         session: String, generation: Long = GENERATION, rev: Long = 2, state: String = "working", until: Long = expires,
-        owner: String = instance, steps: Boolean = true,
+        owner: String = instance, steps: Boolean = true, title: String = "Private $session", todos: JSONObject? = null,
     ) {
         pacePush()
         LiveCards.arm(app, owner, NODE, session, generation)
         val payload = JSONObject().put("kind", "live").put("v", 1).put("node", NODE).put("session", session)
-            .put("name", "Private $session").put("url", "caudra://n/$NODE/s/$session").put("state", state).put("reason", "permission")
+            .put("name", title).put("url", "caudra://n/$NODE/s/$session").put("state", state).put("reason", "permission")
             .put("gen", generation).put("rev", rev).put("expires", until).put("subagents", 2)
-        if (steps) payload.put("todos", JSONObject("""{"items":[{"text":"$PRIVATE_STEP","status":"in_progress"}],"first":0,"done":0,"cancelled":0,"total":1,"focus":0}"""))
+        if (steps) payload.put("todos", todos ?: JSONObject("""{"items":[{"text":"$PRIVATE_STEP","status":"in_progress"}],"first":0,"done":0,"cancelled":0,"total":1,"focus":0}"""))
         else payload.put("shells", 1)
         LiveCards.receive(app, payload, owner)
     }

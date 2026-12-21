@@ -1,6 +1,7 @@
 package ai.caudra.android.notifications
 
 import ai.caudra.android.TodoProgress
+import ai.caudra.android.chat.TodoState
 import ai.caudra.android.label
 import ai.caudra.android.network.EncryptedFile
 import ai.caudra.android.network.EncryptedStore
@@ -30,13 +31,19 @@ import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.graphics.Typeface
 import android.os.Build
+import android.text.TextPaint
+import android.text.TextUtils
+import android.text.style.TtsSpan
 import android.util.Log
+import android.util.TypedValue
 import androidx.annotation.RequiresApi
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.text.bold
 import androidx.core.text.buildSpannedString
+import androidx.core.text.inSpans
 import java.util.UUID
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
@@ -55,8 +62,11 @@ private const val INSTANCE = "instance"
 private const val PAYLOAD = "payload"
 private const val LOG = "CaudraLive"
 private const val SHADE_SESSIONS = 2
-private const val TITLE_CHARS = 24
-private const val STEP_CHARS = 29
+private const val STEP_SLOTS = 8
+private const val SHADE_TEXT_SP = 14f
+private const val SHADE_INSETS_DP = 136
+private const val MAX_LINE_DP = 300
+private const val ACTION_DP = 112
 private val whitespace = Regex("[\\s\\p{Z}]+")
 
 internal data class TrackedSession(
@@ -71,32 +81,68 @@ internal data class TrackedSession(
     val routeMatches get() = notificationTarget(snapshot.url) == NotificationTarget.Chat(snapshot.node, snapshot.session)
 }
 
-private fun String.compact(limit: Int): String {
-    val line = replace(whitespace, " ").trim()
-    if (line.codePointCount(0, line.length) <= limit) return line
-    val end = line.offsetByCodePoints(0, limit - 1)
-    val boundary = line.lastIndexOf(' ', end).takeIf { it >= end / 2 } ?: end
-    return line.substring(0, boundary) + "…"
+private fun TodoProgress.markers() = buildString {
+    val visible = window(STEP_SLOTS)
+    if (first + visible.first > 0) append('…')
+    for (index in visible) append(when (items[index].state) {
+        TodoState.Done -> '●'
+        TodoState.Active -> '▶'
+        TodoState.Pending -> '○'
+        TodoState.Cancelled -> '×'
+    })
+    if (first + visible.last + 1 < total) append('…')
 }
 
-private fun shadeText(shown: List<TrackedSession>, countsOnly: Boolean) = buildSpannedString {
-    shown.forEachIndexed { index, item ->
-        if (index > 0) append('\n')
-        val text = item.text
-        bold {
-            append("${index + 1}. ")
-            append(if (countsOnly) text.publicTitle else text.title.compact(TITLE_CHARS))
-        }
-        if (item.waiting && !countsOnly) append(" · Review")
-        val todos = item.snapshot.todos
-        if (todos != null) {
-            append("\n${todos.done}/${todos.total} done")
-            val step = item.progress?.current
-            if (step != null) append(" · ${step.text.compact(STEP_CHARS)}")
-            else todos.focus?.let { append(" · Step ${it + 1}") }
-        } else {
-            val activity = text.subText ?: text.publicTitle.takeUnless { countsOnly }
-            if (activity != null) append("\n$activity")
+private fun TextPaint.fit(text: String, width: Float, action: Boolean = false): String {
+    val line = text.replace(whitespace, " ").trim()
+    val clipped = TextUtils.ellipsize(line, this, width, TextUtils.TruncateAt.END).toString()
+    if (clipped == line) return line
+    val boundary = clipped.lastIndexOf(' ')
+    if (action && boundary > 0) return clipped.take(boundary)
+    return if (boundary > clipped.length / 2) clipped.take(boundary) + "…" else clipped
+}
+
+private class Shade(context: Context, shown: List<TrackedSession>, countsOnly: Boolean) {
+    private val metrics = context.resources.displayMetrics
+    private val width = minOf(metrics.widthPixels - SHADE_INSETS_DP * metrics.density, MAX_LINE_DP * metrics.density)
+    private val paint = TextPaint().apply { textSize = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, SHADE_TEXT_SP, metrics) }
+    private val heading = TextPaint(paint).apply { typeface = Typeface.DEFAULT_BOLD }
+    private val names = shown.map { if (countsOnly) it.text.publicTitle else it.text.title }
+    private val labels = names.map { heading.fit(it, minOf(ACTION_DP * metrics.density, width / 2), action = true) }
+    private val numbered = countsOnly || labels.any { it.isBlank() } || labels.first().equals(labels.last(), ignoreCase = true)
+
+    fun action(index: Int) = if (numbered) "Open ${index + 1}" else labels[index]
+
+    val summary = buildSpannedString {
+        shown.forEachIndexed { index, item ->
+            if (index > 0) append('\n')
+            val name = if (numbered) "${index + 1}. ${names[index]}" else names[index]
+            val review = if (item.waiting && !countsOnly) " · Review" else ""
+            val todos = item.snapshot.todos
+            val progress = item.progress.takeUnless { countsOnly }
+            val step = progress?.current
+            val focus = progress?.focus ?: todos?.focus?.takeIf { it in 0 until todos.total }
+            val position = if (todos != null && focus != null) {
+                val count = "${focus + 1}/${todos.total}"
+                val label = if (step?.state == TodoState.Pending) "Next" else "Step"
+                val full = " · $label $count"
+                if (heading.measureText(name) + paint.measureText(review + full) <= width) full else " · $count"
+            } else ""
+            val suffix = review + position
+            bold { append(heading.fit(name, width - paint.measureText(suffix))) }
+            append(suffix)
+            if (progress != null && step != null) {
+                val marks = progress.markers()
+                append('\n')
+                val spoken = TtsSpan.TextBuilder("${progress.done} of ${progress.total} done").build()
+                inSpans(spoken) { append(marks) }
+                append("  ").append(paint.fit(step.text, width - paint.measureText("$marks  ")))
+            } else if (todos != null) {
+                append("\n${todos.done} of ${todos.total} done")
+            } else {
+                val activity = item.text.subText ?: item.text.publicTitle.takeUnless { countsOnly }
+                if (activity != null) append('\n').append(paint.fit(activity, width))
+            }
         }
     }
 }
@@ -192,7 +238,7 @@ internal object TrackerDeck {
         val text = if (waiting > 0) "$waiting waiting for you" else "All working"
         val shown = sessions.take(SHADE_SESSIONS)
         val more = sessions.size - shown.size
-        val summary = shadeText(shown, countsOnly)
+        val shade = Shade(context, shown, countsOnly)
         val header = listOfNotNull(text.takeIf { waiting > 0 }, "+$more more".takeIf { more > 0 }).joinToString(" · ")
         val earliest = sessions.minBy { it.snapshot.expires }.snapshot
         val open = PendingIntent.getActivity(context, 0, Intent(context, ActiveSessionsActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
@@ -207,7 +253,7 @@ internal object TrackerDeck {
             .setCategory(NotificationCompat.CATEGORY_PROGRESS)
             .setOngoing(true).setOnlyAlertOnce(true).setShowWhen(false)
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE).setPublicVersion(public)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(summary))
+            .setStyle(NotificationCompat.BigTextStyle().bigText(shade.summary))
             .setSubText(header.ifEmpty { null })
             .setRequestPromotedOngoing(true).setShortCriticalText(if (waiting > 0) "Review" else "${sessions.size} live")
             .setContentIntent(open)
@@ -215,7 +261,7 @@ internal object TrackerDeck {
             .setTimeoutAfter(timeoutMillis(earliest, now))
         shown.forEachIndexed { index, item ->
             if (item.routeMatches) {
-                card.addAction(0, "Open ${index + 1}", PushNotifications.openIntent(context, item.snapshot.url, item.instance))
+                card.addAction(0, shade.action(index), PushNotifications.openIntent(context, item.snapshot.url, item.instance))
             }
         }
         return NotificationManagerCompat.from(context).post(ACTIVE_TAG, card)
