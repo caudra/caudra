@@ -544,7 +544,7 @@ private fun TodoView(items: List<Todo>) {
         ) {
             Icon(icon, null, Modifier.size(18.dp), tint = tint)
             Text(
-                item.text,
+                previewText(item.text),
                 Modifier.weight(1f),
                 style = MaterialTheme.typography.bodyMedium,
                 color = if (finished) colors.onSurfaceVariant else colors.onSurface,
@@ -572,7 +572,7 @@ private fun TasksView(items: List<TaskItem>) {
 @Composable
 private fun TaskResult(task: TaskItem, single: Boolean) {
     var open by rememberSaveable { mutableStateOf(single) }
-    if (!open) task.preview?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis) }
+    if (!open) task.preview?.let { Text(previewText(it), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis) }
     More(if (open) HIDE_RESULT else SHOW_RESULT) { open = !open }
     if (!open) return
     task.result?.let { Prose(it) }

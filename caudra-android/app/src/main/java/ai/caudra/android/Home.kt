@@ -1,5 +1,6 @@
 package ai.caudra.android
 
+import ai.caudra.android.chat.previewText
 import ai.caudra.android.network.Session
 import ai.caudra.android.notifications.FollowAction
 import ai.caudra.android.notifications.LocalSessionFollows
@@ -211,9 +212,9 @@ internal fun OfflineHome(copy: SavedSessions?, reconnect: () -> Unit) {
             }
             items(copy.rows.sortedByDescending { it.updated }.take(MAX_SESSIONS)) { row ->
                 Column(Modifier.fillMaxWidth().padding(vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text(row.title, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    Text(previewText(row.title), style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     if (row.project.isNotBlank()) Text(row.project, style = MaterialTheme.typography.labelMedium)
-                    if (row.preview.isNotBlank()) Text(row.preview, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                    if (row.preview.isNotBlank()) Text(previewText(row.preview), color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 3, overflow = TextOverflow.Ellipsis)
                 }
             }
         }
@@ -244,10 +245,10 @@ private fun Priority(session: Session, open: () -> Unit) {
                 SilenceIcon(session)
                 Timestamp(session)
             }
-            Text(session.title, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold, maxLines = 3, overflow = TextOverflow.Ellipsis)
+            Text(previewText(session.title), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold, maxLines = 3, overflow = TextOverflow.Ellipsis)
             session.reason?.let { Text(it, style = MaterialTheme.typography.titleMedium) }
             if (steps == null && !waiting && session.hasReply && session.preview != session.title) {
-                Text(session.preview, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                Text(previewText(session.preview), maxLines = 3, overflow = TextOverflow.Ellipsis)
             }
             Row(Modifier.fillMaxWidth().padding(top = 6.dp), Arrangement.SpaceBetween, Alignment.CenterVertically) {
                 Surface(color = if (waiting) colors.onTertiaryContainer else colors.primary,
@@ -290,7 +291,7 @@ private fun SessionActions(session: Session, menu: MutableState<Boolean>, follow
         IconButton({ menu.value = true }) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 if (follow?.following == true) Icon(Icons.Rounded.NotificationsActive, "Following live progress", Modifier.size(16.dp))
-                Icon(Icons.Rounded.MoreVert, "Actions for ${session.title}")
+                Icon(Icons.Rounded.MoreVert, "Actions for ${previewText(session.title).text}")
             }
         }
         DropdownMenu(expanded = menu.value, onDismissRequest = { menu.value = false }) {
@@ -386,13 +387,13 @@ private fun SessionRowContent(session: Session, open: (Session) -> Unit, arrange
         Icon(icon, label.takeIf { session.reason == null }, Modifier.background(if (waiting) colors.tertiaryContainer else colors.surfaceContainer, CircleShape).padding(10.dp).size(20.dp),
             if (waiting) colors.onTertiaryContainer else colors.primary)
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-            Text(session.title, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            Text(previewText(session.title), style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
             val reason = session.reason.takeUnless { grouped && (session.unseen || session.status == "working" && session.mode != "plan") }
             if (reason != null) Text(reason, color = if (waiting) colors.onSurface else colors.onSurfaceVariant,
                 style = MaterialTheme.typography.labelLarge)
             if (session.contextLabel.isNotEmpty()) Text(session.contextLabel, color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
             if ((preview || session.unseen) && !waiting && session.hasReply && session.preview != session.title) {
-                Text(session.preview, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(previewText(session.preview), style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
         SilenceIcon(session)

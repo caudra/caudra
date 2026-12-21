@@ -60,7 +60,10 @@ class ToolProseTest {
             card("shell", JSONObject().put("output", SHELL_LOG).put("is_error", false)),
             card("agent", JSONObject().put("output", JSONObject().put("answer", 42))),
         )
-        assertEquals(ANSWER_PREVIEW, agent.preview)
+        val preview = requireNotNull(agent.preview)
+        assertEquals(ANSWER_PREVIEW, preview.joinToString("") { it.text })
+        assertEquals(Marks.Bold, preview.first().marks)
+        assertEquals(Marks.Code, preview.last().marks)
         assertEquals(ANSWER, agent.result?.text)
         assertEquals(listOf(REPORT), agent.reports.map { it.text })
         assertEquals(listOf(Block.Code("", SHELL_LOG.removeSuffix("\n"))), parseMarkdown(shell.result!!.text))

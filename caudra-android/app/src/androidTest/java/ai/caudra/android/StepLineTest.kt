@@ -27,10 +27,20 @@ import org.junit.Test
 class StepLineTest {
     @get:Rule val ui = createComposeRule()
     private val progress = requireNotNull(TodoProgress.fromSummary(JSONObject("""{
-        "items":[{"text":"Run tests","status":"in_progress"},{"text":"Ship","status":"pending"}],
+        "items":[{"text":"Run **tests**","status":"in_progress"},{"text":"Ship","status":"pending"}],
         "done":3,"first":3,"total":7,"cancelled":0,"focus":3}""")))
     private val row = Session("s", "self", "Release", "App", "Unrelated prompt", "waiting", 0,
         blocker = "permission", progress = progress)
+
+    @Test fun formattingDoesNotStealTheCardTapOrChangeTheSource() {
+        val finished = row.copy(status = "finished", blocker = null, progress = null, hasReply = true,
+            unseen = true, preview = "**Passed**: [checks](https://example.org) on `main`")
+        var opened: Session? = null
+        ui.setContent { CaudraTheme { Home(listOf(finished), null, { opened = it }, {}) } }
+        ui.onNodeWithText(finished.preview).assertDoesNotExist()
+        ui.onNodeWithText("Passed: checks on main").assertIsDisplayed().performClick()
+        ui.runOnIdle { assertEquals(finished, opened) }
+    }
 
     @Test fun inspectingStepsDoesNotOpenTheSessionOrMarkItRead() {
         var opens = 0

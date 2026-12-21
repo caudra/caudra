@@ -394,10 +394,10 @@ internal object PushNotifications {
     val open = openIntent(context, path, instance)
     val notification = NotificationCompat.Builder(context, channel.id)
       .caudraIcon(context)
-      .setContentTitle(shown.title)
-      .setContentText(shown.body)
+      .setContentTitle(notificationPreview(shown.title))
+      .setContentText(notificationPreview(shown.body))
       .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
-      .setStyle(NotificationCompat.BigTextStyle().bigText(detail.text))
+      .setStyle(NotificationCompat.BigTextStyle().bigText(detail.spans.notificationText()))
       .setContentIntent(open)
       .setAutoCancel(true)
     notification.setPublicVersion(NotificationCompat.Builder(context, channel.id)
@@ -405,7 +405,7 @@ internal object PushNotifications {
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && detail.actions.isNotEmpty()
       && BiometricManager.from(context).canAuthenticate(DEVICE_CREDENTIAL) == BiometricManager.BIOMETRIC_SUCCESS && AnswerKeys.read(context, instance) != null) {
       notification.addExtras(bundleOf(EXTRA_REQUEST to detail.actions.first().request))
-      for (action in detail.actions) notification.addAction(0, action.label, action.intent(context, instance, payload.getString("id"), shown.title, detail.text))
+      for (action in detail.actions) notification.addAction(0, action.label, action.intent(context, instance, payload.getString("id"), shown.title, detail.confirmation))
     }
     if (seq != null) {
       notification.addExtras(bundleOf(EXTRA_SEQ to seq)).setGroup(instance)

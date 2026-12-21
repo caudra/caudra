@@ -155,9 +155,9 @@ class TrackerNotificationTest {
             store.countsOnly = false
             val partial = JSONObject("""{"first":13,"done":14,"cancelled":1,"total":42,"focus":15,"items":[
                 {"text":"Build","status":"completed"},{"text":"Upload","status":"cancelled"},
-                {"text":"Verify","status":"in_progress"},{"text":"Publish","status":"pending"}]}""")
+                {"text":"**Verify**","status":"in_progress"},{"text":"Publish","status":"pending"}]}""")
             val next = JSONObject("""{"first":0,"done":0,"cancelled":0,"total":1,"focus":0,"items":[{"text":"Run","status":"pending"}]}""")
-            post(FIRST, title = "Release", todos = partial)
+            post(FIRST, title = "**Release**", todos = partial)
             post(SECOND, title = "Muse", todos = next)
             val card = combined()
             assertEquals(listOf("Release", "Muse"), card.actions.map { it.title.toString() })

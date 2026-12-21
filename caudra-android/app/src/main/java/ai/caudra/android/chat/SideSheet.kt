@@ -218,7 +218,7 @@ private fun SuggestionCard(suggestion: JSONObject, form: SideForm?) {
                 answer.text("custom")?.takeIf(String::isNotBlank)?.let { Text(visible(it)) }
             }
             suggestion.text("why")?.takeIf(String::isNotBlank)?.let {
-                Text(visible(it), style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
+                Text(previewText(it), style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
             }
         }
     }

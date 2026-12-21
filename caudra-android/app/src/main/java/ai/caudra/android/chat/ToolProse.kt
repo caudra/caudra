@@ -4,7 +4,6 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 private const val PROSE_PAGES = 4
-private const val PREVIEW_SOURCE_CHARS = 2000
 private const val MIN_FENCE = 3
 private const val JSON_INDENT = 2
 internal const val JSON_LANGUAGE = "json"
@@ -45,16 +44,3 @@ internal fun jsonOrProse(text: String): String {
 }
 
 internal fun ToolCall.narrativeOutput(): Boolean = !previewOnly && (tool ?: hints?.family ?: title) in NARRATIVE_TOOLS
-
-internal fun plainPreview(markdown: String): String? =
-    oneLine(parseMarkdown(cut(markdown, PREVIEW_SOURCE_CHARS)).joinToString(" ", transform = ::plainText)).takeIf(String::isNotBlank)
-
-private fun plainText(block: Block): String = when (block) {
-    is Block.Paragraph -> block.spans.joinToString("") { it.text }
-    is Block.Heading -> block.spans.joinToString("") { it.text }
-    is Block.Code -> block.text
-    is Block.Quote -> block.blocks.joinToString(" ", transform = ::plainText)
-    is Block.Items -> block.items.joinToString(" ") { item -> item.blocks.joinToString(" ", transform = ::plainText) }
-    is Block.Table -> (block.header + block.rows.flatten()).joinToString(" ") { cell -> cell.joinToString("") { it.text } }
-    is Block.Note, Block.Rule -> ""
-}

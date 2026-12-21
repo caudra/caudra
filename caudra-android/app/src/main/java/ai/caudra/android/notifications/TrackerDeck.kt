@@ -20,6 +20,7 @@ import ai.caudra.push.cardText
 import ai.caudra.push.caudraIcon
 import ai.caudra.push.encodeUnfollows
 import ai.caudra.push.liveTag
+import ai.caudra.push.notificationPreview
 import ai.caudra.push.parseLive
 import ai.caudra.push.parseUnfollows
 import ai.caudra.push.post
@@ -107,7 +108,7 @@ private class Shade(context: Context, shown: List<TrackedSession>, countsOnly: B
     private val width = minOf(metrics.widthPixels - SHADE_INSETS_DP * metrics.density, MAX_LINE_DP * metrics.density)
     private val paint = TextPaint().apply { textSize = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, SHADE_TEXT_SP, metrics) }
     private val heading = TextPaint(paint).apply { typeface = Typeface.DEFAULT_BOLD }
-    private val names = shown.map { if (countsOnly) it.text.publicTitle else it.text.title }
+    private val names = shown.map { if (countsOnly) it.text.publicTitle else notificationPreview(it.text.title).toString() }
     private val labels = names.map { heading.fit(it, minOf(ACTION_DP * metrics.density, width / 2), action = true) }
     private val numbered = countsOnly || labels.any { it.isBlank() } || labels.first().equals(labels.last(), ignoreCase = true)
 
@@ -136,7 +137,9 @@ private class Shade(context: Context, shown: List<TrackedSession>, countsOnly: B
                 append('\n')
                 val spoken = TtsSpan.TextBuilder("${progress.done} of ${progress.total} done").build()
                 inSpans(spoken) { append(marks) }
-                append("  ").append(paint.fit(step.text, width - paint.measureText("$marks  ")))
+                val available = width - paint.measureText("$marks  ")
+                val line = notificationPreview(step.text)
+                append("  ").append(if (line is String) paint.fit(line, available) else TextUtils.ellipsize(line, paint, available, TextUtils.TruncateAt.END))
             } else if (todos != null) {
                 append("\n${todos.done} of ${todos.total} done")
             } else {

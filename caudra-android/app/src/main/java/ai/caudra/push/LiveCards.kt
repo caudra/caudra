@@ -207,6 +207,7 @@ internal object LiveCards {
       manager.createNotificationChannel(NotificationChannel(LIVE_CHANNEL, CHANNEL_NAME, NotificationManager.IMPORTANCE_LOW))
     }
     val text = cardText(snapshot, countsOnly)
+    val content = notificationPreview(text.text)
     val open = PushNotifications.openIntent(context, snapshot.url, instance)
     val public = NotificationCompat.Builder(context, LIVE_CHANNEL)
       .caudraIcon(context)
@@ -215,8 +216,8 @@ internal object LiveCards {
       .build()
     val builder = NotificationCompat.Builder(context, LIVE_CHANNEL)
       .caudraIcon(context)
-      .setContentTitle(text.title)
-      .setContentText(text.text)
+      .setContentTitle(notificationPreview(text.title))
+      .setContentText(content)
       .setSubText(text.subText)
       .setCategory(NotificationCompat.CATEGORY_PROGRESS)
       .addExtras(bundleOf(
@@ -237,7 +238,7 @@ internal object LiveCards {
       .addAction(0, UNPIN, dismissIntent(context, ACTION_UNPIN, UNPIN_REQUEST, instance, snapshot))
       .setTimeoutAfter(timeoutMillis(snapshot, now))
     if (usesProgressStyle(Build.VERSION.SDK_INT)) builder.setShortCriticalText(text.chip).setStyle(progressStyle(context, snapshot.todos))
-    else builder.setStyle(NotificationCompat.BigTextStyle().bigText(text.text)).setProgress(snapshot.todos?.total ?: 0, snapshot.todos?.done ?: 0, snapshot.todos == null)
+    else builder.setStyle(NotificationCompat.BigTextStyle().bigText(content)).setProgress(snapshot.todos?.total ?: 0, snapshot.todos?.done ?: 0, snapshot.todos == null)
     return builder.build()
   }
 
