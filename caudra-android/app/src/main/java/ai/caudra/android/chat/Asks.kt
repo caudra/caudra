@@ -113,6 +113,8 @@ internal class QuestionAsk(
     val title: String,
     val questions: List<Question>,
     val secret: Boolean,
+    /** The agent's own question takes a note for the agent with its answers; a server's form or a secret does not. */
+    val takesNote: Boolean,
     val replaced: Boolean,
     val deferred: Boolean,
     val docked: Boolean,
@@ -135,14 +137,16 @@ internal class QuestionAsk(
 
     override val dismissal: JSONObject get() = JSONObject().put("reply", if (secret) DECLINED_REPLY else DISMISSED_REPLY)
 
-    fun reply(drafts: List<QuestionDraft>): JSONObject? {
+    fun reply(drafts: List<QuestionDraft>, note: String = ""): JSONObject? {
         if (!answerable || drafts.size != questions.size) return null
         val answers = JSONArray()
         questions.forEachIndexed { index, question ->
             val labels = question.labels(drafts[index]) ?: return null
             answers.put(JSONArray().apply { labels.forEach { put(it) } })
         }
-        return JSONObject().put("reply", answers.toString())
+        val noted = note.trim().takeIf { takesNote && it.isNotEmpty() }
+            ?: return JSONObject().put("reply", answers.toString())
+        return JSONObject().put("reply", JSONObject().put("answers", answers).put("note", noted).toString())
     }
 }
 
@@ -191,6 +195,7 @@ private fun question(id: RpcId, sessionId: String, params: JSONObject): Question
     }
     val delivery = form.optJSONObject("delivery")
     val answer = asked.optJSONObject(0)?.optJSONObject("answer")
+    val secret = questions.size == 1 && answer?.text("kind") == ANSWER_SECRET
     return QuestionAsk(
         id = id,
         sessionId = sessionId,
@@ -198,7 +203,8 @@ private fun question(id: RpcId, sessionId: String, params: JSONObject): Question
         title = if (source != null) source.text("message") ?: return null else if (subagent != null) SUBAGENT_ASKS else AGENT_ASKS,
         sender = sender,
         questions = questions,
-        secret = questions.size == 1 && answer?.text("kind") == ANSWER_SECRET,
+        secret = secret,
+        takesNote = source == null && !secret,
         secretName = answer?.text("name"),
         replacesSecret = answer?.optBoolean("replaces") == true,
         deferred = delivery?.text("kind") == "deferred",

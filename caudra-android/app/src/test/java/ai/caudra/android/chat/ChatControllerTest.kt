@@ -239,8 +239,8 @@ class ChatControllerTest {
         assertFalse(context.contains("draft"))
         assertFalse(chat.side.canSummarize)
         assertTrue(chat.askSide(SideQuestion("", SideAction.Suggest, form)))
-        val params = finishSide(2, """[{"question":1,"pick":["eu"]},{"question":2,"pick":["B","C"]},
-            {"question":3,"custom":"Example"},{"question":4,"custom":"4"},{"question":7,"custom":"extra"}]""")
+        val params = finishSide(2, """[{"question":1,"pick":["eu"],"why":"The deploy\n already runs there."},{"question":2,"pick":["B","C"]},
+            {"question":3,"custom":"Example","why":"Ships today."},{"question":4,"custom":"4","why":"Over the limit."},{"question":7,"custom":"extra"}]""")
         assertTrue(params.getBoolean("suggest"))
         assertEquals("", params.getString("question"))
         assertFalse(params.has("summarize") || params.has("newThread") || params.has("catchUp"))
@@ -250,12 +250,16 @@ class ChatControllerTest {
         assertTrue(descriptors[1].getBoolean("multiple"))
         assertTrue(descriptors[2].getBoolean("typed"))
         assertEquals("private default", drafts[2].typed)
-        val applied = chat.applySuggestion(ask, drafts)!!
+        val applied = chat.applySuggestion(ask, drafts, "mine")!!
         assertEquals(listOf(QuestionDraft(listOf("eu"), ""), QuestionDraft(listOf("A", "B"), "private draft"),
-            QuestionDraft(emptyList(), "Example"), drafts.last()), applied)
+            QuestionDraft(emptyList(), "Example"), drafts.last()), applied.drafts)
+        assertEquals("mine\nRegion: The deploy already runs there.\nQ3: Ships today.", applied.note)
         assertNull(chat.applySuggestion(ask, drafts))
         assertEquals("unrelated side draft", chat.side.draft)
-        assertFalse(chat.submit(ask, applied, reviewed = false))
+        assertFalse(chat.submit(ask, applied.drafts, reviewed = false))
+        val reply = JSONObject(ask.reply(applied.drafts, applied.note)!!.getString("reply"))
+        assertEquals(applied.note, reply.getString("note"))
+        assertEquals("[[\"eu\"],[\"A\",\"B\",\"private draft\"],[\"Example\"],[\"1\"]]", reply.getJSONArray("answers").toString())
         assertTrue(server.answers().isEmpty())
         assertTrue(server.sentFor(SESSION_PROMPT).isEmpty())
         assertEquals(ask, chat.state.value.asks.single())
@@ -297,6 +301,8 @@ class ChatControllerTest {
         val mixed = question(chat, """[{"question":"Name?"},{"question":"Key?","answer":{"kind":"secret"}}]""")
         assertNull(chat.formFor(mixed))
         val ask = question(chat, """[{"question":"When?","answer":{"kind":"text"}}]""", source = true)
+        assertFalse(ask.takesNote)
+        assertEquals("[[\"today\"]]", ask.reply(listOf(QuestionDraft(emptyList(), "today")), "a note")!!.getString("reply"))
         val form = chat.formFor(ask)!!
         chat.side.show(form)
         assertTrue(chat.askSide(SideQuestion("What format?", form = form)))
