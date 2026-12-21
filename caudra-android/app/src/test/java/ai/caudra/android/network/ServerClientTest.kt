@@ -6,6 +6,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
@@ -548,6 +549,23 @@ class ServerClientTest {
         client.forget(server)
         assertTrue(clocks.value.isEmpty())
         assertNotSame(clocks, client.appClocks(server))
+    }
+
+    @Test fun immediateResumeCancelsTheOldConnectionWithoutClosingItsReplacement() = runBlocking {
+        client.pair(link)
+        val started = CompletableDeferred<Unit>()
+        answer = {
+            started.complete(Unit)
+            MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE)
+        }
+        withTimeout(5_000) {
+            val old = async { runCatching { client.request(server, "GET", "/api/events") } }
+            started.await()
+            client.suspendNetwork()
+            client.resumeNetwork()
+            assertEquals("Desk", JSONObject(client.request(server, "GET", "/api/info")).getString("name"))
+            assertTrue(old.await().exceptionOrNull() is IOException)
+        }
     }
 
     @Test fun suspensionBlocksNewWorkAndInvalidatesEarlierTicketsUntilExplicitResume() = runBlocking {

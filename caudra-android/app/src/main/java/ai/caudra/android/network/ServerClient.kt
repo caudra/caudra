@@ -5,6 +5,7 @@ import java.io.File
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.asExecutor
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
@@ -131,9 +132,12 @@ class ServerClient internal constructor(private val store: ServerStore, private 
         old.active = false
         generation = Generation(active)
         clocks.values.forEach { it.value = emptyMap() }
-        old.http.dispatcher.cancelAll()
-        old.http.connectionPool.evictAll()
-        old.sockets.forEach { it.cancel() }
+        val sockets = old.sockets.toList()
+        Dispatchers.IO.asExecutor().execute {
+            old.http.dispatcher.cancelAll()
+            sockets.forEach { it.cancel() }
+            old.http.connectionPool.evictAll()
+        }
     }
 
     suspend fun pair(link: String): Server {
