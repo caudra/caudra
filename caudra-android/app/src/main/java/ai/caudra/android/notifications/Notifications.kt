@@ -4,6 +4,7 @@ import ai.caudra.android.ConfirmSetting
 import ai.caudra.android.network.Server
 import ai.caudra.android.network.Session
 import ai.caudra.android.network.nodeId
+import ai.caudra.android.network.vault
 import ai.caudra.push.LiveStore
 import ai.caudra.push.SESSIONS_CHANNEL
 import ai.caudra.push.promotionStatus
@@ -215,7 +216,8 @@ internal fun LiveProgressSettings() {
     Text("Live progress", style = MaterialTheme.typography.titleMedium)
     Text("Press and hold a session or tap the bell in a chat to follow one turn in Android notifications. If the session is idle, the turn must start within two minutes. You can follow up to eight sessions per computer.", style = MaterialTheme.typography.bodyMedium)
     Preference("Follow turns I start on this phone", follow) { follow = it; store.followTurns = it }
-    Preference("Show counts instead of task text in new updates", counts) { counts = it; store.countsOnly = it }
+    if (context.vault.enabled) Text("App lock hides task text in notifications.", style = MaterialTheme.typography.bodyMedium)
+    else Preference("Show counts instead of task text in new updates", counts) { counts = it; store.countsOnly = it }
     if (promotion == "blocked") TextButton({ context.settings(true) }) { Text("Allow live updates in Android settings") }
 }
 

@@ -1,5 +1,6 @@
 package ai.caudra.android
 
+import ai.caudra.android.network.vault
 import ai.caudra.android.notifications.LiveProgressSettings
 import ai.caudra.android.notifications.Preference
 import ai.caudra.android.notifications.PushStatus
@@ -28,6 +29,7 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ChatBubbleOutline
 import androidx.compose.material.icons.rounded.Computer
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.NotificationsNone
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.Remove
@@ -44,6 +46,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -56,6 +59,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.paneTitle
@@ -97,7 +101,7 @@ internal class PhonePreferences(context: Context) {
 
 private enum class Page(val title: String, val icon: ImageVector) {
     Appearance("Appearance", Icons.Rounded.Palette), Chat("Chat", Icons.Rounded.ChatBubbleOutline),
-    Terminal("Terminal", Icons.Rounded.Terminal), Notifications("Notifications", Icons.Rounded.NotificationsNone),
+    Terminal("Terminal", Icons.Rounded.Terminal), Lock("App lock", Icons.Rounded.Lock), Notifications("Notifications", Icons.Rounded.NotificationsNone),
     Privacy("Privacy & storage", Icons.Rounded.Shield), Connection("Connection", Icons.Rounded.Computer),
 }
 
@@ -108,6 +112,7 @@ internal fun SettingsScreen(
     alerts: Boolean, close: () -> Unit, notifications: @Composable () -> Unit,
 ) {
     val phone = LocalPhone.current
+    val access by LocalContext.current.vault.access.collectAsState()
     var selected by rememberSaveable { mutableStateOf(if (alerts) Page.Notifications else null) }
     val scroll = rememberScrollState()
     Surface(Modifier.fillMaxSize()) {
@@ -129,6 +134,7 @@ internal fun SettingsScreen(
                             Choice(Page.Appearance, phone.theme.label, page) { selected = it }
                             Choice(Page.Chat, if (phone.animateReplies) "Animated replies" else "Reply animation off", page) { selected = it }
                             Choice(Page.Terminal, "${phone.terminalSize} sp", page) { selected = it }
+                            Choice(Page.Lock, if (access.enabled) access.delay.label else "Off", page) { selected = it }
                             Group("Computer · $computer")
                             val delivery = when {
                                 push.error != null -> "Needs attention"
@@ -148,7 +154,7 @@ internal fun SettingsScreen(
                             .verticalScroll(rememberScrollState()).padding(horizontal = 24.dp, vertical = 12.dp),
                             verticalArrangement = Arrangement.spacedBy(12.dp)) {
                             if (wide) Title(page.title)
-                            val local = page == Page.Appearance || page == Page.Chat || page == Page.Terminal
+                            val local = page == Page.Appearance || page == Page.Chat || page == Page.Terminal || page == Page.Lock
                             Text(if (local) "This phone" else "Computer · $computer", color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.titleSmall)
                             when (page) {
                                 Page.Appearance -> Column(Modifier.selectableGroup()) {
@@ -167,6 +173,7 @@ internal fun SettingsScreen(
                                     LiveProgressSettings()
                                 }
                                 Page.Terminal -> TerminalSize(phone.terminalSize) { update(phone.copy(terminalSize = it)) }
+                                Page.Lock -> LockSettings(access)
                                 Page.Notifications -> notifications()
                                 Page.Privacy -> OfflinePreviews(computer, previews, keep)
                                 Page.Connection -> Connection(computer, origin, offline, reconnect, forget)

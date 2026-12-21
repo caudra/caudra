@@ -1,5 +1,6 @@
 package ai.caudra.push
 
+import ai.caudra.android.network.vault
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -388,9 +389,13 @@ internal object PushNotifications {
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
       manager.createNotificationChannel(NotificationChannel(channel.id, channel.name, channel.importance))
     }
-    val (shown, locked) = alertTexts(payload)
+    val protected = context.vault.enabled
+    val (shown, locked) = if (protected) {
+      val hidden = AlertText("Caudra", "Open Caudra to review")
+      AlertTexts(hidden, hidden)
+    } else alertTexts(payload)
     val path = payload.optString("url")
-    val detail = runCatching { alertDetail(payload) }.getOrElse { AlertDetail(shown.body) }
+    val detail = if (protected) AlertDetail(shown.body) else runCatching { alertDetail(payload) }.getOrElse { AlertDetail(shown.body) }
     val open = openIntent(context, path, instance)
     val notification = NotificationCompat.Builder(context, channel.id)
       .caudraIcon(context)

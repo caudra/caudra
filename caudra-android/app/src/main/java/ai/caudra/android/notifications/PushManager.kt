@@ -4,6 +4,7 @@ import ai.caudra.android.chat.pathSegment
 import ai.caudra.android.network.Server
 import ai.caudra.android.network.ServerClient
 import ai.caudra.android.network.ServerError
+import ai.caudra.android.network.vault
 import ai.caudra.push.AlertStore
 import ai.caudra.push.AnswerKeys
 import ai.caudra.push.AppVisibility
@@ -175,7 +176,7 @@ internal class PushManager(
     }
 
     private fun event(type: String, body: Bundle) {
-        if (type == "opened") return takeOpened()
+        if (type == "opened" && AppVisibility.visible) return takeOpened()
         if (type == "unregistered") collectRemovals()
         val server = selected ?: return
         if (server.id != body.getString("instance") || !AppVisibility.visible || !store.allowed(server.id)) return
@@ -362,7 +363,7 @@ internal class PushManager(
         }
         submitted = subscription
         mutable.value = status.value.copy(registered = true)
-        val binding = withTimeoutOrNull(REQUEST_MS) { client.pushBinding(this@upload) }
+        val binding = if (app.vault.enabled) null else withTimeoutOrNull(REQUEST_MS) { client.pushBinding(this@upload) }
         withContext(Dispatchers.IO) {
             synchronized(AnswerKeys) {
                 ensureActive()

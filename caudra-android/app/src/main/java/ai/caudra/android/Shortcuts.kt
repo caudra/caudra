@@ -2,6 +2,7 @@ package ai.caudra.android
 
 import ai.caudra.android.network.Server
 import ai.caudra.android.network.Session
+import ai.caudra.android.network.vault
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ShortcutInfo
@@ -9,9 +10,9 @@ import android.content.pm.ShortcutManager
 import android.graphics.drawable.Icon
 import android.os.Build
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filter
-import kotlinx.coroutines.flow.map
 
 internal const val NEW_SESSION = "new-session"
 internal const val SHORTCUT_ID = "shortcutId"
@@ -50,7 +51,7 @@ internal suspend fun Context.publishShortcuts(state: Flow<HubState>) {
     val start = ChatShortcut(NEW_SESSION, getString(R.string.new_session))
     state.filter { it.ready }.distinctUntilChanged { previous, current ->
         previous.active == current.active && previous.sessions == current.sessions
-    }.map { it.recentShortcuts() }.distinctUntilChanged().collect { chats ->
+    }.combine(vault.access) { hub, access -> if (access.enabled) emptyList() else hub.recentShortcuts() }.distinctUntilChanged().collect { chats ->
         try {
             val entries = (listOf(start) + chats).take(manager.maxShortcutCountPerActivity)
             val stale = manager.dynamicShortcuts.map { it.id } - entries.map { it.id }.toSet()

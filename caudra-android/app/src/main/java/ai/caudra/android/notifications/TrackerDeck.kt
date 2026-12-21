@@ -1,10 +1,12 @@
 package ai.caudra.android.notifications
 
+import ai.caudra.android.LockLifecycle
 import ai.caudra.android.TodoProgress
 import ai.caudra.android.chat.TodoState
 import ai.caudra.android.label
 import ai.caudra.android.network.EncryptedFile
-import ai.caudra.android.network.EncryptedStore
+import ai.caudra.android.network.PairingVault
+import ai.caudra.android.network.vault
 import ai.caudra.push.EXTRA_INSTANCE
 import ai.caudra.push.EXTRA_PATH
 import ai.caudra.push.LIVE_CHANNEL
@@ -151,6 +153,9 @@ private class Shade(context: Context, shown: List<TrackedSession>, countsOnly: B
 }
 
 class TrackerApplication : Application(), LivePresentation {
+    internal val vault by lazy { PairingVault(this) }
+    internal val protection by lazy { LockLifecycle(vault) }
+
     override fun presentLive(instance: String, payload: JSONObject?): Boolean {
         if (Build.VERSION.SDK_INT < 36) return false
         return try {
@@ -208,7 +213,7 @@ internal object TrackerDeck {
         }
         val now = System.currentTimeMillis()
         val store = LiveStore(context)
-        val countsOnly = store.countsOnly
+        val countsOnly = context.vault.enabled || store.countsOnly
         val active = active(store, entries, now, countsOnly)
         cache.write(JSONArray(active.map { it.second }))
         changes.value++
@@ -271,7 +276,7 @@ internal object TrackerDeck {
     }
 
     fun sessions(context: Context): Flow<List<TrackedSession>> = flow {
-        val servers = runCatching { EncryptedStore(context).read().map { it.server } }.getOrDefault(emptyList())
+        val servers = runCatching { context.vault.read().map { it.server } }.getOrDefault(emptyList())
         val labels = servers.associate { it.id to it.label(servers) }
         val store = LiveStore(context)
         while (true) {

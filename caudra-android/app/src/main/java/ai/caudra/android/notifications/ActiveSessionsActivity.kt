@@ -1,12 +1,11 @@
 package ai.caudra.android.notifications
 
-import ai.caudra.android.AppTheme
+import ai.caudra.android.GuardedActivity
 import ai.caudra.android.LocalPhone
 import ai.caudra.android.PhonePreferences
 import ai.caudra.android.StepLine
 import ai.caudra.android.chat.previewText
 import android.os.Bundle
-import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.Arrangement
@@ -59,7 +58,7 @@ internal const val NO_ACTIVE_SESSIONS = "No sessions are showing live progress."
 internal const val SESSION_GONE = "That session’s progress is no longer available."
 private const val TITLE_LINES = 2
 
-class ActiveSessionsActivity : ComponentActivity() {
+class ActiveSessionsActivity : GuardedActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -67,7 +66,7 @@ class ActiveSessionsActivity : ComponentActivity() {
         val sessions = TrackerDeck.sessions(applicationContext)
         setContent {
             CompositionLocalProvider(LocalPhone provides phone) {
-                AppTheme(window) {
+                GuardedContent {
                     val current by sessions.collectAsStateWithLifecycle(null)
                     ActiveSessions(current, ::review, ::unpin, ::finish)
                 }

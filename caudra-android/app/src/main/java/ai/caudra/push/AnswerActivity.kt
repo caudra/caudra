@@ -2,6 +2,7 @@ package ai.caudra.push
 
 import ai.caudra.android.chat.Span
 import ai.caudra.android.chat.previewSpans
+import ai.caudra.android.network.vault
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
@@ -108,7 +109,7 @@ private fun sendAnswer(context: Context, instance: String, session: String, choi
 class AnswerActivity : FragmentActivity() {
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
-    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R || savedInstanceState != null) { finish(); return }
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R || savedInstanceState != null || vault.enabled) { finish(); return }
     val instance = intent.getStringExtra(EXTRA_INSTANCE) ?: return finish()
     val session = intent.getStringExtra(EXTRA_SESSION) ?: return finish()
     val choice = intent.getStringExtra(EXTRA_CHOICE) ?: return finish()

@@ -1,5 +1,6 @@
 package ai.caudra.push
 
+import ai.caudra.android.network.vault
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -126,6 +127,10 @@ internal class LiveStore(context: Context) {
 }
 
 internal object LiveCards {
+  fun clearPreviews(context: Context) = synchronized(LOCK) {
+    synchronized(PushNotifications) { context.getSystemService(NotificationManager::class.java).cancelAll() }
+  }
+
   /** Shows, replaces or ends the card a live push describes, refusing replays, stale, expired and dismissed snapshots. */
   fun receive(context: Context, payload: JSONObject, instance: String) {
     val snapshot = parseLive(payload) ?: run {
@@ -216,7 +221,7 @@ internal object LiveCards {
       .build()
     val builder = NotificationCompat.Builder(context, LIVE_CHANNEL)
       .caudraIcon(context)
-      .setContentTitle(notificationPreview(text.title))
+      .setContentTitle(if (context.vault.enabled) text.publicTitle else notificationPreview(text.title))
       .setContentText(content)
       .setSubText(text.subText)
       .setCategory(NotificationCompat.CATEGORY_PROGRESS)
@@ -249,7 +254,7 @@ internal object LiveCards {
 
   fun postDetails(context: Context, instance: String, snapshots: List<LiveSnapshot>) {
     val now = System.currentTimeMillis()
-    val countsOnly = LiveStore(context).countsOnly
+    val countsOnly = context.vault.enabled || LiveStore(context).countsOnly
     val cards = snapshots.filter { timeoutMillis(it, now) > 0 }.associate { snapshot ->
       liveTag(instance, snapshot.node, snapshot.session) to card(context, snapshot, instance, now, countsOnly)
     }
