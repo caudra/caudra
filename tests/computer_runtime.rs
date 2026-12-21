@@ -1,11 +1,11 @@
 //! The built `caudra` binary as microsandbox's runtime, driven through Caudra's own backend and
 //! registry: boot, commands, a terminal that outlives its viewer, a stop and start that keep the
-//! disk, and a reopened registry that finds the computer again. Needs `/dev/kvm`, access to Docker
-//! Hub and GitHub, and `CAUDRA_COMPUTER_KVM=1`; skipped otherwise. The desktop test also needs
+//! disk, and a reopened registry that finds the computer again. Opt into real VMs and kernel downloads
+//! with `CAUDRA_COMPUTER_KVM=1` on Linux or `CAUDRA_COMPUTER_HVF=1` on Apple Silicon. The desktop test also needs
 //! `CAUDRA_COMPUTER_DESKTOP_IMAGE` naming a `docker save` archive of the `desktop-ubuntu` image.
 //! Debug builds only, since it waits on the registry's and the server's test hooks.
 
-#![cfg(all(target_os = "linux", debug_assertions))]
+#![cfg(all(caudra_computers, debug_assertions))]
 
 #[path = "computer_runtime/templates.rs"]
 mod templates;
@@ -84,16 +84,26 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::{WebSocketStream, client_async};
 
 const BINARY: &str = env!("CARGO_BIN_EXE_caudra");
+#[cfg(target_os = "linux")]
 const GATE_ENV: &str = "CAUDRA_COMPUTER_KVM";
+#[cfg(target_os = "macos")]
+const GATE_ENV: &str = "CAUDRA_COMPUTER_HVF";
+#[cfg(target_os = "macos")]
+const SIGN_SCRIPT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/sign-macos.py");
 const GATE_ON: &str = "1";
+const KERNEL_ENV: &str = "CAUDRA_COMPUTER_TEST_KERNEL";
+#[cfg(target_os = "linux")]
 const KVM_DEVICE: &str = "/dev/kvm";
 /// The temp directory nextest picks is too deep for the sockets a home holds.
+#[cfg(target_os = "linux")]
 const SHORT_TEMP_ROOT: &str = "/tmp";
+#[cfg(target_os = "macos")]
+const SHORT_TEMP_ROOT: &str = "/private/tmp";
 const HOME_PREFIX: &str = "caudra-msb";
 /// Where microsandbox keeps each VM inside its home.
 const SANDBOXES_DIR: &str = "sandboxes";
-const NAME_PREFIX: &str = "kvm-it";
-const SIZE_NAME_PREFIX: &str = "kvm-size";
+const NAME_PREFIX: &str = "vm-it";
+const SIZE_NAME_PREFIX: &str = "vm-size";
 const IMAGE: &str = "ubuntu:24.04";
 const CPUS: u32 = 1;
 const MEMORY_MIB: u32 = 512;
@@ -191,7 +201,7 @@ const ENGINE_MODEL_ENV: &str = "CAUDRA_COMPUTER_ENGINE_MODEL";
 /// Names the file the live run writes its logged decisions to, one JSON row per line.
 const CALIBRATION_ENV: &str = "CAUDRA_COMPUTER_CALIBRATION";
 const ENGINE_NAME: &str = "live";
-const LIVE_PREFIX: &str = "caudra-live";
+const LIVE_PREFIX: &str = "cl";
 const DATA_HOME: &str = "d";
 const STATE_HOME: &str = "s";
 /// The XDG directories of the live run's own `caudra serve`, by the variable that names each.
@@ -259,7 +269,7 @@ const WHOLE_FILE: FileRead = FileRead {
 /// Names a `docker save` archive of a `desktop-ubuntu` built before its windows were listed.
 const PREVIOUS_DESKTOP_IMAGE_ENV: &str = "CAUDRA_COMPUTER_PREVIOUS_DESKTOP_IMAGE";
 const PREVIOUS_TAG: &str = "desktop-ubuntu-previous";
-const WINDOWS_PREFIX: &str = "caudra-win";
+const WINDOWS_PREFIX: &str = "cw";
 const WINDOWS_COMPUTER: &str = "windows";
 const PREVIOUS_COMPUTER: &str = "unlisted";
 const READ_TREE: &str = "caudra-a11y";
@@ -335,20 +345,67 @@ const VIEWER_SILENT: &str = "the desktop viewer did not answer within";
 
 #[test]
 fn caudra_runs_computers_as_its_own_runtime() {
-    on_kvm(NAME_PREFIX, exercise);
+    on_host(NAME_PREFIX, exercise);
 }
 
 /// Grows a computer's disk and CPUs while it runs, its disk again while it is stopped, then
 /// restarts it with too little memory to boot, which starts it again with its old size.
 #[test]
 fn caudra_changes_a_computers_size() {
-    on_kvm(SIZE_NAME_PREFIX, resized);
+    on_host(SIZE_NAME_PREFIX, resized);
+}
+
+fn live() -> bool {
+    if env::var(GATE_ENV).as_deref() != Ok(GATE_ON) {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    assert!(Path::new(KVM_DEVICE).exists(), "missing {KVM_DEVICE}");
+    #[cfg(target_os = "macos")]
+    assert!(
+        Process::new("python3")
+            .args([SIGN_SCRIPT, BINARY])
+            .status()
+            .unwrap()
+            .success()
+    );
+    #[cfg(target_os = "macos")]
+    assert!(
+        Process::new("python3")
+            .args([SIGN_SCRIPT, "--verify", BINARY])
+            .status()
+            .unwrap()
+            .success()
+    );
+    set_sdk_msb_path(BINARY);
+    true
+}
+
+async fn install_kernel(home: &Path) -> Result<()> {
+    if let KernelStatus::Missing(offer) = kernel::status(home)? {
+        if let Some(path) = env::var_os(KERNEL_ENV) {
+            offer.install_test_kernel(Path::new(&path))?;
+        } else {
+            timed("downloaded the kernel", offer.accept(&|_| {})).await?;
+        }
+    }
+    Ok(())
+}
+
+fn required_archive(key: &str) -> PathBuf {
+    let path =
+        PathBuf::from(env::var_os(key).unwrap_or_else(|| panic!("set {key} for this live test")));
+    assert!(
+        path.is_file(),
+        "{key} does not name a file: {}",
+        path.display()
+    );
+    path
 }
 
 /// Runs `work` on a computer of its own in a fresh microsandbox home, then removes the computer.
-fn on_kvm(prefix: &str, work: impl AsyncFnOnce(&Path, &StateDir, &str) -> Result<()>) {
-    if env::var(GATE_ENV).as_deref() != Ok(GATE_ON) || !Path::new(KVM_DEVICE).exists() {
-        eprintln!("skipped: needs {KVM_DEVICE} and {GATE_ENV}={GATE_ON}");
+fn on_host(prefix: &str, work: impl AsyncFnOnce(&Path, &StateDir, &str) -> Result<()>) {
+    if !live() {
         return;
     }
     let home = tempfile::Builder::new()
@@ -356,9 +413,7 @@ fn on_kvm(prefix: &str, work: impl AsyncFnOnce(&Path, &StateDir, &str) -> Result
         .tempdir_in(SHORT_TEMP_ROOT)
         .unwrap();
     assert!(home.path().as_os_str().as_bytes().len() <= MAX_HOME_BYTES);
-    let state_dir = tempfile::tempdir().unwrap();
-    let state = StateDir::from_path(state_dir.path().to_owned());
-    set_sdk_msb_path(BINARY);
+    let state = StateDir::from_path(home.path().join("state"));
     Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -374,32 +429,21 @@ fn on_kvm(prefix: &str, work: impl AsyncFnOnce(&Path, &StateDir, &str) -> Result
 /// Last, kills the VNC server in the guest and checks that a start brings the desktop back.
 #[test]
 fn caudra_drives_a_desktop_computer() {
-    let archive = env::var_os(DESKTOP_IMAGE_ENV).map(PathBuf::from);
-    let (Some(archive), Ok(GATE_ON), true) = (
-        archive,
-        env::var(GATE_ENV).as_deref(),
-        Path::new(KVM_DEVICE).exists(),
-    ) else {
-        eprintln!("skipped: needs {KVM_DEVICE}, {GATE_ENV}={GATE_ON} and {DESKTOP_IMAGE_ENV}");
+    if !live() {
         return;
-    };
+    }
+    let archive = required_archive(DESKTOP_IMAGE_ENV);
     let home = tempfile::Builder::new()
         .prefix(HOME_PREFIX)
         .tempdir_in(SHORT_TEMP_ROOT)
         .unwrap();
-    let state_dir = tempfile::tempdir().unwrap();
-    let state = StateDir::from_path(state_dir.path().to_owned());
-    set_sdk_msb_path(BINARY);
+    let state = StateDir::from_path(home.path().join("state"));
     Builder::new_multi_thread()
         .enable_all()
         .build()
         .unwrap()
         .block_on(async {
-            if let KernelStatus::Missing(offer) = kernel::status(home.path()).unwrap() {
-                timed("downloaded the kernel", offer.accept(&|_| {}))
-                    .await
-                    .unwrap();
-            }
+            install_kernel(home.path()).await.unwrap();
             let name = format!("{DESKTOP_NAME_PREFIX}-{}", std::process::id());
             let Opened { computers, .. } = open(home.path(), &state).await.unwrap();
             let computers = Arc::new(computers);
@@ -421,14 +465,10 @@ fn caudra_drives_a_desktop_computer() {
 /// windows, checks first that its desktop lists none.
 #[test]
 fn caudra_tells_agents_about_a_desktops_windows() {
-    let gated = (
-        env::var_os(DESKTOP_IMAGE_ENV).map(PathBuf::from),
-        env::var(GATE_ENV).as_deref() == Ok(GATE_ON) && Path::new(KVM_DEVICE).exists(),
-    );
-    let (Some(archive), true) = gated else {
-        eprintln!("skipped: needs {KVM_DEVICE}, {GATE_ENV}={GATE_ON} and {DESKTOP_IMAGE_ENV}");
+    if !live() {
         return;
-    };
+    }
+    let archive = required_archive(DESKTOP_IMAGE_ENV);
     let previous = env::var_os(PREVIOUS_DESKTOP_IMAGE_ENV).map(PathBuf::from);
     let root = tempfile::Builder::new()
         .prefix(WINDOWS_PREFIX)
@@ -487,18 +527,12 @@ fn caudra_tells_agents_about_a_desktops_windows() {
 /// calibration fixture.
 #[test]
 fn caudra_runs_a_desktop_toward_a_goal_with_a_live_engine() {
-    let gated = (
-        env::var_os(DESKTOP_IMAGE_ENV).map(PathBuf::from),
-        env::var(ENGINE_URL_ENV),
-        env::var(ENGINE_MODEL_ENV),
-        env::var(GATE_ENV).as_deref() == Ok(GATE_ON) && Path::new(KVM_DEVICE).exists(),
-    );
-    let (Some(archive), Ok(url), Ok(model), true) = gated else {
-        eprintln!(
-            "skipped: needs {KVM_DEVICE}, {GATE_ENV}={GATE_ON}, {DESKTOP_IMAGE_ENV}, {ENGINE_URL_ENV} and {ENGINE_MODEL_ENV}"
-        );
+    if !live() {
         return;
-    };
+    }
+    let archive = required_archive(DESKTOP_IMAGE_ENV);
+    let url = env::var(ENGINE_URL_ENV).expect(ENGINE_URL_ENV);
+    let model = env::var(ENGINE_MODEL_ENV).expect(ENGINE_MODEL_ENV);
     let root = tempfile::Builder::new()
         .prefix(LIVE_PREFIX)
         .tempdir_in(SHORT_TEMP_ROOT)
@@ -546,7 +580,6 @@ impl Server {
             .map(|(variable, dir)| (*variable, private_dir(&root.join(dir))))
             .collect();
         let app_dir = |home: &str| root.join(home).join(DEBUG_APP_DIR);
-        set_sdk_msb_path(BINARY);
         Self {
             xdg,
             home: private_dir(&app_dir(DATA_HOME).join(MSB_HOME)),
@@ -772,9 +805,7 @@ fn private_dir(path: &Path) -> PathBuf {
 /// Downloads the kernel when missing and loads the desktop image into `home`, tagged `tag` when
 /// one is given, answering its reference.
 async fn loaded_image(home: &Path, archive: &Path, tag: Option<&str>) -> Result<String> {
-    if let KernelStatus::Missing(offer) = kernel::status(home)? {
-        timed("downloaded the kernel", offer.accept(&|_| {})).await?;
-    }
+    install_kernel(home).await?;
     let backend = MicrosandboxBackend::open_in(home.to_owned())?;
     let tags: Vec<String> = tag.map(str::to_owned).into_iter().collect();
     let loaded = timed(
@@ -2332,11 +2363,7 @@ async fn run(
     prefix: &str,
     work: impl AsyncFnOnce(&Path, &StateDir, &str) -> Result<()>,
 ) {
-    if let KernelStatus::Missing(offer) = kernel::status(home).unwrap() {
-        timed("downloaded the kernel", offer.accept(&|_| {}))
-            .await
-            .unwrap();
-    }
+    install_kernel(home).await.unwrap();
     let name = format!("{prefix}-{}", std::process::id());
     let worked = work(home, state, &name).await;
     let removed = match open(home, state).await {

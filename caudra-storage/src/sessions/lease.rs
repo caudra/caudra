@@ -27,6 +27,12 @@ use crate::{
 
 use super::{SESSIONS_DB_LOCK_FILE, SessionError};
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[path = "lease/darwin.rs"]
+mod darwin;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub use darwin::{holds_session_lease, process_started};
+
 pub const INSTANCES_LOCK_FILE: &str = "caudra.instances.lock";
 const SERVE_LOCK_FILE: &str = "caudra.serve.lock";
 const NODE_LOCK_FILE: &str = "caudra.node.lock";
@@ -121,6 +127,8 @@ pub struct SessionLease {
     process_key: LeaseKey,
     active_path: PathBuf,
     active_lock: Option<File>,
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    _peer_lock: File,
     _migration_lock: File,
     /// Dropped after [`Drop::drop`] lets the session go, which ends every
     /// [`Self::released`] wait.
@@ -190,6 +198,11 @@ impl SessionLease {
                 return Err(error.into());
             }
         };
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let peer_lock = darwin::claim(&lock_path).map_err(|error| {
+            process_leases().remove(&process_key);
+            StorageError::from(error)
+        })?;
         if let Err(error) = write_lease_owner(&lock_path, private) {
             process_leases().remove(&process_key);
             return Err(error.into());
@@ -203,6 +216,8 @@ impl SessionLease {
             process_key,
             active_path: lock_path,
             active_lock: Some(active_lock),
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            _peer_lock: peer_lock,
             _migration_lock: migration_lock,
             _releasing: releasing,
             released,
@@ -275,6 +290,8 @@ impl Drop for SessionLease {
             && let Some(file) = self.active_lock.take()
         {
             let _ = fs::remove_file(owner_path(&self.active_path));
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            let _ = fs::remove_file(darwin::peer_path(&self.active_path));
             let _ = file.unlock();
             drop(file);
             let _ = fs::remove_file(&self.active_path);
@@ -1091,6 +1108,8 @@ fn cleanup_inactive_leases(
             // The record goes while this holds the lease, so it is never one
             // a process that took the lease since has written.
             let _ = fs::remove_file(owner_path(&path));
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            let _ = fs::remove_file(darwin::peer_path(&path));
             drop(file);
             match fs::remove_file(&path) {
                 Ok(()) => {}
@@ -1120,7 +1139,7 @@ mod tests {
     use super::*;
 
     const OVERSIZED_PID: &str = "12345678901234567890";
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     const FORGED_PID: u32 = 4242;
     const CHILD_ENV: &str = "CAUDRA_SESSION_LEASE_TEST_CHILD";
     const CHILD_PATH_ENV: &str = "CAUDRA_SESSION_LEASE_TEST_PATH";
@@ -1175,7 +1194,7 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     #[test_case(true ; "held")]
     #[test_case(false ; "unheld")]
     fn the_kernel_names_a_leases_holder_whatever_its_owner_record_says(probe_held: bool) {
@@ -1204,7 +1223,23 @@ mod tests {
         assert_eq!(holds, probe_held);
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+    #[test]
+    fn only_the_child_holding_the_lease_can_claim_it() {
+        let (_temp, state) = state_dir();
+        let id = SessionId::generate();
+        let mut child = spawn_lease_holder(&state, id);
+        let pid = child.id();
+        let holder = holds_session_lease(&state, id, pid);
+        let other = holds_session_lease(&state, id, process::id());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(holder.unwrap());
+        assert!(!other.unwrap());
+        assert!(!holds_session_lease(&state, id, pid).unwrap());
+    }
+
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     #[test]
     fn a_start_time_names_one_process_until_it_exits() {
         let (_temp, state_dir) = state_dir();

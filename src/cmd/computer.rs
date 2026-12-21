@@ -3,39 +3,42 @@
 use std::process::ExitCode;
 
 use color_eyre::Result;
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(caudra_computers))]
 use color_eyre::eyre::bail;
 
 use crate::cli::{Cli, ComputerAction};
 
-#[cfg(target_os = "linux")]
+#[cfg(caudra_computers)]
 mod firewall;
-#[cfg(target_os = "linux")]
+#[cfg(caudra_computers)]
 mod launches;
-#[cfg(target_os = "linux")]
+#[cfg(caudra_computers)]
 mod linked;
-#[cfg(target_os = "linux")]
+#[cfg(caudra_computers)]
 mod templates;
+#[cfg(caudra_computers)]
+mod update;
 
-#[cfg(not(target_os = "linux"))]
-const LINUX_ONLY: &str = "computers need Linux for now";
+#[cfg(not(caudra_computers))]
+const UNSUPPORTED_HOST: &str =
+    "computers require Linux with KVM or a native Apple Silicon build on macOS 14 or later";
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(caudra_computers))]
 pub(super) fn run(_action: ComputerAction, _node: Option<String>, _cli: &Cli) -> Result<ExitCode> {
-    bail!(LINUX_ONLY)
+    bail!(UNSUPPORTED_HOST)
 }
 
 /// Acts on the computers of linked machine `node`, or of this machine without one.
-#[cfg(target_os = "linux")]
+#[cfg(caudra_computers)]
 pub(super) fn run(action: ComputerAction, node: Option<String>, cli: &Cli) -> Result<ExitCode> {
     match node {
         Some(node) => linked::run(action, node),
-        None => linux::run(action, cli),
+        None => local::run(action, cli),
     }
 }
 
-#[cfg(target_os = "linux")]
-mod linux {
+#[cfg(caudra_computers)]
+mod local {
     use std::cell::Cell;
     use std::env;
     use std::fmt::Display;
@@ -87,6 +90,7 @@ mod linux {
     use tokio::sync::mpsc;
     use tokio::time;
 
+    use super::update::Update;
     use super::{firewall, launches, templates};
     use crate::cli::{
         Cli, ComputerAction, ComputerAdminArg, ComputerImageAction, ComputerNetworkArg, CopyEnd,
@@ -228,6 +232,15 @@ mod linux {
             }
             ComputerAction::Template { action, json } => {
                 runtime.block_on(templates::local(computers, &action, json))?;
+            }
+            ComputerAction::Update {
+                names,
+                all: _,
+                restart_followers,
+                json,
+            } => {
+                let update = Update::new(names, restart_followers, json);
+                return runtime.block_on(update.local(computers));
             }
             ComputerAction::List { json } => {
                 let list = runtime.block_on(computers.list())?;
@@ -734,8 +747,9 @@ mod linux {
         eprintln!("Loading {}…", archive.display());
         let loaded = {
             let line = ProgressLine::start();
+            let held_path = held.held_path().await?;
             backend
-                .load_image(&held.held_path(), &tags, &|progress| line.show(&progress))
+                .load_image(held_path.as_ref(), &tags, &|progress| line.show(&progress))
                 .await?
         };
         for reference in loaded {

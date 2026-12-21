@@ -759,6 +759,7 @@ mod tests {
     use crate::catalog::{Catalog, CatalogImage, USER_LABEL, VNC_LABEL};
     use crate::desktop::secret;
     use crate::fake::{CannedExec, FakeBackend};
+    use crate::registry::templates::UNSUPPORTED_BASE;
     use crate::registry::{
         AdminAccess, Computer, Computers, CreateRequest, DraftRequest, LinkedRequest,
         RegistryError, USER_CREATOR,
@@ -769,6 +770,9 @@ mod tests {
     const DESKTOP_IMAGE: &str = "ubuntu:desktop";
     const DIGEST: &str = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
     const IMAGE_USER: &str = "ubuntu";
+    const KALI_BASE: &str = "dev-kali";
+    const KALI_IMAGE: &str = "kali:local";
+    const KALI_USER: &str = "kali";
     const VNC_PORT: &str = "5901";
     const DRAFT: &str = "draft";
     const LINKED: &str = "linked";
@@ -838,6 +842,7 @@ mod tests {
                 arch: Vec::new(),
                 size_bytes: None,
                 recommended_memory_mib: None,
+                preview: false,
                 configured: false,
             }]);
             computers
@@ -942,6 +947,48 @@ mod tests {
             .await
             .unwrap();
         linked
+    }
+
+    #[test_case(KALI_USER, true; "its_own_user")]
+    #[test_case(IMAGE_USER, false; "the_user_of_another_base")]
+    #[tokio::test]
+    async fn a_kali_base_makes_a_draft_only_for_its_user(user: &str, made: bool) {
+        let fixture = Fixture::new();
+        fixture.backend.add_image(
+            KALI_IMAGE,
+            ImageInfo {
+                digest: Some(DIGEST.to_owned()),
+                labels: BTreeMap::from([(USER_LABEL.to_owned(), user.to_owned())]),
+                command: Vec::new(),
+            },
+        );
+        let mut computers = fixture.open().await;
+        computers.catalog = Catalog::of(vec![CatalogImage {
+            id: KALI_BASE.to_owned(),
+            reference: KALI_IMAGE.to_owned(),
+            ..computers.catalog.images()[0].clone()
+        }]);
+
+        let draft = computers
+            .new_template(DraftRequest {
+                name: DRAFT.to_owned(),
+                image: KALI_BASE.to_owned(),
+                digest: DIGEST.to_owned(),
+                size: SIZE,
+                home_gib: HOME_GIB,
+            })
+            .await;
+
+        match draft {
+            Ok(draft) => {
+                assert!(made);
+                assert_eq!(draft.settings.capabilities.user.as_deref(), Some(KALI_USER));
+            }
+            Err(error) => {
+                assert!(!made);
+                assert_eq!(error.to_string(), UNSUPPORTED_BASE);
+            }
+        }
     }
 
     #[test_case(true; "stopped_by_the_clone")]

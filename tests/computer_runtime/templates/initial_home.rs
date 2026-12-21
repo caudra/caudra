@@ -9,8 +9,8 @@ use serde_json::{Value, json};
 use test_case::test_case;
 
 use super::{
-    DESKTOP_IMAGE_ENV, DEV_IMAGE_ENV, DRAFT, FIRST, HOME_GIB, ROOT, make_draft, publish,
-    registry_test, run_as, run_script,
+    DESKTOP_IMAGE_ENV, DEV_IMAGE_ENV, DRAFT, FIRST, HOME_GIB, KALI_DESKTOP_IMAGE_ENV,
+    KALI_DEV_IMAGE_ENV, ROOT, make_draft, publish, registry_test, run_as, run_script,
 };
 
 const FILE: &str = "starter";
@@ -27,6 +27,8 @@ const CLEAN: &str = "test -z \"$(find /dev/shm -name 'caudra-home-*' -print -qui
 
 #[test_case(DESKTOP_IMAGE_ENV, "desktop-ubuntu"; "desktop_ubuntu")]
 #[test_case(DEV_IMAGE_ENV, "dev-ubuntu"; "dev_ubuntu")]
+#[test_case(KALI_DESKTOP_IMAGE_ENV, "desktop-kali"; "desktop_kali")]
+#[test_case(KALI_DEV_IMAGE_ENV, "dev-kali"; "dev_kali")]
 fn initial_home_only_seeds_a_new_private_disk(image_env: &str, image: &str) -> Result<()> {
     registry_test(image_env, image, exercise)
 }

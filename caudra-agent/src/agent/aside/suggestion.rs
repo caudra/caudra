@@ -13,12 +13,15 @@ const SUGGEST_PROMPT: &str = "Suggest how I should answer the question form abov
 review the suggestion and can change it, and nothing is submitted until I do.
 
 For each question, pick the offered options that fit, using their labels exactly. When none fits, \
-or the question takes a typed answer, write a short answer in `custom`. It goes to the agent as my \
-own answer, so it must make sense without this conversation. Leave out a question you have no \
-basis to answer. `question` is the number after `About:`.
+or the question takes a typed answer, write a short answer in `custom` instead of a pick. A question \
+that takes multiple answers may have `custom` beside its picks. `custom` goes to the agent as my own \
+answer, so it must make sense without this conversation. Leave out a question you have no basis to \
+answer. `question` is the number after `About:`.
 
-Reply with exactly one fenced ```json block that matches this JSON schema, and nothing after it. \
-Put your reasoning, in a sentence or two, in `why`.";
+Give each answer your reasoning in one sentence in its `why`. It goes to the agent with the answers \
+as my note, so it must also make sense without this conversation.
+
+Reply with exactly one fenced ```json block that matches this JSON schema, and nothing after it.";
 const REPAIR_PREFIX: &str = "That reply does not match the schema:";
 const REPAIR_SUFFIX: &str = "Reply again with only the corrected fenced ```json block.";
 const FENCE: &str = "```";
@@ -27,6 +30,7 @@ const NO_JSON: &str = "the reply holds no JSON";
 const MAX_SCHEMA_ERRORS: usize = 8;
 /// A typed answer holds more than whitespace.
 const NONBLANK: &str = "\\S";
+const BLANK: &str = "^\\s*$";
 const REPEATED_PREFIX: &str = "question ";
 const REPEATED_SUFFIX: &str = " is answered more than once; answer each question at most once";
 
@@ -54,8 +58,6 @@ pub struct SuggestQuestion {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Suggestion {
     pub answers: Vec<SuggestedAnswer>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub why: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,16 +67,21 @@ pub struct SuggestedAnswer {
     pub pick: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
 }
 
 impl SuggestQuestion {
     fn answer_schema(&self, number: usize) -> Value {
+        let why = json!({ "type": "string" });
+        let words = json!({ "type": "string", "pattern": NONBLANK });
         if self.typed || self.labels.is_empty() {
             return json!({
                 "type": "object",
                 "properties": {
                     "question": { "const": number },
-                    "custom": { "type": "string", "pattern": NONBLANK },
+                    "custom": words,
+                    "why": why,
                 },
                 "required": ["question", "custom"],
                 "additionalProperties": false,
@@ -85,21 +92,38 @@ impl SuggestQuestion {
             "items": { "enum": self.labels },
             "uniqueItems": true,
         });
-        if !self.multiple {
-            pick["maxItems"] = json!(1);
-        }
+        let either = match self.multiple {
+            true => json!([
+                { "required": ["pick"], "properties": { "pick": { "minItems": 1 } } },
+                { "required": ["custom"], "properties": { "custom": words } },
+            ]),
+            false => {
+                pick["maxItems"] = json!(1);
+                json!([
+                    {
+                        "required": ["pick"],
+                        "properties": {
+                            "pick": { "minItems": 1 },
+                            "custom": { "anyOf": [{ "type": "null" }, { "type": "string", "pattern": BLANK }] },
+                        },
+                    },
+                    {
+                        "required": ["custom"],
+                        "properties": { "custom": words, "pick": { "maxItems": 0 } },
+                    },
+                ])
+            }
+        };
         json!({
             "type": "object",
             "properties": {
                 "question": { "const": number },
                 "pick": pick,
                 "custom": { "type": ["string", "null"] },
+                "why": why,
             },
             "required": ["question"],
-            "anyOf": [
-                { "required": ["pick"], "properties": { "pick": { "minItems": 1 } } },
-                { "required": ["custom"], "properties": { "custom": { "type": "string", "pattern": NONBLANK } } },
-            ],
+            "anyOf": either,
             "additionalProperties": false,
         })
     }
@@ -107,7 +131,7 @@ impl SuggestQuestion {
 
 impl SuggestForm {
     /// What a reply must match: an answer per question it answers, each
-    /// picking only offered labels, and an optional reason.
+    /// picking only offered labels, with an optional reason.
     pub fn schema(&self) -> Value {
         let answers: Vec<Value> = self
             .questions
@@ -119,7 +143,6 @@ impl SuggestForm {
             "type": "object",
             "properties": {
                 "answers": { "type": "array", "items": { "oneOf": answers } },
-                "why": { "type": "string" },
             },
             "required": ["answers"],
             "additionalProperties": false,
@@ -226,16 +249,24 @@ mod tests {
     fn a_reply_that_matches_is_read() {
         let reply = json!({
             "answers": [
-                { "question": 1, "pick": [DATABASE] },
+                { "question": 1, "pick": [DATABASE], "why": WHY },
                 { "question": 2, "pick": [REGION, "us-east"], "custom": null },
                 { "question": 3, "custom": CUSTOM },
             ],
-            "why": WHY,
         });
         let suggestion = form().read(&fenced(&reply)).unwrap();
-        assert_eq!(suggestion.why.as_deref(), Some(WHY));
+        assert_eq!(suggestion.answers[0].why.as_deref(), Some(WHY));
         assert_eq!(suggestion.answers[0].pick, [DATABASE]);
+        assert_eq!(suggestion.answers[1].why, None);
         assert_eq!(suggestion.answers[2].custom.as_deref(), Some(CUSTOM));
+    }
+
+    #[test_case(json!({ "question": 1, "custom": CUSTOM }) ; "words_instead_of_a_single_pick")]
+    #[test_case(json!({ "question": 1, "pick": [DATABASE], "custom": " " }) ; "a_single_pick_beside_blank_words")]
+    #[test_case(json!({ "question": 2, "pick": [REGION], "custom": CUSTOM }) ; "words_beside_multiple_picks")]
+    fn a_reply_with_words_where_they_fit_is_read(answer: Value) {
+        let reply = json!({ "answers": [answer] });
+        assert!(form().read(&fenced(&reply)).is_ok());
     }
 
     #[test_case(json!({ "answers": [{ "question": 1, "pick": ["MySQL"] }] }) ; "unoffered_label")]
@@ -246,6 +277,8 @@ mod tests {
     #[test_case(json!({ "answers": [], "extra": true }) ; "unknown_field")]
     #[test_case(json!({ "answers": [{ "question": 3, "custom": "  " }] }) ; "a_blank_typed_answer")]
     #[test_case(json!({ "answers": [{ "question": 1, "custom": " " }] }) ; "blank_words_instead_of_a_pick")]
+    #[test_case(json!({ "answers": [{ "question": 1, "pick": [DATABASE], "custom": CUSTOM }] }) ; "a_pick_and_words_on_a_single_choice")]
+    #[test_case(json!({ "answers": [], "why": WHY }) ; "a_reason_for_the_whole_form")]
     fn a_reply_off_the_schema_is_refused(reply: Value) {
         let errors = form().read(&fenced(&reply)).unwrap_err();
         assert!(!errors.is_empty());

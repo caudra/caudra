@@ -18,7 +18,7 @@ import { ActivitySection, When } from "#web/memory/activity"
 import { BusyIcon } from "#web/memory/busy-icon"
 import { CollectionFields } from "#web/memory/collection-fields"
 import { DeleteCollectionDialog } from "#web/memory/delete-collection-dialog"
-import { MemoryLink, useMemoryNavigate } from "#web/memory/links"
+import { MemoryLink, useMemoryMachine, useMemoryNavigate, useMemoryTab } from "#web/memory/links"
 import { MembersDialog } from "#web/memory/members-dialog"
 import { MoveDialog } from "#web/memory/move-dialog"
 import { NewNoteDialog } from "#web/memory/new-note-dialog"
@@ -43,7 +43,7 @@ import {
   collectionLabel,
   collectionTitle,
   DELETE,
-  DELETE_NOTE_DETAIL,
+  deleteNoteDetail,
   deleteNotesTitle,
   deleteTitle,
   DESCRIPTION,
@@ -160,6 +160,7 @@ function BulkResults({ bulk }: { bulk: MemoryBulk }) {
 
 function Notes({ owner, page, bulk }: { owner: MemoryOwner; page: MemoryCollectionPage; bulk: MemoryBulk }) {
   const id = useId()
+  const machine = useMemoryMachine(owner)
   const navigate = useMemoryNavigate(owner)
   const [query, setQuery] = useState("")
   const [order, setOrder] = useState<NoteOrder>("updated")
@@ -234,7 +235,7 @@ function Notes({ owner, page, bulk }: { owner: MemoryOwner; page: MemoryCollecti
         open={deleting.length > 0}
         onOpenChange={(open) => { if (!open) setDeleting([]) }}
         title={deleting.length === 1 ? deleteTitle(deleting[0]!) : deleteNotesTitle(deleting.length)}
-        detail={DELETE_NOTE_DETAIL}
+        detail={deleteNoteDetail(machine, detail.id)}
         confirm={DELETE}
         onConfirm={() => void bulk.remove(deleting)}
         testId="memory-bulk-delete-confirm"
@@ -330,6 +331,7 @@ function Rules({ page, placement, projects }: { page: MemoryCollectionPage; plac
 /** One collection of `owner`'s memory: where its note placement review stands, what it says, its notes, one or many
  * at a time moved or deleted, and what happened to them. */
 export function CollectionView({ owner, id }: { owner: MemoryOwner; id: string }) {
+  const tab = useMemoryTab(owner)
   const page = useMemoryCollection(owner, id)
   const bulk = useMemoryBulk(owner, page)
   const placement = useMemoryPlacement(owner, id, page.detail?.revision ?? null, page.reload)
@@ -362,7 +364,7 @@ export function CollectionView({ owner, id }: { owner: MemoryOwner; id: string }
   return (
     <div className="flex flex-col gap-4" data-testid="memory-collection-page" data-collection={id}>
       <MemoryTopBar owner={owner} collections={catalog?.collections ?? []}>
-        <Button size="sm" variant="ghost" className="pointer-coarse:min-h-11" onClick={() => navigate.list()} data-testid="memory-back">
+        <Button size="sm" variant="ghost" className="pointer-coarse:min-h-11" onClick={() => navigate.list(tab)} data-testid="memory-back">
           <ArrowLeftIcon />{BACK_TO_MEMORY}
         </Button>
       </MemoryTopBar>
@@ -410,7 +412,7 @@ export function CollectionView({ owner, id }: { owner: MemoryOwner; id: string }
           error={deleteError}
           setError={setDeleteError}
           onClose={() => setDeleting(false)}
-          onDeleted={navigate.list}
+          onDeleted={(notice) => navigate.list("shared", notice)}
           onRefused={page.reload}
         />
       )}

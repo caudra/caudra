@@ -601,7 +601,7 @@ For `cookies import`, omit the name to use the project's profile. `--project` de
 
 ## `caudra computer`
 
-`caudra computer` manages [computers](/docs/computers/) from a shell, on Linux with KVM.
+`caudra computer` manages [Linux microVMs](/docs/computers/) from a shell on an Apple Silicon Mac with macOS 14 or later, or on Linux with KVM.
 
 ```bash
 caudra computer list [--json]

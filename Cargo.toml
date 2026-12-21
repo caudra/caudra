@@ -85,7 +85,7 @@ workspace-hack.workspace = true
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true, features = ["event", "pipe", "termios"] }
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))'.dependencies]
 base64.workspace = true
 shell-words.workspace = true
 
@@ -103,8 +103,9 @@ test-case = { workspace = true }
 tokio-tungstenite = { workspace = true }
 workcell-git = { workspace = true }
 
-[target.'cfg(target_os = "linux")'.dev-dependencies]
+[target.'cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))'.dev-dependencies]
 microsandbox = { workspace = true }
+microsandbox-image = { workspace = true }
 
 [target.'cfg(caudra_dev_dylib)'.dev-dependencies]
 dev-dylib = { workspace = true }

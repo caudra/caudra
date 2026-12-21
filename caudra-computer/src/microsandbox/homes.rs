@@ -43,8 +43,7 @@ impl Homes {
 
     fn checked_path(&self, id: &str) -> io::Result<PathBuf> {
         let path = self.path(id)?;
-        let file = fs::symlink_metadata(&path)?;
-        if !file.is_file() || !private(&file) || file.nlink() != 1 || file.len() == 0 {
+        if private_disk(&path)?.len() == 0 {
             return Err(io::Error::other(UNSAFE_HOME));
         }
         Ok(path)
@@ -160,16 +159,28 @@ impl Homes {
 }
 
 fn remove_partial(directory: &File, partial: &Path) -> io::Result<()> {
-    match fs::symlink_metadata(partial) {
-        Ok(file) if file.is_file() && private(&file) && file.nlink() == 1 => {
+    match private_disk(partial) {
+        Ok(_) => {
             let _lock = lock_disk(partial)?;
             fs::remove_file(partial)?;
             directory.sync_all()
         }
-        Ok(_) => Err(io::Error::other(UNSAFE_HOME)),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
     }
+}
+
+fn private_disk(path: &Path) -> io::Result<Metadata> {
+    let file = fs::symlink_metadata(path)?;
+    if !file.is_file() || !private(&file) || file.nlink() != 1 {
+        return Err(io::Error::other(UNSAFE_HOME));
+    }
+    // On case-insensitive APFS, another disk ID can resolve to the same directory entry.
+    #[cfg(target_os = "macos")]
+    if path.canonicalize()?.file_name() != path.file_name() {
+        return Err(io::Error::other(UNSAFE_HOME));
+    }
+    Ok(file)
 }
 
 fn lock_disk(path: &Path) -> io::Result<File> {
@@ -184,13 +195,8 @@ fn lock_disk(path: &Path) -> io::Result<File> {
 
 fn check_locked(path: &Path, file: &File) -> io::Result<()> {
     let locked = file.metadata()?;
-    let entry = fs::symlink_metadata(path)?;
-    if !locked.is_file()
-        || !private(&locked)
-        || locked.nlink() != 1
-        || entry.dev() != locked.dev()
-        || entry.ino() != locked.ino()
-    {
+    let entry = private_disk(path)?;
+    if entry.dev() != locked.dev() || entry.ino() != locked.ino() {
         return Err(io::Error::other(UNSAFE_HOME));
     }
     Ok(())
@@ -213,7 +219,7 @@ mod tests {
     use tempfile::TempDir;
     use test_case::test_case;
 
-    use super::{GIB, Homes, PARTIAL, PRIVATE_FILE, STAT_BLOCK_BYTES};
+    use super::{GIB, Homes, OTHER_ACCESS, OWNER_ONLY, PARTIAL, PRIVATE_FILE, STAT_BLOCK_BYTES};
 
     const SOURCE: &str = "source-04";
     const TARGET: &str = "target-15";
@@ -303,6 +309,28 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn another_spelling_of_an_id_cannot_mount_or_remove_its_disk_or_partial() {
+        let root = TempDir::new().unwrap();
+        let homes = Homes::new(root.path());
+        homes
+            .install(SOURCE, |_, file| file.write_all_at(&EXT4_MAGIC, 0))
+            .await
+            .unwrap();
+        let disk = homes.existing(SOURCE).unwrap();
+        let alias = SOURCE.to_ascii_uppercase();
+        let aliases = homes.path(&alias).unwrap().try_exists().unwrap();
+        assert!(homes.existing(&alias).is_err());
+        assert_eq!(homes.remove(&alias).is_err(), aliases);
+        assert_eq!(fs::read(&disk).unwrap(), EXT4_MAGIC);
+
+        let partial = disk.with_extension(PARTIAL);
+        fs::rename(disk, &partial).unwrap();
+        assert_eq!(homes.remove(&alias).is_err(), aliases);
+        assert_eq!(fs::read(partial).unwrap(), EXT4_MAGIC);
+    }
+
     #[tokio::test]
     async fn private_ext4_copies_are_sparse_exclusive_and_independent() {
         let root = TempDir::new().unwrap();
@@ -326,6 +354,7 @@ mod tests {
         homes.remove(SOURCE).unwrap();
         let copy = File::open(homes.existing(TARGET).unwrap()).unwrap();
         let metadata = copy.metadata().unwrap();
+        assert_eq!(metadata.mode() & (OWNER_ONLY | OTHER_ACCESS), PRIVATE_FILE);
         assert_eq!(metadata.len(), GIB);
         assert!(metadata.blocks() * STAT_BLOCK_BYTES < GIB);
         let mut bytes = [0; 2];

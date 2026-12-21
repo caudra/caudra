@@ -117,7 +117,7 @@ impl InputSource {
 
     /// The number of an input that follows every one queued before, for a source that never
     /// resends, which counts as queued from now.
-    #[cfg(target_os = "linux")]
+    #[cfg(caudra_computers)]
     pub(super) fn next(&self) -> u64 {
         self.queued.fetch_add(1, Ordering::SeqCst) + 1
     }

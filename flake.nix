@@ -95,6 +95,7 @@
             || (lib.hasSuffix "/computer-images/prepare-home.sh" path)
             || (lib.hasSuffix "/computer-images/restrict-admin.sh" path)
             || (lib.hasSuffix "/computer-images/initial-home.py" path)
+            || (lib.hasSuffix "/computer-images/update-system.sh" path)
             || (builtins.match ".*/release-notes/.*" path != null)
             || (builtins.match ".*\\.(js|mjs|ts)" path != null)
             || (builtins.match ".*/workcell/.*/(queries|rules.*|fixtures|evals)/.*" path != null)
@@ -445,13 +446,17 @@
                 $STRIP $out/bin/caudra
               '';
               dontStrip = true;
+              postFixup = lib.optionalString (system == "aarch64-darwin") ''
+                python3 scripts/sign-macos.py "$out/bin/caudra"
+                python3 scripts/sign-macos.py --verify "$out/bin/caudra"
+              '';
               doCheck = false;
               doInstallCheck = true;
               # The smoke run builds HTTP clients, which refuse to start without CA certificates.
               SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
               installCheckPhase = ''
                 runHook preInstallCheck
-                HOME="$(mktemp -d)"
+                HOME="$(mktemp -d "$TMPDIR/caudra.XXXXXXXX")"
                 export HOME
                 export XDG_CONFIG_HOME="$HOME/config"
                 export XDG_DATA_HOME="$HOME/data"

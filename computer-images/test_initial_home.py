@@ -240,7 +240,7 @@ class InitialHome(unittest.TestCase):
         real_open = os.open
         data = io.BytesIO(b"x" * (HELPER["MAX_REQUEST"] + 2))
         logs = io.StringIO()
-        with (patch("sys.argv", ["-c", "/dev/shm/caudra-home-test"]),
+        with (patch("sys.argv", ["-c", "/dev/shm/caudra-home-test", "kali"]),
               patch("sys.stdin", buffer=data),
               patch("os.open", side_effect=lambda _, flags, mode: real_open(out, flags, mode)),
               redirect_stdout(logs), redirect_stderr(logs)):
@@ -251,6 +251,25 @@ class InitialHome(unittest.TestCase):
         self.assertEqual(data.tell(), HELPER["MAX_REQUEST"] + 1)
         self.assertEqual(stat.S_IMODE(out.stat().st_mode), 0o600)
         self.assertIn("error", json.loads(out.read_bytes()))
+
+    def test_main_serves_the_home_of_the_named_user(self):
+        handled = []
+        with (patch("sys.argv", ["-c", "/dev/shm/caudra-home-test", "kali"]),
+              patch("sys.stdin", buffer=io.BytesIO(b"{}")),
+              patch("os.open", return_value=os.open(os.devnull, os.O_WRONLY)),
+              patch.dict(HELPER["main"].__globals__,
+                         handle=lambda *args: handled.append(args[:2]) or {})):
+            HELPER["main"]()
+        self.assertEqual(handled, [("/etc/skel", "/home/kali")])
+
+    def test_main_refuses_a_malformed_user_before_writing(self):
+        for user in ("Kali", "../root", "kali/x", ""):
+            with (self.subTest(user=user),
+                  patch("sys.argv", ["-c", "/dev/shm/caudra-home-test", user]),
+                  patch("os.open") as opened,
+                  self.assertRaises(SystemExit)):
+                HELPER["main"]()
+            opened.assert_not_called()
 
 
 if __name__ == "__main__":

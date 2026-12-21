@@ -4,6 +4,7 @@ import { act, type ReactNode } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { TooltipProvider } from "#web/components/ui/tooltip"
+import { NodePicker } from "#web/fleet/node-picker"
 import { CollectionView } from "#web/memory/collection-page"
 import { HubMemoryPage, NodeMemoryPage } from "#web/memory/collections-page"
 import { ACTIVITY_VIEW } from "#web/memory/links"
@@ -468,8 +469,10 @@ test("a new collection that no checkout sees says its review did not start", asy
   expect(testId("memory-notice")!.textContent).toBe(createdUnreviewed("ops", NO_CHECKOUT))
 })
 
-test("the hub's memory lists shared collections, then each project's own once, with row actions in a menu", async () => {
-  await mount(<HubMemoryPage />)
+test("the hub opens Shared and separates project memory from sync controls", async () => {
+  const { router } = await mount(<HubMemoryPage />, { at: "/hub/memory?tab=unknown" })
+  expect(testId("memory-tab-shared")!.textContent).toBe("Shared · 2")
+  expect(testId("memory-tab-local")!.textContent).toBe("Local · 1")
   const shared = testId("memory-shared")!
   expect([...shared.querySelectorAll<HTMLElement>('[data-testid="memory-collection"]')].map((row) => row.dataset.collection)).toEqual(["default", "work"])
   const work = shared.querySelector<HTMLElement>('[data-collection="work"]')!
@@ -481,8 +484,77 @@ test("the hub's memory lists shared collections, then each project's own once, w
   await openMenu(actionsFor("default"))
   expect([testId("memory-manage-nodes") !== null, testId("memory-delete-collection")]).toEqual([true, null])
   expect(testId("memory-activity-open")!.getAttribute("href")).toBe(`/hub/memory?view=${ACTIVITY_VIEW}`)
+  await key(document.querySelector('[role="menu"]'), "Escape")
+  await key(testId("memory-tab-local"), "Enter")
+  expect(router.state.location.search.tab).toBe("local")
+  expect(testId("memory-new-collection-open")).toBeNull()
   const local = testId("memory-local")!.querySelector<HTMLElement>('[data-kind="local"]')!
   expect([local.dataset.project, testId("memory-collection-link", local)!.textContent, local.querySelector("button")]).toEqual(["caudra", "caudra", null])
+})
+
+function MachineLists() {
+  const path = useRouterState({ select: (state) => state.location.pathname })
+  return path === "/hub/memory" ? <HubMemoryPage /> : <><NodePicker current={GPU} section="memory" /><NodeMemoryPage node={GPU} /></>
+}
+
+test("local processes and revoked nodes do not turn the hub label into a picker", async () => {
+  const nodes = [{ ...linked(GPU, "terminal"), kind: "local" }, { ...linked(NAS, "nas"), revoked_at: 1 }]
+  const { reads } = await mount(<HubMemoryPage />, { read: (path) => path === NODES_PATH ? Response.json(nodes) : null })
+  expect(reads.filter((path) => path === NODES_PATH)).toHaveLength(1)
+  expect(testId("node-picker")).toBeNull()
+  expect(document.querySelector("header")!.textContent).toContain("This hub")
+})
+
+test("switching back before a node answers keeps the hub's Local list", async () => {
+  const pending = Promise.withResolvers<Response>()
+  const { router, reads } = await mount(<MachineLists />, {
+    at: "/hub/memory?tab=local",
+    read: (path) => path === collectionsPath(GPU) ? pending.promise : null,
+  })
+  expect(reads).not.toContain(collectionsPath(GPU))
+  await pick(testId("node-picker"), "gpu")
+  expect(router.state.location.href).toBe(`/nodes/${GPU}/memory?tab=local`)
+  expect(reads).toContain(collectionsPath(GPU))
+  expect(all("memory-collection")).toHaveLength(0)
+  await pick(testId("node-picker"), "This hub")
+  await act(async () => pending.resolve(Response.json({ ...CATALOG, collections: [] })))
+  await settled()
+  expect(router.state.location.href).toBe("/hub/memory?tab=local")
+  expect(testId("memory-collection-link")!.textContent).toBe("caudra")
+})
+
+test("a late delete cannot take the reader back to the previous machine", async () => {
+  const pending = Promise.withResolvers<Response>()
+  const name = "deploy.md"
+  const { router, sent } = await mount(<NoteView owner={HUB_MEMORY} collection={LOCAL.id} name={name} />, {
+    at: `/hub/memory/${encodeURIComponent(LOCAL.id)}/notes/${name}`,
+    read: (path) => path === notePath(HUB_MEMORY, LOCAL.id, name) ? Response.json({ ...note(name, 1), body: "Deploy" }) : null,
+    write: () => pending.promise,
+  })
+  await click(testId("memory-note-delete"))
+  expect(document.querySelector('[role="alertdialog"]')!.textContent).toContain("This hub")
+  await click(testId("memory-note-delete-confirm"))
+  expect(sent.map((request) => request.method)).toEqual(["DELETE"])
+  await pick(testId("node-picker"), "gpu")
+  await act(async () => pending.resolve(new Response(null, { status: 204 })))
+  await settled()
+  expect(router.state.location.href).toBe(`/nodes/${GPU}/memory?tab=local`)
+})
+
+test("a read-only node opens Local, counts collections with the same project name and keeps Shared on return", async () => {
+  const other = { ...LOCAL, id: "local:b3RoZXI", project: "caudra-fedcba9876543210" }
+  const { router } = await mount(<MachineLists />, {
+    at: `/nodes/${GPU}/memory`, operations: [MEMORY_READ_OPERATION],
+    read: (path) => path === collectionsPath(GPU) ? Response.json({ ...CATALOG, collections: [WORK, LOCAL, other] }) : null,
+  })
+  expect(testId("memory-read-only")).not.toBeNull()
+  expect(testId("memory-tab-local")!.textContent).toBe("Local · 2")
+  expect(new Set(all("memory-collection-link").map((row) => row.textContent)).size).toBe(2)
+  await key(testId("memory-tab-shared"), "Enter")
+  expect(testId("memory-collection-link")!.textContent).toBe(WORK.id)
+  expect(testId("memory-manage-nodes")).toBeNull()
+  await pick(testId("node-picker"), "This hub")
+  expect(router.state.location.href).toBe("/hub/memory?tab=shared")
 })
 
 test("a press anywhere on a collection's card outside its controls opens it, and its link stays the keyboard stop", async () => {
@@ -991,7 +1063,7 @@ test.each([
   else await mount(<NodeMemoryPage node={owner} />, { read: refused })
   expect(testId("memory-activity-unsupported")?.textContent ?? null).toBe(unsupported ? ACTIVITY_UNSUPPORTED : null)
   expect(testId("memory-activity-failed") !== null).toBe(!unsupported)
-  if (owner === GPU) expect(all("memory-collection")).toHaveLength(3)
+  if (owner === GPU) expect(all("memory-collection").map((row) => row.dataset.collection)).toEqual([LOCAL.id])
 })
 
 function Pages() {
@@ -1095,7 +1167,9 @@ test("quick search results group collections before notes, mark the hits, name a
   expect(results().map((row) => row.dataset.kind)).toEqual(["collection", "note", "note"])
   expect(results().map(marks)).toEqual([["deploy"], ["deploy"], ["Deploy"]])
   expect(testId("memory-search-snippet", results()[1])!.textContent).toBe("Tag 🚀 deploy on Tuesday")
-  expect(testId("memory-search-note-collection", results()[2])!.textContent).toBe(collectionTitle(LOCAL))
+  expect(testId("memory-search-note-collection", results()[2])!.textContent).toBe("caudra")
+  expect(results()[1]!.textContent).toContain("Shared")
+  expect(results()[2]!.textContent).toContain("Local")
   expect(testId("memory-search-limited")!.textContent).toBe(RESULTS_LIMITED)
   expect(testId("memory-search-status")!.textContent).toBe(resultCount(3))
   expect(field.getAttribute("aria-activedescendant")).toBe(results()[0]!.id)
@@ -1206,10 +1280,11 @@ test("a project's own memory found by its name reads as the title the pages give
   await mount(<HubMemoryPage />, { read: (path) => (path === searchPath(HUB_MEMORY, { q: "cau" }) ? Response.json({ ...searchReply([]), collections: [hit("caudra")] }) : isSearch(path) ? Response.json({ ...searchReply([]), collections: [hit(LOCAL.project!)] }) : null) })
   const field = testId("memory-search-field")
   await searchFor(field, "cau")
-  expect(results()[0]!.textContent).toStartWith(collectionTitle(LOCAL, CATALOG.collections))
+  expect(results()[0]!.textContent).toStartWith("caudra")
+  expect(results()[0]!.textContent).toContain("Local")
   expect(marks(results()[0]!)).toEqual(["cau"])
   await searchFor(field, "caudra-0")
-  expect(results()[0]!.textContent).toStartWith(collectionTitle(LOCAL, CATALOG.collections))
+  expect(results()[0]!.textContent).toStartWith("caudra")
   expect(results()[0]!.textContent).not.toContain("0123456789abcdef")
 })
 

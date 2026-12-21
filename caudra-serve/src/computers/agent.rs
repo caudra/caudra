@@ -16,7 +16,8 @@ use caudra_agent::tools::native::computer::wire::{
     AGENT_PATH, AgentCall, AgentReply, AgentRequest, ComputerReview, DEFAULT_EXEC_TIMEOUT_SECS,
     DEFAULT_READ_BYTES, DescribeReply, ExecReply, MAX_EXEC_TIMEOUT_SECS, MAX_FILE_BYTES,
     MAX_READ_BYTES, MAX_SINCE_BYTES, MIN_EXEC_TIMEOUT_SECS, PROTOCOL_VERSION, PrivateKind,
-    PrivateLaunch, ReadReply, SinceReply, USER_HOLDS_FIELD,
+    PrivateLaunch, ReadReply, SinceReply, USER_HOLDS_FIELD, UpdatePlanReply, UpdateSkipReply,
+    UpdateTargetReply,
 };
 use caudra_computer::backend::{
     BackendError, Command, ExecEvent, ExecRun, ExecSpec, FileRead, ProcessSpec, Size,
@@ -26,7 +27,7 @@ use caudra_computer::desktop::control::{Fence, Owner};
 use caudra_computer::firewall::Policy;
 use caudra_computer::registry::{
     AGENT_CREATOR, AdminAccess, Computer, Computers, CreateRequest, DisposableRequest,
-    DisposableSource, LinkedRequest, RegistryError, ReviewedAccess, USER_CREATOR,
+    DisposableSource, LinkedRequest, RegistryError, ReviewedAccess, USER_CREATOR, UpdatePlan,
 };
 use caudra_storage::auth::now_millis;
 use caudra_storage::computers::{ComputerKind, Lifecycle, SystemState};
@@ -45,7 +46,7 @@ use workcell_shell::{OUTPUT_LIMIT_BYTES, OutputCapture, ShellStream, StreamDecod
 use super::codrive::Permit;
 use super::{
     ComputerRefusal, ComputerService, ComputerView, created, desktop, firewall, launches, observe,
-    plain, removed, service, started, stopped, templates, terminal_in,
+    plain, removed, service, started, stopped, templates, terminal_in, updates,
 };
 use crate::Peer;
 use crate::auth::proven_session;
@@ -53,6 +54,9 @@ use crate::lifetime::Lifetime;
 use crate::node::{self, NodeState};
 use crate::terminal::{Inside, Printed, TerminalId, TerminalInfo};
 
+/// How long an update call waits for its job before it answers the job as it stands, well
+/// within [`CALL_TIMEOUT`].
+const UPDATE_WAIT: Duration = Duration::from_secs(8 * 60);
 /// How long past its own timeout a command's output is awaited before it counts as out of time.
 const EXEC_GRACE: Duration = Duration::from_secs(5);
 /// How long a caller waits for an answer: longer than the longest command.
@@ -69,6 +73,10 @@ const PRIVATE_COMPUTER: &str = "only the owner can use this computer";
 const USER_TEMPLATES: &str = "only a person can manage computer templates";
 const USER_LAUNCHES: &str = "only a person can manage copies and disposables here";
 const USER_FIREWALL: &str = "only a person can manage computer firewalls";
+const USER_UPDATES: &str = "only a person can manage computer updates here";
+const UPDATE_NAMES: &str = "Name the computers to update.";
+const UPDATE_UNAPPROVED: &str = "Ask the user to approve the computers to update first.";
+const UPDATE_CHANGED: &str = "The computers to update changed. Check them again before retrying.";
 const STALE_BOOT: &str = "the computer restarted. Check it again before retrying";
 const NEEDS_BOOT: &str = "Review this computer and its current boot before trying again.";
 const CHANGED: &str =
@@ -451,6 +459,52 @@ async fn answer(state: &Arc<NodeState>, call: AgentCall) -> Result<Value, Comput
             }
             firewall::request(service, request).await?
         }
+        AgentRequest::Updates { request } => {
+            if !call.user || session.is_some() {
+                return Err(ComputerRefusal::Request {
+                    status: StatusCode::FORBIDDEN,
+                    message: USER_UPDATES.to_owned(),
+                });
+            }
+            updates::request(service, request).await?
+        }
+        AgentRequest::UpdatePlan { names } => {
+            let computers = service.computers().await?;
+            let names = updatable(&computers, names, call.user, session.as_deref()).await?;
+            json!(computers.plan_update(names.as_deref()).await?)
+        }
+        AgentRequest::Update {
+            names,
+            restart_followers,
+            plan,
+            wait_sec,
+        } => {
+            let computers = service.computers().await?;
+            let names = updatable(&computers, names, call.user, session.as_deref()).await?;
+            let planned = computers.plan_update(names.as_deref()).await?;
+            match plan {
+                Some(approved) if !approved.same_as(&reply_of(&planned)) => {
+                    return Err(ComputerRefusal::Request {
+                        status: StatusCode::CONFLICT,
+                        message: UPDATE_CHANGED.to_owned(),
+                    });
+                }
+                None if !call.user => {
+                    return Err(ComputerRefusal::Request {
+                        status: StatusCode::CONFLICT,
+                        message: UPDATE_UNAPPROVED.to_owned(),
+                    });
+                }
+                _ => {}
+            }
+            let by = updater(call.user, session);
+            let job = updates::start(service, planned, restart_followers, by).await?;
+            updates::wait(service, job, update_wait(wait_sec)).await?
+        }
+        AgentRequest::UpdateStatus { job, wait_sec } => {
+            updates::check_started_by(service, job, updater(call.user, session).as_deref())?;
+            updates::wait(service, job, update_wait(wait_sec)).await?
+        }
         AgentRequest::List => {
             let mut listed = service.list().await?;
             listed
@@ -673,6 +727,71 @@ async fn answer(state: &Arc<NodeState>, call: AgentCall) -> Result<Value, Comput
             desktop::hold(service, request, expected, boot, session).await?
         }
     })
+}
+
+/// Computers `names` once each is one the caller may use, every computer for the user when it
+/// names none.
+async fn updatable(
+    computers: &Computers,
+    names: Vec<String>,
+    user: bool,
+    session: Option<&str>,
+) -> Result<Option<Vec<String>>, ComputerRefusal> {
+    if names.is_empty() {
+        return match user {
+            true => Ok(None),
+            false => Err(ComputerRefusal::Request {
+                status: StatusCode::UNPROCESSABLE_ENTITY,
+                message: UPDATE_NAMES.to_owned(),
+            }),
+        };
+    }
+    for name in &names {
+        if !accessible(&computers.get(name).await?.lifecycle, user, session) {
+            return Err(ComputerRefusal::Request {
+                status: StatusCode::FORBIDDEN,
+                message: PRIVATE_COMPUTER.to_owned(),
+            });
+        }
+    }
+    Ok(Some(names))
+}
+
+/// Who an update job belongs to: `None` for the user, who sees every job, else the caller's
+/// session or the agent outside one.
+fn updater(user: bool, session: Option<String>) -> Option<String> {
+    (!user).then(|| session.unwrap_or_else(|| AGENT_CREATOR.to_owned()))
+}
+
+fn update_wait(wait_sec: Option<u64>) -> Duration {
+    wait_sec.map_or(UPDATE_WAIT, |secs| {
+        Duration::from_secs(secs).min(UPDATE_WAIT)
+    })
+}
+
+/// `plan` as the agent saw and the user approved it.
+fn reply_of(plan: &UpdatePlan) -> UpdatePlanReply {
+    UpdatePlanReply {
+        targets: plan
+            .targets
+            .iter()
+            .map(|target| UpdateTargetReply {
+                id: target.id,
+                name: target.name.clone(),
+                template: target.template,
+                running: target.running,
+                linked: target.linked.clone(),
+            })
+            .collect(),
+        skipped: plan
+            .skipped
+            .iter()
+            .map(|skip| UpdateSkipReply {
+                name: skip.name.clone(),
+                reason: skip.reason.clone(),
+            })
+            .collect(),
+    }
 }
 
 /// What one desktop call of a session asks besides its request.
@@ -1209,7 +1328,7 @@ mod tests {
         FOCUSED_STATE, HoldState, InputReply, MAX_CLIPBOARD_BYTES, MAX_FILE_BYTES, MAX_KEYS_BYTES,
         OUTSIDE_RUN_APPS, ObserveReply, PROTOCOL_VERSION, PointerButton, PreviewReply, RUN_PAUSED,
         ReadReply, ScreenshotReply, SinceReply, TERMINAL_ROLE as WIRE_TERMINAL_ROLE,
-        USER_HOLDS_FIELD, WaitForReply,
+        USER_HOLDS_FIELD, UpdatePlanReply, WaitForReply,
     };
     use caudra_browser::codrive::{RunEvent, RunStep, StepStatus};
     use caudra_browser::wire::decode_frame;
@@ -1230,7 +1349,8 @@ mod tests {
     use caudra_computer::desktop::{DesktopError, NO_SESSION};
     use caudra_computer::fake::{CannedExec, FakeBackend, FakeFile};
     use caudra_computer::registry::{
-        ADMIN_PROTOCOL, AGENT_CREATOR, AdminAccess, RegistryError, TEMPLATE_PROTOCOL,
+        ADMIN_PROTOCOL, AGENT_CREATOR, AdminAccess, RegistryError, TEMPLATE_PROTOCOL, UPDATE_CHECK,
+        UPDATE_DIRECT, update_command,
     };
     use caudra_config::LinkService;
     use caudra_config::computers::is_observation_id;
@@ -1257,11 +1377,12 @@ mod tests {
     use super::super::observe::{
         FOCUS_MISSED, NOT_EDITABLE, NOT_FOCUSED, TYPE_NEEDS_TEXT, helper_command,
     };
+    use super::super::updates::{self, UNKNOWN_JOB};
     use super::super::viewer::view;
     use super::{
         CHANGED, Capture, ComputerRefusal, MEMORY_WARNING_FIELD, NEEDS_BOOT, NEWLINE,
-        PRIVATE_COMPUTER, SESSION_REQUIRED, STALE_BOOT, USER_FIREWALL, USER_LAUNCHES,
-        USER_TEMPLATES, since,
+        PRIVATE_COMPUTER, SESSION_REQUIRED, STALE_BOOT, UPDATE_CHANGED, UPDATE_NAMES,
+        UPDATE_UNAPPROVED, USER_FIREWALL, USER_LAUNCHES, USER_TEMPLATES, USER_UPDATES, since,
     };
     use crate::computer_reach::computer_reach;
     use crate::link::{
@@ -1372,6 +1493,8 @@ mod tests {
     const STEP_OP: &str = "click";
     const DRIVING: &str = "driving";
     const STEP_TARGET: [f64; 4] = [124.0, 199.0, 32.0, 32.0];
+    const OS_ID: &[u8] = b"ubuntu\n";
+    const UPGRADE_LINE: &[u8] = b"Unpacking libc6\n";
 
     struct Rig {
         server: TestServer,
@@ -2279,7 +2402,7 @@ mod tests {
         });
         let channel = source.channel(
             LinkService::Terminal,
-            root.path(),
+            None,
             PolicyAdmission(source.snapshot().revision),
         );
         let mut viewer = rig.viewer(Some(channel));
@@ -3046,6 +3169,86 @@ mod tests {
             request: json!({"protocol":1, "action":"create_profile", "name":NAME, "policy":{"version":1,"mode":"internet"}}),
         });
         assert_eq!(refused, Err(USER_FIREWALL.to_owned()));
+    }
+
+    #[test]
+    fn a_session_cannot_manage_updates() {
+        let rig = Rig::start();
+        let refused = rig.call(AgentRequest::Updates {
+            request: json!({"protocol": updates::PROTOCOL, "action": "list"}),
+        });
+        assert_eq!(refused, Err(USER_UPDATES.to_owned()));
+    }
+
+    fn upgradable(rig: &Rig) {
+        rig.backend()
+            .on_exec(update_command(UPDATE_CHECK), canned(OS_ID, 0));
+        rig.backend()
+            .on_exec(update_command(UPDATE_DIRECT), canned(UPGRADE_LINE, 0));
+    }
+
+    fn update_plan(rig: &Rig) -> UpdatePlanReply {
+        let plan = rig.call(AgentRequest::UpdatePlan {
+            names: vec![NAME.to_owned()],
+        });
+        serde_json::from_value(plan.unwrap()).unwrap()
+    }
+
+    fn update_as(rig: &Rig, plan: Option<UpdatePlanReply>) -> Result<Value, String> {
+        rig.call(AgentRequest::Update {
+            names: vec![NAME.to_owned()],
+            restart_followers: false,
+            plan,
+            wait_sec: None,
+        })
+    }
+
+    #[test]
+    fn a_session_updates_a_computer_it_may_use_as_the_user_approved() {
+        let rig = Rig::start();
+        rig.created(NAME);
+        upgradable(&rig);
+        let plan = update_plan(&rig);
+        assert_eq!(plan.targets[0].name, NAME);
+        assert!(!plan.targets[0].template);
+
+        let ended = update_as(&rig, Some(plan)).unwrap();
+
+        assert_eq!(ended["finished"], true);
+        assert_eq!(ended["items"][0]["result"]["result"], "updated");
+        let job = ended["job"].as_u64().unwrap();
+        let status = |session| {
+            rig.call_as(
+                Some(session),
+                AgentRequest::UpdateStatus {
+                    job,
+                    wait_sec: None,
+                },
+            )
+        };
+        assert_eq!(status(SESSION).unwrap()["job"], job);
+        assert_eq!(status(OTHER_SESSION), Err(UNKNOWN_JOB.to_owned()));
+    }
+
+    #[test_case(None, UPDATE_UNAPPROVED ; "without_an_approved_plan")]
+    #[test_case(Some(|plan: &mut UpdatePlanReply| plan.targets.clear()), UPDATE_CHANGED ; "once_the_plan_changed")]
+    fn an_update_is_refused(change: Option<fn(&mut UpdatePlanReply)>, expected: &str) {
+        let rig = Rig::start();
+        rig.created(NAME);
+        let plan = change.map(|change| {
+            let mut plan = update_plan(&rig);
+            change(&mut plan);
+            plan
+        });
+
+        assert_eq!(update_as(&rig, plan), Err(expected.to_owned()));
+    }
+
+    #[test]
+    fn a_session_names_the_computers_it_updates() {
+        let rig = Rig::start();
+        let refused = rig.call(AgentRequest::UpdatePlan { names: Vec::new() });
+        assert_eq!(refused, Err(UPDATE_NAMES.to_owned()));
     }
 
     #[test]

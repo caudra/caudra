@@ -3,6 +3,7 @@
 //! offers with `ai.caudra.computer.*` labels, which come from a registry and so are untrusted.
 
 use std::collections::BTreeMap;
+use std::env::consts::ARCH;
 use std::ops::Not;
 
 use caudra_config::computers::ComputerImageEntry;
@@ -65,6 +66,9 @@ pub struct CatalogImage {
     /// wins.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recommended_memory_mib: Option<u32>,
+    /// An image CI builds but never publishes, listed only once it is on this machine.
+    #[serde(default, skip_serializing_if = "Not::not")]
+    pub preview: bool,
     /// From `[computers] images`, whose reference the user stands behind.
     #[serde(skip)]
     pub configured: bool,
@@ -78,12 +82,12 @@ pub enum Availability {
     Local,
     /// A create downloads it.
     Download,
-    /// Caudra has not published it yet, and no archive was loaded for it.
+    /// Caudra has not published it for this machine, and no archive was loaded for it.
     Unavailable,
 }
 
 impl CatalogImage {
-    /// Whether a registry serves the image: Caudra's own once published, a configured one always.
+    /// Whether a registry serves the image for this machine. Configured images are always tried.
     pub fn published(&self) -> bool {
         self.configured || self.digest.is_some()
     }
@@ -94,6 +98,11 @@ impl CatalogImage {
             (false, true) => Availability::Download,
             (false, false) => Availability::Unavailable,
         }
+    }
+
+    /// Whether a new computer is offered the image, given its `availability`.
+    pub fn listed(&self, availability: Availability) -> bool {
+        !self.preview || availability == Availability::Local
     }
 
     /// The reference to pull, pinned to the published digest when the catalog has one.
@@ -117,6 +126,7 @@ impl From<&ComputerImageEntry> for CatalogImage {
             arch: Vec::new(),
             size_bytes: None,
             recommended_memory_mib: None,
+            preview: false,
             configured: true,
         }
     }
@@ -125,7 +135,15 @@ impl From<&ComputerImageEntry> for CatalogImage {
 #[derive(Deserialize)]
 struct CatalogFile {
     version: u32,
-    images: Vec<CatalogImage>,
+    images: Vec<BuiltinImage>,
+}
+
+#[derive(Deserialize)]
+struct BuiltinImage {
+    #[serde(flatten)]
+    image: CatalogImage,
+    #[serde(default)]
+    manifests: BTreeMap<String, String>,
 }
 
 /// What a computer starts from: a catalog image, or any OCI reference.
@@ -136,7 +154,7 @@ pub struct ResolvedImage {
     pub reference: String,
     /// The reference without a digest, which an archive loaded for the image is named by.
     pub tag: String,
-    /// False for a catalog image no registry serves yet.
+    /// False for a catalog image not published for this machine.
     pub published: bool,
 }
 
@@ -145,13 +163,40 @@ pub struct Catalog {
     images: Vec<CatalogImage>,
 }
 
+pub(crate) fn oci_arch(arch: &str) -> &str {
+    match arch {
+        "aarch64" => "arm64",
+        "x86_64" => "amd64",
+        other => other,
+    }
+}
+
 impl Catalog {
     pub fn new(extra: &[ComputerImageEntry]) -> Result<Self, CatalogError> {
+        Self::for_arch(extra, ARCH)
+    }
+
+    fn for_arch(extra: &[ComputerImageEntry], arch: &str) -> Result<Self, CatalogError> {
         let builtin: CatalogFile = serde_json::from_str(BUILTIN_CATALOG)?;
         if builtin.version != CATALOG_VERSION {
             return Err(CatalogError::Version(builtin.version));
         }
-        let mut images = builtin.images;
+        let platform = oci_arch(arch);
+        let mut images = Vec::with_capacity(builtin.images.len() + extra.len());
+        for BuiltinImage {
+            mut image,
+            mut manifests,
+        } in builtin.images
+        {
+            if image.digest.is_some() && image.arch.len() > 1 {
+                image.digest = manifests.remove(platform);
+            }
+            if !image.arch.iter().any(|known| known == platform) {
+                image.digest = None;
+                image.size_bytes = None;
+            }
+            images.push(image);
+        }
         for entry in extra {
             let image = CatalogImage::from(entry);
             match images.iter_mut().find(|known| known.id == entry.id) {
@@ -318,6 +363,7 @@ fn title(value: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::slice;
 
     use caudra_config::computers::ComputerImageEntry;
     use test_case::test_case;
@@ -330,6 +376,8 @@ mod tests {
 
     const DESKTOP_ID: &str = "desktop-ubuntu";
     const DEV_ID: &str = "dev-ubuntu";
+    const KALI_DESKTOP_ID: &str = "desktop-kali";
+    const KALI_DEV_ID: &str = "dev-kali";
     const MINE_ID: &str = "mine";
     const MINE_REF: &str = "ghcr.io/me/desk:1";
     const DIGEST: &str = "sha256:0123";
@@ -367,18 +415,66 @@ mod tests {
             .iter()
             .map(|image| image.id.as_str())
             .collect();
-        assert_eq!(ids, [DESKTOP_ID, DEV_ID]);
+        assert_eq!(ids, [DESKTOP_ID, DEV_ID, KALI_DESKTOP_ID, KALI_DEV_ID]);
+    }
+
+    #[test_case("x86_64", DESKTOP_ID; "desktop_on_amd64")]
+    #[test_case("x86_64", DEV_ID; "development_on_amd64")]
+    #[test_case("aarch64", DEV_ID; "development_on_arm64")]
+    fn a_native_image_downloads_by_digest(arch: &str, id: &str) {
+        let catalog = Catalog::for_arch(&[], arch).unwrap();
+
+        let resolved = catalog.resolve(id);
+
+        assert!(resolved.published);
+        assert!(resolved.reference.contains("@sha256:"));
+    }
+
+    #[test]
+    fn multi_platform_pins_match_the_manifest_the_runtime_records() {
+        let amd = Catalog::for_arch(&[], "x86_64").unwrap().resolve(DEV_ID);
+        let arm = Catalog::for_arch(&[], "aarch64").unwrap().resolve(DEV_ID);
+        assert_eq!(amd.tag, arm.tag);
+        assert_ne!(amd.reference, arm.reference);
+    }
+
+    #[test]
+    fn the_staged_arm64_desktop_needs_a_local_archive() {
+        let catalog = Catalog::for_arch(&[], "aarch64").unwrap();
+        let resolved = catalog.resolve(DESKTOP_ID);
+        let image = catalog.matching(slice::from_ref(&resolved.tag)).unwrap();
+
+        assert!(!resolved.published);
+        assert_eq!(resolved.reference, resolved.tag);
+        assert_eq!(image.id, DESKTOP_ID);
+        assert_eq!(image.size_bytes, None);
+        assert_eq!(image.availability(false), Availability::Unavailable);
+        assert_eq!(image.availability(true), Availability::Local);
+        assert!(image.listed(Availability::Unavailable));
+    }
+
+    #[test]
+    fn a_configured_image_can_replace_a_non_native_pin() {
+        let catalog = Catalog::for_arch(&[entry(DESKTOP_ID, MINE_REF)], "aarch64").unwrap();
+
+        let resolved = catalog.resolve(DESKTOP_ID);
+
+        assert!(resolved.published);
+        assert_eq!(resolved.reference, MINE_REF);
     }
 
     #[test]
     fn a_config_entry_replaces_the_image_of_its_id_and_adds_new_ones() {
-        let catalog = Catalog::new(&[entry(DEV_ID, MINE_REF), entry("mine", MINE_REF)]).unwrap();
+        let catalog = Catalog::new(&[entry(DEV_ID, MINE_REF), entry(MINE_ID, MINE_REF)]).unwrap();
         let ids: Vec<&str> = catalog
             .images()
             .iter()
             .map(|image| image.id.as_str())
             .collect();
-        assert_eq!(ids, [DESKTOP_ID, DEV_ID, "mine"]);
+        assert_eq!(
+            ids,
+            [DESKTOP_ID, DEV_ID, KALI_DESKTOP_ID, KALI_DEV_ID, MINE_ID]
+        );
         let dev = catalog.resolve(DEV_ID);
         assert_eq!(dev.reference, MINE_REF);
         assert_eq!(dev.catalog_id.as_deref(), Some(DEV_ID));
@@ -415,6 +511,22 @@ mod tests {
         };
 
         assert_eq!(image.availability(local), expected);
+    }
+
+    #[test_case(false, Availability::Download, true; "a_published_image")]
+    #[test_case(true, Availability::Unavailable, false; "a_preview_not_loaded")]
+    #[test_case(true, Availability::Local, true; "a_preview_loaded_from_an_archive")]
+    fn a_preview_image_is_listed_only_once_here(
+        preview: bool,
+        availability: Availability,
+        expected: bool,
+    ) {
+        let image = CatalogImage {
+            preview,
+            ..CatalogImage::from(&entry(MINE_ID, MINE_REF))
+        };
+
+        assert_eq!(image.listed(availability), expected);
     }
 
     #[test_case(&["caudra/computer-desktop-ubuntu:local"], Some(DESKTOP_ID); "same_repository_elsewhere")]

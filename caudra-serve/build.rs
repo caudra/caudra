@@ -58,6 +58,16 @@ const NO_BUN: &str = "the web-ui feature builds the web UI with bun, which is no
     or build without --features web-ui";
 
 fn main() -> ExitCode {
+    println!("cargo::rustc-check-cfg=cfg(caudra_computers)");
+    if matches!(
+        (
+            env::var("CARGO_CFG_TARGET_OS").as_deref(),
+            env::var("CARGO_CFG_TARGET_ARCH").as_deref()
+        ),
+        (Ok("linux"), _) | (Ok("macos"), Ok("aarch64"))
+    ) {
+        println!("cargo::rustc-cfg=caudra_computers");
+    }
     println!("cargo::rerun-if-changed=build.rs");
     println!("cargo::rerun-if-changed=src/stamp.rs");
     if env::var_os("CARGO_FEATURE_WEB_UI").is_none() {

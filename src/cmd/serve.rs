@@ -123,7 +123,7 @@ impl SharedHost {
                     enabled: current.enabled,
                     connection: ConnectionPolicy {
                         allow_new_sessions: current.policy.allow_new_sessions,
-                        roots: current.policy.roots.paths().into_owned(),
+                        roots: current.session_roots(),
                         max_permission_mode: current.policy.max_permission_mode.clone(),
                     },
                 }

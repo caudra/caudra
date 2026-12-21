@@ -23,6 +23,7 @@ impl MicrosandboxBackend {
     pub(super) async fn run_home_helper(
         &self,
         name: &str,
+        user: &str,
         request: Vec<u8>,
     ) -> Result<Bytes, BackendError> {
         let sandbox = self.running(name).await?;
@@ -34,7 +35,7 @@ impl MicrosandboxBackend {
             let handle = sandbox
                 .exec_stream_with(PYTHON, |options| {
                     options
-                        .args(["-I", "-S", "-B", "-c", HELPER, &path])
+                        .args(["-I", "-S", "-B", "-c", HELPER, &path, user])
                         .user("root")
                         .cwd("/")
                         .stdin_bytes(request)

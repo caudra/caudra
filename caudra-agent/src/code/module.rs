@@ -580,6 +580,7 @@ mod tests {
         "computer.act",
         "computer.run",
         "computer.step",
+        "computer.update",
         "integrations.request",
         "apps.checkout",
         "apps.publish",

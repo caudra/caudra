@@ -6,7 +6,7 @@
 #[cfg(all(test, caudra_dev_dylib))]
 extern crate dev_dylib;
 
-#[cfg(target_os = "linux")]
+#[cfg(caudra_computers)]
 #[path = "serve/computer_sessions.rs"]
 mod computer_sessions;
 #[path = "serve/session_holders.rs"]
@@ -81,7 +81,10 @@ const SIGNED_IN_FROM: &str = " from ";
 const STARTED_LINES: usize = 2;
 const LEGACY_CONNECT_DEVICE: &str = r#"{"id":"legacy-device","name":"legacy-device","host":"legacy-device.d.caudra.net","relay":"https://relay.caudra.net"}"#;
 const CONNECT_CONFIRMATION: &str = "Run with --yes to confirm without a terminal.";
+#[cfg(not(target_os = "macos"))]
 const SHORT_PARENT: &str = "/tmp";
+#[cfg(target_os = "macos")]
+const SHORT_PARENT: &str = "/private/tmp";
 const SERVE_REPLACING: [&str; 4] = ["serve", "--port", "0", "--replace"];
 const HOLDERS_DIRECTORY: [&str; 2] = ["serve", "terminals"];
 const TERMINALS_PATH: &str = "/api/n/self/terminals";

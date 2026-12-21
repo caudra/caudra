@@ -16,13 +16,13 @@ Caudra offers the tab's own folder first, then the selected sidebar row, the foc
 | Switch folders | Open `Choose a place` and search by machine, project, branch, or path. Select a result to use it |
 | Add a project | Choose `Browse folders…` and select a folder or type its path |
 | Change models | If the machine supports model selection, choose a model in place of the default. If the provider has no account on the server, choose `Connect` |
-| Set reasoning effort | If the model offers `Effort`, choose a level for the first prompt or leave `Default` to use the usual setting. If Caudra cannot confirm your choice, it keeps the prompt as a draft in the new chat |
+| Set reasoning effort | If the model offers `Effort`, choose a level for the first prompt or leave `Default`. The chip and `Default` name the level the session opens with: `always_thinking` when set, else the level last chosen for that model. If Caudra cannot confirm your choice, it keeps the prompt as a draft in the new chat |
 | Change the mode | Choose `Plan` or `Build`. The chip starts on the folder's [`ui.default_mode`](/docs/configuration/#ui), which is `plan` unless you set it, and marks it `Default`. Starting from a project's `New chat` or from `New session` in an `Add to session` menu uses the default |
 
 With `New worktree` on, Caudra creates the worktree only when you start the session:
 
 - The new branch starts at the selected checkout's last commit, even with a detached `HEAD`. Uncommitted changes stay in the original checkout.
-- Caudra generates a branch name without using your prompt. In the worktree settings, use `New branch` to name it yourself or `Start from` to choose another base.
+- The name field beside `New worktree` holds a generated branch name, which also names the worktree's directory. Caudra never uses your prompt to name it. Type over it to choose your own, or clear it to get a new generated name. To choose another base, open the worktree settings and use `Start from`.
 - If the branch already exists, choose another name. If the connection drops during creation, check the list for the new worktree before retrying.
 - If Caudra creates the worktree but cannot start the session, retry in the same worktree. If the chat opens but the prompt fails to send, it stays in the composer.
 
@@ -218,7 +218,7 @@ The button below the message box depends on where you opened the side question. 
 | Opened from | Button | Result |
 |---|---|---|
 | The chat | `Summarize for chat` | A message that stands on its own, worded as your message to the agent. `Use in chat` adds it to the message box after any draft and closes the panel |
-| `Ask about this` on a question form | `Suggest an answer` | Answers to the form. Caudra checks the reply against the form's questions and options, and asks once more when it does not match. `Apply to form` picks the suggested options, fills in typed answers, and returns to the form |
+| `Ask about this` on a question form | `Suggest an answer` | Answers to the form. Caudra checks the reply against the form's questions and options, and asks once more when it does not match. `Apply to form` picks the suggested options, fills in typed answers, adds the reason for each answer to the form's note, and returns to the form |
 | `Ask about the plan` on the `Plan complete` card | `Refine plan` | Instructions for revising the plan. `Use in chat` adds them to the message box and closes the panel |
 
 - If the second answer still does not match the form, the panel says so, and you can still copy it.

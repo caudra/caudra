@@ -36,6 +36,7 @@ use futures_util::stream::FuturesUnordered;
 use jiff::Timestamp;
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::watch;
+use tokio::task;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
@@ -59,9 +60,9 @@ use super::{hello, now_ms};
 use crate::acp_socket::{SOCKET_LIMITS, Sockets};
 use crate::auth::{Auth, Secret};
 use crate::browser::{self, Browsers};
-#[cfg(target_os = "linux")]
+#[cfg(caudra_computers)]
 use crate::computer_reach;
-#[cfg(target_os = "linux")]
+#[cfg(caudra_computers)]
 use crate::computers::ComputerService;
 use crate::console::{self, Look, NodeScreen};
 use crate::devices::Devices;
@@ -71,7 +72,7 @@ use crate::instance::{SOCKET_DIRECTORY, SOCKET_FILE};
 use crate::manage::library;
 use crate::manage::mcp::McpSignIns;
 use crate::manage::provider_accounts::{self, ProviderAccountPools};
-use crate::node::{FRAMES_PREFIX, LocalNode, Node, NodeState};
+use crate::node::{ChangeCounts, FRAMES_PREFIX, LocalNode, Node, NodeState};
 use crate::node_instance::NodeClaim;
 use crate::projects::Changing;
 use crate::restart::Restarts;
@@ -657,7 +658,7 @@ impl LinkedProcess {
             peer_host,
             mail_hub,
             limits,
-            #[cfg_attr(not(target_os = "linux"), expect(unused_variables))]
+            #[cfg_attr(not(caudra_computers), expect(unused_variables))]
             computers,
         } = parts;
         let hubs = match kind {
@@ -678,6 +679,15 @@ impl LinkedProcess {
         let stop = CancellationToken::new();
         let roots = Arc::new(Roots::live(policy.clone()));
         let projects = Arc::new(projects.within(Arc::clone(&roots)));
+        let project_changes = projects.changes().subscribe();
+        if let Err(error) = projects.admit_checkouts() {
+            tracing::warn!(%error, "hubs may not reach this node's own worktrees");
+        }
+        runtime.spawn(admit_checkouts(
+            Arc::clone(&projects),
+            project_changes,
+            stop.clone(),
+        ));
         let (terminals, changing, browsers) = (
             projects.terminals(),
             projects.changing(),
@@ -787,7 +797,7 @@ impl LinkedProcess {
         let tui_links = tui_links.map(|(tuis, _)| tuis);
         #[cfg(not(unix))]
         let relayed: Option<Relayed> = None;
-        #[cfg(target_os = "linux")]
+        #[cfg(caudra_computers)]
         let computers = headless.then(|| {
             let computers = Arc::new(ComputerService::new(
                 state_dir.clone(),
@@ -825,10 +835,10 @@ impl LinkedProcess {
             hub_links: None,
             tuis: relayed.as_ref().map(|relayed| Arc::clone(&relayed.tuis)),
             library: library::own_roots(&state_dir),
-            #[cfg(target_os = "linux")]
+            #[cfg(caudra_computers)]
             computers,
         });
-        #[cfg(target_os = "linux")]
+        #[cfg(caudra_computers)]
         if headless {
             computer_reach::serve_linked_sessions(
                 &node_state,
@@ -1212,6 +1222,33 @@ pub(super) async fn reread_lent_mcp(
             server_sets = told,
             "told running sessions to read the MCP servers the hub lends again"
         );
+    }
+}
+
+/// Lets hubs reach the node's own worktrees again each time the projects
+/// change, until `stop`.
+async fn admit_checkouts(
+    projects: Arc<Projects>,
+    mut changes: watch::Receiver<ChangeCounts>,
+    stop: CancellationToken,
+) {
+    let mut seen = changes.borrow_and_update().projects;
+    loop {
+        tokio::select! {
+            changed = changes.changed() => if changed.is_err() {
+                return;
+            },
+            () = stop.cancelled() => return,
+        }
+        let told = changes.borrow_and_update().projects;
+        if told == seen {
+            continue;
+        }
+        seen = told;
+        let projects = Arc::clone(&projects);
+        if let Ok(Err(error)) = task::spawn_blocking(move || projects.admit_checkouts()).await {
+            tracing::warn!(%error, "hubs may not reach this node's own worktrees");
+        }
     }
 }
 

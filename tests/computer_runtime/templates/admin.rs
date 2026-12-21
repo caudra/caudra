@@ -33,7 +33,7 @@ chromium --headless=new --user-data-dir="$dir/profile" about:blank >"$dir/log" 2
 browser=$!
 renderer=
 for _ in $(seq 60); do
-  for pid in $(pgrep -u ubuntu -x chrome); do
+  for pid in $(pgrep -u ubuntu -x 'chrome|chromium'); do
     if tr '\0' ' ' </proc/$pid/cmdline | grep -q -- '--type=renderer'; then renderer=$pid; break; fi
   done
   if [ -n "$renderer" ]; then break; fi

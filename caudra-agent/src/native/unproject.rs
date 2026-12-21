@@ -353,8 +353,8 @@ mod tests {
                     question: 1,
                     pick: vec![TEXT.to_owned()],
                     custom: Some(TEXT.to_owned()),
+                    why: Some(TEXT.to_owned()),
                 }],
-                why: Some(TEXT.to_owned()),
             }),
         };
         each_reverses_to_itself::<AsideDelta>(vec![

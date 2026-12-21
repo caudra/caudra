@@ -30,7 +30,6 @@ pub(super) enum Query {
 impl Holders {
     fn query(&self, record: &Record, query: Query) -> Result<Option<Value>> {
         let (_, stream) = record.request(&self.dir, Request::Live(record.session, query))?;
-        stream.set_read_timeout(Some(TIMEOUT))?;
         wire::receive(&stream)
     }
 

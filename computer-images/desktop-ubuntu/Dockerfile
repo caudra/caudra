@@ -27,6 +27,6 @@ RUN printf 'deb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] http:
     && chromium --version
 ENV DISPLAY=:1 XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus \
     GTK_MODULES=gail:atk-bridge NO_AT_BRIDGE=0 QT_ACCESSIBILITY=1 ACCESSIBILITY_ENABLED=1
-COPY --chmod=755 start-desktop caudra-a11y /usr/local/bin/
+COPY --chmod=755 desktop/start-desktop desktop/caudra-a11y /usr/local/bin/
 EXPOSE 5901
 CMD ["/usr/local/bin/start-desktop"]

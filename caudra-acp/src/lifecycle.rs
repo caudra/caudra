@@ -933,14 +933,26 @@ pub(crate) type StartHook = Arc<dyn Fn(CaudraSessionId, StartStep) + Send + Sync
 #[cfg(test)]
 pub(crate) type ThreadHook = Arc<dyn Fn() -> io::Result<()> + Send + Sync>;
 
-/// The level a session that stored none opens on: the one configured, else the one last chosen
-/// for `model`, as the TUI opens a session.
-fn opening_thinking(params: &AcpParams, storage: &StateDir, model: &Model) -> ThinkingConfig {
+pub(crate) fn opening_thinking(
+    params: &AcpParams,
+    storage: &StateDir,
+    model: &Model,
+) -> ThinkingConfig {
+    thinking_on_open(params, || Some(SelectionPrefs::shared(storage)), model)
+}
+
+/// The level a session that stored none opens on: the one configured, else the one
+/// `remembered` last chose for `model`, as the TUI opens a session.
+pub(crate) fn thinking_on_open(
+    params: &AcpParams,
+    remembered: impl FnOnce() -> Option<Arc<SelectionPrefs>>,
+    model: &Model,
+) -> ThinkingConfig {
     params
         .thinking
         .clone()
         .or_else(|| {
-            SelectionPrefs::shared(storage)
+            remembered()?
                 .thinking(&model.spec())
                 .filter(|_| model.supports_thinking())
                 .map(ThinkingConfig::from)

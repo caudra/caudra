@@ -421,7 +421,7 @@ On a waiting `Plan complete` or question form, `F2` or `Ask /btw` opens clarific
 | Opened from | Action | Result |
 | --- | --- | --- |
 | Chat | `Summarize for chat` | `Use in chat` appends a self-contained message in your voice to the draft and closes the window. |
-| Question | `Suggest an answer` | `Apply to form` selects options, fills text, and returns to review when available. Caudra validates against the questions and options and retries once in the thread. After another mismatch, the window reports it and `Ctrl+Y` copies the answer. MCP forms and secret prompts exclude suggestions. |
+| Question | `Suggest an answer` | `Apply to form` selects options, fills text, adds the reason for each answer to the note, and returns to review when available. Caudra validates against the questions and options and retries once in the thread. After another mismatch, the window reports it and `Ctrl+Y` copies the answer. MCP forms and secret prompts exclude suggestions. |
 | `Plan complete` | `Refine plan` | `Use` hides the form like `Refine plan` and adds revision instructions to the composer. |
 
 ### Catch up with `/catchup`

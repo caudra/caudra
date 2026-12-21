@@ -5,6 +5,7 @@ import { createRoot, type Root } from "react-dom/client"
 
 import { ADMIN_RESTRICTED, ADMIN_RESTRICTED_PILL, adminText } from "@/computers/admin"
 import { computerPath, computersPath, type Computer, type Lifecycle, type RuntimeStatus, type Template, type TemplateSystem } from "@/computers/api"
+import { updatesPath } from "@/computers/updates"
 import {
   blockedBy,
   CANDIDATE_CHANGED,
@@ -30,6 +31,8 @@ import { TemplatePage } from "./template-page"
 const LIST = computersPath()
 const RUNTIME = `${LIST}/runtime`
 const TEMPLATES = `${LIST}/_templates`
+/** Where the Computers page reads which update runs as it opens: a POST that changes nothing. */
+const UPDATES = updatesPath(SELF_NODE)
 const INSTALLED: RuntimeStatus = { installed: true, install: { state: "idle" }, failed: [] }
 const TEMPLATE_ID = "cmp_draft"
 const DRAFT = "web-dev"
@@ -95,7 +98,7 @@ async function mount(page: "computers" | "create" | "template", computers: Compu
     fetch: async (requested, init) => {
       const path = String(requested)
       const method = init?.method ?? "GET"
-      if (method !== "GET") sent.push({ path, method, body: init?.body ? (JSON.parse(String(init.body)) as unknown) : null })
+      if (method !== "GET" && path !== UPDATES) sent.push({ path, method, body: init?.body ? (JSON.parse(String(init.body)) as unknown) : null })
       if (path === LIST && method === "GET") return Response.json(computers)
       if (path === RUNTIME) return Response.json(INSTALLED)
       if (path === TEMPLATES && method === "GET") {

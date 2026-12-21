@@ -81,7 +81,7 @@ pub use lease::{
     serve_lock_held, session_holder, session_holders, try_instance_lock, try_node_lock,
     try_serve_lock,
 };
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 pub use lease::{holds_session_lease, process_started};
 pub use prompts::{SessionName, SessionPreview};
 pub use types::PermissionMode;

@@ -391,6 +391,9 @@ jobs:
             smoke="target/${{ matrix.target }}/release/js-runtime-smoke"
             cp "$binary" target/release-symbols/
             strip "$binary"
+            if [[ "${{ matrix.target }}" == aarch64-apple-darwin ]]; then
+              python3 scripts/sign-macos.py "$binary"
+            fi
           fi
           test "$("$binary" --version)" = "${BINARY_NAME} ${GITHUB_REF_NAME#v}"
           python3 scripts/time-command.py smoke-execute "$smoke"
@@ -425,6 +428,11 @@ jobs:
           cp "target/${{ matrix.target }}/release/${BINARY_NAME}" "${BINARY_NAME}"
           test -s licenses/manifest.json
           python3 scripts/time-command.py package tar czf "${archive}" "${BINARY_NAME}" licenses
+          if [[ "${{ matrix.target }}" == aarch64-apple-darwin ]]; then
+            unpacked="$(mktemp -d)"
+            tar xzf "$archive" -C "$unpacked" "$BINARY_NAME"
+            python3 scripts/sign-macos.py --verify "$unpacked/$BINARY_NAME"
+          fi
           echo "ARCHIVE=${archive}" >> "$GITHUB_ENV"
 
       - name: Package (Windows)

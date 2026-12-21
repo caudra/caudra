@@ -6,10 +6,11 @@ import { OPTION_UNAVAILABLE } from "@/acp/controls"
 import { MODE_BUILD, MODE_PLAN, type StartMode } from "@/acp/wire"
 import type { ChatPlacement } from "@/center/model"
 import type { Draft } from "@/composer/draft"
+import { DEFAULT_EFFORT_NAME } from "#web/composer/pickers"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import type { Project } from "@/projects/api"
 import SessionStarter, { CHOOSE_PLACE } from "#web/sessions/session-starter"
-import { DEFAULT_MODE_NOTE, START_MODE_FEATURE } from "@/sessions/start"
+import { DEFAULT_MODE_NOTE, START_MODE_FEATURE, type FreshWorktree } from "@/sessions/start"
 import { createAppStore, StoreContext } from "@/store"
 
 const STARTED = "s-started"
@@ -121,6 +122,49 @@ test("choosing a fresh worktree is reversible and a failed chat retries at the c
   expect(create).toHaveBeenCalledTimes(1)
   expect(newSession.mock.calls.map(call => call[0])).toEqual([CREATED.root, CREATED.root])
   expect(submitDraft).toHaveBeenCalledWith(STARTED, { text: PROMPT, attachments: [] }, "queue")
+})
+
+const SUGGESTED = "caudra/strong-hip-ghoul"
+const nameField = (container: HTMLElement) => container.querySelector<HTMLInputElement>('[data-testid="worktree-name"]')
+
+function rename(container: HTMLElement, name: string) {
+  const field = nameField(container)!
+  const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!
+  act(() => {
+    setValue.call(field, name)
+    field.dispatchEvent(new Event("input", { bubbles: true }))
+  })
+}
+
+test("a fresh worktree takes the name the node suggests, shown and editable before it starts", async () => {
+  const { store, container } = mountStarter({ cwd: APP.root, projectTree: [REPO] })
+  const create = mock(async (_node: NodeId, _request: FreshWorktree) => CREATED)
+  const suggest = mock(async (_node: NodeId, _project: string) => SUGGESTED)
+  store.setState({ freshWorktree: create, suggestWorktreeName: suggest })
+  expect(nameField(container)).toBeNull()
+  await act(async () => toggle(container))
+  expect(nameField(container)!.value).toBe(SUGGESTED)
+  expect(suggest.mock.calls).toEqual([[SELF_NODE, REPO.id]])
+  await start(container)
+  expect(create.mock.calls[0]?.[1].branch).toBe(SUGGESTED)
+})
+
+test("a name typed before the suggestion arrives is kept", async () => {
+  const { store, container } = mountStarter({ cwd: APP.root, projectTree: [REPO] })
+  const suggestion = Promise.withResolvers<string>()
+  store.setState({ suggestWorktreeName: () => suggestion.promise })
+  toggle(container)
+  rename(container, "mine")
+  await act(async () => suggestion.resolve(SUGGESTED))
+  expect(nameField(container)!.value).toBe("mine")
+})
+
+test("without a suggestion the name stays empty and is generated on creation", async () => {
+  const { store, container } = mountStarter({ cwd: APP.root, projectTree: [REPO] })
+  store.setState({ suggestWorktreeName: async () => { throw new Error("404 Not Found") } })
+  await act(async () => toggle(container))
+  expect(nameField(container)!.value).toBe("")
+  expect(nameField(container)!.placeholder).toBe("Automatic")
 })
 
 test("if the chosen model disappears during creation, opening with the default uses the same checkout", async () => {
@@ -309,6 +353,23 @@ test("the starter offers the selected model's efforts and Default leaves the cha
   expect(newSession.mock.calls[0]?.[1]).toBe(SECOND_MODEL.id)
   expect(setOption).not.toHaveBeenCalled()
   expect(submitDraft).toHaveBeenCalledTimes(1)
+})
+
+test("Default names the effort the node opens the session on, and leaves it to the node", async () => {
+  const { store, container, newSession } = mountStarter({ cwd: APP.root })
+  const setOption = mock(async () => OPTION_UNAVAILABLE)
+  const resolved = MODEL.efforts[0]
+  act(() => store.setState({ serverFeatures: ["session/new/model"], modelCatalog: { ...CATALOG, models: [{ ...MODEL, defaultEffort: resolved }] }, setOption }))
+  expect(effortChip(container)?.textContent).toBe(`Effort: ${resolved}`)
+  await enter(effortChip(container)!)
+  expect(pickerOptions()[0]?.textContent).toBe(`${DEFAULT_EFFORT_NAME} · ${resolved}`)
+  await enter(pickerOptions().find(option => option.textContent === "high")!)
+  expect(effortChip(container)?.textContent).toBe("Effort: high")
+  await chooseEffort(container, `${DEFAULT_EFFORT_NAME} · ${resolved}`)
+  expect(effortChip(container)?.textContent).toBe(`Effort: ${resolved}`)
+  await start(container)
+  expect(newSession).toHaveBeenCalledTimes(1)
+  expect(setOption).not.toHaveBeenCalled()
 })
 
 test("the effort resets on catalog invalidation and stays out of incognito", async () => {

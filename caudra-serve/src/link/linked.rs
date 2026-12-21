@@ -4,6 +4,7 @@
 
 use std::io;
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::extract::Request;
@@ -22,7 +23,7 @@ use hyper::client::conn::http1;
 use hyper::upgrade::OnUpgrade;
 use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncRead, AsyncWrite, copy_bidirectional};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use tokio::time;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Error as SocketError;
@@ -49,8 +50,13 @@ pub(crate) const SESSION_HEADER: &str = "caudra-session";
 /// The `:protocol` of an HTTP/2 extended `CONNECT` the hub sends a node as
 /// an HTTP/1.1 upgrade, which the node turns back into that `CONNECT`.
 pub(crate) const PROTOCOL_HEADER: &str = "caudra-protocol";
+/// The policy revision a node's answer depends on: the hub holds the answer
+/// until the node's link told it that revision.
+pub(crate) const POLICY_REVISION_HEADER: &str = "caudra-policy-revision";
 /// Who an open channel names when the request came without a credential.
 pub(crate) const ANONYMOUS: &str = "anonymous";
+/// The longest the hub holds an answer for the policy it depends on.
+const POLICY_WAIT: Duration = Duration::from_secs(5);
 const LINK_LOST: &str = "The link to this node was lost; try again once it is back\n";
 const NODE_REFUSED: &str = "The node refused this request\n";
 const NODE_FAILED: &str = "The node did not answer this request\n";
@@ -88,15 +94,16 @@ impl HubLink {
 }
 
 /// A node that serves the hub over `link`, naming each caller by what
-/// `auth` knows of them.
+/// `auth` knows of them, with the policy revision its link last told.
 pub(crate) struct LinkedNode {
     link: HubLink,
     auth: Arc<Auth>,
+    policy: watch::Receiver<u64>,
 }
 
 impl LinkedNode {
-    pub(crate) fn new(link: HubLink, auth: Arc<Auth>) -> Self {
-        Self { link, auth }
+    pub(crate) fn new(link: HubLink, auth: Arc<Auth>, policy: watch::Receiver<u64>) -> Self {
+        Self { link, auth, policy }
     }
 }
 
@@ -172,6 +179,7 @@ impl Node for LinkedNode {
         let socket_held = websocket::held(&request);
         let lifetime = request.extensions_mut().remove::<Lifetime>();
         let link = self.link.clone();
+        let policy = self.policy.clone();
         async move {
             let _held = lifetime.as_ref().map(Lifetime::hold_open);
             match open(
@@ -183,12 +191,40 @@ impl Node for LinkedNode {
             )
             .await
             {
-                Ok(channel) => exchange(channel, request, link, socket_held, signed_out).await,
+                Ok(channel) => {
+                    let response = exchange(channel, request, link, socket_held, signed_out).await;
+                    once_told(response, policy).await
+                }
                 Err(error) => refused(&link.ended(error.close_code())),
             }
         }
         .boxed()
     }
+}
+
+/// `response` once `policy` reached the revision the node says it depends
+/// on, or once [`POLICY_WAIT`] ran out, so what the hub routes next follows
+/// the policy the answer was given under.
+async fn once_told(mut response: Response, mut policy: watch::Receiver<u64>) -> Response {
+    let Some(revision) = response
+        .headers_mut()
+        .remove(POLICY_REVISION_HEADER)
+        .and_then(|value| value.to_str().ok()?.parse::<u64>().ok())
+    else {
+        return response;
+    };
+    let told = matches!(
+        time::timeout(POLICY_WAIT, policy.wait_for(|told| *told >= revision)).await,
+        Ok(Ok(_))
+    );
+    if !told {
+        tracing::debug!(
+            revision,
+            told = *policy.borrow(),
+            "a node answered before its link told the policy the answer depends on"
+        );
+    }
+    response
 }
 
 /// Opens a channel of `kind` for `controller`, acting for `on_behalf_of`,
@@ -388,13 +424,13 @@ fn refused(code: &CloseCode) -> Response {
 mod tests {
     use std::convert::Infallible;
     use std::io;
-    use std::pin::Pin;
+    use std::pin::{Pin, pin};
     use std::task::{Context, Poll};
 
     use axum::body::Body;
     use axum::extract::Request;
     use caudra_link::{CloseCode, LinkError};
-    use futures_util::{SinkExt, StreamExt};
+    use futures_util::{FutureExt, SinkExt, StreamExt};
     use http::{Response, StatusCode, Version};
     use hyper::body::Incoming;
     use hyper::server::conn::http1;
@@ -403,15 +439,17 @@ mod tests {
     use test_case::test_case;
     use tokio::io::{AsyncRead, AsyncWrite, ReadBuf, duplex};
     use tokio::runtime::Builder;
-    use tokio::sync::mpsc;
+    use tokio::sync::{mpsc, watch};
     use tokio::time::timeout;
     use tokio_tungstenite::WebSocketStream;
     use tokio_tungstenite::tungstenite::Message;
     use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role};
 
-    use super::{SOCKET_LIMITS, relay_websocket, send};
+    use super::{POLICY_REVISION_HEADER, SOCKET_LIMITS, once_told, relay_websocket, send};
 
     const PIPE_BYTES: usize = 4096;
+    const TOLD_REVISION: u64 = 3;
+    const ANSWERED_REVISION: u64 = 4;
     const NODE_PATH: &str = "/api/sessions";
     const NODE_STATUS: StatusCode = StatusCode::OK;
     const LARGE_FRAME_BYTES: usize = SOCKET_LIMITS.max_frame_bytes + 1;
@@ -536,6 +574,33 @@ mod tests {
         fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
             Poll::Ready(Ok(()))
         }
+    }
+
+    #[test_case(true; "told")]
+    #[test_case(false; "link_ended")]
+    fn an_answer_waits_for_the_policy_it_depends_on_until_told_or_the_link_ends(told: bool) {
+        Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (policy, heard) = watch::channel(TOLD_REVISION);
+                let mut response = Response::new(Body::empty());
+                response
+                    .headers_mut()
+                    .insert(POLICY_REVISION_HEADER, ANSWERED_REVISION.into());
+                let mut answer = pin!(once_told(response, heard));
+
+                assert!((&mut answer).now_or_never().is_none());
+                if told {
+                    policy.send_replace(ANSWERED_REVISION);
+                } else {
+                    drop(policy);
+                }
+                let answered = timeout(SOCKET_LIMITS.send_timeout, answer).await.unwrap();
+
+                assert!(answered.headers().get(POLICY_REVISION_HEADER).is_none());
+            });
     }
 
     #[test_case(CloseCode::LinkDisabled; "off")]

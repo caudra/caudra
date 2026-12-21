@@ -15,7 +15,7 @@ use indicatif::{HumanBytes, HumanDuration};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::linux::{ListRow, computer_command};
+use super::local::{ListRow, computer_command};
 use crate::cli::{ComputerAction, TemplateCommand, TemplateSize};
 
 pub(super) const RESET: &str = "A linked computer loses all changes outside /home when it stops. Each start uses a fresh system.";

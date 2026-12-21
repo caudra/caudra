@@ -4,14 +4,22 @@
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
+#[cfg(target_os = "macos")]
+use std::process::Command;
+#[cfg(target_os = "macos")]
+use std::sync::LazyLock;
 
 use microsandbox_runtime::ipc::CANONICAL_SOCKET_HASH_BYTES;
 use microsandbox_utils::RUN_SUBDIR;
 use thiserror::Error;
 
 const HOME_DIR: &str = "msb";
-/// `sockaddr_un.sun_path` on Linux. A socket path must leave room for its NUL terminator.
+#[cfg(target_os = "macos")]
+static HOST: LazyLock<Result<(), &'static str>> = LazyLock::new(check_host);
+#[cfg(target_os = "linux")]
 const SUN_PATH_CAPACITY: usize = 108;
+#[cfg(target_os = "macos")]
+const SUN_PATH_CAPACITY: usize = 104;
 /// The longest socket path microsandbox 0.8.5 derives from its home:
 /// `<home>/run/sandboxes/<hex hash of the sandbox name>/control.sock`
 /// (`RuntimeSocketPaths::new` in microsandbox-runtime's `client/ipc.rs`).
@@ -30,6 +38,9 @@ pub const MAX_HOME_BYTES: usize = SUN_PATH_CAPACITY - 1 - DERIVED_SOCKET_SUFFIX;
 
 #[derive(Debug, Error)]
 pub enum HomeError {
+    #[cfg(target_os = "macos")]
+    #[error("{0}")]
+    Host(&'static str),
     #[error("Caudra's data directory is unavailable: {0}")]
     DataDir(#[source] io::Error),
     #[error("cannot create the computers directory {}: {source}", path.display())]
@@ -50,6 +61,8 @@ pub enum HomeError {
 /// Creates `<data dir>/msb` and returns its canonical path, refusing one too long for the
 /// sockets microsandbox derives from it.
 pub fn resolve() -> Result<PathBuf, HomeError> {
+    #[cfg(target_os = "macos")]
+    HOST.map_err(HomeError::Host)?;
     let path = caudra_storage::paths::data_dir()
         .map_err(HomeError::DataDir)?
         .join(HOME_DIR);
@@ -57,6 +70,47 @@ pub fn resolve() -> Result<PathBuf, HomeError> {
         .and_then(|path| path.canonicalize())
         .map_err(|source| HomeError::Create { path, source })?;
     check_length(path)
+}
+
+#[cfg(target_os = "macos")]
+fn check_host() -> Result<(), &'static str> {
+    let host = Command::new("/usr/sbin/sysctl")
+        .args(["-n", "kern.osproductversion", "kern.hv_support"])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .ok_or("cannot check this Mac's virtualization support")?;
+    let text = String::from_utf8_lossy(&host.stdout);
+    let mut lines = text.lines();
+    if lines
+        .next()
+        .and_then(|line| line.split('.').next())
+        .and_then(|major| major.parse::<u32>().ok())
+        .is_none_or(|major| major < 14)
+    {
+        return Err("computers require macOS 14 or later");
+    }
+    if lines.next() != Some("1") {
+        return Err(
+            "hardware virtualization is unavailable on this Mac; use a host with Hypervisor.framework support",
+        );
+    }
+    let executable = std::env::current_exe().map_err(|_| "cannot locate the Caudra executable")?;
+    let signed = Command::new("/usr/bin/codesign")
+        .args(["--display", "--entitlements", "-", "--xml"])
+        .arg(executable)
+        .output()
+        .is_ok_and(|output| {
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout)
+                    .contains("<key>com.apple.security.hypervisor</key><true/>")
+        });
+    if !signed {
+        return Err(
+            "this Caudra build lacks the hypervisor entitlement; install the Apple Silicon release or rebuild with `make build`",
+        );
+    }
+    Ok(())
 }
 
 /// Refuses a home too long for the sockets microsandbox derives from it.

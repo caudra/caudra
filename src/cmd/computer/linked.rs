@@ -27,11 +27,12 @@ use serde::Deserialize;
 use serde_json::Value;
 use tokio::runtime::Builder;
 
-use super::linux::{
+use super::local::{
     Copy, DESKTOP_UNKNOWN, NO_DESKTOP, TOO_LARGE_TO_COPY, admin_access, admin_text, copy_ends,
     desktop_text, exit_code, guest_target, list_row, print_table, read_upload, running_hint,
     started_text, warn_of_memory, within_copy, write_all, write_download,
 };
+use super::update::Update;
 use super::{firewall, launches, templates};
 use crate::cli::{ComputerAction, ComputerNetworkArg};
 
@@ -74,6 +75,19 @@ pub(super) fn run(action: ComputerAction, node: String) -> Result<ExitCode> {
             .build()?
             .block_on(host.run(command));
     }
+    if let ComputerAction::Update {
+        names,
+        all: _,
+        restart_followers,
+        json,
+    } = action
+    {
+        let update = Update::new(names, restart_followers, json);
+        return Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(update.linked(&node, reach.as_ref()));
+    }
     if let ComputerAction::Admin { name, access } = &action {
         let id = target(reach.as_ref(), &node, name)?.id;
         let asked = call(node, admin_request(id, admin_access(*access))?);
@@ -108,7 +122,11 @@ pub(super) fn run(action: ComputerAction, node: String) -> Result<ExitCode> {
         (AgentReply::Error(refusal), _) => bail!(refusal),
     };
     match action {
-        ComputerAction::Launch(_) | ComputerAction::Admin { .. } => unreachable!(),
+        ComputerAction::Launch(_)
+        | ComputerAction::Admin { .. }
+        | ComputerAction::Update { .. } => {
+            unreachable!()
+        }
         ComputerAction::Firewall { action, json } => {
             return firewall::print(&action, &answer, json);
         }
@@ -184,7 +202,11 @@ pub(super) fn call(node: String, request: AgentRequest) -> AgentCall {
 /// What `action` asks the linked machine, with the file a copy into a computer sends read.
 fn request(action: &ComputerAction) -> Result<AgentRequest> {
     Ok(match action {
-        ComputerAction::Launch(_) | ComputerAction::Admin { .. } => unreachable!(),
+        ComputerAction::Launch(_)
+        | ComputerAction::Admin { .. }
+        | ComputerAction::Update { .. } => {
+            unreachable!()
+        }
         ComputerAction::Firewall { action, .. } => firewall::linked(action)?,
         ComputerAction::Template { action, .. } => templates::linked(action)?,
         ComputerAction::List { .. } => AgentRequest::List,

@@ -17,11 +17,9 @@ mod browser;
 mod client;
 pub mod commissions;
 mod compression;
+#[cfg(caudra_computers)]
 mod computer_reach;
-#[cfg(target_os = "linux")]
-mod computers;
-#[cfg(not(target_os = "linux"))]
-#[path = "computers/unavailable.rs"]
+#[cfg_attr(not(caudra_computers), path = "computers/unavailable.rs")]
 mod computers;
 mod connect;
 mod console;
@@ -115,7 +113,7 @@ use caudra_agent::apps::release as release_apps;
 use caudra_agent::library::LibraryRoots;
 use caudra_agent::peers::PeerHost;
 use caudra_agent::session::persist::SessionWriter;
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, caudra_computers))]
 use caudra_agent::tools::native::computer::ComputerReach;
 use caudra_config::{ComputersConfig, ConnectConfig, MessagingConfig, PushConfig};
 use caudra_docs::DocsLibrary;
@@ -124,7 +122,7 @@ use caudra_integrations::connection::Http;
 use caudra_integrations::transport::Transport;
 use caudra_link::control::ProcessKind;
 use caudra_storage::private_file::PrivateFileError;
-#[cfg(target_os = "linux")]
+#[cfg(caudra_computers)]
 use caudra_storage::sessions::process_started;
 use caudra_storage::{StateDir, StorageError};
 pub use client::Client as ServeClient;
@@ -160,7 +158,7 @@ use apps::AppFrames;
 #[cfg(feature = "web-ui")]
 use assets::{print_assets, web_ui_build};
 use auth::{Auth, Hosts, Principal, Secret};
-#[cfg(target_os = "linux")]
+#[cfg(caudra_computers)]
 use computers::ComputerService;
 use connect::Connect;
 use device_proof::{KeyAge, PairingKey, PairingUnavailable};
@@ -200,8 +198,11 @@ pub use browser::{
     use_browser_profile,
 };
 pub use caudra_link::{CloseCode, LinkError};
+#[cfg(caudra_computers)]
 pub use computer_reach::computer_reach;
-#[cfg(all(target_os = "linux", debug_assertions))]
+#[cfg(not(caudra_computers))]
+pub use computers::reach::computer_reach;
+#[cfg(all(caudra_computers, debug_assertions))]
 pub use computers::{desktop_clipboard, desktop_element_call};
 #[cfg(debug_assertions)]
 pub use connect::{CA_FILE_VAR, RELAY_ADDRESS_VAR, RELAY_UDP_ADDRESS_VAR};
@@ -348,7 +349,7 @@ const LISTEN_BACKLOG: i32 = 1024;
 /// How the sign-in line names a browser that came over the control socket.
 #[cfg(unix)]
 const CONTROL_PEER: &str = "this machine's control socket";
-#[cfg(target_os = "linux")]
+#[cfg(caudra_computers)]
 const PEER_NOT_TIMED: &str = "could not read when the process on the control socket started";
 pub(crate) const SERVE_LIMITS: Limits = Limits {
     lifetime: CONNECTION_LIFETIME,
@@ -612,9 +613,9 @@ pub struct Server {
     triggers: Arc<Triggers>,
     #[cfg(test)]
     state: Weak<AppState>,
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(all(test, caudra_computers))]
     computers: Arc<ComputerService>,
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(all(test, caudra_computers))]
     sessions_reach: Arc<dyn ComputerReach>,
 }
 
@@ -867,7 +868,7 @@ impl Server {
             None => AppFrames::new(state_dir.clone(), notices.clone()),
         };
         let apps = Arc::new(apps);
-        #[cfg(target_os = "linux")]
+        #[cfg(caudra_computers)]
         let computers = Arc::new(ComputerService::new(
             state_dir.clone(),
             access.computers,
@@ -894,9 +895,9 @@ impl Server {
             );
             tokio::spawn(Arc::clone(auth.devices()).expire_when_due(Timestamp::now));
             if let (Ok(push), Some(waiting)) = (&push, waiting) {
-                #[cfg(target_os = "linux")]
+                #[cfg(caudra_computers)]
                 let desktop_waits = Some(computers.desktop_waits());
-                #[cfg(not(target_os = "linux"))]
+                #[cfg(not(caudra_computers))]
                 let desktop_waits = None;
                 Notifier {
                     host: Arc::clone(&acp),
@@ -935,11 +936,12 @@ impl Server {
         let browsers = projects.browsers();
         runtime.spawn(Arc::clone(&browsers).stop_when_idle(stop.clone()));
         browser::serve_sessions(Arc::clone(&browsers), runtime.handle().clone());
-        #[cfg(target_os = "linux")]
-        runtime.spawn(Arc::clone(&computers).reconcile());
-        #[cfg(target_os = "linux")]
-        runtime.spawn(Arc::clone(&computers).stop_idle(Arc::clone(&terminals)));
-        #[cfg(all(test, target_os = "linux"))]
+        #[cfg(caudra_computers)]
+        {
+            runtime.spawn(Arc::clone(&computers).reconcile());
+            runtime.spawn(Arc::clone(&computers).stop_idle(Arc::clone(&terminals)));
+        }
+        #[cfg(all(test, caudra_computers))]
         let computers_held = Arc::clone(&computers);
         let cause = StopCause::default();
         runtime.spawn(hear_stop_requests(
@@ -977,7 +979,7 @@ impl Server {
             hub_links: links.as_ref().ok().map(Arc::downgrade),
             tuis: None,
             library,
-            #[cfg(target_os = "linux")]
+            #[cfg(caudra_computers)]
             computers: Some(computers),
         });
         let own_node: Arc<dyn Node> = Arc::new(LocalNode::new(Arc::clone(&node_state)));
@@ -1050,9 +1052,9 @@ impl Server {
             triggers,
             state_dir: state_dir.clone(),
         });
-        #[cfg(all(not(test), target_os = "linux"))]
+        #[cfg(all(not(test), caudra_computers))]
         computer_reach::serve_sessions(&node_state, &state, runtime.handle().clone());
-        #[cfg(all(test, target_os = "linux"))]
+        #[cfg(all(test, caudra_computers))]
         let sessions_reach =
             computer_reach::serve_sessions(&node_state, &state, runtime.handle().clone());
         drop(node_state);
@@ -1112,20 +1114,20 @@ impl Server {
             triggers: triggers_held,
             #[cfg(test)]
             state: state_held,
-            #[cfg(all(test, target_os = "linux"))]
+            #[cfg(all(test, caudra_computers))]
             computers: computers_held,
-            #[cfg(all(test, target_os = "linux"))]
+            #[cfg(all(test, caudra_computers))]
             sessions_reach,
         })
     }
 
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(all(test, caudra_computers))]
     pub(crate) fn computers(&self) -> &Arc<ComputerService> {
         &self.computers
     }
 
     /// How the sessions this server hosts reach computers, trusted with the session they name.
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(all(test, caudra_computers))]
     pub(crate) fn sessions_reach(&self) -> &Arc<dyn ComputerReach> {
         &self.sessions_reach
     }
@@ -1583,14 +1585,14 @@ impl From<SocketAddr> for Peer {
 #[cfg(unix)]
 #[derive(Clone, Copy, Default)]
 pub(crate) struct ControlPeer {
-    #[cfg(target_os = "linux")]
+    #[cfg(caudra_computers)]
     pub(crate) process: Option<PeerProcess>,
 }
 
 /// A process by its ID and the time it started, which no later process reusing the ID shares. A
 /// Unix socket keeps the credentials of the process that connected for its whole life, even after
 /// that process exits and a child that inherited the socket writes to it.
-#[cfg(target_os = "linux")]
+#[cfg(caudra_computers)]
 #[derive(Clone, Copy)]
 pub(crate) struct PeerProcess {
     pub(crate) pid: u32,
@@ -1599,7 +1601,7 @@ pub(crate) struct PeerProcess {
 
 #[cfg(unix)]
 impl ControlPeer {
-    #[cfg(target_os = "linux")]
+    #[cfg(caudra_computers)]
     fn of(pid: Option<i32>) -> Self {
         let process = pid
             .and_then(|pid| u32::try_from(pid).ok())
@@ -1613,7 +1615,7 @@ impl ControlPeer {
         Self { process }
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(caudra_computers))]
     fn of(_pid: Option<i32>) -> Self {
         Self::default()
     }

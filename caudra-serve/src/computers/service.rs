@@ -51,6 +51,7 @@ use super::ComputerRefusal;
 use super::codrive::CoDrives;
 use super::launches::Jobs;
 use super::streams::Streams;
+use super::updates::Updates;
 use super::windows::WindowReads;
 use crate::link::spawn_blocking;
 use crate::node::{NodeChanges, SessionNames};
@@ -227,8 +228,7 @@ struct FakeKernel {
 }
 
 /// The in-memory backend, on which the catalog's desktop images declare their desktop as their
-/// labels would, so a computer made from one answers on an in-memory desktop. Each has the digest
-/// the catalog pins, as a pull of it would.
+/// labels would. A desktop not published for this machine stands in for a loaded archive.
 #[cfg(debug_assertions)]
 fn fake_backend(config: &ComputersConfig) -> FakeBackend {
     let backend = FakeBackend::default();
@@ -238,7 +238,11 @@ fn fake_backend(config: &ComputersConfig) -> FakeBackend {
     ]);
     match Catalog::new(&config.images) {
         Ok(catalog) => {
-            for image in catalog.images().iter().filter(|image| image.desktop) {
+            for image in catalog
+                .images()
+                .iter()
+                .filter(|image| image.desktop && !image.preview)
+            {
                 let digest = image.digest.as_deref().unwrap_or(FAKE_DESKTOP_DIGEST);
                 let info = ImageInfo {
                     labels: labels.clone(),
@@ -280,6 +284,7 @@ pub(crate) struct ComputerService {
     streams: Streams,
     codrives: CoDrives,
     pub(super) jobs: Jobs,
+    pub(super) updates: Updates,
     names: Mutex<SessionNames>,
 }
 
@@ -331,6 +336,7 @@ impl ComputerService {
             streams: Streams::default(),
             codrives: CoDrives::default(),
             jobs: Jobs::default(),
+            updates: Updates::default(),
             names: Mutex::default(),
         }
     }
@@ -658,7 +664,7 @@ impl ComputerService {
     }
 
     /// Lists the computers in a task of its own, which tells the change a stop made.
-    fn relist(self: Arc<Self>) {
+    pub(super) fn relist(self: Arc<Self>) {
         tokio::spawn(async move {
             if let Err(error) = self.list().await {
                 tracing::debug!(%error, "could not list the computers after a change");
@@ -758,8 +764,8 @@ impl ComputerService {
         })
     }
 
-    /// The catalog's images, each with whether a new computer can start from it. While the
-    /// kernel is missing, no image counts as on this machine.
+    /// The catalog's listed images, each with whether a new computer can start from it. While
+    /// the kernel is missing, no image counts as on this machine.
     pub(crate) async fn images(&self) -> Result<Vec<ImageView>, ComputerRefusal> {
         let catalog = Catalog::new(&self.config.images)?;
         let computers = self.computers().await.ok();
@@ -780,7 +786,9 @@ impl ComputerService {
                     local_digest: None,
                 },
             };
-            views.push(view);
+            if image.listed(view.availability) {
+                views.push(view);
+            }
         }
         Ok(views)
     }
@@ -1008,6 +1016,7 @@ mod tests {
     const IMAGE: &str = "ubuntu:24.04";
     const DESKTOP_ID: &str = "desktop-ubuntu";
     const ARCHIVED_DESKTOP: &str = "caudra/computer-desktop-ubuntu:local";
+    const PREVIEW_ID: &str = "dev-kali";
     const CONFIGURED_ID: &str = "mine";
     const CONFIGURED_REF: &str = "registry.example/mine:1";
     const ARCHIVE: &str = "image.tar";
@@ -1032,12 +1041,9 @@ mod tests {
                 changes.clone(),
                 stop.clone(),
             );
-            service.fake = Some(Arc::new(FakeKernel {
-                backend: Arc::default(),
-                desktops: Arc::default(),
-                installed: AtomicBool::new(false),
-                fails,
-            }));
+            let fake = Arc::get_mut(service.fake.as_mut().unwrap()).unwrap();
+            fake.installed.store(false, Ordering::Relaxed);
+            fake.fails = fails;
             Self {
                 _state: state,
                 service: Arc::new(service),
@@ -1341,6 +1347,55 @@ mod tests {
         };
         assert_eq!(recommended(DESKTOP_ID), Some(LABELED_MEMORY_MIB));
         assert_eq!(recommended(CONFIGURED_ID), Some(LABELED_MEMORY_MIB));
+    }
+
+    #[test]
+    fn the_fake_desktop_is_local_after_setup_even_without_a_native_download() {
+        let rig = Rig::missing(false);
+        let desktop = || {
+            run(rig.service.images())
+                .unwrap()
+                .into_iter()
+                .find(|view| view.image.id == DESKTOP_ID)
+                .unwrap()
+        };
+        let before = desktop();
+        assert_eq!(before.availability, before.image.availability(false));
+        assert_eq!(before.local_digest, None);
+
+        rig.fake().installed.store(true, Ordering::Relaxed);
+        let local = desktop();
+        let digest = before
+            .image
+            .digest
+            .as_deref()
+            .unwrap_or(FAKE_DESKTOP_DIGEST);
+        assert_eq!(local.availability, Availability::Local);
+        assert_eq!(local.local_digest.as_deref(), Some(digest));
+    }
+
+    #[test]
+    fn a_preview_image_is_listed_once_loaded() {
+        let state = TempDir::new().unwrap();
+        let service = ComputerService::new(
+            StateDir::from_path(state.path().to_owned()),
+            ComputersConfig::default(),
+            NodeChanges::default(),
+            CancellationToken::new(),
+        );
+        let listed = || {
+            run(service.images())
+                .unwrap()
+                .iter()
+                .any(|view| view.image.id == PREVIEW_ID)
+        };
+        assert!(!listed());
+
+        let preview = Catalog::new(&[]).unwrap().resolve(PREVIEW_ID);
+        let backend = service.fake_backend().unwrap();
+        backend.add_image(&preview.reference, ImageInfo::default());
+
+        assert!(listed());
     }
 
     #[test_case(None ; "the_catalogs_without_a_label")]

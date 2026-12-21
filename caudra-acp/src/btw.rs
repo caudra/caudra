@@ -1266,8 +1266,8 @@ mod tests {
                         question: 1,
                         pick: vec![REGIONS[0].into()],
                         custom: None,
+                        why: Some(WHY.into()),
                     }],
-                    why: Some(WHY.into()),
                 }),
                 ..answered()
             },

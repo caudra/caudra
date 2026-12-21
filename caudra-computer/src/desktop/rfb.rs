@@ -9,6 +9,7 @@
 use std::collections::VecDeque;
 use std::future::{Future, pending, poll_fn};
 use std::io;
+use std::net::Ipv4Addr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -38,7 +39,6 @@ use super::screen::{Cursor, Frame, Geometry, Rect, Screen};
 use super::shots::SHOT_LIFETIME;
 use super::{Desktop, DesktopError, DesktopTarget, lock, secret};
 
-const LOOPBACK: &str = "127.0.0.1";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const FIRST_BACKOFF: Duration = Duration::from_millis(250);
 const MAX_BACKOFF: Duration = Duration::from_secs(10);
@@ -292,20 +292,29 @@ fn unreachable_io(error: io::Error) -> DesktopError {
     DesktopError::Unreachable(error.to_string())
 }
 
-/// Connects to the desktop on the host's loopback `port`, refused unless the socket that accepted
-/// the connection, and every listener on the port, are this user's own process's. Nothing is sent
-/// before that is known.
+/// No RFB bytes leave until the kernel identifies this connection's server as ours.
 async fn connect_checked(port: u16) -> Result<TcpStream, DesktopError> {
-    let stream = timeout(CONNECT_TIMEOUT, TcpStream::connect((LOOPBACK, port)))
+    let connect = async {
+        let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+            .await
+            .map_err(unreachable_io)?;
+        let local = stream.local_addr().map_err(unreachable_io)?;
+        if local.ip() != Ipv4Addr::LOCALHOST || local.port() == port {
+            return Err(DesktopError::Unreachable(UNTRACED.to_owned()));
+        }
+        let holder = task::spawn_blocking(move || listener::peer(local.port(), port))
+            .await
+            .map_err(|_| DesktopError::Unreachable(UNTRACED.to_owned()))?
+            .map_err(unreachable_io)?;
+        match holder {
+            Holder::ThisUser => Ok(stream),
+            Holder::Nobody => Err(DesktopError::Unreachable(UNTRACED.to_owned())),
+            Holder::AnotherUser => Err(DesktopError::Squatted(port)),
+        }
+    };
+    timeout(CONNECT_TIMEOUT, connect)
         .await
         .map_err(|_| DesktopError::Unreachable("the connection timed out".to_owned()))?
-        .map_err(unreachable_io)?;
-    let local = stream.local_addr().map_err(unreachable_io)?.port();
-    match listener::peer(local, port).map_err(unreachable_io)? {
-        Holder::ThisUser => Ok(stream),
-        Holder::Nobody => Err(DesktopError::Unreachable(UNTRACED.to_owned())),
-        Holder::AnotherUser => Err(DesktopError::Squatted(port)),
-    }
 }
 
 /// Whether a VNC server held by this user's process greets a client on the host's loopback
@@ -1343,6 +1352,8 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Metered<S> {
 #[cfg(test)]
 mod tests {
     use std::io::ErrorKind;
+    #[cfg(target_os = "macos")]
+    use std::net::Ipv4Addr;
     use std::path::PathBuf;
     use std::pin::Pin;
     use std::sync::{Arc, Mutex};
@@ -1356,6 +1367,8 @@ mod tests {
         AsyncRead, AsyncReadExt, AsyncWriteExt, DuplexStream, ReadBuf, ReadHalf, WriteHalf, duplex,
         split,
     };
+    #[cfg(target_os = "macos")]
+    use tokio::net::TcpListener;
     use tokio::sync::{mpsc, oneshot, watch};
     use tokio::task::{self, JoinHandle};
     use tokio::time::{Instant, timeout};
@@ -2338,6 +2351,19 @@ mod tests {
         server.read_exact(&mut received).await.unwrap();
 
         assert_eq!(*delivered.borrow(), SENT_BYTES.len() as u64);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_listener_without_an_accepted_descriptor_gets_no_vnc_bytes() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let error = super::connect_checked(port).await.unwrap_err();
+
+        assert!(matches!(error, DesktopError::Unreachable(reason) if reason == super::UNTRACED));
+        let (mut stream, _) = timeout(WAIT, listener.accept()).await.unwrap().unwrap();
+        assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
     }
 
     #[tokio::test]

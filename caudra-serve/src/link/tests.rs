@@ -555,7 +555,7 @@ impl TestNode {
                 hub_links: None,
                 tuis: None,
                 library: test_library_roots(state_dir.persistent_path()),
-                #[cfg(target_os = "linux")]
+                #[cfg(caudra_computers)]
                 computers: None,
             };
             alter(&mut state);
@@ -2781,7 +2781,7 @@ async fn a_hub_dropped_mid_handshake_again_and_again_keeps_the_nodes_pin() {
 mod acp_session;
 #[cfg(unix)]
 mod agents;
-#[cfg(target_os = "linux")]
+#[cfg(caudra_computers)]
 mod computers;
 mod connect;
 mod directory;

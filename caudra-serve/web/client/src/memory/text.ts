@@ -4,18 +4,16 @@ const COUNT = new Intl.NumberFormat("en")
 const COMPACT = new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 })
 
 export const MEMORY_TITLE = "Memory"
-export const HUB_MEMORY_DETAIL = "The learner and dreams file notes into these collections on their own. Use this page to check what they kept, correct notes, and choose which nodes sync each shared collection."
-export const NODE_MEMORY_DETAIL = "This node's memory: the shared collections it keeps or mirrors from the hub, and each project's own."
 export const LOADING_MEMORY = "Loading memory…"
 export const LOADING_COLLECTION = "Loading the collection…"
 export const LOADING_NOTE = "Loading the note…"
-export const MEMORY_UNSUPPORTED = "This node runs a Caudra too old to manage its memory from here."
+export const MEMORY_UNSUPPORTED = "This node doesn't let the hub read its memory."
 export const MEMORY_READ_ONLY = "This node lets this page read its memory but not change it."
 
 export const SHARED_SECTION = "Shared"
-export const SHARED_DETAIL = "Collections that hold beyond one project. A session sees each one shown everywhere or targeting its project."
+export const SHARED_DETAIL = "Shared collections can appear in several projects. Only the hub can change which nodes sync them."
 export const LOCAL_SECTION = "Local"
-export const LOCAL_DETAIL = "Each project's own memory. It never leaves its machine."
+export const LOCAL_DETAIL = "Each project has its own notes on this machine. Local notes never sync."
 export const NO_SHARED = "No shared collection yet."
 export const NO_LOCAL = "No project has notes of its own yet."
 export const NO_NOTES = "No notes yet."
@@ -266,7 +264,9 @@ export const MOVE_AND_DELETE = "Move notes and delete"
 export const DELETE_WITH_NOTES = "Delete collection and notes"
 const NOTES_TOO_REQUIRED = "It holds notes. Confirm that they go too."
 const UNDELETABLE = "Every project sees default, so it cannot be deleted."
-export const DELETE_NOTE_DETAIL = "The delete syncs to every node that keeps the collection."
+export const deleteNoteDetail = (machine: string, collection: string) => collection.startsWith(LOCAL_PREFIX)
+  ? `${machine} · This affects only this project's local notes.`
+  : `${machine} · The deletion syncs to every node that keeps this collection.`
 export const deleteNotesTitle = (count: number) => (count === 1 ? "Delete 1 note?" : `Delete ${count} notes?`)
 
 export const selectNote = (name: string) => `Select ${name}`

@@ -66,6 +66,14 @@ Images with a desktop, such as `desktop-ubuntu`, take desktop calls. On other im
 - `computer.handoff(name, reason)` hands the desktop to the user, for a sign-in, a captcha or a choice only they can make, and waits until they hand it back. It opens the desktop in the session's web pages and returns the user's `note`. When it returns `{ state: "waiting", hold }`, call `computer.handoff({ name, hold })` to keep waiting on the same hold. A `stopped` state means the user kept the desktop and wants you to stop waiting. Only one session at a time can hand a computer's desktop to the user.
 - After the user hands the desktop back, observe or take a new screenshot. Older screenshots and observations no longer work.
 
+## Update packages
+
+- `computer.update_plan(names)` shows what an update would do without changing anything. A linked computer stands for its template, so updating it upgrades the template and publishes its next version. `skipped` lists computers that are not updated, with why.
+- `computer.update(names)` upgrades the system packages of those computers as root. A stopped computer starts for it and stops again. A template's linked computers get the new version when they next start. Pass `{ restart_followers: true }` to restart the running ones right away, and only when the user wants that, since a restart keeps only `/home`.
+- The call waits up to 8 minutes, or what the snippet's `timeoutSec` leaves. With `finished: false` the update goes on, so call `computer.update_status(job)` to wait again. Raise `timeoutSec` for a long update.
+- Each item's `result.result` is `updated`, `up_to_date`, `published` with its `version`, `unpublished` when the template's draft was running, `skipped`, `failed` with the `error`, or `cancelled`.
+- Only one update runs at a time on a machine. When the computers to update changed since the user agreed, the call is refused, so plan again.
+
 ## Ask before you create or remove
 
 - Tell the user in the chat why you need a change before you call `create`, `start`, `stop` or `remove`.
@@ -79,7 +87,8 @@ Images with a desktop, such as `desktop-ubuntu`, take desktop calls. On other im
 ## Which calls ask
 
 - `create`, `start`, `stop`, `remove` and `upload` ask every time, unless Caudra runs with `--yolo`.
-- `images`, `list`, `get` and opening the desktop ask nothing. Neither do calls on a terminal this session opened that attach to it with `terminal` or `open`, read it with `screen` or `since`, resize it, or close it. Typing into it asks as `shell` does. A rule that denies `computer` calls, in every computer or in that one, still refuses them.
+- `update` asks once for each computer it upgrades, each template it publishes, and restarting a template's linked computers. The user can allow each once, for the session, or always, and that holds only for that computer or template.
+- `images`, `list`, `get`, `update_plan`, `update_status` and opening the desktop ask nothing. Neither do calls on a terminal this session opened that attach to it with `terminal` or `open`, read it with `screen` or `since`, resize it, or close it. Typing into it asks as `shell` does. A rule that denies `computer` calls, in every computer or in that one, still refuses them.
 - `read` asks before it reads a file. The user can allow it once, for the session, or always, and that holds only in that computer.
 - Commands, opening a shell and keys you type into a terminal ask as `shell` does, and `write` and `download` ask as a file write does. What the user allows holds only in the computer they allowed it in.
 - `screenshot`, `observe`, `wait_for` and reading the clipboard ask. The user can allow them once, for the session, or always, and that holds only in that computer.

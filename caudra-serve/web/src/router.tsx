@@ -55,7 +55,7 @@ const nodeProvidersRoute = createRoute({ getParentRoute: () => nodeRoute, path: 
 const nodeMcpRoute = createRoute({ getParentRoute: () => nodeRoute, path: "mcp", component: lazyRouteComponent(nodePages, "NodeMcpPage") })
 const nodeEnvRoute = createRoute({ getParentRoute: () => nodeRoute, path: "env", component: lazyRouteComponent(nodePages, "NodeEnvPage") })
 const nodeLibraryRoute = createRoute({ getParentRoute: () => nodeRoute, path: "library", component: lazyRouteComponent(nodePages, "NodeLibraryPage") })
-const nodeMemoryRoute = createRoute({ getParentRoute: () => nodeRoute, path: "memory", component: lazyRouteComponent(nodePages, "NodeMemoryPage") })
+const nodeMemoryRoute = createRoute({ getParentRoute: () => nodeRoute, path: "memory", validateSearch: memorySearch, component: lazyRouteComponent(nodePages, "NodeMemoryPage") })
 const nodeMemoryCollectionRoute = createRoute({ getParentRoute: () => nodeRoute, path: "memory/$collection", component: lazyRouteComponent(nodePages, "NodeMemoryCollectionPage") })
 const nodeMemoryNoteRoute = createRoute({ getParentRoute: () => nodeRoute, path: "memory/$collection/notes/$name", component: lazyRouteComponent(nodePages, "NodeMemoryNotePage") })
 const nodeSettings = lazyRouteComponent(nodePages, "NodeSettingsPage")

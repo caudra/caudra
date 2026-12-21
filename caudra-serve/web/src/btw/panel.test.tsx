@@ -210,6 +210,21 @@ test.each([
   expect(buttons.includes(NEW_THREAD)).toBe(offered)
 })
 
+test("a new thread started from its button leaves the keyboard in the question box", () => {
+  const store = answering(mock(async () => undefined))
+  act(() => store.getState().receiveBtw(SESSION, { type: "ended", ended: ANSWERED }))
+  const container = render(store)
+  const input = container.querySelector<HTMLTextAreaElement>(INPUT)!
+  const start = button(container, NEW_THREAD)!
+  start.focus()
+
+  act(() => start.click())
+
+  expect(store.getState().btwThreads[SESSION]?.exchanges).toEqual([])
+  expect(start.disabled).toBe(true)
+  expect(document.activeElement).toBe(input)
+})
+
 const PASTED = "first line\nsecond line\nthird line"
 const EDITED_PASTE = "first line\nsecond line"
 const MAIN: Draft = { text: pasteLabel({ id: 1, text: PASTED }), attachments: [], pastes: [{ id: 1, text: PASTED }] }
@@ -485,7 +500,7 @@ test.each<BtwOrigin>(["chat", "plan"])("a summary for the %s goes after the mess
   expect(store.getState().sessions[SESSION]).toBe(session)
 })
 
-test("a suggestion fills the waiting form, unsubmitted, and returns to it", () => {
+test("a suggestion fills the waiting form and its note with the reasons, unsubmitted, and returns to it", () => {
   const store = answering(mock(async () => undefined))
   openedAbout(store, false, QUESTIONS, SUMMARIZING)
   summarized(store, "question", SUGGESTED)
@@ -494,7 +509,8 @@ test("a suggestion fills the waiting form, unsubmitted, and returns to it", () =
 
   act(() => button(container, RESULT_ACTIONS.question)!.click())
 
-  expect(store.getState().askDrafts[SESSION]?.[String(WAITING.requestId)]?.answers).toEqual([{ picked: ["eu"], typed: "" }])
+  const draft = store.getState().askDrafts[SESSION]?.[String(WAITING.requestId)]
+  expect(draft).toMatchObject({ answers: [{ picked: ["eu"], typed: "" }], note: `${REGION.header}: ${SUGGESTED.suggestion!.answers[0].why}`, noting: true })
   expect(store.getState().sessions[SESSION]?.asks).toEqual([WAITING])
   expect(store.getState().btwOpen).toBeNull()
   expect(shown()).toMatchObject([{ title: filledAnswers(1) }])

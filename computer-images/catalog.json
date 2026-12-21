@@ -9,6 +9,7 @@
       "description": "Ubuntu 24.04 with XFCE, Chromium, a terminal and a text editor, shared over VNC",
       "desktop": true,
       "arch": ["amd64"],
+      "build_arch": ["amd64", "arm64"],
       "size_bytes": 385862687,
       "recommended_memory_mib": 2048
     },
@@ -16,11 +17,34 @@
       "id": "dev-ubuntu",
       "ref": "ghcr.io/caudra/computer-dev-ubuntu:latest",
       "digest": "sha256:e439b9b9ddbce404bda91edc5fc9f3d90be69a784759b7a73747f6d21d46943c",
+      "manifests": {
+        "amd64": "sha256:a16ebb12ba3864735813b9281cb9129433b93ef62d4c4fca7702dcb0ce2c9062",
+        "arm64": "sha256:a89a7bd4cea3f062cbea959a3a3f8b8bde4fc2f66af89196210bf4175a0475d0"
+      },
       "title": "Ubuntu for development",
       "description": "Ubuntu 24.04 with build tools, git, Python, Node.js and Bun, and no desktop",
       "desktop": false,
       "arch": ["amd64", "arm64"],
       "size_bytes": 284868754
+    },
+    {
+      "id": "desktop-kali",
+      "ref": "ghcr.io/caudra/computer-desktop-kali:latest",
+      "title": "Kali desktop",
+      "description": "Kali Linux with XFCE, its command-line security tools, Burp Suite, Wireshark, ZAP, Ghidra and Chromium, shared over VNC",
+      "desktop": true,
+      "arch": ["amd64"],
+      "recommended_memory_mib": 2048,
+      "preview": true
+    },
+    {
+      "id": "dev-kali",
+      "ref": "ghcr.io/caudra/computer-dev-kali:latest",
+      "title": "Kali for security testing",
+      "description": "Kali Linux with its command-line security tools, build tools, git, Python, Node.js, Bun, Go and Rust, and no desktop",
+      "desktop": false,
+      "arch": ["amd64"],
+      "preview": true
     }
   ]
 }

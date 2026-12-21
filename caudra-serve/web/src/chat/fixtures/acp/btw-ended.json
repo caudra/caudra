@@ -51,10 +51,10 @@
           "question": 1,
           "pick": [
             "eu"
-          ]
+          ],
+          "why": "The deploy already runs in eu."
         }
-      ],
-      "why": "The deploy already runs in eu."
+      ]
     }
   }
 ]

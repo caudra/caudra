@@ -559,11 +559,11 @@ internal class ChatController(
         return current?.forms?.get(ask)
     }
 
-    fun applySuggestion(ask: QuestionAsk, drafts: List<QuestionDraft>): List<QuestionDraft>? {
+    fun applySuggestion(ask: QuestionAsk, drafts: List<QuestionDraft>, note: String = ""): SideForm.Applied? {
         val form = formFor(ask) ?: return null
         val last = side.exchanges.lastOrNull() ?: return null
         if (form !== side.about || last.formKey !== form.key || !side.canSuggest || side.busy) return null
-        val next = form.apply(drafts, last.suggestion ?: return null)
+        val next = form.apply(drafts, note, last.suggestion ?: return null)
         if (next == null) {
             side.error = "The suggestion didn’t change any answers."
             return null
@@ -655,9 +655,9 @@ internal class ChatController(
         return answer(ask, ask.selected(option))
     }
 
-    fun submit(ask: QuestionAsk, drafts: List<QuestionDraft>, reviewed: Boolean): Boolean {
+    fun submit(ask: QuestionAsk, drafts: List<QuestionDraft>, reviewed: Boolean, note: String = ""): Boolean {
         if (!reviewed) return false
-        return answer(ask, ask.reply(drafts) ?: return false)
+        return answer(ask, ask.reply(drafts, note) ?: return false)
     }
 
     fun submitSecret(ask: QuestionAsk, value: String, reviewed: Boolean): Boolean {

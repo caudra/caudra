@@ -112,7 +112,7 @@ class MakeTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory(prefix="make test ")
         self.addCleanup(self.temporary.cleanup)
-        self.root = Path(self.temporary.name)
+        self.root = Path(self.temporary.name).resolve()
         shutil.copyfile(ROOT / "Makefile", self.root / "Makefile")
         (self.root / "scripts").mkdir()
         for script in ("cargo-cache.mk", "changed-tests.py", "changed-lint.py"):
@@ -165,6 +165,7 @@ class MakeTests(unittest.TestCase):
                 "--no-print-directory",
                 f"CARGO={python} {probe} cargo",
                 f"PYTHON={python} {probe} python",
+                "SIGN_MACOS=",
                 *arguments,
             ],
             cwd=self.root,
@@ -409,6 +410,27 @@ class MakeTests(unittest.TestCase):
             script["args"],
             ["scripts/mcp-servers.py", "test", "-E", "test(everything)"],
         )
+
+    def test_macos_signs_the_build_and_both_install_profiles(self):
+        root = str(self.root / "custom install")
+        self.env["CARGO_INSTALL_ROOT"] = root
+        for target in ("build", "install", "install-fast"):
+            with self.subTest(target=target):
+                result = self.run_make(
+                    target, "SIGN_MACOS=$(PYTHON) scripts/sign-macos.py"
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                [sign] = [r["args"] for r in self.records() if r["kind"] == "python"]
+                [cargo] = self.cargo_args()
+                if target == "build":
+                    self.assertIn("--message-format=json-render-diagnostics", cargo)
+                    self.assertEqual(sign, ["scripts/sign-macos.py", "--cargo"])
+                else:
+                    self.assertEqual(cargo[-2:], ["--root", root])
+                    self.assertEqual("release-fast" in cargo, target == "install-fast")
+                    self.assertEqual(
+                        sign, ["scripts/sign-macos.py", f"{root}/bin/caudra"]
+                    )
 
     def test_run_preserves_cargo_separator_and_quoted_arguments(self):
         result = self.run_make("run", "ARGS=-- auth login --label 'two words'")

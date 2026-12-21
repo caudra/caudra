@@ -1,0 +1,267 @@
+import { z } from "zod"
+
+import { computersPath } from "@/computers/api"
+import { Refused, signedIn } from "@/lib/api"
+import type { NodeId } from "@/lib/node"
+import type { PillTone } from "@/lib/state-tone"
+import type { Fetch, TokenStorage } from "@/store/shell"
+
+const POST = "POST"
+const JSON_HEADERS = { "Content-Type": "application/json" }
+export const UPDATES_ROUTE = "_updates"
+/** What an older node answers for the update route, which it reads as a computer's name. */
+const NOT_FOUND = 404
+const NO_UPDATE_ROUTE = new Set([NOT_FOUND, 405])
+/** What a node answers a start while another update runs: `RUNNING` in `caudra-serve/src/computers/updates.rs`. */
+const CONFLICT = 409
+/** The update protocol this page speaks: `PROTOCOL` in `caudra-serve/src/computers/updates.rs`. */
+export const UPDATE_PROTOCOL = 1
+
+const targetSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  /** A template's draft, whose upgrade becomes the template's next version. */
+  template: z.boolean(),
+  running: z.boolean(),
+  /** The linked computers chosen that get this template's update. */
+  linked: z.array(z.string()),
+})
+const skipSchema = z.object({ name: z.string(), reason: z.string() })
+const planSchema = z.object({ targets: z.array(targetSchema), skipped: z.array(skipSchema) })
+export const UPDATE_PHASES = ["waiting", "starting", "upgrading", "stopping", "sealing", "previewing", "publishing"] as const
+/** How one computer's update goes: `UpdateProgress` in `caudra-computer/src/registry/update.rs`. */
+const progressSchema = z.object({
+  phase: z.enum(UPDATE_PHASES),
+  /** The last line the package manager wrote. */
+  line: z.string().nullable(),
+})
+/** What one computer's update came to: `UpdateResult` in `caudra-computer/src/registry/update.rs`. */
+const resultSchema = z.discriminatedUnion("result", [
+  z.object({ result: z.literal("updated") }),
+  z.object({ result: z.literal("up_to_date") }),
+  z.object({ result: z.literal("published"), version: z.number() }),
+  z.object({ result: z.literal("unpublished") }),
+  z.object({ result: z.literal("skipped"), reason: z.string() }),
+  z.object({ result: z.literal("failed"), error: z.string() }),
+  z.object({ result: z.literal("cancelled") }),
+])
+/** A linked computer that follows a template an update published. */
+const followerSchema = z.object({ id: z.string(), name: z.string(), boot: z.number(), running: z.boolean() })
+const itemSchema = z.object({
+  target: targetSchema,
+  progress: progressSchema.nullable(),
+  result: resultSchema.nullable(),
+  /** The followers the node restarted itself, when the job asked it to. */
+  restarted: z.array(z.object({ name: z.string(), error: z.string().nullable() })),
+  /** Once its template published a version, the linked computers that follow it. */
+  followers: z.array(followerSchema),
+})
+const jobSchema = z.object({
+  protocol: z.literal(UPDATE_PROTOCOL),
+  job: z.number(),
+  finished: z.boolean(),
+  items: z.array(itemSchema),
+  skipped: z.array(skipSchema),
+})
+const jobsSchema = z.object({ jobs: z.array(jobSchema) })
+const refusalSchema = z.object({ error: z.string(), reason: z.string() })
+const restartedSchema = z.object({ results: z.array(z.object({ id: z.string(), error: z.string().nullable() })) })
+
+export type UpdateTarget = z.infer<typeof targetSchema>
+export type UpdateSkip = z.infer<typeof skipSchema>
+export type UpdatePlan = z.infer<typeof planSchema>
+export type UpdatePhase = (typeof UPDATE_PHASES)[number]
+export type UpdateResult = z.infer<typeof resultSchema>
+export type UpdateFollower = z.infer<typeof followerSchema>
+export type UpdateItem = z.infer<typeof itemSchema>
+export type UpdateJob = z.infer<typeof jobSchema>
+export type RestartResult = z.infer<typeof restartedSchema>["results"][number]
+
+/** A computer to restart, as long as it still runs boot `boot`. */
+export interface RestartTarget {
+  id: string
+  boot: number
+}
+
+export interface UpdatesApi {
+  /** What updating computers `names`, else every computer, would upgrade and skip, changing nothing. */
+  plan: (names: string[] | null) => Promise<UpdatePlan>
+  start: (names: string[] | null) => Promise<UpdateJob>
+  /** The jobs the node runs and those that ended in the last minutes. */
+  list: () => Promise<UpdateJob[]>
+  /** Job `job` as it stands, cancelling it first when `cancel`. */
+  status: (job: number, cancel: boolean) => Promise<UpdateJob>
+  restart: (targets: RestartTarget[]) => Promise<RestartResult[]>
+}
+
+export const UPDATE = "Update"
+export const UPDATE_ALL = "Update all"
+export const UPDATING = "Updating…"
+export const NO_UPDATE_ROUTE_TEXT = "Update Caudra on this machine to update its computers."
+export const UPDATE_DETAIL = "Caudra upgrades the system packages of each computer, a few at a time."
+export const READING_PLAN = "Checking what to update…"
+export const NOTHING_TO_UPDATE = "None of these computers can be updated."
+export const WILL_UPDATE = "To update"
+export const WILL_SKIP = "Skipped"
+export const TEMPLATE = "Template"
+export const STOPPED_NOTE = "Stopped. Starts for the update, then stops again."
+export const RUNNING_DRAFT_NOTE = "Running, so it gets the upgrade but publishes no version. Stop it first to publish one."
+export const CANCEL_UPDATE = "Cancel update"
+export const HIDE = "Close"
+export const DONE = "Done"
+export const SHOW = "Show"
+export const DISMISS = "Dismiss"
+export const WAITING = "Waiting"
+export const UPDATE_GONE = "This update is no longer listed, so its results are gone."
+export const RESTART_SELECTED = "Restart selected"
+export const RESTARTED = "Restarted"
+export const RESTARTING = "Restarting…"
+export const RESTART_DETAIL = "They keep running the old version until they restart. A restart ends their programs. Files in /home stay."
+export const RUNNING = "Running"
+export const STOPPED = "Stopped"
+export const STOPPED_FOLLOWER = "Gets the new version at its next start."
+const UNPUBLISHED_DETAIL = "The draft was running, so it kept the upgrade but no version was published."
+export const PHASE_LABELS: Record<UpdatePhase, string> = {
+  waiting: WAITING,
+  starting: "Starting",
+  upgrading: "Upgrading",
+  stopping: "Stopping",
+  sealing: "Sealing",
+  previewing: "Testing",
+  publishing: "Publishing",
+}
+
+export function updatesPath(node: NodeId): string {
+  return `${computersPath(node)}/${UPDATES_ROUTE}`
+}
+
+/** Whether `error` is how a node too old to update computers answers their route: without a refusal of its own. */
+export function outdatedUpdates(error: unknown): boolean {
+  return error instanceof Refused && NO_UPDATE_ROUTE.has(error.status) && !refusalSchema.safeParse(error.details).success
+}
+
+/** Whether `error` says the node no longer lists the job, as after it restarted. */
+export function jobGone(error: unknown): boolean {
+  return error instanceof Refused && error.status === NOT_FOUND && refusalSchema.safeParse(error.details).success
+}
+
+/** Whether `error` is how a node refuses a start while another update runs. */
+export function updateRunning(error: unknown): boolean {
+  return error instanceof Refused && error.status === CONFLICT
+}
+
+/** `node`'s update route, as the signed-in browser. */
+export function updatesApi(fetch: Fetch, storage: TokenStorage, node: NodeId): UpdatesApi {
+  const signed = signedIn(fetch, storage)
+  const path = updatesPath(node)
+  const send = async (body: object) => (await signed(path, { method: POST, headers: JSON_HEADERS, body: JSON.stringify({ protocol: UPDATE_PROTOCOL, ...body }) })).json()
+  const named = (names: string[] | null) => (names === null ? {} : { names })
+  return {
+    plan: async (names) => planSchema.parse(await send({ action: "plan", ...named(names) })),
+    start: async (names) => jobSchema.parse(await send({ action: "start", ...named(names) })),
+    list: async () => jobsSchema.parse(await send({ action: "list" })).jobs,
+    status: async (job, cancel) => jobSchema.parse(await send({ action: cancel ? "cancel" : "status", job })),
+    restart: async (targets) => restartedSchema.parse(await send({ action: "restart", targets })).results,
+  }
+}
+
+/** The job a page that opens shows: the one still running, if any. */
+export function runningJob(jobs: readonly UpdateJob[]): UpdateJob | null {
+  return jobs.find((job) => !job.finished) ?? null
+}
+
+/** Whether computer `id` waits for or goes through an update of `job` now. */
+export function isUpdating(job: UpdateJob | null | undefined, id: string): boolean {
+  return job?.finished === false && job.items.some((item) => item.target.id === id && item.result === null)
+}
+
+function names(list: readonly string[]): string {
+  return list.join(", ")
+}
+
+/** What the plan says of a target beside its name. */
+export function targetNotes(target: UpdateTarget): string[] {
+  const notes: string[] = []
+  if (target.template) notes.push(target.linked.length > 0 ? `Publishes a new version. Linked: ${names(target.linked)}` : "Publishes a new version.")
+  if (!target.running) notes.push(STOPPED_NOTE)
+  else if (target.template) notes.push(RUNNING_DRAFT_NOTE)
+  return notes
+}
+
+function computers(count: number): string {
+  return count === 1 ? "1 computer" : `${count} computers`
+}
+
+/** What a plan comes to in one line, such as "Updates 3 computers, 1 of them a template. Skips 1." */
+export function planSummary(plan: UpdatePlan): string {
+  const count = plan.targets.length
+  const templates = plan.targets.filter((target) => target.template).length
+  const which = templates === 0 ? "" : count === 1 ? ", a template" : `, ${templates} of them ${templates === 1 ? "a template" : "templates"}`
+  const updates = count === 0 ? "Updates nothing." : `Updates ${computers(count)}${which}.`
+  return plan.skipped.length === 0 ? updates : `${updates} Skips ${plan.skipped.length}.`
+}
+
+export function startLabel(count: number): string {
+  return `Update ${computers(count)}`
+}
+
+export function updateTitle(machine: string | null): string {
+  return machine === null ? "Update computers" : `Update computers on ${machine}`
+}
+
+/** How a result reads: its label and tone, and what it says beyond them. */
+export function resultText(result: UpdateResult): { label: string; tone: PillTone; detail: string | null } {
+  switch (result.result) {
+    case "updated":
+      return { label: "Updated", tone: "ok", detail: null }
+    case "up_to_date":
+      return { label: "Up to date", tone: "muted", detail: null }
+    case "published":
+      return { label: `Published v${result.version}`, tone: "ok", detail: null }
+    case "unpublished":
+      return { label: "Not published", tone: "warn", detail: UNPUBLISHED_DETAIL }
+    case "skipped":
+      return { label: "Skipped", tone: "muted", detail: result.reason }
+    case "failed":
+      return { label: "Failed", tone: "error", detail: result.error }
+    case "cancelled":
+      return { label: "Cancelled", tone: "muted", detail: null }
+  }
+}
+
+/** How far `job` got, such as "2 of 3 done". */
+export function jobProgress(job: UpdateJob): string {
+  return `${job.items.filter((item) => item.result !== null).length} of ${job.items.length} done`
+}
+
+/** What `job`'s items came to, such as "2 updated, 1 failed". */
+export function jobSummary(job: UpdateJob): string {
+  const counts = new Map<string, number>()
+  for (const item of job.items) {
+    const label = item.result === null ? WAITING : resultText(item.result).label
+    counts.set(label, (counts.get(label) ?? 0) + 1)
+  }
+  return [...counts].map(([label, count]) => `${count} ${label.toLowerCase()}`).join(", ") || "Nothing updated"
+}
+
+export function jobBanner(job: UpdateJob): string {
+  return job.finished ? `Update finished: ${jobSummary(job)}.` : `Updating ${computers(job.items.length)}, ${jobProgress(job)}.`
+}
+
+/** The items whose template published a version that linked computers follow, which may restart onto it. */
+export function restartable(job: UpdateJob): UpdateItem[] {
+  return job.finished ? job.items.filter((item) => item.result?.result === "published" && item.followers.length > 0) : []
+}
+
+export function followersTitle(template: string, version: number): string {
+  return `Restart computers linked to ${template} onto v${version}`
+}
+
+/** The followers chosen that can restart: only those running, each fenced to the boot the page saw. */
+export function restartTargets(followers: readonly UpdateFollower[], chosen: ReadonlySet<string>): RestartTarget[] {
+  return followers.filter((follower) => follower.running && chosen.has(follower.id)).map(({ id, boot }) => ({ id, boot }))
+}
+
+export function restartLabel(name: string): string {
+  return `Restart ${name}`
+}

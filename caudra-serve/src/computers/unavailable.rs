@@ -15,10 +15,37 @@ pub(crate) struct ErrorReply {
     pub(crate) reason: &'static str,
 }
 
-#[cfg(any(test, not(target_os = "linux")))]
+#[cfg(not(caudra_computers))]
+pub(crate) mod reach {
+    use std::sync::Arc;
+
+    use caudra_agent::tools::native::computer::wire::{AgentCall, AgentReply};
+    use caudra_agent::tools::native::computer::{Answer, ComputerReach};
+    use caudra_storage::StateDir;
+
+    const UNSUPPORTED: &str = "computer is unavailable: hosting computers requires Linux with KVM or a native Apple Silicon build on macOS 14 or later";
+
+    struct Unavailable;
+
+    impl ComputerReach for Unavailable {
+        fn call(&self, _: AgentCall) -> Answer {
+            Box::pin(async { AgentReply::Error(UNSUPPORTED.to_owned()) })
+        }
+
+        fn unavailable(&self) -> Option<String> {
+            Some(UNSUPPORTED.to_owned())
+        }
+    }
+
+    pub fn computer_reach(_: StateDir) -> Arc<dyn ComputerReach> {
+        Arc::new(Unavailable)
+    }
+}
+
+#[cfg(any(test, not(caudra_computers)))]
 pub(crate) use answer::routes;
 
-#[cfg(any(test, not(target_os = "linux")))]
+#[cfg(any(test, not(caudra_computers)))]
 mod answer {
     use axum::response::{IntoResponse, Response};
     use axum::routing::any;

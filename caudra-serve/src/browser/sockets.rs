@@ -104,7 +104,7 @@ pub(super) async fn viewer(
                 return ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error).into_response();
             }
         };
-        Some(policy.channel(LinkService::Browser, &directory, admitted))
+        Some(policy.channel(LinkService::Browser, Some(&directory), admitted))
     } else {
         None
     };
@@ -343,7 +343,7 @@ mod tests {
                 });
                 let channel = source.channel(
                     LinkService::Browser,
-                    &root,
+                    Some(&root),
                     PolicyAdmission(source.snapshot().revision),
                 );
                 let (server, client) = duplex(SOCKET_BYTES);

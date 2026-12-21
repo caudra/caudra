@@ -18,6 +18,7 @@ bus_answers() {
 }
 
 if [ "$(id -u)" = 0 ]; then
+    IFS=: read -r user _ _ _ _ home _ < <(getent passwd 1000)
     exec 9>/run/start-desktop.lock
     flock -w 60 9
     serving && exit 0
@@ -28,7 +29,7 @@ if [ "$(id -u)" = 0 ]; then
     fi
     rm -f "$x_lock" /tmp/.X11-unix/X1
     install -d /run/dbus
-    install -d -m700 -o ubuntu -g ubuntu "$XDG_RUNTIME_DIR"
+    install -d -m700 -o "$user" -g "$user" "$XDG_RUNTIME_DIR"
     [ -s /etc/machine-id ] || dbus-uuidgen >/etc/machine-id
     if ! bus_answers --system; then
         rm -f /run/dbus/pid
@@ -39,8 +40,8 @@ if [ "$(id -u)" = 0 ]; then
     exec 8<"${VNC_PASSWORD_FILE:?need VNC_PASSWORD_FILE}"
     unset VNC_PASSWORD_FILE
     # setpriv execs in place, so the lock stays held until the VNC server is up.
-    exec env HOME=/home/ubuntu USER=ubuntu LOGNAME=ubuntu \
-        setpriv --reuid=ubuntu --regid=ubuntu --init-groups -- "$0"
+    exec env HOME="$home" USER="$user" LOGNAME="$user" \
+        setpriv --reuid="$user" --regid="$user" --init-groups -- "$0"
 fi
 password=$(cat <&8)
 exec 8<&-

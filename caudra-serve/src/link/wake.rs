@@ -18,7 +18,6 @@ use futures_lite::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use serde_json::{Value, json};
 use tokio::runtime::Handle;
 
-use super::linked::LinkedNode;
 use super::{LinkHub, NodeRecord, blocking, now_ms};
 use crate::access::{Action, Requester, Resource, Target, authorize};
 use crate::acp_socket::SOCKET_LIMITS;
@@ -106,11 +105,11 @@ impl LinkHub {
                     .map_err(|refusal| refused(refusal.to_string()))?;
                 linked
                     .agent_host(cwd, new)
-                    .map(|attached| attached.link.clone())
+                    .map(|attached| attached.node(&self.auth))
                     .map_err(|refusal| deferred(refusal.to_string()))
             });
         match placed {
-            Some(Ok(link)) => return Ok(Arc::new(LinkedNode::new(link, Arc::clone(&self.auth)))),
+            Some(Ok(node)) => return Ok(Arc::new(node)),
             Some(Err(refusal)) => return Err(refusal),
             None => {}
         }

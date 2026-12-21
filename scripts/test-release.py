@@ -1527,6 +1527,20 @@ class ReleaseWorkflowTests(unittest.TestCase):
             self.assertIn("${GITHUB_REF_NAME#v}", jobs[job])
         self.assertIn("-e GITHUB_REF_NAME", jobs["build-linux"])
 
+    def test_signing_follows_strip_and_verifies_the_archived_mac_binary(self):
+        _, jobs = self.workflow("release")
+        job = jobs["build-other"]
+        commands = [
+            'strip "$binary"',
+            'python3 scripts/sign-macos.py "$binary"',
+            '"$binary" --version',
+            'package tar czf "${archive}"',
+            'tar xzf "$archive" -C "$unpacked" "$BINARY_NAME"',
+            'python3 scripts/sign-macos.py --verify "$unpacked/$BINARY_NAME"',
+        ]
+        positions = [job.index(command) for command in commands]
+        self.assertEqual(positions, sorted(positions))
+
     def test_guest_cache_is_shared_and_restored_before_any_cargo_build(self):
         shared = ("rust-toolchain.toml", "scripts/wasm_guest_build.py")
         for action_path, script, sources in (

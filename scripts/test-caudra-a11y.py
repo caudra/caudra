@@ -19,7 +19,7 @@ from unittest import mock
 HELPER = (
     Path(__file__).resolve().parent.parent
     / "computer-images"
-    / "desktop-ubuntu"
+    / "desktop"
     / "caudra-a11y"
 )
 ANY_PROPERTY_TYPE = 0

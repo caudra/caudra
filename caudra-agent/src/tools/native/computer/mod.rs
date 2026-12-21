@@ -49,8 +49,9 @@ use self::transfer::{read_approved, write_approved};
 use self::wire::{
     ActReply, AgentCall, AgentReply, AgentRequest, ComputerReview, ControlReply,
     DEFAULT_EXEC_TIMEOUT_SECS, DescribeReply, DesktopReply, ExecReply, HoldState, InputReply,
-    MAX_EXEC_TIMEOUT_SECS, MIN_EXEC_TIMEOUT_SECS, MarksReply, ObserveReply, PROTOCOL_VERSION,
-    PointerButton, PreviewReply, PrivateKind, PrivateLaunch, ScreenshotReply, WaitForReply,
+    MAX_EXEC_TIMEOUT_SECS, MIN_EXEC_TIMEOUT_SECS, MIN_WAIT_SECS, MarksReply, ObserveReply,
+    PROTOCOL_VERSION, PointerButton, PreviewReply, PrivateKind, PrivateLaunch, ScreenshotReply,
+    UpdatePlanReply, UpdateTargetReply, WaitForReply,
 };
 use super::typst::{canonical, filesystem_intent};
 use crate::code::app_tabs::{self, Opening};
@@ -76,7 +77,7 @@ use crate::tools::{DescriptionContext, ToolAudience, ToolContext, resolve_path};
 use crate::types::{AgentEvent, TextOutput, ToolOutput};
 
 pub const NAME: &str = "computer";
-pub const DESCRIPTION: &str = "Create, run and control the Linux computers of `caudra serve` through the `computer` module in the code tool: `await computer.exec(name, command)`, then `read`, `write`, `terminal` and the rest. See `help(\"computer\")` in a snippet. Creating, starting, stopping, removing and uploading ask the user every time, unless Caudra runs with `--yolo`.";
+pub const DESCRIPTION: &str = "Create, run and control the Linux computers of `caudra serve` through the `computer` module in the code tool: `await computer.exec(name, command)`, then `read`, `write`, `terminal` and the rest. See `help(\"computer\")` in a snippet. Creating, starting, stopping, removing and uploading ask the user every time, unless Caudra runs with `--yolo`. `update` upgrades the packages of computers and templates the user approves.";
 pub const UNAVAILABLE: &str = "computer is unavailable: it needs a `caudra serve` with computers running for this state directory";
 const ACTION_FIELD: &str = "action";
 const TERMINAL_FIELD: &str = "terminal";
@@ -191,6 +192,9 @@ const ACTIONS: &[&str] = &[
     "wait_for",
     RUN_ACTION,
     STEP_ACTION,
+    "update",
+    "update_plan",
+    "update_status",
 ];
 const RUN_ACTION: &str = "run";
 const STEP_ACTION: &str = "step";
@@ -244,6 +248,14 @@ const NODE_SEPARATOR: char = '/';
 const LINKED_RESET: &str = "only the private /home survives a restart";
 const DELETE_HOME: &str = "removing this computer deletes its private /home";
 const ANOTHER_SESSIONS: &str = "opened by another session";
+const UPDATE_RESOURCE: &str = "computer_update";
+const TEMPLATE_RESOURCE: &str = "computer_template";
+/// What an update's call leaves of the snippet's time to answer with the job as it stands.
+const UPDATE_MARGIN: Duration = Duration::from_secs(10);
+const UPGRADE_AS_ROOT: &str = "Upgrade packages as root";
+const STARTS_STOPPED: &str = "a stopped computer starts for it and stops again";
+const NOTHING_TO_UPDATE: &str = "Nothing to update";
+const NO_NAMES: &str = "Name the computers to update in names.";
 
 static ACTION_PARAM: ParamSchema = ParamSchema::Enum {
     variants: ACTIONS,
@@ -483,6 +495,18 @@ static NODE_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::String,
     description: "The id of the linked machine that runs the computer: the session's own machine by default.",
 };
+static NAMES_PARAM: ParamSchema = ParamSchema::Array {
+    items: &NAME_PARAM,
+    description: "For update and update_plan, the computers to update. A linked computer stands for its template.",
+};
+static RESTART_FOLLOWERS_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::Bool,
+    description: "For update, restart each template's running linked computers once it published a new version.",
+};
+static JOB_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::Integer,
+    description: "For update_status, the job an update answered.",
+};
 static PROPERTIES: &[Property] = &[
     (ACTION_FIELD, &ACTION_PARAM, true, &[]),
     (NODE_FIELD, &NODE_PARAM, false, &[]),
@@ -543,6 +567,9 @@ static PROPERTIES: &[Property] = &[
     ("images", &IMAGES_PARAM, false, &[]),
     ("resume", &RESUME_PARAM, false, &[]),
     ("guidance", &GUIDANCE_PARAM, false, &[]),
+    ("names", &NAMES_PARAM, false, &[]),
+    ("restart_followers", &RESTART_FOLLOWERS_PARAM, false, &[]),
+    ("job", &JOB_PARAM, false, &[]),
 ];
 static SCHEMA: ParamSchema = ParamSchema::Object {
     properties: PROPERTIES,
@@ -679,12 +706,22 @@ impl Tool for ComputerTool {
                     once,
                 }
             }
-            _ => Request::Agent(parsed(fields)?),
+            _ => {
+                let request = parsed(fields)?;
+                if let AgentRequest::Update { names, .. } | AgentRequest::UpdatePlan { names } =
+                    &request
+                    && names.is_empty()
+                {
+                    return Err(ParseError::custom(NO_NAMES));
+                }
+                Request::Agent(request)
+            }
         };
         Ok(Box::new(ComputerCall {
             request,
             node,
             approved: OnceLock::new(),
+            planned: OnceLock::new(),
         }))
     }
 }
@@ -831,6 +868,8 @@ struct ComputerCall {
     node: Option<String>,
     /// One review fixes the ID, boot and desktop control generation together.
     approved: OnceLock<Placed>,
+    /// The update plan the user was asked about, which the update then carries.
+    planned: OnceLock<UpdatePlanReply>,
 }
 
 /// Where a call's requests go: the machine that runs the computer, and the computer the user was
@@ -940,10 +979,7 @@ impl Placed {
     }
 
     fn guest(&self) -> String {
-        let computer = match &self.node {
-            Some(node) => format!("{node}{NODE_SEPARATOR}{}", self.id),
-            None => self.id.clone(),
-        };
+        let computer = on_node(self.node.as_deref(), &self.id);
         match self.boot() {
             Some(boot) => format!("{computer}@{boot}"),
             None => computer,
@@ -1296,6 +1332,125 @@ fn forced(mut intent: PermissionIntent) -> PermissionIntent {
     intent
 }
 
+/// Computer `id` as grants name it: behind the linked machine's id on another machine.
+fn on_node(node: Option<&str>, id: &str) -> String {
+    match node {
+        Some(node) => format!("{node}{NODE_SEPARATOR}{id}"),
+        None => id.to_owned(),
+    }
+}
+
+fn quoted(names: &[String]) -> String {
+    names
+        .iter()
+        .map(|name| format!("`{name}`"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// What the user is asked before an update that `plan` plans: each independent computer's
+/// upgrade, each template's new version, and restarting the template's running linked computers
+/// when `restart_followers` asks for it. Grants name each by its ID without a boot, so they hold
+/// across restarts. A plan that upgrades nothing is refused with why.
+fn update_intent(
+    plan: &UpdatePlanReply,
+    restart_followers: bool,
+    node: Option<&str>,
+) -> Result<PermissionIntent, ToolError> {
+    let skipped = plan
+        .skipped
+        .iter()
+        .map(|skip| format!("`{}` ({})", skip.name, skip.reason))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if plan.targets.is_empty() {
+        return Err(ToolError::new(
+            ToolFailure::InvalidInput,
+            format!("{NOTHING_TO_UPDATE}: {skipped}."),
+        ));
+    }
+    let resource =
+        |kind: &str, target: &UpdateTargetReply, action: ComputerAction| PermissionResource {
+            kind: PermissionResourceKind::Custom { name: kind.into() },
+            value: target.name.clone(),
+            access: Some(PermissionResourceAccess::Write),
+            protected: false,
+            requires_prompt: false,
+            attributes: BTreeMap::from([
+                (
+                    COMPUTER_ATTRIBUTE.to_owned(),
+                    on_node(node, &target.id.to_string()),
+                ),
+                (
+                    COMPUTER_ACTION_ATTRIBUTE.to_owned(),
+                    action.as_str().to_owned(),
+                ),
+            ]),
+        };
+    let mut resources = Vec::new();
+    let mut place = vec![match node {
+        Some(node) => format!("{UPGRADE_AS_ROOT} {ON_MACHINE} `{node}`"),
+        None => UPGRADE_AS_ROOT.to_owned(),
+    }];
+    for target in &plan.targets {
+        if !target.template {
+            resources.push(resource(UPDATE_RESOURCE, target, ComputerAction::Update));
+            place.push(format!("computer `{}`", target.name));
+            continue;
+        }
+        resources.push(resource(
+            TEMPLATE_RESOURCE,
+            target,
+            ComputerAction::PublishTemplate,
+        ));
+        let mut text = format!(
+            "template `{}`: publishes a new version, which its linked computers get when they next start",
+            target.name
+        );
+        if !target.linked.is_empty() {
+            let _ = write!(text, ", {} among them", quoted(&target.linked));
+        }
+        if restart_followers {
+            resources.push(resource(
+                TEMPLATE_RESOURCE,
+                target,
+                ComputerAction::RestartFollowers,
+            ));
+            text.push_str(", then restarts the running ones");
+        }
+        place.push(text);
+    }
+    place.push(STARTS_STOPPED.to_owned());
+    if !skipped.is_empty() {
+        place.push(format!("skipped: {skipped}"));
+    }
+    let mut scopes: Vec<String> = Vec::new();
+    for resource in &resources {
+        if !scopes.contains(&resource.value) {
+            scopes.push(resource.value.clone());
+        }
+    }
+    Ok(PermissionIntent::new(
+        PermissionScopes {
+            scopes,
+            ..PermissionScopes::default()
+        },
+        resources,
+        PermissionRisk::High,
+    )
+    .with_place(place.join(" · ")))
+}
+
+/// How long an update call may wait for its job: the server's own limit, or what the snippet's
+/// deadline leaves.
+fn update_wait(ctx: &ToolContext) -> Result<Option<u64>, String> {
+    Ok(ctx.deadline.remaining()?.map(|left| {
+        left.saturating_sub(UPDATE_MARGIN)
+            .as_secs()
+            .max(MIN_WAIT_SECS)
+    }))
+}
+
 impl ToolInvocation for ComputerCall {
     fn start_header(&self, _root: &Path) -> HeaderFuture {
         HeaderFuture::Ready(HeaderResult::plain(header(&self.request)))
@@ -1321,7 +1476,9 @@ impl ToolInvocation for ComputerCall {
                 | AgentRequest::Screenshot { .. }
                 | AgentRequest::Observe { .. }
                 | AgentRequest::WaitFor { .. }
-                | AgentRequest::Clipboard { text: None, .. },
+                | AgentRequest::Clipboard { text: None, .. }
+                | AgentRequest::UpdatePlan { .. }
+                | AgentRequest::UpdateStatus { .. },
             ) => ToolEffect::ReadOnly,
             _ => registered,
         }
@@ -1496,9 +1653,22 @@ impl ToolInvocation for ComputerCall {
                         )
                         .with_place(placed.place())
                     }
-                    AgentRequest::Images | AgentRequest::Published {} | AgentRequest::List => {
+                    AgentRequest::Images
+                    | AgentRequest::Published {}
+                    | AgentRequest::List
+                    | AgentRequest::UpdatePlan { .. }
+                    | AgentRequest::UpdateStatus { .. } => {
                         metadata(action(request), BTreeMap::new())
                     }
+                    AgentRequest::Update {
+                        names,
+                        restart_followers,
+                        ..
+                    } => update_intent(
+                        self.update_plan(ctx, names).await?,
+                        *restart_followers,
+                        self.node.as_deref(),
+                    )?,
                     AgentRequest::Desktop { name } | AgentRequest::Handoff { name, .. } => {
                         let placed = self.placed(ctx, name).await?;
                         metadata(
@@ -1560,6 +1730,7 @@ impl ToolInvocation for ComputerCall {
                     | AgentRequest::Templates { .. }
                     | AgentRequest::Launches { .. }
                     | AgentRequest::Firewall { .. }
+                    | AgentRequest::Updates { .. }
                     | AgentRequest::Exec { .. }
                     | AgentRequest::Upload { .. }
                     | AgentRequest::Download { .. }
@@ -1647,6 +1818,7 @@ impl ToolInvocation for ComputerCall {
                 request,
                 node,
                 approved,
+                planned,
             } = *self;
             let approved = approved.into_inner();
             let control = approved.as_ref().and_then(|placed| placed.control);
@@ -1673,6 +1845,17 @@ impl ToolInvocation for ComputerCall {
                 Request::Agent(request @ AgentRequest::WaitFor { .. }) => {
                     waited(ctx, request, aim).await
                 }
+                Request::Agent(AgentRequest::Update {
+                    names,
+                    restart_followers,
+                    ..
+                }) => update(ctx, names, restart_followers, planned.into_inner(), aim).await,
+                Request::Agent(AgentRequest::UpdateStatus { job, .. }) => match update_wait(ctx) {
+                    Ok(wait_sec) => {
+                        ask(ctx, AgentRequest::UpdateStatus { job, wait_sec }, aim).await
+                    }
+                    Err(message) => Err(message),
+                },
                 Request::Agent(request) if inputs(&request) => {
                     acted(ctx, request, aim, control).await
                 }
@@ -1784,6 +1967,34 @@ async fn agent(
         }
     }
     answer
+}
+
+/// Updates computers `names` as `planned`, the plan the user was asked about, plans it, which the
+/// server refuses once it plans otherwise. Without one, as when no prompt was raised, the server's
+/// plan now is the one sent.
+async fn update(
+    ctx: &ToolContext,
+    names: Vec<String>,
+    restart_followers: bool,
+    planned: Option<UpdatePlanReply>,
+    aim: &Aim<'_>,
+) -> Result<Value, String> {
+    let plan = match planned {
+        Some(plan) => plan,
+        None => {
+            let asked = AgentRequest::UpdatePlan {
+                names: names.clone(),
+            };
+            read_reply(ask(ctx, asked, aim).await?)?
+        }
+    };
+    let request = AgentRequest::Update {
+        names,
+        restart_followers,
+        plan: Some(plan),
+        wait_sec: update_wait(ctx)?,
+    };
+    ask(ctx, request, aim).await
 }
 
 /// Opens or attaches to the terminal as [`agent`] does, or checks the computer has a desktop,
@@ -2544,6 +2755,12 @@ fn header(request: &Request) -> String {
         }
         Request::Agent(AgentRequest::Private { launch }) => format!("create {}", launch.name),
         Request::Agent(AgentRequest::Published {}) => "images".to_owned(),
+        Request::Agent(
+            request @ (AgentRequest::Update { names, .. } | AgentRequest::UpdatePlan { names }),
+        ) => format!("{} {}", action(request), names.join(" ")),
+        Request::Agent(request @ AgentRequest::UpdateStatus { job, .. }) => {
+            format!("{} {job}", action(request))
+        }
         Request::Agent(request) => {
             let value = serde_json::to_value(request).unwrap_or_default();
             let action = value[ACTION_FIELD].as_str().unwrap_or(NAME);
@@ -2582,6 +2799,19 @@ impl ComputerCall {
             ..read_answer(answer)?
         };
         Ok(self.approved.get_or_init(|| placed))
+    }
+
+    /// What updating computers `names` upgrades and skips, which the update is then approved as.
+    async fn update_plan(
+        &self,
+        ctx: &ToolContext,
+        names: &[String],
+    ) -> Result<&UpdatePlanReply, ToolError> {
+        let asked = AgentRequest::UpdatePlan {
+            names: names.to_vec(),
+        };
+        let plan = read_answer(ask(ctx, asked, &self.aim()).await)?;
+        Ok(self.planned.get_or_init(|| plan))
     }
 
     /// The terminal numbered `terminal`, whose computer the call is then approved in.
@@ -2907,14 +3137,16 @@ mod tests {
     use super::wire::{
         ActReply, ActResult, AgentReply, AgentRequest, ChangeReply, ControlReply, DesktopReply,
         ElementReply, ExecReply, FoundReply, InputReply, MAX_FILE_BYTES, MarksReply, ObserveReply,
-        PreviewReply, ScreenshotReply, TrackedReply, WaitForReply, WindowReply,
+        PreviewReply, ScreenshotReply, TrackedReply, UpdatePlanReply, UpdateSkipReply,
+        UpdateTargetReply, WaitForReply, WindowReply,
     };
     use super::{
         ANOTHER_SESSIONS, ComputerTool, DELETE_HOME, DOWNLOAD_ACTION, EXEC_ACTION, GUEST_WORKDIR,
-        JPEG_EXTENSION, LINKED_RESET, MARKS_SUFFIX, NAME, NODE_FIELD, OBSERVE_DESKTOP,
-        PNG_EXTENSION, PRIVATE_DIR_MODE, Pending, READ_CLIPBOARD, RUN_ACTION, Request,
-        SCREENSHOT_FILE_MODE, SCREENSHOT_ONLY_NOTE, SHARED_SCREENSHOTS_DIR, TAKE_SCREENSHOT,
-        UNAVAILABLE, UNCHANGED_NOTE, UNREADABLE_ANSWER, UNTRUSTED_NOTE, UPLOAD_ACTION, header,
+        JPEG_EXTENSION, LINKED_RESET, MARKS_SUFFIX, NAME, NODE_FIELD, NOTHING_TO_UPDATE,
+        OBSERVE_DESKTOP, PNG_EXTENSION, PRIVATE_DIR_MODE, Pending, READ_CLIPBOARD, RUN_ACTION,
+        Request, SCREENSHOT_FILE_MODE, SCREENSHOT_ONLY_NOTE, SHARED_SCREENSHOTS_DIR,
+        STARTS_STOPPED, TAKE_SCREENSHOT, TEMPLATE_RESOURCE, UNAVAILABLE, UNCHANGED_NOTE,
+        UNREADABLE_ANSWER, UNTRUSTED_NOTE, UPDATE_RESOURCE, UPGRADE_AS_ROOT, UPLOAD_ACTION, header,
         permission_contract, read_approved, screenshots_dir, unavailable, write_approved,
     };
     use crate::agent::tool_dispatch::{self, Emit};
@@ -3047,6 +3279,8 @@ mod tests {
     const HELPER_FAILED_REASON: &str = "the accessibility helper failed: it exited with code 1";
     const WAITED_MS: u64 = 250;
     const OBSERVATION: &str = "obs-0123456789abcdef0123456789abcdef";
+    const TEMPLATE: &str = "base";
+    const NO_NETWORK_REASON: &str = "it has no network";
 
     /// What `cargo build` writes to stderr for a clean build of a project with many dependencies.
     fn clean_build() -> String {
@@ -3508,8 +3742,164 @@ mod tests {
     #[test_case(json!({"action": "templates", "request": {"protocol":1, "action":"list"}}) ; "user_only_templates")]
     #[test_case(json!({"action": "get", "name": BOX, "user": true}) ; "user_cannot_be_claimed")]
     #[test_case(json!({"action": "get", "name": BOX, "boot": BOOT}) ; "boot_cannot_be_supplied")]
+    #[test_case(json!({"action": "update", "names": [BOX], "plan": {"targets": [], "skipped": []}}) ; "an_update_plan_cannot_be_supplied")]
+    #[test_case(json!({"action": "update", "names": [BOX], "wait_sec": 1}) ; "an_update_wait_cannot_be_supplied")]
+    #[test_case(json!({"action": "update", "names": []}) ; "an_update_of_no_computer")]
+    #[test_case(json!({"action": "update_plan"}) ; "a_plan_without_names")]
+    #[test_case(json!({"action": "updates", "request": {"protocol": 1, "action": "list"}}) ; "user_only_updates")]
     fn malformed_calls_are_refused(input: Value) {
         assert!(ComputerTool.parse(&input).is_err());
+    }
+
+    fn update_of(restart_followers: bool) -> Value {
+        json!({"action": "update", "names": [BOX], "restart_followers": restart_followers})
+    }
+
+    fn update_target(id: ComputerId, name: &str, linked: &[&str]) -> UpdateTargetReply {
+        UpdateTargetReply {
+            id,
+            name: name.to_owned(),
+            template: !linked.is_empty(),
+            running: false,
+            linked: linked.iter().map(|name| (*name).to_owned()).collect(),
+        }
+    }
+
+    fn update_plan_of(targets: Vec<UpdateTargetReply>) -> UpdatePlanReply {
+        UpdatePlanReply {
+            targets,
+            skipped: vec![UpdateSkipReply {
+                name: OTHER_BOX.to_owned(),
+                reason: NO_NETWORK_REASON.to_owned(),
+            }],
+        }
+    }
+
+    /// Each resource an update asks about: its kind, value, computer and action.
+    fn update_resources(asked: &Asked) -> Vec<(String, String, String, String)> {
+        asked
+            .resources
+            .iter()
+            .map(|resource| {
+                let PermissionResourceKind::Custom { name } = &resource.kind else {
+                    panic!("an update asks about custom resources");
+                };
+                assert!(!resource.protected);
+                assert_eq!(resource.access, Some(PermissionResourceAccess::Write));
+                (
+                    name.to_string(),
+                    resource.value.clone(),
+                    resource.attributes[COMPUTER_ATTRIBUTE].clone(),
+                    resource.attributes[COMPUTER_ACTION_ATTRIBUTE].clone(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_update_asks_to_upgrade_each_computer_it_names_by_its_id() {
+        let id = ComputerId::generate();
+        let plan = update_plan_of(vec![update_target(id, BOX, &[])]);
+
+        let asked = intent_of(
+            &stub_ctx(&AgentMode::Build),
+            update_of(false),
+            vec![AgentReply::Ok(json!(plan))],
+        )
+        .unwrap();
+
+        assert_eq!(
+            update_resources(&asked),
+            [(
+                UPDATE_RESOURCE.to_owned(),
+                BOX.to_owned(),
+                id.to_string(),
+                ComputerAction::Update.as_str().to_owned()
+            )]
+        );
+        assert_eq!(asked.risk, PermissionRisk::High);
+        assert!(!asked.scopes.force_prompt);
+        let place = asked.place.as_deref().unwrap();
+        assert!(place.starts_with(UPGRADE_AS_ROOT), "{place}");
+        assert!(place.contains(STARTS_STOPPED), "{place}");
+        assert!(place.contains(NO_NETWORK_REASON), "{place}");
+    }
+
+    #[test]
+    fn a_template_update_asks_to_publish_it_and_restart_its_linked_computers() {
+        let id = ComputerId::generate();
+        let plan = update_plan_of(vec![update_target(id, TEMPLATE, &[BOX, OTHER_BOX])]);
+        let mut input = update_of(true);
+        input[NODE_FIELD] = LINKED_NODE.into();
+
+        let asked = intent_of(
+            &stub_ctx(&AgentMode::Build),
+            input,
+            vec![AgentReply::Ok(json!(plan))],
+        )
+        .unwrap();
+
+        let computer = format!("{LINKED_NODE}/{id}");
+        let resource = |action: ComputerAction| {
+            (
+                TEMPLATE_RESOURCE.to_owned(),
+                TEMPLATE.to_owned(),
+                computer.clone(),
+                action.as_str().to_owned(),
+            )
+        };
+        assert_eq!(
+            update_resources(&asked),
+            [
+                resource(ComputerAction::PublishTemplate),
+                resource(ComputerAction::RestartFollowers)
+            ]
+        );
+        assert_eq!(asked.scopes.scopes, [TEMPLATE]);
+        let place = asked.place.as_deref().unwrap();
+        for named in [LINKED_NODE, TEMPLATE, BOX, OTHER_BOX] {
+            assert!(place.contains(&format!("`{named}`")), "{place}");
+        }
+    }
+
+    #[test]
+    fn an_update_of_nothing_says_why_instead_of_asking() {
+        let call = ComputerTool.parse(&update_of(false)).unwrap();
+        let (_fake, _turn) = installed(
+            None,
+            vec![AgentReply::Ok(json!(update_plan_of(Vec::new())))],
+        );
+
+        let Err(error) = smol::block_on(call.preflight(&stub_ctx(&AgentMode::Build))) else {
+            panic!("an update of nothing raised a prompt");
+        };
+
+        assert!(error.to_string().contains(NOTHING_TO_UPDATE), "{error}");
+        assert!(error.to_string().contains(NO_NETWORK_REASON), "{error}");
+    }
+
+    #[test]
+    fn an_update_carries_the_plan_the_user_was_asked_about() {
+        let ctx = stub_ctx(&AgentMode::Build);
+        let plan = update_plan_of(vec![update_target(ComputerId::generate(), BOX, &[])]);
+        let call = ComputerTool.parse(&update_of(false)).unwrap();
+        let (fake, _turn) = installed(
+            None,
+            vec![
+                AgentReply::Ok(json!(plan)),
+                AgentReply::Ok(json!({"job": 1, "finished": true})),
+            ],
+        );
+
+        smol::block_on(call.preflight(&ctx)).unwrap();
+        let result = smol::block_on(call.execute(&ctx));
+
+        assert!(result.output.is_ok());
+        let sent = fake.calls.lock().unwrap().pop().unwrap().request;
+        let AgentRequest::Update { plan: sent, .. } = sent else {
+            panic!("the update was not sent");
+        };
+        assert_eq!(sent, Some(plan));
     }
 
     fn computer_view(id: &str) -> Value {

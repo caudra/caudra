@@ -7,6 +7,7 @@ mod policy;
 mod templates;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::env::consts::ARCH;
 use std::fs;
 use std::io;
 use std::os::unix::fs::MetadataExt;
@@ -33,6 +34,7 @@ use microsandbox_image::{
     progress_channel,
 };
 use oci_client::errors::{OciDistributionError, OciErrorCode};
+use serde::Deserialize;
 use thiserror::Error;
 use tokio::task::JoinHandle;
 
@@ -44,6 +46,7 @@ use crate::backend::{
     ProcessSpec, PtyAttachment, PtyEvent, PtyJob, PtySize, PtySpec, PublishedPort, Resize,
     ResizeEffect, ResizePlan, Size, SizeField, guest_cpus,
 };
+use crate::catalog::oci_arch;
 use crate::firewall::Policy;
 use crate::machine;
 use crate::progress::{Layers, Meter, Moved, Phase, Progress, Report};
@@ -366,8 +369,13 @@ impl ComputerBackend for MicrosandboxBackend {
         self.launch_fresh(spec).await
     }
 
-    async fn initial_home(&self, name: &str, request: Vec<u8>) -> Result<Bytes, BackendError> {
-        self.run_home_helper(name, request).await
+    async fn initial_home(
+        &self,
+        name: &str,
+        user: &str,
+        request: Vec<u8>,
+    ) -> Result<Bytes, BackendError> {
+        self.run_home_helper(name, user, request).await
     }
 
     fn supports_firewall(&self) -> bool {
@@ -764,6 +772,7 @@ impl ComputerBackend for MicrosandboxBackend {
                 inspected => inspected,
             }
             .map_err(backend_error)?;
+        check_platform(detail.handle.os(), detail.handle.architecture())?;
         let config = detail.config;
         let command = config
             .iter()
@@ -808,6 +817,10 @@ impl ComputerBackend for MicrosandboxBackend {
         };
         let local = &self.context;
         let loading = load_archive_with(&cache, archive, options, |image| async move {
+            let platform: Platform = serde_json::from_str(&image.metadata.raw_config_json)
+                .map_err(|error| ImageError::Io(io::Error::other(error)))?;
+            check_platform(platform.os, platform.architecture)
+                .map_err(|error| ImageError::Io(io::Error::other(error)))?;
             Image::persist(local, &image.reference, image.metadata)
                 .await
                 .map(drop)
@@ -928,6 +941,22 @@ fn process_options(options: ExecOptionsBuilder, process: &ProcessSpec) -> ExecOp
         options = options.env(key, value);
     }
     options
+}
+
+#[derive(Deserialize)]
+struct Platform<'a> {
+    os: Option<&'a str>,
+    architecture: Option<&'a str>,
+}
+
+fn check_platform(os: Option<&str>, architecture: Option<&str>) -> Result<(), BackendError> {
+    let native = oci_arch(ARCH);
+    if os != Some("linux") || architecture != Some(native) {
+        return Err(BackendError::Invalid(format!(
+            "this machine needs a linux/{native} image"
+        )));
+    }
+    Ok(())
 }
 
 fn state(status: SandboxStatus) -> ComputerState {
@@ -1258,8 +1287,8 @@ mod tests {
 
     use super::{
         CPUS_FIELD, ExposedDirectory, MAX_REGISTRY_DETAIL_CHARS, MEMORY_FIELD, NOT_AUTHORIZED,
-        ROOT_DISK_FIELD, TOO_MANY_REQUESTS, TRANSITIONING, Tally, pull_error, registry_detail,
-        resize_plan, stored_reference,
+        ROOT_DISK_FIELD, TOO_MANY_REQUESTS, TRANSITIONING, Tally, check_platform, pull_error,
+        registry_detail, resize_plan, stored_reference,
     };
     use crate::backend::{BackendError, ResizeEffect, ResizePlan, SizeField};
     use crate::progress::{Layers, Moved, Phase};
@@ -1369,6 +1398,16 @@ mod tests {
         assert!(matches!(
             pull_error(error, REFERENCE),
             BackendError::ImageRefused { reference, detail } if reference == REFERENCE && detail == said
+        ));
+    }
+
+    #[test_case(Some("linux"), Some("unsupported"); "foreign processor")]
+    #[test_case(Some("linux"), None; "missing architecture")]
+    #[test_case(None, None; "missing platform")]
+    fn refuses_non_native_image_metadata(os: Option<&str>, architecture: Option<&str>) {
+        assert!(matches!(
+            check_platform(os, architecture),
+            Err(BackendError::Invalid(_))
         ));
     }
 

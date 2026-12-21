@@ -5,11 +5,9 @@ mod firewall;
 #[path = "templates/initial_home.rs"]
 mod initial_home;
 
-use std::env;
 use std::fs::File;
 use std::future::pending;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::Duration;
 
 use caudra_computer::backend::{Command as GuestCommand, Size};
@@ -24,21 +22,24 @@ use caudra_storage::computers::{Claim, ComputerKind, ComputerStore, Intent, Syst
 use caudra_storage::id::ComputerId;
 use color_eyre::eyre::{OptionExt, Result, ensure};
 use futures_util::future::try_join;
-use microsandbox::config::set_sdk_msb_path;
 use microsandbox::sandbox::{NetworkPolicy, PullPolicy};
 use microsandbox::{Checkpoint, Context, LocalContext, Sandbox, Sandboxes, SnapshotStateKind};
+use microsandbox_image::ext4::{Ext4FormatOptions, format_ext4};
 use tempfile::Builder;
 use test_case::test_case;
 use tokio::runtime::Builder as Runtime;
 
 use super::{
-    BINARY, CPUS, DESKTOP_IMAGE_ENV, DESKTOP_MEMORY_MIB, GATE_ENV, GATE_ON, HOME_PREFIX,
-    KVM_DEVICE, ROOT, SHORT_TEMP_ROOT, STOPPED_DISK_GIB, loaded_image, open, ready_desktop, run_as,
+    CPUS, DESKTOP_IMAGE_ENV, DESKTOP_MEMORY_MIB, HOME_PREFIX, ROOT, SHORT_TEMP_ROOT,
+    STOPPED_DISK_GIB, live, loaded_image, open, ready_desktop, required_archive, run_as,
     run_script, timed,
 };
 
 const DEV_IMAGE_ENV: &str = "CAUDRA_COMPUTER_DEV_IMAGE";
+const KALI_DESKTOP_IMAGE_ENV: &str = "CAUDRA_COMPUTER_KALI_DESKTOP_IMAGE";
+const KALI_DEV_IMAGE_ENV: &str = "CAUDRA_COMPUTER_KALI_DEV_IMAGE";
 const DRAFT: &str = "draft";
+const IMAGE_USER: &str = "ubuntu";
 const RECOVERED: &str = "system-recovered";
 const FIRST: &str = "first";
 const SECOND: &str = "second";
@@ -83,24 +84,19 @@ test ! -e /home/private
 #[test_case(DESKTOP_IMAGE_ENV; "desktop_ubuntu")]
 #[test_case(DEV_IMAGE_ENV; "dev_ubuntu")]
 fn stopped_templates_keep_private_homes_separate(image_env: &str) -> Result<()> {
-    let (Ok(GATE_ON), true, Some(archive)) = (
-        env::var(GATE_ENV).as_deref(),
-        Path::new(KVM_DEVICE).exists(),
-        env::var_os(image_env),
-    ) else {
-        eprintln!("skipped: needs {KVM_DEVICE}, {GATE_ENV}={GATE_ON} and {image_env}");
+    if !live() {
         return Ok(());
-    };
+    }
+    let archive = required_archive(image_env);
     let root = Builder::new()
         .prefix(HOME_PREFIX)
         .tempdir_in(SHORT_TEMP_ROOT)?;
-    set_sdk_msb_path(BINARY);
     Runtime::new_multi_thread()
         .enable_all()
         .build()?
         .block_on(async {
             let home = root.path();
-            let image = loaded_image(home, Path::new(&archive), None).await?;
+            let image = loaded_image(home, &archive, None).await?;
             let context = LocalContext::builder()
                 .home(home)
                 .config_path(home.join("config.json"))
@@ -141,25 +137,20 @@ fn registry_test(
     image: &str,
     run: impl AsyncFnOnce(&Computers, &str, &str, &StateDir) -> Result<()>,
 ) -> Result<()> {
-    let (Ok(GATE_ON), true, Some(archive)) = (
-        env::var(GATE_ENV).as_deref(),
-        Path::new(KVM_DEVICE).exists(),
-        env::var_os(image_env),
-    ) else {
-        eprintln!("skipped: needs {KVM_DEVICE}, {GATE_ENV}={GATE_ON} and {image_env}");
+    if !live() {
         return Ok(());
-    };
+    }
+    let archive = required_archive(image_env);
     let root = Builder::new()
         .prefix(HOME_PREFIX)
         .tempdir_in(SHORT_TEMP_ROOT)?;
     let home = root.path();
-    set_sdk_msb_path(BINARY);
     Runtime::new_multi_thread()
         .enable_all()
         .build()?
         .block_on(async {
             let tag = format!("ghcr.io/caudra/computer-{image}:latest");
-            loaded_image(home, Path::new(&archive), Some(&tag)).await?;
+            loaded_image(home, &archive, Some(&tag)).await?;
             let state = StateDir::from_path(home.join("state"));
             let computers = open(home, &state).await?.computers;
             let result = run(&computers, image, &tag, &state).await;
@@ -440,7 +431,7 @@ async fn script(vm: &Sandbox, script: &str, argument: &str) -> Result<()> {
             options
                 .user(ROOT)
                 .cwd("/")
-                .args(["-ec", script, "sh", argument, vm.name()])
+                .args(["-ec", script, "sh", argument, vm.name(), IMAGE_USER])
         })
         .await?;
     ensure!(
@@ -494,14 +485,12 @@ async fn restore(
 async fn exercise(sandboxes: &Sandboxes, home: &Path, image: &str) -> Result<()> {
     for name in [DRAFT, FIRST, SECOND] {
         let path = disk(home, name);
-        File::create_new(&path)?.set_len(DISK_BYTES)?;
-        ensure!(
-            Command::new("mkfs.ext4")
-                .args(["-q", "-F"])
-                .arg(path)
-                .status()?
-                .success()
-        );
+        File::create_new(&path)?;
+        let options = Ext4FormatOptions {
+            size_bytes: DISK_BYTES,
+            ..Ext4FormatOptions::default()
+        };
+        format_ext4(&path, &options)?;
     }
     let draft = sandboxes
         .builder(DRAFT)

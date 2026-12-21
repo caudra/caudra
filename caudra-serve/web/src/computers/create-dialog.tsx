@@ -76,9 +76,9 @@ export function availabilityText(image: ComputerImage): string {
   }
 }
 
-/** How to create from `image`, which nobody can download yet, with the command in backticks. */
+/** How to use an image that has no download for the selected machine. */
 export function unavailableHint(image: ComputerImage): string {
-  return `${image.title ?? image.id} is not published yet. Choose ${LOAD_ARCHIVE} for its archive, or run \`caudra computer image load <archive> --tag ${image.id}\`.`
+  return `${image.title ?? image.id} has no download for this machine. Choose ${LOAD_ARCHIVE} for an archive that matches its architecture, or run \`caudra computer image load <archive> --tag ${image.id}\` on that machine.`
 }
 
 /** The first image a computer can start from now, preferring one already on the machine. */

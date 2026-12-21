@@ -35,6 +35,17 @@ export WORKCELL_SYNTAX_GUEST_WASM := $(CURDIR)/target/syntax-guest/syntax-guest.
 # The microsandbox guest agent caudra-computer embeds, for this machine's CPU.
 MSB_AGENTD_ARCH := $(patsubst arm64,aarch64,$(shell uname -m))
 export MSB_EMBED_AGENTD_PATH := $(CURDIR)/target/msb-agentd/agentd-$(MSB_AGENTD_ARCH)
+ifeq ($(shell uname -s)-$(MSB_AGENTD_ARCH),Darwin-aarch64)
+SIGN_MACOS = $(PYTHON) scripts/sign-macos.py
+endif
+ifneq ($(SIGN_MACOS),)
+# Let Cargo name the executable even with a custom target directory or profile.
+SIGN_BUILD = --message-format=json-render-diagnostics | $(SIGN_MACOS) --cargo
+run: export CARGO_TARGET_AARCH64_APPLE_DARWIN_RUNNER := $(SIGN_MACOS) --run
+INSTALL_ROOT = "$${CARGO_INSTALL_ROOT:-$${CARGO_HOME:-$$HOME/.cargo}}"
+CAUDRA_INSTALL_FLAGS = --root $(INSTALL_ROOT)
+SIGN_INSTALL = $(SIGN_MACOS) $(INSTALL_ROOT)/bin/caudra
+endif
 JS_GUEST_MANIFEST := workcell/crates/js-guest/Cargo.toml
 SYNTAX_GUEST_MANIFEST := workcell/crates/syntax-guest/Cargo.toml
 # Outside the workspace, with its own lockfile and target directory.
@@ -144,14 +155,13 @@ jobserver-status:
 jobserver-reset:
 	$(PYTHON) scripts/host-jobserver.py reset
 
-install: js-guest syntax-guest msb-agentd dev-dylib target-sweep
-	$(CARGO) install --locked --path . --force $(WEB_UI_FEATURES)
-
-install-fast: js-guest syntax-guest msb-agentd dev-dylib target-sweep
-	$(CARGO) install --locked --path . --force --profile release-fast $(WEB_UI_FEATURES)
+install-fast: INSTALL_PROFILE := --profile release-fast
+install install-fast: js-guest syntax-guest msb-agentd dev-dylib target-sweep
+	$(CARGO) install --locked --path . --force $(INSTALL_PROFILE) $(WEB_UI_FEATURES) $(CAUDRA_INSTALL_FLAGS)
+	$(SIGN_INSTALL)
 
 build: js-guest syntax-guest msb-agentd dev-dylib target-sweep
-	$(CARGO) build $(WEB_UI_FEATURES) $(ARGS)
+	$(CARGO) build $(WEB_UI_FEATURES) $(ARGS) $(SIGN_BUILD)
 
 check: js-guest syntax-guest msb-agentd dev-dylib target-sweep
 	$(CARGO) check --workspace --tests $(WEB_UI_FEATURES) $(ARGS)

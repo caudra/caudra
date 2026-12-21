@@ -7,6 +7,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 private const val MAX_FIELDS = 64
+private val WHITESPACE = Regex("\\s+")
 internal const val SUGGEST = "Suggest an answer"
 
 internal class SideForm private constructor(val ask: QuestionAsk, private val context: String, private val source: Boolean) {
@@ -27,9 +28,12 @@ internal class SideForm private constructor(val ask: QuestionAsk, private val co
         params.put("clarify", clarify)
     }
 
-    fun apply(drafts: List<QuestionDraft>, suggestion: JSONObject): List<QuestionDraft>? {
+    /** `drafts` with the answers `suggestion` gives, and `note` with a line for the reason of each answer the form
+     * takes, or null when neither changes. */
+    fun apply(drafts: List<QuestionDraft>, note: String, suggestion: JSONObject): Applied? {
         if (!suggestable || drafts.size != ask.questions.size) return null
         val next = drafts.toMutableList()
+        val reasons = mutableListOf<String>()
         for (answer in suggestion.objects("answers")) {
             val index = (answer.opt("question") as? Int ?: continue) - 1
             val question = ask.questions.getOrNull(index) ?: continue
@@ -43,10 +47,15 @@ internal class SideForm private constructor(val ask: QuestionAsk, private val co
                 words != null -> QuestionDraft(emptyList(), words)
                 else -> continue
             }
-            if (question.labels(draft) != null) next[index] = draft
+            if (question.labels(draft) == null) continue
+            next[index] = draft
+            reasonLine(index, question, answer.text("why"))?.let(reasons::add)
         }
-        return next.takeUnless { it == drafts }
+        val noted = withReasons(note, reasons)
+        return Applied(next, noted).takeUnless { next == drafts && noted == note }
     }
+
+    data class Applied(val drafts: List<QuestionDraft>, val note: String)
 
     companion object {
         fun from(ask: QuestionAsk, source: Boolean): SideForm? {
@@ -71,6 +80,22 @@ internal class SideForm private constructor(val ask: QuestionAsk, private val co
             return SideForm(ask, context, source)
         }
     }
+}
+
+/** The note line that gives the reason for the answer to question `index`, named as a side question numbers it, or
+ * null where `why` says nothing readable. */
+private fun reasonLine(index: Int, question: Question, why: String?): String? {
+    val reason = why?.trim()?.split(WHITESPACE)?.joinToString(" ")?.takeIf { it.isNotEmpty() && safeText(it) } ?: return null
+    return "${question.header.ifBlank { "Q${index + 1}" }}: $reason"
+}
+
+/** `note` with each of `reasons` it does not already hold added on a line of its own. */
+private fun withReasons(note: String, reasons: List<String>): String {
+    val held = note.lines().map(String::trim).toSet()
+    val added = reasons.distinct().filter { it !in held }
+    if (added.isEmpty()) return note
+    val lines = added.joinToString("\n")
+    return if (note.isBlank()) lines else "${note.trimEnd()}\n$lines"
 }
 
 private fun Question.kind(): String = when (val kind = answer) {

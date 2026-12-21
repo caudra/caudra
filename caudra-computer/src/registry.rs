@@ -51,6 +51,7 @@ mod admin;
 mod guest;
 mod network;
 mod templates;
+mod update;
 
 pub use admin::AdminAccess;
 #[cfg(test)]
@@ -73,6 +74,11 @@ pub use templates::initial_home::InitialHomeRequest;
 pub use templates::jobs::ForegroundJob;
 use templates::runtime;
 pub use templates::{DraftRequest, LinkedRequest};
+#[cfg(debug_assertions)]
+pub use update::{CHECK as UPDATE_CHECK, DIRECT as UPDATE_DIRECT, update_command};
+pub use update::{
+    UpdatePhase, UpdatePlan, UpdateProgress, UpdateReport, UpdateResult, UpdateSkip, UpdateTarget,
+};
 
 /// `created_by` for a computer a person made rather than a session.
 pub const USER_CREATOR: &str = "user";
@@ -169,7 +175,7 @@ pub enum RegistryError {
     #[error(transparent)]
     Secret(#[from] SecretError),
     #[error(
-        "image `{0}` is not published yet, and this machine has no copy. Load it from an archive with `caudra computer image load <archive> --tag {0}`"
+        "image `{0}` is not published for this machine, and it has no local copy. Load it from an archive with `caudra computer image load <archive> --tag {0}`"
     )]
     Unavailable(String),
     #[error("creating computer `{0}` was cancelled")]
@@ -940,12 +946,18 @@ impl Computers {
             });
         };
         if let Some(held) = archive {
-            let held_path = held.archive.held_path();
-            let loading = self.backend.load_image(&held_path, &held.tags, &report);
+            let held_path = until_cancelled(cancel, held.archive.held_path())
+                .await
+                .ok_or_else(cancelled)?
+                .map_err(Unmade::before_vm)?;
+            let loading = self
+                .backend
+                .load_image(held_path.as_ref(), &held.tags, &report);
             until_cancelled(cancel, loading)
                 .await
                 .ok_or_else(cancelled)?
                 .map_err(Unmade::before_vm)?;
+            drop(held_path);
             desktop_port = self
                 .provision_loaded(computer, spec, password)
                 .await
@@ -2685,6 +2697,7 @@ fn gone(name: &str) -> impl FnOnce(BackendError) -> RegistryError + '_ {
 #[cfg(test)]
 mod tests {
     mod firewall;
+    mod update;
 
     use std::collections::BTreeMap;
     use std::fs::File;
@@ -3138,6 +3151,7 @@ mod tests {
             arch: Vec::new(),
             size_bytes: None,
             recommended_memory_mib: None,
+            preview: false,
             configured: false,
         };
         if loaded {
@@ -3246,6 +3260,7 @@ mod tests {
             arch: Vec::new(),
             size_bytes: None,
             recommended_memory_mib: None,
+            preview: false,
             configured: false,
         }
     }
@@ -4091,6 +4106,29 @@ mod tests {
                 Some(SAME_REPOSITORY)
             );
             assert!(fixture.backend.inspect_image(IMAGE).await.is_err());
+        });
+    }
+
+    #[test]
+    fn cancelling_an_accepted_archive_create_skips_the_load() {
+        let fixture = Fixture::new();
+        let archive = fixture.archive(&[IMAGE]);
+        block_on(async {
+            let computers = fixture.open().await;
+            let created = computers
+                .create_then(
+                    CreateRequest {
+                        archive: Some(archive),
+                        ..request(NAME, IMAGE)
+                    },
+                    |_| assert!(computers.cancel_create(NAME)),
+                    |_, _| {},
+                )
+                .await;
+
+            assert!(matches!(created, Err(RegistryError::Cancelled(name)) if name == NAME));
+            assert!(fixture.backend.inspect_image(IMAGE).await.is_err());
+            assert!(computers.list().await.unwrap().is_empty());
         });
     }
 

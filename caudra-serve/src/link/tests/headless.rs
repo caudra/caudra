@@ -113,6 +113,9 @@ const LINK_BACKUPS: &str = "backups/link";
 const ERROR_FIELD: &str = "error";
 const POLICY_FIELD: &str = "policy";
 const ROOTS_FIELD: &str = "roots";
+const ROOT_FIELD: &str = "root";
+const MAIN_BRANCH: &str = "main";
+const FRESH_BRANCH: &str = "fresh-start";
 const NO_POLICY: &str = "the hub never listed the node's policy";
 const NEVER_STOPPED: &str = "the node did not stop in time";
 const STILL_LINKS: &str = "a node with no hub left to link to started";
@@ -747,6 +750,60 @@ fn a_node_keeps_its_hub_inside_its_roots(path: &str) {
     assert_eq!(
         serde_json::from_str::<Vec<Value>>(&listed.body).unwrap(),
         Vec::<Value>::new()
+    );
+}
+
+#[test]
+fn a_fresh_worktree_outside_a_nodes_roots_serves_its_hub() {
+    let node = RunningNode::start(LinkService::ALL.into());
+    let project = node.at(ROOT_DIRECTORY).join(PROJECT_DIRECTORY);
+    git(
+        &project,
+        &[
+            "-c",
+            "user.name=Caudra",
+            "-c",
+            "user.email=caudra@example.com",
+            "commit",
+            "--quiet",
+            "--allow-empty",
+            "--message",
+            TYPED,
+        ],
+    );
+    let (_, added) = node.send(Method::POST, PROJECTS_PATH, json!({ "path": project }));
+
+    let (created, worktree) = node.send(
+        Method::POST,
+        &format!(
+            "{PROJECTS_PATH}/{}/worktrees/fresh",
+            added[ID_FIELD].as_str().unwrap()
+        ),
+        json!({
+            "source": added[WORKTREES_FIELD][0][ID_FIELD],
+            "expected_branch": MAIN_BRANCH,
+            "branch": FRESH_BRANCH,
+        }),
+    );
+    let root = PathBuf::from(worktree[ROOT_FIELD].as_str().unwrap());
+    let listed = node.rig.send(
+        Method::GET,
+        &format!("{NODES_PREFIX}{}{PROJECTS_PATH}", node.id),
+        None,
+    );
+
+    assert_eq!(created, StatusCode::CREATED, "{worktree}");
+    assert!(!root.starts_with(node.at(ROOT_DIRECTORY)), "{root:?}");
+    assert!(echoes(&node.rig, &node.id, &root), "{NEVER_ECHOED}");
+    assert_eq!(answer(&node.rig, &node.id, &root), json!(REPLY));
+    assert!(
+        serde_json::from_str::<Vec<Value>>(&listed.body).unwrap()[0][WORKTREES_FIELD]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|listed| listed[ROOT_FIELD] == worktree[ROOT_FIELD]),
+        "{}",
+        listed.body
     );
 }
 
