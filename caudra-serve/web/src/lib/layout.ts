@@ -24,6 +24,7 @@ export const CLEARED_SEARCH_LINK: Record<keyof SearchLink, undefined> = {
   ignored: undefined,
 }
 export interface PanelSearch extends SearchLink, ArtifactChoice, PresentSearch {
+  sessionNode?: string
   panel?: PanelSelection
   /** A file to open in a tab, with an optional `:line`. */
   file?: string
@@ -59,7 +60,7 @@ export function panelSearch(search: Record<string, unknown>): PanelSearch {
   if (isPanel(search.panel)) result.panel = search.panel
   const media = mediaHashSchema.safeParse(search.media)
   if (media.success) result.media = media.data
-  for (const key of ["task", "doc", "section", "artifact", "origin"] as const) {
+  for (const key of ["sessionNode", "task", "doc", "section", "artifact", "origin"] as const) {
     const value = search[key]
     if (typeof value === "string" && value.length <= MAX_LINK_VALUE) result[key] = value
   }

@@ -25,11 +25,34 @@ test.each([
   expect(routedSession(router)).toBe(id)
 })
 
+test("a linked chat address keeps the node across reloads without a live holder", async () => {
+  const history = createMemoryHistory({ initialEntries: ["/"] })
+  const router = appRouter(history)
+  await router.load()
+  const node = testNodeId("g")
+  routerSessionRoute(router, storage).write(SESSION, false, node)
+  await router.load()
+  const fresh = appRouter(createMemoryHistory({ initialEntries: [history.location.href] }))
+  await fresh.load()
+  const route = routerSessionRoute(fresh, storage)
+  expect(route.read()).toBe(SESSION)
+  expect(route.readNode?.()).toBe(node)
+  route.write(OTHER_SESSION, false, SELF_NODE)
+  await fresh.load()
+  expect(route.readNode?.()).toBeUndefined()
+})
+
 test("opening the selected session preserves its linked panel and file", async () => {
   const router = appRouter(createMemoryHistory({ initialEntries: ["/sessions/session-1?panel=files&file=src%2Fmain.ts"] }))
   await router.load()
-  routerSessionRoute(router, storage).write("session-1")
+  const route = routerSessionRoute(router, storage)
+  route.write("session-1")
   expect(router.state.location.search).toEqual({ panel: "files", file: "src/main.ts" })
+  const node = testNodeId("g")
+  route.write("session-1", false, node)
+  await router.load()
+  expect(router.state.location.search).toEqual({ panel: "files", file: "src/main.ts", sessionNode: node })
+  expect(router.history.length).toBe(1)
 })
 
 test.each([

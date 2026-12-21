@@ -6,6 +6,8 @@ import { sessionOn, sessionTarget, targetKey, type SocketTarget } from "@/nodes/
 import type { SessionControls } from "@/store/controls"
 import { NO_NODE_CHAT, type ChatConnection, type NodeChat } from "@/chat/machine/model"
 
+export const SESSION_REFUSED = "This machine refused the session. Check that the session is shared and its folder is within the node's link limits."
+
 type Sessions = { sessions: Record<string, ChatSession> }
 type Chats = { chatConnection: ChatConnection; nodeChats: Record<string, NodeChat> }
 type Features = { serverFeatures: string[]; nodeChats: Record<string, NodeChat> }
@@ -63,5 +65,6 @@ export function modelsOf(state: { modelCatalog: ModelCatalog | null; nodeChats: 
 /** Why the link behind `target` ended for good, in words, or null while it may come back. */
 export function linkEndedText(state: Pick<Chats, "nodeChats">, target: SocketTarget): string | null {
   const ended = target.node === SELF_NODE ? null : (state.nodeChats[targetKey(target)]?.ended ?? null)
+  if (ended === "refused" && target.session !== undefined) return SESSION_REFUSED
   return ended === null ? null : LINK_END_TEXT[ended]
 }

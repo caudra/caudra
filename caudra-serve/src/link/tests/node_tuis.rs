@@ -30,7 +30,9 @@ use caudra_providers::provider_accounts::hub::{HubLeases as _, Lease};
 use caudra_storage::StateDir;
 use caudra_storage::auth::OAuthTokens;
 use caudra_storage::id::{NodeId, SessionId};
-use caudra_storage::sessions::{OpenSession, SessionName};
+use caudra_storage::sessions::{
+    OpenSession, Session as StoredSession, SessionDatabase, SessionName,
+};
 use futures_lite::future::block_on;
 use futures_lite::io::{AsyncReadExt, AsyncWriteExt};
 use futures_util::FutureExt;
@@ -53,7 +55,7 @@ use super::mail::{
 use super::native::{Echo, NativeLink, Shown};
 use super::relay::ended as ended_with;
 use super::{
-    Agent, HUB_LABEL, INITIALIZE, INSTANCE_FIELD, INSTANCES_FIELD, KIND_FIELD, NODE_FIELD,
+    Agent, HUB_LABEL, INITIALIZE, INSTANCE_FIELD, INSTANCES_FIELD, KIND_FIELD, MODEL, NODE_FIELD,
     NoSessions, PROMPT, PROTOCOL_VERSION, Rig, Showing, Socket, StatusStream, WAIT, dialer_holding,
     eventually,
 };
@@ -71,6 +73,7 @@ use crate::link::moves::{Moves, Runner};
 use crate::link::tui_links::StateKeyOnly;
 use crate::link::{LiveNodePolicy, WORKING, hello};
 use crate::node::{AcpClient, Node};
+use crate::sessions::tests::Message as StoredMessage;
 use crate::test_server::{private_dir, projects_of};
 
 const NODE_ROOT: &str = "node-root";
@@ -920,6 +923,41 @@ fn initialize() -> Value {
         INITIALIZE,
         json!({ "protocolVersion": PROTOCOL_VERSION }),
     )
+}
+
+#[test]
+fn a_late_tui_gets_the_next_socket_without_lending_its_folder_for_cold_loads() {
+    let rig = Rig::start();
+    let (state, storage, id) = paired(&rig);
+    let [root, lent] = [NODE_ROOT, TUI_ROOT].map(|name| folder(&state, name));
+    let mut db = SessionDatabase::open_state(&storage).unwrap();
+    let [saved, outside] = [&root, &lent].map(|path| {
+        let session =
+            StoredSession::<StoredMessage, Value, Value>::new(MODEL, path.to_str().unwrap());
+        db.save(&session, None).unwrap();
+        session.id
+    });
+    let (_stop, _, _ended) = run(
+        LinkStore::open(storage.persistent_path()).unwrap(),
+        parts(&storage, &root, LinkService::ALL.into(), false),
+    );
+    rig.until_online(&id, true);
+    let open =
+        |session: SessionId| rig.open_acp_selected(&id, &[(SESSION_FIELD, &session.to_string())]);
+    assert!(agent_name(&rig.exchange(&mut open(saved), initialize())).is_null());
+
+    let mut stream = StatusStream::open(&rig);
+    let tui = tui(&storage, &lent, holding(&root, saved));
+    stream.until(&rig, |_, status| {
+        of(saved)(status) && status[HELD_BY_FIELD][KIND_FIELD] == TUI_KIND
+    });
+    let started = rig.exchange(&mut open(saved), initialize());
+    assert_eq!(*agent_name(&started), saved.to_string());
+    assert_eq!(
+        rig.close_code(&mut open(outside)),
+        Some(CloseCode::PolicyDenied.websocket_code())
+    );
+    tui.disconnect().unwrap();
 }
 
 #[test]

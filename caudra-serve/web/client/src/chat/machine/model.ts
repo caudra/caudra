@@ -189,7 +189,7 @@ export interface ChatModel extends ChatView {
   starts: Record<string, Start>
   restorations: Record<number, Restoration>
   /** Each session's latest restoration and the channel it ran on. */
-  latest: Record<string, { id: number; channel: number }>
+  latest: Record<string, { id: number; channel: number; inUse?: true }>
   /** Each reconnect's replays waiting their turn, the first running. */
   batches: Record<number, number[]>
   held: Record<string, Held>

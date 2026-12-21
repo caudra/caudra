@@ -2,7 +2,8 @@ import { useShallow } from "zustand/react/shallow"
 
 import { PROMPT_RETRY_FEATURE } from "@/acp/meta"
 import { WAITS_FOR_CONNECTION, WAITS_FOR_TURN, waitingIn, type OutboxEntry } from "@/chat/outbox"
-import { sendsLater, sessionFeatures, useApp } from "@/store"
+import { sessionTarget } from "@/nodes/routing"
+import { linkEndedText, sendsLater, sessionFeatures, useApp } from "@/store"
 
 export const EDIT_HELD = "Edit"
 export const CANCEL_HELD = "Cancel"
@@ -25,7 +26,14 @@ export interface HeldPrompts {
 /** The prompts of `sessionId` waiting to go out, oldest first, and what takes them back. */
 export function useHeldPrompts(sessionId: string): HeldPrompts {
   const entries = useApp(useShallow((state) => waitingIn(state.outbox, sessionId)))
-  const status = useApp((state) => (state.sessions[sessionId]?.readiness === "ready" && !sendsLater(state, sessionId) ? WAITS_FOR_TURN : WAITS_FOR_CONNECTION))
+  const status = useApp((state) => {
+    const ended = linkEndedText(state, sessionTarget(state, sessionId))
+    if (ended) return ended
+    const session = state.sessions[sessionId]
+    if (session?.readiness === "held") return "Another process holds this session."
+    if (session?.readiness === "failed" && session.failure) return session.failure
+    return session?.readiness === "ready" && !sendsLater(state, sessionId) ? WAITS_FOR_TURN : WAITS_FOR_CONNECTION
+  })
   const retries = useApp((state) => sessionFeatures(state, sessionId).includes(PROMPT_RETRY_FEATURE))
   const error = useApp((state) => state.outboxError)
   const edit = useApp((state) => state.editHeld)

@@ -61,6 +61,7 @@ use crate::events::{Activity, StatusFeed, saved_open};
 use crate::lifetime::Lifetime;
 use crate::node::{AcpClient, Caller, Node, SessionNames, SessionsClock};
 use crate::projects::Projects;
+use crate::roots::Roots;
 use crate::websocket;
 use tokio::task::JoinSet;
 
@@ -436,7 +437,8 @@ async fn serve_channel(
     let agent = kind == ChannelKind::Agent.as_str();
     let acp = agent || kind == ChannelKind::Acp.as_str();
     let session = if kind == ChannelKind::Acp.as_str() && header.session.is_some() {
-        match acp_admitted(&header, Arc::clone(&served.sessions)).await {
+        let live = policy.as_ref().map(|(policy, _)| policy);
+        match acp_admitted(&header, &served, live).await {
             Ok(session) => Some(session),
             Err(code) => {
                 tracing::debug!(
@@ -820,32 +822,40 @@ fn native_allowed(policy: &PolicySnapshot) -> Result<(), CloseCode> {
     }
 }
 
-/// Admits an ACP channel to the session its header names while it is one
-/// of `sessions` the node shows the hub. The host holds the channel to the
-/// link limits as it holds any ACP client.
-fn admit_acp(header: &OpenHeader, sessions: &[NodeSession]) -> Result<SessionId, CloseCode> {
-    header
+async fn acp_admitted(
+    header: &OpenHeader,
+    served: &Served,
+    policy: Option<&LiveNodePolicy>,
+) -> Result<SessionId, CloseCode> {
+    let session = header
         .session
         .as_deref()
         .and_then(|session| session.parse::<SessionRef>().ok())
         .map(|session| session.id())
-        .filter(|session| sessions.iter().any(|held| held.id == *session))
-        .ok_or(CloseCode::PolicyDenied)
-}
-
-/// [`admit_acp`] off the runtime's workers, against the sessions the node
-/// shows now.
-async fn acp_admitted(
-    header: &OpenHeader,
-    sessions: Arc<dyn SessionSource>,
-) -> Result<SessionId, CloseCode> {
-    let header = header.clone();
-    task::spawn_blocking(move || admit_acp(&header, &sessions.sessions()))
+        .ok_or(CloseCode::PolicyDenied)?;
+    let sessions = Arc::clone(&served.sessions);
+    if blocking(move || sessions.sessions().iter().any(|held| held.id == session))
         .await
-        .unwrap_or_else(|error| {
-            tracing::error!(%error, "could not admit an ACP channel");
-            Err(CloseCode::PolicyDenied)
-        })
+        .map_err(|error| error.close_code())?
+    {
+        return Ok(session);
+    }
+    let Some(policy) = policy.filter(|_| served.holder.kind == ProcessKind::Headless) else {
+        return Err(CloseCode::PolicyDenied);
+    };
+    let cwd = served
+        .projects
+        .directories()
+        .read(session)
+        .await
+        .map_err(|_| CloseCode::LinkLost)?
+        .ok_or(CloseCode::PolicyDenied)?;
+    let policy = policy.snapshot();
+    blocking(move || Roots::resolved(policy.session_roots()).holds(Path::new(&cwd)))
+        .await
+        .map_err(|error| error.close_code())?
+        .then_some(session)
+        .ok_or(CloseCode::PolicyDenied)
 }
 
 /// [`admit_native`] off the runtime's workers, against the node's sessions

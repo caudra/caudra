@@ -41,7 +41,7 @@ function retryTimer(key: string): string {
 
 export function openSocket(ctx: Ctx, key: string, target: SocketTarget) {
   const channel = ++ctx.m.nextChannel
-  setLink(ctx, key, target, { channel, open: false, superseding: null, retrying: false, off: null })
+  setLink(ctx, key, target, { channel, open: false, superseding: null, retrying: false, off: null, heldBy: holderOf(ctx, target) })
   if (connectionOf(ctx.m, target) === "idle") setConnection(ctx, target, "connecting")
   emit(ctx, { type: "OpenSocket", key, target, channel })
 }
@@ -67,7 +67,7 @@ function takeOver(ctx: Ctx, key: string, link: LinkModel, channel: number) {
     lost(ctx, key, link.channel, null, true)
   }
   if (link.retrying) emit(ctx, { type: "CancelTimer", id: retryTimer(key) })
-  setLink(ctx, key, link.target, { channel, open: false, superseding: null, retrying: false })
+  setLink(ctx, key, link.target, { channel, open: false, superseding: null, retrying: false, heldBy: holderOf(ctx, link.target) })
 }
 
 /** Opens the socket to `key` now, past any reconnect waiting its turn,
@@ -96,7 +96,8 @@ export function dropLink(ctx: Ctx, key: string) {
 /** The process on `target`'s node the status names holding its session,
  * with its tenure of it. */
 function holderOf(ctx: Ctx, target: SocketTarget): Holding | null {
-  const heldBy = target.session === undefined ? undefined : ctx.world.statuses[target.session]?.held_by
+  const status = target.session === undefined ? undefined : ctx.world.statuses[target.session]
+  const heldBy = status?.offline ? undefined : status?.held_by
   return heldBy?.node === target.node ? { instance: heldBy.instance, tenure: heldBy.tenure } : null
 }
 
@@ -225,25 +226,30 @@ function socketFailed(ctx: Ctx, msg: Extract<Msg, { type: "SocketFailed" }>) {
   for (const lease in ctx.m.leases) {
     if (ctx.m.leases[lease]!.key === msg.key) emit(ctx, { type: "LeaseFailed", lease, error: msg.error })
   }
-  reconnectOrRest(ctx, msg.key, link.target)
+  disconnected(ctx, msg.key, link.target, msg.code)
+  followHolder(ctx, msg.key)
 }
 
 function socketClosed(ctx: Ctx, msg: Extract<Msg, { type: "SocketClosed" }>) {
   const link = current(ctx, msg.key, msg.channel)
   if (link === null) return
-  setLink(ctx, msg.key, link.target, { channel: null, open: false })
+  setLink(ctx, msg.key, link.target, { channel: null, open: false, heldBy: holderOf(ctx, link.target) })
   lost(ctx, msg.key, msg.channel, msg.code)
-  const end = linkEnd(msg.code)
-  if (link.target.node !== SELF_NODE && end !== null) {
-    changeNodeChat(ctx, link.target, { connection: "idle", ended: end })
+  disconnected(ctx, msg.key, link.target, msg.code)
+}
+
+function disconnected(ctx: Ctx, key: string, target: SocketTarget, code?: number) {
+  const end = code === undefined ? null : linkEnd(code)
+  if (target.node !== SELF_NODE && end !== null) {
+    changeNodeChat(ctx, target, { connection: "idle", ended: end })
     return
   }
-  if (link.target.node !== SELF_NODE && msg.code === LINK_DISABLED_CLOSE) {
-    setLink(ctx, msg.key, link.target, { off: { listing: ctx.world.nodeListing } })
-    setConnection(ctx, link.target, "idle")
+  if (target.node !== SELF_NODE && code === LINK_DISABLED_CLOSE) {
+    setLink(ctx, key, target, { off: { listing: ctx.world.nodeListing } })
+    setConnection(ctx, target, "idle")
     return
   }
-  reconnectOrRest(ctx, msg.key, link.target)
+  reconnectOrRest(ctx, key, target)
 }
 
 function retryElapsed(ctx: Ctx, key: string) {
@@ -275,11 +281,23 @@ function tookLease(ctx: Ctx, lease: string, target: SocketTarget) {
  * over, or another TUI behind the same node under a new tenure: the node
  * closed it for the move, and now has the new holder. */
 export function followHolders(ctx: Ctx) {
-  for (const key in ctx.m.links) {
-    const link = ctx.m.links[key]!
-    const holder = holderOf(ctx, link.target)
-    const held = link.heldBy
-    if (link.retrying && holder !== null && (holder.instance !== held?.instance || holder.tenure !== held.tenure)) kick(ctx, key, link.target)
+  for (const key in ctx.m.links) followHolder(ctx, key)
+}
+
+export function followHolder(ctx: Ctx, key: string) {
+  const { target, heldBy, retrying } = ctx.m.links[key]!
+  const holder = holderOf(ctx, target)
+  if (!holder || (holder.instance === heldBy?.instance && holder.tenure === heldBy.tenure)) return
+  if (retrying) return kick(ctx, key, target)
+  const session = target.session && ctx.m.sessions[target.session]
+  if (!session || session.node !== target.node || !ctx.world.statusLive || !routable(ctx.m, ctx.world, target, true)) return
+  const ended = ctx.m.nodeChats[key]?.ended
+  if (ended === "refused" && (session.readiness === "loading" || session.readiness === "ready")) {
+    reconnectNode(ctx, target)
+  } else if (!ended && (session.readiness === "held" || (session.readiness === "failed" && ctx.m.latest[session.id]?.inUse))) {
+    dropLink(ctx, key)
+    patchSession(ctx, session.id, { readiness: "loading", blockedBy: null, failure: null })
+    kick(ctx, key, target)
   }
 }
 

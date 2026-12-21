@@ -96,7 +96,7 @@ export type Intent =
 /** What a socket tells of itself. */
 export type SocketMsg =
   | { type: "SocketOpened"; key: string; channel: number; features: string[]; models: ModelCatalog | null }
-  | { type: "SocketFailed"; key: string; channel: number; error: Failure }
+  | { type: "SocketFailed"; key: string; channel: number; error: Failure; code?: number }
   | { type: "SocketClosed"; key: string; channel: number; code: number }
   | { type: "RetryElapsed"; key: string }
   /** A better route to the server opened, which each open socket moves to. */

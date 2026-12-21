@@ -47,7 +47,7 @@ export interface SessionRoute {
   readNode?: () => NodeId | undefined
   /** Names `sessionId` in the address. `takesOver` replaces an address that
    * names no session, which the tab the session takes over showed. */
-  write: (sessionId: string, takesOver?: boolean) => void
+  write: (sessionId: string, takesOver?: boolean, node?: NodeId) => void
 }
 
 export interface ChatDeps {
@@ -345,7 +345,11 @@ export function createChatRuntime(
     try {
       const socket = await deps.openSocket(await ticket(), target)
       const through = connectAcp(socket, eventsFor(key, channel, opening, nodeOf(target)))
-      await through.initialize()
+      const initialized = await Promise.race([through.closed, through.initialize()])
+      if (typeof initialized === "number") {
+        dispatch({ type: "SocketFailed", key, channel, code: initialized, error: { message: "The chat socket closed before the session opened." } })
+        return
+      }
       channels.set(channel, through)
       numbers.set(through, { key, channel })
       opening.open = true
@@ -649,8 +653,8 @@ export function createChatRuntime(
       case "ShowSession": {
         if (effect.placement === "background") return
         if (effect.placement === "follow" || effect.placement === "retarget") get().pickScopeOf(effect.sessionId)
-        deps.route.write(effect.sessionId, typeof effect.placement === "object" && "bind" in effect.placement)
         const shown = get().sessions[effect.sessionId]
+        deps.route.write(effect.sessionId, typeof effect.placement === "object" && "bind" in effect.placement, shown?.node)
         get().placeChat(chatTab(effect.sessionId, nodeOf(shown)), effect.placement)
         return
       }

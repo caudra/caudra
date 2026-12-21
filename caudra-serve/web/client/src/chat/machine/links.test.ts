@@ -1,7 +1,8 @@
 import { expect, test } from "bun:test"
 
 import { LINK_DISABLED_CLOSE, LINK_END_TEXT, LINK_LOST_CLOSE, LINK_REFUSED_CLOSE, LINK_REMOVED_CLOSE, LINK_VERSION_CLOSE } from "@/lib/link-end"
-import { linkEndedText } from "@/chat/machine/selectors"
+import { SESSION_REFUSED, linkEndedText } from "@/chat/machine/selectors"
+import { SESSION_IN_USE } from "@/chat/machine/loads"
 import { sessionOn, targetKey } from "@/nodes/routing"
 import { RETRY_FIRST_MS, RETRY_MAX_MS, type ChatModel } from "@/chat/machine/model"
 import { KEPT_WARM } from "@/chat/machine/sockets"
@@ -287,7 +288,7 @@ test.each([
     effects.expectExact([{ type: "AbortDirectories", key: LINKED_KEY }]),
     model((current) => {
       expect(current.nodeChats[LINKED_KEY]).toMatchObject({ connection: "idle", ended: end })
-      expect(linkEndedText(current, sessionOn(LINKED, SESSION))).toBe(LINK_END_TEXT[end])
+      expect(linkEndedText(current, sessionOn(LINKED, SESSION))).toBe(end === "refused" ? SESSION_REFUSED : LINK_END_TEXT[end])
       expect(linkEndedText(current, { node: SELF })).toBeNull()
     }),
     message({ type: "OpenedSession", listed: { id: SESSION, cwd: DIR, title: null, node: LINKED }, placement: "retarget" }),
@@ -295,6 +296,73 @@ test.each([
     opens(LINKED_KEY),
     effects.expect("AskDirectory", { sessionId: SESSION }),
     model((current) => expect(current.nodeChats[LINKED_KEY]).toMatchObject({ connection: "open", ended: null }))
+  )
+})
+
+test("a refused opening waits for a live holder and sends its waiting prompt once after loading", () => {
+  const holder = heldBy(SESSION, LINKED, INSTANCE)
+  chatStory(
+    given({}, { ...LINKED_LISTING, statusLive: true }),
+    message({ type: "OpenedSession", listed: { id: SESSION, cwd: DIR, title: null, node: LINKED }, placement: "retarget" }),
+    effects.expect("ShowSession"),
+    message({ type: "SentPrompt", sessionId: SESSION, promptId: FIRST_PROMPT, messageId: FIRST_MESSAGE, text: FIRST_TEXT, content: [{ type: "text", text: FIRST_TEXT }], draft: { text: FIRST_TEXT, attachments: [] } }),
+    effects.resolve("OpenSocket", ({ channel, key }) => ({ type: "SocketFailed", key, channel, code: LINK_REFUSED_CLOSE, error: { message: SESSION_REFUSED } })),
+    model((current) => expect(linkEndedText(current, sessionOn(LINKED, SESSION))).toBe(SESSION_REFUSED)),
+    world({ statuses: { [SESSION]: { ...holder, offline: true } } }),
+    effects.none(),
+    world({ statuses: { [SESSION]: holder } }),
+    opens(LINKED_KEY),
+    staysPut(SESSION),
+    effects.expectNo("Send"),
+    loads(SESSION),
+    effects.ignore(...LOAD_SIDE_EFFECTS),
+    effects.expect("Send", { key: LINKED_KEY, channel: 2, messageId: FIRST_MESSAGE }),
+    world({ statuses: { [SESSION]: { ...holder, state: "working" } } }),
+    effects.none()
+  )
+})
+
+test.each(["before", "after"])("a holder announced %s the in-use reply gets one new socket per tenure", (when) => {
+  const announced = world({ statuses: NODE_TUI.statuses })
+  const refused = () => effects.resolve("Load", ({ restoration }) => ({ type: "LoadFailed", restoration, error: { code: SESSION_IN_USE, message: "in use" } }))
+  chatStory(
+    given({}, { ...LINKED_LISTING, statusLive: true }),
+    message({ type: "OpenedSession", listed: { id: SESSION, cwd: DIR, title: null, node: LINKED }, placement: "retarget" }),
+    effects.expect("ShowSession"),
+    opens(LINKED_KEY),
+    staysPut(SESSION),
+    effects.ignore("RefreshProjects"),
+    ...(when === "before" ? [announced, refused()] : [refused(), effects.resolve("FetchHolder", ({ restoration }) => ({ type: "HolderFound", restoration, holder: null })), announced]),
+    effects.expect("CloseSocket", { key: LINKED_KEY, channel: 1 }),
+    effects.ignore("AbortDirectories"),
+    opens(LINKED_KEY),
+    staysPut(SESSION),
+    refused(),
+    effects.expect("CloseSocket", { key: LINKED_KEY, channel: 2 }),
+    effects.ignore("AbortDirectories", "RefreshProjects"),
+    world({ statuses: { [SESSION]: { ...heldBy(SESSION, LINKED, INSTANCE), state: "working" } } }),
+    effects.none(),
+    world({ statuses: { [SESSION]: heldBy(SESSION, LINKED, INSTANCE, NEXT_TENURE) } }),
+    effects.expect("OpenSocket", { key: LINKED_KEY, channel: 3 })
+  )
+})
+
+test("reopening a held linked session keeps its new socket until the load answers", () => {
+  const open = message({ type: "OpenedSession", listed: { id: SESSION, cwd: DIR, title: null, node: LINKED }, placement: "retarget" })
+  chatStory(
+    given({}, { ...NODE_TUI, statusLive: true }),
+    open,
+    opens(LINKED_KEY),
+    staysPut(SESSION),
+    effects.resolve("Load", ({ restoration }) => ({ type: "LoadFailed", restoration, error: { code: SESSION_IN_USE, message: "in use" } })),
+    effects.ignore("ShowSession", "RefreshProjects", "CloseSocket", "AbortDirectories"),
+    open,
+    effects.expect("ShowSession"),
+    opens(LINKED_KEY),
+    staysPut(SESSION),
+    loads(SESSION),
+    effects.ignore(...LOAD_SIDE_EFFECTS),
+    model((current) => expect(current.sessions[SESSION]?.readiness).toBe("ready"))
   )
 })
 

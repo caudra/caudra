@@ -28,7 +28,7 @@ import {
   type Ctx,
 } from "@/chat/machine/ctx"
 import { letGoHandedOver } from "@/chat/machine/handover"
-import { kick, NOT_CONNECTED, reconnectNode } from "@/chat/machine/links"
+import { followHolder, kick, NOT_CONNECTED, reconnectNode } from "@/chat/machine/links"
 import { dropOutbox } from "@/chat/machine/outbox"
 import { routable } from "@/chat/machine/sockets"
 import { LIST_FEATURE } from "@/orchestration/model"
@@ -138,10 +138,10 @@ export function startLoad(ctx: Ctx, sessionId: string, ask: boolean, { batch = n
   }
   ctx.m.latest = { ...ctx.m.latest, [sessionId]: { id: restoration.id, channel } }
   patchSession(ctx, sessionId, { readiness: "loading", failure: null, blockedBy: null })
-  if (session.cwd === null) {
+  if (session.cwd === null && session.node === SELF_NODE) {
     setRestoration(ctx, { ...restoration, stage: "locating" })
     emit(ctx, { type: "ListPage", key, channel, restoration: restoration.id })
-  } else if (ask) {
+  } else if (ask || session.cwd === null) {
     askDirectory(ctx, restoration)
   } else {
     setRestoration(ctx, restoration)
@@ -313,13 +313,15 @@ function hostEnded(ctx: Ctx, key: string, sessionId: string) {
   hostStarted(ctx, sessionId)
 }
 
-/** Follows a linked owner the status names, for a session the page shows on
- * the server's own node; else the refusal stands. */
 function followOwner(ctx: Ctx, restoration: Restoration, error: Failure) {
   const owner = ctx.world.statuses[restoration.sessionId]!.held_by!
   const session = ctx.m.sessions[restoration.sessionId]
   if (session?.node !== SELF_NODE) {
     fail(ctx, restoration, error)
+    if (session?.node === owner.node) {
+      ctx.m.latest = { ...ctx.m.latest, [session.id]: { id: restoration.id, channel: restoration.channel, inUse: true } }
+      followHolder(ctx, restoration.key)
+    }
     return
   }
   finish(ctx, restoration)
@@ -425,8 +427,7 @@ export function openSession(ctx: Ctx, listed: OpenTarget, placement: ChatPlaceme
   }
   ctx.m.tooBig = without(ctx.m.tooBig, listed.id)
   const session = shown ?? { ...emptySession(listed.id, listed.cwd, node), title: listed.title }
-  const readiness = session.readiness === "stopped" ? "loading" : session.readiness
-  ctx.m.sessions = { ...ctx.m.sessions, [listed.id]: { ...session, node, cwd: listed.cwd, missing: false, readiness } }
+  ctx.m.sessions = { ...ctx.m.sessions, [listed.id]: { ...session, node, cwd: listed.cwd, missing: false, readiness: "loading", blockedBy: null, failure: null } }
   restore(ctx, target, listed.id, shown !== undefined)
 }
 

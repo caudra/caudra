@@ -9,6 +9,7 @@ import { panelSearch, readLayout, saveLayout, type PanelSearch, type PanelSelect
 import { memorySearch } from "#web/memory/links"
 import { MESSAGING_PATH, messagingSearch } from "#web/messaging/search"
 import { randomId } from "@/lib/random-id"
+import { nodeIdSchema, SELF_NODE, type NodeId } from "@/lib/node"
 import { currentSessionId } from "@/lib/typeid"
 import { NEW_SESSION_PATH, parsePromptLink } from "@/navigation/prompt-link"
 import { validateUsageSearch } from "@/usage/query"
@@ -184,17 +185,26 @@ function sessionAt(router: AppRouter, pathname: string): string | null {
   return match ? currentSessionId((match.params as { sessionId: string }).sessionId) : null
 }
 
-function showSession(router: AppRouter, storage: TokenStorage, sessionId: string, replace: boolean) {
-  void router.navigate({ to: "/sessions/$sessionId", params: { sessionId }, search: { panel: readLayout(storage, sessionId).panel }, replace })
+function showSession(router: AppRouter, storage: TokenStorage, sessionId: string, replace: boolean, node?: NodeId) {
+  const search = { panel: readLayout(storage, sessionId).panel, sessionNode: node === SELF_NODE ? undefined : node }
+  void router.navigate({ to: "/sessions/$sessionId", params: { sessionId }, search, replace })
 }
 
 export function routerSessionRoute(router: AppRouter, storage: TokenStorage): SessionRoute {
   return {
     read: () => routedSession(router),
-    write: (sessionId, takesOver = false) => {
+    readNode: () => nodeIdSchema.safeParse(panelSearch(workspaceAt(router, router.latestLocation).search).sessionNode).data,
+    write: (sessionId, takesOver = false, node) => {
       const routed = routedSession(router)
-      if (routed === sessionId) return
-      showSession(router, storage, sessionId, takesOver && routed === null && !onFleetPage(router, router.latestLocation.pathname))
+      if (routed === sessionId) {
+        const current = router.latestLocation
+        const sessionNode = node === SELF_NODE ? undefined : node
+        if (node !== undefined && !onFleetPage(router, current.pathname) && panelSearch(current.search).sessionNode !== sessionNode) {
+          void router.navigate({ to: ".", search: (previous) => ({ ...previous, sessionNode }), replace: true })
+        }
+        return
+      }
+      showSession(router, storage, sessionId, takesOver && routed === null && !onFleetPage(router, router.latestLocation.pathname), node)
     },
   }
 }
@@ -288,11 +298,11 @@ export function useLeaveSession(): () => void {
 
 /** Puts the address on `session`, the chat focused last, or on Home for none. A fleet page keeps
  * its address and answers false. On the page's `first` call, an address naming a session wins. */
-export function followFocusedChat(router: AppRouter, storage: TokenStorage, session: string | null, first: boolean): boolean {
+export function followFocusedChat(router: AppRouter, storage: TokenStorage, session: string | null, first: boolean, node?: NodeId): boolean {
   if (onFleetPage(router, router.latestLocation.pathname)) return false
   if (first && routedSession(router) !== null) return true
   if (session === null) leaveSession(router, storage)
-  else routerSessionRoute(router, storage).write(session)
+  else routerSessionRoute(router, storage).write(session, false, node)
   return true
 }
 

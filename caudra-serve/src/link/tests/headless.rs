@@ -23,15 +23,16 @@ use caudra_browser::agent::{
     AGENT_PATH, AGENT_PROTOCOL_VERSION, AgentCall, AgentReply, AgentRequest,
 };
 use caudra_config::{ComputersConfig, LinkService};
-#[cfg(unix)]
-use caudra_link::CloseCode;
 use caudra_link::{
-    AddressKind, HubAddress, HubPin, HubTrust, Invitation, Management, NodeIdentity, TrustState,
+    AddressKind, CloseCode, HubAddress, HubPin, HubTrust, Invitation, Management, NodeIdentity,
+    TrustState,
 };
 use caudra_storage::StateDir;
 use caudra_storage::hub_managed::{SKILLS_DIR, hub_managed_dir};
 use caudra_storage::id::{LibraryEntryId, SessionId};
-use caudra_storage::sessions::{OpenSession, PermissionMode};
+use caudra_storage::sessions::{
+    OpenSession, PermissionMode, Session, SessionDatabase, SessionLease,
+};
 use futures_util::{SinkExt, StreamExt};
 use http::{Method, StatusCode};
 use serde_json::{Value, json};
@@ -43,7 +44,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     Agent, ECHOES_INPUT, ENTER, FILE, FIRST_INPUT, HUB_LABEL, ID_FIELD, ID_PLACEHOLDER, INITIALIZE,
-    INSTANCE_FIELD, INSTANCES_FIELD, LABEL_FIELD, NEVER_ECHOED, NEW_SESSION, NODE_EVENT,
+    INSTANCE_FIELD, INSTANCES_FIELD, LABEL_FIELD, MODEL, NEVER_ECHOED, NEW_SESSION, NODE_EVENT,
     NODE_FIELD, NODES_EVENT, NODES_PATH, ORIGINAL, PAGE_ID, PAUSED_FIELD, PROJECT_DIRECTORY,
     PROJECTS_EVENT, PROMPT, PROTOCOL_VERSION, REPLY, REVISION_FIELD, Rig, StatusStream,
     TICKET_FIELD, TYPED, WAIT, WEBSOCKET_SCHEME, WORKTREES_FIELD, eventually, git,
@@ -88,6 +89,7 @@ use crate::restart::CANNOT_RESTART;
 use crate::restart::Restarts;
 use crate::roots::Roots;
 use crate::sessions::HostSessions;
+use crate::sessions::tests::Message as StoredMessage;
 use crate::terminal::{
     OUTPUT_TAG, TERMINAL_CONNECT_PATH, TERMINAL_PROTOCOL, TERMINAL_TICKET_PATH, TERMINALS_PATH,
 };
@@ -131,7 +133,6 @@ const PROCESS_KIND_FIELD: &str = "process_kind";
 const TUI_KIND: &str = "tui";
 #[cfg(unix)]
 const HELD_BY_FIELD: &str = "held_by";
-#[cfg(unix)]
 const SESSION_FIELD: &str = "session";
 const KIND_FIELD: &str = "kind";
 #[cfg(unix)]
@@ -753,9 +754,28 @@ fn a_node_keeps_its_hub_inside_its_roots(path: &str) {
     );
 }
 
+#[test_case(ROOT_DIRECTORY, true ; "private")]
+#[test_case(ELSEWHERE, false ; "outside")]
+#[cfg_attr(unix, test_case(ESCAPE, false ; "symlink_out"))]
+fn a_saved_session_out_of_reach_refuses_a_scoped_socket(path: &str, private: bool) {
+    let node = RunningNode::start(LinkService::ALL.into());
+    let storage = state_dir(&node.state);
+    let saved = Session::<StoredMessage, Value, Value>::new(MODEL, node.at(path).to_str().unwrap());
+    let mut db = SessionDatabase::open_state(&storage).unwrap();
+    db.save(&saved, None).unwrap();
+    let _lease = private.then(|| SessionLease::acquire_private(&storage, saved.id, true).unwrap());
+    let mut socket = node
+        .rig
+        .open_acp_selected(&node.id, &[(SESSION_FIELD, &saved.id.to_string())]);
+    assert_eq!(
+        node.rig.close_code(&mut socket),
+        Some(CloseCode::PolicyDenied.websocket_code())
+    );
+}
+
 #[test]
 fn a_fresh_worktree_outside_a_nodes_roots_serves_its_hub() {
-    let node = RunningNode::start(LinkService::ALL.into());
+    let mut node = RunningNode::start(LinkService::ALL.into());
     let project = node.at(ROOT_DIRECTORY).join(PROJECT_DIRECTORY);
     git(
         &project,
@@ -796,6 +816,20 @@ fn a_fresh_worktree_outside_a_nodes_roots_serves_its_hub() {
     assert!(!root.starts_with(node.at(ROOT_DIRECTORY)), "{root:?}");
     assert!(echoes(&node.rig, &node.id, &root), "{NEVER_ECHOED}");
     assert_eq!(answer(&node.rig, &node.id, &root), json!(REPLY));
+    let saved = Session::<StoredMessage, Value, Value>::new(MODEL, root.to_str().unwrap());
+    let mut db = SessionDatabase::open_state(&state_dir(&node.state)).unwrap();
+    db.save(&saved, None).unwrap();
+    node.restart_as(None);
+    let mut socket = node
+        .rig
+        .open_acp_selected(&node.id, &[(SESSION_FIELD, &saved.id.to_string())]);
+    let initialized = node.rig.exchange(&mut socket, json!({"jsonrpc": "2.0", "id": 1, "method": INITIALIZE, "params": { "protocolVersion": PROTOCOL_VERSION }}));
+    assert!(
+        initialized
+            .iter()
+            .any(|frame| frame.get(RESULT_FIELD).is_some()),
+        "{initialized:?}"
+    );
     assert!(
         serde_json::from_str::<Vec<Value>>(&listed.body).unwrap()[0][WORKTREES_FIELD]
             .as_array()
@@ -1647,7 +1681,10 @@ fn two_tuis_route_sessions_to_their_owner_and_keep_separate_policies(
     };
     fs::create_dir_all(&first_root).unwrap();
     fs::create_dir_all(&second_root).unwrap();
-    let first_session = SessionId::generate();
+    let saved = Session::<StoredMessage, Value, Value>::new(MODEL, first_root.to_str().unwrap());
+    let mut db = SessionDatabase::open_state(&storage).unwrap();
+    db.save(&saved, None).unwrap();
+    let first_session = saved.id;
     let second_session = SessionId::generate();
     let start = |root: &Path, session, allow_new_sessions, max_permission_mode, services| {
         let mut parts = parts(&storage, root, services, true);

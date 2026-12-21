@@ -8,7 +8,7 @@ import { BrowserDiscovery } from "#web/browser/discovery"
 import type { BrowserTab } from "#web/browser/page"
 import { CloseTabsDialog } from "#web/center/close-tabs"
 import { CenterContext, useCenter, type TabBarEdges } from "#web/center/context"
-import { activeTab, focusedSession, groupOf, isIncognitoTab, type CenterTab, type ChatTab, type LayoutNode, type TabId } from "@/center/model"
+import { activeTab, groupOf, isIncognitoTab, type CenterTab, type ChatTab, type LayoutNode, type TabId } from "@/center/model"
 import { TabGroupView } from "#web/center/tab-group"
 import { useTurnEndRefresh } from "@/changes/turn-end-refresh"
 import { ChatPane, UNTITLED_SESSION } from "#web/chat/chat-pane"
@@ -283,12 +283,14 @@ function TabContent({ id }: { id: TabId }) {
  * a page loads with wins over the chat this browser last focused. */
 function useChatRoute() {
   const router = useRouter()
-  const session = useApp((state) => focusedSession(state.center))
+  const focused = useApp(({ center }) => center.chat === null ? undefined : center.tabs[center.chat])
+  const session = focused?.kind === "chat" ? focused.session : null
+  const node = focused?.kind === "chat" ? focused.node : undefined
   const fleet = useOnFleetPage()
   const loaded = useRef(false)
   useEffect(() => {
-    if (followFocusedChat(router, localStorage, session, !loaded.current)) loaded.current = true
-  }, [session, fleet])
+    if (followFocusedChat(router, localStorage, session, !loaded.current, node)) loaded.current = true
+  }, [session, node, fleet])
 }
 
 function useIncognitoReaper() {

@@ -5,17 +5,24 @@
 
 use std::sync::Arc;
 
+use caudra_config::LinkService;
 use caudra_link::CloseCode;
 use caudra_storage::id::SessionId;
+use caudra_storage::sessions::{Session, SessionDatabase};
 use http::StatusCode;
 use serde_json::{Value, json};
 
+use super::headless::{parts, run, state_dir};
 use super::{
-    Agent, INITIALIZE, INSTANCE_FIELD, Linked, NEW_SESSION, NO_METHOD, PROMPT, PROTOCOL_VERSION,
-    Probe, Showing, TestNode, eventually,
+    Agent, HUB_LABEL, INITIALIZE, INSTANCE_FIELD, Linked, MODEL, NEW_SESSION, NO_METHOD, PROMPT,
+    PROTOCOL_VERSION, Probe, Rig, Showing, TestNode, eventually,
 };
 use crate::acp_socket::NOT_A_SESSION;
 use crate::link::acp_scope::OTHER_SESSION;
+use crate::link::dial::LinkStore;
+use crate::link::headless::pair_hub;
+use crate::sessions::tests::Message;
+use crate::test_server::private_dir;
 
 const SESSION_FIELD: &str = "session";
 const LOAD: &str = "session/load";
@@ -30,6 +37,40 @@ fn request(id: u64, method: &str, params: Value) -> Value {
 /// What the request `id` among `heard` was answered with.
 fn answer(heard: &[Value], id: u64) -> &Value {
     heard.iter().find(|frame| frame["id"] == id).unwrap()
+}
+
+#[test]
+fn a_node_accepts_a_scoped_socket_for_a_saved_session_after_startup() {
+    let rig = Rig::start();
+    let state = private_dir();
+    let storage = state_dir(&state);
+    let root = storage.persistent_path();
+    let store = LinkStore::open(root).unwrap();
+    pair_hub(&store, &rig.invite(), Some(HUB_LABEL), true).unwrap();
+    let id = store.identity().public().node_id().to_string();
+    let saved = Session::<Message, Value, Value>::new(MODEL, root.to_str().unwrap());
+    let mut db = SessionDatabase::open_state(&storage).unwrap();
+    db.save(&saved, None).unwrap();
+    let (_stop, _, _ended) = run(store, parts(&storage, root, LinkService::ALL.into(), false));
+    rig.until_online(&id, true);
+
+    let mut socket = rig.open_acp_selected(&id, &[(SESSION_FIELD, &saved.id.to_string())]);
+    let initialized = rig.exchange(
+        &mut socket,
+        request(
+            1,
+            INITIALIZE,
+            json!({ "protocolVersion": PROTOCOL_VERSION }),
+        ),
+    );
+    assert!(
+        initialized
+            .iter()
+            .any(|frame| frame.get("result").is_some()),
+        "{initialized:?}"
+    );
+    let refused = rig.exchange(&mut socket, request(2, NEW_SESSION, json!({ "cwd": root })));
+    assert_eq!(answer(&refused, 2)["error"]["message"], OTHER_SESSION);
 }
 
 #[test]

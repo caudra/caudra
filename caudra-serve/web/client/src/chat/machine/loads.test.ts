@@ -364,7 +364,10 @@ test("the address naming a session on a linked node opens it there before the st
     given({}, { nodeListing: listing(linkedNode()) }),
     message({ type: "Resumed", sessionId: SESSION, node: LINKED }),
     effects.expect("ShowSession", { sessionId: SESSION }),
-    effects.expect("OpenSocket", { key: LINKED_KEY }),
+    opens(LINKED_KEY),
+    effects.resolve("AskDirectory", ({ restoration }) => ({ type: "DirectoryAnswered", restoration, cwd: DIR }), { sessionId: SESSION }),
+    effects.ignore("RefreshProjects"),
+    effects.expect("Load", { key: LINKED_KEY, sessionId: SESSION, cwd: DIR }),
     model((current) => expect(current.sessions[SESSION]).toMatchObject({ node: LINKED }))
   )
 })

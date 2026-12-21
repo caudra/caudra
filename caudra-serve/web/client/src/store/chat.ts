@@ -516,7 +516,12 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
         dispatch({ type: "StoppedFromAsk", sessionId, requestId, asker })
         if (asker !== null) get().stopChild(sessionId, asker, "subagent").catch((error: unknown) => set({ chatError: runtime.shown(error) }))
       },
-      resume: () => dispatch({ type: "Resumed", sessionId: deps.route.read(), node: deps.route.readNode?.() }),
+      resume: () => {
+        const sessionId = deps.route.read()
+        const tab = sessionId === null ? undefined : get().center.tabs[chatTabId(sessionId)]
+        const node = deps.route.readNode?.() ?? (tab?.kind === "chat" ? tab.node : undefined)
+        dispatch({ type: "Resumed", sessionId, node })
+      },
       moveChatSockets: () => dispatch({ type: "RouteOpened" }),
       reopen: (sessionId) => dispatch({ type: "ClickedReopen", sessionId }),
       hostStopped: (sessionId) => dispatch({ type: "HostStopped", sessionId }),

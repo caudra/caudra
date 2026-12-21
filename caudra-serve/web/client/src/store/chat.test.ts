@@ -6,7 +6,7 @@ import { renderToStaticMarkup } from "react-dom/server"
 import { TEST_PAGE } from "@/test/page"
 import { TOO_BIG_CLOSE, type AcpSocket } from "@/acp/socket"
 import { INTERRUPTION_ENDED, MODE_PLAN, SESSION_CLOSE, SESSION_CLOSED, SESSION_DEFAULTS, SESSION_DELETE, SESSION_DELIVERY, SESSION_HOST_ENDED, SESSION_UNSHOWN, STEER_DELIVERY } from "@/acp/wire"
-import { activeTab, tabId } from "@/center/model"
+import { activeTab, chatTab, tabId } from "@/center/model"
 import {
   CLOSED_REFUSAL,
   createAppStore,
@@ -22,7 +22,7 @@ import {
   type StoreDeps,
   type TokenStorage,
 } from "@/store"
-import { LINK_LOST_CLOSE } from "@/lib/link-end"
+import { LINK_LOST_CLOSE, LINK_REFUSED_CLOSE } from "@/lib/link-end"
 import { SELF_NODE } from "@/lib/node"
 import { testNodeId } from "@/test/ids"
 import type { LinkedNode } from "@/nodes/api"
@@ -918,6 +918,33 @@ test("signing out clears what failed while signed in", async () => {
   await store.getState().refresh()
 
   expect(store.getState()).toMatchObject({ connection: "signed-out", chatError: null, listError: null, devicesError: null })
+})
+
+test("an older address without a node resumes on the saved tab's machine", () => {
+  const { store } = start(new ScriptedAgent(), { route: { read: () => SESSION, write: () => undefined } })
+  store.setState({ nodeListing: { kind: "listed", nodes: [] } })
+  store.getState().placeChat(chatTab(SESSION, LINKED), "retarget")
+  store.getState().resume()
+  expect(store.getState().sessions[SESSION]?.node).toBe(LINKED)
+})
+
+test.each([LINK_REFUSED_CLOSE, LINK_LOST_CLOSE])("a linked socket that closes during initialize keeps close code %d", async (code) => {
+  const agent = new ScriptedAgent()
+  const { store, retries } = start(agent, {
+    fetch: async () => Response.json({ ticket: "ticket", at: 1 }),
+    openSocket: async () => {
+      const socket = agent.socket()
+      socket.stream.writable = new WritableStream({ write: () => agent.dropLatest(code) })
+      return socket
+    },
+  })
+  store.setState({ nodeListing: { kind: "listed", nodes: [LINKED_NODE] } })
+  store.getState().open({ id: SESSION, cwd: DIR, title: null, node: LINKED })
+  const chat = () => store.getState().nodeChats[targetKey(sessionOn(LINKED, SESSION))]
+  await until(() => chat()?.connection === "idle" || chat()?.connection === "reconnecting")
+  expect(chat()).toMatchObject(code === LINK_REFUSED_CLOSE ? { connection: "idle", ended: "refused" } : { connection: "reconnecting", ended: null })
+  expect(retries).toHaveLength(code === LINK_REFUSED_CLOSE ? 0 : 1)
+  expect(agent.loads()).toEqual([])
 })
 
 test("two sessions on one node keep separate sockets, questions, and reconnect loads", async () => {
