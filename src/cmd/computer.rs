@@ -16,6 +16,8 @@ mod launches;
 mod linked;
 #[cfg(target_os = "linux")]
 mod templates;
+#[cfg(target_os = "linux")]
+mod update;
 
 #[cfg(not(target_os = "linux"))]
 const LINUX_ONLY: &str = "computers need Linux for now";
@@ -87,6 +89,7 @@ mod linux {
     use tokio::sync::mpsc;
     use tokio::time;
 
+    use super::update::Update;
     use super::{firewall, launches, templates};
     use crate::cli::{
         Cli, ComputerAction, ComputerAdminArg, ComputerImageAction, ComputerNetworkArg, CopyEnd,
@@ -228,6 +231,15 @@ mod linux {
             }
             ComputerAction::Template { action, json } => {
                 runtime.block_on(templates::local(computers, &action, json))?;
+            }
+            ComputerAction::Update {
+                names,
+                all: _,
+                restart_followers,
+                json,
+            } => {
+                let update = Update::new(names, restart_followers, json);
+                return runtime.block_on(update.local(computers));
             }
             ComputerAction::List { json } => {
                 let list = runtime.block_on(computers.list())?;

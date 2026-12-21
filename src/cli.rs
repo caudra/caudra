@@ -857,6 +857,22 @@ pub enum ComputerAction {
     Start { name: String },
     /// Stop a computer. Linked computers lose all changes outside /home
     Stop { name: String },
+    /// Upgrade the packages of computers as root. Stopped computers start and stop again. A
+    /// linked computer is updated through its template, which publishes a new version
+    Update {
+        /// The computers to update
+        #[arg(required_unless_present = "all")]
+        names: Vec<String>,
+        /// Update every computer
+        #[arg(long, conflicts_with = "names")]
+        all: bool,
+        /// After a template publishes a new version, restart its running linked computers
+        #[arg(long)]
+        restart_followers: bool,
+        /// Print the result as JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Change a computer's CPUs, memory or disk, and say when each change takes effect. A
     /// running computer takes what it can now; asks before restarting for the rest. Not with
     /// --node
@@ -3283,6 +3299,8 @@ mod tests {
     #[test_case(&["caudra", "computer", "admin", COMPUTER, "restricted"], ComputerAction::Admin { name: COMPUTER.to_owned(), access: ComputerAdminArg::Restricted } ; "admin")]
     #[test_case(&["caudra", "computer", "start", COMPUTER], ComputerAction::Start { name: COMPUTER.to_owned() } ; "start")]
     #[test_case(&["caudra", "computer", "stop", COMPUTER], ComputerAction::Stop { name: COMPUTER.to_owned() } ; "stop")]
+    #[test_case(&["caudra", "computer", "update", COMPUTER, "--restart-followers"], ComputerAction::Update { names: vec![COMPUTER.to_owned()], all: false, restart_followers: true, json: false } ; "update")]
+    #[test_case(&["caudra", "computer", "update", "--all", "--json"], ComputerAction::Update { names: Vec::new(), all: true, restart_followers: false, json: true } ; "update_all")]
     #[test_case(&["caudra", "computer", "set", COMPUTER, "--cpus", "8", "--disk-gib", "64", "--next-start"], ComputerAction::Set { name: COMPUTER.to_owned(), cpus: Some(8), memory_mib: None, disk_gib: Some(64), restart: false, next_start: true, dry_run: false } ; "set")]
     #[test_case(&["caudra", "computer", "set", COMPUTER, "--memory-mib", "8192", "--restart", "--dry-run"], ComputerAction::Set { name: COMPUTER.to_owned(), cpus: None, memory_mib: Some(8192), disk_gib: None, restart: true, next_start: false, dry_run: true } ; "set_with_a_restart")]
     #[test_case(&["caudra", "computer", "rm", "--stop", COMPUTER], ComputerAction::Rm { name: COMPUTER.to_owned(), stop: true } ; "rm_stop")]
