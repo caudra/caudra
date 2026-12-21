@@ -82,7 +82,7 @@ pub use lease::{
     try_serve_lock,
 };
 #[cfg(target_os = "linux")]
-pub use lease::{process_started, session_lease_pids};
+pub use lease::{holds_session_lease, process_started};
 pub use prompts::{SessionName, SessionPreview};
 pub use types::PermissionMode;
 
