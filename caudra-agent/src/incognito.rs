@@ -4,7 +4,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use caudra_config::{AgentConfig, ModelPolicy};
 use caudra_providers::history::{HistoryItem, HistoryItemKind, validate_history_items};
-use caudra_providers::{CacheKey, ContentBlock, HarnessNotice, Message, Role, Timeouts};
+use caudra_providers::{
+    CacheKey, ContentBlock, HarnessNotice, Message, Role, ThinkingConfig, Timeouts,
+};
 use caudra_storage::StateDir;
 use caudra_storage::sessions::PermissionMode;
 use caudra_storage::usage_ledger::LedgerPurpose;
@@ -35,6 +37,7 @@ pub const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 const MAX_QUESTION_BYTES: usize = 64 * 1024;
 const MAX_EXCHANGES: usize = 128;
 const MAX_CHAT_BYTES: usize = 64;
+const MAX_EFFORT_BYTES: usize = 32;
 const INVALID_REQUEST: &str = "This incognito request is invalid or uses an unsupported version.";
 const TOO_LARGE: &str =
     "This chat reached its limit. Shorten the question or start a new incognito chat.";
@@ -47,9 +50,13 @@ pub struct Host {
     state: StateDir,
     registry: Arc<ToolRegistry>,
     model: Option<String>,
+    effort: Option<String>,
+    yolo: bool,
     pub config: AgentConfig,
     pub model_policy: Arc<ModelPolicy>,
     pub default_model: Option<String>,
+    /// The effort every chat opens on, as `always_thinking` configures it.
+    pub thinking: Option<ThinkingConfig>,
     pub mcp: Option<McpHandle>,
     pub timeouts: Timeouts,
     pub plugin_rules: Arc<PluginRuleStore>,
@@ -67,9 +74,12 @@ impl Host {
             state,
             registry,
             model: None,
+            effort: None,
+            yolo: false,
             config,
             model_policy,
             default_model: None,
+            thinking: None,
             mcp: None,
             timeouts: Timeouts::default(),
             plugin_rules: Arc::default(),
@@ -80,6 +90,16 @@ impl Host {
     pub fn registry(&self) -> &Arc<ToolRegistry> {
         &self.registry
     }
+
+    /// Whether the node lets a chat run every call without asking.
+    pub fn allows_yolo(&self) -> bool {
+        allows_yolo(self.max_permission_mode.as_ref())
+    }
+}
+
+/// Whether a node whose policy caps permissions at `cap` lets a chat run every call without asking.
+pub fn allows_yolo(cap: Option<&PermissionMode>) -> bool {
+    matches!(cap, None | Some(PermissionMode::Yolo))
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -106,6 +126,17 @@ pub struct Request {
     /// Names the chat to the provider's prompt cache.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chat: Option<String>,
+    /// The effort to answer at, as a session's effort option names it. None opens on the
+    /// effort a new session would.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    /// Runs every call without asking, where the node allows it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub yolo: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
 }
 
 impl Request {
@@ -113,11 +144,19 @@ impl Request {
         let stepped = self.version == VERSION;
         if ![VERSION, TEXT_ONLY_VERSION].contains(&self.version)
             || (stepped && !self.history.is_empty())
-            || (!stepped && (!self.items.is_empty() || self.chat.is_some()))
+            || (!stepped
+                && (!self.items.is_empty()
+                    || self.chat.is_some()
+                    || self.effort.is_some()
+                    || self.yolo))
             || self
                 .chat
                 .as_ref()
                 .is_some_and(|chat| chat.is_empty() || chat.len() > MAX_CHAT_BYTES)
+            || self
+                .effort
+                .as_ref()
+                .is_some_and(|effort| effort.is_empty() || effort.len() > MAX_EFFORT_BYTES)
             || validate_history_items(&self.items).is_err()
             || !Path::new(&self.cwd).is_absolute()
             || self.question.trim().is_empty()
@@ -156,6 +195,10 @@ pub enum Update {
         tool: String,
         detail: String,
     },
+    /// The permission `id` asked for no longer waits on an answer.
+    Settled {
+        id: String,
+    },
     Usage {
         input: u64,
         output: u64,
@@ -188,6 +231,19 @@ pub struct Decision {
     pub allow: bool,
 }
 
+/// What the chat's page tells its running turn.
+pub enum Control {
+    Decision(Decision),
+    /// Runs every later call without asking, or asks again. The node checks its policy first.
+    Yolo(bool),
+}
+
+impl From<Decision> for Control {
+    fn from(decision: Decision) -> Self {
+        Self::Decision(decision)
+    }
+}
+
 pub(crate) fn filter(ctx: &ToolContext) -> ToolFilter {
     let configured = ToolFilter::from_config(
         &ctx.config,
@@ -206,7 +262,7 @@ pub async fn run(
     host: Host,
     request: Request,
     events: Sender<Update>,
-    decisions: Receiver<Decision>,
+    decisions: Receiver<Control>,
     cancel: CancelToken,
     steps: Option<Box<dyn Steps>>,
 ) {
@@ -225,7 +281,7 @@ async fn start(
     mut host: Host,
     request: Request,
     events: &Sender<Update>,
-    decisions: Receiver<Decision>,
+    decisions: Receiver<Control>,
     cancel: CancelToken,
     steps: Option<Box<dyn Steps>>,
 ) -> Result<(String, Vec<HistoryItem>), String> {
@@ -236,6 +292,9 @@ async fn start(
         cwd: request.cwd.clone(),
     };
     host.model = request.model;
+    host.effort = request.effort;
+    host.yolo = request.yolo;
+    let allows_yolo = host.allows_yolo();
     let (ctx, prefix) = setup::prepare(
         host,
         Path::new(&request.cwd),
@@ -260,6 +319,7 @@ async fn start(
         rx,
         events,
         decisions,
+        allows_yolo,
         steps: Mutex::new(steps),
     };
     let answer = relay
@@ -356,7 +416,8 @@ pub(crate) struct Relay<'a> {
     pub(crate) ledger: Ledger,
     pub(crate) rx: Receiver<Envelope>,
     pub(crate) events: &'a Sender<Update>,
-    pub(crate) decisions: Receiver<Decision>,
+    pub(crate) decisions: Receiver<Control>,
+    pub(crate) allows_yolo: bool,
     pub(crate) steps: Mutex<Option<Box<dyn Steps>>>,
 }
 
@@ -378,13 +439,24 @@ impl Relay<'_> {
                 Conversation::Incognito,
             );
             let decide = async {
-                while let Ok(decision) = self.decisions.recv_async().await {
-                    let answer = if decision.allow {
-                        PermissionAnswer::AllowOnce
-                    } else {
-                        PermissionAnswer::Deny
-                    };
-                    ctx.permissions.answer(&decision.id, answer);
+                while let Ok(control) = self.decisions.recv_async().await {
+                    match control {
+                        Control::Decision(Decision { id, allow }) => {
+                            let answer = if allow {
+                                PermissionAnswer::AllowOnce
+                            } else {
+                                PermissionAnswer::Deny
+                            };
+                            ctx.permissions.answer(&id, answer);
+                        }
+                        Control::Yolo(true) if self.allows_yolo => {
+                            ctx.permissions.set_session_mode(Some(PermissionMode::Yolo))
+                        }
+                        Control::Yolo(true) => {}
+                        Control::Yolo(false) => {
+                            ctx.permissions.set_session_mode(Some(PermissionMode::Ask))
+                        }
+                    }
                 }
                 future::pending().await
             };
@@ -421,6 +493,7 @@ impl Relay<'_> {
             .unwrap_or_else(PoisonError::into_inner)
             .as_mut()
             .map(|steps| steps.steps(&event));
+        let stepping = stepped.is_some();
         let mut updates = stepped.unwrap_or_else(|| text_only(&event).into_iter().collect());
         match &event {
             AgentEvent::PermissionRequest(req) | AgentEvent::PermissionRequestUpdated(req) => {
@@ -431,6 +504,11 @@ impl Relay<'_> {
                         "{}\n{}\n{}",
                         req.presentation.action, req.presentation.risk_summary, req.input
                     ),
+                });
+            }
+            AgentEvent::PermissionRequestResolved { request_id, .. } if stepping => {
+                updates.push(Update::Settled {
+                    id: request_id.clone(),
                 });
             }
             AgentEvent::ModelUsage {
@@ -479,11 +557,13 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        Exchange, INVALID_REQUEST, MAX_CHAT_BYTES, MAX_QUESTION_BYTES, REMINDER, Request,
-        TEXT_ONLY_VERSION, TOO_LARGE, VERSION, detach, distrust,
+        Exchange, INVALID_REQUEST, MAX_CHAT_BYTES, MAX_EFFORT_BYTES, MAX_QUESTION_BYTES,
+        PermissionMode, REMINDER, Request, TEXT_ONLY_VERSION, TOO_LARGE, VERSION, allows_yolo,
+        detach, distrust,
     };
 
     const QUESTION: &str = "What changed?";
+    const EFFORT: &str = "high";
     const ANSWER: &str = "Nothing.";
     const CHAT: &str = "2f1a-9c";
     const CALL_ID: &str = "call-1";
@@ -505,6 +585,8 @@ mod tests {
             items: vec![],
             chat: None,
             question: QUESTION.into(),
+            effort: None,
+            yolo: false,
         }
     }
 
@@ -571,6 +653,40 @@ mod tests {
             ..request()
         };
         assert_eq!(request.validate(), Ok(()));
+    }
+
+    #[test_case(VERSION, Some(EFFORT.into()), true, Ok(()) ; "steps_with_effort_and_yolo")]
+    #[test_case(TEXT_ONLY_VERSION, Some(EFFORT.into()), false, Err(INVALID_REQUEST) ; "text_only_with_effort")]
+    #[test_case(TEXT_ONLY_VERSION, None, true, Err(INVALID_REQUEST) ; "text_only_with_yolo")]
+    #[test_case(VERSION, Some(String::new()), false, Err(INVALID_REQUEST) ; "blank_effort")]
+    #[test_case(VERSION, Some("x".repeat(MAX_EFFORT_BYTES + 1)), false, Err(INVALID_REQUEST) ; "oversized_effort")]
+    fn only_a_stepped_request_sets_effort_or_yolo(
+        version: u32,
+        effort: Option<String>,
+        yolo: bool,
+        expected: Result<(), &str>,
+    ) {
+        let request = Request {
+            version,
+            effort,
+            yolo,
+            ..request()
+        };
+        assert_eq!(request.validate(), expected);
+    }
+
+    #[test]
+    fn an_unset_yolo_stays_off_the_wire() {
+        let wire = serde_json::to_value(request()).unwrap();
+        assert!(wire.get("yolo").is_none() && wire.get("effort").is_none());
+    }
+
+    #[test_case(None, true ; "uncapped")]
+    #[test_case(Some(PermissionMode::Yolo), true ; "yolo_cap")]
+    #[test_case(Some(PermissionMode::Auto), false ; "auto_cap")]
+    #[test_case(Some(PermissionMode::Ask), false ; "ask_cap")]
+    fn yolo_runs_only_under_a_cap_that_reaches_it(cap: Option<PermissionMode>, allowed: bool) {
+        assert_eq!(allows_yolo(cap.as_ref()), allowed);
     }
 
     #[test]

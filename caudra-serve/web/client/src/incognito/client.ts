@@ -29,14 +29,15 @@ const FAILED = "Could not start this incognito turn. Check the connection and tr
 const INVALID = "The machine sent an invalid response."
 const TOO_LARGE = "This chat reached its limit. Shorten the question or start a new incognito chat."
 const encoder = new TextEncoder()
-const capability = z.object({ version: z.number(), versions: z.array(z.number()).optional() })
+const capability = z.object({ version: z.number(), versions: z.array(z.number()).optional(), yolo: z.boolean().optional() })
 const permission = z.object({ type: z.literal("permission"), id: z.string(), tool: z.string(), detail: z.string() })
 const SESSION_UPDATES = ["agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update"] as const
-const UPDATES = new Set(["permission", "text", "tool", "session", "event", "usage", "done", "error"])
+const UPDATES = new Set(["permission", "settled", "text", "tool", "session", "event", "usage", "done", "error"])
 /** Steps a newer node may tell that this page does not know, which it skips rather than failing the turn. */
 const STEPS_SKIPPED = new Set(["session", "event"])
 const update = z.discriminatedUnion("type", [
   permission,
+  z.object({ type: z.literal("settled"), id: z.string() }),
   z.object({ type: z.literal("text"), text: z.string() }),
   z.object({ type: z.literal("tool"), name: z.string() }),
   z.object({
@@ -63,6 +64,8 @@ interface Target {
   node: NodeId
   cwd: string
   model?: string
+  /** The effort to answer at, as the model's effort option names it, else the one a new session opens on. */
+  effort?: string
 }
 
 interface Exchange {
@@ -82,6 +85,9 @@ export interface PrivateChat extends Target {
   /** The chat as a session's transcript shows it. */
   session: ChatSession
   memory: Memory
+  /** Whether the node lets this chat run every call without asking. */
+  offersYolo: boolean
+  yolo: boolean
   error?: string
 }
 
@@ -92,9 +98,15 @@ interface Run {
   abort: AbortController
   promptId: string
   question: string
+  /** Whether the turn runs every call without asking, as last told or about to be told. */
+  yolo: boolean
+  /** Whether the node has the question, and so hears a change of `yolo` as a steer. */
+  told: boolean
   socket?: Socket
   release?: () => void
 }
+
+const yoloOf = (chat: PrivateChat) => chat.yolo && chat.offersYolo
 
 const path = (node: NodeId) => `${nodePrefix(node)}/incognito`
 
@@ -123,6 +135,7 @@ export function createIncognito(deps: Dependencies) {
   const state = createStore<PrivateChats>(() => ({}))
   const runs = new Map<string, Run>()
   const versions = new Map<NodeId, number>()
+  const yolos = new Map<NodeId, boolean>()
   const request = signedIn(deps.fetch, deps.storage)
   const connect = deps.openIncognitoSocket ?? ((ticket, node) => openPrivateSocket(deps.server, ticket, node))
 
@@ -134,6 +147,14 @@ export function createIncognito(deps: Dependencies) {
   function told(id: string, events: ChatEvent[], extra?: Partial<PrivateChat>) {
     const chat = state.getState()[id]
     if (chat) patch(id, { ...extra, session: reduce(chat.session, events, Date.now()) })
+  }
+
+  /** Tells the running turn of a change to YOLO once the node has its question. */
+  function steer(id: string, run: Run) {
+    const chat = state.getState()[id]
+    if (!chat || !run.told || !run.socket || runs.get(id) !== run || yoloOf(chat) === run.yolo) return
+    run.yolo = yoloOf(chat)
+    try { run.socket.send(JSON.stringify({ type: "yolo", on: run.yolo })) } catch { finish(id, { error: INTERRUPTED }) }
   }
 
   function release(id: string) {
@@ -171,6 +192,7 @@ export function createIncognito(deps: Dependencies) {
       case "session": return told(id, [{ type: "update", update: event.update }])
       case "event": return told(id, [{ type: "structured", notification: event.notification }])
       case "permission": return patch(id, { permissions: [...chat.permissions.filter(p => p.id !== event.id), event] })
+      case "settled": return patch(id, { permissions: chat.permissions.filter(p => p.id !== event.id) })
       case "usage": return
       case "done": return finish(id, { answer: event.answer, items: event.items })
       case "error": return finish(id, { error: event.message || FAILED })
@@ -188,7 +210,9 @@ export function createIncognito(deps: Dependencies) {
       const opened = () => {
         socket.removeEventListener("open", opened)
         if (!active()) return
-        try { socket.send(body) } catch { closed() }
+        try { socket.send(body) } catch { return closed() }
+        run.told = true
+        steer(id, run)
       }
       const message = ({ data }: { data: unknown }) => {
         if (!active()) return
@@ -224,8 +248,9 @@ export function createIncognito(deps: Dependencies) {
     if (!chat || chat.running || !chat.draft.trim()) return
     const question = chat.draft.trim()
     const { memory } = chat
+    const yolo = yoloOf(chat)
     const earlier = memory.version === STEPS
-      ? { items: memory.items, chat: memory.chat }
+      ? { items: memory.items, chat: memory.chat, effort: chat.effort, ...(yolo ? { yolo } : {}) }
       : { history: memory.exchanges }
     const body = JSON.stringify({ version: memory.version, cwd: chat.cwd, model: chat.model, question, ...earlier })
     if ((memory.version === TEXT_ONLY && memory.exchanges.length > MAX_EXCHANGES) || encoder.encode(question).length > MAX_QUESTION_BYTES || encoder.encode(body).length > MAX_BYTES) {
@@ -233,7 +258,7 @@ export function createIncognito(deps: Dependencies) {
       return
     }
     const promptId = randomId()
-    const run = { abort: new AbortController(), promptId, question }
+    const run: Run = { abort: new AbortController(), promptId, question, yolo, told: false }
     runs.set(id, run)
     told(id, [{ type: "prompt-sent", promptId, text: question }, { type: "turn-started", promptId }], { draft: "", error: undefined, running: true })
     void startTurn(id, chat.node, body, run)
@@ -247,24 +272,39 @@ export function createIncognito(deps: Dependencies) {
     async available(node: NodeId) {
       try {
         const response = await request(`${path(node)}${LIST_VERSIONS}`)
-        const { version, versions: spoken = [version] } = capability.parse(await response.json())
+        const { version, versions: spoken = [version], yolo = false } = capability.parse(await response.json())
         const best = spoken.includes(STEPS) ? STEPS : spoken.includes(TEXT_ONLY) ? TEXT_ONLY : null
         if (best === null) return false
         versions.set(node, best)
+        yolos.set(node, best === STEPS && yolo)
         return true
       } catch (error) {
         if (error instanceof SignedOut) deps.signedOut?.()
         return false
       }
     },
+    /** Whether `node`, once found available, answers in a chat's steps and so takes an effort. */
+    stepped: (node: NodeId) => versions.get(node) === STEPS,
     start({ text = "", sends = true, ...target }: Target & { text?: string; sends?: boolean }) {
       const id = randomId()
       const session = reduce(emptySession(id, target.cwd, target.node), [{ type: "ready" }])
-      state.setState({ [id]: { ...target, id, draft: text, running: false, permissions: [], session, memory: memoryFor(versions.get(target.node)) } })
+      const memory = memoryFor(versions.get(target.node))
+      const effort = memory.version === STEPS ? target.effort : undefined
+      state.setState({ [id]: { ...target, effort, id, draft: text, running: false, permissions: [], session, memory, offersYolo: yolos.get(target.node) ?? false, yolo: false } })
       if (sends) send(id)
       return id
     },
     draft: (id: string, draft: string) => patch(id, { draft, error: undefined }),
+    /** Answers the next turn at `effort`, or at the level a new session opens on. */
+    effort: (id: string, effort: string | undefined) => patch(id, { effort }),
+    /** Runs every call without asking from now on, a running turn's included, or asks again. */
+    yolo(id: string, on: boolean) {
+      const chat = state.getState()[id]
+      if (!chat?.offersYolo || chat.yolo === on) return
+      patch(id, { yolo: on })
+      const run = runs.get(id)
+      if (run) steer(id, run)
+    },
     send,
     decide(id: string, permissionId: string, allow: boolean) {
       const socket = runs.get(id)?.socket

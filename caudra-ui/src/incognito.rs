@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::mem;
 
 use caudra_agent::cancel::{CancelToken, CancelTrigger};
-use caudra_agent::incognito::{self, Decision, Exchange, Host, Request, Update};
+use caudra_agent::incognito::{self, Control, Decision, Exchange, Host, Request, Update};
 use caudra_storage::sessions::PermissionMode;
 use caudra_workbench::text_field::keyboard_text;
 use color_eyre::eyre::{Result, eyre};
@@ -70,7 +70,7 @@ struct Running {
     activity: String,
     asks: VecDeque<Ask>,
     updates: Receiver<Update>,
-    decisions: Sender<Decision>,
+    decisions: Sender<Control>,
     _cancel_on_drop: CancelTrigger,
 }
 
@@ -258,6 +258,7 @@ impl PrivateTab {
                     run.asks.push_back(ask);
                 }
             }
+            Update::Settled { id } => run.asks.retain(|ask| ask.id != id),
             Update::Usage {
                 input,
                 output,
@@ -302,7 +303,7 @@ impl PrivateTab {
         {
             let id = ask.id.clone();
             run.asks.pop_front();
-            if run.decisions.send(Decision { id, allow }).is_err() {
+            if run.decisions.send(Decision { id, allow }.into()).is_err() {
                 self.interrupt();
             }
         }
@@ -415,6 +416,8 @@ impl PrivateTab {
                     .collect(),
                 items: Vec::new(),
                 chat: None,
+                effort: None,
+                yolo: false,
             }),
         };
         if let Action::Send(request) = &action
@@ -587,7 +590,7 @@ mod tests {
     use std::sync::Arc;
 
     use caudra_agent::CancelToken;
-    use caudra_agent::incognito::{Decision, Exchange, Host, Update};
+    use caudra_agent::incognito::{Control, Exchange, Host, Update};
     use caudra_agent::tools::ToolRegistry;
     use caudra_storage::StateDir;
     use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
@@ -623,7 +626,7 @@ mod tests {
         tabs
     }
 
-    fn begin(tabs: &mut Tabs) -> (Sender<Update>, Receiver<Decision>, CancelToken) {
+    fn begin(tabs: &mut Tabs) -> (Sender<Update>, Receiver<Control>, CancelToken) {
         let (events, updates) = flume::unbounded();
         let (decisions, answers) = flume::unbounded();
         let (trigger, token) = CancelToken::new();
@@ -751,7 +754,9 @@ mod tests {
         tabs.input(&Event::Key(key(KeyCode::Enter)));
         assert!(answers.is_empty());
         tabs.input(&chord(KeyModifiers::ALT, letter));
-        let decision = answers.try_recv().unwrap();
+        let Control::Decision(decision) = answers.try_recv().unwrap() else {
+            panic!("the answer is a decision");
+        };
         assert_eq!(decision.id, ASK_ID);
         assert_eq!(decision.allow, allow);
         assert!(tabs.tabs[0].ask().is_none());

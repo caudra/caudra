@@ -96,6 +96,7 @@ export default function SessionStarter({
   const picking = choosing === "inline" || choosing === "explicit"
   const ready = online && !busy && target && !wrongProject && !refusal && !missing && !missingModel && !uncertain && !stale && fresh !== undefined
     && (!incognito || (offersIncognito && !card && !fresh && available === true))
+  const offersEffort = !incognito || (available === true && store.getState().incognito.stepped(node))
   const sending = sends && text.trim() !== ""
   const ActionIcon = sending ? ArrowUpIcon : MessageSquarePlusIcon
 
@@ -144,11 +145,12 @@ export default function SessionStarter({
     if (!ready || !target || starting.current) return
     if (incognito) {
       const state = store.getState()
-      const id = state.incognito.start({ node, cwd: target.cwd, model, text, sends })
+      const id = state.incognito.start({ node, cwd: target.cwd, model, effort: effort?.value, text, sends })
       const tab: CenterTab = { kind: "incognito", id }
       setText("")
       setIncognito(false)
       setModel(undefined)
+      setEffort(undefined)
       setMode(undefined)
       setChoosing("closed")
       if (typeof placement === "object" && "bind" in placement) state.bindOrOpenCenterTab(placement.bind, tab)
@@ -221,7 +223,7 @@ export default function SessionStarter({
           {defaultMode && !incognito && <ModeChoice value={mode ?? defaultMode} fallback={defaultMode} disabled={busy || !target} choose={setMode} />}
           {catalog && catalog.models.length > 0 && <ModelChoice target={{ node }} catalog={catalog} value={model ?? catalog.defaultModel}
             disabled={busy || !target} starter choose={setModel} />}
-          {!incognito && selectedModel && selectedModel.efforts.length > 0 && <EffortChoice efforts={selectedModel.efforts} value={effort?.value} fallback={selectedModel.defaultEffort}
+          {offersEffort && selectedModel && selectedModel.efforts.length > 0 && <EffortChoice efforts={selectedModel.efforts} value={effort?.value} fallback={selectedModel.defaultEffort}
             disabled={busy || !target} choose={value => setEffort(value === undefined ? undefined : { model: selectedModel.id, value })} />}
           <Button type="submit" className="ml-auto rounded-xl px-3 pointer-coarse:min-h-11" disabled={!ready} data-testid="new-session" aria-live="polite">
             {busy ? <LoaderCircleIcon aria-hidden className="motion-safe:animate-spin" /> : <ActionIcon aria-hidden />}
@@ -257,7 +259,6 @@ export default function SessionStarter({
             disabled={busy || !!fresh || (!incognito && available !== true)} onCheckedChange={on => {
               if (!on) setText("")
               setIncognito(on)
-              setEffort(undefined)
               setError(null)
             }} />
           <Label htmlFor={incognitoId}>{INCOGNITO}</Label>

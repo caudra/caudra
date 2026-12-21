@@ -397,7 +397,9 @@ Incognito starts a fresh, read-only chat without adding a session to your histor
 
 The model gets project instructions and existing memory. It can read files, look up past sessions and use read-only tools. It cannot change files, save memories or start background jobs. Each follow-up includes the earlier turns of this chat. On web, those turns include each tool call and its result, and follow-ups reuse the [prompt cache](/docs/configuration/#the-prompt-cache). The terminal sends the completed questions and answers only. No other tab supplies its conversation.
 
-On web, an incognito chat shows thinking, tool calls and the answer as they stream, the same way a saved session does. A violet tab, header and composer border mark it as incognito.
+On web, an incognito chat shows thinking, tool calls and the answer as they stream, the same way a saved session does. A violet tab, header and composer border mark it as incognito. Some providers send the whole answer text in one piece at the end, in incognito and saved sessions alike. The ChatGPT subscription backend for OpenAI models does this, so thinking is the only part that streams there.
+
+An incognito chat answers at the effort a new session would use. The composer's `Effort` picker changes it for the next turn. The `Permissions` picker switches between `Ask` and `YOLO`. In `YOLO`, each tool call runs without a prompt, and switching during an answer also allows the prompt that is waiting. YOLO covers only the read-only tools an incognito chat has. A linked node whose permission cap is lower than YOLO does not offer it.
 
 In the terminal, `F6` switches tabs, `Ctrl+N` opens another incognito chat, `Esc` stops the answer, `Ctrl+Y` copies it and `Ctrl+W` discards the chat. `/model provider/model` changes the model for this tab.
 

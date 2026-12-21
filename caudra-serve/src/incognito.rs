@@ -10,7 +10,8 @@ use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use caudra_agent::cancel::{CancelToken, CancelTrigger};
 use caudra_agent::incognito::{
-    Decision, MAX_REQUEST_BYTES, Request as Turn, TEXT_ONLY_VERSION, Update, VERSION,
+    Control, Decision, MAX_REQUEST_BYTES, Request as Turn, TEXT_ONLY_VERSION, Update, VERSION,
+    allows_yolo,
 };
 use caudra_link::CloseCode as LinkCloseCode;
 use caudra_link::control::ProcessKind;
@@ -55,10 +56,7 @@ const QUEUED_UPDATES: usize = 64;
 const CAPABILITY: Capability = Capability {
     version: TEXT_ONLY_VERSION,
     versions: None,
-};
-const LISTED_CAPABILITY: Capability = Capability {
-    version: TEXT_ONLY_VERSION,
-    versions: Some([TEXT_ONLY_VERSION, VERSION]),
+    yolo: None,
 };
 
 type Socket = WebSocketStream<websocket::Socket>;
@@ -66,18 +64,21 @@ type Socket = WebSocketStream<websocket::Socket>;
 pub struct IncognitoTurn {
     pub request: Turn,
     pub events: Sender<Update>,
-    pub decisions: Receiver<Decision>,
+    pub decisions: Receiver<Control>,
     pub cancel: CancelToken,
     pub max_permission_mode: Option<PermissionMode>,
 }
 
-/// Clients from before chat steps accept only `{"version":1}`, so `versions` appears only when
-/// asked for with `?versions`.
+/// Clients from before chat steps accept only `{"version":1}`, so `versions` and `yolo` appear
+/// only when asked for with `?versions`.
 #[derive(Serialize)]
 struct Capability {
     version: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     versions: Option<[u32; 2]>,
+    /// Whether a chat may run every call without asking, which the `yolo` steer asks for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    yolo: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -94,6 +95,7 @@ struct Refusal {
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 enum Steer {
     Permission { id: String, allow: bool },
+    Yolo { on: bool },
     Cancel,
 }
 
@@ -110,7 +112,15 @@ pub(crate) async fn capability(
     Query(query): Query<CapabilityQuery>,
 ) -> Response {
     let capability = if query.versions.is_some() {
-        LISTED_CAPABILITY
+        let cap = state
+            .policy
+            .as_ref()
+            .map(|policy| policy.snapshot().policy.max_permission_mode.clone());
+        Capability {
+            versions: Some([TEXT_ONLY_VERSION, VERSION]),
+            yolo: Some(allows_yolo(cap.as_ref())),
+            ..CAPABILITY
+        }
     } else {
         CAPABILITY
     };
@@ -325,7 +335,7 @@ fn admit(
 
 struct Relay<'a> {
     events: &'a Receiver<Update>,
-    decisions: Sender<Decision>,
+    decisions: Sender<Control>,
     trigger: &'a mut Option<CancelTrigger>,
     policy_changes: &'a mut Option<watch::Receiver<Arc<PolicySnapshot>>>,
     cap: Option<&'a PermissionMode>,
@@ -358,8 +368,14 @@ async fn relay(
             update = events.recv_async() => {
                 let Ok(update) = update else { return Ending::Finished };
                 let last = matches!(update, Update::Done { .. } | Update::Error { .. });
-                if let Update::Permission { id, .. } = &update {
-                    asked.insert(id.clone());
+                match &update {
+                    Update::Permission { id, .. } => {
+                        asked.insert(id.clone());
+                    }
+                    Update::Settled { id } => {
+                        asked.remove(id);
+                    }
+                    _ => {}
                 }
                 if !emit(socket, &update, limits).await {
                     return Ending::Gone;
@@ -374,7 +390,12 @@ async fn relay(
                     Some(Ok(Message::Text(text))) => match serde_json::from_str(&text) {
                         Ok(Steer::Permission { id, allow }) => {
                             if asked.remove(&id) {
-                                let _ = decisions.send(Decision { id, allow });
+                                let _ = decisions.send(Decision { id, allow }.into());
+                            }
+                        }
+                        Ok(Steer::Yolo { on }) => {
+                            if !on || allows_yolo(cap) {
+                                let _ = decisions.send(Control::Yolo(on));
                             }
                         }
                         Ok(Steer::Cancel) => drop(trigger.take()),
@@ -489,6 +510,7 @@ mod tests {
     #[derive(Debug, PartialEq)]
     enum Seen {
         Decided { id: String, allow: bool },
+        Yolo(bool),
         Cancelled { delivered: bool },
     }
 
@@ -552,12 +574,24 @@ mod tests {
             detail: request.question,
         };
         let _ = events.send_async(asked).await;
-        let decided = future::or(async { decisions.recv_async().await.ok() }, async {
-            cancel.cancelled().await;
-            None
-        })
+        let decided = future::or(
+            async {
+                loop {
+                    match decisions.recv_async().await.ok() {
+                        Some(Control::Yolo(on)) => {
+                            let _ = seen.send(Seen::Yolo(on));
+                        }
+                        decided => return decided,
+                    }
+                }
+            },
+            async {
+                cancel.cancelled().await;
+                None
+            },
+        )
         .await;
-        let Some(Decision { id, allow }) = decided else {
+        let Some(Control::Decision(Decision { id, allow })) = decided else {
             cancel.cancelled().await;
             let delivered = events.send_async(error(STOPPED)).await.is_ok();
             let _ = seen.send(Seen::Cancelled { delivered });
@@ -693,8 +727,32 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(
             body,
-            json!({ "version": TEXT_ONLY_VERSION, "versions": [TEXT_ONLY_VERSION, VERSION] })
+            json!({ "version": TEXT_ONLY_VERSION, "versions": [TEXT_ONLY_VERSION, VERSION], "yolo": true })
                 .to_string()
+        );
+    }
+
+    #[test]
+    fn a_yolo_steer_reaches_the_turn_and_the_socket_stays_open() {
+        let rig = Rig::new(true);
+        let mut client = rig.open();
+
+        rig.say(&mut client, &rig.request());
+        rig.next_update(&mut client);
+        rig.say(&mut client, &json!({ TYPE_FIELD: "yolo", "on": true }));
+        rig.say(&mut client, &permission(PERMISSION_ID, true));
+
+        assert_eq!(rig.seen(), Seen::Yolo(true));
+        assert_eq!(
+            rig.seen(),
+            Seen::Decided {
+                id: PERMISSION_ID.to_owned(),
+                allow: true
+            }
+        );
+        assert_eq!(
+            rig.next_update(&mut client),
+            json!({ TYPE_FIELD: "done", "answer": ANSWER })
         );
     }
 
