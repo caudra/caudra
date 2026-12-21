@@ -180,7 +180,7 @@ On servers that support [side question summaries](/docs/serve/chat/#summaries-fr
 | Opened from | How to use the answer |
 | --- | --- |
 | Chat | Choose `Summarize for chat`, then `Use in chat` to add the summary to your draft. |
-| `Ask about this` on a question | Choose `Suggest an answer`, then `Apply to form`. Check or edit the answers before submitting. |
+| `Ask about this` on a question | Choose `Suggest an answer`, then `Apply to form`. The reason for each answer goes into the form's note. Check or edit the answers and the note before submitting. |
 
 ### Chat controls
 

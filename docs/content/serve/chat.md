@@ -218,7 +218,7 @@ The button below the message box depends on where you opened the side question. 
 | Opened from | Button | Result |
 |---|---|---|
 | The chat | `Summarize for chat` | A message that stands on its own, worded as your message to the agent. `Use in chat` adds it to the message box after any draft and closes the panel |
-| `Ask about this` on a question form | `Suggest an answer` | Answers to the form. Caudra checks the reply against the form's questions and options, and asks once more when it does not match. `Apply to form` picks the suggested options, fills in typed answers, and returns to the form |
+| `Ask about this` on a question form | `Suggest an answer` | Answers to the form. Caudra checks the reply against the form's questions and options, and asks once more when it does not match. `Apply to form` picks the suggested options, fills in typed answers, adds the reason for each answer to the form's note, and returns to the form |
 | `Ask about the plan` on the `Plan complete` card | `Refine plan` | Instructions for revising the plan. `Use in chat` adds them to the message box and closes the panel |
 
 - If the second answer still does not match the form, the panel says so, and you can still copy it.
