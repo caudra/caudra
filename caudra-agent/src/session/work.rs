@@ -395,6 +395,27 @@ impl RunningHooks {
     /// Tells the runtime what the session looks like now: its facts, what it waits on a person
     /// for, then what keeps it from settling.
     pub fn observe(&self, observed: ObservedSession) {
+        self.report(observed, |_| {});
+    }
+
+    /// [`Self::observe`] for a session whose facts show the mode `mode` reads, read as the
+    /// runtime hears of them, so they never undo a [`Self::select_mode`] made meanwhile.
+    pub fn observe_in(&self, observed: ObservedSession, mode: impl FnOnce() -> &'static str) {
+        self.report(observed, |facts| facts.mode = mode().to_owned());
+    }
+
+    /// A front end selected `mode`: the runtime hears of it before anything sent after, as an
+    /// arming the mode refuses.
+    pub fn select_mode(&self, mode: &str) {
+        let mut tally = self.tally();
+        if let Some(signal) = tally.signals.mode(mode) {
+            self.handle.signal(signal);
+        }
+    }
+
+    /// Sends what changed while holding the tally, so facts read before a
+    /// [`Self::select_mode`] never reach the runtime after it.
+    fn report(&self, observed: ObservedSession, settle: impl FnOnce(&mut SessionView)) {
         let now = self.handle.now_ms();
         let ObservedSession {
             mut facts,
@@ -402,16 +423,15 @@ impl RunningHooks {
             wait,
             blockers,
         } = observed;
-        let signals = {
-            let mut tally = self.tally();
-            tally.signals.observe_goal(goal);
-            facts.status_since = tally.signals.status_since(facts.status, now);
-            [
-                tally.signals.facts(facts),
-                tally.signals.wait(wait),
-                tally.signals.settle(blockers, now),
-            ]
-        };
+        let mut tally = self.tally();
+        settle(&mut facts);
+        tally.signals.observe_goal(goal);
+        facts.status_since = tally.signals.status_since(facts.status, now);
+        let signals = [
+            tally.signals.facts(facts),
+            tally.signals.wait(wait),
+            tally.signals.settle(blockers, now),
+        ];
         for signal in signals.into_iter().flatten() {
             self.handle.signal(signal);
         }

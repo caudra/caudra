@@ -6119,6 +6119,47 @@ mod tests {
         ));
     }
 
+    /// The loop tells the hooks the session's facts only between runs, yet a move into plan
+    /// mid-run refuses the arming that follows it without asking anyone.
+    #[test]
+    fn a_plan_selected_mid_run_refuses_the_next_arming() {
+        let session = AutomatedSession::new();
+        session.script(GREETER, &[ARMED_TRIGGER], &[], LOG_BODY);
+        let (responses, rx) = flume::unbounded();
+        *session.session.provider.responses.lock().unwrap() = Some(rx);
+        smol::block_on(future::race(
+            async {
+                let handle = session.spawn(HooksConfig::default()).await;
+                handle.queue.prompt(prompt(PROMPT)).unwrap();
+                session.session.started.recv_async().await.unwrap();
+
+                handle
+                    .set_mode(
+                        AgentMode::Plan(session.session.project.join(PLAN_FILE_NAME)),
+                        PermissionMode::Ask,
+                    )
+                    .await
+                    .unwrap();
+                let armed = handle.hook_control(session.arming(GREETER)).await;
+                responses.send(text_answer()).unwrap();
+                turn_events(&handle.event_rx).await;
+                eof(handle).await;
+
+                assert_eq!(
+                    armed.err(),
+                    Some(HookError::Refused {
+                        name: GREETER.into(),
+                        reason: MODE_REFUSES.into(),
+                    })
+                );
+            },
+            async {
+                Timer::after(CONTROL_DEADLINE).await;
+                panic!("{NO_CONTROL_REPLY}");
+            },
+        ));
+    }
+
     #[test_case(false; "idle")]
     #[test_case(true; "mid_run")]
     fn an_interrupt_pauses_hooks_until_the_next_prompt(mid_run: bool) {
