@@ -3138,6 +3138,7 @@ mod tests {
             arch: Vec::new(),
             size_bytes: None,
             recommended_memory_mib: None,
+            preview: false,
             configured: false,
         };
         if loaded {
@@ -3246,6 +3247,7 @@ mod tests {
             arch: Vec::new(),
             size_bytes: None,
             recommended_memory_mib: None,
+            preview: false,
             configured: false,
         }
     }

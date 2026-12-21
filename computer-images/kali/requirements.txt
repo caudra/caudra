@@ -1,0 +1,14 @@
+# Installed with --no-deps over Kali's python3 packages; Kali's websockets 17 is outside frida-tools' <14 bound.
+frida==17.32.1 \
+    --hash=sha256:618b0c5ddcba988900665f76b77fbb57eb6a980420e464061f7d25383792f8eb \
+    --hash=sha256:18f8bea358719f78624581cb1134da4f09dbd7aaf2b9cf951448a956af355bf4
+frida-tools==14.13.2 \
+    --hash=sha256:98c43665a08702c2d100bd942ab0356602481f99767fe9fa398aa423f5814db6
+websockets==13.1 \
+    --hash=sha256:a9a396a6ad26130cdae92ae10c36af09d9bfe6cafe69670fd3b6da9b07b4044f
+objection==1.12.5 \
+    --hash=sha256:dad1e06f6f79a31f82fef067e5f29a27b02729157c72bb91974289f4742b0d64
+delegator.py==0.1.1 \
+    --hash=sha256:814657d96b98a244c479e3d5f6e9e850ac333e85f807d6bc846e72bbb2537806
+volatility3==2.28.2 \
+    --hash=sha256:0461d6dd71b9ddbaf70c96e079c06efdf174ac65383b3dcf10dd165181fbd3c3

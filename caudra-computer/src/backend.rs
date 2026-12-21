@@ -623,7 +623,12 @@ pub trait ComputerBackend: Send + Sync {
     async fn launch(&self, _spec: &FreshSpec) -> Result<ComputerInfo, BackendError> {
         Err(unsupported())
     }
-    async fn initial_home(&self, _name: &str, _request: Vec<u8>) -> Result<Bytes, BackendError> {
+    async fn initial_home(
+        &self,
+        _name: &str,
+        _user: &str,
+        _request: Vec<u8>,
+    ) -> Result<Bytes, BackendError> {
         Err(unsupported())
     }
     fn supports_firewall(&self) -> bool {

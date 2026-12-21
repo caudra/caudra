@@ -516,8 +516,9 @@ def handle(initial, draft, request):
 
 def main():
     try:
-        output = sys.argv[1]
+        output, user = sys.argv[1:]
         require(re.fullmatch(r"/dev/shm/caudra-home-[A-Za-z0-9_-]+", output))
+        require(re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", user))
         fd = os.open(output, CREATE, 0o600)
         with os.fdopen(fd, "wb") as stream:
             raw = sys.stdin.buffer.read(MAX_REQUEST + 1)
@@ -525,7 +526,7 @@ def main():
                 request = json.loads(raw) if len(raw) <= MAX_REQUEST else None
             except (ValueError, RecursionError):
                 request = None
-            stream.write(compact(handle("/etc/skel", "/home/ubuntu", request)))
+            stream.write(compact(handle("/etc/skel", f"/home/{user}", request)))
     except Exception:
         sys.exit(1)
 

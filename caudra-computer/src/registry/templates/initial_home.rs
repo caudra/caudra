@@ -5,7 +5,7 @@ use caudra_storage::id::ComputerId;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{Computers, RegistryError, SystemDisk, TEMPLATE_VERSION, runtime};
+use super::{Computers, RegistryError, SystemDisk, TEMPLATE_VERSION, decode, home_user, runtime};
 use crate::backend::{BackendError, FreshSource, FreshSpec, Size};
 use crate::firewall::Policy;
 
@@ -104,6 +104,8 @@ impl Computers {
         {
             return Err(LifecycleError::Changed(TEMPLATE_VERSION).into());
         }
+        let settings = decode(&draft)?;
+        let user = home_user(&settings)?;
         match (boot, system) {
             (Some(_), None) => {
                 let _in_use = self.in_use(&draft.name);
@@ -111,7 +113,7 @@ impl Computers {
                 self.backend
                     .verify_home(&name, &template.to_string())
                     .await?;
-                self.home_reply(&name, payload).await
+                self.home_reply(&name, user, payload).await
             }
             (None, Some(system)) => {
                 if !matches!(
@@ -134,15 +136,20 @@ impl Computers {
                 {
                     return Err(LifecycleError::Changed(TEMPLATE_VERSION).into());
                 }
-                self.inspect_system(template, SystemDisk::read(&saved)?, payload)
+                self.inspect_system(template, SystemDisk::read(&saved)?, user, payload)
                     .await
             }
             _ => Err(RegistryError::Invalid(WRONG_TARGET.into())),
         }
     }
 
-    async fn home_reply(&self, name: &str, payload: Vec<u8>) -> Result<Value, RegistryError> {
-        let bytes = self.backend.initial_home(name, payload).await?;
+    async fn home_reply(
+        &self,
+        name: &str,
+        user: &str,
+        payload: Vec<u8>,
+    ) -> Result<Value, RegistryError> {
+        let bytes = self.backend.initial_home(name, user, payload).await?;
         let answer: Value =
             serde_json::from_slice(&bytes).map_err(|_| RegistryError::Invalid(BAD_REPLY.into()))?;
         if !answer.is_object() {
@@ -162,6 +169,7 @@ impl Computers {
         &self,
         template: ComputerId,
         disk: SystemDisk,
+        user: &str,
         payload: Vec<u8>,
     ) -> Result<Value, RegistryError> {
         let name = inspector(template);
@@ -188,7 +196,7 @@ impl Computers {
             self.backend
                 .verify_policy(&name, &spec.policy, None)
                 .await?;
-            self.home_reply(&name, payload).await
+            self.home_reply(&name, user, payload).await
         }
         .await;
         self.clear_inspector(template).await?;

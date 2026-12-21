@@ -366,8 +366,13 @@ impl ComputerBackend for MicrosandboxBackend {
         self.launch_fresh(spec).await
     }
 
-    async fn initial_home(&self, name: &str, request: Vec<u8>) -> Result<Bytes, BackendError> {
-        self.run_home_helper(name, request).await
+    async fn initial_home(
+        &self,
+        name: &str,
+        user: &str,
+        request: Vec<u8>,
+    ) -> Result<Bytes, BackendError> {
+        self.run_home_helper(name, user, request).await
     }
 
     fn supports_firewall(&self) -> bool {

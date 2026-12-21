@@ -481,7 +481,12 @@ impl ComputerBackend for FakeBackend {
         self.state().launch(spec)
     }
 
-    async fn initial_home(&self, name: &str, request: Vec<u8>) -> Result<Bytes, BackendError> {
+    async fn initial_home(
+        &self,
+        name: &str,
+        _user: &str,
+        request: Vec<u8>,
+    ) -> Result<Bytes, BackendError> {
         self.with_running(name, |_| Ok(()))?;
         let body: Value = serde_json::from_slice(&request)
             .map_err(|error| BackendError::Invalid(error.to_string()))?;
@@ -775,7 +780,8 @@ impl ComputerBackend for FakeBackend {
                                 PREPARE_HOME,
                                 "caudra-home",
                                 "new" | "existing",
-                                "draft" | "computer"
+                                "draft" | "computer",
+                                _
                             ]
                         )
                     ))

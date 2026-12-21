@@ -437,9 +437,17 @@ mod tests {
         backend.launch(&draft()).await?;
         let setup = ExecSpec {
             command: Command::Argv(
-                ["/bin/sh", "-ec", PREPARE_HOME, "caudra-home", mode, "draft"]
-                    .map(str::to_owned)
-                    .into(),
+                [
+                    "/bin/sh",
+                    "-ec",
+                    PREPARE_HOME,
+                    "caudra-home",
+                    mode,
+                    "draft",
+                    "ubuntu",
+                ]
+                .map(str::to_owned)
+                .into(),
             ),
             process: ProcessSpec::default(),
             timeout: None,

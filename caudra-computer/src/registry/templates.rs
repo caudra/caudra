@@ -26,10 +26,15 @@ pub(super) mod disposable;
 pub(super) mod initial_home;
 pub(super) mod jobs;
 
-const SUPPORTED_BASES: [&str; 2] = ["desktop-ubuntu", "dev-ubuntu"];
-const BASE_USER: &str = "ubuntu";
+/// The catalog images a template can start from, each with the user whose home it keeps.
+const BASES: [(&str, &str); 4] = [
+    ("desktop-ubuntu", "ubuntu"),
+    ("dev-ubuntu", "ubuntu"),
+    ("desktop-kali", "kali"),
+    ("dev-kali", "kali"),
+];
 const UNSUPPORTED: &str = "this computer runtime does not support templates";
-const UNSUPPORTED_BASE: &str = "choose a trusted local copy of desktop-ubuntu or dev-ubuntu";
+const UNSUPPORTED_BASE: &str = "choose a trusted local copy of one of Caudra's catalog images";
 const BASE_IMAGE: &str = "base image digest";
 pub(super) const TEMPLATE_VERSION: &str = "template version";
 const MISSING_HOME: &str = "the computer has no private home disk";
@@ -40,6 +45,22 @@ const PREVIEW_MS: u64 = 60 * 60 * 1000;
 const PREVIEW_CREATOR: &str = "user:preview";
 const EXPIRED: &str = "this disposable computer expired";
 const RANDOM_SUFFIX_LEN: usize = 8;
+
+fn base_user(image: &str) -> Option<&'static str> {
+    BASES
+        .iter()
+        .find(|(base, _)| *base == image)
+        .map(|(_, user)| *user)
+}
+
+/// The user whose private home a computer of a template keeps.
+fn home_user(settings: &ComputerSettings) -> Result<&str, RegistryError> {
+    settings
+        .capabilities
+        .user
+        .as_deref()
+        .ok_or_else(|| RegistryError::Invalid(UNSUPPORTED_BASE.to_owned()))
+}
 
 fn claim(plan: Option<String>) -> Claim {
     Claim {
@@ -107,18 +128,16 @@ impl Computers {
     }
 
     pub async fn template_digest(&self, image: &CatalogImage) -> Option<String> {
-        if image.configured
-            || !SUPPORTED_BASES.contains(&image.id.as_str())
-            || !self.supports_templates()
-        {
+        if image.configured || !self.supports_templates() {
             return None;
         }
+        let user = base_user(&image.id)?;
         let (_, local) = self
             .local_image(&image.pull_reference(), &image.reference)
             .await?;
         let capabilities = ImageCapabilities::from_labels(&local.labels);
         let digest = local.digest?;
-        if capabilities.user.as_deref() != Some(BASE_USER)
+        if capabilities.user.as_deref() != Some(user)
             || capabilities.has_desktop() != image.desktop
             || image.digest.as_ref().is_some_and(|known| known != &digest)
         {
@@ -156,15 +175,12 @@ impl Computers {
         request: DraftRequest,
         admin: AdminAccess,
     ) -> Result<ComputerRecord, RegistryError> {
-        let base = self
+        let (base, user) = self
             .catalog
             .images()
             .iter()
-            .find(|image| {
-                image.id == request.image
-                    && !image.configured
-                    && SUPPORTED_BASES.contains(&image.id.as_str())
-            })
+            .find(|image| image.id == request.image && !image.configured)
+            .zip(base_user(&request.image))
             .ok_or_else(|| RegistryError::Invalid(UNSUPPORTED_BASE.to_owned()))?;
         let (_, image) = self
             .local_image(&base.pull_reference(), &base.reference)
@@ -179,8 +195,7 @@ impl Computers {
             return Err(LifecycleError::Changed(BASE_IMAGE).into());
         }
         let capabilities = ImageCapabilities::from_labels(&image.labels);
-        if capabilities.user.as_deref() != Some(BASE_USER)
-            || capabilities.has_desktop() != base.desktop
+        if capabilities.user.as_deref() != Some(user) || capabilities.has_desktop() != base.desktop
         {
             return Err(RegistryError::Invalid(UNSUPPORTED_BASE.to_owned()));
         }
@@ -505,7 +520,8 @@ impl Computers {
                 .or(port);
         }
         if settings.home_gib.is_some() {
-            self.prepare_home(&name, new_home, state.kind == ComputerKind::Draft)
+            let draft = state.kind == ComputerKind::Draft;
+            self.prepare_home(&name, new_home, draft, home_user(&settings)?)
                 .await?;
         } else {
             self.prepare_control(&name, fresh).await?;

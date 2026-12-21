@@ -1,7 +1,9 @@
 set -eu
-test "$(id -u ubuntu)" = 1000
-test "$(id -g ubuntu)" = 1000
-test "$(getent passwd ubuntu | cut -d: -f6)" = /home/ubuntu
+user=$3
+home=/home/$user
+test "$(id -u -- "$user")" = 1000
+test "$(id -g -- "$user")" = 1000
+test "$(getent passwd -- "$user" | cut -d: -f6)" = "$home"
 mountpoint -q /home
 test "$(findmnt -n -o FSTYPE /home)" = ext4
 test "$(stat -f -c %T /dev/shm)" = tmpfs
@@ -21,12 +23,12 @@ fi
 mkdir -m700 /dev/shm/caudra
 ln -sfnT /run/machine-id /etc/machine-id
 tr -d '-' </proc/sys/kernel/random/uuid >/run/machine-id
-test ! -L /home/ubuntu
+test ! -L "$home"
 if test "$1" = new; then
-    test ! -e /home/ubuntu
-    mkdir -m700 /home/ubuntu
-    chown ubuntu:ubuntu /home/ubuntu
-    runuser -u ubuntu -- cp -R /etc/skel/. /home/ubuntu/
+    test ! -e "$home"
+    mkdir -m700 "$home"
+    chown 1000:1000 "$home"
+    runuser -u "$user" -- cp -R /etc/skel/. "$home/"
 fi
-test -d /home/ubuntu
-test "$(stat -c %u:%g /home/ubuntu)" = 1000:1000
+test -d "$home"
+test "$(stat -c %u:%g "$home")" = 1000:1000

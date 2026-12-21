@@ -10,7 +10,7 @@ use super::{
 };
 
 const CONTROL_PASSWORD: &str = "/dev/shm/caudra/password";
-const SETUP_FAILED: &str = "could not prepare a private home and temporary system files. Check the template's Ubuntu user, mounts and free space";
+const SETUP_FAILED: &str = "could not prepare a private home and temporary system files. Check the template's user with ID 1000, its mounts and free space";
 const SETUP: &str = include_str!("../../../computer-images/prepare-home.sh");
 const SETUP_ARGV0: &str = "caudra-home";
 const SCRIPT_FLAGS: &str = "-ec";
@@ -40,10 +40,11 @@ impl Computers {
         runtime: &str,
         new: bool,
         draft: bool,
+        user: &str,
     ) -> Result<(), RegistryError> {
         let mode = if new { "new" } else { "existing" };
         let role = if draft { "draft" } else { "computer" };
-        let spec = root_script(SETUP, &[SETUP_ARGV0, mode, role]);
+        let spec = root_script(SETUP, &[SETUP_ARGV0, mode, role, user]);
         self.run_boot_step(runtime, &spec, SETUP_FAILED).await
     }
 

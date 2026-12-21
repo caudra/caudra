@@ -38,7 +38,10 @@ use super::{
 };
 
 const DEV_IMAGE_ENV: &str = "CAUDRA_COMPUTER_DEV_IMAGE";
+const KALI_DESKTOP_IMAGE_ENV: &str = "CAUDRA_COMPUTER_KALI_DESKTOP_IMAGE";
+const KALI_DEV_IMAGE_ENV: &str = "CAUDRA_COMPUTER_KALI_DEV_IMAGE";
 const DRAFT: &str = "draft";
+const IMAGE_USER: &str = "ubuntu";
 const RECOVERED: &str = "system-recovered";
 const FIRST: &str = "first";
 const SECOND: &str = "second";
@@ -440,7 +443,7 @@ async fn script(vm: &Sandbox, script: &str, argument: &str) -> Result<()> {
             options
                 .user(ROOT)
                 .cwd("/")
-                .args(["-ec", script, "sh", argument, vm.name()])
+                .args(["-ec", script, "sh", argument, vm.name(), IMAGE_USER])
         })
         .await?;
     ensure!(

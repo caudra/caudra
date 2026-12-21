@@ -21,6 +21,25 @@
       "desktop": false,
       "arch": ["amd64", "arm64"],
       "size_bytes": 284868754
+    },
+    {
+      "id": "desktop-kali",
+      "ref": "ghcr.io/caudra/computer-desktop-kali:latest",
+      "title": "Kali desktop",
+      "description": "Kali Linux with XFCE, its command-line security tools, Burp Suite, Wireshark, ZAP, Ghidra and Chromium, shared over VNC",
+      "desktop": true,
+      "arch": ["amd64"],
+      "recommended_memory_mib": 2048,
+      "preview": true
+    },
+    {
+      "id": "dev-kali",
+      "ref": "ghcr.io/caudra/computer-dev-kali:latest",
+      "title": "Kali for security testing",
+      "description": "Kali Linux with its command-line security tools, build tools, git, Python, Node.js, Bun, Go and Rust, and no desktop",
+      "desktop": false,
+      "arch": ["amd64"],
+      "preview": true
     }
   ]
 }

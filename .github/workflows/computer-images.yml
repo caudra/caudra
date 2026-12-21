@@ -29,7 +29,7 @@ jobs:
       - id: catalog
         run: |
           set -euo pipefail
-          matrix=$(jq -c '[.images[] | {id, platforms: ([.arch[] | "linux/" + .] | join(","))}]' computer-images/catalog.json)
+          matrix=$(jq -c '[.images[] | {id, preview: (.preview == true), platforms: ([.arch[] | "linux/" + .] | join(","))}]' computer-images/catalog.json)
           for id in $(jq -r '.[].id' <<<"$matrix"); do
             test -f "computer-images/$id/Dockerfile"
           done
@@ -49,11 +49,13 @@ jobs:
         image: ${{ fromJson(needs.images.outputs.matrix) }}
     env:
       IMAGE: ghcr.io/caudra/computer-${{ matrix.image.id }}
-      PUBLISH: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
+      PUBLISH: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && !matrix.image.preview }}
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - name: Free disk space for the Kali images
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache
       - name: Build and push
         env:
           GH_TOKEN: ${{ github.token }}
@@ -66,7 +68,7 @@ jobs:
             printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
             push=(--push --tag "$IMAGE:latest" --tag "$IMAGE:${GITHUB_SHA::12}")
           fi
-          docker buildx build "computer-images/${{ matrix.image.id }}" \
+          docker buildx build computer-images --file "computer-images/${{ matrix.image.id }}/Dockerfile" \
             --platform "${{ matrix.image.platforms }}" --provenance=false \
             --metadata-file "$RUNNER_TEMP/image.json" "${push[@]}"
           if [ "$PUBLISH" = true ]; then

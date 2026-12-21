@@ -65,6 +65,9 @@ pub struct CatalogImage {
     /// wins.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recommended_memory_mib: Option<u32>,
+    /// An image CI builds but never publishes, listed only once it is on this machine.
+    #[serde(default, skip_serializing_if = "Not::not")]
+    pub preview: bool,
     /// From `[computers] images`, whose reference the user stands behind.
     #[serde(skip)]
     pub configured: bool,
@@ -96,6 +99,11 @@ impl CatalogImage {
         }
     }
 
+    /// Whether a new computer is offered the image, given its `availability`.
+    pub fn listed(&self, availability: Availability) -> bool {
+        !self.preview || availability == Availability::Local
+    }
+
     /// The reference to pull, pinned to the published digest when the catalog has one.
     pub fn pull_reference(&self) -> String {
         match &self.digest {
@@ -117,6 +125,7 @@ impl From<&ComputerImageEntry> for CatalogImage {
             arch: Vec::new(),
             size_bytes: None,
             recommended_memory_mib: None,
+            preview: false,
             configured: true,
         }
     }
@@ -330,6 +339,8 @@ mod tests {
 
     const DESKTOP_ID: &str = "desktop-ubuntu";
     const DEV_ID: &str = "dev-ubuntu";
+    const KALI_DESKTOP_ID: &str = "desktop-kali";
+    const KALI_DEV_ID: &str = "dev-kali";
     const MINE_ID: &str = "mine";
     const MINE_REF: &str = "ghcr.io/me/desk:1";
     const DIGEST: &str = "sha256:0123";
@@ -367,18 +378,21 @@ mod tests {
             .iter()
             .map(|image| image.id.as_str())
             .collect();
-        assert_eq!(ids, [DESKTOP_ID, DEV_ID]);
+        assert_eq!(ids, [DESKTOP_ID, DEV_ID, KALI_DESKTOP_ID, KALI_DEV_ID]);
     }
 
     #[test]
     fn a_config_entry_replaces_the_image_of_its_id_and_adds_new_ones() {
-        let catalog = Catalog::new(&[entry(DEV_ID, MINE_REF), entry("mine", MINE_REF)]).unwrap();
+        let catalog = Catalog::new(&[entry(DEV_ID, MINE_REF), entry(MINE_ID, MINE_REF)]).unwrap();
         let ids: Vec<&str> = catalog
             .images()
             .iter()
             .map(|image| image.id.as_str())
             .collect();
-        assert_eq!(ids, [DESKTOP_ID, DEV_ID, "mine"]);
+        assert_eq!(
+            ids,
+            [DESKTOP_ID, DEV_ID, KALI_DESKTOP_ID, KALI_DEV_ID, MINE_ID]
+        );
         let dev = catalog.resolve(DEV_ID);
         assert_eq!(dev.reference, MINE_REF);
         assert_eq!(dev.catalog_id.as_deref(), Some(DEV_ID));
@@ -415,6 +429,22 @@ mod tests {
         };
 
         assert_eq!(image.availability(local), expected);
+    }
+
+    #[test_case(false, Availability::Download, true; "a_published_image")]
+    #[test_case(true, Availability::Unavailable, false; "a_preview_not_loaded")]
+    #[test_case(true, Availability::Local, true; "a_preview_loaded_from_an_archive")]
+    fn a_preview_image_is_listed_only_once_here(
+        preview: bool,
+        availability: Availability,
+        expected: bool,
+    ) {
+        let image = CatalogImage {
+            preview,
+            ..CatalogImage::from(&entry(MINE_ID, MINE_REF))
+        };
+
+        assert_eq!(image.listed(availability), expected);
     }
 
     #[test_case(&["caudra/computer-desktop-ubuntu:local"], Some(DESKTOP_ID); "same_repository_elsewhere")]
