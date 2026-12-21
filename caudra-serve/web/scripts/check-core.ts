@@ -1,30 +1,10 @@
 import ts from "typescript"
 
-import { checkDiagnostics, core, corePrograms, specifier, visit, webOnly } from "./core-program"
+import { checkDiagnostics, core, coreProgram, specifier, visit, webOnly } from "./core-program"
 
 const browserTypes = /\/(?:typescript\/lib\/lib\.dom\.|(?:@types\/)?react-dom\/|@types\/bun\/|bun-types\/)/
 // Of the web's direct CodeMirror dependencies, only state doesn't depend on view.
 const browserPackage = /^(?:(?:react-dom|lucide-react|radix-ui|sonner)(?:\/|$)|@(?:xterm|radix-ui)\/|@codemirror\/(?:view|autocomplete|commands|lang-[^/]+|language(?:-data)?|lint|merge|search|theme-one-dark)(?:\/|$))/
-// Expo supplies structuredClone; runtime/polyfills.ts supplies the array-by-copy methods
-// and crypto's random methods, not the rest of Web Crypto.
-const missingProperties = new Set(["Intl.Segmenter", "Crypto.subtle"])
-const phoneGlobals = new Set([
-  // Hermes language builtins, not every value declared by lib.es2023.
-  "Array", "ArrayBuffer", "BigInt", "Boolean", "DataView", "Date", "Error", "EvalError", "Float32Array", "Float64Array",
-  "Function", "Infinity", "Int16Array", "Int32Array", "Int8Array", "Intl", "JSON", "Map", "Math", "NaN", "Number",
-  "Object", "Promise", "Proxy", "RangeError", "ReferenceError", "Reflect", "RegExp", "Set", "String", "Symbol",
-  "SyntaxError", "TypeError", "URIError", "Uint16Array", "Uint32Array", "Uint8Array", "Uint8ClampedArray", "WeakMap",
-  "WeakSet", "decodeURI", "decodeURIComponent", "encodeURI", "encodeURIComponent", "globalThis", "isFinite", "isNaN",
-  "parseFloat", "parseInt", "undefined",
-  // RN and Expo's native runtime, including expo/src/winter/runtime.native.ts.
-  "AbortController", "AbortSignal", "Blob", "FileReader", "FormData", "Headers", "Request", "Response", "TextDecoder",
-  "TextDecoderStream", "TextEncoder", "URL", "URLSearchParams", "WebSocket", "atob", "btoa", "clearInterval",
-  "clearTimeout", "console", "fetch", "navigator", "performance", "setInterval", "setTimeout", "structuredClone",
-  // React Native's own timers, which run a callback before its next frame as the browser's do.
-  "cancelAnimationFrame", "requestAnimationFrame",
-  // caudra-mobile/src/runtime/polyfills.ts and its streams import. The web can be checked without the app checkout.
-  "crypto", "ReadableStream", "TransformStream", "WritableStream",
-])
 
 // Pre-existing runtime cycles: the machine's mutually recursive transition helpers,
 // and store slices that read back through the store barrel. Untangling these changes
@@ -89,45 +69,25 @@ function cycles(graph: Map<string, Set<string>>): string[][] {
   return result
 }
 
-export function checkCore(program: ts.Program, files: ts.SourceFile[], platform: string) {
+export function checkCore(program: ts.Program) {
   const checker = program.getTypeChecker()
-  const lib = program.getSourceFiles().find(file => program.isSourceFileDefaultLibrary(file))!
-  const unavailable = new Map(checker.getSymbolsInScope(lib, ts.SymbolFlags.Value)
-    .filter(symbol => !phoneGlobals.has(symbol.name)).map(symbol => [symbol.name, symbol]))
+  const files = program.getSourceFiles().filter((file) => file.fileName.startsWith(`${core}/`))
   const graph = new Map(files.map((file) => [file.fileName, new Set<string>()]))
   const errors: string[] = []
   for (const file of program.getSourceFiles()) {
     if (browserTypes.test(file.fileName)) errors.push(`Browser-only declaration: ${file.fileName}`)
-    if (file.fileName.startsWith(`${webOnly}/`)) errors.push(`Web-only module in the shared core: ${file.fileName.slice(webOnly.length + 1)}`)
+    if (file.fileName.startsWith(`${webOnly}/`)) errors.push(`Web-only module in the client core: ${file.fileName.slice(webOnly.length + 1)}`)
   }
   for (const file of files) {
     visit(file, (node) => {
-      function report(message: string) {
-        const { line } = file.getLineAndCharacterOfPosition(node.getStart(file))
-        errors.push(`client/src/${file.fileName.slice(core.length + 1)}:${line + 1}: ${message}`)
-      }
       const name = specifier(node)
-      if (name) {
-        if (browserPackage.test(name.text)) report(`browser-only import ${name.text}`)
-        const target = checker.getSymbolAtLocation(name)?.declarations?.[0]?.getSourceFile().fileName
-        if (target && graph.has(target) && !erased(node)) graph.get(file.fileName)!.add(target)
+      if (!name) return
+      if (browserPackage.test(name.text)) {
+        const { line } = file.getLineAndCharacterOfPosition(node.getStart(file))
+        errors.push(`client/src/${file.fileName.slice(core.length + 1)}:${line + 1}: browser-only import ${name.text}`)
       }
-      if ((ts.isIdentifier(node) || ts.isStringLiteralLike(node)) && unavailable.has(node.text) && !ts.isPartOfTypeNode(node)) {
-        const parent = node.parent
-        const symbol = ts.isShorthandPropertyAssignment(parent) ? checker.getShorthandAssignmentValueSymbol(parent)
-          : ts.isBindingElement(parent) && !parent.propertyName && ts.isObjectBindingPattern(parent.parent)
-            ? checker.getTypeAtLocation(parent.parent).getProperty(node.text)
-            : checker.getSymbolAtLocation(node)
-        if (symbol === unavailable.get(node.text)) report(`${node.text} is unavailable on Hermes`)
-      }
-      if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) {
-        const key = ts.isPropertyAccessExpression(node) ? node.name.text
-          : ts.isStringLiteralLike(node.argumentExpression) ? node.argumentExpression.text : undefined
-        if (key !== "Segmenter" && key !== "subtle") return
-        const type = checker.getNonNullableType(checker.getTypeAtLocation(node.expression))
-        const property = `${type.symbol?.name}.${key}`
-        if (missingProperties.has(property)) report(`${property} is unavailable on Hermes`)
-      }
+      const target = checker.getSymbolAtLocation(name)?.declarations?.[0]?.getSourceFile().fileName
+      if (target && graph.has(target) && !erased(node)) graph.get(file.fileName)!.add(target)
     })
   }
   for (const group of cycles(graph)) {
@@ -139,11 +99,12 @@ export function checkCore(program: ts.Program, files: ts.SourceFile[], platform:
       }
     }
   }
-  if (errors.length) throw new Error(`${platform}:\n${errors.join("\n")}`)
+  if (errors.length) throw new Error(errors.join("\n"))
   checkDiagnostics(ts.getPreEmitDiagnostics(program))
+  return files.length
 }
 
-if (import.meta.main) for (const { program, files, platform } of corePrograms()) {
-  checkCore(program, files, platform)
-  console.log(`${platform}: checked ${files.length} shared files without the DOM.`)
+if (import.meta.main) {
+  const count = checkCore(coreProgram())
+  console.log(`Checked ${count} client files without the DOM.`)
 }

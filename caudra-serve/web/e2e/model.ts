@@ -26,29 +26,12 @@ export const IMAGE_REPLY = "The pasted image reached the scripted model."
 export const HOLD_PROMPT = "Hold this composer turn until released."
 export const HOLD_STATUS = "The composer test turn is waiting for release."
 export const HOLD_DONE = "The held turn has finished."
-export const RESUME_PROMPT = "Hold this turn while the phone app restarts."
-export const RESUME_STATUS = "The turn waits while the phone app restarts."
-export const RESUME_DONE = "The turn finished after the phone app restarted."
-export const HANDOFF_PROMPT = "Hold this turn while the phone changes networks."
-export const HANDOFF_STATUS = "The turn waits while the phone changes networks."
-export const HANDOFF_DONE = "The turn finished after the phone changed networks."
-export const UPGRADE_PROMPT = "Send this message once the upgraded app reconnects."
-export const UPGRADE_REPLY = "The message kept across the app upgrade arrived."
 export const STEER_PROMPT = "Use this steering instruction in the active turn."
 export const STEER_REPLY = "The steering instruction reached the active turn."
 export const QUEUE_PROMPT = "Run the edited composer follow-up."
 export const QUEUE_REPLY = "The edited queue item ran in its own turn."
 export const QUEUE_SECOND_PROMPT = "Run the second server-queued prompt."
 export const QUEUE_SECOND_REPLY = "The second server-queued prompt reached the model."
-export const QUEUE_HOLD_PROMPT = "Hold this turn while the phone edits the queue."
-export const QUEUE_HOLD_STATUS = "The turn waits while the phone edits the queue."
-export const QUEUE_HOLD_DONE = "The turn finished after the queue edit."
-export const PHONE_MARKDOWN_PROMPT = "Show the chart images on the phone."
-export const DIFF_PROMPT = "Write the phone diff note, then edit the second line."
-export const DIFF_FILE = "phone-diff.txt"
-export const DIFF_BEFORE = "second line"
-export const DIFF_AFTER = "edited line"
-export const DIFF_REPLY = "The phone diff note is edited."
 export const REPLACE_PROMPT = "Replace the held turn with this queued prompt."
 export const REPLACE_REPLY = "The queued prompt replaced the held turn."
 export const MENTION_PROMPT = "Read the selected composer file context."
@@ -374,22 +357,6 @@ const TODOS_LONG_ITEMS = Array.from({ length: TODOS_LONG_STEPS }, (_, index) => 
   status: index < TODOS_LONG_FOCUS ? "completed" : index === TODOS_LONG_FOCUS ? "in_progress" : "pending",
   priority: "medium",
 }))
-/** A turn that writes its todo list in three steps, waiting for a release after each, for the phone's live card. */
-export const LIVE_PROMPT = "Keep a todo list while the phone shows live progress."
-export const LIVE_FIRST = "The live progress turn waits after its first todo."
-const LIVE_SECOND = "The live progress turn waits after its second todo."
-const LIVE_THIRD = "The live progress turn waits with every todo done."
-export const LIVE_DONE = "The live progress turn has finished."
-export const LIVE_AGAIN_PROMPT = "Show live progress again until the turn ends."
-const LIVE_TEXTS = ["Read the parser", "Fix the bug", "Run the tests"]
-const liveTodos = (done: number) => ({ todos: LIVE_TEXTS.map((content, at) => ({ content, status: at < done ? "completed" : at === done ? "in_progress" : "pending", priority: "medium" })) })
-const LIVE_TURNS: ScriptedTurn[] = [
-  { tool: { name: "todo_write", arguments: liveTodos(1) } },
-  { text: LIVE_FIRST, hold: true, tool: { name: "todo_write", arguments: liveTodos(2) } },
-  { text: LIVE_SECOND, hold: true, tool: { name: "todo_write", arguments: liveTodos(3) } },
-  { text: LIVE_THIRD, hold: true, tool: { name: "file_read", arguments: { filePath: "fixture.txt" } } },
-  { text: LIVE_DONE },
-]
 export const TODOS_CHILD_ITEMS = [
   { content: "Find the callers", status: "in_progress", priority: "high" },
   { content: "Map the callees", status: "pending", priority: "medium" },
@@ -422,10 +389,6 @@ export const NODE_PROMPT = "Write the note on the linked node."
 export const NODE_NOTE = "node-note.md"
 export const NODE_NOTE_TEXT = "# Written on the linked node\n"
 export const NODE_REPLY = "The note is written on the linked node."
-export const TWO_LINE_PROMPT = "Run the shell command that spans two lines once the phone allows it."
-export const TWO_LINE_FIRST = "echo first line > two-lines.txt"
-export const TWO_LINE_SECOND = "echo second line >> two-lines.txt"
-export const TWO_LINE_REPLY = "The shell command on two lines ran."
 export const CANCEL_PROMPT = "Read the fixture, then wait for the fenced stop."
 export const CANCEL_STATUS = "The fenced turn is waiting for Stop."
 export const AFTER_COMPACT_PROMPT = "Answer once the context is compacted."
@@ -715,16 +678,6 @@ export const SCENARIOS: Scenario[] = [{
     { text: W8B_MARKDOWN },
   ] },
   { prompt: HOLD_PROMPT, turns: [{ text: HOLD_STATUS, hold: true, tool: { name: "file_read", arguments: { filePath: "fixture.txt" } } }, { text: HOLD_DONE }] },
-  { prompt: RESUME_PROMPT, turns: [{ text: RESUME_STATUS, hold: true, tool: { name: "file_read", arguments: { filePath: "fixture.txt" } } }, { text: RESUME_DONE }] },
-  { prompt: HANDOFF_PROMPT, turns: [{ text: HANDOFF_STATUS, hold: true, tool: { name: "file_read", arguments: { filePath: "fixture.txt" } } }, { text: HANDOFF_DONE }] },
-  { prompt: QUEUE_HOLD_PROMPT, turns: [{ text: QUEUE_HOLD_STATUS, hold: true, tool: { name: "file_read", arguments: { filePath: "fixture.txt" } } }, { text: QUEUE_HOLD_DONE }] },
-  { prompt: PHONE_MARKDOWN_PROMPT, turns: [{ text: W8B_MARKDOWN }] },
-  { prompt: DIFF_PROMPT, turns: [
-    { tool: { name: "file_write", arguments: { filePath: DIFF_FILE, content: `first line\n${DIFF_BEFORE}\n` } } },
-    { tool: { name: "file_edit", arguments: { filePath: DIFF_FILE, oldString: DIFF_BEFORE, newString: DIFF_AFTER } } },
-    { text: DIFF_REPLY },
-  ] },
-  { prompt: UPGRADE_PROMPT, turns: [{ text: UPGRADE_REPLY }] },
   { prompt: STEER_PROMPT, turns: [{ text: STEER_REPLY }] },
   { prompt: QUEUE_PROMPT, turns: [{ text: QUEUE_REPLY }] },
   { prompt: QUEUE_SECOND_PROMPT, turns: [{ text: QUEUE_SECOND_REPLY }] },
@@ -755,8 +708,6 @@ export const SCENARIOS: Scenario[] = [{
   { prompt: TODOS_NEXT_PROMPT, turns: [{ text: TODOS_NEXT_REPLY }] },
   { prompt: TODOS_LONG_PROMPT, turns: [{ tool: { name: "todo_write", arguments: { todos: TODOS_LONG_ITEMS } } }, { text: TODOS_LONG_REPLY, hold: true }] },
   { prompt: TODOS_PARENT_PROMPT, turns: [{ tool: childTask(TODOS_CHILD_LABEL, TODOS_CHILD_PROMPT) }, { text: TODOS_PARENT_REPLY }] },
-  { prompt: LIVE_PROMPT, turns: LIVE_TURNS },
-  { prompt: LIVE_AGAIN_PROMPT, turns: LIVE_TURNS },
   { prompt: TODOS_CHILD_PROMPT, turns: [{ tool: { name: "todo_write", arguments: { todos: TODOS_CHILD_ITEMS } } }, { text: TODOS_CHILD_REPLY }] },
   { prompt: BTW_QUESTION, turns: [{ thinking: BTW_THINKING, text: BTW_ANSWER }] },
   { prompt: BTW_FOLLOWUP, turns: [{ text: BTW_FOLLOWUP_ANSWER }] },
@@ -767,7 +718,6 @@ export const SCENARIOS: Scenario[] = [{
   { prompt: BTW_SUMMARY_PROMPT, turns: [{ text: BTW_SUMMARY_ANSWER }] },
   { prompt: BTW_REFINE_PROMPT, turns: [{ text: BTW_REFINE_ANSWER }] },
   { prompt: NODE_PROMPT, turns: [{ tool: { name: "shell", arguments: { command: `printf '%s\\n' '${NODE_NOTE_TEXT.trim()}' > ${NODE_NOTE}` } } }, { text: NODE_REPLY }] },
-  { prompt: TWO_LINE_PROMPT, turns: [{ tool: { name: "shell", arguments: { command: `${TWO_LINE_FIRST}\n${TWO_LINE_SECOND}` } } }, { text: TWO_LINE_REPLY }] },
   { prompt: CANCEL_PROMPT, turns: [{ tool: { name: "file_read", arguments: { filePath: "fixture.txt" } } }, { text: CANCEL_STATUS, hold: true }] },
   { prompt: AFTER_COMPACT_PROMPT, turns: [{ text: AFTER_COMPACT_REPLY }] },
   { prompt: PLAN_QUEUE_PROMPT, turns: [{ text: PLAN_QUEUE_REPLY }] },

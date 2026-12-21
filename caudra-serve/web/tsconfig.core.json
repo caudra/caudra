@@ -1,9 +1,10 @@
 {
   "extends": "./tsconfig.json",
-  // WebWorker supplies types for fetch, streams and sockets. check-core.ts restricts
-  // runtime global references to the values actually present on the phone.
+  // WebWorker supplies types for fetch, streams and sockets without the DOM.
   "compilerOptions": {
     "lib": ["ES2023", "WebWorker"],
     "types": []
-  }
+  },
+  "include": ["client/src"],
+  "exclude": ["**/*.test.ts", "**/*.test.tsx", "client/src/test", "**/fixtures.ts"]
 }

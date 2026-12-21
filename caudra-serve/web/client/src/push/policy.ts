@@ -113,7 +113,7 @@ export function notificationsApi(fetch: Fetch, storage: TokenStorage): Notificat
   }
 }
 
-/** The phone's or browser's IANA time zone. */
+/** The device's IANA time zone. */
 export function deviceTimeZone(): string {
   return Intl.DateTimeFormat().resolvedOptions().timeZone || FALLBACK_TIME_ZONE
 }
@@ -149,7 +149,7 @@ export interface SnoozePreset {
   until: number
 }
 
-/** The snoozes the app offers at `now`: an hour, and until the next morning at eight, local time. */
+/** Snooze for an hour or until the next morning at eight, local time. */
 export function snoozePresets(now: Date): SnoozePreset[] {
   const morning = new Date(now)
   morning.setHours(MORNING_HOUR, 0, 0, 0)

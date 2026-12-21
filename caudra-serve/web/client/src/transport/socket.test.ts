@@ -6,7 +6,6 @@ import {
   CLOSE_TIMEOUT_MS,
   INVALID_ACCESS_ERROR,
   NORMAL_CLOSURE,
-  offerNativeSockets,
   offerWebTransport,
   openSocket,
   sessionUrl,
@@ -116,10 +115,8 @@ class FakeSocket extends EventTarget {
   binaryType = "blob"
   readonly url: string
   readonly protocols: string[]
-  /** Takes the URL as a string only, as React Native's WebSocket does. */
   constructor(url: string, protocols: string[]) {
     super()
-    if (typeof url !== "string") throw new TypeError("The URL is not a string")
     this.url = url
     this.protocols = protocols
     FakeSocket.created?.(this)
@@ -134,7 +131,6 @@ afterEach(() => {
   globalThis.WebSocket = realWebSocket
   FakeSocket.created = null
   offerWebTransport(null)
-  offerNativeSockets(null)
   jest.useRealTimers()
 })
 
@@ -168,23 +164,10 @@ async function opened(): Promise<{ socket: Socket; session: FakeSession; url: st
   return { socket, session, url }
 }
 
-test.each([
-  ["it carries", true],
-  ["it does not carry", false],
-])("an app's own transport opens the sockets %s, and a WebSocket the others", async (_, carries) => {
-  const native = new FakeSocket(URL_TEXT, PROTOCOLS) as unknown as Socket
-  const opened: [string, readonly string[]][] = []
-  offerNativeSockets((url, protocols) => {
-    opened.push([url.href, protocols])
-    return carries ? native : null
-  })
+test("without WebTransport the WebSocket receives the URL and protocols", async () => {
   const webSocket = webSocketCreated()
-
-  const socket = openSocket(URL_TEXT, PROTOCOLS)
-
-  expect(opened).toEqual([[URL_TEXT, PROTOCOLS]])
-  if (carries) expect(socket).toBe(native)
-  else expect(socket).toBe((await webSocket) as unknown as Socket)
+  openSocket(new URL(URL_TEXT), PROTOCOLS)
+  expect(await webSocket).toMatchObject({ url: URL_TEXT, protocols: PROTOCOLS })
 })
 
 test("a WebTransport opening names the subprotocols in its query", () => {

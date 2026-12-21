@@ -1,8 +1,7 @@
 import { undoHistory } from "@/lib/undo"
 import type { Update } from "@/store/status"
 
-/** How the store tells the user something: toasts on the web, the
- * platform's own notices in the app. */
+/** How the store requests a toast without depending on the DOM. */
 export interface Notifier {
   message: (text: string) => void
   success?: (text: string) => void

@@ -5,9 +5,9 @@ import { readSnapshot, takeSnapshot, type Snapshot } from "@/sessions/snapshot"
 import type { AppState } from "@/store"
 
 export interface OfflineState {
-  /** What the app last saved of this server, which shows until the server answers. */
+  /** The latest snapshot to show until the server answers. */
   savedCopy: Snapshot | null
-  /** Saves the session list and the latest transcripts, where the app keeps a copy. */
+  /** Saves the session list and latest transcripts if a cache is configured. */
   saveSnapshot: () => void
   /** Shows the saved transcript of `sessionId` while nothing shows it, then loads it. False when none is saved. */
   openSavedCopy: (sessionId: string) => boolean
@@ -24,7 +24,6 @@ function readCopy(cache: StoredText | undefined): Snapshot | null {
   }
 }
 
-/** The copy of the server the app keeps where `cache` stores it; the web keeps none. */
 export function createOfflineSlice(cache: StoredText | undefined): StateCreator<AppState, [], [], OfflineState> {
   return (set, get) => ({
     savedCopy: readCopy(cache),

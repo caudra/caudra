@@ -173,7 +173,7 @@ export interface ChatState {
    * once, to send as these do. False when the device could not save them,
    * and then none is held. */
   adoptHeld: (prompts: readonly OutboxEntry[]) => boolean
-  /** Shows `session` as the app saved it while nothing shows it, then loads it. */
+  /** Shows the saved `session` if it isn't open yet, then loads it. */
   openSaved: (session: ChatSession) => void
   /** Runs `flush` to save what the person changed before each prompt to
    * `sessionId` goes out. When a save fails or takes longer than

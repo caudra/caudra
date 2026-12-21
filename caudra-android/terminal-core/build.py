@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Build the terminal core for the Android app into generated/.
 
-kotlin    UniFFI Kotlin bindings, from a host build, into generated/kotlin, and the host library, stripped
-          with the NDK's llvm-strip, into generated/host/<jna-platform>/ for JVM unit tests.
+kotlin    UniFFI Kotlin bindings, from a host build, into generated/kotlin, and the host library, without
+          debug info, into generated/host/<jna-platform>/ for JVM unit tests. Needs no NDK.
 android   The release library for each ABI into generated/jniLibs/<abi>, checked for 16 KB pages, and
           the notices of every package it is built from into generated/resources/licenses/terminal-core.
 all       Both (default).
@@ -66,6 +66,7 @@ PERMISSIVE = {
 SOURCE_SHIPPED = {"MPL-2.0"}
 LICENSE_EXCEPTIONS = {"LLVM-exception"}
 NOTICE_NAME = re.compile(r"licen[cs]e|copying|copyright|notice|authors|patents", re.IGNORECASE)
+HOST_STRIP = 'profile.dev.strip="debuginfo"'
 CLEARED_ENV = ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_BUILD_RUSTFLAGS", "CARGO_BUILD_TARGET")
 
 
@@ -80,8 +81,8 @@ def cargo_env():
     return env
 
 
-def cargo(arguments, offline, env=None, capture=False):
-    command = ["cargo", TOOLCHAIN, *arguments, "--locked", *(["--offline"] if offline else [])]
+def cargo(arguments, offline, env=None, capture=False, config=()):
+    command = ["cargo", TOOLCHAIN, *(option for value in config for option in ("--config", value)), *arguments, "--locked", *(["--offline"] if offline else [])]
     print("+", " ".join(command), flush=True)
     result = subprocess.run(
         command, cwd=ROOT, env=env or cargo_env(), check=True, text=True, stdout=subprocess.PIPE if capture else None
@@ -100,8 +101,8 @@ def host_library():
     raise BuildError(f"host {system} is not supported for binding generation")
 
 
-def kotlin(offline, ndk):
-    cargo(["build", "--features", "bindgen", "--lib", "--bin", "uniffi-bindgen"], offline)
+def kotlin(offline):
+    cargo(["build", "--features", "bindgen", "--lib", "--bin", "uniffi-bindgen"], offline, config=[HOST_STRIP])
     library_name, jna_platform = host_library()
     library = ROOT / "target" / "debug" / library_name
     output = GENERATED / "kotlin"
@@ -114,9 +115,7 @@ def kotlin(offline, ndk):
     host = GENERATED / "host"
     shutil.rmtree(host, ignore_errors=True)
     (host / jna_platform).mkdir(parents=True)
-    subprocess.run(
-        [ndk_bin(ndk) / "llvm-strip", "--strip-debug", library, "-o", host / jna_platform / library_name], check=True
-    )
+    shutil.copy2(library, host / jna_platform / library_name)
     print(f"Kotlin bindings in {output}, host library in {host / jna_platform}")
 
 
@@ -383,7 +382,7 @@ def main():
     arguments = parser.parse_args()
     try:
         if arguments.step in ("all", "kotlin"):
-            kotlin(arguments.offline, arguments.ndk)
+            kotlin(arguments.offline)
         if arguments.step in ("all", "android"):
             android(arguments.offline, arguments.ndk, arguments.abi or sorted(ABIS))
     except (BuildError, subprocess.CalledProcessError) as error:

@@ -1,9 +1,0 @@
-{
-  "platforms": ["android", "apple"],
-  "android": {
-    "modules": ["ai.caudra.quic.QuicModule"]
-  },
-  "apple": {
-    "modules": ["QuicModule"]
-  }
-}

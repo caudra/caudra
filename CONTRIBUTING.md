@@ -118,17 +118,18 @@ To work on one test, start the servers once with `eval "$(python3 scripts/mcp-se
 
 ## Mobile app
 
-`caudra-mobile/` is the Expo app for Android and iOS, with its own `bun.lock`. No Rust or web target builds it, and `make test` does not run its tests. Read [`caudra-mobile/AGENTS.md`](caudra-mobile/AGENTS.md) before you change it.
+`caudra-android/` is the native Android app. It uses Kotlin and Jetpack Compose, with a Rust terminal core in `caudra-android/terminal-core/`. The app has separate build and test targets. `make test` does not run them.
+
+Use JDK 17, the repository's Rust toolchain, Bun, and the Android SDK in `ANDROID_HOME` (default `~/Android/sdk`). Install `platforms;android-37.0` and `build-tools;37.0.0` with `sdkmanager`. Gradle takes the diagram renderer and its licenses from the web UI's locked dependencies.
 
 | Command | What it does |
 |---------|--------------|
-| `make mobile-check` | Installs the app's and the web UI's packages, typechecks the app, runs its `bun test` tests and its jest-expo component tests (`*.test.tsx`), and checks that `zod`, `zustand`, and the ACP SDK match the web UI's versions |
-| `make mobile-android` | Builds the debug APK, which loads its JavaScript from Metro (`bunx expo start` in `caudra-mobile/`), and checks that it holds no Firebase or Google Play services classes |
-| `make mobile-android-dev` | Builds a release APK signed with the upload key that `caudra-mobile/keystore.properties` or the environment names, as `keystore.properties.example` shows, and also checks its native libraries for 16 KB pages |
-| `make mobile-e2e` | Runs the Maestro flows in `caudra-mobile/e2e/` on an emulator against a private `caudra serve` with a scripted model. `CAUDRA_BIN` names the binary, by default `target/debug/caudra` from `make build`, and `ANDROID_SERIAL` the emulator |
-| `make mobile-e2e-release` | Installs the `make mobile-android-dev` APK with `adb install -r` and runs the same flows on it, without Metro. Ending the app's process needs a userdebug emulator image. With `MOBILE_PREVIOUS_APK` naming an older dev APK signed with the same key, it pairs that build first, then upgrades in place and checks that the pairing, a followed session, and a waiting message survive |
+| `make mobile-check` | Builds the terminal bindings and host library, then runs the Android JVM tests without an emulator |
+| `make mobile-android-test` | Runs the JVM tests and Android lint |
+| `make mobile-android` | Builds a debug APK and checks native library alignment and push dependencies |
+| `make mobile-android-dev` | Builds the unsigned tester APK and also checks its permissions. Sign it before installing |
 
-Builds need the Android SDK in `ANDROID_HOME`, by default `~/Android/sdk`, and JDK 17. `MOBILE_ABIS`, by default `x86_64`, sets the ABIs to build. Never commit `android/`, `ios/`, or a keystore.
+For APKs, install `ndk;27.1.12297006` and the Android SDK command-line tools. Run `rustup target add x86_64-linux-android aarch64-linux-android`. `MOBILE_ABIS` defaults to `x86_64`. Use `MOBILE_ABIS=arm64-v8a` for an ARM64 phone or `MOBILE_ABIS=arm64-v8a,x86_64` for both. Set `ANDROID_BUILD_NUMBER` to the new version code. Use `MOBILE_GOOGLE_PUSH=0` to omit the embedded Google push distributor. Never commit a keystore.
 
 ## Where things live
 
@@ -137,8 +138,8 @@ Builds need the Android SDK in `ANDROID_HOME`, by default `~/Android/sdk`, and J
 | `src/` | The `caudra` binary: the command line, its subcommands, and startup |
 | `caudra-*/` | The workspace crates, such as `caudra-agent` for the agent loop, `caudra-ui` for the terminal UI, and `caudra-providers` for model providers |
 | `caudra-serve/web/` | The web UI that `caudra serve` embeds |
-| `caudra-serve/web/client/src/` | The web UI's DOM-free code, which the app shares: `@/` in both, while `#web/` names the web's own `src/` |
-| `caudra-mobile/` | The Android and iOS app, which shares code with the web UI |
+| `caudra-serve/web/client/src/` | The web UI's DOM-free client, imported through `@/`. `#web/` names the web UI's `src/` |
+| `caudra-android/` | The native Android app and its terminal core |
 | `docs/content/` | Canonical user docs, which also ship inside the binary |
 | `docs/navigation.json` | Shared docs navigation groups and ordering |
 | `docs/examples/` | Generated config examples, published at `/docs/*.example.toml` |

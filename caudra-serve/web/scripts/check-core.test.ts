@@ -11,26 +11,17 @@ function check(source: string) {
   const read = host.readFile
   host.readFile = (name) => name === path ? source : read(name)
   const program = ts.createProgram([path], options, host)
-  checkCore(program, [program.getSourceFile(path)!], "fixture")
+  checkCore(program)
 }
 
-test.each([
-  ["caches", 'caches.open("fixture")'],
-  ["importScripts", 'importScripts("fixture.js")'],
-  ["self", 'export const worker = self.registration'],
-  ["caches", 'export const worker = { caches }'],
-  ["caches", 'export const { caches: worker } = globalThis'],
-  ["caches", 'export const { caches } = globalThis'],
-  ["caches", 'export const worker = globalThis["caches"]'],
-  ["addEventListener", 'globalThis.addEventListener?.("pagehide", () => {})'],
-])("rejects the non-Hermes global %s in %s", (name, source) => {
-  expect(() => check(source)).toThrow(`${name} is unavailable on Hermes`)
+test("the client core rejects DOM globals", () => {
+  expect(() => check("export const title = document.title")).toThrow("Cannot find name 'document'")
 })
 
-test("shared code can use phone globals and locals named like worker globals", () => {
-  expect(() => check('export const read = (caches: string) => ({ caches, data: new TextEncoder().encode(caches), id: crypto.randomUUID() })')).not.toThrow()
+test("the client core rejects lazy imports of browser packages", () => {
+  expect(() => check('export const load = () => import("react-dom/client")')).toThrow("browser-only import react-dom/client")
 })
 
-test("shared code can wait for React Native's next frame as the browser's", () => {
-  expect(() => check("export const later = (run: () => void) => cancelAnimationFrame(requestAnimationFrame(run))")).not.toThrow()
+test("the client core can use Web Crypto without the DOM", () => {
+  expect(() => check("export const subtle = crypto.subtle")).not.toThrow()
 })

@@ -534,8 +534,7 @@ export function loadReleased(ctx: Ctx, sessionId: string) {
   openSession(ctx, { id: session.id, cwd: session.cwd, title: session.title, node: SELF_NODE }, null)
 }
 
-/** Shows a session as the app saved it, then loads it where it is served
- * now, which replaces what it shows. */
+/** Shows the saved session until its current server answers. */
 function openSaved(ctx: Ctx, saved: ChatSession) {
   if (ctx.m.sessions[saved.id] !== undefined) return
   ctx.m.sessions = { ...ctx.m.sessions, [saved.id]: { ...saved, readiness: "loading" } }

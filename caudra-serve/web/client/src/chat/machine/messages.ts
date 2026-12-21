@@ -60,7 +60,7 @@ export type Intent =
   | { type: "ResentHeld"; messageId: string }
   /** Prompts another entry for the same server held: they wait after this one's own, each once. */
   | { type: "AdoptedHeld"; prompts: readonly OutboxEntry[] }
-  /** Shows a session as the app saved it, until its load replaces what it shows. */
+  /** Shows the saved session until its load finishes. */
   | { type: "OpenedSaved"; session: ChatSession }
   | { type: "QueuedPrompt"; sessionId: string; messageId: string; content: ContentBlock[]; delivery: QueuedDelivery; draft?: Draft }
   | { type: "ChosePlan"; sessionId: string; choice: PlanChoice; promptId: string; messageId: string }
