@@ -36,12 +36,12 @@ use tracing::Level;
 
 use crate::access::Scope;
 use crate::acp_socket::{AcpConnector, AcpInput, AcpOutput, NativeJoin, Sockets};
-#[cfg(target_os = "linux")]
+#[cfg(caudra_computers)]
 use crate::auth::require_command_line;
 use crate::auth::{Auth, Principal, require_admitted_origin, require_cli, require_principal};
 use crate::compression::compressed;
 use crate::computers;
-#[cfg(target_os = "linux")]
+#[cfg(caudra_computers)]
 use crate::computers::ComputerService;
 use crate::grouped::{self, PROJECT_SESSIONS_PATH, WORKTREE_SESSIONS_PATH};
 use crate::incognito::{self, INCOGNITO_CONNECT_PATH, INCOGNITO_PATH, INCOGNITO_TICKET_PATH};
@@ -264,7 +264,7 @@ impl NodeChanges {
         self.counts.send_modify(|counts| counts.browsers += 1);
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(caudra_computers)]
     pub(crate) fn computers(&self) {
         self.counts.send_modify(|counts| counts.computers += 1);
     }
@@ -288,7 +288,7 @@ impl NodeChanges {
         LinkWatching(self.clone())
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(caudra_computers)]
     pub(crate) fn watched(&self) -> watch::Receiver<(bool, usize)> {
         self.watched.subscribe()
     }
@@ -505,7 +505,7 @@ pub(crate) struct NodeState {
     /// and commands, and the copies its hub assigned it.
     pub library: LibraryRoots,
     /// The computers the node runs, `None` on a process that runs none.
-    #[cfg(target_os = "linux")]
+    #[cfg(caudra_computers)]
     pub computers: Option<Arc<ComputerService>>,
 }
 
@@ -620,7 +620,7 @@ fn services(state: Arc<NodeState>) -> Router {
     // A computer runs shells for whoever reaches it, so a hub reaches computers where it may
     // open terminals, and its agents' calls where it acts for its command line.
     let computing = computers::routes();
-    #[cfg(target_os = "linux")]
+    #[cfg(caudra_computers)]
     let computing = computing
         .merge(
             computers::command_line_routes().route_layer(middleware::from_fn(require_command_line)),

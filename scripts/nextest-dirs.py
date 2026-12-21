@@ -7,6 +7,7 @@ to every test, so the whole run shares one fresh root.
 """
 
 import os
+import sys
 import tempfile
 
 BASES = {
@@ -18,8 +19,11 @@ BASES = {
 
 
 def main() -> None:
-    root = tempfile.mkdtemp(prefix="caudra-test-")
+    darwin = sys.platform == "darwin"
+    root = tempfile.mkdtemp(prefix="caudra-test-", dir="/private/tmp" if darwin else None)
     with open(os.environ["NEXTEST_ENV"], "a", encoding="utf-8") as env:
+        if darwin:
+            env.write(f"TMPDIR={root}\n")
         env.writelines(
             f"{name}={os.path.join(root, role)}\n" for name, role in BASES.items()
         )

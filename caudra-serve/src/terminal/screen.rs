@@ -153,7 +153,7 @@ impl Emulator {
         self.term.columns()
     }
 
-    #[cfg(any(test, target_os = "linux"))]
+    #[cfg(any(test, caudra_computers))]
     fn text(&self, line: i32) -> String {
         let row = &self.term.grid()[Line(line)];
         let text: String = row.into_iter().map(|cell| cell.c).collect();
@@ -213,7 +213,7 @@ impl Screen {
 
     /// What the screen shows, one line per row, without trailing blanks on a row or blank rows
     /// at the end.
-    #[cfg(target_os = "linux")]
+    #[cfg(caudra_computers)]
     pub(super) fn text(&self) -> String {
         let rows: Vec<String> = (0..self.emulator.rows())
             .map(|row| self.emulator.text(i32::try_from(row).unwrap_or(i32::MAX)))

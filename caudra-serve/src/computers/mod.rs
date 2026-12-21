@@ -2157,7 +2157,7 @@ mod tests {
     #[test_case(ARCHIVE; "a_relative_path")]
     #[test_case("/nonexistent/image.tar"; "a_missing_file")]
     #[test_case("/"; "a_directory")]
-    #[test_case("/proc/self/status"; "a_file_that_is_no_archive")]
+    #[test_case(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"); "a_file_that_is_no_archive")]
     fn an_archive_is_refused_for(archive: &str) {
         let rig = Rig::start();
 

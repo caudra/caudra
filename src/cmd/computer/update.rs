@@ -20,7 +20,7 @@ use tokio::signal::unix::{SignalKind, signal};
 use tokio::time::{MissedTickBehavior, interval};
 
 use super::linked;
-use super::linux::INTERRUPTED_EXIT;
+use super::local::INTERRUPTED_EXIT;
 
 const PROTOCOL: u32 = 1;
 const POLL: Duration = Duration::from_secs(1);

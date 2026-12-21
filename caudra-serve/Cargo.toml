@@ -85,7 +85,7 @@ workspace-hack.workspace = true
 libc = { workspace = true }
 rustix = { workspace = true, features = ["fs", "net", "std", "system"] }
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))'.dependencies]
 caudra-computer = { workspace = true }
 workcell-output-filter = { workspace = true }
 workcell-shell = { workspace = true }

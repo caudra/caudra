@@ -5,17 +5,22 @@ description: "Linux microVMs that Caudra Serve runs, each with its own disk, for
 
 A computer is a Linux microVM with its own disk, started from a container image. [Caudra Serve](/docs/serve/) runs it, you open its terminals in the web UI, and the agent works in it through the `computer` module of [`code`](/docs/code/). Commands run inside the computer, apart from the files and processes of the machine that runs the server.
 
-Computers run on Linux for now, on x86-64 or ARM64 processors, and need KVM, so the user that runs `caudra serve` must be able to open `/dev/kvm`.
+Choose a host that supports hardware virtualization:
+
+- **Apple Silicon Mac:** Use the ARM64 build of Caudra on macOS 14 or later. It runs ARM64 Linux guests through Hypervisor.framework. Intel Macs and the Intel build under Rosetta cannot host computers.
+- **Linux:** Use an x86-64 or ARM64 machine with KVM. The user that runs `caudra serve` must be able to open `/dev/kvm`.
 
 ## Set up
 
-Open the **Computers** page at `/hub/computers` from the list of [server pages](/docs/serve/web-ui/#server-pages). The first time, the page asks to download the Linux kernel that computers boot, about 22 MB. The kernel is microsandbox's `libkrunfw` build under GPL-2.0, which Caudra does not ship. Caudra downloads it once, checks it against the digest its publisher released, and keeps it for every later computer. `caudra computer install-kernel` does the same from a shell.
+Open the **Computers** page at `/hub/computers` from the list of [server pages](/docs/serve/web-ui/#server-pages). The first time, the page asks to download the Linux kernel that computers boot. The kernel is microsandbox's `libkrunfw` build under GPL-2.0, which Caudra does not ship. Caudra downloads it once, checks it against the digest its publisher released, and keeps it for every later computer. `caudra computer install-kernel` does the same from a shell.
+
+If Caudra reports a missing hypervisor entitlement on a Mac, install the ARM64 release or rebuild with `make build`. A plain `cargo build` does not sign the executable for virtualization. If the VM socket path is too long, set `XDG_DATA_HOME` to a shorter private directory before starting Caudra. Changing this directory also changes where Caudra looks for existing computers.
 
 When the server refuses with `computers refuse to keep files below PATH`, a directory above the server's state directory lets other accounts write in it, and one of them could swap the files below it. Remove group and world write from it with `chmod g-w,o-w PATH`, as the message says.
 
 ## On linked machines
 
-A [`caudra node`](/docs/serve/nodes/) on another Linux machine runs computers there for its hub, and needs KVM as the server does. The `[computers]` section of the node's configuration sets its defaults. The hub reaches a node's computers where it may open the node's terminals, with the `terminal` service and scope.
+A [`caudra node`](/docs/serve/nodes/) on a supported Mac or Linux machine runs computers there for its hub. Choose images for the node's processor, even when the hub uses a different one. The `[computers]` section of the node's configuration sets its defaults. The hub reaches a node's computers where it may open the node's terminals, with the `terminal` service and scope.
 
 Once a machine is linked, the **Computers** page lists each machine's computers under its name, and **New computer** asks which machine to use when more than one has its kernel. When a machine goes offline, the page keeps its last list, marked **Offline**, and offers no actions on it until the machine links again. A computer's details page on that machine shows what it was created with, as last listed, and nothing more.
 
@@ -30,9 +35,9 @@ The catalog offers two images:
 | Image | What it holds | Processors |
 |---|---|---|
 | `dev-ubuntu` | Ubuntu 24.04 with build tools, git, Python, Node.js, and Bun | x86-64, ARM64 |
-| `desktop-ubuntu` | Ubuntu 24.04 with XFCE, Chromium, a terminal, and a text editor | x86-64 |
+| `desktop-ubuntu` | Ubuntu 24.04 with XFCE, Chromium, a terminal, and a text editor | x86-64 download, ARM64 from a local ARM64 archive |
 
-Any OCI image reference works too, such as `ubuntu:24.04`. The `images` key of [`[computers]`](/docs/configuration/#computers) adds your own images to the catalog. The catalog names its images by tag rather than by digest for now, so a computer created later can start from a newer build of the same image.
+You can also use an OCI image for the host's processor, such as `ubuntu:24.04`. The `images` key of [`[computers]`](/docs/configuration/#computers) adds your own images to the catalog. Caudra pins its published images by digest.
 
 **New computer** marks each catalog image **On this machine**, with its download size, or **Not available**. An image Caudra has not published yet is not available until an archive of it is loaded. Choose **Load from archive…** and enter the full path of an archive on the machine that runs the computer, such as a `.tar` that `docker save` wrote. The dialog shows the archive's size and the image it holds, and the create loads it first. From a shell, `caudra computer image load ARCHIVE --tag desktop-ubuntu` loads an archive as that catalog image.
 
@@ -192,7 +197,7 @@ Presets have version numbers. A saved shortcut, profile or computer keeps its co
 
 An unreachable machine has not confirmed a block. Reconnect and check the computer again. If the firewall is unknown, block access before granting more. Caudra tries to block traffic or stop the computer if it cannot verify a change.
 
-After updating Caudra, stop and start computers still running the older runtime before changing their firewalls. `--network none` disables the network device. A firewall cannot add one. To change network access later, use a computer with a network device.
+After updating Caudra, stop and start computers still running the older runtime before changing their firewalls. `--network none` disables the network device, including the port the desktop viewer needs. A firewall cannot add one. To use the desktop without internet access, keep the network device and choose the **Offline** firewall preset.
 
 ### Firewall limits
 

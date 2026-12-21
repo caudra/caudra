@@ -96,15 +96,21 @@ pub(super) fn ask(dir: &Path, generation: &str, request: Request) -> Result<(Sta
     };
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(TIMEOUT))?;
-    stream.write_all(&frame(&(VERSION, generation, request))?)?;
+    stream.write_all(&frame(&(VERSION, generation, &request))?)?;
     let (version, result): (u32, Reply) = receive(&stream)?;
     ensure!(
         version == VERSION,
         "Incompatible session host. Stop it with the original Caudra build."
     );
-    stream.set_read_timeout(None)?;
-    stream.set_write_timeout(None)?;
-    Ok((result.map_err(color_eyre::Report::msg)?, stream))
+    let status = result.map_err(color_eyre::Report::msg)?;
+    if matches!(
+        request,
+        Request::Chat { .. } | Request::Native { .. } | Request::Watch
+    ) {
+        stream.set_read_timeout(None)?;
+        stream.set_write_timeout(None)?;
+    }
+    Ok((status, stream))
 }
 
 #[cfg(test)]

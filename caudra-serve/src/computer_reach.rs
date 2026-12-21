@@ -2,115 +2,69 @@
 //! process, and sends a call naming a linked machine to that machine over its link. A `caudra
 //! node` answers its sessions in process, unless a `caudra serve` holds its state directory and
 //! answers them. Any other process reaches the computers of the `caudra serve` of its state
-//! directory over its socket, else those of its `caudra node`. Sessions off Linux reach none.
+//! directory over its socket, else those of its `caudra node`.
 
-#[cfg(target_os = "linux")]
 use std::fmt::Display;
-#[cfg(target_os = "linux")]
 use std::future::{self, Future};
-#[cfg(target_os = "linux")]
-use std::sync::Weak;
-use std::sync::{Arc, Mutex, PoisonError};
-#[cfg(target_os = "linux")]
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::thread;
-#[cfg(target_os = "linux")]
 use std::time::{Duration, Instant};
 
-#[cfg(target_os = "linux")]
 use axum::body::{Body, to_bytes};
-#[cfg(target_os = "linux")]
 use axum::extract::Request;
-#[cfg(target_os = "linux")]
 use axum::response::Response;
-#[cfg(target_os = "linux")]
 use caudra_agent::tools::native::computer;
-#[cfg(target_os = "linux")]
-use caudra_agent::tools::native::computer::wire::AGENT_PATH;
-use caudra_agent::tools::native::computer::wire::{AgentCall, AgentReply};
+use caudra_agent::tools::native::computer::wire::{AGENT_PATH, AgentCall, AgentReply};
 use caudra_agent::tools::native::computer::{Answer, ComputerReach};
 use caudra_storage::StateDir;
-#[cfg(target_os = "linux")]
 use http::header::CONTENT_TYPE;
-#[cfg(target_os = "linux")]
 use http::{HeaderValue, Method, StatusCode, Uri};
-#[cfg(target_os = "linux")]
 use tokio::runtime::Handle;
-#[cfg(target_os = "linux")]
 use tokio::sync::oneshot;
-#[cfg(target_os = "linux")]
 use tokio::time;
 use tokio_util::sync::CancellationToken;
-#[cfg(target_os = "linux")]
 use tokio_util::task::AbortOnDropHandle;
 
-#[cfg(target_os = "linux")]
 use crate::ServeError;
-#[cfg(target_os = "linux")]
 use crate::access::{Action, Requester, Resource};
-#[cfg(target_os = "linux")]
 use crate::auth::Principal;
-#[cfg(target_os = "linux")]
 use crate::client::{Client, Endpoint, MAX_AGENT_REPLY_BYTES};
-#[cfg(target_os = "linux")]
 use crate::computers::{CALL_TIMEOUT, reply};
-#[cfg(target_os = "linux")]
 use crate::instance::{ServeRecord, ServiceHost, read_record, record_path, service_host};
-#[cfg(target_os = "linux")]
 use crate::lifetime::Lifetime;
-#[cfg(target_os = "linux")]
 use crate::link::Selection;
-#[cfg(target_os = "linux")]
 use crate::node::{Caller, NodeState, Nodes, SELF_NODE};
-#[cfg(target_os = "linux")]
 use crate::node_instance::{NodeRecord, read_node_record};
-#[cfg(target_os = "linux")]
 use crate::routes::{self, AppState};
 
-#[cfg(target_os = "linux")]
 const STOPPING: &str = "the server is stopping";
-#[cfg(target_os = "linux")]
 const NOT_SERVING: &str = "computer is unavailable: no `caudra serve` is running for this state directory. Start it with `caudra serve`, which runs the computers.";
-#[cfg(target_os = "linux")]
 const UNREACHABLE: &str = "could not reach `caudra serve`";
-#[cfg(target_os = "linux")]
 const NODE_UNREACHABLE: &str = "could not reach `caudra node`";
-#[cfg(target_os = "linux")]
 pub(crate) const LINKED_UNREACHABLE: &str = "could not reach the computers of linked machine";
-#[cfg(target_os = "linux")]
 const CALL_LOST: &str = "the computer call ended without an answer";
-#[cfg(target_os = "linux")]
 const UNREADABLE: &str = "the linked machine's answer could not be read";
-#[cfg(target_os = "linux")]
 const OWN_MACHINE_ONLY: &str = "computer reaches only this machine's computers from here, so leave out `node`: a `caudra serve` that links machines reaches theirs";
-#[cfg(target_os = "linux")]
 const INVALID_NODE: &str = "node must be the id of a linked machine";
-#[cfg(target_os = "linux")]
 const JSON: &str = "application/json";
 /// The longest id of a linked machine a call may name.
-#[cfg(target_os = "linux")]
 const MAX_NODE_ID_BYTES: usize = 128;
 /// The bytes besides ASCII letters and digits that a node id holds.
-#[cfg(target_os = "linux")]
 const NODE_ID_PUNCTUATION: &[u8] = b"-_";
 /// How long what the server's record said answers [`ComputerReach::unavailable`] before a
 /// thread reads it again.
-#[cfg(target_os = "linux")]
 const RECORD_FRESH: Duration = Duration::from_secs(2);
-#[cfg(not(target_os = "linux"))]
-const NOT_LINUX: &str = "computer is unavailable: computers run only on Linux";
 
 /// The reach a `caudra node` installed, and what stops that node.
 static KEPT: Mutex<Option<(CancellationToken, Arc<dyn ComputerReach>)>> = Mutex::new(None);
 
 /// The sessions this process hosts reach its own computers in process, on its runtime.
-#[cfg(target_os = "linux")]
 #[derive(Clone)]
 struct InProcess {
     node: Weak<NodeState>,
     runtime: Handle,
 }
 
-#[cfg(target_os = "linux")]
 impl InProcess {
     /// What `answering` answers on the runtime, which stops once the caller drops the answer.
     fn spawned(&self, answering: impl Future<Output = AgentReply> + Send + 'static) -> Answer {
@@ -123,7 +77,6 @@ impl InProcess {
     }
 }
 
-#[cfg(target_os = "linux")]
 impl ComputerReach for InProcess {
     /// The answer to `call`, which stops reading a command's output when the caller drops it.
     fn call(&self, call: AgentCall) -> Answer {
@@ -146,13 +99,11 @@ impl ComputerReach for InProcess {
 
 /// The sessions `caudra serve` hosts: its own computers in process, and a linked machine's over
 /// that machine's link, as the command line reaches them through the server.
-#[cfg(target_os = "linux")]
 struct OnHub {
     here: InProcess,
     app: Weak<AppState>,
 }
 
-#[cfg(target_os = "linux")]
 impl ComputerReach for OnHub {
     fn call(&self, mut call: AgentCall) -> Answer {
         let node = match named_node(&call) {
@@ -177,13 +128,11 @@ impl ComputerReach for OnHub {
 
 /// The sessions a `caudra node` hosts: its own computers, in process unless the `caudra serve`
 /// of its state directory runs them.
-#[cfg(target_os = "linux")]
 struct OnNode {
     here: InProcess,
     state_dir: StateDir,
 }
 
-#[cfg(target_os = "linux")]
 impl ComputerReach for OnNode {
     fn call(&self, call: AgentCall) -> Answer {
         if let Err(refusal) = own_machine(&call) {
@@ -220,21 +169,18 @@ impl ComputerReach for OnNode {
 /// A terminal's sessions reach the computers of the `caudra serve` of `state_dir`, else those of
 /// its `caudra node`. The records are read on threads of their own, never on the async worker
 /// that asks whether computers are reachable.
-#[cfg(target_os = "linux")]
 struct OverSocket {
     state_dir: StateDir,
     known: Arc<Mutex<Known>>,
 }
 
 /// What the records last said.
-#[cfg(target_os = "linux")]
 struct Known {
     unavailable: Option<String>,
     read_at: Instant,
     reading: bool,
 }
 
-#[cfg(target_os = "linux")]
 impl OverSocket {
     fn new(state_dir: StateDir) -> Self {
         let known = Known {
@@ -249,7 +195,6 @@ impl OverSocket {
     }
 }
 
-#[cfg(target_os = "linux")]
 fn note(known: &Mutex<Known>, unavailable: Option<String>) {
     let mut known = known.lock().unwrap_or_else(PoisonError::into_inner);
     known.unavailable = unavailable;
@@ -257,7 +202,6 @@ fn note(known: &Mutex<Known>, unavailable: Option<String>) {
     known.reading = false;
 }
 
-#[cfg(target_os = "linux")]
 impl ComputerReach for OverSocket {
     /// The answer to `call`, whose request the thread making it drops once the caller dropped
     /// the answer.
@@ -296,7 +240,6 @@ impl ComputerReach for OverSocket {
 
 /// The process that runs the computers of `state_dir`: its `caudra serve`, else its `caudra
 /// node`, and its `caudra serve` when neither runs, which is the one to start.
-#[cfg(target_os = "linux")]
 fn host_of(state_dir: &StateDir) -> ServiceHost {
     match service_host(state_dir, false) {
         ServiceHost::Here => ServiceHost::Serve,
@@ -305,13 +248,11 @@ fn host_of(state_dir: &StateDir) -> ServiceHost {
 }
 
 /// The record of the process `host` names.
-#[cfg(target_os = "linux")]
 enum Published {
     Serve(ServeRecord),
     Node(NodeRecord),
 }
 
-#[cfg(target_os = "linux")]
 fn published(state_dir: &StateDir, host: ServiceHost) -> Result<Published, String> {
     let (read, absent, unreachable) = match host {
         ServiceHost::Node => (
@@ -334,7 +275,6 @@ fn published(state_dir: &StateDir, host: ServiceHost) -> Result<Published, Strin
 
 /// Sends `call` to the process `host` names over its socket. A `caudra node` reaches only its
 /// own machine's computers, and a `caudra serve` the linked machine the call names too.
-#[cfg(target_os = "linux")]
 fn over_socket(
     state_dir: &StateDir,
     host: ServiceHost,
@@ -363,7 +303,6 @@ fn over_socket(
     asked.unwrap_or_else(AgentReply::Error)
 }
 
-#[cfg(target_os = "linux")]
 fn ask(
     record: &impl Endpoint,
     node: &str,
@@ -387,7 +326,6 @@ fn ask(
 }
 
 /// The linked machine `call` names, `None` for the one the call reaches first.
-#[cfg(target_os = "linux")]
 fn named_node(call: &AgentCall) -> Result<Option<&str>, AgentReply> {
     match call.node.as_deref() {
         None | Some(SELF_NODE) => Ok(None),
@@ -405,7 +343,6 @@ fn named_node(call: &AgentCall) -> Result<Option<&str>, AgentReply> {
 }
 
 /// Refuses a call that names another machine than this one.
-#[cfg(target_os = "linux")]
 fn own_machine(call: &AgentCall) -> Result<(), AgentReply> {
     match named_node(call)? {
         None => Ok(()),
@@ -413,14 +350,12 @@ fn own_machine(call: &AgentCall) -> Result<(), AgentReply> {
     }
 }
 
-#[cfg(target_os = "linux")]
 fn answered(reply: AgentReply) -> Answer {
     Box::pin(future::ready(reply))
 }
 
 /// Sends `call` to the computers of linked machine `node`, as the command line would through
 /// this server: the node takes it from the hub, acting for its command line.
-#[cfg(target_os = "linux")]
 pub(crate) async fn forwarded(nodes: &Nodes, node: &str, call: AgentCall) -> AgentReply {
     let unreached =
         |why: &dyn Display| AgentReply::Error(format!("{LINKED_UNREACHABLE} {node}: {why}"));
@@ -476,7 +411,6 @@ pub(crate) async fn forwarded(nodes: &Nodes, node: &str, call: AgentCall) -> Age
 }
 
 /// Why linked machine `node` or the hub refused a call, as `response` says it.
-#[cfg(target_os = "linux")]
 async fn refused(node: &str, response: Response) -> AgentReply {
     let status = response.status();
     let said = to_bytes(response.into_body(), MAX_AGENT_REPLY_BYTES)
@@ -488,7 +422,6 @@ async fn refused(node: &str, response: Response) -> AgentReply {
 
 /// Makes this server's computers the ones the sessions this process hosts reach, and linked
 /// machines' the ones their calls name, through the server `app`.
-#[cfg(target_os = "linux")]
 pub(crate) fn serve_sessions(
     node: &Arc<NodeState>,
     app: &Arc<AppState>,
@@ -507,7 +440,6 @@ pub(crate) fn serve_sessions(
 
 /// Makes the computers of the `caudra node` that `node` serves the ones its sessions reach until
 /// `stop`, through a settings reload too.
-#[cfg(target_os = "linux")]
 pub(crate) fn serve_linked_sessions(
     node: &Arc<NodeState>,
     runtime: Handle,
@@ -526,7 +458,6 @@ pub(crate) fn serve_linked_sessions(
 }
 
 /// Keeps `reach` as the one [`computer_reach`] answers until `stop`, and installs it.
-#[cfg(target_os = "linux")]
 fn keep(reach: Arc<dyn ComputerReach>, stop: CancellationToken) {
     *KEPT.lock().unwrap_or_else(PoisonError::into_inner) = Some((stop, Arc::clone(&reach)));
     computer::install(reach);
@@ -541,36 +472,10 @@ pub fn computer_reach(state_dir: StateDir) -> Arc<dyn ComputerReach> {
         .as_ref()
         .filter(|(stop, _)| !stop.is_cancelled())
         .map(|(_, reach)| Arc::clone(reach));
-    kept.unwrap_or_else(|| over_socket_reach(state_dir))
+    kept.unwrap_or_else(|| Arc::new(OverSocket::new(state_dir)))
 }
 
-#[cfg(target_os = "linux")]
-fn over_socket_reach(state_dir: StateDir) -> Arc<dyn ComputerReach> {
-    Arc::new(OverSocket::new(state_dir))
-}
-
-#[cfg(not(target_os = "linux"))]
-fn over_socket_reach(_: StateDir) -> Arc<dyn ComputerReach> {
-    Arc::new(Unavailable(NOT_LINUX))
-}
-
-/// Answers every call with why none can succeed.
-#[cfg(not(target_os = "linux"))]
-struct Unavailable(&'static str);
-
-#[cfg(not(target_os = "linux"))]
-impl ComputerReach for Unavailable {
-    fn call(&self, _: AgentCall) -> Answer {
-        let message = self.0;
-        Box::pin(async move { AgentReply::Error(message.to_owned()) })
-    }
-
-    fn unavailable(&self) -> Option<String> {
-        Some(self.0.to_owned())
-    }
-}
-
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod tests {
     use std::fs;
     use std::sync::Arc;

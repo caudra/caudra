@@ -46,7 +46,7 @@ function progress(phase: TransferProgress["phase"], done: number, total: number 
 }
 
 function catalogImage(id: string, title: string, availability: ComputerImage["availability"]): ComputerImage {
-  return { id, ref: `ghcr.io/caudra/computer-${id}:latest`, digest: null, title, description: null, desktop: true, arch: ["x86_64"], size_bytes: IMAGE_BYTES, availability }
+  return { id, ref: `ghcr.io/caudra/computer-${id}:latest`, digest: null, title, description: null, desktop: true, arch: ["amd64"], size_bytes: IMAGE_BYTES, availability }
 }
 const DISK_FULL = "no space left on device"
 const LINKED_LIST = computersPath(LINKED)
@@ -241,10 +241,12 @@ test.each([
   expect(availabilityText(catalogImage("desktop-ubuntu", "Ubuntu desktop", availability))).toBe(said)
 })
 
-test("an image not available tells the command that loads it as code", () => {
-  const spans = serverTextSpans(unavailableHint(catalogImage("dev-ubuntu", "Ubuntu for development", "unavailable")))
+test("an image unavailable on this machine suggests a matching archive and shows the load command as code", () => {
+  const hint = unavailableHint(catalogImage("desktop-ubuntu", "Ubuntu desktop", "unavailable"))
+  expect(hint).toContain("no download for this machine")
+  const spans = serverTextSpans(hint)
 
-  expect(spans.filter((span) => span.code).map((span) => span.text)).toEqual(["caudra computer image load <archive> --tag dev-ubuntu"])
+  expect(spans.filter((span) => span.code).map((span) => span.text)).toEqual(["caudra computer image load <archive> --tag desktop-ubuntu"])
 })
 
 test("with no image available, the dialog reads an archive, creates from it, and closes once the server accepts", async () => {

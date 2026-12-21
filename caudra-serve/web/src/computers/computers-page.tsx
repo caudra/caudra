@@ -41,8 +41,9 @@ export { DESKTOP, OFFLINE, OFFLINE_LISTED, OFFLINE_UNLISTED } from "./computer-c
 
 export const COMPUTERS_DETAIL = "Virtual machines on this server and the machines linked to it. Each has its own disk and terminals, and you and your agents share them."
 export const NO_COMPUTERS = "No computers yet. Create one to get a Linux machine separate from this server."
-export const NO_SERVICE = "This server does not run computers."
-export const NO_MACHINE_SERVICE = "This machine does not run computers."
+const HOST_REQUIREMENTS = "To host computers, use Linux with KVM or the ARM64 build of Caudra on an Apple Silicon Mac with macOS 14 or later."
+export const NO_SERVICE = `This server does not run computers. ${HOST_REQUIREMENTS}`
+export const NO_MACHINE_SERVICE = `This machine does not run computers. ${HOST_REQUIREMENTS}`
 export const LOADING_COMPUTERS = "Loading computers…"
 export const HOW_COMPUTERS_WORK = "How computers work"
 

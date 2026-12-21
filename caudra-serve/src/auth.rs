@@ -13,7 +13,7 @@ use caudra_connect::label::redact;
 use caudra_link::Acting;
 use caudra_storage::StateDir;
 use caudra_storage::id::SessionId;
-#[cfg(target_os = "linux")]
+#[cfg(caudra_computers)]
 use caudra_storage::sessions::{holds_session_lease, process_started};
 use hmac::{Hmac, KeyInit, Mac};
 use http::header::{AUTHORIZATION, HOST, ORIGIN, UPGRADE, WWW_AUTHENTICATE};
@@ -38,7 +38,7 @@ use crate::link::SESSION_HEADER;
 use crate::node::{Caller, HUB_OWN_READS};
 use crate::route::Route;
 use crate::routes::AppState;
-#[cfg(target_os = "linux")]
+#[cfg(caudra_computers)]
 use crate::{ControlPeer, PeerProcess};
 use crate::{Ingress, Peer, ServeError};
 
@@ -82,11 +82,11 @@ pub(crate) const PLAYBACK_TICKET_LIFETIME: Duration = Duration::from_secs(10 * 6
 pub(crate) const FOREIGN_ORIGIN_REFUSED: &str = "refused a request from another origin";
 const UNKNOWN_HOST_REFUSED: &str = "refused a request for a host the server does not know";
 pub(crate) const NO_CREDENTIAL_REFUSED: &str = "refused a request without a credential";
-#[cfg(target_os = "linux")]
+#[cfg(caudra_computers)]
 const SESSION_NOT_HELD: &str = "the caller does not hold the session it claims";
-#[cfg(target_os = "linux")]
+#[cfg(caudra_computers)]
 const SESSION_NOT_READ: &str = "could not read who holds the session a caller claims";
-#[cfg(target_os = "linux")]
+#[cfg(caudra_computers)]
 const SESSION_PEER_GONE: &str = "the process that connected has exited, and another now has its ID";
 pub(crate) const CLI_ONLY_REFUSED: &str = "refused a browser a command-line route";
 pub(crate) const HUB_OWN_WORK_REFUSED: &str =
@@ -1144,7 +1144,7 @@ pub(crate) fn claimed_session(headers: &HeaderMap) -> Option<SessionId> {
 /// This separates sessions from each other and from processes that only hold the server's secret.
 /// It is no boundary against a process of the same user that can rewrite the state directory or
 /// trace another process.
-#[cfg(target_os = "linux")]
+#[cfg(caudra_computers)]
 pub(crate) fn proven_session(
     state_dir: &StateDir,
     peer: Option<&Peer>,
@@ -1178,7 +1178,7 @@ pub(crate) fn proven_session(
 }
 
 /// No session is proven where the kernel does not name a lock's holders.
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(caudra_computers))]
 pub(crate) fn proven_session(
     _state_dir: &StateDir,
     _peer: Option<&Peer>,
@@ -1261,7 +1261,7 @@ pub(crate) async fn require_cli(request: Request, next: Next) -> Response {
 }
 
 /// [`require_cli`], or a hub over its link acting for its own command line.
-#[cfg(any(test, target_os = "linux"))]
+#[cfg(any(test, caudra_computers))]
 pub(crate) async fn require_command_line(request: Request, next: Next) -> Response {
     if request
         .extensions()

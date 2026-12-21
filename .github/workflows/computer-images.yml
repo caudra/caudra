@@ -29,7 +29,10 @@ jobs:
       - id: catalog
         run: |
           set -euo pipefail
-          matrix=$(jq -c '[.images[] | {id, preview: (.preview == true), platforms: ([.arch[] | "linux/" + .] | join(","))}]' computer-images/catalog.json)
+          matrix=$(jq -c '[.images[] | {
+            id, preview: (.preview == true),
+            platforms: ((.build_arch // .arch) | map("linux/" + .) | join(","))
+          }]' computer-images/catalog.json)
           for id in $(jq -r '.[].id' <<<"$matrix"); do
             test -f "computer-images/$id/Dockerfile"
           done
@@ -74,5 +77,6 @@ jobs:
           if [ "$PUBLISH" = true ]; then
             digest=$(jq -r '."containerimage.digest"' "$RUNNER_TEMP/image.json")
             [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
-            echo "\`$IMAGE@$digest\`: set it as the digest of \`${{ matrix.image.id }}\` in computer-images/catalog.json" >> "$GITHUB_STEP_SUMMARY"
+            echo "\`$IMAGE@$digest\`: verify \`${{ matrix.image.platforms }}\` before updating digest, manifests, arch and size_bytes for \`${{ matrix.image.id }}\` in computer-images/catalog.json." >> "$GITHUB_STEP_SUMMARY"
+            docker buildx imagetools inspect "$IMAGE@$digest" --raw | jq -r '.manifests[]? | "- \(.platform.os)/\(.platform.architecture): `\(.digest)`"' >> "$GITHUB_STEP_SUMMARY"
           fi

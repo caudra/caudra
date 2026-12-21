@@ -504,6 +504,13 @@ mod imp {
         Ok(current)
     }
 
+    #[cfg_attr(
+        target_os = "macos",
+        expect(
+            clippy::unnecessary_cast,
+            reason = "rustix uses unsigned nanoseconds on Linux"
+        )
+    )]
     fn modified_ms(stat: &Stat) -> i64 {
         stat.st_mtime
             .saturating_mul(MILLIS_PER_SECOND)

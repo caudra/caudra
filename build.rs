@@ -13,6 +13,16 @@ const MAIN_STACK_BYTES: u32 = 8 * 1024 * 1024;
 /// not know those files feed the build, so an added or removed file would not rebuild the binary. Watching each
 /// directory covers every file under it.
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(caudra_computers)");
+    let os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let apple_silicon =
+        os == "macos" && env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("aarch64");
+    if apple_silicon {
+        println!("cargo:rustc-link-arg-bins=-Wl,-weak_framework,Hypervisor");
+    }
+    if os == "linux" || apple_silicon {
+        println!("cargo:rustc-cfg=caudra_computers");
+    }
     println!("cargo:rerun-if-changed={DOCS_CONTENT}");
     println!("cargo:rerun-if-changed={DOCS_NAVIGATION}");
     println!("cargo:rerun-if-changed={RELEASE_NOTES}");

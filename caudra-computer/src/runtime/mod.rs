@@ -34,11 +34,12 @@ const LAUNCH_PROTOCOLS: [u32; 2] = [2, 1];
 const FAILURE_EXIT: u8 = 1;
 const STORAGE_READER_EXIT: u8 = 2;
 
-/// The SDK reads its runtime's version from this ELF section before it falls back to running
+/// The SDK reads its runtime's version from this section before it falls back to running
 /// `--version`.
 #[allow(unsafe_code)]
 #[used]
-#[unsafe(link_section = ".msbver")]
+#[cfg_attr(target_os = "linux", unsafe(link_section = ".msbver"))]
+#[cfg_attr(target_os = "macos", unsafe(link_section = "__TEXT,__msbver"))]
 static MSB_VERSION_SECTION: [u8; MSB_VERSION.len()] = match MSB_VERSION.as_bytes().first_chunk() {
     Some(bytes) => *bytes,
     None => unreachable!(),

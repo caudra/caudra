@@ -228,8 +228,7 @@ struct FakeKernel {
 }
 
 /// The in-memory backend, on which the catalog's desktop images declare their desktop as their
-/// labels would, so a computer made from one answers on an in-memory desktop. Each has the digest
-/// the catalog pins, as a pull of it would.
+/// labels would. A desktop not published for this machine stands in for a loaded archive.
 #[cfg(debug_assertions)]
 fn fake_backend(config: &ComputersConfig) -> FakeBackend {
     let backend = FakeBackend::default();
@@ -1042,12 +1041,9 @@ mod tests {
                 changes.clone(),
                 stop.clone(),
             );
-            service.fake = Some(Arc::new(FakeKernel {
-                backend: Arc::default(),
-                desktops: Arc::default(),
-                installed: AtomicBool::new(false),
-                fails,
-            }));
+            let fake = Arc::get_mut(service.fake.as_mut().unwrap()).unwrap();
+            fake.installed.store(false, Ordering::Relaxed);
+            fake.fails = fails;
             Self {
                 _state: state,
                 service: Arc::new(service),
@@ -1351,6 +1347,31 @@ mod tests {
         };
         assert_eq!(recommended(DESKTOP_ID), Some(LABELED_MEMORY_MIB));
         assert_eq!(recommended(CONFIGURED_ID), Some(LABELED_MEMORY_MIB));
+    }
+
+    #[test]
+    fn the_fake_desktop_is_local_after_setup_even_without_a_native_download() {
+        let rig = Rig::missing(false);
+        let desktop = || {
+            run(rig.service.images())
+                .unwrap()
+                .into_iter()
+                .find(|view| view.image.id == DESKTOP_ID)
+                .unwrap()
+        };
+        let before = desktop();
+        assert_eq!(before.availability, before.image.availability(false));
+        assert_eq!(before.local_digest, None);
+
+        rig.fake().installed.store(true, Ordering::Relaxed);
+        let local = desktop();
+        let digest = before
+            .image
+            .digest
+            .as_deref()
+            .unwrap_or(FAKE_DESKTOP_DIGEST);
+        assert_eq!(local.availability, Availability::Local);
+        assert_eq!(local.local_digest.as_deref(), Some(digest));
     }
 
     #[test]

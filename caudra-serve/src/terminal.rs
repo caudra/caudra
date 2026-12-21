@@ -37,11 +37,11 @@ use std::time::{Duration, Instant};
 use axum::extract::{Path, Request, State};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
-#[cfg(target_os = "linux")]
+#[cfg(caudra_computers)]
 use caudra_computer::backend::{PtyJob, PtySpec as ComputerPtySpec};
 use caudra_config::LinkService;
 use caudra_files::fs::watch::Reach;
-#[cfg(target_os = "linux")]
+#[cfg(caudra_computers)]
 use caudra_storage::id::ComputerId;
 use caudra_storage::id::SessionId;
 use caudra_storage::paths::{NAMESPACE_ENV, active_app_dir_name};
@@ -75,12 +75,12 @@ use crate::removals::{Working, judged};
 use crate::roots::Roots;
 
 mod acks;
-#[cfg(target_os = "linux")]
+#[cfg(caudra_computers)]
 mod agent;
-#[cfg(target_os = "linux")]
+#[cfg(caudra_computers)]
 pub(crate) use agent::Printed;
 mod boundary;
-#[cfg(target_os = "linux")]
+#[cfg(caudra_computers)]
 mod computer;
 #[cfg(unix)]
 mod held;
@@ -91,7 +91,7 @@ use acks::{
     Hello, InputSource, InputSources, MAX_CLIENT_ID, Mode, PageControl, PageLink, QUEUED_PONGS,
 };
 use boundary::Boundaries;
-#[cfg(target_os = "linux")]
+#[cfg(caudra_computers)]
 use computer::InComputer;
 #[cfg(unix)]
 pub use held::TerminalHolders;
@@ -289,13 +289,13 @@ pub(crate) enum TerminalRefusal {
     LeftRunning,
     #[error("the terminal did not resize: {0}")]
     Resize(Box<dyn Error + Send + Sync>),
-    #[cfg(target_os = "linux")]
+    #[cfg(caudra_computers)]
     #[error("terminal {} runs on this machine, not inside a computer", .0.0)]
     NotInComputer(TerminalId),
-    #[cfg(target_os = "linux")]
+    #[cfg(caudra_computers)]
     #[error("terminal {} closed", .0.0)]
     Closed(TerminalId),
-    #[cfg(target_os = "linux")]
+    #[cfg(caudra_computers)]
     #[error("keys are limited to {MAX_INPUT_BYTES} bytes at once")]
     InputTooLarge,
     #[error("terminal task: {0}")]
@@ -315,11 +315,11 @@ impl TerminalRefusal {
             | Self::BadSession(_)
             | Self::CommandAndResume => StatusCode::BAD_REQUEST,
             Self::OutsideRoots(_) => StatusCode::FORBIDDEN,
-            #[cfg(target_os = "linux")]
+            #[cfg(caudra_computers)]
             Self::NotInComputer(_) => StatusCode::FORBIDDEN,
-            #[cfg(target_os = "linux")]
+            #[cfg(caudra_computers)]
             Self::Closed(_) => StatusCode::CONFLICT,
-            #[cfg(target_os = "linux")]
+            #[cfg(caudra_computers)]
             Self::InputTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             Self::TooMany => StatusCode::TOO_MANY_REQUESTS,
             Self::Unknown(_) => StatusCode::NOT_FOUND,
@@ -989,12 +989,12 @@ pub(crate) struct Terminal {
 #[derive(Clone)]
 pub(crate) struct Inside {
     pub name: String,
-    #[cfg(target_os = "linux")]
+    #[cfg(caudra_computers)]
     pub id: ComputerId,
-    #[cfg(target_os = "linux")]
+    #[cfg(caudra_computers)]
     pub boot: u64,
     /// The session whose agent opened the terminal, `None` for one a person opened.
-    #[cfg(target_os = "linux")]
+    #[cfg(caudra_computers)]
     pub opener: Option<String>,
 }
 
@@ -1005,7 +1005,7 @@ enum Backend {
     /// In a holder process, which outlives this server.
     #[cfg(unix)]
     Held(Held),
-    #[cfg(target_os = "linux")]
+    #[cfg(caudra_computers)]
     Computer(InComputer),
 }
 
@@ -1028,7 +1028,7 @@ enum Resizing<'a> {
     Pty(MutexGuard<'a, Option<Box<dyn MasterPty + Send>>>),
     #[cfg(unix)]
     Held(MutexGuard<'a, held::Sending>),
-    #[cfg(target_os = "linux")]
+    #[cfg(caudra_computers)]
     Computer(&'a InComputer),
 }
 
@@ -1038,7 +1038,7 @@ impl Backend {
             Self::Pty(pty) => Resizing::Pty(lock(&pty.master)),
             #[cfg(unix)]
             Self::Held(held) => Resizing::Held(held.sending()),
-            #[cfg(target_os = "linux")]
+            #[cfg(caudra_computers)]
             Self::Computer(computer) => Resizing::Computer(computer),
         }
     }
@@ -1051,7 +1051,7 @@ impl Resizing<'_> {
             Self::Pty(master) => master.is_some(),
             #[cfg(unix)]
             Self::Held(sending) => sending.attached(),
-            #[cfg(target_os = "linux")]
+            #[cfg(caudra_computers)]
             Self::Computer(computer) => computer.attached(),
         }
     }
@@ -1064,7 +1064,7 @@ impl Resizing<'_> {
             },
             #[cfg(unix)]
             Self::Held(sending) => Ok(sending.resize(held::holder_size(size))?),
-            #[cfg(target_os = "linux")]
+            #[cfg(caudra_computers)]
             Self::Computer(computer) => {
                 computer.resize(size);
                 Ok(())
@@ -1220,7 +1220,7 @@ impl Terminal {
             Backend::Pty(pty) => Some(pty),
             #[cfg(unix)]
             Backend::Held(_) => None,
-            #[cfg(target_os = "linux")]
+            #[cfg(caudra_computers)]
             Backend::Computer(_) => None,
         }
     }
@@ -1230,7 +1230,7 @@ impl Terminal {
         match &*self.backend {
             Backend::Held(held) => Some(held),
             Backend::Pty(_) => None,
-            #[cfg(target_os = "linux")]
+            #[cfg(caudra_computers)]
             Backend::Computer(_) => None,
         }
     }
@@ -2112,7 +2112,7 @@ fn close_all(terminals: &[&Terminal]) -> usize {
         .map(|terminal| {
             terminal.closed.store(true, Ordering::Relaxed);
             drop(lock(&terminal.input).take());
-            #[cfg(target_os = "linux")]
+            #[cfg(caudra_computers)]
             if let Backend::Computer(computer) = &*terminal.backend {
                 computer.close();
                 return 0;
@@ -2483,7 +2483,7 @@ impl Terminals {
     /// Takes a place under the limit, then has `start` start a login shell
     /// in `computer` on the spec given it, which starts in `cwd` there. A
     /// node held to roots reaches no computer.
-    #[cfg(target_os = "linux")]
+    #[cfg(caudra_computers)]
     pub(crate) async fn start_in_computer<E, Started>(
         &self,
         computer: Inside,
@@ -2644,7 +2644,7 @@ impl Terminals {
     }
 
     /// Whether a terminal that has not exited runs inside computer `computer`.
-    #[cfg(target_os = "linux")]
+    #[cfg(caudra_computers)]
     pub(crate) fn runs_inside(&self, computer: ComputerId) -> bool {
         self.open()
             .places
@@ -2661,7 +2661,7 @@ impl Terminals {
 
     /// The session that opened each terminal that has not exited and runs inside computer
     /// `computer`, `None` for one no session opened.
-    #[cfg(target_os = "linux")]
+    #[cfg(caudra_computers)]
     pub(crate) fn openers_inside(&self, computer: ComputerId) -> Vec<Option<String>> {
         self.open()
             .places

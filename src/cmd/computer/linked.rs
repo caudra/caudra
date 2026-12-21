@@ -27,7 +27,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use tokio::runtime::Builder;
 
-use super::linux::{
+use super::local::{
     Copy, DESKTOP_UNKNOWN, NO_DESKTOP, TOO_LARGE_TO_COPY, admin_access, admin_text, copy_ends,
     desktop_text, exit_code, guest_target, list_row, print_table, read_upload, running_hint,
     started_text, warn_of_memory, within_copy, write_all, write_download,

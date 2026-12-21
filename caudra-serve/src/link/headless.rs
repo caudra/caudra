@@ -59,9 +59,9 @@ use super::{hello, now_ms};
 use crate::acp_socket::{SOCKET_LIMITS, Sockets};
 use crate::auth::{Auth, Secret};
 use crate::browser::{self, Browsers};
-#[cfg(target_os = "linux")]
+#[cfg(caudra_computers)]
 use crate::computer_reach;
-#[cfg(target_os = "linux")]
+#[cfg(caudra_computers)]
 use crate::computers::ComputerService;
 use crate::console::{self, Look, NodeScreen};
 use crate::devices::Devices;
@@ -657,7 +657,7 @@ impl LinkedProcess {
             peer_host,
             mail_hub,
             limits,
-            #[cfg_attr(not(target_os = "linux"), expect(unused_variables))]
+            #[cfg_attr(not(caudra_computers), expect(unused_variables))]
             computers,
         } = parts;
         let hubs = match kind {
@@ -787,7 +787,7 @@ impl LinkedProcess {
         let tui_links = tui_links.map(|(tuis, _)| tuis);
         #[cfg(not(unix))]
         let relayed: Option<Relayed> = None;
-        #[cfg(target_os = "linux")]
+        #[cfg(caudra_computers)]
         let computers = headless.then(|| {
             let computers = Arc::new(ComputerService::new(
                 state_dir.clone(),
@@ -825,10 +825,10 @@ impl LinkedProcess {
             hub_links: None,
             tuis: relayed.as_ref().map(|relayed| Arc::clone(&relayed.tuis)),
             library: library::own_roots(&state_dir),
-            #[cfg(target_os = "linux")]
+            #[cfg(caudra_computers)]
             computers,
         });
-        #[cfg(target_os = "linux")]
+        #[cfg(caudra_computers)]
         if headless {
             computer_reach::serve_linked_sessions(
                 &node_state,

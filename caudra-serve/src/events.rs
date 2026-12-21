@@ -921,7 +921,7 @@ impl Sources {
                     .unwrap_or_default(),
                 lists: Lists {
                     clock: lists.clock.map(|clock| clock + opened),
-                    computers: cfg!(target_os = "linux").then_some(counts.computers),
+                    computers: cfg!(caudra_computers).then_some(counts.computers),
                     ..lists.clone()
                 },
                 linked: self
@@ -1527,7 +1527,7 @@ mod tests {
     use tokio::runtime::Builder;
 
     use super::*;
-    #[cfg(target_os = "linux")]
+    #[cfg(caudra_computers)]
     use crate::computers::{
         COMPUTER_PATH, COMPUTERS_PATH, CREATING_STATE, NAME_PLACEHOLDER, STOP_PATH,
     };
@@ -1574,15 +1574,15 @@ mod tests {
     const TERMINALS_DATA: &str = r#"{"node":"self","terminals":[]}"#;
     const COMPUTERS_CLOCK: u64 = 3;
     const INBOX_VERSION: u64 = 4;
-    #[cfg(target_os = "linux")]
+    #[cfg(caudra_computers)]
     const NODE_FIELD: &str = "node";
-    #[cfg(target_os = "linux")]
+    #[cfg(caudra_computers)]
     const CLOCK_FIELD: &str = "clock";
-    #[cfg(target_os = "linux")]
+    #[cfg(caudra_computers)]
     const COMPUTER_NAME: &str = "dev";
-    #[cfg(target_os = "linux")]
+    #[cfg(caudra_computers)]
     const COMPUTER_IMAGE: &str = "docker.io/library/debian:stable";
-    #[cfg(target_os = "linux")]
+    #[cfg(caudra_computers)]
     const COMPUTER_POLL: Duration = Duration::from_millis(20);
     const PROJECT_ID: &str = "project-1";
     const STANDUP: &str = "../caudra-apps/tests/examples/standup";
@@ -2958,7 +2958,7 @@ mod tests {
         assert!(told > opened, "{told} <= {opened}");
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(caudra_computers)]
     #[test]
     fn a_computer_created_then_stopped_is_told_to_an_open_stream() {
         let (server, _feed) = serve(Vec::new(), SERVE_LIMITS);
@@ -3060,7 +3060,7 @@ mod tests {
         }
 
         let opened_names: Vec<&str> = opened.iter().map(|(name, _)| name.as_str()).collect();
-        let computers = cfg!(target_os = "linux").then_some(COMPUTERS_EVENT);
+        let computers = cfg!(caudra_computers).then_some(COMPUTERS_EVENT);
         let expected: Vec<&str> = [
             INFO_EVENT,
             SNAPSHOT_EVENT,

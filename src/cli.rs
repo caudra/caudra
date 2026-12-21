@@ -787,7 +787,7 @@ pub enum Command {
         #[command(subcommand)]
         action: BrowserAction,
     },
-    /// Create, run, and remove computers: VMs started from container images (Linux only for now)
+    /// Create, run, and remove Linux VMs on Linux or Apple Silicon Macs
     Computer {
         /// Act on the computers of this linked machine, by its id, through the running `caudra
         /// serve` that links it. This machine's computers when left out

@@ -73,6 +73,12 @@ make ci         # most application CI checks in one go
 
 Pass extra Cargo flags with `ARGS='...'`, such as `make build ARGS='--release'`, `make check ARGS='--all-targets'`, or `make test ARGS='--no-fail-fast'`.
 
+On Apple Silicon, `make build` signs `caudra` with the hypervisor entitlement needed to run computers. After a plain Cargo build, run `python3 scripts/sign-macos.py target/debug/caudra`. Sign again after relinking or stripping the binary.
+
+To boot a real test computer and download its Linux kernel, run `CAUDRA_COMPUTER_HVF=1 cargo nextest run -p caudra --test computer_runtime -E 'test(=caudra_runs_computers_as_its_own_runtime)'` on Apple Silicon. On Linux with KVM use `CAUDRA_COMPUTER_KVM=1` instead. Select only the cases you have images for. Set `CAUDRA_COMPUTER_DEV_IMAGE` and `CAUDRA_COMPUTER_DESKTOP_IMAGE` to native Ubuntu archives for the template and desktop cases.
+
+To avoid downloading the kernel for each test, set `CAUDRA_COMPUTER_TEST_KERNEL` to the file that `caudra computer install-kernel` installed. Each test checks the file against the pinned digest before copying it into its own VM directory.
+
 `make check` always covers the whole workspace, even if you add `-p` through `ARGS`. `make lint` runs Clippy on the crates that own your changed files, not on the crates that depend on them. If a change breaks a dependent, the `make test` build fails. A new warning in a dependent, such as a call to a function you deprecated, shows only in `make lint-all` and CI. It finds changed files the way `make test` does, and lints the whole workspace in the cases that run every test. `make lint-all` lints every crate, as CI does. `make test` builds every test binary, then runs the tests of the crates your branch changed and of every crate that depends on them. It compares against the merge base with the branch's upstream, else `main`, and counts uncommitted and untracked files. Set `TEST_BASE` to compare against another branch, as in `make test TEST_BASE=origin/main`. A change to `Cargo.lock`, a `Cargo.toml`, a `build.rs`, a `clippy.toml`, a `rust-toolchain.toml`, `.cargo/`, `.config/`, `scripts/`, or `workcell/crates/js-guest/` runs every test, and so does a branch with no changes. The selection follows Cargo dependencies, so it misses tests that reach code only at run time, such as the web e2e specs that start the binary. `make test-all` runs every test, as CI does. The full suite takes a while, so run Cargo directly while you work on one crate:
 
 ```sh

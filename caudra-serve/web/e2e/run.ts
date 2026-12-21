@@ -11,7 +11,7 @@ import { scriptedModel } from "./model"
 import { LINK_VARIABLE, parseLink, startSlowLink } from "./slow-link"
 
 const BINARY = process.env.CAUDRA_BIN ?? join(homedir(), "workspace/worktrees/caudra/orca/target/debug/caudra")
-const ROOT = await mkdtemp(join(tmpdir(), "web-e2e-"))
+const ROOT = await mkdtemp(join(process.platform === "darwin" ? "/private/tmp" : tmpdir(), "web-e2e-"))
 const NAMESPACE = "web-e2e"
 const WEB = resolve(import.meta.dirname, "..")
 const children = new Set<ChildProcess>()

@@ -1,12 +1,18 @@
 //! What this machine has to give its computers.
 
+#[cfg(target_os = "linux")]
 use std::fs;
 use std::thread;
 
 use serde::Serialize;
+#[cfg(target_os = "macos")]
+use sysinfo::{MemoryRefreshKind, System};
 
+#[cfg(target_os = "linux")]
 const MEMINFO: &str = "/proc/meminfo";
+#[cfg(any(test, target_os = "linux"))]
 const MEM_TOTAL: &str = "MemTotal:";
+#[cfg(any(test, target_os = "linux"))]
 const KIB_UNIT: &str = "kB";
 const KIB_PER_MIB: u64 = 1024;
 
@@ -20,11 +26,21 @@ pub struct Machine {
 /// This machine, `None` when it cannot be read.
 pub fn machine() -> Option<Machine> {
     let cpus = u32::try_from(thread::available_parallelism().ok()?.get()).ok()?;
+    #[cfg(target_os = "linux")]
     let memory_mib = total_memory_mib(&fs::read_to_string(MEMINFO).ok()?)?;
+    #[cfg(target_os = "macos")]
+    let memory_mib = {
+        let mut system = System::new().ok()?;
+        system.refresh_memory_specifics(MemoryRefreshKind::nothing().with_ram());
+        u32::try_from(system.total_memory() / KIB_PER_MIB.pow(2))
+            .ok()
+            .filter(|mib| *mib != 0)?
+    };
     Some(Machine { cpus, memory_mib })
 }
 
 /// The memory `/proc/meminfo` text `meminfo` gives in all.
+#[cfg(any(test, target_os = "linux"))]
 fn total_memory_mib(meminfo: &str) -> Option<u32> {
     let line = meminfo
         .lines()

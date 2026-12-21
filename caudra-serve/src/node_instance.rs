@@ -84,7 +84,7 @@ mod local {
     use crate::auth::{Auth, Secret, unauthorized};
     use crate::browser;
     use crate::client::{Client, Endpoint};
-    #[cfg(target_os = "linux")]
+    #[cfg(caudra_computers)]
     use crate::computers;
     use crate::instance::{
         PrivateSocket, RECORD_MODE, REQUEST_TIMEOUT, SOCKET_FILE, ensure_state_dir_private, poll,
@@ -258,7 +258,7 @@ mod local {
     fn command_line_router(state: Arc<NodeState>, controls: NodeControls) -> Router {
         let auth = Arc::clone(&state.auth);
         let routes = browser::command_line_routes();
-        #[cfg(target_os = "linux")]
+        #[cfg(caudra_computers)]
         let routes = routes.merge(computers::command_line_routes().route_layer(
             middleware::from_fn_with_state(Arc::clone(&state), computers::unless_served_elsewhere),
         ));

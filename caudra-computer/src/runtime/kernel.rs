@@ -2,8 +2,12 @@
 //! links it: the user agrees to a download of microsandbox's pinned build into the private home,
 //! checked against the digest the release published.
 
-use std::env::consts::ARCH;
+use std::env::consts::{ARCH, OS};
 use std::fmt::Write as _;
+#[cfg(debug_assertions)]
+use std::fs::File;
+#[cfg(debug_assertions)]
+use std::io::Read as _;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -21,21 +25,23 @@ use thiserror::Error;
 
 use crate::progress::{Meter, Moved, Phase, Report};
 
-const TARGET_OS: &str = "linux";
 const HTTPS_SCHEME: &str = "https";
 /// GitHub answers a release asset with a redirect to its download host.
 const MAX_REDIRECTS: usize = 5;
 /// The pinned builds are about 22 MB; anything far larger is not one of them.
 const MAX_KERNEL_BYTES: usize = 64 * 1024 * 1024;
-/// SHA-256 of `libkrunfw-linux-<arch>.so` in microsandbox's v0.8.5 `checksums.sha256`.
-const KERNEL_SHA256: [(&str, &str); 2] = [
+const KERNEL_SHA256: [((&str, &str), &str); 3] = [
     (
-        "x86_64",
+        ("linux", "x86_64"),
         "2b7ac057570c7b83ea418ddb88e5b6f1767427c3bf341837cc47123fdc83e161",
     ),
     (
-        "aarch64",
+        ("linux", "aarch64"),
         "ac2410a99957b2737cc96600cb78e265e98c5cbad454313d2832db0970111b4b",
+    ),
+    (
+        ("macos", "aarch64"),
+        "0577bf422af7c3d080b52ae25dce0d0f2a365139af34fd0870e4632f60d93384",
     ),
 ];
 
@@ -83,7 +89,7 @@ pub struct KernelOffer {
 /// Where the VMM looks for the kernel in `home`, and whether it is there. An installed kernel
 /// becomes the SDK's libkrunfw, the half of the runtime pair that this executable is not.
 pub fn status(home: &Path) -> Result<KernelStatus, KernelError> {
-    let destination = home.join(LIB_SUBDIR).join(libkrunfw_filename(TARGET_OS));
+    let destination = home.join(LIB_SUBDIR).join(libkrunfw_filename(OS));
     if destination.is_file() {
         return Ok(KernelStatus::Installed(pair(destination)));
     }
@@ -98,13 +104,13 @@ pub fn status(home: &Path) -> Result<KernelStatus, KernelError> {
 /// Where the kernel for this machine's processors downloads from.
 pub fn download_url() -> Result<String, KernelError> {
     pinned_sha256()?;
-    Ok(libkrunfw_download_url(PREBUILT_VERSION, ARCH, TARGET_OS))
+    Ok(libkrunfw_download_url(PREBUILT_VERSION, ARCH, OS))
 }
 
 fn pinned_sha256() -> Result<&'static str, KernelError> {
     KERNEL_SHA256
         .iter()
-        .find_map(|(known, digest)| (*known == ARCH).then_some(*digest))
+        .find_map(|(known, digest)| (*known == (OS, ARCH)).then_some(*digest))
         .ok_or(KernelError::UnsupportedArch(ARCH))
 }
 
@@ -147,13 +153,32 @@ impl KernelOffer {
             };
             report(meter.measure(moved, Instant::now()));
         }
-        let (sha256, destination) = (self.sha256, self.destination);
-        tokio::task::spawn_blocking(move || {
-            verify(&bytes, sha256)?;
-            install(&bytes, destination)
-        })
-        .await
-        .map_err(|error| KernelError::Interrupted(error.to_string()))?
+        tokio::task::spawn_blocking(move || self.install_verified(&bytes))
+            .await
+            .map_err(|error| KernelError::Interrupted(error.to_string()))?
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn install_test_kernel(self, path: &Path) -> Result<PathBuf, KernelError> {
+        let mut bytes = Vec::new();
+        File::open(path)
+            .and_then(|file| {
+                file.take(MAX_KERNEL_BYTES as u64 + 1)
+                    .read_to_end(&mut bytes)
+            })
+            .map_err(|source| KernelError::Install {
+                path: path.to_owned(),
+                source,
+            })?;
+        if bytes.len() > MAX_KERNEL_BYTES {
+            return Err(KernelError::TooLarge);
+        }
+        self.install_verified(&bytes)
+    }
+
+    fn install_verified(self, bytes: &[u8]) -> Result<PathBuf, KernelError> {
+        verify(bytes, self.sha256)?;
+        install(bytes, self.destination)
     }
 }
 
@@ -227,6 +252,22 @@ mod tests {
             }
             Err(error) => panic!("unexpected error: {error}"),
         }
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn a_local_test_kernel_must_match_the_release() {
+        let home = TempDir::new().unwrap();
+        let path = home.path().join("kernel");
+        std::fs::write(&path, KERNEL).unwrap();
+        let KernelStatus::Missing(offer) = status(home.path()).unwrap() else {
+            panic!("an empty home has no kernel");
+        };
+        assert!(matches!(
+            offer.install_test_kernel(&path),
+            Err(KernelError::Digest { .. })
+        ));
+        assert!(matches!(status(home.path()), Ok(KernelStatus::Missing(_))));
     }
 
     #[test]

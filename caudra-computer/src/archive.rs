@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
+#[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -19,6 +20,7 @@ const OCI_INDEX: &str = "index.json";
 const OCI_IMAGE_NAME: &str = "io.containerd.image.name";
 const BLOBS: &str = "blobs";
 /// Where this process finds a file it holds open, whatever its path names since.
+#[cfg(target_os = "linux")]
 const HELD_FILES: &str = "/proc/self/fd";
 /// Far more than any manifest, index or image config holds.
 const MAX_METADATA_BYTES: u64 = 4 * 1024 * 1024;
@@ -41,6 +43,9 @@ pub enum ArchiveError {
         #[source]
         source: io::Error,
     },
+    #[cfg(target_os = "macos")]
+    #[error("cannot stage a private copy of {}: {source}", path.display())]
+    Stage { path: PathBuf, source: io::Error },
     #[error("not an image archive: {}", .0.display())]
     NotAnImage(PathBuf),
     #[error("{} holds no image named `{image}`", path.display())]
@@ -213,10 +218,71 @@ impl Archive {
         &self.summary
     }
 
-    /// A path naming the file it opened for as long as it is held, for a loader that opens
-    /// the archive by path.
-    pub fn held_path(&self) -> PathBuf {
-        Path::new(HELD_FILES).join(self.file.as_raw_fd().to_string())
+    /// Keep the returned guard until the loader finishes opening and reopening the archive.
+    pub async fn held_path(&self) -> Result<impl AsRef<Path> + '_, ArchiveError> {
+        #[cfg(target_os = "linux")]
+        {
+            Ok(Path::new(HELD_FILES).join(self.file.as_raw_fd().to_string()))
+        }
+
+        // Darwin's /dev/fd duplicates the open description, sharing the inspector's offset.
+        #[cfg(target_os = "macos")]
+        staging::stage(&self.file, self.summary.size_bytes)
+            .await
+            .map_err(|source| ArchiveError::Stage {
+                path: self.path.clone(),
+                source,
+            })
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod staging {
+    use std::fs::File;
+    use std::io::{self, Write};
+    use std::os::unix::fs::FileExt;
+
+    use tempfile::{NamedTempFile, TempPath};
+    use tokio::sync::oneshot;
+    use tokio::task::spawn_blocking;
+
+    const CHUNK_BYTES: usize = 1024 * 1024;
+
+    pub(super) async fn stage(source: &File, size: u64) -> io::Result<TempPath> {
+        let source = source.try_clone()?;
+        let (reply, result) = oneshot::channel();
+        spawn_blocking(move || {
+            let staged = copy(&source, size, || reply.is_closed());
+            let _ = reply.send(staged);
+        });
+        result.await.map_err(io::Error::other)?
+    }
+
+    fn copy(source: &File, size: u64, mut cancelled: impl FnMut() -> bool) -> io::Result<TempPath> {
+        let mut staged = NamedTempFile::new()?;
+        let mut buffer = vec![0; CHUNK_BYTES];
+        let mut offset = 0;
+        while offset < size {
+            if cancelled() {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            let len = (size - offset).min(CHUNK_BYTES as u64) as usize;
+            source.read_exact_at(&mut buffer[..len], offset)?;
+            staged.write_all(&buffer[..len])?;
+            offset += len as u64;
+        }
+        Ok(staged.into_temp_path())
+    }
+
+    #[test]
+    fn cancellation_stops_staging_before_the_next_read() {
+        let source = tempfile::tempfile().unwrap();
+        source.set_len(CHUNK_BYTES as u64).unwrap();
+        let mut first = true;
+        let staged = copy(&source, CHUNK_BYTES as u64 + 1, || {
+            !std::mem::take(&mut first)
+        });
+        assert_eq!(staged.unwrap_err().kind(), io::ErrorKind::Interrupted);
     }
 }
 
@@ -410,6 +476,8 @@ fn entries(mut file: &File, wanted: &[&str]) -> io::Result<HashMap<String, Vec<u
 #[cfg(test)]
 mod tests {
     use std::fs;
+    #[cfg(target_os = "macos")]
+    use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
     use std::process::Command;
 
@@ -433,6 +501,8 @@ mod tests {
     const REPLACEMENT: &[u8] = b"another file now";
     const MANIFEST_DIGEST: &str = "sha256:a0";
     const ARCHIVE: &str = "image.tar";
+    #[cfg(target_os = "macos")]
+    const OTHER_ACCESS: u32 = 0o077;
     const LABELED_MEMORY_MIB: u32 = 3072;
 
     /// An archive of one image, as `docker save` writes it or as an OCI layout.
@@ -543,8 +613,8 @@ mod tests {
         assert!(matches!(inspect(&path), Err(ArchiveError::NotAFile(_))));
     }
 
-    #[test]
-    fn a_held_archive_reads_as_opened_after_its_path_names_another_file() {
+    #[tokio::test]
+    async fn a_held_archive_reads_as_opened_after_its_path_names_another_file() {
         let dir = TempDir::new().unwrap();
         let path = written(&dir, Layout::Docker);
         let opened = fs::read(&path).unwrap();
@@ -554,8 +624,30 @@ mod tests {
         fs::write(&replacement, REPLACEMENT).unwrap();
         fs::rename(&replacement, &path).unwrap();
 
-        assert_eq!(fs::read(archive.held_path()).unwrap(), opened);
+        let held = archive.held_path().await.unwrap();
+        assert_eq!(inspect(held.as_ref()).unwrap(), *archive.summary());
+        assert_eq!(fs::read(held.as_ref()).unwrap(), opened);
+        assert_eq!(
+            fs::read(archive.held_path().await.unwrap()).unwrap(),
+            opened
+        );
         assert_eq!(fs::read(archive.path()).unwrap(), REPLACEMENT);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_staged_archive_is_private_and_removed_when_the_load_ends() {
+        let dir = TempDir::new().unwrap();
+        let archive = Archive::open(&written(&dir, Layout::Oci)).unwrap();
+        let held = archive.held_path().await.unwrap();
+        let staged = held.as_ref().to_owned();
+        assert_eq!(
+            fs::metadata(&staged).unwrap().permissions().mode() & OTHER_ACCESS,
+            0
+        );
+        drop(held);
+        assert!(!staged.try_exists().unwrap());
+        assert!(archive.path().is_file());
     }
 
     #[test]

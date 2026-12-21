@@ -18,7 +18,7 @@ net = []
 thiserror = { workspace = true }
 workspace-hack.workspace = true
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))'.dependencies]
 async-trait = { workspace = true }
 bytes = { workspace = true }
 caudra-config = { workspace = true }
@@ -49,7 +49,10 @@ tracing-subscriber = { workspace = true }
 vnc-rs = { workspace = true }
 zeroize = { workspace = true }
 
-[target.'cfg(target_os = "linux")'.dev-dependencies]
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+sysinfo.workspace = true
+
+[target.'cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))'.dev-dependencies]
 flate2 = { workspace = true }
 rusqlite = { workspace = true }
 test-case = { workspace = true }

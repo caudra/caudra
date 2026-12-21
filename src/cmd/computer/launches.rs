@@ -24,7 +24,7 @@ use tempfile::NamedTempFile;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::time::{MissedTickBehavior, interval};
 
-use super::linux::{INTERRUPTED_EXIT, exit_code, within_copy, write_all};
+use super::local::{INTERRUPTED_EXIT, exit_code, within_copy, write_all};
 use super::{firewall, linked, templates};
 use crate::cli::{DisposableArgs, LaunchCommand};
 
