@@ -40,6 +40,7 @@ export const SESSION_OPTIONS = "Session options"
 const RAISING_OPTIONS: ReadonlySet<string> = new Set([MODE_OPTION, PERMISSIONS_OPTION])
 const STARTER_PICKER = "min-w-0 shrink border-transparent bg-transparent px-2 text-[0.8125rem] font-medium text-muted-foreground hover:bg-muted hover:text-foreground aria-expanded:bg-muted aria-expanded:text-foreground dark:bg-transparent dark:hover:bg-muted/50 pointer-coarse:min-h-11"
 const DEFAULT_EFFORT = "use-model-default"
+export const DEFAULT_EFFORT_NAME = "Default"
 
 type Choice = { value: string; name: string; description?: string | null }
 
@@ -173,19 +174,22 @@ export function ModeChoice({ value, fallback, disabled, choose }: {
   )
 }
 
-export function EffortChoice({ efforts, value, disabled, choose }: {
+export function EffortChoice({ efforts, value, fallback, disabled, choose }: {
   efforts: string[]
   value?: string
+  /** What the session opens on when no effort is chosen, where the node tells. */
+  fallback?: string
   disabled: boolean
   choose: (effort: string | undefined) => void
 }) {
+  const shown = value ?? fallback ?? DEFAULT_EFFORT_NAME
   return (
     <Select value={value ?? DEFAULT_EFFORT} disabled={disabled} onValueChange={choice => choose(choice === DEFAULT_EFFORT ? undefined : choice)}>
-      <SelectTrigger className={STARTER_PICKER} aria-label="Effort" title={`Effort: ${value ?? "Default"}`} data-testid="starter-effort">
-        <SelectValue>Effort: {value ?? "Default"}</SelectValue>
+      <SelectTrigger className={STARTER_PICKER} aria-label="Effort" title={`Effort: ${shown}`} data-testid="starter-effort">
+        <SelectValue>Effort: {shown}</SelectValue>
       </SelectTrigger>
       <SelectContent position="popper" align="start">
-        <SelectItem value={DEFAULT_EFFORT}>Default</SelectItem>
+        <SelectItem value={DEFAULT_EFFORT}>{DEFAULT_EFFORT_NAME}{fallback && <span className="text-muted-foreground"> · {fallback}</span>}</SelectItem>
         {efforts.map(effort => <SelectItem key={effort} value={effort}>{effort}</SelectItem>)}
       </SelectContent>
     </Select>

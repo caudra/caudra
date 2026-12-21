@@ -44,6 +44,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextAlign
@@ -86,10 +89,16 @@ internal fun SideSheet(
     val form = side.about
     val exchanges = side.visible
     val last = exchanges.lastOrNull()
+    val field = remember { FocusRequester() }
+    val keyboard = LocalSoftwareKeyboardController.current
     ModalBottomSheet(onDismissRequest = side::hide, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
         containerColor = colors.background) {
         Column(Modifier.fillMaxWidth().fillMaxHeight(SIDE_HEIGHT).imePadding()) {
-            SideHeader(side)
+            SideHeader(side) {
+                side.reset()
+                field.requestFocus()
+                keyboard?.show()
+            }
             Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                 if (last == null && !side.busy) {
                     Column(Modifier.verticalScroll(rememberScrollState()).padding(28.dp), horizontalAlignment = Alignment.CenterHorizontally,
@@ -126,7 +135,7 @@ internal fun SideSheet(
                 Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(28.dp), color = colors.surfaceContainerHigh) {
                     Row(Modifier.padding(start = 12.dp, end = 6.dp, top = 6.dp, bottom = 6.dp), verticalAlignment = Alignment.Bottom) {
                         val hint = if (last == null) "Ask a side question" else "Ask a follow-up"
-                        ComposerInput(side.draft, { side.draft = it }, hint, false, Modifier.weight(1f), SIDE_LINES)
+                        ComposerInput(side.draft, { side.draft = it }, hint, false, Modifier.weight(1f), SIDE_LINES, Modifier.focusRequester(field))
                         val active = side.active
                         if (active != null) {
                             FilledTonalIconButton(stop, enabled = !side.sending && side.stopping == null && (active.runId != null || active.from == null)) {
@@ -146,13 +155,13 @@ internal fun SideSheet(
 }
 
 @Composable
-private fun SideHeader(side: SideConversation) {
+private fun SideHeader(side: SideConversation, newThread: () -> Unit) {
     var discard by remember { mutableStateOf(false) }
     Row(Modifier.fillMaxWidth().padding(start = 20.dp, end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
         Text(if (side.about == null) SIDE_TITLE else "About this form", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge,
             maxLines = 1, overflow = TextOverflow.Ellipsis)
         if (side.canReset && side.exchanges.isNotEmpty()) {
-            IconButton(side::reset, enabled = !side.busy) { Icon(Icons.Rounded.Add, "New thread") }
+            IconButton(newThread, enabled = !side.busy) { Icon(Icons.Rounded.Add, "New thread") }
             IconButton({ discard = true }, enabled = !side.busy) { Icon(Icons.Rounded.DeleteOutline, "Forget") }
         }
         IconButton(side::hide) { Icon(Icons.Rounded.Close, "Close side question") }
@@ -216,9 +225,9 @@ private fun SuggestionCard(suggestion: JSONObject, form: SideForm?) {
                     Text(visible(if (description.isNullOrBlank()) label else "$label · $description"), style = MaterialTheme.typography.titleMedium)
                 }
                 answer.text("custom")?.takeIf(String::isNotBlank)?.let { Text(visible(it)) }
-            }
-            suggestion.text("why")?.takeIf(String::isNotBlank)?.let {
-                Text(visible(it), style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
+                answer.text("why")?.takeIf(String::isNotBlank)?.let {
+                    Text(visible(it), style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
+                }
             }
         }
     }

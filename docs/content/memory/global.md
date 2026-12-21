@@ -104,17 +104,20 @@ You move a note between `local` and a shared collection, or between two shared c
 
 ## The Memory page
 
-The [web UI](/docs/serve/web-ui/#server-pages) of `caudra serve` has a `Memory` page at `/hub/memory`, where you check what the learner and dreams filed and correct it.
+Open `Memory` in the [web UI](/docs/serve/web-ui/#server-pages) to check what the learner and dreams saved. The hub opens `Shared` at `/hub/memory`. A [managed node](/docs/serve/nodes/#manage-a-node) opens `Local` at `/nodes/<id>/memory`.
+
+To check a project's notes on another machine, open `Local` and choose the machine under `Viewing`. The tab stays open. If you switch machines while reading a note, you land on the other machine's list of collections. Switching machines does not change which nodes sync a collection.
 
 | Page | Shows | Edits |
 |------|-------|-------|
-| `Memory` | The shared collections with their notes, an estimate of the tokens the notes take in a prompt, the projects each one shows in, who created it, and the nodes that sync it. Each project's `local` collection follows under the project's name, numbered when two projects have the same name | Collections and notes, as [Manage collections and notes](#manage-collections-and-notes) describes |
+| `Local` | Each project's collection on the selected machine, with its note count and estimated tokens. Projects with the same name get numbers | The project's rules and notes on this machine only. Local notes never sync |
+| `Shared` | Each collection's note count, estimated tokens, projects, creator, and the nodes that sync it | Collections and notes, as [Manage collections and notes](#manage-collections-and-notes) describes. Choose `This hub` to create, delete, or share a collection |
 | A collection's page | Its rules, the state of its latest placement review, its notes with their estimated tokens, and its recent activity | What the collection says, with `Edit`. When saving would show existing notes to more projects, the form says which ones before you save |
 | A note's page | The note | The note |
 
 ### Search the Memory page
 
-The search field at the top of the `Memory` page, a collection's page, a note's page, and `Activity` finds collections and notes as you type. It matches a collection's name, description, and rules, and a note's name, headings, and text, and marks the matched words.
+The search field on `Memory`, collection and note pages, and `Activity` searches both tabs on the selected machine. Each result says `Local` or `Shared`. Search marks matches in a collection's name, description, and rules, and in a note's name, headings, and text.
 
 | Key | Action |
 |-----|--------|
@@ -170,7 +173,7 @@ The first row of `Manage nodes`, `This hub`, sets whether the hub's own sessions
 - Clear it, and each session on the hub stops seeing the collection at its next turn. The page then marks the collection `Hidden from this hub's sessions`. The hub still keeps the collection and syncs it to its nodes.
 - Check it again, and sessions that start or compact after that see the collection.
 
-A node that the server [manages](/docs/serve/nodes/#manage-a-node) has a `Memory` tab at `/nodes/<id>/memory`. It edits the node's collections and notes, and cannot create, delete, or share collections. A collection that the node mirrors from its hub is marked `Synced from hub`. Its notes can change there and sync, and only the hub changes what the collection says.
+On a node, `Synced from hub` marks a collection the node mirrors. You can edit its notes on the node if the node allows changes. Those edits sync. Only the hub can change the collection's rules.
 
 ## Sync through a hub (experimental)
 

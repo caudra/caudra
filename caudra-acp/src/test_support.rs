@@ -792,6 +792,7 @@ impl TestServer {
             storage: state_dir(),
             model_specs: ModelSpecs::default(),
             favorites: Vec::new(),
+            selection: None,
             sessions: HashMap::new(),
             failed: HashMap::new(),
             stranded: Vec::new(),

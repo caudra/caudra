@@ -36,6 +36,8 @@ const CARRY_MESSAGE: &str = "caudra: carried to a new worktree";
 const REMOVAL_MESSAGE: &str = "caudra: left by removed worktree";
 const CLOSE_MESSAGE: &str = "caudra: carried back from a closed worktree";
 const CHANGES_STAYED: &str = "they stay in the checkout they came from";
+const SUGGESTION_ATTEMPTS: usize = 8;
+const NO_FREE_NAME: &str = "every generated name was taken";
 
 #[derive(Debug, Error)]
 pub enum WorktreeError {
@@ -121,6 +123,11 @@ impl Backend {
 
     pub fn host(&self) -> Option<&dyn Workspaces> {
         self.host.as_deref()
+    }
+
+    /// Where git puts the checkouts this backend creates.
+    pub fn checkout_directory(&self) -> io::Result<PathBuf> {
+        checkout_directory(self.directory.as_deref())
     }
 
     /// Git in `dir`, run as this backend runs the git of its worktree
@@ -399,6 +406,21 @@ impl FreshWorktree {
         })
     }
 
+    /// A generated branch that [`Self::plan`] takes for a checkout of `main_root`, named by no
+    /// branch and no checkout directory yet.
+    pub fn suggest(backend: &Backend, main_root: &Path) -> Result<String, WorktreeError> {
+        let git = backend.git_in(main_root);
+        for _ in 0..SUGGESTION_ATTEMPTS {
+            let branch = generated()?;
+            if !git.has_branch(&branch)?
+                && !planned_checkout_path(backend, main_root, &branch)?.exists()
+            {
+                return Ok(branch);
+            }
+        }
+        Err(WorktreeError::BranchName(NO_FREE_NAME.to_owned()))
+    }
+
     pub fn create(self, backend: &Backend) -> Result<Created, WorktreeError> {
         make_room(&self.path)?;
         fs::create_dir(&self.path).map_err(|source| match source.kind() {
@@ -434,12 +456,12 @@ fn planned_checkout_path(
     main_root: &Path,
     branch: &str,
 ) -> Result<PathBuf, WorktreeError> {
-    let directory = checkout_directory(backend.directory.as_deref()).map_err(|source| {
-        WorktreeError::Directory {
+    let directory = backend
+        .checkout_directory()
+        .map_err(|source| WorktreeError::Directory {
             path: PathBuf::from(WORKTREES_DIR),
             source,
-        }
-    })?;
+        })?;
     Ok(checkout_path(&directory, main_root, branch))
 }
 

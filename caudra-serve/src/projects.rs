@@ -54,7 +54,7 @@ use tokio::task::JoinError;
 
 use crate::browser::Browsers;
 use crate::lifetime::Lifetime;
-use crate::link::{LentRoots, spawn_blocking};
+use crate::link::{CheckoutRoot, LentRoots, POLICY_REVISION_HEADER, spawn_blocking};
 use crate::node::{NodeChanges, NodeState};
 use crate::plain_text::plain;
 #[cfg(all(test, unix))]
@@ -819,6 +819,11 @@ pub(crate) struct CreateFreshWorktree {
     pub base: Option<String>,
 }
 
+#[derive(Serialize)]
+pub(crate) struct FreshSuggestion {
+    branch: String,
+}
+
 pub(crate) async fn list(
     State(state): State<Arc<NodeState>>,
 ) -> Result<Json<Vec<Project>>, ProjectError> {
@@ -902,10 +907,28 @@ pub(crate) async fn create_fresh(
     Extension(lifetime): Extension<Lifetime>,
     extract::Path(id): extract::Path<String>,
     Json(request): Json<CreateFreshWorktree>,
-) -> Result<(StatusCode, Json<Worktree>), ProjectError> {
+) -> Result<Response, ProjectError> {
     let _hold = lifetime.hold(WORKTREE_LIFETIME);
+    let policy = state.policy.clone();
     let worktree = change(state, move |projects| projects.create_fresh(&id, &request)).await?;
-    Ok((StatusCode::CREATED, Json(worktree)))
+    let mut reply = (StatusCode::CREATED, Json(worktree)).into_response();
+    if let Some(policy) = policy {
+        reply
+            .headers_mut()
+            .insert(POLICY_REVISION_HEADER, policy.snapshot().revision.0.into());
+    }
+    Ok(reply)
+}
+
+/// `GET /projects/{id}/worktrees/fresh`: a branch name a fresh worktree of the project may
+/// take, as it would generate one.
+pub(crate) async fn suggest_fresh(
+    State(state): State<Arc<NodeState>>,
+    extract::Path(id): extract::Path<String>,
+) -> Result<Json<FreshSuggestion>, ProjectError> {
+    run(state, move |projects| projects.suggest_fresh(&id))
+        .await
+        .map(|branch| Json(FreshSuggestion { branch }))
 }
 
 /// `POST /projects/clone`: clones a repository into a new folder under
@@ -1191,6 +1214,9 @@ pub struct Projects {
     /// The folders the TUIs of this machine lend the server while they link
     /// to it, each listed as a project in use.
     lent: Mutex<LentRoots>,
+    /// Held while the node's own worktrees are found and admitted, so an
+    /// older finding never replaces a newer one.
+    admitting: Mutex<()>,
     /// Where terminals run so they outlive the server, when they do.
     #[cfg(unix)]
     terminal_holders: Option<TerminalHolders>,
@@ -1357,6 +1383,7 @@ impl Projects {
             databases: Mutex::default(),
             roots: None,
             lent: Mutex::default(),
+            admitting: Mutex::default(),
             #[cfg(unix)]
             terminal_holders: None,
             caudra_dirs: CaudraDirs::resolve(),
@@ -1478,6 +1505,38 @@ impl Projects {
         if edit(&mut self.lent.lock().unwrap_or_else(PoisonError::into_inner)) {
             self.changes.projects();
         }
+    }
+
+    /// Lets hubs reach the node's own worktrees, as [`own_checkouts`] finds
+    /// them, where a live policy holds the roots, and tells the projects
+    /// changed when that changed what hubs reach.
+    pub(crate) fn admit_checkouts(&self) -> io::Result<()> {
+        let Some(policy) = self.roots.as_deref().and_then(Roots::policy) else {
+            return Ok(());
+        };
+        let _admitting = self
+            .admitting
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let checkouts = own_checkouts(&self.backend.checkout_directory()?);
+        if policy.set_checkout_roots(checkouts)? {
+            self.changes.projects();
+        }
+        Ok(())
+    }
+
+    /// Whether hubs may reach a worktree planned at `path` of the
+    /// repository whose main checkout is `main`: one in the node's own
+    /// checkout directory, while the policy's roots hold `main`.
+    fn would_admit(&self, main: &Path, path: &Path) -> bool {
+        self.roots
+            .as_deref()
+            .and_then(Roots::policy)
+            .is_some_and(|policy| policy.in_effect().policy.roots.holds(main))
+            && self
+                .backend
+                .checkout_directory()
+                .is_ok_and(|directory| path.starts_with(directory))
     }
 
     #[cfg(test)]
@@ -2154,11 +2213,22 @@ impl Projects {
             }
             error => error.into(),
         })?;
-        if !self.would_hold(&fresh.path) {
+        if !self.would_hold(&fresh.path) && !self.would_admit(&found.main_root, &fresh.path) {
             return Err(ProjectError::OutsideRoots(fresh.path));
         }
         let created = fresh.create(&self.backend)?;
+        if let Err(error) = self.admit_checkouts() {
+            tracing::warn!(%error, root = %created.root.display(), "hubs may not reach the new worktree");
+        }
         self.added(repository, created)
+    }
+
+    pub(crate) fn suggest_fresh(&self, project_id: &str) -> Result<String, ProjectError> {
+        let project = self.project(project_id)?;
+        if project.repository.is_none() {
+            return Err(ProjectError::NotARepository(project.root));
+        }
+        Ok(FreshWorktree::suggest(&self.backend, &project.root)?)
     }
 
     fn would_hold(&self, path: &Path) -> bool {
@@ -2836,6 +2906,34 @@ impl Projects {
     }
 }
 
+/// The linked worktrees git put in `directory`, each at
+/// `<directory>/<repository>/<branch>`, with their main checkouts.
+fn own_checkouts(directory: &Path) -> Vec<CheckoutRoot> {
+    let Ok(directory) = directory.canonicalize() else {
+        return Vec::new();
+    };
+    let Ok(repositories) = fs::read_dir(&directory) else {
+        return Vec::new();
+    };
+    repositories
+        .flatten()
+        .filter_map(|repository| fs::read_dir(repository.path()).ok())
+        .flatten()
+        .flatten()
+        .filter_map(|checkout| {
+            let root = checkout.path().canonicalize().ok()?;
+            let found = checkout::discover(&root)?;
+            if found.linked.is_none() || found.root != root || !root.starts_with(&directory) {
+                return None;
+            }
+            Some(CheckoutRoot {
+                main: found.main_root.canonicalize().ok()?,
+                root,
+            })
+        })
+        .collect()
+}
+
 /// `project` with only its worktrees under `roots`, or `None` when its own
 /// root is not.
 fn reachable(roots: &Roots, mut project: Project) -> Option<Project> {
@@ -3324,12 +3422,14 @@ mod tests {
     use caudra_agent::worktree::git::recording::Recording;
     use caudra_agent::worktree::git::{Git, GitError};
     use caudra_agent::worktree::{Backend, GENERATED_BRANCH_PREFIX, WorktreeError};
+    use caudra_config::LinkService;
     use caudra_files::fs::watch::Reach;
     use caudra_files::scm::ops::INVALID_URL;
     use caudra_storage::id::{SessionId, SessionRef};
     use caudra_storage::origin_spool::{OriginSpool, SpoolEvent};
     use caudra_storage::sessions::{
-        OpenSession, Session, SessionDatabase, SessionError, SessionLease, TitleSource,
+        OpenSession, PermissionMode, Session, SessionDatabase, SessionError, SessionLease,
+        TitleSource,
     };
     use caudra_storage::worktrees;
     use caudra_storage::{StateDir, now_epoch};
@@ -3358,6 +3458,7 @@ mod tests {
     };
     use crate::auth::LOCALHOST;
     use crate::grouped::{PROJECT_SESSIONS_PATH, WORKTREE_SESSIONS_PATH};
+    use crate::link::{LiveNodePolicy, NodePolicy};
     #[cfg(unix)]
     use crate::removals::Wait;
     use crate::removals::{Holders, IdleClose};
@@ -7960,6 +8061,60 @@ mod tests {
         }
     }
 
+    /// Projects within `roots` as a linked node's live policy holds them.
+    fn within_policy(fixture: &Fixture, roots: &[&str]) -> (Projects, LiveNodePolicy) {
+        let roots: Vec<PathBuf> = roots.iter().map(|root| fixture.path(root)).collect();
+        let policy = LiveNodePolicy::from(NodePolicy {
+            roots: Arc::new(Roots::new(&roots).unwrap()),
+            services: LinkService::ALL.into(),
+            max_permission_mode: PermissionMode::Auto,
+            allow_new_sessions: true,
+        });
+        let projects =
+            projects_of(&fixture.state_dir).within(Arc::new(Roots::live(policy.clone())));
+        (projects, policy)
+    }
+
+    #[test]
+    fn a_node_lets_hubs_reach_only_its_own_worktrees_of_repositories_in_its_roots() {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        let library = fixture.repository(LIBRARY);
+        let elsewhere = fixture.path(LINKED);
+        add_worktree(&main, &elsewhere);
+        let foreign = fixture
+            .state_dir
+            .persistent_path()
+            .join(WORKTREES_DIRECTORY)
+            .join(LIBRARY)
+            .join(LINKED);
+        add_worktree(&library, &foreign);
+        let (projects, policy) = within_policy(&fixture, &[MAIN]);
+        let id = projects.add(&main).unwrap().id;
+
+        let created = projects
+            .create_fresh(
+                &id,
+                &CreateFreshWorktree {
+                    branch: Some(OTHER_BRANCH.to_owned()),
+                    ..fresh(&main, Some(MAIN))
+                },
+            )
+            .unwrap();
+
+        let reached = policy.snapshot();
+        assert!(reached.reaches(&created.root));
+        assert!(
+            reached
+                .wire()
+                .roots
+                .contains(&created.root.display().to_string())
+        );
+        assert!(!reached.reaches(&elsewhere));
+        assert!(!reached.reaches(&foreign));
+        assert!(projects.worktrees(&id).unwrap().contains(&created));
+    }
+
     #[test]
     fn a_bare_repository_starts_a_fresh_worktree_from_its_listed_checkout() {
         let fixture = Fixture::new();
@@ -8033,6 +8188,46 @@ mod tests {
             None,
         );
         assert_eq!(serde_json::from_str::<Value>(&body).unwrap(), listed);
+    }
+
+    #[test]
+    fn a_suggested_fresh_worktree_name_is_free_and_taken_as_given_over_the_api() {
+        let server = TestServer::start();
+        let fixture = Fixture::new();
+        let root = fixture.repository(MAIN);
+        let (_, body) = signed_in(
+            &server,
+            Method::POST,
+            PROJECTS_PATH,
+            Some(json!({ PATH_FIELD: root })),
+        );
+        let project: Value = serde_json::from_str(&body).unwrap();
+        let fresh_path = FRESH_WORKTREES_PATH.replace("{id}", project[ID_FIELD].as_str().unwrap());
+
+        let (status, body) = signed_in(&server, Method::GET, &fresh_path, None);
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let suggested: Value = serde_json::from_str(&body).unwrap();
+        let branch = suggested[BRANCH_FIELD].as_str().unwrap();
+        assert!(branch.starts_with(GENERATED_BRANCH_PREFIX), "{branch}");
+        assert!(!has_branch(&root, branch));
+
+        let (status, body) = signed_in(
+            &server,
+            Method::POST,
+            &fresh_path,
+            Some(
+                json!({ SOURCE_FIELD: path_id(&root), EXPECTED_BRANCH_FIELD: MAIN, BRANCH_FIELD: branch }),
+            ),
+        );
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap()[BRANCH_FIELD],
+            branch
+        );
+
+        let unknown = FRESH_WORKTREES_PATH.replace("{id}", &path_id(&fixture.path(LIBRARY)));
+        let (status, body) = signed_in(&server, Method::GET, &unknown, None);
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
     }
 
     #[test_case(Some(HOSTED_URL) => Some((HOSTED_HOST.to_owned(), HOSTED_PATH.to_owned())) ; "hosted")]

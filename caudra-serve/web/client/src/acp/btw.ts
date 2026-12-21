@@ -45,10 +45,10 @@ export const suggestionSchema = z.object({
     z.object({
       question: count.min(1),
       pick: z.array(z.string()),
-      custom: z.string().optional()
+      custom: z.string().optional(),
+      why: z.string().optional()
     })
-  ),
-  why: z.string().optional()
+  )
 })
 /** A native owner names the run answering, which a stop must name. */
 export const btwAskedSchema = z.object({ asideId: z.string(), runId: count.optional() })

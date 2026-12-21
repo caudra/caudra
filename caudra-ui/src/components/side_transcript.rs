@@ -1484,7 +1484,7 @@ mod tests {
 
     #[test_case(BtwResult::Message(ANSWER.into()), USE_IN_CHAT_HINT ; "message")]
     #[test_case(BtwResult::Plan(ANSWER.into()), USE_HINT ; "plan")]
-    #[test_case(BtwResult::Suggestion(Suggestion { answers: Vec::new(), why: None }), APPLY_HINT ; "suggestion")]
+    #[test_case(BtwResult::Suggestion(Suggestion { answers: Vec::new() }), APPLY_HINT ; "suggestion")]
     fn an_offered_summary_is_used_once(result: BtwResult, hint: &str) {
         let mut side = answered(SideFooter::FollowUp);
         side.set_origin(result.origin());

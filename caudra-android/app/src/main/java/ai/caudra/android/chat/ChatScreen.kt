@@ -706,14 +706,17 @@ internal fun Notice(text: String, dismiss: () -> Unit) {
 }
 
 @Composable
-internal fun ComposerInput(text: String, edit: (String) -> Unit, placeholder: String, readOnly: Boolean, modifier: Modifier, maxLines: Int = COMPOSER_MAX_LINES) {
+internal fun ComposerInput(
+    text: String, edit: (String) -> Unit, placeholder: String, readOnly: Boolean, modifier: Modifier, maxLines: Int = COMPOSER_MAX_LINES,
+    fieldModifier: Modifier = Modifier,
+) {
     val colors = MaterialTheme.colorScheme
     Box(modifier.padding(horizontal = 8.dp, vertical = 12.dp)) {
         BasicTextField(
             value = text,
             onValueChange = edit,
             readOnly = readOnly,
-            modifier = Modifier.fillMaxWidth(),
+            modifier = fieldModifier.fillMaxWidth(),
             textStyle = MaterialTheme.typography.bodyLarge.copy(color = colors.onSurface),
             cursorBrush = SolidColor(colors.primary),
             maxLines = maxLines,

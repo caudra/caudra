@@ -43,6 +43,14 @@ impl LentRoots {
     }
 }
 
+/// A linked worktree in this node's own checkout directory, with the main
+/// checkout of its repository, both resolved.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct CheckoutRoot {
+    pub main: PathBuf,
+    pub root: PathBuf,
+}
+
 /// The folders among `roots`, as a policy names them, that exist, resolved.
 pub(crate) fn canonical_roots(roots: &[String]) -> Vec<PathBuf> {
     roots
@@ -57,14 +65,30 @@ pub struct PolicySnapshot {
     pub paused: bool,
     pub enabled: bool,
     lent_roots: LentRoots,
+    checkout_roots: Vec<CheckoutRoot>,
     pub revision: Counter,
     disabled_at: Counter,
 }
 
 impl PolicySnapshot {
-    /// The folders hubs reach: the policy's roots, then those lent to it.
+    /// The folders a hub's sessions may work in: the policy's roots, then
+    /// the node's own worktrees of the repositories inside them.
+    pub fn session_roots(&self) -> Vec<PathBuf> {
+        let base = self.policy.roots.paths();
+        let held = |path: &Path| base.iter().any(|root| path.starts_with(root));
+        let mut roots = base.to_vec();
+        for checkout in &self.checkout_roots {
+            if held(&checkout.main) && !held(&checkout.root) {
+                roots.push(checkout.root.clone());
+            }
+        }
+        roots
+    }
+
+    /// The folders hubs reach: those of [`Self::session_roots`], then those
+    /// lent to the node.
     pub(crate) fn roots(&self) -> Vec<PathBuf> {
-        let mut roots = self.policy.roots.paths().into_owned();
+        let mut roots = self.session_roots();
         for root in self.lent_roots.paths() {
             if !roots.contains(root) {
                 roots.push(root.clone());
@@ -215,6 +239,7 @@ impl LiveNodePolicy {
                 paused: false,
                 enabled: true,
                 lent_roots: LentRoots::default(),
+                checkout_roots: Vec::new(),
                 revision: FIRST_REVISION,
                 disabled_at: Counter(0),
             }))
@@ -314,6 +339,23 @@ impl LiveNodePolicy {
             },
             false,
         )
+    }
+
+    /// Lets hubs reach `checkouts`, the node's own worktrees, in place of
+    /// those before, each while the policy's roots hold its main checkout.
+    /// False when they were the same. A channel in a worktree that left
+    /// closes.
+    pub(crate) fn set_checkout_roots(&self, mut checkouts: Vec<CheckoutRoot>) -> io::Result<bool> {
+        checkouts.sort();
+        checkouts.dedup();
+        if self.snapshot().checkout_roots == checkouts {
+            return Ok(false);
+        }
+        self.change(|current| PolicySnapshot {
+            checkout_roots: checkouts,
+            ..current.clone()
+        })
+        .map(|()| true)
     }
 
     fn change(&self, edit: impl FnOnce(&PolicySnapshot) -> PolicySnapshot) -> io::Result<()> {
@@ -445,7 +487,7 @@ impl From<NodePolicy> for LiveNodePolicy {
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
     use caudra_config::LinkService;
@@ -456,7 +498,8 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        ChannelPolicy, DIRECTORY_REMOVED, LiveNodePolicy, PAUSED, POLICY_CHANGED, PolicyAdmission,
+        ChannelPolicy, CheckoutRoot, DIRECTORY_REMOVED, LiveNodePolicy, PAUSED, POLICY_CHANGED,
+        PolicyAdmission,
     };
     use crate::link::NodePolicy;
     use crate::node::NOT_SERVED;
@@ -464,8 +507,21 @@ mod tests {
 
     const INSIDE: &str = "inside";
     const OUTSIDE: &str = "outside";
+    const WORKTREE: &str = "worktree";
     #[cfg(unix)]
     const LENDER: u64 = 7;
+
+    /// A root holding a main checkout's folder, a worktree's folder and
+    /// another folder, each resolved, as `(root, main, worktree, other)`.
+    fn checkout_tree() -> (TempDir, PathBuf, PathBuf, PathBuf) {
+        let root = TempDir::new().unwrap();
+        let [main, worktree, other] = [INSIDE, WORKTREE, OUTSIDE].map(|name| {
+            let path = root.path().join(name);
+            fs::create_dir(&path).unwrap();
+            path.canonicalize().unwrap()
+        });
+        (root, main, worktree, other)
+    }
 
     fn open_channel(source: &LiveNodePolicy, service: LinkService, cwd: &Path) -> ChannelPolicy {
         source.channel(service, cwd, PolicyAdmission(source.snapshot().revision))
@@ -682,5 +738,60 @@ mod tests {
         );
         assert!(withdrawn.revision.0 > widened.revision.0);
         assert!(channel.revoked().now_or_never().is_none());
+    }
+
+    #[test]
+    fn an_own_worktree_of_a_repository_in_the_roots_reaches_hubs_until_it_goes() {
+        let (_root, main, worktree, _) = checkout_tree();
+        let source = LiveNodePolicy::from(policy(&main));
+        let checkout = CheckoutRoot {
+            main,
+            root: worktree.clone(),
+        };
+
+        let admitted = source.set_checkout_roots(vec![checkout.clone()]).unwrap();
+        let widened = source.snapshot();
+        let readmitted = source.set_checkout_roots(vec![checkout]).unwrap();
+        let channel = open_channel(&source, LinkService::Terminal, &worktree);
+        source.set_checkout_roots(Vec::new()).unwrap();
+
+        assert!(admitted);
+        assert!(!readmitted);
+        assert_eq!(source.snapshot().revision.0, widened.revision.0 + 1);
+        assert!(widened.session_roots().contains(&worktree));
+        assert!(
+            widened
+                .wire()
+                .roots
+                .contains(&worktree.display().to_string())
+        );
+        assert_eq!(widened.refusal(LinkService::Terminal, &worktree), None);
+        assert_eq!(
+            channel.revoked().now_or_never(),
+            Some(format!("{POLICY_CHANGED}: {DIRECTORY_REMOVED}"))
+        );
+    }
+
+    #[test]
+    fn an_own_worktree_of_a_repository_the_roots_leave_out_reaches_no_hub() {
+        let (_root, main, worktree, other) = checkout_tree();
+        let source = LiveNodePolicy::from(policy(&main));
+        source
+            .set_checkout_roots(vec![CheckoutRoot {
+                main,
+                root: worktree.clone(),
+            }])
+            .unwrap();
+        let channel = open_channel(&source, LinkService::Terminal, &worktree);
+
+        source.update(policy(&other), false).unwrap();
+
+        let narrowed = source.snapshot();
+        assert!(!narrowed.session_roots().contains(&worktree));
+        assert!(!narrowed.reaches(&worktree));
+        assert_eq!(
+            channel.revoked().now_or_never(),
+            Some(format!("{POLICY_CHANGED}: {DIRECTORY_REMOVED}"))
+        );
     }
 }

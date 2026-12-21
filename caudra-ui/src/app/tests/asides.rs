@@ -2260,8 +2260,8 @@ fn suggest_an_answer_fills_the_form_unsubmitted(replies: &[&str]) {
             question: 1,
             pick: vec![QUESTION_OPTION.into()],
             custom: None,
+            why: None,
         }],
-        why: None,
     };
     assert_eq!(
         offered(&app),

@@ -640,7 +640,10 @@ fn services(state: Arc<NodeState>) -> Router {
         .route(projects::PROJECTS_PATH, post(projects::add))
         .route(projects::FOLDERS_PATH, post(projects::create_folder))
         .route(PROJECT_WORKTREES_PATH, post(projects::create))
-        .route(projects::FRESH_WORKTREES_PATH, post(projects::create_fresh))
+        .route(
+            projects::FRESH_WORKTREES_PATH,
+            get(projects::suggest_fresh).post(projects::create_fresh),
+        )
         .route(projects::CLONE_PATH, post(projects::clone))
         .route(projects::CLONE_RUN_PATH, delete(projects::cancel_clone))
         .route(PROJECT_PATH, delete(projects::remove_project))

@@ -2,6 +2,7 @@ package ai.caudra.android.chat
 
 import ai.caudra.android.CaudraTheme
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -36,7 +37,7 @@ class SideSheetTest {
             if (side.open) SideSheet(side, state, ask = {
                 assertEquals(SideAction.Suggest, it.action)
                 assertEquals(form, it.form)
-                val reply = JSONObject("""{"asideId":"2","outcome":"answered","answer":"Raw reply","suggestion":{"answers":[{"question":1,"pick":["eu"]}],"why":"Closest to users"}}""")
+                val reply = JSONObject("""{"asideId":"2","outcome":"answered","answer":"Raw reply","suggestion":{"answers":[{"question":1,"pick":["eu"],"why":"Closest to users"}]}}""")
                 side.accepted(it, reply)
                 side.receive(BTW_ENDED, reply)
                 true
@@ -86,5 +87,22 @@ class SideSheetTest {
         ui.onNodeWithText("Stopped").assertIsDisplayed()
         ui.onNodeWithContentDescription("Send side question").performClick()
         ui.runOnIdle { assertEquals(listOf("Why?", "Where?"), sent) }
+    }
+
+    @Test fun aNewThreadLeavesTheCursorInTheQuestionBox() {
+        val side = SideConversation().apply {
+            features = listOf("btw", "btw/newThread")
+            show()
+            val reply = JSONObject().put("asideId", "1")
+            accepted(SideQuestion("Why?"), reply)
+            receive(BTW_ENDED, reply.put("outcome", "answered").put("answer", "Because"))
+        }
+        ui.setContent { CaudraTheme {
+            if (side.open) SideSheet(side, ChatState(phase = Phase.Ready), ask = { true }, stop = {}, read = { error("No tool") },
+                reconnect = {}, insert = { true })
+        } }
+        ui.onNodeWithContentDescription("New thread").performClick()
+        ui.onNodeWithText("Because").assertDoesNotExist()
+        ui.onNode(hasSetTextAction()).assertIsFocused()
     }
 }

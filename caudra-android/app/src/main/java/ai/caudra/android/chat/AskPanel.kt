@@ -87,6 +87,8 @@ private const val DENY = "Deny"
 private const val CONFIRM = "Confirm: "
 private const val CANCEL = "Cancel"
 private const val SEND = "Send"
+private const val ADD_NOTE = "Add note"
+private const val NOTE_LABEL = "Note for the agent"
 private const val DISMISS = "Dismiss"
 private const val DECLINE = "Decline"
 private const val SCROLL_TO_ANSWER = "Scroll to the end to answer"
@@ -329,7 +331,9 @@ private fun PermissionCard(ask: PermissionAsk, seen: Boolean, controller: ChatCo
 private fun QuestionCard(ask: QuestionAsk, seen: Boolean, controller: ChatController, reviewAgain: () -> Unit) {
     var drafts by remember { mutableStateOf(ask.questions.map { it.initialDraft() }) }
     var reviewing by remember { mutableStateOf(false) }
-    val reply = ask.reply(drafts)
+    var note by remember { mutableStateOf("") }
+    var noting by remember { mutableStateOf(false) }
+    val reply = ask.reply(drafts, note)
     if (ask.deferred) Muted("This question can wait. Dismissing it only hides it here.")
     val form = controller.formFor(ask)
     if (form != null) {
@@ -339,8 +343,9 @@ private fun QuestionCard(ask: QuestionAsk, seen: Boolean, controller: ChatContro
             val state by controller.state.collectAsStateWithLifecycle()
             SideSheet(side, state, controller::askSide, controller::stopSide, controller::output, controller::reconnect,
                 apply = {
-                    controller.applySuggestion(ask, drafts)?.let {
-                        drafts = it
+                    controller.applySuggestion(ask, drafts, note)?.let {
+                        drafts = it.drafts
+                        note = it.note
                         reviewAgain()
                     }
                 })
@@ -386,8 +391,13 @@ private fun QuestionCard(ask: QuestionAsk, seen: Boolean, controller: ChatContro
         reply == null -> Muted(ANSWER_EVERY)
     }
     if (!ask.answerable) return
+    if (ask.takesNote) {
+        if (noting || note.isNotBlank()) {
+            OutlinedTextField(note, { note = it }, Modifier.fillMaxWidth(), label = { Text(NOTE_LABEL) })
+        } else TextButton({ noting = true }) { Text(ADD_NOTE) }
+    }
     val skips = drafts.any { it.picked.isEmpty() && it.typed.isBlank() }
-    Button({ if (skips) reviewing = true else controller.submit(ask, drafts, seen) }, enabled = seen && reply != null) {
+    Button({ if (skips) reviewing = true else controller.submit(ask, drafts, seen, note) }, enabled = seen && reply != null) {
         Text(if (skips && reply != null) "Review answers" else SEND)
     }
     if (reviewing) AlertDialog(onDismissRequest = { reviewing = false }, title = { Text("Send with unanswered questions?") },
@@ -399,7 +409,7 @@ private fun QuestionCard(ask: QuestionAsk, seen: Boolean, controller: ChatContro
                 }
             }
         },
-        confirmButton = { Button({ controller.submit(ask, drafts, seen) }) { Text(SEND) } },
+        confirmButton = { Button({ controller.submit(ask, drafts, seen, note) }) { Text(SEND) } },
         dismissButton = { TextButton({ reviewing = false }) { Text("Keep editing") } })
 }
 

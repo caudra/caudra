@@ -1473,7 +1473,7 @@ pub(crate) mod tests {
         (Method::GET, PAIRING_PATH),
     ];
     /// Every node route that a credential guards, relative to its node.
-    const NODE_ROUTES: [(Method, &str); 32] = [
+    const NODE_ROUTES: [(Method, &str); 33] = [
         (Method::GET, CAPABILITIES_PATH),
         (Method::GET, PROVIDER_ACCOUNTS_PATH),
         (Method::POST, PROVIDER_ACCOUNTS_REFRESH_PATH),
@@ -1485,6 +1485,7 @@ pub(crate) mod tests {
         (Method::DELETE, PROJECT_PATH),
         (Method::GET, PROJECT_WORKTREES_PATH),
         (Method::POST, PROJECT_WORKTREES_PATH),
+        (Method::GET, projects::FRESH_WORKTREES_PATH),
         (Method::POST, projects::FRESH_WORKTREES_PATH),
         (Method::DELETE, WORKTREE_PATH),
         (Method::POST, projects::CLONE_PATH),

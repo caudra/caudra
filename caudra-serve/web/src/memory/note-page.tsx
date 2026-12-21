@@ -10,14 +10,14 @@ import { Label } from "#web/components/ui/label"
 import { Textarea } from "#web/components/ui/textarea"
 import { PageHeader } from "#web/fleet/layout"
 import { BusyIcon } from "#web/memory/busy-icon"
-import { useMemoryNavigate } from "#web/memory/links"
+import { useMemoryMachine, useMemoryNavigate } from "#web/memory/links"
 import { MoveDialog } from "#web/memory/move-dialog"
 import { MemoryTopBar } from "#web/memory/quick-search"
 import { useMemoryMove } from "@/headless/use-memory-bulk"
 import { useMemoryCollections } from "@/headless/use-memory-collections"
 import { useMemoryNote } from "@/headless/use-memory-note"
 import { HUB_MEMORY, type MemoryNoteText, type MemoryOwner } from "@/memory/api"
-import { BULK_OUTCOMES, CANCEL, collectionLabel, DELETE, DELETE_NOTE_DETAIL, deleteTitle, EDIT, LOADING_NOTE, MEMORY_UNSUPPORTED, MOVE_TO, NOTE_TEXT, originLabel, RELOAD, SAVE, SAVING, tokenCount } from "@/memory/text"
+import { BULK_OUTCOMES, CANCEL, collectionLabel, DELETE, deleteNoteDetail, deleteTitle, EDIT, LOADING_NOTE, MEMORY_UNSUPPORTED, MOVE_TO, NOTE_TEXT, originLabel, RELOAD, SAVE, SAVING, tokenCount } from "@/memory/text"
 
 /** One note of a collection, shown as Markdown, edited as text and saved at the revision read, moved to another
  * collection, which opens it there, or deleted. A save that finds the note changed since offers to read it again
@@ -25,6 +25,7 @@ import { BULK_OUTCOMES, CANCEL, collectionLabel, DELETE, DELETE_NOTE_DETAIL, del
 export function NoteView({ owner, collection, name }: { owner: MemoryOwner; collection: string; name: string }) {
   const id = useId()
   const editor = useMemoryNote(owner, collection, name)
+  const machine = useMemoryMachine(owner)
   const navigate = useMemoryNavigate(owner)
   const memory = useMemoryCollections(owner)
   const catalog = memory.view.state === "ready" ? memory.view.read : null
@@ -68,7 +69,7 @@ export function NoteView({ owner, collection, name }: { owner: MemoryOwner; coll
           )}
           {editor.editing ? (
             <div className="flex flex-col gap-1 text-sm">
-              <Label htmlFor={`${id}-body`}>{NOTE_TEXT}</Label>
+              <Label htmlFor={`${id}-body`}>{NOTE_TEXT} · {machine}</Label>
               <Textarea id={`${id}-body`} rows={20} value={editor.body} onChange={(event) => editor.setBody(event.target.value)} className="font-mono" data-testid="memory-note-body" />
             </div>
           ) : (
@@ -100,7 +101,7 @@ export function NoteView({ owner, collection, name }: { owner: MemoryOwner; coll
         open={deleting}
         onOpenChange={setDeleting}
         title={deleteTitle(name)}
-        detail={DELETE_NOTE_DETAIL}
+        detail={deleteNoteDetail(machine, collection)}
         confirm={DELETE}
         onConfirm={() => void editor.remove().then((outcome) => { if (outcome.done) navigate.collection(collection) })}
         testId="memory-note-delete-confirm"

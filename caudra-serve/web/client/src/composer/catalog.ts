@@ -11,6 +11,8 @@ export const modelCatalogSchema = z.object({
       providerName: z.string().optional(),
       contextWindow: z.number(),
       efforts: z.array(z.string()),
+      /** The effort a session started without naming one opens on. Absent from a node older than it. */
+      defaultEffort: z.string().optional(),
       fast: z.boolean(),
       favorite: z.boolean().optional()
     })

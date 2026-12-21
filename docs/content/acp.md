@@ -142,6 +142,7 @@ Before opening a session, read `_meta.caudra.models` and `_meta.caudra.defaultMo
 | `provider` | Provider slug |
 | `contextWindow` | Context window in tokens |
 | `efforts` | Available `effort` values, empty for models without reasoning |
+| `defaultEffort` | The `effort` a new session on this model opens with: `always_thinking` when set, else the last choice for this model. Absent for models without reasoning |
 | `fast` | Whether the model sells fast mode |
 | `favorite` | `true` for favorites, otherwise absent (experimental) |
 

@@ -289,8 +289,12 @@ export interface FreshWorktree {
   base?: string
 }
 
+const freshSuggestionSchema = z.object({ branch: z.string() })
+
 export interface ProjectsApi {
   freshWorktree: (request: FreshWorktree) => Promise<Worktree>
+  /** A branch name for a fresh worktree of the project, as the node would generate one. */
+  suggestWorktreeName: (projectId: string) => Promise<string>
   clone: (request: CloneRequest) => Promise<Project>
   cancelClone: (id: string) => Promise<void>
   list: () => Promise<Project[]>
@@ -343,6 +347,8 @@ export function projectsApi(fetch: Fetch, storage: TokenStorage, node: NodeId): 
       if (response.status !== 201 || !created.root || !created.id || created.main || created.id === source) throw new Error("Unexpected worktree response")
       return node === SELF_NODE ? created : { ...created, node }
     },
+    suggestWorktreeName: async projectId =>
+      freshSuggestionSchema.parse(await (await send(`${projectWorktreesPath(projectId, node)}/fresh`)).json()).branch,
     createWorktree: async (projectId, branch, base, upstream) => {
       const created = await post<Worktree>(projectWorktreesPath(projectId, node), { branch, ...(base ? { base } : {}), ...(upstream ? { upstream } : {}) })
       return node === SELF_NODE ? created : { ...created, node }

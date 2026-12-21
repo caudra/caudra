@@ -50,6 +50,14 @@ impl Roots {
         Self(RootSource::Live(policy))
     }
 
+    /// The live policy these roots follow, if they follow one.
+    pub(crate) fn policy(&self) -> Option<&LiveNodePolicy> {
+        match &self.0 {
+            RootSource::Fixed(_) => None,
+            RootSource::Live(policy) => Some(policy),
+        }
+    }
+
     pub(crate) fn snapshot(&self) -> Self {
         Self(RootSource::Fixed(self.paths().into_owned()))
     }

@@ -4,26 +4,29 @@ import { cn } from "cn"
 
 import { Button } from "#web/components/ui/button"
 import { Input } from "#web/components/ui/input"
+import { NodePicker, useListedNodes } from "#web/fleet/node-picker"
 import { keyContext } from "#web/lib/keybindings"
 import { useMemoryNavigate } from "#web/memory/links"
 import { answered, searchQuery, shownReply, useMemorySearch, type MemorySearch } from "@/headless/use-memory-search"
-import { MAX_SEARCH_QUERY, type CollectionHit, type Highlights, type MemoryCollection, type MemoryOwner, type NoteHit } from "@/memory/api"
+import { HUB_MEMORY, LOCAL_PREFIX, MAX_SEARCH_QUERY, type CollectionHit, type Highlights, type MemoryCollection, type MemoryOwner, type NoteHit } from "@/memory/api"
 import { highlightParts, movedActive, resultKey, searchResults, type SearchResult } from "@/memory/search"
 import {
   CLEAR_SEARCH,
-  collectionLabel,
-  collectionTitle,
   COLLECTIONS_GROUP,
+  LOCAL_SECTION,
+  localName,
   MATCHED_IN,
   noMatches,
   noteCount,
   NOTES_GROUP,
+  PROJECT_MEMORY,
   resultCount,
   RESULTS_LIMITED,
   SEARCH_MEMORY,
   SEARCH_MEMORY_HINT,
   SEARCH_SHORTCUT,
   SEARCHING,
+  SHARED_SECTION,
 } from "@/memory/text"
 
 /** Keys that move through the results, opening them again after Escape closed them. */
@@ -54,7 +57,7 @@ function useSlashFocus(field: RefObject<HTMLInputElement | null>) {
  * its project's name, marked where the name matched. */
 function CollectionRow({ hit, collections }: { hit: CollectionHit; collections: readonly MemoryCollection[] }) {
   const { match } = hit
-  const title = collectionTitle(hit, collections)
+  const title = hit.kind === "local" ? localName(hit, collections) : hit.id
   return (
     <>
       <span className="flex items-center gap-2">
@@ -62,7 +65,7 @@ function CollectionRow({ hit, collections }: { hit: CollectionHit; collections: 
         <span className="min-w-0 flex-1 truncate font-mono">
           {match.field === "name" && title.startsWith(match.text) ? <><Highlighted text={match.text} highlights={match.highlights} />{title.slice(match.text.length)}</> : title}
         </span>
-        <span className="shrink-0 text-xs text-muted-foreground">{noteCount(hit.note_count)}</span>
+        <span className="shrink-0 text-xs text-muted-foreground">{hit.kind === "local" ? LOCAL_SECTION : SHARED_SECTION} · {noteCount(hit.note_count)}</span>
       </span>
       {match.field !== "name" && (
         <span className="line-clamp-2 pl-6 text-xs text-muted-foreground">
@@ -76,12 +79,16 @@ function CollectionRow({ hit, collections }: { hit: CollectionHit; collections: 
 
 function NoteRow({ hit, collections }: { hit: NoteHit; collections: readonly MemoryCollection[] }) {
   const { match } = hit
+  const local = hit.collection.startsWith(LOCAL_PREFIX)
+  const collection = collections.find((item) => item.id === hit.collection)
+  const title = collection?.kind === "local" ? localName(collection, collections) : local ? PROJECT_MEMORY : hit.collection
   return (
     <>
       <span className="flex items-center gap-2">
         <FileTextIcon aria-hidden className="size-4 shrink-0 text-muted-foreground" />
         <span className="min-w-0 flex-1 truncate font-mono">{match.field === "name" ? <Highlighted text={match.text} highlights={match.highlights} /> : hit.name}</span>
-        <span className="max-w-[40%] shrink-0 truncate text-xs text-muted-foreground" data-testid="memory-search-note-collection">{collectionLabel(hit.collection, collections)}</span>
+        <span className="max-w-[40%] shrink-0 truncate text-xs text-muted-foreground" data-testid="memory-search-note-collection">{title}</span>
+        <span className="shrink-0 text-xs text-muted-foreground">{local ? LOCAL_SECTION : SHARED_SECTION}</span>
       </span>
       {match.field === "heading" && <span className="truncate pl-6 text-xs font-medium"><Highlighted text={match.text} highlights={match.highlights} /></span>}
       {match.field === "body" && (
@@ -229,9 +236,11 @@ export function MemoryQuickSearch({ owner, collections, className }: { owner: Me
 
 /** The row above a memory page's header: `children`, such as the way back, and the quick search. */
 export function MemoryTopBar({ owner, collections, children }: { owner: MemoryOwner; collections: readonly MemoryCollection[]; children: ReactNode }) {
+  useListedNodes()
   return (
     <div className="flex flex-wrap items-center gap-2">
       {children}
+      {owner === HUB_MEMORY && <NodePicker current={owner} section="memory" />}
       <MemoryQuickSearch owner={owner} collections={collections} className="sm:ml-auto" />
     </div>
   )

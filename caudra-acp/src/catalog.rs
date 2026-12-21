@@ -4,10 +4,12 @@ use std::sync::Arc;
 
 use agent_client_protocol_schema::v1::Error as AcpError;
 use caudra_config::providers::ProvidersConfig;
+use caudra_providers::ThinkingConfig;
 use caudra_providers::model::Model;
 use caudra_providers::provider::provider_display_name;
 use caudra_storage::StateDir;
 use caudra_storage::model::{read_favorites, set_favorite};
+use caudra_storage::prefs::SelectionPrefs;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use smol::Task;
@@ -15,7 +17,8 @@ use tracing::warn;
 
 use crate::dispatch::ext_response;
 use crate::errors::{internal, invalid_params, parse_params};
-use crate::methods::{effort_levels, split_spec};
+use crate::lifecycle::thinking_on_open;
+use crate::methods::{current_effort, effort_levels, split_spec};
 use crate::outbound::{Caller, ConnectionId};
 use crate::server::{Discovery, Incoming, Queued, Server, discover_models};
 
@@ -26,14 +29,14 @@ pub(crate) const UNLISTED_FAVORITE: &str =
     "only a model _caudra/models/list lists can be marked as a favorite";
 
 /// Every model a client can open a session on, before it opens one.
-#[derive(Serialize)]
+#[derive(Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ModelCatalog {
     pub(crate) models: Vec<CatalogModel>,
     pub(crate) default_model: String,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct CatalogModel {
     pub(crate) id: String,
@@ -43,6 +46,9 @@ pub(crate) struct CatalogModel {
     pub(crate) context_window: u32,
     /// The `effort` option's values on this model, empty when it cannot reason.
     pub(crate) efforts: Vec<String>,
+    /// The effort a session started on this model without naming one opens on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) default_effort: Option<String>,
     pub(crate) fast: bool,
     /// Starred in the TUI's model picker or over `_caudra/models/favorite`.
     /// Left out when not, so a client that never asks sees what it always did.
@@ -62,20 +68,25 @@ pub(crate) struct FavoriteRequest {
 impl ModelCatalog {
     /// `specs` in order, the default first when the list misses it, as the
     /// model option lists the current model. A spec that no longer resolves
-    /// is left out.
-    pub(crate) fn new(specs: &[String], default: &Model, favorites: &[String]) -> Self {
+    /// is left out. `opening` is the thinking a new session on a model opens on.
+    pub(crate) fn new(
+        specs: &[String],
+        default: &Model,
+        favorites: &[String],
+        opening: impl Fn(&Model) -> ThinkingConfig,
+    ) -> Self {
         let default_model = default.spec();
         let listed = specs.contains(&default_model);
         let providers = ProvidersConfig::load();
         let mut catalog = Self {
             models: (!listed)
-                .then(|| CatalogModel::of(default, &providers))
+                .then(|| CatalogModel::of(default, &providers, &opening))
                 .into_iter()
                 .chain(
                     specs
                         .iter()
                         .filter_map(|spec| Model::from_spec(spec).ok())
-                        .map(|model| CatalogModel::of(&model, &providers)),
+                        .map(|model| CatalogModel::of(&model, &providers, &opening)),
                 )
                 .collect(),
             default_model,
@@ -271,18 +282,22 @@ fn merge(specs: &mut Vec<String>, batch: impl IntoIterator<Item = String>) -> bo
 }
 
 impl CatalogModel {
-    fn of(model: &Model, providers: &ProvidersConfig) -> Self {
+    fn of(
+        model: &Model,
+        providers: &ProvidersConfig,
+        opening: impl Fn(&Model) -> ThinkingConfig,
+    ) -> Self {
         let id = model.spec();
         let (provider, name) = split_spec(&id);
+        let levels = effort_levels(model);
         Self {
             name: name.to_owned(),
             provider: provider.to_owned(),
             provider_name: provider_display_name(provider, providers),
             context_window: model.context_window,
-            efforts: effort_levels(model)
-                .iter()
-                .map(ToString::to_string)
-                .collect(),
+            default_effort: current_effort(model, &opening(model), &levels)
+                .map(ToString::to_string),
+            efforts: levels.iter().map(ToString::to_string).collect(),
             fast: model.supports_fast(),
             favorite: false,
             id,
@@ -372,7 +387,34 @@ impl Server {
     }
 
     pub(crate) fn model_catalog(&self) -> ModelCatalog {
-        ModelCatalog::new(self.model_specs.get(), &self.default_model, &self.favorites)
+        ModelCatalog::new(
+            self.model_specs.get(),
+            &self.default_model,
+            &self.favorites,
+            |model| thinking_on_open(&self.params, || self.selection.clone(), model),
+        )
+    }
+
+    /// Loads the levels last chosen per model off the loop, which lists them once loaded.
+    pub(crate) fn load_selection(&self) {
+        let storage = self.storage.clone();
+        let events = self.events.clone();
+        smol::spawn(async move {
+            let selection = smol::unblock(move || SelectionPrefs::shared(&storage)).await;
+            if let Some(events) = events.upgrade() {
+                let _ = events.send(Incoming::SelectionLoaded(selection));
+            }
+        })
+        .detach();
+    }
+
+    /// Takes the levels last chosen, telling every client when the efforts listed changed.
+    pub(crate) fn follow_selection(&mut self, selection: Arc<SelectionPrefs>) {
+        let listed = self.model_catalog();
+        self.selection = Some(selection);
+        if self.model_catalog() != listed {
+            self.announce_catalog();
+        }
     }
 
     /// Answers with the favorites as stored now, since the TUI may have
@@ -470,6 +512,7 @@ impl Server {
 #[cfg(test)]
 mod tests {
     use agent_client_protocol_schema::v1::ErrorCode;
+    use caudra_providers::ThinkingSupport;
     use caudra_storage::model::toggle_favorite;
     use serde_json::json;
     use tempfile::TempDir;
@@ -486,6 +529,7 @@ mod tests {
 
     const UNKNOWN_SPEC: &str = "nobody/no-model";
     const FAVORITE_FIELD: &str = "favorite";
+    const DEFAULT_EFFORT_FIELD: &str = "defaultEffort";
     const UNREAD: &str = "no client needed the models yet, so none are read";
     const ANSWERED_MEANWHILE: &str = "another session's request is answered while the read is held";
     const HELD: &str = "what needs the models waits for the read";
@@ -499,6 +543,7 @@ mod tests {
             &specs,
             &Model::from_spec(default).unwrap(),
             &[],
+            |_| ThinkingConfig::default(),
         ))
         .unwrap()
     }
@@ -622,6 +667,62 @@ mod tests {
             .collect();
         assert!(!efforts.is_empty());
         assert_eq!(entry["efforts"], serde_json::json!(efforts));
+    }
+
+    fn listed<'a>(catalog: &'a Value, spec: &str) -> &'a Value {
+        catalog["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|model| model["id"] == spec)
+            .unwrap()
+    }
+
+    #[test_case(false ; "remembered_for_the_model")]
+    #[test_case(true ; "configured_over_what_was_remembered")]
+    fn a_model_lists_the_effort_a_new_session_opens_on(configured: bool) {
+        let (_temp, mut test) = listing_server();
+        let levels = effort_levels(&Model::from_spec(OFFLINE_SPEC).unwrap());
+        let [.., remembered, set] = levels.as_slice() else {
+            panic!("the model declares two levels at least: {levels:?}");
+        };
+        let selection = SelectionPrefs::shared(&test.server.storage);
+        selection.remember_thinking(OFFLINE_SPEC, remembered.clone().into());
+        if configured {
+            Arc::get_mut(&mut test.server.params).unwrap().thinking = Some(set.clone());
+        }
+
+        test.server.follow_selection(selection);
+        test.server.handle_message(request(MODELS_LIST, json!({})));
+
+        let expected = if configured { set } else { remembered };
+        if !configured {
+            let changed = test.next_message();
+            assert_eq!(changed["method"], MODELS_CHANGED);
+            assert_eq!(
+                listed(&changed["params"], OFFLINE_SPEC)[DEFAULT_EFFORT_FIELD],
+                expected.to_string()
+            );
+        }
+        assert_eq!(
+            listed(&test.awaited_message()["result"], OFFLINE_SPEC)[DEFAULT_EFFORT_FIELD],
+            expected.to_string()
+        );
+    }
+
+    #[test]
+    fn a_model_that_cannot_reason_lists_no_default_effort() {
+        let model = Model {
+            thinking_override: Some(ThinkingSupport::No),
+            ..Model::from_spec(OFFLINE_SPEC).unwrap()
+        };
+
+        let catalog = serde_json::to_value(ModelCatalog::new(&[], &model, &[], |_| {
+            ThinkingConfig::default()
+        }))
+        .unwrap();
+
+        assert!(catalog["models"][0].get(DEFAULT_EFFORT_FIELD).is_none());
     }
 
     #[test]
