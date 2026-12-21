@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Gotchas — review-reputation
 
 ## Gotcha: Posting a public response without approval

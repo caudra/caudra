@@ -114,6 +114,7 @@ fn request(command: &TemplateCommand) -> Result<Request> {
             template: *template,
             version: *version,
             follow: !pin,
+            firewall: None,
             size: size.into(),
             home_gib: size.home_gib,
         }),

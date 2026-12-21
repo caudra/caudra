@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Gotchas
 
 Common failure modes for the social-content-engine skill.

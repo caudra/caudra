@@ -16,6 +16,8 @@ import {
   firewallOutdated,
   followerProblem,
   followersOf,
+  DESTINATION_LIMIT,
+  effectiveText,
   LOADING_FIREWALLS,
   MAX_PROFILE_NAME,
   modeText,
@@ -59,7 +61,7 @@ import { Field } from "#web/env/env-sections"
 import { useFocusReturn } from "#web/hooks/use-focus-return"
 import { MachineMark } from "#web/nodes/machine-mark"
 import { OFFLINE, OFFLINE_UNLISTED } from "./computer-card"
-import { Checker, Limits, PolicyEditor, RefusalNotice } from "./firewall-rules"
+import { Checker, Limits, PolicyEditor, RefusalNotice, RuleList, useAccessReview } from "./firewall-rules"
 import { FirewallButton, Followers, ResultList } from "./firewall-sheet"
 import { FailedRead } from "./parts"
 
@@ -74,7 +76,7 @@ function useProfile(node: NodeId, id: number | null): FirewallProfile | undefine
 }
 
 /** Makes a profile, or changes profile `profile` and every computer that uses it, after showing each of them. */
-function ProfileSheet({ node, profile: id, views, close }: { node: NodeId; profile: number | null; views: FirewallView[]; close: () => void }) {
+function ProfileSheet({ node, profile: id, initial, views, close }: { node: NodeId; profile: number | null; initial?: FirewallPolicy; views: FirewallView[]; close: () => void }) {
   const fieldId = useId()
   const returnFocus = useFocusReturn(true)
   const machine = useApp((state) => machineLabel(state, node)) ?? node
@@ -85,7 +87,7 @@ function ProfileSheet({ node, profile: id, views, close }: { node: NodeId; profi
   const [base, setBase] = useState(profile)
   const [reviewed, setReviewed] = useState(() => profile && profileReview(profile, views))
   const [name, setName] = useState("")
-  const [draft, setDraft] = useState<FirewallPolicy>(profile?.policy ?? NEW_PROFILE_POLICY)
+  const [draft, setDraft] = useState<FirewallPolicy>(profile?.policy ?? initial ?? NEW_PROFILE_POLICY)
   const [busy, setBusy] = useState(false)
   const [results, setResults] = useState<FirewallView[] | null>(null)
   const [refusal, setRefusal] = useState<ComputerRefusal | null>(null)
@@ -99,7 +101,8 @@ function ProfileSheet({ node, profile: id, views, close }: { node: NodeId; profi
   const failed = results?.some((result) => outcomeOf(result).tone === "error") ?? false
   const typedName = name.trim()
   const nameProblem = creating && name !== "" && (typedName === "" || [...typedName].length > MAX_PROFILE_NAME) ? PROFILE_NAME_PROBLEM : null
-  const ready = !busy && !conflict && (creating ? typedName !== "" && nameProblem === null : lines.length > 0 && blocked.length === 0)
+  const access = useAccessReview(followers, draft, reviewed ?? null, busy || conflict)
+  const ready = access.ready && !busy && !conflict && (creating ? typedName !== "" && nameProblem === null : lines.length > 0 && blocked.length === 0)
 
   const submit = async (event: FormEvent) => {
     event.preventDefault()
@@ -177,6 +180,7 @@ function ProfileSheet({ node, profile: id, views, close }: { node: NodeId; profi
             )}
             <PolicyEditor node={node} policy={draft} edit={setDraft} disabled={busy} />
             {!creating && <Followers followers={followers} policy={draft} />}
+            {access.prompt}
             {results && results.length > 0 && <ResultList results={results} label={CHANGES} />}
             <Checker node={node} policy={draft} />
             <Limits />
@@ -237,7 +241,7 @@ function MachineFirewalls({ node }: { node: NodeId }) {
   const refresh = useApp((state) => state.refreshFirewalls)
   const refreshComputers = useApp((state) => state.refreshComputers)
   const machine = useApp((state) => machineLabel(state, node)) ?? node
-  const [editing, setEditing] = useState<number | null | undefined>(undefined)
+  const [editing, setEditing] = useState<number | FirewallPolicy | undefined>(undefined)
   if (offline) return <Notice tone="warning" data-testid="firewalls-offline">{OFFLINE_UNLISTED}</Notice>
   if (error) return <FailedRead refusal={error} retry={() => void refresh(node)} data-testid="firewalls-failed" />
   if (listingError) return <FailedRead refusal={listingError} retry={() => void refreshComputers(node)} data-testid="computers-failed" />
@@ -245,13 +249,29 @@ function MachineFirewalls({ node }: { node: NodeId }) {
   if (catalog.state === "outdated") return <Notice tone="warning" data-testid="firewalls-outdated">{firewallOutdated(machine)}</Notice>
   return (
     <div className="flex flex-col gap-4">
+      {catalog.presets && <section className="flex flex-col gap-2" aria-labelledby={`presets-${node}`}>
+        <h3 id={`presets-${node}`} className="text-sm font-medium">Built-in presets</h3>
+        <p className="text-xs text-muted-foreground">Duplicate a preset to customize it as a shared profile. {DESTINATION_LIMIT}</p>
+        <div className="divide-y rounded-lg border">
+          {catalog.presets.map((preset) => (
+            <details key={preset.id} className="px-3 text-sm" data-testid={`preset-${preset.id}`}>
+              <summary className="cursor-pointer py-3 pointer-coarse:min-h-11">{preset.name} <span className="text-muted-foreground">v{preset.version}</span></summary>
+              <div className="flex flex-col items-stretch gap-2 pb-3">
+                <p>{effectiveText(preset.policy)}</p>
+                {preset.policy.mode === "restricted" && <RuleList rules={preset.policy.rules} disabled />}
+                <Button size="sm" variant="outline" className="self-start pointer-coarse:min-h-11" onClick={() => setEditing(preset.policy)} data-testid="preset-duplicate">Duplicate as profile</Button>
+              </div>
+            </details>
+          ))}
+        </div>
+      </section>}
       <section className="flex flex-col gap-2" aria-labelledby={`profiles-${node}`}>
         <div className="flex flex-wrap items-center gap-2">
           <div className="flex min-w-0 flex-1 basis-64 flex-col">
             <h3 id={`profiles-${node}`} className="text-sm font-medium">{PROFILES}</h3>
             <p className="text-xs text-muted-foreground">{PROFILES_DETAIL}</p>
           </div>
-          <Button size="sm" variant="outline" className="pointer-coarse:min-h-11" onClick={() => setEditing(null)} data-testid="profile-new">
+          <Button size="sm" variant="outline" className="pointer-coarse:min-h-11" onClick={() => setEditing(NEW_PROFILE_POLICY)} data-testid="profile-new">
             <PlusIcon aria-hidden />
             {NEW_PROFILE}
           </Button>
@@ -274,7 +294,7 @@ function MachineFirewalls({ node }: { node: NodeId }) {
           </ul>
         )}
       </section>
-      {editing !== undefined && <ProfileSheet node={node} profile={editing} views={catalog.computers} close={() => setEditing(undefined)} />}
+      {editing !== undefined && <ProfileSheet node={node} profile={typeof editing === "number" ? editing : null} initial={typeof editing === "number" ? undefined : editing} views={catalog.computers} close={() => setEditing(undefined)} />}
     </div>
   )
 }

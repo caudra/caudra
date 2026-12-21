@@ -2,6 +2,7 @@ import { beforeEach, expect, jest, test } from "@jest/globals"
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react-native"
 import { router } from "expo-router"
 
+import { MODE_BUILD, MODE_PLAN } from "@/acp/wire"
 import { EMPTY_DRAFT } from "@/composer/draft"
 import { pasteLabel } from "@/composer/pastes"
 import { Refused } from "@/lib/api"
@@ -11,6 +12,7 @@ import type { LinkedNode } from "@/nodes/api"
 import { NO_PROJECTS, type Project, type Worktree } from "@/projects/api"
 import { MADE_BY } from "@/projects/forest"
 import { ATTENTION_LABELS } from "@/sessions/organization"
+import { DEFAULT_MODE_NOTE, START_MODE_FEATURE } from "@/sessions/start"
 import { NO_NEW_SESSIONS, StoreContext, type AppState } from "@/store"
 import { workbenchClient } from "@/workbench/client"
 import { queueHref } from "~/navigation/routes"
@@ -128,8 +130,22 @@ test("starting runs the session in the chosen worktree on the chosen model, then
   expect(screen.queryByTestId("model-sheet")).toBeNull()
   await fireEvent.press(screen.getByTestId("start-session"))
 
-  expect(newSession).toHaveBeenCalledWith(FEATURE.root, MODEL, SELF_NODE, "route")
+  expect(newSession).toHaveBeenCalledWith(FEATURE.root, MODEL, SELF_NODE, "route", undefined)
   expect(mockLeave).toHaveBeenCalled()
+})
+
+test("the mode chip offers the checkout's default, and the mode chosen there is the one the session starts in", async () => {
+  const sessionDefaults = jest.fn<AppState["sessionDefaults"]>(async () => ({ mode: MODE_PLAN }))
+  const { newSession } = await renderNewSession({ serverFeatures: [START_MODE_FEATURE], sessionDefaults })
+
+  expect(sessionDefaults).toHaveBeenCalledWith(MAIN.root, { node: SELF_NODE })
+  await fireEvent.press(screen.getByTestId("pick-mode"))
+  expect(screen.getByTestId(`mode-${MODE_PLAN}`)).toBeChecked()
+  expect(screen.getByTestId(`mode-${MODE_PLAN}`)).toHaveTextContent(DEFAULT_MODE_NOTE, { exact: false })
+  await fireEvent.press(screen.getByTestId(`mode-${MODE_BUILD}`))
+  await fireEvent.press(screen.getByTestId("start-session"))
+
+  expect(newSession).toHaveBeenCalledWith(MAIN.root, undefined, SELF_NODE, "route", MODE_BUILD)
 })
 
 test.each([
@@ -232,7 +248,7 @@ test("details load refs only on demand and a failed launch retries in the create
   newSession.mockResolvedValue(STARTED)
   await fireEvent.press(screen.getByTestId("start-session"))
   expect(newSession).toHaveBeenCalledTimes(2)
-  expect(newSession).toHaveBeenLastCalledWith(FEATURE.root, undefined, SELF_NODE, "route")
+  expect(newSession).toHaveBeenLastCalledWith(FEATURE.root, undefined, SELF_NODE, "route", undefined)
   expect(freshWorktree).toHaveBeenCalledTimes(1)
 })
 
@@ -252,7 +268,7 @@ test("a refused creation keeps the choice, an uncertain creation requires a chec
   await fireEvent.press(screen.getByTestId("pick-worktree"))
   await fireEvent.press(screen.getByTestId("worktree-feature"))
   await fireEvent.press(screen.getByTestId("start-session"))
-  expect(newSession).toHaveBeenCalledWith(FEATURE.root, undefined, SELF_NODE, "route")
+  expect(newSession).toHaveBeenCalledWith(FEATURE.root, undefined, SELF_NODE, "route", undefined)
   expect(freshWorktree).toHaveBeenCalledTimes(2)
 })
 
@@ -274,9 +290,10 @@ test("a linked machine that starts no session says why and cannot be chosen", as
   expect(screen.getByTestId("machine-self")).toBeChecked()
 })
 
-test("a server that takes no model at start offers none", async () => {
-  await renderNewSession({ serverFeatures: [] })
+test("a server that takes no model or mode at start offers neither", async () => {
+  await renderNewSession({ serverFeatures: [], sessionDefaults: async () => ({ mode: MODE_PLAN }) })
 
+  expect(screen.queryByTestId("pick-mode")).toBeNull()
   expect(screen.queryByTestId("pick-model")).toBeNull()
   expect(screen.getByTestId("start-session")).toBeEnabled()
 })

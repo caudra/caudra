@@ -6,7 +6,7 @@ import { SELF_NODE } from "@/lib/node"
 import { terminalTab, type AppStore } from "@/store"
 import { publishWorkbench, retractWorkbench, type HostedWorkbench } from "./editors"
 import type { Document } from "@/workbench/model"
-import { NO_OPEN_EDITORS, OPEN_EDITORS_SPLIT, WithOpenEditors } from "./open-editors"
+import { NO_OPEN_EDITORS, OpenEditors } from "./open-editors"
 import { mountInApp, unmountAll } from "./source-control/testing"
 
 const WORKTREE = { node: SELF_NODE, worktree: "w1" }
@@ -15,9 +15,6 @@ const EDITED = "a.ts"
 const CLEAN = "b.ts"
 const MERGED = "c.ts"
 const PINNED = "d.ts"
-const STORED_SPLIT = `react-resizable-panels:${OPEN_EDITORS_SPLIT}`
-const SAVED_SIZE = 50
-const BODY = "files body"
 const file = (path: string): CenterTab => ({ kind: "file", ...WORKTREE, path })
 const document = (path: string, draft: string): Document => ({ path, snapshot: { kind: "text", contents: "saved", hash: "h" }, draft, revision: 0, saving: false, issue: null, error: null })
 
@@ -40,10 +37,11 @@ function host(documents: Document[]) {
 
 async function mount(phone: boolean, open: (store: AppStore) => void = () => undefined) {
   media = spyOn(window, "matchMedia").mockImplementation(query => ({ matches: phone, media: query, addEventListener: () => {}, removeEventListener: () => {} }) as unknown as MediaQueryList)
-  return mountInApp(<WithOpenEditors><p>{BODY}</p></WithOpenEditors>, open)
+  const dismiss = mock(() => undefined)
+  return { ...await mountInApp(<OpenEditors dismiss={dismiss} />, open), dismiss }
 }
 
-const header = () => globalThis.document.querySelector<HTMLButtonElement>("button[aria-expanded]")!
+const header = () => globalThis.document.querySelector('[data-slot="dialog-title"]')!
 const rows = () => [...globalThis.document.querySelectorAll<HTMLElement>('[role="option"]')]
 const row = (path: string) => rows().find(element => element.title === path)!
 const button = (label: string) => globalThis.document.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`)!
@@ -63,12 +61,13 @@ test("files, diffs and merges list by pane in tab order, without chat, terminal 
   expect(groups).toEqual([["Group 1", [CLEAN, MERGED]], ["Group 2", [EDITED]]])
 })
 
-test("closing the last tab says so, and the files stay under it", async () => {
+test("closing the last tab empties the list and disables both bulk actions", async () => {
   const { store } = await mount(true, store => store.getState().openFile(WORKTREE, EDITED, { keep: true }))
   await act(async () => store.getState().dropCenterTab(tabId(file(EDITED))))
 
   expect(globalThis.document.body.textContent).toContain(NO_OPEN_EDITORS)
-  expect(globalThis.document.body.textContent).toContain(BODY)
+  expect(button("Save all").disabled).toBe(true)
+  expect(button("Close saved").disabled).toBe(true)
 })
 
 test("an edited file shows its dot and the count beside the title", async () => {
@@ -80,11 +79,11 @@ test("an edited file shows its dot and the count beside the title", async () => 
 
   expect(row(EDITED).querySelector('[aria-label="Unsaved changes"]')).not.toBeNull()
   expect(row(CLEAN).querySelector('[aria-label="Unsaved changes"]')).toBeNull()
-  expect(header().textContent).toBe("Open Editors1 unsaved")
+  expect(header().textContent).toBe("Open editors1 unsaved")
 })
 
 test("a click shows the tab, and on a phone switches to the chat panel", async () => {
-  const { store, router } = await mount(true, store => {
+  const { store, router, dismiss } = await mount(true, store => {
     store.getState().openFile(WORKTREE, EDITED, { keep: true })
     store.getState().openFile(WORKTREE, CLEAN, { keep: true })
   })
@@ -93,6 +92,7 @@ test("a click shows the tab, and on a phone switches to the chat panel", async (
   await act(async () => row(EDITED).click())
 
   expect(store.getState().center.groups.main!.active).toBe(tabId(file(EDITED)))
+  expect(dismiss).toHaveBeenCalledTimes(1)
   expect((router.state.location.search as { panel?: string }).panel).toBe("chat")
 })
 
@@ -132,19 +132,16 @@ test("Close saved keeps edited and pinned tabs", async () => {
   expect(files.sort()).toEqual([EDITED, PINNED])
 })
 
-test.each([
-  [false, true, "false"],
-  [true, false, "false"],
-  [true, true, "true"],
-])("Open Editors starts open only on a phone with editor tabs (phone %p, tabs %p, open %p)", async (phone, tabs, expanded) => {
-  await mount(phone, store => { if (tabs) store.getState().openFile(WORKTREE, EDITED, { keep: true }) })
-
-  expect(header().getAttribute("aria-expanded")).toBe(expanded)
-})
-
-test("a stored split comes back", async () => {
-  localStorage.setItem(STORED_SPLIT, JSON.stringify({ "open-editors": SAVED_SIZE, "files-body": 100 - SAVED_SIZE }))
-  await mount(false)
-
-  expect(globalThis.document.querySelector<HTMLElement>('[data-panel][id="open-editors"]')!.style.flexGrow).toBe(String(SAVED_SIZE))
+test("keyboard navigation crosses panes and opens the file in its own pane", async () => {
+  const { store, dismiss } = await mount(false, store => {
+    const state = store.getState()
+    state.openFile(WORKTREE, EDITED, { keep: true })
+    state.openFile(WORKTREE, CLEAN, { keep: true })
+    state.splitCenterTab(tabId(file(EDITED)), "main", "right")
+  })
+  await act(async () => { row(EDITED).dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true })) })
+  expect(globalThis.document.activeElement).toBe(row(CLEAN))
+  await act(async () => row(CLEAN).click())
+  expect(store.getState().center.activeGroup).toBe("main")
+  expect(dismiss).toHaveBeenCalledTimes(1)
 })

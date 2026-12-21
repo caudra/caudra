@@ -35,7 +35,9 @@ const SHORT: Limits = Limits {
     time: Duration::from_secs(1),
     memory: LIMITS.memory,
 };
+#[cfg(any(target_os = "linux", windows))]
 const SMALL_MEBIBYTES: u64 = 128;
+#[cfg(any(target_os = "linux", windows))]
 const SMALL: Limits = Limits {
     time: LIMITS.time,
     memory: SMALL_MEBIBYTES * MEBIBYTE,

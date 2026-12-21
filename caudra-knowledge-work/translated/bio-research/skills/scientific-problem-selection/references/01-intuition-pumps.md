@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # SKILL: Intuition Pumps for Scientific Problem Ideation
 
 ## Overview

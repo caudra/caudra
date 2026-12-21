@@ -22,7 +22,7 @@ import remarkGfm from "remark-gfm"
 import remarkMath from "remark-math"
 import { CodeBlock } from "#web/chat/code-block"
 
-import { clipText } from "@/chat/budget"
+import { clipText, SHOWN_CHARS } from "@/chat/budget"
 import { DocsLinks, followDocsLink } from "#web/docs/links"
 import { FollowOutput } from "#web/chat/follow-output"
 import { mathDelimiters, remarkMathGuards } from "@/chat/math-syntax"
@@ -30,9 +30,10 @@ import { fenceClosed, linkable, markdownBlocks, streamingText, wholeDocument } f
 import { Streaming } from "@/chat/streaming"
 import { More } from "#web/chat/show-more"
 import { holdMarkdownSource, MARKDOWN_SOURCE } from "#web/chat/selection-markdown"
-import { rehypeSourceSpans, SOURCE_START, sourceAttributes } from "@/chat/source-spans"
+import { rehypeSourceSpans, SOURCE_END, SOURCE_START, sourceAttributes } from "@/chat/source-spans"
 import { rehypeStreamReveal } from "@/chat/stream-reveal"
 import { rehypeTaskStates } from "#web/chat/task-states"
+import { useReducedMotion } from "#web/hooks/use-reduced-motion"
 import { cn } from "#web/lib/utils"
 import type { NodeId } from "@/lib/node"
 import { useMediaCwd, useMediaTarget } from "#web/media/context"
@@ -55,11 +56,18 @@ const MathText = lazy(() => import("#web/chat/math"))
 const HtmlMarkdown = lazy(() => import("#web/chat/html-markdown"))
 /** How many parsed blocks `parsedBlocks` keeps. */
 const MAX_PARSED_BLOCKS = 500
+const MAX_PARSED_CHARS = 2 * SHOWN_CHARS
+const REVEAL_BLOCKS = 2
+const MAX_REVEAL_CHARS = 4096
+const RUN_CHARS = 768
+const PROSE_START = /^\p{L}/u
+const PROSE_WORD = /^(?:[\p{L}\p{N}.,!?'’();-]+|(?:\*\*[\p{L}\p{N}-]+\*\*|`[^`\s\0]+`)[.,!?;]*)$/u
 
 /** Blocks of settled chat Markdown as they parsed, by `blockKey`, the
  * latest drawn last, so a row drawn again once a list recycled it, or its
  * tab showed again, skips the parse. */
 const parsedBlocks = new Map<string, ReactNode>()
+let parsedChars = 0
 
 /** What a block parses from. The footnote prefix counts only where the
  * block may hold a footnote, the one place it shows. */
@@ -67,9 +75,14 @@ const blockKey = (text: string, base: number, prefix: string, skipHtml: boolean)
   [base, skipHtml, text.includes("[^") ? prefix : "", text].join("\n")
 
 function rememberBlock(key: string, parsed: ReactNode) {
-  parsedBlocks.delete(key)
+  if (key.length > MAX_PARSED_CHARS) return
+  if (!parsedBlocks.delete(key)) parsedChars += key.length
   parsedBlocks.set(key, parsed)
-  if (parsedBlocks.size > MAX_PARSED_BLOCKS) parsedBlocks.delete(parsedBlocks.keys().next().value!)
+  while (parsedChars > MAX_PARSED_CHARS || parsedBlocks.size > MAX_PARSED_BLOCKS) {
+    const oldest = parsedBlocks.keys().next().value!
+    parsedBlocks.delete(oldest)
+    parsedChars -= oldest.length
+  }
 }
 
 /** `children`, drawn for `node` by a component of ours, in a box that carries
@@ -277,19 +290,44 @@ function InlineCode({ children, className, node }: { children?: ReactNode; class
 
 type Density = "compact" | "document"
 
+const RUN_COMPONENTS: Components = { ...COMPONENTS, p: ({ children }) => children }
+
+const ProseRun = memo(function ProseRun({ text, base }: { text: string; base: number }) {
+  return <ReactMarkdown remarkPlugins={REMARK_PLUGINS} rehypePlugins={[[rehypeSourceSpans, { base }]]} components={RUN_COMPONENTS}>{text}</ReactMarkdown>
+})
+
+function proseRuns(text: string, base: number) {
+  if (!PROSE_START.test(text) || /www\./i.test(text)) return null
+  const runs: ReactNode[] = []
+  let start = 0
+  let offset = 0
+  for (const word of text.split(" ")) {
+    if (!PROSE_WORD.test(word)) return null
+    if (offset - start >= RUN_CHARS && PROSE_START.test(word)) {
+      runs.push(<ProseRun key={start} text={text.slice(start, offset - 1)} base={base + start} />, " ")
+      start = offset
+    }
+    offset += word.length + 1
+  }
+  if (!start) return null
+  runs.push(<ProseRun key={start} text={text.slice(start)} base={base + start} />)
+  return <p {...{ [SOURCE_START]: base, [SOURCE_END]: base + text.length }}>{runs}</p>
+}
+
 /** One block of agent text, `base` characters into the whole it is part of. */
-const Block = memo(function Block({ text, base = 0, prefix, skipHtml = false }: { text: string; base?: number; prefix: string; skipHtml?: boolean }) {
+const Block = memo(function Block({ text, base = 0, prefix, skipHtml = false, live }: { text: string; base?: number; prefix: string; skipHtml?: boolean; live?: "reveal" | "quiet" }) {
   const extraPlugins = useContext(MarkdownPlugins)
-  const streaming = useContext(Streaming)
-  const key = streaming || extraPlugins !== NO_PLUGINS ? null : blockKey(text, base, prefix, skipHtml)
-  const parsed = useMemo(() => (key === null ? undefined : parsedBlocks.get(key)) ?? ReactMarkdown({
+  const key = live || extraPlugins !== NO_PLUGINS ? null : blockKey(text, base, prefix, skipHtml)
+  const reveal = live === "reveal" && text.length <= MAX_REVEAL_CHARS
+  const runs = live && text.length > MAX_REVEAL_CHARS && extraPlugins === NO_PLUGINS ? proseRuns(text, base) : null
+  const parsed = useMemo(() => runs ?? (key === null ? undefined : parsedBlocks.get(key)) ?? ReactMarkdown({
     remarkPlugins: REMARK_PLUGINS,
-    rehypePlugins: [rehypeTaskStates, ...extraPlugins, [rehypeSourceSpans, { base }], ...(streaming ? [rehypeStreamReveal] : [])],
+    rehypePlugins: [rehypeTaskStates, ...extraPlugins, [rehypeSourceSpans, { base }], ...(reveal ? [rehypeStreamReveal] : [])],
     remarkRehypeOptions: { clobberPrefix: prefix },
     components: COMPONENTS,
     skipHtml,
     children: text,
-  }), [key, extraPlugins, base, prefix, skipHtml, text, streaming])
+  }), [runs, key, extraPlugins, base, prefix, skipHtml, text, reveal])
   useEffect(() => { if (key !== null) rememberBlock(key, parsed) }, [key, parsed])
   return <BlockSource value={text}>{parsed}</BlockSource>
 })
@@ -320,10 +358,11 @@ function blockBases(blocks: readonly string[]): number[] {
 /** `value` as it was at most `wait` ms ago: each change shows once `wait`
  * passed since the last one shown, however often it changes meanwhile, and
  * the last change always shows. */
-function useThrottled<T>(value: T, wait: number): T {
-  const [settled, setSettled] = useState(value)
+function useThrottled(value: string, wait: number, paced: boolean): string {
+  const [settled, setSettled] = useState(paced ? null : value)
+  if (paced !== (settled === null)) setSettled(paced ? null : value)
   const latest = useRef(value)
-  const pending = settled !== value
+  const pending = !paced && settled !== value
   useLayoutEffect(() => {
     latest.current = value
   })
@@ -334,7 +373,7 @@ function useThrottled<T>(value: T, wait: number): T {
     const timer = setTimeout(() => setSettled(latest.current), wait)
     return () => clearTimeout(timer)
   }, [pending, settled, wait])
-  return settled
+  return settled ?? value
 }
 
 /** Agent-written Markdown, a page at a time. Raw HTML in it shows as text,
@@ -354,6 +393,7 @@ export function Markdown({
   className,
   density = "compact",
   streaming = false,
+  paced = false,
   paginate = true,
   html = false,
   page,
@@ -363,6 +403,7 @@ export function Markdown({
   className?: string
   density?: Density
   streaming?: boolean
+  paced?: boolean
   paginate?: boolean
   html?: boolean
   /** For a file's preview with `html`: the prefix of every id in it, headings given GitHub's
@@ -380,18 +421,19 @@ export function Markdown({
   const ownPrefix = `${useId()}-`
   const prefix = page ?? ownPrefix
   const document = wholeDocument(clipped)
-  const whole = useThrottled(document ? shown : "", WHOLE_PARSE_MS)
+  const whole = useThrottled(document ? shown : "", WHOLE_PARSE_MS, paced)
   const blocks = useMemo(
     () => (html ? [shown] : wholeDocument(whole) ? [whole] : markdownBlocks(shown)),
     [html, whole, shown]
   )
   const bases = useMemo(() => blockBases(blocks), [blocks])
+  const live = useReducedMotion(streaming) ? "quiet" : "reveal"
   const follow = useContext(FollowOutput)
   const host = useRef<HTMLDivElement>(null)
   useLayoutEffect(() => {
     if (!html) holdMarkdownSource(host.current!, blocks.join(""))
   }, [html, blocks])
-  useLayoutEffect(follow, [follow, blocks])
+  useLayoutEffect(follow, [follow, whole])
   useEffect(() => {
     const observer = new ResizeObserver(follow)
     observer.observe(host.current!)
@@ -405,7 +447,15 @@ export function Markdown({
             <HtmlMarkdown text={onTaskToggle ? clipped : shown} prefix={prefix} page={page !== undefined} onTaskToggle={onTaskToggle} />
           </Suspense>
         ) : (
-          blocks.map((block, index) => <Block key={index} text={block} base={bases[index]} prefix={prefix} />)
+          blocks.map((block, index) => (
+            <Block
+              key={index}
+              text={block}
+              base={bases[index]}
+              prefix={prefix}
+              live={streaming && index >= blocks.length - REVEAL_BLOCKS ? live : undefined}
+            />
+          ))
         )}
       </div></Streaming>
       <More hidden={hidden} uncounted={uncounted} onMore={() => setPages(pages + 1)} />

@@ -237,12 +237,21 @@ impl ShellPermissionPolicy {
     }
 }
 
-/// The command scopes `command` runs, read as the shell tool reads it before running it, and
-/// opaque when it cannot be read. `home` is the `HOME` the command will run with, which a leading
-/// `~` names.
+/// The command scopes `command` runs, read as the shell tool reads it before running it on this
+/// host, and opaque when it cannot be read. `home` is the `HOME` the command will run with, which
+/// a leading `~` names.
 #[must_use]
 pub fn analyze_command(command: &str, home: Option<&str>) -> ShellCommandAnalysis {
     analyze_with_program(command, home).map_or_else(|_| opaque_analysis(), |(analysis, _)| analysis)
+}
+
+/// The command scopes `command` runs in a Unix bash, such as a Linux guest's, whatever this
+/// host runs, and opaque when it cannot be read.
+#[must_use]
+pub fn analyze_bash_command(command: &str, home: Option<&str>) -> ShellCommandAnalysis {
+    parse_tree(command, &BashLimits::default())
+        .and_then(|(tree, deadline)| analyze_tree(command, &tree, deadline, home))
+        .map_or_else(|_| opaque_analysis(), |(analysis, _)| analysis)
 }
 
 const fn opaque_analysis() -> ShellCommandAnalysis {
@@ -264,7 +273,9 @@ fn analyze_with_program(
     home: Option<&str>,
 ) -> Result<(ShellCommandAnalysis, BashProgram), BashParseError> {
     let (tree, deadline) = parse_tree(command, &BashLimits::default())?;
-    analyze_tree(command, &tree, deadline, home)
+    let (mut analysis, program) = analyze_tree(command, &tree, deadline, home)?;
+    analysis.opaque |= !cfg!(unix);
+    Ok((analysis, program))
 }
 
 fn analyze_tree(
@@ -296,7 +307,6 @@ fn analyze_tree(
     let mut analysis = ShellCommandAnalysis {
         scopes: Vec::new(),
         opaque: root.has_error()
-            || !cfg!(unix)
             || !program.is_complete()
             || reading.opaque()
             || program
@@ -841,6 +851,26 @@ mod tests {
     #[test_case("echo 'unterminated"; "unparsable")]
     fn the_public_analysis_is_opaque_when_it_cannot_read_the_command(command: &str) {
         assert!(analyze_command(command, None).opaque);
+        assert!(analyze_bash_command(command, None).opaque);
+    }
+
+    #[test_case("echo hi", &["echo hi"]; "one_scope")]
+    #[test_case("cargo build 2>&1 | tail", &["cargo build", "tail"]; "pipeline")]
+    fn a_bash_analysis_reads_the_command_whatever_the_host_runs(
+        command: &str,
+        normalized: &[&str],
+    ) {
+        let analysis = analyze_bash_command(command, None);
+        assert!(!analysis.opaque);
+        assert_eq!(
+            analysis
+                .scopes
+                .iter()
+                .map(|scope| scope.normalized.as_str())
+                .collect::<Vec<_>>(),
+            normalized
+        );
+        assert_eq!(analyze_command(command, None).opaque, !cfg!(unix));
     }
 
     #[test]

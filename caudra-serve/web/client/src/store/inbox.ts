@@ -4,7 +4,6 @@ import {
   inboxApi,
   InboxRefused,
   MessagingUnavailable,
-  readInboxEvents,
   REVISION_CONFLICT,
   WRONG_STATE,
   type CommissionAction,
@@ -21,20 +20,12 @@ import {
   type Unlisted,
   type WorkAction,
 } from "@/inbox/api"
-import { Refused } from "@/lib/api"
 import { once } from "@/lib/once"
 import type { AppState } from "@/store"
 import { failureText, type Fetch, type TokenStorage } from "@/store/shell"
 
 /** Refusals that mean the commission changed since the page read it. */
 const STALE_COMMISSION = [REVISION_CONFLICT, WRONG_STATE]
-/** How long the summary waits to open a lost events stream again, doubling each failure up to the most. */
-export const RECONNECT_FIRST_MS = 1_000
-const RECONNECT_MOST_MS = 60_000
-/** How often the summary is read while no events stream tells it of changes. */
-export const SUMMARY_FALLBACK_MS = 60_000
-/** Refusals of the events stream that no retry answers differently: signed out, or not allowed. */
-const FINAL_STATUSES = [401, 403]
 
 /** The hub's inbox as far as the page read it, or `unavailable` while the hub routes no mail. */
 export type InboxListing = { kind: "listed"; items: InboxItem[]; next: number | null; more: Unlisted } | { kind: "unavailable" }
@@ -43,7 +34,6 @@ export type CommissionListing = { items: CommissionView[]; next: string | null }
 /** How far the summary can be trusted: not read yet, current, the last one read before a failure, or not served by
  * the hub. */
 export type InboxSummaryState = "checking" | "ready" | "stale" | "unavailable"
-type Wait = (run: () => void, ms: number) => () => void
 /** The general inbox, or one kind's own queue. */
 type ListKey = ItemKind | null
 
@@ -66,8 +56,8 @@ export interface InboxState {
    * summary, and once cleared. */
   inboxSummary: InboxSummary | null
   inboxSummaryState: InboxSummaryState
-  /** Keeps `inboxSummary` current until the returned function stops it: reads it as the hub says the inbox changed
-   * and after each decision, and every so often while the events stream is down. */
+  /** Keeps `inboxSummary` current until the returned function stops it: reads it now, as the hub says the inbox
+   * changed, after each decision, and as a session starts or stops waiting. */
   followInboxSummary: () => () => void
   /** Forgets the summary, dropping any read still on its way. */
   clearInboxSummary: () => void
@@ -111,6 +101,8 @@ export interface InboxState {
   /** A report or outcome on commission `id` reached a chat: reads it again
    * when a card shows it. */
   heardOfCommission: (id: string) => void
+  /** The events stream told the inbox's `version`: reads what is followed again when it moved. */
+  hearInbox: (version: number) => void
 }
 
 /** Adds `by` to `key`'s count in `counts`, dropping the key at zero. */
@@ -118,19 +110,6 @@ function tally<K>(counts: Map<K, number>, key: K, by: 1 | -1) {
   const next = (counts.get(key) ?? 0) + by
   if (next > 0) counts.set(key, next)
   else counts.delete(key)
-}
-
-/** Resolves after `ms`, or as soon as `signal` aborts. */
-function pause(wait: Wait, ms: number, signal: AbortSignal): Promise<void> {
-  return new Promise((resolve) => {
-    const done = () => {
-      cancel()
-      signal.removeEventListener("abort", done)
-      resolve()
-    }
-    const cancel = wait(done, ms)
-    signal.addEventListener("abort", done, { once: true })
-  })
 }
 
 /** The sessions that wait for their owner now, as one key that changes when they do. */
@@ -142,15 +121,7 @@ export function blockedSessions(state: Pick<AppState, "statuses">): string {
     .join(" ")
 }
 
-function reconnectDelay(failures: number): number {
-  return Math.min(RECONNECT_FIRST_MS * 2 ** failures, RECONNECT_MOST_MS)
-}
-
-function isFinal(error: unknown): boolean {
-  return error instanceof Refused && FINAL_STATUSES.includes(error.status)
-}
-
-export function createInboxSlice(fetch: Fetch, storage: TokenStorage, wait: Wait): StateCreator<AppState, [], [], InboxState> {
+export function createInboxSlice(fetch: Fetch, storage: TokenStorage): StateCreator<AppState, [], [], InboxState> {
   return (set, get, store) => {
     const api = inboxApi(fetch, storage)
     /** The latest first-page read of each list, so an answer that lands after a newer one is dropped. */
@@ -165,17 +136,13 @@ export function createInboxSlice(fetch: Fetch, storage: TokenStorage, wait: Wait
     const shown = new Map<string, number>()
     /** Each commission being read again, and whether another read was asked for meanwhile. */
     const rereading = new Map<string, boolean>()
-    let events: AbortController | null = null
-    /** The events stream failed, so cards leave it closed until none shows or the inbox opens it. */
-    let eventsFailed = false
-    /** Whether the events stream is open now, so the summary hears of each change. */
-    let streaming = false
+    /** The inbox version the events stream last told. */
+    let inboxVersion: number | null = null
     let summaryFollowers = 0
     /** Counts clears, so a summary read before one is dropped. */
     let summaryEpoch = 0
     let summaryRead: AbortController | null = null
     let summaryAgain = false
-    let stopFallback: (() => void) | null = null
     /** Stops reading the summary as sessions start or stop waiting. */
     let stopBlocked: (() => void) | null = null
 
@@ -314,64 +281,6 @@ export function createInboxSlice(fetch: Fetch, storage: TokenStorage, wait: Wait
       for (const id of shown.keys()) reread(id)
     }
 
-    /** While the summary is followed and no events stream tells it of changes, reads it now and then, and tries the
-     * stream again once its own retries gave up. */
-    function fallback() {
-      if (summaryFollowers === 0) return
-      if (get().inboxSummaryState === "checking" && summaryRead === null) readSummary()
-      if (stopFallback !== null) return
-      stopFallback = wait(() => {
-        stopFallback = null
-        if (summaryFollowers === 0 || streaming) return
-        readSummary()
-        listen()
-        fallback()
-      }, SUMMARY_FALLBACK_MS)
-    }
-
-    /** Opens the one events stream the inbox, its queues, the summary and the cards share, unless it is open. While
-     * the summary is followed, a lost stream opens again after a wait that grows with each failure. */
-    function listen() {
-      if (events !== null) return
-      const stop = new AbortController()
-      events = stop
-      void (async () => {
-        let failures = 0
-        while (!stop.signal.aborted) {
-          let opened = false
-          let failure: { error: unknown } | null = null
-          try {
-            await readInboxEvents(fetch, storage, stop.signal, () => {
-              opened = streaming = true
-              heard()
-            })
-          } catch (error) {
-            failure = { error }
-          }
-          if (stop.signal.aborted) return
-          streaming = false
-          if (opened) failures = 0
-          if (failure === null && (opened || summaryFollowers === 0)) continue
-          if (summaryFollowers === 0 || isFinal(failure?.error)) break
-          fallback()
-          await pause(wait, reconnectDelay(failures++), stop.signal)
-        }
-        if (events !== stop) return
-        events = null
-        eventsFailed = true
-        fallback()
-      })()
-    }
-
-    /** Closes the events stream once nothing wants it. */
-    function quiet() {
-      if (inboxFollowers > 0 || queueFollowers.size > 0 || shown.size > 0 || summaryFollowers > 0) return
-      events?.abort()
-      events = null
-      eventsFailed = false
-      streaming = false
-    }
-
     return {
       inboxListing: null,
       inboxError: null,
@@ -385,7 +294,7 @@ export function createInboxSlice(fetch: Fetch, storage: TokenStorage, wait: Wait
       followInboxSummary: () => {
         summaryFollowers++
         if (summaryFollowers === 1) {
-          if (events !== null) readSummary()
+          readSummary()
           let blocked = blockedSessions(get())
           stopBlocked = store.subscribe((state, previous) => {
             if (state.statuses === previous.statuses) return
@@ -395,16 +304,11 @@ export function createInboxSlice(fetch: Fetch, storage: TokenStorage, wait: Wait
             readSummary()
           })
         }
-        listen()
         return once(() => {
           summaryFollowers--
-          if (summaryFollowers === 0) {
-            stopFallback?.()
-            stopFallback = null
-            stopBlocked?.()
-            stopBlocked = null
-          }
-          quiet()
+          if (summaryFollowers > 0) return
+          stopBlocked?.()
+          stopBlocked = null
         })
       },
       clearInboxSummary: () => {
@@ -479,25 +383,24 @@ export function createInboxSlice(fetch: Fetch, storage: TokenStorage, wait: Wait
       followInbox: (kind) => {
         if (kind === undefined) inboxFollowers++
         else tally(queueFollowers, kind, 1)
-        listen()
         return once(() => {
           if (kind === undefined) inboxFollowers--
           else tally(queueFollowers, kind, -1)
-          quiet()
         })
       },
       showCommission: (id) => {
         const first = !shown.has(id)
         tally(shown, id, 1)
         if (first && get().commissionViews[id] === undefined) reread(id)
-        if (!eventsFailed) listen()
-        return once(() => {
-          tally(shown, id, -1)
-          quiet()
-        })
+        return once(() => tally(shown, id, -1))
       },
       heardOfCommission: (id) => {
         if (shown.has(id)) reread(id)
+      },
+      hearInbox: (version) => {
+        if (version === inboxVersion) return
+        inboxVersion = version
+        heard()
       },
     }
   }

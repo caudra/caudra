@@ -7,7 +7,7 @@ import { promisify } from "node:util"
 import { chatAction } from "./menus"
 import { openManage } from "./settings"
 import { PHONE_LAYOUT_PX } from "../src/lib/breakpoints"
-import { showProjectsTab, startSession } from "./actions"
+import { showProjectList, startSession } from "./actions"
 
 const SHORT_VIEWPORT_PX = 420
 const FILLER_PX = 2_000
@@ -19,6 +19,7 @@ const BODY = "[data-slot$='-body']"
 const FOLDED_BAR_MAX_PX = 120
 const DRAFT = "half-typed label"
 const LIGHT_SCRIM = "rgba(0, 0, 0, 0.04)"
+const CLOCK_TICKS = 20
 const exec = promisify(execFile)
 
 type Runtime = { binary: string; env: Record<string, string>; project: string }
@@ -60,10 +61,14 @@ async function pad(body: Locator) {
   }, FILLER_PX)
 }
 
-/** Scrolls `body` to its end and expects every one of `pinned` to stay whole on screen. */
-async function expectPinned(body: Locator, pinned: Locator[]) {
+async function scrollToEnd(body: Locator) {
   await expect.poll(() => body.evaluate((element) => element.scrollHeight > element.clientHeight)).toBe(true)
   await body.evaluate((element) => element.scrollTo(0, element.scrollHeight))
+}
+
+/** Scrolls `body` to its end and expects every one of `pinned` to stay whole on screen. */
+async function expectPinned(body: Locator, pinned: Locator[]) {
+  await scrollToEnd(body)
   await expect.poll(() => body.evaluate((element) => element.scrollTop)).toBeGreaterThan(0)
   for (const locator of pinned) await expect(locator).toBeInViewport({ ratio: 1 })
 }
@@ -136,9 +141,9 @@ test("the inline tree opens a project removal dialog that keeps its actions visi
   const { runtime, root } = await fixture(name)
   await signIn(page, runtime, root)
   await shorten(page)
-  const picker = await showProjectsTab(page)
+  const picker = await showProjectList(page)
   const row = picker.getByTestId("project-item").filter({ has: page.getByTestId("project").filter({ hasText: name }) })
-  await row.hover()
+  await row.getByTestId("project").hover()
   await row.getByTestId("project-actions").click()
   await page.getByTestId("remove-project").click()
   const dialog = page.getByTestId("remove-project-dialog")
@@ -177,10 +182,33 @@ test("a session row's card stays open while the pointer moves onto it, and close
   await expect(card).toHaveCount(0)
 })
 
+test("replacing clock text outside a dialog does not invalidate page styles on every tick", async ({ page }) => {
+  await page.goto("/")
+  const cdp = await page.context().newCDPSession(page)
+  await cdp.send("Performance.enable")
+  const recalculations = async () => (await cdp.send("Performance.getMetrics")).metrics.find(({ name }) => name === "RecalcStyleCount")!.value
+  const clock = await page.evaluateHandle(() => {
+    const clock = document.createElement("span")
+    clock.textContent = "0"
+    document.body.append(clock)
+    void clock.offsetHeight
+    return clock
+  })
+  const before = await recalculations()
+  await clock.evaluate((element, ticks) => {
+    for (let tick = 1; tick <= ticks; tick++) {
+      element.textContent = String(tick)
+      void getComputedStyle(document.body).color
+    }
+  }, CLOCK_TICKS)
+  expect(await recalculations() - before).toBeLessThan(CLOCK_TICKS / 2)
+})
+
 test("a card's dialog folds to its title over a lighter scrim and unfolds where its description was scrolled", async ({ page }, info) => {
   const dialog = await tallCard(page, `fold-card-${info.project.name}`)
   const body = dialog.locator(BODY)
-  await body.evaluate((element) => element.scrollTo(0, element.scrollHeight))
+  await expect(dialog.getByTestId("card-preview")).toContainText(`Step ${DESCRIPTION_LINES}`)
+  await scrollToEnd(body)
   const scrolled = await body.evaluate((element) => element.scrollTop)
   expect(scrolled).toBeGreaterThan(0)
   const toggle = dialog.getByRole("button", { name: "Edit card", exact: true })

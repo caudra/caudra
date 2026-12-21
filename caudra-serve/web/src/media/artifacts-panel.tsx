@@ -9,10 +9,10 @@ import { EMPTY_TRANSCRIPT, itemsOf } from "@/chat/reducer"
 import { DRAWING_LIMITS } from "@/drawing/limits"
 import { MAX_IMAGE_BYTES, MAX_TEXT_BYTES, imageRefusal, textAttachment, type Attachment } from "@/composer/draft"
 import { toBase64 } from "@/lib/base64"
+import type { NodeId } from "@/lib/node"
 import { randomId } from "@/lib/random-id"
 import { ARTIFACTS_PANEL, CLEARED_ARTIFACT_CHOICE, artifactFileName, selectArtifact, sessionArtifacts, shownChoice, versionChoice, type Artifact, type ArtifactChoice } from "@/media/artifacts"
-import { MEDIA_CAPABILITIES, isInline, previewKind, type MediaItem, type MediaSource } from "@/media/model"
-import { mediaUrl } from "@/media/schema"
+import { MEDIA_CAPABILITIES, isInline, previewKind, type MediaItem } from "@/media/model"
 import { liveSheet, previewText } from "@/media/sheet"
 import type { Made } from "@/sessions/send-to"
 import type { Source } from "@/sessions/source"
@@ -21,8 +21,8 @@ import { SaveToDialog } from "#web/workbench/save-as-dialog"
 import { SendToSession } from "#web/sessions/send-to-session"
 import { worktreeRefOf } from "#web/workbench/use-worktree"
 import { ARTIFACTS_PANEL_ATTRIBUTE } from "./auto-open"
-import { MediaProvider, useMediaTarget, useMediaWorktree, useMediaWorktreeKey } from "./context"
-import { mediaError, mediaRequest } from "./client"
+import { MediaProvider, useMediaRetry, useMediaTarget, useMediaWorktree, useMediaWorktreeKey } from "./context"
+import { mediaError, mediaRequest, probeMedia } from "./client"
 import { Download } from "./download"
 import { boundedBlob } from "./resource"
 import { attachedPicture, NotDrawn } from "./drawing-render"
@@ -43,7 +43,7 @@ const NO_TRANSCRIPTS: never[] = []
 const PICTURE_EXTENSION = ".png"
 
 type Saving = { item: MediaItem; blob: Blob }
-type StrayMedia = { item?: MediaItem; error?: string }
+type StrayMedia = { key: string; attempt: number; item?: MediaItem; error?: unknown }
 
 /** The session's artifacts, one at a time in a viewer, or all of them in a list. */
 export default function ArtifactsPanel() {
@@ -67,7 +67,7 @@ export default function ArtifactsPanel() {
     if (!current || latest?.pinned) setFollowing(null)
     else if (!hold) setFollowing({ route, choice: shownChoice(current.item, current.origins[0]) })
   }, [route, current, latest?.pinned, hold])
-  const stray = useStrayMedia(selection === null ? search.media : undefined, node)
+  const stray = useStrayMedia(selection === null ? search.media : undefined, node, sessionId ?? undefined)
   const [listing, setListing] = useState(false)
   if (!signedIn) return <p className="media-placeholder">Sign in to view media.</p>
   const version = selection?.artifact.versions[selection.version]
@@ -123,7 +123,8 @@ export default function ArtifactsPanel() {
         </Suspense>
       ) : (
         <p className="media-placeholder" role="status">
-          {search.media ? (stray.error ?? "Loading preview…") : NO_ARTIFACTS}
+          {search.media ? (stray.error ? mediaError(stray.error) : "Loading preview…") : NO_ARTIFACTS}
+          {stray.button}
         </p>
       )}
     </div>
@@ -237,27 +238,32 @@ function ArtifactActions({ item, sentFrom }: { item: MediaItem; sentFrom?: Sourc
 
 /** A stored media hash a link names that this session's artifacts do not hold, read from the
  * media store. */
-function useStrayMedia(hash: string | undefined, node: MediaSource["node"]): StrayMedia {
+function useStrayMedia(hash: string | undefined, node: NodeId, session?: string) {
   const online = useApp((state) => state.connection === "online")
-  const [resolved, setResolved] = useState<({ hash: string } & StrayMedia) | null>(null)
+  const key = JSON.stringify([hash, node, session])
+  const [resolved, setResolved] = useState<StrayMedia | null>(null)
+  const current = resolved?.key === key ? resolved : null
+  const { attempt, button } = useMediaRetry(current?.error, node, session)
+  const done = current?.attempt === attempt
   useEffect(() => {
-    if (!hash || !online) return
+    if (!hash || !online || done) return
     const controller = new AbortController()
-    void mediaRequest(mediaUrl(hash, node), { method: "HEAD", signal: controller.signal })
+    setResolved(null)
+    void probeMedia(hash, controller.signal, node, session)
       .then((response) => {
         const source = { type: "media" as const, node, sha256: hash, bytes: Number(response.headers.get("content-length")) || 0 }
         const kind = previewKind({ contentType: response.headers.get("content-type")?.split(";")[0] })
         if (!kind) throw new Error("This media format cannot be previewed.")
         const title = `${kind.toUpperCase()} preview`
         const item: MediaItem = kind === "pdf" ? { kind, title, source, pages: 0 } : { kind, title, source }
-        if (!controller.signal.aborted) setResolved({ hash, item })
+        if (!controller.signal.aborted) setResolved({ key, attempt, item })
       })
       .catch((error) => {
-        if (!controller.signal.aborted) setResolved({ hash, error: mediaError(error) })
+        if (!controller.signal.aborted) setResolved({ key, attempt, error })
       })
     return () => controller.abort()
-  }, [hash, online, node])
-  return resolved !== null && resolved.hash === hash ? resolved : {}
+  }, [key, hash, online, node, session, done, attempt])
+  return { ...current, button }
 }
 
 /** The most a project copy of media of `kind` may hold, as the workbench writes it. */

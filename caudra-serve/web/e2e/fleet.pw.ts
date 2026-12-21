@@ -159,6 +159,7 @@ test("Settings and the palette open caudra connect and Notifications directly", 
   const main = await openServerPage(page, "connect")
   await expect.poll(() => path(page)).toBe("/hub/connect")
   await expect(main.getByRole("heading", { level: 1, name: "caudra connect", exact: true })).toBeVisible()
+  await expect(page.getByRole("dialog", { includeHidden: true })).toHaveCount(0)
 
   await page.keyboard.press("ControlOrMeta+k")
   const palette = page.getByRole("dialog", { name: "Go to anything", exact: true })

@@ -65,7 +65,7 @@ test("decisions stay on the folded call and its prompt across a reload", async (
     await expect(promptChip).toBeVisible()
     await expect(toolChip).toBeVisible()
 
-    await appendFile(config, '\n[ui]\nshow_decisions = false\n')
+    await writeFile(config, (await readFile(config, "utf8")).replace("[ui]\n", "[ui]\nshow_decisions = false\n"))
     await closeSession(page, sessionId)
     await page.goto(path)
     await expect(reply).toBeVisible()

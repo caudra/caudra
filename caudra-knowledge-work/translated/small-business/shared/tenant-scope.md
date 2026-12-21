@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Tenant scope — a connected document store is not the owner's by default
 
 **Shared across every small-business skill.** The failure this prevents: `knowledge-work/small-business/grant-rfp-writer`

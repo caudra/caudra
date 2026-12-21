@@ -85,13 +85,12 @@ export type TreeSection = { title: string; open: boolean; toggle: () => void }
 
 /** A file to show: `center` for an explicit reveal, `auto` to follow the shown tab with the least scrolling. */
 type Reveal = { path: string; align: "center" | "auto" }
-type FileTreeProps = { hosted: HostedWorkbench; current: string | null; shown: boolean; order?: TreeOrder; section?: TreeSection; lead?: ReactNode; readOnly?: boolean }
+type FileTreeProps = { hosted: HostedWorkbench; current: string | null; shown: boolean; order?: TreeOrder; section?: TreeSection; header?: (add: ReactNode, options: ReactNode) => ReactNode; readOnly?: boolean }
 
 /** The worktree's files. A click opens a file in the preview tab, a double click keeps it open. `current` is the file the shown tab holds.
  * A reveal request, or a change of `current`, expands the folders above its file, then selects and scrolls to it once the tree is `shown`.
- * In a `section`, its header holds New and Refresh in place of the toolbar, which otherwise starts with `lead`.
  * A `readOnly` tree offers nothing that creates, uploads, moves or deletes a file. */
-export function FileTree({ hosted: { worktree, client, workbench }, current, shown, order, section, lead, readOnly = false }: FileTreeProps) {
+export function FileTree({ hosted: { worktree, client, workbench }, current, shown, order, section, header, readOnly = false }: FileTreeProps) {
   const { listings, expanded, setExpanded, loadChildren, settle, refresh } = workbench
   const children = useFolders(listings)
   const openInTab = useOpenInTab()
@@ -210,7 +209,7 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
     return [compareTarget(old.path, compareKind(old.kind)), compareTarget(next.path, compareKind(next.kind))]
   }
   /** The commands for `row`, or for the tree's root when null, as a right-click menu or as the dropdown of a button. */
-  const menuItems = (row: TreeRow | null, kind: MenuKind) => {
+  const menuItems = (row: TreeRow | null, kind: MenuKind, part: "create" | "options" | "all" = "all") => {
     const { Item, Separator, Label: Note, CheckboxItem: Checkbox } = menuParts(kind)
     const parent = row === null ? "" : row.kind === "directory" ? `${row.path}/` : row.path.slice(0, row.path.lastIndexOf("/") + 1)
     const folder = row === null ? "" : row.kind === "directory" ? row.path : null
@@ -223,9 +222,10 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
         <Item onSelect={() => uploads.pick(folder, true)}><FolderUpIcon />Upload folder…</Item>
       </>}
     </>
+    if (part === "create") return creates
     if (row === null) {
       return <>
-        {creates && <>{creates}<Separator /></>}
+        {part === "all" && creates && <>{creates}<Separator /></>}
         <Item onSelect={() => { void download("") }}><FileArchiveIcon />Download as .zip</Item>
         <Item onSelect={() => copy(worktree.root, "Path")}><CopyIcon />Copy full path</Item>
         <Separator />
@@ -298,8 +298,8 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
     menuItems,
   })
   const newEntry = !readOnly && <DropdownMenu>
-    <DropdownMenuTrigger asChild><Action label="New or upload"><PlusIcon /></Action></DropdownMenuTrigger>
-    <DropdownMenuContent align="end" className="w-52">{menuItems(null, "dropdown")}</DropdownMenuContent>
+    <DropdownMenuTrigger asChild><Action label="New or upload" className={section ? undefined : "size-7 pointer-coarse:size-11"}><PlusIcon className="size-4" /></Action></DropdownMenuTrigger>
+    <DropdownMenuContent align="end" className="w-52">{menuItems(null, "dropdown", section ? "all" : "create")}</DropdownMenuContent>
   </DropdownMenu>
   const body = <>
     {section && workbench.error && <p role="alert" className="wb-error">{workbench.error}</p>}
@@ -344,13 +344,7 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
     {newEntry}
     <Action label="Refresh" onClick={() => { void refresh() }}><RefreshCwIcon /></Action>
   </>}>{body}</Section>
-  return <div className="flex min-h-0 flex-1 flex-col">
-    <div className="flex min-h-8 shrink-0 flex-wrap items-center gap-2 border-y px-2">
-      {lead}
-      <span className="ml-auto flex">{newEntry}</span>
-    </div>
-    {body}
-  </div>
+  return <>{header?.(newEntry, menuItems(null, "dropdown", "options"))}{body}</>
 }
 
 /** What a row of the tree does, which the tree hands every row. */

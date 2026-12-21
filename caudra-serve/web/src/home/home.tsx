@@ -17,7 +17,7 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigge
 import type { OverviewCard } from "@/home/api"
 import { AppAttentionItem, AppsSection, useHomeApps } from "#web/home/apps"
 import { GraphPreview, useGraphPreview } from "#web/home/graph-preview"
-import { homeFiles, homePlaces, homeSessions, projectName, scopeName, soleCheckout, type HomeFile, type HomePlace, type HomeState } from "#web/home/model"
+import { homeFiles, homePlaces, homeSessionRows, homeSessions, projectName, scopeName, soleCheckout, type HomeFile, type HomePlace, type HomeState } from "#web/home/model"
 import { useOverview } from "#web/home/use-overview"
 import { usePhoneLayout } from "#web/hooks/use-mobile"
 import { useNow } from "#web/hooks/use-now"
@@ -288,10 +288,11 @@ export default function Home({ id, shown }: { id: TabId; shown: boolean }) {
   const phone = usePhoneLayout()
   const now = useNow()
   const group = useApp((state) => groupOf(state.center, id))
+  const rowsOf = useMemo(homeSessionRows, [])
   const inputs: HomeState = useApp(
     useShallow((state) => ({
       statuses: state.statuses,
-      sessions: state.sessions,
+      sessions: rowsOf(state.sessions),
       unseenSessions: state.unseenSessions,
       known: state.known,
       listed: state.listed,

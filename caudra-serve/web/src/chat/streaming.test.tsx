@@ -101,6 +101,16 @@ describe("safe streaming boundaries", () => {
     expect(renderToStaticMarkup(<Markdown streaming text={"| A | B |\n| --- | --- |\n| x"} />)).toContain("<table>")
   })
 
+  test.each(["End.", "A **word** in `text` ", "[a link](https://example.com)", "A `two word` span", "A **bold phrase**", "www.example.com", "\n# Heading"])("long live prose preserves the full parse and source offsets: %s", tail => {
+    const text = `Intro.\n\n${"A **word** in `text` ".repeat(220)}${tail}`
+    const paragraph = (streaming: boolean) => {
+      const host = document.createElement("div")
+      host.innerHTML = renderToStaticMarkup(<Markdown streaming={streaming} text={streaming ? text : streamingText(text)} />)
+      return host.querySelectorAll("p")[1]!.outerHTML
+    }
+    expect(paragraph(true)).toBe(paragraph(false))
+  })
+
   test("frozen block DOM and React renders stay untouched across tail deltas", () => {
     const host = document.createElement("div")
     document.body.append(host)
@@ -137,6 +147,14 @@ describe("safe streaming boundaries", () => {
     act(() => root!.render(<Markdown text="Ship the fix now" />))
     expect(host.querySelector(STREAM_WORD_SELECTOR)).toBeNull()
     expect(host.textContent).toBe("Ship the fix now")
+  })
+
+  test("catching up a long reply reveals only recent words without trimming the reply", () => {
+    const host = document.createElement("div")
+    const long = "Long paragraph. ".repeat(500)
+    host.innerHTML = renderToStaticMarkup(<Markdown streaming text={`Earlier.\n\n${long}\n\nLatest words.`} />)
+    expect(host.querySelectorAll("p")[1]!.textContent).toBe(long.trim())
+    expect([...host.querySelectorAll(STREAM_WORD_SELECTOR)].map((word) => word.textContent)).toEqual(["Latest", "words."])
   })
 
   test("a streaming link and inline code keep their text whole", () => {

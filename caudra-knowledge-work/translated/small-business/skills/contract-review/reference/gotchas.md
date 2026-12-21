@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Gotchas
 
 Edge cases in contract analysis. Good / Bad pairs.

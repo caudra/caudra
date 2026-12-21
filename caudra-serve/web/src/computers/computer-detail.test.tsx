@@ -4,6 +4,7 @@ import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { linkedNode, listing, LINKED } from "@/chat/machine/fixtures"
+import { ADMIN_RESTRICTED, ADMIN_RESTRICTED_PILL, FROM_VERSION } from "@/computers/admin"
 import { computersPath, type Computer } from "@/computers/api"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import type { LinkedNode } from "@/nodes/api"
@@ -46,10 +47,15 @@ const testId = (id: string) => document.querySelector<HTMLElement>(`[data-testid
  * one in `web`. */
 async function mount(name: string, computers: Computer[], node: NodeId = SELF_NODE, nodes: LinkedNode[] = []) {
   const read: string[] = []
+  const sent: { path: string; body: unknown }[] = []
   const store = createAppStore({
-    fetch: async (requested) => {
+    fetch: async (requested, init) => {
       const path = String(requested)
       read.push(path)
+      if (init?.method === "POST") {
+        sent.push({ path, body: JSON.parse(String(init.body)) })
+        return Response.json({ computer: computers[0] })
+      }
       if (path === LIST || path === LINKED_LIST) return Response.json(computers)
       if (path === RUNTIME) return Response.json({ installed: true, install: { state: "idle" } })
       return new Promise<Response>(() => undefined)
@@ -83,7 +89,7 @@ async function mount(name: string, computers: Computer[], node: NodeId = SELF_NO
     </RouterContextProvider>,
   ))
   await settled()
-  return { closeTerminal, read, store }
+  return { closeTerminal, read, sent, store }
 }
 
 test("a computer's page lists its own terminals, names each close button, and says why one did not close", async () => {
@@ -176,4 +182,37 @@ test("a computer's page opened while its machine is offline says so and never as
   expect(testId("computer-offline")!.textContent).toBe(OFFLINE_UNLISTED_DETAIL)
   expect(ACTIONS.map(testId)).toEqual(ACTIONS.map(() => null))
   expect(read.filter((path) => path.startsWith(LINKED_LIST))).toEqual([])
+})
+
+async function showDetails() {
+  const details = [...document.querySelectorAll<HTMLElement>('[role="tab"]')].find((tab) => tab.textContent === DETAILS)!
+  await act(async () => details.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0 })))
+}
+
+test("a stopped independent computer's details set its administrator access with the admin action", async () => {
+  const { sent } = await mount(STOPPED, [{ ...computer(STOPPED, "stopped"), admin: "restricted" }])
+  expect(testId("computer-admin-restricted")!.textContent).toBe(ADMIN_RESTRICTED_PILL)
+  await showDetails()
+  expect(testId("computer-admin")!.textContent).toContain(ADMIN_RESTRICTED)
+  await act(async () => testId("computer-change-admin")!.click())
+  expect(testId("computer-admin-submit")!.hasAttribute("disabled")).toBe(true)
+  await act(async () => testId("template-choice-allowed")!.click())
+  await act(async () => testId("computer-admin-submit")!.click())
+  await settled()
+  expect(sent).toEqual([{ path: `${LIST}/_templates`, body: { protocol: 1, action: "admin", id: `cmp_${STOPPED}`, admin: "allowed" } }])
+})
+
+test("a linked computer's details say its version sets its administrator access, and offer no change", async () => {
+  const lifecycle = { kind: "linked", template: "cmp_draft", pinned: null, system: 1, boot: 1, revision: 1, pending: null, deadline_ms: null } as const
+  await mount(NAME, [{ ...computer(NAME, "stopped"), admin: "restricted", lifecycle }])
+  await showDetails()
+  expect(testId("computer-admin")!.textContent).toBe(`${ADMIN_RESTRICTED}. ${FROM_VERSION}`)
+  expect(testId("computer-change-admin")).toBeNull()
+})
+
+test("a computer from a node that does not tell its administrator access shows none", async () => {
+  await mount(NAME, [computer(NAME, "stopped")])
+  await showDetails()
+  expect(testId("computer-details")).not.toBeNull()
+  expect(testId("computer-admin")).toBeNull()
 })

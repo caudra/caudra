@@ -306,6 +306,39 @@ export function organize(rows: ListedSession[], pill: (id: string) => Attention 
   return organized
 }
 
+/** Where a row lists: its section and its index among that section's rows. */
+export interface Place {
+  section: Section
+  index: number
+}
+
+/** Where `organized` lists the session `id`, or null where it lists none. */
+export function placeOf(organized: Organized, id: string): Place | null {
+  for (const [section, rows] of Object.entries(organized) as [Section, ListedSession[]][]) {
+    const index = rows.findIndex((row) => row.id === id)
+    if (index >= 0) return { section, index }
+  }
+  return null
+}
+
+/** `organized` with each row `held` names put back in the section it held,
+ * at the index it held there, so a row the user acts on does not move to
+ * another section under them. A held row no longer listed stays gone. */
+export function heldInPlace(organized: Organized, held: ReadonlyMap<string, Place>): Organized {
+  let kept = organized
+  for (const [id, place] of held) {
+    const now = placeOf(kept, id)
+    if (now === null || now.section === place.section) continue
+    const row = kept[now.section][now.index]!
+    kept = {
+      ...kept,
+      [now.section]: kept[now.section].toSpliced(now.index, 1),
+      [place.section]: kept[place.section].toSpliced(place.index, 0, row),
+    }
+  }
+  return kept
+}
+
 /** The sessions in `working` by when each started working, the newest
  * first: those `previous` lacks, in their order, then those it kept.
  * `previous` itself while nothing changed. */

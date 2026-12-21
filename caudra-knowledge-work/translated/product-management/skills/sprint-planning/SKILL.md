@@ -4,6 +4,8 @@ description: Plan a sprint — scope work, estimate capacity, set goals, and dra
 argument-hint: "[sprint name or date range]"
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # /knowledge-work:product-management-sprint-planning
 
 > For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which tools are available as `knowledge-work/caudra/tools.md` describes.

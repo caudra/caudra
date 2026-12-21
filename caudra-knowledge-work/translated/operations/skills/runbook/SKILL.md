@@ -4,6 +4,8 @@ description: Create or update an operational runbook for a recurring task or pro
 argument-hint: "<process or task name>"
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # /knowledge-work:operations-runbook
 
 > See [CONNECTORS.md](../../CONNECTORS.md) for tool categories and `knowledge-work/caudra/tools.md` to check and use connected tools.

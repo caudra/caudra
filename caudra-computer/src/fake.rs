@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use caudra_config::computers::ComputerNetwork;
+use serde_json::{Value, json};
 use tokio::sync::Notify;
 use tokio::sync::mpsc::{Receiver, Sender, channel};
 use tokio::time::sleep;
@@ -34,6 +34,7 @@ use crate::catalog::TITLE_LABEL;
 use crate::firewall::Policy;
 use crate::machine::Machine;
 use crate::progress::{Layers, Meter, Moved, Phase, Progress, Report};
+use crate::registry::restricts_admin;
 
 pub const BACKEND_KIND: &str = "fake";
 const PREPARE_HOME: &str = include_str!("../../computer-images/prepare-home.sh");
@@ -145,6 +146,10 @@ struct FakeComputer {
     enforced: Option<Policy>,
     files: BTreeMap<String, FakeFile>,
     jobs: BTreeMap<String, Arc<FakeJob>>,
+    /// Whether its boot turned off set-user-ID programs.
+    restricted: bool,
+    /// The paths read or written, each with the guest user it ran as, in order.
+    file_users: Vec<(String, Option<String>)>,
 }
 
 impl FakeComputer {
@@ -185,6 +190,7 @@ impl FakeComputer {
         self.state = ComputerState::Stopped;
         self.booted = None;
         self.enforced = None;
+        self.restricted = false;
         self.end_jobs();
     }
 
@@ -319,6 +325,23 @@ impl FakeBackend {
             computer.files.insert(path.to_owned(), file);
             Ok(())
         })
+    }
+
+    /// Whether running computer `name`'s boot turned off set-user-ID programs.
+    pub fn restricted(&self, name: &str) -> bool {
+        self.state()
+            .computers
+            .get(name)
+            .is_some_and(|computer| computer.restricted)
+    }
+
+    /// The paths read or written in computer `name`, each with the guest user it ran as.
+    pub fn file_users(&self, name: &str) -> Vec<(String, Option<String>)> {
+        self.state()
+            .computers
+            .get(name)
+            .map(|computer| computer.file_users.clone())
+            .unwrap_or_default()
     }
 
     /// How many commands started.
@@ -458,6 +481,39 @@ impl ComputerBackend for FakeBackend {
         self.state().launch(spec)
     }
 
+    async fn initial_home(&self, name: &str, request: Vec<u8>) -> Result<Bytes, BackendError> {
+        self.with_running(name, |_| Ok(()))?;
+        let body: Value = serde_json::from_slice(&request)
+            .map_err(|error| BackendError::Invalid(error.to_string()))?;
+        let files = if body["area"] == "draft" {
+            [("notes.txt", "Tm90ZXMK", 6), (".ssh", "", 0)]
+        } else {
+            [
+                ("README.txt", "V2VsY29tZQo=", 8),
+                (".bashrc", "IyBTaGVsbAo=", 8),
+            ]
+        };
+        let mut entries = Vec::new();
+        for (path, content, size) in files {
+            if content.is_empty() {
+                entries.push(json!({"path":path,"kind":"excluded","size":0,"token":"","executable":false,"warning":"Private keys"}));
+            } else {
+                if body["action"] == "read" && body["path"] == path && body["token"] == path {
+                    return Ok(Bytes::from(json!({"content":content}).to_string()));
+                }
+                entries.push(
+                    json!({"path":path,"kind":"file","size":size,"token":path,"executable":false}),
+                );
+            }
+        }
+        if body["action"] != "list" {
+            return Err(BackendError::Invalid(
+                "This test computer only lists and reads example files.".into(),
+            ));
+        }
+        Ok(Bytes::from(json!({"entries":entries}).to_string()))
+    }
+
     fn supports_firewall(&self) -> bool {
         true
     }
@@ -534,7 +590,7 @@ impl ComputerBackend for FakeBackend {
         if let Some(image) = state.remote_images.remove(&spec.image) {
             state.images.insert(spec.image.clone(), image);
         }
-        let policy = (spec.network == ComputerNetwork::Public).then(Policy::internet);
+        let policy = spec.firewall.clone();
         let mut computer = FakeComputer {
             state: ComputerState::Running,
             booted: None,
@@ -545,6 +601,8 @@ impl ComputerBackend for FakeBackend {
             spec: spec.clone(),
             files,
             jobs: BTreeMap::new(),
+            restricted: false,
+            file_users: Vec::new(),
         };
         computer.booted = Some(computer.size());
         let info = computer.info(&spec.name);
@@ -687,11 +745,13 @@ impl ComputerBackend for FakeBackend {
     async fn exec(&self, name: &str, spec: &ExecSpec) -> Result<Box<dyn ExecRun>, BackendError> {
         let private_home = self.with_running(name, |computer| Ok(computer.home.is_some()))?;
         let (program, args) = spec.command.program_and_args()?;
+        let restricts = restricts_admin(&spec.command);
         let output = self
             .state()
             .commands
             .get(&spec.command)
             .cloned()
+            .or_else(|| restricts.then(CannedExec::default))
             .or_else(|| {
                 (matches!(
                     (program, args.as_slice()),
@@ -740,6 +800,12 @@ impl ComputerBackend for FakeBackend {
         }
         if !output.hangs {
             events.push_back(ExecEvent::Exited(output.code));
+        }
+        if restricts && !output.hangs && output.code == 0 {
+            self.with_running(name, |computer| {
+                computer.restricted = true;
+                Ok(())
+            })?;
         }
         self.execs.fetch_add(1, Ordering::SeqCst);
         Ok(Box::new(FakeRun {
@@ -809,8 +875,12 @@ impl ComputerBackend for FakeBackend {
         name: &str,
         path: &str,
         read: FileRead,
+        user: Option<&str>,
     ) -> Result<FileSlice, BackendError> {
         let file = self.with_running(name, |computer| {
+            computer
+                .file_users
+                .push((path.to_owned(), user.map(str::to_owned)));
             computer
                 .files
                 .get(path)
@@ -842,8 +912,12 @@ impl ComputerBackend for FakeBackend {
         name: &str,
         path: &str,
         contents: &[u8],
+        user: Option<&str>,
     ) -> Result<(), BackendError> {
         self.with_running(name, |computer| {
+            computer
+                .file_users
+                .push((path.to_owned(), user.map(str::to_owned)));
             computer.files.insert(
                 path.to_owned(),
                 FakeFile::Regular(Bytes::copy_from_slice(contents)),
@@ -860,7 +934,7 @@ impl ComputerBackend for FakeBackend {
     ) -> Result<(), BackendError> {
         let contents =
             std::fs::read(host).map_err(|error| BackendError::Runtime(error.to_string()))?;
-        self.write_file(name, guest, &contents).await
+        self.write_file(name, guest, &contents, None).await
     }
 
     async fn copy_to_host(&self, name: &str, guest: &str, host: &Path) -> Result<(), BackendError> {
@@ -869,7 +943,7 @@ impl ComputerBackend for FakeBackend {
             length: usize::MAX,
             max_size: None,
         };
-        let contents = self.read_file(name, guest, whole).await?.bytes;
+        let contents = self.read_file(name, guest, whole, None).await?.bytes;
         std::fs::write(host, contents).map_err(|error| BackendError::Runtime(error.to_string()))
     }
 

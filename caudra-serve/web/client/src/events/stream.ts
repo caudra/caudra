@@ -38,6 +38,8 @@ export const DEVICES_EVENT = "devices"
 export const APPS_EVENT = "apps_changed"
 /** Where every app stands, once as a stream opens while the server runs apps. */
 export const APPS_SNAPSHOT_EVENT = "apps"
+/** The hub's inbox may have changed: its version moved. Told only by a hub that routes mail. */
+export const INBOX_EVENT = "inbox"
 const EVENT_FIELD = "event:"
 const DATA_FIELD = "data:"
 const EVENT_END = /\r?\n\r?\n/
@@ -185,6 +187,7 @@ export type StreamEvent =
   | { kind: typeof DEVICES_EVENT; clock: number }
   | { kind: typeof APPS_EVENT; change: AppChange }
   | { kind: typeof APPS_SNAPSHOT_EVENT; apps: AppChange[] }
+  | { kind: typeof INBOX_EVENT; version: number }
   | { kind: typeof RENEW_EVENT }
 
 /** The presences among `values` that have a node event's shape, as one
@@ -254,6 +257,8 @@ export function parseEvents(text: string): { events: StreamEvent[]; rest: string
     } else if (name === APPS_SNAPSHOT_EVENT) {
       const apps = z.array(appChangeSchema).safeParse(value)
       if (apps.success) events.push({ kind: APPS_SNAPSHOT_EVENT, apps: apps.data })
+    } else if (name === INBOX_EVENT) {
+      events.push({ kind: INBOX_EVENT, version: (value as { version: number }).version })
     } else if (name === RENEW_EVENT) {
       events.push({ kind: RENEW_EVENT })
     }

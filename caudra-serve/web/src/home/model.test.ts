@@ -1,7 +1,8 @@
 import { expect, test } from "bun:test"
 
+import { emptySession, reduce } from "@/chat/reducer"
 import type { PaneState, SessionStatus } from "@/events/stream"
-import { homePlaces, homeSessions, scopeName, type HomeState } from "#web/home/model"
+import { homePlaces, homeSessionRows, homeSessions, scopeName, type HomeState } from "#web/home/model"
 import { projectGroup, worktreeGroup, type Project, type Worktree } from "@/projects/api"
 import type { ListedSession } from "@/sessions/api"
 
@@ -35,6 +36,19 @@ function homeState(fields: Partial<HomeState> = {}): HomeState {
 }
 
 const ids = (rows: ListedSession[]) => rows.map((each) => each.id)
+
+test("Home tracks a turn starting and a title changing but not its reply growing", () => {
+  const select = homeSessionRows()
+  const idle = emptySession("s", MAIN.root)
+  const running = reduce(idle, [{ type: "turn-started", promptId: "prompt" }])
+  const writing = reduce(running, [{ type: "update", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Working" } } }])
+  const before = select({ s: idle })
+  const started = select({ s: running })
+  expect(started).not.toBe(before)
+  expect(select({ s: writing })).toBe(started)
+  expect(select({ s: { ...writing, title: "A new name" } })).not.toBe(started)
+  expect(select({})).toEqual({})
+})
 
 test("sessions waiting on the user come first, the most pressing first, then those working, then the newest of the rest", () => {
   const known = Object.fromEntries(

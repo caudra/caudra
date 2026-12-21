@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # HubSpot Scoring — lead-triage
 
 Field names, scoring weights, and ICP defaults.

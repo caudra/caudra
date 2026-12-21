@@ -22,6 +22,7 @@ The rules shared by every pack are below. Each pack's own mapping is a reference
 - `<crate>/upstream/` is the copy `make sync-<pack> ARGS='--source <checkout>'` writes. Never edit it by hand. It is the base for the next translation and the license record. `upstream.json` hashes every stored file, and under `sources` the raw upstream bytes of each Markdown file whose links the sync rewrote.
 - `<crate>/translated/` has the same layout. A file there replaces its upstream page. Copy a file here only when it needs a change.
 - `<crate>/translated/translations.json` records, for each translated file, the hash of the upstream file it was translated from. `make sync-<pack> ARGS='--mark <path>...'` writes it, with paths as in the overlay, such as `pstack/skills/how/SKILL.md` or `skills/tdd/SKILL.md`.
+- A pack under the Apache License (knowledge-work) sets `change_notice` in `pack.json`, because the license requires every modified file to say it was changed. `--mark` adds the notice to the top of each translation that differs from its upstream file, and the sync adds it to each upstream file whose links it rewrote, in the file's comment syntax: an HTML comment on the first line after a Markdown page's frontmatter, which the loader drops when it serves the page, or a `#` line after a script's shebang. Keep the notice when you edit or retranslate a file. A JSON file holds no comments, so `--mark` refuses to mark one.
 
 ## The check
 
@@ -32,6 +33,7 @@ The rules shared by every pack are below. Each pack's own mapping is a reference
 - a translation has no upstream file (upstream deleted or moved it: delete or move the translation),
 - a relative link leads nowhere,
 - a page tells the user to type a bare `/<skill>` instead of `/<pack>:<skill>`,
+- for knowledge-work, a file Caudra changed lacks the change notice at its top (`--mark` adds it to a translation),
 - for emil, a page names a sibling skill bare in backticks instead of `emil/<name>` or `/emil:<name>`, or a page outside a user-only skill loads one.
 
 ## How to translate a file

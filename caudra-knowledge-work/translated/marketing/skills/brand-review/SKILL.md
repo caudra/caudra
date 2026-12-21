@@ -4,6 +4,8 @@ description: Review content against your brand voice, style guide, and messaging
 argument-hint: "<content to review>"
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Brand Review
 
 > For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which tools are available as `knowledge-work/caudra/tools.md` describes.

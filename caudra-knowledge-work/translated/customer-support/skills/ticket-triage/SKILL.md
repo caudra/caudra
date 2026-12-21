@@ -4,6 +4,8 @@ description: Triage and prioritize a support ticket or customer issue. Use when 
 argument-hint: "<ticket or issue description>"
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # /knowledge-work:customer-support-ticket-triage
 
 > For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which tools are available as `knowledge-work/caudra/tools.md` describes.

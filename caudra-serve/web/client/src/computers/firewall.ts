@@ -20,6 +20,7 @@ const SINGLE = /^\d{1,5}$/
 const SCHEME = /^[a-z][a-z0-9+.-]*:\/\//i
 const WILDCARD = "*."
 const BRACKETS = /^\[|\]$/g
+const PUBLIC = "@public"
 
 /** The firewall protocol this page speaks: `FIREWALL_PROTOCOL` in `caudra-computer/src/registry/network.rs`. */
 export const FIREWALL_PROTOCOL = 1
@@ -64,7 +65,9 @@ const viewSchema = z.object({
   error: error ?? null,
 }))
 const profileSchema = z.object({ id: z.number(), name: z.string(), revision: z.number(), policy: firewallPolicySchema })
-const catalogSchema = z.object({ protocol: z.literal(FIREWALL_PROTOCOL), computers: z.array(viewSchema), profiles: z.array(profileSchema) })
+export const presetRefSchema = z.object({ id: z.string().min(1), version: z.number().int().positive() })
+const presetSchema = presetRefSchema.extend({ name: z.string(), policy: firewallPolicySchema.extend({ version: z.literal(POLICY_VERSION) }) })
+const catalogSchema = z.object({ protocol: z.literal(FIREWALL_PROTOCOL), computers: z.array(viewSchema), profiles: z.array(profileSchema), presets: z.array(presetSchema).optional() })
 const reviewSchema = z.object({
   policy: firewallPolicySchema,
   warnings: z.array(z.object({ rule: z.number(), covered_by: z.number(), kind: z.enum(["duplicate", "shadowed"]) })),
@@ -79,11 +82,13 @@ export type FirewallRule = z.infer<typeof ruleSchema>
 export type FirewallPolicy = z.infer<typeof firewallPolicySchema>
 export type FirewallView = z.infer<typeof viewSchema>
 export type FirewallProfile = z.infer<typeof profileSchema>
+export type PresetRef = z.infer<typeof presetRefSchema>
+export type FirewallPreset = z.infer<typeof presetSchema>
 export type FirewallReview = z.infer<typeof reviewSchema>
 export type FirewallDecision = z.infer<typeof decisionSchema>
 
 /** What a node says of firewalls: its Caudra predates them, or its computers' firewalls and its saved profiles. */
-export type FirewallCatalog = { state: "outdated" } | { state: "ready"; computers: FirewallView[]; profiles: FirewallProfile[] }
+export type FirewallCatalog = { state: "outdated" } | { state: "ready"; computers: FirewallView[]; profiles: FirewallProfile[]; presets?: FirewallPreset[] }
 
 /** The computer, boot and firewall revision a change was reviewed against, which the node refuses once any moved. */
 export interface FirewallTarget {
@@ -141,7 +146,9 @@ export function firewallApi(fetch: Fetch, storage: TokenStorage, node: NodeId): 
         throw error
       }
       const parsed = catalogSchema.safeParse(body)
-      return parsed.success ? { state: "ready", computers: parsed.data.computers, profiles: parsed.data.profiles } : { state: "outdated" }
+      if (!parsed.success) return { state: "outdated" }
+      const { computers, profiles, presets } = parsed.data
+      return { state: "ready", computers, profiles, ...(presets && { presets }) }
     },
     review: async (policy) => reviewSchema.parse(await send({ action: "review", policy })),
     check: async (policy, destination, protocol, port) => decisionSchema.parse(await send({ action: "check", policy, destination, protocol_name: protocol, port })),
@@ -189,10 +196,11 @@ export const ALLOWED = "Allowed"
 export const BLOCKED = "Blocked"
 export const NAME_RESOLVES_LATER = "A name that resolves to a private address is still blocked when the computer connects."
 export const LIMITS_TITLE = "What these rules can't do"
+export const DESTINATION_LIMIT = "Rules restrict destinations and ports, not HTTP methods or uploads."
 export const LIMITS = [
   "A hostname rule allows the addresses that name resolves to. Other sites on those addresses become reachable too.",
   "Rules match names and addresses, never URLs or paths. Caudra doesn't decrypt traffic.",
-  "A computer can still send data to any destination you allow.",
+  DESTINATION_LIMIT,
   "Private networks, cloud metadata and this machine's own addresses stay blocked in every mode.",
   "The computer looks up names through Caudra, so rules can't open DNS ports.",
 ] as const
@@ -281,6 +289,7 @@ export function serviceText(rule: Pick<FirewallRule, "protocol" | "port" | "end_
 }
 
 export function destinationText(rule: Pick<FirewallRule, "destination" | "subdomains">): string {
+  if (rule.destination === PUBLIC) return "Any public address"
   return rule.subdomains ? `${rule.destination} and subdomains` : rule.destination
 }
 
@@ -355,6 +364,30 @@ export function policyOf(mode: FirewallMode, rules: FirewallRule[]): FirewallPol
 
 export const OFFLINE_POLICY: FirewallPolicy = policyOf("offline", [])
 
+function covers(allowed: FirewallRule, rule: FirewallRule): boolean {
+  if (allowed.protocol !== rule.protocol || allowed.port > rule.port || (allowed.end_port ?? allowed.port) < (rule.end_port ?? rule.port)) return false
+  if (allowed.destination === PUBLIC) return true
+  return allowed.destination === rule.destination && (allowed.subdomains || !rule.subdomains)
+}
+
+export function combinePresets(selected: FirewallPreset[]): FirewallPolicy {
+  if (selected.length === 0) return OFFLINE_POLICY
+  if (selected.length === 1) return selected[0]!.policy
+  const rules: FirewallRule[] = []
+  for (const preset of selected) {
+    for (const rule of preset.policy.rules) {
+      if (!rules.some((other) => covers(other, rule))) rules.push(rule)
+    }
+  }
+  return policyOf("restricted", rules)
+}
+
+export function selectedPresets(catalog: FirewallPreset[], refs: PresetRef[], policy: FirewallPolicy): FirewallPreset[] | null {
+  const selected = catalog.filter((preset) => refs.some((ref) => ref.id === preset.id && ref.version === preset.version))
+  if (selected.length !== refs.length || (selected.length > 1 && selected.some((preset) => preset.policy.mode !== "restricted"))) return null
+  return samePolicy(combinePresets(selected), policy) ? selected : null
+}
+
 function ruleKey(rule: FirewallRule): string {
   return [rule.destination, rule.protocol, rule.port, rule.end_port ?? rule.port, rule.subdomains].join("|")
 }
@@ -383,8 +416,7 @@ const MODE_RANK: Record<FirewallMode, number> = { offline: 0, restricted: 1, int
 export function widens(before: FirewallPolicy, next: FirewallPolicy): boolean {
   const reach = (policy: FirewallPolicy) => (policy.mode === "restricted" && policy.rules.length === 0 ? "offline" : policy.mode)
   if (reach(next) !== reach(before)) return MODE_RANK[reach(next)] > MODE_RANK[reach(before)]
-  const known = new Set(before.rules.map(ruleKey))
-  return next.mode === "restricted" && next.rules.some((rule) => !known.has(ruleKey(rule)))
+  return next.mode === "restricted" && next.rules.some((rule) => !before.rules.some((other) => covers(other, rule)))
 }
 
 function countText(count: number, one: string, many: string): string {
@@ -394,14 +426,16 @@ function countText(count: number, one: string, many: string): string {
 /** What `policy` lets a computer reach, in a sentence. */
 export function effectiveText(policy: FirewallPolicy): string {
   if (policy.mode === "offline") return "Nothing goes in or out. Its desktop and terminals keep working."
-  if (policy.mode === "internet") return "Any public address. Private networks, cloud metadata and this machine stay blocked."
+  if (policy.mode === "internet") return "TCP and UDP to any public address, except reserved name service ports. Private networks, cloud metadata and this machine stay blocked."
+  if (policy.rules.some((rule) => rule.destination === PUBLIC)) return "Only the listed ports and destinations. Caudra allows DNS lookups for any name."
   if (policy.rules.length === 0) return "Nothing is allowed yet, so it stays offline until you add a destination."
-  return `${countText(policy.rules.length, "destination is", "destinations are")} allowed. Everything else is blocked, including lookups of other names.`
+  return `Only the listed destinations and ports are allowed. Caudra blocks lookups of other names.`
 }
 
 /** What a person agrees to when a computer starts with wider access than Offline. */
 export function widerConsent(policy: FirewallPolicy): string {
   if (policy.mode === "internet") return "Let it reach any public address from the start."
+  if (policy.rules.some((rule) => rule.destination === PUBLIC)) return "Allow the listed ports on any public address from the start."
   return `Let it reach ${countText(policy.rules.length, "listed destination", "listed destinations")} from the start.`
 }
 

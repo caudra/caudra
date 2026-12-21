@@ -17,6 +17,10 @@ Loading `knowledge-work/<area>` returns the area's index, which the crate builds
 
 A translation points at these pages instead of repeating them.
 
+## Change notice
+
+Upstream is under the Apache License 2.0, which requires each modified file to say it was changed. `--mark` adds `change_notice` from `pack.json`, which must equal `CHANGE_NOTICE` in `caudra-skillpack/src/lib.rs`, to the top of every translation that differs from upstream, the sync adds it to every upstream file whose links it rewrote, and `every_changed_file_carries_the_change_notice` fails without it. Never remove the notice, and never translate a JSON file: JSON has no comment syntax for the notice.
+
 ## What ships
 
 Fifteen plugins: every first-party plugin except `cowork-plugin-management`, which builds Cowork plugins that Caudra does not load, and `pdf-viewer`, whose viewer is an MCP App that Caudra cannot show. `partner-built/` stays out. Each plugin's `skills/` tree, `README.md`, `CONNECTORS.md`, and `LICENSE` ship, plus `small-business/shared/`. Never `.claude-plugin/`, `.mcp.json`, or `commands/` (the legacy command files repeat the skills). Scripts, YAML configs, and `dashboard.html` ship as pages.

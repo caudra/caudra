@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # HubSpot fields and activity types
 
 The specific HubSpot objects, properties, and activity types the `knowledge-work/small-business/crm-autopilot` skill reads from and writes to. Only the fields listed here are in-scope for this skill — everything else in HubSpot is untouched.

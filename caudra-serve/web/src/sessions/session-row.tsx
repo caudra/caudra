@@ -15,6 +15,7 @@ import {
 import { cn } from "cn"
 import { DropdownMenu } from "radix-ui"
 import {
+  createContext,
   lazy,
   memo,
   Suspense,
@@ -79,6 +80,9 @@ export const SESSION_ARCHIVED = "Session archived"
 export const ARCHIVE_KEY = "e"
 export const SESSION_LIST = '[data-testid="sessions"]'
 export const SESSION_ROW = '[data-testid="session-row"]'
+/** Keeps the row of the session `id` where it lists until the returned
+ * release runs. Null where rows never move between sections. */
+export const HoldInPlaceContext = createContext<((id: string) => () => void) | null>(null)
 
 /** What a row calls `model`: its name in `catalog`, else its id without the provider. */
 export function modelShortName(model: string, catalog: ModelCatalog | null): string {
@@ -298,6 +302,9 @@ export const SessionRow = memo(function SessionRow({ session }: { session: Liste
     renamed.current = renaming
   }, [renaming])
   const selection = useContext(SelectionContext)
+  const holdInPlace = useContext(HoldInPlaceContext)
+  const acting = menu || renaming
+  useEffect(() => (acting && holdInPlace !== null ? holdInPlace(session.id) : undefined), [acting, holdInPlace, session.id])
   const archive = useArchive(session)
   const [card, setCard] = useHoverCard(session.id)
   const { hold, openChange, dismiss: dismissCard } = useHeldCard(button, card, setCard)

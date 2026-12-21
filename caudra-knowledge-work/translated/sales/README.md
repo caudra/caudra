@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Sales skills
 
 The sales skills help with the whole sales day: prepping calls, summarizing and following up, researching accounts, working deals, reviewing pipeline and writing the forecast. They work with the tools your team already uses (your CRM, email, calendar, chat and call recorder) or with files you attach or name by path when nothing is connected.

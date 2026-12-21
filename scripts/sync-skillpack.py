@@ -4,15 +4,18 @@
 `<crate>/pack.json` says what to copy: each root's files and trees, where they land, and which
 directories and suffixes to leave out. The copy is verbatim apart from one rewrite: a relative
 Markdown link to a file the copy moved points at its new place, and one to a file the copy leaves
-out points at that file on GitHub instead. The manifest hashes every stored file, and under
-`sources` the raw upstream bytes of each file the rewrite changed. Ported scripts are left out and
-recorded by hash, so a sync that changes one names the Rust port to revisit, and an added or
-changed file without a translation is named for a look.
+out points at that file on GitHub instead. A pack whose `pack.json` sets `change_notice`, because
+its license asks every modified file to say so, gets that notice at the top of each file the
+rewrite changed. The manifest hashes every stored file, and under `sources` the raw upstream bytes
+of each file the rewrite changed. Ported scripts are left out and recorded by hash, so a sync that
+changes one names the Rust port to revisit, and an added or changed file without a translation is
+named for a look.
 
 <crate>/translated/ holds the Caudra translation of every file that names another harness's
 vocabulary, each recorded with the hash of the upstream file it was translated from. A sync names
 every translation whose upstream file changed or went away. `--mark` records a finished
-translation. The `.caudra/skills/skillpack-translate` skill says how to translate.
+translation, and adds the `change_notice` to it when it differs from its upstream file. The
+`.caudra/skills/skillpack-translate` skill says how to translate.
 """
 
 import argparse
@@ -38,6 +41,18 @@ MANIFEST_FILE = "upstream.json"
 TRANSLATIONS_FILE = "translations.json"
 LINK = re.compile(r"\]\(([^)\s]+)\)")
 URL_SCHEME = re.compile(r"^[a-z][a-z0-9+.-]*:", re.IGNORECASE)
+FRONTMATTER_FENCE = "---\n"
+FRONTMATTER_END = "\n---"
+HASH_COMMENT = ("# ", "")
+HTML_COMMENT = ("<!-- ", " -->")
+COMMENTS = {
+    ".md": HTML_COMMENT,
+    ".html": HTML_COMMENT,
+    ".py": HASH_COMMENT,
+    ".yaml": HASH_COMMENT,
+    ".txt": HASH_COMMENT,
+}
+PROLOGUE = re.compile(r"#!|<!doctype", re.IGNORECASE)
 
 
 @dataclass
@@ -169,12 +184,14 @@ def sync(pack: Pack, source: Path) -> int:
         origin = source / origin_path
         data = origin.read_bytes()
         if origin_path.endswith(".md"):
-            rewritten = rewrite_links(
-                pack, data.decode(), origin_path, files, source
-            ).encode()
-            if rewritten != data:
+            text = data.decode()
+            rewritten = rewrite_links(pack, text, origin_path, files, source)
+            if rewritten != text:
                 sources[dest_path] = sha256_bytes(data)
-                data = rewritten
+                notice = pack.config.get("change_notice")
+                if notice:
+                    rewritten = with_change_notice(dest_path, rewritten, notice)
+                data = rewritten.encode()
         contents[dest_path] = data
     entries = {name: sha256_bytes(data) for name, data in contents.items()}
 
@@ -268,6 +285,51 @@ def untranslated_changes(
     ]
 
 
+def body_start(text: str) -> int:
+    """Where a Markdown page's body starts: after its frontmatter and the blank lines that
+    follow, as `caudra-skillpack` reads it."""
+    if not text.startswith(FRONTMATTER_FENCE):
+        return 0
+    end = text.find(FRONTMATTER_END, len(FRONTMATTER_FENCE))
+    if end < 0:
+        return 0
+    after = text[end + len(FRONTMATTER_END) :]
+    return len(text) - len(after.lstrip("\n"))
+
+
+def with_change_notice(name: str, text: str, notice: str) -> str:
+    """`text` with `notice` at its top in the file's own comment syntax: a Markdown page's first
+    body line, which the loader drops when it serves the page, and any other file's first line
+    after a shebang or doctype."""
+    suffix = Path(name).suffix
+    if suffix not in COMMENTS:
+        raise ValueError(f"{name}: no comment syntax for the change notice")
+    if notice in text:
+        return text
+    opener, closer = COMMENTS[suffix]
+    line = f"{opener}{notice}{closer}\n"
+    if suffix == ".md":
+        start = body_start(text)
+        head = text[:start]
+        if head and not head.endswith("\n"):
+            head += "\n"
+        return f"{head}{line}\n{text[start:]}"
+    first, newline, rest = text.partition("\n")
+    if PROLOGUE.match(first):
+        return f"{first}{newline}{line}{rest}"
+    return line + text
+
+
+def add_change_notice(pack: Pack, name: str) -> None:
+    notice = pack.config.get("change_notice")
+    translation = pack.translated / name
+    data = translation.read_bytes()
+    if notice and data != (pack.dest / name).read_bytes():
+        translation.write_bytes(
+            with_change_notice(name, data.decode(), notice).encode()
+        )
+
+
 def mark(pack: Pack, names: list[str]) -> int:
     entries = json.loads(pack.manifest.read_text())["files"]
     recorded = recorded_translations(pack)
@@ -280,6 +342,11 @@ def mark(pack: Pack, names: list[str]) -> int:
             return 1
         if name not in entries:
             print(f"no upstream file {name} in {MANIFEST_FILE}", file=sys.stderr)
+            return 1
+        try:
+            add_change_notice(pack, name)
+        except ValueError as error:
+            print(error, file=sys.stderr)
             return 1
         recorded[name] = entries[name]
     pack.translations.parent.mkdir(parents=True, exist_ok=True)

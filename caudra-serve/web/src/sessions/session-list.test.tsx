@@ -1166,6 +1166,27 @@ test.each([
   expect((await loaded(document.body, MENU))?.textContent ?? "").toContain(ARCHIVE)
 })
 
+test("a row keeps its place and its open menu while its session stops working, and moves once the menu closes", async () => {
+  const { store } = sessionsStore(heldAnswer, async () => onePage(NEWEST_FIRST))
+  await store.getState().refreshSessions()
+  store.setState({ statuses: { s2: statusOf("s2", "working") } })
+  const container = mount(store, <SessionList />)
+  const row = () => container.querySelector(`${SESSION_ROW}[data-session-id="s2"]`)
+  const opened = row()!
+  await mouseClick(opened.closest("li")!.querySelector<HTMLElement>(ACTIONS_BUTTON)!)
+  const menu = (await loaded(document.body, MENU)) as HTMLElement
+
+  act(() => store.setState({ statuses: { s2: statusOf("s2", "idle") } }))
+
+  expect(sectionsOf(container)).toEqual([["working", ["s2"]], ["recent", ["s3", "s1"]]])
+  expect([row(), document.body.querySelector(MENU)]).toEqual([opened, menu])
+
+  press(menu, "Escape")
+
+  expect(document.body.querySelector(MENU)).toBeNull()
+  expect(sectionsOf(container)).toEqual([["recent", ["s3", "s2", "s1"]]])
+})
+
 test("arrow keys, Home and End move the focus between the rows, and stop at the ends", async () => {
   const { row } = await listedRows()
   row("s3").focus()

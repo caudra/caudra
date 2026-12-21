@@ -541,6 +541,8 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.15.1"
+      # Cargo checks out git dependencies with libgit2, which refuses oxc's deepest paths without it.
+      - run: git config --global core.longpaths true
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}

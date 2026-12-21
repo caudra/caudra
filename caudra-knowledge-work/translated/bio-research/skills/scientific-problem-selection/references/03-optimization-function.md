@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # SKILL 3: Optimization Function Selection
 
 ## Overview

@@ -14,6 +14,8 @@ description: >
   owner describes a job they just looked at, even without saying the word quote.
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Proposal Builder
 
 Turn discovery into a document the customer can sign.

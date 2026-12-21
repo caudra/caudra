@@ -10,6 +10,7 @@ import { INTERACTIVE } from "#web/lib/soft-keyboard"
 export interface RowAction {
   label: string
   onSelect: () => void
+  visible?: () => boolean
   icon?: LucideIcon
   shortcut?: string
   destructive?: boolean

@@ -3,6 +3,8 @@ name: pay-the-bills
 description: Works the bill pile from the AP inbox all the way to a staged payment run — reads and codes every bill, then checks the cash position before a dollar is committed, then stages the run for one-click approval and keeps the books tidy for close. Coding and paying are two separate decisions with two separate approvals, and the cash check sits between them on purpose. Runs on the ledger (MYOB, NetSuite, QuickBooks, Xero, or Zoho Books) and a mail MCP server (Gmail or M365), deepens with Expensify and Ramp, and works from supplied PDFs or phone photos with the run sheet exported for manual entry. Use it when the owner says "pay the bills," "the bills are piling up," "what do I owe," "who needs to get paid this week," "can I afford to pay these," or forwards a stack of vendor invoices.
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Pay The Bills
 
 Chain three skills so paying vendors is one decision instead of an afternoon: `knowledge-work/small-business/ap-processor` for the bills, `knowledge-work/small-business/cash-flow-snapshot` for the cash check, `knowledge-work/small-business/month-end-prep` for the books.

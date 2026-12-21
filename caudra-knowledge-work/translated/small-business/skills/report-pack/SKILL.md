@@ -3,6 +3,8 @@ name: report-pack
 description: Delivers the owner's custom recurring report pack on a set cadence — runs the saved report definition from report-builder, wraps it in a business-pulse snapshot so the numbers have context, and hands over one chat summary plus the workbook. Defined once, then delivered on schedule without being asked again. Runs on any single connected data source, or entirely from a supplied CSV or XLSX. Use it when the owner asks for their report pack, their weekly or monthly numbers, "send me the usual report," "run my report pack," "set this up to come every Monday," or "I want these numbers on a schedule."
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Report Pack
 
 Chain two skills so the owner's recurring numbers arrive on their own, with enough context to act on: `knowledge-work/small-business/report-builder` for the pack itself, `knowledge-work/small-business/business-pulse` for the surrounding picture.

@@ -1,6 +1,7 @@
 import type { AvailableCommand, ContentBlock } from "@agentclientprotocol/sdk"
 
 import type { QueuedDelivery } from "@/acp/controls"
+import type { StartMode } from "@/acp/wire"
 import type { ChatPlacement } from "@/center/model"
 import type { Failure } from "@/chat/machine/messages"
 import type { OutboxEntry } from "@/chat/outbox"
@@ -134,6 +135,7 @@ export interface Start {
   node: NodeId
   cwd: string
   model?: string
+  mode?: StartMode
   /** Where its chat shows once it starts. */
   placement: ChatPlacement
   attempt: number
@@ -153,8 +155,7 @@ export interface Restoration {
   channel: number
   /** The reconnect it belongs to, whose replays run one at a time. */
   batch: number | null
-  /** The page's cwd may predate a removal that moved the session. */
-  ask: boolean
+  refresh: boolean
   stage: Stage
   /** The session's cwd and title as the load started. */
   cwd: string | null

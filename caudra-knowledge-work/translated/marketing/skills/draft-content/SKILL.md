@@ -4,6 +4,8 @@ description: Draft blog posts, social media, email newsletters, landing pages, p
 argument-hint: "<content type and topic>"
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Draft Content
 
 > For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which tools are available as `knowledge-work/caudra/tools.md` describes.

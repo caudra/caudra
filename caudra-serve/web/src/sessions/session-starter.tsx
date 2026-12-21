@@ -7,7 +7,8 @@ import { Button } from "#web/components/ui/button"
 import { Label } from "#web/components/ui/label"
 import { Switch } from "#web/components/ui/switch"
 import { Textarea } from "#web/components/ui/textarea"
-import { ModelChoice } from "#web/composer/pickers"
+import type { StartMode } from "@/acp/wire"
+import { EffortChoice, ModeChoice, ModelChoice } from "#web/composer/pickers"
 import { useCoarsePointer } from "#web/hooks/use-mobile"
 import { HubLoginDialog } from "#web/hub-provider-accounts/login-dialog"
 import { DISCLOSURE, INCOGNITO, UNAVAILABLE, useIncognitoAvailable } from "@/incognito"
@@ -16,7 +17,7 @@ import { WorktreeSettings } from "#web/sessions/worktree-settings"
 import { SELF_NODE } from "@/lib/node"
 import { checkoutAt, placeLabel } from "@/projects/api"
 import { defaultPlace, type SessionPlace } from "@/sessions/place"
-import { placeRefusal, preparePlace, START_FAILED, startModels, startSession, UncertainCreation, type FreshWorktree } from "@/sessions/start"
+import { placeRefusal, preparePlace, START_FAILED, startModels, startSession, UncertainCreation, useStartMode, type FreshWorktree } from "@/sessions/start"
 import { machineLabel, projectsOf, StoreContext, useApp, type CardLaunch } from "@/store"
 
 const PlacePicker = lazy(() => import("#web/sessions/place-picker"))
@@ -53,7 +54,12 @@ export default function SessionStarter({
   const missing = node === SELF_NODE && setup?.ready === false
   const catalog = useApp(state => startModels(state, node))
   const [model, setModel] = useState<string>()
-  const missingModel = model !== undefined && !catalog?.models.some(item => item.id === model)
+  const selectedModel = catalog?.models.find(item => item.id === (model ?? catalog.defaultModel))
+  const missingModel = model !== undefined && !selectedModel
+  const [effort, setEffort] = useState<{ model: string; value: string }>()
+  if (effort && (effort.model !== selectedModel?.id || !selectedModel.efforts.includes(effort.value))) setEffort(undefined)
+  const [mode, setMode] = useState<StartMode>()
+  const defaultMode = useStartMode(node, target?.cwd)
   const [text, setText] = useState(initialText)
   const [incognito, setIncognito] = useState(false)
   const incognitoId = useId()
@@ -77,6 +83,8 @@ export default function SessionStarter({
     if (!place && !text && !busy && !fresh && !error) {
       setChosen(null)
       setModel(undefined)
+      setEffort(undefined)
+      setMode(undefined)
     }
   } else if (!chosen && target) setChosen(target)
   if (fresh === undefined && source) setFresh(source)
@@ -107,7 +115,11 @@ export default function SessionStarter({
     placeChip.current?.focus()
   }
   function pick(picked: SessionPlace) {
-    if (picked.node !== node) setModel(undefined)
+    if (picked.node !== node) {
+      setModel(undefined)
+      setEffort(undefined)
+      setMode(undefined)
+    }
     setChosen(picked)
     setFresh(null)
     setUncertain(false)
@@ -123,6 +135,7 @@ export default function SessionStarter({
       setText("")
       setIncognito(false)
       setModel(undefined)
+      setMode(undefined)
       setChoosing("closed")
       if (typeof placement === "object" && "bind" in placement) state.bindOrOpenCenterTab(placement.bind, tab)
       else state.openCenterTab(tab, { focus: true })
@@ -153,11 +166,15 @@ export default function SessionStarter({
         setFresh(null)
         if (!proceed()) throw new Error("Worktree created. Start again to open the chat here.")
         if (node === SELF_NODE && store.getState().modelSetup?.ready === false) return
-        if (model && !startModels(store.getState(), node)?.models.some(item => item.id === model)) return
+        const latest = startModels(store.getState(), node)
+        const current = latest?.models.find(item => item.id === (model ?? latest.defaultModel))
+        if (model && !current) return
+        if (effort && (effort.model !== current?.id || !current.efforts.includes(effort.value))) throw new Error("The model changed. Check the effort before starting.")
       }
       setPhase("Starting…")
-      const session = await startSession(store, destination, { placement, model, text, sends, proceed })
+      const session = await startSession(store, destination, { placement, model, mode, effort: effort?.value, text, sends, proceed })
       setText("")
+      setEffort(undefined)
       complete?.(session)
     } catch (failure) {
       setUncertain(failure instanceof UncertainCreation)
@@ -186,12 +203,15 @@ export default function SessionStarter({
             event.preventDefault()
             void submit()
           }} />
-        <div className="flex min-w-0 items-center justify-between gap-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
+          {defaultMode && !incognito && <ModeChoice value={mode ?? defaultMode} fallback={defaultMode} disabled={busy || !target} choose={setMode} />}
           {catalog && catalog.models.length > 0 && <ModelChoice target={{ node }} catalog={catalog} value={model ?? catalog.defaultModel}
             disabled={busy || !target} starter choose={setModel} />}
+          {!incognito && selectedModel && selectedModel.efforts.length > 0 && <EffortChoice efforts={selectedModel.efforts} value={effort?.value}
+            disabled={busy || !target} choose={value => setEffort(value === undefined ? undefined : { model: selectedModel.id, value })} />}
           <Button type="submit" className="ml-auto rounded-xl px-3 pointer-coarse:min-h-11" disabled={!ready} data-testid="new-session" aria-live="polite">
             {busy ? <LoaderCircleIcon aria-hidden className="motion-safe:animate-spin" /> : <ActionIcon aria-hidden />}
-            {phase ?? (incognito ? START_INCOGNITO : sending ? "Start and send" : "Open chat")}
+            {phase ?? (incognito ? START_INCOGNITO : sending ? "Start and send" : "Start session")}
           </Button>
         </div>
       </form>
@@ -214,6 +234,7 @@ export default function SessionStarter({
             disabled={busy || !!fresh || (!incognito && available !== true)} onCheckedChange={on => {
               if (!on) setText("")
               setIncognito(on)
+              setEffort(undefined)
               setError(null)
             }} />
           <Label htmlFor={incognitoId}>{INCOGNITO}</Label>

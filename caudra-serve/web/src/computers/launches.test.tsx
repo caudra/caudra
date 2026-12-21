@@ -4,12 +4,16 @@ import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { computerPath, computersPath, LAUNCH_PROTOCOL, type Computer, type Lifecycle, type RuntimeStatus, type Template, type TemplateSystem } from "@/computers/api"
-import { CLONE_UNSUPPORTED, commandArgv, copyName, launchesOutdated, pendingCloneText } from "@/computers/launches"
+import { ADMIN_UNSUPPORTED, versionAdminText } from "@/computers/admin"
+import { OFFLINE_POLICY } from "@/computers/firewall"
+import { CLONE_UNSUPPORTED, commandArgv, copyName, launchesOutdated, pendingCloneText, sourceKey } from "@/computers/launches"
+import { keepShortcut } from "@/computers/shortcuts"
 import { SELF_NODE } from "@/lib/node"
 import { createAppStore, StoreContext } from "@/store"
 import { TooltipProvider } from "#web/components/ui/tooltip"
 import { appRouter } from "#web/router"
 import { ComputersPage } from "./computers-page"
+import { sizeOf, typedSize } from "./template-dialogs"
 
 const LIST = computersPath()
 const RUNTIME = `${LIST}/runtime`
@@ -22,6 +26,7 @@ const DISPOSABLE = "disposable-1a2b3c4d"
 const COPY = "kept"
 const COMMAND = "pytest -x tests/ | tail -n 5"
 const OUTPUT = "62 passed"
+const SHORTCUT_NAME = "locked-down"
 const HOUR_MS = 60 * 60_000
 const PAGES = { computers: "/hub/computers", disposable: "/hub/computers?disposable=true", create: "/hub/computers?create=true" }
 
@@ -69,9 +74,9 @@ async function openMenu(menu: HTMLElement) {
   await act(async () => menu.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true })))
 }
 
-/** The Computers page of the server's own node, which holds `computers`, answers `templates`, and answers each launch
- * with `launched`. */
-async function mount(page: keyof typeof PAGES, computers: Computer[], templates: unknown, launched: (body: Record<string, unknown>) => unknown = () => ({})) {
+/** The Computers page of the server's own node, which holds `computers` and `images`, answers `templates`, and answers
+ * each launch with `launched`. */
+async function mount(page: keyof typeof PAGES, computers: Computer[], templates: unknown, launched: (body: Record<string, unknown>) => unknown = () => ({}), images: unknown[] = []) {
   const sent: Sent[] = []
   const store = createAppStore({
     fetch: async (requested, init) => {
@@ -82,7 +87,7 @@ async function mount(page: keyof typeof PAGES, computers: Computer[], templates:
       if (path === LIST && method === "GET") return Response.json(computers)
       if (path === RUNTIME) return Response.json(INSTALLED)
       if (path === TEMPLATES) return Response.json(templates)
-      if (path.endsWith("/images")) return Response.json([])
+      if (path.endsWith("/images")) return Response.json(images)
       if (path === LAUNCHES && body) return Response.json(launched(body))
       if (path.endsWith("/terminals")) return Response.json({ id: 7, cwd: "/home/ubuntu", command: null, exited: false, computer: DISPOSABLE })
       return new Promise<Response>(() => undefined)
@@ -112,6 +117,16 @@ async function mount(page: keyof typeof PAGES, computers: Computer[], templates:
 
 const launches = (sent: Sent[]) => sent.filter((request) => request.path === LAUNCHES).map((request) => request.body)
 const disposable = (overrides: Partial<Lifecycle> = {}) => computer(DISPOSABLE, lifecycle("disposable", { system: 2, deadline_ms: Date.now() + HOUR_MS, ...overrides }))
+
+test("template sizes preserve fractional GiB and accept only whole MiB of memory", () => {
+  const draft = { cpus: "2", memory: "0.5", disk: "16", home: "8" }
+  const size = sizeOf(draft)!
+  expect(size.size.memory_mib).toBe(512)
+  expect(typedSize(size)).toEqual(draft)
+  expect(sizeOf({ ...draft, memory: "0.1" })).toBeNull()
+  expect(sizeOf({ ...draft, cpus: "0.5" })).toBeNull()
+  expect(sizeOf({ ...draft, home: "0.5" })).toBeNull()
+})
 
 test("Start disposable starts the current version with its draft's size, for an hour, and opens a terminal once ready", async () => {
   const { sent } = await mount("disposable", [computer(DRAFT, lifecycle("draft"), "stopped")], SUPPORTED, () => ({ computer: disposable() }))
@@ -241,4 +256,56 @@ test("New computer from a template version can start independent of it, which ke
   await act(async () => testId("computer-create-linked-submit")!.click())
   await settled()
   expect(launches(sent)).toEqual([{ protocol: LAUNCH_PROTOCOL, action: "independent", name: COPY, template: TEMPLATE_ID, version: 2, size: { cpus: 4, memory_mib: 8192, disk_gib: 24 }, home_gib: 12 }])
+})
+
+const BASE_IMAGE = { id: "dev-ubuntu", ref: "ghcr.io/caudra/computer-dev-ubuntu:latest", digest: "sha256:2", title: "Ubuntu dev", description: null, desktop: false, arch: ["x86_64"], size_bytes: null, availability: "local", local_digest: "sha256:2" }
+const ADMIN_TEMPLATE: Template = { ...TEMPLATE, systems: [{ ...system(1, 1), admin: "allowed" }, { ...system(2, 2), admin: "restricted" }] }
+
+test.each([
+  ["restricted", true, { admin: "restricted" }],
+  ["left allowed", false, {}],
+])("a disposable from an image asks for its administrator access only when %s", async (_, restrict, asked) => {
+  const { sent } = await mount("disposable", [], { ...SUPPORTED, admin: 1, templates: [] }, () => ({ computer: disposable() }), [BASE_IMAGE])
+  expect(testId("disposable-version-admin")).toBeNull()
+  if (restrict) await act(async () => testId("disposable-restrict-admin")!.click())
+  await act(async () => testId("disposable-start")!.click())
+  await settled()
+  expect(launches(sent)).toMatchObject([{ action: "start", source: { kind: "image", image: BASE_IMAGE.id, digest: BASE_IMAGE.local_digest, ...asked } }])
+  expect((launches(sent)[0]!.source as Record<string, unknown>).admin).toBe(restrict ? "restricted" : undefined)
+})
+
+test("a disposable from a template version says what administrator access the version sets, and asks for none", async () => {
+  const { sent } = await mount("disposable", [computer(DRAFT, lifecycle("draft"), "stopped")], { ...SUPPORTED, admin: 1, templates: [ADMIN_TEMPLATE] }, () => ({ computer: disposable() }), [BASE_IMAGE])
+  expect(testId("disposable-version-admin")!.textContent).toBe(versionAdminText("restricted"))
+  expect(testId("disposable-restrict-admin")).toBeNull()
+  await act(async () => testId("disposable-start")!.click())
+  await settled()
+  expect(launches(sent)[0]!.source).toEqual({ kind: "template", template: TEMPLATE_ID, version: 2 })
+})
+
+test("a shortcut that restricts administrator access starts nothing on a node that cannot, until access is allowed", async () => {
+  const source = sourceKey({ kind: "image", image: BASE_IMAGE.id, digest: BASE_IMAGE.local_digest })
+  keepShortcut(localStorage, { name: SHORTCUT_NAME, node: SELF_NODE, source, view: "terminal", minutes: 60, size: { cpus: 2, memory_mib: 4096, disk_gib: 16 }, home_gib: 4, firewall: OFFLINE_POLICY, admin: "restricted" })
+  const { sent } = await mount("disposable", [], { ...SUPPORTED, templates: [] }, () => ({ computer: disposable() }), [BASE_IMAGE])
+  await openMenu(testId("disposable-shortcut")!)
+  await act(async () => document.querySelector<HTMLElement>(`[role="option"]`)!.click())
+  expect(testId("disposable-admin-unsupported")!.textContent).toBe(ADMIN_UNSUPPORTED)
+  await act(async () => testId("disposable-start")!.click())
+  await settled()
+  expect(launches(sent)).toEqual([])
+
+  await act(async () => testId("disposable-allow-admin")!.click())
+  await act(async () => testId("disposable-start")!.click())
+  await settled()
+
+  expect(testId("disposable-admin-unsupported")).toBeNull()
+  expect(launches(sent)).toMatchObject([{ action: "start", source: { kind: "image", image: BASE_IMAGE.id } }])
+  expect((launches(sent)[0]!.source as Record<string, unknown>).admin).toBeUndefined()
+})
+
+test("a node that cannot restrict administrator access offers no such option for a disposable", async () => {
+  await mount("disposable", [computer(DRAFT, lifecycle("draft"), "stopped")], { ...SUPPORTED, templates: [ADMIN_TEMPLATE] }, () => ({}), [BASE_IMAGE])
+  expect(testId("disposable-source")).not.toBeNull()
+  expect(testId("disposable-version-admin")).toBeNull()
+  expect(testId("disposable-restrict-admin")).toBeNull()
 })

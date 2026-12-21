@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # QuickBooks report traps
 
 **Specific to one MCP server.** This file documents real behaviour of QuickBooks' server;

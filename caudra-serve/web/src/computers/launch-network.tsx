@@ -1,27 +1,51 @@
 import { useId, useState } from "react"
 import { ChevronDownIcon, SaveIcon, Trash2Icon, WifiOffIcon } from "lucide-react"
 
-import { modeText, OFFLINE_POLICY, widerConsent, widens, type FirewallPolicy } from "@/computers/firewall"
+import { modeText, OFFLINE_POLICY, widerConsent, widens, type FirewallPolicy, type PresetRef } from "@/computers/firewall"
 import { NETWORK, OFFLINE, OFFLINE_DETAIL } from "@/computers/launches"
 import { MAX_SHORTCUT_NAME, NO_SHORTCUT, REMOVE_SHORTCUT, SAVE_SHORTCUT, SHORTCUT, SHORTCUT_FRESH, SHORTCUT_HINT, SHORTCUT_NAME, SHORTCUT_NAME_PROBLEM, type LaunchShortcut } from "@/computers/shortcuts"
 import type { NodeId } from "@/lib/node"
+import { useNodeFirewalls } from "@/headless/use-firewalls"
+import { Notice } from "#web/components/surfaces/notice"
 import { Button } from "#web/components/ui/button"
 import { Checkbox } from "#web/components/ui/checkbox"
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "#web/components/ui/collapsible"
 import { Input } from "#web/components/ui/input"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "#web/components/ui/select"
 import { Field } from "#web/env/env-sections"
-import { PolicyEditor } from "./firewall-rules"
+import { PolicyEditor, type EditPolicy } from "./firewall-rules"
 
 const NONE = ""
 
-/** The firewall a disposable computer starts with, Offline unless changed. Access wider than Offline needs the person's
- * consent, which `consented` holds for the policy it was given for. A node without firewalls starts it offline. */
-export function LaunchNetwork({ node, policy, choose, consented, consent, firewalls, disabled }: {
+export function useStartingFirewall(node: NodeId, initial: FirewallPolicy | null, scope: unknown[], disabled: boolean) {
+  const { catalog, error } = useNodeFirewalls(node, initial !== null)
+  const available = initial !== null && !error && catalog?.state === "ready" && !!catalog.presets
+  const [firewall, setFirewall] = useState<FirewallPolicy | null>(null)
+  const [presets, setPresets] = useState<PresetRef[]>([])
+  const [confirmed, setConfirmed] = useState<string | null>(null)
+  const review = JSON.stringify([node, scope, firewall, presets])
+  const ready = !firewall || (available && (!widens(OFFLINE_POLICY, firewall) || confirmed === review))
+  const editor = available ? (
+    <LaunchNetwork
+      node={node}
+      firewalls
+      policy={firewall ?? initial}
+      presets={presets}
+      choose={(next, refs) => { setFirewall(next); setPresets(refs ?? []); setConfirmed(null) }}
+      consented={firewall ? confirmed === review : null}
+      consent={(given) => setConfirmed(given ? review : null)}
+      disabled={disabled}
+    />
+  ) : firewall && <Notice tone="warning">This machine cannot confirm the selected firewall. Reopen the dialog to check its network settings.</Notice>
+  return { firewall, ready, editor }
+}
+
+export function LaunchNetwork({ node, policy, presets, choose, consented, consent, firewalls, disabled }: {
   node: NodeId
   policy: FirewallPolicy
-  choose: (policy: FirewallPolicy) => void
-  consented: boolean
+  presets: PresetRef[]
+  choose: EditPolicy
+  consented: boolean | null
   consent: (given: boolean) => void
   firewalls: boolean
   disabled: boolean
@@ -42,22 +66,22 @@ export function LaunchNetwork({ node, policy, choose, consented, consent, firewa
   }
   return (
     <div className="flex flex-col gap-2">
-      <Collapsible>
+      <Collapsible defaultOpen={consented !== null && (policy.mode !== "offline" || presets.length > 0)}>
         <CollapsibleTrigger className="group flex min-h-8 w-full items-center gap-1 rounded-md text-left text-sm focus-visible:outline-2 focus-visible:outline-ring pointer-coarse:min-h-11" data-testid="disposable-network">
           <ChevronDownIcon aria-hidden className="size-4 shrink-0 transition-transform group-data-[state=open]:rotate-180 motion-reduce:transition-none" />
           <span className="font-medium">{NETWORK}</span>
           <span className="min-w-0 truncate text-muted-foreground" data-testid="disposable-network-mode">{modeText(policy)}</span>
         </CollapsibleTrigger>
         <CollapsibleContent className="flex flex-col gap-3 pt-2">
-          <PolicyEditor node={node} policy={policy} edit={choose} disabled={disabled} />
+          <PolicyEditor node={node} policy={policy} presets={presets} edit={choose} disabled={disabled} />
+          {consented !== null && widens(OFFLINE_POLICY, policy) && (
+            <label className="flex min-h-11 shrink-0 items-start gap-2 rounded-lg border border-amber-500/30 bg-amber-500/5 p-2.5 text-sm">
+              <Checkbox className="mt-0.5" checked={consented} disabled={disabled} onCheckedChange={(checked) => consent(checked === true)} data-testid="disposable-network-consent" />
+              {widerConsent(policy)}
+            </label>
+          )}
         </CollapsibleContent>
       </Collapsible>
-      {widens(OFFLINE_POLICY, policy) && (
-        <label className="flex min-h-11 items-start gap-2 rounded-lg border border-amber-500/30 bg-amber-500/5 p-2.5 text-sm">
-          <Checkbox className="mt-0.5" checked={consented} disabled={disabled} onCheckedChange={(checked) => consent(checked === true)} data-testid="disposable-network-consent" />
-          {widerConsent(policy)}
-        </label>
-      )}
     </div>
   )
 }

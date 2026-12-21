@@ -1,5 +1,6 @@
 mod address;
 mod compile;
+mod presets;
 #[cfg(test)]
 mod tests;
 
@@ -9,6 +10,7 @@ use std::net::IpAddr;
 use thiserror::Error;
 
 use address::{Target, protected};
+pub use presets::{Preset, presets};
 
 pub const VERSION: u8 = 1;
 pub const MAX_RULES: usize = 128;
@@ -16,6 +18,7 @@ const MAX_POLICY_BYTES: usize = 64 * 1024;
 const DNS: u16 = 53;
 const ENCRYPTED_DNS: u16 = 853;
 const UDP_NAME_SERVICES: [u16; 3] = [137, 5353, 5355];
+const PUBLIC_ADDRESSES: &str = "@public";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -97,6 +100,12 @@ pub enum FirewallError {
     Format(#[from] serde_json::Error),
     #[error("This computer does not support firewall policy version {0}.")]
     Version(u8),
+    #[error(
+        "Unknown firewall preset or version. Check `computer firewall list` and review the current rules."
+    )]
+    Preset,
+    #[error("Choose each preset once. Use Offline or Internet alone.")]
+    Combination,
     #[error("Choose Restricted to add firewall rules.")]
     UnexpectedRules,
     #[error("Use at most {MAX_RULES} firewall rules.")]
@@ -216,6 +225,7 @@ impl Policy {
             }
             Target::Network(net) => Some(net.addr()),
             Target::Name(_) => None,
+            Target::Public => return Err(FirewallError::Destination),
         };
         self.decide(target, address, protocol, port, host_addresses)
     }
@@ -302,14 +312,18 @@ impl<'a> Entry<'a> {
         if let Some(port) = rule.protocol.managed_port(rule.port, rule.end()) {
             return Err(FirewallError::ManagedDns(port));
         }
-        let target = Target::parse(&rule.destination)?;
-        if let Target::Network(net) = target {
-            if rule.subdomains {
-                return Err(FirewallError::Subdomains);
-            }
-            if protected(net) {
-                return Err(FirewallError::ProtectedNetwork);
-            }
+        let target = if rule.destination == PUBLIC_ADDRESSES {
+            Target::Public
+        } else {
+            Target::parse(&rule.destination)?
+        };
+        if rule.subdomains && !matches!(target, Target::Name(_)) {
+            return Err(FirewallError::Subdomains);
+        }
+        if let Target::Network(net) = target
+            && protected(net)
+        {
+            return Err(FirewallError::ProtectedNetwork);
         }
         Ok(Self {
             index,
@@ -330,7 +344,9 @@ impl<'a> Entry<'a> {
         self.rule.protocol == other.rule.protocol
             && self.rule.port <= other.rule.port
             && self.rule.end() >= other.rule.end()
-            && (self.rule.subdomains || !other.rule.subdomains)
+            && (matches!(self.target, Target::Public)
+                || self.rule.subdomains
+                || !other.rule.subdomains)
             && self.target.covers(&other.target, self.rule.subdomains)
     }
 }

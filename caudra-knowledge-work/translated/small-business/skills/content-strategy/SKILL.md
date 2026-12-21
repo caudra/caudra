@@ -8,6 +8,8 @@ description: >
   wants a content plan, asks what's selling, or what to promote this month.
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Content Strategy
 
 ## Quick start

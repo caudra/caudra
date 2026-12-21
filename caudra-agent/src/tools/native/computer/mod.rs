@@ -41,7 +41,7 @@ use smol::Timer;
 use smol::future;
 use workcell_shell::{
     OutputCapture, OutputFilter, ShellCommandAnalysis, ShellExecution, ShellOutput as RanOutput,
-    analyze_command,
+    analyze_bash_command,
 };
 use workcell_tool_contract::shell_env::is_shell_startup_variable;
 
@@ -651,7 +651,7 @@ impl Tool for ComputerTool {
                 {
                     return Err(ParseError::custom(RELATIVE_CWD));
                 }
-                let analysis = analyze_command(&exec.command, None);
+                let analysis = analyze_bash_command(&exec.command, None);
                 Request::Exec { exec, analysis }
             }
             Some(UPLOAD_ACTION) => {
@@ -1037,7 +1037,7 @@ impl Placed {
             false => of(line, analysis),
         };
         for text in readings.texts.iter().filter(|text| !text.trim().is_empty()) {
-            for reading in of(text, &analyze_command(text, None)) {
+            for reading in of(text, &analyze_bash_command(text, None)) {
                 if !resources.iter().any(|known| known.value == reading.value) {
                     resources.push(reading);
                 }
@@ -1078,7 +1078,7 @@ impl Placed {
         }
         self.commands(
             &line,
-            &analyze_command(&line, None),
+            &analyze_bash_command(&line, None),
             ComputerAction::Send,
             BTreeMap::new(),
             Readings { texts, edited },
@@ -2498,6 +2498,7 @@ fn lifecycle(request: &AgentRequest) -> String {
             memory_mib,
             disk_gib,
             network,
+            ..
         } => {
             let setting = |value: Option<String>| value.unwrap_or_else(|| DEFAULT_SETTING.into());
             let network = network
@@ -2784,7 +2785,7 @@ async fn download(ctx: &ToolContext, transfer: &Transfer, aim: &Aim<'_>) -> Resu
     Ok(json!({ "path": local, "bytes": size }))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) mod testing {
     use std::collections::VecDeque;
     use std::future::pending;

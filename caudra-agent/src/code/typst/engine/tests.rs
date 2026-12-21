@@ -26,6 +26,7 @@ const PNG_MAGIC: &[u8] = b"\x89PNG";
 const ENDLESS: &str =
     "#for i in range(10000) { for j in range(10000) { for k in range(10000) {} } }\n";
 /// An array of a billion integers: past [`SMALL`] the moment Typst allocates it.
+#[cfg(any(target_os = "linux", windows))]
 const HUGE: &str = "#let huge = range(1000000000)\n#huge.len()\n";
 const UNKNOWN_VARIABLE: &str = "unknown variable: nonexistent";
 /// Blocks nested past Typst's layout depth limit, which pages lay out on the layout threads.
@@ -51,7 +52,9 @@ const SHORT: Limits = Limits {
     time: Duration::from_secs(1),
     memory: LIMITS.memory,
 };
+#[cfg(any(target_os = "linux", windows))]
 const SMALL_MEBIBYTES: u64 = 256;
+#[cfg(any(target_os = "linux", windows))]
 const SMALL: Limits = Limits {
     time: LIMITS.time,
     memory: SMALL_MEBIBYTES * MEBIBYTE,

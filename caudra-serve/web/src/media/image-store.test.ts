@@ -1,7 +1,8 @@
-import { afterEach, expect, mock, spyOn, test } from "bun:test"
+import { afterEach, expect, jest, mock, spyOn, test } from "bun:test"
 
 import { testNodeId } from "@/test/ids"
-import { fetchImage, type ImageRead } from "./client"
+import { SELF_NODE } from "@/lib/node"
+import { fetchImage, probeMedia, type ImageRead } from "./client"
 import { SESSION_FIELD } from "@/media/source"
 import { imageKey, imageStore, readImage, type ImageLoad } from "./image-store"
 import type { ImageSource } from "@/media/model"
@@ -15,9 +16,11 @@ const FILE: ImageSource = { type: "file", path: "chart.png", worktreeId: "tree" 
 const STORED: ImageSource = { type: "media", sha256: HASH, bytes: 5 }
 const NODE = testNodeId("node")
 const OTHER_NODE = testNodeId("other_node")
+const PAST_BACKOFF = 2000
 const restore: (() => void)[] = []
 
 afterEach(() => {
+  jest.useRealTimers()
   for (const undo of restore.splice(0)) undo()
 })
 
@@ -45,6 +48,79 @@ function serve(...replies: (() => Response)[]) {
 
 const png = (body: string, etag: string) => () => new Response(new Blob([body], { type: PNG }), { headers: { ETag: etag } })
 const notModified = () => new Response(null, { status: 304 })
+
+const interrupted = () => { throw new TypeError("Failed to fetch") }
+const later = () => new Promise<void>((resolve) => setImmediate(resolve))
+
+test("the same readers retry an interrupted request and a dropped body together", async () => {
+  jest.useFakeTimers()
+  const truncated = () => {
+    const response = png("partial", FIRST_TAG)()
+    response.blob = async () => { throw new TypeError("Failed to fetch") }
+    return response
+  }
+  const fetch = serve(interrupted, truncated, png("complete", FIRST_TAG))
+  const store = imageStore()
+  const read = () => readImage(STORED, {}, undefined, store)
+  const first = read()
+  await later()
+  const second = read()
+  expect(fetch).toHaveBeenCalledTimes(1)
+  jest.advanceTimersByTime(PAST_BACKOFF)
+  await later()
+  expect(fetch).toHaveBeenCalledTimes(2)
+  expect(store.peek(imageKey(STORED))).toBeUndefined()
+  jest.advanceTimersByTime(PAST_BACKOFF)
+  const blob = await first
+  expect(blob).toBe(await second)
+  expect(await blob.text()).toBe("complete")
+  expect(fetch).toHaveBeenCalledTimes(3)
+})
+
+test.each(["last reader", "sign out"])("%s cancels a pending retry", async (reason) => {
+  jest.useFakeTimers()
+  const fetch = serve(interrupted, png("unused", FIRST_TAG))
+  const store = imageStore()
+  const controller = new AbortController()
+  const read = readImage(STORED, {}, controller.signal, store)
+  await later()
+  if (reason === "sign out") store.clear()
+  else controller.abort()
+  await expect(read).rejects.toMatchObject({ name: "AbortError" })
+  jest.advanceTimersByTime(PAST_BACKOFF)
+  await later()
+  expect(fetch).toHaveBeenCalledTimes(1)
+})
+
+test.each([401, 403, 404, 410, 412, 415, 200])("a non-image response with status %d is not retried", async (status) => {
+  const fetch = serve(() => new Response("not an image", { status }))
+  await expect(readImage(STORED, {}, undefined, imageStore())).rejects.toThrow()
+  expect(fetch).toHaveBeenCalledTimes(1)
+})
+
+test("an interrupted refusal body does not retry a denied image", async () => {
+  const fetch = serve(() => {
+    const response = new Response(null, { status: 403 })
+    Object.defineProperty(response, "body", { get: interrupted })
+    return response
+  })
+  await expect(readImage(STORED, {}, undefined, imageStore())).rejects.toMatchObject({ status: 403 })
+  expect(fetch).toHaveBeenCalledTimes(1)
+})
+
+test("the artifact probe retries on the same linked session", async () => {
+  jest.useFakeTimers()
+  const fetch = serve(() => new Response(null, { status: 504 }), () => new Response(null))
+  const probe = probeMedia(HASH, new AbortController().signal, NODE, SESSION)
+  await later()
+  jest.advanceTimersByTime(PAST_BACKOFF)
+  expect((await probe).status).toBe(200)
+  expect(fetch).toHaveBeenCalledTimes(2)
+  for (const [url, init] of fetch.mock.calls) {
+    expect(init?.method).toBe("HEAD")
+    expect(url).toBe(`/api/n/${NODE}/media/${HASH}?in_session=${SESSION}&session=${SESSION}`)
+  }
+})
 
 test("readers of one image share its read", async () => {
   const store = imageStore()
@@ -178,6 +254,7 @@ test("inline bytes stop decoding once the reader gives up in the same task", asy
 })
 
 test.each([
+  ["stored image", STORED],
   ["file", { type: "file", path: "chart.png", worktreeId: "tree" }],
   ["revision", { type: "revision", worktreeId: "tree", path: "chart.png", target: "working", side: "new" }]
 ] satisfies [string, ImageSource][])("a %s on another node is another image", (_, source) => {
@@ -207,6 +284,19 @@ test("a file the server says is unchanged keeps its copy", async () => {
   await readImage(FILE, {}, undefined, store)
   await settle()
   expect(store.peek(imageKey(FILE))).toBe(first)
+})
+
+test("the panel and chat share a read on the same node, including an implicit self", async () => {
+  const store = imageStore()
+  const fetch = serve(png("one", FIRST_TAG), png("two", SECOND_TAG))
+  const [chat, panel] = await Promise.all([
+    readImage(STORED, { node: NODE, session: SESSION }, undefined, store),
+    readImage({ ...STORED, node: NODE }, { session: SESSION }, undefined, store)
+  ])
+  expect(panel).toBe(chat)
+  expect(fetch).toHaveBeenCalledTimes(1)
+  expect(imageKey(STORED)).toBe(imageKey({ ...STORED, node: SELF_NODE }))
+  expect(await readImage(STORED, {}, undefined, store)).not.toBe(chat)
 })
 
 test("a stored image never asks again", async () => {

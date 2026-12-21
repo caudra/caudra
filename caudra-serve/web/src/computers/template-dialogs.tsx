@@ -1,9 +1,11 @@
 import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from "react"
 import { cn } from "cn"
-import { LoaderCircleIcon, PencilRulerIcon, PlusIcon, UploadIcon } from "lucide-react"
+import { FolderOpenIcon, LoaderCircleIcon, PencilRulerIcon, PlusIcon, UploadIcon } from "lucide-react"
 import { toast } from "sonner"
 
+import { ADMIN_ACCESS, adminLabel } from "@/computers/admin"
 import type { Computer, ComputerRefusal, Template, TemplateAnswer, TemplateSize } from "@/computers/api"
+import { OFFLINE_POLICY } from "@/computers/firewall"
 import {
   BASE,
   BASE_HINT,
@@ -39,7 +41,9 @@ import {
   versionsOf,
   versionText,
 } from "@/computers/templates"
+import { DRAFT_HOME_EXCLUDED, INITIAL_HOME, INITIAL_HOME_PUBLISH, INITIAL_HOME_SECRETS, SYSTEM, SYSTEM_PUBLISH, VIEW } from "@/computers/initial-home"
 import { INDEPENDENT, INDEPENDENT_DETAIL, launchesOf } from "@/computers/launches"
+import { GIB_NUMBER, sizeValue } from "@/computers/size"
 import type { NodeId } from "@/lib/node"
 import { isComputerRefusal, nodeComputers, useApp } from "@/store"
 import { ServerText } from "#web/components/server-text"
@@ -54,7 +58,8 @@ import { Field } from "#web/env/env-sections"
 import { useFocusReturn } from "#web/hooks/use-focus-return"
 import { When } from "#web/apps/manage/parts"
 import { CANCEL, CPUS, DISK, MachineSelect, MEMORY, NAME, NAME_HINT, ON_THIS_MACHINE } from "./create-dialog"
-import { FailedRead, sentence } from "./parts"
+import { FailedRead, MemoryNotice, sentence } from "./parts"
+import { useStartingFirewall } from "./launch-network"
 
 const MIB_PER_GIB = 1024
 const REASON_CHANGED = "changed"
@@ -83,7 +88,6 @@ export function refusalText(refusal: ComputerRefusal): string {
   return `${reason}${/[.!?]$/.test(reason) ? "" : "."} ${LATEST_SHOWN}`
 }
 
-/** A size as typed, each a whole number of CPUs or GiB. */
 export interface SizeDraft {
   cpus: string
   memory: string
@@ -95,21 +99,18 @@ type SizeKey = keyof SizeDraft
 
 const SIZE_LABELS: Record<SizeKey, string> = { cpus: CPUS, memory: MEMORY, disk: DISK, home: HOME_DISK }
 
-function whole(text: string): number | null {
-  const value = Number(text.trim())
-  return text.trim() !== "" && Number.isInteger(value) && value > 0 ? value : null
+function amount(key: SizeKey, text: string) {
+  return sizeValue(key === "memory" ? "memory_mib" : key === "cpus" ? "cpus" : "disk_gib", text)
 }
 
-/** The size `draft` asks for, null while a field holds no whole number above zero. */
 export function sizeOf(draft: SizeDraft): TemplateSize | null {
-  const [cpus, memory, disk, home] = [whole(draft.cpus), whole(draft.memory), whole(draft.disk), whole(draft.home)]
+  const [cpus, memory, disk, home] = [amount("cpus", draft.cpus), amount("memory", draft.memory), amount("disk", draft.disk), amount("home", draft.home)]
   if (cpus === null || memory === null || disk === null || home === null) return null
-  return { size: { cpus, memory_mib: memory * MIB_PER_GIB, disk_gib: disk }, home_gib: home }
+  return { size: { cpus, memory_mib: memory, disk_gib: disk }, home_gib: home }
 }
 
-/** `size` as typed, its memory in whole GiB. */
 export function typedSize({ size, home_gib }: TemplateSize): SizeDraft {
-  return { cpus: String(size.cpus), memory: String(Math.max(1, Math.round(size.memory_mib / MIB_PER_GIB))), disk: String(size.disk_gib), home: String(home_gib) }
+  return { cpus: String(size.cpus), memory: String(size.memory_mib / MIB_PER_GIB), disk: String(size.disk_gib), home: String(home_gib) }
 }
 
 /** The size of `computer` as typed, else the defaults. */
@@ -124,12 +125,13 @@ export function SizeFields({ draft, change, disabled }: { draft: SizeDraft; chan
   return (
     <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
       {(Object.keys(SIZE_LABELS) as SizeKey[]).map((key) => {
-        const invalid = whole(draft[key]) === null
+        const invalid = amount(key, draft[key]) === null
+        const memory = key === "memory"
         return (
-          <Field key={key} id={`${id}-${key}`} label={SIZE_LABELS[key]} problem={invalid ? WHOLE : null}>
+          <Field key={key} id={`${id}-${key}`} label={SIZE_LABELS[key]} problem={invalid ? (memory ? GIB_NUMBER : WHOLE) : null}>
             <Input
               id={`${id}-${key}`}
-              inputMode="numeric"
+              inputMode={memory ? "decimal" : "numeric"}
               value={draft[key]}
               disabled={disabled}
               aria-invalid={invalid}
@@ -270,6 +272,7 @@ export function NewTemplateDialog({ machines, close, created }: { machines: Node
               <Input id={`${id}-name`} autoFocus value={name} disabled={busy} autoComplete="off" autoCapitalize="none" spellCheck={false} onChange={(event) => setName(event.target.value)} className="font-mono pointer-coarse:min-h-11" data-testid="template-new-name" />
             </Field>
             <SizeFields draft={size} change={setSize} disabled={busy} />
+            <MemoryNotice recommendedMib={base?.recommended_memory_mib} memoryMib={amount("memory", size.memory)} />
             <p className="text-xs text-muted-foreground">{`${OFFLINE_START} ${HOME_EXCLUDED}`}</p>
             {busy && <p role="status" className="text-xs text-muted-foreground">{KEEPS_STARTING}</p>}
             {failure && <Notice tone="danger" role="alert" data-testid="template-new-failed"><ServerText message={failure} /></Notice>}
@@ -313,18 +316,20 @@ export function LinkedForm({ node, template, draft, version: initial, name, setN
     if (answer.computer) toast.success(readyText(answer.computer.name))
     leave()
   })
-  const ready = !busy && version !== null && name.trim() !== "" && asked !== null
+  const network = useStartingFirewall(node, OFFLINE_POLICY, [template.id, version, follow, name], busy)
+  const ready = network.ready && !busy && version !== null && name.trim() !== "" && asked !== null
   const submit = (event: FormEvent) => {
     event.preventDefault()
     if (!ready) return
+    const request = { name: name.trim(), template: template.id, version, ...asked, ...(network.firewall && { firewall: network.firewall }) }
     if (follow === "independent") {
       void run(async () => {
-        const answer = await launch(node, { action: "independent", name: name.trim(), template: template.id, version, ...asked })
+        const answer = await launch(node, { action: "independent", ...request })
         return isComputerRefusal(answer) ? answer : { computer: answer ?? undefined }
       })
       return
     }
-    void run(() => change(node, { action: "link", name: name.trim(), template: template.id, version, follow: follow === "follow", ...asked }))
+    void run(() => change(node, { action: "link", follow: follow === "follow", ...request }))
   }
   return (
     <DialogForm onSubmit={submit} noValidate>
@@ -359,7 +364,8 @@ export function LinkedForm({ node, template, draft, version: initial, name, setN
           <Input id={`${id}-name`} autoFocus value={name} disabled={busy} autoComplete="off" autoCapitalize="none" spellCheck={false} onChange={(event) => setName(event.target.value)} className="font-mono pointer-coarse:min-h-11" data-testid={`${testId}-name`} />
         </Field>
         <SizeFields draft={size} change={setSize} disabled={busy} />
-        <p className="text-xs text-muted-foreground">{OFFLINE_START}</p>
+        <MemoryNotice recommendedMib={draft?.capabilities.recommended_memory_mib} memoryMib={amount("memory", size.memory)} />
+        {network.editor ?? <p className="text-xs text-muted-foreground">{OFFLINE_START}</p>}
         {busy && <p role="status" className="text-xs text-muted-foreground">{KEEPS_STARTING}</p>}
         {failure && <Notice tone="danger" role="alert" data-testid={`${testId}-failed`}><ServerText message={failure} /></Notice>}
       </DialogBody>
@@ -392,7 +398,7 @@ export function LinkedComputerDialog({ node, template, draft, version, close }: 
 
 /** Publishes the tried candidate `system` as the template's next version: its notes, what goes in and what does not,
  * and who updates and who stays. Stays open on why the node refused it. */
-export function PublishDialog({ node, template, system: systemId, linked, close }: { node: NodeId; template: Template; system: number; linked: Computer[]; close: () => void }) {
+export function PublishDialog({ node, template, system: systemId, linked, close, viewHome, summary }: { node: NodeId; template: Template; system: number; linked: Computer[]; close: () => void; viewHome?: () => void; summary?: string }) {
   const id = useId()
   const returnFocus = useFocusReturn(true)
   const change = useApp((state) => state.changeTemplates)
@@ -438,10 +444,24 @@ export function PublishDialog({ node, template, system: systemId, linked, close 
             </Field>
             <DetailList>
               {system && <DetailRow name={SOURCE}><span>Sealed <When at={system.sealed_ms} /></span></DetailRow>}
-              <DetailRow name={NOT_INCLUDED}>{HOME_EXCLUDED}</DetailRow>
+              <DetailRow name={SYSTEM}>{SYSTEM_PUBLISH}</DetailRow>
+              {viewHome && (
+                <DetailRow name={INITIAL_HOME}>
+                  <span className="flex flex-col items-start gap-1" data-testid="template-publish-initial-home">
+                    <span>{INITIAL_HOME_PUBLISH}</span>
+                    {summary && <span className="font-medium" data-testid="template-publish-home-summary">{summary}</span>}
+                    <Button type="button" size="xs" variant="outline" disabled={busy} className="pointer-coarse:min-h-11" onClick={viewHome} data-testid="template-publish-view-home">
+                      <FolderOpenIcon aria-hidden />
+                      {VIEW}
+                    </Button>
+                  </span>
+                </DetailRow>
+              )}
+              <DetailRow name={NOT_INCLUDED}>{viewHome ? DRAFT_HOME_EXCLUDED : HOME_EXCLUDED}</DetailRow>
               {system && <DetailRow name={SIZE}>{capacityText(system.size_bytes)}</DetailRow>}
+              {system?.admin && <DetailRow name={ADMIN_ACCESS}><span data-testid="template-publish-admin">{adminLabel(system.admin)}</span></DetailRow>}
             </DetailList>
-            <Notice tone="warning">{SECRETS_WARNING}</Notice>
+            <Notice tone="warning">{viewHome ? INITIAL_HOME_SECRETS : SECRETS_WARNING}</Notice>
             <section aria-labelledby={`${id}-who`} className="flex flex-col gap-1 text-sm">
               <h3 id={`${id}-who`} className="font-medium">{WHO_UPDATES}</h3>
               <ul className="flex list-disc flex-col gap-0.5 pl-5 text-xs" data-testid="template-publish-reach">

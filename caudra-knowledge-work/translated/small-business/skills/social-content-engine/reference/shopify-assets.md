@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Shopify product data into content
 
 When Shopify is connected, product photos, titles, descriptions, and prices

@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Candidate communications
 
 Everyone who applied hears back. Drafted in the owner's voice, sent only with approval.

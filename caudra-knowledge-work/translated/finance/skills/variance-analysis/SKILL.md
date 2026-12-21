@@ -4,6 +4,8 @@ description: Decompose financial variances into drivers with narrative explanati
 argument-hint: "<line item> <period> vs <comparison>"
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Variance Analysis
 
 **Important**: This skill assists with variance analysis workflows but does not provide financial advice. All analyses should be reviewed by qualified financial professionals before use in reporting.

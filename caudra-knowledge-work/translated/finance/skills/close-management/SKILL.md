@@ -4,6 +4,8 @@ description: Manage the month-end close process with task sequencing, dependenci
 user-invocable: false
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Close Management
 
 **Important**: This skill assists with close management workflows but does not provide financial advice. All close activities should be reviewed by qualified financial professionals.

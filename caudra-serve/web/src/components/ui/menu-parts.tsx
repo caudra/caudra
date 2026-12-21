@@ -36,6 +36,7 @@ export function MenuActions({ kind, actions, beforeSelect }: {
 }) {
   const { Item, Separator, Shortcut } = menuParts(kind)
   return actions.map((action) => {
+    if (action.visible && !action.visible()) return null
     const { label, icon: Icon, shortcut, destructive, disabled, testId } = action
     return (
       <Fragment key={label}>

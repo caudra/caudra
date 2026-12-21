@@ -4,6 +4,8 @@ description: Sync tasks and refresh memory from your current activity. Use when 
 argument-hint: "[--comprehensive]"
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Update Command
 
 > For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which tools are available as `knowledge-work/caudra/tools.md` describes.

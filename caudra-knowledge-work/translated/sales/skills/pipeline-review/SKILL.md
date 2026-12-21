@@ -4,6 +4,8 @@ description: Stage-by-stage pipeline health check - coverage, aging, conversion,
 argument-hint: "<segment or rep>"
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Pipeline Review
 
 **Rules (apply to every step of this skill):**

@@ -7,7 +7,7 @@ import type { ElicitationSchema, SessionConfigOption } from "@agentclientprotoco
 
 import { FormCard, PermissionCard } from "#web/chat/ask-card"
 import { SESSION_OPTIONS } from "#web/composer/pickers"
-import { SHOWN_LINES } from "@/chat/budget"
+import { SHOWN_CHARS, SHOWN_LINES } from "@/chat/budget"
 import { MODEL_OPTION } from "@/acp/wire"
 import {
   ChatPane,
@@ -259,6 +259,33 @@ describe("a reply's footnotes", () => {
 })
 
 describe("a reply drawn again", () => {
+  test("appending to a long paragraph parses only its unfinished run", () => {
+    const text = "Check **results** with `cargo` now. ".repeat(200)
+    const { render } = mount(<Markdown streaming text={text} />)
+    const parses = spyOn(reactMarkdown, "default")
+    try {
+      render(<Markdown streaming text={`${text}More.`} />)
+      expect(parses).toHaveBeenCalledTimes(1)
+      expect(parses.mock.calls[0]![0].children?.length).toBeLessThan(text.length / 2)
+    } finally {
+      parses.mockRestore()
+    }
+  })
+
+  test("large replies displace old parses before the block count fills up", () => {
+    const page = (index: number) => <Markdown text={String(index).padEnd(SHOWN_CHARS, "x")} />
+    const { render } = mount(page(1))
+    render(page(2))
+    render(page(3))
+    const parses = spyOn(reactMarkdown, "default")
+    try {
+      render(page(1))
+      expect(parses).toHaveBeenCalledTimes(1)
+    } finally {
+      parses.mockRestore()
+    }
+  })
+
   test("parses once, however often its row mounts again, and draws as it did", () => {
     const text = "A **settled** reply.\n\nWith a second paragraph."
     const first = mount(<Markdown text={text} />)

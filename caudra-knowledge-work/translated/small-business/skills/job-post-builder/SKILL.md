@@ -11,6 +11,8 @@ description: >
   Does NOT screen or rank applicants.
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Job Post Builder
 
 Produces a complete hiring packet — job post, interview guide, and offer letter — from a

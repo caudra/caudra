@@ -6,28 +6,25 @@ use caudra_storage::computers::{
 };
 use caudra_storage::id::ComputerId;
 use serde::{Deserialize, Serialize};
-use tokio::time::timeout;
 
 use super::{
     MISSING_HOME, SystemDisk, TEMPLATE_VERSION, UNSUPPORTED, check_deadline, claim, expired,
     private_record, runtime,
 };
-use crate::backend::{BackendError, Cancel, Capture, Command, ExecSpec, FreshSource, ProcessSpec};
+use crate::backend::{BackendError, Cancel, Capture, ExecSpec, FreshSource};
 use crate::desktop::secret;
 #[cfg(debug_assertions)]
 use crate::fake::BACKEND_KIND;
 use crate::name;
 use crate::progress::{Phase, Progress};
+use crate::registry::guest::root_script;
 use crate::registry::{
-    BOOT_SHELL, Computer, ComputerSettings, Computers, Creating, DESKTOP_BOOT_TIMEOUT,
-    DESKTOP_LAUNCH_WAIT, DesktopState, GUEST_ROOT, Launch, OperationLock, ROOT_USER, RegistryError,
-    VNC_PASSWORD_GUEST_PATH, check_size, decode, encode, gone, launch,
+    AdminAccess, Computer, ComputerSettings, Computers, Creating, DesktopState, OperationLock,
+    RegistryError, VNC_PASSWORD_GUEST_PATH, check_size, decode, gone,
 };
 
 const CLONE_GROUP: &str = "clone";
 const COMPUTER: &str = "computer";
-const SETTINGS: &str = "computer's settings";
-const SHELL_FLAGS: &str = "-ec";
 const CONTROL_ARGV0: &str = "caudra-control";
 const FIRST_BOOT: &str = "first";
 const CREATION_BOOT: u64 = 1;
@@ -167,16 +164,21 @@ impl Computers {
         if running == Some(true) && !request.stop {
             return Err(RegistryError::Running(source.name));
         }
-        let from = match running {
-            Some(_) => CloneFrom::Root {
-                group: format!("{CLONE_GROUP}-{}", ComputerId::generate().body()),
-            },
-            None => CloneFrom::System {
-                system: self.next_system(source.id).await?,
-            },
+        let (from, admin) = match running {
+            Some(_) => (
+                CloneFrom::Root {
+                    group: format!("{CLONE_GROUP}-{}", ComputerId::generate().body()),
+                },
+                None,
+            ),
+            None => {
+                let system = self.next_system(source.id).await?;
+                let admin = SystemDisk::read(&self.system(system).await?)?.admin;
+                (CloneFrom::System { system }, Some(admin))
+            }
         };
         let plan = ClonePlan {
-            record: self.clone_record(&source, state.kind, &request.name)?,
+            record: self.clone_record(&source, state.kind, &request.name, admin)?,
             from,
         };
         self.absent(&plan.record.name).await?;
@@ -279,21 +281,8 @@ impl Computers {
         runtime: &str,
         first_boot: bool,
     ) -> Result<(), RegistryError> {
-        let failed = || RegistryError::Invalid(CONTROL_FAILED.to_owned());
-        let mut run = timeout(
-            DESKTOP_LAUNCH_WAIT,
-            self.backend.exec(runtime, &control_spec(first_boot)),
-        )
-        .await
-        .map_err(|_| failed())??;
-        match launch(run.as_mut()).await {
-            Launch {
-                code: Some(0),
-                cut: None,
-                ..
-            } => Ok(()),
-            _ => Err(failed()),
-        }
+        self.run_boot_step(runtime, &control_spec(first_boot), CONTROL_FAILED)
+            .await
     }
 
     pub(in crate::registry) async fn boot_volatile_desktop(
@@ -382,17 +371,23 @@ impl Computers {
             .ok_or_else(|| LifecycleError::Changed(TEMPLATE_VERSION).into())
     }
 
+    /// The record of a copy of `source` named `name`, which takes its administrator access from
+    /// `version`'s when it copies a template version rather than `source`'s own disk.
     fn clone_record(
         &self,
         source: &ComputerRecord,
         kind: ComputerKind,
         name: &str,
+        version: Option<AdminAccess>,
     ) -> Result<ComputerRecord, RegistryError> {
         let mut settings = decode(source)?;
         if kind != ComputerKind::Independent && settings.home_gib.is_none() {
             return Err(RegistryError::Invalid(MISSING_HOME.to_owned()));
         }
         self.check_copy(&settings)?;
+        if let Some(admin) = version {
+            settings.admin = admin;
+        }
         settings.network = ComputerNetwork::None;
         settings.revision = 0;
         settings.volatile_desktop = true;
@@ -454,15 +449,7 @@ impl Computers {
         let mut settings = decode(&current)?;
         if current.desktop_port.is_some() && !volatile_desktop(&settings) {
             settings.volatile_desktop = true;
-            let encoded = encode(&current.name, &settings)?;
-            let (name, id) = (current.name.clone(), current.id);
-            let read = current.settings;
-            if !self
-                .with_store(move |store| store.set_settings_if(&name, id, &read, &encoded))
-                .await?
-            {
-                return Err(LifecycleError::Changed(SETTINGS).into());
-            }
+            self.replace_settings(&current, &settings).await?;
         }
         secret::remove(&self.secrets_dir()?, source.id)?;
         Ok(())
@@ -513,8 +500,9 @@ impl Computers {
             }
             still_wanted(&cancel, state, &copy.name)?;
             let copied = self.lifecycle(copy.id).await?;
-            self.boot_private(copy, &copied, Some(FreshSource::Capture(capture)), None)
-                .await?;
+            let admin = decode(copy)?.admin;
+            let fresh = (FreshSource::Capture(capture), admin);
+            self.boot_private(copy, &copied, Some(fresh), None).await?;
             still_wanted(&cancel, state, &copy.name)?;
             self.retire_disk_password(source).await?;
             let lease = copied.lease().ok_or(LifecycleError::Changed(COMPUTER))?;
@@ -741,26 +729,10 @@ fn still_wanted(cancel: &Cancel, source: &Lifecycle, name: &str) -> Result<(), R
 
 fn control_spec(first_boot: bool) -> ExecSpec {
     let mode = if first_boot { FIRST_BOOT } else { LATER_BOOT };
-    ExecSpec {
-        command: Command::Argv(
-            [
-                BOOT_SHELL,
-                SHELL_FLAGS,
-                CONTROL_SCRIPT,
-                CONTROL_ARGV0,
-                mode,
-                VNC_PASSWORD_GUEST_PATH,
-            ]
-            .map(str::to_owned)
-            .into(),
-        ),
-        process: ProcessSpec {
-            cwd: Some(GUEST_ROOT.to_owned()),
-            user: Some(ROOT_USER.to_owned()),
-            env: Vec::new(),
-        },
-        timeout: Some(DESKTOP_BOOT_TIMEOUT),
-    }
+    root_script(
+        CONTROL_SCRIPT,
+        &[CONTROL_ARGV0, mode, VNC_PASSWORD_GUEST_PATH],
+    )
 }
 
 #[cfg(test)]
@@ -788,8 +760,8 @@ mod tests {
     use crate::desktop::secret;
     use crate::fake::{CannedExec, FakeBackend};
     use crate::registry::{
-        Computer, Computers, CreateRequest, DraftRequest, LinkedRequest, RegistryError,
-        USER_CREATOR,
+        AdminAccess, Computer, Computers, CreateRequest, DraftRequest, LinkedRequest,
+        RegistryError, USER_CREATOR,
     };
 
     const BASE: &str = "dev-ubuntu";
@@ -865,6 +837,7 @@ mod tests {
                 desktop: false,
                 arch: Vec::new(),
                 size_bytes: None,
+                recommended_memory_mib: None,
                 configured: false,
             }]);
             computers
@@ -931,24 +904,29 @@ mod tests {
             .unwrap()
     }
 
-    async fn linked(computers: &Computers) -> Computer {
-        let (template, system) = sealed(computers).await;
+    async fn publish(computers: &Computers, template: ComputerId, system: SystemId) -> u32 {
         let preview = preview(computers, template, system).await;
         computers
             .remove(&preview.record.name, true, Some(&preview.record.id))
             .await
             .unwrap();
         let revision = computers.template(template).await.unwrap().revision;
-        let version = computers
+        computers
             .publish_template(template, revision, system, String::new())
             .await
-            .unwrap();
+            .unwrap()
+    }
+
+    async fn linked(computers: &Computers) -> Computer {
+        let (template, system) = sealed(computers).await;
+        let version = publish(computers, template, system).await;
         let linked = computers
             .new_linked(LinkedRequest {
                 name: LINKED.to_owned(),
                 template,
                 version,
                 follow: true,
+                firewall: None,
                 size: SIZE,
                 home_gib: HOME_GIB,
             })
@@ -1006,6 +984,44 @@ mod tests {
         assert_eq!(read(&computers, LINKED, ROOT_FILE).await, FIRST);
         computers.remove(LINKED, true, Some(&id)).await.unwrap();
         assert_eq!(read(&computers, COPY, HOME_FILE).await, FIRST);
+    }
+
+    #[test_case(&[AdminAccess::Restricted]; "restricted_by_the_next_version")]
+    #[test_case(&[AdminAccess::Restricted, AdminAccess::Allowed]; "allowed_again_by_the_next_version")]
+    #[tokio::test]
+    async fn a_stopped_linked_copy_takes_administrator_access_from_the_version_it_copies(
+        versions: &[AdminAccess],
+    ) {
+        let fixture = Fixture::new();
+        let computers = fixture.open().await;
+        let linked = linked(&computers).await;
+        let id = Some(&linked.record.id);
+        let template = linked.lifecycle.template.unwrap();
+        computers.stop(LINKED, id).await.unwrap();
+        for admin in versions {
+            computers.start(LINKED, id).await.unwrap();
+            computers.stop(LINKED, id).await.unwrap();
+            computers.set_admin(DRAFT, &template, *admin).await.unwrap();
+            let revision = computers.template(template).await.unwrap().revision;
+            let system = computers.seal_template(template, revision).await.unwrap();
+            publish(&computers, template, system).await;
+        }
+        let source = computers.get(LINKED).await.unwrap();
+
+        let copy = computers
+            .clone_computer(request(&source, false))
+            .await
+            .unwrap();
+
+        let expected = *versions.last().unwrap();
+        assert_ne!(source.settings.admin, expected);
+        assert_eq!(copy.settings.admin, expected);
+        assert_eq!(
+            fixture
+                .backend
+                .restricted(&runtime(&copy.record, &copy.lifecycle)),
+            !expected.is_allowed()
+        );
     }
 
     #[tokio::test]
@@ -1339,7 +1355,7 @@ mod tests {
         let source = computers.get(WORK).await.unwrap();
         let plan = ClonePlan {
             record: computers
-                .clone_record(&source.record, ComputerKind::Independent, COPY)
+                .clone_record(&source.record, ComputerKind::Independent, COPY, None)
                 .unwrap(),
             from: CloneFrom::Root {
                 group: GROUP.to_owned(),

@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Gotchas
 
 Failure modes that produce a list nobody calls, or worse, one that damages the owner.

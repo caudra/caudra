@@ -14,7 +14,7 @@ use caudra_link::Acting;
 use caudra_storage::StateDir;
 use caudra_storage::id::SessionId;
 #[cfg(target_os = "linux")]
-use caudra_storage::sessions::{process_started, session_lease_pids};
+use caudra_storage::sessions::{holds_session_lease, process_started};
 use hmac::{Hmac, KeyInit, Mac};
 use http::header::{AUTHORIZATION, HOST, ORIGIN, UPGRADE, WWW_AUTHENTICATE};
 use http::uri::Authority;
@@ -1137,9 +1137,9 @@ pub(crate) fn claimed_session(headers: &HeaderMap) -> Option<SessionId> {
 }
 
 /// The session `headers` claim, once the process at the other end of this server's own socket holds
-/// its lease. Each request reads the lease's holders from the kernel afresh, then checks that the
-/// process with the connecting ID is still the one that connected, so a process that reused the ID
-/// of an exited one cannot pass for it.
+/// its lease. Each request asks the kernel afresh whether that process holds it, then checks that
+/// the process with the connecting ID is still the one that connected, so a process that reused the
+/// ID of an exited one cannot pass for it.
 ///
 /// This separates sessions from each other and from processes that only hold the server's secret.
 /// It is no boundary against a process of the same user that can rewrite the state directory or
@@ -1157,8 +1157,8 @@ pub(crate) fn proven_session(
         return None;
     };
     let session = claimed_session(headers)?;
-    match session_lease_pids(state_dir, session) {
-        Ok(holders) if holders.contains(pid) => {
+    match holds_session_lease(state_dir, session, *pid) {
+        Ok(true) => {
             if process_started(*pid).ok() == Some(*started) {
                 Some(session)
             } else {
@@ -1166,7 +1166,7 @@ pub(crate) fn proven_session(
                 None
             }
         }
-        Ok(_) => {
+        Ok(false) => {
             tracing::debug!(%session, pid, "{SESSION_NOT_HELD}");
             None
         }

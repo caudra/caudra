@@ -4,6 +4,8 @@ description: Prepare journal entries with proper debits, credits, and supporting
 argument-hint: "<entry type> [period]"
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Journal Entry Preparation
 
 > See [CONNECTORS.md](../../CONNECTORS.md) for tool categories and `knowledge-work/caudra/tools.md` to check and use connected tools.

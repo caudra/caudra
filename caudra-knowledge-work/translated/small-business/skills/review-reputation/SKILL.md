@@ -16,6 +16,8 @@ description: >
   them back," or "are customers happy."
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Review and Reputation
 
 Know what customers are saying, answer it in the owner's voice, and notice the ones quietly walking away.

@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Environment Setup for scvi-tools
 
 This reference covers installation and environment configuration for scvi-tools.

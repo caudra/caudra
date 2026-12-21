@@ -218,10 +218,10 @@ test("a shell command shows laid out until the reader turns that off, for every 
   const { card, output } = fixture("shell")
   const commandOf = async (id: string) => {
     await call(page, id, "completed", { toolName: "shell", card, output }, { rawInput: { command: CHAINED_COMMAND } })
-    const row = toolRow(page, id)
-    const toggle = row.locator(".tool-toggle").first()
+    const tool = page.getByTestId("tool-card").filter({ has: page.locator(".tool-target", { hasText: id }) })
+    const toggle = tool.locator(".tool-toggle")
     if ((await toggle.getAttribute("aria-expanded")) === "false") await toggle.click()
-    return row.getByTestId("code-block").first()
+    return tool.getByTestId("code-block").first()
   }
 
   const first = await commandOf(`${LAID_OUT_PREFIX}-1`)

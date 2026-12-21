@@ -6,12 +6,15 @@ import { promisify } from "node:util"
 
 import { BTW_ANSWER, BTW_QUESTION, BTW_REFINE_ANSWER, PLAN_READY_DONE, PLAN_READY_PROMPT, PLAN_READY_REPLY, PLAN_READY_STEPS } from "./model"
 import { PLAN_MODE, switchMode } from "./settings"
-import { startSession } from "./actions"
+import { choosePlace, sessionAfter, startSession } from "./actions"
+import { SESSION_OPTIONS } from "../src/composer/pickers"
 import { PLAN_READY_TEXTS } from "../client/src/acp/controls"
 import { RESULT_ACTIONS, SUMMARY_ACTIONS } from "../client/src/btw/words"
 
 /** What the session tells the model on a run in Plan. */
 const PLAN_REMINDER = "Plan mode ACTIVE"
+const BUILD_MODE = "Build"
+const PROJECT_CONFIG_VERSION = 9
 const exec = promisify(execFile)
 
 interface Runtime {
@@ -104,7 +107,7 @@ test("a finished plan waits under Needs you, and Implement plan runs it in Build
   await expect(panel.getByText(BTW_ANSWER, { exact: true })).toBeVisible()
   await refine.click()
   await expect(panel.getByText(BTW_REFINE_ANSWER, { exact: true })).toBeVisible()
-  await panel.getByRole("button", { name: RESULT_ACTIONS.plan, exact: true }).click()
+  await panel.getByRole("button", { name: RESULT_ACTIONS.chat, exact: true }).click()
   await expect(panel).toHaveCount(0)
   const input = chatOf(page, session).getByTestId("prompt")
   await expect(input).toHaveValue(BTW_REFINE_ANSWER)
@@ -125,6 +128,36 @@ test("a finished plan waits under Needs you, and Implement plan runs it in Build
   const opened = implemented.map((request) => from(request, PLAN_READY_STEPS))
   expect(opened.map((messages) => [messages.length > 0, messages.some((message) => message.includes(PLAN_REMINDER))])).toEqual([[true, false]])
   expect(errors).toEqual([])
+})
+
+test("a project whose default mode is Plan starts its sessions in Plan unless the starter picks Build", async ({ page }, info) => {
+  const runtime: Runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
+  const project = join(runtime.project, `default-plan-${info.project.name}`)
+  await mkdir(join(project, ".caudra"), { recursive: true })
+  await writeFile(join(project, ".caudra", "caudra.toml"), `version = ${PROJECT_CONFIG_VERSION}\n[ui]\ndefault_mode = "plan"\n`)
+  const sessionMode = page.getByRole("group", { name: SESSION_OPTIONS, exact: true }).getByRole("combobox", { name: "Mode", exact: true })
+
+  for (const mode of [PLAN_MODE, BUILD_MODE]) {
+    await page.goto("/")
+    await page.evaluate(() => {
+      localStorage.clear()
+      sessionStorage.clear()
+    })
+    const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
+    await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
+    const before = new URL(page.url()).pathname
+    const flow = await choosePlace(page, project)
+    const chip = flow.getByTestId("starter-mode")
+    await expect(chip).toHaveText(PLAN_MODE)
+    if (mode !== PLAN_MODE) {
+      await chip.click()
+      await page.getByRole("option", { name: new RegExp(`^${mode}`) }).click()
+      await expect(chip).toHaveText(mode)
+    }
+    await flow.getByTestId("new-session").click()
+    await sessionAfter(page, before)
+    await expect(sessionMode).toHaveText(mode)
+  }
 })
 
 test("Refine plan hides the card until the page loads again, and Clear context and implement opens the fresh session", async ({ page }, info) => {

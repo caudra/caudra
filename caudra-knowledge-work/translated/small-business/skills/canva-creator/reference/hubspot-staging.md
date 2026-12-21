@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # HubSpot Campaign Staging Reference
 
 Requires: **HubSpot Marketing Hub Professional** (or higher).  

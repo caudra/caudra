@@ -36,6 +36,8 @@ const USER_CONTROLS = "the user controls the desktop, so no input was sent"
 const RELEASE_BUILD = /[\\/]release[\\/]/
 const KERNEL_DOWNLOADING = "Downloading the Linux kernel"
 const LEFT = " left"
+/** A catalog image the machine downloads on create, by the size its manifest gives. */
+const DOWNLOAD_SIZE = /\d MB download$/
 const CANCEL = "Cancel"
 const OTHER_IMAGE = "Other image"
 const LOAD_ARCHIVE = "Load from archive…"
@@ -411,8 +413,8 @@ test("a person follows a create in the list, cancels one, sees one fail, and cre
   test.skip(RELEASE_BUILD.test(runtime.binary), "a release build runs no in-memory computers")
   const project = testInfo.project.name
   const [paced, refused, loaded] = ["e2e-paced", "e2e-refused", "e2e-archive"].map((prefix) => `${prefix}-${project}`) as [string, string, string]
-  /** Neither its name nor its title is a catalog image's, so the catalog's unavailable images stay unavailable for
-   * the next project. */
+  /** Neither its name nor its title is a catalog image's, so the catalog's downloads stay downloads for the next
+   * project. */
   const archived = `caudra/${loaded}:local`
   const directory = await mkdtemp(join(tmpdir(), "caudra-e2e-archive-"))
   await signIn(page, runtime)
@@ -428,9 +430,11 @@ test("a person follows a create in the list, cancels one, sees one fail, and cre
     await expect(hint).toBeHidden()
     await page.getByTestId("computer-create-image").click()
     await shot(page, "dialog-images", testInfo)
-    await page.locator('[data-testid="computer-create-image-option"][data-availability="unavailable"]').first().click()
-    await expect(hint.locator("code")).toContainText("--tag dev-ubuntu")
-    await expect(page.getByTestId("computer-create-submit")).toBeDisabled()
+    const download = page.locator('[data-testid="computer-create-image-option"][data-availability="download"]').first()
+    await expect(download).toContainText(DOWNLOAD_SIZE)
+    await download.click()
+    await expect(hint).toBeHidden()
+    await expect(page.getByTestId("computer-create-submit")).toBeEnabled()
     await shot(page, "dialog", testInfo)
     await page.getByRole("button", { name: CANCEL, exact: true }).click()
 
@@ -582,11 +586,17 @@ async function createAndUse(page: Page, name: string, terminalTab: string, testI
   const create = page.getByTestId("computer-new")
   await create.click()
   await page.getByTestId("computer-create-name").fill(name)
+  const dialog = page.getByTestId("computer-create-dialog")
+  await dialog.getByTestId("disposable-network").click()
+  await dialog.getByTestId("firewall-preset-web").click()
+  await expect(dialog.getByTestId("computer-create-submit")).toBeDisabled()
+  await dialog.getByTestId("disposable-network-consent").click()
   await page.getByTestId("computer-create-submit").click()
   await expect(page.getByTestId("computer-create-dialog")).toBeHidden()
   const row = page.locator(`[data-testid="computer-row"][data-computer="${name}"]`)
   await expect(row.getByTestId("computer-state")).toHaveAttribute("data-state", "running")
 
+  await expect(row.getByTestId("computer-firewall")).toContainText("Restricted · 2")
   await row.getByTestId("computer-open-terminal").click()
   const tab = page.locator(terminalTab).filter({ visible: true })
   await expect(tab).toBeVisible()

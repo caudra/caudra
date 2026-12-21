@@ -4,6 +4,8 @@ description: Pre-deployment verification checklist. Use when about to ship a rel
 argument-hint: "[service or release name]"
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # /knowledge-work:engineering-deploy-checklist
 
 > See [CONNECTORS.md](../../CONNECTORS.md) for tool categories and `knowledge-work/caudra/tools.md` to check and use connected tools.

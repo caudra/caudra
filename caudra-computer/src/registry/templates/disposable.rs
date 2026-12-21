@@ -4,7 +4,8 @@ use caudra_storage::id::ComputerId;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    Computer, Computers, DraftRequest, RANDOM_SUFFIX_LEN, RegistryError, Size, TEMPLATE_VERSION,
+    AdminAccess, Computer, Computers, DraftRequest, RANDOM_SUFFIX_LEN, RegistryError, Size,
+    TEMPLATE_VERSION,
 };
 use crate::firewall::{Mode, Policy};
 use crate::name;
@@ -17,8 +18,16 @@ const MINUTE_MS: u64 = 60_000;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DisposableSource {
-    Image { image: String, digest: String },
-    Template { template: ComputerId, version: u32 },
+    Image {
+        image: String,
+        digest: String,
+        #[serde(default, skip_serializing_if = "AdminAccess::is_allowed")]
+        admin: AdminAccess,
+    },
+    Template {
+        template: ComputerId,
+        version: u32,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -33,7 +42,7 @@ pub struct DisposableRequest {
 }
 
 impl Computers {
-    async fn published_system(
+    pub(super) async fn published_system(
         &self,
         template: ComputerId,
         version: u32,
@@ -53,17 +62,20 @@ impl Computers {
         version: u32,
         size: Size,
         home_gib: u32,
+        firewall: Policy,
     ) -> Result<Computer, RegistryError> {
         name::validate(&name)?;
         self.check_disks(&size, home_gib)?;
         let system = self.published_system(template, version).await?;
-        let record = self.child_record(&name, template, size, home_gib).await?;
+        let record = self
+            .child_record(&name, template, system, size, home_gib)
+            .await?;
         self.reserve_private(
             record,
             Some(Origin::Independent { from: Some(system) }),
             home_gib,
             Some(version),
-            Policy::offline(),
+            firewall.normalize()?.policy,
         )
         .await
     }
@@ -104,21 +116,30 @@ impl Computers {
         let suffix = ComputerId::generate().body();
         let name = format!("disposable-{}", &suffix[suffix.len() - RANDOM_SUFFIX_LEN..]);
         let (mut record, from) = match source {
-            DisposableSource::Image { image, digest } => {
+            DisposableSource::Image {
+                image,
+                digest,
+                admin,
+            } => {
                 let base = self
-                    .base_record(DraftRequest {
-                        name,
-                        image,
-                        digest,
-                        size,
-                        home_gib,
-                    })
+                    .base_record(
+                        DraftRequest {
+                            name,
+                            image,
+                            digest,
+                            size,
+                            home_gib,
+                        },
+                        admin,
+                    )
                     .await?;
                 (base, None)
             }
             DisposableSource::Template { template, version } => {
                 let system = self.published_system(template, version).await?;
-                let child = self.child_record(&name, template, size, home_gib).await?;
+                let child = self
+                    .child_record(&name, template, system, size, home_gib)
+                    .await?;
                 (child, Some(system))
             }
         };

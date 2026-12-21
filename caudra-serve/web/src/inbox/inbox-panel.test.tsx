@@ -7,7 +7,6 @@ import {
   COMMISSIONS_PATH,
   commissionPath,
   INBOX_PATH,
-  inboxEvents,
   itemPath,
   REVISION_CONFLICT,
   STALE_REVIEW,
@@ -317,14 +316,6 @@ test("showing more reads the page after the last one", async () => {
 
   expect(document.querySelectorAll(ITEM)).toHaveLength(2)
   expect(byTestId("inbox-more")).toBeNull()
-})
-
-test.each([
-  ["event: inbox\ndata: {\"version\":1}\n\n", 1, ""],
-  ["event: inbox\ndata: {\"version\":1}\n\n: keep-alive\n\nevent: inbox\ndata: {\"version\":2}\n\nevent: in", 2, "event: in"],
-  ["event: other\ndata: {}\n\n", 0, ""],
-])("the event stream %p tells %p changes", (text, count, rest) => {
-  expect(inboxEvents(text)).toEqual({ count, rest })
 })
 
 test("a commission awaiting approval shows who asked whom and what, and approving it from its review sends the revision read", async () => {

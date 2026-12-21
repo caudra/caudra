@@ -11,6 +11,8 @@ use std::future;
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::body::Body;
+use futures_util::StreamExt;
 use tokio::sync::watch;
 use tokio::time::{self, Instant};
 
@@ -100,6 +102,17 @@ impl Lifetime {
                 },
             }
         }
+    }
+}
+
+impl Hold {
+    pub(crate) fn through(self, body: Body) -> Body {
+        Body::from_stream(body.into_data_stream().inspect(move |chunk| {
+            let _held = &self;
+            if chunk.is_err() {
+                tracing::debug!("media stream failed after headers");
+            }
+        }))
     }
 }
 

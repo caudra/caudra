@@ -332,7 +332,11 @@ export function createChatRuntime(
       },
       questionResolved: (resolved) => dispatch({ type: "QuestionResolved", ...over, resolved }),
       permissionResolved: (resolved) => dispatch({ type: "PermissionResolved", ...over, resolved }),
-      boundary: ({ sessionId, runId, cwd }) => dispatch({ type: "BoundaryCrossed", ...over, sessionId, runId: runId ?? null, ...(cwd === undefined ? {} : { cwd }) }),
+      boundary: ({ sessionId, runId, cwd, reason }) => dispatch({
+        type: "BoundaryCrossed", ...over, sessionId, runId: runId ?? null,
+        ...(cwd === undefined ? {} : { cwd }),
+        ...(reason === "replayOverflow" && { refresh: true }),
+      }),
     }
   }
 
@@ -568,7 +572,7 @@ export function createChatRuntime(
       case "NewSession":
         over(
           effect.channel,
-          (through) => through.newSession(effect.cwd, effect.model),
+          (through) => through.newSession(effect.cwd, effect.model, effect.mode),
           (opened) => ({ type: "NewSessionAnswered", request: effect.request, sessionId: opened.sessionId, configOptions: opened.configOptions ?? [], meta: opened._meta }),
           (error) => ({ type: "NewSessionFailed", request: effect.request, channel: effect.channel, error })
         )

@@ -7,6 +7,7 @@ import { lastLogged, loggedSince, startSession } from "./actions"
 import { finger } from "./finger"
 import { HOLD_PROMPT, HOLD_STATUS, IMAGE_PROMPT, IMAGE_REPLY, QUEUE_PROMPT, QUEUE_REPLY, STEER_PROMPT, STEER_REPLY } from "./model"
 import { LIST_TOP_PX } from "../client/src/chat/follow"
+import { chooseTab, openNewTab } from "./tabs"
 import { backToLatest, revealEarlier, shoot } from "./timeline"
 
 const CODE_LINES = 2100
@@ -326,7 +327,14 @@ test("streaming follows, releases across late media sizes, resumes, and saved te
   await expect(page.getByTestId("timeline")).toHaveAttribute("data-follow", "released")
   await backToLatest(page)
   await expect(page.getByText("Tail marker.", { exact: true })).toBeVisible()
-  expect(await page.locator(".markdown[data-streaming] [data-stream-word]").last().evaluate((word) => getComputedStyle(word).animationName)).toMatch(/^stream-(word-)?reveal$/)
+  const word = page.locator(".markdown[data-streaming] [data-stream-word]").last()
+  await expect(word).toHaveCSS("animation-name", /^stream-(word-)?reveal$/)
+  await expect(word).toHaveCSS("animation-fill-mode", "none")
+  await page.emulateMedia({ reducedMotion: "reduce" })
+  await expect(word).toHaveCount(0)
+  await expect(page.getByText("Tail marker.", { exact: true })).toBeVisible()
+  await page.emulateMedia({ reducedMotion: "no-preference" })
+  await expect(word).toBeVisible()
   await atEnd(page)
   await page.getByTestId("stop").click()
   await expect(page.getByTestId("chat")).toHaveAttribute("data-busy", "false")
@@ -335,6 +343,53 @@ test("streaming follows, releases across late media sizes, resumes, and saved te
   expect(await page.locator(".markdown[data-streaming]").count()).toBe(0)
   expect(await page.locator("[data-stream-word]").count()).toBe(0)
   expect(await page.locator(".markdown > *").evaluateAll((nodes) => nodes.some((node) => getComputedStyle(node).animationName.includes("stream-reveal")))).toBe(false)
+})
+
+test("a hidden chat receives a reply without drawing it and returns with the draft intact", async ({ page }) => {
+  await start(page)
+  const sessionId = sessionOf(page)
+  const draft = "Keep this draft"
+  const text = "Reply received in another tab."
+  const prompt = page.getByTestId("prompt")
+  await prompt.fill(draft)
+  await openNewTab(page, "new-chat")
+  await expect(prompt).toBeHidden()
+  const seq = await lastLogged(page)
+  const update = { sessionUpdate: "agent_message_chunk", messageId: "background", content: { type: "text", text } }
+  await frame(page, { jsonrpc: "2.0", method: "session/update", params: { sessionId, update } })
+  await expect.poll(async () => (await loggedSince(page, seq)).some((entry) => entry.msg.sessionUpdate === update.sessionUpdate)).toBe(true)
+  await paint(page)
+  await expect(page.getByTestId("message-list")).not.toContainText(text)
+  await chooseTab(page, (scope) => scope.locator(`[data-testid="chat-tab"][data-session-id="${sessionId}"]`))
+  await expect(prompt).toHaveValue(draft)
+  await expect(page.getByTestId("message-list")).toContainText(text)
+  await atEnd(page)
+  await page.getByTestId("stop").click()
+})
+
+test("a reply that finishes in a hidden page only builds its Markdown on return", async ({ page }) => {
+  await start(page)
+  const hidden = (value: boolean) => page.evaluate(value => {
+    if (value) Object.defineProperty(document, "hidden", { configurable: true, value })
+    else Reflect.deleteProperty(document, "hidden")
+    document.dispatchEvent(new Event("visibilitychange"))
+  }, value)
+  const marker = "Last hidden word"
+  const list = page.getByTestId("message-list")
+  const draft = "Draft kept through the turn"
+  await page.getByTestId("prompt").fill(draft)
+  await hidden(true)
+  const seq = await lastLogged(page)
+  await say(page, `${"A **word** in `text` ".repeat(300)}**${marker}**`)
+  await expect.poll(async () => (await loggedSince(page, seq)).some(entry => entry.msg.sessionUpdate === "agent_message_chunk")).toBe(true)
+  await page.getByTestId("stop").click()
+  await expect(page.getByTestId("chat")).toHaveAttribute("data-busy", "false")
+  await paint(page)
+  await expect(list).not.toContainText(marker)
+  await hidden(false)
+  await expect(list.locator("strong").filter({ hasText: marker })).toBeVisible()
+  await expect(page.getByTestId("prompt")).toHaveValue(draft)
+  await atEnd(page)
 })
 
 test("thousands of code lines keep completed DOM unchanged per delta", async ({ page }, info) => {

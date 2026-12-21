@@ -23,7 +23,9 @@ A session on the server reaches a linked machine's computers when a `computer` c
 
 ## Create a computer
 
-In `New computer`, choose a machine and an image or [template](#publish-a-template). Names start with a lowercase letter and can also contain digits and hyphens. The catalog offers two images:
+In `New computer`, choose a machine. If it has a [published template](#publish-a-template), `Start from` lets you select the template and its version or start from an image. Otherwise you see only the image picker. Names start with a lowercase letter and can also contain digits and hyphens.
+
+The catalog offers two images:
 
 | Image | What it holds | Processors |
 |---|---|---|
@@ -38,6 +40,16 @@ The new computer shows in the list as soon as the machine accepts it, with a pro
 
 An independent computer created from an image gets 2 virtual CPUs, 4 GiB of memory, a 16 GiB disk and `public` internet access by default. [`[computers]`](/docs/configuration/#computers) changes these defaults. Its `max_running` limits how many computers can run on one machine, 4 by default. Drafts, previews and disposables count too. At the limit, Caudra names the running computers so you can stop one first.
 
+### Memory an image recommends
+
+An image recommends a memory size in MiB with the label `ai.caudra.computer.memory`, such as `ai.caudra.computer.memory="2048"`. `desktop-ubuntu` recommends 2 GiB. With less than 2 GiB, Chromium may fail to open pages, showing error code 11. When a computer gets less than its image recommends, Caudra warns and still creates or resizes it:
+
+- `New computer`, `New template`, `Start disposable`, and `Change size…` show the warning under the size fields.
+- `caudra computer create` and `caudra computer set` print it as a `warning:` line.
+- An agent's `computer.get` returns it in `memory_warning`.
+
+A valid label on the image overrides the catalog's recommendation. Caudra ignores a label that is not a whole number from 1 to 262144.
+
 ## Choose what survives a stop
 
 Each computer owns its files. The choice you make at creation determines which ones you get back.
@@ -50,6 +62,29 @@ Each computer owns its files. The choice you make at creation determines which o
 | Clone | Independent copy | Independent copy | None |
 
 Existing computers stay independent. A linked computer loses changes outside `/home` even on an idle stop or a restart for a size change. Install software for repeated use in the template. Files in the linked computer's home can still change how that software runs.
+
+## Administrator access
+
+In both catalog images, the `ubuntu` user runs `sudo` without a password, and no account has a password to log in with. Terminals, commands and the agent's calls run as `ubuntu`. Agents use `sudo -n` for administrator work, such as installing packages.
+
+**Administrator access** decides whether programs in a computer can become root:
+
+| Setting | Effect |
+|---|---|
+| Allowed | The default. The image decides. Both catalog images allow `sudo`. |
+| Restricted | Each start turns off `sudo`, `su` and every other set-user-ID program. Terminals, commands, and file reads and writes run as the image's user. If Caudra cannot turn them off, it stops the computer, or deletes it if it was just created. |
+
+- Restrict access in **New computer** or **Start disposable** when you start from an image, or pass `--restrict-admin` to `caudra computer create`, `disposable` or `run`. The image must run its programs as a user other than root.
+- To change an independent computer, stop it and choose **Administrator access…**, or run `caudra computer admin NAME restricted`.
+- A template draft is never restricted, so `Admin terminal` keeps working. Set the access in the draft, and the versions you seal from it next keep it. Linked computers and disposables take the access from their version, and clones keep the setting of the computer they copy.
+- Existing computers and versions keep allowed access.
+
+> [!WARNING]
+> While access is allowed, any program that runs as `ubuntu` can become root, including one that a file in `/home` starts at login. A linked computer keeps `/home` across starts, so such a file regains root at each start, even though the system is fresh. Restrict access when you do not trust what runs in the computer.
+>
+> Restricting access does not undo what root already changed. A computer that ran with access allowed, and a version sealed from a draft, are only as trustworthy as what ran as root in them.
+>
+> Releases before 0.3.0-preview.2 start a restricted independent computer with access allowed, and forget the setting if they change the computer's size. They refuse to start a restricted template version.
 
 ## Publish a template
 
@@ -65,7 +100,7 @@ stateDiagram-v2
   Published --> Draft: Prepare another version
 ```
 
-1. In `Templates`, choose `New template`. Use a local `dev-ubuntu` or `desktop-ubuntu` image you trust. Check its digest against your source. A matching local tag alone does not establish who built it.
+1. In `Templates`, choose `New template`. Use a local `dev-ubuntu` or `desktop-ubuntu` image you trust. Check its digest against your source. A matching local tag alone does not establish who built it. For memory, enter a size in GiB that equals a whole number of MiB, such as `0.5` for 512 MiB.
 2. Open `Admin terminal` in the draft to install packages as root. The draft starts offline. Give it [network access](#change-a-firewall) if needed. Its computers do not inherit that access.
 3. Keep secrets out of the system, including package credentials and private keys. Caudra excludes `/home` and uses temporary storage for `/root`, `/run`, `/tmp`, `/var/tmp` and `/var/log` in the draft. It cannot find all secrets you install elsewhere. Deleting a file does not guarantee its contents are gone from disk.
 4. Choose `Stop and seal`, or `Seal` if the draft is stopped. This ends work in the draft. Choose `Try in a preview` and test the software in the disposable computer that opens.
@@ -73,9 +108,24 @@ stateDiagram-v2
 
 The draft can stay stopped. Keep its base image on the machine. A missing image or incompatible version prevents a start rather than switching the computer to another version. You cannot turn a personal computer into a template or base one template on another.
 
+### Set up the initial home
+
+`Initial home` sets the files a new computer gets in `/home/ubuntu`. For example, add a `.bashrc` or a starter project. Each computer gets its own copy at creation. Updating the template never replaces those files in an existing home.
+
+1. Start the draft and choose `Edit Initial home`. Create a file, upload one or edit a text file. The editor works directly in `/etc/skel`.
+2. To reuse settings from the draft, choose `Import from draft /home`. Select files or folders in `/home/ubuntu` and choose `Review`. Check what runs at login and look for secrets. Existing files stay as they are unless you choose `Replace`.
+3. After sealing, choose `View Initial home` to check the files in the sealed version. This starts a temporary offline computer and needs a free running slot. You still need to test the version in a preview.
+
+The editor skips files over 64 KiB, links and common sources of private data such as `.ssh`. Import up to 300 entries at a time. If files change during review, refresh the list and review them again.
+
+> [!WARNING]
+> Files marked `Excluded` in `/etc/skel` still go to new computers. Check them in `Admin terminal` before sealing. The editor cannot detect every secret.
+
 ### Choose the next system version
 
-`Follow new versions` gives a linked computer the current version the next time it starts. `Stay on this version` pins it. To switch all followers back, select an older version and choose `Make current`. Running computers keep their system until they stop. Neither action restores older files in `/home`.
+`Follow new versions` gives a linked computer the current version the next time it starts. `Stay on this version` pins it. Later, use the computer's row menu to pin its version or follow the template again. To use a different template, create a new computer from it and copy the files you need.
+
+To switch all followers back, select an older version and choose `Make current`. Running computers keep their system until they stop. Switching versions does not restore older files in `/home`.
 
 Before deleting a version, check which computers and later versions still need it. Stop computers using that system and move their pins first. If another version depends on it, remove that dependency first. `Finish deleting` retries an interrupted deletion.
 
@@ -120,6 +170,23 @@ Review changes before applying them. On a running computer, a confirmed change c
 
 To share rules, open `Firewalls` and choose `New profile`. Editing an individual computer affects only that computer. For a profile edit, review every affected computer and check each result. Some changes can succeed while others fail.
 
+### Choose firewall presets
+
+Open `Firewalls` to see the exact destinations, protocols and ports in each built-in preset. Choose presets under `Network` when starting a disposable or creating a computer from a template or an image with networking enabled. You can also apply presets to an existing computer.
+
+| Preset | Access |
+|---|---|
+| `Offline` | No outbound traffic or DNS |
+| `Web browsing` | TCP ports 80 and 443 on any public address, with DNS for any name |
+| `GitHub` | TCP port 443 on the listed GitHub hosts |
+| `Development` | TCP port 443 on selected package and toolchain hosts for npm, Python, Rust and Go |
+| `Ubuntu updates` | TCP ports 80 and 443 on the listed Ubuntu archive, security and ports hosts |
+| `Internet` | Public TCP and UDP, except ports reserved for name resolution |
+
+Combine presets to allow all their destinations. Choose `Offline` or `Internet` alone. `Web browsing` already covers every port in the other restricted presets. To customize a preset for several computers, choose `Duplicate as profile`.
+
+Presets have version numbers. A saved shortcut, profile or computer keeps its copy of the rules when a preset changes. Select the new version to review its rules. Confirm any wider access before applying it. A shortcut never saves your confirmation.
+
 ### When Caudra cannot confirm a firewall
 
 An unreachable machine has not confirmed a block. Reconnect and check the computer again. If the firewall is unknown, block access before granting more. Caudra tries to block traffic or stop the computer if it cannot verify a change.
@@ -131,7 +198,7 @@ After updating Caudra, stop and start computers still running the older runtime 
 The firewall blocks private networks, cloud metadata and the machine's own addresses. It controls DNS requests and blocks a name that resolves to a private address. Bear these limits in mind:
 
 - A hostname rule permits connections to addresses learned through DNS. Other sites on the same address can be reachable too.
-- Rules do not inspect URLs or decrypt traffic. A permitted service can receive data or carry encrypted DNS requests.
+- Rules restrict destinations and ports. They do not filter HTTP methods, inspect URLs or decrypt traffic. A permitted service can receive uploads or carry encrypted DNS requests.
 - A destination check cannot predict which addresses a name will resolve to. The firewall checks the machine's own addresses when the computer connects.
 
 ## Change the size of a computer
@@ -178,9 +245,9 @@ Each row shows the computer's state, image and creator. `Open desktop` appears w
 
 ## Agents
 
-The agent can use `computer.images({ published: true })` to find published versions. With approval, `computer.create` can pin a linked computer to a version or start a disposable for that session. Both start offline. Only you can edit a draft, publish a version, clone disks, keep a disposable or widen its firewall.
+The agent can use `computer.images({ published: true })` to find published versions. With approval, `computer.create` can pin a linked computer to a version or start a disposable for that session. Both start offline. Only you can edit a draft, publish a version, change administrator access, clone disks, keep a disposable or widen its firewall.
 
-The agent drives computers with the `computer` module of [`code`](/docs/code/#modules). `exec` runs a command to its end and returns its output, filtered as `shell` output is. `terminal` opens a shell the agent types into with `send` and reads with `since` or `screen`. `read`, `write`, `upload`, and `download` move files in and out. `await help("computer")` returns every call with its signature.
+The agent drives computers with the `computer` module of [`code`](/docs/code/#modules). `exec` runs a command to its end and returns its output, filtered as `shell` output is. `terminal` opens a shell the agent types into with `send` and reads with `since` or `screen`. `read`, `write`, `upload`, and `download` move files in and out as the image's user. `await help("computer")` returns every call with its signature.
 
 On an image with a desktop, such as `desktop-ubuntu`, the agent can also use the desktop. `screenshot` saves a picture of the screen on your machine for the agent to look at. `click`, `double_click`, `move`, `drag`, and `scroll` point at places in that screenshot, `type` and `key` send keystrokes, and `clipboard` reads or sets the clipboard. The agent takes a screenshot before its first click or keystroke, since those go through the connection the screenshot opened. The agent still runs shell work with `exec` and terminals, which are faster and return text. On an image without a desktop, these calls fail with "image has no desktop".
 

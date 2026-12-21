@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Gotchas
 
 Failure modes that lose a customer, miss a deadline, or embarrass the owner. This skill touches every message the business receives, so its mistakes are public.

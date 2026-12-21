@@ -99,6 +99,8 @@ pub(crate) const APPS_SNAPSHOT_EVENT: &str = "apps";
 /// An app was published, rolled back or removed, or its state changed: its revision or state
 /// clock moved. A removed app names no revision.
 pub(crate) const APPS_EVENT: &str = "apps_changed";
+/// The hub's inbox may have changed: its version moved. Told only where the hub routes mail.
+pub(crate) const INBOX_EVENT: &str = "inbox";
 /// The last event of a stream that reached its age, which its page answers
 /// by opening another at once, still showing what it heard until the new
 /// snapshot replaces it.
@@ -419,7 +421,7 @@ pub(crate) struct NodePresence {
 /// that linked, unlinked, was revoked, or shared a policy since the server
 /// started, the lists of the server's own node and of each linked one, and
 /// the clock of each board of the server's own node, the clock of the
-/// signed-in devices, and where each installed app stands.
+/// signed-in devices, where each installed app stands, and the version of the hub's inbox.
 #[derive(Default)]
 struct Told {
     sessions: BTreeMap<SessionId, SessionStatus>,
@@ -429,6 +431,7 @@ struct Told {
     boards: Arc<BTreeMap<String, u64>>,
     devices: u64,
     apps: Arc<BTreeMap<String, AppStand>>,
+    inbox: Option<u64>,
 }
 
 /// An `apps_changed` event, and one app of an `apps` event. A removed app has neither revision
@@ -460,6 +463,13 @@ impl<'a> From<&'a AppStand> for AppsTold<'a> {
 #[cfg_attr(test, derive(Deserialize))]
 pub(crate) struct DevicesTold {
     pub clock: u64,
+}
+
+/// An `inbox` event: the hub's inbox may have changed.
+#[derive(Serialize)]
+#[cfg_attr(test, derive(Deserialize))]
+pub(crate) struct InboxTold {
+    pub version: u64,
 }
 
 /// What a node lists, each as its event tells it, `None` until first
@@ -737,6 +747,8 @@ struct Sources {
     clock: Arc<Mutex<SessionsClock>>,
     devices: watch::Receiver<u64>,
     apps: Arc<AppFrames>,
+    /// The version of the hub's inbox, where it routes mail.
+    inbox: Option<watch::Receiver<u64>>,
 }
 
 /// The sessions open anywhere as last asked.
@@ -759,7 +771,8 @@ impl EventHub {
     /// opens, and stops with `stop`. Every stream opens with `info`. The
     /// sessions and lists of the nodes linked to `links` are told as they
     /// announce them, the lists of `projects` as it says they changed, and
-    /// the clock of the signed-in devices as `devices` moves it. Each poll
+    /// the clock of the signed-in devices as `devices` moves it, and the
+    /// version of the hub's `inbox` as it moves. Each poll
     /// reads where the installed `apps` stand, which other processes publish
     /// and call too, so a change is told within a poll wherever it was made.
     #[expect(clippy::too_many_arguments)]
@@ -772,6 +785,7 @@ impl EventHub {
         projects: Arc<Projects>,
         devices: watch::Receiver<u64>,
         apps: Arc<AppFrames>,
+        inbox: Option<watch::Receiver<u64>>,
         stop: CancellationToken,
     ) -> Self {
         let (joins, joined) = mpsc::unbounded_channel();
@@ -785,6 +799,7 @@ impl EventHub {
             clock: Arc::default(),
             devices,
             apps,
+            inbox,
         };
         tokio::spawn(sources.run(joined, stop));
         Self {
@@ -811,6 +826,7 @@ impl Sources {
         let mut changes = self.projects.changes().subscribe();
         let mut seen = Seen::default();
         let mut devices = self.devices.clone();
+        let mut inbox = self.inbox.clone();
         let mut server = self.info.clone();
         let mut info = json(&*server.borrow_and_update());
         let mut sent = Told::default();
@@ -859,6 +875,7 @@ impl Sources {
                 () = linked_changes(self.links.as_deref()), if open => {}
                 Ok(()) = changes.changed(), if asking => {}
                 Ok(()) = devices.changed(), if open => {}
+                () = inbox_changes(inbox.as_mut()), if open => {}
                 Ok(()) = server.changed(), if open => {
                     info = json(&*server.borrow_and_update());
                     streams.retain(|stream| stream.opening.is_some() || stream.send(INFO_EVENT, &info));
@@ -915,6 +932,7 @@ impl Sources {
                 boards: Arc::clone(&seen.boards),
                 devices: *devices.borrow_and_update(),
                 apps: Arc::clone(&seen.apps),
+                inbox: inbox.as_mut().map(|inbox| *inbox.borrow_and_update()),
             };
             let asking = !streams.is_empty() || !waiting.is_empty();
             if let Some(clock) = lists.clock
@@ -1155,6 +1173,16 @@ async fn linked_changes(links: Option<&LinkHub>) {
     }
 }
 
+/// Wakes as the hub's inbox may have changed; never without one.
+async fn inbox_changes(inbox: Option<&mut watch::Receiver<u64>>) {
+    if let Some(inbox) = inbox
+        && inbox.changed().await.is_ok()
+    {
+        return;
+    }
+    future::pending().await
+}
+
 /// Waits until the device of one of `streams` is signed out, so the hub
 /// frees its slot and connection though hyper, stuck writing to a client
 /// that stopped reading, never polls the stream's body again.
@@ -1266,6 +1294,10 @@ fn changes(sent: &Told, current: &Told) -> Vec<(&'static str, String)> {
             health_clock: None,
         });
     let apps = apps.chain(removed).map(|told| (APPS_EVENT, json(&told)));
+    let inbox = current
+        .inbox
+        .filter(|version| sent.inbox != Some(*version))
+        .map(told_inbox);
     sessions
         .chain(nodes)
         .chain(own)
@@ -1273,6 +1305,7 @@ fn changes(sent: &Told, current: &Told) -> Vec<(&'static str, String)> {
         .chain(boards)
         .chain(devices)
         .chain(apps)
+        .chain(inbox)
         .collect()
 }
 
@@ -1337,7 +1370,7 @@ fn list_changes<'a>(
 /// every node presence in it, when it has any, then the lists of the
 /// server's own node and of each linked node: its projects, its terminals,
 /// its session list clock, its computers clock, then each of its browsers, the clock of the
-/// signed-in devices, and last where each app stands.
+/// signed-in devices, where each app stands, and last the version of the hub's inbox.
 /// However many there are, a stream opens with them all, ahead of its
 /// buffer.
 fn opening(info: &str, current: &Told) -> Vec<(&'static str, String)> {
@@ -1359,6 +1392,7 @@ fn opening(info: &str, current: &Told) -> Vec<(&'static str, String)> {
         .chain(lists)
         .chain([told_devices(current.devices)])
         .chain([told_apps(&current.apps)])
+        .chain(current.inbox.map(told_inbox))
         .collect()
 }
 
@@ -1369,6 +1403,10 @@ fn told_apps(clocks: &BTreeMap<String, AppStand>) -> (&'static str, String) {
 
 fn told_devices(clock: u64) -> (&'static str, String) {
     (DEVICES_EVENT, json(&DevicesTold { clock }))
+}
+
+fn told_inbox(version: u64) -> (&'static str, String) {
+    (INBOX_EVENT, json(&InboxTold { version }))
 }
 
 fn told_clock(node: &str, clock: u64) -> (&'static str, String) {
@@ -1535,6 +1573,7 @@ mod tests {
     const PROJECTS_DATA: &str = r#"{"node":"self","tree":[]}"#;
     const TERMINALS_DATA: &str = r#"{"node":"self","terminals":[]}"#;
     const COMPUTERS_CLOCK: u64 = 3;
+    const INBOX_VERSION: u64 = 4;
     #[cfg(target_os = "linux")]
     const NODE_FIELD: &str = "node";
     #[cfg(target_os = "linux")]
@@ -1681,6 +1720,7 @@ mod tests {
             apps: Arc::new(AppFrames::new(state_dir.clone(), None)),
             state_dir,
             devices: watch::Sender::new(0).subscribe(),
+            inbox: None,
         }
     }
 
@@ -2666,6 +2706,21 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_stream_opens_with_the_inbox_version_last_where_the_hub_routes_mail() {
+        let opened = opening(
+            SERVER_INFO,
+            &Told {
+                inbox: Some(INBOX_VERSION),
+                ..listing(1, &[PROJECT_ID])
+            },
+        );
+
+        let (name, data) = opened.last().unwrap();
+        let told: InboxTold = serde_json::from_str(data).unwrap();
+        assert_eq!((*name, told.version), (INBOX_EVENT, INBOX_VERSION));
+    }
+
     #[test_case(listing(1, &[PROJECT_ID]), &[]; "nothing_changed")]
     #[test_case(listing(2, &[PROJECT_ID]), &[SESSIONS_EVENT]; "the_clock_moved")]
     #[test_case(
@@ -2685,6 +2740,7 @@ mod tests {
     )]
     #[test_case(Told { devices: 1, ..listing(1, &[PROJECT_ID]) }, &[DEVICES_EVENT]; "the_devices_changed")]
     #[test_case(Told { apps: app_clocks(1), ..listing(1, &[PROJECT_ID]) }, &[APPS_EVENT]; "an_app_changed")]
+    #[test_case(Told { inbox: Some(INBOX_VERSION), ..listing(1, &[PROJECT_ID]) }, &[INBOX_EVENT]; "the_inbox_changed")]
     #[test_case(listing(1, &[PROJECT_ID, OTHER_PROJECT_ID]), &[BROWSER_EVENT]; "a_browser_came")]
     #[test_case(listing(1, &[]), &[BROWSER_EVENT]; "a_browser_went")]
     fn only_the_lists_that_changed_are_told(current: Told, told: &[&str]) {

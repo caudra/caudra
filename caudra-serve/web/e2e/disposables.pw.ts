@@ -33,6 +33,7 @@ const runtimeOf = async (): Promise<Runtime> => JSON.parse(await readFile(proces
 async function signIn(page: Page, runtime: Runtime) {
   const { stdout } = await promisify(execFile)(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
   await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
+  await page.waitForFunction((key) => localStorage.getItem(key) !== null, DEVICE_TOKEN)
 }
 
 async function shot(page: Page, state: string, testInfo: TestInfo) {

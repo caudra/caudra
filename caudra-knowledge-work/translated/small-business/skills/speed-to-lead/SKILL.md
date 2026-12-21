@@ -16,6 +16,8 @@ description: >
   inquiry as readily as for a standing setup.
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Speed to Lead
 
 Answer every inbound inquiry fast, in the owner's voice, without the owner having to be at their desk.

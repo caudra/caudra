@@ -3,6 +3,8 @@ name: start
 description: Set up your bio-research environment and explore available tools. Use when first getting oriented with these skills, checking which literature, drug-discovery, or visualization MCP servers are connected, or surveying available analysis skills before starting a new project.
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Bio-Research Start
 
 > See [CONNECTORS.md](../../CONNECTORS.md) for the tool categories and `knowledge-work/caudra/tools.md` to check which servers are connected.

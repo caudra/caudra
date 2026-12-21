@@ -58,6 +58,10 @@ body { overflow: hidden; }
     margin-inline-start: -1.5rem;
     pointer-events: none;
   }
+  .project-nav :not(:hover, :focus-within) > .row-menu:not(:has([data-state="open"])) {
+    margin-inline-start: -1.75rem;
+    pointer-events: none;
+  }
 }
 button, [role="button"] { touch-action: manipulation; }
 .terminal-prediction {
@@ -132,8 +136,10 @@ button, [role="button"] { touch-action: manipulation; }
 }
 
 @layer base {
-  :is([data-fold="folded"], [data-fold="folded"] :has([data-fold-toggle])) > :not([data-fold-toggle], [data-fold-keep], :has([data-fold-toggle])) {
-    display: none !important;
+  @scope ([data-fold="folded"]) {
+    :is(:scope, :has([data-fold-toggle])) > :not([data-fold-toggle], [data-fold-keep], :has([data-fold-toggle])) {
+      display: none !important;
+    }
   }
   [data-fold="folded"]:is([data-slot="dialog-content"], [data-slot="alert-dialog-content"], [data-slot="sheet-content"]) {
     height: auto !important;

@@ -3,6 +3,8 @@ name: account-context
 description: 360-degree view of an account - CRM data, recent email threads, docs, transcripts, and internal chat chatter, synthesized into one brief. Use when the user asks "tell me about [account]" (an existing customer; for a prospect, knowledge-work/sales/account-research), "account context for [name]", "what's going on with [account]", or "catch me up on [account]".
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Account Context
 
 **Rules (apply to every step of this skill):**

@@ -33,11 +33,11 @@ use tracing::{debug, info, warn};
 use crate::asks::{ClientProfile, cancel_unsent, permission_answer, settle};
 use crate::auth::{AUTHENTICATE, auth_method};
 use crate::catalog::{MODELS_FAVORITE, MODELS_LIST};
-use crate::commands::cd_args;
 use crate::child_work::{
     BackgroundOutcome, ChildView, SUBAGENT_CANCEL, StopOutcome, TASK_BACKGROUND, TASK_KILL,
     agent_background, promotion_refused, shell_stop, split_child_session, unknown_task,
 };
+use crate::commands::cd_args;
 use crate::editors::ConnectionEditors;
 use crate::errors::{
     INITIALIZE_FIRST, PAUSED, PAUSED_KIND, POLICY_DENIED_KIND, SHUTTING_DOWN, being_removed,
@@ -49,10 +49,11 @@ use crate::goal_state::GoalState;
 #[cfg(test)]
 use crate::lifecycle::StartStep;
 use crate::lifecycle::{
-    CloseContext, Closing, FailedRuntime, Incarnation, LiveFork, Reopen, StartContext,
-    StartRequest, asks_to_leave_notice, load_response, resume_for, spawn_close, spawn_start,
+    CloseContext, Closing, FailedRuntime, Incarnation, LiveFork, META_MODE, Reopen, StartContext,
+    StartRequest, asks_to_leave_notice, default_mode, load_response, resume_for, spawn_close,
+    spawn_start,
 };
-use crate::listing::{list_sessions, with_prompts};
+use crate::listing::{RELATIVE_CWD, list_sessions, with_prompts};
 use crate::methods;
 use crate::native::SAVE_PERMISSION_RULE;
 use crate::outbound::{
@@ -67,7 +68,7 @@ use crate::prompt_queue::{
 };
 use crate::restore::{TranslatedReplay, read_replay, stored_spans};
 use crate::server::{Connection, ConnectionRole, Incoming, Queued, Server, SessionSlot};
-use crate::session::{SessionState, in_force_meta};
+use crate::session::{SessionState, acp_mode_id, in_force_meta};
 use crate::tabs::{TAB_SESSION, withdraw_client};
 use crate::transcript::{ReplayExtent, TranscriptSpan};
 use crate::translate::META_NAMESPACE;
@@ -89,6 +90,8 @@ pub(crate) const SESSION_SET_MODE: &str = "session/set_mode";
 const SESSION_SET_CONFIG_OPTION: &str = "session/set_config_option";
 pub(crate) const SESSION_CANCEL: &str = "session/cancel";
 pub(crate) const SESSION_CANCEL_FENCED: &str = "_caudra/session/cancel";
+/// The mode a new session opens in when its client names none, asked before it starts one.
+pub(crate) const SESSION_DEFAULTS: &str = "_caudra/session/defaults";
 const SESSION_METHOD_PREFIX: &str = "session/";
 const VALUE_ID_EXPECTED: &str = "config option expects a value id";
 const BOOLEAN_EXPECTED: &str = "config option expects a boolean value";
@@ -105,6 +108,11 @@ pub(crate) const MAX_STARTS_IN_FLIGHT: usize = 64;
 #[serde(rename_all = "camelCase")]
 struct SessionScoped {
     session_id: SessionId,
+}
+
+#[derive(Deserialize)]
+struct SessionDefaultsRequest {
+    cwd: PathBuf,
 }
 
 #[derive(Deserialize)]
@@ -546,6 +554,7 @@ impl Server {
             estimate::TOKENS_ESTIMATE => self.estimate_tokens(caller, &raw),
             AUTHENTICATE => self.authenticate(caller, &raw),
             MODELS_LIST => self.list_models(caller),
+            SESSION_DEFAULTS => self.session_defaults(caller, &raw),
             MODELS_FAVORITE => self.mark_favorite(caller, &raw),
             QUEUE_LIST | QUEUE_GET | QUEUE_EDIT | QUEUE_REMOVE | QUEUE_MOVE | QUEUE_PLACE
             | QUEUE_SEND | QUEUE_ADMISSION | QUEUE_DELIVERY => {
@@ -588,6 +597,27 @@ impl Server {
 
     pub(crate) fn client(&self, connection: ConnectionId) -> Option<&ClientProfile> {
         self.connections.get(&connection)?.client.as_ref()
+    }
+
+    /// Answers with the mode a session the client starts in `cwd` without naming one opens in.
+    fn session_defaults(&self, caller: Caller, raw: &Value) {
+        let Some(client) = self.client(caller.connection).cloned() else {
+            return self.respond(caller, Err(invalid_request(INITIALIZE_FIRST)));
+        };
+        let request = match parse_params::<SessionDefaultsRequest>(raw) {
+            Ok(request) if request.cwd.is_absolute() => request,
+            Ok(_) => return self.respond(caller, Err(invalid_params(RELATIVE_CWD))),
+            Err(error) => return self.respond(caller, Err(error)),
+        };
+        let Some(connection) = self.reach(caller.connection).cloned() else {
+            return;
+        };
+        smol::spawn(async move {
+            let mode = default_mode(&client, request.cwd).await;
+            let answer = json!({ META_MODE: acp_mode_id(mode == StoredMode::Plan) });
+            connection.respond(caller.request, ext_response(&answer));
+        })
+        .detach();
     }
 
     fn tool_output(&self, caller: Caller, raw: &Value) {
@@ -988,7 +1018,12 @@ impl Server {
                         reading.observe(&connection, lines, through, observer)?;
                         return ext_response(&answer);
                     }
-                    let unsent = reading.attach(&connection, lines, through)?;
+                    let unsent = reading.attach(
+                        &connection,
+                        lines,
+                        through,
+                        transcript.as_ref().map(|_| &session),
+                    )?;
                     cancel_unsent(state, &unsent);
                     let mut response = load_response(state, self.model_specs.get(), &client);
                     if plan_choice {
@@ -1389,11 +1424,7 @@ impl Server {
                     match setting {
                         SelectedSetting::Model(selected) => state.adopt_model(*selected),
                         SelectedSetting::Mode(selected) => {
-                            let ModeSelected { mode, model } = *selected;
-                            state.adopt_model(model);
-                            state.plan = mode.plan_target();
-                            state.current_mode.set(mode);
-                            state.report_mode();
+                            state.adopt_mode(*selected);
                             let selected = state.mode_id();
                             // A tab's runtime may have told the clients of this pick already.
                             if !state.tab || state.told_mode != selected {
@@ -1967,7 +1998,7 @@ mod tests {
     };
     use crate::outbound::{
         AskKind, BOUNDARY_METHOD, Frame, LOAD_ADMITTED_BYTES, REQUEST_REFUSED,
-        REQUEST_RESOLVED_METHOD, Rendering,
+        REQUEST_RESOLVED_METHOD, Rendering, UNSHOWN_METHOD,
     };
     use crate::policy::{ABOVE_CAP, NEW_SESSIONS_OFF, OUTSIDE_ROOTS, RUNS_CODE, RemotePolicy};
     use crate::prompt_queue::QUEUE_CHANGED;
@@ -1981,6 +2012,7 @@ mod tests {
         allow_once, assert_turn_of, caller, effort_model, history_items, mcp_form, no_server, owe,
         owed_request, permission_manager, project_dir, selected_permission, settled, state_dir,
     };
+    use crate::transcript::{META_TRANSCRIPT, TAIL_MAX_BYTES};
     use crate::translate::META_NAMESPACE;
     use crate::turn::{
         DELIVERY_INTERRUPT, DELIVERY_QUEUE, DELIVERY_STEER, META_DELIVERY, META_PROMPT_ID,
@@ -4220,6 +4252,49 @@ mod tests {
                 "{second:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_structured_tail_load_limits_the_unsaved_part_of_an_active_turn() {
+        let mut test = TestServer::with_session();
+        store_history(test.session().headless().session_id.id());
+        let saved = test.session().headless().saved_run.clone();
+        test.session().outbound.keep_runs(saved.clone());
+        let large = "x".repeat(TAIL_MAX_BYTES);
+        for text in [large.as_str(), STEER_TEXT] {
+            test.session().outbound.run_update(
+                &test.sid,
+                Some(TURN_RUN),
+                crate::translate::user_text(text, STEER_PROMPT_ID),
+                None,
+                None,
+            );
+        }
+        let (id, frames) = test.connect();
+        let connection = test.server.connections.get_mut(&id).unwrap();
+        connection.client.as_mut().unwrap().structured = true;
+        connection.outbound.structured(true);
+        let mut request = load(PROMPT_ID, &test.sid);
+        request["params"]["_meta"] = json!({META_NAMESPACE: {META_TRANSCRIPT: {"tail": true}}});
+        test.server.server.handle_message(id, request);
+        test.settle_next();
+        let replay = through_answer(&frames, PROMPT_ID);
+        assert!(
+            replay.last().unwrap()["result"]["_meta"][META_NAMESPACE][META_TRANSCRIPT].is_object()
+        );
+        assert!(replay.iter().any(|frame| frame["method"] == UNSHOWN_METHOD));
+        let texts: Vec<_> = replay
+            .iter()
+            .filter_map(|frame| frame["params"]["update"]["content"]["text"].as_str())
+            .collect();
+        assert!(texts.contains(&STEER_TEXT));
+        assert!(!texts.contains(&large.as_str()));
+        saved.begin().stored(TURN_RUN);
+        assert!(
+            frames
+                .drain()
+                .any(|frame| frame.message()["method"] == BOUNDARY_METHOD)
+        );
     }
 
     #[test]

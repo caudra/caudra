@@ -8,7 +8,7 @@ import { attachmentsWaiting } from "@/sessions/send-to"
 import { CenterArea } from "#web/center/center-area"
 import { activeTab, chatTab, chatTabId, groupOrder, HOME_TAB, tabId } from "@/center/model"
 import { sessionTitle } from "#web/chat/chat-pane"
-import { emptySession } from "@/chat/reducer"
+import { emptySession, reduce } from "@/chat/reducer"
 import { TooltipProvider } from "#web/components/ui/tooltip"
 import { contextAttachment } from "@/composer/draft"
 import type { BrowserNews } from "@/events/stream"
@@ -157,6 +157,22 @@ test("chats with the same title show their working folders until renamed", async
   expect(label(SESSION)).not.toContain("project")
 })
 
+test("a hidden chat skips incoming frames and catches up when shown", async () => {
+  const store = signedOutStore()
+  const session = { ...emptySession(SESSION, DIR), readiness: "ready" as const }
+  store.setState({ connection: "online", sessions: { [SESSION]: session }, refresh: async () => undefined, refreshTerminals: async () => undefined, reached: () => undefined })
+  store.getState().openCenterTab(chatTab(SESSION, SELF_NODE))
+  await mount(store)
+  const chat = document.querySelector(CHAT)!
+  await act(async () => store.getState().focusCenterTab(tabId(FIRST)))
+  const running = reduce(session, [{ type: "turn-started", promptId: "prompt" }])
+  await act(async () => store.setState({ sessions: { [SESSION]: running } }))
+  expect(chat.getAttribute("data-busy")).toBe("false")
+  await act(async () => store.getState().focusCenterTab(chatTabId(SESSION)))
+  expect(document.querySelector(CHAT)).toBe(chat)
+  expect(chat.getAttribute("data-busy")).toBe("true")
+})
+
 test("two chats sit side by side, each showing its own session", async () => {
   const store = signedOutStore()
   store.setState({
@@ -280,6 +296,7 @@ test("a chat tab names its whole title and directory in its tooltip, and its ses
   expect(tab.title).toBe(`${LONG_TITLE}\n${DIR}`)
   expect(document.querySelector(TITLE_INPUT)).toBeNull()
 
+  await act(async () => store.getState().focusCenterTab(tabId(FIRST)))
   await act(async () => {
     await import("#web/sessions/rename-form")
     store.getState().setRenaming(SESSION)

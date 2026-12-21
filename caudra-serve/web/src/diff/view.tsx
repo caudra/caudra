@@ -61,6 +61,15 @@ type Views = { old: EditorView | null; new: EditorView | null }
 
 const destroyViews = ({ old, new: next }: Views) => { old?.destroy(); next?.destroy() }
 
+/** Hiding a tab resizes every editor to zero. CodeMirror requests a measure for that resize
+ * on a timer, which can fire after the tab reopens and force layout inside every skipped file.
+ * It measures again on intersection. Always keep explicit requests with read/write callbacks. */
+class FitEditor extends EditorView {
+  override requestMeasure: EditorView["requestMeasure"] = request => {
+    if (request || this.dom.checkVisibility?.({ contentVisibilityAuto: true }) !== false) super.requestMeasure(request)
+  }
+}
+
 export type LineWidget = LineWidgetSpec & { render: () => ReactNode }
 
 export type DiffViewProps = {
@@ -287,12 +296,13 @@ export default function DiffView(props: DiffViewProps) {
       lineActionSlot.of([]), minimapFeed(() => handlers.current.minimap()),
       linesMeasured(() => handlers.current.sized()),
     ]
+    const Editor = fit ? FitEditor : EditorView
     const created = {
-      old: mode === "split" && oldHost.current ? new EditorView({ parent: oldHost.current, state: EditorState.create({
+      old: mode === "split" && oldHost.current ? new Editor({ parent: oldHost.current, state: EditorState.create({
         doc: withoutFinalBreak(latest.current.old),
         extensions: [base, reading({ path }), numbered("old", () => latest.current.excerpt), EditorState.readOnly.of(true), mirrorOccurrences(() => views.current.new), EditorView.contentAttributes.of({ "aria-label": `Before ${path}` })],
       }) }) : null,
-      new: newHost.current ? new EditorView({ parent: newHost.current, state: EditorState.create({
+      new: newHost.current ? new Editor({ parent: newHost.current, state: EditorState.create({
         doc: shownText(latest.current.next, editable),
         extensions: [
           base, mode === "unified" ? [oldNumbers, deletedOccurrences, deletedFind] : mirrorOccurrences(() => views.current.old), numbered("new", () => latest.current.excerpt), EditorState.readOnly.of(!editable),

@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # MCP server map
 
 Required and optional MCP servers per skill, plus each skill's fallback with no server. The router uses this to avoid recommending something that will partially fail, and to offer the fallback path instead.

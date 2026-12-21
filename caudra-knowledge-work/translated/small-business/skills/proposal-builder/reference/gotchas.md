@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Gotchas
 
 Failure modes that lose money or lose the job. Proposals are binding documents — a mistake here has a dollar value attached.

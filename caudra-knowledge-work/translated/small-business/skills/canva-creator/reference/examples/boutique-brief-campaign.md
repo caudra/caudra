@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Worked Example: Retail Boutique Brief → Campaign
 
 **Business:** Bloom & Thread — women's clothing boutique, Charleston SC  

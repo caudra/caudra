@@ -4,6 +4,8 @@ description: Generate a daily or weekly digest of activity across all connected 
 argument-hint: "[--daily | --weekly | --since <date>]"
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Digest Command
 
 > For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which tools are available as `knowledge-work/caudra/tools.md` describes.

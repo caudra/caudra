@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # PO Drafting and Vendor Emails
 
 Turning an approved buy list into documents, and the gate in front of both.

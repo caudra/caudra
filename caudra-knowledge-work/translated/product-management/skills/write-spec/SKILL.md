@@ -4,6 +4,8 @@ description: Write a feature spec or PRD from a problem statement or feature ide
 argument-hint: "<feature or problem statement>"
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Write Spec
 
 > For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which tools are available as `knowledge-work/caudra/tools.md` describes.

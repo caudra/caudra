@@ -21,6 +21,38 @@ class SyncTests(unittest.TestCase):
             self.assertEqual(SYNC["mark"](pack, ["gone.md"]), 0)
             self.assertEqual(SYNC["recorded_translations"](pack), {"keep.md": "old"})
 
+    def test_marking_adds_the_change_notice_to_a_changed_file_once(self):
+        notice = "Modified by Caudra."
+        cases = {
+            "SKILL.md": ("---\nname: x\n---\n\nOld.\n", "---\nname: x\n---\n\nNew.\n"),
+            "README.md": ("Old.\n", "New.\n"),
+            "run.py": (
+                "#!/usr/bin/env python3\nold()\n",
+                "#!/usr/bin/env python3\nnew()\n",
+            ),
+            "same.md": ("Same.\n", "Same.\n"),
+        }
+        expected = {
+            "SKILL.md": f"---\nname: x\n---\n\n<!-- {notice} -->\n\nNew.\n",
+            "README.md": f"<!-- {notice} -->\n\nNew.\n",
+            "run.py": f"#!/usr/bin/env python3\n# {notice}\nnew()\n",
+            "same.md": "Same.\n",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            pack = SYNC["Pack"]("example", directory, {"change_notice": notice})
+            pack.dest.mkdir()
+            pack.translated.mkdir()
+            pack.manifest.write_text(
+                json.dumps({"files": {name: "hash" for name in cases}})
+            )
+            for name, (upstream, translation) in cases.items():
+                (pack.dest / name).write_text(upstream)
+                (pack.translated / name).write_text(translation)
+            for _ in range(2):
+                self.assertEqual(SYNC["mark"](pack, list(cases)), 0)
+            for name, text in expected.items():
+                self.assertEqual((pack.translated / name).read_text(), text, name)
+
     def test_missing_input_preserves_previous_copy(self):
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory)

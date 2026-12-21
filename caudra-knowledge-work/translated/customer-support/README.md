@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Customer Support
 
 Customer support skills for Caudra. They provide ticket triage, escalation management, response drafting, customer research, and knowledge base authoring for support teams.

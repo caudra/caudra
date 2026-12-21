@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Triage rules
 
 Three buckets. The whole value of this skill is that the first bucket is short and correct.

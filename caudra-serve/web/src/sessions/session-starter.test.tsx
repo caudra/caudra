@@ -2,11 +2,14 @@ import { afterEach, expect, mock, spyOn, test } from "bun:test"
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
+import { OPTION_UNAVAILABLE } from "@/acp/controls"
+import { MODE_BUILD, MODE_PLAN, type StartMode } from "@/acp/wire"
 import type { ChatPlacement } from "@/center/model"
 import type { Draft } from "@/composer/draft"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import type { Project } from "@/projects/api"
 import SessionStarter, { CHOOSE_PLACE } from "#web/sessions/session-starter"
+import { DEFAULT_MODE_NOTE, START_MODE_FEATURE } from "@/sessions/start"
 import { createAppStore, StoreContext } from "@/store"
 
 const STARTED = "s-started"
@@ -23,7 +26,7 @@ afterEach(() => {
   mock.restore()
 })
 
-function mountStarter({ cwd, sends, projectTree = [APP], setup }: { cwd?: string; sends?: boolean; projectTree?: Project[] | null; setup?: () => Response } = {}) {
+function mountStarter({ cwd, sends, projectTree = [APP], setup, offersIncognito }: { cwd?: string; sends?: boolean; projectTree?: Project[] | null; setup?: () => Response; offersIncognito?: boolean } = {}) {
   spyOn(globalThis, "fetch").mockImplementation((() => new Promise<Response>(() => undefined)) as unknown as typeof globalThis.fetch)
   const store = createAppStore({
     fetch: (async (path: string) => path === "/api/setup" && setup ? setup() : Response.json([])) as unknown as typeof globalThis.fetch,
@@ -34,13 +37,14 @@ function mountStarter({ cwd, sends, projectTree = [APP], setup }: { cwd?: string
     newPromptId: () => crypto.randomUUID(),
     setTimeout: () => () => undefined,
   })
-  const newSession = mock(async (_cwd: string, _model?: string, _node?: NodeId, _placement?: ChatPlacement): Promise<string | null> => {
+  const newSession = mock(async (_cwd: string, _model?: string, _node?: NodeId, _placement?: ChatPlacement, _mode?: StartMode): Promise<string | null> => {
     store.setState({ activeSessionId: STARTED })
     return STARTED
   })
   const submitDraft = mock((_session: string, _draft: Draft, _delivery: string) => true)
   const setDraft = mock((_session: string, _draft: Draft) => undefined)
   const complete = mock((_session: string) => undefined)
+  if (offersIncognito) spyOn(store.getState().incognito, "available").mockResolvedValue(true)
   store.setState({ connection: "online", followEvents: () => {}, refreshLooked: async () => {}, markLooked: () => {}, nodeListing: { kind: "listed", nodes: [] }, projectTree, newSession, submitDraft, setDraft, refreshProjects: async () => undefined })
   const container = document.createElement("div")
   document.body.append(container)
@@ -49,7 +53,7 @@ function mountStarter({ cwd, sends, projectTree = [APP], setup }: { cwd?: string
   act(() =>
     root.render(
       <StoreContext.Provider value={store}>
-        <SessionStarter place={cwd === undefined ? undefined : { cwd }} placement={PLACEMENT} sends={sends} complete={complete} />
+        <SessionStarter place={cwd === undefined ? undefined : { cwd }} placement={PLACEMENT} sends={sends} complete={complete} offersIncognito={offersIncognito} />
       </StoreContext.Provider>
     )
   )
@@ -89,6 +93,16 @@ function toggle(container: HTMLElement) {
   const button = container.querySelector<HTMLButtonElement>("button[aria-pressed]")!
   act(() => button.click())
 }
+
+test("the submit label says when starting a session also sends a prompt", () => {
+  const { container } = mountStarter({ cwd: APP.root })
+  const submit = container.querySelector('[data-testid="new-session"]')!
+  expect(submit.textContent).toBe("Start session")
+  write(container, PROMPT)
+  expect(submit.textContent).toBe("Start and send")
+  write(container, "  ")
+  expect(submit.textContent).toBe("Start session")
+})
 
 test("choosing a fresh worktree is reversible and a failed chat retries at the created root", async () => {
   const { store, container, newSession, submitDraft } = mountStarter({ cwd: APP.root, projectTree: [REPO] })
@@ -250,6 +264,132 @@ test("the picker that opened for want of a place stays open when a place arrives
   act(() => store.setState({ projectTree: [APP] }))
 
   expect([chip(container).getAttribute("aria-expanded"), chip(container).getAttribute("title")]).toEqual(["true", APP.root])
+})
+
+const modeChip = (container: HTMLElement) => container.querySelector<HTMLElement>('[data-testid="starter-mode"]')
+const OTHER = { ...APP, id: "other", root: "/work/other" }
+
+function offerModes(store: ReturnType<typeof createAppStore>, defaults: (cwd: string) => StartMode | null) {
+  const sessionDefaults = mock(async (cwd: string) => {
+    const mode = defaults(cwd)
+    return mode && { mode }
+  })
+  return act(async () => store.setState({ serverFeatures: [START_MODE_FEATURE], sessionDefaults }))
+}
+
+const enter = (element: HTMLElement) => act(async () => { element.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })) })
+const pickerOptions = () => [...document.querySelectorAll<HTMLElement>('[role="option"]')]
+const effortChip = (container: HTMLElement) => container.querySelector<HTMLButtonElement>('[data-testid="starter-effort"]')
+const MODEL = { id: "local/a", name: "A", provider: "local", contextWindow: 8192, fast: false, efforts: ["low", "high"] }
+const SECOND_MODEL = { ...MODEL, id: "local/b", name: "B", efforts: ["medium", "high"] }
+const CATALOG = { defaultModel: MODEL.id, models: [MODEL, SECOND_MODEL] }
+
+async function chooseEffort(container: HTMLElement, name: string) {
+  await enter(effortChip(container)!)
+  await enter(pickerOptions().find(option => option.textContent === name)!)
+}
+
+test("the starter offers the selected model's efforts and Default leaves the chat alone", async () => {
+  const { store, container, newSession, submitDraft } = mountStarter({ cwd: APP.root })
+  const setOption = mock(async () => OPTION_UNAVAILABLE)
+  act(() => store.setState({ serverFeatures: ["session/new/model"], modelCatalog: CATALOG, setOption }))
+  expect(effortChip(container)?.textContent).toBe("Effort: Default")
+  await enter(effortChip(container)!)
+  expect(pickerOptions().map(option => option.textContent)).toEqual(["Default", ...MODEL.efforts])
+  await enter(pickerOptions()[2]!)
+  expect(effortChip(container)?.textContent).toBe("Effort: high")
+  await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="starter-model"]')!.click())
+  await act(async () => document.querySelectorAll<HTMLButtonElement>('ul[aria-label="Models"] li button:first-child')[1]!.click())
+  expect(effortChip(container)?.textContent).toBe("Effort: Default")
+  await chooseEffort(container, "medium")
+  await chooseEffort(container, "Default")
+  expect(newSession).not.toHaveBeenCalled()
+  write(container, PROMPT)
+  await start(container)
+  expect(newSession.mock.calls[0]?.[1]).toBe(SECOND_MODEL.id)
+  expect(setOption).not.toHaveBeenCalled()
+  expect(submitDraft).toHaveBeenCalledTimes(1)
+})
+
+test("the effort resets on catalog invalidation and stays out of incognito", async () => {
+  const { store, container } = mountStarter({ cwd: APP.root, offersIncognito: true })
+  await act(async () => store.setState({ serverFeatures: ["session/new/model"], modelCatalog: CATALOG }))
+  await chooseEffort(container, "high")
+  act(() => store.setState({ modelCatalog: { ...CATALOG, models: [{ ...MODEL, efforts: [] }] } }))
+  expect(effortChip(container)).toBeNull()
+  act(() => store.setState({ modelCatalog: CATALOG }))
+  expect(effortChip(container)?.textContent).toBe("Effort: Default")
+  await chooseEffort(container, "high")
+  const toggle = container.querySelector<HTMLButtonElement>('[data-testid="incognito-switch"]')!
+  act(() => toggle.click())
+  expect(effortChip(container)).toBeNull()
+  act(() => toggle.click())
+  expect(effortChip(container)?.textContent).toBe("Effort: Default")
+})
+
+test("effort is disabled during creation and never sends an unsupported choice", async () => {
+  const { store, container, newSession, submitDraft, setDraft, complete } = mountStarter()
+  const pending = Promise.withResolvers<string>()
+  newSession.mockImplementation(() => pending.promise)
+  act(() => store.setState({ serverFeatures: ["session/new/model"], modelCatalog: CATALOG }))
+  await chooseEffort(container, "high")
+  write(container, PROMPT)
+  await start(container)
+  expect(effortChip(container)?.disabled).toBe(true)
+  await act(async () => pending.resolve(STARTED))
+  expect(submitDraft).not.toHaveBeenCalled()
+  expect(setDraft).toHaveBeenCalledWith(STARTED, { text: PROMPT, attachments: [] })
+  expect(complete.mock.calls).toEqual([[STARTED]])
+  expect(effortChip(container)?.textContent).toBe("Effort: Default")
+})
+
+async function chooseMode(container: HTMLElement, name: string) {
+  await enter(modeChip(container)!)
+  await enter(pickerOptions().find(option => option.textContent?.startsWith(name))!)
+}
+
+test("the mode chip offers the directory's default, and the mode chosen there is the one the session starts in", async () => {
+  const { store, container, newSession } = mountStarter({ cwd: APP.root })
+  await offerModes(store, () => MODE_PLAN)
+  expect(modeChip(container)?.textContent).toBe("Plan")
+
+  await enter(modeChip(container)!)
+  expect(pickerOptions().map(option => option.textContent?.includes(DEFAULT_MODE_NOTE))).toEqual([true, false])
+  await enter(pickerOptions()[1]!)
+  expect(modeChip(container)?.textContent).toBe("Build")
+  await start(container)
+
+  expect(newSession.mock.calls).toEqual([[APP.root, undefined, SELF_NODE, PLACEMENT, MODE_BUILD]])
+})
+
+test("leaving the mode alone starts the session in whatever the directory's default is", async () => {
+  const { store, container, newSession } = mountStarter({ cwd: APP.root })
+  await offerModes(store, () => MODE_PLAN)
+  await start(container)
+  expect(newSession.mock.calls).toEqual([[APP.root, undefined, SELF_NODE, PLACEMENT, undefined]])
+})
+
+test("a mode chosen for one directory gives way to the next directory's default", async () => {
+  const { store, container } = mountStarter()
+  act(() => store.setState({ projectTree: [OTHER, APP] }))
+  await offerModes(store, cwd => cwd === APP.root ? MODE_BUILD : MODE_PLAN)
+  await chooseMode(container, "Plan")
+  expect(modeChip(container)?.textContent).toBe("Plan")
+
+  await act(async () => store.setState({ group: { root: OTHER.root, sessions: "other" } }))
+  await act(async () => store.setState({ group: { root: APP.root, sessions: "app" } }))
+
+  expect(modeChip(container)?.textContent).toBe("Build")
+})
+
+test.each<[string, string[], StartMode | null]>([
+  ["a machine that takes no mode at start", [], MODE_PLAN],
+  ["a default the machine does not tell", [START_MODE_FEATURE], null],
+])("no mode chip shows for %s", async (_case, features, mode) => {
+  const { store, container } = mountStarter({ cwd: APP.root })
+  await offerModes(store, () => mode)
+  await act(async () => store.setState({ serverFeatures: features }))
+  expect(modeChip(container)).toBeNull()
 })
 
 test("a missing provider account blocks submit; a failed check on focus unblocks it", async () => {

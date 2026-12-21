@@ -3102,7 +3102,7 @@ pub struct UiConfig {
         default = StoredMode::Plan,
         ty = "string",
         default_doc = "plan",
-        desc = "Mode a new terminal UI session opens in: `plan`, where the agent writes only the plan file until you switch, or `build`. A resumed session reopens in the mode it was left in, and `/new` in an idle tab keeps that tab's mode. `--print` and ACP always start in build",
+        desc = "Mode a new session opens in: `plan`, where the agent writes only the plan file until you switch, or `build`. Applies to the terminal UI and to sessions started from the web UI or the app, which can pick the other mode. A resumed session reopens in the mode it was left in, and `/new` in an idle tab keeps that tab's mode. `--print` and other ACP editors start in build",
         choices = ["plan", "build"],
     )]
     pub default_mode: StoredMode,

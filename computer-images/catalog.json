@@ -4,22 +4,23 @@
     {
       "id": "desktop-ubuntu",
       "ref": "ghcr.io/caudra/computer-desktop-ubuntu:latest",
-      "digest": null,
+      "digest": "sha256:add78b388108e4c45fe41149d0007f7357d39a3ff4e6cdbc2545b00804fe338e",
       "title": "Ubuntu desktop",
       "description": "Ubuntu 24.04 with XFCE, Chromium, a terminal and a text editor, shared over VNC",
       "desktop": true,
       "arch": ["amd64"],
-      "size_bytes": 1071830139
+      "size_bytes": 385862687,
+      "recommended_memory_mib": 2048
     },
     {
       "id": "dev-ubuntu",
       "ref": "ghcr.io/caudra/computer-dev-ubuntu:latest",
-      "digest": null,
+      "digest": "sha256:e439b9b9ddbce404bda91edc5fc9f3d90be69a784759b7a73747f6d21d46943c",
       "title": "Ubuntu for development",
       "description": "Ubuntu 24.04 with build tools, git, Python, Node.js and Bun, and no desktop",
       "desktop": false,
       "arch": ["amd64", "arm64"],
-      "size_bytes": 804243365
+      "size_bytes": 284868754
     }
   ]
 }

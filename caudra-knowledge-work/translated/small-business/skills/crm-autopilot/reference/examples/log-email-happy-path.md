@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Example: log email to an existing deal (happy path)
 
 A worked scenario for the email path — contact exists, deal resolves unambiguously, activity logs cleanly.

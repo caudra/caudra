@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ComponentProps } from "react"
+import { useEffect, useId, useRef, useState, type ComponentProps } from "react"
 import { cn } from "cn"
 import { XIcon } from "lucide-react"
 
@@ -17,17 +17,13 @@ import {
   useSidebar,
 } from "#web/components/ui/sidebar"
 import { PickedContext } from "#web/projects/jump"
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "#web/components/ui/tabs"
-import { PROJECTS_LABEL, ProjectTree, ScopePickedContext } from "#web/projects/project-tree"
+import { ProjectTree, ScopePickedContext } from "#web/projects/project-tree"
 import { Overview, Scope } from "#web/projects/scope"
 import { SearchBox, SessionList } from "#web/sessions/session-list"
 import { SessionRail } from "#web/sessions/session-rail"
 import { revealRow } from "#web/sessions/session-row"
 import { nodeOf } from "@/lib/node"
 import { projectsOf, useApp } from "@/store"
-
-const PROJECTS = "projects"
-const SESSIONS = "sessions"
 
 /** Lists the nodes once the server is reachable, which the event stream
  * then keeps current, as it does the sessions and every machine's
@@ -57,7 +53,7 @@ function useListedSessions() {
   }, [activeSessionId])
 }
 
-function Projects({ active }: { active: boolean }) {
+function Projects({ active, id }: { active: boolean; id: string }) {
   const { setOpenMobile } = useSidebar()
   const nav = useRef<HTMLElement>(null)
   const group = useApp(state => state.group)
@@ -68,7 +64,7 @@ function Projects({ active }: { active: boolean }) {
     if (current) revealRow(current)
   }, [group, listed, active])
   return (
-    <nav ref={nav} aria-label="Projects and worktrees" className="project-nav h-full overflow-x-hidden overflow-y-auto" data-testid="scope-projects">
+    <nav id={id} ref={nav} hidden={!active} aria-label="Projects and worktrees" className="project-nav min-h-0 flex-1 overflow-x-hidden overflow-y-auto" data-testid="scope-projects">
       <PickedContext.Provider value={() => setOpenMobile(false)}>
         <ProjectTree />
       </PickedContext.Provider>
@@ -78,20 +74,31 @@ function Projects({ active }: { active: boolean }) {
 
 export function AppSidebar(props: ComponentProps<typeof Sidebar>) {
   const { open, setOpen, isMobile, setOpenMobile } = useSidebar()
-  const header = useRef<HTMLDivElement>(null)
-  const sessionsTab = useRef<HTMLButtonElement>(null)
-  const [view, setView] = useState(SESSIONS)
+  const switcher = useRef<HTMLButtonElement>(null)
+  const projectsId = useId()
+  const [projects, setProjects] = useState(false)
   const railed = !open && !isMobile
-  const browsing = !railed && view === PROJECTS
+  const browsing = !railed && projects
   const showSessions = () => {
-    setView(SESSIONS)
-    sessionsTab.current?.focus({ preventScroll: true })
+    setProjects(false)
+    switcher.current?.focus({ preventScroll: true })
+  }
+  const showProjects = () => {
+    if (railed) setOpen(true)
+    setProjects(true)
+  }
+  const back = (event: KeyboardEvent) => {
+    if (!browsing || event.defaultPrevented || !(event.target instanceof Element)) return
+    event.preventDefault()
+    if (!event.target.closest("form")) showSessions()
   }
   const tip = railed ? "right" : "bottom"
   const hover = useHoverCards()
   useListedSessions()
   return (
-    <Sidebar {...props}>
+    <Sidebar {...props} onEscapeKeyDown={back} onKeyDown={event => {
+      if (event.key === "Escape" && event.currentTarget.contains(event.target as Node)) back(event.nativeEvent)
+    }}>
       <SidebarHeader className="gap-0 p-0">
         {isMobile && (
           <div className="flex shrink-0 items-center justify-between px-3 pt-2">
@@ -100,7 +107,7 @@ export function AppSidebar(props: ComponentProps<typeof Sidebar>) {
           </div>
         )}
         {!isMobile && (
-          <div ref={header} className={cn("flex items-center gap-1", railed ? "flex-col pt-1" : "h-9 px-2.5")} data-testid="sidebar-buttons">
+          <div className={cn("flex items-center gap-1", railed ? "flex-col pt-1" : "h-9 px-2.5 pointer-coarse:h-11")} data-testid="sidebar-buttons">
             <SidebarToggle tip={tip} />
             <Brand className={railed ? "sr-only" : "mr-auto"} />
             <SearchEverythingButton tip={tip} />
@@ -109,39 +116,25 @@ export function AppSidebar(props: ComponentProps<typeof Sidebar>) {
         )}
       </SidebarHeader>
       <div className={railed ? "mx-2 flex flex-col items-center gap-1 border-t pt-1" : "shrink-0"}>
-        <Scope rail={railed} expand={() => {
-          setView(PROJECTS)
-          setOpen(true)
-          header.current?.querySelector<HTMLButtonElement>('[data-sidebar="trigger"]')?.focus()
-        }} />
+        <Scope rail={railed} switcher={switcher} projectsId={projectsId} browsing={browsing} toggle={browsing ? showSessions : showProjects} />
       </div>
       <SidebarAttention rail={railed} />
-      <Tabs value={browsing ? PROJECTS : SESSIONS} onValueChange={setView} className="min-h-0 flex-1 flex-col gap-1">
-        {!railed && (
-          <TabsList aria-label="Sidebar view" className="mx-2 w-auto shrink-0 pointer-coarse:min-h-12">
-            <TabsTrigger value={PROJECTS} data-testid="sidebar-projects">{PROJECTS_LABEL}</TabsTrigger>
-            <TabsTrigger ref={sessionsTab} value={SESSIONS} data-testid="sidebar-sessions">Sessions</TabsTrigger>
-          </TabsList>
-        )}
-        {!railed && (
-          <TabsContent value={PROJECTS} forceMount hidden={!browsing} className="min-h-0">
-            <ScopePickedContext.Provider value={showSessions}>
-              <Projects active={browsing} />
-            </ScopePickedContext.Provider>
-          </TabsContent>
-        )}
-        <TabsContent value={SESSIONS} forceMount hidden={browsing} className="flex min-h-0 flex-col hidden:hidden" tabIndex={-1}>
-          <div className={cn("shrink-0 px-2 py-1", railed && "hidden")}><SearchBox /></div>
-          <HoverCardsContext.Provider value={hover.cards}>
-            <div className="relative flex min-h-0 flex-1 flex-col" {...hover.list}>
-              <SidebarContent className={cn("session-nav", railed && "invisible")}>
-                <SessionList />
-              </SidebarContent>
-              {railed && <SessionRail />}
-            </div>
-          </HoverCardsContext.Provider>
-        </TabsContent>
-      </Tabs>
+      {!railed && (
+        <ScopePickedContext.Provider value={showSessions}>
+          <Projects id={projectsId} active={browsing} />
+        </ScopePickedContext.Provider>
+      )}
+      <div hidden={browsing} className="flex min-h-0 flex-1 flex-col hidden:hidden">
+        <div className={cn("shrink-0 px-2 py-1", railed && "hidden")}><SearchBox /></div>
+        <HoverCardsContext.Provider value={hover.cards}>
+          <div className="relative flex min-h-0 flex-1 flex-col" {...hover.list}>
+            <SidebarContent className={cn("session-nav", railed && "invisible")}>
+              <SessionList />
+            </SidebarContent>
+            {railed && <SessionRail />}
+          </div>
+        </HoverCardsContext.Provider>
+      </div>
       <SidebarFooter className={railed ? "items-center px-0 py-1" : "flex-row items-center gap-1 border-t p-0 pr-2"}>
         <SettingsMenu iconOnly={railed} />
         {!railed && <><Overview /><AppsLauncher /></>}

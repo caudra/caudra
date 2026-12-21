@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Output Template
 
 Use the summary below on the report page. In chat, give the headline and the paths to the report and workbook in two or three lines. The summary is the product. The workbook is the appendix.

@@ -155,11 +155,12 @@ Use these routes for inbox items:
 | Route | Request or result |
 | --- | --- |
 | `GET /api/inbox?before=…&limit=…&kinds=…` | Newest first, 50 per page. Pass `next` as `before` for the next page. |
-| `GET /api/inbox/events` | Server-sent `inbox` event on each change |
 | `GET /api/inbox/<row>/review` | Held message `text`, `summary`, `revision`, and `token` |
 | `POST /api/inbox/<row>/decision` | Send `decision` set to `approve` or `reject` with the review's `token` and `revision`. |
 | `POST /api/inbox/work/<work>` | Send `action` set to `retry` or `cancel` with `revision` from the listed `work`. |
 | `POST /api/commissions/<id>/dismiss` | Remove a failed or declined commission. Success returns `204`. |
+
+To learn when the inbox may have changed, follow the `inbox` event on [`GET /api/events`](/docs/serve/events/#opening-events).
 
 Set `kinds` to a comma-separated list of `held`, `queue_problem`, `expired`, `dead_lettered`, `approval`, `commission`, `commission_failed`, and `work_review`. The first page caps commissions at 200 per kind and work at 100. `more` counts excess items by `commission`, `commission_failed`, and `work_review`.
 

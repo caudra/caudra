@@ -16,6 +16,8 @@ description: >
   a PO for my supplier."
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Inventory Planner
 
 Buy what sells, before it runs out, and stop buying what doesn't.

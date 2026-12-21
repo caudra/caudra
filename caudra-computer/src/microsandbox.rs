@@ -2,6 +2,7 @@
 //! neither `MSB_HOME` nor the user's own `~/.microsandbox` settings take part.
 
 mod homes;
+mod initial_home;
 mod policy;
 mod templates;
 
@@ -14,7 +15,6 @@ use std::time::Instant;
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use caudra_config::computers::ComputerNetwork;
 use microsandbox::jobs::{JobEvent, JobReplay};
 use microsandbox::logs::LogOptions;
 use microsandbox::protocol::exec::{ExecFailed, ExecFailureKind};
@@ -366,6 +366,10 @@ impl ComputerBackend for MicrosandboxBackend {
         self.launch_fresh(spec).await
     }
 
+    async fn initial_home(&self, name: &str, request: Vec<u8>) -> Result<Bytes, BackendError> {
+        self.run_home_helper(name, request).await
+    }
+
     fn supports_firewall(&self) -> bool {
         cfg!(feature = "net")
     }
@@ -408,10 +412,10 @@ impl ComputerBackend for MicrosandboxBackend {
             .max_cpus(max_cpus)
             .memory(spec.memory_mib)
             .max_memory(max_memory_mib);
-        builder = match spec.network {
-            ComputerNetwork::None => builder.disable_network(),
-            ComputerNetwork::Public => {
-                let policy = policy::compile_policy(&Policy::internet(), spec.ports.first())?;
+        builder = match &spec.firewall {
+            None => builder.disable_network(),
+            Some(firewall) => {
+                let policy = policy::compile_policy(firewall, spec.ports.first())?;
                 policy::with_policy(builder, policy)
             }
         };
@@ -675,12 +679,14 @@ impl ComputerBackend for MicrosandboxBackend {
         name: &str,
         path: &str,
         read: FileRead,
+        user: Option<&str>,
     ) -> Result<FileSlice, BackendError> {
         let sandbox = self.running(name).await?;
         let fs = sandbox.fs();
         regular_file(path, &fs.stat(path).await.map_err(backend_error)?)?;
         let options = FsOpenOptions {
             read: true,
+            user: user.map(str::to_owned),
             ..FsOpenOptions::default()
         };
         let handle = fs.open_file(path, options).await.map_err(backend_error)?;
@@ -709,13 +715,21 @@ impl ComputerBackend for MicrosandboxBackend {
         name: &str,
         path: &str,
         contents: &[u8],
+        user: Option<&str>,
     ) -> Result<(), BackendError> {
         let sandbox = self.running(name).await?;
-        sandbox
-            .fs()
-            .write(path, contents)
-            .await
-            .map_err(backend_error)
+        let fs = sandbox.fs();
+        let options = FsOpenOptions {
+            write: true,
+            create: true,
+            truncate: true,
+            user: user.map(str::to_owned),
+            ..FsOpenOptions::default()
+        };
+        let handle = fs.open_file(path, options).await.map_err(backend_error)?;
+        let written = fs.write_handle(&handle, 0, contents).await;
+        let closed = fs.close_handle(handle).await;
+        written.and(closed).map_err(backend_error)
     }
 
     async fn copy_from_host(

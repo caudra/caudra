@@ -15,6 +15,8 @@ description: >
   numbers," or "just the contractor W-9 list."
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Tax Season Organizer
 
 > **Framing:** This skill produces prep material for a CPA, not tax advice. Say so early

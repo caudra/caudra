@@ -12,9 +12,8 @@ use regex::Regex;
 use super::model::Vars;
 use super::view::{Said, Shape, View};
 
-static LABEL_SLIP: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\bundefined\b|\bNaN\b|\[object Object\]").expect("valid regex")
-});
+static LABEL_SLIP: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\bundefined\b|\bNaN\b|\[object Object\]").expect("valid regex"));
 
 /// What kind of rule a state breaks, ordered as upstream sorts their names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -176,7 +175,13 @@ pub struct Order {
 }
 
 pub fn draw_order(walk: &Walk) -> Order {
-    let deepest = walk.depth.iter().flatten().max().copied().unwrap_or_default();
+    let deepest = walk
+        .depth
+        .iter()
+        .flatten()
+        .max()
+        .copied()
+        .unwrap_or_default();
     let mut order: Vec<usize> = (0..walk.depth.len()).collect();
     order.sort_by_key(|&i| (walk.depth[i].unwrap_or(deepest + 1), walk.name_rank[i]));
     let mut rank = vec![0; order.len()];
@@ -197,7 +202,11 @@ pub fn bugs(graph: &Graph, walk: &Walk) -> Vec<Bug> {
     let mut first: Vec<(&Rule, usize)> = Vec::new();
     for &index in &walk.reached {
         let state = &graph.states[index];
-        let rules = if state.past { &state.ends } else { &state.breaks };
+        let rules = if state.past {
+            &state.ends
+        } else {
+            &state.breaks
+        };
         for rule in rules {
             if !first.iter().any(|(known, _)| *known == rule)
                 && ends.get(rule).copied().unwrap_or(index) == index
@@ -355,7 +364,9 @@ pub fn as_parents(answers: &Answers) -> Answers {
                     .names
                     .iter()
                     .zip(shape)
-                    .flat_map(|(name, path)| path.iter().map(move |label| format!("{name} {label}")))
+                    .flat_map(|(name, path)| {
+                        path.iter().map(move |label| format!("{name} {label}"))
+                    })
                     .collect(),
             ]
         })
@@ -553,8 +564,14 @@ pub enum Condition {
 impl Condition {
     fn holds(&self, others: &[usize]) -> bool {
         match self {
-            Self::And(sets) => others.iter().zip(sets).all(|(kind, set)| set.contains(kind)),
-            Self::Or(sets) => others.iter().zip(sets).any(|(kind, set)| set.contains(kind)),
+            Self::And(sets) => others
+                .iter()
+                .zip(sets)
+                .all(|(kind, set)| set.contains(kind)),
+            Self::Or(sets) => others
+                .iter()
+                .zip(sets)
+                .any(|(kind, set)| set.contains(kind)),
             Self::Tuples(tuples) => tuples.contains(others),
         }
     }
@@ -759,7 +776,10 @@ pub fn draw_regions(
                 moves[at].steps.push(j);
             }
         }
-        let place: Vec<usize> = position.into_iter().map(Option::unwrap_or_default).collect();
+        let place: Vec<usize> = position
+            .into_iter()
+            .map(Option::unwrap_or_default)
+            .collect();
         let (arrows, whens) = arrows_of(graph, labels, region, &states, &place, &moves);
         let steps = arrows
             .iter()
@@ -768,7 +788,11 @@ pub fn draw_regions(
                 from: paths[arrow.from].clone(),
                 to: paths[arrow.to].clone(),
                 label: arrow.label.clone(),
-                when: if arrow.label.ends_with(']') { None } else { when },
+                when: if arrow.label.ends_with(']') {
+                    None
+                } else {
+                    when
+                },
             })
             .collect();
         regions.push(Region {
@@ -944,7 +968,11 @@ fn arrows_of(
                 .all(|found| condition.holds(found) == ok.contains(found))
         };
         let and_holds = Condition::And(and.clone());
-        let or_holds = Condition::Or(or.iter().map(|kinds| kinds.iter().copied().collect()).collect());
+        let or_holds = Condition::Or(
+            or.iter()
+                .map(|kinds| kinds.iter().copied().collect())
+                .collect(),
+        );
         let (condition, when) = if fits(&and_holds) {
             let mut parts = Vec::new();
             for (at, &other) in others.iter().enumerate() {
@@ -1155,7 +1183,12 @@ pub fn regions_lie(
 
 /// Upstream's `loopCheck`: refuses a chart that draws a step out of a bug's loop that the loop
 /// cannot take there.
-pub fn loop_check(chart: &Chart, labels: &Labels, graph: &Graph, found: &[Bug]) -> Result<(), String> {
+pub fn loop_check(
+    chart: &Chart,
+    labels: &Labels,
+    graph: &Graph,
+    found: &[Bug],
+) -> Result<(), String> {
     if chart.loops.is_empty() {
         return Ok(());
     }
@@ -1272,7 +1305,11 @@ fn lift_to_parents(states: &[ChartState], steps: Vec<ChartStep>) -> Vec<ChartSte
     let mut lifted: Vec<ChartStep> = Vec::new();
     for (prefix, _) in &prefixes {
         let mut groups: Vec<Vec<usize>> = Vec::new();
-        for &index in leaving.get(prefix.as_slice()).map(Vec::as_slice).unwrap_or_default() {
+        for &index in leaving
+            .get(prefix.as_slice())
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+        {
             if removed[index] {
                 continue;
             }

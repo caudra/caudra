@@ -16,6 +16,7 @@ import {
   TASK_QUEUE_STARTED,
 } from "./model"
 import { closeConversation, delegationCard, openConversation, shoot, stopFromView } from "./timeline"
+import { insideBox } from "./queue"
 import { TASK_QUEUE_FEATURE } from "../client/src/acp/controls"
 import { EDIT_SAVE } from "../client/src/composer/lanes"
 import { FROM_AGENT_TEXT, GUIDANCE_CAME_BACK, GUIDANCE_ROW_MENU_LABEL, RETURNED_SEPARATOR, TASK_ACTION_LABELS } from "../client/src/composer/task-lanes"
@@ -89,10 +90,14 @@ test("guidance waiting for a subagent is reordered, edited and deleted in its tr
     await expect.poll(() => sentOf("move").at(-1)?.params).toMatchObject({ sessionId: parentId, taskId, up: true, expectedRevision: expect.any(Number) })
 
     await act(FIRST, "edit")
-    const editor = tray.getByTestId("task-guidance-editor").getByRole("textbox")
+    const frame = tray.getByTestId("task-guidance-editor").locator(".composer-editor")
+    const editor = frame.getByRole("textbox")
+    const save = frame.getByRole("button", { name: EDIT_SAVE, exact: true })
     await expect(editor).toHaveValue(FIRST)
+    expect(await insideBox(save, frame)).toBe(true)
+    expect((await editor.boundingBox())!.width).toBeGreaterThan((await save.boundingBox())!.width)
     await editor.fill(EDITED)
-    await tray.getByRole("button", { name: EDIT_SAVE, exact: true }).click()
+    await save.click()
     await expect(texts).toHaveText([SECOND, EDITED, THIRD])
     await expect.poll(() => sentOf("edit").at(-1)?.params).toMatchObject({ taskId, text: EDITED })
 

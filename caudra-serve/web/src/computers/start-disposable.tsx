@@ -2,8 +2,9 @@ import { useEffect, useId, useRef, useState, type FormEvent } from "react"
 import { ChevronDownIcon, LoaderCircleIcon, TimerIcon } from "lucide-react"
 import { toast } from "sonner"
 
-import type { ComputerRefusal, DisposableRequest, LaunchAction } from "@/computers/api"
-import { OFFLINE_POLICY, widens, type FirewallPolicy } from "@/computers/firewall"
+import { ADMIN_UNSUPPORTED, ALLOW_ADMIN, adminSupported, versionAdminText } from "@/computers/admin"
+import type { ComputerRefusal, DisposableRequest, DisposableSource, LaunchAction } from "@/computers/api"
+import { OFFLINE_POLICY, widens, type FirewallPolicy, type PresetRef } from "@/computers/firewall"
 import {
   AT_THE_LATEST,
   COMMAND,
@@ -40,6 +41,7 @@ import {
   type SourceOption,
 } from "@/computers/launches"
 import { dropShortcut, keepShortcut, readShortcuts, SHORTCUT_GONE, SHORTCUT_NOT_KEPT, shortcutSaved, type LaunchShortcut } from "@/computers/shortcuts"
+import { sizeValue } from "@/computers/size"
 import { CURRENT, readyText, templatesOf } from "@/computers/templates"
 import { useWatchTemplates } from "@/headless/use-computers"
 import { useNodeFirewalls } from "@/headless/use-firewalls"
@@ -56,9 +58,10 @@ import { Field } from "#web/env/env-sections"
 import { useFocusReturn } from "#web/hooks/use-focus-return"
 import { useClock } from "#web/hooks/use-now"
 import { useOpenComputerDesktop, useOpenComputerTerminal, useShowComputers } from "./address"
+import { RestrictAdminField } from "./admin-access"
 import { CANCEL, MachineSelect } from "./create-dialog"
 import { LaunchNetwork, SaveShortcut, ShortcutPicker } from "./launch-network"
-import { sentence } from "./parts"
+import { MemoryNotice, sentence } from "./parts"
 import { ChoiceCards, KEEPS_STARTING, SizeFields, sizeOf, typedSize, type SizeDraft } from "./template-dialogs"
 
 const MINUTE_MS = 60_000
@@ -156,6 +159,8 @@ export function StartDisposableSheet({ machines, start, close }: { machines: Nod
   const openDesktop = useOpenComputerDesktop()
   const openTerminal = useOpenComputerTerminal()
   const showComputers = useShowComputers()
+  const restricts = useApp((state) => adminSupported(nodeComputers(state, node).templates))
+  const [restricted, setRestricted] = useState(false)
   const [chosen, setChosen] = useState<string | null>(start?.source ?? null)
   const option = chosen === null ? sources.find((candidate) => candidate.key === recentSource()) ?? sources[0] : sources.find((candidate) => candidate.key === chosen)
   useEffect(() => {
@@ -169,10 +174,16 @@ export function StartDisposableSheet({ machines, start, close }: { machines: Nod
   const size = typed ?? (option ? typedSize(option.size) : null)
   const network = useNodeFirewalls(node)
   const firewalls = !network.error && network.catalog?.state === "ready"
-  const [chosenPolicy, setPolicy] = useState<FirewallPolicy>(OFFLINE_POLICY)
+  const [chosenPolicy, setChosenPolicy] = useState<FirewallPolicy>(OFFLINE_POLICY)
+  const [presets, setPresets] = useState<PresetRef[]>([])
   const policy = firewalls ? chosenPolicy : OFFLINE_POLICY
   const [consentedFor, setConsentedFor] = useState<string | null>(null)
-  const review = JSON.stringify([node, option?.key, view, minutes, policy, view === "task" ? command : null])
+  const setPolicy = (policy: FirewallPolicy, refs: PresetRef[] = []) => {
+    setConsentedFor(null)
+    setPresets(refs)
+    setChosenPolicy(policy)
+  }
+  const review = JSON.stringify([node, option?.key, view, minutes, policy, presets, view === "task" ? command : null])
   const consented = consentedFor === review
   const [shortcuts, setShortcuts] = useState(() => readShortcuts(localStorage))
   const [shortcut, setShortcut] = useState<LaunchShortcut | null>(null)
@@ -188,8 +199,11 @@ export function StartDisposableSheet({ machines, start, close }: { machines: Nod
   }, [])
   const deadline = useClock((now) => Math.ceil((now + minutes * MINUTE_MS) / MINUTE_MS) * MINUTE_MS)
   const sized = size && sizeOf(size)
+  const fromImage = option?.source.kind === "image"
+  const admin = restricts && fromImage && restricted ? { admin: "restricted" as const } : {}
   const needsFirewall = !firewalls && chosenPolicy.mode !== "offline"
-  const ready = read && !busy && unavailable === null && !gone && !needsFirewall && option !== undefined && sized !== null && (view !== "task" || command.trim() !== "") && (consented || !widens(OFFLINE_POLICY, policy))
+  const needsAdmin = read && !restricts && fromImage && restricted
+  const ready = read && !busy && unavailable === null && !gone && !needsFirewall && !needsAdmin && option !== undefined && sized !== null && (view !== "task" || command.trim() !== "") && (consented || !widens(OFFLINE_POLICY, policy))
   const choose = (key: string) => {
     setPicked(node)
     setConsentedFor(null)
@@ -206,12 +220,13 @@ export function StartDisposableSheet({ machines, start, close }: { machines: Nod
     setAsked(next.view)
     setMinutes(LIFETIMES.some((value) => value === next.minutes) ? next.minutes : DEFAULT_LIFETIME)
     setTyped(typedSize(next))
-    setPolicy(next.firewall)
+    setRestricted(next.admin === "restricted")
+    setPolicy(next.firewall, next.presets)
   }
   const keep = (name: string) => {
     if (!option || !sized || view === "task") return
     try {
-      setShortcuts(keepShortcut(localStorage, { name, node, source: option.key, view, minutes, ...sized, firewall: policy }))
+      setShortcuts(keepShortcut(localStorage, { name, node, source: option.key, view, minutes, ...sized, firewall: policy, presets, ...admin }))
       toast.success(shortcutSaved(name))
     } catch {
       toast.error(SHORTCUT_NOT_KEPT)
@@ -228,7 +243,8 @@ export function StartDisposableSheet({ machines, start, close }: { machines: Nod
   const submit = async (event: FormEvent) => {
     event.preventDefault()
     if (!ready || !option || !sized) return
-    const request: DisposableRequest = { source: option.source, minutes, ...sized, ...(firewalls && { firewall: policy }) }
+    const source: DisposableSource = option.source.kind === "image" ? { ...option.source, ...admin } : option.source
+    const request: DisposableRequest = { source, minutes, ...sized, ...(firewalls && { firewall: policy }) }
     const action: LaunchAction = view === "task" ? { action: "run", request, command: commandArgv(command) } : { action: "start", ...request }
     setBusy(true)
     setFailure(null)
@@ -273,6 +289,11 @@ export function StartDisposableSheet({ machines, start, close }: { machines: Nod
             {option && unavailable === null && !gone && (
               <>
                 <ViewChoice view={view} choose={setAsked} desktop={option.desktop} disabled={busy} />
+                {restricts && fromImage && <RestrictAdminField checked={restricted} change={setRestricted} disabled={busy} testId="disposable-restrict-admin" />}
+                {needsAdmin && (
+                  <Notice tone="warning" action={<Button type="button" variant="outline" disabled={busy} onClick={() => setRestricted(false)} data-testid="disposable-allow-admin">{ALLOW_ADMIN}</Button>} data-testid="disposable-admin-unsupported">{ADMIN_UNSUPPORTED}</Notice>
+                )}
+                {restricts && option.admin !== null && <p className="text-xs text-muted-foreground" data-testid="disposable-version-admin">{versionAdminText(option.admin)}</p>}
                 {view === "task" && (
                   <Field id={`${id}-command`} label={COMMAND} hint={COMMAND_HINT} problem={null}>
                     <Textarea id={`${id}-command`} value={command} disabled={busy} rows={2} autoCapitalize="none" spellCheck={false} aria-describedby={`${id}-command-hint`} onChange={(event) => setCommand(event.target.value)} className="min-h-11 font-mono" data-testid="disposable-command" />
@@ -280,7 +301,7 @@ export function StartDisposableSheet({ machines, start, close }: { machines: Nod
                 )}
                 {needsFirewall ? (
                   <Notice tone="warning" action={<Button type="button" variant="outline" disabled={busy} onClick={() => setPolicy(OFFLINE_POLICY)}>Use Offline</Button>}>This machine has not confirmed support for the selected firewall.</Notice>
-                ) : <LaunchNetwork node={node} policy={policy} choose={setPolicy} consented={consented} consent={(given) => setConsentedFor(given ? review : null)} firewalls={firewalls} disabled={busy} />}
+                ) : <LaunchNetwork key={shortcut?.name ?? node} node={node} policy={policy} presets={presets} choose={setPolicy} consented={consented} consent={(given) => setConsentedFor(given ? review : null)} firewalls={firewalls} disabled={busy} />}
                 <div className="flex flex-col gap-1 text-sm">
                   <span id={`${id}-ends`} className="font-medium">{view === "task" ? AT_THE_LATEST : ENDS_AFTER}</span>
                   <Select value={String(minutes)} disabled={busy} onValueChange={(value) => setMinutes(Number(value))}>
@@ -301,6 +322,7 @@ export function StartDisposableSheet({ machines, start, close }: { machines: Nod
                     {size && <SizeFields draft={size} change={setTyped} disabled={busy} />}
                   </CollapsibleContent>
                 </Collapsible>
+                <MemoryNotice recommendedMib={option.recommendedMemoryMib} memoryMib={size && sizeValue("memory_mib", size.memory)} />
                 <SaveShortcut save={keep} disabled={busy || view === "task" || sized === null} />
               </>
             )}

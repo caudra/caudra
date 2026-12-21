@@ -8,6 +8,7 @@
 #[cfg(debug_assertions)]
 pub mod checks;
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::OnceLock;
 
@@ -33,6 +34,13 @@ const SUGGESTION_LIMIT: usize = 5;
 const SHORT_COMMIT: usize = 9;
 /// What stands for the group separator in a command name, which reads as one word.
 const COMMAND_SEPARATOR: &str = "-";
+/// What a translation of an Apache-2.0 pack says at its top, as the license asks of a modified
+/// file. `make sync-<pack> ARGS='--mark <path>'` adds it from the pack's `pack.json`.
+pub const CHANGE_NOTICE: &str =
+    "Modified by Caudra to adapt it to Caudra's tools, paths, and features.";
+/// A Markdown page carries the notice as the first line of its body, in an HTML comment.
+const COMMENT_OPEN: &str = "<!-- ";
+const COMMENT_CLOSE: &str = " -->";
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct Upstream {
@@ -317,7 +325,10 @@ impl Library {
             let bodies: Vec<String> = self
                 .pages
                 .iter()
-                .map(|(path, text)| format!("# {path}\n\n{}", body(text)))
+                .map(|(path, text)| {
+                    let body = body(text);
+                    format!("# {path}\n\n{}", after_notice(body).unwrap_or(body))
+                })
                 .collect();
             SearchIndex::from_markdown(bodies.iter().map(String::as_str))
         })
@@ -356,7 +367,8 @@ impl Library {
         let name = self.name;
         let dir = path.rsplit_once(PATH_SEPARATOR).map_or("", |(dir, _)| dir);
         format!(
-            "Page `{name}/{path}`. A relative path in it resolves against `{name}/{dir}/`.\n\n{text}"
+            "Page `{name}/{path}`. A relative path in it resolves against `{name}/{dir}/`.\n\n{}",
+            served(text)
         )
     }
 }
@@ -433,6 +445,25 @@ pub fn body(text: &str) -> &str {
     split_frontmatter(text).1
 }
 
+/// A Markdown body after the change notice on its first line, `None` when it carries none.
+fn after_notice(body: &str) -> Option<&str> {
+    let (line, rest) = body.split_once('\n')?;
+    let notice = line
+        .strip_prefix(COMMENT_OPEN)?
+        .strip_suffix(COMMENT_CLOSE)?;
+    (notice == CHANGE_NOTICE).then(|| rest.trim_start_matches('\n'))
+}
+
+/// A page as the agent reads it, without the change notice, which is for whoever receives the
+/// file rather than for the agent.
+fn served(text: &str) -> Cow<'_, str> {
+    let body = body(text);
+    match after_notice(body) {
+        Some(rest) => Cow::Owned(format!("{}{rest}", &text[..text.len() - body.len()])),
+        None => Cow::Borrowed(text),
+    }
+}
+
 /// Resolves `.` and `..` and drops empty segments; `None` when the path climbs out of the pack.
 pub fn normalize(path: &str) -> Option<String> {
     let mut parts: Vec<&str> = Vec::new();
@@ -497,6 +528,9 @@ mod tests {
     const SALES_BRIEF: &str = "sales/skills/competitive-brief/SKILL.md";
     const MARKETING_BRIEF: &str = "marketing/skills/competitive-brief/SKILL.md";
     const BRIEF_TEXT: &str = "---\nname: competitive-brief\ndescription: Brief a rival.\nuser-invocable: false\n---\n\nBrief.\n";
+    const NOTICED_TDD_TEXT: &str = "---\nname: tdd\ndescription: Test first. Then the rest.\nargument-hint: \"What to build\"\n---\n\n<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->\n\nRed, green.\n";
+    const NOTICED_NOTE_TEXT: &str = "<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->\n\n# Mocking\n\nMock at the seams.\n";
+    const NOTICED_SCRIPT_TEXT: &str = "#!/usr/bin/env python3\n# Modified by Caudra to adapt it to Caudra's tools, paths, and features.\nprint()\n";
 
     fn library() -> Library {
         Library::new(
@@ -630,6 +664,14 @@ mod tests {
         let library = library();
         let skill = library.skill_at(address).map(|skill| skill.name.as_str());
         assert_eq!(skill, expected);
+    }
+
+    #[test_case(NOTICED_TDD_TEXT, TDD_TEXT ; "after_frontmatter")]
+    #[test_case(NOTICED_NOTE_TEXT, NOTE_TEXT ; "without_frontmatter")]
+    #[test_case(NOTICED_SCRIPT_TEXT, NOTICED_SCRIPT_TEXT ; "script_keeps_its_comment")]
+    #[test_case(TDD_TEXT, TDD_TEXT ; "no_notice")]
+    fn a_page_is_served_without_its_markdown_change_notice(text: &str, expected: &str) {
+        assert_eq!(served(text), expected);
     }
 
     #[test]

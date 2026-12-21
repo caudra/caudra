@@ -15,8 +15,20 @@ from pathlib import Path
 from mine import cache_dir, clone_dir
 
 ROOT = Path(__file__).resolve().parents[2]
-REQUIRED_ENV = ("WORKCELL_JS_GUEST_WASM", "WORKCELL_TYPESCRIPT_JS_GZ", "WORKCELL_SYNTAX_GUEST_WASM")
-BUILD = ["cargo", "build", "--release", "--example", "retrieval_eval", "-p", "workcell-source-code-tools"]
+REQUIRED_ENV = (
+    "WORKCELL_JS_GUEST_WASM",
+    "WORKCELL_TYPESCRIPT_JS_GZ",
+    "WORKCELL_SYNTAX_GUEST_WASM",
+)
+BUILD = [
+    "cargo",
+    "build",
+    "--release",
+    "--example",
+    "retrieval_eval",
+    "-p",
+    "workcell-source-code-tools",
+]
 FILE_METRICS = ["file@1", "file@3", "file@5", "file@10", "file_all@10"]
 FUNCTION_METRICS = ["fn@5", "fn@10"]
 MRR = "file_mrr"
@@ -46,7 +58,16 @@ def ensure_worktree(repo: str) -> Path:
     if not (worktree / ".git").exists():
         worktree.parent.mkdir(parents=True, exist_ok=True)
         subprocess.run(
-            ["git", "-C", str(clone_dir(repo)), "worktree", "add", "--quiet", "--detach", str(worktree)],
+            [
+                "git",
+                "-C",
+                str(clone_dir(repo)),
+                "worktree",
+                "add",
+                "--quiet",
+                "--detach",
+                str(worktree),
+            ],
             check=True,
         )
     return worktree
@@ -81,7 +102,9 @@ def table(rows: list[dict], key) -> None:
         ok = [row for row in members if not row.get("error")]
         cells = [name, len(members), len(members) - len(ok)]
         for metric in METRICS:
-            values = [value for row in members if (value := score(row, metric)) is not None]
+            values = [
+                value for row in members if (value := score(row, metric)) is not None
+            ]
             cells.append(mean(values))
         cells.append(sum(1 for row in ok if row["gold_functions"]))
         cells.append(int(statistics.median(row["bytes"] for row in ok)) if ok else "-")
@@ -96,19 +119,35 @@ def report(rows: list[dict]) -> None:
     table(rows, lambda row: row["repo"])
 
 
-def run_repo(runner: Path, repo: str, instances: list[dict], run_dir: Path, limit: int) -> tuple[str, Path]:
+def run_repo(
+    runner: Path, repo: str, instances: list[dict], run_dir: Path, limit: int
+) -> tuple[str, Path]:
     stem = repo.replace("/", "__")
     instances_path = run_dir / f"{stem}.instances.jsonl"
     results_path = run_dir / f"{stem}.results.jsonl"
-    instances_path.write_text("".join(json.dumps(instance) + "\n" for instance in instances))
+    instances_path.write_text(
+        "".join(json.dumps(instance) + "\n" for instance in instances)
+    )
     root = instances[0].get("root") or ensure_worktree(repo)
     log = run_dir / f"{stem}.log"
     started = time.monotonic()
     with log.open("w") as stderr:
         completed = subprocess.run(
-            [str(runner), "--root", str(root), "--instances", str(instances_path),
-             "--out", str(results_path), "--limit", str(limit)],
-            stdout=subprocess.PIPE, stderr=stderr, text=True,
+            [
+                str(runner),
+                "--root",
+                str(root),
+                "--instances",
+                str(instances_path),
+                "--out",
+                str(results_path),
+                "--limit",
+                str(limit),
+            ],
+            stdout=subprocess.PIPE,
+            stderr=stderr,
+            text=True,
+            check=False,
         )
     elapsed = time.monotonic() - started
     status = completed.stdout.strip()
@@ -119,15 +158,23 @@ def run_repo(runner: Path, repo: str, instances: list[dict], run_dir: Path, limi
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--dataset", type=Path, help="default: <cache>/datasets/mined.jsonl")
+    parser.add_argument(
+        "--dataset", type=Path, help="default: <cache>/datasets/mined.jsonl"
+    )
     parser.add_argument("--label", help="results go to <cache>/results/<label>.jsonl")
     parser.add_argument("--split", choices=["dev", "heldout", "all"], default="all")
     parser.add_argument("--repos", help="comma-separated subset")
     parser.add_argument("--limit", type=int, default=DEFAULT_LIMIT)
     parser.add_argument("--jobs", type=int, default=DEFAULT_JOBS)
-    parser.add_argument("--no-build", action="store_true", help="use the runner already built")
-    parser.add_argument("--runner", type=Path, help="a prebuilt retrieval_eval binary; skips the build")
-    parser.add_argument("--report", type=Path, help="print the table for an existing results file")
+    parser.add_argument(
+        "--no-build", action="store_true", help="use the runner already built"
+    )
+    parser.add_argument(
+        "--runner", type=Path, help="a prebuilt retrieval_eval binary; skips the build"
+    )
+    parser.add_argument(
+        "--report", type=Path, help="print the table for an existing results file"
+    )
     args = parser.parse_args()
 
     if args.report:
@@ -171,7 +218,10 @@ def main() -> None:
             rows += load(results_path)
     expected = sum(len(instances) for instances in by_repo.values())
     if len(rows) != expected:
-        print(f"WARNING: {expected - len(rows)} instances produced no result row", file=sys.stderr)
+        print(
+            f"WARNING: {expected - len(rows)} instances produced no result row",
+            file=sys.stderr,
+        )
     out.write_text("".join(json.dumps(row) + "\n" for row in rows))
     print(f"results: {out}\n")
     report(rows)

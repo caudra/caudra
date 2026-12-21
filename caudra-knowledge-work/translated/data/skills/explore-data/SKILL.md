@@ -4,6 +4,8 @@ description: Profile and explore a dataset to understand its shape, quality, and
 argument-hint: "<table or file>"
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # /knowledge-work:data-explore-data - Profile and Explore a Dataset
 
 > For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which tools are available as `knowledge-work/caudra/tools.md` describes.

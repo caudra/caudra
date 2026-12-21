@@ -387,10 +387,6 @@ button.delegation-step:is(:hover, :focus-visible) {
 .child-said {
   flex-basis: 100%;
 }
-.composer-input.child-composer-input {
-  color: var(--foreground);
-  scrollbar-gutter: auto;
-}
 .shell-view-body {
   display: flex;
   min-height: 0;

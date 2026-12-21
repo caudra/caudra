@@ -4,6 +4,8 @@ description: Research competitors and generate a positioning and messaging compa
 argument-hint: "<competitor or market segment>"
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Competitive Brief
 
 > For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which tools are available as `knowledge-work/caudra/tools.md` describes.

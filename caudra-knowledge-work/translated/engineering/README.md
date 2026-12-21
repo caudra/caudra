@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Engineering Skills
 
 These skills help with standups, code review, architecture decisions, incident response, debugging, and technical documentation. They use your input or data from your source control, project tracker, and monitoring tools.

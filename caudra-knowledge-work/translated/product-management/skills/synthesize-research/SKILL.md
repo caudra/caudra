@@ -4,6 +4,8 @@ description: Synthesize user research from interviews, surveys, and feedback int
 argument-hint: "<research topic or question>"
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Synthesize Research
 
 > For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which tools are available as `knowledge-work/caudra/tools.md` describes.

@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Digest format
 
 The digest is the product. Everything else this skill does is upstream of it.

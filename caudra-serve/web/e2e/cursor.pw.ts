@@ -5,7 +5,7 @@ import { join } from "node:path"
 import { promisify } from "node:util"
 
 import { SMOKE_PROMPT, SMOKE_REPLY } from "./model"
-import { expectSessionsTab, openPlacePicker, showProjectsTab, startSession } from "./actions"
+import { expectSessionList, openPlacePicker, showProjectList, startSession } from "./actions"
 
 const COMMIT = "test: cursor fixture"
 const FILE = "README.md"
@@ -52,10 +52,10 @@ test("controls and menu items show a hand, list rows an arrow, disabled actions 
   await expect(page.getByText(SMOKE_REPLY, { exact: true })).toBeVisible()
   await expect(page.getByTestId("chat")).toHaveAttribute("data-busy", "false")
 
-  const project = (await showProjectsTab(page)).getByTestId("project").filter({ hasText: name, visible: true })
+  const project = (await showProjectList(page)).getByTestId("project").filter({ hasText: name, visible: true })
   await expect(project).toHaveCSS("cursor", POINTER)
   await project.click()
-  await expectSessionsTab(page)
+  await expectSessionList(page)
   const row = page.locator(`[data-testid="session-row"][data-session-id="${id}"]`).filter({ visible: true })
   await expect(row).toHaveCSS("cursor", POINTER)
   await row.locator("..").getByRole("button", { name: /^Actions for / }).click()
@@ -73,10 +73,12 @@ test("controls and menu items show a hand, list rows an arrow, disabled actions 
   const file = page.getByRole("tree", { name: "Worktree files" }).getByRole("treeitem", { name: FILE, exact: true })
   await expect(file).toHaveCSS("cursor", ARROW)
   await file.click()
-  await page.getByRole("button", { name: /^Open Editors/ }).click()
+  await page.getByRole("button", { name: "Files menu" }).click()
+  await page.getByRole("menuitem", { name: "Open editors" }).click()
   const saveAll = page.getByRole("button", { name: "Save all", exact: true })
   await expect(saveAll).toBeDisabled()
   await expect(saveAll).toHaveCSS("cursor", REFUSED)
+  await page.keyboard.press("Escape")
 
   await page.getByRole("button", { name: "New tab", exact: true }).click()
   await page.getByTestId("new-terminal").click()

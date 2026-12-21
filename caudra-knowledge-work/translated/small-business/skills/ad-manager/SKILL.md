@@ -15,6 +15,8 @@ description: >
   "write me a new ad," "who should I be targeting," or "the ad guy quit."
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Ad Manager
 
 Turn ad spend into a decision the owner can make in two minutes, then make the change for them once they say yes.

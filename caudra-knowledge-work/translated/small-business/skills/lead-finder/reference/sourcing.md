@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Sourcing Look-alikes
 
 Two paths. Apollo when it's connected, web research with `websearch` and `webfetch` when it isn't. Both produce a real list.

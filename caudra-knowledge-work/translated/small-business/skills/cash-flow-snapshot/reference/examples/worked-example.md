@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Worked example — cash-flow-snapshot
 
 **Scenario:** Small services business. QuickBooks + PayPal connected. Three

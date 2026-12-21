@@ -4,6 +4,8 @@ description: Draft marketing content across channels — blog posts, social medi
 user-invocable: false
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Content Creation Skill
 
 Guidelines and frameworks for creating effective marketing content across channels.

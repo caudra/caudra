@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Output Template
 
 The owner checks two things before sending: the price and the scope. Structure the review around that, then get out of the way.

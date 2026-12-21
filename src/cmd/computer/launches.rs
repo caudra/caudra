@@ -8,10 +8,11 @@ use base64::engine::general_purpose::STANDARD;
 use caudra_agent::tools::native::computer::ComputerReach;
 use caudra_agent::tools::native::computer::wire::{AgentReply, AgentRequest, MAX_FILE_BYTES};
 use caudra_computer::backend::{Command, ComputerState, ExecEvent, FileRead};
+use caudra_computer::firewall::Mode;
 use caudra_computer::name;
 use caudra_computer::registry::{
-    CloneRequest, Computer, Computers, DisposableRequest, DisposableSource, LifecycleView,
-    RegistryError, USER_CREATOR,
+    AdminAccess, CloneRequest, Computer, Computers, DisposableRequest, DisposableSource,
+    LifecycleView, RegistryError, USER_CREATOR,
 };
 use caudra_storage::computers::ComputerKind;
 use caudra_storage::id::ComputerId;
@@ -31,6 +32,7 @@ const PROTOCOL: u32 = 1;
 const POLL: Duration = Duration::from_millis(250);
 const UNREADABLE: &str = "the linked machine returned an invalid launch reply";
 const BAD_SOURCE: &str = "choose --image with --digest or --template with --version";
+const CONFIRM_NETWORK: &str = "Review the rules with `computer firewall review --policy …`, then pass --confirm-network to allow these destinations, including uploads.";
 const NOT_DISPOSABLE: &str = "this command only applies to a disposable";
 const ABSOLUTE: &str = "choose an absolute file path in the computer";
 const TRUNCATED: &str = "The linked machine discarded some output before it could be read.";
@@ -92,18 +94,27 @@ impl TryFrom<DisposableArgs> for DisposableRequest {
 
     fn try_from(args: DisposableArgs) -> Result<Self, Self::Error> {
         let source = match (args.image, args.digest, args.template, args.version) {
-            (Some(image), Some(digest), None, None) => DisposableSource::Image { image, digest },
+            (Some(image), Some(digest), None, None) => DisposableSource::Image {
+                image,
+                digest,
+                admin: AdminAccess::restricted_if(args.restrict_admin),
+            },
             (None, None, Some(template), Some(version)) => {
                 DisposableSource::Template { template, version }
             }
             _ => bail!(BAD_SOURCE),
         };
+        let firewall = firewall::parse_policy(&args.policy)?.normalize()?.policy;
+        if !args.confirm_network && (firewall.mode == Mode::Internet || !firewall.rules.is_empty())
+        {
+            bail!(CONFIRM_NETWORK);
+        }
         Ok(Self {
             source,
             size: (&args.size).into(),
             home_gib: args.size.home_gib,
             minutes: args.minutes,
-            firewall: firewall::parse_policy(&args.policy)?.normalize()?.policy,
+            firewall,
         })
     }
 }
@@ -547,8 +558,10 @@ mod tests {
     use test_case::test_case;
     use tokio::runtime::Builder;
 
-    use super::{EXISTS, Host, Job, Output, PROTOCOL, Remote, save};
-    use crate::cli::{Cli, Command, ComputerAction};
+    use super::{
+        CONFIRM_NETWORK, DisposableRequest, EXISTS, Host, Job, Output, PROTOCOL, Remote, save,
+    };
+    use crate::cli::{Cli, Command, ComputerAction, LaunchCommand};
 
     const NODE: &str = "4b1d-9c2e";
     const ID: &str = "pc_01m232df0he19brhpvqh0g0vnj";
@@ -577,6 +590,33 @@ mod tests {
         assert!(Cli::parse_validated(args).is_err());
     }
 
+    #[test_case("internet")]
+    #[test_case("github@1+development@1")]
+    fn refuses_wider_launch_without_confirmation(policy: &str) {
+        let args = [
+            "caudra",
+            "computer",
+            "disposable",
+            "--template",
+            ID,
+            "--version",
+            "1",
+            "--policy",
+            policy,
+        ]
+        .into_iter()
+        .map(OsString::from);
+        let Some(Command::Computer {
+            action: ComputerAction::Launch(LaunchCommand::Disposable(args)),
+            ..
+        }) = Cli::parse_validated(args).unwrap().command
+        else {
+            panic!("{EXPECTED}")
+        };
+        let error = DisposableRequest::try_from(args).unwrap_err();
+        assert_eq!(error.to_string(), CONFIRM_NETWORK);
+    }
+
     struct Node(Mutex<VecDeque<(AgentRequest, Value)>>);
 
     impl ComputerReach for Node {
@@ -597,7 +637,7 @@ mod tests {
     #[test_case(&["clone", NAME, COPY, "--stop", "--confirm"], json!({"action":"clone","source":ID,"name":COPY,"boot":3,"revision":7,"stop":true}); "fenced_clone")]
     #[test_case(&["retry-clone", ID, "--revision", "7", "--confirm"], json!({"action":"retry_clone","source":ID,"revision":7}); "retry")]
     #[test_case(&["discard-clone", ID, "--revision", "7", "--confirm"], json!({"action":"discard_clone","source":ID,"revision":7}); "abandon")]
-    #[test_case(&["run", "--template", ID, "--version", "1", "--cpus", "2", "--memory-mib", "2048", "--disk-gib", "32", "--home-gib", "4", "--minutes", "10", "--policy", "internet", "--", "echo", "a b"], json!({"action":"run","command":["echo","a b"],"request":{"source":{"kind":"template","template":ID,"version":1},"minutes":10,"firewall":{"version":1,"mode":"internet","rules":[]},"size":{"cpus":2,"memory_mib":2048,"disk_gib":32},"home_gib":4}}); "argv_and_exit_code")]
+    #[test_case(&["run", "--template", ID, "--version", "1", "--cpus", "2", "--memory-mib", "2048", "--disk-gib", "32", "--home-gib", "4", "--minutes", "10", "--policy", "internet", "--confirm-network", "--", "echo", "a b"], json!({"action":"run","command":["echo","a b"],"request":{"source":{"kind":"template","template":ID,"version":1},"minutes":10,"firewall":{"version":1,"mode":"internet","rules":[]},"size":{"cpus":2,"memory_mib":2048,"disk_gib":32},"home_gib":4}}); "argv_and_exit_code")]
     fn a_linked_launch_is_versioned_and_user_only(args: &[&str], mut expected: Value) {
         let argv = ["caudra", "computer", "--node", NODE]
             .into_iter()

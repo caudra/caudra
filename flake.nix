@@ -82,6 +82,8 @@
             || (builtins.match ".*/caudra-typst/(skill|templates)/.*" path != null)
             || (builtins.match ".*/caudra-graph/presets/.*" path != null)
             || (builtins.match ".*/caudra-agent/src/code/drawing/(skill/.*|text-metrics\\.json)" path != null)
+            || (lib.hasSuffix "/caudra-agent/src/tools/native/computer/SKILL.md" path)
+            || (builtins.match ".*/caudra-agent/src/tools/native/html_render/[^/]*\\.css" path != null)
             || (
               builtins.match ".*/caudra-(emil|knowledge-work|mattpocock|pstack)/(upstream|translated|caudra|apps)/.*" path
               != null
@@ -91,6 +93,8 @@
             || (lib.hasSuffix "/models/bundled.json" path)
             || (lib.hasSuffix "/computer-images/catalog.json" path)
             || (lib.hasSuffix "/computer-images/prepare-home.sh" path)
+            || (lib.hasSuffix "/computer-images/restrict-admin.sh" path)
+            || (lib.hasSuffix "/computer-images/initial-home.py" path)
             || (builtins.match ".*/release-notes/.*" path != null)
             || (builtins.match ".*\\.(js|mjs|ts)" path != null)
             || (builtins.match ".*/workcell/.*/(queries|rules.*|fixtures|evals)/.*" path != null)

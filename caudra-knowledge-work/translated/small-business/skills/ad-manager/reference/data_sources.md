@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Data Sources
 
 Where the numbers come from, how to get them without an MCP server, and how to reconcile the two stories they tell.

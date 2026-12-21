@@ -3,6 +3,8 @@ name: process-optimization
 description: Analyze and improve business processes. Trigger with "this process is slow", "how can we improve", "streamline this workflow", "too many steps", "bottleneck", or when the user describes an inefficient process they want to fix.
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Process Optimization
 
 Analyze existing processes and recommend improvements.

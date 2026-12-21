@@ -1,4 +1,4 @@
-import type { Computer, ComputerImage, ComputerKind, DisposableSource, TaskOutput, Template, TemplateCatalog, TemplateSize } from "@/computers/api"
+import type { AdminAccess, Computer, ComputerImage, ComputerKind, DisposableSource, TaskOutput, Template, TemplateCatalog, TemplateSize } from "@/computers/api"
 import { DISPOSABLE_PILL, TEMPLATE_DEFAULTS, templateBases, versionsOf, versionText } from "@/computers/templates"
 import type { PillTone } from "@/lib/state-tone"
 
@@ -102,6 +102,10 @@ export interface SourceOption {
   current: boolean
   /** The size it starts with unless the person types another. */
   size: TemplateSize
+  /** The administrator access a template version sets, null for an image or when the node did not tell it. */
+  admin: AdminAccess | null
+  /** The memory its image recommends: a version's from its template draft. */
+  recommendedMemoryMib: number | undefined
 }
 
 /** What opens once a disposable computer is ready, or the command it runs until it exits. */
@@ -134,12 +138,12 @@ export function disposableSources(templates: Template[], images: ComputerImage[]
       .sort((a, b) => Number(b.version === template.current) - Number(a.version === template.current))
       .map((system): SourceOption => {
         const source: DisposableSource = { kind: "template", template: template.id, version: system.version }
-        return { key: sourceKey(source), label: `${template.name} ${versionText(system.version)}`, source, desktop: draft?.capabilities.desktop ?? false, current: system.version === template.current, size: sizeOf(draft) }
+        return { key: sourceKey(source), label: `${template.name} ${versionText(system.version)}`, source, desktop: draft?.capabilities.desktop ?? false, current: system.version === template.current, size: sizeOf(draft), admin: system.admin ?? null, recommendedMemoryMib: draft?.capabilities.recommended_memory_mib }
       })
   })
   const fromImages = templateBases(images).map((image): SourceOption => {
     const source: DisposableSource = { kind: "image", image: image.id, digest: image.local_digest }
-    return { key: sourceKey(source), label: image.title ?? image.id, source, desktop: image.desktop, current: false, size: sizeOf(undefined) }
+    return { key: sourceKey(source), label: image.title ?? image.id, source, desktop: image.desktop, current: false, size: sizeOf(undefined), admin: null, recommendedMemoryMib: image.recommended_memory_mib }
   })
   return [...fromTemplates, ...fromImages]
 }

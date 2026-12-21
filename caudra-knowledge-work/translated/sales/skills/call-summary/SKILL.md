@@ -4,6 +4,8 @@ description: Turn a call transcript or call notes into a customer follow-up emai
 argument-hint: "<call notes or transcript>"
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Call Summary and Follow-Up
 
 **Rules (apply to every step of this skill):**

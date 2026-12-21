@@ -6,20 +6,15 @@
 //! owner to retry or cancel. A kind the list caps says how many more wait
 //! in `more`. The hub never decides a held message: its
 //! review and the owner's decision go to the node holding it, whose inbound
-//! policy stays the authority. `/api/inbox/events` tells each time the list
-//! may have changed. Refusals answer `{"reason"}` as the mail endpoints do.
+//! policy stays the authority. `/api/events` tells each time the list may
+//! have changed. Refusals answer `{"reason"}` as the mail endpoints do.
 
 use std::collections::HashMap;
-use std::convert::Infallible;
-use std::future;
 use std::sync::Arc;
-use std::time::Duration;
 
 use axum::extract::{Path, Query, State};
-use axum::response::sse::{Event, KeepAlive, Sse};
-use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::{Extension, Json, Router};
+use axum::{Json, Router};
 use caudra_agent::native::{WireHeldReview, WirePeerDecision, WirePeerDecisionResult};
 use caudra_agent::peers::QueuedSummary;
 use caudra_agent::peers::hub::{InboxRefusal, WorkReview};
@@ -31,27 +26,20 @@ use caudra_storage::messages::{
     ListedCommission, MAX_COMMISSION_PAGE, MessageSender, WorkItem, WorkState,
 };
 use caudra_terminal_host::status::{BlockKind, PaneState};
-use futures_util::stream::{self, StreamExt};
 use http::StatusCode;
-use http::header::CONNECTION;
 use serde::{Deserialize, Serialize, Serializer};
-use serde_json::{Value, json};
+use serde_json::Value;
 
-use crate::auth::{Principal, unauthorized};
 use crate::commissions::{CommissionView, view};
-use crate::lifetime::Lifetime;
 use crate::link::LinkHub;
 use crate::mail_ingress::{MailError, MailIngress, service};
 use crate::routes::AppState;
 
 pub(crate) const INBOX_PATH: &str = "/api/inbox";
 pub(crate) const INBOX_SUMMARY_PATH: &str = "/api/inbox/summary";
-pub(crate) const INBOX_EVENTS_PATH: &str = "/api/inbox/events";
 pub(crate) const REVIEW_PATH: &str = "/api/inbox/{row}/review";
 pub(crate) const DECISION_PATH: &str = "/api/inbox/{row}/decision";
 pub(crate) const WORK_REVIEW_PATH: &str = "/api/inbox/work/{work}";
-/// Every browser tab follows the inbox once.
-pub(crate) const MAX_INBOX_STREAMS: usize = 32;
 const DEFAULT_PAGE: usize = 50;
 /// The ledger returns totals alongside a page of at least one row.
 const MIN_PAGE: usize = 1;
@@ -61,17 +49,11 @@ pub(crate) const MAX_PAUSED_WORK: usize = 100;
 /// The characters of a message's text the list shows.
 const PREVIEW_CHARS: usize = 280;
 const KINDS_SEPARATOR: char = ',';
-pub(crate) const INBOX_EVENT: &str = "inbox";
-const KEEP_ALIVE_EVERY: Duration = Duration::from_secs(15);
-/// A stream ends at this age, and its page opens another.
-const MAX_STREAM_AGE: Duration = Duration::from_secs(10 * 60);
-const CLOSE: &str = "close";
 pub(crate) const ITEM_NOT_FOUND: &str = "inbox_item_not_found";
 pub(crate) const STALE_REVIEW: &str = "stale_review";
 pub(crate) const HOLDER_UNREACHABLE: &str = "holder_unreachable";
 pub(crate) const DECISION_REFUSED: &str = "decision_refused";
 const INVALID_KIND: &str = "invalid_kind";
-const TOO_MANY_STREAMS: &str = "too_many_streams";
 
 /// What an inbox item waits on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -254,7 +236,6 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
     Router::new()
         .route(INBOX_PATH, get(list))
         .route(INBOX_SUMMARY_PATH, get(summary))
-        .route(INBOX_EVENTS_PATH, get(events))
         .route(REVIEW_PATH, get(review))
         .route(DECISION_PATH, post(decide))
         .route(WORK_REVIEW_PATH, post(review_work))
@@ -639,43 +620,4 @@ fn linked(state: &AppState) -> Result<Arc<LinkHub>, MailError> {
         .links()
         .cloned()
         .map_err(|_| MailError::unavailable())
-}
-
-/// `GET /api/inbox/events`: an `inbox` event with the inbox's version as the
-/// stream opens and each time the list may have changed, until the client
-/// goes, the stream reaches its age, or the device is signed out.
-async fn events(
-    State(state): State<Arc<AppState>>,
-    Extension(lifetime): Extension<Lifetime>,
-    Extension(holder): Extension<Principal>,
-) -> Result<Response, MailError> {
-    let mail = service(&state)?;
-    let links = linked(&state)?;
-    let Some(closed) = state.auth.closer(&holder) else {
-        return Ok(unauthorized());
-    };
-    let slot = Arc::clone(&mail.inbox_streams)
-        .try_acquire_owned()
-        .map_err(|_| MailError::new(StatusCode::TOO_MANY_REQUESTS, TOO_MANY_STREAMS))?;
-    let mut changes = links.inbox_changes();
-    let opened = told(*changes.borrow_and_update());
-    let held = (slot, lifetime.hold_open());
-    let later = stream::unfold((changes, held), |(mut changes, held)| async move {
-        changes.changed().await.ok()?;
-        let version = *changes.borrow_and_update();
-        Some((told(version), (changes, held)))
-    });
-    let events = stream::once(future::ready(opened))
-        .chain(later)
-        .map(Ok::<_, Infallible>)
-        .take_until(closed.cancelled_owned())
-        .take_until(tokio::time::sleep(MAX_STREAM_AGE));
-    let events = Sse::new(events).keep_alive(KeepAlive::new().interval(KEEP_ALIVE_EVERY));
-    Ok(([(CONNECTION, CLOSE)], events).into_response())
-}
-
-fn told(version: u64) -> Event {
-    Event::default()
-        .event(INBOX_EVENT)
-        .data(json!({ "version": version }).to_string())
 }

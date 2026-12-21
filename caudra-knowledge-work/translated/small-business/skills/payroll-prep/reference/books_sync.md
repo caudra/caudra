@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Books Sync
 
 Posting the payroll to the ledger after it runs — through the MCP server when it has a

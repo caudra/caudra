@@ -15,6 +15,8 @@ description: >
   describes a call or meeting worth recording, even without naming the CRM.
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # CRM Autopilot
 
 Stop doing data entry.

@@ -1,8 +1,8 @@
 import { useId, useState } from "react"
 
-import { Button } from "#web/components/ui/button"
-import { Textarea } from "#web/components/ui/textarea"
+import { ComposerFrame, ComposerInput, ComposerSubmit } from "#web/composer/frame"
 import type { CommissionView, Guided } from "@/inbox/api"
+import { SEND_GUIDANCE, SENDING_GUIDANCE } from "@/orchestration/model"
 import { failureText, useApp } from "@/store"
 
 export const GUIDE_LABEL = "Guide the assignee"
@@ -47,14 +47,20 @@ export function CommissionGuide({ commission, onSent }: { commission: Commission
       <label htmlFor={field} className="text-sm font-medium">
         {GUIDE_LABEL}
       </label>
-      <Textarea id={field} value={text} disabled={busy} className="min-h-16 text-base md:text-sm" onChange={(event) => setText(event.target.value)} data-testid="guide-text" />
-      <label className="flex items-center gap-2 text-sm">
+      <form
+        onSubmit={(event) => {
+          event.preventDefault()
+          void send()
+        }}
+      >
+        <ComposerFrame actions={<ComposerSubmit label={busy ? SENDING_GUIDANCE : SEND_GUIDANCE} disabled={busy || text.trim() === ""} data-testid="send-guidance" />}>
+          <ComposerInput id={field} value={text} disabled={busy} onChange={(event) => setText(event.target.value)} data-testid="guide-text" />
+        </ComposerFrame>
+      </form>
+      <label className="flex items-center gap-2 text-sm pointer-coarse:min-h-11">
         <input type="checkbox" checked={interrupt} disabled={busy} onChange={(event) => setInterrupt(event.target.checked)} data-testid="guide-interrupt" />
         {INTERRUPT_LABEL}
       </label>
-      <Button size="sm" className="self-start" disabled={busy || text.trim() === ""} onClick={() => void send()} data-testid="send-guidance">
-        {busy ? "Sending…" : "Send guidance"}
-      </Button>
       {said && (
         <p role={said.failed ? "alert" : "status"} className={said.failed ? "text-sm text-destructive" : "text-sm"} data-testid="guide-said">
           {said.text}

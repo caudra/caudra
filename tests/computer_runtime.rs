@@ -949,6 +949,7 @@ async fn desktop_computer(reach: &Arc<dyn ComputerReach>, name: &str, image: &st
             memory_mib: Some(DESKTOP_MEMORY_MIB),
             disk_gib: Some(DESKTOP_DISK_GIB),
             network: None,
+            restrict_admin: false,
         },
     )
     .await?;
@@ -2468,19 +2469,19 @@ async fn exercise(home: &Path, state: &StateDir, name: &str) -> Result<()> {
 
     computers
         .backend()
-        .write_file(name, KEPT_FILE, KEPT)
+        .write_file(name, KEPT_FILE, KEPT, None)
         .await?;
     timed("stopped", computers.stop(name, None)).await?;
     ensure!(computers.get(name).await?.state == Some(ComputerState::Stopped));
     timed("started", computers.start(name, None)).await?;
     let kept = computers
         .backend()
-        .read_file(name, KEPT_FILE, WHOLE_FILE)
+        .read_file(name, KEPT_FILE, WHOLE_FILE, None)
         .await?;
     ensure!(kept.bytes.as_ref() == KEPT, "the disk lost {KEPT_FILE}");
     let endless = computers
         .backend()
-        .read_file(name, ENDLESS_FILE, WHOLE_FILE)
+        .read_file(name, ENDLESS_FILE, WHOLE_FILE, None)
         .await;
     ensure!(
         matches!(endless, Err(BackendError::NotAFile(_))),

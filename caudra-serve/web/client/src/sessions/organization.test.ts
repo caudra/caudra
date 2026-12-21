@@ -10,8 +10,10 @@ import {
   attention,
   attentionLabel,
   byWorkingOrder,
+  heldInPlace,
   JUST_NOW,
   organize,
+  placeOf,
   pinOrder,
   hiddenSteps,
   lineageWindow,
@@ -37,6 +39,7 @@ import {
   type PlanLine,
   type PlanMetrics,
   type PlanWindow,
+  type Place,
   type RecentGroup,
   type Section,
 } from "@/sessions/organization"
@@ -462,6 +465,39 @@ test.each([
   const previous = working.toSorted()
 
   expect(workingOrder(previous, working)).toBe(previous)
+})
+
+const HELD_ROWS = ["first", "held", "idle"]
+const BOTH_WORK: Record<string, Attention> = { first: "working", held: "working" }
+
+/** `HELD_ROWS` in their sections as `pills` place them, the rest resting. */
+function organizedBy(pills: Record<string, Attention>) {
+  return organize(HELD_ROWS.map((id): ListedSession => ({ ...ROW, id })), (id) => pills[id] ?? null)
+}
+
+const idsBySection = (organized: ReturnType<typeof organize>) =>
+  Object.fromEntries(Object.entries(organized).map(([name, rows]) => [name, rows.map((row) => row.id)]))
+
+test.each<[string, Record<string, Attention>]>([
+  ["stops working", { first: "working" }],
+  ["starts asking", { first: "working", held: "input" }],
+  ["finishes unseen", { first: "working", held: "unseen" }],
+])("a held row that %s stays where it was among the working rows", (_, pills) => {
+  const place = placeOf(organizedBy(BOTH_WORK), "held")!
+
+  const kept = heldInPlace(organizedBy(pills), new Map([["held", place]]))
+
+  expect(place).toEqual({ section: "working", index: 1 })
+  expect(idsBySection(kept)).toEqual({ needs: [], pinned: [], working: ["first", "held"], done: [], recent: ["idle"], archived: [] })
+})
+
+test.each<[string, string, Place]>([
+  ["its section still lists", "held", { section: "working", index: 0 }],
+  ["is no longer listed", "gone", { section: "working", index: 0 }],
+])("a held row that %s leaves the sections as they are", (_, id, place) => {
+  const organized = organizedBy(BOTH_WORK)
+
+  expect(heldInPlace(organized, new Map([[id, place]]))).toBe(organized)
 })
 
 test("rows follow the working order, and rows it lacks go last in their own order", () => {

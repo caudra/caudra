@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 
-import { computerRefusal, computersApi, computersPath, LAUNCH_PROTOCOL, OUTDATED } from "@/computers/api"
+import { ADMIN_PROTOCOL, computerRefusal, computersApi, computersPath, INITIAL_HOME_PROTOCOL, LAUNCH_PROTOCOL, OUTDATED } from "@/computers/api"
 import type { TokenStorage } from "@/store/shell"
 import { testNodeId } from "@/test/ids"
 
@@ -77,7 +77,7 @@ test.each([400, 404, 405])("a node that answers %i for templates is too old for 
 test("templates in another protocol are read as an outdated node, never guessed at", async () => {
   expect(await node({ protocol: 2, supported: true, templates: [TEMPLATE] }).templates()).toEqual({ state: "outdated" })
   expect(await node({ protocol: 1, supported: false, templates: [] }).templates()).toEqual({ state: "unsupported" })
-  expect(await node({ protocol: 1, supported: true, templates: [TEMPLATE] }).templates()).toEqual({ state: "ready", templates: [TEMPLATE], launches: false })
+  expect(await node({ protocol: 1, supported: true, templates: [TEMPLATE] }).templates()).toEqual({ state: "ready", templates: [TEMPLATE], launches: false, initialHome: false, admin: false })
 })
 
 test.each([
@@ -85,7 +85,39 @@ test.each([
   [LAUNCH_PROTOCOL, true],
   [LAUNCH_PROTOCOL + 1, false],
 ])("a node naming launch protocol %p starts disposables and clones: %p", async (launches, supported) => {
-  expect(await node({ protocol: 1, supported: true, launches, templates: [] }).templates()).toEqual({ state: "ready", templates: [], launches: supported })
+  expect(await node({ protocol: 1, supported: true, launches, templates: [] }).templates()).toEqual({ state: "ready", templates: [], launches: supported, initialHome: false, admin: false })
+})
+
+test.each([
+  [undefined, false],
+  [INITIAL_HOME_PROTOCOL, true],
+  [INITIAL_HOME_PROTOCOL + 1, false],
+])("a node naming Initial home protocol %p edits Initial homes: %p", async (initial_home, supported) => {
+  expect(await node({ protocol: 1, supported: true, initial_home, templates: [] }).templates()).toEqual({ state: "ready", templates: [], launches: false, initialHome: supported, admin: false })
+})
+
+test.each([
+  [undefined, false],
+  [ADMIN_PROTOCOL, true],
+  [ADMIN_PROTOCOL + 1, false],
+])("a node naming admin protocol %p restricts administrator access: %p", async (admin, supported) => {
+  expect(await node({ protocol: 1, supported: true, admin, templates: [] }).templates()).toEqual({ state: "ready", templates: [], launches: false, initialHome: false, admin: supported })
+})
+
+test("a create asks for restricted administrator access, the admin action names the computer, and the answer tells its setting", async () => {
+  const sent: unknown[] = []
+  const restricted = { ...COMPUTER, admin: "restricted" }
+  const api = computersApi(async (input, init) => {
+    sent.push(JSON.parse(String(init?.body)))
+    return Response.json(String(input).endsWith("_templates") ? { computer: restricted } : restricted)
+  }, STORAGE, LINKED)
+  expect((await api.create({ name: COMPUTER.name, image: IMAGE.id, admin: "restricted" })).admin).toBe("restricted")
+  expect((await api.templateAction({ action: "admin", id: COMPUTER.id, admin: "restricted" })).computer?.admin).toBe("restricted")
+  expect(sent).toEqual([
+    { name: COMPUTER.name, image: IMAGE.id, admin: "restricted" },
+    { protocol: 1, action: "admin", id: COMPUTER.id, admin: "restricted" },
+  ])
+  expect((await node(COMPUTER).start(COMPUTER.name)).admin).toBeUndefined()
 })
 
 test("launches name their protocol with the action's fields flat, and an export decodes the file", async () => {

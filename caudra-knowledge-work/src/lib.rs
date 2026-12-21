@@ -312,6 +312,11 @@ mod tests {
     }
 
     #[test]
+    fn every_changed_file_carries_the_change_notice() {
+        checks::every_changed_file_carries_the_change_notice(library(), &UPSTREAM, &TRANSLATED);
+    }
+
+    #[test]
     fn no_page_names_a_foreign_term() {
         checks::no_page_names_a_foreign_term(library(), FOREIGN_TERMS, ALLOWED_TERMS, unread);
     }

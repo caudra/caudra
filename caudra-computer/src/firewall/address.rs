@@ -57,6 +57,7 @@ pub(super) fn protected(net: IpNet) -> bool {
 }
 
 pub(super) enum Target {
+    Public,
     Network(IpNet),
     Name(String),
 }
@@ -93,6 +94,7 @@ impl Target {
 
     pub(super) fn covers(&self, other: &Self, subdomains: bool) -> bool {
         match (self, other) {
+            (Self::Public, _) => true,
             (Self::Network(net), Self::Network(candidate)) => net.contains(candidate),
             (Self::Name(name), Self::Name(candidate)) => {
                 name == candidate
@@ -109,6 +111,7 @@ impl Target {
 impl fmt::Display for Target {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Public => f.write_str(super::PUBLIC_ADDRESSES),
             Self::Name(name) => f.write_str(name),
             Self::Network(net) if net.prefix_len() == net.max_prefix_len() => net.addr().fmt(f),
             Self::Network(net) => net.fmt(f),

@@ -11,6 +11,7 @@ import { useApp } from "@/store"
 import { When } from "#web/apps/manage/parts"
 import { ListCard } from "#web/components/surfaces/list-card"
 import { StatusPill } from "#web/components/surfaces/status-pill"
+import { AdminDialog } from "./admin-dialog"
 import { PendingCopyNotice } from "./copy-dialog"
 import { FirewallButton } from "./firewall-sheet"
 import { KindPills, useTemplateOf } from "./lifecycle"
@@ -30,6 +31,7 @@ function usedText(computer: Computer) {
 export function ComputerCard({ node, computer, images, reachable }: { node: NodeId; computer: Computer; images: ComputerImage[] | null; reachable: boolean }) {
   const navigate = useNavigate()
   const [sizing, setSizing] = useState(false)
+  const [admin, setAdmin] = useState(false)
   const template = useTemplateOf(node, computer)
   const source = sourceText(computer, template)
   const keeps = keepsText(kindOf(computer))
@@ -48,7 +50,7 @@ export function ComputerCard({ node, computer, images, reachable }: { node: Node
           <KindPills node={node} computer={computer} />
           {computer.state !== "creating" && <FirewallButton node={node} computer={computer} reachable={reachable} />}
           {copying && <StatusPill size="sm" tone="busy" icon={LoaderCircleIcon} spin label={COPYING} data-testid="computer-copying" />}
-          {reachable && <ComputerActions node={node} computer={computer} layout="row" changeSize={() => setSizing(true)} />}
+          {reachable && <ComputerActions node={node} computer={computer} layout="row" changeSize={() => setSizing(true)} changeAdmin={() => setAdmin(true)} />}
         </>
       }
       meta={
@@ -67,6 +69,7 @@ export function ComputerCard({ node, computer, images, reachable }: { node: Node
       {reachable && <CreationProgress computer={computer} image={imageText(computer, images)} className="mt-2" />}
       {reachable && <PendingCopyNotice node={node} computer={computer} className="mt-2" />}
       {sizing && <ChangeSizeDialog node={node} name={computer.name} close={() => setSizing(false)} />}
+      {admin && <AdminDialog node={node} computer={computer} close={() => setAdmin(false)} />}
     </ListCard>
   )
 }

@@ -7,6 +7,7 @@ import {
   BROWSER_EVENT,
   COMPUTERS_EVENT,
   DEVICES_EVENT,
+  INBOX_EVENT,
   INFO_EVENT,
   NODE_EVENT,
   PROJECTS_EVENT,
@@ -254,6 +255,8 @@ export function createStatusSlice(deps: StatusDeps): StateCreator<AppState, [], 
         get().hearAppChange(event.change)
       } else if (event.kind === APPS_SNAPSHOT_EVENT) {
         get().hearApps(event.apps)
+      } else if (event.kind === INBOX_EVENT) {
+        get().hearInbox(event.version)
       } else if (event.kind === RENEW_EVENT) {
         renewed = true
       }

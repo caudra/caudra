@@ -8,10 +8,14 @@ use serde::{Deserialize, Serialize};
 
 use super::cloning::{PendingClone, pending_clone};
 use super::{
-    Computer, Computers, DraftRequest, LinkedRequest, PREVIEW_CREATOR, RegistryError, SystemDisk,
+    AdminAccess, Computer, Computers, DraftRequest, LinkedRequest, PREVIEW_CREATOR, RegistryError,
+    SystemDisk,
 };
 
 pub const TEMPLATE_PROTOCOL: u32 = 1;
+/// A server that lists templates with this takes the `admin` action, and `admin` when it creates
+/// a computer or a disposable from an image.
+pub const ADMIN_PROTOCOL: u32 = 1;
 const MAX_NOTES_BYTES: usize = 4096;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -87,6 +91,10 @@ pub enum TemplateAction {
         revision: u64,
         system: SystemId,
     },
+    Admin {
+        id: ComputerId,
+        admin: AdminAccess,
+    },
 }
 
 pub enum TemplateResult {
@@ -116,6 +124,8 @@ pub struct SystemView {
     pub sealed_ms: u64,
     pub published_ms: Option<u64>,
     pub references: Vec<String>,
+    /// `None` when the saved system is unreadable.
+    pub admin: Option<AdminAccess>,
 }
 
 impl Computers {
@@ -172,6 +182,10 @@ impl Computers {
                 revision,
                 system,
             } => TemplateResult::Revision(self.retire_system(template, revision, system).await?),
+            TemplateAction::Admin { id, admin } => {
+                let name = self.record_of(id).await?.name;
+                TemplateResult::Computer(Box::new(self.set_admin(&name, &id, admin).await?))
+            }
         })
     }
 
@@ -206,6 +220,7 @@ impl Computers {
                             }
                         })
                         .collect();
+                    let admin = SystemDisk::read(&system).ok().map(|disk| disk.admin);
                     systems.push(SystemView {
                         id: system.id,
                         template: template.id,
@@ -217,6 +232,7 @@ impl Computers {
                         sealed_ms: system.sealed_ms,
                         published_ms: system.published_ms,
                         references,
+                        admin,
                     });
                 }
                 views.push(TemplateView { template, systems });
@@ -240,6 +256,7 @@ impl Computers {
             return Err(LifecycleError::Changed("template").into());
         }
         let disk = SystemDisk::read(&saved)?;
+        self.clear_inspector(template).await?;
         let revision = if saved.state == SystemState::Retired {
             revision
         } else {

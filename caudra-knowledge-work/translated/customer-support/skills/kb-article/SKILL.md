@@ -4,6 +4,8 @@ description: Draft a knowledge base article from a resolved issue or common ques
 argument-hint: "<resolved issue or ticket>"
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # /knowledge-work:customer-support-kb-article
 
 > For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which tools are available as `knowledge-work/caudra/tools.md` describes.

@@ -6,8 +6,8 @@ description: "Start sessions, follow a conversation, and read tool output in the
 [Home](/docs/serve/web-ui/#home) and every `New session` tab let you write the first prompt before choosing where to run it. Open `New session` from the sidebar or, below 1024 pixels wide, from `Menu` at the end of the tab bar.
 
 1. Write a prompt or leave the box empty for a blank chat.
-2. Check the folder and model below the prompt. To work on a separate Git branch, turn on `New worktree`.
-3. Choose `Start and send` to send the prompt or `Open chat` to start without one. On desktop, `Enter` starts the session and `Shift+Enter` adds a line. On a phone, `Return` adds a line.
+2. Check the mode, model, and folder around the prompt. To work on a separate Git branch, turn on `New worktree`.
+3. Choose `Start and send` to send the prompt or `Start session` to start without one. On desktop, `Enter` starts the session and `Shift+Enter` adds a line. On a phone, `Return` adds a line.
 
 Caudra offers the tab's own folder first, then the selected sidebar row, the focused chat's directory, or the checkout you used last.
 
@@ -16,6 +16,8 @@ Caudra offers the tab's own folder first, then the selected sidebar row, the foc
 | Switch folders | Open `Choose a place` and search by machine, project, branch, or path. Select a result to use it |
 | Add a project | Choose `Browse folders…` and select a folder or type its path |
 | Change models | If the machine supports model selection, choose a model in place of the default. If the provider has no account on the server, choose `Connect` |
+| Set reasoning effort | If the model offers `Effort`, choose a level for the first prompt or leave `Default` to use the usual setting. If Caudra cannot confirm your choice, it keeps the prompt as a draft in the new chat |
+| Change the mode | Choose `Plan` or `Build`. The chip starts on the folder's [`ui.default_mode`](/docs/configuration/#ui), which is `plan` unless you set it, and marks it `Default`. Starting from a project's `New chat` or from `New session` in an `Add to session` menu uses the default |
 
 With `New worktree` on, Caudra creates the worktree only when you start the session:
 
@@ -104,7 +106,7 @@ To archive or delete several sessions together, hold `Command` on Mac or `Ctrl` 
 
 ### Pick a project or worktree
 
-The sidebar starts at `All projects`. In `Projects`, pick a [project or worktree](/docs/serve/projects/) to switch to its sessions. Its name stays beside `Graph` in both views. See [Layout](/docs/serve/web-ui/#layout) for the sidebar buttons.
+Select `All projects` or the current name beside `Graph` in the sidebar. Pick a [project or worktree](/docs/serve/projects/) to see its sessions. See [Layout](/docs/serve/web-ui/#layout) for the sidebar buttons.
 
 | Pick | Lists |
 |---|---|
@@ -194,8 +196,8 @@ A side question asks the model about the conversation without adding to it. To a
 - The model answers from the conversation so far, with read-only tools, and the answer never joins the conversation.
 - The answer's text, reasoning, and tool calls stream into the panel of every tab on the session. The panel shows the thread as one conversation, with each question as a prompt and tool calls as cards. Its row menus offer only copy, review, and cite actions.
 - A question asked in another tab, on another device, or with `/btw` in the TUI that holds the session shows there too, under `Asked from` and who asked it. The TUI shows the questions a browser asks the same way.
-- A follow-up continues the side conversation, and `New thread` starts it again without the earlier questions.
-- One side question runs at a time, and `Stop` ends it.
+- A follow-up continues the side conversation. Select `New thread` beside Close to start without the earlier questions.
+- While the model answers, `Stop` replaces `Ask` in the message box. You can draft a follow-up, but you need to send it yourself once the answer ends. Stopping the side answer keeps your draft and leaves the main chat running.
 - A session that has not sent a prompt yet refuses side questions.
 
 Type `/` in the panel to list its commands:
@@ -211,13 +213,13 @@ Other commands do not run in side questions, and the panel keeps what you typed.
 
 ### Summaries from side questions
 
-Once a side question has an answer, the panel offers one summary button that fits where you opened it. Using the result fills a draft or form without sending it.
+The button below the message box depends on where you opened the side question. Use the button beneath the result to fill a draft or form without sending it.
 
 | Opened from | Button | Result |
 |---|---|---|
 | The chat | `Summarize for chat` | A message that stands on its own, worded as your message to the agent. `Use in chat` adds it to the message box after any draft and closes the panel |
 | `Ask about this` on a question form | `Suggest an answer` | Answers to the form. Caudra checks the reply against the form's questions and options, and asks once more when it does not match. `Apply to form` picks the suggested options, fills in typed answers, and returns to the form |
-| `Ask about the plan` on the `Plan complete` card | `Refine plan` | Instructions for revising the plan. `Use` adds them to the message box and closes the panel |
+| `Ask about the plan` on the `Plan complete` card | `Refine plan` | Instructions for revising the plan. `Use in chat` adds them to the message box and closes the panel |
 
 - If the second answer still does not match the form, the panel says so, and you can still copy it.
 - Forms from an MCP server and secret prompts offer no suggestion.

@@ -3,6 +3,7 @@ import { expect, test } from "bun:test"
 import {
   BUSY_DETAIL,
   changeLines,
+  combinePresets,
   coveredText,
   decisionText,
   draftRule,
@@ -22,6 +23,7 @@ import {
   policyOf,
   PORTS_PROBLEM,
   profileReview,
+  selectedPresets,
   RUNNING_FIREWALL,
   serviceText,
   typedDestination,
@@ -39,6 +41,7 @@ const STORAGE: TokenStorage = { getItem: () => null, setItem: () => {}, removeIt
 const PYPI: FirewallRule = { destination: "pypi.org", protocol: "tcp", port: 443, subdomains: false }
 const GITHUB: FirewallRule = { destination: "github.com", protocol: "tcp", port: 22, subdomains: true }
 const RESTRICTED = policyOf("restricted", [PYPI])
+const DEVELOPMENT = { id: "development", version: 1, name: "Development", policy: { ...RESTRICTED, version: 1 as const } }
 const INTERNET = policyOf("internet", [])
 const LOST = "the runtime stopped answering"
 const VIEW: FirewallView = { id: "cmp_dev", name: "dev", boot: 3, revision: 2, profile: null, policy: RESTRICTED, status: "live", error: null }
@@ -46,6 +49,18 @@ const VIEW: FirewallView = { id: "cmp_dev", name: "dev", boot: 3, revision: 2, p
 function node(answer: () => Response) {
   return firewallApi(async () => answer(), STORAGE, LINKED)
 }
+
+test("a public port covers a narrower preset without granting other ports or transports", () => {
+  const web = { id: "web", version: 1, name: "Web browsing", policy: { ...RESTRICTED, version: 1 as const, rules: [{ ...PYPI, destination: "@public" }] } }
+  const selected = [web, DEVELOPMENT]
+  const policy = combinePresets(selected)
+  expect(policy).toEqual(web.policy)
+  expect(selectedPresets(selected, selected, policy)).toEqual(selected)
+  expect(widens(policy, RESTRICTED)).toBe(false)
+  expect(widens(RESTRICTED, policy)).toBe(true)
+  expect(widens(policy, policyOf("restricted", [GITHUB]))).toBe(true)
+  expect(widens(policy, policyOf("restricted", [{ ...PYPI, protocol: "udp" }]))).toBe(true)
+})
 
 test("reviewing a profile binds its version, computers and boots, not their order", () => {
   const profile = { id: 1, name: "Python", revision: 4, policy: RESTRICTED }
@@ -64,12 +79,14 @@ test("a node lists firewalls, a computer a shared change failed on and an unknow
     protocol: FIREWALL_PROTOCOL,
     computers: [{ ...VIEW }, { id: "cmp_old", name: "old", boot: 1, revision: 0, profile: null, policy: null, status: "legacy" }, { ...VIEW, id: "cmp_new", status: "paused" }],
     profiles: [{ id: 1, name: "Python", revision: 4, policy: RESTRICTED }],
+    presets: [DEVELOPMENT],
   }
   const listed = await node(() => Response.json(catalog)).list()
   expect(listed).toEqual({
     state: "ready",
     computers: [VIEW, { id: "cmp_old", name: "old", boot: 1, revision: 0, profile: null, policy: null, status: "legacy", error: null }, { ...VIEW, id: "cmp_new", status: "unknown" }],
     profiles: catalog.profiles,
+    presets: catalog.presets,
   })
   const failed = await node(() => Response.json({ computers: [{ id: "cmp_dev", name: "dev", status: "unknown", error: LOST }] })).change({ action: "block", target: { id: "cmp_dev", boot: 3, revision: 2 } })
   expect(failed).toEqual([{ id: "cmp_dev", name: "dev", boot: null, revision: null, profile: null, policy: null, status: "unknown", error: LOST }])

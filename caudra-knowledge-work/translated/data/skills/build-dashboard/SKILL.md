@@ -4,6 +4,8 @@ description: Build an interactive HTML dashboard with charts, filters, and table
 argument-hint: "<description> [data source]"
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # /knowledge-work:data-build-dashboard - Build Interactive Dashboards
 
 > For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which tools are available as `knowledge-work/caudra/tools.md` describes.

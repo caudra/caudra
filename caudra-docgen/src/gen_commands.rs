@@ -436,7 +436,7 @@ pub fn generate() -> String {
 
 `Tab` in the input toggles `Plan` and `Build`. `Plan` permits writes only to the plan file.
 
-- Sessions start in `Plan` unless [`ui.default_mode`](/docs/configuration/#ui) is `build`. Resume restores the last mode. `/new` keeps an idle tab's mode and uses the default beside a busy session.
+- Sessions start in `Plan` unless [`ui.default_mode`](/docs/configuration/#ui) is `build`. Sessions started from the web UI or the app follow the same setting. Resume restores the last mode. `/new` keeps an idle tab's mode and uses the default beside a busy session.
 - Your next message applies the switch. Until then the status bar shows `[PLAN→BUILD]` or `[P→B]` when space is short.
 - Each mode recalls its last model. `[claude-opus-5→claude-sonnet-5]` includes providers only when they differ. Assigning `Plan` in `/model` replaces this swap.
 - Only the first switch adds `plan`. Later switches on the same model [preserve the cache](/docs/configuration/#switch-to-plan-mode)."#

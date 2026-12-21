@@ -90,7 +90,7 @@ pub(crate) const META_PENDING_REVERT: &str = "pendingRevert";
 const META_SHOW_DECISIONS: &str = "showDecisions";
 /// The `_caudra` extensions a structured client can build controls on; a
 /// server that sends no list predates every one of them.
-pub(crate) const FEATURES: [&str; 31] = [
+pub(crate) const FEATURES: [&str; 32] = [
     "queue",
     "queue/messageId",
     "queue/place",
@@ -114,6 +114,7 @@ pub(crate) const FEATURES: [&str; 31] = [
     "session/changes",
     "mcp/resources",
     "session/new/model",
+    "session/new/mode",
     "diff",
     COMPOSE_FEATURE,
     PLAN_CHOICE_FEATURE,

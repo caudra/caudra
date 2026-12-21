@@ -17,6 +17,8 @@ description: >
   buried in a hiring inbox.
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Hiring Screener
 
 Turn an inbox full of applications into a short list the owner can act on today, scored fairly and defensibly.

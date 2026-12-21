@@ -3,8 +3,6 @@ use std::mem;
 use std::path::Path;
 use std::time::Instant;
 
-use caudra_config::computers::ComputerNetwork;
-
 use super::{DISK_ONLY_GROWS, FAILED_CREATE, FakeBackend, FakeComputer, FakeFile, FakeState};
 use crate::backend::{
     BackendError, Capture, ComputerInfo, ComputerState, CreateSpec, FreshSource, FreshSpec,
@@ -66,7 +64,7 @@ impl FakeBackend {
 
 impl FakeComputer {
     fn policy_is_live(&self, desktop: Option<&PublishedPort>) -> Result<bool, BackendError> {
-        if self.policy.is_none() && self.spec.network == ComputerNetwork::None {
+        if self.policy.is_none() && self.spec.firewall.is_none() {
             return Err(BackendError::Invalid(NO_NETWORK_DEVICE.into()));
         }
         if !self.spec.ports.iter().eq(desktop) {
@@ -268,13 +266,15 @@ impl FakeState {
             expires,
             policy: Some(policy),
             enforced: None,
+            restricted: false,
+            file_users: Vec::new(),
             spec: CreateSpec {
                 name: spec.name.clone(),
                 image,
                 cpus,
                 memory_mib: spec.size.memory_mib,
                 disk_gib: spec.size.disk_gib,
-                network: ComputerNetwork::None,
+                firewall: None,
                 ports: spec.desktop.clone().into_iter().collect(),
                 env: Vec::new(),
                 files: Vec::new(),
@@ -475,7 +475,7 @@ mod tests {
         backend.create_home(SOURCE, 1).await?;
         backend.launch(&draft()).await?;
         for path in [PRIVATE, SYSTEM, VOLATILE] {
-            backend.write_file(SOURCE, path, FIRST).await?;
+            backend.write_file(SOURCE, path, FIRST, None).await?;
         }
         assert!(backend.capture(SOURCE, GROUP).await.is_err());
         assert!(backend.copy_home(SOURCE, TARGET).await.is_err());
@@ -503,19 +503,30 @@ mod tests {
         backend.verify_home(TARGET, TARGET).await?;
         assert!(backend.verify_home(TARGET, SOURCE).await.is_err());
         assert!(backend.ports_of(TARGET).is_empty());
-        assert!(backend.read_file(TARGET, VOLATILE, READ).await.is_err());
-        assert_eq!(backend.read_file(TARGET, PRIVATE, READ).await.is_ok(), copy);
+        assert!(
+            backend
+                .read_file(TARGET, VOLATILE, READ, None)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            backend.read_file(TARGET, PRIVATE, READ, None).await.is_ok(),
+            copy
+        );
         for path in [PRIVATE, SYSTEM] {
-            backend.write_file(TARGET, path, CHANGED).await?;
+            backend.write_file(TARGET, path, CHANGED, None).await?;
         }
         backend.stop(TARGET).await?;
         backend.verify_home(TARGET, TARGET).await?;
         assert!(backend.verify_home(TARGET, SOURCE).await.is_err());
         backend.remove(TARGET).await?;
         backend.launch(&child).await?;
-        assert_eq!(backend.read_file(TARGET, SYSTEM, READ).await?.bytes, FIRST);
         assert_eq!(
-            backend.read_file(TARGET, PRIVATE, READ).await?.bytes,
+            backend.read_file(TARGET, SYSTEM, READ, None).await?.bytes,
+            FIRST
+        );
+        assert_eq!(
+            backend.read_file(TARGET, PRIVATE, READ, None).await?.bytes,
             CHANGED
         );
         Ok(())
@@ -566,13 +577,13 @@ mod tests {
             cpus: spec.validate()?,
             memory_mib: spec.size.memory_mib,
             disk_gib: spec.size.disk_gib,
-            network: ComputerNetwork::None,
+            firewall: None,
             ports: vec![],
             env: vec![],
             files: vec![],
         };
         backend.create(&request, &|_| {}, &Cancel::never()).await?;
-        backend.write_file(SOURCE, PRIVATE, FIRST).await?;
+        backend.write_file(SOURCE, PRIVATE, FIRST, None).await?;
         backend.stop(SOURCE).await?;
         let stale = backend.capture(SOURCE, GROUP).await?;
         backend.remove_capture(&stale).await?;
@@ -590,7 +601,10 @@ mod tests {
         child.source = FreshSource::Capture(current.clone());
         backend.launch(&child).await?;
         backend.remove_capture(&current).await?;
-        assert_eq!(backend.read_file(TARGET, PRIVATE, READ).await?.bytes, FIRST);
+        assert_eq!(
+            backend.read_file(TARGET, PRIVATE, READ, None).await?.bytes,
+            FIRST
+        );
         Ok(())
     }
 
@@ -711,7 +725,7 @@ mod tests {
             cpus: 1,
             memory_mib: 1024,
             disk_gib: 4,
-            network,
+            firewall: (network == ComputerNetwork::Public).then(Policy::internet),
             ports: vec![],
             env: vec![],
             files: vec![],

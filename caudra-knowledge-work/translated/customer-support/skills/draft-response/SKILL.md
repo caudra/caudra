@@ -4,6 +4,8 @@ description: Draft a professional customer-facing response tailored to the situa
 argument-hint: "<situation description>"
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # /knowledge-work:customer-support-draft-response
 
 > For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which tools are available as `knowledge-work/caudra/tools.md` describes.

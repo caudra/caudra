@@ -12,6 +12,27 @@ use super::{
 const CONTROL_PASSWORD: &str = "/dev/shm/caudra/password";
 const SETUP_FAILED: &str = "could not prepare a private home and temporary system files. Check the template's Ubuntu user, mounts and free space";
 const SETUP: &str = include_str!("../../../computer-images/prepare-home.sh");
+const SETUP_ARGV0: &str = "caudra-home";
+const SCRIPT_FLAGS: &str = "-ec";
+
+/// Runs shell script `script` as root from the guest's root, `args` its `$0` and arguments.
+pub(super) fn root_script(script: &str, args: &[&str]) -> ExecSpec {
+    ExecSpec {
+        command: Command::Argv(
+            [BOOT_SHELL, SCRIPT_FLAGS, script]
+                .iter()
+                .chain(args)
+                .map(|arg| (*arg).to_owned())
+                .collect(),
+        ),
+        process: ProcessSpec {
+            cwd: Some(GUEST_ROOT.to_owned()),
+            user: Some(ROOT_USER.to_owned()),
+            env: Vec::new(),
+        },
+        timeout: Some(DESKTOP_BOOT_TIMEOUT),
+    }
+}
 
 impl Computers {
     pub(super) async fn prepare_home(
@@ -22,29 +43,29 @@ impl Computers {
     ) -> Result<(), RegistryError> {
         let mode = if new { "new" } else { "existing" };
         let role = if draft { "draft" } else { "computer" };
-        let spec = ExecSpec {
-            command: Command::Argv(
-                [BOOT_SHELL, "-ec", SETUP, "caudra-home", mode, role]
-                    .map(str::to_owned)
-                    .into(),
-            ),
-            process: ProcessSpec {
-                cwd: Some(GUEST_ROOT.to_owned()),
-                user: Some(ROOT_USER.to_owned()),
-                env: Vec::new(),
-            },
-            timeout: Some(DESKTOP_BOOT_TIMEOUT),
-        };
-        let mut run = timeout(DESKTOP_LAUNCH_WAIT, self.backend.exec(runtime, &spec))
+        let spec = root_script(SETUP, &[SETUP_ARGV0, mode, role]);
+        self.run_boot_step(runtime, &spec, SETUP_FAILED).await
+    }
+
+    /// Runs `spec` in running computer `runtime` while it boots, failing with `failure` unless it
+    /// exits 0 in time without writing too much.
+    pub(super) async fn run_boot_step(
+        &self,
+        runtime: &str,
+        spec: &ExecSpec,
+        failure: &str,
+    ) -> Result<(), RegistryError> {
+        let failed = || RegistryError::Invalid(failure.to_owned());
+        let mut run = timeout(DESKTOP_LAUNCH_WAIT, self.backend.exec(runtime, spec))
             .await
-            .map_err(|_| RegistryError::Invalid(SETUP_FAILED.to_owned()))??;
+            .map_err(|_| failed())??;
         match launch(run.as_mut()).await {
             Launch {
                 code: Some(0),
                 cut: None,
                 ..
             } => Ok(()),
-            _ => Err(RegistryError::Invalid(SETUP_FAILED.to_owned())),
+            _ => Err(failed()),
         }
     }
 
@@ -68,7 +89,7 @@ impl Computers {
         let password =
             secret::read(&file).map_err(|error| RegistryError::Invalid(error.to_string()))?;
         self.backend
-            .write_file(runtime, CONTROL_PASSWORD, password.as_bytes())
+            .write_file(runtime, CONTROL_PASSWORD, password.as_bytes(), None)
             .await?;
         Ok(guard)
     }

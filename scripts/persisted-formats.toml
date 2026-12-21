@@ -598,6 +598,15 @@ const = "VERSION"
 kind = "protocol"
 
 [[tracked]]
+name = "incognito-request"
+path = "caudra-agent/src/incognito.rs"
+const = "VERSION"
+# The incognito chat request a browser or the phone app sends, which a hub
+# routes to a linked node another build may run. A node refuses another
+# version.
+kind = "protocol"
+
+[[tracked]]
 name = "graph-document"
 path = "caudra-graph/src/document.rs"
 const = "FORMAT_VERSION"

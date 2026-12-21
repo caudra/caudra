@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Salesforce objects, fields, and activity types
 
 The Salesforce objects and fields the `knowledge-work/small-business/crm-autopilot` skill reads and writes,

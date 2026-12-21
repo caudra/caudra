@@ -1,5 +1,9 @@
+#[path = "templates/admin.rs"]
+mod admin;
 #[path = "templates/firewall.rs"]
 mod firewall;
+#[path = "templates/initial_home.rs"]
+mod initial_home;
 
 use std::env;
 use std::fs::File;
@@ -11,8 +15,8 @@ use std::time::Duration;
 use caudra_computer::backend::{Command as GuestCommand, Size};
 use caudra_computer::firewall::Policy;
 use caudra_computer::registry::{
-    CloneRequest, Computer, Computers, CreateRequest, DisposableRequest, DisposableSource,
-    DraftRequest, LinkedRequest, RegistryError, TemplateAction, USER_CREATOR,
+    AdminAccess, CloneRequest, Computer, Computers, CreateRequest, DisposableRequest,
+    DisposableSource, DraftRequest, LinkedRequest, RegistryError, TemplateAction, USER_CREATOR,
 };
 use caudra_storage::StateDir;
 use caudra_storage::auth::now_millis;
@@ -259,6 +263,7 @@ async fn copy_flow(computers: &Computers, image: &str, tag: &str, state: &StateD
         source: DisposableSource::Image {
             image: image.to_owned(),
             digest,
+            admin: AdminAccess::Allowed,
         },
         size: source.settings.size(),
         home_gib: HOME_GIB,
@@ -328,12 +333,7 @@ async fn publish(computers: &Computers, id: ComputerId, version: u32) -> Result<
     Ok(())
 }
 
-async fn registry_flow(
-    computers: &Computers,
-    image: &str,
-    tag: &str,
-    state: &StateDir,
-) -> Result<()> {
+async fn make_draft(computers: &Computers, image: &str, tag: &str) -> Result<(ComputerId, Size)> {
     let digest = computers
         .backend()
         .inspect_image(tag)
@@ -358,6 +358,16 @@ async fn registry_flow(
     if draft.record.desktop_port.is_some() {
         ready_desktop(computers, DRAFT).await?;
     }
+    Ok((template, size))
+}
+
+async fn registry_flow(
+    computers: &Computers,
+    image: &str,
+    tag: &str,
+    state: &StateDir,
+) -> Result<()> {
+    let (template, size) = make_draft(computers, image, tag).await?;
     publish(computers, template, 1).await?;
     for (name, follow) in [(FIRST, true), (SECOND, false)] {
         let linked = computers
@@ -366,6 +376,7 @@ async fn registry_flow(
                 template,
                 version: 1,
                 follow,
+                firewall: None,
                 size: size.clone(),
                 home_gib: HOME_GIB,
             })

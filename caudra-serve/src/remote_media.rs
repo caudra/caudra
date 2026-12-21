@@ -26,7 +26,7 @@ use caudra_files::fs::confined::MAX_FILE_BYTES;
 use caudra_integrations::model::{ChangeRequestRef, RepoRef, Side};
 use caudra_integrations::transport::StreamResponse;
 use caudra_integrations::{Hub, IntegrationError, Reason};
-use futures_util::{StreamExt, stream};
+use futures_util::stream;
 use http::header::{
     ACCEPT_RANGES, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_SECURITY_POLICY,
     CONTENT_TYPE, ETAG, LAST_MODIFIED, X_CONTENT_TYPE_OPTIONS,
@@ -590,7 +590,7 @@ fn respond(
         }
         Delivery::NotModified(headers) => (NOT_MODIFIED, None, headers, None, Body::empty()),
     };
-    let mut response = Response::new(holding_open(body, held));
+    let mut response = Response::new(held.through(body));
     *response.status_mut() = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
     let sent = response.headers_mut();
     for name in PASSED_BACK {
@@ -616,15 +616,6 @@ fn respond(
         sent.insert(CACHE_CONTROL, cache);
     }
     response
-}
-
-/// `body`, keeping its connection open past the connection's own lifetime
-/// until it is sent or dropped.
-fn holding_open(body: Body, held: Hold) -> Body {
-    Body::from_stream(body.into_data_stream().map(move |chunk| {
-        let _held = &held;
-        chunk
-    }))
 }
 
 fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {

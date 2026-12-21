@@ -9,7 +9,6 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use caudra_config::computers::ComputerNetwork;
 use microsandbox_image::Reference;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -174,7 +173,7 @@ pub struct CreateSpec {
     pub cpus: u8,
     pub memory_mib: u32,
     pub disk_gib: u32,
-    pub network: ComputerNetwork,
+    pub firewall: Option<Policy>,
     pub ports: Vec<PublishedPort>,
     pub env: Vec<(String, String)>,
     /// Host files copied into the guest's root filesystem before it first boots.
@@ -624,6 +623,9 @@ pub trait ComputerBackend: Send + Sync {
     async fn launch(&self, _spec: &FreshSpec) -> Result<ComputerInfo, BackendError> {
         Err(unsupported())
     }
+    async fn initial_home(&self, _name: &str, _request: Vec<u8>) -> Result<Bytes, BackendError> {
+        Err(unsupported())
+    }
     fn supports_firewall(&self) -> bool {
         false
     }
@@ -695,16 +697,23 @@ pub trait ComputerBackend: Send + Sync {
     ) -> Result<Box<dyn PtyAttachment>, BackendError>;
     /// The jobs still running.
     async fn jobs(&self, name: &str) -> Result<Vec<JobSummary>, BackendError>;
-    /// Reads part of a regular file, refusing any other kind of file and one past the read's
-    /// `max_size` before reading it.
+    /// Reads part of a regular file as guest user `user`, root when `None`, refusing any other
+    /// kind of file and one past the read's `max_size` before reading it.
     async fn read_file(
         &self,
         name: &str,
         path: &str,
         read: FileRead,
+        user: Option<&str>,
     ) -> Result<FileSlice, BackendError>;
-    async fn write_file(&self, name: &str, path: &str, contents: &[u8])
-    -> Result<(), BackendError>;
+    /// Creates or replaces a file as guest user `user`, root when `None`.
+    async fn write_file(
+        &self,
+        name: &str,
+        path: &str,
+        contents: &[u8],
+        user: Option<&str>,
+    ) -> Result<(), BackendError>;
     async fn copy_from_host(
         &self,
         name: &str,

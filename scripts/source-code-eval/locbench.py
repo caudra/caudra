@@ -28,7 +28,7 @@ TIMEOUT_SECONDS = 120
 # Ripwire's frozen repository-disjoint split (dataset.lock): byte 0 below 128 is train.
 SPLIT_SALT = "ripwire-a7-v2\0"
 TRAIN_BELOW = 128
-PATCH_FILE = re.compile(r"^diff --git a/(.+?) b/", re.M)
+PATCH_FILE = re.compile(r"^diff --git a/(.+?) b/", re.MULTILINE)
 ROWS_TOTAL = 560
 # A quoted CPython frame or a `path.ext:line` location, the evidence the trace lift reads.
 QUOTED_LOCATION = re.compile(r'File "[^"]+", line \d+|[\w.\\/-]+\.\w+:\d+')
@@ -45,15 +45,24 @@ def fetch_rows(n: int, offset: int) -> list[dict]:
         return json.loads(cached.read_text())
     rows = []
     while len(rows) < n:
-        query = urllib.parse.urlencode({
-            "dataset": name, "config": config, "split": split,
-            "offset": offset + len(rows), "length": min(PAGE, n - len(rows)),
-        })
+        query = urllib.parse.urlencode(
+            {
+                "dataset": name,
+                "config": config,
+                "split": split,
+                "offset": offset + len(rows),
+                "length": min(PAGE, n - len(rows)),
+            }
+        )
         for attempt in range(RETRIES):
             try:
-                request = urllib.request.Request(f"{ROWS_API}?{query}",
-                                                 headers={"User-Agent": "caudra-source-code-eval"})
-                with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS) as response:
+                request = urllib.request.Request(
+                    f"{ROWS_API}?{query}",
+                    headers={"User-Agent": "caudra-source-code-eval"},
+                )
+                with urllib.request.urlopen(
+                    request, timeout=TIMEOUT_SECONDS
+                ) as response:
                     page = json.load(response)
                 break
             except OSError as error:
@@ -88,7 +97,9 @@ def checkout(repo: str, base_commit: str) -> Path:
 def file_diffs(patch: str) -> dict[str, str]:
     starts = list(PATCH_FILE.finditer(patch))
     return {
-        match.group(1): patch[match.start(): starts[i + 1].start() if i + 1 < len(starts) else len(patch)]
+        match.group(1): patch[
+            match.start() : starts[i + 1].start() if i + 1 < len(starts) else len(patch)
+        ]
         for i, match in enumerate(starts)
     }
 
@@ -100,16 +111,21 @@ def split_of(repo: str) -> str:
 
 def convert(row: dict, root: Path) -> dict | None:
     diffs = {
-        path: diff for path, diff in file_diffs(row["patch"]).items()
+        path: diff
+        for path, diff in file_diffs(row["patch"]).items()
         if is_code(path) and f"--- a/{path}" in diff
     }
     if not diffs:
         return None
-    gold_functions = sorted({
-        (path, function.split(".")[-1])
-        for path, _, function in (entry.partition(":") for entry in row.get("edit_functions") or [])
-        if function
-    })
+    gold_functions = sorted(
+        {
+            (path, function.split(".")[-1])
+            for path, _, function in (
+                entry.partition(":") for entry in row.get("edit_functions") or []
+            )
+            if function
+        }
+    )
     return {
         "id": row["instance_id"],
         "repo": row["repo"],
@@ -120,17 +136,24 @@ def convert(row: dict, root: Path) -> dict | None:
         "task": row["problem_statement"][:MAX_TASK_CHARS],
         "gold_files": sorted(diffs),
         "hunks": {path: old_side_ranges(diff) for path, diff in sorted(diffs.items())},
-        "gold_functions": [{"path": path, "name": name} for path, name in gold_functions],
+        "gold_functions": [
+            {"path": path, "name": name} for path, name in gold_functions
+        ],
     }
 
 
 def fetch(n: int, offset: int, out: Path, traces: bool) -> None:
     instances = []
     skipped = []
-    rows = [
-        row for row in fetch_rows(ROWS_TOTAL, 0)
-        if QUOTED_LOCATION.search(row["problem_statement"][:MAX_TASK_CHARS])
-    ][offset:offset + n] if traces else fetch_rows(n, offset)
+    rows = (
+        [
+            row
+            for row in fetch_rows(ROWS_TOTAL, 0)
+            if QUOTED_LOCATION.search(row["problem_statement"][:MAX_TASK_CHARS])
+        ][offset : offset + n]
+        if traces
+        else fetch_rows(n, offset)
+    )
     for index, row in enumerate(rows):
         print(f"[{index + 1}/{n}] {row['instance_id']}", file=sys.stderr)
         try:
@@ -140,28 +163,45 @@ def fetch(n: int, offset: int, out: Path, traces: bool) -> None:
             continue
         instance = convert(row, root)
         if instance is None:
-            skipped.append(f"{row['instance_id']}: no code file that exists at base_commit")
+            skipped.append(
+                f"{row['instance_id']}: no code file that exists at base_commit"
+            )
             continue
         instances.append(instance)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text("".join(json.dumps(instance) + "\n" for instance in instances))
     for reason in skipped:
         print(f"skipped {reason}", file=sys.stderr)
-    print(f"wrote {len(instances)} instances to {out}, skipped {len(skipped)}", file=sys.stderr)
+    print(
+        f"wrote {len(instances)} instances to {out}, skipped {len(skipped)}",
+        file=sys.stderr,
+    )
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    fetch_parser = commands.add_parser("fetch", help="download rows, check out repos, write the dataset")
+    fetch_parser = commands.add_parser(
+        "fetch", help="download rows, check out repos, write the dataset"
+    )
     fetch_parser.add_argument("--n", type=int, default=20)
     fetch_parser.add_argument("--offset", type=int, default=0)
-    fetch_parser.add_argument("--out", type=Path, help="default: <cache>/datasets/locbench.jsonl")
-    fetch_parser.add_argument("--traces", action="store_true",
-                              help="only rows whose task quotes a stack frame or path:line location;"
-                                   " --n and --offset then count those rows")
+    fetch_parser.add_argument(
+        "--out", type=Path, help="default: <cache>/datasets/locbench.jsonl"
+    )
+    fetch_parser.add_argument(
+        "--traces",
+        action="store_true",
+        help="only rows whose task quotes a stack frame or path:line location;"
+        " --n and --offset then count those rows",
+    )
     args = parser.parse_args()
-    fetch(args.n, args.offset, args.out or cache_dir() / "datasets" / "locbench.jsonl", args.traces)
+    fetch(
+        args.n,
+        args.offset,
+        args.out or cache_dir() / "datasets" / "locbench.jsonl",
+        args.traces,
+    )
 
 
 if __name__ == "__main__":

@@ -69,20 +69,26 @@ export async function openPlacePicker(chip: Locator): Promise<Locator> {
   return chip.page().getByTestId("place-picker").filter({ visible: true })
 }
 
-export async function showProjectsTab(scope: Page | Locator): Promise<Locator> {
-  const tab = scope.getByTestId("sidebar-projects")
-  await tab.click()
-  await expect(tab).toHaveAttribute("aria-selected", "true")
-  await expect(scope.getByTestId("sidebar-sessions")).toHaveAttribute("aria-selected", "false")
+export async function showProjectList(scope: Page | Locator): Promise<Locator> {
+  const switcher = scope.getByTestId("scope-switcher")
+  if (await switcher.getAttribute("aria-expanded") !== "true") await switcher.click()
+  await expect(switcher).toHaveAttribute("aria-expanded", "true")
+  await expect(switcher).toHaveAccessibleName(/^Back to sessions/)
   await expect(scope.getByTestId("session-search")).toBeHidden()
   const tree = scope.getByTestId("scope-projects")
   await expect(tree).toBeVisible()
   return tree
 }
 
-export async function expectSessionsTab(scope: Page | Locator): Promise<void> {
-  await expect(scope.getByTestId("sidebar-sessions")).toHaveAttribute("aria-selected", "true")
-  await expect(scope.getByTestId("sidebar-projects")).toHaveAttribute("aria-selected", "false")
+export async function unfold(item: Locator): Promise<void> {
+  const chevron = item.getByTestId("fold-project")
+  if ((await chevron.getAttribute("aria-expanded")) !== "true") await chevron.click()
+  await expect(chevron).toHaveAttribute("aria-expanded", "true")
+}
+
+export async function expectSessionList(scope: Page | Locator): Promise<void> {
+  await expect(scope.getByTestId("scope-switcher")).toHaveAttribute("aria-expanded", "false")
+  await expect(scope.getByTestId("scope-switcher")).toHaveAccessibleName(/^Switch project or worktree/)
   await expect(scope.getByTestId("scope-projects")).toBeHidden()
   await expect(scope.getByTestId("session-search")).toBeVisible()
 }

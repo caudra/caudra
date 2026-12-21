@@ -25,8 +25,8 @@ use caudra_computer::desktop::DesktopError;
 use caudra_computer::desktop::control::{Fence, Owner};
 use caudra_computer::firewall::Policy;
 use caudra_computer::registry::{
-    AGENT_CREATOR, Computer, Computers, CreateRequest, DisposableRequest, DisposableSource,
-    LinkedRequest, RegistryError, ReviewedAccess, USER_CREATOR,
+    AGENT_CREATOR, AdminAccess, Computer, Computers, CreateRequest, DisposableRequest,
+    DisposableSource, LinkedRequest, RegistryError, ReviewedAccess, USER_CREATOR,
 };
 use caudra_storage::auth::now_millis;
 use caudra_storage::computers::{ComputerKind, Lifecycle, SystemState};
@@ -79,6 +79,7 @@ const NOT_READY: &str = "the computer has expired or is changing state";
 /// The field of a `get` answer holding the desktop's control generation, which the agent's
 /// input calls carry back.
 const CONTROL_FIELD: &str = "control";
+const MEMORY_WARNING_FIELD: &str = "memory_warning";
 /// How long killing a command may take before the server gives up on it.
 const KILL_BUDGET: Duration = Duration::from_secs(10);
 
@@ -230,6 +231,7 @@ async fn private(
                             template,
                             version,
                             follow: false,
+                            firewall: None,
                             size,
                             home_gib,
                         },
@@ -242,6 +244,7 @@ async fn private(
         (None, Some(digest)) => DisposableSource::Image {
             image: launch.image,
             digest,
+            admin: AdminAccess::Allowed,
         },
         _ => return Err(invalid()),
     };
@@ -309,6 +312,9 @@ async fn view(
         let computers = service.computers().await?;
         let review = review(&computers, computer).await?;
         view["review"] = json!(review);
+        if let Some(warning) = computer.memory_warning() {
+            view[MEMORY_WARNING_FIELD] = warning.into();
+        }
     }
     Ok(view)
 }
@@ -462,6 +468,7 @@ async fn answer(state: &Arc<NodeState>, call: AgentCall) -> Result<Value, Comput
             memory_mib,
             disk_gib,
             network,
+            restrict_admin,
         } => {
             let created_by = match (call.user, session) {
                 (true, _) => USER_CREATOR.to_owned(),
@@ -475,9 +482,11 @@ async fn answer(state: &Arc<NodeState>, call: AgentCall) -> Result<Value, Comput
                 memory_mib,
                 disk_gib,
                 network,
+                firewall: None,
                 project: None,
                 created_by,
                 archive: None,
+                admin: AdminAccess::restricted_if(restrict_admin),
             };
             view(service, &created(service, request).await?, call.user).await?
         }
@@ -1205,7 +1214,9 @@ mod tests {
     use caudra_browser::codrive::{RunEvent, RunStep, StepStatus};
     use caudra_browser::wire::decode_frame;
     use caudra_computer::backend::{BackendError, Command, ImageInfo};
-    use caudra_computer::catalog::{A11Y_LABEL, USER_LABEL, VNC_LABEL, WINDOWS_LABEL, WINDOWS_ON};
+    use caudra_computer::catalog::{
+        A11Y_LABEL, MEMORY_LABEL, USER_LABEL, VNC_LABEL, WINDOWS_LABEL, WINDOWS_ON,
+    };
     use caudra_computer::desktop::a11y::{
         self, A11yError, HELPER_VERSION, MAX_HELPER_BYTES, Stale, TREE_VERSION,
     };
@@ -1218,7 +1229,9 @@ mod tests {
     use caudra_computer::desktop::windows::{WINDOWS_FLAG, WINDOWS_TIMEOUT, WindowsError};
     use caudra_computer::desktop::{DesktopError, NO_SESSION};
     use caudra_computer::fake::{CannedExec, FakeBackend, FakeFile};
-    use caudra_computer::registry::{AGENT_CREATOR, RegistryError};
+    use caudra_computer::registry::{
+        ADMIN_PROTOCOL, AGENT_CREATOR, AdminAccess, RegistryError, TEMPLATE_PROTOCOL,
+    };
     use caudra_config::LinkService;
     use caudra_config::computers::is_observation_id;
     use caudra_storage::id::{ComputerId, SessionId};
@@ -1246,8 +1259,9 @@ mod tests {
     };
     use super::super::viewer::view;
     use super::{
-        CHANGED, Capture, ComputerRefusal, NEEDS_BOOT, NEWLINE, PRIVATE_COMPUTER, SESSION_REQUIRED,
-        STALE_BOOT, USER_FIREWALL, USER_LAUNCHES, USER_TEMPLATES, since,
+        CHANGED, Capture, ComputerRefusal, MEMORY_WARNING_FIELD, NEEDS_BOOT, NEWLINE,
+        PRIVATE_COMPUTER, SESSION_REQUIRED, STALE_BOOT, USER_FIREWALL, USER_LAUNCHES,
+        USER_TEMPLATES, since,
     };
     use crate::computer_reach::computer_reach;
     use crate::link::{
@@ -1287,6 +1301,10 @@ mod tests {
     const POLL: Duration = Duration::from_millis(10);
     const IMAGE_USER: &str = "ubuntu";
     const VNC_PORT: &str = "5901";
+    const RECOMMENDED_MEMORY_MIB: u32 = 2048;
+    const LOW_MEMORY_MIB: u32 = 1024;
+    const LOW_MEMORY_WARNING: &str =
+        "Browsers and other large apps may crash with less than 2 GiB of memory.";
     const HALF_WIDTH: u32 = FAKE_WIDTH as u32 / 2;
     const HALF_HEIGHT: u32 = FAKE_HEIGHT as u32 / 2;
     const UNKNOWN_SHOT: &str = "shot-999";
@@ -1727,6 +1745,7 @@ mod tests {
             memory_mib: None,
             disk_gib: None,
             network: None,
+            restrict_admin: false,
         }
     }
 
@@ -2538,6 +2557,47 @@ mod tests {
         assert_eq!(listed, json!([created]));
     }
 
+    #[test_case(LOW_MEMORY_MIB, Some(LOW_MEMORY_WARNING) ; "less_than_its_image_recommends")]
+    #[test_case(RECOMMENDED_MEMORY_MIB, None ; "what_its_image_recommends")]
+    fn an_agent_is_warned_of_less_memory_than_the_image_recommends(
+        memory_mib: u32,
+        warning: Option<&str>,
+    ) {
+        let rig = Rig::start();
+        rig.backend().add_image(
+            IMAGE,
+            ImageInfo {
+                labels: BTreeMap::from([(
+                    MEMORY_LABEL.to_owned(),
+                    RECOMMENDED_MEMORY_MIB.to_string(),
+                )]),
+                ..ImageInfo::default()
+            },
+        );
+        rig.call(AgentRequest::Create {
+            name: NAME.to_owned(),
+            image: IMAGE.to_owned(),
+            cpus: None,
+            memory_mib: Some(memory_mib),
+            disk_gib: None,
+            network: None,
+            restrict_admin: false,
+        })
+        .unwrap();
+
+        let got = rig
+            .call(AgentRequest::Get {
+                name: NAME.to_owned(),
+            })
+            .unwrap();
+
+        assert_eq!(
+            got["capabilities"]["recommended_memory_mib"],
+            RECOMMENDED_MEMORY_MIB
+        );
+        assert_eq!(got[MEMORY_WARNING_FIELD].as_str(), warning);
+    }
+
     #[test]
     fn a_computer_created_outside_a_session_names_the_agent() {
         let rig = Rig::start();
@@ -2932,6 +2992,51 @@ mod tests {
             request: json!({"protocol":1, "action":"list"}),
         });
         assert_eq!(refused, Err(USER_TEMPLATES.to_owned()));
+    }
+
+    #[test]
+    fn the_user_restricts_administrator_access_and_allows_it_again_while_stopped() {
+        let rig = Rig::start();
+        rig.backend().add_image(
+            IMAGE,
+            ImageInfo {
+                labels: BTreeMap::from([(USER_LABEL.to_owned(), IMAGE_USER.to_owned())]),
+                ..ImageInfo::default()
+            },
+        );
+        let from_user = |request| {
+            rig.sent(AgentCall {
+                session: None,
+                user: true,
+                ..from_session(SESSION, request)
+            })
+        };
+        let created = from_user(AgentRequest::Create {
+            name: NAME.to_owned(),
+            image: IMAGE.to_owned(),
+            cpus: None,
+            memory_mib: None,
+            disk_gib: None,
+            network: None,
+            restrict_admin: true,
+        })
+        .unwrap();
+        let listed = from_user(AgentRequest::Templates {
+            request: json!({"protocol": TEMPLATE_PROTOCOL, "action": "list"}),
+        })
+        .unwrap();
+        from_user(AgentRequest::Stop {
+            name: NAME.to_owned(),
+        })
+        .unwrap();
+        let allowed = from_user(AgentRequest::Templates {
+            request: json!({"protocol": TEMPLATE_PROTOCOL, "action": "admin", "id": created["id"], "admin": AdminAccess::Allowed}),
+        })
+        .unwrap();
+
+        assert_eq!(created["admin"], json!(AdminAccess::Restricted));
+        assert_eq!(listed["admin"], ADMIN_PROTOCOL);
+        assert_eq!(allowed["computer"]["admin"], json!(AdminAccess::Allowed));
     }
 
     #[test]

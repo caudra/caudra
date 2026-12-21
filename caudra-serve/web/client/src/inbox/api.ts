@@ -1,12 +1,10 @@
 import { z } from "zod"
 
 import { Refused, signedIn } from "@/lib/api"
-import { DEVICE_TOKEN, type Fetch, type TokenStorage } from "@/store/shell"
+import type { Fetch, TokenStorage } from "@/store/shell"
 
 export const INBOX_PATH = "/api/inbox"
-export const INBOX_EVENTS_PATH = "/api/inbox/events"
 export const INBOX_SUMMARY_PATH = "/api/inbox/summary"
-export const INBOX_EVENT = "inbox"
 export const COMMISSIONS_PATH = "/api/commissions"
 /** A hub may lack an inbox or fail to start its mail router. */
 const MESSAGING_UNAVAILABLE_STATUSES = [404, 503]
@@ -46,9 +44,6 @@ const WORK_REASONS: Record<string, string> = {
   [ITEM_NOT_FOUND]: WORK_GONE_TEXT,
   [STALE_REVIEW]: WORK_CHANGED_TEXT,
 }
-const EVENT_FIELD = "event:"
-const DATA_FIELD = "data:"
-const EVENT_END = /\r?\n\r?\n/
 
 const millis = z.number().int().nonnegative()
 
@@ -335,34 +330,5 @@ export function inboxApi(fetch: Fetch, storage: TokenStorage): InboxApi {
       const body = JSON.stringify({ action, revision: work.revision })
       workReviewedSchema.parse(await (await send(workPath(work.name), { method: "POST", headers: { "Content-Type": "application/json" }, body }, false, WORK_REASONS)).json())
     },
-  }
-}
-
-/** How many `inbox` events `text` holds, and what is left of one still arriving. */
-export function inboxEvents(text: string): { count: number; rest: string } {
-  const blocks = text.split(EVENT_END)
-  const rest = blocks.pop() ?? ""
-  const count = blocks.filter((block) => {
-    const lines = block.split(/\r?\n/)
-    return lines.some((line) => line.startsWith(EVENT_FIELD) && line.slice(EVENT_FIELD.length).trim() === INBOX_EVENT) && lines.some((line) => line.startsWith(DATA_FIELD))
-  }).length
-  return { count, rest }
-}
-
-/** Reads `GET /api/inbox/events` until it ends or `signal` aborts, calling
- * `onChange` each time the inbox may have changed, the first time as it opens. */
-export async function readInboxEvents(fetch: Fetch, storage: TokenStorage, signal: AbortSignal, onChange: () => void): Promise<void> {
-  const token = storage.getItem(DEVICE_TOKEN)
-  const response = await fetch(INBOX_EVENTS_PATH, { headers: token ? { Authorization: `Bearer ${token}` } : {}, signal })
-  if (!response.ok || response.body === null) throw new Refused((await response.text()) || response.statusText, response.status)
-  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader()
-  signal.addEventListener("abort", () => void reader.cancel(signal.reason).catch(() => undefined), { once: true })
-  let pending = ""
-  for (;;) {
-    const { done, value } = await reader.read()
-    if (done) return
-    const { count, rest } = inboxEvents(pending + value)
-    pending = rest
-    if (count > 0) onChange()
   }
 }

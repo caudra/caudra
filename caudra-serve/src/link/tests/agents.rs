@@ -52,11 +52,11 @@ use crate::commissions::{
     CommissionView, DISMISS_PATH, Decision, GUIDE_PATH, Guidance, Guided, REASON_REQUIRED,
     REJECT_PATH, TEXT_REQUIRED, TOO_LARGE, WRONG_STATE, WatchPlace,
 };
-use crate::events::Activity;
+use crate::events::{Activity, INBOX_EVENT};
 use crate::inbox::{
-    DECISION_PATH, DecisionRequest, INBOX_EVENT, INBOX_EVENTS_PATH, INBOX_PATH, INBOX_SUMMARY_PATH,
-    ITEM_NOT_FOUND, InboxItem, InboxList, ItemKind, MAX_PAUSED_WORK, REVIEW_PATH, ReviewReply,
-    STALE_REVIEW, Unlisted, WORK_REVIEW_PATH, WorkReviewReply, WorkReviewRequest,
+    DECISION_PATH, DecisionRequest, INBOX_PATH, INBOX_SUMMARY_PATH, ITEM_NOT_FOUND, InboxItem,
+    InboxList, ItemKind, MAX_PAUSED_WORK, REVIEW_PATH, ReviewReply, STALE_REVIEW, Unlisted,
+    WORK_REVIEW_PATH, WorkReviewReply, WorkReviewRequest,
 };
 use crate::link::routing::CONTROL_PAUSED;
 use crate::link::wake::{NODE_REVOKED, NODE_STOPPED};
@@ -718,7 +718,7 @@ fn the_inbox_lists_held_mail_whose_decision_goes_to_its_holder() {
     rig.until_online(&machine.id, true);
     let agent = machine.holding_agent(&rig, Some(ALIAS));
     let sender = Machine::linked(&rig);
-    let mut versions = StatusStream::at(&rig, INBOX_EVENTS_PATH);
+    let mut versions = StatusStream::open(&rig);
     let opened = inbox_version(&mut versions, &rig, 0);
     mail(&sender, ALIAS);
     let woken = host.session();
@@ -844,7 +844,7 @@ fn the_inbox_lists_paused_group_work_its_owner_retries_or_cancels(
     expected: WorkState,
 ) {
     let rig = routing_mail(None);
-    let mut versions = StatusStream::at(&rig, INBOX_EVENTS_PATH);
+    let mut versions = StatusStream::open(&rig);
     let opened = inbox_version(&mut versions, &rig, 0);
     paused_work(&rig, 1);
     let mut item = None;

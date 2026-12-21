@@ -97,11 +97,14 @@ export function useCreateCommands(group: GroupId, opened: () => void = () => und
   const setCreatingFile = useApp((state) => state.setCreatingFile)
   const addProject = useApp((state) => state.addProject)
   const online = useApp((state) => state.connection === "online")
-  const checkoutPlaces = useApp(useKept((state) => checkouts(everyProject(state)).map(({ label, group }) => ({ label, group }))))
-  const projectPlaces = useApp(useKept((state) => everyProject(state).map(({ id, name, node }) => ({ id, name, node }))))
   const store = useContext(StoreContext)!
   const { sessionId } = usePanel()
   const { node, cwd, project } = useSessionBrowserProject()
+  const pickProject = project === null && cwd === null
+  const checkoutPlaces = useApp(useKept((state) => directory === null
+    ? checkouts(everyProject(state)).map(({ label, group }) => ({ label, group })) : []))
+  const projectPlaces = useApp(useKept((state) => pickProject
+    ? everyProject(state).map(({ id, name, node }) => ({ id, name, node })) : []))
   const openBrowser = async () => {
     let target = project
     if (target === null && cwd !== null && (await addProject(cwd, node))) {
@@ -166,7 +169,7 @@ export function useCreateCommands(group: GroupId, opened: () => void = () => und
           },
         }
   const browser: NewTabItem =
-    project === null && cwd === null
+    pickProject
       ? {
           id: "new-browser-tab",
           label: NEW_BROWSER_TAB_IN,

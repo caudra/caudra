@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test"
+import { afterEach, beforeEach, describe, expect, jest, spyOn, test } from "bun:test"
 import type { SessionUpdate } from "@agentclientprotocol/sdk"
 import { readFileSync } from "node:fs"
 import { act, type ReactNode } from "react"
@@ -18,7 +18,7 @@ import { TODO_TOOL } from "@/chat/todos/model"
 import { ARGUMENTS_CHANGED } from "@/chat/tools/model"
 import { ALL_ABANDONED } from "@/chat/tools/summary"
 import { emptySession, reduce } from "@/chat/reducer"
-import { ServicesContext, type TranscriptSource } from "@/chat/transcript"
+import { ServicesContext, usePicked, useSessionTranscript, type TranscriptSource } from "@/chat/transcript"
 import type { ChatEvent, ChatSession } from "@/chat/types"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
 import { fakeIntersections, FakeObserver, restoreIntersections } from "#web/test/intersection"
@@ -132,6 +132,32 @@ afterEach(() => {
 })
 
 describe("what a change to the transcript draws again", () => {
+  test("readers share one subscription and skip other conversations", () => {
+    const store = quietStore()
+    const a = working()
+    store.setState({ sessions: { [SESSION]: a } })
+    const subscribe = spyOn(store, "subscribe")
+    let reads = 0
+    function Readers() {
+      const source = useSessionTranscript(SESSION)
+      const count = usePicked(source, transcript => {
+        reads++
+        return Object.keys(transcript.entities).length
+      })
+      const last = usePicked(source, transcript => Object.keys(transcript.entities).at(-1))
+      return <output>{count}:{last}</output>
+    }
+    const host = mount(<StoreContext value={store}><Readers /></StoreContext>)
+    expect(subscribe).toHaveBeenCalledTimes(1)
+    const before = reads
+    act(() => store.setState({ sessions: { [SESSION]: a, other: emptySession("other", DIR) } }))
+    expect(reads).toBe(before)
+    act(() => store.setState({ sessions: { [SESSION]: reduce(a, [reply("more", "Latest")]) } }))
+    expect(host.textContent).toBe("6:agent:more")
+    act(() => store.setState({ sessions: {} }))
+    expect(host.textContent).toBe("0:")
+  })
+
   function shown(session: ChatSession): { store: AppStore; container: HTMLElement } {
     const store = quietStore()
     store.setState({ chatConnection: "open", sessions: { [SESSION]: session }, activeSessionId: SESSION })
@@ -155,6 +181,58 @@ describe("what a change to the transcript draws again", () => {
 
     expect(container.textContent).toContain(`word${BURST - 1}`)
     expect(committed()).toEqual({ list: 0, rows: { "agent:a2": BURST } })
+  })
+
+  test.each([
+    ["long paragraph", "Text. ".repeat(700), 100],
+    ["reply with several paragraphs", "A short paragraph. ".repeat(36) + "\n\nNext", 50],
+    ["footnote", "Reply.[^1]\n\n[^1]: Source.\n\nParagraph", 150],
+  ] as const)("a live %s paints a burst together, then shows its final chunk without waiting", (_, start, interval) => {
+    jest.useFakeTimers()
+    try {
+      const { store, container } = shown(reduce(working(), [{ type: "turn-started", promptId: "p1" }, reply("live", start)]))
+      const burst = Array.from({ length: BURST }, (_, i) => ` word${i}`)
+      for (const word of burst) publish(store, [reply("live", word)])
+      expect(committed()).toEqual({ list: 0, rows: {} })
+      act(() => jest.advanceTimersByTime(interval))
+      expect(container.textContent).toContain(burst.join("").trim())
+      expect(committed()).toEqual({ list: 0, rows: { "agent:live": 1 } })
+      publish(store, [reply("live", " **done**")])
+      publish(store, [{ type: "turn-ended", promptId: "p1", stopReason: "end_turn", error: null }])
+      expect(container.textContent).toContain(`${burst.join("").trim()} done`)
+    } finally {
+      jest.useRealTimers()
+    }
+  })
+
+  test("a hidden page skips live reply paints and catches up on return, even with a pending paint", () => {
+    const hidden = Object.getOwnPropertyDescriptor(document, "hidden")
+    const hide = (value: boolean) => {
+      Object.defineProperty(document, "hidden", { configurable: true, value })
+      act(() => void document.dispatchEvent(new Event("visibilitychange")))
+    }
+    jest.useFakeTimers()
+    try {
+      const { store, container } = shown(reduce(working(), [{ type: "turn-started", promptId: "p1" }, reply("live", "Already here. ".repeat(32))]))
+      publish(store, [reply("live", "Before hiding.")])
+      hide(true)
+      publish(store, [reply("live", " While hidden.")])
+      act(() => jest.advanceTimersByTime(200))
+      expect(container.textContent).not.toContain("While hidden.")
+      hide(false)
+      expect(container.textContent).toContain("Before hiding. While hidden.")
+      hide(true)
+      publish(store, [reply("live", " **Finished.**"), { type: "turn-ended", promptId: "p1", stopReason: "end_turn", error: null }])
+      expect(container.textContent).not.toContain("Finished.")
+      expect(container.textContent).toContain("While hidden.")
+      hide(false)
+      expect(container.querySelector("[data-testid=agent-message] strong")?.textContent).toBe("Finished.")
+      expect(container.querySelector(".markdown[data-streaming]")).toBeNull()
+    } finally {
+      if (hidden) Object.defineProperty(document, "hidden", hidden)
+      else Reflect.deleteProperty(document, "hidden")
+      jest.useRealTimers()
+    }
   })
 
   test("a call that settles commits its own card, and no other call's", () => {

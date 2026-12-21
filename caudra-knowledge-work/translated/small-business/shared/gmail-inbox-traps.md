@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Gmail inbox traps
 
 Three things that will make a mail-reading skill report confidently wrong — or

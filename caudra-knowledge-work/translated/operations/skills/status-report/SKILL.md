@@ -4,6 +4,8 @@ description: Generate a status report with KPIs, risks, and action items. Use wh
 argument-hint: "[weekly | monthly | quarterly] [project or team]"
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # /knowledge-work:operations-status-report
 
 > See [CONNECTORS.md](../../CONNECTORS.md) for tool categories and `knowledge-work/caudra/tools.md` to check and use connected tools.

@@ -1,9 +1,9 @@
+#[cfg(target_os = "linux")]
+use std::collections::BTreeSet;
 use std::collections::HashSet;
 use std::convert::Infallible;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Read};
-#[cfg(target_os = "linux")]
-use std::os::unix::fs::MetadataExt;
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -13,7 +13,9 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 #[cfg(target_os = "linux")]
-use rustix::fs::{AtFlags, CWD, FileType, StatxFlags, makedev, statx};
+use rustix::fs::{AtFlags, CWD, FileType, StatxFlags, statx};
+#[cfg(target_os = "linux")]
+use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
 
 use crate::id::SessionId;
@@ -50,6 +52,10 @@ const PROC_ROOT: &str = "/proc";
 #[cfg(target_os = "linux")]
 const PROC_FD_DIR: &str = "fd";
 #[cfg(target_os = "linux")]
+const PROC_FDINFO_DIR: &str = "fdinfo";
+#[cfg(target_os = "linux")]
+const FDINFO_LOCK_PREFIX: &str = "lock:";
+#[cfg(target_os = "linux")]
 const PROC_STAT_FILE: &str = "stat";
 /// `starttime`, field 22 of `/proc/<pid>/stat`, counted from `state`, the field after the
 /// parenthesized command name.
@@ -70,9 +76,7 @@ const EXCLUSIVE_MODE: &str = "WRITE";
 #[cfg(target_os = "linux")]
 const WHOLE_FILE: [&str; 2] = ["0", "EOF"];
 #[cfg(target_os = "linux")]
-const FOREIGN_LEASE_LOCK: &str = "a lock other than a whole-file flock sits on the session lease";
-#[cfg(target_os = "linux")]
-const UNREADABLE_LOCK_ROW: &str = "unrecognized row in /proc/locks";
+const UNREADABLE_LOCK_ROW: &str = "unrecognized lock row from the kernel";
 #[cfg(target_os = "linux")]
 const UNNAMED_LOCK_KIND: &str =
     "the database migration lock is held by a lock that names no process";
@@ -84,7 +88,7 @@ const AMBIGUOUS_LOCK_DEVICE: &str =
     "a lock on another device shares the database migration lock's inode";
 #[cfg(target_os = "linux")]
 const UNCONFIRMED_LOCK_HOLDER: &str =
-    "the process named as holding the database migration lock does not have it open";
+    "cannot read the locks of the process named as holding the database migration lock";
 #[cfg(target_os = "macos")]
 const LSOF: &str = "/usr/sbin/lsof";
 #[cfg(target_os = "macos")]
@@ -427,18 +431,19 @@ pub fn migration_lock_pids(state_dir: &StateDir) -> io::Result<Vec<u32>> {
     Ok(pids)
 }
 
-/// The processes the kernel names as holding session `id`'s lease on the persistent database now:
-/// each holds an exclusive whole-file flock on the lease file, as [`SessionLease::acquire`] takes
-/// it. Unlike the owner record beside the lock, which any process of the user can rewrite, a
-/// process can name itself here only by holding that lock. Any other lock on the file, such as a
-/// POSIX record lock, fails the read rather than standing in for the lease.
+/// Whether process `pid` holds session `id`'s lease on the persistent database now, as the kernel
+/// tells it: one of its descriptors on the lease file carries an exclusive whole-file flock, as
+/// [`SessionLease::acquire`] takes it. Unlike the owner record beside the lock, which any process
+/// of the user can rewrite, a process passes only by holding that lock. A shared flock or a POSIX
+/// record lock never stands in for the lease. A process whose descriptors cannot be read fails the
+/// check.
 #[cfg(target_os = "linux")]
-pub fn session_lease_pids(state_dir: &StateDir, id: SessionId) -> io::Result<Vec<u32>> {
+pub fn holds_session_lease(state_dir: &StateDir, id: SessionId, pid: u32) -> io::Result<bool> {
     let root = state_dir.for_class(StateClass::Persistent);
-    kernel_lock_pids(
-        &root.path().join(active_lease_name(id)),
-        Holders::ExclusiveFlock,
-    )
+    match lock_file(&root.path().join(active_lease_name(id)))? {
+        Some(lease) => holds_lock(pid, &lease, Holders::ExclusiveFlock),
+        None => Ok(false),
+    }
 }
 
 /// When process `pid` started, in clock ticks since boot. A process that later reuses the ID of an
@@ -461,23 +466,77 @@ pub fn process_started(pid: u32) -> io::Result<u64> {
         })
 }
 
-/// Which locks on a file name its holders.
+/// Which locks on a descriptor make its process a holder.
 #[cfg(target_os = "linux")]
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 enum Holders {
-    /// Every flock or POSIX lock.
+    /// Every flock or POSIX lock. A lock of another kind fails the read.
     AnyLock,
-    /// Only an exclusive whole-file flock. Every other lock on the file fails the read.
+    /// Only an exclusive whole-file flock.
     ExclusiveFlock,
 }
 
+/// The file a lock sits on, as `statx` names it.
+#[cfg(target_os = "linux")]
+struct LockFile {
+    device: (u32, u32),
+    inode: u64,
+    mount_id: Option<u64>,
+}
+
+/// A row of `/proc/locks`, in the format each `lock:` line of `/proc/<pid>/fdinfo/<fd>` shares.
+#[cfg(target_os = "linux")]
+struct LockRow<'a> {
+    kind: Option<&'a str>,
+    mode: Option<&'a str>,
+    pid: Option<&'a str>,
+    device: (u32, u32),
+    inode: u64,
+    whole_file: bool,
+}
+
+/// Every process with a lock on `path`, each confirmed in the fdinfo of its own descriptors.
+/// `/proc/locks` alone can miss a lock held the whole time: it is read a page at a time and resumes
+/// by position, so a lock released earlier in the list between two reads moves a row past the
+/// reader. The processes its rows name still join the candidates, so a holder that cannot be
+/// inspected, such as one of another user, fails the read.
 #[cfg(target_os = "linux")]
 fn lock_holder_pids(path: &Path) -> io::Result<Vec<u32>> {
-    kernel_lock_pids(path, Holders::AnyLock)
+    match lock_file(path)? {
+        Some(file) => confirmed_holders(&file, &fs::read_to_string(PROC_LOCKS)?),
+        None => Ok(Vec::new()),
+    }
 }
 
 #[cfg(target_os = "linux")]
-fn kernel_lock_pids(path: &Path, holders: Holders) -> io::Result<Vec<u32>> {
+fn confirmed_holders(file: &LockFile, locks: &str) -> io::Result<Vec<u32>> {
+    let mut devices = vec![file.device];
+    if let Some(mount_id) = file.mount_id {
+        devices.extend(mount_device(mount_id)?);
+    }
+    let named = locked_pids(locks, &devices, file.inode)?;
+    let mut candidates = process_ids()?;
+    candidates.extend(&named);
+    let mut pids = Vec::new();
+    for pid in candidates {
+        match holds_lock(pid, file, Holders::AnyLock) {
+            Ok(true) => pids.push(pid),
+            Ok(false) => {}
+            Err(error) if !out_of_reach(&error) => return Err(error),
+            Err(error) if named.contains(&pid) => {
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!("{UNCONFIRMED_LOCK_HOLDER}: {pid}: {error}"),
+                ));
+            }
+            Err(_) => {}
+        }
+    }
+    Ok(pids)
+}
+
+#[cfg(target_os = "linux")]
+fn lock_file(path: &Path) -> io::Result<Option<LockFile>> {
     let stat = match statx(
         CWD,
         path,
@@ -485,31 +544,101 @@ fn kernel_lock_pids(path: &Path, holders: Holders) -> io::Result<Vec<u32>> {
         StatxFlags::TYPE | StatxFlags::INO | StatxFlags::MNT_ID,
     ) {
         Ok(stat) => stat,
-        Err(rustix::io::Errno::NOENT) => return Ok(Vec::new()),
+        Err(Errno::NOENT) => return Ok(None),
         Err(errno) => return Err(errno.into()),
     };
     if FileType::from_raw_mode(stat.stx_mode.into()) != FileType::RegularFile {
         return Err(io::Error::new(ErrorKind::InvalidData, NOT_A_LOCK_FILE));
     }
-    let mut devices = vec![(stat.stx_dev_major, stat.stx_dev_minor)];
-    if StatxFlags::from_bits_retain(stat.stx_mask).contains(StatxFlags::MNT_ID) {
-        devices.extend(mount_device(stat.stx_mnt_id)?);
-    }
-    let pids = locked_pids(
-        &fs::read_to_string(PROC_LOCKS)?,
-        &devices,
-        stat.stx_ino,
-        holders,
-    )?;
-    let device = makedev(stat.stx_dev_major, stat.stx_dev_minor);
-    for &pid in &pids {
-        if !has_open(pid, device, stat.stx_ino)? {
-            return Err(io::Error::other(format!(
-                "{UNCONFIRMED_LOCK_HOLDER}: {pid}"
-            )));
+    Ok(Some(LockFile {
+        device: (stat.stx_dev_major, stat.stx_dev_minor),
+        inode: stat.stx_ino,
+        mount_id: StatxFlags::from_bits_retain(stat.stx_mask)
+            .contains(StatxFlags::MNT_ID)
+            .then_some(stat.stx_mnt_id),
+    }))
+}
+
+#[cfg(target_os = "linux")]
+fn process_ids() -> io::Result<BTreeSet<u32>> {
+    let mut pids = BTreeSet::new();
+    for entry in fs::read_dir(PROC_ROOT)? {
+        if let Some(pid) = entry?
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse().ok())
+        {
+            pids.insert(pid);
         }
     }
     Ok(pids)
+}
+
+/// Whether reading a process's descriptors failed because it exited or belongs to another user.
+#[cfg(target_os = "linux")]
+fn out_of_reach(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        ErrorKind::NotFound | ErrorKind::PermissionDenied
+    ) || error.raw_os_error() == Some(Errno::SRCH.raw_os_error())
+}
+
+/// Whether a descriptor of process `pid` on `file` carries a lock that `holders` counts. The kernel
+/// prints a descriptor's own locks in its fdinfo, all in one read.
+#[cfg(target_os = "linux")]
+fn holds_lock(pid: u32, file: &LockFile, holders: Holders) -> io::Result<bool> {
+    let process = Path::new(PROC_ROOT).join(pid.to_string());
+    let descriptors = process.join(PROC_FD_DIR);
+    for entry in fs::read_dir(&descriptors)? {
+        let descriptor = entry?.file_name();
+        let on_file = statx(
+            CWD,
+            descriptors.join(&descriptor),
+            AtFlags::STATX_DONT_SYNC,
+            StatxFlags::INO,
+        )
+        .is_ok_and(|target| {
+            (target.stx_dev_major, target.stx_dev_minor) == file.device
+                && target.stx_ino == file.inode
+        });
+        if !on_file {
+            continue;
+        }
+        let fdinfo = match fs::read_to_string(process.join(PROC_FDINFO_DIR).join(&descriptor)) {
+            Ok(fdinfo) => fdinfo,
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        if descriptor_holds(&fdinfo, holders)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(target_os = "linux")]
+fn descriptor_holds(fdinfo: &str, holders: Holders) -> io::Result<bool> {
+    for line in fdinfo
+        .lines()
+        .filter_map(|line| line.strip_prefix(FDINFO_LOCK_PREFIX))
+    {
+        let Some(row) = lock_row(line)? else {
+            continue;
+        };
+        let counts = match holders {
+            Holders::AnyLock => {
+                named_kind(&row, line)?;
+                true
+            }
+            Holders::ExclusiveFlock => {
+                row.kind == Some(FLOCK_KIND) && row.mode == Some(EXCLUSIVE_MODE) && row.whole_file
+            }
+        };
+        if counts {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 #[cfg(target_os = "linux")]
@@ -527,64 +656,74 @@ fn mount_device(mount_id: u64) -> io::Result<Option<(u32, u32)>> {
 }
 
 #[cfg(target_os = "linux")]
-fn locked_pids(
-    locks: &str,
-    devices: &[(u32, u32)],
-    inode: u64,
-    holders: Holders,
-) -> io::Result<Vec<u32>> {
+fn locked_pids(locks: &str, devices: &[(u32, u32)], inode: u64) -> io::Result<Vec<u32>> {
     let mut pids = Vec::new();
     for line in locks.lines() {
-        let fields: Vec<&str> = line.split_whitespace().collect();
-        if fields.is_empty()
-            || fields.contains(&BLOCKED_LOCK_MARKER)
-            || fields.contains(&INODELESS_LOCK_TARGET)
-        {
+        let Some(row) = lock_row(line)? else {
             continue;
-        }
-        let unreadable = || {
-            io::Error::new(
-                ErrorKind::InvalidData,
-                format!("{UNREADABLE_LOCK_ROW}: {line}"),
-            )
         };
-        let (at, (device, locked_inode)) = fields
-            .iter()
-            .enumerate()
-            .find_map(|(at, field)| Some((at, lock_target(field)?)))
-            .ok_or_else(unreadable)?;
-        if locked_inode != inode {
+        if row.inode != inode {
             continue;
         }
-        if !devices.contains(&device) {
+        if !devices.contains(&row.device) {
             return Err(io::Error::other(format!("{AMBIGUOUS_LOCK_DEVICE}: {line}")));
         }
-        if holders == Holders::ExclusiveFlock {
-            if fields.get(1) != Some(&FLOCK_KIND)
-                || fields.get(at + 1..at + 3) != Some(&WHOLE_FILE[..])
-            {
-                return Err(io::Error::other(format!("{FOREIGN_LEASE_LOCK}: {line}")));
-            }
-            if at.checked_sub(2).and_then(|mode| fields.get(mode)) != Some(&EXCLUSIVE_MODE) {
-                continue;
-            }
-        }
-        if !fields
-            .get(1)
-            .is_some_and(|kind| NAMED_LOCK_KINDS.contains(kind))
-        {
-            return Err(io::Error::other(format!("{UNNAMED_LOCK_KIND}: {line}")));
-        }
-        let pid: i64 = at
-            .checked_sub(1)
-            .and_then(|at| fields[at].parse().ok())
-            .ok_or_else(unreadable)?;
+        named_kind(&row, line)?;
+        let pid: i64 = row
+            .pid
+            .and_then(|pid| pid.parse().ok())
+            .ok_or_else(|| unreadable_row(line))?;
         match u32::try_from(pid) {
             Ok(pid) if pid != 0 => pids.push(pid),
             _ => return Err(io::Error::other(format!("{UNNAMED_LOCK_PID}: {line}"))),
         }
     }
     Ok(pids)
+}
+
+/// The row `line` holds, or `None` for a waiter or a lock on no inode.
+#[cfg(target_os = "linux")]
+fn lock_row(line: &str) -> io::Result<Option<LockRow<'_>>> {
+    let fields: Vec<&str> = line.split_whitespace().collect();
+    if fields.is_empty()
+        || fields.contains(&BLOCKED_LOCK_MARKER)
+        || fields.contains(&INODELESS_LOCK_TARGET)
+    {
+        return Ok(None);
+    }
+    let (at, (device, inode)) = fields
+        .iter()
+        .enumerate()
+        .find_map(|(at, field)| Some((at, lock_target(field)?)))
+        .ok_or_else(|| unreadable_row(line))?;
+    Ok(Some(LockRow {
+        kind: fields.get(1).copied(),
+        mode: at.checked_sub(2).map(|mode| fields[mode]),
+        pid: at.checked_sub(1).map(|pid| fields[pid]),
+        device,
+        inode,
+        whole_file: fields.get(at + 1..at + 3) == Some(&WHOLE_FILE[..]),
+    }))
+}
+
+#[cfg(target_os = "linux")]
+fn named_kind(row: &LockRow, line: &str) -> io::Result<()> {
+    if row
+        .kind
+        .is_some_and(|kind| NAMED_LOCK_KINDS.contains(&kind))
+    {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!("{UNNAMED_LOCK_KIND}: {line}")))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn unreadable_row(line: &str) -> io::Error {
+    io::Error::new(
+        ErrorKind::InvalidData,
+        format!("{UNREADABLE_LOCK_ROW}: {line}"),
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -594,26 +733,6 @@ fn lock_target(field: &str) -> Option<((u32, u32), u64)> {
     let minor = u32::from_str_radix(parts.next()?, 16).ok()?;
     let inode = parts.next()?.parse().ok()?;
     parts.next().is_none().then_some(((major, minor), inode))
-}
-
-#[cfg(target_os = "linux")]
-fn has_open(pid: u32, device: u64, inode: u64) -> io::Result<bool> {
-    let descriptors = Path::new(PROC_ROOT).join(pid.to_string()).join(PROC_FD_DIR);
-    let entries = fs::read_dir(descriptors).map_err(|error| {
-        io::Error::new(
-            error.kind(),
-            format!("{UNCONFIRMED_LOCK_HOLDER}: {pid}: {error}"),
-        )
-    })?;
-    for entry in entries {
-        if let Ok(target) = fs::metadata(entry?.path())
-            && target.dev() == device
-            && target.ino() == inode
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 #[cfg(target_os = "macos")]
@@ -1017,6 +1136,9 @@ mod tests {
     const LOCKED_DEVICE: (u32, u32) = (0xfd, 0x01);
     #[cfg(target_os = "linux")]
     const LOCKED_INODE: u64 = 13_379_349;
+    /// Above Linux's `PID_MAX_LIMIT` of 2^22, so no process has it.
+    #[cfg(target_os = "linux")]
+    const NO_SUCH_PID: u32 = 4_194_305;
 
     #[test]
     fn single_and_listed_holders_read_the_atomic_owner_record() {
@@ -1077,14 +1199,9 @@ mod tests {
             SessionId::generate()
         };
 
-        let holders = session_lease_pids(&state_dir, probed).unwrap();
+        let holds = holds_session_lease(&state_dir, probed, process::id()).unwrap();
 
-        let expected = if probe_held {
-            vec![process::id()]
-        } else {
-            Vec::new()
-        };
-        assert_eq!(holders, expected);
+        assert_eq!(holds, probe_held);
     }
 
     #[cfg(target_os = "linux")]
@@ -1144,14 +1261,12 @@ mod tests {
             id,
         );
 
-        let planted = session_lease_pids(&state_dir, id);
+        let planter_holds = holds_session_lease(&state_dir, id, planter.id()).unwrap();
+        let holder_holds = holds_session_lease(&state_dir, id, process::id()).unwrap();
         drop(planter.stdin.take());
         planter.wait().unwrap();
-        let released = session_lease_pids(&state_dir, id).unwrap();
 
-        let error = planted.unwrap_err().to_string();
-        assert!(error.starts_with(FOREIGN_LEASE_LOCK), "{error}");
-        assert_eq!(released, [process::id()]);
+        assert_eq!((planter_holds, holder_holds), (false, true));
     }
 
     fn state_dir() -> (TempDir, StateDir) {
@@ -1687,25 +1802,19 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    #[test_case("1: FLOCK  ADVISORY  READ 42 fd:01:13379349 0 EOF\n2: POSIX  ADVISORY  WRITE 43 fd:01:13379349 0 EOF", Holders::AnyLock, Ok(&[42, 43]) ; "flock_and_posix_holders")]
-    #[test_case("1: FLOCK  ADVISORY  WRITE 42 fd:01:13379349 0 EOF\n1: -> FLOCK  ADVISORY  WRITE 44 fd:01:13379349 0 EOF", Holders::AnyLock, Ok(&[42]) ; "waiter_skipped")]
-    #[test_case("1: FLOCK  ADVISORY  WRITE 42 fd:01:7 0 EOF", Holders::AnyLock, Ok(&[]) ; "other_inode")]
-    #[test_case("1: POSIX  ADVISORY  WRITE 42 <none>:0 0 EOF", Holders::AnyLock, Ok(&[]) ; "inodeless")]
-    #[test_case("1: OFDLCK ADVISORY  WRITE -1 fd:01:13379349 0 EOF", Holders::AnyLock, Err(UNNAMED_LOCK_KIND) ; "open_file_description_lock")]
-    #[test_case("1: FLOCK  ADVISORY  READ 0 fd:01:13379349 0 EOF", Holders::AnyLock, Err(UNNAMED_LOCK_PID) ; "other_pid_namespace")]
-    #[test_case("1: FLOCK  ADVISORY  READ 42 08:01:13379349 0 EOF", Holders::AnyLock, Err(AMBIGUOUS_LOCK_DEVICE) ; "same_inode_other_device")]
-    #[test_case("1: FLOCK", Holders::AnyLock, Err(UNREADABLE_LOCK_ROW) ; "unreadable_row")]
-    #[test_case("1: FLOCK  ADVISORY  WRITE 42 fd:01:13379349 0 EOF\n2: FLOCK  ADVISORY  READ 43 fd:01:13379349 0 EOF", Holders::ExclusiveFlock, Ok(&[42]) ; "lease_exclusive_flock_only")]
-    #[test_case("1: FLOCK  ADVISORY  WRITE 42 fd:01:13379349 0 EOF\n2: POSIX  ADVISORY  WRITE 43 fd:01:13379349 0 EOF", Holders::ExclusiveFlock, Err(FOREIGN_LEASE_LOCK) ; "lease_posix_refused")]
-    #[test_case("1: OFDLCK ADVISORY  WRITE -1 fd:01:13379349 0 EOF", Holders::ExclusiveFlock, Err(FOREIGN_LEASE_LOCK) ; "lease_open_file_description_refused")]
-    #[test_case("1: FLOCK  ADVISORY  WRITE 42 fd:01:13379349 0 100", Holders::ExclusiveFlock, Err(FOREIGN_LEASE_LOCK) ; "lease_partial_range_refused")]
-    #[test_case("1: FLOCK  ADVISORY  WRITE 42 fd:01:7 0 EOF\n2: POSIX  ADVISORY  WRITE 43 fd:01:7 0 EOF", Holders::ExclusiveFlock, Ok(&[]) ; "lease_other_inode")]
+    #[test_case("1: FLOCK  ADVISORY  READ 42 fd:01:13379349 0 EOF\n2: POSIX  ADVISORY  WRITE 43 fd:01:13379349 0 EOF", Ok(&[42, 43]) ; "flock_and_posix_holders")]
+    #[test_case("1: FLOCK  ADVISORY  WRITE 42 fd:01:13379349 0 EOF\n1: -> FLOCK  ADVISORY  WRITE 44 fd:01:13379349 0 EOF", Ok(&[42]) ; "waiter_skipped")]
+    #[test_case("1: FLOCK  ADVISORY  WRITE 42 fd:01:7 0 EOF", Ok(&[]) ; "other_inode")]
+    #[test_case("1: POSIX  ADVISORY  WRITE 42 <none>:0 0 EOF", Ok(&[]) ; "inodeless")]
+    #[test_case("1: OFDLCK ADVISORY  WRITE -1 fd:01:13379349 0 EOF", Err(UNNAMED_LOCK_KIND) ; "open_file_description_lock")]
+    #[test_case("1: FLOCK  ADVISORY  READ 0 fd:01:13379349 0 EOF", Err(UNNAMED_LOCK_PID) ; "other_pid_namespace")]
+    #[test_case("1: FLOCK  ADVISORY  READ 42 08:01:13379349 0 EOF", Err(AMBIGUOUS_LOCK_DEVICE) ; "same_inode_other_device")]
+    #[test_case("1: FLOCK", Err(UNREADABLE_LOCK_ROW) ; "unreadable_row")]
     fn proc_locks_rows_name_only_the_holders_of_the_lock(
         locks: &str,
-        holders: Holders,
         expected: Result<&[u32], &str>,
     ) {
-        let named = locked_pids(locks, &[LOCKED_DEVICE], LOCKED_INODE, holders);
+        let named = locked_pids(locks, &[LOCKED_DEVICE], LOCKED_INODE);
 
         match expected {
             Ok(pids) => assert_eq!(named.unwrap(), pids),
@@ -1717,21 +1826,83 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    #[test]
-    fn a_named_holder_counts_only_while_it_has_the_lock_open() {
-        let temp = TempDir::new().unwrap();
-        let file = File::create(temp.path().join(SESSIONS_DB_LOCK_FILE)).unwrap();
-        let metadata = file.metadata().unwrap();
-        let while_open = has_open(process::id(), metadata.dev(), metadata.ino()).unwrap();
-        drop(file);
+    #[test_case("pos:\t0\nlock:\t1: FLOCK  ADVISORY  WRITE 42 fd:01:7 0 EOF", Holders::ExclusiveFlock, Ok(true) ; "lease_exclusive_flock")]
+    #[test_case("lock:\t1: POSIX  ADVISORY  WRITE 42 fd:01:7 0 EOF\nlock:\t2: FLOCK  ADVISORY  WRITE 42 fd:01:7 0 EOF", Holders::ExclusiveFlock, Ok(true) ; "lease_beside_posix")]
+    #[test_case("lock:\t1: FLOCK  ADVISORY  READ 42 fd:01:7 0 EOF", Holders::ExclusiveFlock, Ok(false) ; "lease_shared_flock")]
+    #[test_case("lock:\t1: POSIX  ADVISORY  WRITE 42 fd:01:7 0 EOF", Holders::ExclusiveFlock, Ok(false) ; "lease_posix")]
+    #[test_case("lock:\t1: OFDLCK ADVISORY  WRITE -1 fd:01:7 0 EOF", Holders::ExclusiveFlock, Ok(false) ; "lease_open_file_description")]
+    #[test_case("lock:\t1: FLOCK  ADVISORY  WRITE 42 fd:01:7 0 100", Holders::ExclusiveFlock, Ok(false) ; "lease_partial_range")]
+    #[test_case("lock:\t1: FLOCK  ADVISORY  READ 42 fd:01:7 0 EOF", Holders::AnyLock, Ok(true) ; "shared_flock")]
+    #[test_case("lock:\t1: POSIX  ADVISORY  WRITE 42 fd:01:7 0 100", Holders::AnyLock, Ok(true) ; "posix_range")]
+    #[test_case("pos:\t0\nflags:\t02100001", Holders::AnyLock, Ok(false) ; "unlocked")]
+    #[test_case("lock:\t1: OFDLCK ADVISORY  WRITE -1 fd:01:7 0 EOF", Holders::AnyLock, Err(UNNAMED_LOCK_KIND) ; "open_file_description_lock")]
+    #[test_case("lock:\t1: FLOCK", Holders::AnyLock, Err(UNREADABLE_LOCK_ROW) ; "unreadable_lock")]
+    fn fdinfo_lock_lines_decide_whether_a_descriptor_holds(
+        fdinfo: &str,
+        holders: Holders,
+        expected: Result<bool, &str>,
+    ) {
+        let holds = descriptor_holds(fdinfo, holders);
 
-        assert_eq!(
-            (
-                while_open,
-                has_open(process::id(), metadata.dev(), metadata.ino()).unwrap()
-            ),
-            (true, false)
-        );
+        match expected {
+            Ok(held) => assert_eq!(holds.unwrap(), held),
+            Err(reason) => {
+                let error = holds.unwrap_err().to_string();
+                assert!(error.starts_with(reason), "{error}");
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test_case(true, None, Ok(true) ; "held_lock_missing_from_proc_locks")]
+    #[test_case(false, Some(process::id()), Ok(false) ; "released_after_proc_locks_named_it")]
+    #[test_case(true, Some(NO_SUCH_PID), Err(UNCONFIRMED_LOCK_HOLDER) ; "named_process_gone")]
+    fn every_holder_is_confirmed_in_its_fdinfo_whatever_proc_locks_shows(
+        locked: bool,
+        named: Option<u32>,
+        expected: Result<bool, &str>,
+    ) {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join(SESSIONS_DB_LOCK_FILE);
+        let lock = File::create(&path).unwrap();
+        if locked {
+            lock.lock_shared().unwrap();
+        }
+        let file = lock_file(&path).unwrap().unwrap();
+        let (major, minor) = file.device;
+        let locks = named
+            .map(|pid| {
+                format!(
+                    "1: FLOCK  ADVISORY  READ {pid} {major:02x}:{minor:02x}:{} 0 EOF",
+                    file.inode
+                )
+            })
+            .unwrap_or_default();
+
+        let holders = confirmed_holders(&file, &locks);
+
+        match expected {
+            Ok(held) => assert_eq!(holders.unwrap(), Vec::from_iter(held.then(process::id))),
+            Err(reason) => {
+                let error = holders.unwrap_err().to_string();
+                assert!(error.starts_with(reason), "{error}");
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_lease_held_in_another_process_is_proven_for_that_process_only() {
+        let (_temp, state_dir) = state_dir();
+        let id = SessionId::generate();
+        let mut child = spawn_lease_holder(&state_dir, id);
+
+        let child_holds = holds_session_lease(&state_dir, id, child.id()).unwrap();
+        let we_hold = holds_session_lease(&state_dir, id, process::id()).unwrap();
+        drop(child.stdin.take());
+        child.wait().unwrap();
+
+        assert_eq!((child_holds, we_hold), (true, false));
     }
 
     #[test]

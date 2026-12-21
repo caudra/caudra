@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # The rubric
 
 The list of things the job actually requires. Everything downstream is measured against it and nothing else.

@@ -611,6 +611,7 @@ impl SpawnCtx {
         let mut session = StoredSession::new(&spec, &cwd.to_string_lossy());
         session.id = new.session.id();
         session.meta.permission_mode = Some(new.permission_mode(self.permissions.mode()));
+        session.meta.mode = new.mode;
         let lease = SessionLease::acquire(&self.storage, session.id)
             .map_err(|error| NewSessionError::Failed(error.to_string()))?;
         self.spawn_runtime_on(
@@ -643,7 +644,7 @@ pub(super) mod tests {
     use caudra_providers::{Message, Model};
     use caudra_storage::id::{SessionId, SessionRef};
     use caudra_storage::sessions::{
-        PermissionMode, SessionLease, hold_lease_catalog, private_sessions,
+        PermissionMode, SessionLease, StoredMode, hold_lease_catalog, private_sessions,
     };
     use flume::Sender;
     use futures_lite::future;
@@ -656,6 +657,7 @@ pub(super) mod tests {
         LinkedTabs, PRIVACY_CHANGED_TAB, PRIVACY_PENDING, Registration, STOPPED, TabHandoff,
         TabRequest,
     };
+    use crate::app::Mode;
     use crate::components::Action;
     use crate::event_loop::config_reload::tests::tab_roots_only;
     use crate::event_loop::host_lua::{ForkAdoption, HostAsk};
@@ -694,6 +696,7 @@ pub(super) mod tests {
             session: SessionRef::generate(),
             request: serde_json::from_value(json!({"cwd": cwd, "mcpServers": []})).unwrap(),
             model,
+            mode: None,
             max_permission_mode: Some(cap),
         }
     }
@@ -1042,6 +1045,32 @@ pub(super) mod tests {
             parent.handles.cancel();
             child.handles.cancel();
         }));
+    }
+
+    /// A hub's new session opens in the mode its client asked for, else in the TUI's default.
+    #[test_case(Some(StoredMode::Plan) => Mode::Plan; "plan")]
+    #[test_case(Some(StoredMode::Build) => Mode::Build; "build")]
+    #[test_case(None => Mode::Plan; "default")]
+    fn a_hub_new_session_opens_in_the_mode_it_asked_for(mode: Option<StoredMode>) -> Mode {
+        smol::block_on(Box::pin(async {
+            let (parent, ctx, served) = served_runtime();
+            let mut new = new_session(&ctx, PermissionMode::Ask);
+            new.mode = mode;
+            let (mut child, _) = hub_tab(&served, TabOpen::New(Box::new(new)), |open| {
+                let TabOpen::New(session) = open else {
+                    panic!("expected a new session");
+                };
+                ctx.spawn_linked_new(*session).unwrap()
+            })
+            .await;
+            let opened = child.app.state.mode;
+            assert_eq!(child.app.state.session.meta.mode, mode);
+            child.link.registration = None;
+            served.shut_down().await;
+            parent.handles.cancel();
+            child.handles.cancel();
+            opened
+        }))
     }
 
     #[test]

@@ -31,8 +31,8 @@ test("a disposable computer from a published version or an image is no preview, 
 })
 
 test("disposable sources list the current version first, then the others newest first, then images a template could start from", () => {
-  const draft = { id: TEMPLATE_ID, cpus: 4, memory_mib: 8192, disk_gib: 24, home_gib: 12, capabilities: { desktop: true, a11y: false, user: "ubuntu" } } as Computer
-  const local = { id: "dev-ubuntu", title: "Ubuntu dev", desktop: false, local_digest: DIGEST } as ComputerImage
+  const draft = { id: TEMPLATE_ID, cpus: 4, memory_mib: 8192, disk_gib: 24, home_gib: 12, capabilities: { desktop: true, a11y: false, user: "ubuntu", recommended_memory_mib: 4096 } } as Computer
+  const local = { id: "dev-ubuntu", title: "Ubuntu dev", desktop: false, local_digest: DIGEST, recommended_memory_mib: 2048 } as ComputerImage
   const remote = { id: "desktop-ubuntu", title: "Ubuntu desktop", desktop: true } as ComputerImage
   const sources = disposableSources([TEMPLATE], [local, remote], [draft])
   expect(sources.map((source) => [source.label, source.current, source.desktop])).toEqual([
@@ -42,6 +42,7 @@ test("disposable sources list the current version first, then the others newest 
   ])
   expect(sources[0]!.size).toEqual({ size: { cpus: 4, memory_mib: 8192, disk_gib: 24 }, home_gib: 12 })
   expect(sources[2]!.source).toEqual({ kind: "image", image: "dev-ubuntu", digest: DIGEST })
+  expect(sources.map((source) => source.recommendedMemoryMib)).toEqual([4096, 4096, 2048])
   const replacement = disposableSources([], [{ ...local, local_digest: "sha256:2" }], [])
   expect(replacement[0]!.key).not.toBe(sources[2]!.key)
 })

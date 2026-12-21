@@ -7,15 +7,15 @@ pub(crate) mod shape;
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
-use std::iter;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::{iter, slice};
 
 use agent_client_protocol_schema::v1::{
     AgentNotification, AgentRequest, AgentResponse, AvailableCommand, AvailableCommandsUpdate,
-    CancelRequestNotification, CurrentModeUpdate,
-    Error as AcpError, JsonRpcMessage, Meta, Notification, Request, RequestId, Response, SessionId,
-    SessionInfoUpdate, SessionNotification, SessionUpdate, StopReason,
+    CancelRequestNotification, CurrentModeUpdate, Error as AcpError, JsonRpcMessage, Meta,
+    Notification, Request, RequestId, Response, SessionId, SessionInfoUpdate, SessionNotification,
+    SessionUpdate, StopReason,
 };
 use caudra_agent::headless::SavedRun;
 use caudra_agent::session::SessionSnapshot;
@@ -387,6 +387,7 @@ struct Member {
     /// The last run the stored conversation this connection was replayed
     /// held. No output of that run or an earlier one reaches it again.
     loaded_through: Option<u64>,
+    refresh_after_save: Option<(u64, SessionId)>,
     /// The subagents still running this connection was never introduced
     /// to, which it is shown nothing of.
     strangers: HashSet<String>,
@@ -527,6 +528,7 @@ impl Member {
             child_view: ChildView::default(),
             controller,
             loaded_through: None,
+            refresh_after_save: None,
             strangers: HashSet::new(),
             waiting_children: HashSet::new(),
             child_calls: HashMap::new(),
@@ -1117,13 +1119,19 @@ impl Audience {
     /// Keeps `line` of `run` for connections that attach before storage
     /// holds the run. A new run means the answers of earlier runs' questions
     /// are no longer told apart from strays.
-    fn keep(&mut self, run: u64, line: &Line, superseded: Option<Superseded>) {
+    fn keep(
+        &mut self,
+        run: u64,
+        line: &Line,
+        superseded: Option<Superseded>,
+        notice: Option<&mut AgentNotification>,
+    ) {
         if self.run < Some(run) {
             self.run = Some(run);
             self.asks.retain(|_, ask| matches!(ask, Ask::Open { .. }));
         }
         if let Some(buffer) = self.buffer.as_mut() {
-            buffer.keep(run, line, superseded);
+            buffer.keep(run, line, superseded, notice);
         }
     }
 
@@ -1277,6 +1285,7 @@ impl ReplayRead {
         connection: &Outbound,
         stored: Vec<Line>,
         loaded_through: Option<u64>,
+        tail: Option<&SessionId>,
     ) -> Result<Vec<i64>, AcpError> {
         self.outbound.attach_since(
             Some(self.releases),
@@ -1284,6 +1293,7 @@ impl ReplayRead {
             stored,
             loaded_through,
             None,
+            tail,
         )
     }
 
@@ -1303,6 +1313,7 @@ impl ReplayRead {
                 stored,
                 loaded_through,
                 Some(observer),
+                None,
             )
             .map(drop)
     }
@@ -1452,11 +1463,26 @@ impl Outbound {
 
     pub(crate) fn keep_run_output(&self, saved: SavedRun) {
         let audience = Arc::downgrade(&self.0);
-        saved.on_saved(move || {
-            if let Some(audience) = audience.upgrade()
-                && let Some(buffer) = locked(&audience).buffer.as_mut()
-            {
-                buffer.release_stored();
+        saved.on_saved(move |run| {
+            let Some(audience) = audience.upgrade() else {
+                return;
+            };
+            let mut audience = locked(&audience);
+            if let Some(buffer) = audience.buffer.as_mut() {
+                buffer.release(Some(run));
+            }
+            for member in audience.members.values_mut() {
+                if let Some((_, session)) = member
+                    .refresh_after_save
+                    .take_if(|(missing, _)| *missing <= run)
+                    && !member.boundary
+                    && let Some(notice) = frame(Notification {
+                        method: Arc::from(BOUNDARY_METHOD),
+                        params: Some(json!({ "sessionId": session, "reason": "replayOverflow" })),
+                    })
+                {
+                    member.queue.replay_lines(&[notice]);
+                }
             }
         });
         locked(&self.0).buffer = Some(RunBuffer::new(saved));
@@ -1839,7 +1865,14 @@ impl Outbound {
     ) -> Result<Vec<i64>, AcpError> {
         let reading = self.begin_replay();
         let (updates, through) = reading.read(replay)?;
-        self.attach_since(None, connection, replay_lines(sid, updates), through, None)
+        self.attach_since(
+            None,
+            connection,
+            replay_lines(sid, updates),
+            through,
+            None,
+            None,
+        )
     }
 
     #[cfg(test)]
@@ -1855,6 +1888,7 @@ impl Outbound {
             connection,
             replay_lines(sid, updates),
             loaded_through,
+            None,
             None,
         )
     }
@@ -1878,32 +1912,46 @@ impl Outbound {
         stored: Vec<Line>,
         loaded_through: Option<u64>,
         observer: Option<Observer>,
+        tail: Option<&SessionId>,
     ) -> Result<Vec<i64>, AcpError> {
         let joining = connection.members();
         let mut audience = locked(&self.0);
         if releases.is_some_and(|releases| audience.released_since(releases)) {
             return Err(not_served());
         }
-        if audience
-            .buffer
-            .as_ref()
-            .is_some_and(|buffer| buffer.overflowed > loaded_through)
-            || joining.keys().any(|id| {
-                audience
-                    .members
-                    .get(id)
-                    .and_then(|member| member.during_replay.as_ref())
-                    .is_some_and(|held| held.overflowed)
-            })
-        {
+        if joining.keys().any(|id| {
+            audience
+                .members
+                .get(id)
+                .and_then(|member| member.during_replay.as_ref())
+                .is_some_and(|held| held.overflowed)
+        }) {
             return Err(replay_changed());
+        }
+        let mut start = 0;
+        let mut refresh = None;
+        let mut unshown = None;
+        if let Some(buffer) = &mut audience.buffer {
+            let (first, missing) = buffer.window(loaded_through, tail.is_some());
+            start = first;
+            if let Some(run) = missing {
+                let session_id = tail.ok_or_else(replay_changed)?;
+                if buffer.acknowledged >= Some(run) {
+                    return Err(replay_changed());
+                }
+                unshown = frame(Notification {
+                    method: Arc::from(UNSHOWN_METHOD),
+                    params: Some(Unshown { session_id }),
+                });
+                refresh = Some((run, session_id.clone()));
+            }
         }
         let scope = observer.as_ref().and_then(Observer::commission);
         let missed = |view| {
             audience
                 .buffer
                 .as_ref()
-                .map(|buffer| buffer.missed(loaded_through, view, scope))
+                .map(|buffer| buffer.missed(loaded_through, start, view, scope))
                 .unwrap_or_default()
         };
         let kept: Vec<(ChildView, Vec<Line>)> = ChildView::ALL
@@ -1923,7 +1971,12 @@ impl Outbound {
             let attached = audience.members.contains_key(&id);
             if scope.is_none() {
                 audience.show_info(&member.queue);
-                if !attached {
+                if let Some(notice) = &unshown {
+                    if let Some(turn) = &audience.turn {
+                        member.queue.replay_lines(slice::from_ref(&turn.started));
+                    }
+                    member.queue.replay_lines(slice::from_ref(notice));
+                } else if !attached {
                     audience.show_turn(id, &member.queue);
                 }
             }
@@ -1931,10 +1984,12 @@ impl Outbound {
                 member.queue.replay(kept);
             }
             member.loaded_through = loaded_through;
+            member.refresh_after_save = refresh.clone();
             member.observer.clone_from(&observer);
             if attached {
                 if let Some(existing) = audience.members.get_mut(&id) {
                     existing.observer.clone_from(&observer);
+                    existing.refresh_after_save = member.refresh_after_save;
                     if observer.is_some() {
                         existing.presence = None;
                     }
@@ -2179,13 +2234,14 @@ impl Outbound {
         if let Some(commission) = &commission {
             structured::extend(&mut update, json!({ META_COMMISSION: commission }));
         }
-        if let Some(line) = frame(session_notification(sid, update, meta)) {
+        let mut notice = session_notification(sid, update, meta);
+        if let Some(line) = frame(&notice) {
             let about = RunLine {
                 subagent,
                 tag: commission.as_deref(),
                 superseded,
             };
-            self.send_line_of_run(sid, run, &line, about, wanted);
+            self.send_line_of_run(sid, run, &line, notice.params.as_mut(), about, wanted);
         }
     }
 
@@ -2199,9 +2255,14 @@ impl Outbound {
             params: Some(params),
         };
         if let Some(line) = frame(notice) {
-            self.send_line_of_run(sid, Some(run), &line, RunLine::default(), |_, member| {
-                member.missed(run)
-            });
+            self.send_line_of_run(
+                sid,
+                Some(run),
+                &line,
+                None,
+                RunLine::default(),
+                |_, member| member.missed(run),
+            );
         }
     }
 
@@ -2210,12 +2271,13 @@ impl Outbound {
         sid: &SessionId,
         run: Option<u64>,
         line: &Line,
+        notice: Option<&mut AgentNotification>,
         about: RunLine<'_>,
         wanted: impl Fn(ConnectionId, &Member) -> bool,
     ) {
         let mut audience = locked(&self.0);
         if let Some(run) = run {
-            audience.keep(run, line, about.superseded.clone());
+            audience.keep(run, line, about.superseded.clone(), notice);
         }
         let retained = Retained::replayed_if(run.is_some() && audience.buffer.is_some());
         let unshown = audience.deliver_transcript(line, retained, &about, wanted);
@@ -3597,7 +3659,7 @@ mod tests {
     use super::child_states::{KEPT_CHILD_BYTES, KEPT_CHILDREN};
     use caudra_terminal_host::status::PaneState;
 
-    use super::run_buffer::{MAX_KEPT_TAILS, RUN_BUFFER_BYTES};
+    use super::run_buffer::{MAX_KEPT_TAILS, RUN_BUFFER_BYTES, TAIL_MAX_FRAMES};
     use super::*;
     use crate::activity::{ActivityChange, SessionActivity};
     use crate::asks::REQUEST_PERMISSION_METHOD;
@@ -4161,7 +4223,7 @@ mod tests {
         }
         let reading = early.unwrap_or_else(|| session.begin_replay());
         let (id, late, frames) = connection(&AskCaps::default());
-        let attached = reading.attach(&late, replay_lines(&sid(), vec![chunk(STORED)]), None);
+        let attached = reading.attach(&late, replay_lines(&sid(), vec![chunk(STORED)]), None, None);
         session.run_update(&sid(), Some(RUN), chunk(LIVE), None, None);
 
         let attaches = released && !before;
@@ -4358,6 +4420,12 @@ mod tests {
         saved.begin().stored(RUN);
         let (_, late, frames) = connection(&AskCaps::default());
         assert_eq!(
+            reading
+                .attach(&late, Vec::new(), through, Some(&sid()))
+                .unwrap_err(),
+            replay_changed()
+        );
+        assert_eq!(
             session
                 .attach_snapshot(&late, &sid(), updates, through)
                 .unwrap_err(),
@@ -4368,6 +4436,130 @@ mod tests {
             "a stale snapshot missing overflowed runs must be refused"
         );
         assert!(!session.attached(late.members().keys().next().copied().unwrap()));
+    }
+
+    #[test_case(false ; "new_connection")]
+    #[test_case(true ; "reloading_connection")]
+    fn a_paged_load_survives_overflow_and_refreshes_only_the_incomplete_view(reload: bool) {
+        let (_, session, original) = opened();
+        let saved = SavedRun::default();
+        session.keep_runs(saved.clone());
+        let (id, late, frames) = connection(&AskCaps::default());
+        late.structured(true);
+        if reload {
+            session.join(&late);
+        }
+        session.turn_started(&sid(), None, PROMPT_ID);
+        session.run_update(
+            &sid(),
+            Some(RUN),
+            chunk(&"x".repeat(RUN_BUFFER_BYTES)),
+            None,
+            None,
+        );
+        session.run_update(&sid(), Some(RUN), chunk(LIVE), None, None);
+        original.drain().for_each(drop);
+        frames.drain().for_each(drop);
+        let mut reading = session.begin_replay();
+        reading.pause(&late, 0);
+        reading
+            .attach(
+                &late,
+                replay_lines(&sid(), vec![chunk(STORED)]),
+                None,
+                Some(&sid()),
+            )
+            .unwrap();
+        drop(reading);
+        assert!(session.attached(id));
+        let replay: Vec<_> = frames.drain().map(|frame| frame.message()).collect();
+        assert_eq!(replay[0]["params"]["update"]["content"]["text"], STORED);
+        assert_eq!(replay[1]["method"], TURN_STARTED_METHOD);
+        assert_eq!(replay[2]["method"], UNSHOWN_METHOD);
+        assert_eq!(replay[3]["params"]["update"]["content"]["text"], LIVE);
+        session.run_update(&sid(), Some(RUN), chunk(NEXT), None, None);
+        assert_eq!(texts(&frames), [NEXT]);
+        saved.begin().stored(RUN);
+        saved.begin().stored(RUN + 1);
+        assert_eq!(texts(&original), [NEXT]);
+        let notices: Vec<_> = frames.drain().map(|frame| frame.message()).collect();
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0]["method"], BOUNDARY_METHOD);
+        assert_eq!(notices[0]["params"]["sessionId"], SESSION);
+    }
+
+    #[test_case(true ; "thoughts")]
+    #[test_case(false ; "messages")]
+    fn replay_joins_fragments_but_live_connections_still_stream(thought: bool) {
+        let (_, session, live) = opened();
+        session.keep_runs(SavedRun::default());
+        let mut reply = translate::MessageCursor::new(PROMPT_ID.to_owned());
+        for text in [LIVE, NEXT] {
+            let update = if thought {
+                reply.thought(text)
+            } else {
+                reply.text(text)
+            };
+            session.run_update(&sid(), Some(RUN), update, None, None);
+        }
+        let (_, late, frames) = connection(&AskCaps::default());
+        session.attach(&late, &sid(), || Ok(Vec::new())).unwrap();
+        assert_eq!(texts(&live), [LIVE, NEXT]);
+        assert_eq!(texts(&frames), [format!("{LIVE}{NEXT}")]);
+    }
+
+    #[test]
+    fn replay_keeps_message_stamps_ids_and_runs_separate() {
+        let (_, session, _) = opened();
+        session.keep_runs(SavedRun::default());
+        let mut first = translate::MessageCursor::stamped(PROMPT_ID.to_owned(), SESSION, None);
+        let mut second = translate::MessageCursor::new(CALL.to_owned());
+        for (run, update) in [
+            (RUN, first.text(STORED)),
+            (RUN, first.text(LIVE)),
+            (RUN, second.text(NEXT)),
+            (RUN + 1, second.text(LIVE)),
+        ] {
+            session.run_update(&sid(), Some(run), update, None, None);
+        }
+        let (_, late, frames) = connection(&AskCaps::default());
+        session.attach(&late, &sid(), || Ok(Vec::new())).unwrap();
+        assert_eq!(texts(&frames), [STORED, LIVE, NEXT, LIVE]);
+    }
+
+    #[test]
+    fn only_a_paged_load_limits_the_number_of_updates() {
+        let (_, session, _) = opened();
+        let saved = SavedRun::default();
+        session.keep_runs(saved.clone());
+        session.run_update(&sid(), Some(RUN), chunk(STORED), None, None);
+        for _ in 0..TAIL_MAX_FRAMES {
+            session.run_update(&sid(), Some(RUN), chunk(LIVE), None, None);
+        }
+        let (_, late, frames) = connection(&AskCaps::default());
+        let reading = session.begin_replay();
+        let guard = saved.hold();
+        reading
+            .attach(&late, Vec::new(), None, Some(&sid()))
+            .unwrap();
+        drop(guard);
+        assert_eq!(
+            frames.try_recv().unwrap().message()["method"],
+            UNSHOWN_METHOD
+        );
+        assert_eq!(texts(&frames), vec![LIVE; TAIL_MAX_FRAMES]);
+        let (_, full, frames) = connection(&AskCaps::default());
+        session.attach(&full, &sid(), || Ok(Vec::new())).unwrap();
+        let all = texts(&frames);
+        assert_eq!(all.len(), TAIL_MAX_FRAMES + 1);
+        assert_eq!(all[0], STORED);
+        saved.begin().stored(RUN);
+        assert_eq!(
+            reading
+                .attach(&full, Vec::new(), None, Some(&sid()))
+                .unwrap_err(),
+            replay_changed()
+        );
     }
 
     #[test]
@@ -4612,7 +4804,7 @@ mod tests {
             store();
         }
         reading
-            .attach(&loader, replay_lines(&sid(), vec![replay]), through)
+            .attach(&loader, replay_lines(&sid(), vec![replay]), through, None)
             .unwrap();
         drop(reading);
         if sent == UsageSent::AfterTheLoad {
@@ -6950,7 +7142,7 @@ mod tests {
         session.run_update(&sid(), Some(RUN), running_output(LIVE), None, None);
         let held = shown_output(&frames);
 
-        reading.attach(&opener, Vec::new(), None).unwrap();
+        reading.attach(&opener, Vec::new(), None, None).unwrap();
         drop(reading);
 
         assert_eq!(
@@ -7152,7 +7344,7 @@ mod tests {
 
         tell_call(&session, NEXT);
         let held = told_tails(&frames);
-        reading.attach(&opener, Vec::new(), None).unwrap();
+        reading.attach(&opener, Vec::new(), None, None).unwrap();
         drop(reading);
 
         assert_eq!(

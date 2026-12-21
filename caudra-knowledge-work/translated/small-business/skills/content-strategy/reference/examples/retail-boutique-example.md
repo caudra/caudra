@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Example: Retail boutique — 18 months of data
 
 **Business:** Vintage clothing boutique

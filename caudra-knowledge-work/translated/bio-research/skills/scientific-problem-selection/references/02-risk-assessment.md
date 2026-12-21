@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # SKILL 2: Risk Assessment and Assumption Analysis
 
 ## Overview

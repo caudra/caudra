@@ -15,6 +15,8 @@ description: >
   owner describes the customer they want rather than asking for a list.
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Lead Finder
 
 Turn "I need more customers" into a ranked list of named companies and people, with a reason attached to each one.

@@ -4,6 +4,8 @@ description: Synthesize user research into themes, insights, and recommendations
 argument-hint: "<research data, transcripts, or survey results>"
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # /knowledge-work:design-research-synthesis
 
 > For tool categories and examples, see [CONNECTORS.md](../../CONNECTORS.md). Check which tools are available as `knowledge-work/caudra/tools.md` describes.

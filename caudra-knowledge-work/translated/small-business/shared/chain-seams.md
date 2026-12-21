@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Chain seams
 
 Every defect here shows up only when a **command** runs end to end. None of them

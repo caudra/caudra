@@ -2,6 +2,7 @@ import { expect, test } from "bun:test"
 import type { ContentBlock } from "@agentclientprotocol/sdk"
 
 import { CANCEL_FEATURE, CANCEL_STALE_TEXT, OPTION_APPLIED, OPTION_UNAVAILABLE, PLAN_CHOICE_FEATURE } from "@/acp/controls"
+import { MODE_PLAN, type StartMode } from "@/acp/wire"
 import { TRY_AGAIN, TRY_AGAIN_ATTEMPTS, tryAgainDelay } from "@/chat/machine/loads"
 import { notSentText } from "@/chat/machine/prompts"
 import type { Draft } from "@/composer/draft"
@@ -238,16 +239,17 @@ test("an option the session refuses is done as refused in its words, and still s
   )
 })
 
-test.each([
-  ["the server's default", undefined],
-  ["the chosen model", CHOSEN_MODEL],
+test.each<[string, { model?: string; mode?: StartMode }]>([
+  ["the server's defaults", {}],
+  ["the chosen model", { model: CHOSEN_MODEL }],
+  ["the chosen mode", { mode: MODE_PLAN }],
 ])("a new session opens on %s", (_, chosen) => {
   chatStory(
     given(),
-    message({ type: "StartedNewSession", request: START, cwd: DIR, node: SELF, placement: "tab", ...(chosen === undefined ? {} : { model: chosen }) }),
+    message({ type: "StartedNewSession", request: START, cwd: DIR, node: SELF, placement: "tab", ...chosen }),
     opens(SELF),
     effects.ignore("SetServerFeatures"),
-    effects.expectExact([{ type: "NewSession", key: SELF, channel: 1, request: START, cwd: DIR, ...(chosen === undefined ? {} : { model: chosen }) }])
+    effects.expectExact([{ type: "NewSession", key: SELF, channel: 1, request: START, cwd: DIR, ...chosen }])
   )
 })
 

@@ -14,7 +14,7 @@ const API_KEY = "e2e-lent-models-key"
 
 /** Allows the scripted model the node starts on and every model of `slug`. */
 const nodeConfig = (slug: string) =>
-  `version = 7\n[provider]\ndefault_model = "scripted/scripted"\nallowed_models = ["scripted/*", "${slug}/*"]\n[models]\nrefresh = false\n[telemetry]\nenabled = false\n[link]\nauto_local = false\n`
+  `version = 7\n[provider]\ndefault_model = "scripted/scripted"\nallowed_models = ["scripted/*", "${slug}/*"]\n[models]\nrefresh = false\n[telemetry]\nenabled = false\n[ui]\ndefault_mode = "build"\n[link]\nauto_local = false\n`
 
 /** Checks or clears every account of `provider` the hub lends `node`, and saves. */
 async function lend(page: Page, node: string, provider: string, on: boolean) {

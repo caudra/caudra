@@ -93,7 +93,8 @@ impl View {
 
     pub fn parse(name: &str, source: &str) -> Result<Self, String> {
         let failed = |message: String| format!("{name}: {message}");
-        let tree = parse(source).map_err(|error| failed(format!("the JavaScript parser failed: {error}")))?;
+        let tree = parse(source)
+            .map_err(|error| failed(format!("the JavaScript parser failed: {error}")))?;
         let body = module_body(source, &tree, &VIEW_WORDS)
             .map_err(|(line, message)| failed(format!("line {line}: {message}")))?;
         let image = IMAGE.as_ref().map_err(|message| failed(message.clone()))?;
@@ -107,7 +108,9 @@ impl View {
                 })
             })
             .map_err(|error| failed(error.to_string()))?;
-        let progress = run.start(&body).map_err(|error| failed(error.to_string()))?;
+        let progress = run
+            .start(&body)
+            .map_err(|error| failed(error.to_string()))?;
         let (waiting, exports) =
             next(progress).map_err(|message| failed(format!("the module failed: {message}")))?;
         let exports: Exports =
@@ -166,8 +169,17 @@ impl View {
     }
 
     /// The arrow's label, `None` when `step()` hides the step.
-    pub fn step(&self, action: &str, from: usize, to: usize) -> Result<Said<Option<String>>, String> {
-        match self.ask(STEP, &json!({ STEP: [action, from, to] }), POLLS_PER_REQUEST)? {
+    pub fn step(
+        &self,
+        action: &str,
+        from: usize,
+        to: usize,
+    ) -> Result<Said<Option<String>>, String> {
+        match self.ask(
+            STEP,
+            &json!({ STEP: [action, from, to] }),
+            POLLS_PER_REQUEST,
+        )? {
             Answer::Label { label } => Ok(Said::Answer(label.into_iter().next())),
             Answer::Bad { bad } => Ok(Said::Bad(bad)),
             _ => Err(self.unexpected(STEP)),
@@ -175,7 +187,10 @@ impl View {
     }
 
     fn unexpected(&self, function: &str) -> String {
-        format!("{}: {function}() answered something the command cannot read", self.name)
+        format!(
+            "{}: {function}() answered something the command cannot read",
+            self.name
+        )
     }
 
     fn ask(&self, function: &str, request: &Json, polls: u64) -> Result<Answer, String> {
@@ -283,7 +298,10 @@ mod tests {
             shape,
             [
                 ("Playback".to_owned(), vec!["Playing".to_owned()]),
-                ("Volume".to_owned(), vec!["Sound".to_owned(), "Loud".to_owned()]),
+                (
+                    "Volume".to_owned(),
+                    vec!["Sound".to_owned(), "Loud".to_owned()]
+                ),
             ]
         );
         assert_eq!(group.as_deref(), Some("Busy"));
@@ -309,8 +327,10 @@ mod tests {
 
     #[test]
     fn a_view_that_imports_is_refused() {
-        let Err(error) = View::parse(VIEW_NAME, "import x from \"./x.mjs\";\nexport const state = () => x;")
-        else {
+        let Err(error) = View::parse(
+            VIEW_NAME,
+            "import x from \"./x.mjs\";\nexport const state = () => x;",
+        ) else {
             panic!("the view should be refused");
         };
 
@@ -319,8 +339,11 @@ mod tests {
 
     #[test]
     fn a_throwing_view_names_its_function() {
-        let view = View::parse(VIEW_NAME, "export const step = () => { throw new Error(\"no\"); };")
-            .expect("the view loads");
+        let view = View::parse(
+            VIEW_NAME,
+            "export const step = () => { throw new Error(\"no\"); };",
+        )
+        .expect("the view loads");
         view.load_states(&[vars(json!({"x": 0}))])
             .expect("the states load");
 
@@ -328,6 +351,9 @@ mod tests {
             panic!("the step should fail");
         };
 
-        assert!(error.starts_with(&format!("{VIEW_NAME}: step() failed: Error: no")), "{error}");
+        assert!(
+            error.starts_with(&format!("{VIEW_NAME}: step() failed: Error: no")),
+            "{error}"
+        );
     }
 }

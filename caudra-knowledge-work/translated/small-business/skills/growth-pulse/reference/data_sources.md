@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Data Sources
 
 Which MCP server answers which part of the pulse (`knowledge-work/caudra/tools.md`). Pull in one parallel batch.

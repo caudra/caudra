@@ -1,11 +1,11 @@
 import { expect, test } from "bun:test"
-import { PROTOCOL_VERSION, type AnyMessage } from "@agentclientprotocol/sdk"
+import { PROTOCOL_VERSION, type AnyMessage, type SessionConfigOption } from "@agentclientprotocol/sdk"
 import { createElement } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 
 import { TEST_PAGE } from "@/test/page"
 import { TOO_BIG_CLOSE, type AcpSocket } from "@/acp/socket"
-import { INTERRUPTION_ENDED, SESSION_CLOSE, SESSION_CLOSED, SESSION_DELETE, SESSION_DELIVERY, SESSION_HOST_ENDED, SESSION_UNSHOWN, STEER_DELIVERY } from "@/acp/wire"
+import { INTERRUPTION_ENDED, MODE_PLAN, SESSION_CLOSE, SESSION_CLOSED, SESSION_DEFAULTS, SESSION_DELETE, SESSION_DELIVERY, SESSION_HOST_ENDED, SESSION_UNSHOWN, STEER_DELIVERY } from "@/acp/wire"
 import { activeTab, tabId } from "@/center/model"
 import {
   CLOSED_REFUSAL,
@@ -28,6 +28,7 @@ import { testNodeId } from "@/test/ids"
 import type { LinkedNode } from "@/nodes/api"
 import { sessionOn, targetKey, type SocketTarget } from "@/nodes/routing"
 import { heldPath, sessionPath, takeOverPath, type ListedSession } from "@/sessions/api"
+import { startSession } from "@/sessions/start"
 import { terminalsPath } from "@/terminal/api"
 import { CLOSE_UNANSWERED, NOT_CONNECTED, openFailure, SESSION_IN_USE, TOO_BIG_TO_SHOW } from "@/store/chat"
 import { BEFORE_PROMPT_WAIT_MS } from "@/store/chat-runtime"
@@ -101,6 +102,7 @@ const KEPT = "The terminal holding this session (pid 4242) did not let go of it 
 const GATEWAY_TIMEOUT = 504
 const OPENED_TERMINAL = 7
 const CHOSEN_MODEL = "local/qwen"
+const SET_OPTION = "session/set_config_option"
 /** The codes a socket closes with when the page closes it, and when it
  * drops with no close frame. */
 const NORMAL_CLOSE = 1000
@@ -138,6 +140,7 @@ function permission(sessionId: string, id: string = ASKED): AnyMessage {
  * session list serves `listed` a page at a time. */
 class ScriptedAgent {
   received: Request[] = []
+  configOptions: SessionConfigOption[] = []
   /** What the page answered the agent's own requests. */
   answers: AnyMessage[] = []
   listed: Listed[][] = [[]]
@@ -209,9 +212,11 @@ class ScriptedAgent {
       case "initialize":
         return { protocolVersion: PROTOCOL_VERSION, agentCapabilities: {} }
       case "session/new":
-        return { sessionId: `s${++this.opened}` }
+        return { sessionId: `s${++this.opened}`, configOptions: this.configOptions }
+      case SESSION_DEFAULTS:
+        return { mode: params.cwd === DIR ? MODE_PLAN : "review" }
       case "session/load":
-        return { configOptions: [], _meta: this.loadedMeta }
+        return { configOptions: this.configOptions, _meta: this.loadedMeta }
       case SESSION_CLOSE:
       case SESSION_DELETE:
         return {}
@@ -361,11 +366,12 @@ function terminalServer(agent: ScriptedAgent, holder: string) {
   return { fetch, started }
 }
 
-test("new sessions open on the server's default or the chosen model, and prompts and steers carry their ids", async () => {
+test("new sessions open on the server's defaults or the chosen model and mode, and prompts and steers carry their ids", async () => {
   const agent = new ScriptedAgent()
   const { store } = start(agent)
   await store.getState().newSession(DIR)
   await store.getState().newSession(DIR, CHOSEN_MODEL)
+  await store.getState().newSession(DIR, CHOSEN_MODEL, SELF_NODE, "tab", MODE_PLAN)
 
   void store.getState().send(SECOND_SESSION, FIRST_PROMPT)
   await until(() => agent.requests("session/prompt").length === 1 && store.getState().sessions[SECOND_SESSION]?.turn !== null)
@@ -375,12 +381,49 @@ test("new sessions open on the server's default or the chosen model, and prompts
   expect(agent.requests("session/new")).toEqual([
     { cwd: DIR, mcpServers: [] },
     { cwd: DIR, mcpServers: [], _meta: { caudra: { model: CHOSEN_MODEL } } },
+    { cwd: DIR, mcpServers: [], _meta: { caudra: { model: CHOSEN_MODEL, mode: MODE_PLAN } } },
   ])
   const [first, steer] = agent.requests("session/prompt")
   const messageId = expect.stringMatching(MESSAGE_ID)
   expect(first!.sessionId).toBe(SECOND_SESSION)
   expect(first!._meta).toEqual({ promptId: expect.any(String), caudra: { messageId } })
   expect(steer!._meta).toEqual({ promptId: expect.any(String), caudra: { delivery: STEER_DELIVERY, messageId } })
+})
+
+test.each([SELF_NODE, LINKED])("the first prompt on %s waits for the session socket to confirm effort, not the next render", async node => {
+  const agent = new ScriptedAgent()
+  const own = new ScriptedAgent()
+  const options = (currentValue: string): SessionConfigOption[] => [
+    { type: "select", id: "model", name: "Model", currentValue: CHOSEN_MODEL, options: [{ name: "Qwen", value: CHOSEN_MODEL }] },
+    { type: "select", id: "effort", name: "Effort", currentValue, options: ["low", "high"].map(value => ({ value, name: value })) },
+  ]
+  agent.configOptions = options("low")
+  const { store } = start(agent, {
+    openSocket: async (_, target) => (target.node === node ? agent : own).socket(),
+    schedule: () => undefined,
+  })
+  store.setState({
+    connection: "online", nodeListing: { kind: "listed", nodes: [LINKED_NODE] },
+    followEvents: () => {}, refreshLooked: async () => {}, markLooked: () => {}, refreshProjectsFor: async () => {},
+  })
+  const started = startSession(store, { node, cwd: DIR }, { model: CHOSEN_MODEL, effort: "high", text: FIRST_PROMPT })
+  await until(() => agent.methods().includes(SET_OPTION))
+  expect(agent.requests(SET_OPTION)).toEqual([{ sessionId: SESSION, configId: "effort", value: "high" }])
+  expect(promptedTexts(agent)).toEqual([])
+  const { id } = agent.received.find(request => request.method === SET_OPTION)!
+  agent.push({ jsonrpc: "2.0", id, result: { configOptions: options("high") } })
+  expect(await started).toBe(SESSION)
+  await until(() => promptedTexts(agent).length > 0)
+  expect(promptedTexts(agent)).toEqual([FIRST_PROMPT])
+})
+
+test("the session defaults are what the server answers for the directory, and null where it answers nothing it knows", async () => {
+  const agent = new ScriptedAgent()
+  const { store } = start(agent)
+
+  expect(await store.getState().sessionDefaults(DIR)).toEqual({ mode: MODE_PLAN })
+  expect(await store.getState().sessionDefaults(`${DIR}/other`)).toBeNull()
+  expect(agent.requests(SESSION_DEFAULTS)).toEqual([{ cwd: DIR }, { cwd: `${DIR}/other` }])
 })
 
 test("overlapping new sessions each resolve to the session they started, not the one shown last", async () => {

@@ -357,6 +357,7 @@ async function addHubServer(page: Page, name: string, target: { url: string } | 
   else await form.getByTestId("mcp-program").fill(target.program)
   await form.getByTestId("mcp-form-save").click()
   await expect(main.getByTestId("mcp-notice")).toContainText(`Saved ${name}.`)
+  await expect(main.locator(`[data-testid="hub-mcp-server"][data-server="${name}"]`).getByTestId("mcp-switch")).toBeVisible()
 }
 
 test("a server turned off for this hub goes to a node through Manage nodes, and a command server offers only this hub", async ({ page }, info) => {

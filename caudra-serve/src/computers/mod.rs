@@ -40,12 +40,13 @@ use caudra_computer::desktop::DesktopError;
 use caudra_computer::desktop::a11y::A11yError;
 use caudra_computer::desktop::control::HoldError;
 use caudra_computer::desktop::shots::ShotError;
+use caudra_computer::firewall::Policy;
 use caudra_computer::machine::Machine;
 use caudra_computer::microsandbox::OpenError;
 use caudra_computer::progress::Progress;
 use caudra_computer::registry::{
-    Computer, CreateRequest, DesktopState, LifecycleView, NetworkDevice, RegistryError,
-    ResizePolicy, USER_CREATOR, size_limits,
+    AdminAccess, Computer, CreateRequest, DesktopState, LifecycleView, NetworkDevice,
+    RegistryError, ResizePolicy, USER_CREATOR, size_limits,
 };
 use caudra_computer::runtime::home::HomeError;
 use caudra_computer::runtime::kernel::KernelError;
@@ -78,7 +79,7 @@ pub use observe::desktop_element_call;
 pub(crate) use service::ComputerService;
 use service::{ArchiveView, ImageView, RuntimeStatus};
 #[cfg(test)]
-pub(crate) use templates::PATH as TEMPLATES_PATH;
+pub(crate) use templates::{INITIAL_HOME_PATH, PATH as TEMPLATES_PATH};
 pub(crate) use unavailable::{COMPUTERS_PATH, DESKTOP_TICKET_PATH};
 use unavailable::{ErrorReply, REASON_UNAVAILABLE, UNAVAILABLE_MESSAGE};
 #[cfg(test)]
@@ -430,6 +431,9 @@ struct ComputerView<'a> {
     created_ms: u64,
     used_ms: u64,
     capabilities: CapabilitiesView<'a>,
+    /// Whether programs running as its user may become root. A draft's passes to the versions
+    /// sealed from it next.
+    admin: AdminAccess,
     /// How the desktop of a running desktop computer stands, when this server booted it.
     #[serde(skip_serializing_if = "Option::is_none")]
     desktop: Option<DesktopView<'a>>,
@@ -459,6 +463,9 @@ struct CapabilitiesView<'a> {
     desktop: bool,
     a11y: bool,
     user: Option<&'a str>,
+    /// The memory its image recommends, which it runs with less of only with a warning.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recommended_memory_mib: Option<u32>,
 }
 
 impl<'a> From<&'a Computer> for ComputerView<'a> {
@@ -493,10 +500,19 @@ impl<'a> From<&'a Computer> for ComputerView<'a> {
                 desktop: settings.capabilities.has_desktop(),
                 a11y: settings.capabilities.a11y.is_some(),
                 user: settings.capabilities.user.as_deref(),
+                recommended_memory_mib: computer.recommended_memory_mib,
             },
+            admin: settings.admin,
             desktop: computer.desktop.as_ref().map(DesktopView::from),
         }
     }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StartingNetwork {
+    Device(ComputerNetwork),
+    Firewall(Policy),
 }
 
 #[derive(Deserialize)]
@@ -508,10 +524,12 @@ struct CreateBody {
     cpus: Option<u32>,
     memory_mib: Option<u32>,
     disk_gib: Option<u32>,
-    network: Option<ComputerNetwork>,
+    network: Option<StartingNetwork>,
     project: Option<String>,
     /// An image archive on this server's machine to load first, its first image named `image`.
     archive: Option<PathBuf>,
+    #[serde(default)]
+    admin: AdminAccess,
 }
 
 #[derive(Deserialize)]
@@ -620,6 +638,11 @@ pub(crate) fn routes() -> Router<Arc<NodeState>> {
     Router::new()
         .route(COMPUTERS_PATH, get(list).post(create))
         .route(templates::PATH, get(templates::list).post(templates::apply))
+        .route(
+            templates::INITIAL_HOME_PATH,
+            post(templates::initial_home)
+                .layer(DefaultBodyLimit::max(templates::INITIAL_HOME_LIMIT)),
+        )
         .route(launches::PATH, post(launches::apply))
         .route(firewall::PATH, get(firewall::list).post(firewall::apply))
         .route(IMAGES_PATH, get(images))
@@ -701,16 +724,23 @@ async fn create(
 ) -> Result<(StatusCode, Response), ComputerRefusal> {
     let Json(body) = body?;
     let service = service(&state)?;
+    let (network, firewall) = match body.network {
+        Some(StartingNetwork::Device(device)) => (Some(device), None),
+        Some(StartingNetwork::Firewall(policy)) => (None, Some(policy)),
+        None => (None, None),
+    };
     let request = CreateRequest {
         name: body.name,
         image: body.image,
         cpus: body.cpus,
         memory_mib: body.memory_mib,
         disk_gib: body.disk_gib,
-        network: body.network,
+        network,
+        firewall,
         project: body.project,
         created_by: USER_CREATOR.to_owned(),
         archive: body.archive,
+        admin: body.admin,
     };
     accepted(service.begin_create(request).await?)
 }
@@ -1146,12 +1176,15 @@ async fn terminal_in(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::fs;
     use std::path::PathBuf;
     use std::thread;
     use std::time::{Duration, Instant};
 
     use caudra_computer::archive::write_test_archive;
+    use caudra_computer::backend::ImageInfo;
+    use caudra_computer::catalog::USER_LABEL;
     use caudra_computer::fake::{
         FAILED_CREATE, FAKE_MACHINE_CPUS, FAKE_MACHINE_MEMORY_MIB, OUT_OF_MEMORY,
     };
@@ -1161,7 +1194,7 @@ mod tests {
     use caudra_config::ComputersConfig;
     use futures_util::{SinkExt, StreamExt};
     use http::Method;
-    use http::header::{CONTENT_TYPE, ORIGIN, SEC_WEBSOCKET_PROTOCOL};
+    use http::header::{CACHE_CONTROL, CONTENT_TYPE, ORIGIN, SEC_WEBSOCKET_PROTOCOL};
     use serde_json::{Value, json};
     use tempfile::TempDir;
     use test_case::test_case;
@@ -1175,6 +1208,7 @@ mod tests {
     use crate::acp_socket::TICKET_PROTOCOL_PREFIX;
     use crate::auth::HubCaller;
     use crate::devices::DeviceId;
+    use crate::routes::NO_STORE;
     use crate::terminal::{
         OUTPUT_TAG, TERMINAL_CONNECT_PATH, TERMINAL_PATH, TERMINAL_PROTOCOL, TERMINAL_TICKET_PATH,
         TERMINALS_PATH as OWN_TERMINALS_PATH,
@@ -1185,6 +1219,7 @@ mod tests {
     const OTHER_NAME: &str = "other";
     const NOT_A_NAME: &str = "Not A Name";
     const IMAGE: &str = "docker.io/library/debian:stable";
+    const IMAGE_USER: &str = "ubuntu";
     const MALFORMED_IMAGE: &str = "docker.io/library/debian:not a tag";
     const RUNNING: &str = "running";
     const STOPPED: &str = "stopped";
@@ -1686,6 +1721,32 @@ mod tests {
     }
 
     #[test]
+    fn image_launch_uses_the_reviewed_preset_rules() {
+        let rig = Rig::start();
+        let list = || json_of(&rig.as_secret(Method::GET, firewall::PATH, None));
+        let catalog = list();
+        let web = catalog["presets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|preset| preset["id"] == "web")
+            .unwrap();
+        let create =
+            |network| rig.create(json!({"name": NAME, "image": IMAGE, "network": network}));
+        assert!(
+            !create(json!({"version": 2, "mode": "restricted"}))
+                .status
+                .is_success()
+        );
+        let reply = create(web["policy"].clone());
+        assert_eq!(reply.status, StatusCode::ACCEPTED, "{}", reply.body);
+        rig.settled(NAME);
+        let view = &list()["computers"][0];
+        assert_eq!(view["status"], "live");
+        assert_eq!(view["policy"], web["policy"]);
+    }
+
+    #[test]
     fn firewall_route_rejects_stale_and_unversioned_changes() {
         let rig = Rig::start();
         rig.created(NAME);
@@ -1761,6 +1822,51 @@ mod tests {
         assert_eq!(rows[0]["id"], copy["id"]);
     }
 
+    fn initial_home_draft(rig: &Rig, id: &str, boot: u64, revision: &Value) -> Value {
+        let post = |body| rig.as_secret(Method::POST, INITIAL_HOME_PATH, Some(body));
+        let list = json!({"protocol":templates::INITIAL_HOME_PROTOCOL,"template":id,"revision":revision,"boot":boot,"action":"list","area":"initial"});
+        for field in ["protocol", "revision", "boot"] {
+            let mut stale = list.clone();
+            stale[field] = json!(stale[field].as_u64().unwrap() + 1);
+            assert_eq!(post(stale).status, StatusCode::CONFLICT);
+        }
+        let mut unknown = list.clone();
+        unknown["root"] = json!(GUEST_ROOT);
+        assert_eq!(post(unknown).status, StatusCode::UNPROCESSABLE_ENTITY);
+        let reply = post(list.clone());
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        assert_eq!(reply.headers[CACHE_CONTROL], NO_STORE);
+        assert!(
+            json_of(&reply)["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| entry["path"] == ".bashrc")
+        );
+        list
+    }
+
+    fn initial_home_candidate(rig: &Rig, mut list: Value, system: &Value, revision: &Value) {
+        let post = |body| rig.as_secret(Method::POST, INITIAL_HOME_PATH, Some(body));
+        list["revision"] = revision.clone();
+        list["system"] = system.clone();
+        assert_eq!(post(list.clone()).status, StatusCode::BAD_REQUEST);
+        list.as_object_mut().unwrap().remove("boot");
+        let inspected = post(list.clone());
+        assert_eq!(inspected.status, StatusCode::OK, "{}", inspected.body);
+        let file = &json_of(&inspected)["entries"][0];
+        list["area"] = json!("draft");
+        assert_eq!(post(list.clone()).status, StatusCode::BAD_REQUEST);
+        list.as_object_mut().unwrap().remove("area");
+        list["action"] = json!("remove");
+        list["path"] = file["path"].clone();
+        list["token"] = file["token"].clone();
+        assert_eq!(post(list.clone()).status, StatusCode::BAD_REQUEST);
+        list["action"] = json!("read");
+        list["area"] = json!("initial");
+        assert!(json_of(&post(list))["content"].is_string());
+    }
+
     #[test]
     fn template_requests_check_the_protocol_and_the_reviewed_boot() {
         let rig = Rig::start();
@@ -1792,6 +1898,10 @@ mod tests {
         let draft = &json_of(&made)["computer"];
         let id = draft["id"].as_str().unwrap();
         let boot = draft["lifecycle"]["boot"].as_u64().unwrap();
+        let listing = || json_of(&rig.as_secret(Method::GET, templates::PATH, None));
+        let revision = || listing()["templates"][0]["revision"].clone();
+        assert_eq!(listing()["initial_home"], templates::INITIAL_HOME_PROTOCOL);
+        let home = initial_home_draft(&rig, id, boot, &revision());
         let incomplete = json!({"protocol":TEMPLATE_PROTOCOL,"action":"pin","id":id,"revision":draft["lifecycle"]["revision"]});
         assert_eq!(request(incomplete).status, StatusCode::UNPROCESSABLE_ENTITY);
         let admin = |generation| {
@@ -1812,13 +1922,21 @@ mod tests {
         };
         assert_eq!(stop(boot + 1).status, StatusCode::CONFLICT);
         assert_eq!(stop(boot).status, StatusCode::OK);
-        let listing = || json_of(&rig.as_secret(Method::GET, templates::PATH, None));
-        let revision = || listing()["templates"][0]["revision"].clone();
+        assert_eq!(
+            rig.as_secret(Method::POST, INITIAL_HOME_PATH, Some(home.clone()))
+                .status,
+            StatusCode::CONFLICT
+        );
         let seal = request(
             json!({"protocol":TEMPLATE_PROTOCOL,"action":"seal","template":id,"revision":revision()}),
         );
         assert_eq!(seal.status, StatusCode::OK, "{}", seal.body);
         let system = json_of(&seal)["system"].clone();
+        initial_home_candidate(&rig, home, &system, &revision());
+        assert_eq!(
+            listing()["templates"][0]["systems"][0]["state"],
+            "candidate"
+        );
         let preview = request(
             json!({"protocol":TEMPLATE_PROTOCOL,"action":"preview","template":id,"revision":revision(),"system":system}),
         );
@@ -1888,6 +2006,30 @@ mod tests {
     }
 
     #[test]
+    fn a_create_can_restrict_administrator_access() {
+        let rig = Rig::start();
+        rig.server
+            .server
+            .computers()
+            .fake_backend()
+            .unwrap()
+            .add_image(
+                IMAGE,
+                ImageInfo {
+                    labels: BTreeMap::from([(USER_LABEL.to_owned(), IMAGE_USER.to_owned())]),
+                    ..ImageInfo::default()
+                },
+            );
+
+        let accepted = rig.create(json!({ "name": NAME, "image": IMAGE, "admin": "restricted" }));
+        let created = rig.settled(NAME);
+
+        assert_eq!(accepted.status, StatusCode::ACCEPTED, "{}", accepted.body);
+        assert_eq!(created["state"], RUNNING, "{created}");
+        assert_eq!(created["admin"], "restricted");
+    }
+
+    #[test]
     fn a_create_from_an_archive_makes_its_catalog_image_local() {
         let rig = Rig::start();
         let directory = tempfile::tempdir().unwrap();
@@ -1927,17 +2069,6 @@ mod tests {
             assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{}", refused.body);
             assert_eq!(json_of(&refused)[REASON_FIELD], REASON_INVALID);
         }
-        assert_eq!(rig.settled(NAME), Value::Null);
-    }
-
-    #[test]
-    fn an_unavailable_image_is_refused_before_the_computer_is_listed() {
-        let rig = Rig::start();
-
-        let refused = rig.create(json!({ "name": NAME, "image": CATALOG_ID }));
-
-        assert_eq!(refused.status, StatusCode::NOT_FOUND, "{}", refused.body);
-        assert_eq!(json_of(&refused)[REASON_FIELD], REASON_IMAGE_UNAVAILABLE);
         assert_eq!(rig.settled(NAME), Value::Null);
     }
 
@@ -2081,7 +2212,7 @@ mod tests {
         assert_eq!(json_of(&installed)["installed"], true);
         assert_eq!(
             json_of(&runtime),
-            json!({ "installed": true, "default_network": ComputersConfig::default().network, "install": { "state": "idle" }, "failed": [] })
+            json!({ "installed": true, "default_network": ComputersConfig::default().network, "default_memory_mib": ComputersConfig::default().memory_mib, "install": { "state": "idle" }, "failed": [] })
         );
     }
 

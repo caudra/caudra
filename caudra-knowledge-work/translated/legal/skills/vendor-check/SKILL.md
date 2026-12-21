@@ -4,6 +4,8 @@ description: Check the status of existing agreements with a vendor across all co
 argument-hint: "[vendor name]"
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # /knowledge-work:legal-vendor-check -- Vendor Agreement Status
 
 > See [CONNECTORS.md](../../CONNECTORS.md) for tool categories and `knowledge-work/caudra/tools.md` to check and use connected tools.

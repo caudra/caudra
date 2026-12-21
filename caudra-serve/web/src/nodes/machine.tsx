@@ -73,9 +73,10 @@ export function MachineName({ node }: { node: NodeId }) {
       className="flex min-w-0 shrink-0 items-center gap-1 px-1 text-xs text-muted-foreground"
       data-testid="panel-machine"
       data-reach={machine.reach}
+      title={machine.label}
     >
       <MachineMark node={machine.node} className="size-3" />
-      <span className="max-w-40 truncate">On {machine.label}</span>
+      <span className="max-w-40 truncate @max-[19rem]/workbench:sr-only @min-[19rem]/workbench:max-w-[30cqi] @max-[31rem]/workbench:pointer-coarse:sr-only">On {machine.label}</span>
     </span>
   )
 }

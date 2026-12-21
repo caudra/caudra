@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Personal data — what never leaves the source system
 
 **Shared across every small-business skill.** Connected payroll, HR, tax, ledger, payments,

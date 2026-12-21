@@ -4,6 +4,8 @@ description: Generate a response to a common legal inquiry using configured temp
 argument-hint: "[inquiry-type]"
 ---
 
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # /knowledge-work:legal-legal-response -- Generate Response from Templates
 
 > See [CONNECTORS.md](../../CONNECTORS.md) for tool categories and `knowledge-work/caudra/tools.md` to check and use connected tools.

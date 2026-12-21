@@ -2,6 +2,7 @@ import { lazy, Suspense, useState } from "react"
 import { Link, useNavigate, useParams } from "@tanstack/react-router"
 import { ArrowLeftIcon, MonitorIcon, PanelTopIcon, ScalingIcon, SquareTerminalIcon, XIcon } from "lucide-react"
 
+import { ADMIN_ACCESS, adminEditable, adminText, CHANGE } from "@/computers/admin"
 import type { Computer, ComputerImage } from "@/computers/api"
 import { networkDetail } from "@/computers/firewall"
 import { NETWORK } from "@/computers/launches"
@@ -27,6 +28,7 @@ import { PageHeader } from "#web/fleet/layout"
 import { INLINE_MARK } from "#web/hub-provider-accounts/manage-nodes"
 import { MachineMark } from "#web/nodes/machine-mark"
 import { COMPUTERS_PATH, useShowCenterTab } from "./address"
+import { AdminDialog } from "./admin-dialog"
 import { PendingCopyNotice } from "./copy-dialog"
 import { FirewallButton, useFirewallOf } from "./firewall-sheet"
 import { DraftNotice, KindPills, useTemplateOf } from "./lifecycle"
@@ -124,10 +126,12 @@ function DesktopSection({ node, computer }: { node: NodeId; computer: Computer }
   )
 }
 
-function DetailsSection({ node, computer, images }: { node: NodeId; computer: Computer; images: ComputerImage[] | null }) {
+/** What `computer` was created with, offering `changeAdmin` when its administrator access may change. */
+function DetailsSection({ node, computer, images, changeAdmin }: { node: NodeId; computer: Computer; images: ComputerImage[] | null; changeAdmin?: () => void }) {
   const { capabilities, lifecycle } = computer
   const source = sourceText(computer, useTemplateOf(node, computer))
   const keeps = keepsText(kindOf(computer))
+  const admin = adminText(computer)
   const { summary, view } = useFirewallOf(node, computer)
   return (
     <DetailList testId="computer-details">
@@ -142,6 +146,16 @@ function DetailsSection({ node, computer, images }: { node: NodeId; computer: Co
       <DetailRow name={NETWORK}>{networkDetail(summary, view?.status)}</DetailRow>
       <DetailRow name="Desktop">{desktopText(computer)}</DetailRow>
       {capabilities.user && <DetailRow name="User">{capabilities.user}</DetailRow>}
+      {admin && (
+        <DetailRow name={ADMIN_ACCESS}>
+          <span className="flex flex-wrap items-center gap-x-2 gap-y-1" data-testid="computer-admin">
+            {admin}
+            {changeAdmin && adminEditable(computer) && (
+              <Button size="xs" variant="outline" className="pointer-coarse:min-h-11" onClick={changeAdmin} data-testid="computer-change-admin">{CHANGE}</Button>
+            )}
+          </span>
+        </DetailRow>
+      )}
       {computer.project && <DetailRow name="Project">{computer.project}</DetailRow>}
       <DetailRow name="Created">{`${formatTime(computer.created_ms)} · ${creatorText(computer.created_by).toLowerCase()}`}</DetailRow>
       {computer.used_ms > 0 && <DetailRow name="Last used"><When at={computer.used_ms} /></DetailRow>}
@@ -160,6 +174,7 @@ export function ComputerDetailPage({ node, name }: { node: NodeId; name: string 
   const machine = useApp((state) => machineLabel(state, node))
   const computer = listing?.find((listed) => listed.name === name)
   const [sizing, setSizing] = useState(false)
+  const [changingAdmin, setChangingAdmin] = useState(false)
   const failed = offline ? undefined : runtime?.failed.find((create) => create.name === name)
   useWatchTemplates(node, !offline && computer !== undefined && kindOf(computer) !== "independent")
   useNodeFirewalls(node, !offline && computer !== undefined)
@@ -209,6 +224,7 @@ export function ComputerDetailPage({ node, name }: { node: NodeId; name: string 
           <DraftNotice node={node} computer={computer} />
           <PendingCopyNotice node={node} computer={computer} />
           {sizing && <ChangeSizeDialog node={node} name={computer.name} close={() => setSizing(false)} />}
+          {changingAdmin && <AdminDialog node={node} computer={computer} close={() => setChangingAdmin(false)} />}
           <CreationProgress computer={computer} image={imageText(computer, images)} className="rounded-xl border bg-card p-4" />
           {computer.state === "creating" ? (
             <DetailsSection node={node} computer={computer} images={images} />
@@ -223,7 +239,7 @@ export function ComputerDetailPage({ node, name }: { node: NodeId; name: string 
             <TabsContent value="terminals" className="pt-2"><TerminalsSection node={node} computer={computer} /></TabsContent>
             {computer.capabilities.desktop && <TabsContent value="desktop" className="pt-2"><DesktopSection node={node} computer={computer} /></TabsContent>}
             <TabsContent value="logs" className="pt-2"><ComputerLogs node={node} name={computer.name} /></TabsContent>
-            <TabsContent value="details" className="pt-2"><DetailsSection node={node} computer={computer} images={images} /></TabsContent>
+            <TabsContent value="details" className="pt-2"><DetailsSection node={node} computer={computer} images={images} changeAdmin={() => setChangingAdmin(true)} /></TabsContent>
           </Tabs>
           )}
         </>

@@ -24,7 +24,7 @@ use caudra_agent::mcp::elicitor::{ElicitorFactory, QuestionForms};
 use caudra_agent::prompt::ResolvedSlots;
 use caudra_agent::prompt::profile::{BUILTIN_PROFILE_NAME, SystemPromptProfile};
 use caudra_agent::session::anchor::HistoryAnchor;
-use caudra_agent::session::control::{ForkInto, ForkPlace};
+use caudra_agent::session::control::{ForkInto, ForkPlace, ModeModel, SessionCommand};
 use caudra_agent::session::restore_guard::{RestoreGuard, SiblingHold};
 use caudra_agent::session_fork::{
     ForkTarget, SessionForkError, fork_stored_session, fork_stored_session_at,
@@ -39,7 +39,9 @@ use caudra_providers::{HistoryItem, ThinkingConfig};
 use caudra_storage::id::{SessionId as CaudraSessionId, SessionRef};
 use caudra_storage::permission_state::PermissionRuleRecord;
 use caudra_storage::prefs::SelectionPrefs;
-use caudra_storage::sessions::{PermissionMode, SessionError, SessionLease, private_sessions};
+use caudra_storage::sessions::{
+    PermissionMode, SessionError, SessionLease, StoredMode, private_sessions,
+};
 use caudra_storage::{StateDir, StorageError};
 use flume::{SendError, Sender, WeakSender};
 use serde_json::{Map, Value, json};
@@ -54,8 +56,9 @@ use crate::claims::{ClaimedRoot, resolved_holder};
 use crate::compose::Composing;
 use crate::dispatch::{MODEL_NOT_ALLOWED, ext_response};
 use crate::errors::{
-    SHUTTING_DOWN, START_FAILED, agent_failure, auth_required, being_removed, internal,
-    invalid_params, json_str, request_cancelled, still_replaying, still_stopping, unknown_session,
+    SHUTTING_DOWN, START_FAILED, agent_failure, auth_required, being_removed, control_error,
+    internal, invalid_params, json_str, request_cancelled, still_replaying, still_stopping,
+    unknown_session,
 };
 use crate::fork::WriteFork;
 use crate::mcp_servers::{preflight_mcp, start_mcp};
@@ -100,6 +103,9 @@ pub(crate) const META_MODEL: &str = "model";
 /// The directory a loaded session works in, under `_meta.caudra`.
 pub(crate) const META_CWD: &str = "cwd";
 pub(crate) const MODEL_NOT_A_SPEC: &str = "_meta.caudra.model must be a model spec string";
+/// `_meta.caudra.mode` on a `session/new`: the mode it opens in.
+pub(crate) const META_MODE: &str = "mode";
+pub(crate) const MODE_NOT_KNOWN: &str = "_meta.caudra.mode must be \"plan\" or \"build\"";
 pub(crate) const RUNTIME_SHUTDOWN_FAILED: &str = "Session runtime did not shut down; its lease is retained. Restart the ACP server before loading this session again.";
 pub(crate) const NO_DIRECTORY: &str = "does not exist";
 
@@ -990,6 +996,15 @@ impl Starter<'_> {
     ) -> Result<Started, AcpError> {
         let ctx = self.ctx;
         let model = requested_model(ctx, request.meta.as_ref())?;
+        let mode = match requested_mode(request.meta.as_ref())? {
+            Some(mode) => mode,
+            None if ctx.agent.is_some() => StoredMode::Build,
+            None => default_mode(&ctx.client, request.cwd.clone()).await,
+        };
+        let mode_model = match caudra_meta(request.meta.as_ref(), META_MODEL) {
+            Some(_) => ModeModel::Kept,
+            None => ModeModel::Remembered,
+        };
         require_credentials(ctx, &model).await?;
         #[cfg(test)]
         reached(ctx, session, StartStep::Opening);
@@ -1013,8 +1028,24 @@ impl Starter<'_> {
                 permissions: (Vec::new(), None),
             })
             .await?;
+        if mode == StoredMode::Plan {
+            let selecting = state.owner.command(move |reply| SessionCommand::SetMode {
+                mode,
+                plan: None,
+                model: mode_model,
+                reply,
+            });
+            match selecting.await {
+                Ok(selected) => state.adopt_mode(selected),
+                Err(error) => {
+                    close_unrun(state).await;
+                    return Err(control_error(error));
+                }
+            }
+        }
         emit::session_started(emit::START_FRESH, Some(session.as_str()));
         let response = methods::new_session_response(session.as_str())
+            .modes(state.hand_over_mode())
             .meta(methods::session_meta(&state, None, &ctx.client))
             .config_options(state.hand_over_options(&ctx.model_specs));
         Ok(Started {
@@ -1804,10 +1835,7 @@ fn resolve_prompt_profile(
 /// `_meta.caudra.model` on a `session/new`, so a session opens on the model
 /// its client chose rather than on the default, which may have no provider account.
 pub(crate) fn requested_model(ctx: &StartContext, meta: Option<&Meta>) -> Result<Model, AcpError> {
-    let Some(requested) = meta
-        .and_then(|meta| meta.get(META_NAMESPACE))
-        .and_then(|caudra| caudra.get(META_MODEL))
-    else {
+    let Some(requested) = caudra_meta(meta, META_MODEL) else {
         return Ok(ctx.default_model.clone());
     };
     let spec = requested
@@ -1817,6 +1845,32 @@ pub(crate) fn requested_model(ctx: &StartContext, meta: Option<&Meta>) -> Result
         return Err(invalid_params(MODEL_NOT_ALLOWED));
     }
     Model::from_spec(spec).map_err(|error| invalid_params(&error))
+}
+
+/// `_meta.caudra.<field>` on a request.
+fn caudra_meta<'a>(meta: Option<&'a Meta>, field: &str) -> Option<&'a Value> {
+    meta.and_then(|meta| meta.get(META_NAMESPACE))
+        .and_then(|caudra| caudra.get(field))
+}
+
+/// `_meta.caudra.mode` on a `session/new`, the mode its client chose, if it chose one.
+pub(crate) fn requested_mode(meta: Option<&Meta>) -> Result<Option<StoredMode>, AcpError> {
+    caudra_meta(meta, META_MODE)
+        .map(|requested| match requested.as_str() {
+            Some(methods::MODE_PLAN) => Ok(StoredMode::Plan),
+            Some(methods::MODE_BUILD) => Ok(StoredMode::Build),
+            _ => Err(invalid_params(MODE_NOT_KNOWN)),
+        })
+        .transpose()
+}
+
+/// The mode a session `client` starts in `cwd` without naming one opens in: `ui.default_mode`
+/// for a client that announced `caudra/defaultMode`, else Build, as other ACP editors expect.
+pub(crate) async fn default_mode(client: &ClientProfile, cwd: PathBuf) -> StoredMode {
+    if !client.default_mode {
+        return StoredMode::Build;
+    }
+    smol::unblock(move || structured::ui_config(&cwd).default_mode).await
 }
 
 /// Refuses a start whose model no provider account can serve before anything is

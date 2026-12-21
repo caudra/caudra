@@ -885,6 +885,11 @@ impl Server {
                 Arc::clone(&projects),
                 auth.devices().changes(),
                 Arc::clone(&apps),
+                links
+                    .as_ref()
+                    .ok()
+                    .filter(|links| links.mail_router().is_some())
+                    .map(|links| links.inbox_changes()),
                 stop.clone(),
             );
             tokio::spawn(Arc::clone(auth.devices()).expire_when_due(Timestamp::now));

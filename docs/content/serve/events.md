@@ -38,7 +38,8 @@ Each stream starts with server information and a snapshot of all open sessions.
 | 2 | `snapshot` | Every open session. Later [status events](#status-event-fields) report changes. |
 | After the snapshot | `nodes` | [Node details](#node-events) for every node that changed since server startup. Omitted if none changed. |
 | After the snapshot | [Node lists](#node-lists) | Current lists for the server and linked nodes |
-| Last | `devices` | A clock such as `{"clock": 4}`. Later events advance it on browser sign-in, sign-out, expiry, or mobile push registration or removal. An open [Devices](/docs/serve/sign-in/#devices) list refreshes on each change. |
+| After the lists | `devices` | A clock such as `{"clock": 4}`. Later events advance it on browser sign-in, sign-out, expiry, or mobile push registration or removal. An open [Devices](/docs/serve/sign-in/#devices) list refreshes on each change. |
+| Last | `inbox` | The [inbox](/docs/messaging/web/#the-inbox) version, such as `{"version": 2}`, sent only when the server routes mail. Later events advance it when the inbox may have changed, and the page reads what it shows of the inbox again. |
 
 ## Node events
 

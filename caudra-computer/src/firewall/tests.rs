@@ -3,7 +3,9 @@ use serde_json::{from_value, json, to_value};
 use std::net::IpAddr;
 use test_case::test_case;
 
-use super::{DNS, FirewallError, MAX_RULES, Policy, Protocol, Reason, Rule, Warning, WarningKind};
+use super::{
+    DNS, FirewallError, MAX_RULES, Policy, Protocol, Reason, Rule, Warning, WarningKind, presets,
+};
 
 const NAME: &str = "packages.example.com";
 const CHILD: &str = "cdn.packages.example.com";
@@ -210,7 +212,11 @@ fn checks_explicit_subdomains_and_inclusive_service_ranges_without_dns() {
 fn rebinding_and_host_exclusions_take_precedence_over_matching_rules() {
     let restricted = Policy::restricted(vec![https(NAME), https(PUBLIC), https(PUBLIC_V6)]);
     let hosts: [IpAddr; 2] = [PUBLIC.parse().unwrap(), PUBLIC_V6.parse().unwrap()];
-    for policy in [restricted, Policy::internet()] {
+    for policy in [
+        restricted,
+        Policy::internet(),
+        Policy::from_presets("web@1").unwrap(),
+    ] {
         assert!(
             policy
                 .check_resolved(NAME, hosts[0], Protocol::Tcp, HTTPS, &[])
@@ -309,7 +315,11 @@ fn gateway_dns_uses_names_not_connection_protocols_or_host_denials() {
 #[test]
 fn both_families_block_direct_dns_and_the_host_before_any_grant() {
     let restricted = Policy::restricted(vec![https(NAME), https(PUBLIC), https(PUBLIC_V6)]);
-    for policy in [restricted, Policy::internet()] {
+    for policy in [
+        restricted,
+        Policy::internet(),
+        Policy::from_presets("web@1").unwrap(),
+    ] {
         let engine = policy.compile(None).unwrap();
         assert_eq!(engine.default_egress, NetworkAction::Deny);
         let first = engine
@@ -346,5 +356,81 @@ fn both_families_block_direct_dns_and_the_host_before_any_grant() {
                 Reason::ManagedDns
             );
         }
+    }
+}
+
+#[test]
+fn preset_snapshots_are_independent_and_combine_in_catalog_order() {
+    for preset in presets() {
+        let selection = format!("{}@{}", preset.id, preset.version);
+        let mut copy = Policy::from_presets(&selection).unwrap();
+        assert_eq!(copy, preset.policy);
+        copy.rules.clear();
+        assert_eq!(Policy::from_presets(&selection).unwrap(), preset.policy);
+    }
+    let combined = Policy::from_presets("ubuntu@1+development@1+github@1").unwrap();
+    assert_eq!(
+        combined,
+        Policy::from_presets("github@1+development@1+ubuntu@1").unwrap()
+    );
+    for (name, port, allowed) in [
+        ("archive.ubuntu.com", 80, true),
+        ("pypi.org", HTTPS, true),
+        ("api.github.com", HTTPS, true),
+        ("github.com", 80, false),
+        ("unknown.github.com", HTTPS, false),
+        (OTHER, HTTPS, false),
+    ] {
+        assert_eq!(
+            combined
+                .check(name, Protocol::Tcp, port, &[])
+                .unwrap()
+                .allowed,
+            allowed
+        );
+    }
+    assert_dns(&combined.compile(None).unwrap(), OTHER, NetworkAction::Deny);
+}
+
+#[test_case("github")]
+#[test_case("github@2")]
+#[test_case("missing@1")]
+#[test_case("web@1+web@1")]
+#[test_case("offline@1+github@1")]
+#[test_case("web@1+internet@1")]
+fn rejects_stale_or_ambiguous_presets(selection: &str) {
+    assert!(Policy::from_presets(selection).is_err());
+}
+
+#[test]
+fn browsing_is_public_tcp_on_two_ports_with_managed_dns() {
+    let web = Policy::from_presets("web@1").unwrap();
+    assert_eq!(web, Policy::from_presets("github@1+web@1").unwrap());
+    for destination in [NAME, PUBLIC, PUBLIC_V6] {
+        for (protocol, port, allowed) in [
+            (Protocol::Tcp, 80, true),
+            (Protocol::Tcp, HTTPS, true),
+            (Protocol::Udp, HTTPS, false),
+            (Protocol::Tcp, 22, false),
+        ] {
+            assert_eq!(
+                web.check(destination, protocol, port, &[]).unwrap().allowed,
+                allowed
+            );
+        }
+    }
+    let engine = web.compile(None).unwrap();
+    assert_dns(&engine, OTHER, NetworkAction::Allow);
+    let grants = engine
+        .rules
+        .into_iter()
+        .filter(|r| r.action == NetworkAction::Allow)
+        .collect::<Vec<_>>();
+    assert_eq!(grants.len(), 3);
+    for (rule, port) in grants[1..].iter().zip([80, HTTPS]) {
+        let rule = to_value(rule).unwrap();
+        assert_eq!(rule["destination"]["group"], "public");
+        assert_eq!(rule["protocols"], json!(["tcp"]));
+        assert_eq!(rule["ports"], json!([{"start":port,"end":port}]));
     }
 }

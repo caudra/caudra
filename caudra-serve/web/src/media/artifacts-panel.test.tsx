@@ -18,6 +18,7 @@ import type { SheetMedia } from "@/media/model"
 import { SESSION_FIELD } from "@/media/source"
 import type { Project } from "@/projects/api"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
+import { testNodeId } from "@/test/ids"
 import { UNTITLED } from "@/sessions/send-to"
 import ArtifactsPanel, { ARTIFACTS, SAVE_TO_PROJECT, SHOW_LATEST, tooLargeToSave } from "./artifacts-panel"
 import { ATTACHED_SIDE } from "./drawing-render"
@@ -146,6 +147,17 @@ async function settled(check: () => boolean) {
     })
   }
 }
+
+test("a hash link probes again on its new holder even when the checkout is unchanged", async () => {
+  const requests: string[] = []
+  const { store } = await mount(`&media=${FIRST}`, [], requests)
+  const node = testNodeId("other")
+  await act(async () => store.setState(({ sessions }) => ({ sessions: { [SESSION]: { ...sessions[SESSION], node } } })))
+  expect(requests).toEqual([
+    `/api/n/self/media/${FIRST}?in_session=${SESSION}`,
+    `/api/n/${node}/media/${FIRST}?in_session=${SESSION}&session=${SESSION}`
+  ])
+})
 
 test("the panel follows the artifact changed last at its latest version", async () => {
   await mount("")

@@ -1,3 +1,5 @@
+<!-- Modified by Caudra to adapt it to Caudra's tools, paths, and features. -->
+
 # Saved Reports
 
 The owner’s saved definitions live in `report-definitions.md` in the project. **Read it before asking any questions.** Re-interviewing someone about a report they defined last month is the fastest way to make this skill feel broken.

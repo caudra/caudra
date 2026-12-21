@@ -6,7 +6,7 @@ import { basename, join } from "node:path"
 import { promisify } from "node:util"
 
 import { LIMITS_SAVED } from "../client/src/limits/form"
-import { openPlacePicker, showProjectsTab } from "./actions"
+import { openPlacePicker, showProjectList } from "./actions"
 import { NODE_NOTE, NODE_NOTE_TEXT, NODE_PROMPT, NODE_REPLY } from "./model"
 import { checkMachineChip } from "./menus"
 import { openManage } from "./settings"
@@ -17,8 +17,9 @@ const LINK_COMMAND = /^caudra link '([^']+)'$/
 const LINKED = /^Linked to hub /m
 const TOLD_REVOKED = /revoked this machine, so caudra node no longer dials it$/m
 const TOLD_REMOVED = /removed this machine, so caudra node no longer dials it\./m
-const NODE_CONFIG = `version = 7\n[provider]\ndefault_model = "scripted/scripted"\nallowed_models = ["scripted/*"]\n[models]\nrefresh = false\n[telemetry]\nenabled = false\n[link]\nauto_local = false\n`
+const NODE_CONFIG = `version = 7\n[provider]\ndefault_model = "scripted/scripted"\nallowed_models = ["scripted/*"]\n[models]\nrefresh = false\n[telemetry]\nenabled = false\n[ui]\ndefault_mode = "build"\n[link]\nauto_local = false\n`
 const FIXTURE = "node-fixture.txt"
+const NODE_BRANCH = "node-test"
 const FIXTURE_TEXT = "Hello from the linked node.\n"
 const PWD_FILE = "pwd.txt"
 const NODE_LOG = "node.log"
@@ -61,7 +62,7 @@ async function nodeMachine(runtime: { env: NodeJS.ProcessEnv }, name: string): P
   await writeFile(join(config, "caudra.toml"), NODE_CONFIG)
   await writeFile(join(root, FIXTURE), FIXTURE_TEXT)
   const git = (...args: string[]) => exec("git", args, { cwd: root, env })
-  await git("init", "-b", "node-test")
+  await git("init", "-b", NODE_BRANCH)
   await git("add", ".")
   await git("-c", "user.name=Node test", "-c", "user.email=node@example.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "test: node fixture")
   return { dir, root: await realpath(root), env }
@@ -132,12 +133,12 @@ test("pair a node, work on it from the browser, and revoke it", async ({ page },
     if (phone && !await sidebar.isVisible()) await page.getByRole("button", { name: "Toggle Sidebar", exact: true }).click()
   }
   const hideSidebar = async () => {
-    if (phone && await sidebar.isVisible()) await page.keyboard.press("Escape")
+    if (phone && await sidebar.isVisible()) await sidebar.getByRole("button", { name: "Close sidebar", exact: true }).click()
     await expect(sidebar).not.toBeVisible()
   }
   const showProjects = async () => {
     await showSidebar()
-    await showProjectsTab(page)
+    await showProjectList(page)
   }
   const hideProjects = async () => {
     await expect(page.getByTestId("scope-projects")).toBeVisible()
@@ -201,7 +202,9 @@ test("pair a node, work on it from the browser, and revoke it", async ({ page },
       await expect(page.getByTestId("prompt")).toBeVisible()
       await checkMachineChip(page, (chip) => expect(chip).toContainText(label))
       await showProjects()
-      await expect(projects.getByTestId("project")).toHaveText(basename(machine.root))
+      const project = projects.getByTestId("project")
+      await expect(project).toContainText(basename(machine.root))
+      await expect(project.getByTestId("project-branch")).toHaveText(NODE_BRANCH)
       await hideProjects()
 
       await page.getByTestId("prompt").fill(NODE_PROMPT)
