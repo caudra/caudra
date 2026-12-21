@@ -819,6 +819,11 @@ pub(crate) struct CreateFreshWorktree {
     pub base: Option<String>,
 }
 
+#[derive(Serialize)]
+pub(crate) struct FreshSuggestion {
+    branch: String,
+}
+
 pub(crate) async fn list(
     State(state): State<Arc<NodeState>>,
 ) -> Result<Json<Vec<Project>>, ProjectError> {
@@ -906,6 +911,17 @@ pub(crate) async fn create_fresh(
     let _hold = lifetime.hold(WORKTREE_LIFETIME);
     let worktree = change(state, move |projects| projects.create_fresh(&id, &request)).await?;
     Ok((StatusCode::CREATED, Json(worktree)))
+}
+
+/// `GET /projects/{id}/worktrees/fresh`: a branch name a fresh worktree of the project may
+/// take, as it would generate one.
+pub(crate) async fn suggest_fresh(
+    State(state): State<Arc<NodeState>>,
+    extract::Path(id): extract::Path<String>,
+) -> Result<Json<FreshSuggestion>, ProjectError> {
+    run(state, move |projects| projects.suggest_fresh(&id))
+        .await
+        .map(|branch| Json(FreshSuggestion { branch }))
 }
 
 /// `POST /projects/clone`: clones a repository into a new folder under
@@ -2159,6 +2175,14 @@ impl Projects {
         }
         let created = fresh.create(&self.backend)?;
         self.added(repository, created)
+    }
+
+    pub(crate) fn suggest_fresh(&self, project_id: &str) -> Result<String, ProjectError> {
+        let project = self.project(project_id)?;
+        if project.repository.is_none() {
+            return Err(ProjectError::NotARepository(project.root));
+        }
+        Ok(FreshWorktree::suggest(&self.backend, &project.root)?)
     }
 
     fn would_hold(&self, path: &Path) -> bool {
@@ -8033,6 +8057,46 @@ mod tests {
             None,
         );
         assert_eq!(serde_json::from_str::<Value>(&body).unwrap(), listed);
+    }
+
+    #[test]
+    fn a_suggested_fresh_worktree_name_is_free_and_taken_as_given_over_the_api() {
+        let server = TestServer::start();
+        let fixture = Fixture::new();
+        let root = fixture.repository(MAIN);
+        let (_, body) = signed_in(
+            &server,
+            Method::POST,
+            PROJECTS_PATH,
+            Some(json!({ PATH_FIELD: root })),
+        );
+        let project: Value = serde_json::from_str(&body).unwrap();
+        let fresh_path = FRESH_WORKTREES_PATH.replace("{id}", project[ID_FIELD].as_str().unwrap());
+
+        let (status, body) = signed_in(&server, Method::GET, &fresh_path, None);
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let suggested: Value = serde_json::from_str(&body).unwrap();
+        let branch = suggested[BRANCH_FIELD].as_str().unwrap();
+        assert!(branch.starts_with(GENERATED_BRANCH_PREFIX), "{branch}");
+        assert!(!has_branch(&root, branch));
+
+        let (status, body) = signed_in(
+            &server,
+            Method::POST,
+            &fresh_path,
+            Some(
+                json!({ SOURCE_FIELD: path_id(&root), EXPECTED_BRANCH_FIELD: MAIN, BRANCH_FIELD: branch }),
+            ),
+        );
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap()[BRANCH_FIELD],
+            branch
+        );
+
+        let unknown = FRESH_WORKTREES_PATH.replace("{id}", &path_id(&fixture.path(LIBRARY)));
+        let (status, body) = signed_in(&server, Method::GET, &unknown, None);
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
     }
 
     #[test_case(Some(HOSTED_URL) => Some((HOSTED_HOST.to_owned(), HOSTED_PATH.to_owned())) ; "hosted")]

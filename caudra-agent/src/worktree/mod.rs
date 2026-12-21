@@ -36,6 +36,8 @@ const CARRY_MESSAGE: &str = "caudra: carried to a new worktree";
 const REMOVAL_MESSAGE: &str = "caudra: left by removed worktree";
 const CLOSE_MESSAGE: &str = "caudra: carried back from a closed worktree";
 const CHANGES_STAYED: &str = "they stay in the checkout they came from";
+const SUGGESTION_ATTEMPTS: usize = 8;
+const NO_FREE_NAME: &str = "every generated name was taken";
 
 #[derive(Debug, Error)]
 pub enum WorktreeError {
@@ -397,6 +399,21 @@ impl FreshWorktree {
             base_commit,
             main_root: main_root.to_path_buf(),
         })
+    }
+
+    /// A generated branch that [`Self::plan`] takes for a checkout of `main_root`, named by no
+    /// branch and no checkout directory yet.
+    pub fn suggest(backend: &Backend, main_root: &Path) -> Result<String, WorktreeError> {
+        let git = backend.git_in(main_root);
+        for _ in 0..SUGGESTION_ATTEMPTS {
+            let branch = generated()?;
+            if !git.has_branch(&branch)?
+                && !planned_checkout_path(backend, main_root, &branch)?.exists()
+            {
+                return Ok(branch);
+            }
+        }
+        Err(WorktreeError::BranchName(NO_FREE_NAME.to_owned()))
     }
 
     pub fn create(self, backend: &Backend) -> Result<Created, WorktreeError> {

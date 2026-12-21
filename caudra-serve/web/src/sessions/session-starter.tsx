@@ -4,6 +4,7 @@ import { useShallow } from "zustand/react/shallow"
 
 import { activeTab, scopeKey, type CenterTab, type ChatPlacement } from "@/center/model"
 import { Button } from "#web/components/ui/button"
+import { Input } from "#web/components/ui/input"
 import { Label } from "#web/components/ui/label"
 import { Switch } from "#web/components/ui/switch"
 import { Textarea } from "#web/components/ui/textarea"
@@ -23,6 +24,7 @@ import { machineLabel, projectsOf, StoreContext, useApp, type CardLaunch } from 
 const PlacePicker = lazy(() => import("#web/sessions/place-picker"))
 export const CHOOSE_PLACE = "Choose a place"
 export const START_INCOGNITO = "Start incognito chat"
+export const WORKTREE_NAME = "Worktree name"
 
 export default function SessionStarter({
   place, placement = "tab", initialText = "", card, sends = true, autoFocus = false, offersIncognito = false, promptRef, complete, onBusyChange,
@@ -89,6 +91,7 @@ export default function SessionStarter({
   } else if (!chosen && target) setChosen(target)
   if (fresh === undefined && source) setFresh(source)
   const stale = fresh && (fresh.source !== source?.source || fresh.expected_branch !== source.expected_branch || fresh.project !== source.project)
+  const naming = fresh ? fresh.project : null
   if (choosing === null && listed && target === null) setChoosing("inline")
   const picking = choosing === "inline" || choosing === "explicit"
   const ready = online && !busy && target && !wrongProject && !refusal && !missing && !missingModel && !uncertain && !stale && fresh !== undefined
@@ -109,6 +112,17 @@ export default function SessionStarter({
   useEffect(() => {
     if (online && !refusal) void store.getState().refreshModels({ node })
   }, [store, online, refusal, node])
+  useEffect(() => {
+    if (!naming) return
+    let current = true
+    store.getState().suggestWorktreeName(node, naming).then(
+      branch => {
+        if (current) setFresh(request => request && request.project === naming && request.branch === undefined ? { ...request, branch } : request)
+      },
+      () => undefined,
+    )
+    return () => { current = false }
+  }, [store, node, naming])
 
   function closePicker() {
     setChoosing("closed")
@@ -228,6 +242,15 @@ export default function SessionStarter({
           onClick={() => { setFresh(fresh ? null : source); setChoosing("closed"); setError(null) }}>
           {fresh ? <CheckIcon aria-hidden /> : <GitBranchPlusIcon aria-hidden />}New worktree
         </Button>}
+        {fresh && !stale && <Input aria-label={WORKTREE_NAME} data-testid="worktree-name" value={fresh.branch ?? ""} placeholder="Automatic"
+          autoCapitalize="none" autoCorrect="off" spellCheck={false} disabled={busy || uncertain}
+          className="h-8 min-w-28 flex-1 basis-28 text-sm md:text-sm pointer-coarse:min-h-11"
+          onChange={event => { setFresh({ ...fresh, branch: event.target.value }); setError(null) }}
+          onKeyDown={event => {
+            if (event.key !== "Enter" || event.nativeEvent.isComposing) return
+            event.preventDefault()
+            void submit()
+          }} />}
         {fresh && !stale && <WorktreeSettings node={node} request={fresh} update={request => { setFresh(request); setError(null) }} disabled={busy || uncertain} />}
         {offersIncognito && <div className="flex items-center gap-2 px-2 pointer-coarse:min-h-11">
           <Switch id={incognitoId} checked={incognito} data-testid="incognito-switch" aria-busy={available === null}

@@ -43,6 +43,7 @@ export function scopeHasProject(state: AppState, node: NodeId, project: string):
 
 export interface ProjectsState {
   freshWorktree: (node: NodeId, request: FreshWorktree) => Promise<Worktree>
+  suggestWorktreeName: (node: NodeId, projectId: string) => Promise<string>
   clones: Record<string, CloneJob>
   cloneProject: (request: CloneRequest, node?: NodeId) => Promise<void>
   cancelClone: (id: string) => Promise<void>
@@ -238,6 +239,7 @@ export function createProjectsSlice(
           await refreshProjectsOf(node)
         }
       },
+      suggestWorktreeName: async (node, projectId) => projectsApi(fetch, storage, node).suggestWorktreeName(projectId),
       createWorktree: async (projectId, branch, node = SELF_NODE, options) => {
         const row = refusalRow(projectId, node)
         dismissRefusal(row)

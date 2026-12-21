@@ -43,6 +43,16 @@ test("starting from a detached checkout asks the chosen machine for a new branch
   await expect(api.freshWorktree(request)).rejects.toThrow("Unexpected worktree response")
 })
 
+test("the chosen machine suggests the name of a fresh worktree", async () => {
+  const branch = "caudra/strong-hip-ghoul"
+  const api = projectsApi(async (path, init) => {
+    expect(path).toBe(`/api/n/${OTHER_NODE}/projects/app/worktrees/fresh`)
+    expect(init?.method).toBeUndefined()
+    return Response.json({ branch })
+  }, { getItem: () => null, setItem: () => {}, removeItem: () => {} }, OTHER_NODE)
+  expect(await api.suggestWorktreeName(APP.id)).toBe(branch)
+})
+
 test.each<[string, boolean, CenterTab]>([
   ["a file in the gone project's linked worktree", true, file("login")],
   ["a graph of its main checkout", true, { kind: "graph", node: SELF_NODE, worktree: "app" }],

@@ -310,9 +310,9 @@ test("manage conversations, search messages, fork and finish a background turn",
   const beforeWorktree = new URL(page.url()).pathname
   await choosePlace()
   await flow.getByRole("button", { name: "New worktree", exact: true }).click()
+  await flow.getByTestId("worktree-name").fill(`session-flow-${info.project.name}`)
   await flow.getByRole("button", { name: /Worktree settings/ }).click()
   const settings = page.getByRole("dialog", { name: "New worktree" })
-  await settings.getByLabel("New branch", { exact: true }).fill(`session-flow-${info.project.name}`)
   await settings.getByLabel("Start from", { exact: true }).selectOption({ label: MAIN_BRANCH })
   await settings.getByRole("button", { name: "Done" }).click()
   await page.screenshot({

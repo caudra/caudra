@@ -22,7 +22,7 @@ Caudra offers the tab's own folder first, then the selected sidebar row, the foc
 With `New worktree` on, Caudra creates the worktree only when you start the session:
 
 - The new branch starts at the selected checkout's last commit, even with a detached `HEAD`. Uncommitted changes stay in the original checkout.
-- Caudra generates a branch name without using your prompt. In the worktree settings, use `New branch` to name it yourself or `Start from` to choose another base.
+- The name field beside `New worktree` holds a generated branch name, which also names the worktree's directory. Caudra never uses your prompt to name it. Type over it to choose your own, or clear it to get a new generated name. To choose another base, open the worktree settings and use `Start from`.
 - If the branch already exists, choose another name. If the connection drops during creation, check the list for the new worktree before retrying.
 - If Caudra creates the worktree but cannot start the session, retry in the same worktree. If the chat opens but the prompt fails to send, it stays in the composer.
 

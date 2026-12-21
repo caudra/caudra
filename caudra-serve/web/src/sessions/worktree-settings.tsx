@@ -3,7 +3,6 @@ import { SlidersHorizontalIcon } from "lucide-react"
 
 import { Button } from "#web/components/ui/button"
 import { Dialog, DialogBody, DialogClose, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from "#web/components/ui/dialog"
-import { Input } from "#web/components/ui/input"
 import type { NodeId } from "@/lib/node"
 import type { FreshWorktree } from "@/sessions/start"
 import { useApp } from "@/store"
@@ -18,7 +17,7 @@ export function WorktreeSettings({ node, request, update, disabled }: {
   const [open, setOpen] = useState(false)
   const [branches, setBranches] = useState<string[] | null>(null)
   const client = useApp(state => state.worktreeClient)
-  const { source, expected_branch, branch, base } = request
+  const { source, expected_branch, base } = request
   const from = base ? shortRef(base) : expected_branch ?? "detached HEAD"
   useEffect(() => {
     if (!open) return
@@ -36,9 +35,9 @@ export function WorktreeSettings({ node, request, update, disabled }: {
   }, [open, node, source, client])
   return <Dialog open={open} onOpenChange={setOpen}>
     <DialogTrigger asChild>
-      <Button type="button" variant="ghost" size="sm" disabled={disabled} aria-label={`Worktree settings: ${branch || "automatic name"} from ${from}`}
+      <Button type="button" variant="ghost" size="sm" disabled={disabled} aria-label={`Worktree settings: from ${from}`}
         className="min-w-0 max-w-full shrink gap-2 text-muted-foreground pointer-coarse:min-h-11">
-        <span className="truncate">{branch && `${branch} `}from {from}</span><SlidersHorizontalIcon aria-hidden />
+        <span className="truncate">from {from}</span><SlidersHorizontalIcon aria-hidden />
       </Button>
     </DialogTrigger>
     <DialogContent>
@@ -47,10 +46,6 @@ export function WorktreeSettings({ node, request, update, disabled }: {
         <DialogDescription>Start on a separate branch. Uncommitted changes stay in this checkout.</DialogDescription>
       </DialogHeader>
       <DialogBody className="grid gap-4">
-        <label className="grid gap-1.5">New branch
-          <Input value={branch ?? ""} placeholder="Automatic" autoCapitalize="none" autoCorrect="off" spellCheck={false}
-            onChange={event => update({ ...request, branch: event.target.value })} />
-        </label>
         <label className="grid min-w-0 gap-1.5">Start from
           <select aria-label="Start from" className="h-10 min-w-0 rounded-lg border border-input bg-background px-2 text-base sm:text-sm" value={base ?? ""}
             onChange={event => update({ ...request, base: event.target.value })}>

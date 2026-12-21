@@ -177,6 +177,7 @@ These routes list and change the sessions, projects, worktrees, and terminals of
 | `POST /api/n/self/folders` | Creates a folder, as [Folder browser](#folder-browser) describes |
 | `GET /api/n/self/projects/<id>/worktrees` | Lists the project's checkouts, the main one first |
 | `POST /api/n/self/projects/<id>/worktrees` | Takes `{"branch": "…", "base": "…"}`, both optional. Returns a new worktree with `201 Created` or an existing checkout with `200 OK` |
+| `GET /api/n/self/projects/<id>/worktrees/fresh` | Returns a generated branch name that no branch or worktree directory uses yet, as `{"branch": "caudra/…"}` |
 | `POST /api/n/self/projects/<id>/worktrees/fresh` | [Creates a worktree on a new branch](#create-a-worktree-on-a-new-branch) and returns the [worktree](#project-worktree-and-session-answers) with `201 Created` |
 | `DELETE /api/n/self/projects/<id>` | Removes a project from the list, archives its sessions, closes its sessions, terminals, and browser, and answers `204 No Content` |
 | `DELETE /api/n/self/worktrees/<id>` | Removes a linked worktree and answers `204 No Content` |
@@ -201,7 +202,7 @@ These routes list and change the sessions, projects, worktrees, and terminals of
 |---|---|
 | `source` | Required string. The checkout's `id` from `GET /api/n/self/projects/<id>/worktrees` on the same node |
 | `expected_branch` | Required. The checkout's `branch` string from that list, or `null` for a detached `HEAD` |
-| `branch` | Optional string. A new branch name. Omit it for a generated name |
+| `branch` | Optional string. A new branch name. Omit it for a generated name, or send the one `GET` on the same path suggests |
 | `base` | Optional string. A Git ref or commit. Defaults to the source checkout's `HEAD` |
 
 If the checkout disappears (`404 Not Found`) or changes branches (`409 Conflict`), list the checkouts again before retrying. An existing `branch` also returns `409 Conflict` even when no worktree uses it.
