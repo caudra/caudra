@@ -149,7 +149,7 @@ With HTTP/3 on, browsers that support WebTransport use it for chats, terminals, 
 | Browser cannot start a session or it takes longer than 3 seconds to open | This and later sockets use WebSockets until the page reloads |
 | Session fails after opening | The socket closes without a WebSocket retry |
 
-The [Android app](/docs/mobile/addresses/) also opens sockets to hosted Connect addresses over HTTP/3.
+The [Android app](/docs/mobile/addresses/) uses WebSockets for chats and terminals.
 
 ### Tunnel transport and proxies
 
@@ -207,7 +207,7 @@ The server accepts QUIC on the UDP port it uses for its tunnel.
 
 - Compatible nodes receive the addresses over their link without saving them to `link/hubs.json`. During [background checks](#address-fallback) on a relay link, nodes try public addresses after direct and Tailscale addresses. They skip public addresses if the Connect address requires a proxy.
 - The node uses the Connect host name and verifies the server key with Noise. `/link` and `Nodes` mark a public link `Direct`.
-- Signed-in devices get the `direct` list and host name from `GET /api/addresses`. [Android](/docs/mobile/addresses/) uses them for chat and terminal sockets. Browsers never use them.
+- Signed-in devices get the `direct` list and host name from `GET /api/addresses`. Browsers and the Android app do not use these QUIC addresses.
 
 Direct connections require the current secret label in the TLS server name. The server closes connections without it, rejects requests for other hosts, and counts failed [sign-ins](#sign-ins-from-the-internet) against the source address.
 
@@ -270,7 +270,7 @@ The old Connect address stops working once the relay accepts the new label hash.
 | Other browsers | Sign in again at the new address |
 | Linked nodes | Keep the link and receive the new address over it, even with only Connect access |
 | Offline node with only Connect access | Needs a new invitation |
-| [Mobile app](/docs/mobile/addresses/) | Learns the address on its next local or Tailscale connection. With only Connect access, pair again |
+| [Mobile app](/docs/mobile/addresses/) | Pair again to use the new Connect address |
 
 ### Pending or refused rotations
 

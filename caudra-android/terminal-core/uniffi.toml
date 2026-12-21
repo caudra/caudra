@@ -1,0 +1,4 @@
+[bindings.kotlin]
+package_name = "ai.caudra.terminal"
+cdylib_name = "caudra_terminal_core"
+java_8_compatible = true

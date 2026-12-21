@@ -1,0 +1,758 @@
+package ai.caudra.android.chat
+
+import ai.caudra.android.Filter
+import ai.caudra.android.SessionSwitcher
+import ai.caudra.android.StepLine
+import ai.caudra.android.attentionOrder
+import ai.caudra.android.group
+import ai.caudra.android.key
+import ai.caudra.android.network.Server
+import ai.caudra.android.network.ServerClient
+import ai.caudra.android.network.Session
+import ai.caudra.android.notifications.FollowControl
+import ai.caudra.android.notifications.PushManager
+import ai.caudra.android.review.ReviewScreen
+import ai.caudra.android.workspace.Destination
+import ai.caudra.android.workspace.Fresh
+import ai.caudra.android.workspace.Launch
+import ai.caudra.android.workspace.Launches
+import ai.caudra.android.workspace.Place
+import ai.caudra.android.workspace.ProjectQueue
+import ai.caudra.android.workspace.QueueApi
+import ai.caudra.android.workspace.QueueReview
+import ai.caudra.android.workspace.QueueRoute
+import android.widget.Toast
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListItemInfo
+import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.ArrowForward
+import androidx.compose.material.icons.rounded.ArrowDownward
+import androidx.compose.material.icons.rounded.ArrowUpward
+import androidx.compose.material.icons.rounded.ChatBubbleOutline
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.CloudOff
+import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.ListAlt
+import androidx.compose.material.icons.rounded.RateReview
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.VisibilityOff
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilledIconButton
+import androidx.compose.material3.FilledTonalIconButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.compose.currentStateAsState
+import androidx.lifecycle.repeatOnLifecycle
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.launch
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import org.json.JSONObject
+
+private const val BACK = "Back"
+private const val REVIEW_CHANGES = "Review changes"
+private const val SEND = "Send"
+private const val STOP = "Stop"
+private const val DISMISS = "Dismiss"
+private const val RECONNECT = "Reconnect"
+private const val RECONNECT_DELAY = 5_000L
+private const val CONNECTING = "Connecting…"
+private const val OFFLINE = "Offline"
+private const val STOPPING = "Stopping…"
+private const val PLACEHOLDER = "Message Caudra"
+private const val WELCOME_TITLE = "Start a new session"
+private const val WELCOME_BODY = "Choose where the agent works, then send your first message."
+private const val LOADING_PLACES = "Finding projects…"
+private const val WORKING_KEY = "working"
+private const val REPLY_PREVIEW_CHARS = 280
+private val replySpaces = Regex("\\s+")
+private const val COMPOSER_MAX_LINES = 8
+private const val DRAFT_SEPARATOR = "\n\n"
+internal val MAX_CONTENT_WIDTH = 820.dp
+
+private class ServerLink(private val client: ServerClient, private val server: Server, private val push: PushManager) : ChatLink {
+    override val machine get() = server.name
+    override suspend fun beforePrompt(node: String, session: String) { push.beforePrompt(server, node, session) }
+    override suspend fun fresh(path: String, body: JSONObject) = client.createWorktree(server, path, body)
+
+    override suspend fun request(method: String, path: String, body: JSONObject?): String = client.request(server, method, path, body)
+
+    override suspend fun socket(path: String, protocols: List<String>, listener: WebSocketListener): WebSocket =
+        client.socket(server, path, protocols, listener)
+}
+
+internal class ChatDrafts {
+    val messages = mutableMapOf<String, Draft>()
+    val notes = mutableStateMapOf<String, List<PassageNote>>()
+    val sides = mutableMapOf<String, SideConversation>()
+
+    fun clear() {
+        messages.clear()
+        notes.clear()
+        sides.clear()
+    }
+}
+
+@Composable
+internal fun ChatScreen(
+    client: ServerClient, server: Server, session: Session?, live: List<Session>, drafts: ChatDrafts,
+    outbox: Outbox, onBack: () -> Unit, onCreated: (Session) -> Unit, open: (Session) -> Unit,
+    destination: String?, last: String?, launches: Launches, push: PushManager, handoff: Launch? = null,
+    presented: (suspend (Session) -> Unit)? = null,
+    startPrivate: ((Place) -> Unit)? = null,
+) {
+    var queueId by rememberSaveable { mutableStateOf<String?>(null) }
+    val queue = queueId?.let { id -> launches.route?.takeIf { it.id == id } }
+    var created by rememberSaveable { mutableStateOf(handoff?.session) }
+    var createdNode by rememberSaveable { mutableStateOf(handoff?.shown?.item?.place?.node ?: SELF_NODE) }
+    var target by rememberSaveable { mutableStateOf(destination) }
+    var branch by rememberSaveable { mutableStateOf(if (handoff?.fresh == true) "" else null) }
+    var base by rememberSaveable { mutableStateOf("") }
+    val listed = live.find { it.id == (session?.id ?: created) && it.node == (session?.node ?: createdNode) }
+    val host = (listed ?: session)?.host
+    val controller = remember(client, server.id, session?.key, host) {
+        val opening = session?.let { Opening(it.id, it.node, it.title, host) } ?: created?.let { Opening(it, createdNode, "", host) }
+        ChatController(ServerLink(client, server, push), opening, outbox, target = target, recent = live.find { it.key == last },
+            initialFresh = branch?.let { Fresh(it, base) }, handoff = handoff,
+            side = opening?.let { drafts.sides["${it.node}/${it.id}"] } ?: SideConversation())
+    }
+    DisposableEffect(controller) {
+        if (queue == null) controller.start()
+        onDispose { controller.close() }
+    }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    DisposableEffect(lifecycle, controller, queue) {
+        if (queue != null) controller.pause()
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_STOP -> controller.pause()
+                Lifecycle.Event.ON_RESUME -> if (queue == null) controller.resume()
+                else -> Unit
+            }
+        }
+        lifecycle.addObserver(observer)
+        onDispose { lifecycle.removeObserver(observer) }
+    }
+    val state by controller.state.collectAsStateWithLifecycle()
+    LaunchedEffect(state.place, state.fresh, state.creatingTree) {
+        if (state.creatingTree) target = "" else state.place?.let { target = it.key }
+        branch = state.fresh?.branch
+        base = state.fresh?.base.orEmpty()
+    }
+    if (state.pending.isNotEmpty()) {
+        LaunchedEffect(controller, lifecycle) {
+            lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                controller.state.collectLatest { snapshot ->
+                    if (snapshot.phase is Phase.Offline && !snapshot.phase.held) {
+                        delay(RECONNECT_DELAY)
+                        controller.resume()
+                    }
+                }
+            }
+        }
+    }
+    val current = session ?: state.sessionId?.let {
+        val place = state.place
+        Session(it, place?.node ?: createdNode, state.title, place?.title.orEmpty(), "", "idle", 0, place?.machine.orEmpty(), place?.root.orEmpty())
+    }
+    val draftKey = if (handoff == null) "new:${destination.orEmpty()}" else "queue:${destination}:${handoff.shown.item.key}"
+    val route = current?.key ?: draftKey
+    LaunchedEffect(controller, route) {
+        if (current != null) drafts.sides[route] = controller.side
+    }
+    var draft by remember { mutableStateOf(drafts.messages[route] ?: Draft()) }
+    val activeRoute by rememberUpdatedState(route)
+    fun edit(value: Draft) {
+        draft = value
+        if (value.text.isEmpty() && value.files.isEmpty()) drafts.messages.remove(activeRoute) else drafts.messages[activeRoute] = value
+    }
+    LaunchedEffect(current?.id) {
+        if (session == null && current != null && created == null) {
+            created = current.id
+            createdNode = current.node
+            drafts.messages.remove(draftKey)
+            edit(draft)
+            onCreated(current)
+        }
+    }
+    val next = remember(live, route) { nextWaiting(live, route) }
+    val latest = remember(live, route, current) { live.find { it.key == route } ?: current?.copy(shells = null) }
+    var reviewing by rememberSaveable(session?.id) { mutableStateOf(false) }
+    var switching by remember(route) { mutableStateOf(false) }
+    LaunchedEffect(state.returned) {
+        val returned = state.returned ?: return@LaunchedEffect
+        val text = listOf(returned.text, draft.text).filter(String::isNotBlank).joinToString(DRAFT_SEPARATOR)
+        edit(Draft(text, returned.files + draft.files))
+        controller.takeReturned()
+    }
+    val back = { if (state.source == null || !state.sending) onBack() }
+    BackHandler(enabled = !reviewing, onBack = back)
+    val pendingQueue = queue
+    if (pendingQueue != null) {
+        val api = remember(client, server) { QueueApi(client, server) }
+        ProjectQueue(pendingQueue, api, launches, { launches.route = null; queueId = null }) { launch, leave ->
+            ChatScreen(client, server, null, live, drafts, outbox, leave, onCreated, open, pendingQueue.place.key, last, launches, push, launch, presented)
+        }
+        return
+    }
+    val privateTarget = state.place?.takeIf { startPrivate != null && state.sessionId == null && state.fresh == null && state.phase == Phase.Ready }
+    var supported by remember(privateTarget?.key) { mutableStateOf(false) }
+    LaunchedEffect(privateTarget?.key) {
+        if (privateTarget != null) supported = availablePrivate(client, server, privateTarget)
+    }
+    var image by remember(route) { mutableStateOf<String?>(null) }
+    val showImage = remember(route) { { path: String -> image = path } }
+    val canSwitch = current != null && !state.sending && state.source == null && live.any { it.key != route }
+    if (switching && canSwitch) SessionSwitcher(live, route, { switching = false }) {
+        switching = false
+        open(it)
+    }
+    val images = remember(client, server.id, latest?.key, latest?.host) {
+        latest?.let { ToolImages(client, server, it.host ?: it.node, it.id) }
+    }
+    val diagrams = rememberDiagrams(route)
+    val artifacts = remember(client, server.id, latest?.key, latest?.host) {
+        latest?.let { Artifacts(client, server, it.host ?: it.node, it.id) }
+    }
+    CompositionLocalProvider(
+        LocalChatImage provides showImage.takeIf { latest != null }, LocalToolImages provides images,
+        LocalDiagrams provides diagrams, LocalArtifacts provides artifacts,
+    ) {
+        Chat(
+            state = if (state.progress == null && listed?.status == "working") state.copy(progress = listed.progress) else state,
+            draft = draft,
+            onDraft = ::edit,
+            notes = drafts.notes[route].orEmpty(),
+            onNotes = { if (it.isEmpty()) drafts.notes.remove(route) else drafts.notes[route] = it },
+            controller = controller,
+            project = session?.project,
+            onBack = back,
+            queue = { place -> QueueRoute(place).let { launches.route = it; queueId = it.id } },
+            handoff = handoff,
+            startPrivate = startPrivate.takeIf { supported },
+            onReview = current?.let { { reviewing = true } },
+            onNext = next?.let { { open(it) } },
+            onSwitch = if (canSwitch) ({ switching = true }) else null,
+            session = latest,
+            presented = presented.takeIf { listed != null && !reviewing && !switching && image == null },
+            follow = { if (latest != null && state.phase == Phase.Ready) FollowControl(latest) },
+        )
+        if (latest != null) image?.let { path ->
+            ChatImage(path, { loadImage(client, server, latest, path) }) { image = null }
+        }
+    }
+    if (reviewing && latest != null) {
+        Box(Modifier.fillMaxSize()) {
+            BackHandler { reviewing = false }
+            ReviewScreen(
+                client,
+                server,
+                latest,
+                onBack = { reviewing = false },
+                addToDraft = { text ->
+                    edit(draft.copy(text = if (draft.text.isBlank()) text else draft.text.trimEnd() + DRAFT_SEPARATOR + text))
+                    reviewing = false
+                },
+            )
+        }
+    }
+}
+
+internal fun nextWaiting(live: List<Session>, route: String): Session? = live.asSequence()
+    .filter { it.group == Filter.Waiting && it.key != route }.minWithOrNull(attentionOrder)
+
+@Composable
+internal fun Chat(
+    state: ChatState,
+    draft: Draft,
+    onDraft: (Draft) -> Unit,
+    notes: List<PassageNote>,
+    onNotes: (List<PassageNote>) -> Unit,
+    controller: ChatController,
+    project: String?,
+    onBack: () -> Unit,
+    queue: (Place) -> Unit,
+    handoff: Launch?,
+    startPrivate: ((Place) -> Unit)?,
+    onReview: (() -> Unit)?,
+    onNext: (() -> Unit)?,
+    onSwitch: (() -> Unit)?,
+    session: Session?,
+    presented: (suspend (Session) -> Unit)?,
+    follow: @Composable () -> Unit,
+) {
+    Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+        Column(
+            Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal)),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            val list = rememberLazyListState()
+            val children by controller.children.state.collectAsStateWithLifecycle()
+            var inspection by remember(controller) { mutableStateOf<AgentInspection?>(null) }
+            val agents = remember(children, state.sessionId, controller) {
+                Delegations(children, state.sessionId) { child -> inspection = AgentInspection(child, list) }
+            }
+            val work = remember(children, state, session?.id, session?.shells) {
+                runningWork(state, session, children)
+            }
+            var showingWork by remember(controller, state.sessionId, state.phase, state.source) { mutableStateOf(false) }
+            if (showingWork) RunningSheet(work, state.asks, inspect = { child ->
+                showingWork = false
+                agents.open(child)
+            }, read = { ref, owner ->
+                controller.output(ref, owner?.let { expected -> children.single { it.ref == expected } })
+            }, close = { showingWork = false })
+            inspection?.let { opened ->
+                AgentInspector(opened, children, state, controller) {
+                    opened.restore(list, state.entries)
+                    inspection = null
+                }
+            }
+            val ask = state.asks.firstOrNull()?.takeIf { state.phase == Phase.Ready }
+            var searching by remember(state.sessionId, ask) { mutableStateOf(false) }
+            val canSearch = ask == null && state.entries.isNotEmpty() && state.source == null
+            var passages by remember(state.sessionId) { mutableStateOf<List<PassageSource>?>(null) }
+            val context = LocalContext.current
+            fun insert(text: String): Boolean {
+                val combined = if (draft.text.isEmpty()) text else draft.text + DRAFT_SEPARATOR + text
+                val problem = attachmentError(combined, draft.files)
+                if (problem != null) {
+                    Toast.makeText(context, problem, Toast.LENGTH_LONG).show()
+                    return false
+                }
+                onDraft(draft.copy(text = combined))
+                searching = false
+                return true
+            }
+            if (ask == null && !state.sending) passages?.let { sources ->
+                PassageSheet(sources, notes, onNotes, compose = {
+                    if (insert(compileReview(notes))) {
+                        onNotes(emptyList())
+                        passages = null
+                    }
+                }, close = { passages = null })
+            }
+            val subtitle = if (session?.status == "failed" && !state.running) "Turn failed" else project ?: state.place?.context
+            Header(state, subtitle, if (searching) ({ searching = false }) else onBack, onReview,
+                if (canSearch) ({ searching = !searching }) else null, onSwitch, follow)
+            if (searching && canSearch) ConversationSearch(state, showEntry = { key ->
+                val index = state.entries.indexOfFirst { it.key == key }
+                if (index >= 0) list.requestScrollToItem(state.entries.size - index)
+            }, close = { searching = false }, earlier = controller::earlier)
+            val controls = state.controls
+            var settings by remember { mutableStateOf(false) }
+            val side = controller.side
+            val showSide = state.sessionId != null && (side.supported || side.exchanges.isNotEmpty() || side.draft.isNotEmpty())
+            if (presented != null && session?.unseen == true && inspection == null && !showingWork && !searching && !settings && !side.open && passages == null) {
+                VisibleResult(session, state, list, presented)
+            }
+            if (side.open && side.about == null) {
+                SideSheet(side, state, controller::askSide, controller::stopSide, controller::output, controller::reconnect, ::insert)
+            }
+            val next = onNext.takeIf { state.phase == Phase.Ready && ask == null && !state.sending && session?.blocker == null }
+            if (!searching && (controls != null || next != null || showSide || work.count > 0)) {
+                ChatActions(controls, { settings = true }, work.count, { showingWork = true }, next, side.takeIf { showSide })
+                if (controls != null && settings) ControlsSheet(controls, !state.canSend, { settings = false }, controller::configure, session)
+            }
+            if (ask != null) {
+                Box(Modifier.weight(1f).widthIn(max = MAX_CONTENT_WIDTH).windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars)).padding(12.dp)) {
+                    AskPanel(ask, state.asks.size, controller)
+                }
+            } else Box(Modifier.weight(1f).widthIn(max = MAX_CONTENT_WIDTH).fillMaxWidth()) {
+                when {
+                    state.source != null && handoff != null -> QueueReview(state, controller, handoff)
+                    state.sessionId == null && state.entries.isEmpty() -> Welcome(state, controller, queue, startPrivate)
+                    state.entries.isEmpty() && state.phase == Phase.Connecting -> Centered { CircularProgressIndicator() }
+                    state.entries.isEmpty() && state.phase is Phase.Offline -> Centered { Text(if (state.phase.held) "Session in use" else "Reconnect to load this conversation.") }
+                    state.entries.isEmpty() && state.history == null && !state.running -> Centered { Text("Send a message to get started.") }
+                    else -> CompositionLocalProvider(LocalDelegations provides agents) {
+                        Conversation(state, list, searching, controller::earlier, { insert(it) }, { passages = it }, controller::output)
+                    }
+                }
+            }
+            if (ask == null) Column(
+                Modifier
+                    .widthIn(max = MAX_CONTENT_WIDTH)
+                    .fillMaxWidth()
+                    .windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars))
+                    .padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                (state.phase as? Phase.Offline)?.let {
+                    val reason = when {
+                        it.held || !state.queueReady || state.sessionId == null -> it.reason
+                        state.held.isNotEmpty() -> "Messages stay on this phone until this chat reconnects."
+                        else -> "Queue messages to send when this chat reconnects."
+                    }
+                    Offline(reason, controller::reconnect)
+                }
+                if (state.held.isNotEmpty()) PendingMessages(state, controller)
+                if (!searching) FlowRow {
+                    state.owner?.let { PromptQueue(it, state.controls?.option(MODE_OPTION)?.current, controller) }
+                    if (notes.isNotEmpty()) TextButton({ passages = emptyList() }, enabled = !state.sending) {
+                        Text(noteCount(notes.size))
+                    }
+                }
+                state.notice?.let { Notice(it, controller::dismissNotice) }
+                if (state.source == null && !searching) key(state.sessionId ?: state.place?.key) {
+                    Composer(
+                        draft = draft,
+                        onDraft = onDraft,
+                        state = state,
+                        onSend = { controller.send(draft.text, draft.files) { onDraft(Draft()) } },
+                        onQueue = { controller.enqueue(draft.text) { onDraft(Draft()) } },
+                        onStop = controller::stop,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ChatActions(controls: ChatControls?, configure: () -> Unit, count: Int, running: () -> Unit, next: (() -> Unit)?, side: SideConversation?) {
+    BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
+        val width = maxWidth / LocalDensity.current.fontScale
+        val compact = count > 0 && width < (if (next == null) 420.dp else 520.dp)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            if (controls != null) {
+                val label = when {
+                    !compact -> controls.summary
+                    controls.elevated -> "Elevated"
+                    else -> "Controls"
+                }
+                TextButton(configure, Modifier.weight(1f, fill = false).semantics { if (compact) stateDescription = controls.summary }) {
+                    Icon(Icons.Rounded.Tune, "Session controls", Modifier.size(18.dp))
+                    Text(label, Modifier.padding(start = 8.dp), maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        color = if (controls.elevated) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary)
+                }
+            }
+            if (count > 0) RunningButton(count, width < 280.dp, running)
+            if (next != null) {
+                if (compact) IconButton(next) { Icon(Icons.AutoMirrored.Rounded.ArrowForward, "Next waiting") }
+                else TextButton(next) { Text("Next waiting") }
+            }
+            if (side != null) SideButton(side)
+        }
+    }
+}
+
+internal fun ChatState.resultKey(row: Session): String? {
+    if (sessionId != row.id || !row.unseen || !row.hasReply || phase != Phase.Ready || running || sending ||
+        asks.isNotEmpty() || source != null || pending.isNotEmpty()) return null
+    val message = entries.lastOrNull { it is Message && it.role != Role.Thought } as? Message ?: return null
+    if (message.role != Role.Agent) return null
+    val line = message.text.lineSequence().map { it.trimStart('#', '>').trim() }.firstOrNull { it.isNotBlank() } ?: return null
+    val end = line.offsetByCodePoints(0, minOf(REPLY_PREVIEW_CHARS, line.codePointCount(0, line.length)))
+    return message.key.takeIf { line.substring(0, end).replace(replySpaces, " ").trim() == row.preview }
+}
+
+@Composable
+internal fun VisibleResult(row: Session, state: ChatState, list: LazyListState, presented: suspend (Session) -> Unit) {
+    val lifecycle by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
+    if (lifecycle != Lifecycle.State.RESUMED || !LocalWindowInfo.current.isWindowFocused) return
+    val key = state.resultKey(row) ?: return
+    LaunchedEffect(row, list, key) {
+        snapshotFlow {
+            val layout = list.layoutInfo
+            !list.isScrollInProgress && !list.canScrollBackward && layout.visibleItemsInfo.any {
+                it.key == key && it.offset < layout.viewportEndOffset && it.offset + it.size > 0
+            }
+        }.collectLatest { visible ->
+            if (visible) {
+                withFrameNanos { }
+                presented(row)
+            }
+        }
+    }
+}
+
+@Composable
+private fun Header(state: ChatState, place: String?, onBack: () -> Unit, onReview: (() -> Unit)?, onSearch: (() -> Unit)?, onSwitch: (() -> Unit)?, follow: @Composable () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    val status = when {
+        state.phase == Phase.Connecting -> CONNECTING
+        state.phase is Phase.Offline -> if (state.phase.held) "In use" else OFFLINE
+        state.stopping -> STOPPING
+        else -> place.orEmpty()
+    }
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .windowInsetsPadding(WindowInsets.statusBars)
+            .padding(start = 4.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        IconButton(onBack) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, BACK) }
+        val switch = if (onSwitch == null) Modifier else Modifier.clickable(onClickLabel = "Switch session", onClick = onSwitch)
+        Column(Modifier.weight(1f).then(switch).heightIn(min = 48.dp).padding(start = 4.dp), verticalArrangement = Arrangement.Center) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(state.title, Modifier.weight(1f, fill = false), style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (onSwitch != null) Icon(Icons.Rounded.ExpandMore, null, Modifier.size(20.dp))
+            }
+            if (status.isNotEmpty()) {
+                Text(
+                    status,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (state.running || state.phase == Phase.Connecting) colors.primary else colors.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        follow()
+        onSearch?.let { IconButton(it) { Icon(Icons.Rounded.Search, "Find in chat") } }
+        onReview?.let { IconButton(it) { Icon(Icons.Rounded.RateReview, REVIEW_CHANGES) } }
+    }
+}
+
+@Composable
+internal fun Conversation(
+    state: ChatState, list: LazyListState, searching: Boolean, earlier: () -> Unit,
+    cite: (String) -> Unit, review: (List<PassageSource>) -> Unit,
+    read: suspend (OutputRef) -> List<OutputSection>,
+) {
+    val newest = state.entries.lastOrNull()?.key
+    val start = rememberStreamStart(newest, state.entries.size, state.running && state.phase == Phase.Ready)
+    ConversationList(list, state.running, working = {
+        val steps = state.progress?.active
+        if (steps != null && !state.stopping && state.phase == Phase.Ready) StepLine(steps) else Working(state.stopping)
+    }) {
+        items(state.entries.asReversed(), key = { it.key }, contentType = { it::class }) {
+            val streaming = state.running && it.key == newest
+            EntryRow(it, read, !state.sending, cite, review, streaming = streaming, start = if (streaming) start else null)
+        }
+        val history = state.history
+        if (!searching && history != null && state.phase == Phase.Ready) item(key = "history:${history.cursor}") {
+            Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                EarlierMessages(history, earlier)
+            }
+        }
+    }
+}
+
+@Composable
+internal fun ConversationList(list: LazyListState, running: Boolean, working: @Composable () -> Unit, content: LazyListScope.() -> Unit) {
+    val scope = rememberCoroutineScope()
+    LaunchedEffect(list, running) {
+        if (!running) return@LaunchedEffect
+        var previous: LazyListItemInfo? = null
+        snapshotFlow {
+            if (!list.canScrollBackward) null else list.layoutInfo.visibleItemsInfo
+                .firstOrNull { it.key != WORKING_KEY }?.takeIf { it.contentType == Message::class }
+        }.collect { row ->
+            val before = previous
+            previous = row
+            if (row != null && before != null && row.key == before.key && row.size > before.size) {
+                list.dispatchRawDelta((row.size - before.size).toFloat())
+            }
+        }
+    }
+    Box(Modifier.fillMaxSize()) {
+        LazyColumn(
+            Modifier.fillMaxSize(),
+            state = list,
+            reverseLayout = true,
+            contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            item(key = WORKING_KEY) {
+                if (running) Box(Modifier.padding(bottom = 16.dp)) { working() }
+                else Spacer(Modifier.height(2.dp))
+            }
+            content()
+        }
+        if (list.canScrollBackward) FilledTonalIconButton(
+            onClick = { scope.launch { list.scrollToItem(0) } },
+            modifier = Modifier.align(Alignment.BottomEnd).padding(12.dp),
+        ) { Icon(Icons.Rounded.ArrowDownward, "Jump to latest") }
+    }
+}
+
+@Composable
+private fun Welcome(state: ChatState, controller: ChatController, queue: (Place) -> Unit, startPrivate: ((Place) -> Unit)?) {
+    val colors = MaterialTheme.colorScheme
+    Centered {
+        Column(
+            Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 32.dp, vertical = 16.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Surface(shape = RoundedCornerShape(20.dp), color = colors.primaryContainer) {
+                Icon(Icons.Rounded.ChatBubbleOutline, null, Modifier.padding(16.dp).size(28.dp), tint = colors.onPrimaryContainer)
+            }
+            Text(WELCOME_TITLE, style = MaterialTheme.typography.headlineSmall, textAlign = TextAlign.Center)
+            Text(WELCOME_BODY, style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant, textAlign = TextAlign.Center)
+            Spacer(Modifier.size(4.dp))
+            if (state.places.isEmpty() && state.phase == Phase.Connecting) {
+                Text(LOADING_PLACES, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+            }
+            Destination(state, controller)
+            FlowRow(horizontalArrangement = Arrangement.Center) {
+                if (state.place?.tree != null) TextButton({ queue(state.place) }, enabled = state.canSend) {
+                    Icon(Icons.Rounded.ListAlt, null, Modifier.size(18.dp))
+                    Text("Project queue", Modifier.padding(start = 8.dp))
+                }
+                if (state.place != null && startPrivate != null) TextButton({ startPrivate(state.place) }, enabled = state.canSend) {
+                    Icon(Icons.Rounded.VisibilityOff, null, Modifier.size(18.dp))
+                    Text("Incognito", Modifier.padding(start = 8.dp))
+                }
+            }
+            TextButton(controller::create, enabled = state.canSend) { Text("Create without sending") }
+        }
+    }
+}
+
+@Composable
+private fun Centered(content: @Composable () -> Unit) {
+    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { content() }
+}
+
+@Composable
+private fun Offline(reason: String, reconnect: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    Surface(shape = RoundedCornerShape(18.dp), color = colors.surfaceContainerHigh) {
+        Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 6.dp, top = 6.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+            Icon(Icons.Rounded.CloudOff, null, Modifier.size(20.dp), tint = colors.onSurfaceVariant)
+            Text(reason, Modifier.weight(1f).padding(horizontal = 12.dp), style = MaterialTheme.typography.bodyMedium)
+            TextButton(reconnect) { Text(RECONNECT) }
+        }
+    }
+}
+
+@Composable
+internal fun Notice(text: String, dismiss: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    Surface(shape = RoundedCornerShape(18.dp), color = colors.errorContainer) {
+        Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(text, Modifier.weight(1f).padding(vertical = 12.dp), style = MaterialTheme.typography.bodyMedium, color = colors.onErrorContainer)
+            IconButton(dismiss) { Icon(Icons.Rounded.Close, DISMISS, tint = colors.onErrorContainer) }
+        }
+    }
+}
+
+@Composable
+internal fun ComposerInput(text: String, edit: (String) -> Unit, placeholder: String, readOnly: Boolean, modifier: Modifier, maxLines: Int = COMPOSER_MAX_LINES) {
+    val colors = MaterialTheme.colorScheme
+    Box(modifier.padding(horizontal = 8.dp, vertical = 12.dp)) {
+        BasicTextField(
+            value = text,
+            onValueChange = edit,
+            readOnly = readOnly,
+            modifier = Modifier.fillMaxWidth(),
+            textStyle = MaterialTheme.typography.bodyLarge.copy(color = colors.onSurface),
+            cursorBrush = SolidColor(colors.primary),
+            maxLines = maxLines,
+            keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
+        )
+        if (text.isEmpty()) Text(placeholder, style = MaterialTheme.typography.bodyLarge, color = colors.onSurfaceVariant)
+    }
+}
+
+@Composable
+private fun Composer(draft: Draft, onDraft: (Draft) -> Unit, state: ChatState, onSend: () -> Unit, onQueue: () -> Unit, onStop: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    var loading by remember { mutableStateOf(false) }
+    var problem by remember { mutableStateOf<String?>(null) }
+    problem?.let { Notice(it) { problem = null } }
+    if (draft.files.isNotEmpty()) AttachmentStrip(draft.files, enabled = !state.sending) { onDraft(draft.copy(files = draft.files - it)) }
+    Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(28.dp), color = colors.surfaceContainerHigh) {
+        Row(Modifier.padding(6.dp), verticalAlignment = Alignment.Bottom) {
+            AttachmentPicker(draft, state.attachments, !state.sending, loading, { loading = it }, onDraft, { problem = it })
+            ComposerInput(draft.text, { onDraft(draft.copy(text = it)) }, PLACEHOLDER, state.sending, Modifier.weight(1f))
+            when {
+                sideCommand(draft.text) != null && !state.sending -> {
+                    FilledIconButton(onClick = onSend, enabled = !loading) { Icon(Icons.Rounded.ChatBubbleOutline, "Ask on the side") }
+                    if (state.running) FilledTonalIconButton(onClick = onStop, enabled = !state.stopping) { Icon(Icons.Rounded.Stop, STOP) }
+                }
+                state.running -> {
+                    if (state.canQueue && draft.text.isNotBlank() && draft.files.isEmpty() && !loading) {
+                        FilledIconButton(onClick = onQueue) { Icon(Icons.Rounded.ListAlt, "Queue next") }
+                    }
+                    FilledTonalIconButton(onClick = onStop, enabled = !state.stopping) { Icon(Icons.Rounded.Stop, STOP) }
+                }
+                state.sending -> Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                }
+                else -> FilledIconButton(onClick = onSend, enabled = state.canCompose && draft.sendable && !loading) {
+                    if (state.phase is Phase.Offline || state.pending.isNotEmpty()) Icon(Icons.Rounded.CloudOff, "Queue message")
+                    else Icon(Icons.Rounded.ArrowUpward, SEND)
+                }
+            }
+        }
+    }
+}

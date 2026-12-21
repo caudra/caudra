@@ -20,7 +20,7 @@ export interface AcpSocket {
 
 export type OpenSocket = (ticket: string, target: SocketTarget) => Promise<AcpSocket>
 
-/** The server a page or app reaches: the page's own location on the web. */
+/** The page's protocol and host determine the socket address. */
 export interface ServerAddress {
   readonly protocol: string
   readonly host: string

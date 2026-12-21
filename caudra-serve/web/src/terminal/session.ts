@@ -119,21 +119,20 @@ interface KeptSelection {
 export type SelectionEnd = "start" | "end"
 
 export interface TerminalSessionHost extends Omit<TerminalSignals, "prompt" | "clipboard" | "clipboardQuery"> {
-  /** The link's sequence for this input, if accepted. A WebView gets it back asynchronously. */
+  /** The link's sequence for this input, if accepted. */
   input: (data: string, binary: boolean) => InputSequence | Promise<InputSequence>
   resize: (size: TerminalSize) => void
   fontSizeSettled: (size: number) => void
-  /** Whether Ctrl is held, and whether locked, past the next key, as only the app's key row locks it. */
+  /** Whether Ctrl is held and whether it stays locked past the next key. */
   controlHeld: (held: boolean, locked: boolean) => void
   /** Only a key row with Alt says it. */
   altHeld?: (held: boolean, locked: boolean) => void
-  /** Only the app, which holds Fn from its volume up key, says it. */
   fnHeld?: (held: boolean, locked: boolean) => void
   /** A long press selected a word, or pressed the mouse button of a program that takes the mouse, where `touchSelects`. */
   longPressed?: () => void
   clipboard: (text: string, source: "osc" | "selection") => void
   /** The clipboard's text for a program that asked to read `targets`, or `null` to refuse, which
-   * leaves it unanswered unless `advertisesClipboard`. Only the app reads it for programs. */
+   * leaves it unanswered unless `advertisesClipboard`. */
   clipboardRead?: (targets: string) => Promise<string | null>
   openUrl: OpenWindow
   openFile: (file: FileRef) => void

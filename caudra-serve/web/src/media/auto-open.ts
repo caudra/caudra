@@ -13,7 +13,7 @@ const BUSY = `[${ARTIFACTS_PANEL_ATTRIBUTE}] :focus, [${ARTIFACTS_PANEL_ATTRIBUT
 
 /** Opens the Artifacts panel on an artifact the session's running work makes, as
  * {@link autoOpens} allows. It lives beside the panel rather than in the chat machine: the
- * panel, the setting, and focus are this page's alone, and the app shows no panel. */
+ * panel, the setting, and focus are this page's alone. */
 export function useArtifactAutoOpen(phone: boolean) {
   const store = useContext(StoreContext)
   const { panel, search, sessionId, setPanel } = usePanel()

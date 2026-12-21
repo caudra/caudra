@@ -1,7 +1,0 @@
-appId: ${APP_ID}
----
-# The keyboard button raises the on-screen keyboard, which the runner checks.
-- tapOn: "Show keyboard"
-- extendedWaitUntil:
-    visible: "Hide keyboard"
-    timeout: 10000

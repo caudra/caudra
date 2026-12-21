@@ -187,7 +187,7 @@ export function SelectionOverlay({ session, onCopy, onPaste, onOpenUrl, onOpenFi
   ]
 
   return (
-    // Always there: the Android WebView's accessibility tree misses an element added beside the others later.
+    // Keep the group mounted so Android's accessibility tree picks up new selections.
     <div ref={overlay} role="group" aria-label={SELECTION} className="pointer-events-none absolute inset-0">
       {marks && (
         <>

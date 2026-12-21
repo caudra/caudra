@@ -1,9 +1,0 @@
-appId: ${APP_ID}
----
-# The runner opened the shade after notification-check.yaml. The check's test push shows as an alert even while the
-# app is in front, so the shade holds it.
-- runFlow:
-    file: notification-shade.yaml
-    env:
-      SHADE_TEXT: "Caudra test notification.*"
-- pressKey: Back

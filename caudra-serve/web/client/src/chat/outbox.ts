@@ -11,7 +11,7 @@ export const WAITS_FOR_CONNECTION = "Waiting for a connection"
 export const WAITS_FOR_TURN = "Waiting for the current run to end"
 const OUTBOX_VERSION = 1
 
-/** A file the app keeps for one server, read and written whole. */
+/** A file for one server, read and written whole. */
 export interface StoredText {
   read: () => string | null
   write: (text: string) => void

@@ -28,7 +28,7 @@ const FN_TEXT: Record<string, string> = {
 const BACK_TAB = `${ESC}[Z`
 
 export type ExtraKey = "Escape" | "Tab" | keyof typeof CURSOR_FINALS | keyof typeof PAGE_NUMBERS
-/** A key the row holds down until the next key. Only the app's volume up holds Fn. */
+/** A key the row holds down until the next key. */
 export type Latch = "Control" | "Alt" | "Fn"
 export type KeyRowKey = ExtraKey | Latch
 
@@ -57,14 +57,13 @@ const KEY_FACES: Record<KeyRowKey, { label: string; name: string }> = {
 export const SHOW_KEYBOARD = "Show keyboard"
 export const HIDE_KEYBOARD = "Hide keyboard"
 
-/** What a key of the app's rows does: press a key, type text as the keyboard does, under the latches, or scroll to
- * the previous or next prompt. */
+/** Press a key, type text under the latches, or scroll to the previous or next prompt. */
 export type KeyPress = { key: KeyRowKey } | { text: string } | { prompt: -1 | 1 }
 export interface KeyFace { press: KeyPress; label: string; name: string }
-/** A key of the app's rows, with what a swipe up from it does instead and whether holding it repeats it. */
-export interface AppKey extends KeyFace { popup?: KeyFace; repeats?: boolean }
+/** A swipe up sends `popup` instead. Holding the key repeats it if `repeats` is set. */
+export interface TouchKey extends KeyFace { popup?: KeyFace; repeats?: boolean }
 
-function appKey(key: KeyRowKey, extra: Omit<AppKey, keyof KeyFace> = {}): AppKey {
+function touchKey(key: KeyRowKey, extra: Omit<TouchKey, keyof KeyFace> = {}): TouchKey {
   return { press: { key }, ...KEY_FACES[key], ...extra }
 }
 
@@ -72,28 +71,26 @@ function typing(text: string, name: string): KeyFace {
   return { press: { text }, label: text, name }
 }
 
-/** Shows beside Alt while volume up holds Fn. */
-export const APP_FN_KEY = appKey("Fn")
+export const FN_KEY = touchKey("Fn")
 
-/** The app's rows, after Termux's: what a coding shell needs that a touch keyboard hides, with more on a swipe up. */
-export const APP_KEY_ROWS: AppKey[][] = [
+export const KEY_ROWS: TouchKey[][] = [
   [
-    appKey("Escape", { popup: typing("~", "Tilde") }),
+    touchKey("Escape", { popup: typing("~", "Tilde") }),
     { ...typing("/", "Slash"), popup: typing("\\", "Backslash") },
     { ...typing("-", "Minus"), popup: typing("|", "Pipe") },
-    appKey("Home"),
-    appKey("ArrowUp", { repeats: true }),
-    appKey("End"),
-    appKey("PageUp", { repeats: true, popup: { press: { prompt: -1 }, label: "$↑", name: "Previous prompt" } }),
+    touchKey("Home"),
+    touchKey("ArrowUp", { repeats: true }),
+    touchKey("End"),
+    touchKey("PageUp", { repeats: true, popup: { press: { prompt: -1 }, label: "$↑", name: "Previous prompt" } }),
   ],
   [
-    appKey("Tab", { popup: { ...typing(BACK_TAB, "Shift Tab"), label: "⇤" } }),
-    appKey("Control"),
-    appKey("Alt"),
-    appKey("ArrowLeft", { repeats: true }),
-    appKey("ArrowDown", { repeats: true }),
-    appKey("ArrowRight", { repeats: true }),
-    appKey("PageDown", { repeats: true, popup: { press: { prompt: 1 }, label: "$↓", name: "Next prompt" } }),
+    touchKey("Tab", { popup: { ...typing(BACK_TAB, "Shift Tab"), label: "⇤" } }),
+    touchKey("Control"),
+    touchKey("Alt"),
+    touchKey("ArrowLeft", { repeats: true }),
+    touchKey("ArrowDown", { repeats: true }),
+    touchKey("ArrowRight", { repeats: true }),
+    touchKey("PageDown", { repeats: true, popup: { press: { prompt: 1 }, label: "$↓", name: "Next prompt" } }),
   ],
 ]
 

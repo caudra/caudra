@@ -1,6 +1,0 @@
-appId: ${APP_ID}
----
-# The runner turned Wi-Fi off and cut the tunnel to the server. No address answers, so the app must say it cannot reach the server, not that another server answered.
-- extendedWaitUntil:
-    visible: ${UNREACHABLE_NOTE}
-    timeout: 60000

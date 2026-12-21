@@ -1,0 +1,5 @@
+<resources>
+    <color name="launch_surface">#131219</color>
+    <color name="launch_ink">#F5F5F2</color>
+    <color name="launch_grid">#292831</color>
+</resources>

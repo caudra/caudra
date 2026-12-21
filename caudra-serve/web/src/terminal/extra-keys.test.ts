@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 
-import { APP_FN_KEY, APP_KEY_ROWS, extraKeyBytes, withAlt, withControl, withFn, type ExtraKey } from "#web/terminal/extra-keys"
+import { extraKeyBytes, FN_KEY, KEY_ROWS, withAlt, withControl, withFn, type ExtraKey } from "#web/terminal/extra-keys"
 
 const NORMAL = { applicationCursor: false, control: false, alt: false }
 const APPLICATION = { ...NORMAL, applicationCursor: true }
@@ -97,13 +97,13 @@ test.each<[string, boolean, string]>([
   expect(withFn(typed, { applicationCursor })).toBe(bytes)
 })
 
-test("the app's rows are even and name every key and swipe once", () => {
-  const faces = [APP_FN_KEY, ...APP_KEY_ROWS.flat().flatMap((key) => (key.popup ? [key, key.popup] : [key]))]
-  expect(new Set(APP_KEY_ROWS.map((row) => row.length)).size).toBe(1)
+test("the terminal rows are even and name every key and swipe once", () => {
+  const faces = [FN_KEY, ...KEY_ROWS.flat().flatMap((key) => (key.popup ? [key, key.popup] : [key]))]
+  expect(new Set(KEY_ROWS.map((row) => row.length)).size).toBe(1)
   expect(new Set(faces.map(({ name }) => name)).size).toBe(faces.length)
 })
 
 test("Shift Tab, a swipe up from Tab, types back tab", () => {
-  const tab = APP_KEY_ROWS.flat().find(({ name }) => name === "Tab")
+  const tab = KEY_ROWS.flat().find(({ name }) => name === "Tab")
   expect(tab?.popup?.press).toEqual({ text: "\x1b[Z" })
 })

@@ -65,12 +65,7 @@ export interface Session {
 
 export type OpenSession = (url: string) => Session
 
-/** Opens a socket to `url` over the app's own transport, or answers null
- * when that transport does not carry it. */
-export type OpenNativeSocket = (url: URL, protocols: readonly string[]) => Socket | null
-
 let openSession: OpenSession | null = null
-let openNative: OpenNativeSocket | null = null
 let failed = false
 
 /** Lets sockets open over WebTransport with `open` from now on, or only as
@@ -79,12 +74,6 @@ let failed = false
 export function offerWebTransport(open: OpenSession | null) {
   openSession = open
   failed = false
-}
-
-/** Lets an app open sockets with `open` first from now on, or no longer
- * with `null`. A page has no transport of its own. */
-export function offerNativeSockets(open: OpenNativeSocket | null) {
-  openNative = open
 }
 
 /** Whether a socket to `url` tries WebTransport first: offered, never
@@ -101,14 +90,9 @@ export function sessionUrl(url: URL, protocols: readonly string[]): string {
   return session.toString()
 }
 
-/** Opens a socket to `url`, a `ws:` or `wss:` URL, offering `protocols`:
- * over the app's own transport where it carries it, over WebTransport where
- * the page offers it, else, or once that fails, as a WebSocket, which takes
- * the URL as a string, the only form React Native's takes. */
+/** Tries WebTransport where the page offers it, with WebSocket as the fallback. */
 export function openSocket(url: string | URL, protocols: readonly string[]): Socket {
   const target = new URL(url)
-  const native = openNative?.(target, protocols)
-  if (native) return native
   if (!openSession || !triesWebTransport(target)) return new WebSocket(target.href, [...protocols])
   return new ChosenSocket(target, protocols, openSession)
 }

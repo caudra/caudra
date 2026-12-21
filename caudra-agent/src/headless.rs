@@ -3031,7 +3031,8 @@ struct ModeSelector {
 impl ModeSelector {
     /// A session that adopts at once calls off the runs owed since a selection that changed
     /// its mode, adopts a move into plan only once the work outside plan finished, and saves
-    /// the modes it keeps when they changed, adopted or not, as the run loop does.
+    /// the modes it keeps when they changed, adopted or not, as the run loop does. Hooks the
+    /// loop observes hear of the selection before it returns, so a request made next meets it.
     async fn select(
         self,
         mode: AgentMode,
@@ -3041,8 +3042,14 @@ impl ModeSelector {
         let admission = route.admission.lock().await;
         let kept = self.kept();
         let before = self.news.selection();
+        let hook_mode = mode_name(&mode);
         if route.select(mode, permission_mode, &self.news.in_force.load()) {
             self.cancels.bump_epoch();
+        }
+        if !self.queue.client_observes_hooks()
+            && let Some(hooks) = self.work.hooks()
+        {
+            hooks.select_mode(hook_mode);
         }
         let adopted = if self.adoption_waits() {
             self.news.announce_change(&before);
@@ -4539,12 +4546,15 @@ impl SdkHooks {
             status,
             UNSTAMPED_STATUS,
         );
-        self.shared.observe(ObservedSession {
-            facts,
-            goal: goal.snapshot(),
-            wait: None,
-            blockers,
-        });
+        self.shared.observe_in(
+            ObservedSession {
+                facts,
+                goal: goal.snapshot(),
+                wait: None,
+                blockers,
+            },
+            || mode_name(&(self.mode)()),
+        );
     }
 
     /// A main run started, so the session is busy until the forwarder hands over its end.

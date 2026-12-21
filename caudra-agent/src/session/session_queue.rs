@@ -263,6 +263,11 @@ impl SessionQueue {
         &self.peer
     }
 
+    /// Whether a client observes what the session's hooks see itself, as a tab does.
+    pub fn client_observes_hooks(&self) -> bool {
+        self.hooks.is_some()
+    }
+
     fn routed(&self, mut input: AgentInput) -> AgentInput {
         if let Some(mode) = (self.route)() {
             input.mode = mode;

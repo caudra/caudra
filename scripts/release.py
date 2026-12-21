@@ -49,6 +49,7 @@ COMPACT_FILES = {
     "attribution.tar.gz",
 }
 POLICY_PREFIX = "<!-- caudra-attribution-layout: "
+ANDROID_PREFIX = "**Android APK:** "
 QUICK_START_URL = "https://caudra.ai/docs/quick-start/"
 FENCE = re.compile(r"^ {0,3}(```|~~~)")
 GENERATED_HEADING = re.compile(
@@ -375,9 +376,66 @@ def prepare(tag: str, sha: str, layout: str = "compact") -> None:
     assert_release_policy(release, layout)
 
 
+def android_channel(tag: str) -> str:
+    return "preview" if version(tag)[1] is not None else "stable"
+
+
+def android_asset(tag: str) -> str:
+    return (
+        "caudra-android-preview.apk"
+        if android_channel(tag) == "preview"
+        else "caudra-android.apk"
+    )
+
+
+def android_certificate(tag: str) -> str:
+    variable = f"ANDROID_{android_channel(tag).upper()}_CERT_SHA256"
+    pin = os.environ.get(variable, "").lower()
+    require(
+        re.fullmatch(r"[0-9a-f]{64}", pin) is not None,
+        f"Set {variable} to 64 hexadecimal digits",
+    )
+    other = "STABLE" if android_channel(tag) == "preview" else "PREVIEW"
+    require(
+        pin != os.environ.get(f"ANDROID_{other}_CERT_SHA256", "").lower(),
+        "Use separate preview and stable signing certificates",
+    )
+    return pin
+
+
+def previous_apk(tag: str, published: list[dict]) -> tuple[str, str]:
+    name = android_asset(tag)
+    candidates = []
+    for item in published:
+        if item["draft"] or item["prerelease"] != (android_channel(tag) == "preview"):
+            continue
+        assets = [asset for asset in item["assets"] if asset["name"] == name]
+        if not assets and ANDROID_PREFIX not in (item.get("body") or ""):
+            continue
+        previous = item["tag_name"]
+        require(
+            android_asset(previous) == name and len(assets) == 1,
+            f"Missing or ambiguous Android APK on {previous}",
+        )
+        candidates.append((previous, assets[0]))
+    if not candidates:
+        return "", "none"
+    previous, asset = max(candidates, key=lambda pair: precedence(pair[0]))
+    require(
+        precedence(tag) > precedence(previous),
+        f"Android channel already published {previous}",
+    )
+    checksum = asset.get("digest") or ""
+    require(
+        asset["state"] == "uploaded"
+        and re.fullmatch(r"sha256:[0-9a-f]{64}", checksum) is not None,
+        f"Invalid Android asset on {previous}",
+    )
+    return previous, checksum.removeprefix("sha256:")
+
+
 def asset_names(tag: str) -> list[str]:
-    version(tag)
-    names = list(INSTALLERS)
+    names = [*INSTALLERS, android_asset(tag)]
     for target in TARGETS:
         base = f"caudra-{tag}-{target}"
         extension = "zip" if target.endswith("windows-msvc") else "tar.gz"
@@ -661,6 +719,28 @@ def publish(tag: str, sha: str, directory: Path, layout: str = "compact") -> Non
     assert_release_policy(release, layout)
     archives = [name for name in asset_names(tag) if name not in INSTALLERS]
     assert_inventory(directory, archives)
+    apk = android_asset(tag)
+    checksum = digest(directory / apk)
+    require(
+        checksum == os.environ["ANDROID_SHA256"],
+        "Android APK differs from the verified artifact",
+    )
+    previous, base = previous_apk(tag, releases())
+    require(
+        base == os.environ["ANDROID_PREVIOUS"],
+        "Android release changed during build. Rerun the release workflow.",
+    )
+    shipping = f"v{os.environ['ANDROID_VERSION']}"
+    if checksum == base:
+        require(
+            android_channel(shipping) == android_channel(tag)
+            and precedence(shipping) <= precedence(previous),
+            "Invalid reused Android version",
+        )
+    else:
+        require(shipping == tag, "New APK must use the current release version")
+    notes += f"\n{ANDROID_PREFIX}`{apk}` version {shipping[1:]}"
+    notes += ". No Android changes in this release.\n" if checksum == base else ".\n"
     verify_archives(directory, tag, layout)
     for name in INSTALLERS:
         shutil.copyfile(ROOT / name, directory / name)
@@ -743,6 +823,9 @@ def main() -> None:
         if output := os.environ.get("GITHUB_OUTPUT"):
             with open(output, "a", encoding="utf-8") as stream:
                 stream.write(f"attribution-layout={layout}\n")
+                stream.write(f"android-channel={android_channel(tag)}\n")
+                stream.write(f"android-asset={android_asset(tag)}\n")
+                stream.write(f"android-cert={android_certificate(tag)}\n")
     elif arguments.command == "prepare":
         prepare(tag, sha, layout)
     else:

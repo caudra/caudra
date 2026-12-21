@@ -1,0 +1,443 @@
+package ai.caudra.android.chat
+
+import ai.caudra.android.TodoProgress
+import java.net.URLDecoder
+import java.util.TreeMap
+import org.json.JSONObject
+
+private const val USER_CHUNK = "user_message_chunk"
+private const val AGENT_CHUNK = "agent_message_chunk"
+private const val THOUGHT_CHUNK = "agent_thought_chunk"
+private const val TOOL_CALL = "tool_call"
+private const val TOOL_CALL_UPDATE = "tool_call_update"
+private const val SESSION_INFO = "session_info_update"
+private const val PLAN = "plan"
+private const val TODO_LIST = "TodoList"
+private const val BATCH = "Batch"
+private const val SUCCESS = "Success"
+internal const val TOOL_KEY_PREFIX = "tool:"
+private const val DEFAULT_TOOL_TITLE = "Tool call"
+private const val DEFAULT_TOOL_KIND = "other"
+private const val OUTPUT_LIMIT = 8192
+private const val DEFERRED_OUTPUT = "Large output"
+private const val LABEL_LIMIT = 128
+private const val LABEL_COUNT = 8
+private const val MORE_ATTACHMENTS = "More attachments…"
+private val ATTACHED_TEXT = Regex("""(?m)^--- attachment:[A-Za-z0-9_-]+/([^\r\n]+) ---\n""")
+
+internal enum class Role(val prefix: String) { User("user"), Agent("agent"), Thought("thought") }
+
+internal enum class ToolStatus {
+    Pending, Running, Done, Failed;
+
+    companion object {
+        fun of(wire: String?): ToolStatus? = when (wire) {
+            "pending" -> Pending
+            "in_progress" -> Running
+            "completed" -> Done
+            "failed" -> Failed
+            else -> null
+        }
+    }
+}
+
+internal sealed interface Entry {
+    val key: String
+}
+
+internal data class Message(override val key: String, val role: Role, val text: String) : Entry
+
+internal data class Compaction(override val key: String) : Entry
+
+internal data class ToolCall(
+    override val key: String,
+    val title: String,
+    val kind: String,
+    val status: ToolStatus,
+    val output: String? = null,
+    val deferred: OutputRef? = null,
+    val input: String? = null,
+    val previewOnly: Boolean = false,
+    val tool: String? = null,
+    val hints: CardHints? = null,
+    val stage: String? = null,
+    val outcome: String? = null,
+    val annotation: String? = null,
+    val durationMs: Long? = null,
+    val script: String? = null,
+    val body: ToolBody? = null,
+    val scriptPreview: Boolean = false,
+    val liveLines: Int? = null,
+) : Entry
+
+internal fun blockText(block: JSONObject?): String = when (block?.text("type")) {
+    "text" -> block.text("text").orEmpty()
+    "resource_link" -> block.text("name") ?: block.text("uri").orEmpty()
+    else -> ""
+}
+
+private fun label(kind: String, name: String?): String {
+    if (name.isNullOrEmpty() || name.length > LABEL_LIMIT || name.isBlank() || !safeText(name) ||
+        name.any { it in "[]<>`/\\:\uFFFD" }) return kind
+    return "$kind: $name"
+}
+
+private fun sentLabel(file: String): String = when (val kind = file.substringBefore(": ")) {
+    "Image", "Text file", "PDF" -> label(kind, file.substringAfter(": ", ""))
+    else -> label("File", file)
+}
+
+private fun filename(encoded: String): String? {
+    if (encoded.length > LABEL_LIMIT * 9) return null
+    return try {
+        URLDecoder.decode(encoded.replace("+", "%2B"), "UTF-8")
+    } catch (_: IllegalArgumentException) {
+        null
+    }
+}
+
+private fun resourceLabel(block: JSONObject): String {
+    val resource = block.optJSONObject("resource") ?: block
+    val kind = when {
+        resource.text("mimeType") == "application/pdf" -> "PDF"
+        resource.has("text") -> "Text file"
+        else -> "File"
+    }
+    val name = resource.text("name") ?: resource.text("uri")?.takeIf { it.startsWith("attachment:") }
+        ?.substringAfterLast('/', "")?.let(::filename)
+    return label(kind, name)
+}
+
+private class Prompt(private var text: String = "", sent: List<String>? = null) {
+    private val labels = mutableListOf<String>()
+    private val local = sent.orEmpty().take(LABEL_COUNT + 1).map(::sentLabel)
+    private var awaitingText = sent != null
+    private var documents = emptyList<String>()
+    val unconfirmed get() = awaitingText && labels.isEmpty() && documents.isEmpty()
+
+    fun apply(update: JSONObject) {
+        val block = update.optJSONObject("content")
+        when (block?.text("type")) {
+            "text" -> block.text("text")?.takeIf { it.isNotEmpty() }?.let(::append)
+            "image" -> if (labels.size <= LABEL_COUNT) labels += "Image"
+            "resource", "resource_link" -> if (labels.size <= LABEL_COUNT) labels += resourceLabel(block)
+        }
+        val pdfs = update.optJSONObject("_meta")?.optJSONObject("caudra")?.optJSONArray("documents") ?: return
+        documents = (0 until minOf(pdfs.length(), LABEL_COUNT + 1)).mapNotNull { i ->
+            pdfs.optJSONObject(i)?.let { label("PDF", it.text("filename")) }
+        }
+    }
+
+    private fun append(body: String) {
+        if (awaitingText) text = ""
+        awaitingText = false
+        var heading = ATTACHED_TEXT.find(body)
+        text += if (heading == null) body else body.substring(0, heading.range.first).removeSuffix("\n")
+        while (heading != null && labels.size <= LABEL_COUNT) {
+            labels += label("Text file", filename(heading.groupValues[1]))
+            heading = heading.next()
+        }
+    }
+
+    fun display(): String {
+        val shown = labels.ifEmpty { local }
+        if (shown.isEmpty() && documents.isEmpty()) return text
+        val files = if (documents.isEmpty()) shown else shown.filterNot { it == "PDF" || it.startsWith("PDF: ") } + documents
+        return buildString {
+            append(text)
+            for (file in files.take(LABEL_COUNT)) {
+                if (isNotEmpty()) appendLine()
+                append(file)
+            }
+            if (files.size > LABEL_COUNT) appendLine().append(MORE_ATTACHMENTS)
+        }
+    }
+}
+
+private fun String.boundedOutput(): String = if (length <= OUTPUT_LIMIT) this else cut(this, OUTPUT_LIMIT - 2) + "\n…"
+
+private fun toolOutput(update: JSONObject): String? {
+    val output = update.optJSONObject("_meta")?.optJSONObject("caudra")?.optJSONObject("output")
+    if (output?.optBoolean("deferred") == true) return DEFERRED_OUTPUT
+    val body = output?.let { it.optJSONObject(it.keys().asSequence().firstOrNull() ?: return@let null) }
+    val text = body?.text("model_text") ?: body?.text("text") ?: update.text("rawOutput")
+        ?: body?.text("summary") ?: body?.text("result") ?: body?.text("stdout")
+        ?: body?.optJSONArray("lines")?.let { lines ->
+            buildString {
+                for (i in 0 until lines.length()) {
+                    val line = lines.opt(i) as? String ?: break
+                    if (i > 0) appendLine()
+                    append(line.take(OUTPUT_LIMIT + 1 - length))
+                    if (length > OUTPUT_LIMIT) break
+                }
+            }
+        }
+        ?: blockText(update.optJSONArray("content")?.optJSONObject(0)?.optJSONObject("content"))
+    return text.takeIf { it.isNotBlank() }
+}
+
+private fun committed(entry: JSONObject?): TodoProgress? = entry?.takeIf { it.text("status") == SUCCESS }
+    ?.optJSONObject("output")?.optJSONArray(TODO_LIST)?.let { TodoProgress.fromList(it) }
+
+private fun batchList(batch: JSONObject?): TodoProgress? {
+    val entries = batch?.optJSONArray("entries") ?: return null
+    for (index in entries.length() - 1 downTo 0) committed(entries.optJSONObject(index))?.let { return it }
+    return null
+}
+
+internal class Transcript(private val page: String = "") {
+    private val entries = ArrayList<Entry>()
+    private val positions = HashMap<String, Int>()
+    private val prompts = HashMap<String, Prompt>()
+    private var imageEcho: ToolImage.Stored? = null
+    private var minted = 0
+    private val writers = HashMap<String, TodoProgress?>()
+    private val batchWrites = HashMap<String, TreeMap<Int, TodoProgress>>()
+    private var latest: String? = null
+    private var plan: TodoProgress? = null
+
+    var title: String? = null
+        private set
+
+    var changed = false
+        private set
+
+    fun snapshot(): List<Entry> {
+        changed = false
+        return entries.toList()
+    }
+
+    fun progress(complete: Boolean): TodoProgress? = latest?.let(writers::get) ?: plan.takeIf { complete }
+
+    fun clear() {
+        entries.clear()
+        positions.clear()
+        prompts.clear()
+        writers.clear()
+        batchWrites.clear()
+        latest = null
+        plan = null
+        imageEcho = null
+        title = null
+        changed = true
+    }
+
+    fun prepend(earlier: Transcript) {
+        val prefix = earlier.entries.filterNot { positions.containsKey(it.key) }
+        if (prefix.isNotEmpty()) {
+            entries.addAll(0, prefix)
+            earlier.prompts.forEach { (key, prompt) -> prompts.putIfAbsent(key, prompt) }
+            entries.forEachIndexed { index, entry -> positions[entry.key] = index }
+            changed = true
+        }
+        earlier.writers.forEach { (key, list) -> if (key !in writers) writers[key] = list }
+        if (earlier.latest != null) latest = newestWriter()
+        if (plan == null) plan = earlier.plan
+    }
+
+    fun sent(messageId: String, text: String, labels: List<String> = emptyList()) {
+        showPrompt("${Role.User.prefix}:$messageId", Prompt(text, labels))
+    }
+
+    fun withdraw(messageId: String) {
+        val key = "${Role.User.prefix}:$messageId"
+        if (prompts[key]?.unconfirmed == true) {
+            prompts.remove(key)
+            remove { it.key == key }
+        }
+    }
+
+    private fun remove(matches: (Entry) -> Boolean) {
+        if (!entries.removeAll(matches)) return
+        positions.clear()
+        entries.forEachIndexed { index, entry -> positions[entry.key] = index }
+        changed = true
+    }
+
+    fun apply(update: JSONObject) {
+        val echo = imageEcho
+        imageEcho = null
+        when (update.text("sessionUpdate")) {
+            USER_CHUNK -> user(update, echo)
+            AGENT_CHUNK -> chunk(Role.Agent, update)
+            THOUGHT_CHUNK -> chunk(Role.Thought, update)
+            TOOL_CALL, TOOL_CALL_UPDATE -> tool(update)
+            SESSION_INFO -> update.text("title")?.let { title = it }
+            PLAN -> update.optJSONArray("entries")?.let { TodoProgress.fromList(it, plan = true) }?.let { plan = it }
+            "compaction_update" -> if (update.optJSONObject("_meta")?.optJSONObject("caudra")?.opt("transcriptSeam") == true) {
+                val key = "compaction:${update.text("compactionId") ?: return}"
+                if (key !in positions) put(Compaction(key))
+            }
+        }
+    }
+
+    fun event(params: JSONObject) {
+        val event = params.optJSONObject("event") ?: return
+        when (event.text("type")) {
+            "batch_progress", "code_progress" -> {
+                var id = event.text("id") ?: return
+                val path = ArrayDeque<Int>()
+                while (TOOL_KEY_PREFIX + id !in positions) {
+                    if (path.size >= MAX_DEPTH || ':' !in id) return
+                    path.addFirst(id.substringAfterLast(':').toIntOrNull() ?: return)
+                    id = id.substringBeforeLast(':')
+                }
+                val position = positions.getValue(TOOL_KEY_PREFIX + id)
+                val call = entries[position] as ToolCall
+                if (call.status == ToolStatus.Done || call.status == ToolStatus.Failed) return
+                val body = call.body.progress(event, path) ?: return
+                replace(position, call.copy(body = body))
+                val index = event.opt("index") as? Int
+                val list = if (event.text("type") == "batch_progress") committed(event.optJSONObject("entry")) else null
+                if (path.isEmpty() && index != null && list != null) {
+                    val written = batchWrites.getOrPut(call.key) { TreeMap() }
+                    written[index] = list
+                    write(call.key, written.lastEntry().value)
+                }
+            }
+            "stream_reset" -> {
+                val id = event.text("messageId") ?: return
+                val agent = "${Role.Agent.prefix}:$id"
+                val thought = "${Role.Thought.prefix}:$id"
+                remove { it.key == agent || it.key == thought }
+            }
+            "shellOutput" -> {
+                val id = event.text("toolCallId") ?: return
+                val position = positions[TOOL_KEY_PREFIX + id] ?: return
+                val call = entries[position] as ToolCall
+                if (call.status == ToolStatus.Done || call.status == ToolStatus.Failed) return
+                val tail = event.text("tail")?.takeIf { it.isNotBlank() } ?: return
+                val output = if (tail.length <= OUTPUT_LIMIT) tail else "…\n" + tail.takeLast(OUTPUT_LIMIT - 2)
+                replace(position, call.copy(output = output, previewOnly = true, liveLines = event.optInt("lines").takeIf { it > 0 }))
+            }
+        }
+    }
+
+    private fun user(update: JSONObject, echo: ToolImage.Stored?) {
+        val id = update.text("messageId")?.takeIf { it.isNotEmpty() }
+        val key = if (id == null) "${Role.User.prefix}#$page${minted++}" else "${Role.User.prefix}:$id"
+        if (echo != null && id != null && key !in prompts) {
+            val block = update.optJSONObject("content")
+            if (block?.text("type") == "image" && block.text("data") == "" &&
+                block.optJSONObject("_meta")?.optJSONObject("caudra")?.optJSONObject("media")?.let(::storedImage) == echo) return
+        }
+        val prompt = prompts[key] ?: Prompt()
+        prompt.apply(update)
+        showPrompt(key, prompt)
+    }
+
+    private fun showPrompt(key: String, prompt: Prompt) {
+        val text = prompt.display()
+        if (text.isEmpty()) return
+        prompts[key] = prompt
+        val message = Message(key, Role.User, text)
+        val position = positions[key]
+        if (position == null) put(message) else replace(position, message)
+    }
+
+    private fun chunk(role: Role, update: JSONObject) {
+        val text = blockText(update.optJSONObject("content"))
+        if (text.isEmpty()) return
+        val messageId = update.text("messageId")?.takeIf { it.isNotEmpty() }
+        val key = when {
+            messageId != null -> "${role.prefix}:$messageId"
+            else -> (entries.lastOrNull() as? Message)?.takeIf { it.role == role }?.key ?: "${role.prefix}#$page${minted++}"
+        }
+        val position = positions[key]
+        val existing = position?.let { entries[it] } as? Message
+        if (position == null || existing == null) put(Message(key, role, text))
+        else replace(position, existing.copy(text = existing.text + text))
+    }
+
+    private fun tool(update: JSONObject) {
+        val id = update.text("toolCallId") ?: return
+        val key = TOOL_KEY_PREFIX + id
+        val position = positions[key]
+        val previous = position?.let { entries[it] } as? ToolCall
+        val meta = update.optJSONObject("_meta")?.optJSONObject("caudra")
+        val restarted = previous != null && (previous.outcome == "cancelled" && update.text("sessionUpdate") == TOOL_CALL ||
+            meta?.opt("provenance") === JSONObject.NULL || meta?.opt("abandoned") === JSONObject.NULL || meta?.opt("outcome") === JSONObject.NULL)
+        val existing = previous.takeUnless { restarted }
+        val structured = meta?.optJSONObject("output")
+        val output = toolOutput(update)
+        val arguments = update.opt("rawInput") as? JSONObject
+        val hints = meta?.optJSONObject("card")?.let(CardHints::parse) ?: previous?.hints
+        val preview = meta?.optJSONObject("preview")
+        val status = ToolStatus.of(update.text("status")) ?: existing?.status ?: ToolStatus.Pending
+        val source = arguments?.text("command") ?: arguments?.text("code")
+        val fragment = preview?.text("body")?.takeIf { hints?.script == true && !preview.has("deferred") }
+        val script = when {
+            source != null -> scriptText(source)
+            fragment == null || status != ToolStatus.Pending -> null
+            existing?.script == null -> scriptText(fragment)
+            existing.scriptPreview && existing.script.length <= MAX_SCRIPT_CHARS -> scriptText(existing.script + fragment)
+            else -> null
+        }
+        fun carried(name: String, previous: String?) = if (meta?.has(name) == true) meta.text(name) else previous
+        val call = ToolCall(
+            key = key,
+            title = update.text("title")?.takeIf { it.isNotBlank() } ?: preview?.text("preview")?.takeIf { it.isNotBlank() }
+                ?: existing?.title ?: DEFAULT_TOOL_TITLE,
+            kind = update.text("kind") ?: previous?.kind ?: DEFAULT_TOOL_KIND,
+            status = status,
+            output = output?.boundedOutput() ?: existing?.output,
+            previewOnly = if (output == null) existing?.previewOnly == true else
+                output.length > OUTPUT_LIMIT || structured?.optBoolean("deferred") == true,
+            deferred = if (structured != null) OutputRef.parse(id, structured) else existing?.deferred.takeIf { output == null },
+            input = if (update.has("rawInput")) update.opt("rawInput")?.takeUnless { it == JSONObject.NULL }
+                ?.toString()?.takeIf { it.length <= OUTPUT_LIMIT } else existing?.input,
+            tool = meta?.text("toolName") ?: previous?.tool,
+            hints = hints,
+            stage = carried("stage", existing?.stage),
+            outcome = carried("outcome", existing?.outcome),
+            annotation = carried("annotation", existing?.annotation),
+            durationMs = (meta?.opt("durationMs") as? Number)?.toLong() ?: existing?.durationMs,
+            script = script ?: existing?.script,
+            scriptPreview = if (script == null) existing?.scriptPreview == true else script != source,
+            liveLines = existing?.liveLines.takeIf { output == null && structured == null },
+            body = when {
+                structured == null -> preview?.let(::previewBody) ?: contentBody(update.optJSONArray("content")) ?: existing?.body
+                structured.opt("deferred") == true -> null
+                else -> toolBody(structured)
+            },
+        )
+        if (position == null) put(call) else replace(position, call)
+        if (call.status == ToolStatus.Done && structured?.has("Image") == true) {
+            imageEcho = (call.body as? ToolBody.Media)?.image as? ToolImage.Stored
+        }
+        when {
+            structured == null -> Unit
+            structured.has(TODO_LIST) -> write(key, structured.optJSONArray(TODO_LIST)
+                ?.takeIf { call.status == ToolStatus.Done && call.outcome != "cancelled" && meta.text("provenance") != "abandoned" }
+                ?.let { TodoProgress.fromList(it) })
+            structured.has(BATCH) -> {
+                batchWrites.remove(key)
+                write(key, batchList(structured.optJSONObject(BATCH)))
+            }
+        }
+    }
+
+    private fun write(key: String, list: TodoProgress?) {
+        writers[key] = list
+        val newest = latest
+        latest = when {
+            list == null -> if (newest == key) newestWriter() else newest
+            newest == null || positions.getValue(key) >= positions.getValue(newest) -> key
+            else -> newest
+        }
+    }
+
+    private fun newestWriter(): String? =
+        writers.entries.filter { it.value != null }.maxByOrNull { positions.getValue(it.key) }?.key
+
+    private fun put(entry: Entry) {
+        positions[entry.key] = entries.size
+        entries += entry
+        changed = true
+    }
+
+    private fun replace(position: Int, entry: Entry) {
+        entries[position] = entry
+        changed = true
+    }
+}

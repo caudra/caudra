@@ -16,7 +16,7 @@ The push service cannot read [the alert's contents](#what-the-push-service-sees)
 
 ## Turn notifications on
 
-When you pair a server that can send push notifications, the app asks `Get session notifications?`. `Continue` subscribes the phone for that server, and `Not now` leaves notifications off. `Notifications` in the app's settings turns them on or off for each server later.
+When you pair a computer, the app can ask `Get session alerts?`. Choose a push service or tap `Turn on alerts`. To decide later, tap `Not now`. Tap the computer name, then `Settings` > `Notifications` to change this choice.
 
 ## What sends a notification
 
@@ -110,12 +110,12 @@ To silence one session, tap `Controls` in its chat's header, then `Notifications
 | Choice | Lasts |
 | --- | --- |
 | `Snooze for 1 hour` | 1 hour |
-| `Snooze until tomorrow morning` | Until 08:00 the next morning |
+| `Snooze until tomorrow at 08:00` | Until 08:00 the next morning |
 | `Mute` | Until you choose `Turn notifications back on` |
 
 A snoozed or muted session sends no alerts, including permission requests and questions, and stays on the home screen with a muted bell icon. Alerts held back are not sent when the snooze or mute ends, but a session that waits for you still shows under `Needs you`.
 
-To set `Quiet hours`, such as 22:00 to 07:00, open `Settings`, tap the server, then choose `Quiet hours and finished turns`. Finished turns and errors wait during quiet hours, and arrive as one summary alert when quiet hours end. Quiet hours follow the phone's time zone. When you travel, the app moves them to the new zone the next time it connects.
+To set `Quiet hours`, tap the computer name, then `Settings` > `Notifications`. Finished turns and errors wait during quiet hours and arrive as one summary alert when quiet hours end.
 
 `Finished turns` picks how the phone shows a session that finishes its turn:
 
@@ -134,56 +134,27 @@ To set `Quiet hours`, such as 22:00 to 07:00, open `Settings`, tap the server, t
 With notifications on, a turn you start on the phone gets a progress card that updates even after you close the app.
 
 - The card shows the session state, running subagent and shell counts, and the todo list as steps when the agent keeps one, such as `Step 2 of 5` with that step's text.
-- On Android 16, a list of up to 10 todos gets one bar segment per step.
-- Sessions open in a terminal show the same progress.
-- Tap `Follow` in another session's header to show its card.
-- `Unpin` in the header or on the card stops updates, as does swiping the card away. Otherwise the card closes when the turn and its background work finish.
+- To follow another session, press and hold its row or tap the bell in the chat. If the session is idle, the next turn must start within two minutes. You can follow up to eight sessions per computer.
+- On Android 16 and later, a Live Update shows a progress bar for one session. With several sessions, it shows steps for the first two, with sessions that need you first. Tap a session button to open its chat.
+- Tap the combined card to open `Active sessions`. Tap a step line for the task list, or `Unpin` to stop following one session. Swiping the combined card away stops updates for all its sessions.
 
-On Android 16, Android can promote the card to a Live Update with a status bar chip. Earlier versions show an ongoing notification. `Live progress` under `Settings` > `Notifications` holds these controls:
+When Live Updates are unavailable, Android shows ongoing notifications. Open `Settings` > `Chat` > `Live progress` for these controls:
 
 | Control | What it does |
 | --- | --- |
-| `Show progress of messages sent from this phone` | Turn it off to follow only the sessions you choose |
-| `Counts only` | Hides todo text on the card |
-| `Open live update settings` | Allows promotion to a Live Update when Android blocks it |
+| `Follow turns I start on this phone` | Turn it off to follow only the sessions you choose |
+| `Show counts instead of task text in new updates` | Hides task text on new cards |
+| `Allow live updates in Android settings` | Opens Android settings when Android blocks Live Updates |
 
 ## Push services on Android
 
 The Android app receives notifications through Google or through a [UnifiedPush](https://unifiedpush.org/) distributor installed on the phone, such as [ntfy](https://ntfy.sh/), Sunup, or NextPush. Google push delivers through Firebase Cloud Messaging. The app offers Google only when Google Play services is installed and enabled. A build made without Google push offers only distributors.
 
-`Push service` in the app's settings lists the services this phone offers. When the app registers, it uses:
-
-1. The service you chose, while the phone still offers it.
-2. Otherwise the only installed distributor.
-3. With several distributors, the one you pick when the app asks.
-4. Google, when no distributor is installed.
-
-- On a phone with none of these, the app says that notifications are unavailable.
-- Choosing another service registers the phone again with each server that has notifications on.
-- When the chosen distributor is uninstalled, the app picks again in the same order.
-- Some distributors, ntfy among them, need Android's battery optimization turned off to deliver while the phone sleeps.
+If you have more than one push service, choose one when the app asks. Changing the service affects every paired computer on the phone. Some distributors, including ntfy, need Android's battery optimization turned off to deliver while the phone sleeps.
 
 ## Check notifications
 
-On Android, tap `Check notifications` under a paired server. The check tests each step between the server and the phone, then sends a test notification and waits up to 60 seconds for it to arrive:
-
-| Step | Passes when |
-|---|---|
-| Notification permission | Caudra may post notifications. |
-| Session alerts | The `Sessions` notification category is on. |
-| Push service | A service is selected and installed. For Google, Google Play services is enabled. |
-| Background delivery | Android lets the distributor run in the background. This step only warns, and Google skips it. |
-| Phone registration | The phone holds a subscription from the push service. |
-| Server subscription | The server holds that same subscription. |
-| Test notification | The test arrives, and the step shows how long it took. |
-| Missed alerts | The server keeps missed alerts and the app can fetch them in the background. Missing HTTPS only triggers a warning. |
-
-- A failed step offers a fix, such as `Open notification settings` or `Register again`, and the check skips the steps after it. `Run again` repeats the check.
-- The test also shows as an alert in the notification shade.
-- With Google, `Phone registration` fails while Google Play services has not answered. When Google Play services refuses to register the phone, the step shows its error code, such as `PHONE_REGISTRATION_ERROR`.
-- An older `caudra serve` cannot report the subscription it holds, mark its test, or keep missed alerts. The check skips those steps and only sends the test.
-
-On iOS, tap `Send test notification` under a paired server. `Last accepted` shows when the push service accepted the test, and the alert follows on the phone.
+Tap the computer name, then `Settings` > `Notifications`. Check that Android allows notifications and that the `Sessions` category is on. Once the phone is registered, tap `Missing alerts?`, then `Send test notification`. The app waits up to 60 seconds for the test to arrive.
 
 ## What the push service sees
 
@@ -199,7 +170,7 @@ Only the app can read the session name, alert text, and link. Depending on the a
 | `Urgency` and `TTL` | Priority and how long the service can keep the message |
 | [VAPID](https://www.rfc-editor.org/rfc/rfc8292) | The server's public signing key and `https://caudra.ai` as the required contact |
 
-Frequent live updates reveal when work happens. `Counts only` changes what the phone displays, not what the push service sees.
+Frequent live updates reveal when work happens. Showing counts instead of task text changes what the phone displays, not what the push service sees.
 
 Only your user can read the private signing key.
 

@@ -38,7 +38,6 @@ afterEach(() => {
   document.body.replaceChildren()
 })
 
-/** A finger's pointer event, as the WebView sends it. */
 function finger(type: string, pointerId = FINGER, pointerType = TOUCH): PointerEvent {
   return new PointerEvent(type, { bubbles: true, cancelable: true, pointerId, pointerType })
 }
@@ -125,7 +124,7 @@ describe("the bar", () => {
   })
 })
 
-/** A terminal showing `line` with the overlay beside it, as the app lays them out. */
+/** A terminal showing `line` with the overlay beside it. */
 async function overlaid(line: string) {
   const element = document.body.appendChild(document.createElement("div"))
   const noop = () => undefined

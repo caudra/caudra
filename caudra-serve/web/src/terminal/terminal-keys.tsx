@@ -3,7 +3,7 @@ import { useEffect, useLayoutEffect, useRef, useState, type PointerEvent, type R
 
 import { PASTE } from "#web/terminal/clipboard"
 import { composedSteps, ENTER } from "#web/terminal/compose"
-import { APP_FN_KEY, APP_KEY_ROWS, HIDE_KEYBOARD, isLatch, SHOW_KEYBOARD, type AppKey, type KeyPress, type Latch } from "#web/terminal/extra-keys"
+import { FN_KEY, HIDE_KEYBOARD, isLatch, KEY_ROWS, SHOW_KEYBOARD, type KeyPress, type Latch, type TouchKey } from "#web/terminal/extra-keys"
 import { startKeyGesture, type KeyGesture, type KeyHold, type Schedule } from "#web/terminal/key-gesture"
 import { pointerless } from "#web/terminal/selection-overlay"
 import type { TerminalSession } from "#web/terminal/session"
@@ -28,8 +28,7 @@ export const COMPOSE_FIELD = "Text for the terminal"
 export const COMPOSE_ACTIONS = [{ label: "Insert", enter: false }, { label: "Send", enter: true }]
 const SEND_HINT = "send"
 const NOT_HELD = { held: false, locked: false }
-/** The rows while volume up holds Fn, which shows beside the other latches until the next key. */
-const FN_ROWS = APP_KEY_ROWS.map((row) => row.flatMap((entry) => (latchOf(entry) === "Alt" ? [entry, APP_FN_KEY] : [entry])))
+const FN_ROWS = KEY_ROWS.map((row) => row.flatMap((entry) => (latchOf(entry) === "Alt" ? [entry, FN_KEY] : [entry])))
 
 export type Held = Record<Latch, typeof NOT_HELD>
 
@@ -40,11 +39,11 @@ export function withHeld(latches: Held, latch: Latch, held: boolean, locked: boo
   return latches[latch].held === held && latches[latch].locked === locked ? latches : { ...latches, [latch]: { held, locked } }
 }
 
-function latchOf({ press }: AppKey): Latch | null {
+function latchOf({ press }: TouchKey): Latch | null {
   return "key" in press && isLatch(press.key) ? press.key : null
 }
 
-function holdOf(entry: AppKey): KeyHold {
+function holdOf(entry: TouchKey): KeyHold {
   if (latchOf(entry) !== null) return "lock"
   return entry.repeats ? "repeat" : "none"
 }
@@ -117,7 +116,7 @@ export function TerminalKeys({
     else if ("text" in press) session.type(press.text)
     else session.jumpPrompt(press.prompt)
   }
-  const keyDown = (entry: AppKey, event: PointerEvent<HTMLButtonElement>) => {
+  const keyDown = (entry: TouchKey, event: PointerEvent<HTMLButtonElement>) => {
     event.preventDefault()
     event.currentTarget.setPointerCapture(event.pointerId)
     gesture.current?.keys.cancel()
@@ -149,8 +148,7 @@ export function TerminalKeys({
 
   return (
     <div role="group" aria-label="Terminal keys" className="relative z-10 flex shrink-0 flex-col border-t bg-background" data-keeps-keyboard>
-      {/* Inside the group: the app's WebView never shows an element added beside it in its Android accessibility tree,
-          so TalkBack and Maestro would miss the field. */}
+      {/* Keep the field inside the group so TalkBack can find it when it appears. */}
       {composing && (
         <div className="flex items-end gap-1 border-b p-1">
           <textarea
@@ -190,7 +188,7 @@ export function TerminalKeys({
       )}
       <div className="flex" onContextMenu={(event) => event.preventDefault()}>
         <div className="flex min-w-0 flex-1 flex-col">
-          {(held.Fn.held ? FN_ROWS : APP_KEY_ROWS).map((row, index) => (
+          {(held.Fn.held ? FN_ROWS : KEY_ROWS).map((row, index) => (
             <div key={index} className="flex">
               {row.map((entry) => {
                 const latch = latchOf(entry)

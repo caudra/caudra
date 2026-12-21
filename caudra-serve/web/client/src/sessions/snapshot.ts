@@ -11,8 +11,7 @@ export const SNAPSHOT_BYTES = 8 * 1024 * 1024
 export const SNAPSHOT_TRANSCRIPTS = 5
 const SNAPSHOT_VERSION = 1
 
-/** The session list and latest transcripts the app saved of a server, which
- * show while the server cannot be reached, until it answers. */
+/** The saved session list and latest transcripts to show until the server answers. */
 export interface Snapshot {
   savedAt: number
   listed: ListedSession[]
@@ -73,7 +72,7 @@ function candidates(source: SnapshotSource, previous: Snapshot | null): ChatSess
   })
 }
 
-/** What the app saves of a server now, and its text: the list and up to
+/** The snapshot and its text: the list and up to
  * `SNAPSHOT_TRANSCRIPTS` transcripts, each whole or left out, within `budget` bytes. */
 export function takeSnapshot(source: SnapshotSource, previous: Snapshot | null, savedAt: number, budget: number = SNAPSHOT_BYTES): { snapshot: Snapshot; text: string } {
   const head = `{"version":${SNAPSHOT_VERSION},"savedAt":${savedAt},"listed":`

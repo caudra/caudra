@@ -1,0 +1,47 @@
+[versions]
+agp = "9.2.1"
+kotlin = "2.2.21"
+compose = "2025.10.01"
+lifecycle = "2.9.4"
+camera = "1.5.1"
+commonmark = "0.33.0"
+
+[plugins]
+android = { id = "com.android.application", version.ref = "agp" }
+compose = { id = "org.jetbrains.kotlin.plugin.compose", version.ref = "kotlin" }
+
+[libraries]
+core = { module = "androidx.core:core-ktx", version = "1.17.0" }
+splashscreen = { module = "androidx.core:core-splashscreen", version = "1.2.0" }
+biometric = { module = "androidx.biometric:biometric", version = "1.1.0" }
+fragment = { module = "androidx.fragment:fragment", version = "1.8.9" }
+unifiedpush = { module = "org.unifiedpush.android:connector", version = "3.0.9" }
+embedded = { module = "org.unifiedpush.android:embedded-fcm-distributor", version = "3.0.0" }
+jna = { module = "net.java.dev.jna:jna", version = "5.19.1" }
+bom = { module = "androidx.compose:compose-bom", version.ref = "compose" }
+material = { module = "androidx.compose.material3:material3" }
+icons = { module = "androidx.compose.material:material-icons-extended" }
+preview = { module = "androidx.compose.ui:ui-tooling-preview" }
+tooling = { module = "androidx.compose.ui:ui-tooling" }
+composeTest = { module = "androidx.compose.ui:ui-test-junit4" }
+composeTestManifest = { module = "androidx.compose.ui:ui-test-manifest" }
+testRunner = { module = "androidx.test:runner", version = "1.7.0" }
+espresso = { module = "androidx.test.espresso:espresso-core", version = "3.7.0" }
+activity = { module = "androidx.activity:activity-compose", version = "1.11.0" }
+lifecycle = { module = "androidx.lifecycle:lifecycle-runtime-compose", version.ref = "lifecycle" }
+viewmodel = { module = "androidx.lifecycle:lifecycle-viewmodel-ktx", version.ref = "lifecycle" }
+camera = { module = "androidx.camera:camera-camera2", version.ref = "camera" }
+cameraLifecycle = { module = "androidx.camera:camera-lifecycle", version.ref = "camera" }
+cameraView = { module = "androidx.camera:camera-view", version.ref = "camera" }
+zxing = { module = "com.google.zxing:core", version = "3.5.3" }
+commonmark = { module = "org.commonmark:commonmark", version.ref = "commonmark" }
+commonmarkTables = { module = "org.commonmark:commonmark-ext-gfm-tables", version.ref = "commonmark" }
+commonmarkStrikethrough = { module = "org.commonmark:commonmark-ext-gfm-strikethrough", version.ref = "commonmark" }
+commonmarkAutolink = { module = "org.commonmark:commonmark-ext-autolink", version.ref = "commonmark" }
+commonmarkTasks = { module = "org.commonmark:commonmark-ext-task-list-items", version.ref = "commonmark" }
+commonmarkFootnotes = { module = "org.commonmark:commonmark-ext-footnotes", version.ref = "commonmark" }
+okhttp = { module = "com.squareup.okhttp3:okhttp", version = "4.12.0" }
+junit = { module = "junit:junit", version = "4.13.2" }
+json = { module = "org.json:json", version = "20250517" }
+mockwebserver = { module = "com.squareup.okhttp3:mockwebserver", version = "4.12.0" }
+coroutinesTest = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-test", version = "1.10.2" }

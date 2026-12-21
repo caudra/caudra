@@ -169,12 +169,11 @@ export type StoreDeps = ChatDeps &
     notify?: Notifier
     beforeSignOut?: () => Promise<void>
     openIncognitoSocket?: OpenIncognitoSocket
-    /** Where the app keeps a copy of the server to show offline; none when absent. */
+    /** Optional storage for the session list and transcripts to show offline. */
     snapshotCache?: StoredText
   }
 
-/** The browser's location, which a store off the web is given instead. The
- * shared core is checked without the DOM, so its type is not known here. */
+/** The client core is checked without the DOM, so it only knows `PageLocation`. */
 function browserPage(): PageLocation {
   const { location } = globalThis as unknown as { location?: PageLocation }
   if (location === undefined) throw new Error(NO_PAGE)

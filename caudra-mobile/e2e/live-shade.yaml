@@ -1,8 +1,0 @@
-appId: ${APP_ID}
----
-# Checks the live card of the turn live-start.yaml started in the shade the runner opened.
-- runFlow:
-    file: notification-shade.yaml
-    env:
-      SHADE_TEXT: "Step 2 of 3: Fix the bug"
-- pressKey: Back

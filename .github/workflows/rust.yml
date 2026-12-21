@@ -131,7 +131,7 @@ jobs:
           retention-days: 7
 
   mobile:
-    name: Mobile app
+    name: Android app
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
@@ -149,6 +149,11 @@ jobs:
           unzip -o -j bun.zip bun-linux-x64/bun -d "$RUNNER_TEMP/bun"
           rm bun.zip
           echo "$RUNNER_TEMP/bun" >> "$GITHUB_PATH"
+      - name: Install Android SDK packages
+        run: |
+          echo "JAVA_HOME=$JAVA_HOME_17_X64" >> "$GITHUB_ENV"
+          .github/scripts/retry.sh "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            'platforms;android-37.0' 'build-tools;37.0.0'
       - run: make mobile-check
 
   fmt:

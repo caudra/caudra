@@ -64,10 +64,10 @@ export interface ChatDeps {
   held?: (sessionId: string, count: number) => void
   /** A development build, which always keeps the action log. */
   dev?: boolean
-  /** Where held prompts outlive the app; they live in memory alone without it. */
+  /** Without an outbox, held prompts live only in memory. */
   outbox?: StoredText
   /** Runs as a prompt that starts or queues a turn goes out, which waits for
-   * it at most `BEFORE_PROMPT_WAIT_MS`, as the app follows the session's turn. */
+   * it at most `BEFORE_PROMPT_WAIT_MS`. */
   beforePrompt?: (sessionId: string) => Promise<void>
   /** Whether the page shows apps' UIs in tabs, which an agent may then open. */
   appTabs?: boolean

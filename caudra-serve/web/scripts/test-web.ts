@@ -10,7 +10,7 @@ function run(args: string[]) {
   if (run.exitCode !== 0) process.exit(run.exitCode ?? 1)
 }
 
-// The shared core's tests run without the DOM, as the app runs that code; the rest keep it.
+// Run the client core's tests without the DOM.
 run(["--config=bunfig.core.toml", "test", `./${CORE}/`])
 run(["test", `--path-ignore-patterns=${CORE}/**`, `--path-ignore-patterns=${COMPILED}`])
 // Tests of what the React Compiler memoizes load it as a Bun plugin, which changes when lazy imports

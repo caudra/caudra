@@ -1,7 +1,0 @@
-appId: ${APP_ID}
----
-# Taps Send, once no warning toast lies over it.
-- runFlow: dismiss-warning.yaml
-- tapOn:
-    id: send
-    retryTapIfNoChange: true
