@@ -37,6 +37,7 @@ private const val NODE = "self"
 private const val GENERATION = 11L
 private const val FIRST = "first"
 private const val SECOND = "second"
+private const val THIRD = "third"
 private const val PRIVATE_STEP = "Private task"
 private const val PUSH_SPACING_MS = 650L
 
@@ -89,6 +90,12 @@ class TrackerNotificationTest {
         assertEquals("1 waiting for you", combined.extras.getString(Notification.EXTRA_TEXT))
         assertEquals(Notification.VISIBILITY_PRIVATE, combined.visibility)
         assertEquals("2 active sessions", combined.publicVersion.extras.getString(Notification.EXTRA_TITLE))
+        assertNull(combined.publicVersion.extras.getCharSequence(Notification.EXTRA_BIG_TEXT))
+        assertTrue(combined.publicVersion.actions.isNullOrEmpty())
+        assertEquals(Notification.BigTextStyle::class.java.name, combined.extras.getString(Notification.EXTRA_TEMPLATE))
+        assertEquals(listOf("Open 1", "Open 2"), combined.actions.map { it.title.toString() })
+        assertEquals(open(SECOND), combined.actions.first().actionIntent)
+        assertEquals(single.contentIntent, combined.actions.last().actionIntent)
         assertNotNull(combined.contentIntent)
         assertNotEquals(single.contentIntent, combined.contentIntent)
         assertNotNull(combined.deleteIntent)
@@ -105,6 +112,43 @@ class TrackerNotificationTest {
         assertNull(remaining.group)
         if (promoted) assertTrue(remaining.flags and Notification.FLAG_PROMOTED_ONGOING != 0)
     }
+
+    @Test fun twoVisibleSessionsStayInPlaceUntilAnotherNeedsAttention() {
+        assumeTrue(Build.VERSION.SDK_INT >= 36 && manager.canPostPromotedNotifications())
+        val original = store.countsOnly
+        try {
+            store.countsOnly = false
+            post(FIRST, steps = false)
+            post(SECOND)
+            post(THIRD)
+            val initial = await("more sessions") { it[ACTIVE_TAG]?.extras?.getString(Notification.EXTRA_SUB_TEXT) == "+1 more" }.getValue(ACTIVE_TAG)
+            assertEquals(listOf(open(FIRST), open(SECOND)), initial.actions.map { it.actionIntent })
+            assertEquals("1. Private first\n2 subagents · 1 shell\n2. Private second\n0/1 done · $PRIVATE_STEP", initial.summary)
+            post(FIRST, rev = 3)
+            val changed = await("new steps") { it[ACTIVE_TAG]?.summary?.startsWith("1. Private first\n0/1 done") == true }.getValue(ACTIVE_TAG)
+            assertEquals(listOf(open(FIRST), open(SECOND)), changed.actions.map { it.actionIntent })
+            post(THIRD, rev = 3, state = "blocked")
+            val attention = await("priority") { it[ACTIVE_TAG]?.summary?.startsWith("1. Private third") == true }.getValue(ACTIVE_TAG)
+            assertEquals(listOf(open(THIRD), open(FIRST)), attention.actions.map { it.actionIntent })
+            assertFalse(SECOND in attention.summary)
+            assertEquals("1 waiting for you · +1 more", attention.extras.getString(Notification.EXTRA_SUB_TEXT))
+            store.countsOnly = true
+            post(THIRD, rev = 4, state = "blocked")
+            val hidden = await("counts only") { it[ACTIVE_TAG]?.summary?.startsWith("1. Needs your approval") == true }.getValue(ACTIVE_TAG)
+            assertFalse("Private" in hidden.summary)
+            assertTrue("0/1 done · Step 1" in hidden.summary)
+            assertEquals(listOf("Open 1", "Open 2"), hidden.actions.map { it.title.toString() })
+            send(hidden.deleteIntent)
+            await("all dismissed") { it.isEmpty() }
+            assertEquals(setOf(FIRST, SECOND, THIRD), pending().map { it.session }.toSet())
+        } finally {
+            store.countsOnly = original
+        }
+    }
+
+    private val Notification.summary get() = extras.getCharSequence(Notification.EXTRA_BIG_TEXT).toString()
+
+    private fun open(session: String, owner: String = instance) = PushNotifications.openIntent(app, "caudra://n/$NODE/s/$session", owner)
 
     @Test fun oldCombinedSwipeOnlyDismissesItsOwnGenerations() {
         assumeTrue(Build.VERSION.SDK_INT >= 36 && manager.canPostPromotedNotifications())
@@ -158,7 +202,8 @@ class TrackerNotificationTest {
         try {
             post(FIRST)
             post(FIRST, owner = other, state = "blocked")
-            combined()
+            val card = combined()
+            assertEquals(listOf(open(FIRST, other), open(FIRST)), card.actions.map { it.actionIntent })
             val rows = runBlocking { TrackerDeck.sessions(app).first() }
             assertEquals(listOf(other, instance), rows.map { it.instance })
             assertFalse(TrackerDeck.review(app, rows.first().copy(snapshot = rows.first().snapshot.copy(url = "/n/self/s/other"))))
@@ -226,6 +271,7 @@ class TrackerNotificationTest {
         val grouped = group()
         val oldDelete = grouped.getValue(first).deleteIntent
         val summary = grouped.entries.single { it.value.isSummary }
+        pacePush()
         manager.notify(summary.key, 0, Notification.Builder.recoverBuilder(app, summary.value).setTimeoutAfter(500).build())
         await("system group removal") { it.isEmpty() && pending().size == 2 }
         assertEquals(setOf(FIRST, SECOND).map { Unfollow(instance, NODE, it, GENERATION) }.toSet(), pending().toSet())
@@ -259,15 +305,23 @@ class TrackerNotificationTest {
         return ParcelFileDescriptor.AutoCloseInputStream(output).bufferedReader().use { it.readText() }
     }
 
-    private fun post(session: String, generation: Long = GENERATION, rev: Long = 2, state: String = "working", until: Long = expires, owner: String = instance) {
+    private fun pacePush() {
         val throttle = nextPush - SystemClock.elapsedRealtime()
         if (throttle > 0) SystemClock.sleep(throttle)
         nextPush = SystemClock.elapsedRealtime() + PUSH_SPACING_MS
+    }
+
+    private fun post(
+        session: String, generation: Long = GENERATION, rev: Long = 2, state: String = "working", until: Long = expires,
+        owner: String = instance, steps: Boolean = true,
+    ) {
+        pacePush()
         LiveCards.arm(app, owner, NODE, session, generation)
         val payload = JSONObject().put("kind", "live").put("v", 1).put("node", NODE).put("session", session)
             .put("name", "Private $session").put("url", "caudra://n/$NODE/s/$session").put("state", state).put("reason", "permission")
             .put("gen", generation).put("rev", rev).put("expires", until).put("subagents", 2)
-            .put("todos", JSONObject("""{"items":[{"text":"$PRIVATE_STEP","status":"in_progress"}],"first":0,"done":0,"cancelled":0,"total":1,"focus":0}"""))
+        if (steps) payload.put("todos", JSONObject("""{"items":[{"text":"$PRIVATE_STEP","status":"in_progress"}],"first":0,"done":0,"cancelled":0,"total":1,"focus":0}"""))
+        else payload.put("shells", 1)
         LiveCards.receive(app, payload, owner)
     }
 

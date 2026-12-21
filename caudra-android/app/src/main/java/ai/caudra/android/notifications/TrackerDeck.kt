@@ -35,6 +35,8 @@ import android.util.Log
 import androidx.annotation.RequiresApi
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
+import androidx.core.text.bold
+import androidx.core.text.buildSpannedString
 import java.util.UUID
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
@@ -52,6 +54,10 @@ private const val EXPIRES = "expires"
 private const val INSTANCE = "instance"
 private const val PAYLOAD = "payload"
 private const val LOG = "CaudraLive"
+private const val SHADE_SESSIONS = 2
+private const val TITLE_CHARS = 24
+private const val STEP_CHARS = 29
+private val whitespace = Regex("[\\s\\p{Z}]+")
 
 internal data class TrackedSession(
     val instance: String,
@@ -62,6 +68,37 @@ internal data class TrackedSession(
     val waiting get() = snapshot.state == LiveState.BLOCKED
     val text get() = cardText(snapshot, countsOnly = true)
     val follow get() = Unfollow(instance, snapshot.node, snapshot.session, snapshot.generation)
+    val routeMatches get() = notificationTarget(snapshot.url) == NotificationTarget.Chat(snapshot.node, snapshot.session)
+}
+
+private fun String.compact(limit: Int): String {
+    val line = replace(whitespace, " ").trim()
+    if (line.codePointCount(0, line.length) <= limit) return line
+    val end = line.offsetByCodePoints(0, limit - 1)
+    val boundary = line.lastIndexOf(' ', end).takeIf { it >= end / 2 } ?: end
+    return line.substring(0, boundary) + "…"
+}
+
+private fun shadeText(shown: List<TrackedSession>, countsOnly: Boolean) = buildSpannedString {
+    shown.forEachIndexed { index, item ->
+        if (index > 0) append('\n')
+        val text = item.text
+        bold {
+            append("${index + 1}. ")
+            append(if (countsOnly) text.publicTitle else text.title.compact(TITLE_CHARS))
+        }
+        if (item.waiting && !countsOnly) append(" · Review")
+        val todos = item.snapshot.todos
+        if (todos != null) {
+            append("\n${todos.done}/${todos.total} done")
+            val step = item.progress?.current
+            if (step != null) append(" · ${step.text.compact(STEP_CHARS)}")
+            else todos.focus?.let { append(" · Step ${it + 1}") }
+        } else {
+            val activity = text.subText ?: text.publicTitle.takeUnless { countsOnly }
+            if (activity != null) append("\n$activity")
+        }
+    }
 }
 
 class TrackerApplication : Application(), LivePresentation {
@@ -94,12 +131,13 @@ internal object TrackerDeck {
             timeoutMillis(snapshot, now) > 0
     }
 
-    private fun active(context: Context, entries: JSONArray, now: Long): List<Pair<TrackedSession, JSONObject>> {
-        val store = LiveStore(context)
+    private fun active(store: LiveStore, entries: JSONArray, now: Long, countsOnly: Boolean): List<Pair<TrackedSession, JSONObject>> {
         return (0 until entries.length()).mapNotNull { index ->
             val entry = entries.getJSONObject(index)
-            val snapshot = parseLive(entry.getJSONObject(PAYLOAD)) ?: return@mapNotNull null
-            val item = TrackedSession(entry.getString(INSTANCE), snapshot)
+            val payload = entry.getJSONObject(PAYLOAD)
+            val snapshot = parseLive(payload) ?: return@mapNotNull null
+            val progress = if (countsOnly) null else TodoProgress.fromSummary(payload.optJSONObject("todos"))?.active
+            val item = TrackedSession(entry.getString(INSTANCE), snapshot, progress = progress)
             if (current(store, item, now)) item to entry else null
         }.sortedByDescending { it.first.waiting }
     }
@@ -110,16 +148,26 @@ internal object TrackerDeck {
         val entries = saved(cache)
         val previous = entries.length()
         if (previous == 0 && payload == null) return false
-        if (payload != null) entries.put(JSONObject().put(INSTANCE, instance).put(PAYLOAD, payload))
+        if (payload != null) {
+            val position = (0 until previous).firstOrNull { index ->
+                val entry = entries.getJSONObject(index)
+                val old = entry.getJSONObject(PAYLOAD)
+                entry.getString(INSTANCE) == instance && old.getString("node") == payload.getString("node") &&
+                    old.getString("session") == payload.getString("session")
+            }
+            entries.put(position ?: previous, JSONObject().put(INSTANCE, instance).put(PAYLOAD, payload))
+        }
         val now = System.currentTimeMillis()
-        val active = active(context, entries, now)
+        val store = LiveStore(context)
+        val countsOnly = store.countsOnly
+        val active = active(store, entries, now, countsOnly)
         cache.write(JSONArray(active.map { it.second }))
         changes.value++
         val manager = context.getSystemService(NotificationManager::class.java)
         val sessions = active.map { it.first }
         val allowed = manager.canPostPromotedNotifications()
         if (allowed && sessions.size > 1) {
-            if (!PushNotifications.permitted(context) || !combine(context, sessions, now)) return false
+            if (!PushNotifications.permitted(context) || !combine(context, sessions, now, countsOnly)) return false
             for ((owner, snapshot) in sessions) {
                 manager.cancel(liveTag(owner, snapshot.node, snapshot.session), 0)
             }
@@ -138,10 +186,14 @@ internal object TrackerDeck {
     }
 
     @RequiresApi(36)
-    private fun combine(context: Context, sessions: List<TrackedSession>, now: Long): Boolean {
+    private fun combine(context: Context, sessions: List<TrackedSession>, now: Long, countsOnly: Boolean): Boolean {
         val waiting = sessions.count { it.waiting }
         val title = "${sessions.size} active sessions"
         val text = if (waiting > 0) "$waiting waiting for you" else "All working"
+        val shown = sessions.take(SHADE_SESSIONS)
+        val more = sessions.size - shown.size
+        val summary = shadeText(shown, countsOnly)
+        val header = listOfNotNull(text.takeIf { waiting > 0 }, "+$more more".takeIf { more > 0 }).joinToString(" · ")
         val earliest = sessions.minBy { it.snapshot.expires }.snapshot
         val open = PendingIntent.getActivity(context, 0, Intent(context, ActiveSessionsActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
         val swipe = Intent(context, TrackerDismissReceiver::class.java)
@@ -155,11 +207,17 @@ internal object TrackerDeck {
             .setCategory(NotificationCompat.CATEGORY_PROGRESS)
             .setOngoing(true).setOnlyAlertOnce(true).setShowWhen(false)
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE).setPublicVersion(public)
-            .setStyle(LiveCards.progressStyle(context, null))
+            .setStyle(NotificationCompat.BigTextStyle().bigText(summary))
+            .setSubText(header.ifEmpty { null })
             .setRequestPromotedOngoing(true).setShortCriticalText(if (waiting > 0) "Review" else "${sessions.size} live")
             .setContentIntent(open)
             .setDeleteIntent(PendingIntent.getBroadcast(context, 0, swipe, PendingIntent.FLAG_IMMUTABLE))
             .setTimeoutAfter(timeoutMillis(earliest, now))
+        shown.forEachIndexed { index, item ->
+            if (item.routeMatches) {
+                card.addAction(0, "Open ${index + 1}", PushNotifications.openIntent(context, item.snapshot.url, item.instance))
+            }
+        }
         return NotificationManagerCompat.from(context).post(ACTIVE_TAG, card)
     }
 
@@ -170,11 +228,8 @@ internal object TrackerDeck {
         while (true) {
             val revision = changes.value
             val now = System.currentTimeMillis()
-            val entries = synchronized(this@TrackerDeck) { active(context, saved(file(context)), now) }
-            val countsOnly = store.countsOnly
-            val items = entries.map { (item, entry) ->
-                val progress = if (countsOnly) null else TodoProgress.fromSummary(entry.getJSONObject(PAYLOAD).optJSONObject("todos"))
-                item.copy(computer = labels[item.instance], progress = progress?.active)
+            val items = synchronized(this@TrackerDeck) {
+                active(store, saved(file(context)), now, store.countsOnly).map { (item, _) -> item.copy(computer = labels[item.instance]) }
             }
             emit(items)
             val lifetime = items.minOfOrNull { timeoutMillis(it.snapshot, now) } ?: Long.MAX_VALUE
@@ -184,8 +239,7 @@ internal object TrackerDeck {
 
     fun review(context: Context, item: TrackedSession): Boolean {
         val snapshot = item.snapshot
-        val target = notificationTarget(snapshot.url)
-        if (target != NotificationTarget.Chat(snapshot.node, snapshot.session)) return false
+        if (!item.routeMatches) return false
         if (!current(LiveStore(context), item, System.currentTimeMillis())) return false
         val open = Intent(context, PushOpenActivity::class.java)
             .putExtra(EXTRA_PATH, snapshot.url)
