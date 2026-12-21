@@ -478,6 +478,25 @@ test.each<[string, boolean]>([
   expect(container.querySelectorAll(".cm-editor")).toHaveLength(split ? 2 : 1)
 })
 
+test("a skipped file ignores a late resize measure but keeps callbacks and measures when visible", async () => {
+  const { container } = await view(MOVES, { fit: true })
+  const editor = editorOf(container, `After ${PATH}`)!
+  editor.dom.checkVisibility = options => !options?.contentVisibilityAuto
+  const measure = jest.spyOn(EditorView.prototype, "requestMeasure")
+  try {
+    editor.requestMeasure()
+    expect(measure).not.toHaveBeenCalled()
+    const request = { read: () => editor.dom.clientWidth }
+    editor.requestMeasure(request)
+    expect(measure).toHaveBeenCalledWith(request)
+    editor.dom.checkVisibility = () => true
+    editor.requestMeasure()
+    expect(measure).toHaveBeenCalledTimes(2)
+  } finally {
+    measure.mockRestore()
+  }
+})
+
 test("a diff of another file builds new editors and destroys the old", async () => {
   const { container, render } = await view(MOVES)
   const editor = editorOf(container, `After ${PATH}`)!
