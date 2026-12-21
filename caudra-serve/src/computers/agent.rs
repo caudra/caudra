@@ -2402,7 +2402,7 @@ mod tests {
         });
         let channel = source.channel(
             LinkService::Terminal,
-            root.path(),
+            None,
             PolicyAdmission(source.snapshot().revision),
         );
         let mut viewer = rig.viewer(Some(channel));

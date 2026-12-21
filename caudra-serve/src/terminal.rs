@@ -1183,6 +1183,10 @@ impl Terminal {
         Ok(terminal)
     }
 
+    fn host_cwd(&self) -> Option<&FsPath> {
+        self.computer.is_none().then_some(self.cwd.as_path())
+    }
+
     fn info(&self) -> TerminalInfo {
         TerminalInfo {
             id: self.id,
@@ -2481,8 +2485,7 @@ impl Terminals {
     }
 
     /// Takes a place under the limit, then has `start` start a login shell
-    /// in `computer` on the spec given it, which starts in `cwd` there. A
-    /// node held to roots reaches no computer.
+    /// in `computer` on the spec given it, which starts in `cwd` there.
     #[cfg(caudra_computers)]
     pub(crate) async fn start_in_computer<E, Started>(
         &self,
@@ -2494,9 +2497,6 @@ impl Terminals {
         E: From<TerminalRefusal>,
         Started: Future<Output = Result<PtyJob, E>>,
     {
-        if self.roots.is_some() {
-            return Err(TerminalRefusal::OutsideRoots(cwd.into()).into());
-        }
         let reservation = self.reserve(None)?;
         let job = start(computer::shell_spec(&cwd)).await?;
         let started = computer::start(
@@ -2586,6 +2586,13 @@ impl Terminals {
         })
     }
 
+    fn reaches(&self, terminal: &Terminal) -> bool {
+        self.roots
+            .as_ref()
+            .zip(terminal.host_cwd())
+            .is_none_or(|(roots, cwd)| roots.holds(cwd))
+    }
+
     fn get(&self, id: TerminalId) -> Result<Arc<Terminal>, TerminalRefusal> {
         let (terminal, replaced) = {
             let mut open = self.open();
@@ -2598,11 +2605,7 @@ impl Terminals {
         };
         self.drop_replaced(replaced);
         let terminal = terminal.ok_or(TerminalRefusal::Unknown(id))?;
-        if self
-            .roots
-            .as_ref()
-            .is_some_and(|roots| !roots.holds(&terminal.cwd))
-        {
+        if !self.reaches(&terminal) {
             return Err(TerminalRefusal::OutsideRoots(terminal.cwd.clone()));
         }
         Ok(terminal)
@@ -2615,12 +2618,9 @@ impl Terminals {
             let listed = open
                 .places
                 .values()
-                .filter_map(|place| place.terminal.as_ref().map(|t| t.info()))
-                .filter(|info| {
-                    self.roots
-                        .as_ref()
-                        .is_none_or(|roots| roots.holds(&info.cwd))
-                })
+                .filter_map(|place| place.terminal.as_deref())
+                .filter(|terminal| self.reaches(terminal))
+                .map(Terminal::info)
                 .collect();
             (listed, replaced)
         };
@@ -2881,7 +2881,7 @@ pub(crate) async fn connect(
         let Some(admitted) = request.extensions().get::<PolicyAdmission>().cloned() else {
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         };
-        Some(policy.channel(LinkService::Terminal, &terminal.cwd, admitted))
+        Some(policy.channel(LinkService::Terminal, terminal.host_cwd(), admitted))
     } else {
         None
     };

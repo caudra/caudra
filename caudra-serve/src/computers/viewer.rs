@@ -7,7 +7,6 @@
 
 use std::collections::VecDeque;
 use std::future::pending;
-use std::path::Path as FsPath;
 use std::pin::pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -47,7 +46,7 @@ use tokio_tungstenite::tungstenite::{Error as SocketError, Message};
 
 use super::codrive::RunView;
 use super::streams::{Stream, Tick, codec};
-use super::{ComputerRefusal, ComputerService, GUEST_ROOT, TargetQuery, desktop, service};
+use super::{ComputerRefusal, ComputerService, TargetQuery, desktop, service};
 use crate::acp_socket::{Handshake, TOO_MANY_SOCKETS, accept_held, send};
 use crate::auth::Principal;
 use crate::link::{ChannelPolicy, PolicyAdmission};
@@ -262,7 +261,7 @@ pub(super) async fn connect(
             let Some(admitted) = request.extensions().get::<PolicyAdmission>().cloned() else {
                 return StatusCode::INTERNAL_SERVER_ERROR.into_response();
             };
-            Some(policy.channel(LinkService::Terminal, FsPath::new(GUEST_ROOT), admitted))
+            Some(policy.channel(LinkService::Terminal, None, admitted))
         }
         None => None,
     };

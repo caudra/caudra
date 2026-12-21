@@ -125,14 +125,14 @@ impl PolicySnapshot {
         }
     }
 
-    pub(crate) fn refusal(&self, service: LinkService, cwd: &Path) -> Option<String> {
+    fn refusal(&self, service: LinkService, host_cwd: Option<&Path>) -> Option<String> {
         if !self.enabled {
             Some(CloseCode::LinkDisabled.websocket_reason().to_owned())
         } else if self.paused {
             Some(PAUSED.to_owned())
         } else if !self.policy.services.contains(&service) {
             Some(format!("{} {}", crate::node::NOT_SERVED, service.name()))
-        } else if !self.reaches(cwd) {
+        } else if host_cwd.is_some_and(|cwd| !self.reaches(cwd)) {
             Some(DIRECTORY_REMOVED.to_owned())
         } else {
             None
@@ -152,7 +152,7 @@ struct LivePolicy {
 #[derive(Debug)]
 struct ChannelScope {
     service: LinkService,
-    cwd: PathBuf,
+    host_cwd: Option<PathBuf>,
     refusal: Weak<watch::Sender<Option<String>>>,
 }
 
@@ -398,7 +398,7 @@ impl LiveNodePolicy {
                 let Some(refusal) = scope.refusal.upgrade() else {
                     return false;
                 };
-                if let Some(reason) = current.refusal(scope.service, &scope.cwd) {
+                if let Some(reason) = current.refusal(scope.service, scope.host_cwd.as_deref()) {
                     let reason = if current.enabled {
                         format!("{POLICY_CHANGED}: {reason}")
                     } else {
@@ -440,7 +440,7 @@ impl LiveNodePolicy {
     pub(crate) fn channel(
         &self,
         service: LinkService,
-        cwd: &Path,
+        host_cwd: Option<&Path>,
         admitted: PolicyAdmission,
     ) -> ChannelPolicy {
         let mut channels = self
@@ -449,7 +449,7 @@ impl LiveNodePolicy {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let current = self.snapshot();
-        let reason = current.refusal(service, cwd).map(|reason| {
+        let reason = current.refusal(service, host_cwd).map(|reason| {
             if current.enabled {
                 format!("{POLICY_CHANGED}: {reason}")
             } else {
@@ -470,7 +470,7 @@ impl LiveNodePolicy {
             channels.retain(|scope| scope.refusal.strong_count() > 0);
             channels.push(ChannelScope {
                 service,
-                cwd: cwd.to_owned(),
+                host_cwd: host_cwd.map(Path::to_owned),
                 refusal: Arc::downgrade(&refusal),
             });
         }
@@ -524,7 +524,11 @@ mod tests {
     }
 
     fn open_channel(source: &LiveNodePolicy, service: LinkService, cwd: &Path) -> ChannelPolicy {
-        source.channel(service, cwd, PolicyAdmission(source.snapshot().revision))
+        source.channel(
+            service,
+            Some(cwd),
+            PolicyAdmission(source.snapshot().revision),
+        )
     }
 
     fn policy(root: &Path) -> NodePolicy {
@@ -632,6 +636,31 @@ mod tests {
     }
 
     #[test]
+    fn a_guest_channel_survives_root_changes_but_not_terminal_revocation() {
+        let root = TempDir::new().unwrap();
+        let source = LiveNodePolicy::from(policy(root.path()));
+        let guest = source.channel(
+            LinkService::Terminal,
+            None,
+            PolicyAdmission(source.snapshot().revision),
+        );
+        let mut next = policy(root.path());
+        next.roots = Arc::new(Roots::new(&[]).unwrap());
+        source.update(next.clone(), false).unwrap();
+        assert!(guest.revoked().now_or_never().is_none());
+
+        next.services.remove(&LinkService::Terminal);
+        source.update(next, false).unwrap();
+        assert_eq!(
+            guest.revoked().now_or_never(),
+            Some(format!(
+                "{POLICY_CHANGED}: {NOT_SERVED} {}",
+                LinkService::Terminal.name()
+            ))
+        );
+    }
+
+    #[test]
     fn pause_then_resume_cannot_keep_an_old_channel_alive() {
         let root = TempDir::new().unwrap();
         let source = LiveNodePolicy::from(policy(root.path()));
@@ -697,7 +726,7 @@ mod tests {
                     paused,
                 )
                 .unwrap();
-            let late = source.channel(service, root.path(), admitted);
+            let late = source.channel(service, Some(root.path()), admitted);
 
             assert_eq!(
                 late.revoked().now_or_never(),
@@ -724,7 +753,7 @@ mod tests {
         let withdrawn = source.snapshot();
 
         assert!(widened.wire().roots.contains(&lent.display().to_string()));
-        assert_eq!(widened.refusal(LinkService::Terminal, &lent), None);
+        assert_eq!(widened.refusal(LinkService::Terminal, Some(&lent)), None);
         assert!(
             withdrawn
                 .wire()
@@ -733,7 +762,7 @@ mod tests {
                 .all(|root| *root != lent.display().to_string())
         );
         assert_eq!(
-            withdrawn.refusal(LinkService::Terminal, &lent),
+            withdrawn.refusal(LinkService::Terminal, Some(&lent)),
             Some(DIRECTORY_REMOVED.to_owned())
         );
         assert!(withdrawn.revision.0 > widened.revision.0);
@@ -765,7 +794,10 @@ mod tests {
                 .roots
                 .contains(&worktree.display().to_string())
         );
-        assert_eq!(widened.refusal(LinkService::Terminal, &worktree), None);
+        assert_eq!(
+            widened.refusal(LinkService::Terminal, Some(&worktree)),
+            None
+        );
         assert_eq!(
             channel.revoked().now_or_never(),
             Some(format!("{POLICY_CHANGED}: {DIRECTORY_REMOVED}"))

@@ -21,8 +21,10 @@ use caudra_computer::catalog::{USER_LABEL, VNC_LABEL};
 use caudra_computer::desktop::shots::ShotError;
 use caudra_computer::fake::CannedExec;
 use caudra_computer::registry::{FIREWALL_PROTOCOL, TEMPLATE_PROTOCOL};
+use caudra_config::LinkService;
 use caudra_config::computers::ComputersConfig;
 use caudra_link::control::ProcessKind;
+use caudra_storage::sessions::PermissionMode;
 use futures_util::StreamExt;
 use http::{Method, StatusCode};
 use serde_json::{Value, json};
@@ -42,10 +44,13 @@ use crate::computers::{
     TERMINALS_PATH as COMPUTER_TERMINALS_PATH,
 };
 use crate::events::COMPUTERS_EVENT;
-use crate::link::SESSION_HEADER;
+use crate::link::{LiveNodePolicy, NodePolicy, SESSION_HEADER};
 use crate::node::Caller;
+use crate::roots::Roots;
 use crate::routes::NODE_OFFLINE;
-use crate::terminal::{TERMINAL_CONNECT_PATH, TERMINAL_PROTOCOL, TERMINAL_TICKET_PATH};
+use crate::terminal::{
+    TERMINAL_CONNECT_PATH, TERMINAL_PROTOCOL, TERMINAL_TICKET_PATH, TERMINALS_PATH, Terminals,
+};
 use crate::test_server::Reply;
 
 const NAME: &str = "dev";
@@ -57,6 +62,7 @@ const HOME_GIB: u32 = 8;
 const LAUNCH_PROTOCOL: u32 = 1;
 const IMAGE: &str = "docker.io/library/ubuntu:24.04";
 const IMAGE_USER: &str = "ubuntu";
+const GUEST_HOME: &str = "/home/ubuntu";
 const VNC_PORT: &str = "5901";
 const SESSION: &str = "ses_01h455vb4pex5vsknk084sn02q";
 const RUN: &str = "crn_save-notes";
@@ -96,6 +102,17 @@ enum Via {
 fn computing() -> (Linked, Arc<ComputerService>) {
     let mut made = None;
     let node = TestNode::local_altered(None, Arc::default(), ProcessKind::Headless, |state| {
+        let policy = LiveNodePolicy::from(NodePolicy {
+            roots: Arc::new(Roots::new(&[state.state_dir.persistent_path().to_owned()]).unwrap()),
+            services: LinkService::ALL.into(),
+            max_permission_mode: PermissionMode::Ask,
+            allow_new_sessions: false,
+        });
+        state.terminals = Arc::new(Terminals::within(
+            Arc::new(Roots::live(policy.clone())),
+            state.projects.changes().clone(),
+        ));
+        state.policy = Some(policy);
         let service = Arc::new(ComputerService::new(
             state.state_dir.clone(),
             ComputersConfig::default(),
@@ -555,13 +572,22 @@ fn a_linked_machines_computer_streams_its_terminal_and_desktop_through_the_hub()
     let (linked, _service) = computing();
     created(&linked);
 
+    let terminals = linked.path(TERMINALS_PATH);
+    let host = linked
+        .rig
+        .send(Method::POST, &terminals, Some(json!({"cwd": GUEST_HOME})));
+    assert_eq!(host.status, StatusCode::FORBIDDEN, "{}", host.body);
     let opened = linked.rig.send(
         Method::POST,
         &linked.path(&of(COMPUTER_TERMINALS_PATH)),
         None,
     );
     assert_eq!(opened.status, StatusCode::CREATED, "{}", opened.body);
-    let terminal = json_of(&opened)[ID_FIELD].to_string();
+    let info = json_of(&opened);
+    assert_eq!(info["cwd"], GUEST_HOME);
+    let terminal = info[ID_FIELD].to_string();
+    let listed = linked.rig.send(Method::GET, &terminals, None);
+    assert_eq!(json_of(&listed), json!([info]));
     let at = |path: &str| linked.path(&path.replace(TERMINAL_ID_PLACEHOLDER, &terminal));
     let ticket = linked
         .rig
