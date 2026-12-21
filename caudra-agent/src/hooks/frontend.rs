@@ -153,6 +153,15 @@ impl SessionSignals {
         Some(SessionSignal::Facts(Box::new(facts)))
     }
 
+    /// The facts last reported in `mode`, when that changes them.
+    pub fn mode(&mut self, mode: &str) -> Option<SessionSignal> {
+        let facts = SessionView {
+            mode: mode.to_owned(),
+            ..self.facts.clone()?
+        };
+        self.facts(facts)
+    }
+
     /// Keeps the active goal's latest tally; no goal keeps the last one seen.
     pub fn observe_goal(&mut self, goal: Option<GoalSnapshot>) {
         if goal.is_some() {
