@@ -155,13 +155,11 @@ private class ServerLink(private val client: ServerClient, private val server: S
         client.socket(server, path, protocols, listener)
 }
 
-internal class ChatDrafts {
-    val messages = mutableMapOf<String, Draft>()
+internal class ChatDrafts(val messages: DraftStore) {
     val notes = mutableStateMapOf<String, List<PassageNote>>()
     val sides = mutableMapOf<String, SideConversation>()
 
     fun clear() {
-        messages.clear()
         notes.clear()
         sides.clear()
     }
@@ -238,7 +236,7 @@ internal fun ChatScreen(
     val activeRoute by rememberUpdatedState(route)
     fun edit(value: Draft) {
         draft = value
-        if (value.text.isEmpty() && value.files.isEmpty()) drafts.messages.remove(activeRoute) else drafts.messages[activeRoute] = value
+        drafts.messages[activeRoute] = value
     }
     LaunchedEffect(current?.id) {
         if (session == null && current != null && created == null) {
@@ -285,6 +283,8 @@ internal fun ChatScreen(
         latest?.let { ToolImages(client, server, it.host ?: it.node, it.id) }
     }
     val diagrams = rememberDiagrams(route)
+    val app = LocalContext.current.applicationContext
+    val positions = remember(app, server.id) { ReadPositions(app, server) }
     val artifacts = remember(client, server.id, latest?.key, latest?.host) {
         latest?.let { Artifacts(client, server, it.host ?: it.node, it.id) }
     }
@@ -308,6 +308,8 @@ internal fun ChatScreen(
             onNext = next?.let { { open(it) } },
             onSwitch = if (canSwitch) ({ switching = true }) else null,
             session = latest,
+            positions = positions,
+            files = remember(client, server, latest?.key, latest?.cwd) { ComposerFiles(client, server, latest) },
             presented = presented.takeIf { listed != null && !reviewing && !switching && image == null },
             follow = { if (latest != null && state.phase == Phase.Ready) FollowControl(latest) },
         )
@@ -353,6 +355,8 @@ internal fun Chat(
     onSwitch: (() -> Unit)?,
     session: Session?,
     presented: (suspend (Session) -> Unit)?,
+    positions: ReadPositions? = null,
+    files: ComposerFiles? = null,
     follow: @Composable () -> Unit,
 ) {
     Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
@@ -384,6 +388,7 @@ internal fun Chat(
             }
             val ask = state.asks.firstOrNull()?.takeIf { state.phase == Phase.Ready }
             var searching by remember(state.sessionId, ask) { mutableStateOf(false) }
+            val find = remember(state.sessionId) { ConversationFind() }
             val canSearch = ask == null && state.entries.isNotEmpty() && state.source == null
             var passages by remember(state.sessionId) { mutableStateOf<List<PassageSource>?>(null) }
             val context = LocalContext.current
@@ -409,16 +414,17 @@ internal fun Chat(
             val subtitle = if (session?.status == "failed" && !state.running) "Turn failed" else project ?: state.place?.context
             Header(state, subtitle, if (searching) ({ searching = false }) else onBack, onReview,
                 if (canSearch) ({ searching = !searching }) else null, onSwitch, follow)
-            if (searching && canSearch) ConversationSearch(state, showEntry = { key ->
-                val index = state.entries.indexOfFirst { it.key == key }
-                if (index >= 0) list.requestScrollToItem(state.entries.size - index)
-            }, close = { searching = false }, earlier = controller::earlier)
+            if (searching && canSearch) ConversationSearch(state, find, list, close = { searching = false }, earlier = controller::earlier)
             val controls = state.controls
             var settings by remember { mutableStateOf(false) }
             val side = controller.side
             val showSide = state.sessionId != null && (side.supported || side.exchanges.isNotEmpty() || side.draft.isNotEmpty())
-            if (presented != null && session?.unseen == true && inspection == null && !showingWork && !searching && !settings && !side.open && passages == null) {
-                VisibleResult(session, state, list, presented)
+            val reading = rememberReadingStart(state, session, list, positions, searching)
+            if (reading.ready && presented != null && session?.unseen == true && inspection == null && !showingWork && !searching && !settings && !side.open && passages == null) {
+                VisibleResult(session, state, list) { row ->
+                    state.resultKey(row)?.let { positions?.record(row, it) }
+                    presented(row)
+                }
             }
             if (side.open && side.about == null) {
                 SideSheet(side, state, controller::askSide, controller::stopSide, controller::output, controller::reconnect, ::insert)
@@ -440,7 +446,7 @@ internal fun Chat(
                     state.entries.isEmpty() && state.phase is Phase.Offline -> Centered { Text(if (state.phase.held) "Session in use" else "Reconnect to load this conversation.") }
                     state.entries.isEmpty() && state.history == null && !state.running -> Centered { Text("Send a message to get started.") }
                     else -> CompositionLocalProvider(LocalDelegations provides agents) {
-                        Conversation(state, list, searching, controller::earlier, { insert(it) }, { passages = it }, controller::output)
+                        Conversation(state, list, searching, controller::earlier, { insert(it) }, { passages = it }, find, reading.marker, controller::output)
                     }
                 }
             }
@@ -473,6 +479,8 @@ internal fun Chat(
                         draft = draft,
                         onDraft = onDraft,
                         state = state,
+                        files = files,
+                        side = side,
                         onSend = { controller.send(draft.text, draft.files) { onDraft(Draft()) } },
                         onQueue = { controller.enqueue(draft.text) { onDraft(Draft()) } },
                         onStop = controller::stop,
@@ -584,17 +592,22 @@ private fun Header(state: ChatState, place: String?, onBack: () -> Unit, onRevie
 internal fun Conversation(
     state: ChatState, list: LazyListState, searching: Boolean, earlier: () -> Unit,
     cite: (String) -> Unit, review: (List<PassageSource>) -> Unit,
+    find: ConversationFind? = null, marker: ReadingStart? = null,
     read: suspend (OutputRef) -> List<OutputSection>,
 ) {
     val newest = state.entries.lastOrNull()?.key
     val start = rememberStreamStart(newest, state.entries.size, state.running && state.phase == Phase.Ready)
-    ConversationList(list, state.running, working = {
+    ConversationList(list, state.running, jump = jumpLabel(list, state), working = {
         val steps = state.progress?.active
         if (steps != null && !state.stopping && state.phase == Phase.Ready) StepLine(steps) else Working(state.stopping)
     }) {
         items(state.entries.asReversed(), key = { it.key }, contentType = { it::class }) {
             val streaming = state.running && it.key == newest
-            EntryRow(it, read, !state.sending, cite, review, streaming = streaming, start = if (streaming) start else null)
+            Column {
+                if (marker?.key == it.key) ReadingDivider(marker.label)
+                EntryRow(it, read, !state.sending, cite, review, streaming = streaming, start = if (streaming) start else null,
+                    find = find?.highlight(it.key))
+            }
         }
         val history = state.history
         if (!searching && history != null && state.phase == Phase.Ready) item(key = "history:${history.cursor}") {
@@ -606,7 +619,7 @@ internal fun Conversation(
 }
 
 @Composable
-internal fun ConversationList(list: LazyListState, running: Boolean, working: @Composable () -> Unit, content: LazyListScope.() -> Unit) {
+internal fun ConversationList(list: LazyListState, running: Boolean, working: @Composable () -> Unit, jump: String? = null, content: LazyListScope.() -> Unit) {
     val scope = rememberCoroutineScope()
     LaunchedEffect(list, running) {
         if (!running) return@LaunchedEffect
@@ -636,10 +649,18 @@ internal fun ConversationList(list: LazyListState, running: Boolean, working: @C
             }
             content()
         }
-        if (list.canScrollBackward) FilledTonalIconButton(
-            onClick = { scope.launch { list.scrollToItem(0) } },
-            modifier = Modifier.align(Alignment.BottomEnd).padding(12.dp),
-        ) { Icon(Icons.Rounded.ArrowDownward, "Jump to latest") }
+        if (list.canScrollBackward) {
+            val latest: () -> Unit = { scope.launch { list.scrollToItem(0) } }
+            val position = Modifier.align(Alignment.BottomEnd).padding(12.dp)
+            if (jump == null) FilledTonalIconButton(latest, position) { Icon(Icons.Rounded.ArrowDownward, "Jump to latest") }
+            else Surface(latest, position.semantics { stateDescription = jump }, shape = RoundedCornerShape(24.dp),
+                color = MaterialTheme.colorScheme.secondaryContainer) {
+                Row(Modifier.heightIn(min = 48.dp).padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Rounded.ArrowDownward, "Jump to latest")
+                    Text(jump, Modifier.padding(start = 4.dp), style = MaterialTheme.typography.labelLarge)
+                }
+            }
+        }
     }
 }
 
@@ -709,12 +730,18 @@ internal fun Notice(text: String, dismiss: () -> Unit) {
 internal fun ComposerInput(
     text: String, edit: (String) -> Unit, placeholder: String, readOnly: Boolean, modifier: Modifier, maxLines: Int = COMPOSER_MAX_LINES,
     fieldModifier: Modifier = Modifier,
+) = ComposerInput(rememberComposerField(text, edit), placeholder, readOnly, modifier, maxLines, fieldModifier)
+
+@Composable
+private fun ComposerInput(
+    field: ComposerField, placeholder: String, readOnly: Boolean, modifier: Modifier, maxLines: Int = COMPOSER_MAX_LINES,
+    fieldModifier: Modifier = Modifier,
 ) {
     val colors = MaterialTheme.colorScheme
     Box(modifier.padding(horizontal = 8.dp, vertical = 12.dp)) {
         BasicTextField(
-            value = text,
-            onValueChange = edit,
+            value = field.value,
+            onValueChange = field.edit,
             readOnly = readOnly,
             modifier = fieldModifier.fillMaxWidth(),
             textStyle = MaterialTheme.typography.bodyLarge.copy(color = colors.onSurface),
@@ -722,21 +749,28 @@ internal fun ComposerInput(
             maxLines = maxLines,
             keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
         )
-        if (text.isEmpty()) Text(placeholder, style = MaterialTheme.typography.bodyLarge, color = colors.onSurfaceVariant)
+        if (field.value.text.isEmpty()) Text(placeholder, style = MaterialTheme.typography.bodyLarge, color = colors.onSurfaceVariant)
     }
 }
 
 @Composable
-private fun Composer(draft: Draft, onDraft: (Draft) -> Unit, state: ChatState, onSend: () -> Unit, onQueue: () -> Unit, onStop: () -> Unit) {
+internal fun Composer(
+    draft: Draft, onDraft: (Draft) -> Unit, state: ChatState, files: ComposerFiles?, side: SideConversation,
+    onSend: () -> Unit, onQueue: () -> Unit, onStop: () -> Unit,
+) {
     val colors = MaterialTheme.colorScheme
     var loading by remember { mutableStateOf(false) }
     var problem by remember { mutableStateOf<String?>(null) }
+    val field = rememberComposerField(draft.text) { onDraft(draft.copy(text = it)) }
     problem?.let { Notice(it) { problem = null } }
     if (draft.files.isNotEmpty()) AttachmentStrip(draft.files, enabled = !state.sending) { onDraft(draft.copy(files = draft.files - it)) }
+    if (!loading && !state.sending && state.phase == Phase.Ready && field.focused) {
+        ComposerSuggestions(field, state, files, side, draft.files.isNotEmpty())
+    }
     Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(28.dp), color = colors.surfaceContainerHigh) {
         Row(Modifier.padding(6.dp), verticalAlignment = Alignment.Bottom) {
             AttachmentPicker(draft, state.attachments, !state.sending, loading, { loading = it }, onDraft, { problem = it })
-            ComposerInput(draft.text, { onDraft(draft.copy(text = it)) }, PLACEHOLDER, state.sending, Modifier.weight(1f))
+            ComposerInput(field, PLACEHOLDER, state.sending, Modifier.weight(1f), fieldModifier = field.focusModifier)
             when {
                 sideCommand(draft.text) != null && !state.sending -> {
                     FilledIconButton(onClick = onSend, enabled = !loading) { Icon(Icons.Rounded.ChatBubbleOutline, "Ask on the side") }

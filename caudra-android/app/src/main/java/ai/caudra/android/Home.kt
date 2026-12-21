@@ -64,6 +64,7 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableState
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -83,6 +84,8 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -94,8 +97,10 @@ private const val ARCHIVE = "Archive"
 private const val PIN = "Pin"
 private const val UNPIN = "Unpin"
 private const val PREVIEW_ROWS = 3
+private const val MATCH_CONTEXT = 18
 
 internal val Session.key get() = "$node/$id"
+internal val LocalDrafts = compositionLocalOf { emptySet<String>() }
 private val Session.contextLabel get() = listOf(project, machine.takeUnless { node == "self" }.orEmpty())
     .filter(String::isNotBlank).joinToString(" · ")
 
@@ -247,7 +252,9 @@ private fun Priority(session: Session, open: () -> Unit) {
             }
             Text(previewText(session.title), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold, maxLines = 3, overflow = TextOverflow.Ellipsis)
             session.reason?.let { Text(it, style = MaterialTheme.typography.titleMedium) }
-            if (steps == null && !waiting && session.hasReply && session.preview != session.title) {
+            if (!waiting && !session.unseen && session.key in LocalDrafts.current) {
+                Text("Draft", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+            } else if (steps == null && !waiting && session.hasReply && session.preview != session.title) {
                 Text(previewText(session.preview), maxLines = 3, overflow = TextOverflow.Ellipsis)
             }
             Row(Modifier.fillMaxWidth().padding(top = 6.dp), Arrangement.SpaceBetween, Alignment.CenterVertically) {
@@ -353,14 +360,14 @@ private fun SwipeRow(left: SwipeAction?, right: SwipeAction?, content: @Composab
 
 @Composable
 private fun SessionRow(session: Session, open: (Session) -> Unit, change: ((Session, SessionChange) -> Unit)? = null,
-    preview: Boolean = false, grouped: Boolean = false) {
+    preview: Boolean = false, grouped: Boolean = false, query: String = "", place: Place? = null) {
     val arrange = change?.takeIf { session.canArrange }
     SwipeRow(
         arrange?.takeIf { session.archivable }?.let { act -> SwipeAction(ARCHIVE, Icons.Rounded.Archive) { act(session, SessionChange.Archive) } },
         arrange?.let { act -> SwipeAction(session.pinLabel, Icons.Rounded.PushPin) { act(session, SessionChange.Pin) } },
     ) {
         Column {
-            SessionRowContent(session, open, arrange, preview, grouped)
+            SessionRowContent(session, open, arrange, preview, grouped, query.trim(), place)
             if (!preview) session.steps?.let {
                 Box(Modifier.padding(start = 52.dp, bottom = 8.dp)) { StepLine(it) }
             }
@@ -369,7 +376,8 @@ private fun SessionRow(session: Session, open: (Session) -> Unit, change: ((Sess
 }
 
 @Composable
-private fun SessionRowContent(session: Session, open: (Session) -> Unit, arrange: ((Session, SessionChange) -> Unit)?, preview: Boolean, grouped: Boolean) {
+private fun SessionRowContent(session: Session, open: (Session) -> Unit, arrange: ((Session, SessionChange) -> Unit)?,
+    preview: Boolean, grouped: Boolean, query: String, place: Place?) {
     val follow = LocalSessionFollows.current?.action(session)
     val menu = remember(session.key, session.host) { mutableStateOf(false) }.takeIf { follow != null || arrange != null }
     val colors = MaterialTheme.colorScheme
@@ -392,7 +400,21 @@ private fun SessionRowContent(session: Session, open: (Session) -> Unit, arrange
             if (reason != null) Text(reason, color = if (waiting) colors.onSurface else colors.onSurfaceVariant,
                 style = MaterialTheme.typography.labelLarge)
             if (session.contextLabel.isNotEmpty()) Text(session.contextLabel, color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            if ((preview || session.unseen) && !waiting && session.hasReply && session.preview != session.title) {
+            val match = if (query.isBlank() || session.title.contains(query, true) || session.contextLabel.contains(query, true)) null
+                else (session.searchFields + listOfNotNull(place?.title, place?.root, place?.machine)).firstOrNull { it.contains(query, true) }
+            if (match != null) {
+                val value = if (match == session.preview) previewText(match).text.takeIf { it.contains(query, true) } ?: match else match
+                val at = value.indexOf(query, ignoreCase = true)
+                val start = (at - MATCH_CONTEXT).coerceAtLeast(0).let { if (value[it].isLowSurrogate()) it + 1 else it }
+                Text(buildAnnotatedString {
+                    if (start > 0) append("…")
+                    val offset = length + at - start
+                    append(value.substring(start))
+                    addStyle(SpanStyle(background = colors.primaryContainer, color = colors.onPrimaryContainer), offset, offset + query.length)
+                }, style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            } else if (!waiting && !session.unseen && session.key in LocalDrafts.current) {
+                Text("Draft", style = MaterialTheme.typography.labelLarge, color = colors.primary)
+            } else if ((preview || session.unseen) && !waiting && session.hasReply && session.preview != session.title) {
                 Text(previewText(session.preview), style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
@@ -405,7 +427,9 @@ private fun SessionRowContent(session: Session, open: (Session) -> Unit, arrange
     }
 }
 
-private fun Session.matches(query: String) = query.isBlank() || listOf(title, preview, project, node, machine, cwd)
+private val Session.searchFields get() = listOf(title, preview, project, node, machine, cwd)
+
+private fun Session.matches(query: String) = query.isBlank() || searchFields
     .any { it.contains(query.trim(), ignoreCase = true) }
 
 internal fun otherSessions(sessions: List<Session>, current: String, query: String) = sessions
@@ -437,7 +461,7 @@ internal fun SessionSwitcher(sessions: List<Session>, current: String, dismiss: 
             SessionSearch(query, "Search sessions") { query = it }
             LazyColumn(contentPadding = PaddingValues(vertical = 12.dp)) {
                 if (visible.isEmpty()) item { Text("No matching sessions", Modifier.padding(vertical = 20.dp)) }
-                items(visible, key = { it.key }) { SessionRow(it, open, preview = true) }
+                items(visible, key = { it.key }) { SessionRow(it, open, preview = true, query = query) }
             }
         }
     }
@@ -462,11 +486,12 @@ internal fun Workspace(sessions: List<Session>, filter: Filter, changeFilter: (F
     }
     val selected = catalog?.places?.find { it.key == project }
     val locations = remember(sessions, catalog) { sessions.associate { it.key to catalog?.forSession(it) } }
-    val visible = remember(sessions, filter, query, project, locations) {
-        sessions.filter { (filter == Filter.All || it.group == filter) && (project == null || locations[it.key]?.key == project) &&
+    val matches = remember(sessions, query, project, locations) {
+        sessions.filter { (project == null || locations[it.key]?.key == project) &&
             (locations[it.key]?.matches(query) == true || it.matches(query)) }
             .sortedWith(sessionOrder)
     }
+    val visible = remember(matches, filter) { if (filter == Filter.All) matches else matches.filter { it.group == filter } }
     LazyColumn(contentPadding = PaddingValues(start = 20.dp, end = 20.dp, bottom = 108.dp)) {
         item("search") {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -506,7 +531,11 @@ internal fun Workspace(sessions: List<Session>, filter: Filter, changeFilter: (F
                     projects = false
                 }
             }
-        } else if (visible.isEmpty()) item { Text("No matching sessions", color = MaterialTheme.colorScheme.onSurfaceVariant) }
-        else items(visible, key = { it.key }) { SessionRow(it, open, change) }
+        } else if (visible.isEmpty()) item {
+            if (matches.isNotEmpty()) {
+                val count = if (matches.size == 1) "1 match" else "${matches.size} matches"
+                TextButton({ changeFilter(Filter.All) }) { Text("Show $count across all statuses") }
+            } else Text("No matching sessions", color = MaterialTheme.colorScheme.onSurfaceVariant)
+        } else items(visible, key = { it.key }) { SessionRow(it, open, change, query = query, place = locations[it.key]) }
     }
 }

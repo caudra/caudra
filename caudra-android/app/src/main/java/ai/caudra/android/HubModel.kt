@@ -1,6 +1,7 @@
 package ai.caudra.android
 
 import ai.caudra.android.chat.ChatDrafts
+import ai.caudra.android.chat.DraftStores
 import ai.caudra.android.chat.Outbox
 import ai.caudra.android.chat.PrivateChat
 import ai.caudra.android.network.Server
@@ -155,7 +156,7 @@ internal class HubModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun drafts(server: Server) = drafts.getOrPut(server.id) { ChatDrafts() }
+    fun drafts(server: Server) = drafts.getOrPut(server.id) { ChatDrafts(DraftStores.of(getApplication<Application>(), server.id)) }
 
     fun openPrivate(place: Place? = null) {
         val server = state.value.active ?: return
@@ -236,7 +237,6 @@ internal class HubModel(app: Application) : AndroidViewModel(app) {
             push.forget(server)
             shares.forget(server)
             preferences.edit().remove("last.${server.id}").remove("terminal.${server.id}").apply()
-            drafts.remove(server.id)?.clear()
             launches(server).forget()
             launches.remove(server.id)
             val active = state.value.active?.id == server.id
@@ -248,7 +248,11 @@ internal class HubModel(app: Application) : AndroidViewModel(app) {
             writer?.cancelAndJoin()
             outbox(server).forget()
             outboxes.remove(server.id)
-            withContext(Dispatchers.IO) { cache.remove(server) }
+            drafts.remove(server.id)?.clear()
+            withContext(Dispatchers.IO) {
+                DraftStores.forget(getApplication<Application>(), server.id)
+                cache.remove(server)
+            }
             getApplication<Application>().vault.access.first { !it.locked }
             val known = client.servers()
             if (active) select(known.firstOrNull(), known)
@@ -266,6 +270,7 @@ internal class HubModel(app: Application) : AndroidViewModel(app) {
             refresh()
         } else {
             push.foreground(false)
+            drafts.values.forEach { it.messages.flush() }
             state.value.incognito?.interrupt()
             observing?.cancel()
             loseStatus()

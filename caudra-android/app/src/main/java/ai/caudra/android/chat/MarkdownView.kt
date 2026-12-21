@@ -149,11 +149,14 @@ internal fun previewText(spans: List<Span>): AnnotatedString {
 @Composable
 internal fun Markdown(text: String, modifier: Modifier = Modifier, privateChat: Boolean = false, streaming: Boolean = false, start: StreamStart? = null) {
     var pages by rememberSaveable { mutableIntStateOf(1) }
-    val shown = remember(text, pages) { markdownPage(text, pages) }
+    val needle = LocalFindHighlight.current?.needle
+    val showing = if (needle == null) pages else remember(text, pages, needle) { pagesShowing(text, pages, needle) }
+    if (showing != pages) SideEffect { pages = showing }
+    val shown = remember(text, showing) { markdownPage(text, showing) }
     val splitter = remember { MarkdownChunks() }
     val chunks = remember(shown) { splitter.split(shown) }
     val more = shown.length < text.length
-    val reveal = rememberReveal(shown, pages, streaming, start)
+    val reveal = rememberReveal(shown, showing, streaming, start)
     val review = remember { mutableStateOf<Target?>(null) }
     (review.value as? Target.Web)?.let { ReviewLink(it.url) { review.value = null } }
     val colors = MaterialTheme.colorScheme
@@ -228,7 +231,21 @@ private fun RichText(spans: List<Span>, ink: Ink, style: TextStyle, modifier: Mo
         val scope = rememberCoroutineScope()
         remember { WordReveals(scope) }.also { SideEffect { it.update(text.text, reveal == Reveal.Append) } }
     }
-    Text(text, modifier.then(words?.draw ?: Modifier), style = style, textAlign = align, onTextLayout = words?.measure ?: {})
+    val found = highlighted(text)
+    Text(
+        found?.text ?: text,
+        modifier.then(words?.draw ?: Modifier).then(found?.modifier ?: Modifier),
+        style = style,
+        textAlign = align,
+        onTextLayout = when {
+            found == null -> words?.measure ?: {}
+            words == null -> found.measure
+            else -> { layout ->
+                words.measure(layout)
+                found.measure(layout)
+            }
+        },
+    )
 }
 
 @Composable

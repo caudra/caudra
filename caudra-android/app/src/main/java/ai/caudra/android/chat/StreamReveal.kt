@@ -75,8 +75,10 @@ internal val LocalReveal = compositionLocalOf { Reveal.Off }
 private class Page(var text: String, var pages: Int, var live: Boolean)
 
 @Composable
-private fun motionEnabled(): Boolean {
-    if (!LocalPhone.current.animateReplies) return false
+private fun motionEnabled() = LocalPhone.current.animateReplies && systemMotion()
+
+@Composable
+internal fun systemMotion(): Boolean {
     val context = LocalContext.current
     val scale = rememberCoroutineScope().coroutineContext[MotionDurationScale]?.scaleFactor
     if (scale == 0f) return false

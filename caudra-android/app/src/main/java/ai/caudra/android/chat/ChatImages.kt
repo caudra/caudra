@@ -15,6 +15,7 @@ import androidx.compose.foundation.gestures.transformable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -44,6 +45,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
@@ -141,8 +143,13 @@ internal suspend fun loadImage(client: ServerClient, server: Server, session: Se
 
 @Composable
 internal fun ChatImage(path: String, load: suspend () -> ImageBitmap, actions: @Composable () -> Unit = {}, close: () -> Unit) {
-    var result by remember(path) { mutableStateOf<Result<ImageBitmap>?>(null) }
-    LaunchedEffect(path) {
+    ImageDialog(path, actions, close) { ImagePage(path, load) }
+}
+
+@Composable
+internal fun rememberImage(id: String, load: suspend () -> ImageBitmap): Result<ImageBitmap>? {
+    var result by remember(id) { mutableStateOf<Result<ImageBitmap>?>(null) }
+    LaunchedEffect(id) {
         result = try {
             Result.success(load())
         } catch (cancelled: CancellationException) {
@@ -151,44 +158,77 @@ internal fun ChatImage(path: String, load: suspend () -> ImageBitmap, actions: @
             Result.failure(failure)
         }
     }
+    return result
+}
+
+@Composable
+internal fun ImageDialog(title: String, actions: @Composable () -> Unit, close: () -> Unit, content: @Composable ColumnScope.() -> Unit) {
     FullScreenDialog(close) {
         Column(Modifier.safeDrawingPadding().padding(12.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(path, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Text(title, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 actions()
                 IconButton(close) { Icon(Icons.Rounded.Close, "Close image") }
             }
-            val bitmap = result?.getOrNull()
-            if (bitmap == null) {
-                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    if (result == null) CircularProgressIndicator()
-                    else Text("Couldn’t open this image. Check the file location, size and format.")
-                }
-            } else {
-                var scale by remember { mutableFloatStateOf(1f) }
-                var offset by remember { mutableStateOf(Offset.Zero) }
-                var size by remember { mutableStateOf(IntSize.Zero) }
-                fun transform(zoom: Float, pan: Offset = Offset.Zero) {
-                    scale = (scale * zoom).coerceIn(1f, MAX_ZOOM)
-                    val x = size.width * (scale - 1f) / 2
-                    val y = size.height * (scale - 1f) / 2
-                    offset = Offset((offset.x + pan.x).coerceIn(-x, x), (offset.y + pan.y).coerceIn(-y, y))
-                }
-                val gestures = rememberTransformableState { zoom, pan, _ -> transform(zoom, pan) }
-                Box(Modifier.weight(1f).fillMaxWidth().clipToBounds().onSizeChanged { size = it }.transformable(gestures)) {
-                    Image(bitmap, path.substringAfterLast('/'), Modifier.fillMaxSize().graphicsLayer {
-                        scaleX = scale
-                        scaleY = scale
-                        translationX = offset.x
-                        translationY = offset.y
-                    })
-                }
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center) {
-                    IconButton({ transform(0.5f) }, enabled = scale > 1f) { Icon(Icons.Rounded.ZoomOut, "Zoom out") }
-                    TextButton({ transform(0f) }) { Text("Fit image") }
-                    IconButton({ transform(2f) }, enabled = scale < MAX_ZOOM) { Icon(Icons.Rounded.ZoomIn, "Zoom in") }
-                }
-            }
+            content()
+        }
+    }
+}
+
+internal class ImageZoom {
+    var scale by mutableFloatStateOf(1f)
+        private set
+    var offset by mutableStateOf(Offset.Zero)
+        private set
+    private var viewport = IntSize.Zero
+    private var fitted = Size.Zero
+    val canPan get() = scale > 1f
+
+    fun resize(size: IntSize, width: Int, height: Int) {
+        viewport = size
+        val fit = minOf(size.width.toFloat() / width, size.height.toFloat() / height)
+        fitted = Size(width * fit, height * fit)
+        transform(1f)
+    }
+
+    fun transform(zoom: Float, pan: Offset = Offset.Zero) {
+        scale = (scale * zoom).coerceIn(1f, MAX_ZOOM)
+        if (!canPan) {
+            offset = Offset.Zero
+            return
+        }
+        val x = (fitted.width * scale - viewport.width).coerceAtLeast(0f) / 2
+        val y = (fitted.height * scale - viewport.height).coerceAtLeast(0f) / 2
+        offset = Offset((offset.x + pan.x).coerceIn(-x, x), (offset.y + pan.y).coerceIn(-y, y))
+    }
+}
+
+@Composable
+internal fun ImagePage(path: String, load: suspend () -> ImageBitmap, zoom: ImageZoom = remember(path) { ImageZoom() }) {
+    val result = rememberImage(path, load)
+    val bitmap = result?.getOrNull()
+    if (bitmap == null) {
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            if (result == null) CircularProgressIndicator()
+            else Text("Couldn’t open this image. Check the file location, size and format.")
+        }
+        return
+    }
+    Column(Modifier.fillMaxSize()) {
+        val gestures = rememberTransformableState { factor, pan, _ -> zoom.transform(factor, pan) }
+        Box(Modifier.weight(1f).fillMaxWidth().clipToBounds().onSizeChanged { zoom.resize(it, bitmap.width, bitmap.height) }
+            .transformable(gestures, canPan = { zoom.canPan })) {
+            Image(bitmap, path.substringAfterLast('/'), Modifier.fillMaxSize().graphicsLayer {
+                scaleX = zoom.scale
+                scaleY = zoom.scale
+                translationX = zoom.offset.x
+                translationY = zoom.offset.y
+            })
+        }
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center) {
+            IconButton({ zoom.transform(0.5f) }, enabled = zoom.canPan) { Icon(Icons.Rounded.ZoomOut, "Zoom out") }
+            TextButton({ zoom.transform(0f) }) { Text("Fit image") }
+            IconButton({ zoom.transform(2f) }, enabled = zoom.scale < MAX_ZOOM) { Icon(Icons.Rounded.ZoomIn, "Zoom in") }
         }
     }
 }

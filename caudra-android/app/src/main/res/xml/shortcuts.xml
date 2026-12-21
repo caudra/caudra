@@ -1,0 +1,6 @@
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <share-target android:targetClass="ai.caudra.android.MainActivity">
+        <data android:mimeType="*/*" />
+        <category android:name="ai.caudra.android.category.SHARE_TO_CHAT" />
+    </share-target>
+</shortcuts>

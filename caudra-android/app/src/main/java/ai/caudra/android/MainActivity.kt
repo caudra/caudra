@@ -144,8 +144,14 @@ class MainActivity : GuardedActivity() {
                         !state.ready || (state.busy && !state.pairing) -> Loading()
                         state.pairing -> Pairing(state.busy, state.problem, server?.let { { model.pairing(false) } }, model::pair)
                         server != null -> key(server.id) {
-                            WithAlertSettings(model.client, server) {
-                                WithSessionFollows(model.push, server) { Dashboard(model, state, server) }
+                            val store = model.drafts(server).messages
+                            val drafts by store.saved.collectAsStateWithLifecycle()
+                            val problem by store.problem.collectAsStateWithLifecycle()
+                            LaunchedEffect(problem) { problem?.let { Toast.makeText(this@MainActivity, it.message, Toast.LENGTH_LONG).show() } }
+                            if (drafts == null) Loading() else CompositionLocalProvider(LocalDrafts provides drafts.orEmpty()) {
+                                WithAlertSettings(model.client, server) {
+                                    WithSessionFollows(model.push, server) { Dashboard(model, state, server) }
+                                }
                             }
                         }
                         else -> Surface(Modifier.fillMaxSize()) { Text(state.problem.orEmpty(), Modifier.safeDrawingPadding().padding(24.dp)) }
@@ -189,7 +195,10 @@ class MainActivity : GuardedActivity() {
         if (incoming.action != Intent.ACTION_SEND && incoming.action != Intent.ACTION_SEND_MULTIPLE) return
         setIntent(Intent(Intent.ACTION_MAIN))
         model.consumedLink()
-        model.shares.receive(incoming)
+        val target = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && !vault.access.value.enabled) {
+            incoming.getStringExtra(Intent.EXTRA_SHORTCUT_ID)
+        } else null
+        model.shares.receive(incoming, target)
     }
 
     override fun onStart() {
@@ -461,7 +470,7 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server) {
                             NavigationRailItem(tab == item, { select(item) }, { Icon(item.icon, null) }, label = { Text(stringResource(item.title)) })
                         }
                     }
-                    Column(Modifier.weight(1f).fillMaxSize()) {
+                    SessionPane(wide && conversation != null, this@BoxWithConstraints.maxWidth) {
                         val insets = WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Top)
                         Column(Modifier.weight(1f).windowInsetsPadding(insets).widthIn(max = 780.dp).align(Alignment.CenterHorizontally)) {
                             Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
@@ -521,7 +530,7 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server) {
                     }
                 }
                 conversation?.let { chat ->
-                    Box(Modifier.weight(if (wide) 1.5f else 1f)) {
+                    Box(Modifier.weight(1f)) {
                         NavigationGestures(!state.offline && !menu, { workspace(false) }, { workspace(true) }, ::terminals) {
                             key(selected, destinationKey, draftGeneration) {
                                 ChatScreen(model.client, server, chat.session, if (state.offline) emptyList() else sessions.orEmpty(),

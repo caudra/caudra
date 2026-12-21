@@ -16,6 +16,7 @@ import kotlinx.coroutines.flow.filter
 
 internal const val NEW_SESSION = "new-session"
 internal const val SHORTCUT_ID = "shortcutId"
+private const val SHARE_CATEGORY = "ai.caudra.android.category.SHARE_TO_CHAT"
 private const val RECENT_CHATS = 3
 private const val LABEL_LIMIT = 48
 private val spacing = Regex("[\\s\\p{Cc}\\p{Z}\\u202A-\\u202E\\u2066-\\u2069]+")
@@ -59,8 +60,10 @@ internal suspend fun Context.publishShortcuts(state: Flow<HubState>) {
             manager.dynamicShortcuts = entries.mapIndexed { rank, entry ->
                 val intent = Intent(this, MainActivity::class.java).setAction(shortcutAction).putExtra(SHORTCUT_ID, entry.id)
                 val icon = if (entry == start) R.drawable.shortcut_new else R.drawable.shortcut_chat
-                ShortcutInfo.Builder(this, entry.id).setIntent(intent).setShortLabel(entry.label).setRank(rank)
-                    .setIcon(Icon.createWithResource(this, icon)).build()
+                val builder = ShortcutInfo.Builder(this, entry.id).setIntent(intent).setShortLabel(entry.label).setRank(rank)
+                    .setIcon(Icon.createWithResource(this, icon))
+                if (entry != start) builder.setCategories(setOf(SHARE_CATEGORY))
+                builder.build()
             }
         } catch (_: RuntimeException) {
             return@collect

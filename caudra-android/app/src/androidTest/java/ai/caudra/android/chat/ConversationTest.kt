@@ -21,7 +21,6 @@ import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.junit4.createComposeRule
-import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -137,6 +136,27 @@ class ConversationTest {
         ui.onNodeWithText("Some **bold").assertIsDisplayed()
     }
 
+    @Test fun openingAnUnseenLongReplyDoesNotAcknowledgeTheLastLineUntilItIsRead() {
+        val row = Session("s", "self", "Chat", "", "Paragraph 1", "finished", 100, hasReply = true, unseen = true)
+        val reply = Message("agent:live", Role.Agent, (1..45).joinToString("\n\n") { "Paragraph $it" })
+        val chat = ChatState(Phase.Ready, row.id, entries = listOf(Message("user:first", Role.User, "Explain"), reply))
+        val seen = mutableListOf<Session>()
+        ui.setContent { CaudraTheme {
+            val list = rememberLazyListState()
+            val reading = rememberReadingStart(chat, row, list, null, false)
+            Box(Modifier.height(340.dp)) {
+                if (reading.ready) VisibleResult(row, chat, list) { seen.add(it) }
+                Conversation(chat, list, false, {}, {}, {}, marker = reading.marker) { emptyList() }
+            }
+        } }
+        ui.onNodeWithText("Latest turn").assertIsDisplayed()
+        ui.onNodeWithText(row.preview).assertIsDisplayed()
+        ui.runOnIdle { assertEquals(emptyList<Session>(), seen) }
+        ui.onNodeWithContentDescription("Jump to latest").performClick()
+        ui.onNodeWithText("Paragraph 45").assertIsDisplayed()
+        ui.runOnIdle { assertEquals(listOf(row), seen) }
+    }
+
     @Test fun aResultArrivingWhileReadingEarlierHistoryWaitsForJumpToLatest() {
         val row = Session("s", "self", "Chat", "", "Reply 29", "finished", 100, hasReply = true, unseen = true)
         val entries = List(30) { Message("m$it", Role.Agent, "Reply $it") }
@@ -151,6 +171,7 @@ class ConversationTest {
         } }
         ui.onNode(hasScrollAction()).performScrollToIndex(15)
         ui.runOnIdle { chat.value = chat.value.copy(entries = entries) }
+        ui.onNodeWithText("1 new").assertIsDisplayed()
         ui.runOnIdle { assertEquals(emptyList<Session>(), seen) }
         ui.onNodeWithContentDescription("Jump to latest").performClick()
         ui.onNodeWithText(row.preview).assertIsDisplayed()
@@ -184,6 +205,10 @@ class ConversationTest {
             up()
         }
         assertEquals(true, anchor.getUnclippedBoundsInRoot().top > top)
+        ui.onNodeWithText("New text").assertIsDisplayed()
+        ui.runOnIdle { chat.value = chat.value.copy(running = false) }
+        ui.onNodeWithText("Finished").assertIsDisplayed()
+        anchor.assertIsDisplayed()
         jump.performClick()
         ui.runOnIdle { chat.value = chat.value.copy(entries = listOf(reply(38))) }
         ui.onNodeWithText("Paragraph 38").assertIsDisplayed()
@@ -308,36 +333,5 @@ class ConversationTest {
         ui.onNodeWithText(url).assertIsDisplayed()
         ui.onNodeWithText("Cancel").performClick()
         ui.onNodeWithText(url).assertDoesNotExist()
-    }
-
-    @Test fun searchStepsAcrossTheLoadedConversation() {
-        val rows = listOf(Message("a", Role.User, "Check the file"), Message("b", Role.Agent, "File saved"))
-        val selected = mutableStateOf("")
-        ui.setContent { CaudraTheme { ConversationSearch(ChatState(entries = rows), { selected.value = it }, {}, {}) } }
-        ui.onNodeWithContentDescription("Find in conversation").performTextInput("file")
-        ui.waitUntil(5_000) { selected.value == "a" }
-        ui.onNodeWithText("1/2").assertIsDisplayed()
-        ui.onNodeWithContentDescription("Next match").performClick()
-        ui.waitUntil(5_000) { selected.value == "b" }
-        ui.onNodeWithText("Agent: File saved").assertIsDisplayed()
-    }
-
-    @Test fun searchKeepsTheQueryWhileLoadingEarlierMatches() {
-        val recent = Message("recent", Role.User, "Check the file")
-        val older = Message("older", Role.Agent, "Draft saved")
-        val chat = mutableStateOf(ChatState(phase = Phase.Ready, entries = listOf(recent), history = History(50, "snapshot")))
-        val selected = mutableStateOf("")
-        ui.setContent { CaudraTheme {
-            ConversationSearch(chat.value, { selected.value = it }, {}) {
-                chat.value = chat.value.copy(entries = listOf(older, recent), history = null)
-            }
-        } }
-        ui.onNodeWithContentDescription("Find in conversation").performTextInput("draft")
-        ui.waitUntil(5_000) { ui.onAllNodesWithText("No matches in loaded messages").fetchSemanticsNodes().isNotEmpty() }
-        ui.onNodeWithText("No matches in loaded messages").assertIsDisplayed()
-        ui.onNodeWithText("Search earlier messages").performClick()
-        ui.waitUntil(5_000) { selected.value == older.key }
-        ui.onNodeWithText("Agent: Draft saved").assertIsDisplayed()
-        ui.onNodeWithText("Search earlier messages").assertDoesNotExist()
     }
 }

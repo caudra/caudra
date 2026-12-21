@@ -4,6 +4,7 @@ import ai.caudra.android.chat.ChatState
 import ai.caudra.android.chat.Message
 import ai.caudra.android.chat.Phase
 import ai.caudra.android.chat.Role
+import ai.caudra.android.chat.readingStart
 import ai.caudra.android.chat.resultKey
 import ai.caudra.android.network.Server
 import ai.caudra.android.network.Session
@@ -55,6 +56,20 @@ class SeenTest {
         assertNull(state.copy(sessions = listOf(waiting, waiting.copy(node = "terminal"))).find())
         assertNull(state.copy(sessions = listOf(row)).find("self"))
         assertNull(state.resolve(server, "self", row.id, "permission"))
+    }
+
+    @Test fun unreadStartUsesTheLastViewedReplyOrFallsBackToTheLatestTurn() {
+        val shown = row.copy(unseen = true)
+        val entries = listOf(Message("agent:old", Role.Agent, "Done"), Message("user:one", Role.User, "Check"),
+            Message("agent:one", Role.Agent, "Looks good"), Message("user:two", Role.User, "Verify"),
+            Message("thought:two", Role.Thought, "Running"), Message("agent:two", Role.Agent, row.preview))
+        val state = ChatState(Phase.Ready, row.id, entries = entries)
+        assertEquals("user:one", state.readingStart(shown, "agent:old")?.key)
+        assertEquals("thought:two", state.readingStart(shown, "agent:missing")?.key)
+        assertEquals("agent:two", state.copy(entries = entries.takeLast(1)).readingStart(shown, null)?.key)
+        assertNull(state.readingStart(shown, "agent:two"))
+        assertNull(state.readingStart(row, null))
+        assertNull(state.readingStart(shown.copy(preview = "Stale"), null))
     }
 
     @Test fun matchOnlyTheLatestLoadedAnswerAndNotAnEarlierTurnOrPrompt() {

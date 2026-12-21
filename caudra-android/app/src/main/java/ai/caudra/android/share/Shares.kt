@@ -1,5 +1,6 @@
 package ai.caudra.android.share
 
+import ai.caudra.android.HubState
 import ai.caudra.android.chat.ATTACHMENTS_TOO_LARGE
 import ai.caudra.android.chat.AttachmentException
 import ai.caudra.android.chat.Draft
@@ -16,6 +17,8 @@ import ai.caudra.android.files.workbenchId
 import ai.caudra.android.network.Server
 import ai.caudra.android.network.ServerClient
 import ai.caudra.android.network.ServerError
+import ai.caudra.android.network.Session
+import ai.caudra.android.shortcutSession
 import ai.caudra.android.workspace.Place
 import ai.caudra.android.workspace.available
 import android.content.Context
@@ -42,10 +45,25 @@ private const val EXISTS = "A file with this name already exists. Rename it or c
 internal sealed interface ShareState {
     data object Reading : ShareState
     data class Failure(val message: String) : ShareState
-    data class Ready(val batch: SharedBatch, val draft: Draft?, val reason: String?) : ShareState
+    data class Ready(val batch: SharedBatch, val draft: Draft?, val reason: String?, val target: String? = null) : ShareState
     data class Uploading(val server: Server, val place: Place, val paths: List<String>, val text: String, val completed: Int, val error: String? = null) : ShareState {
         val running get() = error == null && completed < paths.size
         fun references() = Draft(listOf(text, paths.take(completed).joinToString("\n")).filter(String::isNotBlank).joinToString("\n\n"))
+    }
+}
+
+internal sealed interface DirectShare {
+    data object Waiting : DirectShare
+    data object Unavailable : DirectShare
+    data class Chat(val session: Session) : DirectShare
+}
+
+internal fun HubState.directShare(ready: ShareState.Ready): DirectShare? {
+    val target = ready.target ?: return null
+    return when {
+        ready.draft == null || offline -> DirectShare.Unavailable
+        sessions == null -> DirectShare.Waiting
+        else -> shortcutSession(target)?.let(DirectShare::Chat) ?: DirectShare.Unavailable
     }
 }
 
@@ -104,7 +122,7 @@ internal class Shares(private val context: Context, private val scope: Coroutine
 
     fun resetPicker() { picker = SharePicker() }
 
-    fun receive(intent: Intent) {
+    fun receive(intent: Intent, target: String?) {
         if (active) {
             Toast.makeText(context, "Finish the current share, then share again.", Toast.LENGTH_LONG).show()
             return
@@ -115,7 +133,7 @@ internal class Shares(private val context: Context, private val scope: Coroutine
                 cleanup.await()
                 val staged = reader.read(intent)
                 batch = staged
-                mutable.value = withContext(Dispatchers.IO) { prepare(staged) }
+                mutable.value = withContext(Dispatchers.IO) { prepare(staged) }.copy(target = target)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
@@ -173,6 +191,11 @@ internal class Shares(private val context: Context, private val scope: Coroutine
                 ShareState.Failure(UNREADABLE)
             }
         }
+    }
+
+    fun chooseDestination() {
+        val ready = state.value as? ShareState.Ready ?: return
+        mutable.value = ready.copy(target = null)
     }
 
     fun forget(server: Server) {

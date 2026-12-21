@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -19,6 +20,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -31,6 +33,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
@@ -135,34 +138,49 @@ internal fun EarlierMessages(history: History, earlier: () -> Unit, searching: B
     }
 }
 
+private class Visit(val key: String)
+
 @Composable
-internal fun ConversationSearch(state: ChatState, showEntry: (String) -> Unit, close: () -> Unit, earlier: () -> Unit) {
+internal fun ConversationSearch(state: ChatState, find: ConversationFind, list: LazyListState, close: () -> Unit, earlier: () -> Unit) {
     val focus = remember { FocusRequester() }
     var query by remember { mutableStateOf("") }
     var selected by remember(query) { mutableStateOf<String?>(null) }
     var result by remember(query) { mutableStateOf<ConversationMatch?>(null) }
     var searched by remember(query) { mutableStateOf<List<Entry>?>(null) }
+    var visit by remember { mutableStateOf<Visit?>(null) }
     val latest by rememberUpdatedState(state.entries)
-    val reveal by rememberUpdatedState(showEntry)
+    val animate by rememberUpdatedState(systemMotion())
+    val margin = with(LocalDensity.current) { READING_MARGIN.roundToPx() }
     BackHandler(onBack = close)
     LaunchedEffect(focus) { focus.requestFocus() }
+    DisposableEffect(find) { onDispose(find::clear) }
     LaunchedEffect(query, selected) {
-        val needle = query.trim().ifEmpty { return@LaunchedEffect }
+        val needle = query.trim().ifEmpty {
+            find.clear()
+            return@LaunchedEffect
+        }
         snapshotFlow { latest }.collect { rows ->
             val key = selected ?: result?.key
             val found = withContext(Dispatchers.Default) { findInConversation(rows, needle, key) }
-            if (found != null && found.key != result?.key) reveal(found.key)
+            find.show(found?.key, needle)
+            if (found != null && found.key != result?.key) visit = Visit(found.key)
             result = found
             searched = rows
             if (selected != null && selected != found?.key) selected = null
         }
+    }
+    LaunchedEffect(visit) {
+        val key = visit?.key ?: return@LaunchedEffect
+        val rows = latest
+        val index = rows.indexOfFirst { it.key == key }
+        if (index >= 0) list.revealMatch(key, rows.size - index, find, margin, animate)
     }
     val hit = result
     val history = state.history
     val noMatches = hit == null && searched == state.entries && history?.loading != true
     fun step(key: String?) {
         if (key == null) return
-        if (key == hit?.key) showEntry(key) else selected = key
+        if (key == hit?.key) visit = Visit(key) else selected = key
     }
     val colors = MaterialTheme.colorScheme
     Column(Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp)) {

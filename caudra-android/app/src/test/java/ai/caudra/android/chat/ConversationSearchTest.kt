@@ -6,6 +6,10 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
+private const val VIEWPORT = 1000
+private const val MARGIN = 50
+private const val PIXEL = 0.5f
+
 class ConversationSearchTest {
     private val prompt = Message("user:1", Role.User, "One needle, two needles")
     private val thought = Message("thought:2", Role.Thought, "Looking")
@@ -71,6 +75,40 @@ class ConversationSearchTest {
         assertTrue(found.after.endsWith("…"))
         assertTrue(found.before.length + found.after.length < 100)
         assertEquals("[a-z]+", found.match)
+    }
+
+    @Test fun highlightsEveryCaseInsensitiveOccurrenceWithoutOverlap() {
+        assertEquals(listOf(0..1, 3..4), matchRanges("Aa aA", "aa"))
+        assertEquals(listOf(0..1, 2..3), matchRanges("aaaa", "aa"))
+        assertEquals(emptyList<IntRange>(), matchRanges("text", ""))
+        assertEquals(MAX_HIGHLIGHTS, matchRanges("x".repeat(MAX_HIGHLIGHTS * 2), "x").size)
+    }
+
+    @Test fun findExpandsMarkdownPagesOnlyAsFarAsTheMatch() {
+        val line = "filler\n"
+        val text = line.repeat(SHOWN_LINES * 2) + "needle\n" + line.repeat(SHOWN_LINES)
+        assertEquals(3, pagesShowing(text, 1, "NEEDLE"))
+        assertEquals(1, pagesShowing(text, 1, "absent"))
+        assertEquals(1, pagesShowing(line.repeat(SHOWN_LINES * 10) + "needle", 1, "needle"))
+    }
+
+    @Test fun aRowThatFitsMovesOnlyAsFarAsNeededToShowAllOfIt() {
+        assertEquals(0f, revealDelta(100, 200, null, VIEWPORT, MARGIN))
+        assertEquals((MARGIN + 50).toFloat(), revealDelta(-50, 200, 10f..30f, VIEWPORT, MARGIN))
+        assertEquals((VIEWPORT - MARGIN - 1100).toFloat(), revealDelta(900, 200, null, VIEWPORT, MARGIN))
+    }
+
+    @Test fun aLongRowPutsAnOffscreenMatchOnTheReadingLine() {
+        val delta = revealDelta(-3000, 5000, 2500f..2540f, VIEWPORT, MARGIN)
+        assertEquals(VIEWPORT * READING_LINE, -3000 + delta + 2500f, PIXEL)
+        assertEquals(0f, revealDelta(-2000, 5000, 2100f..2140f, VIEWPORT, MARGIN))
+    }
+
+    @Test fun aLongRowNeverLeavesAGapAboveItsTopOrBelowItsBottom() {
+        assertEquals((MARGIN + 2000).toFloat(), revealDelta(-2000, 5000, 20f..60f, VIEWPORT, MARGIN))
+        assertEquals((MARGIN + 2000).toFloat(), revealDelta(-2000, 5000, null, VIEWPORT, MARGIN))
+        val bottom = revealDelta(0, 5000, 4980f..5000f, VIEWPORT, MARGIN)
+        assertEquals((VIEWPORT - MARGIN).toFloat(), bottom + 5000)
     }
 
     @Test fun clippingKeepsSupplementaryCharactersIntact() {
