@@ -42,7 +42,8 @@ internal interface ServerStore {
 }
 
 internal enum class LockDelay(val minutes: Int, val label: String) {
-    Immediate(0, "Immediately"), Minute(1, "1 minute"), Five(5, "5 minutes"), Fifteen(15, "15 minutes"), Hour(60, "1 hour"),
+    Immediate(0, "Immediately"), Minute(1, "1 minute"), Five(5, "5 minutes"), Fifteen(15, "15 minutes"),
+    Hour(60, "1 hour"), Day(24 * 60, "24 hours"),
 }
 
 internal data class Access(val enabled: Boolean, val locked: Boolean, val delay: LockDelay = LockDelay.Five)

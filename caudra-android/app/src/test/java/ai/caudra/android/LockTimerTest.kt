@@ -1,6 +1,7 @@
 package ai.caudra.android
 
 import ai.caudra.android.network.LockDelay
+import java.util.concurrent.TimeUnit
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
@@ -18,6 +19,16 @@ class LockTimerTest {
         timer.stop(70_000, LockDelay.Minute)
         timer.start(130_000)
         timer.expire(130_001)
+        assertEquals(1, locks)
+    }
+
+    @Test fun dayDelayLocksExactlyTwentyFourHoursAfterLeaving() {
+        val day = TimeUnit.DAYS.toMillis(1)
+        timer.start(0)
+        assertEquals(day, timer.stop(1, LockDelay.Day))
+        timer.expire(day)
+        assertEquals(0, locks)
+        timer.start(day + 1)
         assertEquals(1, locks)
     }
 
