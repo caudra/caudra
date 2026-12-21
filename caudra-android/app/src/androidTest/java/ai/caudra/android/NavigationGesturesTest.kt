@@ -4,6 +4,8 @@ import ai.caudra.android.chat.EntryRow
 import ai.caudra.android.chat.Message
 import ai.caudra.android.chat.Role
 import ai.caudra.android.network.Session
+import ai.caudra.android.workspace.Catalog
+import ai.caudra.android.workspace.Place
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.lazy.LazyColumn
@@ -14,10 +16,12 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.TouchInjectionScope
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipe
 import androidx.compose.ui.test.swipeUp
@@ -88,6 +92,23 @@ class NavigationGesturesTest {
         ui.runOnIdle { enabled.value = false }
         content.performTouchInput { up() }
         ui.runOnIdle { assertEquals(emptyList<EdgeTarget>(), opened) }
+    }
+
+    @Test fun expandingAnEmptyStatusSearchKeepsTheQueryAndProject() {
+        val here = Place("App", "/app", "app")
+        val match = Session("1", "self", "Release", "App", "Run **checks**", "idle", 1, cwd = here.root)
+        val rows = listOf(match, match.copy(id = "2", title = "Elsewhere", cwd = "/elsewhere"),
+            match.copy(id = "3", title = "Other task", preview = "Build"))
+        val filter = mutableStateOf(Filter.Waiting)
+        ui.setContent { CaudraTheme {
+            Workspace(rows, filter.value, { filter.value = it }, {}, project = here.key) { Catalog(listOf(here)) }
+        } }
+        ui.onNode(hasSetTextAction()).performTextInput("checks")
+        ui.onNodeWithText("Show 1 match across all statuses").performClick()
+        ui.onNodeWithText("Run checks").assertIsDisplayed()
+        ui.onNodeWithText("Elsewhere").assertDoesNotExist()
+        ui.onNodeWithText("Other task").assertDoesNotExist()
+        ui.runOnIdle { assertEquals(Filter.All, filter.value) }
     }
 
     @Test fun sessionRowsArchiveLeftAndPinRightOnlyWhereAllowed() {
