@@ -2,7 +2,6 @@ package ai.caudra.android.notifications
 
 import ai.caudra.android.GuardedActivity
 import ai.caudra.android.LocalPhone
-import ai.caudra.android.PhonePreferences
 import ai.caudra.android.StepLine
 import ai.caudra.android.chat.previewText
 import android.os.Bundle
@@ -62,10 +61,10 @@ class ActiveSessionsActivity : GuardedActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        val phone = PhonePreferences(this).value
+        val phone = (application as TrackerApplication).phone
         val sessions = TrackerDeck.sessions(applicationContext)
         setContent {
-            CompositionLocalProvider(LocalPhone provides phone) {
+            CompositionLocalProvider(LocalPhone provides phone.value) {
                 GuardedContent {
                     val current by sessions.collectAsStateWithLifecycle(null)
                     ActiveSessions(current, ::review, ::unpin, ::finish)

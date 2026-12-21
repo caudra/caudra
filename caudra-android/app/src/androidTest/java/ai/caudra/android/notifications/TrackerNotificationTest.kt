@@ -2,6 +2,7 @@ package ai.caudra.android.notifications
 
 import ai.caudra.push.LiveCards
 import ai.caudra.push.LiveStore
+import ai.caudra.push.Previews
 import ai.caudra.push.PushNotifications
 import ai.caudra.push.Unfollow
 import ai.caudra.push.liveTag
@@ -114,9 +115,9 @@ class TrackerNotificationTest {
 
     @Test fun twoVisibleSessionsStayInPlaceUntilAnotherNeedsAttention() {
         assumeTrue(Build.VERSION.SDK_INT >= 36 && manager.canPostPromotedNotifications())
-        val original = store.countsOnly
+        val original = store.previews
         try {
-            store.countsOnly = false
+            store.previews = Previews.Full
             post(FIRST, steps = false)
             post(SECOND)
             post(THIRD)
@@ -131,7 +132,7 @@ class TrackerNotificationTest {
             assertEquals(listOf(open(THIRD), open(FIRST)), attention.actions.map { it.actionIntent })
             assertFalse(SECOND in attention.summary)
             assertEquals("1 waiting for you · +1 more", attention.extras.getString(Notification.EXTRA_SUB_TEXT))
-            store.countsOnly = true
+            store.previews = Previews.Hidden
             post(THIRD, rev = 4, state = "blocked")
             val hidden = await("counts only") { it[ACTIVE_TAG]?.summary?.startsWith("1. Needs your approval") == true }.getValue(ACTIVE_TAG)
             assertFalse("Private" in hidden.summary)
@@ -142,17 +143,42 @@ class TrackerNotificationTest {
             await("all dismissed") { it.isEmpty() }
             assertEquals(setOf(FIRST, SECOND, THIRD), pending().map { it.session }.toSet())
         } finally {
-            store.countsOnly = original
+            store.previews = original
         }
     }
 
     private val Notification.summary get() = extras.getCharSequence(Notification.EXTRA_BIG_TEXT).toString()
 
+    @Test fun restrictedPreviewsCoverSingleAndCombinedUpdatesAndTheirActions() {
+        assumeTrue(Build.VERSION.SDK_INT >= 36 && manager.canPostPromotedNotifications())
+        val original = store.previews
+        try {
+            store.previews = Previews.Titles
+            post(FIRST, title = "Build")
+            val single = await("title only") { first in it }.getValue(first)
+            assertEquals("Build", single.extras.getString(Notification.EXTRA_TITLE))
+            assertEquals("Step 1 of 1", single.extras.getString(Notification.EXTRA_TEXT))
+            post(SECOND, title = "Deploy")
+            val titles = combined()
+            assertTrue("Build" in titles.summary && "Deploy" in titles.summary)
+            assertFalse(PRIVATE_STEP in titles.summary)
+            assertEquals(listOf("Build", "Deploy"), titles.actions.map { it.title.toString() })
+            store.previews = Previews.Hidden
+            post(SECOND, state = "ended", rev = 3)
+            val hidden = await("hidden survivor") { it.keys == setOf(first) }.getValue(first)
+            assertFalse("Build" in hidden.extras.getString(Notification.EXTRA_TITLE).orEmpty())
+            assertEquals("Step 1 of 1", hidden.extras.getString(Notification.EXTRA_TEXT))
+            assertEquals(single.contentIntent, hidden.contentIntent)
+        } finally {
+            store.previews = original
+        }
+    }
+
     @Test fun compactStepsPreserveGapsAndCancellationAndNumberAmbiguousActions() {
         assumeTrue(Build.VERSION.SDK_INT >= 36 && manager.canPostPromotedNotifications())
-        val original = store.countsOnly
+        val original = store.previews
         try {
-            store.countsOnly = false
+            store.previews = Previews.Full
             val partial = JSONObject("""{"first":13,"done":14,"cancelled":1,"total":42,"focus":15,"items":[
                 {"text":"Build","status":"completed"},{"text":"Upload","status":"cancelled"},
                 {"text":"**Verify**","status":"in_progress"},{"text":"Publish","status":"pending"}]}""")
@@ -167,7 +193,7 @@ class TrackerNotificationTest {
             assertEquals(listOf("Open 1", "Open 2"), duplicate.actions.map { it.title.toString() })
             assertEquals(listOf(open(FIRST), open(SECOND)), duplicate.actions.map { it.actionIntent })
         } finally {
-            store.countsOnly = original
+            store.previews = original
         }
     }
 
@@ -192,18 +218,18 @@ class TrackerNotificationTest {
 
     @Test fun savedStepsRespectCountsOnlyWhenOpeningActiveSessions() {
         assumeTrue(Build.VERSION.SDK_INT >= 36)
-        val original = store.countsOnly
+        val original = store.previews
         fun tracked() = runBlocking { TrackerDeck.sessions(app).first().single { it.instance == instance } }
         try {
-            store.countsOnly = false
+            store.previews = Previews.Full
             post(FIRST)
             assertEquals(PRIVATE_STEP, tracked().progress?.current?.text)
-            store.countsOnly = true
+            store.previews = Previews.Hidden
             val hidden = tracked()
             assertNull(hidden.progress)
             assertEquals("Step 1 of 1", hidden.text.text)
         } finally {
-            store.countsOnly = original
+            store.previews = original
         }
     }
 
@@ -354,7 +380,7 @@ class TrackerNotificationTest {
         assertEquals(Notification.VISIBILITY_PRIVATE, card.visibility)
         assertEquals("Step 1 of 1", card.publicVersion.extras.getString(Notification.EXTRA_TEXT))
         assertFalse(card.publicVersion.extras.getString(Notification.EXTRA_TITLE).orEmpty().contains("Private"))
-        assertEquals(if (store.countsOnly) "Step 1 of 1" else "Step 1 of 1: $PRIVATE_STEP", card.extras.getString(Notification.EXTRA_TEXT))
+        assertEquals(if (store.previews == Previews.Full) "Step 1 of 1: $PRIVATE_STEP" else "Step 1 of 1", card.extras.getString(Notification.EXTRA_TEXT))
         assertTrue(card.extras.getString(Notification.EXTRA_SUB_TEXT).orEmpty().contains("2 subagents"))
         if (Build.VERSION.SDK_INT >= 36) assertEquals(Notification.ProgressStyle::class.java.name, card.extras.getString(Notification.EXTRA_TEMPLATE))
         assertNotNull(card.deleteIntent)

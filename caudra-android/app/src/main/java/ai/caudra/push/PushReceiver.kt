@@ -1,6 +1,5 @@
 package ai.caudra.push
 
-import ai.caudra.android.network.vault
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -230,7 +229,14 @@ internal data class AlertTexts(val shown: AlertText, val locked: AlertText)
  * what happened, never its detail or actions. A digest names sessions in its text, so the locked screen shows only
  * its count.
  */
-internal fun alertTexts(payload: JSONObject): AlertTexts {
+internal fun alertTexts(payload: JSONObject, previews: Previews = Previews.Full): AlertTexts {
+  if (previews != Previews.Full) {
+    val hidden = AlertText("Caudra", "Open Caudra to review")
+    val title = if (previews == Previews.Titles && payload.optString("id") != DIGEST_ID) {
+      payload.optString("name", payload.optString("title")).ifBlank { hidden.title }
+    } else hidden.title
+    return AlertTexts(hidden.copy(title = title), hidden)
+  }
   val title = payload.optString("title")
   val body = payload.optString("body")
   if (payload.optString("id") == DIGEST_ID) {
@@ -389,13 +395,11 @@ internal object PushNotifications {
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
       manager.createNotificationChannel(NotificationChannel(channel.id, channel.name, channel.importance))
     }
-    val protected = context.vault.enabled
-    val (shown, locked) = if (protected) {
-      val hidden = AlertText("Caudra", "Open Caudra to review")
-      AlertTexts(hidden, hidden)
-    } else alertTexts(payload)
+    val previews = context.notificationPreviews
+    val (shown, locked) = alertTexts(payload, previews)
     val path = payload.optString("url")
-    val detail = if (protected) AlertDetail(shown.body) else runCatching { alertDetail(payload) }.getOrElse { AlertDetail(shown.body) }
+    val detail = if (previews == Previews.Full) runCatching { alertDetail(payload) }.getOrElse { AlertDetail(shown.body) }
+      else AlertDetail(shown.body)
     val open = openIntent(context, path, instance)
     val notification = NotificationCompat.Builder(context, channel.id)
       .caudraIcon(context)

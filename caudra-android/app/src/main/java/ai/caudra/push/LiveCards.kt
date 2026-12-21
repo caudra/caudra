@@ -28,6 +28,7 @@ private const val WORKING_NEXT = "1"
 private const val UNFOLLOWS = "live.unfollows"
 private const val FOLLOW_TURNS = "live.followTurns"
 private const val COUNTS_ONLY = "live.countsOnly"
+private const val PREVIEWS = "notification.previews"
 private const val ACTION_UNPIN = "ai.caudra.push.live.UNPIN"
 private const val ACTION_SWIPED = "ai.caudra.push.live.SWIPED"
 private const val UNPIN_REQUEST = 1
@@ -51,6 +52,13 @@ private val SEGMENT_COLORS = mapOf(
 
 /** Guards every read-modify-write of the live records: the push service, the dismiss receiver and the app all write them. */
 private val LOCK = Any()
+
+internal enum class Previews(val label: String) {
+  Full("Titles and details"), Titles("Session titles only"), Hidden("Hide titles and details")
+}
+
+internal val Context.notificationPreviews: Previews
+  get() = if (vault.enabled) Previews.Hidden else LiveStore(this).previews
 
 internal interface LivePresentation {
   fun presentLive(instance: String, payload: JSONObject?): Boolean
@@ -121,9 +129,15 @@ internal class LiveStore(context: Context) {
     get() = preferences.getBoolean(FOLLOW_TURNS, true)
     set(value) { preferences.edit().putBoolean(FOLLOW_TURNS, value).apply() }
 
-  var countsOnly: Boolean
-    get() = preferences.getBoolean(COUNTS_ONLY, false)
-    set(value) { preferences.edit().putBoolean(COUNTS_ONLY, value).apply() }
+  var previews: Previews
+    get() {
+      val saved = preferences.getString(PREVIEWS, null)
+        ?: return if (preferences.getBoolean(COUNTS_ONLY, false)) Previews.Hidden else Previews.Full
+      return Previews.entries.find { it.name == saved } ?: Previews.Hidden
+    }
+    set(value) {
+      preferences.edit().putString(PREVIEWS, value.name).putBoolean(COUNTS_ONLY, value != Previews.Full).apply()
+    }
 }
 
 internal object LiveCards {
@@ -206,12 +220,12 @@ internal object LiveCards {
   private fun followEvent(instance: String, node: String, session: String, generation: Long): Bundle =
     bundleOf("instance" to instance, "node" to node, "session" to session, "gen" to generation.toDouble())
 
-  private fun card(context: Context, snapshot: LiveSnapshot, instance: String, now: Long, countsOnly: Boolean): Notification {
+  private fun card(context: Context, snapshot: LiveSnapshot, instance: String, now: Long, previews: Previews): Notification {
     val manager = NotificationManagerCompat.from(context)
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
       manager.createNotificationChannel(NotificationChannel(LIVE_CHANNEL, CHANNEL_NAME, NotificationManager.IMPORTANCE_LOW))
     }
-    val text = cardText(snapshot, countsOnly)
+    val text = cardText(snapshot, countsOnly = previews != Previews.Full)
     val content = notificationPreview(text.text)
     val open = PushNotifications.openIntent(context, snapshot.url, instance)
     val public = NotificationCompat.Builder(context, LIVE_CHANNEL)
@@ -221,7 +235,7 @@ internal object LiveCards {
       .build()
     val builder = NotificationCompat.Builder(context, LIVE_CHANNEL)
       .caudraIcon(context)
-      .setContentTitle(if (context.vault.enabled) text.publicTitle else notificationPreview(text.title))
+      .setContentTitle(if (previews == Previews.Hidden) text.publicTitle else notificationPreview(text.title))
       .setContentText(content)
       .setSubText(text.subText)
       .setCategory(NotificationCompat.CATEGORY_PROGRESS)
@@ -254,9 +268,9 @@ internal object LiveCards {
 
   fun postDetails(context: Context, instance: String, snapshots: List<LiveSnapshot>) {
     val now = System.currentTimeMillis()
-    val countsOnly = context.vault.enabled || LiveStore(context).countsOnly
+    val previews = context.notificationPreviews
     val cards = snapshots.filter { timeoutMillis(it, now) > 0 }.associate { snapshot ->
-      liveTag(instance, snapshot.node, snapshot.session) to card(context, snapshot, instance, now, countsOnly)
+      liveTag(instance, snapshot.node, snapshot.session) to card(context, snapshot, instance, now, previews)
     }
     reconcile(context, instance, cards)
   }

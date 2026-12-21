@@ -11,6 +11,7 @@ import ai.caudra.android.network.unavailable
 import ai.caudra.android.network.vault
 import ai.caudra.android.notifications.NotificationTarget
 import ai.caudra.android.notifications.PushManager
+import ai.caudra.android.notifications.TrackerApplication
 import ai.caudra.android.notifications.notificationTarget
 import ai.caudra.android.share.Shares
 import ai.caudra.android.terminal.TerminalChoice
@@ -64,7 +65,7 @@ internal data class HubState(
 internal class HubModel(app: Application) : AndroidViewModel(app) {
     private val preferences = app.getSharedPreferences("navigation", Context.MODE_PRIVATE)
     private val cache = SessionCache(app)
-    val phone = PhonePreferences(app)
+    val phone = (app as TrackerApplication).phone
     private val outboxes = mutableMapOf<String, Outbox>()
     private val launches = mutableMapOf<String, Launches>()
     private val drafts = mutableMapOf<String, ChatDrafts>()

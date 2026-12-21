@@ -10,11 +10,14 @@ import ai.caudra.android.notifications.Preference
 import ai.caudra.android.notifications.TrackerApplication
 import ai.caudra.push.LiveCards
 import android.app.Application
+import android.content.ActivityNotFoundException
+import android.content.Intent
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.provider.Settings
 import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.view.WindowManager.LayoutParams.FLAG_SECURE
 import androidx.activity.compose.LocalActivity
@@ -54,6 +57,7 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -63,6 +67,7 @@ import androidx.compose.ui.unit.dp
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.withResumed
 import java.util.concurrent.TimeUnit
@@ -185,12 +190,13 @@ internal class LockPrompt(app: Application) : AndroidViewModel(app) {
 abstract class GuardedActivity : FragmentActivity() {
     internal val prompt by viewModels<LockPrompt>()
     private lateinit var biometric: BiometricPrompt
-    private val protection get() = (application as TrackerApplication).protection
+    private val app get() = application as TrackerApplication
+    private val secure get() = vault.enabled || app.phone.value.screenSecurity
     private var showingLock = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        if (vault.enabled) window.addFlags(FLAG_SECURE)
+        if (secure) window.addFlags(FLAG_SECURE)
         window.decorView.viewTreeObserver.addOnPreDrawListener { !vault.access.value.locked || showingLock }
         biometric = BiometricPrompt(this, object : BiometricPrompt.AuthenticationCallback() {
             override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
@@ -204,7 +210,8 @@ abstract class GuardedActivity : FragmentActivity() {
     }
 
     override fun onStart() {
-        protection.start()
+        app.protection.start()
+        if (secure) window.addFlags(FLAG_SECURE)
         super.onStart()
     }
 
@@ -213,7 +220,7 @@ abstract class GuardedActivity : FragmentActivity() {
             biometric.cancelAuthentication()
             vault.cancelChallenge()
         }
-        protection.stop(isChangingConfigurations)
+        app.protection.stop(isChangingConfigurations)
         super.onStop()
     }
 
@@ -235,9 +242,9 @@ abstract class GuardedActivity : FragmentActivity() {
         val access by vault.access.collectAsState()
         val holder = rememberSaveableStateHolder()
         SideEffect { showingLock = access.locked }
-        if (access.enabled) DisposableEffect(window) {
+        if (access.enabled || LocalPhone.current.screenSecurity) DisposableEffect(window) {
             window.addFlags(FLAG_SECURE)
-            onDispose { if (!vault.enabled) window.clearFlags(FLAG_SECURE) }
+            onDispose { if (!secure) window.clearFlags(FLAG_SECURE) }
         }
         AppTheme(window) {
             if (access.locked) {
@@ -268,8 +275,12 @@ abstract class GuardedActivity : FragmentActivity() {
 internal fun LockSettings(access: Access) {
     val activity = LocalActivity.current as? GuardedActivity ?: return
     val prompt = activity.prompt
-    val available = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
-        BiometricManager.from(activity).canAuthenticate(AUTHENTICATORS) == BiometricManager.BIOMETRIC_SUCCESS
+    var available by remember { mutableStateOf(false) }
+    LifecycleResumeEffect(Unit) {
+        available = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+            BiometricManager.from(activity).canAuthenticate(AUTHENTICATORS) == BiometricManager.BIOMETRIC_SUCCESS
+        onPauseOrDispose { }
+    }
     Preference("Require unlock", access.enabled, !prompt.busy && (access.enabled || available)) {
         activity.authenticate(if (it) LockAction.Enable else LockAction.Disable)
     }
@@ -280,7 +291,16 @@ internal fun LockSettings(access: Access) {
     }
     Text(explanation, style = MaterialTheme.typography.bodyMedium)
     prompt.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-    if (!available && !access.enabled) return
+    if (!available && !access.enabled) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) TextButton({
+            try {
+                activity.startActivity(Intent(Settings.ACTION_SECURITY_SETTINGS))
+            } catch (_: ActivityNotFoundException) {
+                activity.startActivity(Intent(Settings.ACTION_SETTINGS))
+            }
+        }) { Text("Open Android security settings") }
+        return
+    }
     Text("App lock blocks screenshots and hides notification details and recent chat shortcuts. Open Caudra to answer requests and catch up on missed alerts.",
         style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
     if (!access.enabled) {
