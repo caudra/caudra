@@ -4494,8 +4494,8 @@ mod tests {
                 question,
                 pick: pick.iter().map(|&label| label.to_owned()).collect(),
                 custom: custom.map(str::to_owned),
+                why: None,
             }],
-            why: None,
         }
     }
 

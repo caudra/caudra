@@ -203,10 +203,10 @@ Sessions with `btw/clarify` also offer `btw/suggest` to propose answers in the c
 3. Read `suggestion` from `_caudra/btw/ended`. For example:
 
 ```json
-{"answers": [{"question": 1, "pick": ["eu"]}], "why": "The deploy already runs in eu."}
+{"answers": [{"question": 1, "pick": ["eu"], "why": "The deploy already runs in eu."}]}
 ```
 
-`question` counts from 1. `pick` holds offered labels, `custom` holds typed text, and `why` is optional. When the model's reply does not match `clarify.questions`, Caudra asks once more in the same thread and says what was wrong. A second mismatch ends `answered` without `suggestion`, and its `answer` text is still there to show or copy.
+`question` counts from 1. `pick` holds offered labels, `custom` holds typed text, and the optional `why` gives the reason for that answer. A single-answer question has either one `pick` or `custom`, never both. A multiple-answer question may have `custom` beside its picks. When the model's reply does not match `clarify.questions`, Caudra asks once more in the same thread and says what was wrong. A second mismatch ends `answered` without `suggestion`, and its `answer` text is still there to show or copy.
 
 Missing `clarify.questions`, over 64 questions, over 64 options per question, or over 64 KiB of labels return `invalid_params`.
 
