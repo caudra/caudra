@@ -64,7 +64,7 @@ function ChatOptions({ chat }: { chat: PrivateChat }) {
     const catalog = startModels(state, chat.node)
     return catalog?.models.find((item) => item.id === (chat.model ?? catalog.defaultModel))
   })
-  const efforts = chats.stepped(chat.node) && model ? model.efforts : []
+  const efforts = chats.takesOptions(chat.node) && model ? model.efforts : []
   if (efforts.length === 0 && !chat.offersYolo) return null
   return (
     <div className="composer-bar">

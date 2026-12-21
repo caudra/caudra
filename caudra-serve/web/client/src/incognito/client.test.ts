@@ -177,6 +177,28 @@ test("a machine that offers YOLO hears the switch mid-turn, settles prompts, and
   expect(second.sent[0]).toMatchObject({ effort: EFFORT, yolo: true })
 })
 
+test("a switch made before the machine has the question reaches it right after, and one made after the turn never does", async () => {
+  const { chats, opened } = setup(undefined, { ...STEPS, yolo: true })
+  await chats.available(SELF_NODE)
+  const id = chats.start({ ...PLACE, text: SECRET })
+  chats.yolo(id, true)
+  const first = await opened()
+  expect(first.sent).toEqual([expect.not.objectContaining({ yolo: true }), { type: "yolo", on: true }])
+  first.message({ type: "done", answer: REPLY })
+  chats.yolo(id, false)
+  expect(first.sent).toHaveLength(2)
+})
+
+test("a machine from before chat options answers in steps without the chosen effort", async () => {
+  const { chats, opened } = setup(undefined, STEPS)
+  await chats.available(SELF_NODE)
+  expect(chats.takesOptions(SELF_NODE)).toBe(false)
+  chats.start({ ...PLACE, text: SECRET, effort: EFFORT })
+  const first = await opened()
+  expect(first.sent[0]).toMatchObject({ version: 2 })
+  expect(first.sent[0]).not.toHaveProperty("effort")
+})
+
 test("a machine that withholds YOLO never hears the switch", async () => {
   const { chats, opened } = setup(undefined, { ...STEPS, yolo: false })
   await chats.available(SELF_NODE)

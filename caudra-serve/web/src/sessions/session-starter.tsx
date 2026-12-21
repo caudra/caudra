@@ -96,7 +96,7 @@ export default function SessionStarter({
   const picking = choosing === "inline" || choosing === "explicit"
   const ready = online && !busy && target && !wrongProject && !refusal && !missing && !missingModel && !uncertain && !stale && fresh !== undefined
     && (!incognito || (offersIncognito && !card && !fresh && available === true))
-  const offersEffort = !incognito || (available === true && store.getState().incognito.stepped(node))
+  const offersEffort = !incognito || (available === true && store.getState().incognito.takesOptions(node))
   const sending = sends && text.trim() !== ""
   const ActionIcon = sending ? ArrowUpIcon : MessageSquarePlusIcon
 

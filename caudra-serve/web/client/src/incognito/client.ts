@@ -272,24 +272,25 @@ export function createIncognito(deps: Dependencies) {
     async available(node: NodeId) {
       try {
         const response = await request(`${path(node)}${LIST_VERSIONS}`)
-        const { version, versions: spoken = [version], yolo = false } = capability.parse(await response.json())
+        const { version, versions: spoken = [version], yolo } = capability.parse(await response.json())
         const best = spoken.includes(STEPS) ? STEPS : spoken.includes(TEXT_ONLY) ? TEXT_ONLY : null
         if (best === null) return false
         versions.set(node, best)
-        yolos.set(node, best === STEPS && yolo)
+        if (best === STEPS && yolo !== undefined) yolos.set(node, yolo)
+        else yolos.delete(node)
         return true
       } catch (error) {
         if (error instanceof SignedOut) deps.signedOut?.()
         return false
       }
     },
-    /** Whether `node`, once found available, answers in a chat's steps and so takes an effort. */
-    stepped: (node: NodeId) => versions.get(node) === STEPS,
+    /** Whether `node`, once found available, takes a chat's effort and YOLO: the nodes whose capability says whether they offer YOLO. */
+    takesOptions: (node: NodeId) => yolos.has(node),
     start({ text = "", sends = true, ...target }: Target & { text?: string; sends?: boolean }) {
       const id = randomId()
       const session = reduce(emptySession(id, target.cwd, target.node), [{ type: "ready" }])
       const memory = memoryFor(versions.get(target.node))
-      const effort = memory.version === STEPS ? target.effort : undefined
+      const effort = yolos.has(target.node) ? target.effort : undefined
       state.setState({ [id]: { ...target, effort, id, draft: text, running: false, permissions: [], session, memory, offersYolo: yolos.get(target.node) ?? false, yolo: false } })
       if (sends) send(id)
       return id

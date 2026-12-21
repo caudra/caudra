@@ -231,6 +231,7 @@ async fn serve(
     if closed.is_cancelled() || state.stop.is_cancelled() {
         return;
     }
+    let stepped = turn.version == VERSION;
     let (events_sender, events) = flume::bounded(QUEUED_UPDATES);
     let (decisions, decided) = flume::unbounded();
     let (trigger, cancel) = CancelToken::new();
@@ -254,6 +255,7 @@ async fn serve(
             policy_changes: &mut policy_changes,
             cap: max_permission_mode.as_ref(),
             cwd: &cwd,
+            stepped,
         },
         limits,
         gone(closed, &state.stop),
@@ -340,6 +342,8 @@ struct Relay<'a> {
     policy_changes: &'a mut Option<watch::Receiver<Arc<PolicySnapshot>>>,
     cap: Option<&'a PermissionMode>,
     cwd: &'a Path,
+    /// Whether the turn answers in steps, the only kind a `yolo` steer may change.
+    stepped: bool,
 }
 
 async fn relay(
@@ -355,8 +359,10 @@ async fn relay(
         policy_changes,
         cap,
         cwd,
+        stepped,
     } = relay;
     let mut asked = HashSet::new();
+    let mut yolo = None;
     let mut ping = time::interval(limits.ping_interval);
     let mut heard = Instant::now();
     let mut gone = pin!(gone);
@@ -377,7 +383,11 @@ async fn relay(
                     }
                     _ => {}
                 }
-                if !emit(socket, &update, limits).await {
+                let sent = tokio::select! {
+                    sent = emit(socket, &update, limits) => sent,
+                    reason = revoked(policy_changes, cwd, cap) => return Ending::Revoked(reason),
+                };
+                if !sent {
                     return Ending::Gone;
                 }
                 if last {
@@ -393,8 +403,10 @@ async fn relay(
                                 let _ = decisions.send(Decision { id, allow }.into());
                             }
                         }
+                        Ok(Steer::Yolo { .. }) if !stepped => return Ending::Unsupported,
                         Ok(Steer::Yolo { on }) => {
-                            if !on || allows_yolo(cap) {
+                            if yolo != Some(on) && (!on || allows_yolo(cap)) {
+                                yolo = Some(on);
                                 let _ = decisions.send(Control::Yolo(on));
                             }
                         }
@@ -733,12 +745,30 @@ mod tests {
     }
 
     #[test]
-    fn a_yolo_steer_reaches_the_turn_and_the_socket_stays_open() {
+    fn a_text_only_turn_refuses_a_yolo_steer() {
+        let rig = Rig::new(true);
+        let mut client = rig.open();
+        let mut request = rig.request();
+        request["version"] = json!(TEXT_ONLY_VERSION);
+
+        rig.say(&mut client, &request);
+        rig.next_update(&mut client);
+        rig.say(&mut client, &json!({ TYPE_FIELD: "yolo", "on": true }));
+
+        assert_eq!(
+            rig.close_code(&mut client),
+            Some(u16::from(CloseCode::Unsupported))
+        );
+    }
+
+    #[test]
+    fn a_yolo_steer_reaches_the_turn_once_and_the_socket_stays_open() {
         let rig = Rig::new(true);
         let mut client = rig.open();
 
         rig.say(&mut client, &rig.request());
         rig.next_update(&mut client);
+        rig.say(&mut client, &json!({ TYPE_FIELD: "yolo", "on": true }));
         rig.say(&mut client, &json!({ TYPE_FIELD: "yolo", "on": true }));
         rig.say(&mut client, &permission(PERMISSION_ID, true));
 
