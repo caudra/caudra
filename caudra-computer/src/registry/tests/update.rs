@@ -6,18 +6,19 @@ use caudra_storage::computers::ComputerKind;
 use test_case::test_case;
 
 use super::{
-    BOOT_SHELL, FIRST, Fixture, IMAGE, IMAGE_USER, NAME, OTHER, block_on, draft, linked, preview,
-    publish, request, restricted_request, user_image,
+    FIRST, Fixture, IMAGE, IMAGE_USER, NAME, OTHER, block_on, draft, linked, preview, publish,
+    request, restricted_request, user_image,
 };
-use crate::backend::{Cancel, Command};
+use crate::backend::Cancel;
 use crate::fake::CannedExec;
 use crate::firewall::{Policy, package_mirrors};
 use crate::registry::update::{
-    ARGV0, CHECK, DIRECT, MIRRORS, MIRRORS_BLOCKED, NO_NETWORK, SCRIPT, TEMPORARY, UNCHANGED_EXIT,
-    UNSUPPORTED, UNSUPPORTED_EXIT,
+    CHECK, DIRECT, MIRRORS, MIRRORS_BLOCKED, NO_NETWORK, TEMPORARY, UNCHANGED_EXIT, UNSUPPORTED,
+    UNSUPPORTED_EXIT, update_command,
 };
 use crate::registry::{
-    Computers, CreateRequest, UpdatePhase, UpdatePlan, UpdateProgress, UpdateResult, UpdateSkip,
+    Computers, CreateRequest, UpdatePhase, UpdatePlan, UpdateProgress, UpdateReport, UpdateResult,
+    UpdateSkip,
 };
 
 const UBUNTU: &[u8] = b"ubuntu\n";
@@ -26,15 +27,6 @@ const FAILED_EXIT: i32 = 100;
 const APT_ERROR: &str = "E: Unable to fetch some archives";
 const PROGRESS_LINE: &str = "Unpacking libc6";
 const THIRD: &str = "third";
-const SCRIPT_FLAGS: &str = "-ec";
-
-fn update_command(mode: &str) -> Command {
-    Command::Argv(
-        [BOOT_SHELL, SCRIPT_FLAGS, SCRIPT, ARGV0, mode]
-            .map(str::to_owned)
-            .to_vec(),
-    )
-}
 
 fn answer(fixture: &Fixture, mode: &str, stdout: &[u8], code: i32) {
     fixture.backend.on_exec(
@@ -110,7 +102,11 @@ fn an_independent_computer_is_upgraded_and_left_as_it_was(keep_running: bool, re
         let results = computers
             .update_all(
                 &plan.targets,
-                &|_, progress: UpdateProgress| phases.lock().unwrap().push(progress),
+                &|_, report| {
+                    if let UpdateReport::Progress(progress) = report {
+                        phases.lock().unwrap().push(progress);
+                    }
+                },
                 &Cancel::never(),
             )
             .await;
@@ -299,10 +295,9 @@ fn a_template_update_publishes_a_version_its_followers_restart_into() {
         assert_eq!(followers.len(), 1);
         let before = &followers[0];
         assert!(before.state.is_some_and(|state| state.is_up()));
-        computers
-            .restart(follower.record.id, before.lifecycle.boot)
-            .await
-            .unwrap();
+        let restarted = computers.restart_followers(template).await.unwrap();
+        assert_eq!(restarted.len(), 1);
+        assert!(restarted[0].0 == OTHER && restarted[0].1.is_ok());
         let after = computers.get(OTHER).await.unwrap();
         let systems = computers.systems(template).await.unwrap();
         let latest = systems
@@ -381,8 +376,8 @@ fn a_cancelled_upgrade_is_killed_and_the_computer_restored() {
             .await
             .unwrap();
         let (canceller, cancel) = Cancel::new();
-        let report = |_, progress: UpdateProgress| {
-            if progress.line.is_some() {
+        let report = |_, report| {
+            if let UpdateReport::Progress(UpdateProgress { line: Some(_), .. }) = report {
                 canceller.cancel();
             }
         };

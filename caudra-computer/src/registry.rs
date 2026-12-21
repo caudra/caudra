@@ -74,7 +74,11 @@ pub use templates::initial_home::InitialHomeRequest;
 pub use templates::jobs::ForegroundJob;
 use templates::runtime;
 pub use templates::{DraftRequest, LinkedRequest};
-pub use update::{UpdatePhase, UpdatePlan, UpdateProgress, UpdateResult, UpdateSkip, UpdateTarget};
+#[cfg(debug_assertions)]
+pub use update::{CHECK as UPDATE_CHECK, DIRECT as UPDATE_DIRECT, update_command};
+pub use update::{
+    UpdatePhase, UpdatePlan, UpdateProgress, UpdateReport, UpdateResult, UpdateSkip, UpdateTarget,
+};
 
 /// `created_by` for a computer a person made rather than a session.
 pub const USER_CREATOR: &str = "user";

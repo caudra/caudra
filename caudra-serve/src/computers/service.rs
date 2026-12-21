@@ -51,6 +51,7 @@ use super::ComputerRefusal;
 use super::codrive::CoDrives;
 use super::launches::Jobs;
 use super::streams::Streams;
+use super::updates::Updates;
 use super::windows::WindowReads;
 use crate::link::spawn_blocking;
 use crate::node::{NodeChanges, SessionNames};
@@ -284,6 +285,7 @@ pub(crate) struct ComputerService {
     streams: Streams,
     codrives: CoDrives,
     pub(super) jobs: Jobs,
+    pub(super) updates: Updates,
     names: Mutex<SessionNames>,
 }
 
@@ -335,6 +337,7 @@ impl ComputerService {
             streams: Streams::default(),
             codrives: CoDrives::default(),
             jobs: Jobs::default(),
+            updates: Updates::default(),
             names: Mutex::default(),
         }
     }
@@ -662,7 +665,7 @@ impl ComputerService {
     }
 
     /// Lists the computers in a task of its own, which tells the change a stop made.
-    fn relist(self: Arc<Self>) {
+    pub(super) fn relist(self: Arc<Self>) {
         tokio::spawn(async move {
             if let Err(error) = self.list().await {
                 tracing::debug!(%error, "could not list the computers after a change");

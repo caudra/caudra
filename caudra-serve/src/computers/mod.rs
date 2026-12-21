@@ -16,6 +16,7 @@ mod service;
 mod streams;
 mod templates;
 mod unavailable;
+mod updates;
 mod viewer;
 mod windows;
 
@@ -644,6 +645,7 @@ pub(crate) fn routes() -> Router<Arc<NodeState>> {
                 .layer(DefaultBodyLimit::max(templates::INITIAL_HOME_LIMIT)),
         )
         .route(launches::PATH, post(launches::apply))
+        .route(updates::PATH, post(updates::apply))
         .route(firewall::PATH, get(firewall::list).post(firewall::apply))
         .route(IMAGES_PATH, get(images))
         .route(INSPECT_PATH, post(inspect))
@@ -1186,11 +1188,13 @@ mod tests {
     use caudra_computer::backend::ImageInfo;
     use caudra_computer::catalog::USER_LABEL;
     use caudra_computer::fake::{
-        FAILED_CREATE, FAKE_MACHINE_CPUS, FAKE_MACHINE_MEMORY_MIB, OUT_OF_MEMORY,
+        CannedExec, FAILED_CREATE, FAKE_MACHINE_CPUS, FAKE_MACHINE_MEMORY_MIB, OUT_OF_MEMORY,
     };
     use caudra_computer::name::RESERVED_NAMES;
     use caudra_computer::progress::Phase;
-    use caudra_computer::registry::{MAX_PROJECT_BYTES, TEMPLATE_PROTOCOL};
+    use caudra_computer::registry::{
+        MAX_PROJECT_BYTES, TEMPLATE_PROTOCOL, UPDATE_CHECK, UPDATE_DIRECT, update_command,
+    };
     use caudra_config::ComputersConfig;
     use futures_util::{SinkExt, StreamExt};
     use http::Method;
@@ -1258,6 +1262,8 @@ mod tests {
     const NEXT_START: &str = "next_start";
     const RESTART: &str = "restart";
     const DISK_ONLY_GROWS: &str = "a computer's disk only grows";
+    const OS_ID: &[u8] = b"ubuntu\n";
+    const UPGRADE_LINE: &str = "Unpacking libc6";
 
     type Socket = WebSocketStream<TcpStream>;
 
@@ -1820,6 +1826,110 @@ mod tests {
         let rows = json_of(&rig.as_secret(Method::GET, COMPUTERS_PATH, None));
         assert_eq!(rows.as_array().unwrap().len(), 1);
         assert_eq!(rows[0]["id"], copy["id"]);
+    }
+
+    /// Makes every computer of `rig` an Ubuntu whose upgrade prints [`UPGRADE_LINE`], and
+    /// then runs until it is killed when `hangs`.
+    fn upgradable(rig: &Rig, hangs: bool) {
+        let backend = rig.server.server.computers().fake_backend().unwrap();
+        let canned = |stdout: &[u8], hangs| CannedExec {
+            stdout: stdout.to_vec(),
+            hangs,
+            ..CannedExec::default()
+        };
+        backend.on_exec(update_command(UPDATE_CHECK), canned(OS_ID, false));
+        backend.on_exec(
+            update_command(UPDATE_DIRECT),
+            canned(UPGRADE_LINE.as_bytes(), hangs),
+        );
+    }
+
+    fn update_request(rig: &Rig, mut body: Value) -> Reply {
+        body["protocol"] = updates::PROTOCOL.into();
+        rig.as_secret(Method::POST, updates::PATH, Some(body))
+    }
+
+    /// Update job `job` once it ended, or as it stands after [`WAIT`].
+    fn update_ended(rig: &Rig, job: &Value) -> Value {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let status = json_of(&update_request(
+                rig,
+                json!({"action": "status", "job": job}),
+            ));
+            if status["finished"] == true || Instant::now() > deadline {
+                return status;
+            }
+            thread::sleep(POLL);
+        }
+    }
+
+    #[test]
+    fn an_update_job_upgrades_each_computer_and_reports_until_it_ends() {
+        let rig = Rig::start();
+        rig.created(NAME);
+        upgradable(&rig, false);
+        let unversioned = json!({"action": "plan"});
+        assert_eq!(
+            rig.as_secret(Method::POST, updates::PATH, Some(unversioned))
+                .status,
+            StatusCode::CONFLICT
+        );
+        let plan = json_of(&update_request(&rig, json!({"action": "plan"})));
+        assert_eq!(plan["targets"][0]["name"], NAME);
+        assert_eq!(plan["targets"][0]["running"], true);
+
+        let started = update_request(&rig, json!({"action": "start"}));
+        assert_eq!(started.status, StatusCode::OK, "{}", started.body);
+        let job = &json_of(&started)["job"];
+        let ended = update_ended(&rig, job);
+
+        assert_eq!(ended["items"][0]["result"]["result"], "updated");
+        assert_eq!(ended["items"][0]["target"]["name"], NAME);
+        let listed = json_of(&update_request(&rig, json!({"action": "list"})));
+        assert_eq!(listed["jobs"][0]["job"], *job);
+        assert_eq!(rig.settled(NAME)["state"], RUNNING);
+        let unknown = json!({"action": "status", "job": job.as_u64().unwrap() + 1});
+        assert_eq!(update_request(&rig, unknown).status, StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn a_running_update_refuses_another_until_it_is_cancelled() {
+        let rig = Rig::start();
+        rig.created(NAME);
+        upgradable(&rig, true);
+        let start = || update_request(&rig, json!({"action": "start"}));
+        let started = start();
+        assert_eq!(started.status, StatusCode::OK, "{}", started.body);
+        let job = &json_of(&started)["job"];
+
+        assert_eq!(start().status, StatusCode::CONFLICT);
+        let cancelled = update_request(&rig, json!({"action": "cancel", "job": job}));
+        assert_eq!(cancelled.status, StatusCode::OK, "{}", cancelled.body);
+        let ended = update_ended(&rig, job);
+
+        assert_eq!(ended["items"][0]["result"]["result"], "cancelled");
+        assert_eq!(start().status, StatusCode::OK);
+    }
+
+    #[test]
+    fn restarting_after_an_update_checks_the_boot_it_names() {
+        let rig = Rig::start();
+        let computer = rig.created(NAME);
+        let boot = computer["lifecycle"]["boot"].as_u64().unwrap();
+        let restart = |boot| {
+            let targets = json!([{"id": computer["id"], "boot": boot}]);
+            json_of(&update_request(
+                &rig,
+                json!({"action": "restart", "targets": targets}),
+            ))
+        };
+
+        assert!(restart(boot + 1)["results"][0]["error"].is_string());
+        assert!(restart(boot)["results"][0]["error"].is_null());
+        let restarted = rig.settled(NAME);
+        assert_eq!(restarted["state"], RUNNING);
+        assert!(restarted["lifecycle"]["boot"].as_u64().unwrap() > boot);
     }
 
     fn initial_home_draft(rig: &Rig, id: &str, boot: u64, revision: &Value) -> Value {

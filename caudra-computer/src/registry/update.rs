@@ -11,13 +11,15 @@ use super::guest::root_script;
 use super::{
     BusyRun, Computer, Computers, NetworkDevice, RegistryError, gone, runtime, until_cancelled,
 };
+#[cfg(debug_assertions)]
+use crate::backend::Command;
 use crate::backend::{BackendError, Cancel, ExecEvent, ExecRun, ExecSpec};
 use crate::firewall::{Mode, Policy, package_mirrors};
 
 pub(super) const SCRIPT: &str = include_str!("../../../computer-images/update-system.sh");
 pub(super) const ARGV0: &str = "caudra-update";
-pub(super) const CHECK: &str = "check";
-pub(super) const DIRECT: &str = "direct";
+pub const CHECK: &str = "check";
+pub const DIRECT: &str = "direct";
 pub(super) const MIRRORS: &str = "mirrors";
 pub(super) const UNSUPPORTED_EXIT: i32 = 3;
 pub(super) const UNCHANGED_EXIT: i32 = 4;
@@ -31,6 +33,12 @@ const NO_TEMPLATE: &str = "its template is missing";
 pub(super) const UNSUPPORTED: &str = "its system uses none of apt, dnf, apk and pacman";
 pub(super) const MIRRORS_BLOCKED: &str =
     "its firewall blocks its package mirrors. Allow them first";
+
+/// The command an update runs as root in `mode`, which fake backends answer in tests.
+#[cfg(debug_assertions)]
+pub fn update_command(mode: &str) -> Command {
+    root_script(SCRIPT, &[ARGV0, mode]).command
+}
 
 /// A computer an update upgrades: an independent one, or a template's draft.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,6 +81,12 @@ pub struct UpdateProgress {
     pub phase: UpdatePhase,
     /// The last line the upgrade wrote.
     pub line: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateReport {
+    Progress(UpdateProgress),
+    Finished(UpdateResult),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -215,28 +229,31 @@ impl Computers {
     }
 
     /// Updates `targets` side by side, a stopped one only while `[computers] max_running`
-    /// leaves room to start it. `report` hears each target's progress by its index.
+    /// leaves room to start it. `report` hears each target's progress and result by its index.
     pub async fn update_all(
         &self,
         targets: &[UpdateTarget],
-        report: &(dyn Fn(usize, UpdateProgress) + Send + Sync),
+        report: &(dyn Fn(usize, UpdateReport) + Send + Sync),
         cancel: &Cancel,
     ) -> Vec<UpdateResult> {
         let slots = Semaphore::new(self.free_slots().await.clamp(1, targets.len().max(1)));
         join_all(targets.iter().enumerate().map(|(index, target)| {
             let slots = &slots;
             async move {
-                let item = |progress| report(index, progress);
-                let _slot = if target.running {
+                let item = |progress| report(index, UpdateReport::Progress(progress));
+                let slot = if target.running {
                     None
                 } else {
                     item(UpdateProgress::of(UpdatePhase::Waiting));
-                    match until_cancelled(cancel, slots.acquire()).await {
-                        Some(Ok(slot)) => Some(slot),
-                        _ => return UpdateResult::Cancelled,
-                    }
+                    until_cancelled(cancel, slots.acquire()).await
                 };
-                self.update(target, &item, cancel).await
+                let result = if target.running || matches!(slot, Some(Ok(_))) {
+                    self.update(target, &item, cancel).await
+                } else {
+                    UpdateResult::Cancelled
+                };
+                report(index, UpdateReport::Finished(result.clone()));
+                result
             }
         }))
         .await
@@ -450,6 +467,24 @@ impl Computers {
                     && computer.lifecycle.pinned.is_none()
             })
             .collect())
+    }
+
+    /// Restarts each running follower of template `template`, so it runs the latest version.
+    /// Each one's name and how its restart went.
+    pub async fn restart_followers(
+        &self,
+        template: ComputerId,
+    ) -> Result<Vec<(String, Result<(), RegistryError>)>, RegistryError> {
+        let mut restarted = Vec::new();
+        for follower in self.followers(template).await? {
+            if follower.state.is_some_and(|state| state.is_up()) {
+                let result = self
+                    .restart(follower.record.id, follower.lifecycle.boot)
+                    .await;
+                restarted.push((follower.record.name, result));
+            }
+        }
+        Ok(restarted)
     }
 
     /// Stops computer `id` when it still runs boot `boot`, then starts it again.
