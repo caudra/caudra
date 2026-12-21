@@ -201,7 +201,7 @@ jobs:
             -e RUST_TOOLCHAIN \
             "$ALPINE_IMAGE" sh -c '
               set -eu
-              apk add --no-cache gcc g++ musl-dev make perl linux-headers curl git ca-certificates pkgconf python3-dev
+              apk add --no-cache gcc g++ musl-dev make perl linux-headers curl git ca-certificates pkgconf python3-dev llvm-libunwind-static
               git config --global --add safe.directory /workspace
               curl --proto "=https" --tlsv1.2 --retry 5 --retry-delay 2 --retry-all-errors -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain "$RUST_TOOLCHAIN" --profile minimal --target ${{ matrix.target }}
               . "$CARGO_HOME/env"
@@ -209,6 +209,7 @@ jobs:
               python3 scripts/time-command.py guest-fetch cargo fetch --locked --manifest-path workcell/crates/js-guest/Cargo.toml
               python3 scripts/time-command.py syntax-guest-fetch cargo fetch --locked --manifest-path workcell/crates/syntax-guest/Cargo.toml
               export CARGO_PROFILE_RELEASE_STRIP=none
+              export "CARGO_TARGET_$(echo ${{ matrix.target }} | tr a-z- A-Z_)_RUSTFLAGS=-C link-self-contained=no"
               python3 scripts/time-command.py application-build cargo build --locked --release -p caudra -p caudra-workcell --features caudra-serve/web-ui --bin caudra --bin js-runtime-smoke --target ${{ matrix.target }} --timings
               python3 scripts/time-command.py attribution python3 scripts/build-attribution.py \
                 --manifest-path Cargo.toml --package caudra --target ${{ matrix.target }} --features web-ui \
