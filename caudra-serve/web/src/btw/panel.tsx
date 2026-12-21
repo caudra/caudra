@@ -196,7 +196,10 @@ export default function BtwPanel({ sessionId }: { sessionId: string }) {
       actions={newThreads && (
         <Button type="button" variant="ghost" title={NEW_THREAD} aria-label={NEW_THREAD}
           className="h-11 px-2 @max-[26rem]:size-11" disabled={running || thread.exchanges.length === 0}
-          onClick={() => receiveBtw(sessionId, { type: "new-thread" })}>
+          onClick={() => {
+            receiveBtw(sessionId, { type: "new-thread" })
+            moveKeyboardTo(input.current)
+          }}>
           <SquarePenIcon /><span className="@max-[26rem]:sr-only">{NEW_THREAD}</span>
         </Button>
       )}

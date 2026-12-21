@@ -48,7 +48,7 @@ export interface BtwState {
   stopBtw: (sessionId: string) => Promise<boolean>
   /** Puts the summary the last question offers where the panel opened and closes the panel:
    * the text after the message box's draft, unsent, or the answers on the waiting form,
-   * unsubmitted. How many questions a suggestion changed, else null. */
+   * unsubmitted, with their reasons in its note. How many questions a suggestion changed, else null. */
   takeBtwResult: (sessionId: string) => number | null
 }
 
@@ -123,8 +123,11 @@ export function createBtwSlice(): StateCreator<AppState, [], [], BtwState> {
         if (result.suggestion === null || ask?.kind !== "question") return null
         const key = askDraftKey(ask)
         const draft = state.askDrafts[sessionId]?.[key] ?? freshAskDraft(ask)
-        const applied = applySuggestion(ask.questions, draft.answers, result.suggestion, ask.source === null)
-        if (applied.filled > 0) state.editAsk(sessionId, key, { answers: applied.drafts })
+        const applied = applySuggestion(ask.questions, draft.answers, result.suggestion, ask.source === null, draft.note)
+        const noted = applied.note !== draft.note
+        if (applied.filled > 0 || noted) {
+          state.editAsk(sessionId, key, { answers: applied.drafts, note: applied.note, noting: draft.noting || noted })
+        }
         filled = applied.filled
       } else {
         state.updateOutsideDraft(sessionId, (draft) => withSummary(draft, result.text))
