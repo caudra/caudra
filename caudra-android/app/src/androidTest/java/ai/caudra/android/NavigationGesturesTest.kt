@@ -7,24 +7,32 @@ import ai.caudra.android.network.Session
 import ai.caudra.android.workspace.Catalog
 import ai.caudra.android.workspace.Place
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material3.Text
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.TouchInjectionScope
+import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performCustomAccessibilityActionWithLabel
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipe
 import androidx.compose.ui.test.swipeUp
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import org.junit.Assert.assertEquals
 import org.junit.Rule
@@ -92,6 +100,30 @@ class NavigationGesturesTest {
         ui.runOnIdle { enabled.value = false }
         content.performTouchInput { up() }
         ui.runOnIdle { assertEquals(emptyList<EdgeTarget>(), opened) }
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test fun sessionPaneResizesAndCollapsesOnlyBesideAnOpenChat() {
+        val split = mutableStateOf(true)
+        ui.setContent { CompositionLocalProvider(LocalDensity provides Density(0.5f)) {
+            Row(Modifier.fillMaxSize()) {
+                SessionPane(split.value, 1200.dp) { Text("Sessions") }
+                if (split.value) Text("Chat")
+            }
+        } }
+        val handle = ui.onNodeWithContentDescription("Hide session list")
+        val chat = ui.onNodeWithText("Chat")
+        val initial = chat.getUnclippedBoundsInRoot().left
+        handle.performCustomAccessibilityActionWithLabel("Widen session list")
+        assertEquals(true, chat.getUnclippedBoundsInRoot().left > initial)
+        handle.performClick()
+        ui.onNodeWithText("Sessions").assertDoesNotExist()
+        ui.onNodeWithContentDescription("Show session list").performClick()
+        assertEquals(true, chat.getUnclippedBoundsInRoot().left > initial)
+        handle.performClick()
+        ui.runOnIdle { split.value = false }
+        ui.onNodeWithText("Sessions").assertIsDisplayed()
+        ui.onNodeWithContentDescription("Show session list").assertDoesNotExist()
     }
 
     @Test fun expandingAnEmptyStatusSearchKeepsTheQueryAndProject() {
