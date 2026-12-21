@@ -61,10 +61,14 @@ async function pad(body: Locator) {
   }, FILLER_PX)
 }
 
-/** Scrolls `body` to its end and expects every one of `pinned` to stay whole on screen. */
-async function expectPinned(body: Locator, pinned: Locator[]) {
+async function scrollToEnd(body: Locator) {
   await expect.poll(() => body.evaluate((element) => element.scrollHeight > element.clientHeight)).toBe(true)
   await body.evaluate((element) => element.scrollTo(0, element.scrollHeight))
+}
+
+/** Scrolls `body` to its end and expects every one of `pinned` to stay whole on screen. */
+async function expectPinned(body: Locator, pinned: Locator[]) {
+  await scrollToEnd(body)
   await expect.poll(() => body.evaluate((element) => element.scrollTop)).toBeGreaterThan(0)
   for (const locator of pinned) await expect(locator).toBeInViewport({ ratio: 1 })
 }
@@ -204,7 +208,7 @@ test("a card's dialog folds to its title over a lighter scrim and unfolds where 
   const dialog = await tallCard(page, `fold-card-${info.project.name}`)
   const body = dialog.locator(BODY)
   await expect(dialog.getByTestId("card-preview")).toContainText(`Step ${DESCRIPTION_LINES}`)
-  await body.evaluate((element) => element.scrollTo(0, element.scrollHeight))
+  await scrollToEnd(body)
   const scrolled = await body.evaluate((element) => element.scrollTop)
   expect(scrolled).toBeGreaterThan(0)
   const toggle = dialog.getByRole("button", { name: "Edit card", exact: true })

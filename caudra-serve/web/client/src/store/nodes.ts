@@ -225,6 +225,8 @@ export function createNodesSlice(
     const api = nodesApi(fetch, storage)
     const message = (error: unknown) => failureText(error, get().refresh)
     let listing = 0
+    /** The latest listing asked for, which an outdated one waits out. */
+    let latest: Promise<void> = Promise.resolve()
     /** What the stream told since the latest listing was asked for, which
      * that listing may answer too late to hold. */
     const heard = new Map<NodeId, NodePresence>()
@@ -237,9 +239,7 @@ export function createNodesSlice(
       }
     }
 
-    async function refreshNodes(signal?: AbortSignal) {
-      const attempt = ++listing
-      heard.clear()
+    async function list(attempt: number, signal?: AbortSignal) {
       try {
         const nodes = await api.list(signal)
         if (attempt === listing && !signal?.aborted) {
@@ -249,6 +249,19 @@ export function createNodesSlice(
         if (attempt === listing && !signal?.aborted) {
           refused(error)
         }
+      }
+    }
+
+    /** Lists the nodes, resolving once the listing is current: a listing a
+     * later one outdated waits for that one, so its caller reads the answer. */
+    async function refreshNodes(signal?: AbortSignal) {
+      heard.clear()
+      let read = list(++listing, signal)
+      latest = read
+      await read
+      while (read !== latest && !signal?.aborted) {
+        read = latest
+        await read
       }
     }
 

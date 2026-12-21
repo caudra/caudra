@@ -121,7 +121,7 @@ test("a new chat runs in a session host that the Manage page and the session men
 
   await chat.getByTestId("start-host").click()
   await expect(chat.getByTestId("host-stopped")).toHaveCount(0)
-  await expect(input).toBeEnabled()
+  await expect(chat.getByTestId("send")).toBeEnabled()
   await input.press("Enter")
   await expect(chat.getByText(SMOKE_REPLY, { exact: true })).toHaveCount(2)
   await expect.poll(async () => (await hostOf(page, sessionId))?.state).toBe("running")
@@ -181,6 +181,7 @@ test("a session host ending reloads only the chat it ran, over the socket the pa
   await page.locator(`[data-testid="session-row"][data-session-id="${ended}"]`).click()
   const chat = page.locator(`[data-testid="chat"][data-session-id="${ended}"]`)
   await chat.getByTestId("prompt").fill(SMOKE_PROMPT)
+  await expect(chat.getByTestId("send")).toBeEnabled()
   await chat.getByTestId("prompt").press("Enter")
   await expect(chat.getByText(SMOKE_REPLY, { exact: true })).toHaveCount(2)
   expect(loads).not.toContain(kept)
