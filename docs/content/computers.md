@@ -222,6 +222,27 @@ Limits and edge cases:
 - When someone changed the size on another page or device after you opened the dialog, saving is refused and the dialog shows both sizes. **Review** starts again from theirs.
 - A linked machine whose Caudra is older says to update Caudra there.
 
+## Update computers
+
+**Update all** on a machine's list, or **Update** in the bar that appears once you tick computers, upgrades the system packages of each computer as root. From a shell, run `caudra computer update NAME...` or `caudra computer update --all`.
+
+1. The dialog lists the computers to update and the ones it skips, each with the reason. Check the list and confirm.
+2. Each computer shows its current step and the last line the package manager printed, then its result. **Cancel update** stops the upgrades that still run. **Close** keeps the update running behind a banner.
+3. When a template published a new version, the dialog lists the computers linked to it and which of them run. Tick the ones to restart onto the new version and choose **Restart selected**. Nothing restarts unless you choose it.
+
+How an update treats each computer:
+
+- A stopped computer starts for its update and stops again afterwards. A running computer keeps running. Caudra updates as many computers at once as `max_running` in [`[computers]`](/docs/configuration/#computers) leaves room for.
+- Caudra runs the upgrade from the machine as root, so it works while [administrator access](#administrator-access) is restricted. The computer's user still cannot become root.
+- Caudra reads `/etc/os-release` and uses apt, dnf, apk or pacman. It skips any other system. A computer with nothing to upgrade shows `Up to date`, and its template publishes no version.
+- A computer behind an `Offline` or `Restricted` [firewall](#change-a-firewall) reaches only its distribution's package mirrors during the update, then gets its own firewall back. Caudra knows the mirrors of Ubuntu and Kali. It skips other systems behind such a firewall, so allow their mirrors first.
+- Behind such a firewall, Kali downloads from `kali.download`, which the `Kali updates` preset allows, instead of the redirector in the image's sources.
+- Disposables and computers created with `--network none` are skipped.
+
+A linked computer is updated through its template. Caudra upgrades the template's draft, stops it, seals the result, tests it in a preview and publishes it as the next version. Linked computers that follow the template get the version at their next start. A pinned computer keeps its version. When the draft was running before the update, Caudra upgrades it but publishes nothing, so your work in the draft is not sealed without you. Stop the draft and update again, or seal and publish it yourself.
+
+`caudra computer update` prints each step and a line for each computer, and exits with 1 when an update or a restart failed. `--restart-followers` restarts a template's running linked computers once it published, and `--json` prints the results as JSON. Ctrl-C cancels, and the computers the update started stop again.
+
 ## Idle computers
 
 `caudra serve`, or `caudra node` on a linked machine, stops a computer after 60 minutes of idle time unless it is disposable. [What survives a stop](#choose-what-survives-a-stop) depends on the computer. A computer is idle while no terminal is open in it, nobody watches its desktop, and no command, run, or agent call uses it. A `caudra computer exec` or `shell` counts as use while it runs. `idle_stop_minutes` in [`[computers]`](/docs/configuration/#computers) sets the time. Set it to `0` to disable idle stop.
@@ -238,6 +259,7 @@ Each row shows the computer's state, image and creator. `Open desktop` appears w
 
 - `caudra computer start NAME` prints whether the computer's desktop is ready, starting, or failed, and why it failed.
 - `caudra computer set NAME --cpus 8 --memory-mib 16384 --disk-gib 64` changes the computer's size and prints when each change takes effect. On a running computer, it asks before a restart. `--restart` restarts without asking, `--next-start` saves the rest for the next start, and `--dry-run` only prints the plan. A restart from the command line cuts off anyone watching or driving the desktop through a running `caudra serve` without warning them, so restart from the browser while people use the desktop.
+- `caudra computer update NAME...` or `update --all` [upgrades the packages](#update-computers) of computers.
 - `caudra computer rm NAME` refuses a running computer. `rm --stop NAME` stops it, then removes it.
 - `caudra computer exec NAME -- COMMAND` runs one command and exits with its exit code, and `caudra computer shell NAME` opens a shell.
 - `caudra computer cp` copies one file of up to 16 MiB into or out of a computer. One side is `NAME:PATH` in the computer and the other a path on this machine, as in `caudra computer cp notes.txt dev:/home/ubuntu/`. A destination that ends in `/` keeps the file's name, and so does a download into a directory that exists.
@@ -246,9 +268,9 @@ Each row shows the computer's state, image and creator. `Open desktop` appears w
 
 ## Agents
 
-The agent can use `computer.images({ published: true })` to find published versions. With approval, `computer.create` can pin a linked computer to a version or start a disposable for that session. Both start offline. Only you can edit a draft, publish a version, change administrator access, clone disks, keep a disposable or widen its firewall.
+The agent can use `computer.images({ published: true })` to find published versions. With approval, `computer.create` can pin a linked computer to a version or start a disposable for that session. Both start offline. Only you can edit a draft, publish a version other than through an [update](#update-computers), change administrator access, clone disks, keep a disposable or widen its firewall.
 
-The agent drives computers with the `computer` module of [`code`](/docs/code/#modules). `exec` runs a command to its end and returns its output, filtered as `shell` output is. `terminal` opens a shell the agent types into with `send` and reads with `since` or `screen`. `read`, `write`, `upload`, and `download` move files in and out as the image's user. `await help("computer")` returns every call with its signature.
+The agent drives computers with the `computer` module of [`code`](/docs/code/#modules). `exec` runs a command to its end and returns its output, filtered as `shell` output is. `terminal` opens a shell the agent types into with `send` and reads with `since` or `screen`. `read`, `write`, `upload`, and `download` move files in and out as the image's user. `update` [upgrades the packages](#update-computers) of computers the agent names, and `update_plan` shows what it would do first. `await help("computer")` returns every call with its signature.
 
 On an image with a desktop, such as `desktop-ubuntu`, the agent can also use the desktop. `screenshot` saves a picture of the screen on your machine for the agent to look at. `click`, `double_click`, `move`, `drag`, and `scroll` point at places in that screenshot, `type` and `key` send keystrokes, and `clipboard` reads or sets the clipboard. The agent takes a screenshot before its first click or keystroke, since those go through the connection the screenshot opened. The agent still runs shell work with `exec` and terminals, which are faster and return text. On an image without a desktop, these calls fail with "image has no desktop".
 
@@ -312,6 +334,7 @@ A computer keeps the agent's commands away from your machine, and your permissio
 - Taking a screenshot, observing or waiting on the active window, and reading the clipboard ask. You can allow them once, for the session, or always, and that holds only in that computer. Screenshots stay in the session's scratch directory, readable only by you.
 - Clicking, typing, pressing keys, acting on an observed element, setting the clipboard, and resizing the desktop ask. You can allow them once or for the conversation, never always, because typing into the desktop can run any command there. That holds only in that computer. A rule that denies `computer` calls refuses all desktop calls. The prompt for a click, drag, scroll, or `act` shows the screen around the target with a red marker, and the prompt for typing or keys spells out each key. The terminal UI names the file that holds the picture.
 - Reading a file in a computer asks. You can allow it once, for the session, or always, and that holds only in that computer.
+- [Updating](#update-computers) a computer asks, and so does updating through a template. The template's prompt says that it publishes a new version and names the linked computers that get it. Restarting those that run asks too. You can allow each once, for the session, or always, and that holds only in that computer or template, across its restarts. The agent can update only computers it may use, and it waits up to 8 minutes for the result before it checks again.
 - Running a command, opening a shell, and typing into a terminal ask as `shell` commands do, and writing or downloading a file asks as a file write does. The prompt names the computer, and what you allow holds only in that computer.
 - Nothing you allowed for `shell` on your machine applies inside a computer, and a grant in one computer never reaches another.
 - A command you denied for `shell` is denied in every computer, whether `exec` runs it or the agent types it into a terminal. A denied command pattern denies every command in a computer, since Caudra cannot check a pattern there.
