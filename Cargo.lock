@@ -1790,6 +1790,7 @@ dependencies = [
  "caudra-storage",
  "clap",
  "flate2",
+ "futures-util",
  "getrandom 0.4.4",
  "if-addrs 0.16.0",
  "image",

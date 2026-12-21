@@ -24,6 +24,7 @@ bytes = { workspace = true }
 caudra-config = { workspace = true }
 caudra-storage = { workspace = true }
 clap = { workspace = true }
+futures-util = { workspace = true }
 getrandom = { workspace = true }
 if-addrs = { workspace = true }
 image = { workspace = true, features = ["jpeg"] }

@@ -181,6 +181,7 @@ Open `Firewalls` to see the exact destinations, protocols and ports in each buil
 | `GitHub` | TCP port 443 on the listed GitHub hosts |
 | `Development` | TCP port 443 on selected package and toolchain hosts for npm, Python, Rust and Go |
 | `Ubuntu updates` | TCP ports 80 and 443 on the listed Ubuntu archive, security and ports hosts |
+| `Kali updates` | TCP ports 80 and 443 on `kali.download`, Kali's mirror host |
 | `Internet` | Public TCP and UDP, except ports reserved for name resolution |
 
 Combine presets to allow all their destinations. Choose `Offline` or `Internet` alone. `Web browsing` already covers every port in the other restricted presets. To customize a preset for several computers, choose `Duplicate as profile`.

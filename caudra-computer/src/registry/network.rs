@@ -6,6 +6,7 @@ use caudra_storage::computers::{
 use caudra_storage::id::ComputerId;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::sync::MutexGuard;
 
 use super::{
     Computer, Computers, NetworkDevice, OperationLock, PublishedPort, RegistryError, decode,
@@ -436,15 +437,103 @@ impl Computers {
         Ok(json!({"computers":results}))
     }
 
+    /// Without a lock other processes share, the lifecycle lock, so no start interleaves with a
+    /// firewall change in this process.
+    async fn firewall_turn(&self) -> Option<MutexGuard<'_, ()>> {
+        match self.backend.capacity_lock() {
+            None => Some(self.lifecycle.lock().await),
+            Some(_) => None,
+        }
+    }
+
+    /// Lets computer `id`, running at `boot`, reach `mirrors` besides what its firewall allows,
+    /// unless it reaches the internet already. Returns the saved firewall to restore.
+    pub(super) async fn open_mirrors(
+        &self,
+        id: ComputerId,
+        boot: u64,
+        mirrors: &Policy,
+    ) -> Result<Option<Firewall>, RegistryError> {
+        let _turn = self.firewall_turn().await;
+        let Some(saved) = self.stored_firewall(id).await? else {
+            return Ok(None);
+        };
+        let policy = Policy::parse(&saved.policy)?;
+        let rules = match policy.mode {
+            Mode::Internet => return Ok(None),
+            Mode::Offline => mirrors.rules.clone(),
+            Mode::Restricted => policy.rules.iter().chain(&mirrors.rules).cloned().collect(),
+        };
+        let widened = Policy::restricted(rules).normalize()?.policy;
+        let source = FirewallSource::Own(widened.to_json()?);
+        self.replace_firewall(id, boot, saved.revision, source, &widened)
+            .await?;
+        Ok(Some(saved))
+    }
+
+    /// Puts back firewall `saved` of computer `id`, running at `boot`, after
+    /// [`Computers::open_mirrors`]. A profile it followed comes back as the profile is now.
+    pub(super) async fn restore_firewall(
+        &self,
+        id: ComputerId,
+        boot: u64,
+        saved: Firewall,
+    ) -> Result<(), RegistryError> {
+        let _turn = self.firewall_turn().await;
+        let revision = self
+            .stored_firewall(id)
+            .await?
+            .map_or(0, |row| row.revision);
+        let (source, policy) = match saved.profile {
+            Some(profile) => {
+                let current = self
+                    .with_store(move |store| store.profile(profile))
+                    .await?
+                    .ok_or(LifecycleError::Changed(PROFILE))?;
+                let source = FirewallSource::Profile {
+                    id: profile,
+                    revision: current.revision,
+                };
+                (source, Policy::parse(&current.policy)?)
+            }
+            None => (
+                FirewallSource::Own(saved.policy.clone()),
+                Policy::parse(&saved.policy)?,
+            ),
+        };
+        self.replace_firewall(id, boot, revision, source, &policy)
+            .await
+    }
+
+    /// Saves and installs `policy` as computer `id`'s firewall, blocking internet access when
+    /// the install fails.
+    async fn replace_firewall(
+        &self,
+        id: ComputerId,
+        boot: u64,
+        revision: u64,
+        source: FirewallSource,
+        policy: &Policy,
+    ) -> Result<(), RegistryError> {
+        let target = FirewallTarget { id, boot, revision };
+        let held = self
+            .hold_firewall(&target, policy.mode == Mode::Offline)
+            .await?;
+        let next = self
+            .with_store(move |store| store.set_firewall(id, revision, &source))
+            .await?;
+        if let Err(error) = self.install_policy(&held.computer, policy, next).await {
+            self.contain(&held.computer, next).await?;
+            return Err(error);
+        }
+        Ok(())
+    }
+
     pub async fn firewall_action(&self, action: FirewallAction) -> Result<Value, RegistryError> {
         if !self.backend.supports_firewall() {
             return Err(RegistryError::Invalid(UNAVAILABLE.to_owned()));
         }
-        let _local = if self.backend.capacity_lock().is_none() {
-            Some(self.lifecycle.lock().await)
-        } else {
-            None
-        };
+        let _local = self.firewall_turn().await;
         match action {
             FirewallAction::List => {
                 let profiles = self

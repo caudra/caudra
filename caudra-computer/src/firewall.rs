@@ -10,7 +10,7 @@ use std::net::IpAddr;
 use thiserror::Error;
 
 use address::{Target, protected};
-pub use presets::{Preset, presets};
+pub use presets::{Preset, package_mirrors, presets};
 
 pub const VERSION: u8 = 1;
 pub const MAX_RULES: usize = 128;

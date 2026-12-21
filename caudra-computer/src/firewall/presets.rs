@@ -31,13 +31,17 @@ const UBUNTU: &[&str] = &[
     "security.ubuntu.com",
     "ports.ubuntu.com",
 ];
-static PRESETS: LazyLock<[Preset; 6]> = LazyLock::new(|| {
+const KALI: &[&str] = &["kali.download"];
+/// The presets that reach a system's package mirrors, each named after its `/etc/os-release` ID.
+const PACKAGE_MIRRORS: &[&str] = &["ubuntu", "kali"];
+static PRESETS: LazyLock<[Preset; 7]> = LazyLock::new(|| {
     [
         Preset::new("offline", "Offline", 1, Policy::offline()),
         Preset::new("web", "Web browsing", 1, tcp(&[PUBLIC_ADDRESSES], WEB)),
         Preset::new("github", "GitHub", 1, tcp(GITHUB, &[HTTPS])),
         Preset::new("development", "Development", 1, tcp(DEVELOPMENT, &[HTTPS])),
         Preset::new("ubuntu", "Ubuntu updates", 1, tcp(UBUNTU, WEB)),
+        Preset::new("kali", "Kali updates", 1, tcp(KALI, WEB)),
         Preset::new("internet", "Internet", 1, Policy::internet()),
     ]
 });
@@ -63,6 +67,17 @@ impl Preset {
 
 pub fn presets() -> &'static [Preset] {
     PRESETS.as_slice()
+}
+
+/// The policy that reaches the package mirrors of the system `/etc/os-release` names `os_id`.
+pub fn package_mirrors(os_id: &str) -> Option<&'static Policy> {
+    if !PACKAGE_MIRRORS.contains(&os_id) {
+        return None;
+    }
+    presets()
+        .iter()
+        .find(|preset| preset.id == os_id)
+        .map(|preset| &preset.policy)
 }
 
 fn tcp(destinations: &[&str], ports: &[u16]) -> Policy {

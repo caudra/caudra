@@ -51,6 +51,7 @@ mod admin;
 mod guest;
 mod network;
 mod templates;
+mod update;
 
 pub use admin::AdminAccess;
 #[cfg(test)]
@@ -73,6 +74,7 @@ pub use templates::initial_home::InitialHomeRequest;
 pub use templates::jobs::ForegroundJob;
 use templates::runtime;
 pub use templates::{DraftRequest, LinkedRequest};
+pub use update::{UpdatePhase, UpdatePlan, UpdateProgress, UpdateResult, UpdateSkip, UpdateTarget};
 
 /// `created_by` for a computer a person made rather than a session.
 pub const USER_CREATOR: &str = "user";
@@ -2685,6 +2687,7 @@ fn gone(name: &str) -> impl FnOnce(BackendError) -> RegistryError + '_ {
 #[cfg(test)]
 mod tests {
     mod firewall;
+    mod update;
 
     use std::collections::BTreeMap;
     use std::fs::File;

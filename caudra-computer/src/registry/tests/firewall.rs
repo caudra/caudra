@@ -58,7 +58,7 @@ fn image_create_installs_a_snapshot_before_boot_and_never_enables_a_disabled_dev
             .await
             .unwrap();
         assert_eq!(catalog["profiles"].as_array().unwrap().len(), 0);
-        assert_eq!(catalog["presets"].as_array().unwrap().len(), 6);
+        assert_eq!(catalog["presets"].as_array().unwrap().len(), 7);
     });
 }
 
