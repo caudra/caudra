@@ -43,7 +43,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import kotlin.io.encoding.Base64
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -132,13 +131,18 @@ internal fun AttachmentPicker(
 
 @Composable
 internal fun AttachmentStrip(files: List<Attachment>, enabled: Boolean = true, remove: (Attachment) -> Unit) {
-    var preview by remember { mutableStateOf<Attachment?>(null) }
+    var preview by remember { mutableStateOf<String?>(null) }
+    val images = remember(files) { files.filter { it.mime in IMAGE_TYPES } }
     val context = LocalContext.current
-    LazyRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+    LazyRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
         items(files, key = { it.id }) { file ->
+            if (images.size > 1 && file.mime in IMAGE_TYPES) {
+                AttachmentThumbnail(file, images.indexOf(file), images.size, enabled, { preview = file.id }, { remove(file) })
+                return@items
+            }
             Surface(shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    TextButton({ preview = file }) {
+                    TextButton({ preview = file.id }) {
                         val icon = when (file.mime) {
                             TEXT_TYPE -> Icons.Rounded.Description
                             PDF_TYPE -> Icons.Rounded.PictureAsPdf
@@ -152,10 +156,13 @@ internal fun AttachmentStrip(files: List<Attachment>, enabled: Boolean = true, r
             }
         }
     }
-    val file = preview?.takeIf { it in files } ?: return
+    val file = files.find { it.id == preview } ?: return
     val close = { preview = null }
-    if (file.mime.startsWith("image/")) {
-        ChatImage(file.name, { withContext(Dispatchers.Default) { decodeImage(Base64.decode(file.data)) } }, close = close)
+    if (file.mime in IMAGE_TYPES) {
+        AttachmentGallery(images, file, enabled, remove = { current, adjacent ->
+            preview = adjacent?.id
+            remove(current)
+        }, close = close)
     } else {
         AlertDialog(onDismissRequest = close, title = { Text(file.name, maxLines = 2, overflow = TextOverflow.Ellipsis) }, text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
