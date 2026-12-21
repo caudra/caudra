@@ -532,11 +532,13 @@ impl QuestionForm {
     /// Fills the answers `suggestion` gives, as the user could have picked
     /// them: a single answer replaces the pick, a multiple one adds to it,
     /// and a typed answer, or words of the user's own, fill the answer box.
+    /// The reason for each answer the form takes goes on a line of the note.
     /// Nothing submits: a reviewed form shows its review, and a single
     /// question waits on the answer it now holds. How many questions changed.
     pub(crate) fn apply_suggestion(&mut self, suggestion: &Suggestion) -> usize {
         self.keep_draft();
         let mut filled = 0;
+        let mut reasons = Vec::new();
         for answer in &suggestion.answers {
             let Some(index) = answer.question.checked_sub(1) else {
                 continue;
@@ -569,10 +571,17 @@ impl QuestionForm {
                 next.retain(|pick| offered(pick));
                 next.push(custom);
             }
-            if !next.is_empty() && next != self.answers[index] {
+            if next.is_empty() {
+                continue;
+            }
+            reasons.extend(reason_line(index, question, answer.why.as_deref()));
+            if next != self.answers[index] {
                 self.answers[index] = next;
                 filled += 1;
             }
+        }
+        if let Some(note) = with_reasons(self.note.text(), &reasons) {
+            self.note.set_text(&note);
         }
         if filled > 0 {
             self.touched = true;
@@ -1940,6 +1949,34 @@ fn tab_label(index: usize, question: &AskedQuestion) -> String {
     }
 }
 
+/// The note line that gives the reason for the answer to question `index`,
+/// or `None` where `why` says nothing.
+fn reason_line(index: usize, question: &AskedQuestion, why: Option<&str>) -> Option<String> {
+    let reason = why?.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!reason.is_empty()).then(|| format!("{}: {reason}", tab_label(index, question)))
+}
+
+/// `note` with each of `reasons` it does not already hold added on a line of
+/// its own, or `None` when it holds them all.
+fn with_reasons(note: String, reasons: &[String]) -> Option<String> {
+    let mut added: Vec<&str> = Vec::new();
+    for reason in reasons {
+        let held =
+            note.lines().any(|line| line.trim() == reason) || added.contains(&reason.as_str());
+        if !held {
+            added.push(reason);
+        }
+    }
+    if added.is_empty() {
+        return None;
+    }
+    let lines = added.join(LINE_BREAK);
+    Some(match note.trim().is_empty() {
+        true => lines,
+        false => format!("{}{LINE_BREAK}{lines}", note.trim_end()),
+    })
+}
+
 /// What a question takes, under it: how many choices, or what to type and
 /// within which limits, and whether it may be left empty.
 fn kind_hint(question: &AskedQuestion) -> String {
@@ -2058,6 +2095,8 @@ mod tests {
     const TYPED: &str = "something else";
     const SUGGESTED: &str = "only on Fridays";
     const UNOFFERED: &str = "Maybe";
+    const WHY: &str = "the deploy\n  already runs there";
+    const OWN_NOTE: &str = "ship it today";
 
     fn question(header: &str, multiple: bool) -> AskedQuestion {
         AskedQuestion {
@@ -4581,6 +4620,34 @@ mod tests {
             matches!(&action, QuestionFormAction::Submit(picks) if picks == &[vec![SUGGESTED.to_owned()]]),
             "Enter must submit the custom answer the question already held"
         );
+    }
+
+    fn reasoned(question: usize, pick: &[&str]) -> Suggestion {
+        let mut suggestion = suggested(question, pick, None);
+        suggestion.answers[0].why = Some(WHY.into());
+        suggestion
+    }
+
+    fn reason(header: &str) -> String {
+        format!("{header}: the deploy already runs there")
+    }
+
+    #[test_case("", &[YES], &reason(HEADER) ; "a_reason_on_a_line_named_for_its_question")]
+    #[test_case(OWN_NOTE, &[YES], &format!("{OWN_NOTE}\n{}", reason(HEADER)) ; "after_the_note_already_written")]
+    #[test_case(&reason(HEADER), &[YES], &reason(HEADER) ; "a_reason_the_note_holds_is_not_repeated")]
+    #[test_case("", &[UNOFFERED], "" ; "no_reason_for_an_answer_the_form_does_not_take")]
+    fn a_suggestion_puts_its_reasons_in_the_note(note: &str, pick: &[&str], expected: &str) {
+        let mut form = opened(vec![question(HEADER, false)]);
+        form.note.set_text(note);
+        form.apply_suggestion(&reasoned(1, pick));
+        assert_eq!(form.note.text(), expected);
+    }
+
+    #[test]
+    fn a_question_without_a_header_is_named_by_its_number() {
+        let mut form = opened(vec![question(HEADER, false), question("", false)]);
+        form.apply_suggestion(&reasoned(2, &[YES]));
+        assert_eq!(form.note.text(), reason("Q2"));
     }
 
     #[test]
