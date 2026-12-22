@@ -61,6 +61,8 @@ import kotlinx.coroutines.flow.first
 
 private const val DISCLOSURE = "Read-only. Caudra records usage and your provider receives the messages. This chat stays in memory until you discard it, switch hubs or the app closes."
 
+private const val CONTROLS_NOTE = "Model and effort apply to your next question. Permissions change right away. This device remembers these choices, not the chat."
+
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
 internal fun Incognito(chat: PrivateChat, hide: (Boolean) -> Unit) {
@@ -90,6 +92,7 @@ internal fun Incognito(chat: PrivateChat, hide: (Boolean) -> Unit) {
 private fun PrivateConversation(chat: PrivateChat, hide: (Boolean) -> Unit) {
     val state by chat.state.collectAsStateWithLifecycle()
     var discard by remember { mutableStateOf(false) }
+    var settings by remember { mutableStateOf(false) }
     val ask = state.permissions.firstOrNull()
     val back = { hide(state.turns.isEmpty() && state.draft.isEmpty()) }
     BackHandler(onBack = back)
@@ -102,6 +105,10 @@ private fun PrivateConversation(chat: PrivateChat, hide: (Boolean) -> Unit) {
                     Text(chat.place.context, style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 }
                 IconButton({ discard = true }) { Icon(Icons.Rounded.DeleteOutline, "Discard chat") }
+            }
+            state.controls?.let { controls ->
+                ControlsButton(controls, controls.startSummary, { settings = true }, Modifier.align(Alignment.Start).padding(horizontal = 12.dp))
+                if (settings) ControlsSheet(controls, CONTROLS_NOTE, { true }, false, null, { settings = false }, chat::configure)
             }
             if (ask != null) {
                 PrivateReview(ask, chat.place.root, chat::stop) { allow, seen -> chat.decide(ask, allow, seen) }

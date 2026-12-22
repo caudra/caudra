@@ -3,8 +3,9 @@ package ai.caudra.android
 import ai.caudra.android.chat.ChatDrafts
 import ai.caudra.android.chat.DraftStores
 import ai.caudra.android.chat.Outbox
-import ai.caudra.android.chat.PRIVATE_TEXT
 import ai.caudra.android.chat.PrivateChat
+import ai.caudra.android.chat.PrivateStart
+import ai.caudra.android.chat.StartChoices
 import ai.caudra.android.network.Server
 import ai.caudra.android.network.ServerClient
 import ai.caudra.android.network.ServerError
@@ -19,7 +20,6 @@ import ai.caudra.android.share.Shares
 import ai.caudra.android.terminal.TerminalChoice
 import ai.caudra.android.terminal.runningTerminal
 import ai.caudra.android.workspace.Launches
-import ai.caudra.android.workspace.Place
 import ai.caudra.android.workspace.QueueApi
 import android.app.Application
 import android.content.Context
@@ -161,9 +161,9 @@ internal class HubModel(app: Application) : AndroidViewModel(app) {
 
     fun drafts(server: Server) = drafts.getOrPut(server.id) { ChatDrafts(DraftStores.of(getApplication<Application>(), server.id)) }
 
-    fun openPrivate(place: Place? = null, version: Int = PRIVATE_TEXT) {
+    fun openPrivate(start: PrivateStart? = null) {
         val server = state.value.active ?: return
-        val chat = state.value.incognito ?: PrivateChat(client, server, place ?: return, version, viewModelScope)
+        val chat = state.value.incognito ?: PrivateChat(client, server, start ?: return, StartChoices(getApplication<Application>(), server), viewModelScope)
         mutable.update { it.copy(incognito = chat, showingPrivate = true) }
     }
 
