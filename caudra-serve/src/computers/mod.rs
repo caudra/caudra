@@ -1213,7 +1213,7 @@ mod tests {
     use caudra_computer::registry::TRANSFER_PROTOCOL;
     use caudra_computer::registry::transfer::{ExportTicket, ImportTicket};
     use caudra_computer::registry::{
-        MAX_PROJECT_BYTES, TEMPLATE_PROTOCOL, UPDATE_DIRECT, update_command,
+        MAX_PROJECT_BYTES, TEMPLATE_PROTOCOL, UNSUPPORTED_ACCOUNT, UPDATE_DIRECT, update_command,
     };
     use caudra_config::ComputersConfig;
     use caudra_storage::id::SessionId;
@@ -2605,7 +2605,7 @@ mod tests {
     }
 
     #[test_case(IMAGE_USER, nodes::BUILD_MISSING; "missing_archive")]
-    #[test_case("root", nodes::UNSUPPORTED_ACCOUNT; "privileged_image")]
+    #[test_case("root", UNSUPPORTED_ACCOUNT; "privileged_image")]
     fn node_registration_checks_the_device_build_and_reviewed_computer_without_booting_it(
         user: &str,
         expected: &str,
@@ -2648,6 +2648,26 @@ mod tests {
         let after = rig.settled(NAME);
         assert_eq!(after["state"], STOPPED);
         assert_eq!(after["lifecycle"], vm["lifecycle"]);
+    }
+
+    #[test]
+    fn a_disposable_with_caudra_starts_only_for_a_device_and_only_with_the_build() {
+        let rig = Rig::start();
+        let launch = json!({
+            "protocol": nodes::PROTOCOL, "action": "launch", "archive_sha256": vec![0; 32],
+            "request": {
+                "source": {"kind": "image", "image": CATALOG_ID, "digest": ""},
+                "size": {"cpus": 1, "memory_mib": 512, "disk_gib": 8}, "home_gib": 1, "minutes": 5
+            }
+        });
+        let secret = rig.as_secret(Method::POST, nodes::PATH, Some(launch.clone()));
+        assert_eq!(secret.status, StatusCode::FORBIDDEN);
+        let device = rig.server.device_token();
+        let refused = rig.send(Method::POST, nodes::PATH, &device, Some(launch));
+        assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.body);
+        assert_eq!(json_of(&refused)["error"], nodes::BUILD_MISSING);
+        let listed = rig.send(Method::GET, COMPUTERS_PATH, &device, None);
+        assert_eq!(json_of(&listed), json!([]));
     }
 
     #[test]

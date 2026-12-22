@@ -1,8 +1,9 @@
-use rusqlite::{OptionalExtension, Row, params};
+use rusqlite::{Connection, OptionalExtension, Row, params};
 
-use super::lifecycle::{bump, required};
+use super::lifecycle::{bump, held, required};
 use super::{
-    BootPurpose, ComputerKind, ComputerStore, Lifecycle, LifecycleError, parse_computer_id,
+    BootPurpose, ComputerKind, ComputerStore, Intent, Lease, Lifecycle, LifecycleError,
+    parse_computer_id,
 };
 use crate::id::{ComputerId, NodeId};
 use crate::sessions::{from_i64, id_from_row, to_i64};
@@ -72,6 +73,25 @@ fn node(row: &Row<'_>) -> Result<ComputerNode, LifecycleError> {
     })
 }
 
+fn insert(connection: &Connection, node: &ComputerNode) -> Result<(), LifecycleError> {
+    let inserted = connection.execute(
+        "INSERT INTO computer_nodes (computer_id, hub, host, revision, expires_at, archive_sha256) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(computer_id) DO NOTHING",
+        params![
+            node.computer.to_string(),
+            node.hub.as_bytes().as_slice(),
+            node.host.as_bytes().as_slice(),
+            to_i64(node.revision, REVISION)?,
+            node.expires_at.map(|end| to_i64(end, EXPIRY)).transpose()?,
+            node.archive_sha256,
+        ],
+    )?;
+    if inserted != 1 {
+        return Err(LifecycleError::Changed(BINDING));
+    }
+    Ok(())
+}
+
 impl ComputerStore {
     pub fn enroll_node(
         &mut self,
@@ -95,17 +115,7 @@ impl ComputerStore {
             return Err(LifecycleError::Changed(BINDING));
         }
         let revision = bump(&transaction, id, state.revision)?;
-        let inserted = transaction.execute(
-            "INSERT INTO computer_nodes (computer_id, hub, host, revision, expires_at, archive_sha256) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(computer_id) DO NOTHING",
-            params![id.to_string(), hub.as_bytes().as_slice(), host.as_bytes().as_slice(),
-                to_i64(revision, REVISION)?, expires_at.map(|end| to_i64(end, EXPIRY)).transpose()?, archive_sha256],
-        )?;
-        if inserted != 1 {
-            return Err(LifecycleError::Changed(BINDING));
-        }
-        transaction.commit()?;
-        Ok(ComputerNode {
+        let node = ComputerNode {
             computer: id,
             hub,
             host,
@@ -114,7 +124,45 @@ impl ComputerStore {
             archive_sha256,
             restart_revision: None,
             restart_verified: false,
-        })
+        };
+        insert(&transaction, &node)?;
+        transaction.commit()?;
+        Ok(node)
+    }
+
+    /// Enrolls a disposable computer while `lease` still creates it, so its first boot installs
+    /// the node. The lease stays valid.
+    pub fn enroll_new_node(
+        &mut self,
+        lease: &Lease,
+        hub: NodeId,
+        host: NodeId,
+        archive_sha256: [u8; 32],
+        now: u64,
+    ) -> Result<ComputerNode, LifecycleError> {
+        let transaction = self.immediate()?;
+        let state = held(&transaction, lease)?;
+        let expires_at = state.launch.deadline_ms.filter(|end| *end > now);
+        if lease.intent != Intent::Create
+            || state.kind != ComputerKind::Disposable
+            || state.boot_purpose != BootPurpose::Normal
+            || expires_at.is_none()
+        {
+            return Err(LifecycleError::Changed(BINDING));
+        }
+        let node = ComputerNode {
+            computer: lease.computer,
+            hub,
+            host,
+            revision: state.revision,
+            expires_at,
+            archive_sha256,
+            restart_revision: None,
+            restart_verified: false,
+        };
+        insert(&transaction, &node)?;
+        transaction.commit()?;
+        Ok(node)
     }
 
     pub fn node_enrollment(&self, id: ComputerId) -> Result<Option<ComputerNode>, LifecycleError> {
@@ -548,6 +596,50 @@ mod tests {
                 .node_for_boot(lease.computer, lease.boot, NOW)
                 .unwrap(),
             None
+        );
+    }
+    #[test_case(Some(END), NOW, true; "disposable")]
+    #[test_case(Some(END), END, false; "expired")]
+    #[test_case(None, NOW, false; "without_a_deadline")]
+    fn a_disposable_is_enrolled_while_it_is_created(
+        deadline: Option<u64>,
+        now: u64,
+        enrolls: bool,
+    ) {
+        let (_temp, mut store) = fixture();
+        let hub = NodeId::generate();
+        let launch = Launch {
+            deadline_ms: deadline,
+            ..Launch::default()
+        };
+        let origin = Origin::Disposable { from: None, launch };
+        let lease = store.insert_as(&record(NAME), &origin, &claim()).unwrap();
+        let node = store.enroll_new_node(&lease, hub, hub, ARCHIVE, now);
+        assert_eq!(node.is_ok(), enrolls);
+        store.finish(&lease, true).unwrap();
+        assert_eq!(
+            store
+                .node_for_boot(lease.computer, lease.boot, now)
+                .unwrap(),
+            node.ok()
+        );
+        assert!(
+            store
+                .enroll_new_node(&lease, hub, hub, ARCHIVE, now)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn only_a_disposable_is_enrolled_while_it_is_created() {
+        let (_temp, mut store) = fixture();
+        let hub = NodeId::generate();
+        let origin = Origin::Independent { from: None };
+        let lease = store.insert_as(&record(NAME), &origin, &claim()).unwrap();
+        assert!(
+            store
+                .enroll_new_node(&lease, hub, hub, ARCHIVE, NOW)
+                .is_err()
         );
     }
 }

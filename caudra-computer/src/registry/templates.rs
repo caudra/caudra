@@ -10,6 +10,7 @@ use caudra_storage::computers::{
 use caudra_storage::id::ComputerId;
 use serde::{Deserialize, Serialize};
 
+use self::disposable::NewNode;
 use super::network::FirstFirewall;
 use super::{
     AdminAccess, Computer, ComputerSettings, Computers, Creating, RegistryError, USER_CREATOR,
@@ -180,7 +181,7 @@ impl Computers {
         self.check_disks(&request.size, request.home_gib)?;
         let home_gib = request.home_gib;
         let record = self.base_record(request, AdminAccess::Allowed).await?;
-        self.reserve_private(record, None, home_gib, None, Policy::offline())
+        self.reserve_private(record, None, home_gib, None, Policy::offline(), None)
             .await
     }
 
@@ -309,6 +310,7 @@ impl Computers {
             request.home_gib,
             Some(request.version),
             firewall,
+            None,
         )
         .await
     }
@@ -356,7 +358,14 @@ impl Computers {
             },
         };
         let preview = self
-            .reserve_private(record, Some(origin), home_gib, None, Policy::offline())
+            .reserve_private(
+                record,
+                Some(origin),
+                home_gib,
+                None,
+                Policy::offline(),
+                None,
+            )
             .await?;
         if candidate.state == SystemState::Candidate
             && let Err(error) = self
@@ -410,6 +419,7 @@ impl Computers {
         home_gib: u32,
         version: Option<u32>,
         firewall: Policy,
+        node: Option<NewNode>,
     ) -> Result<Computer, RegistryError> {
         let _lifecycle = self.lifecycle.lock().await;
         let _lock = self.operation_lock(record.id, &record.name).await?;
@@ -434,6 +444,18 @@ impl Computers {
             allocated = true;
             if cancel.is_cancelled() {
                 return Err(RegistryError::Cancelled(record.name.clone()));
+            }
+            if let Some(NewNode {
+                hub,
+                host,
+                archive_sha256,
+            }) = node
+            {
+                let lease = lease.clone();
+                self.with_store(move |store| {
+                    store.enroll_new_node(&lease, hub, host, archive_sha256, now_millis())
+                })
+                .await?;
             }
             self.boot_private(&record, &state, Some(source), Some(firewall.into()))
                 .await?;

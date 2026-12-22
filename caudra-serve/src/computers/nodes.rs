@@ -7,7 +7,7 @@ use axum::extract::rejection::JsonRejection;
 use axum::{Extension, Json};
 use caudra_computer::backend::ComputerState;
 use caudra_computer::microsandbox::node::{BuildPin, GuestTarget, NodeArchive};
-use caudra_computer::registry::RegistryError;
+use caudra_computer::registry::{DisposableRequest, NewNode, RegistryError, UNSUPPORTED_ACCOUNT};
 use caudra_computer::runtime::home;
 use caudra_link::identity::Locator;
 use caudra_link::{CloseCode, LinkError};
@@ -17,9 +17,9 @@ use caudra_storage::computers::{ComputerNode, ComputerStore, Lifecycle, Lifecycl
 use caudra_storage::id::{ComputerId, NodeId};
 use http::StatusCode;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
-use super::{ComputerRefusal, NodeBuilds, service, versioned};
+use super::{ComputerRefusal, ComputerView, NodeBuilds, service, versioned};
 use crate::auth::Principal;
 use crate::lifetime::Lifetime;
 use crate::link::{
@@ -35,8 +35,6 @@ const WRONG_PROTOCOL: &str = "Update Caudra before changing which computers can 
 const CHANGED: &str = "computer node";
 pub(super) const BUILD_MISSING: &str =
     "Stage a verified Linux build that matches this hub before enabling Caudra.";
-pub(super) const UNSUPPORTED_ACCOUNT: &str =
-    "Caudra needs an Ubuntu or Kali computer with its standard unprivileged user.";
 const LINK_UNAVAILABLE: &str = "Caudra could not confirm the computer's registration with this hub. Check its status and try again.";
 
 #[derive(Deserialize)]
@@ -75,6 +73,12 @@ enum Action {
         name: String,
         boot: u64,
         revision: u64,
+        archive_sha256: [u8; 32],
+    },
+    /// Starts a disposable computer of this machine with Caudra in it, which installs only as
+    /// a computer boots.
+    Launch {
+        request: Box<DisposableRequest>,
         archive_sha256: [u8; 32],
     },
     Disable {
@@ -142,6 +146,10 @@ pub(crate) enum Registration {
     },
     Registered {
         enrollment: u64,
+    },
+    Launched {
+        enrollment: u64,
+        computer: Value,
     },
     Connected {
         enrollment: u64,
@@ -363,6 +371,38 @@ pub(super) async fn apply(
         return answer(Registration::Builds { view });
     }
     let service = service(&state)?;
+    if let Action::Launch {
+        request,
+        archive_sha256,
+    } = action
+    {
+        spawn_blocking(move || verify_cache(archive_sha256)).await??;
+        let node = NewNode {
+            hub,
+            host: hub,
+            archive_sha256,
+        };
+        let computer = service
+            .mutate(move |computers| async move {
+                Ok(computers.new_enrolled_disposable(*request, node).await?)
+            })
+            .await?;
+        let reviewed = computer.lifecycle.clone();
+        let registration = spawn_blocking(move || {
+            let mut store = ComputerStore::open(&state.state_dir)?;
+            let registered = register(&mut store, &links, &reviewed, archive_sha256);
+            state.projects.changes().computers();
+            registered
+        })
+        .await??;
+        let Registration::Registered { enrollment } = registration else {
+            return Err(changed());
+        };
+        return answer(Registration::Launched {
+            enrollment,
+            computer: json!(ComputerView::from(&computer)),
+        });
+    }
     if let Action::Stage {
         id,
         enrollment,
@@ -460,6 +500,7 @@ pub(super) async fn apply(
             | Action::Archive { .. }
             | Action::PrepareWorkspace { .. }
             | Action::Remote { .. }
+            | Action::Launch { .. }
             | Action::Stage { .. }
             | Action::Restart { .. } => {
                 return Err(changed());

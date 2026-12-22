@@ -580,11 +580,10 @@ impl FreshSpec {
             disk_id(home)?;
         }
         if let Some(id) = self.node
-            && (!matches!(self.source, FreshSource::Capture(_))
-                || self
-                    .home
-                    .as_ref()
-                    .is_none_or(|home| *home != id.to_string()))
+            && self
+                .home
+                .as_ref()
+                .is_none_or(|home| *home != id.to_string())
         {
             return Err(BackendError::Invalid(
                 "The node must use this computer's private home.".into(),

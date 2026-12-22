@@ -77,7 +77,8 @@ pub(crate) use templates::cloning::CONTROL_SCRIPT;
 use templates::cloning::volatile_desktop;
 pub use templates::cloning::{CloneRequest, PendingClone, pending_clone};
 pub use templates::disposable::{
-    DEFAULT_LIFETIME_MINUTES, DisposableRequest, DisposableSource, MAX_LIFETIME_MINUTES,
+    DEFAULT_LIFETIME_MINUTES, DisposableRequest, DisposableSource, MAX_LIFETIME_MINUTES, NewNode,
+    UNSUPPORTED_ACCOUNT,
 };
 pub use templates::initial_home::InitialHomeRequest;
 pub use templates::jobs::ForegroundJob;
@@ -2805,8 +2806,8 @@ mod tests {
         AdminAccess, BOOT_SHELL, Computer, ComputerSettings, Computers, CreateRequest,
         DEFAULT_LIFETIME_MINUTES, DETACH_ARGV0, DETACH_SCRIPT, DesktopState, DisposableRequest,
         DisposableSource, DraftRequest, KILLED_START, LinkedRequest, MAX_BOOT_OUTPUT, MAX_CPUS_KEY,
-        MAX_DISK_KEY, MAX_IMAGE_REF_BYTES, MAX_MEMORY_KEY, MAX_PROJECT_BYTES, Opened, PORT_MOVES,
-        ROOT_USER, RegistryError, ResizePolicy, SHELL_SCRIPT_FLAG, USER_CREATOR,
+        MAX_DISK_KEY, MAX_IMAGE_REF_BYTES, MAX_MEMORY_KEY, MAX_PROJECT_BYTES, NewNode, Opened,
+        PORT_MOVES, ROOT_USER, RegistryError, ResizePolicy, SHELL_SCRIPT_FLAG, USER_CREATOR,
         VNC_PASSWORD_FILE_ENV, VNC_PASSWORD_GUEST_PATH, admin, restrict_spec, runtime,
     };
     use crate::archive::write_test_images;
@@ -4281,6 +4282,48 @@ mod tests {
             assert_eq!(launches[before].policy, policy);
             let name = runtime(&guest.record, &guest.lifecycle);
             assert_eq!(fixture.backend.enforced_policy(&name), Some(policy));
+        });
+    }
+
+    #[test_case(true; "image")]
+    #[test_case(false; "published_template")]
+    fn an_enrolled_disposable_installs_caudra_as_it_first_boots(image: bool) {
+        let fixture = Fixture::new();
+        block_on(async {
+            let (owner, template) = draft(&fixture).await;
+            let source = if image {
+                DisposableSource::Image {
+                    image: CATALOG_IMAGE.to_owned(),
+                    digest: PUBLISHED_DIGEST.to_owned(),
+                    admin: AdminAccess::Allowed,
+                }
+            } else {
+                let version = publish(&owner, template, FIRST).await;
+                DisposableSource::Template { template, version }
+            };
+            let hub = NodeId::generate();
+            let node = NewNode {
+                hub,
+                host: hub,
+                archive_sha256: NODE_ARCHIVE,
+            };
+            let vm = owner
+                .new_enrolled_disposable(disposable(source), node)
+                .await
+                .unwrap();
+            let id = vm.record.id;
+            let boot = vm.lifecycle.boot;
+            let enrolled = owner
+                .with_store(move |store| store.node_for_boot(id, boot, now_millis()))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!((enrolled.hub, enrolled.host), (hub, hub));
+            assert_eq!(enrolled.expires_at, vm.lifecycle.launch.deadline_ms);
+            assert_eq!(
+                fixture.backend.node_installs(),
+                [(id, IMAGE_USER.to_owned(), NODE_ARCHIVE)]
+            );
         });
     }
 
