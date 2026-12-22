@@ -1115,6 +1115,7 @@ mod tests {
             .connection
             .execute_batch(concat!(
                 template_mirrors_downgrade!(),
+                hub_firewall_profiles_downgrade!(),
                 computer_lifecycles_downgrade!(),
                 computers_downgrade!(),
                 session_projections_downgrade!()

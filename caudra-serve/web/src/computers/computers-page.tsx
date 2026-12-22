@@ -328,7 +328,7 @@ export function ComputersPage() {
       {templates ? (
         <TemplatesTab machines={grouped ? machines : [SELF_NODE]} />
       ) : firewalls ? (
-        <FirewallsTab machines={grouped ? machines : [SELF_NODE]} />
+        <FirewallsTab machines={grouped ? machines : [SELF_NODE]} editing={search.profile} edit={(profile) => show({ tab: FIREWALLS_TAB, ...(profile !== undefined && { profile }) })} />
       ) : (
         <ComputersTab machines={grouped ? machines : [SELF_NODE]} grouped={grouped} />
       )}

@@ -11,7 +11,8 @@ use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehav
 use serde::{Deserialize, Serialize};
 
 pub use firewall::{
-    Firewall, FirewallProfile, FirewallProfileId, FirewallRevision, FirewallSource,
+    Firewall, FirewallProfile, FirewallProfileId, FirewallRevision, FirewallSource, HubMirror,
+    MirrorPlan, MirrorSync, ProfileSource,
 };
 pub use lifecycle::{
     Claim, ComputerKind, Intent, Launch, Lease, Lifecycle, LifecycleError, Origin, Pending,
@@ -94,6 +95,19 @@ CREATE INDEX computer_lifecycles_system ON computer_lifecycles (system_id)
 CREATE INDEX computer_lifecycles_profile ON computer_lifecycles (firewall_profile)
     WHERE firewall_profile IS NOT NULL;
 INSERT INTO computer_lifecycles (computer_id, kind) SELECT computer_id, 'independent' FROM computers;
+"#;
+
+/// Schema 92: where each firewall profile comes from. A hub's copy names the hub, the tenure it
+/// managed this machine in, and the hub's id of the profile; a detached one keeps the hub's id.
+pub(crate) const HUB_FIREWALL_PROFILES: &str = r#"
+ALTER TABLE computer_firewall_profiles ADD COLUMN source TEXT NOT NULL DEFAULT 'local'
+    CHECK (source IN ('local', 'hub', 'detached'));
+ALTER TABLE computer_firewall_profiles ADD COLUMN hub TEXT;
+ALTER TABLE computer_firewall_profiles ADD COLUMN tenure TEXT;
+ALTER TABLE computer_firewall_profiles ADD COLUMN hub_profile_id TEXT;
+ALTER TABLE computer_firewall_profiles ADD COLUMN digest TEXT;
+CREATE UNIQUE INDEX computer_firewall_profiles_hub
+    ON computer_firewall_profiles (hub, hub_profile_id) WHERE hub_profile_id IS NOT NULL;
 "#;
 
 /// Schema 90.

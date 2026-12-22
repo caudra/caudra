@@ -53,6 +53,9 @@ pub const LIBRARY_FEATURE: &str = "library";
 /// Offered by a process that opens or takes a `projects` channel, which a
 /// process that predates it would close the link over.
 pub const PROJECTS_FEATURE: &str = "projects";
+/// Offered by a process that opens or takes a `firewall` channel, which a
+/// process that predates it would close the link over.
+pub const FIREWALL_FEATURE: &str = "firewall";
 /// The most [`Message::PunchRequest`]s a hub answers over one link.
 pub const MAX_PUNCH_ROUNDS: u32 = 3;
 /// The bytes of a [`PunchKey`].

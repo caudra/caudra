@@ -160,6 +160,10 @@ id_kinds! {
     Computer / ComputerId => "pc" {
         const BARE: bool = false;
     },
+    /// A firewall profile the hub keeps and assigns the computers of the machines it manages.
+    HubFirewallProfile / HubFirewallProfileId => "fwp" {
+        const BARE: bool = false;
+    },
     /// A link node or hub, named by the first bytes of the SHA-256 of its
     /// Ed25519 key. Before, its id was that whole digest in base64url.
     Node / NodeId => "node" {

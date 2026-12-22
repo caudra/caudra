@@ -305,6 +305,7 @@ caudra serve nodes revoke <id>
 |---------|--------|
 | `restart [--migrate]` | [Restart](/docs/serve/#restarting) the server and print its new process ID and version. If a [database migration](/docs/serve/#database-migration-on-restart) needs to stop idle hosts, confirm in the terminal or pass `--migrate` to consent in advance |
 | `sessions` | [List, start, stop, or restart local session hosts](#caudra-serve-sessions) |
+| `firewall` | [Manage the hub's firewall profiles](#caudra-serve-firewall) and the machines that get them |
 | `pair` | Print a device sign-in link. In a terminal, wait for sign-in. `--interface <NAME\|IP>` selects one interface without asking, such as `tailscale0` or `100.64.0.2`. Incompatible with `--node` |
 | `pair --node` | Print a command that pairs another Caudra process with the server |
 | `nodes list` | List the paired processes with the scopes the server grants each |
@@ -341,6 +342,32 @@ The login service runs with `--no-startup-link`. Run `caudra serve` for a sign-i
 | `restart <ID>` | Reload an idle session in a new host with the current binary |
 | `stop --idle` | Stop all idle hosts and report busy ones |
 | `restart --idle` | Restart all idle hosts and report busy ones |
+
+### `caudra serve firewall`
+
+`caudra serve firewall` manages [hub firewall profiles](/docs/computers/#hub-firewall-profiles) through the running server. Name a profile by the ID that `list` prints and a machine by its node ID from `caudra serve nodes list`, or `self` for the hub.
+
+```bash
+caudra serve firewall create packages --policy github@1+development@1
+caudra serve firewall assign <id> <node>...
+caudra serve firewall list
+```
+
+| Command | Action |
+|---|---|
+| `list` | Show each hub profile with the machines that hold it and whether each applied it |
+| `show <ID>` | Show a profile's rules and the computers each machine applied it to |
+| `create <NAME>` | Add a profile. `--all` gives it to the hub and every machine it manages, including ones it manages later |
+| `edit <ID>` | Rename a profile with `--name` or replace its rules. Every machine that holds it applies the change. Rules that let computers reach more list those computers first and ask to save. Outside a terminal, add `--confirm` |
+| `review <ID>` | List the computers whose machines kept a profile's old rules because nobody reviewed them, then save so they take the new rules. Outside a terminal, add `--confirm` |
+| `assign <ID> <NODE>...` | Give a profile to machines. `--all` gives it to every machine instead |
+| `withdraw <ID> <NODE>...` | Take a profile off machines, which keep its rules as a detached profile. `--all` stops giving it to every machine, and only the machines it was assigned to by name keep it |
+| `remove <ID>` | Delete a profile. Machines that held it keep its rules as a detached profile |
+| `import <NODE>:<NAME>` | Move a machine's own profile to the hub, which gives it back to that machine. Its computers keep the same access |
+
+`assign` and `import` exit with status 1 when a machine refuses the profile. After a refused `import`, the hub keeps the profile and the machine keeps its own.
+
+`create` and `edit` take `--policy` as [`caudra computer firewall`](#computer-firewalls) does, or `--policy-file <PATH>` with a JSON policy. A profile made from presets keeps their names.
 
 ## `caudra open`
 
@@ -662,7 +689,7 @@ caudra computer discard-clone <source-id> --revision <n> --confirm
 
 ### Computer firewalls
 
-`caudra computer firewall list` shows the computer ID, boot number and firewall revision to use for a [firewall change](/docs/computers/#change-a-firewall). It also lists [built-in presets](/docs/computers/#choose-firewall-presets) and their rules. Pass `offline`, `internet`, a JSON object or versioned presets to `--policy`. In JSON, `@public` matches any public address.
+`caudra computer firewall list` shows the computer ID, boot number and firewall revision to use for a [firewall change](/docs/computers/#change-a-firewall). It also lists [built-in presets](/docs/computers/#choose-firewall-presets) and their rules. The `SOURCE` column marks each profile `local`, `hub` for a [hub profile](/docs/computers/#hub-firewall-profiles) copy, or `detached` for a copy the hub no longer gives the machine. Pass `offline`, `internet`, a JSON object or versioned presets to `--policy`. In JSON, `@public` matches any public address.
 
 For example, `caudra computer firewall review --policy github@1+development@1` shows the combined rules. The CLI expands the versions it knows and refuses unknown versions. Use `caudra computer firewall create-profile packages --policy github@1+development@1` to save a separate copy. Allowed destinations can receive uploads.
 

@@ -12,12 +12,14 @@ export const TEMPLATES_TAB = "templates"
 export const FIREWALLS_TAB = "firewalls"
 const TABS = [TEMPLATES_TAB, FIREWALLS_TAB] as const
 
-/** What the Computers page's address keeps: whether it shows templates or firewalls, and whether the dialog that makes a
- * new computer or template, or the sheet that starts a disposable computer, is open. */
+/** What the Computers page's address keeps: whether it shows templates or firewalls, whether the dialog that makes a
+ * new computer or template, or the sheet that starts a disposable computer, is open, and the hub firewall profile being
+ * edited. */
 export interface ComputersSearch {
   create?: true
   disposable?: true
   tab?: (typeof TABS)[number]
+  profile?: string
 }
 
 function flag(value: unknown): boolean {
@@ -30,7 +32,15 @@ export function computersSearch(search: Record<string, unknown>): ComputersSearc
     ...(flag(search.create) ? { create: true } : {}),
     ...(flag(search.disposable) ? { disposable: true } : {}),
     ...(tab ? { tab } : {}),
+    ...(tab === FIREWALLS_TAB && typeof search.profile === "string" && search.profile !== "" ? { profile: search.profile } : {}),
   }
+}
+
+/** Opens hub firewall profile `id` on the Firewalls tab, from a component that may render outside the router, where it
+ * does nothing. */
+export function useEditOnHub(): (id: string) => void {
+  const router = useRouter({ warn: false }) as AppRouter | undefined
+  return (id) => void router?.navigate({ to: COMPUTERS_PATH, search: { tab: FIREWALLS_TAB, profile: id } })
 }
 
 /** Shows template `template` of `node`, from a component that may render outside the router, where it does nothing. */

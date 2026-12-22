@@ -122,7 +122,7 @@ pub fn grant_node(running: &Running, id: &str, scopes: &[String]) -> Result<Stri
 
 /// The error that names why, when the server answered that it links no
 /// process.
-fn unavailable(error: ServeError) -> ServeError {
+pub(super) fn unavailable(error: ServeError) -> ServeError {
     match error {
         ServeError::Refused { status, said, .. } if status == StatusCode::SERVICE_UNAVAILABLE => {
             ServeError::LinkingUnavailable { reason: said }

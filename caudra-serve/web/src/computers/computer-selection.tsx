@@ -24,6 +24,8 @@ import { REMOVE, START, STOP } from "./parts"
 
 const TALL = "pointer-coarse:min-h-11"
 const MORE_ACTIONS = "More actions"
+/** A phone shows this many of a bar's actions as buttons, and more in a menu. */
+const PHONE_BUTTONS = 2
 const SELECT_ALL_KEY = "a"
 export const SELECTED_TEMPLATES = "Selected templates"
 
@@ -108,40 +110,76 @@ export interface ChosenComputer {
   computer: Computer
 }
 
-interface BarAction {
+/** One of a bulk bar's actions. */
+export interface BarAction {
   label: string
   icon: LucideIcon
   onClick: () => void
-  action?: PowerAction
+  /** Whether this action is the one running. */
+  busy?: boolean
   testId: string
   destructive?: boolean
 }
 
-/** The bar's actions as buttons, or on a phone the count, a menu of them all, and Clear. */
-function ActionBar({ label, summary, actions, busy, clear }: { label: string; summary: string; actions: BarAction[]; busy: PowerAction | null; clear: () => void }) {
+export type BulkOutcome = { key: string; name: string; machine?: string | null; outcome: PowerOutcome["outcome"]; label: string; reason?: string | null }
+
+/** A bar stuck to the foot of the page with the actions for what is chosen, and above it what the last action came to.
+ * A phone keeps more than two actions in a menu and shows fewer as icons. */
+export function BulkFoot({ label, summary, outcomes, dismiss, actions, busy, clear, testId }: {
+  label: string
+  /** What is chosen, or null to hide the bar while only outcomes show. */
+  summary: string | null
+  outcomes: { summary: string; items: readonly BulkOutcome[] } | null
+  dismiss: () => void
+  actions: readonly BarAction[]
+  busy: boolean
+  clear: () => void
+  testId: string
+}) {
   const phone = usePhoneLayout()
-  const clearButton = (
-    <Button type="button" size="sm" variant="ghost" className={`shrink-0 ${TALL}`} onClick={clear} data-testid="computers-bulk-clear">
-      <XIcon aria-hidden />
-      {CLEAR_SELECTION}
-    </Button>
-  )
-  const menu: RowAction[] = actions.map(({ label: name, icon, onClick, testId, destructive }) => ({ label: name, icon, onSelect: onClick, testId, destructive, disabled: busy !== null, movesFocus: true }))
+  const shown = outcomes?.items.filter((item) => item.outcome !== "done") ?? []
+  const menu: RowAction[] = actions.map(({ label: name, icon, onClick, testId: id, destructive }) => ({ label: name, icon, onSelect: onClick, testId: id, destructive, disabled: busy, movesFocus: true }))
   return (
-    <div role="toolbar" aria-label={label} className="flex flex-wrap items-center gap-1 rounded-xl border bg-card p-1 pl-3 shadow-sm" data-testid="computers-bulk-bar">
-      <span className="shrink-0 text-sm font-medium tabular-nums" aria-live="polite" data-testid="computers-bulk-summary">{summary}</span>
-      <span className="flex-1" />
-      {phone ? (
-        <RowMenu label={MORE_ACTIONS} actions={menu} testId="computers-bulk-more" />
-      ) : (
-        actions.map(({ label: name, icon: Icon, onClick, action, testId, destructive }) => (
-          <Button key={testId} type="button" size="sm" variant="ghost" className={`shrink-0 ${TALL} ${destructive ? "text-destructive hover:text-destructive" : ""}`} disabled={busy !== null} aria-busy={action !== undefined && busy === action} onClick={onClick} data-testid={testId}>
-            {action !== undefined && busy === action ? <LoaderCircleIcon aria-hidden className="animate-spin motion-reduce:animate-none" /> : <Icon aria-hidden />}
-            {name}
-          </Button>
-        ))
+    <div className="sticky bottom-0 z-10 -mx-1 flex flex-col gap-2 bg-background/95 px-1 pt-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] backdrop-blur supports-backdrop-filter:bg-background/80">
+      {outcomes && (
+        <div className="flex flex-col gap-1 rounded-lg border bg-card p-2 pl-3 text-sm" data-testid={`${testId}-outcomes`}>
+          <div className="flex items-center gap-2">
+            <span role="status" className="flex-1">{outcomes.summary}</span>
+            <Button size="sm" variant="ghost" className={TALL} onClick={dismiss}>{DISMISS}</Button>
+          </div>
+          {shown.length > 0 && (
+            <ul className="flex flex-col gap-0.5 text-xs">
+              {shown.map((item) => (
+                <li key={item.key} className="flex flex-wrap gap-x-2" data-testid={`${testId}-outcome`} data-name={item.name} data-outcome={item.outcome}>
+                  <span className="font-medium break-all">{item.name}</span>
+                  {item.machine && <span className="text-muted-foreground">{item.machine}</span>}
+                  <span className={item.outcome === "failed" ? "text-destructive" : "text-muted-foreground"}>{item.label}{item.reason && `: ${item.reason}`}</span>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
       )}
-      {clearButton}
+      {summary !== null && (
+        <div role="toolbar" aria-label={label} className="flex flex-wrap items-center gap-1 rounded-xl border bg-card p-1 pl-3 shadow-sm" data-testid={`${testId}-bar`}>
+          <span className="shrink-0 text-sm font-medium tabular-nums" aria-live="polite" data-testid={`${testId}-summary`}>{summary}</span>
+          <span className="flex-1" />
+          {phone && actions.length > PHONE_BUTTONS ? (
+            <RowMenu label={MORE_ACTIONS} actions={menu} testId={`${testId}-more`} />
+          ) : (
+            actions.map(({ label: name, icon: Icon, onClick, busy: running = false, testId: id, destructive }) => (
+              <Button key={id} type="button" size="sm" variant="ghost" className={`shrink-0 ${TALL} ${destructive ? "text-destructive hover:text-destructive" : ""}`} disabled={busy} aria-busy={running} onClick={onClick} title={phone ? name : undefined} data-testid={id}>
+                {running ? <LoaderCircleIcon aria-hidden className="animate-spin motion-reduce:animate-none" /> : <Icon aria-hidden />}
+                <span className={phone ? "sr-only" : undefined}>{name}</span>
+              </Button>
+            ))
+          )}
+          <Button type="button" size="sm" variant="ghost" className={`shrink-0 ${TALL}`} disabled={busy} onClick={clear} data-testid={`${testId}-clear`}>
+            <XIcon aria-hidden />
+            {CLEAR_SELECTION}
+          </Button>
+        </div>
+      )}
     </div>
   )
 }
@@ -179,38 +217,30 @@ export function ComputersBulkBar({ chosen, update, move, copy, clear }: { chosen
     else void run("stop", chosen)
   }
   const manyMachines = new Set(chosen.map((item) => item.node)).size > 1
-  const shown = outcomes?.items.filter((item) => item.outcome.outcome !== "done") ?? []
   const actions: BarAction[] = [
-    { label: START, icon: PlayIcon, onClick: () => void run("start", chosen), action: "start", testId: "computers-bulk-start" },
-    { label: STOP, icon: SquareIcon, onClick: stopping, action: "stop", testId: "computers-bulk-stop" },
+    { label: START, icon: PlayIcon, onClick: () => void run("start", chosen), busy: busy === "start", testId: "computers-bulk-start" },
+    { label: STOP, icon: SquareIcon, onClick: stopping, busy: busy === "stop", testId: "computers-bulk-stop" },
     { label: UPDATE, icon: DownloadIcon, onClick: update, testId: "computers-bulk-update" },
     { label: MOVE_TO, icon: ArrowRightLeftIcon, onClick: move, testId: "computers-bulk-move" },
     { label: COPY_TO, icon: CopyIcon, onClick: copy, testId: "computers-bulk-copy" },
-    { label: REMOVE, icon: Trash2Icon, onClick: () => setConfirming({ action: "remove", computers: chosen }), action: "remove", testId: "computers-bulk-remove", destructive: true },
+    { label: REMOVE, icon: Trash2Icon, onClick: () => setConfirming({ action: "remove", computers: chosen }), busy: busy === "remove", testId: "computers-bulk-remove", destructive: true },
   ]
   const asking = confirming?.computers ?? []
   return (
-    <div className="sticky bottom-0 z-10 -mx-1 flex flex-col gap-2 bg-background/95 px-1 pt-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] backdrop-blur supports-backdrop-filter:bg-background/80">
-      {outcomes && (
-        <div className="flex flex-col gap-1 rounded-lg border bg-card p-2 pl-3 text-sm" data-testid="computers-bulk-outcomes">
-          <div className="flex items-center gap-2">
-            <span role="status" className="flex-1">{powerSummary(outcomes.action, outcomes.items.map((item) => item.outcome))}</span>
-            <Button size="sm" variant="ghost" className={TALL} onClick={() => setOutcomes(null)}>{DISMISS}</Button>
-          </div>
-          {shown.length > 0 && (
-            <ul className="flex flex-col gap-0.5 text-xs">
-              {shown.map(({ machine, outcome }, index) => (
-                <li key={index} className="flex flex-wrap gap-x-2" data-testid="computers-bulk-outcome" data-computer={outcome.name} data-outcome={outcome.outcome}>
-                  <span className="font-medium break-all">{outcome.name}</span>
-                  {manyMachines && machine && <span className="text-muted-foreground">{machine}</span>}
-                  <span className={outcome.outcome === "failed" ? "text-destructive" : "text-muted-foreground"}>{outcomeLabel(outcomes.action, outcome.outcome)}{outcome.reason && `: ${outcome.reason}`}</span>
-                </li>
-              ))}
-            </ul>
-          )}
-        </div>
-      )}
-      <ActionBar label={SELECTED_COMPUTERS} summary={selectionSummary(chosen, "computer")} actions={actions} busy={busy} clear={clear} />
+    <>
+      <BulkFoot
+        label={SELECTED_COMPUTERS}
+        summary={selectionSummary(chosen, "computer")}
+        outcomes={outcomes && {
+          summary: powerSummary(outcomes.action, outcomes.items.map((item) => item.outcome)),
+          items: outcomes.items.map(({ machine, outcome }, index) => ({ ...outcome, key: String(index), machine: manyMachines ? machine : null, label: outcomeLabel(outcomes.action, outcome.outcome) })),
+        }}
+        dismiss={() => setOutcomes(null)}
+        actions={actions}
+        busy={busy !== null}
+        clear={clear}
+        testId="computers-bulk"
+      />
       <ConfirmAction
         title={confirming?.action === "remove" ? removeManyTitle(asking.length) : stopTitle(asking.length)}
         detail={confirming?.action === "remove" ? REMOVE_MANY_DETAIL : stopDetail(resets(asking).map(({ computer }) => computer.name))}
@@ -223,7 +253,7 @@ export function ComputersBulkBar({ chosen, update, move, copy, clear }: { chosen
         }}
         testId={confirming?.action === "remove" ? "computers-bulk-remove-confirm" : "computers-bulk-stop-confirm"}
       />
-    </div>
+    </>
   )
 }
 
@@ -233,9 +263,5 @@ export function TemplatesBulkBar({ chosen, copy, fork, clear }: { chosen: Chosen
     { label: COPY_TO, icon: CopyIcon, onClick: copy, testId: "templates-bulk-copy" },
     { label: COPY_AS_NEW, icon: CopyPlusIcon, onClick: fork, testId: "templates-bulk-fork" },
   ]
-  return (
-    <div className="sticky bottom-0 z-10 -mx-1 bg-background/95 px-1 pt-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] backdrop-blur supports-backdrop-filter:bg-background/80">
-      <ActionBar label={SELECTED_TEMPLATES} summary={selectionSummary(chosen, "template")} actions={actions} busy={null} clear={clear} />
-    </div>
-  )
+  return <BulkFoot label={SELECTED_TEMPLATES} summary={selectionSummary(chosen, "template")} outcomes={null} dismiss={() => {}} actions={actions} busy={false} clear={clear} testId="templates-bulk" />
 }

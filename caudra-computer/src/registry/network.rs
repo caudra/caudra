@@ -1,9 +1,10 @@
 use caudra_storage::auth::now_millis;
 use caudra_storage::computers::{
-    ComputerKind, ComputerRecord, Firewall, FirewallProfile, FirewallProfileId, FirewallRevision,
-    FirewallSource, Lifecycle, LifecycleError,
+    ComputerKind, ComputerRecord, ComputerStore, Firewall, FirewallProfile, FirewallProfileId,
+    FirewallRevision, FirewallSource, HubMirror, Lifecycle, LifecycleError, MirrorPlan,
+    ProfileSource,
 };
-use caudra_storage::id::ComputerId;
+use caudra_storage::id::{ComputerId, HubFirewallProfileId};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::MutexGuard;
@@ -13,7 +14,7 @@ use super::{
     runtime,
 };
 use crate::backend::BackendError;
-use crate::firewall::{FirewallError, Mode, Policy, Protocol, presets};
+use crate::firewall::{FirewallError, Mode, Policy, Protocol, presets, unknown_preset};
 use crate::microsandbox::host_addresses;
 
 pub const FIREWALL_PROTOCOL: u32 = 1;
@@ -25,6 +26,9 @@ const NO_DEVICE: &str =
 const UNKNOWN: &str =
     "Caudra cannot confirm the firewall. Block internet access before allowing new connections.";
 const UNAVAILABLE: &str = "This runtime cannot change the firewall while a computer runs.";
+pub(super) const UNKNOWN_PRESET: &str = "unknown preset";
+pub(super) const WRONG_DIGEST: &str = "The profile's rules do not match its digest.";
+const NEXT_START: &str = "next_start";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -73,6 +77,127 @@ pub enum FirewallAction {
         profile: FirewallProfileId,
         revision: u64,
     },
+    /// Makes a profile detached from its hub a local one.
+    KeepProfile {
+        profile: FirewallProfileId,
+        revision: u64,
+    },
+}
+
+impl FirewallAction {
+    /// Answers the actions that read neither the store nor a computer, so a machine without the
+    /// computers' runtime, such as a hub that runs none, still reviews and checks rules. `None`
+    /// for every other action.
+    pub fn answer_without_runtime(&self) -> Option<Result<Value, RegistryError>> {
+        match self {
+            Self::Review { policy } => Some(review(policy)),
+            Self::Check {
+                policy,
+                destination,
+                protocol_name,
+                port,
+            } => Some(check(policy, destination, *protocol_name, *port)),
+            _ => None,
+        }
+    }
+}
+
+fn review(policy: &Policy) -> Result<Value, RegistryError> {
+    Ok(json!(policy.normalize()?))
+}
+
+fn check(
+    policy: &Policy,
+    destination: &str,
+    protocol: Protocol,
+    port: u16,
+) -> Result<Value, RegistryError> {
+    Ok(json!(policy.check(
+        destination,
+        protocol,
+        port,
+        &host_addresses()?
+    )?))
+}
+
+/// A firewall profile of the hub that manages this machine, as the hub sends it: its id, name and
+/// revision, its normalized policy and that policy's digest, and the presets, `id@version`
+/// joined by `+`, it was made of. `adopt` names this machine's own profile, at the revision the
+/// hub imported it from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HubProfile {
+    pub id: HubFirewallProfileId,
+    pub name: String,
+    pub revision: u64,
+    pub digest: String,
+    pub policy: Policy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presets: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adopt: Option<AdoptedProfile>,
+    /// The computers of this machine someone reviewed taking these rules. A copy whose rules
+    /// would let a computer reach more takes them only while every computer following it is
+    /// among these.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reviewed: Vec<ComputerId>,
+}
+
+/// A hub profile this build could not read, by the id and revision the hub gave it, and why.
+/// Its copy keeps the rules it holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnreadHubProfile {
+    pub id: HubFirewallProfileId,
+    pub revision: u64,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdoptedProfile {
+    pub profile: FirewallProfileId,
+    pub revision: u64,
+}
+
+/// What this machine made of one hub profile at `revision`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MirrorReport {
+    pub id: HubFirewallProfileId,
+    pub revision: u64,
+    pub outcome: MirrorOutcome,
+}
+
+/// Applied, with how each computer that follows the copy stands now; held back, as the rules
+/// would let a computer nobody reviewed reach more, with the computers that follow the copy;
+/// or failed and why, and whether the machine tries again a while later, which only helps when
+/// the cause can pass, unlike rules this build cannot read. A copy held back or failed keeps the
+/// rules it held.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum MirrorOutcome {
+    Applied {
+        computers: Vec<ComputerOutcome>,
+    },
+    Unreviewed {
+        computers: Vec<ComputerOutcome>,
+    },
+    Failed {
+        reason: String,
+        #[serde(default)]
+        retrying: bool,
+    },
+}
+
+/// How one computer stands with its firewall: `live`, `next_start`, `unknown`, `busy`, or
+/// `disabled`, with the error that left it so.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComputerOutcome {
+    pub id: ComputerId,
+    pub name: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 struct Held {
@@ -88,9 +213,21 @@ impl From<FirewallError> for RegistryError {
 
 fn profile_view(profile: FirewallProfile) -> Result<Value, RegistryError> {
     let policy = Policy::parse(&profile.policy)?;
-    Ok(
-        json!({"id": profile.id, "name": profile.name, "revision": profile.revision, "policy": policy}),
-    )
+    Ok(json!({
+        "id": profile.id, "name": profile.name, "revision": profile.revision, "policy": policy,
+        "source": profile.source,
+    }))
+}
+
+/// Why this machine takes none of hub profile `profile`, or its policy as stored.
+fn mirrored(profile: &HubProfile) -> Result<String, String> {
+    if let Some(unknown) = profile.presets.as_deref().and_then(unknown_preset) {
+        return Err(format!("{UNKNOWN_PRESET} {unknown}"));
+    }
+    if profile.policy.digest().map_err(|error| error.to_string())? != profile.digest {
+        return Err(WRONG_DIGEST.to_owned());
+    }
+    profile.policy.to_json().map_err(|error| error.to_string())
 }
 
 fn desktop(record: &ComputerRecord) -> Result<Option<PublishedPort>, RegistryError> {
@@ -250,7 +387,7 @@ impl Computers {
                 Ok(()) if computer.state.is_some_and(|s| s.is_up()) => {
                     view["status"] = json!("live")
                 }
-                Ok(()) => view["status"] = json!("next_start"),
+                Ok(()) => view["status"] = json!(NEXT_START),
                 Err(error) => view["error"] = json!(error.to_string()),
             }
         } else {
@@ -418,6 +555,7 @@ impl Computers {
         revision: u64,
         mut targets: Vec<FirewallTarget>,
         policy: Policy,
+        digest: Option<String>,
     ) -> Result<Value, RegistryError> {
         let encoded = policy.to_json()?;
         targets.sort_unstable_by_key(|target| target.id);
@@ -429,8 +567,11 @@ impl Computers {
             );
         }
         let ids: Vec<_> = targets.iter().map(|target| target.id).collect();
-        self.with_store(move |store| {
-            store.update_profile(profile, revision, &ids, &encoded, now_millis())
+        self.with_store(move |store| match &digest {
+            Some(digest) => {
+                store.update_mirror(profile, revision, &ids, &encoded, digest, now_millis())
+            }
+            None => store.update_profile(profile, revision, &ids, &encoded, now_millis()),
         })
         .await?;
         let mut results = Vec::new();
@@ -556,18 +697,13 @@ impl Computers {
                     json!({"protocol":FIREWALL_PROTOCOL, "computers":computers, "profiles":profiles, "presets":presets()}),
                 )
             }
-            FirewallAction::Review { policy } => Ok(json!(policy.normalize()?)),
+            FirewallAction::Review { policy } => review(&policy),
             FirewallAction::Check {
                 policy,
                 destination,
                 protocol_name,
                 port,
-            } => Ok(json!(policy.check(
-                &destination,
-                protocol_name,
-                port,
-                &host_addresses()?
-            )?)),
+            } => check(&policy, &destination, protocol_name, port),
             FirewallAction::Apply { target, policy } => {
                 let source = FirewallSource::Own(policy.to_json()?);
                 self.apply_to_one(target, policy, source).await
@@ -617,12 +753,306 @@ impl Computers {
                 revision,
                 targets,
                 policy,
-            } => self.apply_shared(profile, revision, targets, policy).await,
+            } => {
+                self.apply_shared(profile, revision, targets, policy, None)
+                    .await
+            }
             FirewallAction::RemoveProfile { profile, revision } => {
                 self.with_store(move |store| store.remove_profile(profile, revision))
                     .await?;
                 Ok(json!({}))
             }
+            FirewallAction::KeepProfile { profile, revision } => {
+                let kept = self
+                    .with_store(move |store| store.keep_as_local(profile, revision))
+                    .await?;
+                tracing::info!(profile = %kept.id, name = %kept.name, "kept a detached hub firewall profile as a local one");
+                profile_view(kept)
+            }
         }
     }
+
+    /// Brings this machine's copies of hub `hub`'s firewall profiles, while it manages the
+    /// machine in `tenure`, to `profiles`, and answers what it made of each. A copy whose rules
+    /// changed replaces the policy of each computer that follows it as a profile edit does: now
+    /// for a running one, at its next start for a stopped one. Every other copy of a hub
+    /// detaches, keeping its rules, but those of profiles this machine could not take and of
+    /// those `unread`.
+    pub async fn sync_hub_profiles(
+        &self,
+        hub: &str,
+        tenure: &str,
+        profiles: &[HubProfile],
+        unread: &[UnreadHubProfile],
+    ) -> Result<Vec<MirrorReport>, RegistryError> {
+        let _turn = self.firewall_turn().await;
+        let local = self.with_store(|store| store.profiles()).await?;
+        let Planned {
+            desired,
+            kept,
+            taken,
+            mut reports,
+        } = planned(hub, profiles, unread, &local);
+        let (hub_id, tenure_id) = (hub.to_owned(), tenure.to_owned());
+        let synced = self
+            .with_store(move |store| {
+                store.sync_mirrors(&hub_id, &tenure_id, &desired, &kept, now_millis())
+            })
+            .await?;
+        detached(hub, &synced.detached);
+        for (plan, profile) in synced.plans.into_iter().zip(taken) {
+            let outcome =
+                self.mirror(&plan, profile)
+                    .await
+                    .unwrap_or_else(|error| MirrorOutcome::Failed {
+                        reason: error.to_string(),
+                        retrying: true,
+                    });
+            tracing::info!(%hub, profile = %profile.id, revision = profile.revision, changed = matches!(plan, MirrorPlan::Changed(_)), ?outcome, "updated a hub firewall profile");
+            reports.push(MirrorReport {
+                id: profile.id,
+                revision: profile.revision,
+                outcome,
+            });
+        }
+        Ok(reports)
+    }
+
+    /// Replaces the policy of a changed copy, unless that lets a computer nobody reviewed reach
+    /// more, and answers how each computer that follows it stands.
+    async fn mirror(
+        &self,
+        plan: &MirrorPlan,
+        profile: &HubProfile,
+    ) -> Result<MirrorOutcome, RegistryError> {
+        let copy = plan.profile();
+        let mut targets = Vec::new();
+        let mut followers = Vec::new();
+        for computer in self.list().await? {
+            if let Some(saved) = self.stored_firewall(computer.record.id).await?
+                && saved.profile == Some(copy.id)
+            {
+                targets.push(FirewallTarget {
+                    id: computer.record.id,
+                    boot: computer.lifecycle.boot,
+                    revision: saved.revision,
+                });
+                followers.push(computer);
+            }
+        }
+        let ids: Vec<ComputerId> = targets.iter().map(|target| target.id).collect();
+        let held_back = unreviewed(plan, profile, &ids)?;
+        let views = match plan {
+            MirrorPlan::Changed(_)
+                if !held_back && !targets.is_empty() && !self.backend.supports_firewall() =>
+            {
+                return Err(RegistryError::Invalid(UNAVAILABLE.to_owned()));
+            }
+            MirrorPlan::Changed(_) if !held_back => {
+                let digest = Some(profile.digest.clone());
+                self.apply_shared(
+                    copy.id,
+                    copy.revision,
+                    targets,
+                    profile.policy.clone(),
+                    digest,
+                )
+                .await?["computers"]
+                    .take()
+            }
+            _ => {
+                let mut views = Vec::new();
+                for computer in &followers {
+                    views.push(self.network_view(computer).await?);
+                }
+                Value::Array(views)
+            }
+        };
+        let computers = serde_json::from_value(views)
+            .map_err(|error| RegistryError::Invalid(error.to_string()))?;
+        Ok(match held_back {
+            true => MirrorOutcome::Unreviewed { computers },
+            false => MirrorOutcome::Applied { computers },
+        })
+    }
+}
+
+/// Whether `plan` changes a copy's rules to `profile`'s, which let a computer reach more, while
+/// one of `followers` is not among the computers reviewed to take them.
+fn unreviewed(
+    plan: &MirrorPlan,
+    profile: &HubProfile,
+    followers: &[ComputerId],
+) -> Result<bool, RegistryError> {
+    let MirrorPlan::Changed(copy) = plan else {
+        return Ok(false);
+    };
+    let unseen: Vec<&ComputerId> = followers
+        .iter()
+        .filter(|follower| !profile.reviewed.contains(follower))
+        .collect();
+    if unseen.is_empty() || !Policy::parse(&copy.policy)?.widens(&profile.policy)? {
+        return Ok(false);
+    }
+    tracing::warn!(profile = %profile.id, revision = profile.revision, computers = ?unseen, "held back hub firewall rules that would let computers nobody reviewed reach more");
+    Ok(true)
+}
+
+/// [`Computers::sync_hub_profiles`] on a machine whose runtime is not installed, where no computer
+/// runs: a copy whose rules changed reaches each computer that follows it at its next start.
+pub fn sync_stored_hub_profiles(
+    store: &mut ComputerStore,
+    hub: &str,
+    tenure: &str,
+    profiles: &[HubProfile],
+    unread: &[UnreadHubProfile],
+) -> Result<Vec<MirrorReport>, RegistryError> {
+    let local = store.profiles()?;
+    let Planned {
+        desired,
+        kept,
+        taken,
+        mut reports,
+    } = planned(hub, profiles, unread, &local);
+    let synced = store.sync_mirrors(hub, tenure, &desired, &kept, now_millis())?;
+    detached(hub, &synced.detached);
+    let records = store.list()?;
+    for (plan, profile) in synced.plans.into_iter().zip(taken) {
+        let copy = plan.profile();
+        let mut followers = Vec::new();
+        for record in &records {
+            if store
+                .firewall(record.id)?
+                .is_some_and(|saved| saved.profile == Some(copy.id))
+            {
+                followers.push(record);
+            }
+        }
+        let ids: Vec<ComputerId> = followers.iter().map(|record| record.id).collect();
+        let held_back = unreviewed(&plan, profile, &ids)?;
+        let applied = match plan {
+            MirrorPlan::Changed(_) if !held_back => {
+                let policy = profile.policy.to_json()?;
+                store.update_mirror(
+                    copy.id,
+                    copy.revision,
+                    &ids,
+                    &policy,
+                    &profile.digest,
+                    now_millis(),
+                )
+            }
+            _ => Ok(()),
+        };
+        let computers = followers
+            .into_iter()
+            .map(|record| ComputerOutcome {
+                id: record.id,
+                name: record.name.clone(),
+                status: NEXT_START.to_owned(),
+                error: None,
+            })
+            .collect();
+        let outcome = match applied {
+            Ok(()) if held_back => MirrorOutcome::Unreviewed { computers },
+            Ok(()) => MirrorOutcome::Applied { computers },
+            Err(error) => MirrorOutcome::Failed {
+                reason: error.to_string(),
+                retrying: true,
+            },
+        };
+        tracing::info!(%hub, profile = %profile.id, revision = profile.revision, ?outcome, "updated a hub firewall profile while no computer runs");
+        reports.push(MirrorReport {
+            id: profile.id,
+            revision: profile.revision,
+            outcome,
+        });
+    }
+    Ok(reports)
+}
+
+/// What a sync asks of the store: the copies this machine takes, the profiles it could not, whose
+/// copies keep what they hold, the profiles taken in order, and a report for each one not taken.
+struct Planned<'a> {
+    desired: Vec<HubMirror>,
+    kept: Vec<HubFirewallProfileId>,
+    taken: Vec<&'a HubProfile>,
+    reports: Vec<MirrorReport>,
+}
+
+fn planned<'a>(
+    hub: &str,
+    profiles: &'a [HubProfile],
+    unread: &[UnreadHubProfile],
+    local: &[FirewallProfile],
+) -> Planned<'a> {
+    let mut planned = Planned {
+        desired: Vec::new(),
+        kept: unread.iter().map(|profile| profile.id).collect(),
+        taken: Vec::new(),
+        reports: unread
+            .iter()
+            .map(|profile| {
+                tracing::warn!(%hub, profile = %profile.id, revision = profile.revision, reason = %profile.reason, "could not read a hub firewall profile");
+                MirrorReport {
+                    id: profile.id,
+                    revision: profile.revision,
+                    outcome: MirrorOutcome::Failed {
+                        reason: profile.reason.clone(),
+                        retrying: false,
+                    },
+                }
+            })
+            .collect(),
+    };
+    for profile in profiles {
+        match mirrored(profile) {
+            Ok(policy) => {
+                planned.desired.push(HubMirror {
+                    profile: profile.id,
+                    name: profile.name.clone(),
+                    policy,
+                    digest: profile.digest.clone(),
+                    adopt: adoptable(local, profile),
+                });
+                planned.taken.push(profile);
+            }
+            Err(reason) => {
+                tracing::warn!(%hub, profile = %profile.id, revision = profile.revision, %reason, "could not take a hub firewall profile");
+                planned.kept.push(profile.id);
+                planned.reports.push(MirrorReport {
+                    id: profile.id,
+                    revision: profile.revision,
+                    outcome: MirrorOutcome::Failed {
+                        reason,
+                        retrying: false,
+                    },
+                });
+            }
+        }
+    }
+    planned
+}
+
+fn detached(hub: &str, profiles: &[FirewallProfile]) {
+    for profile in profiles {
+        tracing::info!(%hub, profile = %profile.id, name = %profile.name, "detached a hub firewall profile, keeping its rules");
+    }
+}
+
+/// This machine's own profile `profile` names to adopt, while it is local, at the revision named,
+/// and holds rules of the same digest.
+fn adoptable(local: &[FirewallProfile], profile: &HubProfile) -> Option<(FirewallProfileId, u64)> {
+    let adopt = profile.adopt?;
+    local
+        .iter()
+        .find(|found| {
+            found.id == adopt.profile
+                && found.revision == adopt.revision
+                && found.source == ProfileSource::Local
+                && Policy::parse(&found.policy)
+                    .and_then(|policy| policy.digest())
+                    .is_ok_and(|digest| digest == profile.digest)
+        })
+        .map(|found| (found.id, found.revision))
 }

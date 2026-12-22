@@ -2789,6 +2789,8 @@ mod headless;
 mod hub_assignments;
 mod hub_endpoints;
 mod hub_env;
+#[cfg(caudra_computers)]
+mod hub_firewall;
 mod hub_library;
 mod hub_mcp;
 mod hub_provider_accounts;

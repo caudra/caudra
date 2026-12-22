@@ -142,7 +142,7 @@ test("a person updates chosen computers and restarts a linked computer onto the 
     await expect(bar).toContainText("2 selected")
     await selectionAction(page, "computers-bulk-start")
     await expect(page.getByTestId("computers-bulk-outcomes")).toContainText("1 started, 1 skipped")
-    await expect(page.locator(`[data-testid="computers-bulk-outcome"][data-computer="${first}"]`)).toContainText(ALREADY_RUNNING)
+    await expect(page.locator(`[data-testid="computers-bulk-outcome"][data-name="${first}"]`)).toContainText(ALREADY_RUNNING)
     await expect(row(page, second).getByTestId("computer-state")).toHaveAttribute("data-state", "running")
 
     const target = { id: created!.id, name: first, template: false, running: true, linked: [] }

@@ -69,6 +69,17 @@ pub fn presets() -> &'static [Preset] {
     PRESETS.as_slice()
 }
 
+/// The first preset of `selection`, `id@version` joined by `+`, that this build does not know.
+pub fn unknown_preset(selection: &str) -> Option<&str> {
+    selection.split('+').find(|key| {
+        !key.split_once('@').is_some_and(|(id, version)| {
+            presets()
+                .iter()
+                .any(|preset| preset.id == id && version == preset.version.to_string())
+        })
+    })
+}
+
 /// The policy that reaches the package mirrors of the system `/etc/os-release` names `os_id`.
 pub fn package_mirrors(os_id: &str) -> Option<&'static Policy> {
     if !PACKAGE_MIRRORS.contains(&os_id) {

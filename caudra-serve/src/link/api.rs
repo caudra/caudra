@@ -243,7 +243,7 @@ pub(crate) struct NodeChange {
 }
 
 pub(crate) fn routes() -> Router<Arc<AppState>> {
-    Router::new()
+    let routes = Router::new()
         .route(NODES_PATH, get(list))
         .route(INVITATIONS_PATH, post(invite))
         .route(NODE_PATH, patch(change).delete(revoke))
@@ -255,7 +255,10 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
         .merge(hub_mcp::routes())
         .merge(hub_env::routes())
         .merge(hub_library::routes())
-        .merge(hub_projects::routes())
+        .merge(hub_projects::routes());
+    #[cfg(caudra_computers)]
+    let routes = routes.merge(super::hub_firewall::routes());
+    routes
 }
 
 pub(super) fn links(state: &AppState) -> Result<&Arc<LinkHub>, Box<Response>> {

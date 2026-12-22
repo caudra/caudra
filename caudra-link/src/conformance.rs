@@ -2963,6 +2963,7 @@ fn memory_link_runs_without_a_tokio_runtime() {
 #[test_case(ChannelKind::Memory; "memory")]
 #[test_case(ChannelKind::Library; "library")]
 #[test_case(ChannelKind::Projects; "projects")]
+#[test_case(ChannelKind::Firewall; "firewall")]
 #[test_case(ChannelKind::Agent; "agent")]
 #[tokio::test]
 async fn stream_limit_keeps_control_available_and_revocation_wakes_readers(kind: ChannelKind) {

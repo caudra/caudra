@@ -135,6 +135,13 @@ pub(crate) trait Node: Send + Sync {
     /// Notes that `devices` are signed in to the hub `hub` now, as it told
     /// across a link, so what any other device of the hub opened here ends.
     fn hub_signed_in(&self, _hub: &str, _devices: Vec<String>) {}
+
+    /// The computers the node runs, which take the firewall profiles of the
+    /// hub that manages it. `None` from a node that runs none.
+    #[cfg(caudra_computers)]
+    fn computers(&self) -> Option<Arc<ComputerService>> {
+        None
+    }
 }
 
 /// What the hub learned of a request before handing it to a node: who sent
@@ -528,6 +535,8 @@ pub(crate) struct LocalNode {
     host: Arc<dyn AcpConnector>,
     auth: Arc<Auth>,
     services: Router,
+    #[cfg(caudra_computers)]
+    computers: Option<Arc<ComputerService>>,
 }
 
 impl LocalNode {
@@ -535,6 +544,8 @@ impl LocalNode {
         Self {
             host: Arc::clone(&state.host),
             auth: Arc::clone(&state.auth),
+            #[cfg(caudra_computers)]
+            computers: state.computers.clone(),
             services: services(state),
         }
     }
@@ -582,6 +593,11 @@ impl Node for LocalNode {
         self.auth
             .devices()
             .hub_signed_in(hub, devices.into_iter().collect());
+    }
+
+    #[cfg(caudra_computers)]
+    fn computers(&self) -> Option<Arc<ComputerService>> {
+        self.computers.clone()
     }
 }
 
