@@ -1096,7 +1096,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
             "actions/download-artifact": "v8",
             "actions/create-github-app-token": "v3",
             "actions/setup-python": "v7",
-            "nixbuild/nix-quick-install-action": "v35",
+            "nixbuild/nix-quick-install-action": "v36",
         }
         for workflow in (
             *WORKFLOWS.glob("*.yml"),
@@ -1482,7 +1482,8 @@ class ReleaseWorkflowTests(unittest.TestCase):
             'sudo chmod 600 "$swapfile"',
             'sudo mkswap "$swapfile"',
             'sudo swapon "$swapfile"',
-            "uses: nixbuild/nix-quick-install-action@v35",
+            "uses: nixbuild/nix-quick-install-action@v36",
+            "nix_version: 2.35.6",
         )
         positions = [nix["build"].index(command) for command in swap_commands]
         self.assertEqual(positions, sorted(positions))

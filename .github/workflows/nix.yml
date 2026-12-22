@@ -98,8 +98,9 @@ jobs:
           sudo chmod 600 "$swapfile"
           sudo mkswap "$swapfile"
           sudo swapon "$swapfile"
-      - uses: nixbuild/nix-quick-install-action@v35
+      - uses: nixbuild/nix-quick-install-action@v36
         with:
+          nix_version: 2.35.6
           nix_conf: |
             keep-env-derivations = true
             keep-outputs = true
