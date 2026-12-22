@@ -1,9 +1,9 @@
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
-use super::{Binding, HistoryError, Retention, Snapshot, sessions};
-use crate::id::SessionId;
-use crate::sessions::{SessionDatabase, from_i64, to_i64};
+use super::{Binding, HistoryError, PAGE, Retention, SCOPE_BYTES, Snapshot};
+use crate::id::{ComputerId, NodeId, SessionId};
+use crate::sessions::{SessionDatabase, from_i64, id_from_row, to_i64};
 
 const MAX_ARCHIVES: i64 = 4096;
 const MAX_ARCHIVE_BYTES: i64 = 256 * 1024 * 1024;
@@ -20,6 +20,20 @@ pub enum Apply {
 
 pub struct Archive {
     pub snapshot: Snapshot,
+    /// Whether the computer may hold newer messages than `snapshot`.
+    pub incomplete: bool,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct ArchiveEntry {
+    pub enrollment: u64,
+    pub session: SessionId,
+    pub title: String,
+    pub model: String,
+    pub created_at: u64,
+    pub updated_at: u64,
+    pub turns: u64,
+    pub pinned: bool,
     pub incomplete: bool,
 }
 
@@ -133,30 +147,84 @@ pub fn archive(
         return Err(HistoryError::Binding);
     }
     Ok(Some(Archive {
-        incomplete: incomplete || snapshot.items.iter().any(|item| item.missing_media),
         snapshot,
+        incomplete,
     }))
 }
 
-pub fn archived_sessions(
+/// The archives of every enrollment of `computer`, newest first, a page at a time.
+pub fn archives(
     db: &SessionDatabase,
-    binding: &Binding,
-    after: Option<SessionId>,
-) -> Result<Vec<SessionId>, HistoryError> {
-    sessions(
-        db,
-        binding,
-        after,
-        "SELECT session_id FROM computer_archives WHERE scope = ?1 AND payload IS NOT NULL
-         AND session_id > coalesce(?2, X'') ORDER BY session_id LIMIT ?3",
-    )
+    hub: NodeId,
+    host: NodeId,
+    computer: ComputerId,
+    before: Option<SessionId>,
+) -> Result<Vec<ArchiveEntry>, HistoryError> {
+    let first = [
+        hub.as_bytes().as_slice(),
+        host.as_bytes(),
+        computer.as_bytes(),
+    ]
+    .concat();
+    let mut last = first.clone();
+    last.resize(SCOPE_BYTES, u8::MAX);
+    let mut statement = db.connection().prepare(
+        "SELECT session_id, substr(scope, ?1), body ->> '$.title', body ->> '$.model', body ->> '$.created_at',
+                body ->> '$.updated_at', body ->> '$.turns', body ->> '$.pinned', incomplete
+         FROM (SELECT session_id, scope, incomplete, CAST(payload AS TEXT) AS body FROM computer_archives
+               WHERE scope BETWEEN ?2 AND ?3 AND payload IS NOT NULL AND (?4 IS NULL OR session_id < ?4)
+               ORDER BY session_id DESC LIMIT ?5)
+         ORDER BY session_id DESC",
+    )?;
+    let enrollment = to_i64(first.len() + 1, "scope")?;
+    let before = before.as_ref().map(SessionId::as_bytes);
+    let mut rows = statement.query(params![enrollment, first, last, before, PAGE])?;
+    let mut entries = Vec::new();
+    while let Some(row) = rows.next()? {
+        entries.push(ArchiveEntry {
+            session: id_from_row(row, 0)?,
+            enrollment: u64::from_be_bytes(row.get(1)?),
+            title: row.get(2)?,
+            model: row.get(3)?,
+            created_at: from_i64(row.get(4)?, "created_at")?,
+            updated_at: from_i64(row.get(5)?, "updated_at")?,
+            turns: from_i64(row.get(6)?, "turns")?,
+            pinned: row.get(7)?,
+            incomplete: row.get(8)?,
+        });
+    }
+    Ok(entries)
 }
 
-pub fn mark_incomplete(db: &SessionDatabase, binding: &Binding) -> Result<usize, HistoryError> {
-    Ok(db.connection().execute(
-        "UPDATE computer_archives SET incomplete = 1 WHERE scope = ?1 AND payload IS NOT NULL AND incomplete = 0",
+/// Notes that the computer may hold newer messages of `id` than its archive.
+pub fn mark_incomplete(
+    db: &SessionDatabase,
+    binding: &Binding,
+    id: SessionId,
+) -> Result<(), HistoryError> {
+    db.connection().execute(
+        "UPDATE computer_archives SET incomplete = 1
+         WHERE scope = ?1 AND session_id = ?2 AND payload IS NOT NULL",
+        params![binding.scope(db)?, id.as_bytes()],
+    )?;
+    Ok(())
+}
+
+pub fn any_incomplete(db: &SessionDatabase, binding: &Binding) -> Result<bool, HistoryError> {
+    Ok(db.connection().query_row(
+        "SELECT EXISTS(SELECT 1 FROM computer_archives WHERE scope = ?1 AND incomplete = 1)",
         [binding.scope(db)?],
+        |row| row.get(0),
     )?)
+}
+
+/// Notes that the computer has nothing newer than its archives.
+pub fn mark_complete(db: &SessionDatabase, binding: &Binding) -> Result<(), HistoryError> {
+    db.connection().execute(
+        "UPDATE computer_archives SET incomplete = 0 WHERE scope = ?1 AND incomplete = 1",
+        [binding.scope(db)?],
+    )?;
+    Ok(())
 }
 
 pub fn delete(db: &SessionDatabase, binding: &Binding, id: SessionId) -> Result<(), HistoryError> {

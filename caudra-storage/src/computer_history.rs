@@ -9,11 +9,12 @@ use crate::sessions::{MAX_TITLE_BYTES, SessionDatabase, SessionError, id_from_ro
 
 mod archive;
 mod guest;
+mod transcript;
 pub use archive::{
-    Apply, Archive, apply, archive, archived_sessions, authorize_archive, authorized, delete,
-    mark_incomplete,
+    Apply, Archive, ArchiveEntry, any_incomplete, apply, archive, archives, authorize_archive,
+    authorized, delete, mark_complete, mark_incomplete,
 };
-pub use guest::{acknowledge, pending, retention, set_bookmarks, snapshot};
+pub use guest::{acknowledge, is_pending, pending, retention, set_bookmarks, snapshot, withdraw};
 
 pub const HISTORY_VERSION: u8 = 1;
 pub const MAX_SNAPSHOT_BYTES: usize = 4 * 1024 * 1024;
@@ -22,6 +23,7 @@ const MAX_BOOKMARKS: usize = 512;
 const MAX_NAME: usize = 512;
 const MAX_TEXT: usize = 1024 * 1024;
 const PAGE: u32 = 128;
+const SCOPE_BYTES: usize = 56;
 
 pub(crate) const TABLES: &str = r#"
 CREATE TABLE computer_history (

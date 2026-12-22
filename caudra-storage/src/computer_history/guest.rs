@@ -9,6 +9,7 @@ use super::{
     Binding, Content, HISTORY_VERSION, HistoryError, Item, MAX_BOOKMARKS, MAX_ITEMS,
     MAX_SNAPSHOT_BYTES, Retention, Snapshot, sessions,
 };
+use crate::history_search::strip_reminders;
 use crate::id::{ItemId, MessageId, SessionId};
 use crate::sessions::{SessionDatabase, from_i64, payload_decoder, to_i64};
 
@@ -50,6 +51,31 @@ pub fn pending(
         "SELECT session_id FROM computer_history WHERE scope = ?1 AND revision > acknowledged
          AND session_id > coalesce(?2, X'') ORDER BY session_id LIMIT ?3",
     )
+}
+
+pub fn is_pending(
+    db: &SessionDatabase,
+    binding: &Binding,
+    id: SessionId,
+) -> Result<bool, HistoryError> {
+    Ok(db.connection().query_row(
+        "SELECT EXISTS(SELECT 1 FROM computer_history WHERE scope = ?1 AND session_id = ?2 AND revision > acknowledged)",
+        params![binding.scope(db)?, id.as_bytes()],
+        |row| row.get(0),
+    )?)
+}
+
+/// Keeps `id` inside the computer from now on, once the hub no longer holds an archive of it.
+pub fn withdraw(
+    db: &SessionDatabase,
+    binding: &Binding,
+    id: SessionId,
+) -> Result<(), HistoryError> {
+    db.connection().execute(
+        "UPDATE computer_history SET revision = 0, acknowledged = 0 WHERE scope = ?1 AND session_id = ?2",
+        params![binding.scope(db)?, id.as_bytes()],
+    )?;
+    Ok(())
 }
 
 pub fn acknowledge(
@@ -219,7 +245,7 @@ impl StoredItem {
             Kind::User => Content::User {
                 text: self
                     .display_text
-                    .or(self.text)
+                    .or_else(|| self.text.as_deref().map(strip_reminders))
                     .ok_or(HistoryError::Invalid)?,
             },
             Kind::AssistantText => Content::Assistant {
