@@ -238,7 +238,7 @@ export function ComputersPage() {
       {templates ? (
         <TemplatesTab machines={grouped ? machines : [SELF_NODE]} />
       ) : firewalls ? (
-        <FirewallsTab machines={grouped ? machines : [SELF_NODE]} />
+        <FirewallsTab machines={grouped ? machines : [SELF_NODE]} editing={search.profile} edit={(profile) => show({ tab: FIREWALLS_TAB, ...(profile !== undefined && { profile }) })} />
       ) : grouped ? (
         <div className="flex flex-col gap-6">{machines.map((node) => <MachineSection key={node} node={node} />)}</div>
       ) : (

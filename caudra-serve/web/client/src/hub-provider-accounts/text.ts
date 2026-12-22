@@ -118,6 +118,7 @@ const OUTCOME_REFUSALS: Record<string, string> = {
   unknown_endpoint: "This server changed this model after the list was read. Close the dialog and open it again.",
   unknown_variable: "This server no longer keeps this entry. Close the dialog and open it again.",
   unknown_entry: "The hub library no longer keeps this entry. Close the dialog and open it again.",
+  unknown_firewall_profile: "This hub no longer keeps this firewall profile. Close it and open it again.",
   unknown_mcp_server: "This server removed this MCP server, or changed how it signs in, after the list was read. Close the dialog and open it again.",
   too_many_provider_accounts: "The node's list would no longer fit in one link message. Take something else off the node first.",
 }

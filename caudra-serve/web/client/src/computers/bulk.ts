@@ -1,6 +1,7 @@
 import type { Computer, ComputerRefusal } from "@/computers/api"
 import { kindOf } from "@/computers/templates"
 import { canStart, isUp } from "@/computers/text"
+import type { NodeId } from "@/lib/node"
 
 export type PowerAction = "start" | "stop"
 
@@ -29,6 +30,12 @@ export function selectComputer(name: string): string {
   return `Select ${name}`
 }
 
+export const SELECTED_PROFILES = "Selected profiles"
+
+export function selectProfile(name: string): string {
+  return `Select profile ${name}`
+}
+
 export function selectAllComputers(machine: string | null): string {
   return machine === null ? "Select all computers" : `Select all computers on ${machine}`
 }
@@ -55,15 +62,29 @@ export function powerOutcome(name: string, refusal: ComputerRefusal | null): Pow
   return refusal === null ? { name, outcome: "done", reason: null } : { name, outcome: "failed", reason: refusal.error }
 }
 
-export function outcomeLabel(action: PowerAction, outcome: PowerOutcome["outcome"]): string {
-  if (outcome === "done") return DONE_LABELS[action]
+/** One item of a selection that spans machines: its machine and its ID there. */
+export function itemKey(node: NodeId, id: string | number): string {
+  return `${node}/${id}`
+}
+
+/** How an item came out, with `done` naming what the action did, such as "Started". */
+export function bulkLabel(done: string, outcome: PowerOutcome["outcome"]): string {
+  if (outcome === "done") return done
   return outcome === "failed" ? "Failed" : "Skipped"
 }
 
-/** How many computers came out each way, such as "2 started, 1 failed". */
-export function powerSummary(action: PowerAction, outcomes: readonly PowerOutcome[]): string {
+/** How many items came out each way, such as "2 started, 1 failed". */
+export function bulkSummary(done: string, outcomes: readonly Pick<PowerOutcome, "outcome">[]): string {
   return OUTCOME_ORDER.flatMap((outcome) => {
     const count = outcomes.filter((item) => item.outcome === outcome).length
-    return count === 0 ? [] : [`${count} ${outcomeLabel(action, outcome).toLowerCase()}`]
+    return count === 0 ? [] : [`${count} ${bulkLabel(done, outcome).toLowerCase()}`]
   }).join(", ")
+}
+
+export function outcomeLabel(action: PowerAction, outcome: PowerOutcome["outcome"]): string {
+  return bulkLabel(DONE_LABELS[action], outcome)
+}
+
+export function powerSummary(action: PowerAction, outcomes: readonly PowerOutcome[]): string {
+  return bulkSummary(DONE_LABELS[action], outcomes)
 }

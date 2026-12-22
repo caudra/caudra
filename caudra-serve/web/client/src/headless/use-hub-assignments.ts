@@ -72,6 +72,7 @@ function heldBy(holding: NodeHolding, resource: HubResource) {
   if (resource.kind === "provider_account") return holding.provider_accounts.find((held) => held.provider === resource.provider && held.provider_account === resource.provider_account && (held.keyless ?? false) === (resource.keyless ?? false))
   if (resource.kind === "mcp") return holding.mcp?.find((held) => held.name === resource.name)
   if (resource.kind === "variable") return holding.variables?.includes(resource.id) ? { keyless: false } : undefined
+  if (resource.kind === "firewall_profile") return holding.firewall_profiles?.includes(resource.id) ? { keyless: false } : undefined
   if (resource.kind !== "endpoint") return holding.library?.includes(resource.id) ? { keyless: false } : undefined
   return holding.endpoints.find((held) => held.class === resource.class && held.name === resource.name)
 }
@@ -82,6 +83,12 @@ function refusalOf(holding: NodeHolding, resource: HubResource) {
   if (resource.kind === "variable") return holding.refused_variables?.find((refusal) => refusal.id === resource.id)?.code
   if (resource.kind !== "endpoint") return undefined
   return holding.refused_endpoints?.find((refusal) => refusal.class === resource.class && refusal.name === resource.name)?.code
+}
+
+/** Whether the hub itself, as `self`, holds `resource` in `read`: a library entry or a firewall profile. */
+export function hubHolds(read: AssignmentsReply | null, resource: HubResource): boolean | undefined {
+  if (resource.kind === "firewall_profile") return read?.hub_firewall_profiles?.includes(resource.id)
+  return read?.hub_library?.includes(libraryResourceId(resource) ?? "")
 }
 
 /** Each paired node of `reply` as a row for `resource`, by label, with each of `siblings` it holds. */
@@ -129,7 +136,7 @@ export function changesOf(resource: HubResource, plan: Plan): AssignmentChange[]
 }
 
 /** `changes` with the hub itself, as the holder `self`, given the resource of the first change or taken off it as `on`
- * says, or as they are when `on` is null. Only a library entry has the hub as a holder. */
+ * says, or as they are when `on` is null. Only a library entry or a firewall profile has the hub as a holder. */
 export function withSelf(changes: AssignmentChange[], on: boolean | null): AssignmentChange[] {
   const [own, ...rest] = changes
   if (on === null || own === undefined) return changes
@@ -223,7 +230,7 @@ export function useManageNodes(resource: HubResource, open: boolean, onChanged?:
   const choose = (row: NodeRow, on: boolean) => setEdits(edited(edits, row, on))
   /** Whether the hub's own row rides in the assignment change, as the holder `self`. */
   const inline = hub !== undefined && hub.set === undefined
-  const selfHolds = (read: AssignmentsReply | null) => read?.hub_library?.includes(libraryResourceId(resource) ?? "")
+  const selfHolds = (read: AssignmentsReply | null) => hubHolds(read, resource)
   const hubOn = hub !== undefined && (inline ? (selfHolds(reply) ?? hub.on) : hub.on)
   const hubChosen = hub !== undefined && (hubEdit ?? hubOn)
   /** What saving sets this hub's own use to, or null when it changes nothing there. */

@@ -149,7 +149,7 @@ const endpointResourceSchema = z.object({ class: z.enum(MODEL_CLASSES), name: z.
 const mcpResourceSchema = z.object({ name: z.string(), keyless: z.boolean().optional() })
 /** One of the hub's lendable env entries, by id. A node holds at most one entry of each variable name. */
 const variableResourceSchema = z.object({ id: z.string() })
-/** One of the hub library's entries, by id, which the hub itself may hold too, as `self`. */
+/** One of the hub library's entries or firewall profiles, by id, which the hub itself may hold too, as `self`. */
 const libraryResourceSchema = z.object({ id: z.string() })
 
 /** One of the hub's accounts or model endpoints, as a bulk change names it. `keyless` is explicit, so adding a
@@ -162,6 +162,7 @@ const resourceSchema = z.discriminatedUnion("kind", [
   libraryResourceSchema.extend({ kind: z.literal("skill") }),
   libraryResourceSchema.extend({ kind: z.literal("profile") }),
   libraryResourceSchema.extend({ kind: z.literal("command") }),
+  libraryResourceSchema.extend({ kind: z.literal("firewall_profile") }),
 ])
 const LIBRARY_RESOURCE_KINDS: ReadonlySet<string> = new Set(["skill", "profile", "command"])
 /** The id of `resource` when it is a hub library entry. */
@@ -183,6 +184,8 @@ const holdingSchema = z.object({
   refused_variables: z.array(z.object({ id: z.string(), code: z.string() })).optional(),
   /** The ids of the hub library's entries it holds. */
   library: z.array(z.string()).optional(),
+  /** The ids of the hub's firewall profiles it was given. */
+  firewall_profiles: z.array(z.string()).optional(),
 })
 
 /** What a bulk change did for one node. `code` says why it was refused, and `reason` the code under it. */
@@ -203,6 +206,8 @@ export const assignmentsReplySchema = z.object({
   nodes: z.array(holdingSchema),
   /** The ids of the hub library's entries the hub holds itself. */
   hub_library: z.array(z.string()).optional(),
+  /** The ids of the hub's firewall profiles the hub was given itself. */
+  hub_firewall_profiles: z.array(z.string()).optional(),
   results: z.array(outcomeSchema).optional(),
   /** Each library entry a change gave to holders that keep their own of its kind and name. */
   same_name_on_node: z.array(z.object({ id: z.string(), kind: z.string(), name: z.string(), nodes: z.array(z.string()) })).optional(),

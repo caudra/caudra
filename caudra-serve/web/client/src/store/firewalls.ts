@@ -2,6 +2,7 @@ import type { StateCreator } from "zustand/vanilla"
 
 import { computerRefusal, type ComputerRefusal } from "@/computers/api"
 import { firewallApi, targetOf, UNSUPPORTED_TARGET, type FirewallApi, type FirewallCatalog, type FirewallChange, type FirewallPolicy, type FirewallProfile, type FirewallTarget, type FirewallView } from "@/computers/firewall"
+import { hubFirewallApi, hubRefusal, type HubFirewallApi, type HubFirewallListing, type HubRefusal } from "@/computers/hub-firewall"
 import type { NodeId } from "@/lib/node"
 import type { AppState } from "@/store"
 import { isComputerRefusal } from "@/store/computers"
@@ -23,6 +24,14 @@ export interface NodeFirewalls {
 
 const NO_FIREWALLS: NodeFirewalls = { catalog: null, error: null, applying: [] }
 
+/** What the page read of the hub's own firewall profiles. */
+export interface HubFirewall {
+  /** Once read. */
+  listing: HubFirewallListing | null
+  /** Why the last read failed, while it does. */
+  error: HubRefusal | null
+}
+
 export interface FirewallsState {
   /** By node, for those the page read. */
   firewalls: Record<NodeId, NodeFirewalls>
@@ -37,6 +46,11 @@ export interface FirewallsState {
   blockFirewall: (node: NodeId, id: string, known: FirewallTarget | null) => Promise<FirewallView[] | ComputerRefusal>
   createFirewallProfile: (node: NodeId, name: string, policy: FirewallPolicy) => Promise<FirewallProfile | ComputerRefusal>
   removeFirewallProfile: (node: NodeId, profile: number, revision: number) => Promise<ComputerRefusal | null>
+  keepFirewallProfile: (node: NodeId, profile: number, revision: number) => Promise<FirewallProfile | ComputerRefusal>
+  hubFirewall: HubFirewall
+  hubFirewallApi: HubFirewallApi
+  /** Reads the hub's firewall profiles, once more after a read in flight when asked meanwhile. */
+  refreshHubFirewall: () => Promise<void>
 }
 
 export function nodeFirewalls(state: Pick<FirewallsState, "firewalls">, node: NodeId): NodeFirewalls {
@@ -51,8 +65,34 @@ function changedIds(change: FirewallChange): string[] {
 export function createFirewallsSlice(fetch: Fetch, storage: TokenStorage): StateCreator<AppState, [], [], FirewallsState> {
   return (set, get) => {
     const api = (node: NodeId) => firewallApi(fetch, storage, node)
+    const hub = hubFirewallApi(fetch, storage)
     const running = new Map<NodeId, Promise<void>>()
     const stale = new Set<NodeId>()
+    let hubReading: Promise<void> | null = null
+    let hubStale = false
+
+    async function readHub() {
+      try {
+        const listing = await hub.read()
+        set({ hubFirewall: { listing, error: null } })
+      } catch (error) {
+        set({ hubFirewall: { ...get().hubFirewall, error: hubRefusal(error) } })
+      }
+    }
+
+    function refreshHubFirewall(): Promise<void> {
+      if (hubReading !== null) {
+        hubStale = true
+        return hubReading
+      }
+      hubReading = (async () => {
+        do {
+          hubStale = false
+          await readHub()
+        } while (hubStale)
+      })().finally(() => { hubReading = null })
+      return hubReading
+    }
 
     function update(node: NodeId, change: (firewalls: NodeFirewalls) => Partial<NodeFirewalls>) {
       const before = nodeFirewalls(get(), node)
@@ -124,6 +164,10 @@ export function createFirewallsSlice(fetch: Fetch, storage: TokenStorage): State
       },
       createFirewallProfile: (node, name, policy) => settle(node, () => api(node).createProfile(name, policy)),
       removeFirewallProfile: async (node, profile, revision) => (await settle(node, () => api(node).removeProfile(profile, revision))) ?? null,
+      keepFirewallProfile: (node, profile, revision) => settle(node, () => api(node).keepProfile(profile, revision)),
+      hubFirewall: { listing: null, error: null },
+      hubFirewallApi: hub,
+      refreshHubFirewall,
     }
   }
 }

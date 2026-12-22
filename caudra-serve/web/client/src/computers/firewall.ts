@@ -64,7 +64,15 @@ const viewSchema = z.object({
   policy: policy ?? null,
   error: error ?? null,
 }))
-const profileSchema = z.object({ id: z.number(), name: z.string(), revision: z.number(), policy: firewallPolicySchema })
+/** Where a node's profile comes from: `ProfileSource` in `caudra-storage/src/computers/firewall.rs`. A hub's copy
+ * changes only on the hub, and one the hub no longer assigns keeps its rules until it is kept as the node's own. An older
+ * node names none, as its profiles are all its own. */
+const profileSourceSchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("local") }),
+  z.object({ kind: z.literal("hub"), hub: z.string(), tenure: z.string(), profile: z.string() }),
+  z.object({ kind: z.literal("detached"), hub: z.string(), profile: z.string() }),
+])
+const profileSchema = z.object({ id: z.number(), name: z.string(), revision: z.number(), policy: firewallPolicySchema, source: profileSourceSchema.optional() })
 export const presetRefSchema = z.object({ id: z.string().min(1), version: z.number().int().positive() })
 const presetSchema = presetRefSchema.extend({ name: z.string(), policy: firewallPolicySchema.extend({ version: z.literal(POLICY_VERSION) }) })
 const catalogSchema = z.object({ protocol: z.literal(FIREWALL_PROTOCOL), computers: z.array(viewSchema), profiles: z.array(profileSchema), presets: z.array(presetSchema).optional() })
@@ -82,6 +90,7 @@ export type FirewallRule = z.infer<typeof ruleSchema>
 export type FirewallPolicy = z.infer<typeof firewallPolicySchema>
 export type FirewallView = z.infer<typeof viewSchema>
 export type FirewallProfile = z.infer<typeof profileSchema>
+export type ProfileSource = z.infer<typeof profileSourceSchema>
 export type PresetRef = z.infer<typeof presetRefSchema>
 export type FirewallPreset = z.infer<typeof presetSchema>
 export type FirewallReview = z.infer<typeof reviewSchema>
@@ -116,6 +125,15 @@ export interface FirewallApi {
   change: (change: FirewallChange) => Promise<FirewallView[]>
   createProfile: (name: string, policy: FirewallPolicy) => Promise<FirewallProfile>
   removeProfile: (profile: number, revision: number) => Promise<void>
+  /** Makes a profile its hub no longer assigns the node's own, which it can then edit. */
+  keepProfile: (profile: number, revision: number) => Promise<FirewallProfile>
+}
+
+const LOCAL_SOURCE: ProfileSource = { kind: "local" }
+
+/** Where `profile` comes from, its node's own when the node names nothing. */
+export function sourceOf(profile: Pick<FirewallProfile, "source">): ProfileSource {
+  return profile.source ?? LOCAL_SOURCE
 }
 
 export function firewallsPath(node: NodeId): string {
@@ -157,6 +175,7 @@ export function firewallApi(fetch: Fetch, storage: TokenStorage, node: NodeId): 
     removeProfile: async (profile, revision) => {
       await send({ action: "remove_profile", profile, revision })
     },
+    keepProfile: async (profile, revision) => profileSchema.parse(await send({ action: "keep_profile", profile, revision })),
   }
 }
 
@@ -230,7 +249,7 @@ export const NO_PROFILES = "No profiles yet. Save rules as a profile to give sev
 export const COMPUTERS = "Computers"
 export const NO_FIREWALL_COMPUTERS = "No computers on this machine."
 export const AFFECTED = "Computers this changes"
-const NOT_USED = "No computer uses it."
+export const NOT_USED = "No computer uses it."
 export const LOADING_FIREWALLS = "Reading firewalls…"
 const STOPPED_FIREWALL = "Changes apply when it starts."
 export const RUNNING_FIREWALL = "Changes apply while it runs."

@@ -175,6 +175,24 @@ Review changes before applying them. On a running computer, a confirmed change c
 
 To share rules, open `Firewalls` and choose `New profile`. Editing an individual computer affects only that computer. For a profile edit, review every affected computer and check each result. Some changes can succeed while others fail.
 
+### Hub firewall profiles
+
+A hub profile is a firewall profile that the hub keeps and gives to the machines you choose. Each machine keeps a copy, and its computers use the copy like any other profile. You edit a hub profile only on the hub. `caudra serve firewall` does the same from a shell, as [`caudra serve`](/docs/cli/subcommands/#caudra-serve-firewall) describes.
+
+1. On the hub, open `Firewalls` and choose `New hub profile`. Adding rules needs the computers' kernel on the hub, as in [Set up](#set-up).
+2. Name the profile, add its rules, and check the machines under `Machines`. `All machines` gives it to the hub and every machine the hub [manages](/docs/serve/nodes/#manage-a-node), including ones it manages later.
+3. Choose `Create profile`. `Status on each machine` shows `Applied`, `Updating`, `Pending (offline)`, or `Failed` with the reason, and lists the computers each machine changed.
+
+A machine lists its copy under `Profiles` with a `Hub` label. `Edit on hub` opens the hub profile. When you choose a profile for a computer, the list shows the `Hub` copies apart from `This machine`'s own. A machine that is offline during a save applies the change when it reconnects.
+
+| To | Do this |
+|---|---|
+| Move a machine's own profile to the hub | Check it under `Profiles` and choose `Move to hub` in the bar at the bottom of the page. The machine keeps it as the hub's copy, and its computers keep the same access. |
+| Delete several profiles at once | Check them and choose `Delete`. The page skips profiles that computers still use. |
+| Take a hub profile off a machine | Clear the machine under `Machines`, or delete the hub profile. |
+
+When the hub takes a profile off a machine or deletes it, the machine keeps the rules as a `Detached from hub` profile, and its computers keep the same access. In the profile's menu, choose `Use as local profile` to make it the machine's own. Choose `Replace with…` to move its computers to another profile, after which Caudra deletes the detached copy.
+
 ### Choose firewall presets
 
 Open `Firewalls` to see the exact destinations, protocols and ports in each built-in preset. Choose presets under `Network` when starting a disposable or creating a computer from a template or an image with networking enabled. You can also apply presets to an existing computer.

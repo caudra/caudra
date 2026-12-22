@@ -1,4 +1,4 @@
-import { useId, useState } from "react"
+import { useId, useState, type ReactNode } from "react"
 import { DownloadIcon, LoaderCircleIcon, PlayIcon, SquareIcon, XIcon, type LucideIcon } from "lucide-react"
 
 import type { Computer } from "@/computers/api"
@@ -70,41 +70,20 @@ export function ComputersBulkBar({ node, chosen, update, clear }: { node: NodeId
     else void run("stop", chosen)
   }
   const linkedNames = (confirming ?? []).filter((computer) => kindOf(computer) === "linked" && powerSkip(computer, "stop") === null).map((computer) => computer.name)
-  const shown = outcomes?.items.filter((item) => item.outcome !== "done") ?? []
-  const button = (label: string, Icon: LucideIcon, onClick: () => void, action?: PowerAction, testId?: string) => (
-    <Button type="button" size="sm" variant="ghost" className={`shrink-0 ${TALL}`} disabled={busy !== null} aria-busy={action !== undefined && busy === action} onClick={onClick} data-testid={testId}>
-      {action !== undefined && busy === action ? <LoaderCircleIcon aria-hidden className="animate-spin motion-reduce:animate-none" /> : <Icon aria-hidden />}
-      {label}
-    </Button>
-  )
   return (
-    <div className="sticky bottom-0 z-10 -mx-1 flex flex-col gap-2 bg-background/95 px-1 pt-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] backdrop-blur supports-backdrop-filter:bg-background/80">
-      {outcomes && (
-        <div className="flex flex-col gap-1 rounded-lg border bg-card p-2 pl-3 text-sm" data-testid="computers-bulk-outcomes">
-          <div className="flex items-center gap-2">
-            <span role="status" className="flex-1">{powerSummary(outcomes.action, outcomes.items)}</span>
-            <Button size="sm" variant="ghost" className={TALL} onClick={() => setOutcomes(null)}>{DISMISS}</Button>
-          </div>
-          {shown.length > 0 && (
-            <ul className="flex flex-col gap-0.5 text-xs">
-              {shown.map((item) => (
-                <li key={item.name} className="flex flex-wrap gap-x-2" data-testid="computers-bulk-outcome" data-computer={item.name} data-outcome={item.outcome}>
-                  <span className="font-medium break-all">{item.name}</span>
-                  <span className={item.outcome === "failed" ? "text-destructive" : "text-muted-foreground"}>{outcomeLabel(outcomes.action, item.outcome)}{item.reason && `: ${item.reason}`}</span>
-                </li>
-              ))}
-            </ul>
-          )}
-        </div>
-      )}
-      <div role="toolbar" aria-label={SELECTED_COMPUTERS} className="flex flex-wrap items-center gap-1 rounded-xl border bg-card p-1 pl-3 shadow-sm" data-testid="computers-bulk-bar">
-        <span className="shrink-0 text-sm font-medium tabular-nums" aria-live="polite">{selectedLabel(chosen.length)}</span>
-        <span className="flex-1" />
-        {button(UPDATE, DownloadIcon, update, undefined, "computers-bulk-update")}
-        {button(START, PlayIcon, () => void run("start", chosen), "start", "computers-bulk-start")}
-        {button(STOP, SquareIcon, stopping, "stop", "computers-bulk-stop")}
-        {button(CLEAR_SELECTION, XIcon, clear, undefined, "computers-bulk-clear")}
-      </div>
+    <>
+      <BulkFoot
+        label={SELECTED_COMPUTERS}
+        count={chosen.length}
+        outcomes={outcomes && { summary: powerSummary(outcomes.action, outcomes.items), items: outcomes.items.map((item) => ({ ...item, key: item.name, label: outcomeLabel(outcomes.action, item.outcome) })) }}
+        dismiss={() => setOutcomes(null)}
+        testId="computers-bulk"
+      >
+        <BulkButton label={UPDATE} icon={DownloadIcon} onClick={update} disabled={busy !== null} testId="computers-bulk-update" />
+        <BulkButton label={START} icon={PlayIcon} onClick={() => void run("start", chosen)} disabled={busy !== null} busy={busy === "start"} testId="computers-bulk-start" />
+        <BulkButton label={STOP} icon={SquareIcon} onClick={stopping} disabled={busy !== null} busy={busy === "stop"} testId="computers-bulk-stop" />
+        <BulkButton label={CLEAR_SELECTION} icon={XIcon} onClick={clear} disabled={busy !== null} testId="computers-bulk-clear" />
+      </BulkFoot>
       <ConfirmAction
         title={stopTitle(confirming?.length ?? 0)}
         detail={stopDetail(linkedNames)}
@@ -117,6 +96,52 @@ export function ComputersBulkBar({ node, chosen, update, clear }: { node: NodeId
         }}
         testId="computers-bulk-stop-confirm"
       />
+    </>
+  )
+}
+
+export type BulkOutcome = { key: string; name: string; outcome: PowerOutcome["outcome"]; label: string; reason?: string | null }
+
+/** A bar stuck to the foot of the page with actions for what is chosen, and above it what the last action came to. */
+export function BulkFoot({ label, count, outcomes, dismiss, testId, children }: { label: string; count: number; outcomes: { summary: string; items: readonly BulkOutcome[] } | null; dismiss: () => void; testId: string; children: ReactNode }) {
+  const shown = outcomes?.items.filter((item) => item.outcome !== "done") ?? []
+  return (
+    <div className="sticky bottom-0 z-10 -mx-1 flex flex-col gap-2 bg-background/95 px-1 pt-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] backdrop-blur supports-backdrop-filter:bg-background/80">
+      {outcomes && (
+        <div className="flex flex-col gap-1 rounded-lg border bg-card p-2 pl-3 text-sm" data-testid={`${testId}-outcomes`}>
+          <div className="flex items-center gap-2">
+            <span role="status" className="flex-1">{outcomes.summary}</span>
+            <Button size="sm" variant="ghost" className={TALL} onClick={dismiss}>{DISMISS}</Button>
+          </div>
+          {shown.length > 0 && (
+            <ul className="flex flex-col gap-0.5 text-xs">
+              {shown.map((item) => (
+                <li key={item.key} className="flex flex-wrap gap-x-2" data-testid={`${testId}-outcome`} data-name={item.name} data-outcome={item.outcome}>
+                  <span className="font-medium break-all">{item.name}</span>
+                  <span className={item.outcome === "failed" ? "text-destructive" : "text-muted-foreground"}>{item.label}{item.reason && `: ${item.reason}`}</span>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
+      {count > 0 && (
+        <div role="toolbar" aria-label={label} className="flex flex-wrap items-center gap-1 rounded-xl border bg-card p-1 pl-3 shadow-sm" data-testid={`${testId}-bar`}>
+          <span className="shrink-0 text-sm font-medium tabular-nums" aria-live="polite">{selectedLabel(count)}</span>
+          <span className="flex-1" />
+          {children}
+        </div>
+      )}
     </div>
+  )
+}
+
+/** One of a bulk bar's actions; on a phone only its icon shows. */
+export function BulkButton({ label, icon: Icon, onClick, disabled, busy = false, testId }: { label: string; icon: LucideIcon; onClick: () => void; disabled: boolean; busy?: boolean; testId: string }) {
+  return (
+    <Button type="button" size="sm" variant="ghost" className={`shrink-0 ${TALL}`} disabled={disabled} aria-busy={busy} onClick={onClick} title={label} data-testid={testId}>
+      {busy ? <LoaderCircleIcon aria-hidden className="animate-spin motion-reduce:animate-none" /> : <Icon aria-hidden />}
+      <span className="max-sm:sr-only">{label}</span>
+    </Button>
   )
 }

@@ -34,6 +34,7 @@ import {
   samePolicy,
   sharedText,
   sheetTitle,
+  sourceOf,
   startsFollowing,
   stopsFollowing,
   targetOf,
@@ -48,16 +49,19 @@ import {
   type FirewallSummary,
   type FirewallView,
 } from "@/computers/firewall"
+import { EDIT_ON_HUB, HUB_COPY, HUB_GROUP, hubOriginOf, LOCAL_GROUP, MANAGED_ELSEWHERE, SOURCE_DETAILS, SOURCE_LABELS } from "@/computers/hub-firewall"
 import { useNodeFirewalls } from "@/headless/use-firewalls"
+import { useHubFirewall } from "@/headless/use-hub-firewall"
 import type { NodeId } from "@/lib/node"
 import { isComputerRefusal, machineLabel, nodeComputers, nodeFirewalls, nodeOffline, useApp } from "@/store"
 import { ServerText } from "#web/components/server-text"
 import { Notice } from "#web/components/surfaces/notice"
 import { StatusPill } from "#web/components/surfaces/status-pill"
 import { Button } from "#web/components/ui/button"
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "#web/components/ui/select"
+import { Select, SelectContent, SelectGroup, SelectItem, SelectLabel, SelectTrigger, SelectValue } from "#web/components/ui/select"
 import { Sheet, SheetBody, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from "#web/components/ui/sheet"
 import { useFocusReturn } from "#web/hooks/use-focus-return"
+import { useEditOnHub } from "./address"
 import { Checker, Limits, MODE_ICON, PolicyEditor, RefusalNotice, useAccessReview } from "./firewall-rules"
 import { FailedRead } from "./parts"
 
@@ -224,10 +228,10 @@ export function ResultList({ results, label }: { results: FirewallView[]; label:
 }
 
 /** The computers a change of `profile` reaches, each with why it would be refused. */
-export function Followers({ followers, policy }: { followers: FirewallView[]; policy: FirewallPolicy }) {
+export function Followers({ followers, policy, title = AFFECTED }: { followers: FirewallView[]; policy: FirewallPolicy; title?: string }) {
   return (
     <section className="flex flex-col gap-2">
-      <h3 className="text-sm font-medium">{AFFECTED}</h3>
+      <h3 className="text-sm font-medium">{title}</h3>
       <ul className="flex flex-col divide-y rounded-lg border" data-testid="firewall-followers">
         {followers.map((follower) => {
           const problem = followerProblem(follower, policy)
@@ -241,6 +245,58 @@ export function Followers({ followers, policy }: { followers: FirewallView[]; po
         })}
       </ul>
     </section>
+  )
+}
+
+/** A profile as the picker names it: a detached one says so. */
+function optionText(profile: FirewallProfile, views: FirewallView[]): string {
+  const option = profileOption(profile, followersOf(profile.id, views).length)
+  return sourceOf(profile).kind === "detached" ? `${option} · ${SOURCE_LABELS.detached}` : option
+}
+
+/** Picks one of a machine's profiles, the hub's copies apart from the machine's own, after this computer's own rules
+ * when `own`. */
+export function ProfileSelect({ labelledBy, value, profiles, views, disabled, onChange, own = false, testId }: {
+  labelledBy: string
+  value: string
+  profiles: FirewallProfile[]
+  views: FirewallView[]
+  disabled: boolean
+  onChange: (value: string) => void
+  own?: boolean
+  testId: string
+}) {
+  const fromHub = profiles.filter((profile) => sourceOf(profile).kind === "hub")
+  const local = profiles.filter((profile) => sourceOf(profile).kind !== "hub")
+  const item = (profile: FirewallProfile) => <SelectItem key={profile.id} value={String(profile.id)} className="pointer-coarse:min-h-11">{optionText(profile, views)}</SelectItem>
+  return (
+    <Select value={value} disabled={disabled} onValueChange={onChange}>
+      <SelectTrigger aria-labelledby={labelledBy} className="w-full pointer-coarse:min-h-11" data-testid={testId}><SelectValue /></SelectTrigger>
+      <SelectContent>
+        {own && <SelectItem value={OWN} className="pointer-coarse:min-h-11">{OWN_RULES}</SelectItem>}
+        {fromHub.length > 0 && <SelectGroup data-testid={`${testId}-hub`}><SelectLabel>{HUB_GROUP}</SelectLabel>{fromHub.map(item)}</SelectGroup>}
+        {local.length > 0 && <SelectGroup data-testid={`${testId}-local`}><SelectLabel>{LOCAL_GROUP}</SelectLabel>{local.map(item)}</SelectGroup>}
+      </SelectContent>
+    </Select>
+  )
+}
+
+/** Says a hub's copy changes only on the hub, with a way there while this hub keeps it. */
+function HubCopyNotice({ profile, close }: { profile: FirewallProfile; close: () => void }) {
+  const { listing } = useHubFirewall(true)
+  const origin = hubOriginOf(listing, profile)
+  const editOnHub = useEditOnHub()
+  const source = sourceOf(profile)
+  const detached = source.kind === "detached"
+  return (
+    <Notice
+      tone={detached ? "warning" : "info"}
+      action={origin && !detached && <Button type="button" size="xs" variant="outline" className="pointer-coarse:min-h-11" onClick={() => { close(); editOnHub(origin.profile.id) }} data-testid="firewall-edit-on-hub">{EDIT_ON_HUB}</Button>}
+      data-testid="firewall-hub-copy"
+      data-source={source.kind}
+    >
+      {detached ? SOURCE_DETAILS.detached : origin || listing === null ? HUB_COPY : `${HUB_COPY} ${MANAGED_ELSEWHERE}`}
+    </Notice>
   )
 }
 
@@ -270,6 +326,8 @@ function FirewallEditor({ node, machine, computer, view, profiles, views, close 
   const profile = source === OWN ? undefined : profiles.find((candidate) => candidate.id === source)
   const shared = profile !== undefined && profile.id === latest.profile
   const attaching = profile !== undefined && !shared
+  /** A profile from a hub, which changes only there. */
+  const copy = profile !== undefined && sourceOf(profile).kind !== "local"
   const followers = shared ? followersOf(profile.id, views) : []
   const conflict = movedOn(base, view) || (source !== OWN && (!profile || reviewedProfile !== profileReview(profile, views)))
   const saved = savedPolicy(latest, computer)
@@ -361,18 +419,11 @@ function FirewallEditor({ node, machine, computer, view, profiles, views, close 
         {profiles.length > 0 && (
           <div className="flex flex-col gap-1 text-sm">
             <span id={`${id}-source`} className="font-medium">{RULES_FROM}</span>
-            <Select value={String(source)} disabled={pending || disabled} onValueChange={chooseSource}>
-              <SelectTrigger aria-labelledby={`${id}-source`} className="w-full pointer-coarse:min-h-11" data-testid="firewall-source"><SelectValue /></SelectTrigger>
-              <SelectContent>
-                <SelectItem value={OWN} className="pointer-coarse:min-h-11">{OWN_RULES}</SelectItem>
-                {profiles.map((candidate) => (
-                  <SelectItem key={candidate.id} value={String(candidate.id)} className="pointer-coarse:min-h-11">{profileOption(candidate, followersOf(candidate.id, views).length)}</SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
+            <ProfileSelect labelledBy={`${id}-source`} value={String(source)} profiles={profiles} views={views} disabled={pending || disabled} onChange={chooseSource} own testId="firewall-source" />
           </div>
         )}
-        <PolicyEditor key={String(source)} node={node} policy={next} edit={attaching || disabled ? undefined : setDraft} disabled={pending} />
+        {copy && <HubCopyNotice profile={profile} close={close} />}
+        <PolicyEditor key={String(source)} node={node} policy={next} edit={attaching || disabled || copy ? undefined : setDraft} disabled={pending} />
         {shared && <Followers followers={followers} policy={next} />}
         {!disabled && access.prompt}
         {results && results.length > 1 && <ResultList results={results} label={CHANGES} />}
