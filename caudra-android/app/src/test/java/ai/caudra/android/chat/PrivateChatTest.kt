@@ -58,13 +58,18 @@ private class PrivateSocket(val listener: WebSocketListener) : WebSocket {
     fun push(text: String) = listener.onMessage(this, text)
 }
 
-private class PrivateServer(private val scope: TestScope, version: Int = PRIVATE_TEXT) {
+private const val CATALOG = """{"defaultModel":"a/one","models":[
+    {"id":"a/one","name":"One","providerName":"A","efforts":["low","high"],"defaultEffort":"low"},{"id":"b/two","name":"Two","providerName":"B","efforts":["max"]}]}"""
+
+private class PrivateServer(
+    private val scope: TestScope, access: PrivateAccess = PrivateAccess(PRIVATE_TEXT), choices: StartChoices = memoryChoices(), models: ModelCatalog? = null,
+) {
     val requests = mutableListOf<String>()
     val sockets = mutableListOf<PrivateSocket>()
     var projects = PROJECTS
     var nodes = NODES
     var ticket: suspend () -> String = { """{"ticket":"once"}""" }
-    val chat = PrivateChat(target, version, scope.backgroundScope, ::request, ::connect)
+    val chat = PrivateChat(PrivateStart(target, access, models), choices, scope.backgroundScope, ::request, ::connect)
     val state get() = chat.state.value
 
     private suspend fun request(method: String, path: String): String {
@@ -97,15 +102,15 @@ private class PrivateServer(private val scope: TestScope, version: Int = PRIVATE
 
 class PrivateChatTest {
     @Test fun exactNodeAndCapabilityVersionOnly() = runTest {
-        assertEquals(PRIVATE_TEXT, privateVersion(target) { assertEquals("$PATH?versions", it); """{"version":1}""" })
-        assertEquals(PRIVATE_STEPS, privateVersion(target) { """{"version":1,"versions":[1,2],"yolo":false}""" })
-        assertEquals(PRIVATE_TEXT, privateVersion(target) { """{"version":1,"versions":[1,3]}""" })
+        assertEquals(PrivateAccess(PRIVATE_TEXT), privateAccess(target) { assertEquals("$PATH?versions", it); """{"version":1}""" })
+        assertEquals(PrivateAccess(PRIVATE_STEPS, yolo = false), privateAccess(target) { """{"version":1,"versions":[1,2],"yolo":false}""" })
+        assertEquals(PrivateAccess(PRIVATE_TEXT), privateAccess(target) { """{"version":1,"versions":[1,3]}""" })
         for (reply in listOf("{}", "{version:1}", """{"version":"1"}""", """{"version":1,"versions":[3]}""", """{"version":1} {}""", "[".repeat(32_768))) {
-            assertNull(privateVersion(target) { reply })
+            assertNull(privateAccess(target) { reply })
         }
-        assertNull(privateVersion(target) { throw IOException() })
+        assertNull(privateAccess(target) { throw IOException() })
         try {
-            privateVersion(target) { throw CancellationException() }
+            privateAccess(target) { throw CancellationException() }
             throw AssertionError("Cancellation swallowed")
         } catch (_: CancellationException) {
             Unit
@@ -168,7 +173,7 @@ class PrivateChatTest {
         JSONObject().put("type", "event").put("notification", promptProgress(processed).put("runId", JSONObject.NULL)).toString()
 
     @Test fun stepsShowPromptProgressToolsAndSeparateMessages() = runTest {
-        val server = PrivateServer(this, PRIVATE_STEPS)
+        val server = PrivateServer(this, PrivateAccess(PRIVATE_STEPS))
         val socket = server.ask()
         socket.push(progress(2_500))
         assertEquals(25, server.state.prefill?.percent)
@@ -193,7 +198,7 @@ class PrivateChatTest {
     }
 
     @Test fun stepsReturnTheMachinesOwnRecordOfFinishedTurns() = runTest {
-        val server = PrivateServer(this, PRIVATE_STEPS)
+        val server = PrivateServer(this, PrivateAccess(PRIVATE_STEPS))
         val items = """[{"type":"message","content":[{"text":"a/b","n":1}]}]"""
         val first = server.ask("first")
         val body = first.sent.single()
@@ -208,8 +213,54 @@ class PrivateChatTest {
         assertEquals(body.getString("chat"), last.getString("chat"))
     }
 
+    @Test fun choicesReachTheNextQuestionAndPermissionsTheRunningOne() = runTest {
+        val stored = mutableMapOf<String, String?>()
+        val choices = memoryChoices(stored)
+        val server = PrivateServer(this, PrivateAccess(PRIVATE_STEPS, yolo = true), choices, ModelCatalog.parse(JSONObject(CATALOG)))
+        val first = server.ask()
+        assertTrue(listOf("model", "effort", "yolo").none(first.sent.single()::has))
+        server.chat.configure(MODEL_OPTION, "b/two")
+        server.chat.configure(EFFORT_OPTION, "max")
+        server.chat.configure(MODEL_OPTION, "unlisted")
+        assertEquals(1, first.sent.size)
+        server.chat.configure(PERMISSIONS_OPTION, "yolo")
+        server.chat.configure(PERMISSIONS_OPTION, "yolo")
+        server.chat.configure(PERMISSIONS_OPTION, ASK_PERMISSIONS)
+        assertEquals(listOf(true, false), first.sent.drop(1).map { assertEquals("yolo", it.getString("type")); it.getBoolean("on") })
+        first.push("""{"type":"done","answer":"final","items":[]}""")
+        server.submit()
+        server.chat.configure(PERMISSIONS_OPTION, "yolo")
+        val second = server.sockets.last().also { it.open() }
+        assertEquals("b/two", second.sent.first().getString("model"))
+        assertEquals("max", second.sent.first().getString("effort"))
+        assertFalse(second.sent.first().has("yolo"))
+        assertTrue(second.sent.last().getBoolean("on"))
+        second.push("""{"type":"done","answer":"final","items":[]}""")
+        assertTrue(server.ask().sent.single().getBoolean("yolo"))
+        val again = PrivateServer(this, PrivateAccess(PRIVATE_STEPS, yolo = true), choices, ModelCatalog.parse(JSONObject(CATALOG)))
+        assertEquals("b/two", again.state.controls?.option(MODEL_OPTION)?.current)
+        assertTrue(again.state.yolo)
+        assertFalse(choices.controls(NODE, null).elevated)
+    }
+
+    @Test fun olderNodesAreNeverSentOptionsTheyDoNotKnow() = runTest {
+        val choices = memoryChoices()
+        val models = ModelCatalog.parse(JSONObject(CATALOG))
+        PrivateServer(this, PrivateAccess(PRIVATE_STEPS, yolo = true), choices, models).chat.run {
+            configure(EFFORT_OPTION, "high")
+            configure(PERMISSIONS_OPTION, "yolo")
+        }
+        for (access in listOf(PrivateAccess(PRIVATE_TEXT), PrivateAccess(PRIVATE_STEPS))) {
+            val body = PrivateServer(this, access, choices, models).ask().sent.single()
+            assertTrue(listOf("effort", "yolo").none(body::has))
+        }
+        val refused = PrivateServer(this, PrivateAccess(PRIVATE_STEPS, yolo = false), choices, models)
+        assertFalse(refused.state.yolo)
+        assertEquals("high", refused.ask().sent.single().getString("effort"))
+    }
+
     @Test fun stepsRefuseMalformedAndUnboundedReplies() = runTest {
-        val server = PrivateServer(this, PRIVATE_STEPS)
+        val server = PrivateServer(this, PrivateAccess(PRIVATE_STEPS))
         for (message in listOf("[]", "{\"type\":\"later\",\"deep\":" + "[".repeat(32_768), """{"type":"done","answer":" ","items":[]}""", DONE + DONE,
             """{"type":"settled","id":1}""", session(chunk("agent_message_chunk", "x".repeat(1024 * 1024 + 1), "m")))) {
             val socket = server.ask()
@@ -308,7 +359,7 @@ class PrivateChatTest {
         assertEquals(1, server.sockets.size)
         assertTrue(late.sent.isEmpty())
         assertTrue(late.cancelled)
-        assertEquals(PrivateState(), server.state)
+        assertEquals(PrivateState(controls = server.state.controls), server.state)
     }
 
     @Test fun failedDecisionInterruptsWithoutRetry() = runTest {

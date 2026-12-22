@@ -22,11 +22,12 @@ private const val SEPARATOR = " · "
 private const val PERMISSIONS_PREFIX = "Permissions: "
 private const val ELEVATED_SUFFIX = " (elevated)"
 private const val UNKNOWN_PERMISSIONS = "unknown"
-private const val SAFE_PERMISSIONS = "ask"
+internal const val ASK_PERMISSIONS = "ask"
+internal const val NODE_DEFAULT = ""
 private const val SEARCH_FROM = 9
 private val PICKER_ORDER = listOf(MODEL_OPTION, EFFORT_OPTION, MODE_OPTION, PERMISSIONS_OPTION)
 
-internal data class ControlChoice(val value: String, val name: String, val description: String?)
+internal data class ControlChoice(val value: String, val name: String, val description: String?, val short: String = name)
 
 internal data class ControlGroup(val name: String?, val choices: List<ControlChoice>, val omitted: Int?)
 
@@ -82,9 +83,18 @@ internal data class ChatControls(val options: List<ControlOption>, val omitted: 
             return listOfNotNull(mode, access).joinToString(SEPARATOR)
         }
 
+    val startSummary: String
+        get() {
+            val access = if (elevated) permissionsName + ELEVATED_SUFFIX else PERMISSIONS_PREFIX + permissionsName
+            val picks = listOf(MODEL_OPTION, EFFORT_OPTION).mapNotNull { id ->
+                option(id)?.let { it.choice(it.current)?.short }?.takeIf(String::isNotEmpty)
+            }
+            return (if (elevated) listOf(access) + picks else picks + access).joinToString(SEPARATOR)
+        }
+
     fun option(id: String): ControlOption? = options.find { it.id == id }
 
-    fun elevates(configId: String, value: String): Boolean = configId == PERMISSIONS_OPTION && value != SAFE_PERMISSIONS
+    fun elevates(configId: String, value: String): Boolean = configId == PERMISSIONS_OPTION && value != ASK_PERMISSIONS && value != NODE_DEFAULT
 
     fun params(sessionId: String, configId: String, value: String): JSONObject? {
         option(configId)?.choice(value) ?: return null
@@ -128,7 +138,7 @@ private fun parseChoice(entry: JSONObject): ControlChoice? {
 private fun parseOption(json: JSONObject): ControlOption? {
     if (json.text("type") != SELECT_TYPE) return null
     val id = json.text("id") ?: return null
-    val current = json.text("currentValue") ?: return null
+    val current = json.text("currentValue")?.takeIf(String::isNotEmpty) ?: return null
     if (json.optJSONArray("options") == null) return null
     val seen = HashSet<String>()
     val groups = ArrayList<ControlGroup>()

@@ -82,7 +82,8 @@ internal fun initializeParams(): JSONObject = JSONObject()
         .put(CHILD_WORK_CAPABILITY, true).put(CHILD_SESSIONS_CAPABILITY, true)))
     .put("clientInfo", JSONObject().put("name", CLIENT_NAME).put("title", CLIENT_TITLE).put("version", CLIENT_VERSION))
 
-internal fun newSessionParams(cwd: String): JSONObject = JSONObject().put("cwd", cwd).put("mcpServers", JSONArray())
+internal fun newSessionParams(cwd: String, model: String?): JSONObject = JSONObject().put("cwd", cwd).put("mcpServers", JSONArray())
+    .apply { if (model != null) put("_meta", JSONObject().put("caudra", JSONObject().put("model", model))) }
 
 internal fun loadParams(sessionId: String, cwd: String): JSONObject =
     JSONObject().put("sessionId", sessionId).put("cwd", cwd).put("mcpServers", JSONArray())
