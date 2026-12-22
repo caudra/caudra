@@ -56,6 +56,7 @@ pub enum ChannelKind {
     Projects,
     ComputerRevocations,
     ComputerTunnel,
+    ComputerEnrollment,
     /// An ACP client the hub opens as its agent host, which alone may open
     /// a persistent agent's conversation.
     Agent,
@@ -74,6 +75,7 @@ impl ChannelKind {
             Self::Projects => "projects",
             Self::ComputerRevocations => "computer_revocations_v1",
             Self::ComputerTunnel => "computer_tunnel_v1",
+            Self::ComputerEnrollment => "computer_enrollment_v1",
             Self::Agent => "agent",
         }
     }
@@ -145,6 +147,7 @@ impl OpenHeader {
         }
         match self.kind.as_str() {
             kind if kind == ChannelKind::ComputerRevocations.as_str()
+                || kind == ChannelKind::ComputerEnrollment.as_str()
                 || kind == ChannelKind::ComputerTunnel.as_str() =>
             {
                 if !negotiated.features.contains(kind) {
@@ -814,6 +817,7 @@ mod tests {
 
     #[test_case(ChannelKind::ComputerRevocations; "revocations")]
     #[test_case(ChannelKind::ComputerTunnel; "tunnel")]
+    #[test_case(ChannelKind::ComputerEnrollment; "enrollment")]
     fn computer_channels_require_negotiation_and_no_delegation(kind: ChannelKind) {
         let mut header = OpenHeader::new(kind, REQUEST.into(), CONTROLLER.into());
         let mut selected = negotiated();

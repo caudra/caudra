@@ -113,6 +113,25 @@ impl ComputerStore {
             .transpose()
     }
 
+    pub fn enrolled_nodes(
+        &self,
+        hub: NodeId,
+        host: NodeId,
+    ) -> Result<Vec<ComputerNode>, LifecycleError> {
+        let mut query = self.database.connection().prepare_cached(&format!(
+            "SELECT {COLUMNS} FROM computer_nodes WHERE hub = ?1 AND host = ?2 AND revoked = 0"
+        ))?;
+        let mut rows = query.query(params![
+            hub.as_bytes().as_slice(),
+            host.as_bytes().as_slice()
+        ])?;
+        let mut nodes = Vec::new();
+        while let Some(row) = rows.next()? {
+            nodes.push(node(row)?);
+        }
+        Ok(nodes)
+    }
+
     pub fn node_for_boot(
         &self,
         id: ComputerId,
@@ -158,6 +177,46 @@ impl ComputerStore {
             candidates.push((node(row)?, row.get(6)?, from_i64(row.get(7)?, BOOT)?));
         }
         Ok(candidates)
+    }
+
+    pub fn stage_node_archive(
+        &mut self,
+        reviewed: &Lifecycle,
+        binding: &ComputerNode,
+        digest: [u8; 32],
+        now: u64,
+    ) -> Result<(), LifecycleError> {
+        let transaction = self.immediate()?;
+        let id = binding.computer;
+        let state = required(&transaction, id)?;
+        if state != *reviewed
+            || state.pending.is_some()
+            || state.kind == ComputerKind::Draft
+            || state.launch.deadline_ms != binding.expires_at
+            || binding.expires_at.is_some_and(|end| end <= now)
+        {
+            return Err(LifecycleError::Changed(BINDING));
+        }
+        let changed = transaction.execute(
+            "UPDATE computer_nodes SET archive_sha256 = ?1 WHERE computer_id = ?2 AND hub = ?3 \
+             AND host = ?4 AND revision = ?5 AND archive_sha256 = ?6 AND revoked = 0",
+            params![
+                digest,
+                id.to_string(),
+                binding.hub.as_bytes().as_slice(),
+                binding.host.as_bytes().as_slice(),
+                to_i64(binding.revision, REVISION)?,
+                binding.archive_sha256
+            ],
+        )?;
+        if changed != 1 {
+            return Err(LifecycleError::Changed(BINDING));
+        }
+        if digest != binding.archive_sha256 {
+            bump(&transaction, id, state.revision)?;
+        }
+        transaction.commit()?;
+        Ok(())
     }
 
     pub fn revoke_node(&mut self, binding: &ComputerNode) -> Result<(), LifecycleError> {

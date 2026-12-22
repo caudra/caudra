@@ -24,7 +24,7 @@ use super::{
 use crate::backend::Command;
 use crate::backend::{BackendError, Cancel, ExecEvent, ExecRun, ExecSpec};
 use crate::firewall::{Mode, Policy, package_mirrors};
-use crate::microsandbox::node::{BuildPin, GuestTarget, NodeLaunch, NodeProcess};
+use crate::microsandbox::node::{BuildPin, GuestTarget, NodeArchive, NodeLaunch, NodeProcess};
 
 pub(super) const SCRIPT: &str = include_str!("../../../computer-images/update-system.sh");
 pub(super) const ARGV0: &str = "caudra-update";
@@ -36,6 +36,8 @@ pub(super) const UNCHANGED_EXIT: i32 = 4;
 const UPGRADE_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 const NODE_RECHECK: Duration = Duration::from_secs(1);
 const NODE: &str = "computer node";
+const LOCAL_ENROLLMENT: &str = "Choose a computer enrolled with this machine's hub.";
+const STOPPED: &str = "To stage a node update for the next boot, choose a stopped computer.";
 const MAX_LINE: usize = 4096;
 const KEPT_LINES: usize = 3;
 const PUBLISH_NOTES: &str = "Package updates";
@@ -290,6 +292,45 @@ impl Computers {
                 error: error.to_string(),
             },
         }
+    }
+
+    pub async fn stage_local_node(
+        &self,
+        id: ComputerId,
+        enrollment: Option<u64>,
+        archive: &NodeArchive,
+    ) -> Result<(), RegistryError> {
+        let digest = archive
+            .local_digest()
+            .map_err(|error| RegistryError::Invalid(error.to_string()))?;
+        self.set_local_node_archive(id, enrollment, digest).await
+    }
+
+    pub(super) async fn set_local_node_archive(
+        &self,
+        id: ComputerId,
+        enrollment: Option<u64>,
+        digest: [u8; 32],
+    ) -> Result<(), RegistryError> {
+        let record = self.record_of(id).await?;
+        let _maintenance = self.work_lock(id, &record.name, true).await?;
+        let (_, _access) = self.lock_expected(&record.name, Some(&id), true).await?;
+        let computer = self.get(&record.name).await?;
+        if computer.record.id != id || computer.state != Some(ComputerState::Stopped) {
+            return Err(RegistryError::Invalid(STOPPED.into()));
+        }
+        let binding = self
+            .with_store(move |store| store.node_enrollment(id))
+            .await?
+            .filter(|node| node.host == node.hub && computer.settings.node_user().is_some())
+            .ok_or_else(|| RegistryError::Invalid(LOCAL_ENROLLMENT.into()))?;
+        if enrollment.is_some_and(|expected| binding.revision != expected) {
+            return Err(LifecycleError::Changed(NODE).into());
+        }
+        self.with_store(move |store| {
+            store.stage_node_archive(&computer.lifecycle, &binding, digest, now_millis())
+        })
+        .await
     }
 
     pub async fn run_node_work<T>(

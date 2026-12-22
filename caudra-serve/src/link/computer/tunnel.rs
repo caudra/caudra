@@ -1,16 +1,20 @@
+mod enrollment;
+
+use std::collections::BTreeSet;
 use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
 use caudra_config::LinkService;
 use caudra_link::control::{ComputerBinding, Counter, ProcessKind, read_json, write_json};
-use caudra_link::identity::random_id;
+use caudra_link::identity::{Locator, random_id};
 use caudra_link::transport::records;
 use caudra_link::{
     Channel, ChannelKind, CloseCode, ComputerInvitation, Link, LinkError, NodeId, OpenHeader,
     PublicIdentity, Responder, Result,
 };
 use caudra_storage::computers::ComputerStore;
+use caudra_storage::id::ComputerId;
 use caudra_storage::{StateDir, serve_lock_held};
 use futures_lite::io::AsyncWriteExt;
 use serde::{Deserialize, Serialize};
@@ -25,6 +29,7 @@ use crate::access::Scope;
 use crate::computers::ComputerService;
 use crate::link::channels::Served;
 use crate::link::{LinkStore, LiveNodePolicy, NodeKind, PolicyAdmission};
+pub(crate) use enrollment::{RemoteAction, Review};
 
 const MAX_FRAME: usize = 2048;
 const MAX_TUNNELS: usize = 8;
@@ -70,12 +75,15 @@ fn denied() -> LinkError {
 }
 
 pub(in crate::link) struct Forwarding {
+    hub_instance: Locator,
+    host_instance: Locator,
     hub: NodeId,
     host: NodeId,
     epoch: Counter,
     state: StateDir,
     policy: LiveNodePolicy,
     service: Arc<ComputerService>,
+    allowed: BTreeSet<ComputerId>,
     slots: Semaphore,
 }
 
@@ -98,11 +106,26 @@ impl Forwarding {
             || !negotiated
                 .selected
                 .features
+                .contains(ChannelKind::ComputerEnrollment.as_str())
+            || !negotiated
+                .selected
+                .features
                 .contains(ChannelKind::ComputerTunnel.as_str())
         {
             return None;
         }
+        let allowed: BTreeSet<_> = pins
+            .forwarding
+            .iter()
+            .filter_map(|(owner, id)| (*owner == hub).then_some(*id))
+            .collect();
+        if allowed.is_empty() {
+            return None;
+        }
         Some(Arc::new(Self {
+            hub_instance: negotiated.peer.instance,
+            host_instance: served.holder.instance.clone(),
+            allowed,
             hub,
             host,
             epoch: negotiated.selected.link_epoch,
@@ -113,7 +136,7 @@ impl Forwarding {
         }))
     }
 
-    pub(in crate::link) async fn serve(self: Arc<Self>, responder: Responder) {
+    pub(in crate::link) async fn serve(self: Arc<Self>, responder: Responder, enrollment: bool) {
         let Ok(_slot) = self.slots.try_acquire() else {
             let _ = responder.refuse(CloseCode::PolicyDenied);
             return;
@@ -127,7 +150,13 @@ impl Forwarding {
             biased;
             _ = guard.revoked() => (),
             () = self.ownership_lost() => (),
-            result = self.forward(responder) => {
+            result = async {
+                if enrollment {
+                    timeout(PAIR_LIMIT, self.enrollment(responder)).await.map_err(|_| LinkError::Timeout)?
+                } else {
+                    self.forward(responder).await
+                }
+            } => {
                 if let Err(error) = result {
                     tracing::debug!(%error, "computer tunnel ended");
                 }
@@ -155,6 +184,7 @@ impl Forwarding {
             .map_err(|_| LinkError::Timeout)??;
         let (hub, host) = (self.hub, self.host);
         if target.epoch != self.epoch
+            || !self.allowed.contains(&target.binding.computer)
             || target.build != build()?
             || target.binding.hub != hub
             || target.binding.host != host
@@ -273,6 +303,15 @@ impl LinkHub {
             return Err(denied());
         }
         let (link, epoch) = self.forwarding_link(binding.host)?;
+        if !link
+            .ready()
+            .await?
+            .selected
+            .features
+            .contains(ChannelKind::ComputerEnrollment.as_str())
+        {
+            return Err(LinkError::Closed(CloseCode::VersionMismatch));
+        }
         let mut target = Target {
             binding: binding.clone(),
             epoch,

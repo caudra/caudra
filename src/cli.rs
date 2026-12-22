@@ -24,7 +24,7 @@ use caudra_providers::provider_accounts::parse_provider_account_override;
 use caudra_serve::{BUILD_PORT, LOCALHOST, NodeLabel};
 use caudra_storage::computers::FirewallProfileId;
 use caudra_storage::id::{
-    AgentId, CommissionId, ComputerId, MailTokenId, SessionId, SubscriptionId,
+    AgentId, CommissionId, ComputerId, MailTokenId, NodeId, SessionId, SubscriptionId,
 };
 use caudra_storage::mail_events::EventKind;
 use caudra_storage::mail_ingress::TokenPolicy;
@@ -620,6 +620,8 @@ pub enum Command {
         /// links to every paired hub
         #[arg(long = "hub", value_name = "HUB")]
         hubs: Vec<String>,
+        #[arg(long = "forward-computer", value_name = "HUB_ID:COMPUTER_ID", value_parser = parse_forwarding, help = "Let this hub enroll and connect to this computer while the node runs. Repeat for more computers")]
+        forwarding: Vec<(NodeId, ComputerId)>,
         /// What a hub lists this machine as when it links for the first
         /// time, the host name by default. A rename on the hub wins
         #[arg(long, value_name = "NAME")]
@@ -891,6 +893,13 @@ pub enum ComputerAction {
         #[arg(
             long,
             requires = "stage_node",
+            value_name = "ID",
+            help = "Use this build on a stopped computer enrolled with the local hub at its next normal start"
+        )]
+        for_computer: Option<ComputerId>,
+        #[arg(
+            long,
+            requires = "stage_node",
             value_parser = parse_archive_digest,
             help = "Trusted SHA-256 digest of the archive, in hexadecimal"
         )]
@@ -1075,6 +1084,15 @@ pub struct FirewallProfileArgs {
     pub profile: FirewallProfileId,
     #[arg(long, value_parser = value_parser!(u64).range(1..), help = "Profile revision from the same listing")]
     pub profile_revision: u64,
+}
+
+fn parse_forwarding(value: &str) -> Result<(NodeId, ComputerId), &'static str> {
+    const INVALID: &str = "expected a hub ID and a computer ID separated by a colon";
+    let (hub, computer) = value.split_once(':').ok_or(INVALID)?;
+    Ok((
+        hub.parse().map_err(|_| INVALID)?,
+        computer.parse().map_err(|_| INVALID)?,
+    ))
 }
 
 fn parse_archive_digest(value: &str) -> Result<[u8; 32], &'static str> {
@@ -3266,13 +3284,28 @@ mod tests {
     }
 
     #[test]
+    fn computer_forwarding_requires_two_immutable_ids() {
+        const FLAG: &str = "--forward-computer";
+        let hub = NodeId::generate();
+        let id = ComputerId::generate();
+        let parse = |value: &str| Cli::try_parse_from(["caudra", "node", FLAG, value]);
+        let cli = parse(&format!("{hub}:{id}")).unwrap();
+        assert!(
+            matches!(cli.command, Some(Command::Node { forwarding, .. }) if forwarding == [(hub, id)])
+        );
+        assert!(parse(&format!("{id}:{hub}")).is_err());
+        assert!(parse(&format!("{hub}:*")).is_err());
+        assert!(parse(&format!("{hub}:{id}:extra")).is_err());
+    }
+
+    #[test]
     fn a_node_run_still_takes_its_flags_without_an_action() {
         let cli =
             Cli::try_parse_from(["caudra", "node", "--root", PROJECT_DIR, "--hub", HUB]).unwrap();
         assert!(matches!(
             cli.command,
-            Some(Command::Node { action: None, roots, hubs, name: None, invitation_file: None })
-                if roots == [PathBuf::from(PROJECT_DIR)] && hubs == [HUB]
+            Some(Command::Node { action: None, roots, hubs, name: None, invitation_file: None, forwarding })
+                if roots == [PathBuf::from(PROJECT_DIR)] && hubs == [HUB] && forwarding.is_empty()
         ));
     }
 
@@ -3342,9 +3375,10 @@ mod tests {
     #[test_case(&["caudra", "computer", "admin", COMPUTER, "restricted"], ComputerAction::Admin { name: COMPUTER.to_owned(), access: ComputerAdminArg::Restricted } ; "admin")]
     #[test_case(&["caudra", "computer", "start", COMPUTER], ComputerAction::Start { name: COMPUTER.to_owned() } ; "start")]
     #[test_case(&["caudra", "computer", "stop", COMPUTER], ComputerAction::Stop { name: COMPUTER.to_owned() } ; "stop")]
-    #[test_case(&["caudra", "computer", "update", COMPUTER, "--restart-followers"], ComputerAction::Update { names: vec![COMPUTER.to_owned()], all: false, stage_node: None, sha256: None, restart_followers: true, json: false } ; "update")]
-    #[test_case(&["caudra", "computer", "update", "--all", "--json"], ComputerAction::Update { names: Vec::new(), all: true, stage_node: None, sha256: None, restart_followers: false, json: true } ; "update_all")]
-    #[test_case(&["caudra", "computer", "update", "--stage-node", NODE_ARCHIVE, "--sha256", NODE_SHA], ComputerAction::Update { names: Vec::new(), all: false, stage_node: Some(PathBuf::from(NODE_ARCHIVE)), sha256: Some([0xab; 32]), restart_followers: false, json: false } ; "stage_node")]
+    #[test_case(&["caudra", "computer", "update", COMPUTER, "--restart-followers"], ComputerAction::Update { names: vec![COMPUTER.to_owned()], all: false, stage_node: None, for_computer: None, sha256: None, restart_followers: true, json: false } ; "update")]
+    #[test_case(&["caudra", "computer", "update", "--all", "--json"], ComputerAction::Update { names: Vec::new(), all: true, stage_node: None, for_computer: None, sha256: None, restart_followers: false, json: true } ; "update_all")]
+    #[test_case(&["caudra", "computer", "update", "--stage-node", NODE_ARCHIVE, "--sha256", NODE_SHA], ComputerAction::Update { names: Vec::new(), all: false, stage_node: Some(PathBuf::from(NODE_ARCHIVE)), for_computer: None, sha256: Some([0xab; 32]), restart_followers: false, json: false } ; "stage_node")]
+    #[test_case(&["caudra", "computer", "update", "--stage-node", NODE_ARCHIVE, "--sha256", NODE_SHA, "--for-computer", TEMPLATE_ID], ComputerAction::Update { names: Vec::new(), all: false, stage_node: Some(PathBuf::from(NODE_ARCHIVE)), for_computer: Some(TEMPLATE_ID.parse().unwrap()), sha256: Some([0xab; 32]), restart_followers: false, json: false } ; "stage_node_for_a_computer")]
     #[test_case(&["caudra", "computer", "set", COMPUTER, "--cpus", "8", "--disk-gib", "64", "--next-start"], ComputerAction::Set { name: COMPUTER.to_owned(), cpus: Some(8), memory_mib: None, disk_gib: Some(64), restart: false, next_start: true, dry_run: false } ; "set")]
     #[test_case(&["caudra", "computer", "set", COMPUTER, "--memory-mib", "8192", "--restart", "--dry-run"], ComputerAction::Set { name: COMPUTER.to_owned(), cpus: None, memory_mib: Some(8192), disk_gib: None, restart: true, next_start: false, dry_run: true } ; "set_with_a_restart")]
     #[test_case(&["caudra", "computer", "rm", "--stop", COMPUTER], ComputerAction::Rm { name: COMPUTER.to_owned(), stop: true } ; "rm_stop")]
@@ -3399,6 +3433,8 @@ mod tests {
 
     #[test_case(&["caudra", "computer", "exec", COMPUTER] ; "exec_without_a_command")]
     #[test_case(&["caudra", "computer", "update", "--stage-node", NODE_ARCHIVE] ; "stage_without_digest")]
+    #[test_case(&["caudra", "computer", "update", "--all", "--for-computer", TEMPLATE_ID] ; "no_package_update_for_staging_target")]
+    #[test_case(&["caudra", "computer", "update", "--stage-node", NODE_ARCHIVE, "--sha256", NODE_SHA, "--for-computer", COMPUTER] ; "stage_for_name")]
     #[test_case(&["caudra", "computer", "update", "--stage-node", NODE_ARCHIVE, "--sha256", "abcd"] ; "stage_short_digest")]
     #[test_case(&["caudra", "computer", "update", "--stage-node", NODE_ARCHIVE, "--sha256", NODE_SHA, "--all"] ; "stage_with_bulk_upgrade")]
     #[test_case(&["caudra", "computer", "update", COMPUTER, "--stage-node", NODE_ARCHIVE, "--sha256", NODE_SHA] ; "stage_with_package_upgrade")]

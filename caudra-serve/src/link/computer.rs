@@ -8,6 +8,8 @@ mod tunnel;
 pub use guest::managed_computer_node;
 #[cfg(caudra_computers)]
 pub(super) use tunnel::Forwarding;
+#[cfg(caudra_computers)]
+pub(crate) use tunnel::{RemoteAction, Review};
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};

@@ -4,7 +4,7 @@ use axum::extract::State;
 use axum::extract::rejection::JsonRejection;
 use axum::{Extension, Json};
 use caudra_computer::backend::ComputerState;
-use caudra_computer::microsandbox::node::{BuildPin, GuestTarget};
+use caudra_computer::microsandbox::node::{BuildPin, GuestTarget, NodeArchive};
 use caudra_computer::registry::RegistryError;
 use caudra_computer::runtime::home;
 use caudra_link::LinkError;
@@ -17,7 +17,7 @@ use serde_json::Value;
 
 use super::{ComputerRefusal, service, versioned};
 use crate::auth::Principal;
-use crate::link::{LinkHub, spawn_blocking};
+use crate::link::{LinkHub, RemoteAction, Review, spawn_blocking};
 use crate::node::NodeState;
 
 pub(super) const PATH: &str = "/computers/_node";
@@ -33,6 +33,9 @@ const LINK_UNAVAILABLE: &str = "Caudra could not confirm the computer's registra
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Action {
+    Remote {
+        request: RemoteAction,
+    },
     Status {
         id: ComputerId,
     },
@@ -47,15 +50,40 @@ enum Action {
         id: ComputerId,
         enrollment: u64,
     },
+    Stage {
+        id: ComputerId,
+        enrollment: u64,
+        archive_sha256: [u8; 32],
+    },
 }
 
 #[derive(Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
-pub(super) enum Registration {
+pub(crate) enum Registration {
+    Review {
+        review: Review,
+    },
+    Disconnected {
+        enrollment: u64,
+    },
+    Expired {
+        enrollment: u64,
+    },
+    Staged {
+        enrollment: u64,
+        archive_sha256: [u8; 32],
+    },
     Disabled,
-    Unconfirmed { enrollment: u64 },
-    Registered { enrollment: u64 },
-    Connected { enrollment: u64, boot: u64 },
+    Unconfirmed {
+        enrollment: u64,
+    },
+    Registered {
+        enrollment: u64,
+    },
+    Connected {
+        enrollment: u64,
+        boot: u64,
+    },
 }
 
 fn changed() -> ComputerRefusal {
@@ -69,7 +97,7 @@ fn unavailable(_: LinkError) -> ComputerRefusal {
     }
 }
 
-fn verify_cache(digest: [u8; 32]) -> Result<(), ComputerRefusal> {
+pub(crate) fn verify_cache(digest: [u8; 32]) -> Result<NodeArchive, ComputerRefusal> {
     let missing = || ComputerRefusal::Request {
         status: StatusCode::CONFLICT,
         message: BUILD_MISSING.into(),
@@ -77,8 +105,7 @@ fn verify_cache(digest: [u8; 32]) -> Result<(), ComputerRefusal> {
     let pin = GuestTarget::native()
         .and_then(|target| BuildPin::for_local_hub(target, digest))
         .map_err(|_| missing())?;
-    pin.cached(&home::resolve()?).map_err(|_| missing())?;
-    Ok(())
+    pin.cached(&home::resolve()?).map_err(|_| missing())
 }
 
 fn local(
@@ -148,7 +175,45 @@ pub(super) async fn apply(
         .ok_or(ComputerRefusal::Unavailable)?;
     let Json(body) = body?;
     let action = versioned(body, PROTOCOL, WRONG_PROTOCOL)?;
+    if let Action::Remote { request } = action {
+        return links
+            .remote_node(request)
+            .await
+            .map(Json)
+            .map_err(unavailable);
+    }
     let service = service(&state)?;
+    if let Action::Stage {
+        id,
+        enrollment,
+        archive_sha256,
+    } = action
+    {
+        let storage = state.state_dir.clone();
+        let archive = spawn_blocking(move || {
+            let store = ComputerStore::open(&storage)?;
+            let binding = local(&store, &links, id)?.ok_or_else(changed)?;
+            if binding.revision != enrollment
+                || !links
+                    .local_computer_reserved(&binding)
+                    .map_err(unavailable)?
+            {
+                return Err(changed());
+            }
+            verify_cache(archive_sha256)
+        })
+        .await??;
+        service
+            .computers()
+            .await?
+            .stage_local_node(id, Some(enrollment), &archive)
+            .await?;
+        state.projects.changes().computers();
+        return Ok(Json(Registration::Staged {
+            enrollment,
+            archive_sha256,
+        }));
+    }
     let reviewed = if let Action::Enable {
         id,
         name,
@@ -181,6 +246,7 @@ pub(super) async fn apply(
     spawn_blocking(move || {
         let mut store = ComputerStore::open(&state.state_dir)?;
         let result = match action {
+            Action::Remote { .. } | Action::Stage { .. } => return Err(changed()),
             Action::Status { id } => {
                 let Some(node) = local(&store, &links, id)? else {
                     return Ok(Json(Registration::Disabled));

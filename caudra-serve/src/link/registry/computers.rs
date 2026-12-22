@@ -55,6 +55,7 @@ impl ComputerPermit {
 #[derive(PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum BootState {
+    Pending,
     Reserved,
     Running,
     Stopped,
@@ -66,6 +67,8 @@ pub(super) struct ComputerTrust {
     binding: ComputerBinding,
     guest: Option<PublicIdentity>,
     state: BootState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    archive_sha256: Option<[u8; 32]>,
     revoked_at: Option<u64>,
 }
 
@@ -122,7 +125,10 @@ impl Registry {
             let binding = &entry.binding;
             if binding.revision == 0
                 || entry.state != BootState::Stopped && entry.revoked_at.is_some()
-                || entry.state == BootState::Reserved && entry.guest.is_some()
+                || matches!(entry.state, BootState::Pending | BootState::Reserved)
+                    && entry.guest.is_some()
+                || entry.state == BootState::Pending
+                    && (binding.host == binding.hub || entry.archive_sha256.is_none())
                 || entry.revoked_at.is_none() && !enabled.insert((binding.host, binding.computer))
             {
                 return Err(corrupt(()));
@@ -173,6 +179,7 @@ impl NodeRegistry {
             .filter(|entry| {
                 entry.binding.hub == hub
                     && entry.binding.host != hub
+                    && entry.state != BootState::Pending
                     && entry.revoked_at.is_none()
                     && registry.check_host(&entry.binding, now).is_ok()
             })
@@ -257,21 +264,85 @@ impl NodeRegistry {
     }
 
     pub(crate) fn reserve_computer(&self, binding: &ComputerBinding, now: u64) -> Result<()> {
+        self.reserve(binding, None, now)
+    }
+
+    #[cfg(caudra_computers)]
+    pub(in crate::link) fn remote_registration(
+        &self,
+        hub: NodeId,
+        host: NodeId,
+        computer: ComputerId,
+    ) -> Result<Option<(ComputerBinding, bool)>> {
+        Ok(self
+            .read()?
+            .computers
+            .into_iter()
+            .find(|entry| {
+                entry.binding.hub == hub
+                    && entry.binding.host == host
+                    && entry.binding.computer == computer
+                    && entry.revoked_at.is_none()
+            })
+            .map(|entry| (entry.binding, entry.state == BootState::Pending)))
+    }
+
+    #[cfg(caudra_computers)]
+    pub(in crate::link) fn confirm_remote(
+        &self,
+        binding: &ComputerBinding,
+        digest: [u8; 32],
+        now: u64,
+    ) -> Result<()> {
+        self.update(|registry| {
+            registry.check_host(binding, now)?;
+            let entry = registry
+                .computers
+                .iter_mut()
+                .find(|entry| {
+                    entry.binding == *binding
+                        && entry.revoked_at.is_none()
+                        && entry.archive_sha256 == Some(digest)
+                })
+                .ok_or_else(denied)?;
+            if entry.state == BootState::Pending {
+                entry.state = BootState::Reserved;
+            }
+            Ok(())
+        })
+    }
+
+    pub(in crate::link) fn reserve(
+        &self,
+        binding: &ComputerBinding,
+        archive_sha256: Option<[u8; 32]>,
+        now: u64,
+    ) -> Result<()> {
+        if binding.host == binding.hub && archive_sha256.is_some() {
+            return Err(denied());
+        }
         self.save_revocations(now)?;
         self.update(|registry| {
             registry.check_host(binding, now)?;
-            if registry
+            if let Some(entry) = registry
                 .computers
-                .iter()
-                .any(|entry| entry.binding == *binding && entry.revoked_at.is_none())
+                .iter_mut()
+                .find(|entry| entry.binding.same_computer(binding) && entry.revoked_at.is_none())
             {
+                let mut expected = entry.binding.clone();
+                if entry.state == BootState::Pending && binding.boot > expected.boot {
+                    expected.boot = binding.boot;
+                }
+                if expected != *binding || entry.archive_sha256 != archive_sha256 {
+                    return Err(denied());
+                }
+                entry.binding = expected;
                 return Ok(());
             }
             if binding.revision == 0
                 || registry.computers.iter().any(|entry| {
                     entry.binding.same_computer(binding)
-                        && (entry.revoked_at.is_none()
-                            || entry.binding.revision >= binding.revision
+                        && (entry.binding.revision >= binding.revision
                             || entry.binding.hub != binding.hub)
                 })
             {
@@ -280,7 +351,12 @@ impl NodeRegistry {
             registry.computers.push(ComputerTrust {
                 binding: binding.clone(),
                 guest: None,
-                state: BootState::Reserved,
+                state: if archive_sha256.is_some() {
+                    BootState::Pending
+                } else {
+                    BootState::Reserved
+                },
+                archive_sha256,
                 revoked_at: None,
             });
             Ok(())
@@ -346,7 +422,7 @@ impl NodeRegistry {
             let entry = registry
                 .computers
                 .iter_mut()
-                .find(|entry| entry.binding == *binding)
+                .find(|entry| entry.binding == *binding && entry.state != BootState::Pending)
                 .ok_or_else(denied)?;
             entry.state = BootState::Stopped;
             Ok(())
@@ -402,6 +478,7 @@ impl NodeRegistry {
                 .find(|entry| entry.binding == *binding)
                 .ok_or_else(denied)?;
             if entry.revoked_at.is_some()
+                || entry.state == BootState::Pending
                 || boot < entry.binding.boot
                 || boot == entry.binding.boot && entry.state != BootState::Reserved
             {
@@ -411,6 +488,28 @@ impl NodeRegistry {
             entry.state = BootState::Running;
             Ok(entry.binding.clone())
         })
+    }
+
+    pub(in crate::link) fn revoked_computers(
+        &self,
+        hub: NodeId,
+        host: NodeId,
+        active: &BTreeSet<(ComputerId, u64)>,
+    ) -> Result<BTreeSet<(ComputerId, u64)>> {
+        Ok(self
+            .read()?
+            .computers
+            .iter()
+            .filter_map(|entry| {
+                let binding = &entry.binding;
+                let key = (binding.computer, binding.revision);
+                (binding.hub == hub
+                    && binding.host == host
+                    && entry.revoked_at.is_some()
+                    && active.contains(&key))
+                .then_some(key)
+            })
+            .collect())
     }
 
     pub(crate) fn revoke_computer_bindings(
@@ -454,6 +553,7 @@ impl NodeRegistry {
                         },
                         guest: None,
                         state: BootState::Stopped,
+                        archive_sha256: None,
                         revoked_at: Some(now),
                     });
                 }

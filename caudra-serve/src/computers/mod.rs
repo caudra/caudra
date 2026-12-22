@@ -9,7 +9,7 @@ mod codrive;
 mod desktop;
 mod firewall;
 mod launches;
-mod nodes;
+pub(crate) mod nodes;
 mod observe;
 #[cfg(test)]
 mod parity;

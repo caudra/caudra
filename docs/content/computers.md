@@ -255,6 +255,14 @@ Run `caudra computer update --stage-node ARCHIVE --sha256 DIGEST` on the machine
 
 Caudra checks that the archive matches its version, source revision and link protocol. It caches the verified archive without downloading anything, starting a computer or granting model access. The command refuses builds without a source revision.
 
+Add `--for-computer ID` to select this build for a stopped computer enrolled with the local hub. Use the ID from `caudra computer list --json`. Caudra installs or repairs the node at the next normal start. Starting the computer for a package upgrade does not install the node.
+
+### Allow a linked hub to enroll a computer
+
+On the machine that hosts the computer, run `caudra node --forward-computer HUB_ID:COMPUTER_ID`. Use the hub ID from `caudra link list` and the computer ID from `caudra computer list --json`. Repeat the flag for each pair. A name or wildcard does not work.
+
+The flag lets that hub enroll the computer and connect to its managed node. The hub owner still has to enable it. Starting `caudra node` without the flag stops forwarding. It does not erase the registration or grant model access.
+
 ## Idle computers
 
 `caudra serve`, or `caudra node` on a linked machine, stops a computer after 60 minutes of idle time unless it is disposable. [What survives a stop](#choose-what-survives-a-stop) depends on the computer. A computer is idle while no terminal is open in it, nobody watches its desktop, and no command, run, or agent call uses it. A `caudra computer exec` or `shell` counts as use while it runs. `idle_stop_minutes` in [`[computers]`](/docs/configuration/#computers) sets the time. Set it to `0` to disable idle stop.

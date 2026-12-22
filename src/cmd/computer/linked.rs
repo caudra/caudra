@@ -77,6 +77,7 @@ pub(super) fn run(action: ComputerAction, node: String) -> Result<ExitCode> {
     }
     if let ComputerAction::Update {
         names,
+        stage_node: None,
         restart_followers,
         json,
         ..

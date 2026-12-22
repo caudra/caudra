@@ -33,12 +33,13 @@ pub(super) fn run(_action: ComputerAction, _node: Option<String>, _cli: &Cli) ->
 pub(super) fn run(action: ComputerAction, node: Option<String>, cli: &Cli) -> Result<ExitCode> {
     if let ComputerAction::Update {
         stage_node: Some(archive),
+        for_computer: None,
         sha256,
         json,
         ..
     } = action
     {
-        return update::stage_node(&archive, sha256, json);
+        return update::stage_node(&archive, sha256, json, None);
     }
     match node {
         Some(node) => linked::run(action, node),
@@ -99,7 +100,7 @@ mod local {
     use tokio::sync::mpsc;
     use tokio::time;
 
-    use super::update::Update;
+    use super::update::{Update, stage_node};
     use super::{firewall, launches, templates};
     use crate::cli::{
         Cli, ComputerAction, ComputerAdminArg, ComputerImageAction, ComputerNetworkArg, CopyEnd,
@@ -242,6 +243,13 @@ mod local {
             ComputerAction::Template { action, json } => {
                 runtime.block_on(templates::local(computers, &action, json))?;
             }
+            ComputerAction::Update {
+                stage_node: Some(archive),
+                for_computer: Some(id),
+                sha256,
+                json,
+                ..
+            } => return stage_node(&archive, sha256, json, Some((runtime, computers, id))),
             ComputerAction::Update {
                 names,
                 restart_followers,

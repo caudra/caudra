@@ -212,6 +212,14 @@ pub struct NodeArchive {
 }
 
 impl NodeArchive {
+    pub(crate) fn local_digest(&self) -> Result<[u8; 32], ArtifactError> {
+        let digest = self.pin.digest;
+        if self.pin != BuildPin::for_local_hub(GuestTarget::native()?, digest)? {
+            return Err(ArtifactError::WrongBuild);
+        }
+        Ok(digest)
+    }
+
     pub fn target(&self) -> &GuestTarget {
         &self.pin.target
     }

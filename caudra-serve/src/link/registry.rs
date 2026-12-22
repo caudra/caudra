@@ -682,6 +682,61 @@ mod tests {
         }
     }
 
+    #[cfg(caudra_computers)]
+    #[test_case(false; "lost_confirmation")]
+    #[test_case(true; "revoked_before_confirmation")]
+    fn remote_reservation_cannot_launch_before_confirmation(cancel: bool) {
+        const DIGEST: [u8; 32] = [8; 32];
+        const DIFFERENT: [u8; 32] = [4; 32];
+        let (directory, registry) = registry();
+        let host = identity();
+        registry.trust(&host, PAIRED_AT, &Grant::default()).unwrap();
+        let vm = binding(&host);
+        registry.reserve(&vm, Some(DIGEST), PAIRED_AT).unwrap();
+        let reopened = NodeRegistry::open(&directory.path().canonicalize().unwrap()).unwrap();
+        assert!(reopened.remote_computers(vm.hub, LATER).unwrap().is_empty());
+        assert!(reopened.activate_computer(&vm, LATER).is_err());
+        assert!(
+            reopened
+                .next_computer_boot(&vm, vm.boot + 1, LATER)
+                .is_err()
+        );
+        assert!(reopened.reserve(&vm, Some(DIFFERENT), LATER).is_err());
+        assert!(reopened.confirm_remote(&vm, DIFFERENT, LATER).is_err());
+        reopened.reserve(&vm, Some(DIGEST), LATER).unwrap();
+        let next = ComputerBinding {
+            boot: vm.boot + 1,
+            ..vm.clone()
+        };
+        reopened.reserve(&next, Some(DIGEST), LATER).unwrap();
+        assert!(reopened.reserve(&vm, Some(DIGEST), LATER).is_err());
+        assert!(reopened.confirm_remote(&vm, DIGEST, LATER).is_err());
+        let vm = next;
+        if cancel {
+            let keys = BTreeSet::from([(vm.computer, vm.revision)]);
+            reopened
+                .revoke_computer_bindings(vm.hub, vm.host, &keys, LATER)
+                .unwrap();
+            assert!(reopened.confirm_remote(&vm, DIGEST, LATER).is_err());
+            assert!(reopened.activate_computer(&vm, LATER).is_err());
+            assert_eq!(
+                reopened.revoked_computers(vm.hub, vm.host, &keys).unwrap(),
+                keys
+            );
+            assert!(
+                reopened
+                    .revoked_computers(vm.host, vm.hub, &keys)
+                    .unwrap()
+                    .is_empty()
+            );
+        } else {
+            reopened.confirm_remote(&vm, DIGEST, LATER).unwrap();
+            assert!(reopened.activate_computer(&vm, LATER).unwrap());
+            reopened.confirm_remote(&vm, DIGEST, LATER).unwrap();
+            assert_eq!(reopened.remote_computers(vm.hub, LATER).unwrap(), [vm]);
+        }
+    }
+
     #[test_case(true; "local")]
     #[test_case(false; "remote")]
     fn computer_keys_are_never_ordinary_node_credentials(local: bool) {

@@ -849,8 +849,9 @@ pub fn dispatch(
             hubs,
             name,
             invitation_file,
+            forwarding,
         }) => {
-            return node::run(roots, hubs, name, invitation_file, &cli, held);
+            return node::run(roots, hubs, name, invitation_file, forwarding, &cli, held);
         }
         Some(Command::Link {
             action,

@@ -96,7 +96,7 @@ fn pair(
         return Ok(ExitCode::SUCCESS.into());
     };
     println!("{paired}");
-    node::run(Vec::new(), Vec::new(), None, None, cli, held)
+    node::run(Vec::new(), Vec::new(), None, None, Vec::new(), cli, held)
 }
 
 /// Prints what a link command answered, or why it failed, and exits so.

@@ -15,10 +15,12 @@ use caudra_computer::registry::{
     Computers, UpdatePhase, UpdateProgress, UpdateReport, UpdateResult, UpdateSkip, UpdateTarget,
 };
 use caudra_computer::runtime::home;
+use caudra_storage::id::ComputerId;
 use color_eyre::Result;
 use color_eyre::eyre::{Context, OptionExt, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::runtime::Runtime;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::time::{MissedTickBehavior, interval};
 
@@ -32,12 +34,29 @@ const NOTHING_TO_UPDATE: &str = "Nothing to update.";
 const CANCELLING: &str = "Cancelling the update. Computers it started are stopped again…";
 const NEED_DIGEST: &str = "Pass the archive's trusted SHA-256 digest with --sha256.";
 
-pub(super) fn stage_node(archive: &Path, digest: Option<[u8; 32]>, json: bool) -> Result<ExitCode> {
+pub(super) fn stage_node(
+    archive: &Path,
+    digest: Option<[u8; 32]>,
+    json: bool,
+    target: Option<(&Runtime, &Computers, ComputerId)>,
+) -> Result<ExitCode> {
     let pin = BuildPin::for_local_hub(GuestTarget::native()?, digest.ok_or_eyre(NEED_DIGEST)?)?;
     let verified = pin.stage_file(&home::resolve()?, archive)?;
     let asset = pin.asset_name();
     let sha256 = verified.archive_sha256();
-    if json {
+    if let Some((runtime, computers, id)) = target {
+        runtime.block_on(computers.stage_local_node(id, None, &verified))?;
+        if json {
+            println!(
+                "{}",
+                json!({"asset":asset, "sha256":sha256, "staged":true, "computer":id, "next_start":true})
+            );
+        } else {
+            println!(
+                "Staged {asset} ({sha256}) for {id}. Caudra will check and install it at the next normal start."
+            );
+        }
+    } else if json {
         println!("{}", json!({"asset":asset, "sha256":sha256, "staged":true}));
     } else {
         println!("Verified and cached {asset} ({sha256}). No computers changed.");

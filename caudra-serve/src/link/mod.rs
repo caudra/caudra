@@ -11,6 +11,8 @@ mod command;
 mod computer;
 #[cfg(target_os = "linux")]
 pub use computer::managed_computer_node;
+#[cfg(caudra_computers)]
+pub(crate) use computer::{RemoteAction, Review};
 mod controls;
 mod dial;
 mod directory;
@@ -2383,6 +2385,8 @@ pub(crate) fn hello(identity: &PublicIdentity, instance: Locator, kind: ProcessK
             ChannelKind::ComputerRevocations.as_str().to_owned(),
             #[cfg(caudra_computers)]
             ChannelKind::ComputerTunnel.as_str().to_owned(),
+            #[cfg(caudra_computers)]
+            ChannelKind::ComputerEnrollment.as_str().to_owned(),
         ]),
         required_features: BTreeSet::new(),
         computer: None,

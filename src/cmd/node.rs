@@ -19,6 +19,7 @@ use caudra_serve::{
 };
 #[cfg(unix)]
 use caudra_serve::{ServeError, pid_line, restart_node};
+use caudra_storage::id::{ComputerId, NodeId};
 use caudra_storage::{StateDir, hold_instance, paths};
 use color_eyre::Result;
 use color_eyre::eyre::{Context, OptionExt};
@@ -64,6 +65,7 @@ pub fn run(
     hubs: Vec<String>,
     name: Option<NodeLabel>,
     invitation_file: Option<PathBuf>,
+    forwarding: Vec<(NodeId, ComputerId)>,
     cli: &Cli,
     held: &mut HeldToExit,
 ) -> Result<Finish> {
@@ -71,7 +73,7 @@ pub fn run(
     let relaunch = Relaunch::of_this_process();
     let storage = StateDir::resolve().context("resolve data directory")?;
     let store = match LinkStore::open(storage.persistent_path()) {
-        Ok(store) => store,
+        Ok(store) => store.with_computer_forwarding(forwarding),
         Err(refused) => return Ok(failed(&refused.into()).into()),
     };
     let claim = match NodeClaim::take(&storage) {
@@ -343,6 +345,7 @@ mod tests {
             hubs,
             name: Some(name),
             invitation_file: None,
+            ..
         }) = cli.command
         else {
             panic!("{NOT_A_NODE_RUN}");

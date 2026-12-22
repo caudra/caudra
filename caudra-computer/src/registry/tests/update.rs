@@ -213,6 +213,78 @@ fn revocation_in_another_process_ends_work_and_releases_the_update_lock() {
 }
 
 #[test]
+fn staging_a_node_archive_preserves_the_pairing_and_waits_for_a_normal_boot() {
+    const NEW: [u8; 32] = [9; 32];
+    let fixture = Fixture::new();
+    user_image(&fixture, Some(IMAGE_USER));
+    block_on(async {
+        let owner = fixture.open().await;
+        let other = fixture.open().await;
+        let vm = owner
+            .create(online(NAME, Some(Policy::offline())))
+            .await
+            .unwrap();
+        let id = vm.record.id;
+        let binding = enroll(&fixture, &vm);
+        let stage = || other.set_local_node_archive(id, Some(binding.revision), NEW);
+        assert!(stage().await.is_err());
+        owner.stop(NAME, None).await.unwrap();
+        let exclusive = owner.work_lock(id, NAME, true).await.unwrap();
+        assert!(matches!(stage().await, Err(RegistryError::Busy(_))));
+        drop(exclusive);
+        assert!(
+            owner
+                .set_local_node_archive(id, Some(binding.revision + 1), NEW)
+                .await
+                .is_err()
+        );
+        let mut store = ComputerStore::open(&fixture.state).unwrap();
+        let old = owner.lifecycle(id).await.unwrap();
+        stage().await.unwrap();
+        let updated = owner.lifecycle(id).await.unwrap();
+        stage().await.unwrap();
+        assert_eq!(owner.lifecycle(id).await.unwrap(), updated);
+        assert_eq!(updated.boot, old.boot);
+        assert!(
+            store
+                .stage_node_archive(&old, &binding, ARCHIVE, now_millis())
+                .is_err()
+        );
+        assert_eq!(
+            store.node_enrollment(id).unwrap(),
+            Some(ComputerNode {
+                archive_sha256: NEW,
+                ..binding.clone()
+            })
+        );
+        assert!(!running(&owner, NAME).await);
+        assert!(fixture.backend.node_installs().is_empty());
+        owner
+            .start_checked(
+                NAME,
+                Some(&id),
+                Some(old.boot),
+                None,
+                None,
+                BootPurpose::Maintenance,
+            )
+            .await
+            .unwrap();
+        assert!(fixture.backend.node_installs().is_empty());
+        owner.stop(NAME, None).await.unwrap();
+        owner.start(NAME, None).await.unwrap();
+        assert_eq!(
+            fixture.backend.node_installs(),
+            [(id, IMAGE_USER.to_owned(), NEW)]
+        );
+        assert_eq!(saved_policy(&owner, NAME).await, Policy::offline());
+        owner.stop(NAME, None).await.unwrap();
+        store.revoke_node(&binding).unwrap();
+        assert!(stage().await.is_err());
+    });
+}
+
+#[test]
 fn node_work_and_package_upgrades_exclude_each_other_across_processes() {
     let fixture = Fixture::new();
     user_image(&fixture, Some(IMAGE_USER));
