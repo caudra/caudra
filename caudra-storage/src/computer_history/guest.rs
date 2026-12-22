@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::io::Read;
 
 use rusqlite::{OptionalExtension, params};
@@ -6,14 +6,18 @@ use serde::Deserialize;
 use serde::de::IgnoredAny;
 
 use super::{
-    Binding, Content, HISTORY_VERSION, HistoryError, Item, MAX_BOOKMARKS, MAX_ITEMS,
-    MAX_SNAPSHOT_BYTES, Retention, Snapshot, sessions,
+    Binding, Content, HISTORY_VERSION, HistoryError, Item, MAX_BOOKMARKS, MAX_HISTORY_TEXT,
+    MAX_ITEMS, MAX_TEXT, Retention, Snapshot, sessions,
 };
 use crate::history_search::strip_reminders;
 use crate::id::{ItemId, MessageId, SessionId};
-use crate::sessions::{SessionDatabase, from_i64, payload_decoder, to_i64};
+use crate::sessions::{
+    MAX_DECOMPRESSED_PAYLOAD_BYTES, SessionDatabase, from_i64, payload_decoder, to_i64,
+};
 
-const MAX_SOURCE_BYTES: usize = 4 * MAX_SNAPSHOT_BYTES;
+/// How much text goes at once when a session is too long. What stays does not change until the
+/// session grew by as much again, so the hub can keep it.
+const DROPPED_TEXT: usize = MAX_HISTORY_TEXT / 4;
 const REVISION: &str = "computer_history.revision";
 const MAIN: &str = "SELECT NULL, byte_count, payload FROM main_history_items WHERE session_id = ?1 ORDER BY ordinal";
 const SUBAGENTS: &str = "SELECT subagent_id, byte_count, payload FROM subagent_history_items WHERE session_id = ?1 ORDER BY subagent_id, ordinal";
@@ -160,14 +164,14 @@ pub fn snapshot(
         turns: from_i64(row.get(10)?, "turns")?,
         items: Vec::new(),
     };
-    let mut remaining = MAX_SOURCE_BYTES;
+    let mut fit = Fit::default();
     let mut bytes = Vec::new();
     for query in [MAIN, SUBAGENTS] {
         let mut statement = transaction.prepare(query)?;
         let mut rows = statement.query([id.as_bytes()])?;
         while let Some(row) = rows.next()? {
             let count = from_i64(row.get(1)?, "byte_count")?;
-            if snapshot.items.len() == MAX_ITEMS || count > remaining as u64 {
+            if snapshot.items.len() == MAX_ITEMS || count > MAX_DECOMPRESSED_PAYLOAD_BYTES as u64 {
                 return Err(HistoryError::Limit);
             }
             bytes.clear();
@@ -181,7 +185,6 @@ pub fn snapshot(
             if bytes.len() as u64 != count {
                 return Err(HistoryError::Invalid);
             }
-            remaining -= bytes.len();
             let item: StoredItem =
                 serde_json::from_slice(&bytes).map_err(|_| HistoryError::Invalid)?;
             let subagent: Option<String> = row.get(0)?;
@@ -189,6 +192,7 @@ pub fn snapshot(
                 return Err(HistoryError::Invalid);
             }
             snapshot.items.push(item.project(subagent)?);
+            fit.last(&mut snapshot.items);
         }
     }
     let main = snapshot
@@ -198,8 +202,47 @@ pub fn snapshot(
         .map(|item| item.id)
         .collect::<HashSet<_>>();
     snapshot.bookmarks.retain(|id| main.contains(id));
-    snapshot.encode()?;
+    snapshot.encode_items()?;
     Ok(Some(snapshot))
+}
+
+/// Keeps a session within what the hub stores.
+#[derive(Default)]
+struct Fit {
+    text: usize,
+    /// The messages whose text may go, oldest first.
+    spare: VecDeque<usize>,
+}
+
+impl Fit {
+    /// Makes room for the last of `items`.
+    fn last(&mut self, items: &mut [Item]) {
+        let Some((position, item)) = items.iter().enumerate().next_back() else {
+            return;
+        };
+        self.text += item.content.text().len();
+        if matches!(
+            item.content,
+            Content::Reasoning { .. } | Content::ToolResult { .. }
+        ) {
+            self.spare.push_back(position);
+        }
+        if self.text <= MAX_HISTORY_TEXT {
+            return;
+        }
+        while self.text > MAX_HISTORY_TEXT - DROPPED_TEXT
+            && let Some(position) = self.spare.pop_front()
+        {
+            let item = &mut items[position];
+            if let Content::Reasoning { text } | Content::ToolResult { text, .. } =
+                &mut item.content
+            {
+                self.text -= text.len();
+                item.partial |= !text.is_empty();
+                *text = String::new();
+            }
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -241,7 +284,7 @@ struct StoredItem {
 
 impl StoredItem {
     fn project(self, subagent: Option<String>) -> Result<Item, HistoryError> {
-        let content = match self.kind {
+        let mut content = match self.kind {
             Kind::User => Content::User {
                 text: self
                     .display_text
@@ -269,6 +312,15 @@ impl StoredItem {
                 is_error: self.is_error.ok_or(HistoryError::Invalid)?,
             },
         };
+        let mut cut = false;
+        if let Content::User { text }
+        | Content::Assistant { text, .. }
+        | Content::Reasoning { text }
+        | Content::ToolResult { text, .. } = &mut content
+        {
+            cut = text.len() > MAX_TEXT;
+            text.truncate(text.floor_char_boundary(MAX_TEXT));
+        }
         Ok(Item {
             id: self.id,
             parent_id: self.parent_id,
@@ -276,7 +328,8 @@ impl StoredItem {
             group_id: self.group_id,
             subagent,
             content,
-            missing_media: self.output_ref.is_some()
+            partial: cut
+                || self.output_ref.is_some()
                 || !self.images.is_empty()
                 || !self.documents.is_empty()
                 || !self.retained_output_refs.is_empty(),

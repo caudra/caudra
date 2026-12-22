@@ -5,7 +5,10 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::id::{ComputerId, ItemId, MessageId, NodeId, SessionId};
-use crate::sessions::{MAX_TITLE_BYTES, SessionDatabase, SessionError, id_from_row};
+use crate::sessions::{
+    MAX_TITLE_BYTES, SessionDatabase, SessionError, compress_payload, decompress_payload,
+    id_from_row,
+};
 
 mod archive;
 mod guest;
@@ -17,11 +20,17 @@ pub use archive::{
 pub use guest::{acknowledge, is_pending, pending, retention, set_bookmarks, snapshot, withdraw};
 
 pub const HISTORY_VERSION: u8 = 1;
-pub const MAX_SNAPSHOT_BYTES: usize = 4 * 1024 * 1024;
-const MAX_ITEMS: usize = 8192;
+/// The most a session's messages take as JSON.
+const MAX_HISTORY_BYTES: usize = 48 * 1024 * 1024;
+/// The most text a session's messages hold. A computer drops its oldest tool output and
+/// reasoning before a session grows past it.
+pub const MAX_HISTORY_TEXT: usize = 16 * 1024 * 1024;
+pub const MAX_ITEMS: usize = 65_536;
 const MAX_BOOKMARKS: usize = 512;
 const MAX_NAME: usize = 512;
-const MAX_TEXT: usize = 1024 * 1024;
+/// The most text one message holds. Longer text is cut.
+pub const MAX_TEXT: usize = 256 * 1024;
+const ITEMS: &str = "computer_archives.items";
 const PAGE: u32 = 128;
 const SCOPE_BYTES: usize = 56;
 
@@ -44,10 +53,12 @@ CREATE TABLE computer_archives (
     session_id BLOB NOT NULL CHECK(length(session_id) = 16),
     revision INTEGER NOT NULL CHECK(revision >= 0),
     generation INTEGER NOT NULL CHECK(generation >= 0),
-    payload BLOB,
+    summary TEXT CHECK(json_valid(summary)),
+    items BLOB,
     incomplete INTEGER NOT NULL DEFAULT 0 CHECK(incomplete IN (0, 1)),
     deleted INTEGER NOT NULL DEFAULT 0 CHECK(deleted IN (0, 1)),
-    CHECK((revision = 0 AND payload IS NULL) OR (revision > 0 AND payload IS NOT NULL AND deleted = 0)),
+    CHECK((summary IS NULL) = (items IS NULL)),
+    CHECK((revision = 0 AND items IS NULL) OR (revision > 0 AND items IS NOT NULL AND deleted = 0)),
     PRIMARY KEY (scope, session_id)
 ) STRICT, WITHOUT ROWID;
 "#;
@@ -140,7 +151,8 @@ pub struct Item {
     pub supersedes: Option<ItemId>,
     pub group_id: MessageId,
     pub subagent: Option<String>,
-    pub missing_media: bool,
+    /// Whether part of it, such as an image or the rest of a long text, stayed in the computer.
+    pub partial: bool,
     pub content: Content,
 }
 
@@ -168,27 +180,54 @@ pub enum Content {
     },
 }
 
+impl Content {
+    pub fn text(&self) -> &str {
+        match self {
+            Self::User { text }
+            | Self::Assistant { text, .. }
+            | Self::Reasoning { text }
+            | Self::ToolResult { text, .. } => text,
+            Self::ToolCall { .. } => "",
+        }
+    }
+}
+
 fn name(value: &str) -> bool {
     !value.is_empty() && value.len() <= MAX_NAME && !value.chars().any(char::is_control)
 }
 
 impl Snapshot {
-    pub fn decode(bytes: &[u8]) -> Result<Self, HistoryError> {
-        if bytes.len() > MAX_SNAPSHOT_BYTES {
-            return Err(HistoryError::Limit);
-        }
-        let snapshot: Self = serde_json::from_slice(bytes).map_err(|_| HistoryError::Invalid)?;
+    fn load(summary: &str, items: &[u8]) -> Result<Self, HistoryError> {
+        let mut snapshot: Self =
+            serde_json::from_str(summary).map_err(|_| HistoryError::Invalid)?;
+        let items = decompress_payload(items, ITEMS)?;
+        snapshot.items = serde_json::from_str(&items).map_err(|_| HistoryError::Invalid)?;
         snapshot.validate()?;
         Ok(snapshot)
     }
 
-    pub fn encode(&self) -> Result<Vec<u8>, HistoryError> {
+    /// The snapshot without its messages as JSON, and the messages compressed.
+    fn store(&self) -> Result<(String, Vec<u8>), HistoryError> {
+        let items = self.encode_items()?;
+        let summary = Self {
+            items: Vec::new(),
+            bookmarks: self.bookmarks.clone(),
+            binding: self.binding.clone(),
+            title: self.title.clone(),
+            model: self.model.clone(),
+            ..*self
+        };
+        let summary = serde_json::to_string(&summary).map_err(|_| HistoryError::Invalid)?;
+        Ok((summary, compress_payload(&items)?))
+    }
+
+    fn encode_items(&self) -> Result<String, HistoryError> {
         self.validate()?;
-        let bytes = serde_json::to_vec(self).map_err(|_| HistoryError::Invalid)?;
-        if bytes.len() > MAX_SNAPSHOT_BYTES {
+        let items = serde_json::to_string(&self.items).map_err(|_| HistoryError::Invalid)?;
+        if items.len() > MAX_HISTORY_BYTES {
             return Err(HistoryError::Limit);
         }
-        Ok(bytes)
+        Ok(items)
     }
 
     fn validate(&self) -> Result<(), HistoryError> {
@@ -224,19 +263,20 @@ impl Snapshot {
             {
                 return Err(HistoryError::Invalid);
             }
-            let text = match &item.content {
-                Content::User { text }
-                | Content::Assistant { text, .. }
-                | Content::Reasoning { text } => text,
+            let named = match &item.content {
                 Content::ToolCall {
                     call_id,
                     name: tool,
-                } if name(call_id) && name(tool) => continue,
-                Content::ToolResult { call_id, text, .. } if name(call_id) => text,
-                _ => return Err(HistoryError::Invalid),
+                } => name(call_id) && name(tool),
+                Content::ToolResult { call_id, .. } => name(call_id),
+                _ => true,
             };
-            total += text.len();
-            if text.len() > MAX_TEXT || total > MAX_SNAPSHOT_BYTES {
+            if !named {
+                return Err(HistoryError::Invalid);
+            }
+            let bytes = item.content.text().len();
+            total += bytes;
+            if bytes > MAX_TEXT || total > MAX_HISTORY_TEXT {
                 return Err(HistoryError::Limit);
             }
         }

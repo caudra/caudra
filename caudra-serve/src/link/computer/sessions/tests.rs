@@ -367,6 +367,7 @@ impl Rig {
             id: self.binding.computer,
             enrollment: self.binding.revision,
             session,
+            after: 0,
         };
         let view = self.hub.computer_archive(action).await?;
         Ok(to_value(view).unwrap())

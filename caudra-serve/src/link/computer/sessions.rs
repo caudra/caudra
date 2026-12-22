@@ -230,6 +230,10 @@ mod guest {
         if let Request::Turn { start } = request {
             return turns::serve(channel, home, state, scope, tools, start).await;
         }
+        let limit = match request {
+            Request::History { .. } => history::TRANSFER,
+            _ => EXCHANGE,
+        };
         let answer = async {
             match request {
                 Request::PrepareWorkspace { directory } => {
@@ -241,7 +245,7 @@ mod guest {
                 Request::Turn { .. } => Err(denied()),
             }
         };
-        timeout(EXCHANGE, answer)
+        timeout(limit, answer)
             .await
             .map_err(|_| LinkError::Timeout)?
     }

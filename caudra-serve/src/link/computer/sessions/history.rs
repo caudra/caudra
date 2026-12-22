@@ -1,10 +1,13 @@
+use std::mem::take;
 use std::sync::Arc;
 use std::time::Duration;
 
 use caudra_link::control::{ComputerBinding, read_json, write_json};
 use caudra_link::{Channel, LinkError, Result};
 use caudra_storage::StateDir;
-use caudra_storage::computer_history::{self, Apply, Binding, Item, MAX_SNAPSHOT_BYTES, Snapshot};
+use caudra_storage::computer_history::{
+    self, Apply, Binding, Item, MAX_HISTORY_TEXT, MAX_ITEMS, MAX_TEXT, Snapshot,
+};
 use caudra_storage::id::SessionId;
 use caudra_storage::sessions::SessionDatabase;
 use futures_lite::io::AsyncWriteExt;
@@ -12,12 +15,17 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::time::{sleep, timeout};
 
-use super::{ComputerPermit, EXCHANGE, MAX_FRAME, Request, denied, now_ms, open};
+use super::{ComputerPermit, MAX_FRAME, Request, denied, now_ms, open};
 use crate::link::blocking;
 
 const INTERVAL: Duration = Duration::from_secs(10);
 const NEXT: Duration = Duration::from_millis(250);
-const MAX_TRANSFER: usize = MAX_SNAPSHOT_BYTES + MAX_FRAME;
+/// How long one session may take to arrive, the longest one over a slow link included.
+pub(super) const TRANSFER: Duration = Duration::from_secs(120);
+const PAGE_ITEMS: usize = 1024;
+/// A page of short messages, or one of the longest text, once JSON escapes each of its bytes.
+const MAX_PAGE_FRAME: usize = 6 * MAX_TEXT + PAGE_ITEMS * MAX_FRAME;
+const MAX_SUMMARY_FRAME: usize = 64 * 1024;
 
 /// Which session the guest offers: the first unsaved one after another, or one it is asked for.
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -44,11 +52,10 @@ pub(in crate::link::computer) enum Synced {
     Behind,
 }
 
+/// The messages the hub holds, which the computer need not send again.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Prefix {
-    revision: u64,
-    generation: u64,
     items: usize,
     digest: [u8; 32],
 }
@@ -67,7 +74,11 @@ enum Fetch {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Transfer {
-    append: bool,
+    /// How many of the messages the hub holds stay.
+    kept: usize,
+    /// How many messages follow, in pages.
+    sent: usize,
+    /// The session without its messages.
     snapshot: Snapshot,
 }
 
@@ -87,20 +98,30 @@ fn digest(items: &[Item]) -> Result<[u8; 32]> {
 impl Prefix {
     fn new(snapshot: &Snapshot) -> Result<Self> {
         Ok(Self {
-            revision: snapshot.revision,
-            generation: snapshot.generation,
             items: snapshot.items.len(),
             digest: digest(&snapshot.items)?,
         })
     }
 
     #[cfg(any(target_os = "linux", test))]
-    fn matches(&self, snapshot: &Snapshot) -> Result<bool> {
-        Ok(self.generation == snapshot.generation
-            && self.revision.checked_add(1) == Some(snapshot.revision)
-            && self.items <= snapshot.items.len()
-            && self.digest == digest(&snapshot.items[..self.items])?)
+    fn matches(&self, items: &[Item]) -> Result<bool> {
+        Ok(items
+            .get(..self.items)
+            .map(digest)
+            .transpose()?
+            .is_some_and(|digest| digest == self.digest))
     }
+}
+
+/// How many of `items` go in the next page: at least one, and no more text than the longest one
+/// may hold.
+pub(super) fn page(items: &[Item]) -> usize {
+    let mut text = 0;
+    let fitting = items.iter().take(PAGE_ITEMS).take_while(|item| {
+        text += item.content.text().len();
+        text <= MAX_TEXT
+    });
+    fitting.count().max(1).min(items.len())
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -144,22 +165,33 @@ pub(super) async fn send(
     };
     let guest = state.clone();
     let owner = binding.clone();
-    let transfer = blocking(move || {
+    let (transfer, items) = blocking(move || {
         let db = SessionDatabase::open_read_only(&guest).map_err(|_| denied())?;
         let mut snapshot = computer_history::snapshot(&db, &owner, id)
             .map_err(|_| denied())?
             .ok_or_else(denied)?;
-        let mut append = false;
-        if let Some(prefix) = prefix
-            && prefix.matches(&snapshot)?
-        {
-            snapshot.items.drain(..prefix.items);
-            append = true;
-        }
-        Ok::<_, LinkError>(Transfer { append, snapshot })
+        let mut items = take(&mut snapshot.items);
+        let kept = match prefix {
+            Some(prefix) if prefix.matches(&items)? => prefix.items,
+            _ => 0,
+        };
+        items.drain(..kept);
+        let sent = items.len();
+        let transfer = Transfer {
+            kept,
+            sent,
+            snapshot,
+        };
+        Ok::<_, LinkError>((transfer, items))
     })
     .await??;
-    write_json(channel, &transfer, MAX_TRANSFER).await?;
+    write_json(channel, &transfer, MAX_SUMMARY_FRAME).await?;
+    let mut rest = items.as_slice();
+    while !rest.is_empty() {
+        let (next, after) = rest.split_at(page(rest));
+        write_json(channel, &next, MAX_PAGE_FRAME).await?;
+        rest = after;
+    }
     if read_json::<Apply>(channel, MAX_FRAME).await? == Apply::Ack {
         blocking(move || {
             let db = SessionDatabase::open_existing_state(&state)
@@ -215,25 +247,34 @@ async fn receive(
         Fetch::Read { .. } => (),
     }
     let Transfer {
-        append,
+        kept,
+        sent,
         mut snapshot,
-    } = read_json(channel, MAX_TRANSFER).await?;
-    if snapshot.binding != binding || snapshot.session != id {
+    } = read_json(channel, MAX_SUMMARY_FRAME).await?;
+    let (base, mut items) = previous.map_or((0, Vec::new()), |prior| (prior.revision, prior.items));
+    let total = kept.checked_add(sent).ok_or_else(denied)?;
+    if snapshot.binding != binding
+        || snapshot.session != id
+        || !snapshot.items.is_empty()
+        || (kept != 0 && kept != items.len())
+        || total > MAX_ITEMS
+    {
         return Err(denied());
     }
-    let base = if append {
-        let mut prior = previous.ok_or_else(denied)?;
-        if prior.generation != snapshot.generation
-            || prior.revision.checked_add(1) != Some(snapshot.revision)
-        {
+    items.truncate(kept);
+    let mut text = 0;
+    while items.len() < total {
+        let mut next: Vec<Item> = read_json(channel, MAX_PAGE_FRAME).await?;
+        text += next
+            .iter()
+            .map(|item| item.content.text().len())
+            .sum::<usize>();
+        if next.is_empty() || next.len() > total - items.len() || text > MAX_HISTORY_TEXT {
             return Err(denied());
         }
-        prior.items.append(&mut snapshot.items);
-        snapshot.items = prior.items;
-        None
-    } else {
-        Some(previous.map_or(0, |prior| prior.revision))
-    };
+        items.append(&mut next);
+    }
+    snapshot.items = items;
     let storage = state.clone();
     let active = Arc::clone(permit);
     let result = blocking(move || {
@@ -310,7 +351,7 @@ pub(super) async fn sync_session(
 ) -> Result<()> {
     let _archiving = permit.archiving().await;
     let synced = timeout(
-        EXCHANGE,
+        TRANSFER,
         exchange(state, permit, Pick::Only(session), &mut None),
     )
     .await
@@ -328,7 +369,7 @@ pub(in crate::link::computer) async fn replicate(
 ) -> Result<()> {
     let mut after = None;
     loop {
-        let result = timeout(EXCHANGE, sync_one(state, permit, &mut after)).await;
+        let result = timeout(TRANSFER, sync_one(state, permit, &mut after)).await;
         match result {
             Ok(Ok(Synced::Updated)) => changed(),
             Ok(Ok(_)) => (),
@@ -357,7 +398,7 @@ pub(in crate::link::computer) mod tests {
     use caudra_storage::sessions::{Session, SessionDatabase};
     use serde_json::Value;
 
-    use super::{ComputerPermit, Prefix, Synced, now_ms, scope, sync_one};
+    use super::{ComputerPermit, PAGE_ITEMS, Prefix, Synced, now_ms, scope, sync_one};
 
     const MODEL: &str = "fixture";
     const DIRECTORY: &str = "/guest/workspace";
@@ -423,12 +464,24 @@ pub(in crate::link::computer) mod tests {
         writer.save(&session, None).unwrap();
         let saved = snapshot(&writer, &binding, id).unwrap().unwrap();
         let prefix = Prefix::new(&read()).unwrap();
-        assert!(prefix.matches(&saved).unwrap());
+        assert!(prefix.matches(&saved.items).unwrap());
         assert_eq!(
             sync_one(&remote, permit, &mut None).await.unwrap(),
             Synced::Updated
         );
         assert!(read() == saved);
+        assert!(!prefix.matches(&saved.items[1..]).unwrap());
+        for _ in 0..=PAGE_ITEMS {
+            session.push_message(expand_message(&answer, Some(first)).pop().unwrap());
+        }
+        writer.save(&session, None).unwrap();
+        writer.set_pinned(id, true).unwrap();
+        writer.set_pinned(id, false).unwrap();
+        assert_eq!(
+            sync_one(&remote, permit, &mut None).await.unwrap(),
+            Synced::Updated
+        );
+        assert!(read() == snapshot(&writer, &binding, id).unwrap().unwrap());
         session.meta.rewrite_generation += 1;
         session.replace_messages(expand_message(&Message::user(ANSWER.into()), None));
         writer.save(&session, None).unwrap();

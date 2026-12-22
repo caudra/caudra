@@ -3,7 +3,7 @@ use tempfile::TempDir;
 use test_case::test_case;
 
 use super::{
-    Apply, Binding, Content, HistoryError, MAX_SNAPSHOT_BYTES, MAX_TEXT, Retention, Snapshot,
+    Apply, Binding, Content, HistoryError, MAX_HISTORY_TEXT, MAX_TEXT, Retention, Snapshot,
     acknowledge, any_incomplete, apply, archive, archives, authorize_archive, delete, is_pending,
     mark_complete, mark_incomplete, pending, retention, set_bookmarks, snapshot, withdraw,
 };
@@ -138,14 +138,10 @@ fn projection_tracks_committed_edits_not_executable_state() {
     assert_eq!(saved.bookmarks, [first, last]);
     assert_eq!(saved.head, Some(last));
     assert_eq!(saved.items.len(), 3);
-    assert!(saved.items[0].missing_media && saved.items[1].missing_media);
+    assert!(saved.items[0].partial && saved.items[1].partial);
     assert!(matches!(&saved.items[1].content, Content::ToolResult { text, .. } if text == RESULT));
     assert_eq!(saved.items[2].subagent.as_deref(), Some(STREAM));
-    assert!(
-        !String::from_utf8(saved.encode().unwrap())
-            .unwrap()
-            .contains(PRIVATE)
-    );
+    assert!(!serde_json::to_string(&saved).unwrap().contains(PRIVATE));
     acknowledge(&db, &scope, &saved).unwrap();
     assert!(pending(&db, &scope, None).unwrap().is_empty());
     session.replace_messages(vec![user(first)]);
@@ -205,17 +201,17 @@ fn gap_recovery_retry_and_deletion_survive_restart() {
         ));
     }
     assert!(matches!(
-        apply(&mut hub, &scope, &first, Some(0)),
+        apply(&mut hub, &scope, &first, 0),
         Err(HistoryError::Private)
     ));
     authorize_archive(&hub, &scope, id, Retention::Hub).unwrap();
     assert!(listed(&hub, &scope).is_empty());
     assert!(snapshot(&guest, &other, id).unwrap().is_none());
     assert!(matches!(
-        apply(&mut hub, &other, &first, None),
+        apply(&mut hub, &other, &first, 0),
         Err(HistoryError::Binding)
     ));
-    assert_eq!(apply(&mut hub, &scope, &first, None).unwrap(), Apply::Ack);
+    assert_eq!(apply(&mut hub, &scope, &first, 0).unwrap(), Apply::Ack);
     let state = hub.state_dir().clone();
     drop(hub);
     let mut hub = SessionDatabase::open_state(&state).unwrap();
@@ -223,7 +219,7 @@ fn gap_recovery_retry_and_deletion_survive_restart() {
         authorize_archive(&hub, &scope, id, Retention::Hub),
         Err(HistoryError::Conflict)
     ));
-    assert_eq!(apply(&mut hub, &scope, &first, None).unwrap(), Apply::Ack);
+    assert_eq!(apply(&mut hub, &scope, &first, 0).unwrap(), Apply::Ack);
     assert!(hub.session_title(id).unwrap().is_none());
     assert_eq!(listed(&hub, &scope), [id]);
     assert!(archive(&hub, &other, id).unwrap().is_none());
@@ -232,17 +228,15 @@ fn gap_recovery_retry_and_deletion_survive_restart() {
     session.push_message(user(ItemId::generate()));
     guest.save(&session, None).unwrap();
     let latest = read(&guest, &scope, id);
-    for base in [None, Some(0)] {
-        assert_eq!(
-            apply(&mut hub, &scope, &latest, base).unwrap(),
-            Apply::Resnapshot {
-                after: first.revision
-            }
-        );
-        assert!(archive(&hub, &scope, id).unwrap().unwrap().snapshot == first);
-    }
     assert_eq!(
-        apply(&mut hub, &scope, &latest, Some(first.revision)).unwrap(),
+        apply(&mut hub, &scope, &latest, 0).unwrap(),
+        Apply::Resnapshot {
+            after: first.revision
+        }
+    );
+    assert!(archive(&hub, &scope, id).unwrap().unwrap().snapshot == first);
+    assert_eq!(
+        apply(&mut hub, &scope, &latest, first.revision).unwrap(),
         Apply::Ack
     );
     acknowledge(&guest, &scope, &latest).unwrap();
@@ -250,17 +244,17 @@ fn gap_recovery_retry_and_deletion_survive_restart() {
     let mut conflict = latest.clone();
     conflict.title = RENAMED.into();
     assert!(matches!(
-        apply(&mut hub, &scope, &conflict, None),
+        apply(&mut hub, &scope, &conflict, latest.revision),
         Err(HistoryError::Conflict)
     ));
     conflict.revision += 1;
     conflict.generation -= 1;
     assert!(matches!(
-        apply(&mut hub, &scope, &conflict, None),
+        apply(&mut hub, &scope, &conflict, latest.revision),
         Err(HistoryError::Conflict)
     ));
     mark_incomplete(&hub, &scope, id).unwrap();
-    assert_eq!(apply(&mut hub, &scope, &latest, None).unwrap(), Apply::Ack);
+    assert_eq!(apply(&mut hub, &scope, &latest, 0).unwrap(), Apply::Ack);
     let archived = archive(&hub, &scope, id).unwrap().unwrap();
     assert!(archived.incomplete && archived.snapshot == latest);
     assert!(any_incomplete(&hub, &scope).unwrap() && !any_incomplete(&hub, &other).unwrap());
@@ -273,10 +267,7 @@ fn gap_recovery_retry_and_deletion_survive_restart() {
         authorize_archive(&hub, &scope, id, Retention::Hub),
         Err(HistoryError::Conflict)
     ));
-    assert_eq!(
-        apply(&mut hub, &scope, &latest, Some(0)).unwrap(),
-        Apply::Deleted
-    );
+    assert_eq!(apply(&mut hub, &scope, &latest, 0).unwrap(), Apply::Deleted);
     assert!(archive(&hub, &scope, id).unwrap().is_none());
     assert!(listed(&hub, &scope).is_empty());
 }
@@ -293,21 +284,17 @@ fn invalid_payloads_cannot_create_an_archive() {
     let saved = read(&db, &scope, session.id);
     let mut extra = serde_json::to_value(&saved).unwrap();
     extra["items"][0]["credentials"] = json!(PRIVATE);
-    assert!(Snapshot::decode(&serde_json::to_vec(&extra).unwrap()).is_err());
-    assert!(matches!(
-        Snapshot::decode(&vec![0; MAX_SNAPSHOT_BYTES + 1]),
-        Err(HistoryError::Limit)
-    ));
+    assert!(serde_json::from_value::<Snapshot>(extra).is_err());
     let mut invalid = saved.clone();
     invalid.version += 1;
     assert!(matches!(
-        apply(&mut db, &scope, &invalid, Some(0)),
+        apply(&mut db, &scope, &invalid, 0),
         Err(HistoryError::Invalid)
     ));
     let mut invalid = saved.clone();
     invalid.items.push(invalid.items[0].clone());
     assert!(matches!(
-        apply(&mut db, &scope, &invalid, Some(0)),
+        apply(&mut db, &scope, &invalid, 0),
         Err(HistoryError::Invalid)
     ));
     let mut invalid = saved;
@@ -315,7 +302,7 @@ fn invalid_payloads_cannot_create_an_archive() {
         text: "x".repeat(MAX_TEXT + 1),
     };
     assert!(matches!(
-        apply(&mut db, &scope, &invalid, Some(0)),
+        apply(&mut db, &scope, &invalid, 0),
         Err(HistoryError::Limit)
     ));
     assert!(listed(&db, &scope).is_empty());
@@ -341,7 +328,7 @@ fn archives_of_every_enrollment_are_listed_newest_first() {
             .create_computer_session(&session, scope, Retention::Hub)
             .unwrap();
         authorize_archive(&hub, scope, session.id, Retention::Hub).unwrap();
-        apply(&mut hub, scope, &read(&guest, scope, session.id), None).unwrap();
+        apply(&mut hub, scope, &read(&guest, scope, session.id), 0).unwrap();
         ids.push(session.id);
     }
     ids.truncate(2);
@@ -413,4 +400,59 @@ fn a_transcript_follows_the_head_across_a_compaction() {
             .iter()
             .all(|item| matches!(&item.content, Content::User { text } if text == RESULT))
     );
+}
+
+#[test]
+fn a_long_session_loses_its_oldest_tool_output_and_never_a_prompt() {
+    let (_guest, mut guest) = database();
+    let (_hub, mut hub) = database();
+    let scope = binding();
+    let mut session = TestSession::new(MODEL, PRIVATE);
+    let id = session.id;
+    guest
+        .create_computer_session(&session, &scope, Retention::Hub)
+        .unwrap();
+    authorize_archive(&hub, &scope, id, Retention::Hub).unwrap();
+    let long = "x".repeat(MAX_TEXT + 1);
+    let output = || {
+        json!({"id": ItemId::generate(), "group_id": MessageId::generate(), "type": "tool_result",
+            "call_id": STREAM, "content": long, "is_error": false})
+    };
+    session.push_message(
+        json!({"id": ItemId::generate(), "group_id": MessageId::generate(),
+        "type": "user", "text": long}),
+    );
+    let full = MAX_HISTORY_TEXT / MAX_TEXT - 1;
+    for _ in 0..full {
+        session.push_message(output());
+    }
+    guest.save(&session, None).unwrap();
+    let whole = read(&guest, &scope, id);
+    assert!(
+        whole
+            .items
+            .iter()
+            .all(|item| item.partial && item.content.text().len() == MAX_TEXT)
+    );
+    apply(&mut hub, &scope, &whole, 0).unwrap();
+    assert!(archive(&hub, &scope, id).unwrap().unwrap().snapshot == whole);
+
+    session.push_message(output());
+    guest.save(&session, None).unwrap();
+    let trimmed = read(&guest, &scope, id);
+    let empty = |items: &[super::Item]| {
+        items
+            .iter()
+            .map(|item| item.content.text().is_empty())
+            .collect::<Vec<_>>()
+    };
+    let shown = empty(&trimmed.items);
+    let dropped = shown.iter().filter(|empty| **empty).count();
+    assert!(!shown[0] && dropped > 1 && shown[1..=dropped].iter().all(|empty| *empty));
+    apply(&mut hub, &scope, &trimmed, whole.revision).unwrap();
+
+    session.push_message(output());
+    guest.save(&session, None).unwrap();
+    let grown = read(&guest, &scope, id);
+    assert!(grown.items[..trimmed.items.len()] == trimmed.items);
 }

@@ -83,24 +83,25 @@ pub fn authorize_archive(
     Ok(())
 }
 
+/// Saves `snapshot`, which was made from the archive's revision `base`.
 pub fn apply(
     db: &mut SessionDatabase,
     binding: &Binding,
     snapshot: &Snapshot,
-    resnapshot_after: Option<u64>,
+    base: u64,
 ) -> Result<Apply, HistoryError> {
     if binding != &snapshot.binding {
         return Err(HistoryError::Binding);
     }
     let scope = binding.scope(db)?;
-    let payload = snapshot.encode()?;
+    let (summary, items) = snapshot.store()?;
     let id = snapshot.session.as_bytes();
     let transaction = db
         .connection_mut()
         .transaction_with_behavior(TransactionBehavior::Immediate)?;
     let previous = transaction.query_row(
-        "SELECT revision, generation, payload IS ?3, deleted FROM computer_archives WHERE scope = ?1 AND session_id = ?2",
-        params![scope, id, payload],
+        "SELECT revision, generation, summary IS ?3 AND items IS ?4, deleted FROM computer_archives WHERE scope = ?1 AND session_id = ?2",
+        params![scope, id, summary, items],
         |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, bool>(2)?, row.get::<_, bool>(3)?)),
     ).optional()?;
     let after = match previous {
@@ -117,25 +118,26 @@ pub fn apply(
             revision
         }
     };
-    if resnapshot_after.map_or(snapshot.revision != after + 1, |base| base != after) {
+    if base != after {
         return Ok(Apply::Resnapshot { after });
     }
     let bytes: i64 = transaction.query_row(
-        "SELECT coalesce(sum(length(payload)), 0) FROM computer_archives WHERE scope = ?1 AND session_id <> ?2",
+        "SELECT coalesce(sum(length(items)), 0) FROM computer_archives WHERE scope = ?1 AND session_id <> ?2",
         params![scope, id], |row| row.get(0),
     )?;
-    if bytes > MAX_ARCHIVE_BYTES - to_i64(payload.len(), "archive bytes")? {
+    if bytes > MAX_ARCHIVE_BYTES - to_i64(items.len(), "archive bytes")? {
         return Err(HistoryError::Limit);
     }
     transaction.execute(
-        "UPDATE computer_archives SET revision = ?3, generation = ?4, payload = ?5, incomplete = 0
+        "UPDATE computer_archives SET revision = ?3, generation = ?4, summary = ?5, items = ?6, incomplete = 0
          WHERE scope = ?1 AND session_id = ?2 AND deleted = 0",
         params![
             scope,
             id,
             to_i64(snapshot.revision, REVISION)?,
             to_i64(snapshot.generation, GENERATION)?,
-            payload
+            summary,
+            items
         ],
     )?;
     transaction.commit()?;
@@ -148,14 +150,14 @@ pub fn archive(
     id: SessionId,
 ) -> Result<Option<Archive>, HistoryError> {
     let data = db.connection().query_row(
-        "SELECT payload, incomplete FROM computer_archives WHERE scope = ?1 AND session_id = ?2 AND payload IS NOT NULL",
+        "SELECT summary, items, incomplete FROM computer_archives WHERE scope = ?1 AND session_id = ?2 AND items IS NOT NULL",
         params![binding.scope(db)?, id.as_bytes()],
-        |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get(1)?)),
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?, row.get(2)?)),
     ).optional()?;
-    let Some((bytes, incomplete)) = data else {
+    let Some((summary, items, incomplete)) = data else {
         return Ok(None);
     };
-    let snapshot = Snapshot::decode(&bytes)?;
+    let snapshot = Snapshot::load(&summary, &items)?;
     if snapshot.binding != *binding || snapshot.session != id {
         return Err(HistoryError::Binding);
     }
@@ -182,12 +184,11 @@ pub fn archives(
     let mut last = first.clone();
     last.resize(SCOPE_BYTES, u8::MAX);
     let mut statement = db.connection().prepare(
-        "SELECT session_id, substr(scope, ?1), body ->> '$.title', body ->> '$.model', body ->> '$.created_at',
-                body ->> '$.updated_at', body ->> '$.turns', body ->> '$.pinned', incomplete
-         FROM (SELECT session_id, scope, incomplete, CAST(payload AS TEXT) AS body FROM computer_archives
-               WHERE scope BETWEEN ?2 AND ?3 AND payload IS NOT NULL AND (?4 IS NULL OR session_id < ?4)
-               ORDER BY session_id DESC LIMIT ?5)
-         ORDER BY session_id DESC",
+        "SELECT session_id, substr(scope, ?1), summary ->> '$.title', summary ->> '$.model', summary ->> '$.created_at',
+                summary ->> '$.updated_at', summary ->> '$.turns', summary ->> '$.pinned', incomplete
+         FROM computer_archives
+         WHERE scope BETWEEN ?2 AND ?3 AND items IS NOT NULL AND (?4 IS NULL OR session_id < ?4)
+         ORDER BY session_id DESC LIMIT ?5",
     )?;
     let enrollment = to_i64(first.len() + 1, "scope")?;
     let before = before.as_ref().map(SessionId::as_bytes);
@@ -217,7 +218,7 @@ pub fn mark_incomplete(
 ) -> Result<(), HistoryError> {
     db.connection().execute(
         "UPDATE computer_archives SET incomplete = 1
-         WHERE scope = ?1 AND session_id = ?2 AND payload IS NOT NULL",
+         WHERE scope = ?1 AND session_id = ?2 AND items IS NOT NULL",
         params![binding.scope(db)?, id.as_bytes()],
     )?;
     Ok(())
@@ -244,7 +245,7 @@ pub fn mark_complete(db: &SessionDatabase, binding: &Binding) -> Result<(), Hist
 pub fn retract(db: &SessionDatabase, binding: &Binding, id: SessionId) -> Result<(), HistoryError> {
     db.connection().execute(
         "DELETE FROM computer_archives
-         WHERE scope = ?1 AND session_id = ?2 AND payload IS NULL AND deleted = 0",
+         WHERE scope = ?1 AND session_id = ?2 AND items IS NULL AND deleted = 0",
         params![binding.scope(db)?, id.as_bytes()],
     )?;
     Ok(())
@@ -252,7 +253,7 @@ pub fn retract(db: &SessionDatabase, binding: &Binding, id: SessionId) -> Result
 
 pub fn delete(db: &SessionDatabase, binding: &Binding, id: SessionId) -> Result<(), HistoryError> {
     db.connection().execute(
-        "UPDATE computer_archives SET payload = NULL, incomplete = 0, revision = 0, generation = 0, deleted = 1
+        "UPDATE computer_archives SET summary = NULL, items = NULL, incomplete = 0, revision = 0, generation = 0, deleted = 1
          WHERE scope = ?1 AND session_id = ?2",
         params![binding.scope(db)?, id.as_bytes()],
     )?;

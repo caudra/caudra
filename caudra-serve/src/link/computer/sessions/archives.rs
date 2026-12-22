@@ -10,6 +10,7 @@ use caudra_storage::id::{ComputerId, SessionId};
 use caudra_storage::sessions::SessionDatabase;
 use serde::{Deserialize, Serialize};
 
+use super::history;
 use super::live::SessionRefusal;
 use crate::link::{LinkHub, blocking};
 
@@ -27,6 +28,9 @@ pub(crate) enum ArchiveAction {
         id: ComputerId,
         enrollment: u64,
         session: SessionId,
+        /// How many messages the reader has.
+        #[serde(default)]
+        after: usize,
     },
     /// Deletes the hub's copy. The computer keeps the session and stops sending it.
     Delete {
@@ -52,7 +56,11 @@ pub(crate) enum ArchiveView {
         updated_at: u64,
         /// The computer may hold newer messages.
         incomplete: bool,
+        /// Grows with each change. A reader who sees another one between pages starts over.
+        revision: u64,
         items: Vec<Item>,
+        /// Where the next page starts, unless this is the last one.
+        next: Option<usize>,
     },
     Deleted,
 }
@@ -91,19 +99,30 @@ impl LinkHub {
                     id,
                     enrollment,
                     session,
+                    after,
                 } => {
                     let db = db.ok_or(SessionRefusal::Unarchived)?;
                     let scope = binding(hub, host, id, enrollment);
                     let archive = computer_history::archive(&db, &scope, session)?
                         .ok_or(SessionRefusal::Unarchived)?;
                     let mut snapshot = archive.snapshot;
+                    let (title, model) = (take(&mut snapshot.title), take(&mut snapshot.model));
+                    let (created_at, updated_at) = (snapshot.created_at, snapshot.updated_at);
+                    let revision = snapshot.revision;
+                    let mut items = snapshot.transcript();
+                    items.drain(..after.min(items.len()));
+                    let shown = history::page(&items);
+                    let next = (shown < items.len()).then_some(after + shown);
+                    items.truncate(shown);
                     Ok(ArchiveView::Transcript {
-                        title: take(&mut snapshot.title),
-                        model: take(&mut snapshot.model),
-                        created_at: snapshot.created_at,
-                        updated_at: snapshot.updated_at,
+                        title,
+                        model,
+                        created_at,
+                        updated_at,
                         incomplete: archive.incomplete,
-                        items: snapshot.transcript(),
+                        revision,
+                        items,
+                        next,
                     })
                 }
                 ArchiveAction::Delete {

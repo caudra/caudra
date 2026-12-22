@@ -19,7 +19,7 @@ impl Snapshot {
             .into_iter()
             .filter_map(|position| items[position].take())
             .filter(|item| {
-                item.missing_media
+                item.partial
                     || !matches!(&item.content, Content::User { text } | Content::Reasoning { text } if text.trim().is_empty())
             })
             .collect()
