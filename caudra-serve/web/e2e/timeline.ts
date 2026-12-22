@@ -58,7 +58,7 @@ export async function expectPrefill(pane: Locator, ask: () => Promise<void>, mea
     await release()
     await expect(bar).toHaveAttribute("aria-valuetext", prefillText(next))
     await expect(rate).toHaveCount(0)
-    await expect(pane.getByTestId("tool-card")).toBeVisible()
+    await expect(pane.getByTestId("tool-card").last()).toBeVisible()
 
     await release()
     await expect(pane.getByText(PREFILL_REPLY, { exact: true })).toBeVisible()

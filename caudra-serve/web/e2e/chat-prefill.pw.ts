@@ -171,6 +171,7 @@ test("a request's prefill shows in the strip with its cached share, its rate aft
   const bar = meter.getByRole("progressbar", { name: PROCESSING_PROMPT })
   const rate = meter.getByTestId("prefill-rate")
   const clock = strip.locator(".status-clock")
+  await expect(clock).toBeVisible()
   const startedAt = await page.evaluate(() => Date.now())
 
   await page.clock.setFixedTime(startedAt)
