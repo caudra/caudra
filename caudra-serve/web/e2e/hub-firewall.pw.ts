@@ -149,6 +149,9 @@ test("hub firewall profiles reach a linked machine, take over its own, and leave
       await page.keyboard.press("Escape")
       await expect(sheet).toBeHidden()
       await expect(hubCard(page, shared).locator(`[data-testid="hub-profile-holder"][data-holder="${linked.id}"]`)).toHaveAttribute("data-status", "applied")
+      await hubCard(page, shared).scrollIntoViewIfNeeded()
+      await expectNoOverflow(page)
+      await shot(page, "card", info)
     })
 
     await test.step("the machine's copy is marked Hub and opens the hub profile", async () => {

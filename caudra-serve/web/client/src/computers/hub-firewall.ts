@@ -121,7 +121,7 @@ export function hubRefusal(error: unknown): HubRefusal {
 }
 
 export const HUB_PROFILES = "Hub profiles"
-export const HUB_PROFILES_DETAIL = "Rules this hub gives to machines. Each machine applies them to its computers that use them. Change them only here."
+export const HUB_PROFILES_DETAIL = "Assign a profile to machines, then choose which computers use it. Edit its rules here."
 export const NEW_HUB_PROFILE = "New hub profile"
 export const MACHINES = "Machines"
 export const MACHINES_DETAIL = "Machines that get this profile. Their computers can then use it."

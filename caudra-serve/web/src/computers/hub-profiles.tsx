@@ -99,19 +99,14 @@ function holderName(state: AppState, node: NodeId): string {
   return node === SELF_NODE ? THIS_HUB : (machineLabel(state, node) ?? node)
 }
 
-function HolderPill({ holder, profile }: { holder: HubHolder; profile: HubProfile }) {
+function HolderRow({ holder, profile }: { holder: HubHolder; profile: HubProfile }) {
   const name = useApp((state) => holderName(state, holder.node))
   const status = holderStatus(holder, profile)
   return (
-    <StatusPill
-      size="sm"
-      tone={HOLDER_TONES[status]}
-      label={`${name}: ${HOLDER_LABELS[status]}`}
-      title={holderDetail(name, holder, status)}
-      data-testid="hub-profile-holder"
-      data-holder={holder.node}
-      data-status={status}
-    />
+    <li className="flex min-w-0 max-w-full items-center gap-1.5 text-xs" title={holderDetail(name, holder, status)} data-testid="hub-profile-holder" data-holder={holder.node} data-status={status}>
+      <span className="min-w-0 break-words">{name}</span>
+      <StatusPill size="sm" tone={HOLDER_TONES[status]} label={HOLDER_LABELS[status]} />
+    </li>
   )
 }
 
@@ -144,7 +139,7 @@ function HubProfileCard({ listed, edit, remove }: { listed: ListedHubProfile; ed
       data-testid="hub-profile"
       data-profile={profile.name}
     >
-      {holders.length > 0 && <div className="flex flex-wrap items-center gap-1 pt-1">{holders.map((holder) => <HolderPill key={holder.node} holder={holder} profile={profile} />)}</div>}
+      {holders.length > 0 && <ul className="flex flex-wrap items-center gap-x-3 gap-y-1 pt-1">{holders.map((holder) => <HolderRow key={holder.node} holder={holder} profile={profile} />)}</ul>}
       {holders.map((holder) => <HolderProblem key={holder.node} holder={holder} profile={profile} />)}
     </ListCard>
   )
