@@ -1,5 +1,7 @@
 #[cfg(caudra_computers)]
 pub(super) mod archives;
+#[cfg(caudra_computers)]
+pub(super) mod ask;
 pub(super) mod history;
 #[cfg(caudra_computers)]
 pub(super) mod live;
@@ -129,13 +131,17 @@ impl LinkHub {
     }
 }
 
-async fn open(link: &Link, binding: &ComputerBinding, request: &Request) -> Result<Channel> {
-    let header = OpenHeader::new(
+async fn connect(link: &Link, hub: NodeId) -> Result<Channel> {
+    link.open(OpenHeader::new(
         ChannelKind::ComputerSession,
         random_id()?.to_string(),
-        binding.hub.to_string(),
-    );
-    let mut channel = link.open(header).await?;
+        hub.to_string(),
+    ))
+    .await
+}
+
+async fn open(link: &Link, binding: &ComputerBinding, request: &Request) -> Result<Channel> {
+    let mut channel = connect(link, binding.hub).await?;
     write_json(&mut channel, request, MAX_FRAME).await?;
     Ok(channel)
 }
@@ -152,7 +158,7 @@ pub(super) async fn prepare(
 }
 
 #[cfg(any(target_os = "linux", test))]
-pub(super) use guest::serve;
+pub(super) use guest::{ASK_SOCKET, MANAGED_STATE, serve};
 
 #[cfg(any(target_os = "linux", test))]
 mod guest {
@@ -160,22 +166,33 @@ mod guest {
     use std::io::ErrorKind;
     use std::os::unix::fs::MetadataExt;
     use std::path::{Path, PathBuf};
+    use std::pin::pin;
     use std::sync::Arc;
+    use std::time::Duration;
 
     use caudra_link::control::{read_json, write_json};
-    use caudra_link::{Channel, ChannelKind, CloseCode, Link, LinkError, Result};
+    use caudra_link::{Channel, ChannelKind, CloseCode, Link, LinkError, NodeId, Result};
     use caudra_storage::StateDir;
     use caudra_storage::computer_history::Binding;
     use futures_lite::io::AsyncWriteExt;
+    use rustix::process::geteuid;
+    use tokio::io::copy_bidirectional;
+    use tokio::net::{UnixListener, UnixStream};
     use tokio::task::JoinSet;
-    use tokio::time::timeout;
+    use tokio::time::{sleep, timeout};
+    use tokio_util::compat::FuturesAsyncReadCompatExt;
 
+    use super::ask::MAX_ASKS;
     use super::turn::guest::{self as turns, GuestTools};
-    use super::{EXCHANGE, MAX_FRAME, Request, denied, history, valid};
+    use super::{EXCHANGE, MAX_FRAME, Request, connect, denied, history, valid};
     use crate::link::blocking;
     use crate::roots::Roots;
 
     pub(super) const WORKSPACE: &str = "workspace";
+    pub(in crate::link::computer) const MANAGED_STATE: &str = ".caudra-managed";
+    /// Where a person inside the computer asks for a turn, in the managed state directory.
+    pub(in crate::link::computer) const ASK_SOCKET: &str = "ask.sock";
+    const ACCEPT_AGAIN: Duration = Duration::from_secs(1);
     const MAX_OPEN: usize = 8;
 
     pub(super) fn workspace(home: &Path, directory: &str) -> Option<PathBuf> {
@@ -229,11 +246,39 @@ mod guest {
             .map_err(|_| LinkError::Timeout)?
     }
 
+    async fn relay(link: Link, hub: NodeId, mut asker: UnixStream) -> Result<()> {
+        let mut channel = connect(&link, hub).await?.compat();
+        copy_bidirectional(&mut asker, &mut channel).await?;
+        Ok(())
+    }
+
+    /// Hands each ask to the hub, which alone decides on it, and the hub's answer back.
+    async fn relay_asks(link: Link, hub: NodeId, asks: UnixListener) {
+        let mut relays = JoinSet::new();
+        loop {
+            let accepted = tokio::select! {
+                biased;
+                _ = relays.join_next(), if !relays.is_empty() => continue,
+                accepted = asks.accept(), if relays.len() < MAX_ASKS => accepted,
+            };
+            match accepted {
+                Ok((asker, _)) => {
+                    let peer = asker.peer_cred().ok();
+                    if peer.is_some_and(|peer| peer.uid() == geteuid().as_raw()) {
+                        relays.spawn(relay(link.clone(), hub, asker));
+                    }
+                }
+                Err(_) => sleep(ACCEPT_AGAIN).await,
+            }
+        }
+    }
+
     pub(in crate::link::computer) async fn serve(
         link: Link,
         home: PathBuf,
         storage: PathBuf,
         tools: Arc<GuestTools>,
+        asks: UnixListener,
     ) -> Result<()> {
         let binding = link
             .ready()
@@ -244,10 +289,12 @@ mod guest {
         let scope = history::scope(&binding);
         let state = StateDir::from_path(storage);
         let mut sessions = JoinSet::new();
+        let mut asks = pin!(relay_asks(link.clone(), binding.hub, asks));
         loop {
             let (header, responder) = tokio::select! {
                 biased;
                 _ = sessions.join_next(), if !sessions.is_empty() => continue,
+                () = &mut asks => return Err(denied()),
                 opened = link.accept() => opened?,
             };
             if sessions.len() >= MAX_OPEN || header.kind != ChannelKind::ComputerSession.as_str() {

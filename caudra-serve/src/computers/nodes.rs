@@ -160,9 +160,10 @@ fn session_refusal(refusal: SessionRefusal) -> ComputerRefusal {
         }
         SessionRefusal::Link(error) => return unavailable(error),
         SessionRefusal::Invalid | SessionRefusal::Incognito => StatusCode::UNPROCESSABLE_ENTITY,
-        SessionRefusal::Unfunded | SessionRefusal::Busy | SessionRefusal::Answered => {
-            StatusCode::CONFLICT
-        }
+        SessionRefusal::Unfunded
+        | SessionRefusal::HubOnly
+        | SessionRefusal::Busy
+        | SessionRefusal::Answered => StatusCode::CONFLICT,
         SessionRefusal::Missing | SessionRefusal::Unarchived => StatusCode::NOT_FOUND,
         SessionRefusal::History(_) => StatusCode::INTERNAL_SERVER_ERROR,
     };

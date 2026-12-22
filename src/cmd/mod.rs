@@ -834,6 +834,19 @@ pub fn dispatch(
         }) => return serve::run(port, bind, replace, no_startup_link, no_open, &cli, held),
         Some(Command::Node {
             action:
+                Some(NodeAction::Ask {
+                    prompt,
+                    directory,
+                    session,
+                    model,
+                    allow_changes,
+                }),
+            ..
+        }) => {
+            return node::ask(prompt, directory, session, model, allow_changes).map(Finish::Exit);
+        }
+        Some(Command::Node {
+            action:
                 Some(NodeAction::Install {
                     yes,
                     roots,

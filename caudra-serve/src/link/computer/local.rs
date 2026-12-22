@@ -122,8 +122,8 @@ impl LinkHub {
     }
 
     async fn connect_computer(
-        &self,
-        service: &ComputerService,
+        self: &Arc<Self>,
+        service: &Arc<ComputerService>,
         node: &ComputerNode,
         name: &str,
         boot: u64,
@@ -172,7 +172,7 @@ impl LinkHub {
         tokio::select! {
             biased;
             () = invalidated(&computers, node, name, boot) => Err(denied()),
-            result = self.accept_computer(&route, here, records(process.compat()), version, WorkHost::Local(node.clone())) => result,
+            result = self.accept_computer(&route, here, records(process.compat()), version, WorkHost::Local(node.clone()), Some(service)) => result,
         }
     }
 
@@ -193,12 +193,13 @@ impl LinkHub {
     }
 
     pub(super) async fn accept_computer(
-        &self,
+        self: &Arc<Self>,
         route: &ComputerLink,
         host: NodeId,
         frames: Frames,
         version: String,
         via: WorkHost,
+        service: Option<&Arc<ComputerService>>,
     ) -> Result<()> {
         let session = route.accept(&self.acceptor, host, frames).await?;
         let guest = session.peer_identity().node_id();
@@ -212,7 +213,10 @@ impl LinkHub {
                     .permit
                     .publish(ComputerConnection { link, guest, via })?;
                 connected.changed();
-                history::replicate(&self.store, &route.permit, || connected.changed()).await
+                tokio::select! {
+                    result = history::replicate(&self.store, &route.permit, || connected.changed()) => result,
+                    result = self.answer_asks(service, &route.permit) => result,
+                }
             })
             .await
     }

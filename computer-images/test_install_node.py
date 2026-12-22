@@ -176,6 +176,7 @@ class InstallNode(unittest.TestCase):
         self.assertEqual({path.name: path.read_bytes() for path in licenses.iterdir()}, release.licenses)
         self.assertEqual((licenses / "LICENSE").stat().st_mode & 0o777, 0o644)
         self.assertEqual(self.active(), " ".join(release.args()) + "\n")
+        self.assertEqual((self.root / "caudra").resolve(), self.binary(release.tag).resolve())
         self.assertFalse((self.root / "staging").exists())
         checked = self.run_script("check", release.args())
         self.assertEqual((checked.returncode, checked.stdout), (0, installed.stdout))
@@ -232,6 +233,7 @@ class InstallNode(unittest.TestCase):
         partial.mkdir(parents=True)
         (partial / "caudra").write_bytes(release.binary[:100])
         (self.root / "active.new").write_text("stale\n")
+        (self.root / "caudra.new").write_text("stale\n")
         installed = self.run_script("install", release.args())
         self.assertEqual(installed.returncode, 0, installed.stderr)
         self.assertEqual(self.run_script("check", release.args()).returncode, 0)
@@ -245,6 +247,7 @@ class InstallNode(unittest.TestCase):
         self.install(second)
         rolled_back = self.run_script("install", first.args())
         self.assertEqual(rolled_back.returncode, 0, rolled_back.stderr)
+        self.assertEqual((self.root / "caudra").resolve(), self.binary(first.tag).resolve())
         self.assertEqual(self.active(), " ".join(first.args()) + "\n")
         self.install(third)
         self.assertEqual(sorted(path.name for path in (self.root / "versions").iterdir()),

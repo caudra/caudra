@@ -336,7 +336,7 @@ impl LinkHub {
     }
 
     pub(super) async fn connect_remote(
-        &self,
+        self: &Arc<Self>,
         binding: &ComputerBinding,
         archive_sha256: [u8; 32],
         version: String,
@@ -406,7 +406,7 @@ impl LinkHub {
                     Ok(())
                 }).await.map_err(|_| LinkError::Timeout)??;
                 let via = WorkHost::Linked { link: link.clone(), tunnel: id };
-                self.accept_computer(&route, binding.host, records(channel), version, via).await
+                self.accept_computer(&route, binding.host, records(channel), version, via, None).await
             } => result,
         };
         if let Err(error) = &result {
@@ -441,6 +441,7 @@ mod tests {
     use futures_lite::io::AsyncWriteExt;
     use test_case::test_case;
     use tokio::io::duplex;
+    use tokio::net::UnixListener;
     use tokio::sync::oneshot;
     use tokio::task::yield_now;
     use tokio::time::timeout;
@@ -642,6 +643,7 @@ mod tests {
                             guest.path().canonicalize().unwrap(),
                             guest.path().join("sessions"),
                             sessions::turn::guest::GuestTools::none(),
+                            UnixListener::bind(guest.path().join(sessions::ASK_SOCKET)).unwrap(),
                         )
                         .await
                     })

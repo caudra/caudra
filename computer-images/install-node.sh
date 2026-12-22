@@ -15,6 +15,7 @@ archive=$stage/caudra.tar.gz
 work=$stage/work
 versions=$root/versions
 active=$root/active
+command=$root/caudra
 compact_licenses="ATTRIBUTION.txt LICENSE NOTICE THIRD_PARTY_NOTICES.txt attribution.tar.gz manifest.json "
 
 fail() {
@@ -222,6 +223,9 @@ if test "$action" = install && ! verified "$versions/$tag"; then
     mv -- "$tree" "$versions/$tag"
 fi
 sync -f "$root"
+rm -rf -- "$command.new"
+ln -s -- "versions/$tag/bin/caudra" "$command.new"
+mv -fT -- "$command.new" "$command"
 rm -rf -- "$active.new"
 echo "$build" >"$active.new"
 mv -fT -- "$active.new" "$active"

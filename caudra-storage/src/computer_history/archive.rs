@@ -240,6 +240,16 @@ pub fn mark_complete(db: &SessionDatabase, binding: &Binding) -> Result<(), Hist
     Ok(())
 }
 
+/// Forgets that `id` may be archived, unless its archive already holds something.
+pub fn retract(db: &SessionDatabase, binding: &Binding, id: SessionId) -> Result<(), HistoryError> {
+    db.connection().execute(
+        "DELETE FROM computer_archives
+         WHERE scope = ?1 AND session_id = ?2 AND payload IS NULL AND deleted = 0",
+        params![binding.scope(db)?, id.as_bytes()],
+    )?;
+    Ok(())
+}
+
 pub fn delete(db: &SessionDatabase, binding: &Binding, id: SessionId) -> Result<(), HistoryError> {
     db.connection().execute(
         "UPDATE computer_archives SET payload = NULL, incomplete = 0, revision = 0, generation = 0, deleted = 1

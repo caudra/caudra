@@ -18,12 +18,14 @@ use futures_lite::io::{AsyncRead, AsyncWrite};
 use rustix::process::{getegid, geteuid};
 use socket2::{Domain, SockAddr, Socket, Type};
 use tokio::io::join;
+use tokio::net::UnixListener;
 use tokio::runtime::Builder;
 use tokio_util::compat::{
     FuturesAsyncReadCompatExt, FuturesAsyncWriteCompatExt, TokioAsyncReadCompatExt,
 };
 
 use super::sessions::turn::guest::{BuildTools, GuestTools};
+use super::sessions::{ASK_SOCKET, MANAGED_STATE};
 use super::{build, drive, now_ms, options};
 
 const MAX_BOOTSTRAP: usize = 1024;
@@ -58,7 +60,7 @@ fn private_state() -> Result<PathBuf> {
     {
         return Err(LinkError::Authentication);
     }
-    let state = home.join(".caudra-managed");
+    let state = home.join(MANAGED_STATE);
     let bound = fs::symlink_metadata(&state)?;
     let source = fs::symlink_metadata(PRIVATE_STATE)?;
     if !bound.is_dir()
@@ -130,11 +132,21 @@ fn run(value: &[u8], tools: BuildTools) -> Result<()> {
                 .parent()
                 .ok_or(LinkError::Authentication)?
                 .to_path_buf();
+            let asks = listen(&root.join(ASK_SOCKET))?;
             drive(session, options, |link| {
-                super::sessions::serve(link, home, state.join("sessions"), Arc::clone(&tools))
+                let storage = state.join("sessions");
+                super::sessions::serve(link, home, storage, Arc::clone(&tools), asks)
             })
             .await
         })
+}
+
+/// Listens at `path`, which only the holder of the node's lease may replace.
+fn listen(path: &Path) -> io::Result<UnixListener> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => UnixListener::bind(path),
+    }
 }
 
 fn stream(input: File, output: File) -> io::Result<impl AsyncRead + AsyncWrite + Unpin> {

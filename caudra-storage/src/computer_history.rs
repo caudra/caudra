@@ -12,7 +12,7 @@ mod guest;
 mod transcript;
 pub use archive::{
     Apply, Archive, ArchiveEntry, any_incomplete, apply, archive, archives, authorize_archive,
-    authorized, delete, deleted, mark_complete, mark_incomplete,
+    authorized, delete, deleted, mark_complete, mark_incomplete, retract,
 };
 pub use guest::{acknowledge, is_pending, pending, retention, set_bookmarks, snapshot, withdraw};
 

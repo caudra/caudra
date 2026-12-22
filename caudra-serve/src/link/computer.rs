@@ -16,6 +16,8 @@ pub(crate) use sessions::live::{SessionAction, SessionRefusal, TurnView};
 mod tunnel;
 #[cfg(target_os = "linux")]
 pub use guest::managed_computer_node;
+#[cfg(target_os = "linux")]
+pub use sessions::ask::client::{AskError, ComputerAsk, ask_from_computer};
 #[cfg(caudra_computers)]
 pub(super) use tunnel::Forwarding;
 #[cfg(caudra_computers)]
@@ -66,7 +68,6 @@ fn options(
     if hub.node_id() != binding.hub || [binding.host, binding.hub].contains(&guest.node_id()) {
         return Err(LinkError::Authentication);
     }
-    let guest_service = kind == ProcessKind::Headless;
     let mut hello = hello(session.local_identity(), random_id()?, kind);
     hello.computer = Some(binding.clone());
     hello.app_version = version;
@@ -79,10 +80,7 @@ fn options(
         hello,
         link_epoch: Counter(binding.boot),
         authorize: Arc::new(move |header| {
-            if guest_service
-                && header.kind == COMPUTER_NODE_FEATURE
-                && header.controller == controller
-            {
+            if header.kind == COMPUTER_NODE_FEATURE && header.controller == controller {
                 Ok(())
             } else {
                 Err(LinkError::Closed(CloseCode::PolicyDenied))
@@ -290,9 +288,11 @@ mod tests {
     use caudra_storage::computers::ComputerNode;
     use caudra_storage::id::ComputerId;
     use test_case::test_case;
+    use tokio::net::UnixListener;
     use tokio::sync::{Mutex, oneshot};
     use tokio::time::timeout;
 
+    use super::sessions::ASK_SOCKET;
     use super::{
         ComputerBinding, ComputerLink, PAIR_LIMIT, Pairing, Trust, drive, now_ms, options,
     };
@@ -362,9 +362,10 @@ mod tests {
             host.to_string(),
         );
         assert!((node.authorize)(&header).is_ok());
-        assert!((server.authorize)(&header).is_err());
+        assert!((server.authorize)(&header).is_ok());
         header.controller = keys.public().node_id().to_string();
         assert!((node.authorize)(&header).is_err());
+        assert!((server.authorize)(&header).is_err());
         let reject = |change: fn(&mut Hello)| {
             let mut changed = node.hello.clone();
             change(&mut changed);
@@ -449,6 +450,7 @@ mod tests {
                         guest_home.path().canonicalize().unwrap(),
                         guest_home.path().join("sessions"),
                         super::sessions::turn::guest::GuestTools::none(),
+                        UnixListener::bind(guest_home.path().join(ASK_SOCKET)).unwrap(),
                     )
                     .await;
                     #[cfg(not(caudra_computers))]

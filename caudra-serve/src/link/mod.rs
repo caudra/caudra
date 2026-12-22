@@ -9,13 +9,13 @@ mod api;
 mod channels;
 mod command;
 mod computer;
-#[cfg(target_os = "linux")]
-pub use computer::managed_computer_node;
 #[cfg(caudra_computers)]
 pub(crate) use computer::{
     ArchiveAction, ArchiveView, ComputerTarget, RemoteAction, Review, SessionAction,
     SessionRefusal, TurnView,
 };
+#[cfg(target_os = "linux")]
+pub use computer::{AskError, ComputerAsk, ask_from_computer, managed_computer_node};
 mod controls;
 mod dial;
 mod directory;

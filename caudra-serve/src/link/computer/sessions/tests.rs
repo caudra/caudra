@@ -1,6 +1,8 @@
 use std::env;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
+use std::path::PathBuf;
+use std::pin::pin;
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -25,15 +27,18 @@ use caudra_storage::usage_ledger::inference::{Amounts, ComputerUsage, Quota};
 use flume::{Receiver, Sender};
 use serde_json::{Value, from_value, json, to_value};
 use tempfile::TempDir;
+use tokio::net::UnixListener;
 use tokio::task::{JoinHandle, yield_now};
 use tokio::time::timeout;
 
 use super::archives::ArchiveAction;
+use super::ask::client::AskError;
+use super::ask::client::tests::ask;
 use super::history::scope;
 use super::live::{SessionAction, SessionRefusal, TurnKey, TurnStatus};
 use super::turn::Refused;
 use super::turn::guest::GuestTools;
-use super::{ComputerTarget, serve};
+use super::{ASK_SOCKET, ComputerTarget, serve};
 use crate::computers::ComputerService;
 use crate::link::computer::{drive, options};
 use crate::link::registry::computers::WorkHost;
@@ -131,6 +136,7 @@ struct Rig {
     binding: ComputerBinding,
     calls: Receiver<Call>,
     guest: JoinHandle<Result<(), LinkError>>,
+    socket: PathBuf,
     _home: TempDir,
     _guest_home: TempDir,
 }
@@ -185,13 +191,16 @@ impl Rig {
         let (route, invitation) = hub.activate_route(binding.clone()).await.unwrap();
         let (client, server) = memory_pair();
         let serving = Arc::clone(&hub);
+        let computers = Arc::clone(&service);
         let via = WorkHost::Local(node.clone());
         tokio::spawn(async move {
             serving
-                .accept_computer(&route, here, server, BUILD.into(), via)
+                .accept_computer(&route, here, server, BUILD.into(), via, Some(&computers))
                 .await
         });
         let guest_root = guest_home.path().canonicalize().unwrap();
+        let socket = guest_root.join(ASK_SOCKET);
+        let asks = UnixListener::bind(&socket).unwrap();
         let scope = binding.clone();
         let guest = tokio::spawn(async move {
             let keys = NodeIdentity::generate().unwrap();
@@ -203,7 +212,7 @@ impl Rig {
             let options = options(&session, &scope, ProcessKind::Headless, BUILD.into()).unwrap();
             let sessions = guest_root.join("sessions");
             drive(session, options, |link| {
-                serve(link, guest_root, sessions, GuestTools::none())
+                serve(link, guest_root, sessions, GuestTools::none(), asks)
             })
             .await
         });
@@ -219,12 +228,17 @@ impl Rig {
             binding,
             calls: provider(),
             guest,
+            socket,
             _home: home,
             _guest_home: guest_home,
         }
     }
 
     async fn fund(&self, output_cap: u32) -> FundingView {
+        self.allow(output_cap, Initiation::Guest).await
+    }
+
+    async fn allow(&self, output_cap: u32, initiation: Initiation) -> FundingView {
         let quota = Quota {
             maximum: Amounts {
                 tokens: 100_000_000,
@@ -234,7 +248,7 @@ impl Rig {
             concurrent: 4,
         };
         let access = Access {
-            initiation: Initiation::Guest,
+            initiation,
             retention: Retention::Hub,
             models: vec![Selection {
                 model: MODEL.into(),
@@ -479,6 +493,51 @@ async fn scenario() {
         Err(SessionRefusal::Unarchived)
     ));
 
+    let (told, ()) = tokio::join!(ask(&rig.socket, None, None, PROMPT), async {
+        rig.call().await.answer.send(()).unwrap();
+    });
+    let (finished, answer, notes) = told.unwrap();
+    assert!(finished && answer.starts_with(ANSWER));
+    let asked: SessionId = notes.trim().rsplit(' ').next().unwrap().parse().unwrap();
+    assert!(rig.authorized(asked));
+    let (told, body) = tokio::join!(
+        ask(&rig.socket, Some(asked), Some(MODEL), FOLLOW_UP),
+        async {
+            let call = rig.call().await;
+            call.answer.send(()).unwrap();
+            call.body.to_string()
+        }
+    );
+    assert!(told.unwrap().0 && body.contains(PROMPT) && body.contains(FOLLOW_UP));
+    let refused_ask = async |model, reason: SessionRefusal| {
+        let Err(AskError::Refused(message)) = ask(&rig.socket, None, model, PROMPT).await else {
+            panic!("{reason}");
+        };
+        assert_eq!(message, reason.to_string());
+    };
+    refused_ask(Some(SLUG), SessionRefusal::Unfunded).await;
+    rig.allow(OUTPUT_CAP, Initiation::Hub).await;
+    refused_ask(None, SessionRefusal::HubOnly).await;
+    rig.fund(OUTPUT_CAP).await;
+    let left = {
+        let mut leaving = pin!(ask(&rig.socket, Some(asked), None, FOLLOW_UP));
+        tokio::select! {
+            told = &mut leaving => panic!("{:?}", told.map(|told| told.0)),
+            call = rig.call() => call,
+        }
+    };
+    let turn_left = TurnKey {
+        host: rig.binding.host,
+        id: rig.binding.computer,
+        session: asked,
+    };
+    let stopped = TurnStatus::Ended {
+        end: TurnEnd::Cancelled,
+        failure: None,
+    };
+    assert_eq!(rig.finish(turn_left).await.0, stopped);
+    drop(left);
+
     let absent = rig.start("absent", None).await.unwrap();
     let refused = |reason| TurnStatus::Refused { reason };
     assert_eq!(rig.finish(absent).await.0, refused(Refused::Workspace));
@@ -528,10 +587,10 @@ async fn scenario() {
     ));
     assert!(rig.calls.try_recv().is_err());
 
-    assert_eq!(rig.list().await["sessions"][0]["incomplete"], true);
     let archive = rig.read(turn.session).await.unwrap();
     assert_eq!(archive["incomplete"], true);
     assert!(archive["items"].to_string().contains(FOLLOW_UP));
     rig.delete(turn.session).await.unwrap();
+    rig.delete(asked).await.unwrap();
     assert_eq!(rig.list().await["sessions"], json!([]));
 }

@@ -225,7 +225,7 @@ pub use instance::{Claim, HTTP_SCHEME, Instance, RECORD_FILE, Running, ServeReco
 pub use instance::{SOCKET_DIRECTORY, SOCKET_FILE};
 pub use interfaces::{PairChoice, find_interface};
 #[cfg(target_os = "linux")]
-pub use link::managed_computer_node;
+pub use link::{AskError, ComputerAsk, ask_from_computer, managed_computer_node};
 pub use link::{
     AttachError, CollectionsError, HeadlessNode, LimitDefaults, LimitsChange, LinkPath, LinkPhase,
     LinkStore, LinkTransport, LinkWatch, LinkedControl, LinkedHubStatus, LinkedProcess,

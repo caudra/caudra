@@ -22,8 +22,8 @@ const ENVELOPE: usize = 64 * 1024;
 const MAX_GUEST_FRAME: usize = MAX_REQUEST_BYTES + ENVELOPE;
 const MAX_HUB_FRAME: usize = MAX_ANSWER_BYTES + ENVELOPE;
 /// The longest prompt a turn takes, once JSON escapes each of its bytes.
-const MAX_PROMPT_FRAME: usize = caudra_agent::computer::MAX_PROMPT_BYTES * 6 + 2;
-const DELIVER: Duration = Duration::from_secs(60);
+pub(super) const MAX_PROMPT_FRAME: usize = caudra_agent::computer::MAX_PROMPT_BYTES * 6 + 2;
+pub(super) const DELIVER: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]

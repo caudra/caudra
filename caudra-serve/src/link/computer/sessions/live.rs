@@ -26,6 +26,7 @@ use super::turn::{Open, Refused, TurnStart};
 use super::{ComputerTarget, denied, valid};
 use crate::computers::ComputerService;
 use crate::link::registry::computers::ComputerPermit;
+use crate::link::registry::computers::funding::Initiation;
 use crate::link::{LinkHub, blocking, now_ms};
 
 const MAX_TURNS: usize = 64;
@@ -85,7 +86,7 @@ pub(crate) struct TurnKey {
     pub session: SessionId,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub(crate) enum TurnStatus {
     Running,
@@ -102,7 +103,7 @@ pub(crate) enum TurnStatus {
     Interrupted,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 pub(crate) struct TurnView {
     pub turn: TurnKey,
     pub status: TurnStatus,
@@ -121,6 +122,10 @@ pub(crate) enum SessionRefusal {
     Incognito,
     #[error("This computer may not use that model and account. Check its model settings.")]
     Unfunded,
+    #[error(
+        "Sessions in this computer can only start from the hub. You can change this in the computer's model settings."
+    )]
+    HubOnly,
     #[error("This session is still answering. Wait for it to finish, or stop it first.")]
     Busy,
     #[error("This session has no turn on this hub.")]
@@ -230,7 +235,7 @@ fn shorten(text: &mut String, limit: usize) {
     text.truncate(text.floor_char_boundary(limit));
 }
 
-struct Live {
+pub(super) struct Live {
     started: Instant,
     log: watch::Sender<Log>,
     cancel: CancellationToken,
@@ -267,6 +272,20 @@ impl Live {
             log.revision += 1;
         });
         waited && self.approve.send(approval).is_ok()
+    }
+
+    pub(super) fn cancel(&self) {
+        self.cancel.cancel();
+    }
+
+    /// The turn once it changed past revision `seen` or ended, or as it is after [`WATCH`].
+    pub(super) async fn watch(&self, turn: TurnKey, seen: u64, after: usize) -> TurnView {
+        let mut log = self.log.subscribe();
+        let ready = |log: &Log| log.revision > seen || log.status != TurnStatus::Running;
+        if timeout(WATCH, log.wait_for(ready)).await.is_ok() && self.running() {
+            sleep(GATHER).await;
+        }
+        self.view(turn, after)
     }
 
     fn view(&self, turn: TurnKey, after: usize) -> TurnView {
@@ -312,15 +331,26 @@ impl LiveTurns {
     }
 }
 
-/// One turn the owner asked for, before the hub checked any of it.
-struct Asked {
-    key: TurnKey,
-    directory: Option<String>,
-    model: String,
-    account: String,
-    retention: Option<Retention>,
-    access: Access,
-    prompt: String,
+/// Who asked for a turn, and the model they chose.
+pub(super) enum Choice {
+    Owner {
+        model: String,
+        account: String,
+    },
+    /// Someone inside the computer, who gets the first model the owner chose unless they name one.
+    Guest {
+        model: Option<String>,
+    },
+}
+
+/// One turn someone asked for, before the hub checked any of it.
+pub(super) struct Asked {
+    pub key: TurnKey,
+    pub directory: Option<String>,
+    pub choice: Choice,
+    pub retention: Option<Retention>,
+    pub access: Access,
+    pub prompt: String,
 }
 
 impl LinkHub {
@@ -356,12 +386,7 @@ impl LinkHub {
         let (target, asked) = match action {
             SessionAction::Watch { turn, seen, after } => {
                 let live = self.live(&turn)?;
-                let mut log = live.log.subscribe();
-                let ready = |log: &Log| log.revision > seen || log.status != TurnStatus::Running;
-                if timeout(WATCH, log.wait_for(ready)).await.is_ok() && live.running() {
-                    sleep(GATHER).await;
-                }
-                return Ok(live.view(turn, after));
+                return Ok(live.watch(turn, seen, after).await);
             }
             SessionAction::Answer { turn, approval } => {
                 let live = self.live(&turn)?;
@@ -372,7 +397,7 @@ impl LinkHub {
             }
             SessionAction::Cancel { turn } => {
                 let live = self.live(&turn)?;
-                live.cancel.cancel();
+                live.cancel();
                 return Ok(live.view(turn, 0));
             }
             SessionAction::Start {
@@ -392,8 +417,7 @@ impl LinkHub {
                 let asked = Asked {
                     key,
                     directory: Some(directory),
-                    model,
-                    account,
+                    choice: Choice::Owner { model, account },
                     retention,
                     access,
                     prompt,
@@ -416,8 +440,7 @@ impl LinkHub {
                 let asked = Asked {
                     key,
                     directory: None,
-                    model,
-                    account,
+                    choice: Choice::Owner { model, account },
                     retention: None,
                     access,
                     prompt,
@@ -425,24 +448,6 @@ impl LinkHub {
                 (target, asked)
             }
         };
-        self.start_turn(service, &target, asked).await
-    }
-
-    async fn start_turn(
-        self: &Arc<Self>,
-        service: Option<Arc<ComputerService>>,
-        target: &ComputerTarget,
-        asked: Asked,
-    ) -> StdResult<TurnView, SessionRefusal> {
-        if asked.prompt.trim().is_empty()
-            || asked.prompt.len() > MAX_PROMPT_BYTES
-            || asked.directory.as_deref().is_some_and(|path| !valid(path))
-        {
-            return Err(SessionRefusal::Invalid);
-        }
-        if asked.retention == Some(Retention::Incognito) {
-            return Err(SessionRefusal::Incognito);
-        }
         let permit = self
             .pairing
             .registry
@@ -457,13 +462,33 @@ impl LinkHub {
         if permit.check(now_ms())?.boot != target.boot {
             return Err(denied().into());
         }
+        let turn = asked.key;
+        let live = self.start_turn(service, &permit, asked).await?;
+        Ok(live.view(turn, 0))
+    }
+
+    pub(super) async fn start_turn(
+        self: &Arc<Self>,
+        service: Option<Arc<ComputerService>>,
+        permit: &Arc<ComputerPermit>,
+        asked: Asked,
+    ) -> StdResult<Arc<Live>, SessionRefusal> {
+        if asked.prompt.trim().is_empty()
+            || asked.prompt.len() > MAX_PROMPT_BYTES
+            || asked.directory.as_deref().is_some_and(|path| !valid(path))
+        {
+            return Err(SessionRefusal::Invalid);
+        }
+        if asked.retention == Some(Retention::Incognito) {
+            return Err(SessionRefusal::Incognito);
+        }
         let key = asked.key;
         let live = self
             .turns()
             .claim(key, self.stop.child_token())
             .ok_or(SessionRefusal::Busy)?;
         let hub = Arc::clone(self);
-        let reviewed = Arc::clone(&permit);
+        let reviewed = Arc::clone(permit);
         let prepared = blocking(move || hub.prepare_turn(&reviewed, asked))
             .await
             .map_err(SessionRefusal::from)
@@ -475,13 +500,14 @@ impl LinkHub {
                 return Err(refusal);
             }
         };
-        let view = live.view(key, 0);
         let hub = Arc::clone(self);
+        let permit = Arc::clone(permit);
+        let followed = Arc::clone(&live);
         tokio::spawn(async move {
-            hub.follow_turn(service, &permit, turn, &live).await;
+            hub.follow_turn(service, &permit, turn, &followed).await;
         });
         self.computer_changed();
-        Ok(view)
+        Ok(live)
     }
 
     fn prepare_turn(
@@ -497,11 +523,23 @@ impl LinkHub {
             binding.revision,
         )?;
         let access = view.access.ok_or(SessionRefusal::Unfunded)?;
+        let (model, account) = match asked.choice {
+            Choice::Owner { model, account } => (model, account),
+            Choice::Guest { .. } if access.initiation != Initiation::Guest => {
+                return Err(SessionRefusal::HubOnly);
+            }
+            Choice::Guest { model } => access
+                .models
+                .into_iter()
+                .find(|choice| model.as_ref().is_none_or(|model| *model == choice.model))
+                .map(|choice| (choice.model, choice.account))
+                .ok_or(SessionRefusal::Unfunded)?,
+        };
         let payer = Payer {
             guest: view.review.guest,
             revision: view.review.revision,
-            model: asked.model,
-            account: asked.account,
+            model,
+            account,
             parent: CallId::generate(),
         };
         let (route, _) = self
@@ -579,7 +617,7 @@ impl LinkHub {
             }
             Ok(Ended::Refused(reason)) => {
                 if unsaved && reason != Refused::Unavailable {
-                    self.change_archive(permit, session, computer_history::delete)
+                    self.change_archive(permit, session, computer_history::retract)
                         .await;
                 }
                 TurnStatus::Refused { reason }

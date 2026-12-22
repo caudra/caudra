@@ -2380,6 +2380,26 @@ pub enum SessionsAction {
 
 #[derive(Subcommand, Debug, PartialEq, Eq)]
 pub enum NodeAction {
+    /// Inside a computer that runs Caudra, ask its agent to work there. Your
+    /// hub picks the model and pays for it, within the limits you set
+    Ask {
+        /// What the agent should do
+        prompt: String,
+        /// A folder in the computer's workspace, the current one by default
+        #[arg(long, value_name = "DIR", conflicts_with = "session")]
+        directory: Option<PathBuf>,
+        /// Continue this session of the computer
+        #[arg(long, value_name = "ID")]
+        session: Option<SessionId>,
+        /// One of the models the computer may use, such as
+        /// anthropic/claude-opus-5-6
+        #[arg(long, value_name = "MODEL")]
+        model: Option<String>,
+        /// Let the agent change files and run commands. Your hub asks you to
+        /// allow each call
+        #[arg(long)]
+        allow_changes: bool,
+    },
     /// Start the node at login under your OS user, in the current directory
     Install {
         /// Accept restarting the node without prompting

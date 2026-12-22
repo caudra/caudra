@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 use caudra_agent::worktree::Backend;
 #[cfg(unix)]
 use caudra_serve::TerminalHolders;
+#[cfg(target_os = "linux")]
+use caudra_serve::{ComputerAsk, ask_from_computer};
 use caudra_serve::{
     HeadlessNode, HostSessions, LimitDefaults, LinkStore, LiveNodePolicy, Look, NodeClaim,
     NodeError, NodeLabel, NodeParts, Projects, Starting, StatusFeed, colour, pair_unless_paired,
@@ -19,9 +21,11 @@ use caudra_serve::{
 };
 #[cfg(unix)]
 use caudra_serve::{ServeError, pid_line, restart_node};
-use caudra_storage::id::{ComputerId, NodeId};
+use caudra_storage::id::{ComputerId, NodeId, SessionId};
 use caudra_storage::{StateDir, hold_instance, paths};
 use color_eyre::Result;
+#[cfg(not(target_os = "linux"))]
+use color_eyre::eyre::bail;
 use color_eyre::eyre::{Context, OptionExt};
 
 use super::acp::{self, Served, ServedGuards};
@@ -193,6 +197,39 @@ pub fn restart() -> Result<ExitCode> {
 pub fn restart() -> Result<ExitCode> {
     eprintln!("{NO_RESTART}");
     Ok(ExitCode::FAILURE)
+}
+
+#[cfg(target_os = "linux")]
+pub fn ask(
+    prompt: String,
+    directory: Option<PathBuf>,
+    session: Option<SessionId>,
+    model: Option<String>,
+    changes: bool,
+) -> Result<ExitCode> {
+    let finished = ask_from_computer(ComputerAsk {
+        session,
+        directory,
+        model,
+        changes,
+        prompt,
+    })?;
+    Ok(if finished {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn ask(
+    _: String,
+    _: Option<PathBuf>,
+    _: Option<SessionId>,
+    _: Option<String>,
+    _: bool,
+) -> Result<ExitCode> {
+    bail!("caudra node ask works only inside a Linux computer that runs Caudra")
 }
 
 /// Installs the login service that runs `caudra node` with `roots`, `hubs`,
