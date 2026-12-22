@@ -54,6 +54,8 @@ pub enum ChannelKind {
     /// The project registry of a managed node, merged into the one of the
     /// hub that manages it.
     Projects,
+    ComputerRevocations,
+    ComputerTunnel,
     /// An ACP client the hub opens as its agent host, which alone may open
     /// a persistent agent's conversation.
     Agent,
@@ -70,6 +72,8 @@ impl ChannelKind {
             Self::Memory => "memory",
             Self::Library => "library",
             Self::Projects => "projects",
+            Self::ComputerRevocations => "computer_revocations_v1",
+            Self::ComputerTunnel => "computer_tunnel_v1",
             Self::Agent => "agent",
         }
     }
@@ -140,6 +144,21 @@ impl OpenHeader {
             return Err(LinkError::Closed(CloseCode::PolicyDenied));
         }
         match self.kind.as_str() {
+            kind if kind == ChannelKind::ComputerRevocations.as_str()
+                || kind == ChannelKind::ComputerTunnel.as_str() =>
+            {
+                if !negotiated.features.contains(kind) {
+                    return Err(LinkError::Closed(CloseCode::VersionMismatch));
+                }
+                if self.read_only
+                    || self.session.is_some()
+                    || self.native_version.is_some()
+                    || self.on_behalf_of.is_some()
+                {
+                    return Err(LinkError::Closed(CloseCode::PolicyDenied));
+                }
+                Ok(())
+            }
             "acp" | "http" | "mail" | "memory" | "library" | "projects" | "agent"
                 if !self.read_only =>
             {
@@ -697,6 +716,9 @@ async fn negotiate(
         return Err(LinkError::Protocol("expected hello"));
     };
     hello.verify_identity(peer)?;
+    if options.hello.computer.is_some() && !options.addresses.is_empty() {
+        return Err(LinkError::Closed(CloseCode::PolicyDenied));
+    }
     let selected = if node {
         let Message::HelloAck(selected) =
             Message::decode(&read_bytes(&mut stream, MAX_CONTROL_MESSAGE).await?)?
@@ -704,7 +726,9 @@ async fn negotiate(
             return Err(LinkError::Protocol("expected hello_ack"));
         };
         let mut expected = options.hello.negotiate(&hello, selected.link_epoch)?;
-        expected.addresses.clone_from(&selected.addresses);
+        if options.hello.computer.is_none() {
+            expected.addresses.clone_from(&selected.addresses);
+        }
         if expected != selected {
             return Err(LinkError::Closed(CloseCode::VersionMismatch));
         }
@@ -787,6 +811,21 @@ mod tests {
     const CONTROLLER: &str = "laptop";
     const NATIVE_VERSION: u32 = 1;
     const UNKNOWN_KIND: &str = "from-a-later-build";
+
+    #[test_case(ChannelKind::ComputerRevocations; "revocations")]
+    #[test_case(ChannelKind::ComputerTunnel; "tunnel")]
+    fn computer_channels_require_negotiation_and_no_delegation(kind: ChannelKind) {
+        let mut header = OpenHeader::new(kind, REQUEST.into(), CONTROLLER.into());
+        let mut selected = negotiated();
+        assert!(matches!(
+            header.validate(&selected),
+            Err(LinkError::Closed(CloseCode::VersionMismatch))
+        ));
+        selected.features.insert(header.kind.clone());
+        header.validate(&selected).unwrap();
+        header.on_behalf_of = Some(Acting::Cli);
+        assert!(header.validate(&selected).is_err());
+    }
 
     fn negotiated() -> HelloAck {
         HelloAck {

@@ -9,6 +9,7 @@ mod codrive;
 mod desktop;
 mod firewall;
 mod launches;
+mod nodes;
 mod observe;
 #[cfg(test)]
 mod parity;
@@ -166,7 +167,7 @@ pub(crate) enum ComputerRefusal {
     Catalog(#[from] CatalogError),
     #[error("downloading the kernel needs the user's consent")]
     ConsentRequired,
-    #[error("only a signed-in browser may download the kernel, with the user's consent")]
+    #[error("only a signed-in device can do this")]
     DeviceOnly,
     #[error("the kernel is already downloading")]
     Installing,
@@ -645,6 +646,7 @@ pub(crate) fn routes() -> Router<Arc<NodeState>> {
                 .layer(DefaultBodyLimit::max(templates::INITIAL_HOME_LIMIT)),
         )
         .route(launches::PATH, post(launches::apply))
+        .route(nodes::PATH, post(nodes::apply))
         .route(updates::PATH, post(updates::apply))
         .route(firewall::PATH, get(firewall::list).post(firewall::apply))
         .route(IMAGES_PATH, get(images))
@@ -1218,6 +1220,7 @@ mod tests {
         TERMINALS_PATH as OWN_TERMINALS_PATH,
     };
     use crate::test_server::{RAW_MODE, Reply, TestServer, self_path, terminal_hello};
+    use caudra_storage::computers::ComputerStore;
 
     const NAME: &str = "dev";
     const OTHER_NAME: &str = "other";
@@ -2296,6 +2299,78 @@ mod tests {
             ComputerRefusal::Registry(error).status_and_reason(),
             (StatusCode::NOT_FOUND, REASON_IMAGE_UNAVAILABLE)
         );
+    }
+
+    #[test]
+    fn a_device_can_disable_only_the_registration_it_reviewed() {
+        const DIGEST: [u8; 32] = [9; 32];
+        let rig = Rig::start();
+        let vm = rig.sized(false);
+        let id = serde_json::from_value(vm["id"].clone()).unwrap();
+        let links = rig.server.server.links().unwrap();
+        let mut store = ComputerStore::open(&rig.server.state_dir).unwrap();
+        let reviewed = store.lifecycle(id).unwrap().unwrap();
+        nodes::register(&mut store, links, &reviewed, DIGEST).unwrap();
+        let node = store.node_enrollment(id).unwrap().unwrap();
+        let device = rig.server.device_token();
+        let disable = |enrollment| {
+            rig.send(Method::POST, nodes::PATH, &device, Some(json!({
+            "protocol": nodes::PROTOCOL, "action":"disable", "id":id, "enrollment":enrollment
+        })))
+        };
+        assert_eq!(disable(node.revision + 1).status, StatusCode::CONFLICT);
+        assert!(links.local_computer_reserved(&node).unwrap());
+        assert_eq!(disable(node.revision).status, StatusCode::OK);
+        assert!(!links.local_computer_reserved(&node).unwrap());
+        assert_eq!(store.node_enrollment(id).unwrap(), None);
+        assert!(links.reserve_local_computer(&node, reviewed.boot).is_err());
+        assert_eq!(rig.settled(NAME)["state"], STOPPED);
+    }
+
+    #[test_case(IMAGE_USER, nodes::BUILD_MISSING; "missing_archive")]
+    #[test_case("root", nodes::UNSUPPORTED_ACCOUNT; "privileged_image")]
+    fn node_registration_checks_the_device_build_and_reviewed_computer_without_booting_it(
+        user: &str,
+        expected: &str,
+    ) {
+        let rig = Rig::start();
+        rig.server
+            .server
+            .computers()
+            .fake_backend()
+            .unwrap()
+            .add_image(
+                IMAGE,
+                ImageInfo {
+                    labels: BTreeMap::from([(USER_LABEL.to_owned(), user.to_owned())]),
+                    ..ImageInfo::default()
+                },
+            );
+        let vm = rig.sized(false);
+        let device = rig.server.device_token();
+        let status = json!({"protocol":nodes::PROTOCOL, "action":"status", "id":vm["id"]});
+        let send = |body| rig.send(Method::POST, nodes::PATH, &device, Some(body));
+        let mut enable = json!({
+            "protocol": nodes::PROTOCOL, "action":"enable", "name":NAME, "id":vm["id"],
+            "revision": vm["lifecycle"]["revision"], "boot":vm["lifecycle"]["boot"],
+            "archive_sha256": vec![0; 32]
+        });
+        assert_eq!(
+            rig.as_secret(Method::POST, nodes::PATH, Some(enable.clone()))
+                .status,
+            StatusCode::FORBIDDEN
+        );
+        let refused = send(enable.clone());
+        assert_eq!(refused.status, StatusCode::CONFLICT);
+        assert_eq!(json_of(&refused)["error"], expected);
+        enable["revision"] = STALE_REVISION.into();
+        assert_eq!(json_of(&send(enable.clone()))[REASON_FIELD], REASON_CHANGED);
+        enable["model_access"] = true.into();
+        assert_eq!(send(enable).status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(json_of(&send(status))["state"], "disabled");
+        let after = rig.settled(NAME);
+        assert_eq!(after["state"], STOPPED);
+        assert_eq!(after["lifecycle"], vm["lifecycle"]);
     }
 
     #[test]

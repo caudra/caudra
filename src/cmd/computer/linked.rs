@@ -77,9 +77,9 @@ pub(super) fn run(action: ComputerAction, node: String) -> Result<ExitCode> {
     }
     if let ComputerAction::Update {
         names,
-        all: _,
         restart_followers,
         json,
+        ..
     } = action
     {
         let update = Update::new(names, restart_followers, json);

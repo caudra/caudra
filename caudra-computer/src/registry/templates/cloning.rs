@@ -164,6 +164,11 @@ impl Computers {
         if running == Some(true) && !request.stop {
             return Err(RegistryError::Running(source.name));
         }
+        if running.is_some() && state.kind == ComputerKind::Linked {
+            self.backend
+                .verify_home(&target, &source.id.to_string())
+                .await?;
+        }
         let (from, admin) = match running {
             Some(_) => (
                 CloneFrom::Root {
@@ -549,6 +554,11 @@ impl Computers {
             }
         };
         let target = runtime(source, state);
+        if state.kind == ComputerKind::Independent {
+            self.backend
+                .prepare_node_disks(&target, source.id, plan.home()?, false)
+                .await?;
+        }
         if plan.home()? {
             self.backend
                 .verify_home(&target, &source.id.to_string())
@@ -748,7 +758,7 @@ mod tests {
     use caudra_storage::computers::{
         ComputerKind, ComputerStore, ComputerStoreError, Intent, LifecycleError, SystemId,
     };
-    use caudra_storage::id::ComputerId;
+    use caudra_storage::id::{ComputerId, NodeId};
     use tempfile::TempDir;
     use test_case::test_case;
 
@@ -779,6 +789,7 @@ mod tests {
     const WORK: &str = "work";
     const COPY: &str = "copy";
     const GROUP: &str = "clone-interrupted";
+    const ARCHIVE: [u8; 32] = [7; 32];
     const HOME_GIB: u32 = 2;
     const HOME_FILE: &str = "/home/ubuntu/owner";
     const ROOT_FILE: &str = "/etc/version";
@@ -989,6 +1000,45 @@ mod tests {
                 assert_eq!(error.to_string(), UNSUPPORTED_BASE);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_linked_node_rejects_live_capture_before_stopping_and_copies_only_the_unmounted_home()
+    {
+        let fixture = Fixture::new();
+        let computers = fixture.open().await;
+        let source = linked(&computers).await;
+        let id = source.record.id;
+        computers.stop(LINKED, Some(&id)).await.unwrap();
+        let hub = NodeId::generate();
+        let mut store = ComputerStore::open(&fixture.state).unwrap();
+        store
+            .enroll_node(
+                &computers.lifecycle(id).await.unwrap(),
+                hub,
+                hub,
+                ARCHIVE,
+                now_millis(),
+            )
+            .unwrap();
+        computers.start(LINKED, Some(&id)).await.unwrap();
+        let source = computers.get(LINKED).await.unwrap();
+        assert!(
+            computers
+                .clone_computer(request(&source, true))
+                .await
+                .is_err()
+        );
+        assert!(computers.get(LINKED).await.unwrap().state.unwrap().is_up());
+        computers.stop(LINKED, Some(&id)).await.unwrap();
+        let stopped = computers.get(LINKED).await.unwrap();
+        let copy = computers
+            .clone_computer(request(&stopped, false))
+            .await
+            .unwrap();
+        assert!(store.node_enrollment(copy.record.id).unwrap().is_none());
+        assert_eq!(fixture.backend.node_disks(COPY), None);
+        assert_eq!(read(&computers, COPY, HOME_FILE).await, FIRST);
     }
 
     #[test_case(true; "stopped_by_the_clone")]
@@ -1231,6 +1281,40 @@ mod tests {
             assert_eq!(read(&computers, COPY, HOME_FILE).await, FIRST);
         }
         assert!(unknown(computers.get(&name).await));
+    }
+
+    #[tokio::test]
+    async fn an_independent_copy_detaches_node_disks_before_capturing_the_root() {
+        let fixture = Fixture::new();
+        let computers = fixture.open().await;
+        let created = computers
+            .create(CreateRequest {
+                name: WORK.to_owned(),
+                image: IMAGE.to_owned(),
+                created_by: USER_CREATOR.to_owned(),
+                ..CreateRequest::default()
+            })
+            .await
+            .unwrap();
+        let id = created.record.id;
+        let hub = NodeId::generate();
+        let mut store = ComputerStore::open(&fixture.state).unwrap();
+        store
+            .enroll_node(&created.lifecycle, hub, hub, ARCHIVE, now_millis())
+            .unwrap();
+        computers.stop(WORK, Some(&id)).await.unwrap();
+        computers.start(WORK, Some(&id)).await.unwrap();
+        let source = computers.get(WORK).await.unwrap();
+        assert_eq!(fixture.backend.node_disks(WORK), Some(id));
+        let copy = computers
+            .clone_computer(request(&source, true))
+            .await
+            .unwrap();
+        assert!(store.node_enrollment(copy.record.id).unwrap().is_none());
+        assert_eq!(fixture.backend.node_disks(COPY), None);
+        assert_eq!(fixture.backend.node_disks(WORK), None);
+        computers.start(WORK, Some(&id)).await.unwrap();
+        assert_eq!(fixture.backend.node_disks(WORK), Some(id));
     }
 
     #[tokio::test]

@@ -5,8 +5,8 @@ use rusqlite::{Connection, OptionalExtension, Row, ToSql, Transaction, params};
 use serde::{Deserialize, Serialize};
 
 use super::lifecycle::{
-    Claim, ComputerKind, Intent, Lease, LifecycleError, Reference, TEMPLATE, claim_in, held,
-    insert_draft, release, required,
+    BootPurpose, Claim, ComputerKind, Intent, Lease, LifecycleError, Reference, TEMPLATE, claim_in,
+    held, insert_draft, release, required,
 };
 use super::{ComputerRecord, ComputerStore, insert_record, parse_computer_id};
 use crate::columns::{UnknownVariant, parse_column, text_enum};
@@ -124,6 +124,7 @@ impl ComputerStore {
             &required(&transaction, draft.id)?,
             Intent::Create,
             claim,
+            BootPurpose::Maintenance,
         )?;
         let template = template_required(&transaction, draft.id)?;
         transaction.commit()?;
@@ -680,7 +681,7 @@ mod tests {
     use super::{Sealed, SystemId, SystemState};
     use crate::computers::tests::{claim, fixture, record};
     use crate::computers::{
-        ComputerStore, Intent, Launch, Lease, LifecycleError, Origin, Reference,
+        BootPurpose, ComputerStore, Intent, Launch, Lease, LifecycleError, Origin, Reference,
     };
     use crate::id::ComputerId;
 
@@ -999,6 +1000,12 @@ mod tests {
         let created = store
             .insert_as(&record(LINKED), &preview, &claim())
             .unwrap();
+        for id in [template, created.computer] {
+            assert_eq!(
+                store.lifecycle(id).unwrap().unwrap().boot_purpose,
+                BootPurpose::Maintenance
+            );
+        }
         store.finish(&created, false).unwrap();
 
         let revision = store.lifecycle(created.computer).unwrap().unwrap().revision;

@@ -240,13 +240,20 @@ How an update treats each computer:
 - A stopped computer starts for its update and stops again afterwards. A running computer keeps running. Caudra updates as many computers at once as `max_running` in [`[computers]`](/docs/configuration/#computers) leaves room for.
 - Caudra runs the upgrade from the machine as root, so it works while [administrator access](#administrator-access) is restricted. The computer's user still cannot become root.
 - Caudra reads `/etc/os-release` and uses apt, dnf, apk or pacman. It skips any other system. A computer with nothing to upgrade shows `Up to date`, and its template publishes no version.
-- A computer behind an `Offline` or `Restricted` [firewall](#change-a-firewall) reaches only its distribution's package mirrors during the update, then gets its own firewall back. Caudra knows the mirrors of Ubuntu and Kali. It skips other systems behind such a firewall, so allow their mirrors first.
+- For an `Offline` or `Restricted` [firewall](#change-a-firewall), Caudra adds the distribution's package mirrors to the allowed destinations during the update. It knows the mirrors for Ubuntu and Kali and skips other systems behind these firewalls.
+- If you block internet access during an update, the block stays in place. If Caudra exits during the update, temporary mirror access can last until Caudra checks the running computer again or the computer restarts.
 - Behind such a firewall, Kali downloads from `kali.download`, which the `Kali updates` preset allows, instead of the redirector in the image's sources.
 - Disposables and computers created with `--network none` are skipped.
 
 A linked computer is updated through its template. Caudra upgrades the template's draft, stops it, seals the result, tests it in a preview and publishes it as the next version. Linked computers that follow the template get the version at their next start. A pinned computer keeps its version. When the draft was running before the update, Caudra upgrades it but publishes nothing, so your work in the draft is not sealed without you. Stop the draft and update again, or seal and publish it yourself.
 
 `caudra computer update` prints each step and a line for each computer, and exits with 1 when an update or a restart failed. `--restart-followers` restarts a template's running linked computers once it published, and `--json` prints the results as JSON. Ctrl-C cancels, and the computers the update started stop again.
+
+### Cache a Caudra build for offline use
+
+Run `caudra computer update --stage-node ARCHIVE --sha256 DIGEST` on the machine that hosts the computers. Use the Linux musl archive for that machine's CPU, including the Linux ARM64 archive on Apple Silicon. Get the expected SHA-256 digest from a trusted release checksum list or your own build system.
+
+Caudra checks that the archive matches its version, source revision and link protocol. It caches the verified archive without downloading anything, starting a computer or granting model access. The command refuses builds without a source revision.
 
 ## Idle computers
 

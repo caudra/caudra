@@ -1,9 +1,14 @@
+use std::future::pending;
 use std::sync::Mutex;
+use std::time::Duration;
 
 use caudra_config::ComputersConfig;
 use caudra_config::computers::ComputerNetwork;
-use caudra_storage::computers::ComputerKind;
+use caudra_storage::auth::now_millis;
+use caudra_storage::computers::{BootPurpose, ComputerKind, ComputerNode, ComputerStore};
+use caudra_storage::id::NodeId;
 use test_case::test_case;
+use tokio::time::timeout;
 
 use super::{
     FIRST, Fixture, IMAGE, IMAGE_USER, NAME, OTHER, block_on, draft, linked, preview, publish,
@@ -17,8 +22,8 @@ use crate::registry::update::{
     UNSUPPORTED_EXIT, update_command,
 };
 use crate::registry::{
-    Computers, CreateRequest, UpdatePhase, UpdatePlan, UpdateProgress, UpdateReport, UpdateResult,
-    UpdateSkip,
+    Computer, Computers, CreateRequest, FirewallAction, FirewallTarget, RegistryError, UpdatePhase,
+    UpdatePlan, UpdateProgress, UpdateReport, UpdateResult, UpdateSkip,
 };
 
 const UBUNTU: &[u8] = b"ubuntu\n";
@@ -27,6 +32,16 @@ const FAILED_EXIT: i32 = 100;
 const APT_ERROR: &str = "E: Unable to fetch some archives";
 const PROGRESS_LINE: &str = "Unpacking libc6";
 const THIRD: &str = "third";
+const ARCHIVE: [u8; 32] = [7; 32];
+const WORK_LIMIT: Duration = Duration::from_secs(10);
+
+fn enroll(fixture: &Fixture, computer: &Computer) -> ComputerNode {
+    let hub = NodeId::generate();
+    ComputerStore::open(&fixture.state)
+        .unwrap()
+        .enroll_node(&computer.lifecycle, hub, hub, ARCHIVE, now_millis())
+        .unwrap()
+}
 
 fn answer(fixture: &Fixture, mode: &str, stdout: &[u8], code: i32) {
     fixture.backend.on_exec(
@@ -112,6 +127,17 @@ fn an_independent_computer_is_upgraded_and_left_as_it_was(keep_running: bool, re
             .await;
         assert_eq!(results, [UpdateResult::Updated]);
         assert_eq!(running(&computers, NAME).await, keep_running);
+        let id = plan.targets[0].id;
+        let after = computers.lifecycle(id).await.unwrap();
+        if keep_running {
+            assert_eq!(after.boot_purpose, BootPurpose::Normal);
+        } else {
+            assert_eq!(after.boot_purpose, BootPurpose::Maintenance);
+            computers.start(NAME, Some(&id)).await.unwrap();
+            let started = computers.lifecycle(id).await.unwrap();
+            assert_eq!(started.boot, after.boot + 1);
+            assert_eq!(started.boot_purpose, BootPurpose::Normal);
+        }
         let phases = phases.into_inner().unwrap();
         assert!(phases.contains(&UpdateProgress {
             phase: UpdatePhase::Upgrading,
@@ -160,6 +186,204 @@ fn a_restricted_firewall_reaches_only_the_mirrors_while_upgrading(
         }
         assert_eq!(saved_policy(&computers, NAME).await, github);
         assert_eq!(fixture.backend.enforced_policy(NAME), Some(github));
+    });
+}
+
+#[test]
+fn revocation_in_another_process_ends_work_and_releases_the_update_lock() {
+    let fixture = Fixture::new();
+    user_image(&fixture, Some(IMAGE_USER));
+    block_on(async {
+        let owner = fixture.open().await;
+        let vm = owner
+            .create(online(NAME, Some(Policy::offline())))
+            .await
+            .unwrap();
+        let binding = enroll(&fixture, &vm);
+        let boot = vm.lifecycle.boot;
+        let mut other = ComputerStore::open(&fixture.state).unwrap();
+        let run = owner.run_node_work(&binding, boot, async {
+            other.revoke_node(&binding).unwrap();
+            pending::<()>().await
+        });
+        assert!(timeout(WORK_LIMIT, run).await.unwrap().is_err());
+        assert!(owner.work_lock(binding.computer, NAME, true).await.is_ok());
+        assert!(other.node_enrollment(binding.computer).unwrap().is_none());
+    });
+}
+
+#[test]
+fn node_work_and_package_upgrades_exclude_each_other_across_processes() {
+    let fixture = Fixture::new();
+    user_image(&fixture, Some(IMAGE_USER));
+    ubuntu(&fixture, MIRRORS, 0);
+    block_on(async {
+        let owner = fixture.open().await;
+        let other = fixture.open().await;
+        let vm = owner
+            .create(online(NAME, Some(Policy::offline())))
+            .await
+            .unwrap();
+        let id = vm.record.id;
+        let boot = vm.lifecycle.boot;
+        let binding = enroll(&fixture, &vm);
+        let turn = owner.begin_node_work(&binding, boot).await.unwrap();
+        let job = other.begin_node_work(&binding, boot).await.unwrap();
+        drop(turn);
+        assert!(
+            !owner
+                .stop_if_idle(NAME, id, u64::MAX, || false)
+                .await
+                .unwrap()
+        );
+        assert!(matches!(
+            update(&owner, &[NAME]).await.1.as_slice(),
+            [UpdateResult::Failed { .. }]
+        ));
+        drop(job);
+        let maintenance = owner.work_lock(id, NAME, true).await.unwrap();
+        assert!(matches!(
+            other.begin_node_work(&binding, boot).await,
+            Err(RegistryError::Busy(_))
+        ));
+        drop(maintenance);
+        assert_eq!(update(&other, &[NAME]).await.1, [UpdateResult::Updated]);
+        owner.stop(NAME, None).await.unwrap();
+        owner
+            .start_checked(
+                NAME,
+                Some(&id),
+                Some(boot),
+                None,
+                None,
+                BootPurpose::Maintenance,
+            )
+            .await
+            .unwrap();
+        assert!(other.begin_node_work(&binding, boot + 1).await.is_err());
+        assert_eq!(fixture.backend.node_disks(NAME), None);
+        assert!(fixture.backend.node_installs().is_empty());
+        owner.stop(NAME, None).await.unwrap();
+        owner.start(NAME, None).await.unwrap();
+        assert_eq!(fixture.backend.node_disks(NAME), Some(id));
+        assert!(other.begin_node_work(&binding, boot).await.is_err());
+        assert!(other.begin_node_work(&binding, boot + 2).await.is_ok());
+        ComputerStore::open(&fixture.state)
+            .unwrap()
+            .revoke_node(&binding)
+            .unwrap();
+        assert!(other.begin_node_work(&binding, boot + 2).await.is_err());
+        owner.stop(NAME, None).await.unwrap();
+        owner.start(NAME, None).await.unwrap();
+        assert_eq!(fixture.backend.node_disks(NAME), None);
+        assert_eq!(
+            fixture.backend.node_installs(),
+            [(id, IMAGE_USER.to_owned(), ARCHIVE)]
+        );
+    });
+}
+
+#[test_case(None; "no_account")]
+#[test_case(Some("root"); "root")]
+#[test_case(Some("guest"); "unsupported_account")]
+fn a_stale_enrollment_cannot_attach_disks_to_an_unsupported_image(user: Option<&str>) {
+    let fixture = Fixture::new();
+    user_image(&fixture, user);
+    block_on(async {
+        let computers = fixture.open().await;
+        let vm = computers
+            .create(online(NAME, Some(Policy::offline())))
+            .await
+            .unwrap();
+        let binding = enroll(&fixture, &vm);
+        computers.stop(NAME, None).await.unwrap();
+        computers.start(NAME, None).await.unwrap();
+        assert!(running(&computers, NAME).await);
+        assert!(
+            computers
+                .begin_node_work(&binding, vm.lifecycle.boot + 1)
+                .await
+                .is_err()
+        );
+        assert!(fixture.backend.node_disks(NAME).is_none());
+        assert!(fixture.backend.node_installs().is_empty());
+    });
+}
+
+#[test_case(false; "reconcile_running")]
+#[test_case(true; "restart_stopped")]
+fn interrupted_mirror_access_never_becomes_a_permanent_rule(restart: bool) {
+    let fixture = Fixture::new();
+    user_image(&fixture, Some(IMAGE_USER));
+    block_on(async {
+        let owner = fixture.open().await;
+        let policy = Policy::from_presets("github@1").unwrap();
+        let vm = owner
+            .create(online(NAME, Some(policy.clone())))
+            .await
+            .unwrap();
+        let id = vm.record.id;
+        let boot = vm.lifecycle.boot;
+        let binding = enroll(&fixture, &vm);
+        let maintenance = owner.work_lock(id, NAME, true).await.unwrap();
+        let mirrors = package_mirrors("ubuntu").unwrap();
+        let saved = owner.stored_firewall(id).await.unwrap().unwrap();
+        owner
+            .open_mirrors(id, boot, &saved, mirrors)
+            .await
+            .unwrap()
+            .unwrap();
+        let other = fixture.open().await;
+        assert!(!other.reconcile_firewall(&vm).await.unwrap());
+        assert_ne!(fixture.backend.enforced_policy(NAME), Some(policy.clone()));
+        assert_eq!(saved_policy(&other, NAME).await, policy);
+        drop(maintenance);
+        drop(owner);
+        assert!(other.begin_node_work(&binding, boot).await.is_err());
+        if restart {
+            other.stop(NAME, None).await.unwrap();
+            other.start(NAME, None).await.unwrap();
+        } else {
+            assert!(other.reconcile_firewall(&vm).await.unwrap());
+        }
+        assert_eq!(fixture.backend.enforced_policy(NAME), Some(policy));
+        assert!(
+            other
+                .begin_node_work(&binding, boot + u64::from(restart))
+                .await
+                .is_ok()
+        );
+    });
+}
+
+#[test]
+fn restoring_mirrors_does_not_undo_an_emergency_block() {
+    let fixture = Fixture::new();
+    block_on(async {
+        let owner = fixture.open().await;
+        let github = Policy::from_presets("github@1").unwrap();
+        let vm = owner.create(online(NAME, Some(github))).await.unwrap();
+        let id = vm.record.id;
+        let boot = vm.lifecycle.boot;
+        let mirrors = package_mirrors("ubuntu").unwrap();
+        let saved = owner.stored_firewall(id).await.unwrap().unwrap();
+        let revision = owner
+            .open_mirrors(id, boot, &saved, mirrors)
+            .await
+            .unwrap()
+            .unwrap();
+        let target = FirewallTarget { id, boot, revision };
+        owner
+            .firewall_action(FirewallAction::Block { target })
+            .await
+            .unwrap();
+        owner.restore_firewall(id, boot, revision).await.unwrap();
+        assert!(owner.open_mirrors(id, boot, &saved, mirrors).await.is_err());
+        assert_eq!(saved_policy(&owner, NAME).await, Policy::offline());
+        assert_eq!(
+            fixture.backend.enforced_policy(NAME),
+            Some(Policy::offline())
+        );
     });
 }
 
@@ -274,6 +498,7 @@ fn a_template_update_publishes_a_version_its_followers_restart_into() {
             .new_linked(linked(template, version))
             .await
             .unwrap();
+        let binding = enroll(&fixture, &follower);
         let (plan, results) = update(&computers, &[OTHER]).await;
         assert_eq!(
             results,
@@ -295,7 +520,23 @@ fn a_template_update_publishes_a_version_its_followers_restart_into() {
         assert_eq!(followers.len(), 1);
         let before = &followers[0];
         assert!(before.state.is_some_and(|state| state.is_up()));
+        assert!(fixture.backend.node_installs().is_empty());
+        assert!(
+            fixture
+                .backend
+                .launches()
+                .iter()
+                .all(|launch| launch.node.is_none())
+        );
         let restarted = computers.restart_followers(template).await.unwrap();
+        assert_eq!(
+            fixture.backend.node_installs(),
+            [(binding.computer, IMAGE_USER.to_owned(), ARCHIVE)]
+        );
+        assert_eq!(
+            fixture.backend.launches().last().unwrap().node,
+            Some(binding.computer)
+        );
         assert_eq!(restarted.len(), 1);
         assert!(restarted[0].0 == OTHER && restarted[0].1.is_ok());
         let after = computers.get(OTHER).await.unwrap();

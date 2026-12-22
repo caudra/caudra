@@ -1,0 +1,465 @@
+use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, PoisonError};
+use std::time::Duration;
+
+pub(crate) use caudra_link::control::ComputerBinding;
+use caudra_link::{CloseCode, LinkError, NodeId, PublicIdentity, Result};
+use caudra_storage::auth::now_millis;
+use caudra_storage::id::ComputerId;
+use serde::{Deserialize, Serialize};
+use tokio::time;
+use tokio_util::sync::CancellationToken;
+
+use super::{NodeRegistry, Registry, corrupt};
+use crate::access::Scope;
+
+pub(in crate::link) struct ComputerPermit {
+    binding: ComputerBinding,
+    deadline: Option<u64>,
+    stop: CancellationToken,
+    connected: AtomicBool,
+}
+
+impl ComputerPermit {
+    pub(in crate::link) fn set_connected(&self, connected: bool) {
+        self.connected.store(connected, Ordering::Release);
+    }
+
+    pub(super) fn retain(&self, registry: &Registry) -> bool {
+        if registry.bound(&self.binding, now_millis()).is_err() {
+            self.stop.cancel();
+        }
+        !self.stop.is_cancelled()
+    }
+
+    pub(in crate::link) fn check(&self, now: u64) -> Result<&ComputerBinding> {
+        if self.stop.is_cancelled() || self.deadline.is_some_and(|end| end <= now) {
+            return Err(LinkError::Closed(CloseCode::Revoked));
+        }
+        Ok(&self.binding)
+    }
+
+    pub(in crate::link) async fn ended(&self) {
+        let Some(deadline) = self.deadline else {
+            return self.stop.cancelled().await;
+        };
+        let remaining = Duration::from_millis(deadline.saturating_sub(now_millis()));
+        tokio::select! {
+            () = self.stop.cancelled() => {}
+            () = time::sleep(remaining) => self.stop.cancel(),
+        }
+    }
+}
+
+#[derive(PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum BootState {
+    Reserved,
+    Running,
+    Stopped,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ComputerTrust {
+    binding: ComputerBinding,
+    guest: Option<PublicIdentity>,
+    state: BootState,
+    revoked_at: Option<u64>,
+}
+
+fn denied() -> LinkError {
+    LinkError::Closed(CloseCode::PolicyDenied)
+}
+
+impl Registry {
+    fn check_host(&self, binding: &ComputerBinding, now: u64) -> Result<()> {
+        if binding.expires_at.is_some_and(|end| end <= now) {
+            return Err(LinkError::Closed(CloseCode::Revoked));
+        }
+        if binding.host != binding.hub {
+            let host = self
+                .nodes
+                .iter()
+                .find(|host| host.identity.node_id() == binding.host)
+                .ok_or_else(denied)?;
+            host.trusts(&host.identity, now)?;
+            if !host.scopes.contains(&Scope::Sessions) || !host.scopes.contains(&Scope::Terminal) {
+                return Err(denied());
+            }
+        }
+        Ok(())
+    }
+}
+
+impl ComputerTrust {
+    pub(super) fn owns(&self, id: NodeId) -> bool {
+        self.guest
+            .as_ref()
+            .is_some_and(|guest| guest.node_id() == id)
+    }
+
+    fn revoke(&mut self, now: u64) {
+        self.state = BootState::Stopped;
+        self.revoked_at.get_or_insert(now);
+    }
+}
+
+impl Registry {
+    pub(super) fn validate_computers(&self) -> Result<()> {
+        if self.computers.is_empty() {
+            return Ok(());
+        }
+        let mut identities: BTreeSet<_> = self
+            .nodes
+            .iter()
+            .map(|node| node.id.clone())
+            .chain(self.removed.iter().map(|node| node.id.clone()))
+            .collect();
+        let mut enabled = BTreeSet::new();
+        for entry in &self.computers {
+            let binding = &entry.binding;
+            if binding.revision == 0
+                || entry.state != BootState::Stopped && entry.revoked_at.is_some()
+                || entry.state == BootState::Reserved && entry.guest.is_some()
+                || entry.revoked_at.is_none() && !enabled.insert((binding.host, binding.computer))
+            {
+                return Err(corrupt(()));
+            }
+            if let Some(guest) = &entry.guest {
+                guest.verify().map_err(corrupt)?;
+                let id = guest.node_id();
+                if id == binding.host || id == binding.hub || !identities.insert(id.to_string()) {
+                    return Err(corrupt(()));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn revoke_computers(&mut self, host: &str, now: u64) {
+        for entry in &mut self.computers {
+            if entry.binding.host.to_string() == host {
+                entry.revoke(now);
+            }
+        }
+    }
+
+    fn bound(&self, binding: &ComputerBinding, now: u64) -> Result<&ComputerTrust> {
+        self.check_host(binding, now)?;
+        self.computers
+            .iter()
+            .find(|entry| {
+                entry.binding == *binding
+                    && entry.state == BootState::Running
+                    && entry.revoked_at.is_none()
+            })
+            .ok_or_else(denied)
+    }
+}
+
+impl NodeRegistry {
+    #[cfg(caudra_computers)]
+    pub(in crate::link) fn remote_computers(
+        &self,
+        hub: NodeId,
+        now: u64,
+    ) -> Result<Vec<ComputerBinding>> {
+        let registry = self.read()?;
+        Ok(registry
+            .computers
+            .iter()
+            .filter(|entry| {
+                entry.binding.hub == hub
+                    && entry.binding.host != hub
+                    && entry.revoked_at.is_none()
+                    && registry.check_host(&entry.binding, now).is_ok()
+            })
+            .map(|entry| entry.binding.clone())
+            .collect())
+    }
+
+    pub(in crate::link) fn connected_boot(
+        &self,
+        hub: NodeId,
+        host: NodeId,
+        computer: ComputerId,
+        revision: u64,
+        now: u64,
+    ) -> Option<u64> {
+        self.writing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .find_map(|route| {
+                let permit = route.upgrade()?;
+                let binding = permit.check(now).ok()?;
+                (binding.hub == hub
+                    && binding.host == host
+                    && binding.computer == computer
+                    && binding.revision == revision
+                    && permit.connected.load(Ordering::Acquire))
+                .then_some(binding.boot)
+            })
+    }
+
+    pub(in crate::link) fn computer_permit(
+        &self,
+        binding: ComputerBinding,
+        now: u64,
+    ) -> Result<Arc<ComputerPermit>> {
+        self.save_revocations(now)?;
+        let mut routes = self.writing.lock().unwrap_or_else(PoisonError::into_inner);
+        let registry = self.read()?;
+        registry.bound(&binding, now)?;
+        let host_deadline = registry
+            .nodes
+            .iter()
+            .find(|host| host.identity.node_id() == binding.host)
+            .and_then(|host| host.expires_at);
+        let deadline = binding.expires_at.into_iter().chain(host_deadline).min();
+        routes.retain(|route| {
+            let Some(route) = route.upgrade() else {
+                return false;
+            };
+            if route.binding.same_computer(&binding) {
+                route.stop.cancel();
+                return false;
+            }
+            true
+        });
+        let permit = Arc::new(ComputerPermit {
+            binding,
+            deadline,
+            stop: CancellationToken::new(),
+            connected: AtomicBool::new(false),
+        });
+        routes.push(Arc::downgrade(&permit));
+        Ok(permit)
+    }
+
+    pub(crate) fn has_computer(
+        &self,
+        hub: NodeId,
+        host: NodeId,
+        computer: ComputerId,
+        revision: u64,
+    ) -> Result<bool> {
+        Ok(self.read()?.computers.iter().any(|entry| {
+            let binding = &entry.binding;
+            binding.hub == hub
+                && binding.host == host
+                && binding.computer == computer
+                && binding.revision == revision
+                && entry.revoked_at.is_none()
+        }))
+    }
+
+    pub(crate) fn reserve_computer(&self, binding: &ComputerBinding, now: u64) -> Result<()> {
+        self.save_revocations(now)?;
+        self.update(|registry| {
+            registry.check_host(binding, now)?;
+            if registry
+                .computers
+                .iter()
+                .any(|entry| entry.binding == *binding && entry.revoked_at.is_none())
+            {
+                return Ok(());
+            }
+            if binding.revision == 0
+                || registry.computers.iter().any(|entry| {
+                    entry.binding.same_computer(binding)
+                        && (entry.revoked_at.is_none()
+                            || entry.binding.revision >= binding.revision
+                            || entry.binding.hub != binding.hub)
+                })
+            {
+                return Err(denied());
+            }
+            registry.computers.push(ComputerTrust {
+                binding: binding.clone(),
+                guest: None,
+                state: BootState::Reserved,
+                revoked_at: None,
+            });
+            Ok(())
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn enable_computer(&self, binding: &ComputerBinding, now: u64) -> Result<()> {
+        self.reserve_computer(binding, now)?;
+        self.next_computer_boot(binding, binding.boot, now)
+            .map(drop)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pair_computer(
+        &self,
+        binding: &ComputerBinding,
+        guest: &PublicIdentity,
+        now: u64,
+    ) -> Result<()> {
+        let permit = self.computer_permit(binding.clone(), now)?;
+        self.commit_guest(&permit, guest, now)
+    }
+
+    pub(in crate::link) fn commit_guest(
+        &self,
+        permit: &ComputerPermit,
+        guest: &PublicIdentity,
+        now: u64,
+    ) -> Result<()> {
+        guest.verify()?;
+        self.save_revocations(now)?;
+        self.update(|registry| {
+            let binding = permit.check(now)?;
+            if registry.bound(binding, now)?.guest.is_some() {
+                return Err(denied());
+            }
+            let entry = registry
+                .computers
+                .iter_mut()
+                .find(|entry| entry.binding == *binding)
+                .ok_or_else(denied)?;
+            entry.guest = Some(guest.clone());
+            registry.validate_computers().map_err(|_| denied())
+        })
+    }
+
+    pub(crate) fn authorize_computer(
+        &self,
+        binding: &ComputerBinding,
+        guest: &PublicIdentity,
+        now: u64,
+    ) -> Result<()> {
+        self.save_revocations(now)?;
+        if self.read()?.bound(binding, now)?.guest.as_ref() != Some(guest) {
+            return Err(LinkError::Authentication);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn stop_computer(&self, binding: &ComputerBinding) -> Result<()> {
+        self.update(|registry| {
+            let entry = registry
+                .computers
+                .iter_mut()
+                .find(|entry| entry.binding == *binding)
+                .ok_or_else(denied)?;
+            entry.state = BootState::Stopped;
+            Ok(())
+        })
+    }
+
+    pub(in crate::link) fn activate_computer(
+        &self,
+        binding: &ComputerBinding,
+        now: u64,
+    ) -> Result<bool> {
+        let registry = self.read()?;
+        let entry = registry
+            .computers
+            .iter()
+            .find(|entry| {
+                entry.binding.same_computer(binding)
+                    && entry.binding.hub == binding.hub
+                    && entry.binding.revision == binding.revision
+                    && entry.binding.expires_at == binding.expires_at
+                    && entry.revoked_at.is_none()
+            })
+            .ok_or_else(denied)?;
+        if entry.binding != *binding || entry.state != BootState::Running {
+            self.next_computer_boot(&entry.binding, binding.boot, now)?;
+        }
+        Ok(self.read()?.bound(binding, now)?.guest.is_none())
+    }
+
+    pub(in crate::link) fn stop_running_computer(
+        &self,
+        binding: &ComputerBinding,
+        now: u64,
+    ) -> Result<()> {
+        if self.read()?.bound(binding, now).is_ok() {
+            self.stop_computer(binding)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn next_computer_boot(
+        &self,
+        binding: &ComputerBinding,
+        boot: u64,
+        now: u64,
+    ) -> Result<ComputerBinding> {
+        self.save_revocations(now)?;
+        self.update(|registry| {
+            registry.check_host(binding, now)?;
+            let entry = registry
+                .computers
+                .iter_mut()
+                .find(|entry| entry.binding == *binding)
+                .ok_or_else(denied)?;
+            if entry.revoked_at.is_some()
+                || boot < entry.binding.boot
+                || boot == entry.binding.boot && entry.state != BootState::Reserved
+            {
+                return Err(denied());
+            }
+            entry.binding.boot = boot;
+            entry.state = BootState::Running;
+            Ok(entry.binding.clone())
+        })
+    }
+
+    pub(crate) fn revoke_computer_bindings(
+        &self,
+        hub: NodeId,
+        host: NodeId,
+        revoked: &BTreeSet<(ComputerId, u64)>,
+        now: u64,
+    ) -> Result<BTreeSet<(ComputerId, u64)>> {
+        let matches = |entry: &ComputerTrust| {
+            let binding = &entry.binding;
+            binding.hub == hub
+                && binding.host == host
+                && revoked.contains(&(binding.computer, binding.revision))
+        };
+        let current = self.read()?;
+        let known = current.computers.iter().filter(|entry| matches(entry));
+        if known.clone().all(|entry| entry.revoked_at.is_some())
+            && (hub != host || known.clone().count() == revoked.len())
+        {
+            return Ok(known
+                .map(|entry| (entry.binding.computer, entry.binding.revision))
+                .collect());
+        }
+        self.update(|registry| {
+            let mut saved = BTreeSet::new();
+            for entry in registry.computers.iter_mut().filter(|entry| matches(entry)) {
+                entry.revoke(now);
+                saved.insert((entry.binding.computer, entry.binding.revision));
+            }
+            if hub == host {
+                for &(computer, revision) in revoked.difference(&saved) {
+                    registry.computers.push(ComputerTrust {
+                        binding: ComputerBinding {
+                            hub,
+                            host,
+                            computer,
+                            revision,
+                            boot: 0,
+                            expires_at: None,
+                        },
+                        guest: None,
+                        state: BootState::Stopped,
+                        revoked_at: Some(now),
+                    });
+                }
+                return Ok(revoked.clone());
+            }
+            Ok(saved)
+        })
+    }
+}

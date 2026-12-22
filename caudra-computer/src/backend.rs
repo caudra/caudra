@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use caudra_storage::id::ComputerId;
 use microsandbox_image::Reference;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -16,6 +17,7 @@ use tokio::sync::watch;
 
 use crate::firewall::Policy;
 use crate::machine::{self, Machine};
+use crate::microsandbox::node::{NodeLaunch, NodeProcess};
 use crate::progress::Report;
 
 /// What a terminal in a computer runs: bash when the image has it, else sh, as a login shell.
@@ -493,6 +495,7 @@ pub struct FreshSpec {
     pub source: FreshSource,
     pub size: Size,
     pub home: Option<String>,
+    pub node: Option<ComputerId>,
     pub desktop: Option<PublishedPort>,
     pub max_duration: Option<Duration>,
     pub policy: Policy,
@@ -561,6 +564,17 @@ impl FreshSpec {
         if let Some(home) = &self.home {
             disk_id(home)?;
         }
+        if let Some(id) = self.node
+            && (!matches!(self.source, FreshSource::Capture(_))
+                || self
+                    .home
+                    .as_ref()
+                    .is_none_or(|home| *home != id.to_string()))
+        {
+            return Err(BackendError::Invalid(
+                "The node must use this computer's private home.".into(),
+            ));
+        }
         if let FreshSource::Draft { image } = &self.source {
             if self.home.is_none() {
                 return Err(BackendError::Invalid(
@@ -617,6 +631,32 @@ pub trait ComputerBackend: Send + Sync {
     async fn verify_home(&self, _name: &str, _home: &str) -> Result<(), BackendError> {
         Err(unsupported())
     }
+    async fn verify_boot_home(&self, name: &str, id: ComputerId) -> Result<(), BackendError> {
+        self.verify_home(name, &id.to_string()).await
+    }
+    async fn prepare_node_disks(
+        &self,
+        name: &str,
+        id: ComputerId,
+        private_home: bool,
+        enabled: bool,
+    ) -> Result<(), BackendError>;
+    async fn remove_node_disks(&self, id: ComputerId) -> Result<(), BackendError>;
+    async fn start_node(
+        &self,
+        _name: &str,
+        _launch: NodeLaunch,
+    ) -> Result<NodeProcess, BackendError> {
+        Err(unsupported())
+    }
+    async fn reconcile_local_node(
+        &self,
+        name: &str,
+        id: ComputerId,
+        private_home: bool,
+        user: &str,
+        digest: [u8; 32],
+    ) -> Result<(), BackendError>;
     async fn remove_home(&self, _id: &str) -> Result<(), BackendError> {
         Err(unsupported())
     }

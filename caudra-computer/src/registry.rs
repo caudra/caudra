@@ -19,7 +19,8 @@ use caudra_config::ComputersConfig;
 use caudra_config::computers::ComputerNetwork;
 use caudra_storage::auth::now_millis;
 use caudra_storage::computers::{
-    ComputerKind, ComputerRecord, ComputerStore, ComputerStoreError, Lifecycle, LifecycleError,
+    BootPurpose, ComputerKind, ComputerRecord, ComputerStore, ComputerStoreError, Lifecycle,
+    LifecycleError,
 };
 use caudra_storage::id::ComputerId;
 use microsandbox_image::Reference;
@@ -541,6 +542,7 @@ pub struct Opened {
 
 pub struct Computers {
     store: Arc<Mutex<ComputerStore>>,
+    work_locks: PathBuf,
     backend: Arc<dyn ComputerBackend>,
     config: ComputersConfig,
     catalog: Catalog,
@@ -594,6 +596,11 @@ impl Activity {
 pub struct InUse {
     activity: Arc<Activity>,
     name: String,
+}
+
+struct NodeWork {
+    _lock: OperationLock,
+    in_use: InUse,
 }
 
 impl Drop for InUse {
@@ -652,6 +659,7 @@ impl Computers {
         config: ComputersConfig,
     ) -> Result<Opened, RegistryError> {
         let computers = Self {
+            work_locks: store.state_dir().path().to_owned(),
             store: Arc::new(Mutex::new(store)),
             backend,
             catalog: Catalog::new(&config.images)?,
@@ -1261,7 +1269,8 @@ impl Computers {
         expected: Option<&ComputerId>,
         boot: Option<u64>,
     ) -> Result<(), RegistryError> {
-        self.start_checked(name, expected, boot, None, None).await
+        self.start_checked(name, expected, boot, None, None, BootPurpose::Normal)
+            .await
     }
 
     pub async fn start_reviewed(
@@ -1278,6 +1287,7 @@ impl Computers {
             Some(boot),
             version,
             Some(firewall_revision),
+            BootPurpose::Normal,
         )
         .await
     }
@@ -1289,6 +1299,7 @@ impl Computers {
         boot: Option<u64>,
         version: Option<u32>,
         firewall_revision: Option<u64>,
+        purpose: BootPurpose,
     ) -> Result<(), RegistryError> {
         self.not_creating(name)?;
         let _in_use = self.in_use(name);
@@ -1311,7 +1322,7 @@ impl Computers {
         if state.kind != ComputerKind::Independent
             || settings.as_ref().is_some_and(volatile_desktop)
         {
-            return self.start_private(&record, &state, version).await;
+            return self.start_private(&record, &state, version, purpose).await;
         }
         let desktop = settings
             .as_ref()
@@ -1323,6 +1334,9 @@ impl Computers {
             .map_err(gone(name))?
             .state
             .is_up();
+        if up && purpose == BootPurpose::Maintenance {
+            return Err(RegistryError::Busy(name.to_owned()));
+        }
         if up && let Some(settings) = &settings {
             self.ensure_admin(name, &state, settings).await?;
         }
@@ -1335,7 +1349,7 @@ impl Computers {
             (true, _) => record.desktop_port,
             (false, _) => {
                 let _capacity = self.ensure_capacity().await?;
-                self.start_independent(&record, desktop)
+                self.start_independent(&record, desktop, purpose)
                     .await?
                     .or(record.desktop_port)
             }
@@ -1453,6 +1467,10 @@ impl Computers {
         {
             return Ok(false);
         }
+        let _idle = match self.work_lock(computer, name, true).await {
+            Err(RegistryError::Busy(_)) => return Ok(false),
+            other => other?,
+        };
         if state.kind == ComputerKind::Independent
             && !decode(&record).as_ref().is_ok_and(volatile_desktop)
         {
@@ -1517,6 +1535,14 @@ impl Computers {
             Ok(()) | Err(BackendError::NotFound(_)) => {}
             Err(error) => return Err(error.into()),
         }
+        self.with_store(move |store| {
+            if let Some(node) = store.node_enrollment(record.id)? {
+                store.revoke_node(&node)?;
+            }
+            Ok::<_, LifecycleError>(())
+        })
+        .await?;
+        self.backend.remove_node_disks(record.id).await?;
         let name = name.to_owned();
         if !self
             .with_store(move |store| store.remove_if(&name, record.id))
@@ -1821,8 +1847,13 @@ impl Computers {
                 self.store_size(&record, settings, saved).await?;
                 self.stop_private(&record, &state).await?;
                 let current = self.expected(name, Some(&record.id)).await?;
-                self.start_private(&current, &self.lifecycle(record.id).await?, None)
-                    .await?;
+                self.start_private(
+                    &current,
+                    &self.lifecycle(record.id).await?,
+                    None,
+                    BootPurpose::Normal,
+                )
+                .await?;
                 return self.get(name).await;
             }
             (true, ResizePolicy::Restart) => {
@@ -1886,7 +1917,10 @@ impl Computers {
         self.forget_desktop(record.id);
         let desktop = settings.capabilities.vnc_port.zip(record.desktop_port);
         let _capacity = self.ensure_capacity().await?;
-        let error = match self.start_independent(record, desktop).await {
+        let error = match self
+            .start_independent(record, desktop, BootPurpose::Normal)
+            .await
+        {
             Ok(moved) => {
                 *boot = self.begin_boot(record.id, name, settings, moved.or(record.desktop_port));
                 return Ok(());
@@ -1913,7 +1947,7 @@ impl Computers {
         };
         let restarted = match restored {
             Ok(()) => self
-                .start_independent(record, desktop)
+                .start_independent(record, desktop, BootPurpose::Normal)
                 .await
                 .map_err(|error| match error {
                     RegistryError::Backend(error) => error,
@@ -2259,6 +2293,24 @@ impl Computers {
             return Ok(None);
         };
         let path = capacity.with_file_name(format!("{id}.lock"));
+        Self::lock_path(path, name, exclusive).await.map(Some)
+    }
+
+    async fn work_lock(
+        &self,
+        id: ComputerId,
+        name: &str,
+        exclusive: bool,
+    ) -> Result<OperationLock, RegistryError> {
+        let path = self.work_locks.join(format!("{id}.work.lock"));
+        Self::lock_path(path, name, exclusive).await
+    }
+
+    async fn lock_path(
+        path: PathBuf,
+        name: &str,
+        exclusive: bool,
+    ) -> Result<OperationLock, RegistryError> {
         let name = name.to_owned();
         tokio::task::spawn_blocking(move || {
             let failed = |source| RegistryError::OperationLock {
@@ -2271,6 +2323,7 @@ impl Computers {
                 .read(true)
                 .write(true)
                 .mode(CAPACITY_LOCK_MODE)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
                 .open(&path)
                 .map_err(failed)?;
             let locked = if exclusive {
@@ -2279,12 +2332,10 @@ impl Computers {
                 file.try_lock_shared()
             };
             match locked {
-                Ok(()) if file.metadata().map_err(failed)?.nlink() != 0 => {
-                    Ok(Some(OperationLock {
-                        _held: file,
-                        unlink: exclusive.then_some(path),
-                    }))
-                }
+                Ok(()) if file.metadata().map_err(failed)?.nlink() == 1 => Ok(OperationLock {
+                    _held: file,
+                    unlink: exclusive.then_some(path),
+                }),
                 Ok(()) | Err(TryLockError::WouldBlock) => Err(RegistryError::Busy(name)),
                 Err(TryLockError::Error(source)) => Err(failed(source)),
             }

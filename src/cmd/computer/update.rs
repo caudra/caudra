@@ -2,6 +2,7 @@
 //! and prints how each one went.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::process::ExitCode;
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
@@ -9,11 +10,13 @@ use std::time::Duration;
 use caudra_agent::tools::native::computer::ComputerReach;
 use caudra_agent::tools::native::computer::wire::{AgentReply, AgentRequest};
 use caudra_computer::backend::Cancel;
+use caudra_computer::microsandbox::node::{BuildPin, GuestTarget};
 use caudra_computer::registry::{
     Computers, UpdatePhase, UpdateProgress, UpdateReport, UpdateResult, UpdateSkip, UpdateTarget,
 };
+use caudra_computer::runtime::home;
 use color_eyre::Result;
-use color_eyre::eyre::{Context, bail};
+use color_eyre::eyre::{Context, OptionExt, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::signal::unix::{SignalKind, signal};
@@ -27,6 +30,20 @@ const POLL: Duration = Duration::from_secs(1);
 const UNREADABLE: &str = "the linked machine's answer about the update is unreadable";
 const NOTHING_TO_UPDATE: &str = "Nothing to update.";
 const CANCELLING: &str = "Cancelling the update. Computers it started are stopped again…";
+const NEED_DIGEST: &str = "Pass the archive's trusted SHA-256 digest with --sha256.";
+
+pub(super) fn stage_node(archive: &Path, digest: Option<[u8; 32]>, json: bool) -> Result<ExitCode> {
+    let pin = BuildPin::for_local_hub(GuestTarget::native()?, digest.ok_or_eyre(NEED_DIGEST)?)?;
+    let verified = pin.stage_file(&home::resolve()?, archive)?;
+    let asset = pin.asset_name();
+    let sha256 = verified.archive_sha256();
+    if json {
+        println!("{}", json!({"asset":asset, "sha256":sha256, "staged":true}));
+    } else {
+        println!("Verified and cached {asset} ({sha256}). No computers changed.");
+    }
+    Ok(ExitCode::SUCCESS)
+}
 
 /// How one computer's update went, as the server reports it.
 #[derive(Serialize, Deserialize)]

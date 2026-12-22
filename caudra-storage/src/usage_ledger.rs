@@ -11,6 +11,8 @@
 //! ephemeral run the two target different files. A crash between them loses at
 //! most the last turn's accounting.
 
+pub mod inference;
+
 use std::cmp::Ordering;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};

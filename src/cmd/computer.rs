@@ -31,6 +31,15 @@ pub(super) fn run(_action: ComputerAction, _node: Option<String>, _cli: &Cli) ->
 /// Acts on the computers of linked machine `node`, or of this machine without one.
 #[cfg(caudra_computers)]
 pub(super) fn run(action: ComputerAction, node: Option<String>, cli: &Cli) -> Result<ExitCode> {
+    if let ComputerAction::Update {
+        stage_node: Some(archive),
+        sha256,
+        json,
+        ..
+    } = action
+    {
+        return update::stage_node(&archive, sha256, json);
+    }
     match node {
         Some(node) => linked::run(action, node),
         None => local::run(action, cli),
@@ -235,9 +244,9 @@ mod local {
             }
             ComputerAction::Update {
                 names,
-                all: _,
                 restart_followers,
                 json,
+                ..
             } => {
                 let update = Update::new(names, restart_followers, json);
                 return runtime.block_on(update.local(computers));

@@ -50,6 +50,7 @@ use super::policy::{LiveNodePolicy, PolicySnapshot};
 use super::probe::{DirectOffer, DirectOffers, PunchOffer};
 use super::projects::keep_projects;
 use super::relay::relay;
+use super::revocations;
 use super::{
     BLOCKED, BLOCKED_ON_AUTH, BLOCKED_ON_PERMISSION, BLOCKED_ON_PLAN, BLOCKED_ON_QUESTION,
     BLOCKED_ON_SECRET, DONE, ERROR, IDLE, WORKING, blocking,
@@ -260,6 +261,17 @@ pub(crate) async fn serve_link(
     through_node: Option<Arc<HubLeases>>,
 ) -> CloseCode {
     let served = Arc::new(served);
+    #[cfg(caudra_computers)]
+    let forwarding = super::computer::Forwarding::for_link(
+        &link,
+        hub,
+        &served,
+        pins.as_deref(),
+        policy.as_ref(),
+    )
+    .await;
+    let revocations =
+        revocations::forward(&link, pins.as_deref(), &served.holder.kind, hub.node_id());
     let hub = hub.node_id().to_string();
     let lending = match (&pins, &through_node) {
         (Some(store), _) => Some(Lending::Direct {
@@ -280,6 +292,17 @@ pub(crate) async fn serve_link(
                 Ok(opened) => opened,
                 Err(error) => return error,
             };
+            #[cfg(caudra_computers)]
+            if header.kind == ChannelKind::ComputerTunnel.as_str() {
+                if let Some(forwarding) = &forwarding
+                    && header.controller == hub
+                {
+                    channels.spawn(Arc::clone(forwarding).serve(responder));
+                } else {
+                    let _ = responder.refuse(CloseCode::PolicyDenied);
+                }
+                continue;
+            }
             channels.spawn(serve_channel(
                 header,
                 responder,
@@ -328,7 +351,7 @@ pub(crate) async fn serve_link(
     let ended = future::or(
         future::or(
             future::or(accepting, disabled),
-            future::or(library, projects),
+            future::or(library, future::or(projects, revocations)),
         ),
         future::or(
             future::or(
@@ -369,6 +392,10 @@ pub(crate) async fn serve_link(
 /// Admits only the kinds of channel a hub opens toward a node, before the
 /// node hears of one.
 pub(super) fn admit_from_hub(header: &OpenHeader) -> Result<(), LinkError> {
+    #[cfg(caudra_computers)]
+    if header.kind == ChannelKind::ComputerTunnel.as_str() {
+        return Ok(());
+    }
     if FROM_HUB.iter().any(|kind| header.kind == kind.as_str()) && acts_as_it_may(header) {
         Ok(())
     } else {

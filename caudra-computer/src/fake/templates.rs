@@ -90,6 +90,11 @@ impl FakeState {
         if computer.state != ComputerState::Stopped {
             return Err(BackendError::StillRunning(name.into()));
         }
+        if computer.node.is_some() {
+            return Err(BackendError::Invalid(
+                "Cannot capture a computer with private Caudra disks attached.".into(),
+            ));
+        }
         if self.captures.contains_key(group) {
             return Err(BackendError::Invalid("the capture already exists".into()));
         }
@@ -263,6 +268,7 @@ impl FakeState {
             state: ComputerState::Stopped,
             booted: None,
             home: spec.home.clone(),
+            node: spec.node,
             expires,
             policy: Some(policy),
             enforced: None,
@@ -399,6 +405,7 @@ mod tests {
                 disk_gib: 16,
             },
             home: Some(SOURCE.into()),
+            node: None,
             desktop: Some(PublishedPort {
                 host: 23456,
                 guest: 5901,

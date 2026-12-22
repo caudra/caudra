@@ -129,6 +129,12 @@ impl Computers {
             return Ok(None);
         };
         let policy = Policy::parse(&saved.policy)?;
+        if saved.mirror_policy.is_some() {
+            let revision = self
+                .with_store(move |store| store.set_package_mirrors(id, saved.revision, None))
+                .await?;
+            return Ok(Some((policy, revision)));
+        }
         if saved.revision != saved.applied_revision && policy.mode != Mode::Offline {
             return Err(RegistryError::Invalid(UNKNOWN.to_owned()));
         }
@@ -204,6 +210,21 @@ impl Computers {
         Ok(moved)
     }
 
+    pub(super) async fn check_node_firewall(
+        &self,
+        computer: &Computer,
+    ) -> Result<(), RegistryError> {
+        if disabled(computer) {
+            return Ok(());
+        }
+        let saved = self
+            .stored_firewall(computer.record.id)
+            .await?
+            .filter(|saved| saved.mirror_policy.is_none())
+            .ok_or_else(|| RegistryError::Invalid(UNKNOWN.to_owned()))?;
+        self.check_enforcement(computer, &saved).await
+    }
+
     async fn check_enforcement(
         &self,
         computer: &Computer,
@@ -212,7 +233,7 @@ impl Computers {
         if !saved.enforced(computer.lifecycle.boot) {
             return Err(RegistryError::Invalid(UNKNOWN.to_owned()));
         }
-        let policy = Policy::parse(&saved.policy)?;
+        let policy = Policy::parse(saved.effective_policy())?;
         if !between_boots(computer) {
             let name = runtime(&computer.record, &computer.lifecycle);
             self.backend
@@ -237,7 +258,7 @@ impl Computers {
         } else if state.pending.is_some() {
             view["status"] = json!("busy");
         } else if let Some(saved) = saved {
-            if let Ok(policy) = Policy::parse(&saved.policy) {
+            if let Ok(policy) = Policy::parse(saved.effective_policy()) {
                 view["policy"] = json!(policy);
             }
             match self.check_enforcement(computer, &saved).await {
@@ -343,6 +364,17 @@ impl Computers {
         let Some(saved) = self.stored_firewall(id).await? else {
             return Ok(false);
         };
+        if saved.mirror_policy.is_some() {
+            let _maintenance = match self.work_lock(id, &listed.record.name, true).await {
+                Ok(lock) => lock,
+                Err(RegistryError::Busy(_)) => return Ok(false),
+                Err(error) => return Err(error),
+            };
+            return self
+                .restore_firewall(id, listed.lifecycle.boot, saved.revision)
+                .await
+                .map(|revision| revision.is_some());
+        }
         if self.check_enforcement(listed, &saved).await.is_ok() {
             return Ok(false);
         }
@@ -447,17 +479,15 @@ impl Computers {
     }
 
     /// Lets computer `id`, running at `boot`, reach `mirrors` besides what its firewall allows,
-    /// unless it reaches the internet already. Returns the saved firewall to restore.
+    /// unless it reaches the internet already.
     pub(super) async fn open_mirrors(
         &self,
         id: ComputerId,
         boot: u64,
+        saved: &Firewall,
         mirrors: &Policy,
-    ) -> Result<Option<Firewall>, RegistryError> {
+    ) -> Result<Option<u64>, RegistryError> {
         let _turn = self.firewall_turn().await;
-        let Some(saved) = self.stored_firewall(id).await? else {
-            return Ok(None);
-        };
         let policy = Policy::parse(&saved.policy)?;
         let rules = match policy.mode {
             Mode::Internet => return Ok(None),
@@ -465,68 +495,48 @@ impl Computers {
             Mode::Restricted => policy.rules.iter().chain(&mirrors.rules).cloned().collect(),
         };
         let widened = Policy::restricted(rules).normalize()?.policy;
-        let source = FirewallSource::Own(widened.to_json()?);
-        self.replace_firewall(id, boot, saved.revision, source, &widened)
-            .await?;
-        Ok(Some(saved))
+        self.set_mirrors(id, boot, saved.revision, Some(widened.to_json()?), &widened)
+            .await
+            .map(Some)
     }
 
-    /// Puts back firewall `saved` of computer `id`, running at `boot`, after
-    /// [`Computers::open_mirrors`]. A profile it followed comes back as the profile is now.
     pub(super) async fn restore_firewall(
         &self,
         id: ComputerId,
         boot: u64,
-        saved: Firewall,
-    ) -> Result<(), RegistryError> {
+        revision: u64,
+    ) -> Result<Option<u64>, RegistryError> {
         let _turn = self.firewall_turn().await;
-        let revision = self
-            .stored_firewall(id)
-            .await?
-            .map_or(0, |row| row.revision);
-        let (source, policy) = match saved.profile {
-            Some(profile) => {
-                let current = self
-                    .with_store(move |store| store.profile(profile))
-                    .await?
-                    .ok_or(LifecycleError::Changed(PROFILE))?;
-                let source = FirewallSource::Profile {
-                    id: profile,
-                    revision: current.revision,
-                };
-                (source, Policy::parse(&current.policy)?)
-            }
-            None => (
-                FirewallSource::Own(saved.policy.clone()),
-                Policy::parse(&saved.policy)?,
-            ),
+        let Some(saved) = self.stored_firewall(id).await? else {
+            return Err(LifecycleError::Changed(FIREWALL).into());
         };
-        self.replace_firewall(id, boot, revision, source, &policy)
+        if saved.revision != revision || saved.mirror_policy.is_none() {
+            return Ok(None);
+        }
+        let policy = Policy::parse(&saved.policy)?;
+        self.set_mirrors(id, boot, revision, None, &policy)
             .await
+            .map(Some)
     }
 
-    /// Saves and installs `policy` as computer `id`'s firewall, blocking internet access when
-    /// the install fails.
-    async fn replace_firewall(
+    async fn set_mirrors(
         &self,
         id: ComputerId,
         boot: u64,
         revision: u64,
-        source: FirewallSource,
+        mirrors: Option<String>,
         policy: &Policy,
-    ) -> Result<(), RegistryError> {
+    ) -> Result<u64, RegistryError> {
         let target = FirewallTarget { id, boot, revision };
-        let held = self
-            .hold_firewall(&target, policy.mode == Mode::Offline)
-            .await?;
+        let held = self.hold_firewall(&target, mirrors.is_none()).await?;
         let next = self
-            .with_store(move |store| store.set_firewall(id, revision, &source))
+            .with_store(move |store| store.set_package_mirrors(id, revision, mirrors.as_deref()))
             .await?;
         if let Err(error) = self.install_policy(&held.computer, policy, next).await {
             self.contain(&held.computer, next).await?;
             return Err(error);
         }
-        Ok(())
+        Ok(next)
     }
 
     pub async fn firewall_action(&self, action: FirewallAction) -> Result<Value, RegistryError> {

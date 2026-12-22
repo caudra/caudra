@@ -1231,6 +1231,17 @@ class AttributionTests(unittest.TestCase):
         attribution.write_bundle(evidence, self.root, graphs, "fixture-target", {})
         return evidence, graphs
 
+    def test_binary_build_identity_survives_compaction(self):
+        with patch.dict(os.environ, CAUDRA_BUILD_REVISION=RUNTIME_COMMIT):
+            evidence, _ = self.compact_fixture()
+        build = json.loads((evidence / "manifest.json").read_bytes())["caudra_build"]
+        self.assertEqual(build["revision"], RUNTIME_COMMIT)
+        self.assertGreater(build["link_wire"], 0)
+        compact = attribution.write_compact_bundle(self.root / "compact", evidence)
+        self.assertEqual(compact["caudra_build"], build)
+        with self.assertRaises(attribution.AttributionError):
+            attribution.caudra_build(RUNTIME_COMMIT[:8])
+
     def test_compact_six_files_hashes_label_and_exact_deterministic_evidence(self):
         evidence, _ = self.compact_fixture()
         original = {

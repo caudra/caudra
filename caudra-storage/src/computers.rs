@@ -4,6 +4,7 @@
 
 mod firewall;
 mod lifecycle;
+mod nodes;
 mod templates;
 
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
@@ -13,14 +14,22 @@ pub use firewall::{
     Firewall, FirewallProfile, FirewallProfileId, FirewallRevision, FirewallSource,
 };
 pub use lifecycle::{
-    Claim, ComputerKind, Intent, Launch, Lease, Lifecycle, LifecycleError, Origin, Pending,
-    Reference,
+    BootPurpose, Claim, ComputerKind, Intent, Launch, Lease, Lifecycle, LifecycleError, Origin,
+    Pending, Reference,
 };
+pub use nodes::ComputerNode;
+pub(crate) use nodes::TABLES as NODE_BINDINGS;
 pub use templates::{Sealed, SystemId, SystemState, Template, TemplateSystem};
 
 use crate::StateDir;
 use crate::id::{ComputerId, IdParseError};
 use crate::sessions::{SessionDatabase, SessionError, from_i64};
+
+pub(crate) const BOOT_PURPOSE: &str = r#"
+ALTER TABLE computer_lifecycles ADD COLUMN boot_purpose TEXT NOT NULL DEFAULT 'unconfirmed'
+    CHECK (boot_purpose IN ('unconfirmed', 'normal', 'maintenance'));
+ALTER TABLE computer_lifecycles ADD COLUMN mirror_policy TEXT;
+"#;
 
 pub(crate) const LIFECYCLES: &str = r#"
 CREATE TABLE computer_templates (
@@ -156,6 +165,10 @@ pub struct ComputerStore {
 }
 
 impl ComputerStore {
+    pub fn state_dir(&self) -> &StateDir {
+        self.database.state_dir()
+    }
+
     pub fn open(state: &StateDir) -> Result<Self, ComputerStoreError> {
         Ok(Self {
             database: SessionDatabase::open_state(state)?,

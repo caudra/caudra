@@ -66,6 +66,8 @@ const INVALID_COMMISSION_ID: &str = "a commission id looks like com_01m74j70wsee
 const DEFAULT_COMMISSION_LIMIT: u32 = 20;
 /// The subcommand group whose help leaves out the session flags, which it accepts and ignores.
 const COMPUTER_COMMAND: &str = "computer";
+const STAGE_NODE_CONFLICT: &str =
+    "Run --stage-node on the machine that hosts the computers, without --node.";
 const COMPUTER_PATH_SEPARATOR: char = ':';
 const INVALID_FIREWALL_TARGET: &str = "Use ID:BOOT:REVISION from `computer firewall list`.";
 const INVALID_FIREWALL_PROFILE: &str = "Use a profile ID from `computer firewall list`.";
@@ -371,6 +373,18 @@ impl Cli {
     }
 
     pub fn validate(self) -> Result<Self, CliError> {
+        if matches!(
+            self.command,
+            Some(Command::Computer {
+                node: Some(_),
+                action: ComputerAction::Update {
+                    stage_node: Some(_),
+                    ..
+                }
+            })
+        ) {
+            return Err(Self::command().error(ErrorKind::ArgumentConflict, STAGE_NODE_CONFLICT));
+        }
         if self.auto && self.yolo {
             return Err(
                 Self::command().error(ErrorKind::ArgumentConflict, PERMISSION_MODE_CONFLICT)
@@ -861,11 +875,26 @@ pub enum ComputerAction {
     /// linked computer is updated through its template, which publishes a new version
     Update {
         /// The computers to update
-        #[arg(required_unless_present = "all")]
+        #[arg(required_unless_present_any = ["all", "stage_node"])]
         names: Vec<String>,
         /// Update every computer
         #[arg(long, conflicts_with = "names")]
         all: bool,
+        #[arg(
+            long,
+            value_name = "ARCHIVE",
+            requires = "sha256",
+            conflicts_with_all = ["names", "all", "restart_followers"],
+            help = "Verify and cache a matching Linux Caudra archive on this machine without starting a computer"
+        )]
+        stage_node: Option<PathBuf>,
+        #[arg(
+            long,
+            requires = "stage_node",
+            value_parser = parse_archive_digest,
+            help = "Trusted SHA-256 digest of the archive, in hexadecimal"
+        )]
+        sha256: Option<[u8; 32]>,
         /// After a template publishes a new version, restart its running linked computers
         #[arg(long)]
         restart_followers: bool,
@@ -1046,6 +1075,18 @@ pub struct FirewallProfileArgs {
     pub profile: FirewallProfileId,
     #[arg(long, value_parser = value_parser!(u64).range(1..), help = "Profile revision from the same listing")]
     pub profile_revision: u64,
+}
+
+fn parse_archive_digest(value: &str) -> Result<[u8; 32], &'static str> {
+    const INVALID: &str = "expected a SHA-256 digest of 64 hexadecimal digits";
+    let mut digest = [0; 32];
+    if value.len() != digest.len() * 2 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(INVALID);
+    }
+    for (index, byte) in digest.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&value[index * 2..index * 2 + 2], 16).map_err(|_| INVALID)?;
+    }
+    Ok(digest)
 }
 
 fn parse_firewall_profile(value: &str) -> Result<FirewallProfileId, &'static str> {
@@ -3063,6 +3104,8 @@ mod tests {
     const ATTACHED_SESSION: &str = "ses_01m232df0he19brhpvqh0g0vnj";
     const PROFILE: &str = "work";
     const COMPUTER: &str = "web-test";
+    const NODE_ARCHIVE: &str = "node.tar.gz";
+    const NODE_SHA: &str = "abababababababababababababababababababababababababababababababab";
     const TEMPLATE_ID: &str = "pc_01m232df0he19brhpvqh0g0vnj";
     const COMPUTER_IMAGE: &str = "dev-ubuntu";
     const LINKED_NODE: &str = "4b1d-9c2e";
@@ -3299,8 +3342,9 @@ mod tests {
     #[test_case(&["caudra", "computer", "admin", COMPUTER, "restricted"], ComputerAction::Admin { name: COMPUTER.to_owned(), access: ComputerAdminArg::Restricted } ; "admin")]
     #[test_case(&["caudra", "computer", "start", COMPUTER], ComputerAction::Start { name: COMPUTER.to_owned() } ; "start")]
     #[test_case(&["caudra", "computer", "stop", COMPUTER], ComputerAction::Stop { name: COMPUTER.to_owned() } ; "stop")]
-    #[test_case(&["caudra", "computer", "update", COMPUTER, "--restart-followers"], ComputerAction::Update { names: vec![COMPUTER.to_owned()], all: false, restart_followers: true, json: false } ; "update")]
-    #[test_case(&["caudra", "computer", "update", "--all", "--json"], ComputerAction::Update { names: Vec::new(), all: true, restart_followers: false, json: true } ; "update_all")]
+    #[test_case(&["caudra", "computer", "update", COMPUTER, "--restart-followers"], ComputerAction::Update { names: vec![COMPUTER.to_owned()], all: false, stage_node: None, sha256: None, restart_followers: true, json: false } ; "update")]
+    #[test_case(&["caudra", "computer", "update", "--all", "--json"], ComputerAction::Update { names: Vec::new(), all: true, stage_node: None, sha256: None, restart_followers: false, json: true } ; "update_all")]
+    #[test_case(&["caudra", "computer", "update", "--stage-node", NODE_ARCHIVE, "--sha256", NODE_SHA], ComputerAction::Update { names: Vec::new(), all: false, stage_node: Some(PathBuf::from(NODE_ARCHIVE)), sha256: Some([0xab; 32]), restart_followers: false, json: false } ; "stage_node")]
     #[test_case(&["caudra", "computer", "set", COMPUTER, "--cpus", "8", "--disk-gib", "64", "--next-start"], ComputerAction::Set { name: COMPUTER.to_owned(), cpus: Some(8), memory_mib: None, disk_gib: Some(64), restart: false, next_start: true, dry_run: false } ; "set")]
     #[test_case(&["caudra", "computer", "set", COMPUTER, "--memory-mib", "8192", "--restart", "--dry-run"], ComputerAction::Set { name: COMPUTER.to_owned(), cpus: None, memory_mib: Some(8192), disk_gib: None, restart: true, next_start: false, dry_run: true } ; "set_with_a_restart")]
     #[test_case(&["caudra", "computer", "rm", "--stop", COMPUTER], ComputerAction::Rm { name: COMPUTER.to_owned(), stop: true } ; "rm_stop")]
@@ -3354,6 +3398,10 @@ mod tests {
     }
 
     #[test_case(&["caudra", "computer", "exec", COMPUTER] ; "exec_without_a_command")]
+    #[test_case(&["caudra", "computer", "update", "--stage-node", NODE_ARCHIVE] ; "stage_without_digest")]
+    #[test_case(&["caudra", "computer", "update", "--stage-node", NODE_ARCHIVE, "--sha256", "abcd"] ; "stage_short_digest")]
+    #[test_case(&["caudra", "computer", "update", "--stage-node", NODE_ARCHIVE, "--sha256", NODE_SHA, "--all"] ; "stage_with_bulk_upgrade")]
+    #[test_case(&["caudra", "computer", "update", COMPUTER, "--stage-node", NODE_ARCHIVE, "--sha256", NODE_SHA] ; "stage_with_package_upgrade")]
     #[test_case(&["caudra", "computer", "exec", COMPUTER, "ls"] ; "exec_without_the_separator")]
     #[test_case(&["caudra", "computer", "create", COMPUTER] ; "create_without_an_image")]
     #[test_case(&["caudra", "computer", "create", COMPUTER, "--image", COMPUTER_IMAGE, "--network", "private"] ; "unknown_network")]
@@ -3365,6 +3413,15 @@ mod tests {
     #[test_case(&["caudra", "computer", "template", "pin", COMPUTER, "--revision", "2", "--version", "1"] ; "pin_by_reusable_name")]
     fn bad_computer_commands_are_refused(args: &[&str]) {
         assert!(Cli::try_parse_from(args).is_err());
+    }
+
+    #[test_case(&["caudra", "computer", "--node", LINKED_NODE, "update", "--stage-node", NODE_ARCHIVE, "--sha256", NODE_SHA] ; "before_update")]
+    #[test_case(&["caudra", "computer", "update", "--node", LINKED_NODE, "--stage-node", NODE_ARCHIVE, "--sha256", NODE_SHA] ; "after_update")]
+    fn staging_is_local_only(args: &[&str]) {
+        assert!(
+            Cli::parse_validated(args.iter().map(OsString::from))
+                .is_err_and(|error| error.to_string().contains(super::STAGE_NODE_CONFLICT))
+        );
     }
 
     #[test_case(&["caudra", "browser", "profile", "cookies", "import", PROFILE, "--from", COOKIES_FILE] ; "without_a_domain")]

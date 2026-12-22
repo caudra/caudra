@@ -105,6 +105,11 @@ pub(crate) const HUB_OWN_READS: [&str; 3] = [
 /// Something that holds sessions and serves them to the hub: ACP for each
 /// browser socket, and its HTTP services for every path under its prefix.
 pub(crate) trait Node: Send + Sync {
+    #[cfg(caudra_computers)]
+    fn local_computers(&self) -> Option<Arc<ComputerService>> {
+        None
+    }
+
     /// Serves one more ACP client, as [`AcpConnector::connect`] does. A node
     /// across a link answers why the client's link ended, once that is what
     /// detached it, before it ends the client's output.
@@ -525,6 +530,8 @@ fn serves(policy: Option<&LiveNodePolicy>, service: LinkService) -> bool {
 
 /// A node in the hub's process: its ACP host and the services over it.
 pub(crate) struct LocalNode {
+    #[cfg(caudra_computers)]
+    computers: Option<Arc<ComputerService>>,
     host: Arc<dyn AcpConnector>,
     auth: Arc<Auth>,
     services: Router,
@@ -533,6 +540,8 @@ pub(crate) struct LocalNode {
 impl LocalNode {
     pub(crate) fn new(state: Arc<NodeState>) -> Self {
         Self {
+            #[cfg(caudra_computers)]
+            computers: state.computers.clone(),
             host: Arc::clone(&state.host),
             auth: Arc::clone(&state.auth),
             services: services(state),
@@ -541,6 +550,11 @@ impl LocalNode {
 }
 
 impl Node for LocalNode {
+    #[cfg(caudra_computers)]
+    fn local_computers(&self) -> Option<Arc<ComputerService>> {
+        self.computers.clone()
+    }
+
     fn connect_acp(&self, client: AcpClient) -> Option<oneshot::Receiver<CloseCode>> {
         let controller = Some(client.controller).filter(|label| !label.is_empty());
         self.host

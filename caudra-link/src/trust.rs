@@ -1,4 +1,4 @@
-use caudra_storage::id::{Node, canonical_id};
+use caudra_storage::id::{Node, NodeId, canonical_id};
 use caudra_storage::memory_sync::{HUB_PINS_FILE as HUBS_FILE, HUB_PINS_LIMIT as REGISTRY_LIMIT};
 use caudra_storage::private_file::{PrivateFile, PrivateFileError};
 use futures::future::{self, BoxFuture, FutureExt};
@@ -18,6 +18,9 @@ use crate::{
 pub const HUBS_VERSION: u32 = 3;
 const PRE_ENROLLMENT_HUBS_VERSION: u32 = 1;
 const PRE_NODE_ID_HUBS_VERSION: u32 = 2;
+const COMPUTER_HUB_VERSION: u32 = 1;
+const COMPUTER_HUB_FILE: &str = "link/computer-hub.json";
+const COMPUTER_HUB_LIMIT: usize = 4096;
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -197,6 +200,124 @@ pub trait HubPins: Send + Sync {
 
 pub struct HubTrust {
     file: PrivateFile,
+}
+
+pub struct ComputerHub {
+    file: PrivateFile,
+    hub: NodeId,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ComputerPin {
+    version: u32,
+    identity: PublicIdentity,
+    state: TrustState,
+    created_at: u64,
+}
+
+impl ComputerHub {
+    pub fn open(state_dir: &Path, hub: NodeId) -> Result<Self> {
+        Ok(Self {
+            file: PrivateFile::new(state_dir.join(COMPUTER_HUB_FILE), COMPUTER_HUB_LIMIT)?,
+            hub,
+        })
+    }
+
+    fn decode(&self, bytes: &[u8]) -> Result<ComputerPin> {
+        let pin: ComputerPin = serde_json::from_slice(bytes)
+            .map_err(|_| LinkError::CorruptStore(COMPUTER_HUB_FILE))?;
+        if pin.version != COMPUTER_HUB_VERSION {
+            return Err(LinkError::StoreVersion {
+                file: COMPUTER_HUB_FILE,
+                version: pin.version,
+            });
+        }
+        pin.identity.verify()?;
+        if pin.identity.node_id() != self.hub {
+            return Err(LinkError::Authentication);
+        }
+        Ok(pin)
+    }
+
+    fn load(&self, id: &str) -> Result<Option<HubPin>> {
+        if id != self.hub.to_string() {
+            return Err(LinkError::Authentication);
+        }
+        let Some(bytes) = self.file.load()?.data else {
+            return Ok(None);
+        };
+        let pin = self.decode(&bytes)?;
+        Ok(Some(HubPin {
+            id: id.to_owned(),
+            url: String::new(),
+            url_kind: AddressKind::Direct,
+            addresses: Vec::new(),
+            label: String::new(),
+            identity: pin.identity,
+            state: pin.state,
+            created_at: pin.created_at,
+            expires_at: None,
+            revoked_at: None,
+            removed_at: None,
+            management: Management::Operational,
+        }))
+    }
+
+    fn store(&self, pin: &HubPin, pairing: bool) -> Result<()> {
+        if pin.identity.node_id() != self.hub
+            || pin.id != self.hub.to_string()
+            || !pin.url.is_empty()
+            || !pin.addresses.is_empty()
+            || !pin.url_kind.is_direct()
+            || !pin.label.is_empty()
+            || pin.management != Management::Operational
+            || pin.expires_at.is_some()
+            || pin.revoked_at.is_some()
+            || pin.removed_at.is_some()
+        {
+            return Err(LinkError::Authentication);
+        }
+        pin.identity.verify()?;
+        let snapshot = self.file.load()?;
+        if let Some(data) = &snapshot.data {
+            let old = self.decode(data)?;
+            if old.identity != pin.identity
+                || pin.state == TrustState::Pending && old.state == TrustState::Active
+                || pin.state == TrustState::Active && old.created_at != pin.created_at
+            {
+                return Err(LinkError::Authentication);
+            }
+            if old.state == TrustState::Active {
+                return Ok(());
+            }
+        } else if !pairing || pin.state != TrustState::Pending {
+            return Err(LinkError::Authentication);
+        }
+        let data = serde_json::to_vec(&ComputerPin {
+            version: COMPUTER_HUB_VERSION,
+            identity: pin.identity.clone(),
+            state: pin.state.clone(),
+            created_at: pin.created_at,
+        })?;
+        self.file
+            .compare_exchange(&snapshot.revision, Some(&data))?;
+        Ok(())
+    }
+}
+
+impl HubPins for ComputerHub {
+    fn load_pin<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<Option<HubPin>>> {
+        future::ready(self.load(id)).boxed()
+    }
+
+    fn save_pin<'a>(&'a self, pin: &'a HubPin) -> BoxFuture<'a, Result<()>> {
+        future::ready(self.store(pin, false)).boxed()
+    }
+
+    fn pair_pin<'a>(&'a self, pin: &'a HubPin) -> BoxFuture<'a, Result<()>> {
+        future::ready(self.store(pin, true)).boxed()
+    }
 }
 
 impl HubPins for HubTrust {
@@ -509,7 +630,10 @@ mod tests {
     use tempfile::{Builder, TempDir};
     use test_case::test_case;
 
-    use super::{AddressKind, HUBS_FILE, HUBS_VERSION, HubPin, HubTrust, Management, TrustState};
+    use super::{
+        AddressKind, COMPUTER_HUB_VERSION, ComputerHub, HUBS_FILE, HUBS_VERSION, HubPin, HubTrust,
+        Management, TrustState,
+    };
     use crate::{CloseCode, LinkError, NodeIdentity};
 
     const FIRST: &str = "first";
@@ -549,6 +673,63 @@ mod tests {
             removed_at: None,
             management,
         }
+    }
+
+    fn pending_computer_pin() -> HubPin {
+        let mut pending = pin(FIRST, Management::Operational);
+        pending.id = pending.identity.node_id().to_string();
+        pending.state = TrustState::Pending;
+        pending.url.clear();
+        pending.label.clear();
+        pending
+    }
+
+    #[test]
+    fn computer_pin_recovers_pending_confirmation_but_never_changes_hubs() {
+        let directory = private_directory();
+        let pending = pending_computer_pin();
+        let hub = pending.identity.node_id();
+        let trust = ComputerHub::open(directory.path(), hub).unwrap();
+        assert!(trust.store(&pending, false).is_err());
+        trust.store(&pending, true).unwrap();
+        let other = pending_computer_pin();
+        assert!(trust.load(&other.id).is_err());
+        let foreign = ComputerHub::open(directory.path(), other.identity.node_id()).unwrap();
+        assert!(foreign.load(&other.id).is_err());
+        assert!(foreign.store(&other, true).is_err());
+        let trust = ComputerHub::open(directory.path(), hub).unwrap();
+        let mut recovered = trust.load(&pending.id).unwrap().unwrap();
+        assert_eq!(recovered, pending);
+        recovered.state = TrustState::Active;
+        trust.store(&recovered, false).unwrap();
+        assert!(trust.store(&pending, true).is_err());
+        assert_eq!(trust.load(&pending.id).unwrap().unwrap(), recovered);
+    }
+
+    #[test]
+    fn computer_pin_rejects_addresses_management_and_unknown_formats() {
+        let directory = private_directory();
+        let mut pending = pending_computer_pin();
+        let trust = ComputerHub::open(directory.path(), pending.identity.node_id()).unwrap();
+        pending.url = ADDRESS.to_owned();
+        assert!(trust.store(&pending, true).is_err());
+        pending.url.clear();
+        pending.management = Management::Managing;
+        assert!(trust.store(&pending, true).is_err());
+        pending.management = Management::Operational;
+        trust.store(&pending, true).unwrap();
+        let bytes = trust.file.load().unwrap().data.unwrap();
+        let mut record: Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(record.get("url").is_none() && record.get("management").is_none());
+        record[VERSION_FIELD] = json!(COMPUTER_HUB_VERSION + 1);
+        assert!(matches!(
+            trust.decode(&serde_json::to_vec(&record).unwrap()),
+            Err(LinkError::StoreVersion { .. })
+        ));
+        assert!(matches!(
+            trust.decode(&bytes[..bytes.len() - 1]),
+            Err(LinkError::CorruptStore(_))
+        ));
     }
 
     fn trusting(ids: &[&str]) -> (TempDir, HubTrust) {

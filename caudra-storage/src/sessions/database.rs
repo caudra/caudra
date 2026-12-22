@@ -187,12 +187,44 @@ macro_rules! hooks_downgrade {
     };
 }
 
-/// Undoes schema 91.
+#[cfg(test)]
+macro_rules! computer_nodes_downgrade {
+    () => {
+        "DROP TRIGGER computer_node_removed; DROP TRIGGER computer_node_discarded;\n\
+         DROP TABLE computer_nodes;\n"
+    };
+}
+
+#[cfg(test)]
+macro_rules! boot_purpose_downgrade {
+    () => {
+        concat!(
+            computer_nodes_downgrade!(),
+            "ALTER TABLE computer_lifecycles DROP COLUMN mirror_policy;\n\
+             ALTER TABLE computer_lifecycles DROP COLUMN boot_purpose;\n"
+        )
+    };
+}
+
+#[cfg(test)]
+macro_rules! inference_downgrade {
+    () => {
+        concat!(
+            boot_purpose_downgrade!(),
+            "DROP TABLE inference_attempts;\n"
+        )
+    };
+}
+
+/// Undoes schemas 92 and 91.
 #[cfg(test)]
 macro_rules! computer_lifecycles_downgrade {
     () => {
-        "DROP TABLE computer_lifecycles; DROP TABLE computer_template_systems; \
-         DROP TABLE computer_templates; DROP TABLE computer_firewall_profiles;\n"
+        concat!(
+            inference_downgrade!(),
+            "DROP TABLE computer_lifecycles; DROP TABLE computer_template_systems; \
+             DROP TABLE computer_templates; DROP TABLE computer_firewall_profiles;\n"
+        )
     };
 }
 
@@ -359,7 +391,7 @@ macro_rules! speed_responses_downgrade {
     };
 }
 
-/// Undoes schemas 91 to 79, including the collection generation triggers.
+/// Undoes schemas 92 to 79, including the collection generation triggers.
 #[cfg(test)]
 macro_rules! collection_generations_downgrade {
     () => {
@@ -880,7 +912,7 @@ const BUCKET_COLUMNS: &str = "bucket_start, provider, provider_account, model, c
     subscription, input_tokens, output_tokens, cache_creation, cache_read, cost, priced_turns, unpriced_turns,
     project, worktree";
 
-const SCHEMA_VERSION: i64 = COMPUTER_LIFECYCLES_VERSION;
+const SCHEMA_VERSION: i64 = COMPUTER_NODES_VERSION;
 const PROVIDER_ACCOUNTS_VERSION: i64 = 85;
 const REASONING_ESTIMATED_VERSION: i64 = 86;
 const ENDPOINT_USAGE_VERSION: i64 = 87;
@@ -888,6 +920,9 @@ const AGENT_HOLDER_VERSION: i64 = 88;
 const SESSION_PROJECTIONS_VERSION: i64 = 89;
 const COMPUTERS_VERSION: i64 = 90;
 const COMPUTER_LIFECYCLES_VERSION: i64 = 91;
+const INFERENCE_VERSION: i64 = 92;
+const BOOT_PURPOSE_VERSION: i64 = 93;
+const COMPUTER_NODES_VERSION: i64 = 94;
 const APPLICATION_ID: i64 = i32::from_be_bytes(*b"CAUD") as i64;
 /// Pages copied per step of the pre-migration backup. The whole file is copied
 /// under the initialization lock, so this only bounds how long the backup holds
@@ -1965,6 +2000,21 @@ const MIGRATIONS: &[Migration] = &[
         to: COMPUTER_LIFECYCLES_VERSION,
         sql: crate::computers::LIFECYCLES,
     },
+    Migration {
+        from: COMPUTER_LIFECYCLES_VERSION,
+        to: INFERENCE_VERSION,
+        sql: crate::usage_ledger::inference::TABLES,
+    },
+    Migration {
+        from: INFERENCE_VERSION,
+        to: BOOT_PURPOSE_VERSION,
+        sql: crate::computers::BOOT_PURPOSE,
+    },
+    Migration {
+        from: BOOT_PURPOSE_VERSION,
+        to: COMPUTER_NODES_VERSION,
+        sql: crate::computers::NODE_BINDINGS,
+    },
 ];
 
 /// Schema 87: a named endpoint's spend is filed under `<class>:<name>`, never
@@ -2501,6 +2551,9 @@ fn full_schema() -> String {
             projections::COLUMNS,
             crate::computers::TABLES,
             crate::computers::LIFECYCLES,
+            crate::usage_ledger::inference::TABLES,
+            crate::computers::BOOT_PURPOSE,
+            crate::computers::NODE_BINDINGS,
         ]
         .concat(),
         usage_ledger = provider_account_names(USAGE_LEDGER_TABLE),
@@ -8266,7 +8319,10 @@ fn archive_directory(
     Ok(Some(path))
 }
 
-fn insert_usage(connection: &Connection, entry: &LedgerEntry) -> Result<(), SessionError> {
+pub(crate) fn insert_usage(
+    connection: &Connection,
+    entry: &LedgerEntry,
+) -> Result<(), SessionError> {
     let (cost, priced, unpriced) = match entry.cost {
         Some(cost) => (cost, 1, 0),
         None => (0.0, 0, 1),
@@ -19097,16 +19153,51 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let migrated = SessionDatabase::open_state(&state).unwrap();
 
         assert_eq!(schema_objects(&migrated), fresh);
-        let kept: (String, String, i64, i64) = migrated
+        let kept: (String, String, i64, i64, String) = migrated
             .connection
             .query_row(
-                "SELECT c.name, l.kind, l.boot, l.revision FROM computers c \
+                "SELECT c.name, l.kind, l.boot, l.revision, l.boot_purpose FROM computers c \
                  JOIN computer_lifecycles l USING (computer_id)",
                 [],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
             )
             .unwrap();
-        assert_eq!(kept, ("old".to_owned(), "independent".to_owned(), 0, 0));
+        assert_eq!(
+            kept,
+            (
+                "old".to_owned(),
+                "independent".to_owned(),
+                0,
+                0,
+                "unconfirmed".to_owned()
+            )
+        );
+    }
+
+    #[test]
+    fn inference_migration_preserves_spend_and_matches_the_fresh_schema() {
+        let (_temp, state) = state_dir();
+        let db = SessionDatabase::open_state(&state).unwrap();
+        let fresh = schema_objects(&db);
+        db.record_usage(&ledger_entry(CWD)).unwrap();
+        let before = db.usage_buckets(None).unwrap();
+        db.connection.execute_batch(inference_downgrade!()).unwrap();
+        db.connection
+            .pragma_update(None, "user_version", COMPUTER_LIFECYCLES_VERSION)
+            .unwrap();
+        drop(db);
+
+        let migrated = SessionDatabase::open_state(&state).unwrap();
+        assert_eq!(schema_objects(&migrated), fresh);
+        assert_eq!(migrated.usage_buckets(None).unwrap(), before);
     }
 
     #[test]
@@ -21255,6 +21346,9 @@ CREATE TABLE subagent_history_items (
         connection
             .execute_batch(
                 &full_schema()
+                    .replace(crate::computers::NODE_BINDINGS, "")
+                    .replace(crate::computers::BOOT_PURPOSE, "")
+                    .replace(crate::usage_ledger::inference::TABLES, "")
                     .replace(crate::computers::LIFECYCLES, "")
                     .replace(crate::computers::TABLES, "")
                     .replace(projections::COLUMNS, "")
@@ -21421,6 +21515,9 @@ CREATE TABLE subagents (
         connection
             .execute_batch(
                 &full_schema()
+                    .replace(crate::computers::NODE_BINDINGS, "")
+                    .replace(crate::computers::BOOT_PURPOSE, "")
+                    .replace(crate::usage_ledger::inference::TABLES, "")
                     .replace(crate::computers::LIFECYCLES, "")
                     .replace(crate::computers::TABLES, "")
                     .replace(projections::COLUMNS, "")

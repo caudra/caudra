@@ -4,6 +4,8 @@ mod admin;
 mod firewall;
 #[path = "templates/initial_home.rs"]
 mod initial_home;
+#[path = "templates/node.rs"]
+mod node;
 
 use std::fs::File;
 use std::future::pending;
@@ -84,6 +86,13 @@ test ! -e /home/private
 #[test_case(DESKTOP_IMAGE_ENV; "desktop_ubuntu")]
 #[test_case(DEV_IMAGE_ENV; "dev_ubuntu")]
 fn stopped_templates_keep_private_homes_separate(image_env: &str) -> Result<()> {
+    with_sandboxes(image_env, exercise)
+}
+
+fn with_sandboxes(
+    image_env: &str,
+    run: impl AsyncFnOnce(&Sandboxes, &Path, &str) -> Result<()>,
+) -> Result<()> {
     if !live() {
         return Ok(());
     }
@@ -102,7 +111,7 @@ fn stopped_templates_keep_private_homes_separate(image_env: &str) -> Result<()> 
                 .config_path(home.join("config.json"))
                 .build()?;
             let sandboxes = context.sandboxes();
-            let result = exercise(&sandboxes, home, &image).await;
+            let result = run(&sandboxes, home, &image).await;
             for name in [FIRST, SECOND, DRAFT] {
                 if let Ok(vm) = sandboxes.get(name).await {
                     let _ = vm.stop().await;

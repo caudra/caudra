@@ -23,7 +23,11 @@ use caudra_computer::fake::CannedExec;
 use caudra_computer::registry::{FIREWALL_PROTOCOL, TEMPLATE_PROTOCOL};
 use caudra_config::LinkService;
 use caudra_config::computers::ComputersConfig;
+use caudra_link::NodeIdentity;
 use caudra_link::control::ProcessKind;
+use caudra_storage::StateDir;
+use caudra_storage::computers::{ComputerRecord, ComputerStore};
+use caudra_storage::id::{ComputerId, NodeId};
 use caudra_storage::sessions::PermissionMode;
 use futures_util::StreamExt;
 use http::{Method, StatusCode};
@@ -34,6 +38,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 use super::{
     ID_FIELD, Linked, NEVER_ECHOED, POLL, StatusStream, TICKET_FIELD, TestNode, WAIT, echoes,
+    eventually, link_hub,
 };
 use crate::acp_socket::{NODE_FIELD, TICKET_PROTOCOL_PREFIX};
 use crate::computer_reach::{LINKED_UNREACHABLE, forwarded};
@@ -44,14 +49,16 @@ use crate::computers::{
     TERMINALS_PATH as COMPUTER_TERMINALS_PATH,
 };
 use crate::events::COMPUTERS_EVENT;
-use crate::link::{LiveNodePolicy, NodePolicy, SESSION_HEADER};
+use crate::link::now_ms;
+use crate::link::registry::computers::ComputerBinding;
+use crate::link::{LinkHub, LiveNodePolicy, NodePolicy, SESSION_HEADER};
 use crate::node::Caller;
 use crate::roots::Roots;
 use crate::routes::NODE_OFFLINE;
 use crate::terminal::{
     TERMINAL_CONNECT_PATH, TERMINAL_PROTOCOL, TERMINAL_TICKET_PATH, TERMINALS_PATH, Terminals,
 };
-use crate::test_server::Reply;
+use crate::test_server::{Reply, TestServer, private_dir};
 
 const NAME: &str = "dev";
 const TEMPLATE_BASE: &str = "desktop-ubuntu";
@@ -83,6 +90,8 @@ const CREATING: &str = "creating";
 const DESKTOP_STREAM_PROTOCOL: u64 = 6;
 const TERMINAL_ID_PLACEHOLDER: &str = "{id}";
 const NEVER_HELLO: &str = "the desktop never said hello";
+const NEVER_ACKED: &str = "the hub did not acknowledge the removed computer";
+const ARCHIVE: [u8; 32] = [7; 32];
 const MORE_CPUS: u32 = 16;
 const REASON_FIELD: &str = "reason";
 const REASON_CHANGED: &str = "changed";
@@ -139,6 +148,124 @@ fn computing() -> (Linked, Arc<ComputerService>) {
 
 fn of(path: &str) -> String {
     path.replace(NAME_PLACEHOLDER, NAME)
+}
+
+fn removed_computer(
+    links: &LinkHub,
+    state: &StateDir,
+    host: NodeId,
+) -> (ComputerBinding, NodeIdentity, ComputerStore) {
+    let registry = &links.pairing.registry;
+    let hub = links.own_id();
+    let mut store = ComputerStore::open(state).unwrap();
+    let computer = ComputerId::generate();
+    let now = now_ms();
+    store
+        .insert(&ComputerRecord {
+            id: computer,
+            name: NAME.into(),
+            backend: "fake".into(),
+            image_ref: IMAGE.into(),
+            image_digest: None,
+            project: None,
+            created_by: "user".into(),
+            created_ms: now,
+            used_ms: now,
+            desktop_port: None,
+            settings: "{}".into(),
+        })
+        .unwrap();
+    let lifecycle = store.lifecycle(computer).unwrap().unwrap();
+    let binding = ComputerBinding {
+        hub,
+        host,
+        computer,
+        revision: lifecycle.revision + 1,
+        boot: lifecycle.boot,
+        expires_at: None,
+    };
+    registry.enable_computer(&binding, now).unwrap();
+    let enrolled = store
+        .enroll_node(&lifecycle, hub, host, ARCHIVE, now)
+        .unwrap();
+    let guest = NodeIdentity::generate().unwrap();
+    registry
+        .pair_computer(&binding, guest.public(), now)
+        .unwrap();
+    assert!(store.remove_if(NAME, computer).unwrap());
+    assert_eq!(
+        store.pending_node_revocations(hub, host, now).unwrap(),
+        [enrolled]
+    );
+    registry
+        .authorize_computer(&binding, guest.public(), now)
+        .unwrap();
+    (binding, guest, store)
+}
+
+#[test]
+fn local_hub_reconciles_removals_at_startup_without_opening_a_vm() {
+    let temp = private_dir();
+    let links = link_hub(&temp.path().canonicalize().unwrap());
+    let here = links.own_id();
+    let (binding, guest, mut store) = removed_computer(&links, &links.store, here);
+    drop(links);
+    let restarted = TestServer::start_claimed_in(temp, Default::default());
+    eventually(NEVER_ACKED, || {
+        store
+            .pending_node_revocations(here, here, now_ms())
+            .unwrap()
+            .is_empty()
+    });
+    let registry = &restarted.server.links().unwrap().pairing.registry;
+    assert!(
+        registry
+            .authorize_computer(&binding, guest.public(), now_ms())
+            .is_err()
+    );
+    assert!(registry.enable_computer(&binding, now_ms()).is_err());
+}
+
+#[test_case(false; "removed_offline")]
+#[test_case(true; "ack_lost")]
+fn host_replays_removals_to_its_hub_on_reconnect(lost_ack: bool) {
+    let Linked {
+        rig,
+        node,
+        open,
+        id,
+    } = Linked::start_with(TestNode::local(Arc::default()).with_store());
+    let links = rig.hub.server.links().unwrap();
+    let registry = &links.pairing.registry;
+    let hub = links.own_id();
+    let host = node.identity.public().node_id();
+    node.lose(open);
+    rig.until_online(&id, false);
+    let state = StateDir::from_path(node.root().to_owned());
+    let (binding, guest, mut store) = removed_computer(links, &state, host);
+    if lost_ack {
+        registry
+            .revoke_computer_bindings(
+                hub,
+                host,
+                &[(binding.computer, binding.revision)].into(),
+                now_ms(),
+            )
+            .unwrap();
+    }
+    let reconnected = node.reconnect(&rig.hub).unwrap();
+    eventually(NEVER_ACKED, || {
+        store
+            .pending_node_revocations(hub, host, now_ms())
+            .unwrap()
+            .is_empty()
+    });
+    assert!(
+        registry
+            .authorize_computer(&binding, guest.public(), now_ms())
+            .is_err()
+    );
+    node.lose(reconnected);
 }
 
 fn json_of(reply: &Reply) -> Value {

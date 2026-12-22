@@ -49,12 +49,17 @@ pub enum FirewallSource {
 pub struct Firewall {
     pub profile: Option<FirewallProfileId>,
     pub policy: String,
+    pub mirror_policy: Option<String>,
     pub revision: u64,
     pub applied_revision: u64,
     pub applied_boot: Option<u64>,
 }
 
 impl Firewall {
+    pub fn effective_policy(&self) -> &str {
+        self.mirror_policy.as_deref().unwrap_or(&self.policy)
+    }
+
     pub fn enforced(&self, boot: u64) -> bool {
         self.applied_boot == Some(boot) && self.applied_revision == self.revision
     }
@@ -124,7 +129,7 @@ impl ComputerStore {
             .ok_or(LifecycleError::Changed(FIREWALL))?;
         let changed = transaction.execute(
             "UPDATE computer_lifecycles SET firewall_profile = ?3, firewall_policy = ?4, \
-                 firewall_revision = ?5 \
+                 firewall_revision = ?5, mirror_policy = NULL \
              WHERE computer_id = ?1 AND firewall_revision = ?2",
             params![
                 computer.to_string(),
@@ -135,6 +140,34 @@ impl ComputerStore {
             ],
         )?;
         if changed == 0 {
+            return Err(LifecycleError::Changed(FIREWALL));
+        }
+        transaction.commit()?;
+        Ok(revision)
+    }
+
+    pub fn set_package_mirrors(
+        &mut self,
+        computer: ComputerId,
+        expected_revision: u64,
+        policy: Option<&str>,
+    ) -> Result<u64, LifecycleError> {
+        let transaction = self.immediate()?;
+        let revision = expected_revision
+            .checked_add(1)
+            .ok_or(LifecycleError::Changed(FIREWALL))?;
+        let changed = transaction.execute(
+            "UPDATE computer_lifecycles SET mirror_policy = ?3, firewall_revision = ?4 \
+             WHERE computer_id = ?1 AND firewall_revision = ?2 AND firewall_revision > 0 \
+             AND (mirror_policy IS NULL) = (?3 IS NOT NULL)",
+            params![
+                computer.to_string(),
+                to_i64(expected_revision, REVISION_FIELD)?,
+                policy,
+                to_i64(revision, REVISION_FIELD)?
+            ],
+        )?;
+        if changed != 1 {
             return Err(LifecycleError::Changed(FIREWALL));
         }
         transaction.commit()?;
@@ -257,7 +290,7 @@ impl ComputerStore {
             });
         }
         transaction.execute(
-            "UPDATE computer_lifecycles SET firewall_revision = firewall_revision + 1 \
+            "UPDATE computer_lifecycles SET firewall_revision = firewall_revision + 1, mirror_policy = NULL \
              WHERE firewall_profile = ?1",
             [profile.get()],
         )?;
@@ -311,7 +344,7 @@ fn firewall_in(
     connection
         .prepare_cached(
             "SELECT l.firewall_profile, coalesce(p.policy, l.firewall_policy), \
-                 l.firewall_revision, l.firewall_applied, l.firewall_applied_boot \
+                 l.firewall_revision, l.firewall_applied, l.firewall_applied_boot, l.mirror_policy \
              FROM computer_lifecycles l \
              LEFT JOIN computer_firewall_profiles p ON p.profile_id = l.firewall_profile \
              WHERE l.computer_id = ?1 AND l.firewall_revision > 0",
@@ -326,6 +359,7 @@ fn firewall_row(row: &Row<'_>) -> Result<Firewall, LifecycleError> {
     Ok(Firewall {
         profile: row.get::<_, Option<i64>>(0)?.map(FirewallProfileId),
         policy: row.get(1)?,
+        mirror_policy: row.get(5)?,
         revision: from_i64(row.get(2)?, REVISION_FIELD)?,
         applied_revision: from_i64(row.get(3)?, APPLIED_FIELD)?,
         applied_boot: applied_boot

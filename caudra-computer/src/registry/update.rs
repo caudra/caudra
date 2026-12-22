@@ -1,20 +1,30 @@
 use std::collections::VecDeque;
+use std::future::pending;
 use std::time::Duration;
 
-use caudra_storage::computers::{ComputerKind, ComputerStoreError};
+use caudra_link::control::ComputerBinding;
+use caudra_link::{ComputerInvitation, NodeId};
+use caudra_storage::auth::now_millis;
+use caudra_storage::computers::{
+    BootPurpose, ComputerKind, ComputerNode, ComputerStoreError, Firewall, LifecycleError,
+};
 use caudra_storage::id::ComputerId;
 use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
+use tokio::time::sleep;
 
 use super::guest::root_script;
+use super::network::FIREWALL;
 use super::{
-    BusyRun, Computer, Computers, NetworkDevice, RegistryError, gone, runtime, until_cancelled,
+    BusyRun, Computer, ComputerState, Computers, NetworkDevice, NodeWork, OperationLock,
+    RegistryError, gone, runtime, until_cancelled,
 };
 #[cfg(debug_assertions)]
 use crate::backend::Command;
 use crate::backend::{BackendError, Cancel, ExecEvent, ExecRun, ExecSpec};
 use crate::firewall::{Mode, Policy, package_mirrors};
+use crate::microsandbox::node::{BuildPin, GuestTarget, NodeLaunch, NodeProcess};
 
 pub(super) const SCRIPT: &str = include_str!("../../../computer-images/update-system.sh");
 pub(super) const ARGV0: &str = "caudra-update";
@@ -24,6 +34,8 @@ pub(super) const MIRRORS: &str = "mirrors";
 pub(super) const UNSUPPORTED_EXIT: i32 = 3;
 pub(super) const UNCHANGED_EXIT: i32 = 4;
 const UPGRADE_TIMEOUT: Duration = Duration::from_secs(60 * 60);
+const NODE_RECHECK: Duration = Duration::from_secs(1);
+const NODE: &str = "computer node";
 const MAX_LINE: usize = 4096;
 const KEPT_LINES: usize = 3;
 const PUBLISH_NOTES: &str = "Package updates";
@@ -280,6 +292,124 @@ impl Computers {
         }
     }
 
+    pub async fn run_node_work<T>(
+        &self,
+        binding: &ComputerNode,
+        boot: u64,
+        work: impl Future<Output = T>,
+    ) -> Result<T, RegistryError> {
+        let active = self.begin_node_work(binding, boot).await?;
+        let name = &active.in_use.name;
+        let revoked = async {
+            loop {
+                sleep(NODE_RECHECK).await;
+                if let Err(error) = self.check_node_boot(name, binding, boot).await {
+                    return error;
+                }
+            }
+        };
+        let expired = async {
+            if let Some(end) = binding.expires_at {
+                sleep(Duration::from_millis(end.saturating_sub(now_millis()))).await;
+            } else {
+                pending().await
+            }
+        };
+        tokio::select! {
+            biased;
+            () = expired => Err(LifecycleError::Changed(NODE).into()),
+            error = revoked => Err(error),
+            result = work => self.check_node_boot(name, binding, boot).await.map(|()| result),
+        }
+    }
+
+    pub(super) async fn begin_node_work(
+        &self,
+        binding: &ComputerNode,
+        boot: u64,
+    ) -> Result<NodeWork, RegistryError> {
+        let id = binding.computer;
+        let record = self.record_of(id).await?;
+        let lock = self.work_lock(id, &record.name, false).await?;
+        self.check_node_boot(&record.name, binding, boot).await?;
+        Ok(NodeWork {
+            _lock: lock,
+            in_use: self.in_use(&record.name),
+        })
+    }
+
+    pub async fn check_node_boot(
+        &self,
+        name: &str,
+        binding: &ComputerNode,
+        boot: u64,
+    ) -> Result<(), RegistryError> {
+        self.node_access(name, binding, boot).await.map(drop)
+    }
+
+    pub async fn start_managed_node(
+        &self,
+        name: &str,
+        node: &ComputerNode,
+        host: NodeId,
+        boot: u64,
+        invitation: Option<ComputerInvitation>,
+    ) -> Result<NodeProcess, RegistryError> {
+        if node.host != host {
+            return Err(LifecycleError::Changed(NODE).into());
+        }
+        let target = GuestTarget::native()
+            .and_then(|target| BuildPin::for_local_hub(target, node.archive_sha256))
+            .map_err(|error| BackendError::Invalid(error.to_string()))?;
+        let _maintenance = self.work_lock(node.computer, name, false).await?;
+        let (computer, _access) = self.node_access(name, node, boot).await?;
+        let launch = NodeLaunch {
+            binding: ComputerBinding {
+                hub: node.hub,
+                host: node.host,
+                computer: node.computer,
+                boot,
+                revision: node.revision,
+                expires_at: node.expires_at,
+            },
+            pin: target,
+            user: computer
+                .settings
+                .node_user()
+                .ok_or(LifecycleError::Changed(NODE))?
+                .to_owned(),
+            private_home: computer.settings.home_gib.is_some(),
+            invitation,
+        };
+        let runtime = runtime(&computer.record, &computer.lifecycle);
+        let process = self.backend.start_node(&runtime, launch).await?;
+        self.check_node_boot(name, node, boot).await?;
+        Ok(process)
+    }
+
+    async fn node_access(
+        &self,
+        name: &str,
+        binding: &ComputerNode,
+        boot: u64,
+    ) -> Result<(Computer, Option<OperationLock>), RegistryError> {
+        let id = binding.computer;
+        let (record, access) = self.access(name, Some(&id)).await?;
+        let state = self.ready_at(&record, Some(boot)).await?;
+        let computer = self.get(&record.name).await?;
+        if computer.lifecycle != state || computer.state != Some(ComputerState::Running) {
+            return Err(RegistryError::Busy(record.name));
+        }
+        self.check_node_firewall(&computer).await?;
+        let active = self
+            .with_store(move |store| store.node_for_boot(id, boot, now_millis()))
+            .await?;
+        if active.as_ref() != Some(binding) || computer.settings.node_user().is_none() {
+            return Err(LifecycleError::Changed(NODE).into());
+        }
+        Ok((computer, access))
+    }
+
     async fn update_checked(
         &self,
         target: &UpdateTarget,
@@ -287,19 +417,54 @@ impl Computers {
         cancel: &Cancel,
     ) -> Result<UpdateResult, RegistryError> {
         let computer = self.get(&target.name).await?;
-        if computer.record.id != target.id {
+        if computer.record.id != target.id
+            || !matches!(
+                (computer.lifecycle.kind, target.template),
+                (ComputerKind::Independent, false) | (ComputerKind::Draft, true)
+            )
+        {
             return Err(RegistryError::Replaced(target.name.clone()));
         }
         if cancel.is_cancelled() {
             return Err(RegistryError::Cancelled(target.name.clone()));
         }
+        let _maintenance = self.work_lock(target.id, &target.name, true).await?;
         let up = computer.state.is_some_and(|state| state.is_up());
-        if !up {
-            report(UpdateProgress::of(UpdatePhase::Starting));
-            self.start(&target.name, Some(&target.id)).await?;
+        let previous = computer.lifecycle.boot;
+        let expected = computer.lifecycle.firewall_revision;
+        let mut firewall = self.stored_firewall(target.id).await?;
+        if firewall.as_ref().map_or(0, |row| row.revision) != expected {
+            return Err(LifecycleError::Changed(FIREWALL).into());
         }
-        let boot = self.lifecycle(target.id).await?.boot;
-        let upgraded = self.upgrade(target, boot, report, cancel).await;
+        if let Some(saved) = &mut firewall
+            && saved.mirror_policy.take().is_some()
+        {
+            saved.revision = if up {
+                self.restore_firewall(target.id, previous, expected)
+                    .await?
+                    .ok_or(LifecycleError::Changed(FIREWALL))?
+            } else {
+                expected + 1
+            };
+        }
+        let boot = if up {
+            previous
+        } else {
+            report(UpdateProgress::of(UpdatePhase::Starting));
+            self.start_checked(
+                &target.name,
+                Some(&target.id),
+                Some(previous),
+                None,
+                Some(expected),
+                BootPurpose::Maintenance,
+            )
+            .await?;
+            previous + 1
+        };
+        let upgraded = self
+            .upgrade(target, boot, firewall.as_ref(), report, cancel)
+            .await;
         if up {
             return Ok(match upgraded? {
                 Upgrade::Changed if target.template => UpdateResult::Unpublished,
@@ -325,6 +490,7 @@ impl Computers {
         &self,
         target: &UpdateTarget,
         boot: u64,
+        firewall: Option<&Firewall>,
         report: Report<'_>,
         cancel: &Cancel,
     ) -> Result<Upgrade, RegistryError> {
@@ -337,20 +503,22 @@ impl Computers {
             Some(UNSUPPORTED_EXIT) => return Ok(Upgrade::Skipped(UNSUPPORTED)),
             _ => return Err(check.failure()),
         }
-        let restricted = match self.stored_firewall(target.id).await? {
-            Some(saved) => Policy::parse(&saved.policy)?.mode != Mode::Internet,
-            None => false,
-        };
-        let saved = if restricted {
+        let mirror_revision = if let Some(saved) = firewall
+            && Policy::parse(&saved.policy)?.mode != Mode::Internet
+        {
             let os_id = check.lines.back().map_or("", String::as_str);
             let Some(mirrors) = package_mirrors(os_id) else {
                 return Ok(Upgrade::Skipped(MIRRORS_BLOCKED));
             };
-            self.open_mirrors(target.id, boot, mirrors).await?
+            self.open_mirrors(target.id, boot, saved, mirrors).await?
         } else {
             None
         };
-        let access = if saved.is_some() { MIRRORS } else { DIRECT };
+        let access = if mirror_revision.is_some() {
+            MIRRORS
+        } else {
+            DIRECT
+        };
         let lines = |line| {
             report(UpdateProgress {
                 phase: UpdatePhase::Upgrading,
@@ -358,8 +526,8 @@ impl Computers {
             });
         };
         let run = self.run_update(target, boot, access, cancel, &lines).await;
-        if let Some(saved) = saved {
-            self.restore_firewall(target.id, boot, saved).await?;
+        if let Some(revision) = mirror_revision {
+            self.restore_firewall(target.id, boot, revision).await?;
         }
         let run = run?;
         match run.code {

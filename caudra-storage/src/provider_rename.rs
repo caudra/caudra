@@ -40,9 +40,10 @@ pub const RENAMED: StateKey = StateKey {
 };
 /// Tables whose `provider` column holds a provider's slug, besides the
 /// usage ledger, whose spend adds up rather than moves.
-const PROVIDER_TABLES: [&str; 10] = [
+const PROVIDER_TABLES: [&str; 11] = [
     "provider_account_health",
     "provider_account_switches",
+    "inference_attempts",
     "cache_warm_episodes",
     "cache_hit_baseline",
     "efficiency_tasks",
@@ -500,8 +501,9 @@ mod tests {
     const UNCOVERED: &str =
         "a column that can name a provider must be renamed or listed as left out";
     /// Columns that look like they name a provider but do not hold its slug.
-    const LEFT_OUT: [(&str, &str); 21] = [
+    const LEFT_OUT: [(&str, &str); 22] = [
         ("usage_ledger", "model"),
+        ("inference_attempts", "model"),
         ("usage_ledger", "provider_account"),
         ("cache_warm_episodes", "provider_account"),
         ("memory_transfers", "to_scope"),

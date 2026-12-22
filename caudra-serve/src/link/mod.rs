@@ -8,6 +8,9 @@ mod acp_scope;
 mod api;
 mod channels;
 mod command;
+mod computer;
+#[cfg(target_os = "linux")]
+pub use computer::managed_computer_node;
 mod controls;
 mod dial;
 mod directory;
@@ -43,6 +46,7 @@ mod projects;
 mod quic;
 mod registry;
 mod relay;
+mod revocations;
 mod routing;
 #[cfg(test)]
 mod tests;
@@ -2376,8 +2380,12 @@ pub(crate) fn hello(identity: &PublicIdentity, instance: Locator, kind: ProcessK
             MEMORY_FEATURE.to_owned(),
             LIBRARY_FEATURE.to_owned(),
             PROJECTS_FEATURE.to_owned(),
+            ChannelKind::ComputerRevocations.as_str().to_owned(),
+            #[cfg(caudra_computers)]
+            ChannelKind::ComputerTunnel.as_str().to_owned(),
         ]),
         required_features: BTreeSet::new(),
+        computer: None,
         policy: Policy::default(),
         label: None,
         management: Management::Operational,

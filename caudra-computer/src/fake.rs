@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use caudra_storage::id::ComputerId;
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 use tokio::sync::mpsc::{Receiver, Sender, channel};
@@ -112,6 +113,7 @@ struct FakeState {
     captures: HashMap<String, FakeCapture>,
     homes: HashMap<String, BTreeMap<String, FakeFile>>,
     launches: Vec<FreshSpec>,
+    node_installs: Vec<(ComputerId, String, [u8; 32])>,
     next_capture: u64,
     commands: HashMap<Command, CannedExec>,
     images: HashMap<String, ImageInfo>,
@@ -143,6 +145,7 @@ struct FakeComputer {
     /// The size it booted with while it runs.
     booted: Option<Size>,
     home: Option<String>,
+    node: Option<ComputerId>,
     expires: Option<Instant>,
     policy: Option<Policy>,
     enforced: Option<Policy>,
@@ -241,6 +244,14 @@ impl FakeComputer {
 }
 
 impl FakeBackend {
+    pub fn node_disks(&self, name: &str) -> Option<ComputerId> {
+        self.state().computers.get(name)?.node
+    }
+
+    pub fn node_installs(&self) -> Vec<(ComputerId, String, [u8; 32])> {
+        self.state().node_installs.clone()
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -466,13 +477,69 @@ impl ComputerBackend for FakeBackend {
 
     async fn verify_home(&self, name: &str, home: &str) -> Result<(), BackendError> {
         self.with_computer(name, |computer| {
-            if computer.home.as_deref() != Some(home) {
+            if computer.home.as_deref() != Some(home) || computer.node.is_some() {
                 return Err(BackendError::Invalid(
                     "the private home disk does not match the computer".into(),
                 ));
             }
             Ok(())
         })
+    }
+
+    async fn verify_boot_home(&self, name: &str, id: ComputerId) -> Result<(), BackendError> {
+        self.with_computer(name, |computer| {
+            if computer.home.as_ref() != Some(&id.to_string())
+                || computer.node.is_some_and(|node| node != id)
+            {
+                return Err(BackendError::Invalid(
+                    "the private home disk does not match the computer".into(),
+                ));
+            }
+            Ok(())
+        })
+    }
+
+    async fn prepare_node_disks(
+        &self,
+        name: &str,
+        id: ComputerId,
+        private_home: bool,
+        enabled: bool,
+    ) -> Result<(), BackendError> {
+        if private_home {
+            self.verify_boot_home(name, id).await?;
+        }
+        self.with_computer(name, |computer| {
+            if computer.state.is_up() {
+                return Err(BackendError::StillRunning(name.into()));
+            }
+            computer.node = enabled.then_some(id);
+            Ok(())
+        })
+    }
+
+    async fn remove_node_disks(&self, _id: ComputerId) -> Result<(), BackendError> {
+        Ok(())
+    }
+
+    async fn reconcile_local_node(
+        &self,
+        name: &str,
+        id: ComputerId,
+        private_home: bool,
+        user: &str,
+        digest: [u8; 32],
+    ) -> Result<(), BackendError> {
+        if private_home {
+            self.verify_boot_home(name, id).await?;
+        }
+        if self.node_disks(name) != Some(id) {
+            return Err(BackendError::NotFound(name.into()));
+        }
+        self.state()
+            .node_installs
+            .push((id, user.to_owned(), digest));
+        Ok(())
     }
 
     async fn remove_home(&self, id: &str) -> Result<(), BackendError> {
@@ -602,6 +669,7 @@ impl ComputerBackend for FakeBackend {
             state: ComputerState::Running,
             booted: None,
             home: None,
+            node: None,
             expires: None,
             policy: policy.clone(),
             enforced: policy,

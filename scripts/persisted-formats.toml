@@ -27,6 +27,18 @@ const = "LIMITS_VERSION"
 kind = "record"
 
 [[tracked]]
+name = "link-computer-invitation"
+path = "caudra-link/src/invitation.rs"
+const = "COMPUTER_INVITATION_VERSION"
+kind = "protocol"
+
+[[tracked]]
+name = "link-computer-hub"
+path = "caudra-link/src/trust.rs"
+const = "COMPUTER_HUB_VERSION"
+kind = "record"
+
+[[tracked]]
 name = "link-hubs"
 path = "caudra-link/src/trust.rs"
 const = "HUBS_VERSION"
@@ -762,6 +774,21 @@ reason = "The caudra.db schema version whose step adds the computers table, trac
 path = "caudra-storage/src/sessions/database.rs"
 const = "COMPUTER_LIFECYCLES_VERSION"
 reason = "The caudra.db schema version whose step adds computer templates, lifecycles and firewall profiles, tracked as SCHEMA_VERSION"
+
+[[exempt]]
+path = "caudra-storage/src/sessions/database.rs"
+const = "INFERENCE_VERSION"
+reason = "The caudra.db schema version whose step adds hub inference receipts, tracked as SCHEMA_VERSION"
+
+[[exempt]]
+path = "caudra-storage/src/sessions/database.rs"
+const = "BOOT_PURPOSE_VERSION"
+reason = "The caudra.db schema version whose step records computer boot purpose, tracked as SCHEMA_VERSION"
+
+[[exempt]]
+path = "caudra-storage/src/sessions/database.rs"
+const = "COMPUTER_NODES_VERSION"
+reason = "The caudra.db schema version whose step records host-side computer bindings and revocations, tracked as SCHEMA_VERSION"
 
 [[exempt]]
 path = "caudra-storage/src/sessions/database.rs"

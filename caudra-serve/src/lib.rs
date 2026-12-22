@@ -221,6 +221,8 @@ pub use instance::{Claim, HTTP_SCHEME, Instance, RECORD_FILE, Running, ServeReco
 #[cfg(unix)]
 pub use instance::{SOCKET_DIRECTORY, SOCKET_FILE};
 pub use interfaces::{PairChoice, find_interface};
+#[cfg(target_os = "linux")]
+pub use link::managed_computer_node;
 pub use link::{
     AttachError, CollectionsError, HeadlessNode, LimitDefaults, LimitsChange, LinkPath, LinkPhase,
     LinkStore, LinkTransport, LinkWatch, LinkedControl, LinkedHubStatus, LinkedProcess,
@@ -938,6 +940,10 @@ impl Server {
         browser::serve_sessions(Arc::clone(&browsers), runtime.handle().clone());
         #[cfg(caudra_computers)]
         {
+            if let Ok(links) = &links {
+                runtime.spawn(Arc::clone(links).reconcile_local_revocations());
+                runtime.spawn(Arc::clone(links).supervise_computers(Arc::clone(&computers)));
+            }
             runtime.spawn(Arc::clone(&computers).reconcile());
             runtime.spawn(Arc::clone(&computers).stop_idle(Arc::clone(&terminals)));
         }

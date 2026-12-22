@@ -1,0 +1,232 @@
+use std::sync::{Arc, Weak};
+
+use axum::extract::State;
+use axum::extract::rejection::JsonRejection;
+use axum::{Extension, Json};
+use caudra_computer::backend::ComputerState;
+use caudra_computer::microsandbox::node::{BuildPin, GuestTarget};
+use caudra_computer::registry::RegistryError;
+use caudra_computer::runtime::home;
+use caudra_link::LinkError;
+use caudra_storage::auth::now_millis;
+use caudra_storage::computers::{ComputerNode, ComputerStore, Lifecycle, LifecycleError};
+use caudra_storage::id::ComputerId;
+use http::StatusCode;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use super::{ComputerRefusal, service, versioned};
+use crate::auth::Principal;
+use crate::link::{LinkHub, spawn_blocking};
+use crate::node::NodeState;
+
+pub(super) const PATH: &str = "/computers/_node";
+pub(super) const PROTOCOL: u32 = 1;
+const WRONG_PROTOCOL: &str = "Update Caudra before changing which computers can run sessions.";
+const CHANGED: &str = "computer node";
+pub(super) const BUILD_MISSING: &str =
+    "Stage a verified Linux build that matches this hub before enabling Caudra.";
+pub(super) const UNSUPPORTED_ACCOUNT: &str =
+    "Caudra needs an Ubuntu or Kali computer with its standard unprivileged user.";
+const LINK_UNAVAILABLE: &str = "Caudra could not confirm the computer's registration with this hub. Check its status and try again.";
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+enum Action {
+    Status {
+        id: ComputerId,
+    },
+    Enable {
+        id: ComputerId,
+        name: String,
+        boot: u64,
+        revision: u64,
+        archive_sha256: [u8; 32],
+    },
+    Disable {
+        id: ComputerId,
+        enrollment: u64,
+    },
+}
+
+#[derive(Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub(super) enum Registration {
+    Disabled,
+    Unconfirmed { enrollment: u64 },
+    Registered { enrollment: u64 },
+    Connected { enrollment: u64, boot: u64 },
+}
+
+fn changed() -> ComputerRefusal {
+    RegistryError::from(LifecycleError::Changed(CHANGED)).into()
+}
+
+fn unavailable(_: LinkError) -> ComputerRefusal {
+    ComputerRefusal::Request {
+        status: StatusCode::SERVICE_UNAVAILABLE,
+        message: LINK_UNAVAILABLE.into(),
+    }
+}
+
+fn verify_cache(digest: [u8; 32]) -> Result<(), ComputerRefusal> {
+    let missing = || ComputerRefusal::Request {
+        status: StatusCode::CONFLICT,
+        message: BUILD_MISSING.into(),
+    };
+    let pin = GuestTarget::native()
+        .and_then(|target| BuildPin::for_local_hub(target, digest))
+        .map_err(|_| missing())?;
+    pin.cached(&home::resolve()?).map_err(|_| missing())?;
+    Ok(())
+}
+
+fn local(
+    store: &ComputerStore,
+    links: &LinkHub,
+    id: ComputerId,
+) -> Result<Option<ComputerNode>, ComputerRefusal> {
+    let node = store.node_enrollment(id).map_err(RegistryError::from)?;
+    if node
+        .as_ref()
+        .is_some_and(|node| node.host != links.own_id() || node.hub != node.host)
+    {
+        return Err(changed());
+    }
+    Ok(node)
+}
+
+pub(super) fn register(
+    store: &mut ComputerStore,
+    links: &LinkHub,
+    reviewed: &Lifecycle,
+    digest: [u8; 32],
+) -> Result<Registration, ComputerRefusal> {
+    let _grant = links.granting();
+    let here = links.own_id();
+    let id = reviewed.computer;
+    let node = match local(store, links, id)? {
+        Some(node)
+            if node.archive_sha256 == digest
+                && store.lifecycle(id).map_err(RegistryError::from)?.as_ref() == Some(reviewed) =>
+        {
+            node
+        }
+        Some(_) => return Err(changed()),
+        None => store
+            .enroll_node(reviewed, here, here, digest, now_millis())
+            .map_err(RegistryError::from)?,
+    };
+    if store
+        .node_for_boot(id, reviewed.boot, now_millis())
+        .map_err(RegistryError::from)?
+        .as_ref()
+        != Some(&node)
+    {
+        return Err(changed());
+    }
+    links
+        .reserve_local_computer(&node, reviewed.boot)
+        .map_err(unavailable)?;
+    Ok(Registration::Registered {
+        enrollment: node.revision,
+    })
+}
+
+pub(super) async fn apply(
+    State(state): State<Arc<NodeState>>,
+    Extension(principal): Extension<Principal>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Result<Json<Registration>, ComputerRefusal> {
+    if !matches!(principal, Principal::Device(_)) {
+        return Err(ComputerRefusal::DeviceOnly);
+    }
+    let links = state
+        .hub_links
+        .as_ref()
+        .and_then(Weak::upgrade)
+        .ok_or(ComputerRefusal::Unavailable)?;
+    let Json(body) = body?;
+    let action = versioned(body, PROTOCOL, WRONG_PROTOCOL)?;
+    let service = service(&state)?;
+    let reviewed = if let Action::Enable {
+        id,
+        name,
+        boot,
+        revision,
+        ..
+    } = &action
+    {
+        let vm = service.computers().await?.get(name).await?;
+        if vm.record.id != *id
+            || vm.lifecycle.boot != *boot
+            || vm.lifecycle.revision != *revision
+            || !matches!(
+                vm.state,
+                Some(ComputerState::Running | ComputerState::Stopped)
+            )
+        {
+            return Err(changed());
+        }
+        if vm.settings.node_user().is_none() {
+            return Err(ComputerRefusal::Request {
+                status: StatusCode::CONFLICT,
+                message: UNSUPPORTED_ACCOUNT.into(),
+            });
+        }
+        Some(vm.lifecycle)
+    } else {
+        None
+    };
+    spawn_blocking(move || {
+        let mut store = ComputerStore::open(&state.state_dir)?;
+        let result = match action {
+            Action::Status { id } => {
+                let Some(node) = local(&store, &links, id)? else {
+                    return Ok(Json(Registration::Disabled));
+                };
+                let enrollment = node.revision;
+                return Ok(Json(
+                    if let Some(boot) = links.connected_local_boot(&node)
+                        && store
+                            .node_for_boot(id, boot, now_millis())
+                            .map_err(RegistryError::from)?
+                            .as_ref()
+                            == Some(&node)
+                    {
+                        Registration::Connected { enrollment, boot }
+                    } else if links.local_computer_reserved(&node).map_err(unavailable)? {
+                        Registration::Registered { enrollment }
+                    } else {
+                        Registration::Unconfirmed { enrollment }
+                    },
+                ));
+            }
+            Action::Enable { archive_sha256, .. } => {
+                verify_cache(archive_sha256)?;
+                register(
+                    &mut store,
+                    &links,
+                    &reviewed.ok_or_else(changed)?,
+                    archive_sha256,
+                )
+            }
+            Action::Disable { id, enrollment } => {
+                let _grant = links.granting();
+                let node = local(&store, &links, id)?
+                    .filter(|n| n.revision == enrollment)
+                    .ok_or_else(changed)?;
+                store.revoke_node(&node).map_err(RegistryError::from)?;
+                links.revoke_local_computer(&node).map_err(unavailable)?;
+                match store.acknowledge_node_revocation(&node) {
+                    Ok(()) | Err(LifecycleError::Changed(_)) => (),
+                    Err(error) => return Err(RegistryError::from(error).into()),
+                }
+                Ok(Registration::Disabled)
+            }
+        };
+        state.projects.changes().computers();
+        result.map(Json)
+    })
+    .await?
+}

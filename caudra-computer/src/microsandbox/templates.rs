@@ -2,6 +2,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
 
+use caudra_storage::id::ComputerId;
 use microsandbox::sandbox::{
     PullPolicy, SandboxBuilder, SandboxConfig, SandboxStatus, VolumeMount,
 };
@@ -10,6 +11,7 @@ use microsandbox::{
     Checkpoint, Context, MicrosandboxError, Snapshot, SnapshotSourceStatus, SnapshotStateKind,
 };
 
+use super::node::NodeDevices;
 use super::policy::{compile_policy, with_policy};
 use super::{MIB_PER_GIB, MicrosandboxBackend, backend_error, headroom, size_of};
 use crate::backend::{
@@ -28,12 +30,20 @@ impl MicrosandboxBackend {
         &self,
         name: &str,
         home: &str,
+        stopping: Option<ComputerId>,
     ) -> Result<(), BackendError> {
         let expected = self.homes.existing(home)?;
         let (saved, active) = self.configs(name).await.map_err(redact)?;
         for config in [Some(saved), active].into_iter().flatten() {
-            if home_mount(&config)? != Some(expected.as_path()) {
-                return Err(unsafe_mounts());
+            if matches!(home_mount(&config), Ok(Some(path)) if path == expected) {
+                continue;
+            }
+            let id = stopping.ok_or_else(unsafe_mounts)?;
+            let devices = NodeDevices::existing(&self.context.config().home(), id)?;
+            if config.spec.vsock.routes.is_empty() {
+                devices.verify_disks_only(&config, Some(&expected))?;
+            } else {
+                devices.verify(&config, Some(&expected))?;
             }
         }
         Ok(())
@@ -222,6 +232,13 @@ impl MicrosandboxBackend {
             .workdir(ROOT)
             .pull_policy(PullPolicy::Never);
         let mut builder = with_policy(builder, policy.clone());
+        let devices = match spec.node {
+            Some(id) => NodeDevices::provision(&self.context.config().home(), id).await,
+            None => None,
+        };
+        if let Some(devices) = &devices {
+            builder = devices.attach(builder);
+        }
         if let Some(port) = &spec.desktop {
             builder = builder.port(port.host, port.guest);
         }
@@ -240,8 +257,12 @@ impl MicrosandboxBackend {
             let saved = record.config().map_err(|_| wrong_settings())?;
             let active = record.active_config().map_err(|_| wrong_settings())?;
             for config in [saved, active.ok_or_else(wrong_settings)?] {
+                if let Some(devices) = &devices {
+                    devices.verify(&config, home.as_deref())?;
+                } else if home_mount(&config)? != home.as_deref() {
+                    return Err(wrong_settings());
+                }
                 if size_of(&config) != spec.size
-                    || home_mount(&config)? != home.as_deref()
                     || config.spec.lifecycle.max_duration_secs
                         != spec.max_duration.map(|limit| limit.as_secs())
                     || config.spec.network.strict
@@ -271,7 +292,10 @@ fn group_missing(store: &Path, id: &str) -> bool {
     }
 }
 
-fn home_mount(config: &SandboxConfig) -> Result<Option<&Path>, BackendError> {
+pub(super) fn home_mount(config: &SandboxConfig) -> Result<Option<&Path>, BackendError> {
+    if !config.spec.vsock.routes.is_empty() {
+        return Err(unsafe_mounts());
+    }
     match config.spec.mounts.as_slice() {
         [] => Ok(None),
         [
@@ -316,11 +340,24 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::symlink;
 
+    use microsandbox::sandbox::{SandboxConfig, VsockRouteSpec, VsockSocketType};
     use tempfile::TempDir;
 
-    use super::group_missing;
+    use super::{group_missing, home_mount};
+    use crate::microsandbox::node::NODE_PORT;
 
     const GROUP: &str = "system-1";
+
+    #[test]
+    fn a_private_route_alone_prevents_capture() {
+        let mut config = SandboxConfig::default();
+        config.spec.vsock.routes.push(VsockRouteSpec {
+            host_socket: GROUP.into(),
+            port: NODE_PORT,
+            socket_type: VsockSocketType::Stream,
+        });
+        assert!(home_mount(&config).is_err());
+    }
 
     #[test]
     fn incomplete_snapshot_or_dangling_link_is_not_an_absent_group() {
