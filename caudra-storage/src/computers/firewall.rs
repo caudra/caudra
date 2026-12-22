@@ -573,9 +573,10 @@ fn mirror_in(
     let profile = mirror.profile.to_string();
     let held = connection
         .prepare_cached(&format!(
-            "SELECT {PROFILE_COLUMNS} FROM computer_firewall_profiles WHERE hub_profile_id = ?1"
+            "SELECT {PROFILE_COLUMNS} FROM computer_firewall_profiles \
+             WHERE hub_profile_id = ?1 AND hub = ?2"
         ))?
-        .query_row([&profile], |row| Ok(profile_row(row)))
+        .query_row([profile.as_str(), hub], |row| Ok(profile_row(row)))
         .optional()?
         .transpose()?;
     let adopted = match (&held, mirror.adopt) {
@@ -975,6 +976,44 @@ mod tests {
             .unwrap();
 
         assert!(other.detached.is_empty());
+    }
+
+    #[test]
+    fn another_hub_giving_the_same_profile_id_never_takes_over_a_copy() {
+        let (_temp, mut store) = fixture();
+        let profile = HubFirewallProfileId::generate();
+        store
+            .sync_mirrors(
+                HUB,
+                TENURE,
+                &[mirror(profile, PROFILE_NAME, OFFLINE)],
+                &[],
+                NOW,
+            )
+            .unwrap();
+
+        let other = store
+            .sync_mirrors(
+                OTHER_HUB,
+                OTHER_TENURE,
+                &[mirror(profile, PROFILE_NAME, INTERNET)],
+                &[],
+                NOW,
+            )
+            .unwrap();
+
+        let [MirrorPlan::Created(_)] = other.plans.as_slice() else {
+            panic!("{other:?}");
+        };
+        let sources = store
+            .profiles()
+            .unwrap()
+            .into_iter()
+            .map(|copy| (copy.source, copy.policy))
+            .collect::<Vec<_>>();
+        assert_eq!(sources.len(), 2);
+        assert!(sources.iter().any(|(source, policy)| policy == OFFLINE
+            && matches!(source, ProfileSource::Hub { hub, .. } if hub == HUB)));
     }
 
     #[test]

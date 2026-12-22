@@ -103,8 +103,8 @@ ALTER TABLE computer_firewall_profiles ADD COLUMN hub TEXT;
 ALTER TABLE computer_firewall_profiles ADD COLUMN tenure TEXT;
 ALTER TABLE computer_firewall_profiles ADD COLUMN hub_profile_id TEXT;
 ALTER TABLE computer_firewall_profiles ADD COLUMN digest TEXT;
-CREATE UNIQUE INDEX computer_firewall_profiles_hub ON computer_firewall_profiles (hub_profile_id)
-    WHERE hub_profile_id IS NOT NULL;
+CREATE UNIQUE INDEX computer_firewall_profiles_hub
+    ON computer_firewall_profiles (hub, hub_profile_id) WHERE hub_profile_id IS NOT NULL;
 "#;
 
 /// Schema 90.
