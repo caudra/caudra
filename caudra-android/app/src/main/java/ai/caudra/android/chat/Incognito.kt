@@ -58,7 +58,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.flow.first
 
-private const val DISCLOSURE = "Read-only. Caudra records usage and your provider receives the messages. This chat stays in memory until you discard it, switch servers or the app closes."
+private const val DISCLOSURE = "Read-only. Caudra records usage and your provider receives the messages. This chat stays in memory until you discard it, switch hubs or the app closes."
 
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable

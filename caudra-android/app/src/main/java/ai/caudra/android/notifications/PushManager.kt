@@ -59,7 +59,7 @@ private const val REGISTRATION_RETRIES = 3
 private const val NOTE = "Caudra notifies you when a session needs you"
 private const val CHOOSE_SERVICE = "Choose an installed push service."
 private const val REGISTRATION_FAILED = "The push service couldn’t register this phone. Try again or choose another service."
-private const val UNAVAILABLE = "This server can’t send push notifications. Check caudra serve on the computer."
+private const val UNAVAILABLE = "This hub can’t send push notifications. Check caudra serve on the hub."
 private val subscriptionFields = listOf("endpoint", "p256dh", "auth")
 
 internal data class PushChannel(val id: String, val name: String, val google: Boolean, val saved: Boolean)
@@ -311,7 +311,7 @@ internal class PushManager(
         val server = selected ?: return
         if (!AppVisibility.visible) return
         collectRemovals()
-        val offer = !store.hasChoice(server.id) && NotificationManagerCompat.from(app).areNotificationsEnabled()
+        val offer = !store.hasChoice(server.id) && (Build.VERSION.SDK_INT >= 33 || NotificationManagerCompat.from(app).areNotificationsEnabled())
         mutable.value = status.value.copy(offer = false, channels = runCatching { channels() }.getOrDefault(emptyList()))
         readFollows(server)
         if (status.value.loading) return
@@ -359,7 +359,7 @@ internal class PushManager(
         call("PUT", PUSH, body)
         val held = JSONObject(call("GET", PUSH))
         if (held.has("endpoint") && held.opt("endpoint") != body.getString("endpoint")) {
-            throw PushProblem("The computer didn’t save this phone’s subscription. Register again.")
+            throw PushProblem("The hub didn’t save this phone’s subscription. Register again.")
         }
         submitted = subscription
         mutable.value = status.value.copy(registered = true)
@@ -451,7 +451,7 @@ internal class PushManager(
             if (!following) LiveCards.disarm(app, id, node, session)
             if (e is ServerError && e.status == 404) throw PushProblem(
                 if (node == "self") "Session not found. Refresh the session list and try again."
-                else "To follow this session, it must be open on the linked computer."
+                else "To follow this session, it must be open on the linked node."
             )
             throw e
         }
@@ -519,7 +519,7 @@ internal class PushManager(
                     e is PushProblem -> e.detail
                     e is ServerError && e.status == 409 && e.body.contains("not_registered") -> {
                         mutable.value = status.value.copy(registered = false)
-                        "This phone isn’t registered on the computer. Choose a push service to register again."
+                        "This phone isn’t registered on the hub. Choose a push service to register again."
                     }
                     e is ServerError && e.status == 409 && e.body.contains("too_many_follows") -> "You can follow eight sessions. Unfollow one to add another."
                     e is ServerError && e.status == 409 -> UNAVAILABLE

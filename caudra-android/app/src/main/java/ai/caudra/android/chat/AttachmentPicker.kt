@@ -49,7 +49,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
-internal const val UNSUPPORTED_ATTACHMENT = "This computer can’t accept one of these files. Remove it to send the message."
+internal const val UNSUPPORTED_ATTACHMENT = "This chat can’t accept one of these files. Remove it to send the message."
 private const val PREVIEW_LIMIT = 4096
 
 internal data class AttachmentSupport(val images: Boolean = false, val text: Boolean = false, val pdf: Boolean = false) {

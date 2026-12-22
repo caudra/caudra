@@ -120,7 +120,7 @@ private enum class Page(val title: String, val icon: ImageVector) {
 
 @Composable
 internal fun SettingsScreen(
-    computer: String, offline: Boolean, origin: String?, push: PushStatus, previews: Boolean,
+    hub: String, offline: Boolean, origin: String?, push: PushStatus, previews: Boolean,
     update: (PhoneOptions) -> Unit, keep: (Boolean) -> Unit, reconnect: () -> Unit, forget: () -> Unit,
     alerts: Boolean, close: () -> Unit, notifications: @Composable () -> Unit,
 ) {
@@ -149,7 +149,7 @@ internal fun SettingsScreen(
                             Choice(Page.Terminal, "${phone.terminalSize} sp", page) { selected = it }
                             Choice(Page.Lock, if (access.enabled) access.delay.label else "Off", page) { selected = it }
                             Choice(Page.Privacy, "Screen security and notification previews", page) { selected = it }
-                            Group("Computer · $computer")
+                            Group("Hub · $hub")
                             val delivery = when {
                                 push.error != null -> "Needs attention"
                                 push.registered -> push.channels.find { it.saved }?.name ?: "On"
@@ -159,7 +159,7 @@ internal fun SettingsScreen(
                             }
                             Choice(Page.Notifications, delivery, page) { selected = it }
                             Choice(Page.Storage, if (previews) "Offline previews on" else "Offline previews off", page) { selected = it }
-                            Choice(Page.Connection, if (offline) "Offline" else "Manage computer", page) { selected = it }
+                            Choice(Page.Connection, if (offline) "Offline" else "Manage hub", page) { selected = it }
                         }
                     }
                     if (wide) VerticalDivider()
@@ -169,7 +169,7 @@ internal fun SettingsScreen(
                             verticalArrangement = Arrangement.spacedBy(12.dp)) {
                             if (wide) Title(page.title)
                             val local = page != Page.Notifications && page != Page.Storage && page != Page.Connection
-                            Text(if (local) "This phone" else "Computer · $computer", color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.titleSmall)
+                            Text(if (local) "This phone" else "Hub · $hub", color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.titleSmall)
                             when (page) {
                                 Page.Appearance -> Column(Modifier.selectableGroup()) {
                                     for (theme in ThemeChoice.entries) {
@@ -190,8 +190,8 @@ internal fun SettingsScreen(
                                 Page.Lock -> LockSettings(access)
                                 Page.Notifications -> notifications()
                                 Page.Privacy -> PrivacySettings(phone, update)
-                                Page.Storage -> OfflinePreviews(computer, previews, keep)
-                                Page.Connection -> Connection(computer, origin, offline, reconnect, forget)
+                                Page.Storage -> OfflinePreviews(hub, previews, keep)
+                                Page.Connection -> Connection(hub, origin, offline, reconnect, forget)
                             }
                         }
                     }
@@ -280,27 +280,27 @@ private fun TerminalSize(size: Int, change: (Int) -> Unit) {
 }
 
 @Composable
-private fun OfflinePreviews(computer: String, enabled: Boolean, keep: (Boolean) -> Unit) {
+private fun OfflinePreviews(hub: String, enabled: Boolean, keep: (Boolean) -> Unit) {
     var confirm by remember { mutableStateOf(false) }
     Preference("Keep offline previews", enabled) { if (it) keep(true) else confirm = true }
     Text("Save recent session titles, project names and message previews on this phone so you can read them offline.")
-    if (confirm) ConfirmSetting("Remove offline previews?", "This clears previews from $computer on this phone. Your chats and queued messages stay where they are.",
+    if (confirm) ConfirmSetting("Remove offline previews?", "This clears previews from $hub on this phone. Your chats and queued messages stay where they are.",
         "Remove", { confirm = false }) { keep(false) }
 }
 
 @Composable
-private fun Connection(computer: String, origin: String?, offline: Boolean, reconnect: () -> Unit, forget: () -> Unit) {
+private fun Connection(hub: String, origin: String?, offline: Boolean, reconnect: () -> Unit, forget: () -> Unit) {
     var confirm by remember { mutableStateOf(false) }
     if (offline) {
-        Text("Can’t reach this computer. Check that Caudra is running and this phone can reach it.")
+        Text("Can’t reach this hub. Check that Caudra Serve is running and this phone can reach it.")
         Button(reconnect) { Text("Reconnect") }
     }
     if (origin != null) {
         Text("Last address", style = MaterialTheme.typography.titleMedium)
         Text(origin)
     }
-    TextButton({ confirm = true }) { Text("Forget this computer", color = MaterialTheme.colorScheme.error) }
-    if (confirm) ConfirmSetting("Forget $computer?", "This removes the connection, drafts and queued messages from this phone. You’ll need a new code to connect again.",
+    TextButton({ confirm = true }) { Text("Forget this hub", color = MaterialTheme.colorScheme.error) }
+    if (confirm) ConfirmSetting("Forget $hub?", "This removes the connection, drafts and queued messages from this phone. You’ll need a new code to connect again.",
         "Forget", { confirm = false }, forget)
 }
 

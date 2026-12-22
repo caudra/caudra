@@ -165,7 +165,7 @@ internal fun Home(sessions: List<Session>, last: String?, open: (Session) -> Uni
             }
         }
         if (lead == null) {
-            item { Text("Start a chat here. Caudra works on your computer and asks you here when it needs an answer.", color = MaterialTheme.colorScheme.onSurfaceVariant) }
+            item { Text("Start a chat to put an agent to work. Requests for your input will appear here.", color = MaterialTheme.colorScheme.onSurfaceVariant) }
         } else {
             item(lead.key) { Priority(lead) { open(lead) } }
         }
@@ -207,7 +207,7 @@ internal fun OfflineHome(copy: SavedSessions?, reconnect: () -> Unit) {
     LazyColumn(contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp)) {
         item {
             Heading("You’re offline")
-            Text("Reconnect to see what’s happening on your computer.")
+            Text("Reconnect to see the latest activity on your hub.")
             Button(reconnect, Modifier.padding(vertical = 16.dp)) { Text("Reconnect") }
         }
         if (copy != null && copy.rows.isNotEmpty()) {

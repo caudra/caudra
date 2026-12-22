@@ -39,7 +39,7 @@ import org.json.JSONObject
 
 private const val UNREADABLE = "Couldn’t read this share. Try sharing again from the original app."
 private const val CHANGED = "This checkout changed. Choose a folder again."
-private const val UNCERTAIN = "Check the folder before trying again. The computer didn’t confirm the upload."
+private const val UNCERTAIN = "Couldn’t confirm the upload. Check the folder before trying again."
 private const val EXISTS = "A file with this name already exists. Rename it or choose another folder."
 
 internal sealed interface ShareState {
@@ -171,7 +171,7 @@ internal class Shares(private val context: Context, private val scope: Coroutine
                 val message = when {
                     failure is ShareError -> failure.message
                     failure is ServerError && failure.status == 409 -> EXISTS
-                    failure is ServerError && failure.status == 413 -> "This file exceeds the computer’s upload limit."
+                    failure is ServerError && failure.status == 413 -> "This file exceeds the upload limit."
                     else -> UNCERTAIN
                 }
                 mutable.value = progress.copy(error = message ?: UNCERTAIN)

@@ -19,9 +19,7 @@ import ai.caudra.android.workspace.ArchivedSessions
 import ai.caudra.android.workspace.Place
 import ai.caudra.android.workspace.SessionActions
 import ai.caudra.android.workspace.catalog
-import android.Manifest
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.Network
@@ -30,7 +28,6 @@ import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
 import androidx.compose.foundation.layout.Box
@@ -101,19 +98,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import androidx.lifecycle.lifecycleScope
-import androidx.lifecycle.withResumed
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
-
-private const val NOTIFICATION_PROMPTED = "notificationPermissionRequested"
 
 class MainActivity : GuardedActivity() {
     private val model by viewModels<HubModel>()
-    private val notifications = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (granted && model.state.value.active != null) model.push.sync()
-    }
     private val connectivity by lazy { getSystemService(ConnectivityManager::class.java) }
     private val changes = object : ConnectivityManager.NetworkCallback() {
         private var addresses: Pair<Network, LinkProperties>? = null
@@ -167,25 +156,7 @@ class MainActivity : GuardedActivity() {
         model.takeNotification()
     }
 
-    private fun requestStartupNotifications() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
-        lifecycleScope.launch {
-            model.state.first { it.ready }
-            lifecycle.withResumed {
-                if (model.shares.active || model.state.value.link != null) return@withResumed
-                val preferences = getSharedPreferences("navigation", MODE_PRIVATE)
-                if (preferences.getBoolean(NOTIFICATION_PROMPTED, false)) return@withResumed
-                preferences.edit().putBoolean(NOTIFICATION_PROMPTED, true).apply()
-                val permission = Manifest.permission.POST_NOTIFICATIONS
-                if (checkSelfPermission(permission) != PackageManager.PERMISSION_GRANTED && !shouldShowRequestPermissionRationale(permission)) {
-                    notifications.launch(permission)
-                }
-            }
-        }
-    }
-
     private fun receive(incoming: Intent) {
-        if (incoming.action == Intent.ACTION_MAIN || incoming.action == null) return requestStartupNotifications()
         if (incoming.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) return
         if (incoming.action == shortcutAction) {
             setIntent(Intent(Intent.ACTION_MAIN))
@@ -370,7 +341,7 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server) {
             model.consumedLink()
             val row = if (link.id == NEW_SESSION) null else state.shortcutSession(link.id)
             if (state.offline || (link.id != NEW_SESSION && row == null)) {
-                val message = if (state.offline) "Reconnect to open this shortcut." else "This chat isn’t available on this computer."
+                val message = if (state.offline) "Reconnect to open this shortcut." else "This chat isn’t available on this hub."
                 Toast.makeText(model.getApplication(), message, Toast.LENGTH_LONG).show()
                 return@LaunchedEffect
             }
@@ -397,7 +368,7 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server) {
         when (target) {
             is NotificationTarget.Chat -> {
                 val row = state.resolve(server, target.node, target.session)
-                if (row == null) scope.launch { snackbar.showSnackbar("This chat isn’t available on this computer.") }
+                if (row == null) scope.launch { snackbar.showSnackbar("This chat isn’t available on this hub.") }
                 else { model.opened(row); selected = row.key }
             }
             is NotificationTarget.App -> { tab = Tab.Apps; appLink = target.name }
@@ -426,7 +397,7 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server) {
                 val status by model.push.status.collectAsStateWithLifecycle()
                 val name = server.label(state.servers)
                 SettingsScreen(
-                    computer = name, offline = state.offline, origin = model.client.lastOrigin(server), push = status,
+                    hub = name, offline = state.offline, origin = model.client.lastOrigin(server), push = status,
                     previews = state.keepPreviews, update = model.phone::update, keep = { model.previews(server, it) },
                     reconnect = model::refresh, forget = { model.forget(server) }, alerts = destination == Overlay.Notifications,
                     close = { overlay = null },
@@ -476,7 +447,7 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server) {
                             Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                                 TextButton({ menu = true }, Modifier.weight(1f, fill = false)) {
                                     Text(server.label(state.servers), Modifier.weight(1f, fill = false), style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                                    Icon(Icons.Rounded.ExpandMore, "Switch server")
+                                    Icon(Icons.Rounded.ExpandMore, "Switch hub")
                                 }
                                 Row {
                                     IconButton({ overlay = Overlay.Inbox }) { Icon(Icons.Rounded.Inbox, "Inbox") }
@@ -569,7 +540,7 @@ private fun Servers(servers: List<Server>, current: Server, lastOrigin: (Server)
     ModalBottomSheet(onDismissRequest = dismiss) {
         Column(Modifier.verticalScroll(rememberScrollState())) {
             Row(Modifier.fillMaxWidth().padding(horizontal = 24.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text("Computers", Modifier.weight(1f), style = MaterialTheme.typography.headlineSmall)
+                Text("Hubs", Modifier.weight(1f), style = MaterialTheme.typography.headlineSmall)
                 TextButton(settings) { Text("Settings") }
             }
             servers.forEach { server ->
@@ -583,7 +554,7 @@ private fun Servers(servers: List<Server>, current: Server, lastOrigin: (Server)
                     if (current.id == server.id) Icon(Icons.Rounded.Check, "Selected")
                 }
             }
-            TextButton(add, Modifier.padding(horizontal = 16.dp)) { Text("Connect another computer") }
+            TextButton(add, Modifier.padding(horizontal = 16.dp)) { Text("Connect another hub") }
         }
     }
 }

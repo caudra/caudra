@@ -93,7 +93,7 @@ internal fun PromptQueue(queue: OwnerQueue, mode: String?, controller: ChatContr
                         Column(Modifier.weight(1f)) {
                             Text(item.summary, maxLines = 4, overflow = TextOverflow.Ellipsis)
                             val details = listOfNotNull(item.controller, item.mode?.replaceFirstChar(Char::uppercase),
-                                "Being edited on the computer".takeIf { item.editing },
+                                "Being edited elsewhere".takeIf { item.editing },
                                 "Prompts can’t move past this step".takeIf { item.lane == Lane.Compact })
                             if (details.isNotEmpty()) Text(details.joinToString(" · "), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }

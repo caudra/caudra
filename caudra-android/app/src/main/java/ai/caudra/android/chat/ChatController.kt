@@ -411,7 +411,7 @@ internal class ChatController(
             when (result.optJSONObject("outcome")?.text("status")) {
                 "applied" -> null
                 "stale" -> QUEUE_STALE
-                "notApplied" -> "The computer didn’t apply that change. Check the latest queue."
+                "notApplied" -> "The queue didn’t change. Check the latest prompts."
                 else -> QUEUE_UNKNOWN
             }
         } catch (cancelled: CancellationException) {
@@ -793,7 +793,7 @@ internal class ChatController(
             target == "" -> UNCERTAIN
             found.isEmpty() -> NO_PROJECTS
             selected == null && target != null -> MOVED
-            catalog.incomplete -> "Some linked computers didn’t respond."
+            catalog.incomplete -> "Some linked nodes didn’t respond."
             else -> null
         }
         mutableState.update { it.copy(places = found, place = selected, fresh = it.fresh.takeIf { selected != null }, notice = notice) }

@@ -28,6 +28,7 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performCustomAccessibilityActionWithLabel
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipe
@@ -43,9 +44,24 @@ private const val SWIPE_MILLIS = 300L
 
 class NavigationGesturesTest {
     @get:Rule val ui = createComposeRule()
-
     private val opened = mutableListOf<EdgeTarget>()
     private val enabled = mutableStateOf(true)
+
+    @Test fun firstRunExplainsHubSetupBeforeAskingForACode() {
+        val links = mutableListOf<String>()
+        ui.setContent { CaudraTheme { Pairing(false, null, null) { links.add(it) } } }
+        ui.onNodeWithText("Connect to your hub").assertIsDisplayed()
+        ui.onNodeWithText("caudra mobile setup").assertIsDisplayed()
+        ui.onNodeWithText("How do I set up a hub?").performScrollTo().performClick()
+        ui.onNodeWithText("Caudra Connect", substring = true).assertIsDisplayed()
+        ui.onNodeWithText("Back to pairing").performScrollTo().performClick()
+        ui.onNodeWithText("Scan QR code").performScrollTo().assertIsDisplayed()
+        ui.onNodeWithText("Paste link").performScrollTo().performClick()
+        ui.onNode(hasSetTextAction()).performTextInput("  test link  ")
+        ui.runOnIdle { assertEquals(emptyList<String>(), links) }
+        ui.onNodeWithText("Connect").performScrollTo().performClick()
+        ui.runOnIdle { assertEquals(listOf("test link"), links) }
+    }
 
     private fun showChat() = ui.setContent {
         CaudraTheme {

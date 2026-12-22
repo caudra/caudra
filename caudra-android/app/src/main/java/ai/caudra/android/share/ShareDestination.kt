@@ -67,7 +67,7 @@ import kotlinx.coroutines.CancellationException
 private const val DIRECT_UNAVAILABLE = "This chat isn’t available. Choose where to add what you shared."
 
 internal enum class Step(val title: String) {
-    Choose("Share to Caudra"), Computer("Choose a computer"), Chat("Add to chat"), Project("Choose a project"),
+    Choose("Share to Caudra"), Hub("Choose a hub"), Chat("Add to chat"), Project("Choose a project"),
     Folder("Choose a folder"), Confirm("Review upload"),
 }
 
@@ -132,9 +132,9 @@ internal fun ShareDestination(model: HubModel, state: HubState, server: Server, 
                     IconButton(::back) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Back") }
                     Text(step.title, style = MaterialTheme.typography.headlineSmall)
                 }
-                if (step != Step.Computer) {
+                if (step != Step.Hub) {
                     val switch = step == Step.Choose && share is ShareState.Ready && state.servers.size > 1
-                    Computer(model, state, server, if (switch) ({ step = Step.Computer }) else null)
+                    Hub(model, state, server, if (switch) ({ step = Step.Hub }) else null)
                 }
                 key(step) {
                     when {
@@ -160,9 +160,9 @@ internal fun ShareDestination(model: HubModel, state: HubState, server: Server, 
                         upload != null -> {
                             Progress(upload, ::back, model.shares::chooseAgain) { step = Step.Chat }
                         }
-                        step == Step.Computer -> LazyColumn {
+                        step == Step.Hub -> LazyColumn {
                             items(state.servers, key = Server::id) { item ->
-                                Computer(model, state, item) {
+                                Hub(model, state, item) {
                                     if (item != server) model.select(item) else back()
                                 }
                             }
@@ -177,7 +177,7 @@ internal fun ShareDestination(model: HubModel, state: HubState, server: Server, 
                                 Search(query, "Search projects and worktrees") { query = it }
                                 val matches = catalog.places.filter { it.workbenchId() != null && it.matches(query) }
                                 LazyColumn {
-                                    if (catalog.incomplete) item { Text("Some computers are unreachable.") }
+                                    if (catalog.incomplete) item { Text("Some linked nodes are unreachable.") }
                                     if (matches.isEmpty()) item { Text("No matching projects.") }
                                     items(matches) { row ->
                                         ListItem({ Text(row.context) }, Modifier.clickable { place = row; folder = ROOT; step = Step.Folder },
@@ -221,7 +221,7 @@ internal fun ShareDestination(model: HubModel, state: HubState, server: Server, 
 private fun location(place: Place, folder: String) = if (folder == ROOT) place.root else "${place.root.trimEnd('/')}/$folder"
 
 @Composable
-private fun Computer(model: HubModel, state: HubState, server: Server, choose: (() -> Unit)?) {
+private fun Hub(model: HubModel, state: HubState, server: Server, choose: (() -> Unit)?) {
     ListItem({ Text(server.label(state.servers)) }, if (choose == null) Modifier else Modifier.clickable(onClick = choose),
         supportingContent = { Text(model.client.lastOrigin(server).orEmpty()) },
         trailingContent = { if (choose != null && state.active == server) Text("Change", color = MaterialTheme.colorScheme.primary) })

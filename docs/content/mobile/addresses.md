@@ -3,7 +3,7 @@ title: "Server addresses"
 description: "The local, Tailscale, and connect addresses Caudra Mobile learns for a server, and how it chooses and checks them."
 ---
 
-When you pair, the app asks the computer for its local, Tailscale, and Connect addresses. It also keeps the address from the sign-in link.
+When you pair, the app asks the hub for its local, Tailscale, and Connect addresses. It also keeps the address from the sign-in link.
 
 ## Address order
 
@@ -13,7 +13,7 @@ After you [rotate the Connect address](/docs/connect/#rotate-the-address), pair 
 
 ## Connection status
 
-Tap the computer name and open `Settings` > `Connection`. `Last address` shows the most recent address. If the computer is offline, tap `Reconnect` to try again.
+Tap the hub name and open `Settings` > `Connection`. `Last address` shows the most recent address. If the hub is offline, tap `Reconnect` to try again.
 
 ## QUIC sockets on Android
 
@@ -44,7 +44,7 @@ A router that forwards a public port to the server's private address has another
 
 ### When an address fails the check
 
-The app refuses redirects and skips addresses that fail verification. If you see `This address did not prove it belongs to the paired server.`, join the computer's network or pair again with a new link.
+The app refuses redirects and skips addresses that fail verification. If you see `This address did not prove it belongs to the paired server.`, join the hub's network or pair again with a new link.
 
 ### Phones and servers without a pairing key
 
@@ -62,5 +62,5 @@ The native Android app requires a pairing key. If the server is too old to suppl
 | Warning | What to do |
 | --- | --- |
 | `The server refused this address. Check the allowed origins on the server.` | Use the address in a fresh pairing link or check `[serve] allowed_origins` |
-| `Sign-in failed. Pair again with a new link.` | Request a fresh link on the computer |
+| `Sign-in failed. Pair again with a new link.` | Request a fresh link on the hub |
 | `Caudra refused a redirect to another address.` | Pair with the server's own address |
