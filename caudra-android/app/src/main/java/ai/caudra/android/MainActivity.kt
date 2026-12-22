@@ -5,6 +5,8 @@ import ai.caudra.android.chat.AttachmentException
 import ai.caudra.android.chat.ChatScreen
 import ai.caudra.android.chat.Draft
 import ai.caudra.android.chat.Incognito
+import ai.caudra.android.computers.COMPUTERS
+import ai.caudra.android.computers.Computers
 import ai.caudra.android.files.ProjectFiles
 import ai.caudra.android.files.rememberProjectFiles
 import ai.caudra.android.inbox.Inbox
@@ -57,6 +59,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Apps
+import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Inbox
@@ -194,7 +197,7 @@ private enum class Tab(val title: Int, val icon: ImageVector) {
     Home(R.string.home, Icons.Rounded.Home), Workspace(R.string.workspace, Icons.Rounded.Workspaces), Apps(R.string.apps, Icons.Rounded.Apps)
 }
 
-private enum class Overlay { Terminals, ResumeTerminal, Inbox, Archived, Notifications, Settings }
+private enum class Overlay { Terminals, ResumeTerminal, Computers, Inbox, Archived, Notifications, Settings }
 private data class Conversation(val session: Session?)
 
 internal fun HubState.resolve(server: Server, node: String, id: String, blocker: String? = null): Session? {
@@ -465,6 +468,7 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server, lock: ((
                     row != null
                 }) { overlay = null }
             }
+            Overlay.Computers -> Computers(remember(server) { model.computers(server) }) { overlay = null }
             Overlay.Archived -> ArchivedSessions(model.client, server, { overlay = null }, model::refresh)
         }
         return
@@ -503,6 +507,7 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server, lock: ((
                                 }
                                 Row {
                                     IconButton({ overlay = Overlay.Inbox }) { Icon(Icons.Rounded.Inbox, "Inbox") }
+                                    IconButton({ overlay = Overlay.Computers }) { Icon(Icons.Rounded.Computer, COMPUTERS) }
                                     IconButton({ overlay = Overlay.Terminals }) { Icon(Icons.Rounded.Terminal, "Terminals") }
                                     if (tab != Tab.Apps) IconButton(::reload) { Icon(Icons.Rounded.Refresh, "Refresh sessions") }
                                 }
