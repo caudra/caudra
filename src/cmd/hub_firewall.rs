@@ -97,12 +97,12 @@ mod computers {
             HubFirewallAction::Assign { id, all: true, .. } => {
                 let edit = reach(true);
                 let review = review_hub_firewall(&running, &id, &edit)?;
-                edit_hub_firewall(&running, &id, edit, review)?.into()
+                edit_hub_firewall(&running, edit, review)?.into()
             }
             HubFirewallAction::Withdraw { id, all: true, .. } => {
                 let edit = reach(false);
                 let review = review_hub_firewall(&running, &id, &edit)?;
-                edit_hub_firewall(&running, &id, edit, review)?.into()
+                edit_hub_firewall(&running, edit, review)?.into()
             }
             HubFirewallAction::Assign { id, nodes, .. } => {
                 assign_hub_firewall(&running, &id, &nodes, true)?
@@ -123,9 +123,10 @@ mod computers {
         })
     }
 
-    /// Saves `edit` of hub profile `id` once the computers its review lists, if any, are
-    /// confirmed, by `confirm` or an answer in a terminal, and answers what to print. A review of
-    /// an empty `edit` that finds nothing held back says so. `None` when nothing was saved.
+    /// Saves `edit` of hub profile `id`, a name or id, once the computers its review lists, if
+    /// any, are confirmed, by `confirm` or an answer in a terminal, and answers what to print. A
+    /// review of an empty `edit` that finds nothing held back says so. `None` when nothing was
+    /// saved.
     fn confirmed_save(
         running: &Running,
         id: &str,
@@ -153,7 +154,7 @@ mod computers {
                 }
             }
         }
-        Ok(Some(edit_hub_firewall(running, id, edit, review)?))
+        Ok(Some(edit_hub_firewall(running, edit, review)?))
     }
 
     /// The rules `input` gives: presets by name, so the hub keeps them, else a policy.

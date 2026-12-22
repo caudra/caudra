@@ -69,8 +69,7 @@ const COMPUTER_COMMAND: &str = "computer";
 const COMPUTER_PATH_SEPARATOR: char = ':';
 const INVALID_FIREWALL_TARGET: &str = "Use ID:BOOT:REVISION from `computer firewall list`.";
 const INVALID_FIREWALL_PROFILE: &str = "Use a profile ID from `computer firewall list`.";
-const MACHINE_PROFILE_FORMAT: &str =
-    "Use NODE:NAME, a node id or self, then the name `computer firewall list` shows.";
+const MACHINE_PROFILE_FORMAT: &str = "Use NODE:NAME: a machine's label, node id, or self, then the name `computer firewall list` shows.";
 /// The one character besides lowercase letters and digits that a computer name holds.
 const COMPUTER_NAME_SEPARATOR: char = '-';
 const DEFAULT_HOME_GIB: u32 = 8;
@@ -791,8 +790,8 @@ pub enum Command {
     },
     /// Create, run, and remove Linux VMs on Linux or Apple Silicon Macs
     Computer {
-        /// Act on the computers of this linked machine, by its id, through the running `caudra
-        /// serve` that links it. This machine's computers when left out
+        /// Act on the computers of this linked machine, by its name or id, through the running
+        /// `caudra serve` that links it. This machine's computers when left out
         #[arg(long, global = true, value_name = "NODE")]
         node: Option<String>,
         #[command(subcommand)]
@@ -2522,7 +2521,8 @@ pub enum HubFirewallAction {
     /// Show a hub profile's presets, rules, and the computers each machine applied it to,
     /// marking those that need a review
     Show {
-        /// The profile's id, as caudra serve firewall list prints it
+        /// The profile's name or id, as caudra serve firewall list prints them
+        #[arg(value_name = "PROFILE")]
         id: String,
         /// Print the profile and its machines as JSON
         #[arg(long)]
@@ -2540,7 +2540,8 @@ pub enum HubFirewallAction {
     /// Rename a hub profile or replace its rules. Every machine that holds it applies the change.
     /// Rules that let computers reach more list those computers first and ask to confirm
     Edit {
-        /// The profile's id, as caudra serve firewall list prints it
+        /// The profile's name or id, as caudra serve firewall list prints them
+        #[arg(value_name = "PROFILE")]
         id: String,
         #[arg(long)]
         name: Option<String>,
@@ -2554,7 +2555,8 @@ pub enum HubFirewallAction {
     /// Let the computers a machine held back a hub profile's rules for take them, after listing
     /// them. Machines hold back rules that let computers nobody reviewed reach more
     Review {
-        /// The profile's id, as caudra serve firewall list prints it
+        /// The profile's name or id, as caudra serve firewall list prints them
+        #[arg(value_name = "PROFILE")]
         id: String,
         /// Save without asking after listing the computers. Required outside a terminal
         #[arg(long)]
@@ -2563,8 +2565,10 @@ pub enum HubFirewallAction {
     /// Give a hub profile to machines: labels or node IDs from caudra serve nodes list, or self
     /// for this hub
     Assign {
-        /// The profile's id, as caudra serve firewall list prints it
+        /// The profile's name or id, as caudra serve firewall list prints them
+        #[arg(value_name = "PROFILE")]
         id: String,
+        /// Machines to give it to: labels or node IDs, or self for this hub
         #[arg(
             value_name = "NODE",
             required_unless_present = "all",
@@ -2578,8 +2582,10 @@ pub enum HubFirewallAction {
     /// Take a hub profile off machines, named as for assign. Their copies keep its rules as
     /// detached profiles
     Withdraw {
-        /// The profile's id, as caudra serve firewall list prints it
+        /// The profile's name or id, as caudra serve firewall list prints them
+        #[arg(value_name = "PROFILE")]
         id: String,
+        /// Machines to take it off: labels or node IDs, or self for this hub
         #[arg(
             value_name = "NODE",
             required_unless_present = "all",
@@ -2592,7 +2598,8 @@ pub enum HubFirewallAction {
     },
     /// Delete a hub profile. Machines that held it keep its rules as detached profiles
     Remove {
-        /// The profile's id, as caudra serve firewall list prints it
+        /// The profile's name or id, as caudra serve firewall list prints them
+        #[arg(value_name = "PROFILE")]
         id: String,
     },
     /// Move a machine's own profile to the hub, which gives it back to that machine. Its

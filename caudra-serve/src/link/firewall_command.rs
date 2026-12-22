@@ -11,7 +11,9 @@ use serde::{Deserialize, Serialize};
 
 use super::NodeView;
 use super::command::unavailable;
-use super::hub_assignments::{FirewallAssignment, HUB_ASSIGNMENTS_PATH, Outcome, Resource};
+use super::hub_assignments::{
+    FirewallAssignment, HUB_ASSIGNMENTS_PATH, Outcome, Resource, UNKNOWN_FIREWALL_PROFILE_KIND,
+};
 use super::hub_firewall::{
     HUB_FIREWALL_IMPORT_PATH, HUB_FIREWALL_PATH, HUB_FIREWALL_PROFILES_PATH, Holder, HolderStatus,
     HubFirewallProfile, HubFirewallReply, ListedProfile, NodeFirewalls,
@@ -43,6 +45,8 @@ const NOT_GIVEN_BACK: &str =
 const NEEDS_REVIEW: &str = "(needs review)";
 const APPLY_NOW: &str = "Machines that hold it apply it now, and offline ones when they reconnect.";
 const KEEP_DETACHED: &str = "Machines that held it keep its rules as a detached profile.";
+const UNKNOWN_PROFILE: &str =
+    "the hub no longer keeps this profile. List them with: caudra serve firewall list";
 
 /// What a hub profile's rules are: a policy, or presets the hub expands, kept by name.
 #[derive(Debug, Clone, Serialize)]
@@ -96,6 +100,7 @@ pub struct HubFirewallReview {
     /// On each machine that holds the profile, the computers whose access widens or that held
     /// back its rules until reviewed. `None` when no computer needs a review.
     pub preview: Option<String>,
+    id: String,
     revision: String,
     reviewed: Option<BTreeMap<String, Vec<ComputerId>>>,
 }
@@ -187,20 +192,17 @@ pub fn hub_firewall_lines(running: &Running, json: bool) -> Result<String, Serve
         .join("\n"))
 }
 
-/// What `caudra serve firewall show` prints: hub profile `id` with its rules, and the computers
-/// each machine said took it, or with `json` the profile and its holders as the hub listed them.
+/// What `caudra serve firewall show` prints: hub profile `profile`, a name or id, with its rules,
+/// and the computers each machine said took it, or with `json` the profile and its holders as
+/// the hub listed them.
 pub fn hub_firewall_profile_lines(
     running: &Running,
-    id: &str,
+    profile: &str,
     json: bool,
 ) -> Result<String, ServeError> {
     let client = Client::new()?;
     let listing = read(&client, running)?;
-    let listed = listing
-        .profiles
-        .iter()
-        .find(|listed| listed.profile.id.to_string() == id)
-        .ok_or_else(|| ServeError::NoSuchHubFirewallProfile { id: id.to_owned() })?;
+    let listed = listed_profile(&listing, profile)?;
     if json {
         return to_json(listed);
     }
@@ -241,21 +243,18 @@ pub fn create_hub_firewall(
     })
 }
 
-/// What saving `edit` of hub profile `id` does to computers, as each machine last said: with
-/// rules that let a computer reach more, every machine that holds it. An `edit` that changes
-/// nothing reviews the machines that held back the profile's rules until reviewed.
+/// What saving `edit` of hub profile `profile`, a name or id, does to computers, as each machine
+/// last said: with rules that let a computer reach more, every machine that holds it. An `edit`
+/// that changes nothing reviews the machines that held back the profile's rules until reviewed.
 pub fn review_hub_firewall(
     running: &Running,
-    id: &str,
+    profile: &str,
     edit: &HubProfileEdit,
 ) -> Result<HubFirewallReview, ServeError> {
     let client = Client::new()?;
     let listing = read(&client, running)?;
-    let listed = listing
-        .profiles
-        .iter()
-        .find(|listed| listed.profile.id.to_string() == id)
-        .ok_or_else(|| ServeError::NoSuchHubFirewallProfile { id: id.to_owned() })?;
+    let listed = listed_profile(&listing, profile)?;
+    let id = listed.profile.id.to_string();
     let next = match &edit.rules {
         Some(HubRules::Policy(policy)) => Some(policy.clone()),
         Some(HubRules::Presets(presets)) => Policy::from_presets(presets).ok(),
@@ -272,6 +271,7 @@ pub fn review_hub_firewall(
     if held.is_empty() {
         return Ok(HubFirewallReview {
             preview: None,
+            id,
             revision: listing.revision,
             reviewed: None,
         });
@@ -311,16 +311,16 @@ pub fn review_hub_firewall(
     let heading = if widens { WIDENS } else { HELD_BACK };
     Ok(HubFirewallReview {
         preview: Some(format!("{heading}\n{}", lines.join("\n"))),
+        id,
         revision: listing.revision,
         reviewed: Some(reviewed),
     })
 }
 
-/// Saves `edit` of hub profile `id`, as `review` read the hub, with the computers it named as
-/// reviewed, and answers what `caudra serve firewall edit` or `review` prints.
+/// Saves `edit` of the hub profile `review` read, as it read the hub, with the computers it named
+/// as reviewed, and answers what `caudra serve firewall edit` or `review` prints.
 pub fn edit_hub_firewall(
     running: &Running,
-    id: &str,
     edit: HubProfileEdit,
     review: HubFirewallReview,
 ) -> Result<String, ServeError> {
@@ -332,7 +332,7 @@ pub fn edit_hub_firewall(
         .json_at(
             &running.record,
             Method::PUT,
-            &profile_path(id),
+            &profile_path(&review.id),
             &review.revision,
             Some(&edit),
             REQUEST_TIMEOUT,
@@ -344,19 +344,18 @@ pub fn edit_hub_firewall(
     ))
 }
 
-/// Deletes hub profile `id`, and answers what `caudra serve firewall remove` prints.
-pub fn remove_hub_firewall(running: &Running, id: &str) -> Result<String, ServeError> {
+/// Deletes hub profile `profile`, a name or id, and answers what `caudra serve firewall remove`
+/// prints.
+pub fn remove_hub_firewall(running: &Running, profile: &str) -> Result<String, ServeError> {
     let client = Client::new()?;
     let listing = read(&client, running)?;
-    let held = listing
-        .profiles
-        .iter()
-        .any(|listed| listed.profile.id.to_string() == id && !listed.holders.is_empty());
+    let listed = listed_profile(&listing, profile)?;
+    let held = !listed.holders.is_empty();
     let saved: Saved = client
         .json_at(
             &running.record,
             Method::DELETE,
-            &profile_path(id),
+            &profile_path(&listed.profile.id.to_string()),
             &listing.revision,
             None::<&()>,
             REQUEST_TIMEOUT,
@@ -369,15 +368,19 @@ pub fn remove_hub_firewall(running: &Running, id: &str) -> Result<String, ServeE
     })
 }
 
-/// Gives hub profile `id` to `nodes` or, unless `give`, takes it off them, and answers what
-/// `caudra serve firewall assign` or `withdraw` prints: how it went on each.
+/// Gives hub profile `profile`, a name or id, to `nodes` or, unless `give`, takes it off them,
+/// and answers what `caudra serve firewall assign` or `withdraw` prints: how it went on each.
 pub fn assign_hub_firewall(
     running: &Running,
-    id: &str,
+    profile: &str,
     nodes: &[String],
     give: bool,
 ) -> Result<HubFirewallSaid, ServeError> {
     let client = Client::new()?;
+    let id = listed_profile(&read(&client, running)?, profile)?
+        .profile
+        .id
+        .to_string();
     let read: Revision = client
         .json(
             &running.record,
@@ -400,7 +403,7 @@ pub fn assign_hub_firewall(
     };
     let changes = Changes {
         changes: [Change {
-            resource: Resource::FirewallProfile(FirewallAssignment { id: id.to_owned() }),
+            resource: Resource::FirewallProfile(FirewallAssignment { id }),
             add,
             remove,
         }],
@@ -441,6 +444,7 @@ pub fn import_hub_firewall(
 ) -> Result<HubFirewallSaid, ServeError> {
     let client = Client::new()?;
     let linked = nodes(&client, running)?;
+    let labels = labels(&linked);
     let node = machine_id(&linked, node)?;
     let on_hub = rename.unwrap_or(name);
     if let Some(taken) = read(&client, running)?
@@ -467,7 +471,7 @@ pub fn import_hub_firewall(
         .into_iter()
         .find(|profile| profile.name == name && profile.is_local())
         .ok_or_else(|| ServeError::NoSuchMachineFirewallProfile {
-            node: node.clone(),
+            node: machine(&node, &labels),
             name: name.to_owned(),
         })?;
     let saved: Saved = client
@@ -484,7 +488,7 @@ pub fn import_hub_firewall(
             REQUEST_TIMEOUT,
         )
         .map_err(refused)?;
-    Ok(imported(name, &node, &saved, &labels(&linked)))
+    Ok(imported(name, &node, &saved, &labels))
 }
 
 /// What moving `node`'s profile `name` to the hub prints, as the hub `saved` it.
@@ -571,13 +575,37 @@ fn refused(error: ServeError) -> ServeError {
     }
 }
 
+/// Hub profile `profile` among `listing`'s, by its id or else its name.
+fn listed_profile<'a>(
+    listing: &'a HubFirewallReply,
+    profile: &str,
+) -> Result<&'a ListedProfile, ServeError> {
+    let profiles = &listing.profiles;
+    profiles
+        .iter()
+        .find(|listed| listed.profile.id.to_string() == profile)
+        .or_else(|| {
+            profiles
+                .iter()
+                .find(|listed| listed.profile.name == profile)
+        })
+        .ok_or_else(|| ServeError::NoSuchHubFirewallProfile {
+            id: profile.to_owned(),
+        })
+}
+
+/// Machine `node` by its label, with its id only when another machine has the same label.
 fn machine(node: &str, labels: &BTreeMap<String, String>) -> String {
     if node == SELF_NODE {
         return THIS_HUB.to_owned();
     }
-    labels
-        .get(node)
-        .map_or_else(|| node.to_owned(), |label| format!("{node} ({label})"))
+    match labels.get(node) {
+        None => node.to_owned(),
+        Some(label) if labels.values().filter(|other| *other == label).count() > 1 => {
+            format!("{label} ({node})")
+        }
+        Some(label) => label.clone(),
+    }
 }
 
 fn profile_line(profile: &HubFirewallProfile) -> String {
@@ -658,7 +686,11 @@ fn result_line(result: &NodeResult, labels: &BTreeMap<String, String>) -> String
         machine(&result.node, labels),
         outcome_text(result.outcome)
     );
-    match result.reason.as_deref().or(result.code.as_deref()) {
+    let code = result.code.as_deref().map(|code| match code {
+        UNKNOWN_FIREWALL_PROFILE_KIND => UNKNOWN_PROFILE,
+        code => code,
+    });
+    match result.reason.as_deref().or(code) {
         Some(said) => format!("{line}: {said}"),
         None => line,
     }
@@ -690,12 +722,15 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        HubProfileEdit, HubRules, ListedProfile, NEEDS_REVIEW, NOT_GIVEN_BACK, Saved, imported,
-        listed_lines,
+        HubFirewallReply, HubProfileEdit, HubRules, ListedProfile, NEEDS_REVIEW, NOT_GIVEN_BACK,
+        Saved, imported, listed_lines, listed_profile, machine,
     };
+    use crate::ServeError;
 
     const PRESETS: &str = "github@1";
     const NODE: &str = "node_laptop";
+    const OTHER_NODE: &str = "node_desk";
+    const LABEL: &str = "laptop";
     const PROFILE: &str = "python";
     const COMPUTER: &str = "dev";
 
@@ -758,5 +793,45 @@ mod tests {
 
         assert!(lines.contains(&format!("presets {PRESETS}")), "{lines}");
         assert_eq!(lines.contains(NEEDS_REVIEW), held_back, "{lines}");
+    }
+
+    #[test_case(false ; "by_its_name")]
+    #[test_case(true ; "by_its_id")]
+    fn a_hub_profile_is_found_by_name_or_id(by_id: bool) {
+        let id = HubFirewallProfileId::generate();
+        let listing: HubFirewallReply = serde_json::from_value(json!({
+            "revision": "1",
+            "profiles": [{
+                "profile": {
+                    "id": id, "name": PROFILE, "policy": Policy::offline(),
+                    "revision": 1, "digest": "d", "updated_ms": 1,
+                },
+                "holders": [],
+            }],
+        }))
+        .unwrap();
+        let key = if by_id {
+            id.to_string()
+        } else {
+            PROFILE.to_owned()
+        };
+
+        assert_eq!(listed_profile(&listing, &key).unwrap().profile.id, id);
+        assert!(matches!(
+            listed_profile(&listing, COMPUTER),
+            Err(ServeError::NoSuchHubFirewallProfile { .. })
+        ));
+    }
+
+    #[test_case(&[(NODE, LABEL)], LABEL ; "by_its_label")]
+    #[test_case(&[(NODE, LABEL), (OTHER_NODE, LABEL)], "laptop (node_laptop)" ; "with_its_id_when_labels_clash")]
+    #[test_case(&[], NODE ; "by_its_id_without_a_label")]
+    fn a_machine_reads_as_its_label(nodes: &[(&str, &str)], expected: &str) {
+        let labels: BTreeMap<String, String> = nodes
+            .iter()
+            .map(|(node, label)| ((*node).to_owned(), (*label).to_owned()))
+            .collect();
+
+        assert_eq!(machine(NODE, &labels), expected);
     }
 }
