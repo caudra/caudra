@@ -84,6 +84,7 @@ pub use templates::initial_home::InitialHomeRequest;
 pub use templates::jobs::ForegroundJob;
 use templates::runtime;
 pub use templates::{DraftRequest, LinkedRequest};
+#[cfg(debug_assertions)]
 pub use update::{CHECK as UPDATE_CHECK, DIRECT as UPDATE_DIRECT, update_command};
 pub use update::{
     FollowerRestart, RestartOutcome, UpdatePhase, UpdatePlan, UpdateProgress, UpdateReport,
