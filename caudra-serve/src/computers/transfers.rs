@@ -1,7 +1,9 @@
 //! Hub-owned transfers. Before the durable handoff we undo the target first; after
 //! it we only roll forward. No timeout or missing link is evidence of a stopped VM.
 
+mod fleet;
 mod plan;
+pub(crate) mod sync;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -28,11 +30,11 @@ use serde_json::{Value, json};
 use tokio::runtime::Handle;
 #[cfg(test)]
 use tokio::sync::Notify;
-use tokio::sync::watch;
+use tokio::sync::{Mutex, watch};
 use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
 
-use self::plan::{Choice, Mode, Plan, Planned};
+use self::plan::{Choice, MirrorPlan, Mode, Plan, Planned};
 use super::relay::Relay;
 use super::transfer::{EXPORTS, IMPORTS, SETTLE, STOP};
 use crate::access::{Action, Requester, Resource};
@@ -44,6 +46,8 @@ use crate::routes::{AppState, reach};
 
 pub(crate) const PATH: &str = "/api/computers/_transfers";
 pub(crate) const PLAN: &str = "/api/computers/_transfers/plan";
+pub(crate) const MIRRORS: &str = "/api/computers/_mirrors";
+pub(crate) const UPDATES: &str = "/api/computers/_updates";
 const JOB: &str = "/api/computers/_transfers/{job}";
 const JOURNAL: &str = "computer-transfer.json";
 const JOURNAL_VERSION: u32 = 1;
@@ -59,6 +63,7 @@ const ONLY_PERSON: &str = "only a person can transfer computers";
 
 #[derive(Default)]
 pub(crate) struct Transfers {
+    stream: Mutex<()>,
     current: watch::Sender<Option<Job>>,
     blocked: OnceLock<String>,
     #[cfg(test)]
@@ -160,6 +165,8 @@ fn conflict(message: impl Into<String>) -> Refusal {
 pub(crate) fn routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
     Router::new()
         .route(PLAN, post(review))
+        .route(MIRRORS, post(sync::apply))
+        .route(UPDATES, post(fleet::apply))
         .route(PATH, post(start))
         .route(JOB, get(status).delete(cancel))
         .route_layer(middleware::from_fn_with_state(Arc::clone(state), person))
@@ -227,6 +234,14 @@ async fn start(
             result: None,
         })
         .collect();
+    items.extend(plan.mirrors.iter().filter(|m| m.explicit).map(|m| Item {
+        node: m.home.clone(),
+        id: m.template,
+        name: m.name.clone(),
+        proposed_name: m.name.clone(),
+        phase: Phase::Preparing,
+        result: None,
+    }));
     items.extend(plan.skipped.into_iter().map(|skip| Item {
         node: skip.node,
         id: skip.id,
@@ -270,7 +285,7 @@ async fn start(
     }) {
         return Err(conflict(error.unwrap_or_else(|| BUSY.into())));
     }
-    tokio::spawn(journal.run(state, plan.items));
+    tokio::spawn(journal.run(state, plan.items, plan.mirrors));
     Ok(Json(job))
 }
 
@@ -312,7 +327,7 @@ impl Transfers {
             Ok(Some(journal)) => {
                 self.current.send_replace(Some(journal.job.clone()));
                 if !journal.job.done {
-                    runtime.spawn(journal.run(Arc::clone(state), Vec::new()));
+                    runtime.spawn(journal.run(Arc::clone(state), Vec::new(), Vec::new()));
                 }
             }
             Ok(None) => (),
@@ -457,7 +472,7 @@ impl Journal {
         }
     }
 
-    async fn run(mut self, state: Arc<AppState>, items: Vec<Planned>) {
+    async fn run(mut self, state: Arc<AppState>, items: Vec<Planned>, mirrors: Vec<MirrorPlan>) {
         let caller = Caller {
             principal: Some(
                 self.device
@@ -469,17 +484,61 @@ impl Journal {
         };
         tokio::select! {
             () = state.stop.cancelled() => (),
-            () = self.process(&state, &caller, items) => (),
+            () = self.process(&state, &caller, items,mirrors) => (),
         }
     }
 
-    async fn process(&mut self, state: &AppState, caller: &Caller, items: Vec<Planned>) {
+    async fn process(
+        &mut self,
+        state: &AppState,
+        caller: &Caller,
+        items: Vec<Planned>,
+        mirrors: Vec<MirrorPlan>,
+    ) {
+        let _stream = state.transfers.stream.lock().await;
         if self.pending.is_some() {
             self.resolve(state, caller, Some(INTERRUPTED.into())).await;
+        }
+        let mut failed = BTreeMap::new();
+        let mut explicit = items.len();
+        for mirror in mirrors {
+            if self.job.cancel.is_cancelled() {
+                break;
+            }
+            let id = mirror.template;
+            let index = if mirror.explicit {
+                explicit
+            } else {
+                items
+                    .iter()
+                    .position(|p| p.source.template == Some(id))
+                    .unwrap_or_default()
+            };
+            let _ = self.phase(state, index, Phase::Capturing);
+            let result = sync::subscribe(state, caller, &self.job, index, &mirror).await;
+            if let Err(error) = &result {
+                failed.insert(id, error.clone());
+            }
+            if mirror.explicit {
+                self.job.items[explicit].result = Some(match result {
+                    Ok(()) => Outcome::Copied { id },
+                    Err(_) if self.job.cancel.is_cancelled() => Outcome::Cancelled,
+                    Err(error) => Outcome::Failed { error },
+                });
+                explicit += 1;
+            }
+            self.persist(state).await;
+            self.show(state);
         }
         for (index, item) in items.into_iter().enumerate() {
             if self.job.cancel.is_cancelled() {
                 break;
+            }
+            if let Some(error) = item.source.template.and_then(|id| failed.get(&id)) {
+                self.job.items[index].result = Some(Outcome::Failed {
+                    error: error.clone(),
+                });
+                continue;
             }
             let claim = ExportClaim {
                 job: self.job.job,

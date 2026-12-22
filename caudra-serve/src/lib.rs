@@ -159,7 +159,10 @@ use apps::AppFrames;
 use assets::{print_assets, web_ui_build};
 use auth::{Auth, Hosts, Principal, Secret};
 #[cfg(caudra_computers)]
-use computers::{ComputerService, transfers::Transfers};
+use computers::{
+    ComputerService,
+    transfers::{Transfers, sync},
+};
 use connect::Connect;
 use device_proof::{KeyAge, PairingKey, PairingUnavailable};
 use device_sessions::DeviceSessions;
@@ -1056,6 +1059,8 @@ impl Server {
         });
         #[cfg(caudra_computers)]
         state.transfers.recover(&state, runtime.handle());
+        #[cfg(caudra_computers)]
+        runtime.spawn(sync::worker(Arc::clone(&state)));
         #[cfg(all(not(test), caudra_computers))]
         computer_reach::serve_sessions(&node_state, &state, runtime.handle().clone());
         #[cfg(all(test, caudra_computers))]

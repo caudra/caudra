@@ -1,6 +1,8 @@
 //! A transfer owns its staging files and imported disks until registration takes them over.
 
 mod independent;
+mod mirrors;
+pub use mirrors::{MirrorAction, Published};
 
 pub use independent::{Candidate, ExportClaim, FirewallBinding, Review};
 pub(super) use independent::{destination, fenced};
@@ -130,6 +132,7 @@ enum Phase {
     Adopting,
     Adopted,
     Committed,
+    Mirroring,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -333,7 +336,7 @@ impl Stage {
         Ok(ImportTicket {
             import: self.id,
             received,
-            verified: self.journal.phase == Phase::Verified,
+            verified: matches!(self.journal.phase, Phase::Verified | Phase::Mirroring),
         })
     }
 }
@@ -661,7 +664,7 @@ impl Computers {
             return Err(invalid(MISSING));
         }
         let imported = stage.imported()?;
-        if stage.journal.phase == Phase::Verified {
+        if matches!(stage.journal.phase, Phase::Verified | Phase::Mirroring) {
             return Ok(imported);
         }
         if !matches!(stage.journal.phase, Phase::Receiving | Phase::Installing) {
@@ -722,7 +725,11 @@ impl Computers {
         if matches!(stage.journal.phase, Phase::Adopting | Phase::Adopted) {
             self.undo_adoption(stage.id).await?;
         }
-        if stage.journal.phase == Phase::Committed {
+        if stage.journal.phase == Phase::Mirroring {
+            if !self.mirror_owns_capture(stage).await? {
+                self.rollback(stage).await?;
+            }
+        } else if stage.journal.phase == Phase::Committed {
             let id = stage.id;
             if self
                 .with_store(move |store| store.lifecycle(id))

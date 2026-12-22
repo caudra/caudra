@@ -4,7 +4,8 @@ use caudra_config::computers::ComputerNetwork;
 use caudra_storage::auth::now_millis;
 use caudra_storage::computers::{
     Claim, ComputerKind, ComputerRecord, ComputerStoreError, Intent, Launch, Lease, Lifecycle,
-    LifecycleError, Origin, Sealed, SystemId, SystemState, Template, TemplateSystem,
+    LifecycleError, Origin, Sealed, SystemId, SystemState, Template, TemplateSource,
+    TemplateSystem,
 };
 use caudra_storage::id::ComputerId;
 use serde::{Deserialize, Serialize};
@@ -234,7 +235,7 @@ impl Computers {
         size: Size,
         home_gib: u32,
     ) -> Result<ComputerRecord, RegistryError> {
-        let draft = self.draft_record(template).await?;
+        let draft = self.record_of(template).await?;
         let mut settings = decode(&draft)?;
         settings.admin = SystemDisk::read(&self.system(system).await?)?.admin;
         settings.cpus = size.cpus;
@@ -357,6 +358,28 @@ impl Computers {
 
     async fn draft_record(&self, template: ComputerId) -> Result<ComputerRecord, RegistryError> {
         let draft = self.template(template).await?;
+        match draft.source {
+            TemplateSource::Mirror { home_node, .. } => {
+                return Err(RegistryError::Invalid(format!(
+                    "This template is a mirror. Edit it on {home_node}."
+                )));
+            }
+            TemplateSource::Detached => {
+                return Err(RegistryError::Invalid(
+                    "This mirror is detached. Make it independent first.".into(),
+                ));
+            }
+            TemplateSource::Local => (),
+        }
+        if self
+            .with_store(move |store| store.lifecycle(template))
+            .await?
+            .is_none()
+        {
+            return Err(RegistryError::Invalid(
+                "This template has published versions but no editable draft.".into(),
+            ));
+        }
         self.expected(&draft.name, Some(&template)).await
     }
 
@@ -419,7 +442,7 @@ impl Computers {
     }
 
     /// What a fresh boot of `record` starts from, and the administrator access it boots with.
-    async fn source_for(
+    pub(super) async fn source_for(
         &self,
         record: &ComputerRecord,
         lease: &Lease,
@@ -452,7 +475,7 @@ impl Computers {
         source: Option<(FreshSource, AdminAccess)>,
         initial_policy: Option<Policy>,
     ) -> Result<(), RegistryError> {
-        let new_home = initial_policy.is_some() && state.kind != ComputerKind::Independent;
+        let new_home = initial_policy.is_some() && !super::transfer::fenced(state);
         let mut settings = decode(record)?;
         if let Some((_, admin)) = source
             && admin != settings.admin
@@ -1053,7 +1076,7 @@ fn check_deadline(state: &Lifecycle, now_ms: u64) -> Result<(), RegistryError> {
     Ok(())
 }
 
-fn private_record(
+pub(super) fn private_record(
     name: &str,
     backend: &str,
     image_ref: String,

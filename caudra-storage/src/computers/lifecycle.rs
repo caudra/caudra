@@ -369,6 +369,9 @@ impl ComputerStore {
                 action: PIN,
             });
         };
+        if lifecycle.pending.is_some() {
+            return Err(LifecycleError::Changed(COMPUTER));
+        }
         if let Some(version) = pinned {
             published_version(&transaction, template, version)?;
         }

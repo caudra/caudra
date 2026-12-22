@@ -2,6 +2,8 @@
 //! them, and the agents of the hub's sessions and command line drive them, while the node takes
 //! an agent's call only from its hub acting for the command line.
 
+mod mirrors;
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::thread;

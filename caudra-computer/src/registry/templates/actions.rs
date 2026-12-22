@@ -1,7 +1,8 @@
 use std::collections::HashMap;
 
 use caudra_storage::computers::{
-    ComputerKind, Intent, Lifecycle, LifecycleError, Reference, SystemId, SystemState, Template,
+    ComputerKind, Intent, Lifecycle, LifecycleError, Mirror, Reference, SystemId, SystemState,
+    Template,
 };
 use caudra_storage::id::ComputerId;
 use serde::{Deserialize, Serialize};
@@ -115,10 +116,16 @@ pub struct TemplateView {
     #[serde(flatten)]
     pub template: Template,
     pub systems: Vec<SystemView>,
+    #[serde(default)]
+    pub mirrors: Vec<Mirror>,
+    #[serde(default)]
+    pub has_draft: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct SystemView {
+    #[serde(default)]
+    pub kept_for_pinned: bool,
     pub id: SystemId,
     pub template: ComputerId,
     pub version: Option<u32>,
@@ -188,6 +195,13 @@ impl Computers {
                 system,
             } => TemplateResult::Revision(self.retire_system(template, revision, system).await?),
             TemplateAction::Admin { id, admin } => {
+                if self
+                    .with_store(move |store| store.template(id))
+                    .await?
+                    .is_some()
+                {
+                    self.draft_record(id).await?;
+                }
                 let name = self.record_of(id).await?.name;
                 TemplateResult::Computer(Box::new(self.set_admin(&name, &id, admin).await?))
             }
@@ -227,6 +241,7 @@ impl Computers {
                         .collect();
                     let admin = SystemDisk::read(&system).ok().map(|disk| disk.admin);
                     systems.push(SystemView {
+                        kept_for_pinned: system.kept_for_pinned,
                         id: system.id,
                         template: template.id,
                         version: system.version,
@@ -240,7 +255,14 @@ impl Computers {
                         admin,
                     });
                 }
-                views.push(TemplateView { template, systems });
+                let mirrors = store.mirrors(template.id, None)?;
+                let has_draft = store.lifecycle(template.id)?.is_some();
+                views.push(TemplateView {
+                    template,
+                    systems,
+                    mirrors,
+                    has_draft,
+                });
             }
             Ok::<_, LifecycleError>(views)
         })

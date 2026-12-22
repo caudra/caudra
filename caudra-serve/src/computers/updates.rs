@@ -24,6 +24,7 @@ use crate::node::NodeState;
 pub(crate) const PATH: &str = "/computers/_updates";
 pub(crate) const PROTOCOL: u32 = 1;
 const HISTORY: Duration = Duration::from_secs(10 * 60);
+const MAX_WAIT: u64 = 30;
 const WRONG_PROTOCOL: &str = "update Caudra on both machines to update computers";
 pub(super) const UNKNOWN_JOB: &str = "this update ended a while ago and is no longer listed";
 const RUNNING: &str = "an update is running already. Wait for it to end or cancel it";
@@ -42,6 +43,8 @@ enum Action {
     List,
     Status {
         job: u64,
+        #[serde(default)]
+        wait: u64,
     },
     Cancel {
         job: u64,
@@ -184,7 +187,9 @@ pub(super) async fn request(
             }
             Ok(json!({"jobs": jobs}))
         }
-        Action::Status { job } => status(service, job).await,
+        Action::Status { job, wait: seconds } => {
+            wait(service, job, Duration::from_secs(seconds.min(MAX_WAIT))).await
+        }
         Action::Cancel { job } => {
             service.updates.cancel(job)?;
             status(service, job).await
@@ -265,8 +270,11 @@ async fn run(
     let results = computers.update_all(&plan.targets, &report, &cancel).await;
     if restart_followers {
         for (index, (target, result)) in plan.targets.iter().zip(&results).enumerate() {
-            if !matches!(result, UpdateResult::Published { .. }) {
+            let UpdateResult::Published { version } = result else {
                 continue;
+            };
+            if let Err(error) = computers.restart_mirrors(target.id, *version).await {
+                tracing::warn!(%error,template=%target.id,"could not queue mirror follower restarts");
             }
             let restarted = match computers.restart_followers(target.id).await {
                 Ok(restarted) => restarted

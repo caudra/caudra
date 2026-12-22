@@ -8,10 +8,12 @@ use super::lifecycle::{
     Claim, ComputerKind, Intent, Lease, LifecycleError, Reference, TEMPLATE, claim_in, held,
     insert_draft, release, required,
 };
-use super::{ComputerRecord, ComputerStore, insert_record, parse_computer_id};
+use super::{
+    ComputerRecord, ComputerStore, TemplateSource, insert_record, mirrors, parse_computer_id,
+};
 use crate::columns::{UnknownVariant, parse_column, text_enum};
 use crate::id::ComputerId;
-use crate::sessions::{SessionError, from_i64, to_i64};
+use crate::sessions::{SessionError, deserialize_json, from_i64, to_i64};
 
 pub(super) const SYSTEM: &str = "template system";
 pub(super) const LAUNCH: &str = "be launched";
@@ -24,8 +26,8 @@ const RETIRE: &str = "be retired again";
 const FORGET: &str = "be forgotten before it is retired";
 const VERSION_FIELD: &str = "computer_template_systems.version";
 const SYSTEM_COLUMNS: &str = "system_id, template_id, version, state, artifact, parent_id, \
-     size_bytes, notes, sealed_ms, published_ms";
-const TEMPLATE_COLUMNS: &str = "template_id, name, current_version, revision, created_ms";
+     size_bytes, notes, sealed_ms, published_ms, kept_for_pinned";
+const TEMPLATE_COLUMNS: &str = "template_id, name, current_version, revision, created_ms, source";
 const TEMPLATE_ID_FIELD: &str = "computer_templates.template_id";
 const SYSTEM_TEMPLATE_FIELD: &str = "computer_template_systems.template_id";
 const STATE_FIELD: &str = "computer_template_systems.state";
@@ -65,6 +67,8 @@ impl fmt::Display for SystemId {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Template {
+    #[serde(default)]
+    pub source: TemplateSource,
     pub id: ComputerId,
     pub name: String,
     pub current: Option<u32>,
@@ -74,6 +78,8 @@ pub struct Template {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TemplateSystem {
+    #[serde(default)]
+    pub kept_for_pinned: bool,
     pub id: SystemId,
     pub template: ComputerId,
     pub version: Option<u32>,
@@ -255,6 +261,7 @@ impl ComputerStore {
                 to_i64(now_ms, PUBLISHED_FIELD)?,
             ],
         )?;
+        mirrors::enqueue(&transaction, template, Some(version))?;
         transaction.commit()?;
         Ok(version)
     }
@@ -279,6 +286,7 @@ impl ComputerStore {
             "UPDATE computer_templates SET current_version = ?2 WHERE template_id = ?1",
             params![template.to_string(), version],
         )?;
+        mirrors::enqueue(&transaction, template, Some(version))?;
         transaction.commit()?;
         Ok(revision)
     }
@@ -313,6 +321,7 @@ impl ComputerStore {
              WHERE template_id = ?1 AND current_version = ?2",
             params![template.to_string(), found.version],
         )?;
+        mirrors::enqueue(&transaction, template, None)?;
         transaction.commit()?;
         Ok(found.artifact)
     }
@@ -515,7 +524,7 @@ fn set_state(
     Ok(())
 }
 
-fn references_in(
+pub(super) fn references_in(
     connection: &Connection,
     system: SystemId,
 ) -> Result<Vec<Reference>, LifecycleError> {
@@ -619,7 +628,7 @@ fn template_required(
     template_in(connection, template)?.ok_or_else(|| LifecycleError::missing(TEMPLATE, template))
 }
 
-fn template_in(
+pub(super) fn template_in(
     connection: &Connection,
     template: ComputerId,
 ) -> Result<Option<Template>, LifecycleError> {
@@ -636,6 +645,7 @@ fn template_row(row: &Row<'_>) -> Result<Template, LifecycleError> {
     let id: String = row.get(0)?;
     let current: Option<i64> = row.get(2)?;
     Ok(Template {
+        source: deserialize_json(&row.get::<_, String>(5)?, "computer_templates.source")?,
         id: parse_computer_id(&id, TEMPLATE_ID_FIELD)?,
         name: row.get(1)?,
         current: current
@@ -651,6 +661,7 @@ fn system_row(row: &Row<'_>) -> Result<TemplateSystem, LifecycleError> {
     let version: Option<i64> = row.get(2)?;
     let published: Option<i64> = row.get(9)?;
     Ok(TemplateSystem {
+        kept_for_pinned: row.get(10)?,
         id: SystemId(row.get(0)?),
         template: parse_computer_id(&template, SYSTEM_TEMPLATE_FIELD)?,
         version: version
@@ -680,7 +691,8 @@ mod tests {
     use super::{Sealed, SystemId, SystemState};
     use crate::computers::tests::{claim, fixture, record};
     use crate::computers::{
-        ComputerStore, Intent, Launch, Lease, LifecycleError, Origin, Reference,
+        ComputerStore, Intent, Launch, Lease, LifecycleError, Mirror, MirrorStatus, Origin,
+        Reference, TemplateSource,
     };
     use crate::id::ComputerId;
 
@@ -738,6 +750,55 @@ mod tests {
     fn edit_draft(store: &mut ComputerStore, template: ComputerId) {
         let lease = begin(store, template, Intent::Start);
         store.finish(&lease, false).unwrap();
+    }
+
+    #[test]
+    fn a_mirror_queues_publications_and_detaches_only_when_its_manager_changes() {
+        let (_home, mut home) = fixture();
+        let (_target, mut target) = fixture();
+        let id = template(&mut home);
+        let subscription = Mirror {
+            node: LINKED.into(),
+            versions: Vec::new(),
+            synced: None,
+            status: MirrorStatus::Synced,
+            pending: Vec::new(),
+            stopping: false,
+            restart: None,
+        };
+        home.save_mirror(id, DRAFT, revision(&home, id), &subscription)
+            .unwrap();
+        let system = seal(&mut home, id, ARTIFACT, None);
+        let version = publish(&mut home, id, system);
+        let queued = &home.mirrors(id, None).unwrap()[0];
+        assert_eq!(queued.status, MirrorStatus::Syncing);
+        assert_eq!(queued.pending, [version]);
+        let metadata = home.get(DRAFT).unwrap().unwrap();
+        let saved = home.system(system).unwrap().unwrap();
+        target
+            .install_mirror(LINKED, DRAFT, &metadata, &saved, Some(version))
+            .unwrap();
+        assert!(target.lifecycle(id).unwrap().is_none());
+        target.detach_unmanaged(DRAFT, Some(LINKED)).unwrap();
+        assert!(matches!(
+            target.template(id).unwrap().unwrap().source,
+            TemplateSource::Mirror { .. }
+        ));
+        target.detach_unmanaged(DRAFT, None).unwrap();
+        assert_eq!(
+            target.template(id).unwrap().unwrap().source,
+            TemplateSource::Detached
+        );
+        assert!(
+            target
+                .install_mirror(LINKED, DRAFT, &metadata, &saved, Some(version))
+                .is_err()
+        );
+        let lease = linked(&mut target, id, None);
+        assert_eq!(
+            target.resolve(lease.computer).unwrap().unwrap().version,
+            Some(version)
+        );
     }
 
     fn linked(store: &mut ComputerStore, template: ComputerId, pinned: Option<u32>) -> Lease {

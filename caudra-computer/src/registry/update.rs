@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::time::Duration;
 
-use caudra_storage::computers::{ComputerKind, ComputerStoreError};
+use caudra_storage::computers::{ComputerKind, ComputerStoreError, TemplateSource};
 use caudra_storage::id::ComputerId;
 use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
@@ -62,6 +62,15 @@ pub struct UpdateSkip {
 pub struct UpdatePlan {
     pub targets: Vec<UpdateTarget>,
     pub skipped: Vec<UpdateSkip>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remote: Vec<MirrorUpdate>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MirrorUpdate {
+    pub home_node: String,
+    pub template: ComputerId,
+    pub linked: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -196,6 +205,25 @@ impl Computers {
                     {
                         Some(draft) => (draft, Some(name)),
                         None => {
+                            if let Some(id) = template
+                                && let TemplateSource::Mirror {
+                                    home_node,
+                                    home_template_id,
+                                } = self.template(id).await?.source
+                            {
+                                if let Some(target) = plan.remote.iter_mut().find(|t| {
+                                    t.template == home_template_id && t.home_node == home_node
+                                }) {
+                                    target.linked.push(name.clone());
+                                } else {
+                                    plan.remote.push(MirrorUpdate {
+                                        home_node,
+                                        template: home_template_id,
+                                        linked: vec![name.clone()],
+                                    });
+                                }
+                                continue;
+                            }
                             plan.skip(name, NO_TEMPLATE);
                             continue;
                         }

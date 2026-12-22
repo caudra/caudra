@@ -13,7 +13,7 @@ use caudra_computer::backend::Digests;
 use caudra_computer::registry::TRANSFER_PROTOCOL;
 use caudra_computer::registry::transfer::{
     ExportClaim, ExportManifest, ExportSource, ExportTicket, ImportTicket, Imported, Inventory,
-    Review,
+    MirrorAction, Review,
 };
 use caudra_storage::id::ComputerId;
 use http::header::{ACCEPT_RANGES, CACHE_CONTROL, CONTENT_RANGE, CONTENT_TYPE, RANGE};
@@ -22,11 +22,13 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::{ComputerRefusal, service, versioned};
+use crate::auth::Principal;
 use crate::media;
-use crate::node::{Caller, NodeState};
+use crate::node::{Caller, NodeState, SELF_NODE};
 use crate::routes::NO_STORE;
 
 pub(super) const EXPORTS: &str = "/computers/_exports";
+pub(crate) const MIRRORS: &str = "/computers/_mirrors";
 pub(super) const IMPORTS: &str = "/computers/_imports";
 pub(super) const STOP: &str = "/computers/_exports/stop";
 pub(super) const SETTLE: &str = "/computers/_exports/settle";
@@ -55,6 +57,7 @@ struct ExportRequest {
 pub(super) fn routes() -> Router<Arc<NodeState>> {
     Router::new()
         .route(EXPORTS, get(review).post(export))
+        .route(MIRRORS, post(mirror))
         .route(STOP, post(stop))
         .route(SETTLE, post(settle))
         .route(EXPORT, delete(delete_export))
@@ -82,6 +85,22 @@ async fn person_only(
         });
     }
     Ok(next.run(request).await)
+}
+
+async fn mirror(
+    State(state): State<Arc<NodeState>>,
+    Extension(caller): Extension<Caller>,
+    Json(action): Json<MirrorAction>,
+) -> Result<Json<Value>, ComputerRefusal> {
+    let manager = match caller.principal {
+        Some(Principal::Hub(hub)) => hub.hub,
+        _ => SELF_NODE.into(),
+    };
+    service(&state)?
+        .mutate(move |computers| async move {
+            Ok(Json(computers.mirror_action(manager, action).await?))
+        })
+        .await
 }
 
 async fn inventory(

@@ -27,6 +27,8 @@ use caudra_link::{
     Channel, ChannelKind, CloseCode, Link, LinkError, Management, OpenHeader, Responder,
 };
 use caudra_storage::hub_managed::hub_managed_dir;
+#[cfg(caudra_computers)]
+use caudra_storage::{StateDir, computers::ComputerStore, sessions::SESSIONS_DB_FILE};
 use futures_lite::future;
 use futures_lite::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, split};
 use serde::{Deserialize, Serialize};
@@ -43,6 +45,8 @@ use crate::manage::library::mirror::{
     self, Manifest, ManifestEntry, ManifestFile, ManifestState, MirrorLock, read_manifest,
 };
 use crate::manage::library::store::file_digest;
+#[cfg(caudra_computers)]
+use crate::node::SELF_NODE;
 
 /// What a `library` channel's frames speak, which the node's hello names.
 /// The hub closes a channel whose hello names another.
@@ -801,6 +805,18 @@ fn settle_locked(
         .managing()?
         .map(|(hub, enrollment)| (hub, enrollment.tenure().clone()));
     let managing_hub = managing.as_ref().map(|(hub, _)| hub.as_str());
+    #[cfg(caudra_computers)]
+    if store.root().join(SESSIONS_DB_FILE).is_file() {
+        let state = StateDir::from_path(store.root().to_owned());
+        match ComputerStore::open(&state) {
+            Ok(mut computers) => {
+                if let Err(error) = computers.detach_unmanaged(SELF_NODE, managing_hub) {
+                    tracing::warn!(%error,"cannot detach unmanaged template mirrors");
+                }
+            }
+            Err(error) => tracing::warn!(%error,"cannot open template mirrors"),
+        }
+    }
     let own = store.identity().public().node_id().to_string();
     let written_by = match read_manifest(root) {
         ManifestState::Current(manifest) => Some(manifest.hub),

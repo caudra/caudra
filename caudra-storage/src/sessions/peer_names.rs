@@ -290,6 +290,7 @@ mod tests {
         database
             .connection
             .execute_batch(concat!(
+                template_mirrors_downgrade!(),
                 computer_lifecycles_downgrade!(),
                 computers_downgrade!(),
                 session_projections_downgrade!(),

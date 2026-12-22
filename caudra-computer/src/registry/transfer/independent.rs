@@ -1,18 +1,19 @@
+use std::collections::BTreeMap;
 use std::env::consts::ARCH;
 
 use caudra_config::computers::ComputerNetwork;
 use caudra_storage::computers::{
-    ComputerKind, ComputerRecord, Firewall, Intent, Lifecycle, Origin, Template,
+    ComputerKind, ComputerRecord, Firewall, Intent, Lifecycle, Mirror, Origin, Template,
 };
 use caudra_storage::id::ComputerId;
 use serde::{Deserialize, Serialize};
 
-use super::{GIB, INVALID, Kind, Phase, Stage, TRANSFER_PROTOCOL, invalid, storage};
+use super::{GIB, INVALID, Kind, Phase, Published, Stage, TRANSFER_PROTOCOL, invalid, storage};
 use crate::backend::{BackendError, FreshSource};
 use crate::catalog::oci_arch;
 use crate::firewall::Policy;
 use crate::name;
-use crate::registry::templates::claim;
+use crate::registry::templates::{claim, runtime};
 use crate::registry::{
     Computer, ComputerSettings, Computers, RegistryError, decode, volatile_desktop,
 };
@@ -47,6 +48,9 @@ pub struct Candidate {
     pub id: ComputerId,
     pub name: String,
     pub kind: ComputerKind,
+    pub template: Option<ComputerId>,
+    pub pinned: Option<u32>,
+    pub version: Option<u32>,
     pub running: bool,
     pub busy: bool,
     pub boot: u64,
@@ -60,10 +64,16 @@ pub struct Candidate {
 #[derive(Serialize, Deserialize)]
 pub struct Review {
     pub protocol: u32,
+    #[serde(default)]
+    pub mirror_protocol: u32,
     pub arch: String,
     pub free_bytes: u64,
     pub computers: Vec<Candidate>,
     pub templates: Vec<Template>,
+    #[serde(default)]
+    pub versions: Vec<Published>,
+    #[serde(default)]
+    pub mirrors: BTreeMap<ComputerId, Vec<Mirror>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -118,6 +128,15 @@ impl Computers {
             id,
             name: computer.record.name,
             kind: state.kind,
+            template: state.template,
+            pinned: state.pinned,
+            version: match (state.kind, state.template, state.pinned) {
+                (ComputerKind::Linked, Some(template), None) => self
+                    .with_store(move |store| store.template(template))
+                    .await?
+                    .and_then(|t| t.current),
+                _ => state.pinned,
+            },
             running: computer.state.is_some_and(|s| s.is_up()),
             busy: state.pending.is_some()
                 || computer.progress.is_some()
@@ -127,11 +146,15 @@ impl Computers {
             settings_revision: settings.revision,
             firewall_revision: state.firewall_revision,
             firewall,
-            size_bytes: u64::from(
-                settings
-                    .disk_gib
-                    .saturating_add(settings.home_gib.unwrap_or_default()),
-            ) * GIB,
+            size_bytes: if state.kind == ComputerKind::Linked {
+                u64::from(settings.home_gib.unwrap_or_default()) * GIB
+            } else {
+                u64::from(
+                    settings
+                        .disk_gib
+                        .saturating_add(settings.home_gib.unwrap_or_default()),
+                ) * GIB
+            },
         })
     }
 
@@ -140,12 +163,27 @@ impl Computers {
         for computer in self.list().await? {
             computers.push(self.candidate(computer).await?);
         }
+        let templates = self.templates().await?;
+        let mut versions = Vec::new();
+        let mut mirrors = BTreeMap::new();
+        for t in &templates {
+            let id = t.id;
+            versions.extend(self.published(id).await?);
+            mirrors.insert(
+                id,
+                self.with_store(move |store| store.mirrors(id, None))
+                    .await?,
+            );
+        }
         Ok(Review {
             protocol: TRANSFER_PROTOCOL,
+            mirror_protocol: TRANSFER_PROTOCOL,
             arch: oci_arch(ARCH).into(),
             free_bytes: self.backend.free_bytes()?,
             computers,
-            templates: self.templates().await?,
+            templates,
+            versions,
+            mirrors,
         })
     }
 
@@ -157,7 +195,8 @@ impl Computers {
         let computer = self.get(&source.name).await?;
         let state = computer.lifecycle.clone();
         if source.busy
-            || source.kind != ComputerKind::Independent
+            || source.kind == ComputerKind::Disposable
+            || (source.kind == ComputerKind::Draft && request.moving)
             || &self.candidate(computer).await? != source
         {
             return Err(invalid(CHANGED));
@@ -165,7 +204,11 @@ impl Computers {
         let plan = serde_json::to_string(request).map_err(invalid)?;
         self.begin_operation(&state, Intent::Export, Some(plan))
             .await?;
-        self.halt(&record, &state).await?;
+        if state.kind == ComputerKind::Linked {
+            self.end_boot(&record, &state, true).await?;
+        } else {
+            self.halt(&record, &state).await?;
+        }
         if record.desktop_port.is_some() {
             self.retire_disk_password(&record).await?;
         }
@@ -212,7 +255,15 @@ impl Computers {
         } else if state.revision != source.revision.saturating_add(2) || state.boot != source.boot {
             return Ok(());
         }
-        if source.running && !self.backend.info(&record.name).await?.state.is_up() {
+        if source.running
+            && (state.kind == ComputerKind::Linked
+                || !self
+                    .backend
+                    .info(&runtime(&record, &state))
+                    .await?
+                    .state
+                    .is_up())
+        {
             let start = if volatile_desktop(&decode(&record)?) {
                 self.start_private(&record, &self.lifecycle(id).await?, None)
                     .await
@@ -240,19 +291,26 @@ impl Computers {
             return Err(invalid(NOT_VERIFIED));
         }
         let manifest = stage.manifest()?;
-        if !matches!(manifest.kind, Kind::Independent) {
-            return Err(invalid(INVALID));
-        }
+        let kind = match manifest.kind {
+            Kind::Independent => ComputerKind::Independent,
+            Kind::Linked => ComputerKind::Linked,
+            Kind::Draft => ComputerKind::Draft,
+            Kind::Template => return Err(invalid(INVALID)),
+        };
+        let lifecycle: Lifecycle =
+            serde_json::from_value(manifest.record["lifecycle"].clone()).map_err(invalid)?;
         let source: ComputerRecord =
             serde_json::from_value(manifest.record["computer"].clone()).map_err(invalid)?;
         let settings = decode(&source)?;
-        if settings.disk_gib != manifest.root_gib
+        if lifecycle.kind != kind
+            || (kind == ComputerKind::Linked && lifecycle.template.is_none())
+            || (kind != ComputerKind::Linked && settings.disk_gib != manifest.root_gib)
             || settings.home_gib.is_some() != stage.imported()?.home.is_some()
         {
             return Err(invalid(INVALID));
         }
         settings.admin.check(&settings.capabilities)?;
-        let mut record = self.clone_record(&source, ComputerKind::Independent, name, None)?;
+        let mut record = self.clone_record(&source, kind, name, None)?;
         record.id = id;
         let _lifecycle = self.lifecycle.lock().await;
         let _lock = self.operation_lock(id, name).await?;
@@ -260,11 +318,20 @@ impl Computers {
         stage.journal.phase = Phase::Adopting;
         stage.save()?;
         self.with_store(move |store| {
-            store.insert_as(
-                &record,
-                &Origin::Independent { from: None },
-                &claim(Some(ADOPT.into())),
-            )
+            let claim = claim(Some(ADOPT.into()));
+            if kind == ComputerKind::Draft {
+                return store
+                    .create_template(&record, &record.name, &claim)
+                    .map(|(_, lease)| lease);
+            }
+            let origin = match lifecycle.template.filter(|_| kind == ComputerKind::Linked) {
+                Some(template) => Origin::Linked {
+                    template,
+                    pinned: lifecycle.pinned,
+                },
+                None => Origin::Independent { from: None },
+            };
+            store.insert_as(&record, &origin, &claim)
         })
         .await?;
         Ok(())
@@ -289,8 +356,19 @@ impl Computers {
             serde_json::from_value(manifest.record["firewall"].clone()).map_err(invalid)?;
         let FirewallBinding::Inline(policy) =
             FirewallBinding::resolve(&decode(&source)?, firewall)?;
-        let capture = stage.imported()?.capture.ok_or_else(|| invalid(INVALID))?;
-        let fresh = (FreshSource::Capture(capture), decode(&record)?.admin);
+        let fresh = if state.kind == ComputerKind::Linked {
+            let version =
+                serde_json::from_value(manifest.record["version"].clone()).map_err(invalid)?;
+            self.source_for(
+                &record,
+                &state.lease().ok_or_else(|| invalid(WRONG_JOB))?,
+                Some(version),
+            )
+            .await?
+        } else {
+            let capture = stage.imported()?.capture.ok_or_else(|| invalid(INVALID))?;
+            (FreshSource::Capture(capture), decode(&record)?.admin)
+        };
         let _capacity = self.ensure_capacity().await?;
         // The SDK materializes a snapshot by launching it. Keep the create fence until
         // that first boot has prepared the private control files and restored the power state.
@@ -307,7 +385,8 @@ impl Computers {
             return Err(error);
         }
         if !start {
-            self.end_boot(&record, &state, false).await?;
+            self.end_boot(&record, &state, state.kind == ComputerKind::Linked)
+                .await?;
         }
         stage.journal.phase = Phase::Adopted;
         stage.save()
@@ -319,7 +398,7 @@ impl Computers {
         // from the missing stage alone: registration must have released its fence.
         if !root.join(id.to_string()).try_exists().map_err(storage)? {
             let state = self.lifecycle(id).await?;
-            return if state.kind == ComputerKind::Independent && !adopting(&state) {
+            return if !adopting(&state) {
                 Ok(())
             } else {
                 Err(invalid(NOT_VERIFIED))
@@ -340,11 +419,14 @@ impl Computers {
                 Err(invalid(WRONG_JOB))
             };
         }
-        if start && !self.backend.info(&record.name).await?.state.is_up() {
+        let name = runtime(&record, &state);
+        if start && !self.backend.info(&name).await?.state.is_up() {
             let _capacity = self.ensure_capacity().await?;
             self.boot_private(&record, &state, None, None).await?;
         }
-        if self.backend.info(&record.name).await?.state.is_up() != start {
+        if (start || state.kind != ComputerKind::Linked)
+            && self.backend.info(&name).await?.state.is_up() != start
+        {
             return Err(invalid(CHANGED));
         }
         stage.journal.phase = Phase::Committed;

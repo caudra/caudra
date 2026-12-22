@@ -4,6 +4,7 @@
 
 mod firewall;
 mod lifecycle;
+mod mirrors;
 mod templates;
 
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
@@ -16,6 +17,8 @@ pub use lifecycle::{
     Claim, ComputerKind, Intent, Launch, Lease, Lifecycle, LifecycleError, Origin, Pending,
     Reference,
 };
+pub(crate) use mirrors::TEMPLATE_MIRRORS;
+pub use mirrors::{Mirror, MirrorStatus, TemplateSource};
 pub use templates::{Sealed, SystemId, SystemState, Template, TemplateSystem};
 
 use crate::StateDir;

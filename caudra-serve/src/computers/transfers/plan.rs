@@ -2,13 +2,14 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use caudra_computer::name::{self, MAX_NAME_CHARS};
+use caudra_computer::registry::TRANSFER_PROTOCOL;
 use caudra_computer::registry::transfer::{Candidate, Review};
-use caudra_storage::computers::ComputerKind;
+use caudra_storage::computers::{ComputerKind, MirrorStatus, TemplateSource};
 use caudra_storage::id::ComputerId;
 use http::StatusCode;
 use serde::{Deserialize, Serialize};
 
-use super::{AppState, Caller, EXPORTS, Refusal, Remote, conflict};
+use super::{AppState, Caller, EXPORTS, Refusal, Remote, conflict, sync, upgrade};
 
 const GIB: u64 = 1 << 30;
 const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
@@ -16,8 +17,9 @@ const NO_ITEMS: &str = "choose one or more computers";
 const MISSING: &str = "the computer no longer exists";
 const REPEATED: &str = "choose each computer only once";
 const TEMPORARY: &str = "temporary";
-const TEMPLATE: &str = "transferring templates and drafts is not supported yet";
-const LINKED: &str = "transferring computers linked to a template is not supported yet";
+const TEMPLATE: &str = "Choose Copy as new template to copy a draft.";
+const LINKED: &str = "Wait for the template mirror to sync, or choose its home machine.";
+const NO_VERSION: &str = "Publish a template version first.";
 const BUSY: &str = "this computer is busy or missing its disk";
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -31,6 +33,26 @@ pub(super) enum Mode {
 struct Selected {
     node: String,
     id: ComputerId,
+    kind: Option<String>,
+    template_mode: Option<TemplateMode>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum TemplateMode {
+    Mirror,
+    Fork,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(super) struct MirrorPlan {
+    pub home: String,
+    pub template: ComputerId,
+    pub name: String,
+    pub versions: Vec<u32>,
+    pub size_bytes: u64,
+    pub existing: bool,
+    pub explicit: bool,
 }
 
 #[derive(Deserialize)]
@@ -38,6 +60,7 @@ pub(super) struct Choice {
     items: Vec<Selected>,
     to: String,
     mode: Mode,
+    template_mode: Option<TemplateMode>,
 }
 
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
@@ -46,6 +69,8 @@ pub(super) struct Planned {
     #[serde(flatten)]
     pub source: Candidate,
     pub proposed_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub template_mode: Option<TemplateMode>,
 }
 
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
@@ -71,6 +96,7 @@ pub(super) struct Plan {
     pub to: String,
     pub mode: Mode,
     pub items: Vec<Planned>,
+    pub mirrors: Vec<MirrorPlan>,
     pub skipped: Vec<Skipped>,
     target: Totals,
 }
@@ -87,6 +113,22 @@ impl Plan {
         mut names: BTreeMap<ComputerId, String>,
         mut occupied: HashSet<String>,
     ) -> Result<(), Refusal> {
+        for mirror in &mut self.mirrors {
+            if !mirror.existing {
+                if mirror.explicit
+                    && let Some(name) = names.remove(&mirror.template)
+                {
+                    mirror.name = name;
+                }
+                name::validate(&mirror.name).map_err(|e| conflict(e.to_string()))?;
+                if !occupied.insert(mirror.name.clone()) {
+                    return Err(conflict(format!(
+                        "{} is already in use on {}",
+                        mirror.name, self.to
+                    )));
+                }
+            }
+        }
         for item in &mut self.items {
             if let Some(name) = names.remove(&item.source.id) {
                 item.proposed_name = name;
@@ -146,12 +188,21 @@ impl Choice {
         let target = &machines[&self.to];
         let occupied: HashSet<_> = target
             .as_ref()
-            .map(|(_, review)| review.computers.iter().map(|c| c.name.clone()).collect())
+            .map(|(_, review)| {
+                review
+                    .computers
+                    .iter()
+                    .map(|c| c.name.clone())
+                    .chain(review.templates.iter().map(|t| t.name.clone()))
+                    .collect()
+            })
             .unwrap_or_default();
         let mut used = occupied.clone();
         let mut seen = HashSet::new();
         let mut items = Vec::new();
         let mut skipped = Vec::new();
+        let mut mirrors = Vec::new();
+        let routes = sync::routes(state).map_err(conflict)?;
         for item in &self.items {
             let node = item.node.clone();
             let id = item.id;
@@ -167,21 +218,75 @@ impl Choice {
                 .as_ref()
                 .ok()
                 .and_then(|(_, r)| r.templates.iter().find(|t| t.id == id));
+            let explicit = item.kind.as_deref() == Some("template");
+            let template_mode = explicit.then(|| {
+                item.template_mode
+                    .or(self.template_mode)
+                    .unwrap_or(TemplateMode::Mirror)
+            });
+            let mirror = template_mode == Some(TemplateMode::Mirror);
             let reason = match (source, target, computer) {
                 (Err(error), _, _) | (_, Err(error), _) => Some(error.clone()),
-                (_, _, None) if template.is_some() => Some(TEMPLATE.into()),
-                (_, _, None) => Some(MISSING.into()),
+                _ if explicit && template.is_none() => Some(MISSING.into()),
+                _ if explicit && self.mode == Mode::Move => {
+                    Some("Templates can be copied, not moved.".into())
+                }
+                (_, _, None) if !mirror => Some(MISSING.into()),
                 (Ok((from, _)), Ok((to, _)), _) if node == self.to || Arc::ptr_eq(from, to) => {
                     Some(format!("already on {}", self.to))
                 }
                 (_, _, Some(c)) if c.kind == ComputerKind::Disposable => Some(TEMPORARY.into()),
-                (_, _, Some(c)) if c.kind == ComputerKind::Draft => Some(TEMPLATE.into()),
-                (_, _, Some(c)) if c.kind == ComputerKind::Linked => Some(LINKED.into()),
-                (_, _, Some(c)) if c.busy => Some(BUSY.into()),
+                (_, _, Some(c)) if c.kind == ComputerKind::Draft && !explicit => {
+                    Some(TEMPLATE.into())
+                }
+                (_, _, Some(c)) if c.busy && !mirror => Some(BUSY.into()),
                 (Ok((_, from)), Ok((_, to)), _) if from.arch != to.arch => Some(format!(
                     "{} runs {}; this computer is {}",
                     self.to, to.arch, from.arch
                 )),
+                (Ok((_, from)), Ok((_, to)), _)
+                    if (explicit || computer.is_some_and(|c| c.kind == ComputerKind::Linked))
+                        && (from.mirror_protocol != TRANSFER_PROTOCOL
+                            || to.mirror_protocol != TRANSFER_PROTOCOL) =>
+                {
+                    Some(upgrade(if from.mirror_protocol != TRANSFER_PROTOCOL {
+                        &node
+                    } else {
+                        &self.to
+                    }))
+                }
+                (Ok((_, from)), Ok((_, to)), _)
+                    if mirror || computer.is_some_and(|c| c.kind == ComputerKind::Linked) =>
+                {
+                    let requested = if mirror {
+                        template.and_then(|t| t.current.map(|v| (t.id, v)))
+                    } else {
+                        computer.and_then(|c| c.template.zip(c.version))
+                    };
+                    match requested {
+                        None => Some(NO_VERSION.into()),
+                        Some((template, version))
+                            if !ready_source(
+                                state, caller, &routes, from, &node, template, version,
+                            )
+                            .await =>
+                        {
+                            Some(LINKED.into())
+                        }
+                        Some((template, version)) => plan_mirror(
+                            &mut mirrors,
+                            &mut used,
+                            from,
+                            to,
+                            &node,
+                            &self.to,
+                            template,
+                            version,
+                            mirror,
+                        )
+                        .err(),
+                    }
+                }
                 _ => None,
             };
             if let Some(reason) = reason {
@@ -196,19 +301,22 @@ impl Choice {
                     name,
                     reason,
                 });
-            } else if let Some(source) = computer {
+            } else if !mirror && let Some(source) = computer {
                 name::validate(&source.name).map_err(|e| conflict(e.to_string()))?;
                 let proposed_name = propose(&source.name, &mut used);
                 items.push(Planned {
                     node,
                     source: source.clone(),
                     proposed_name,
+                    template_mode,
                 });
             }
         }
         let size_bytes = items
             .iter()
-            .fold(0u64, |sum, item| sum.saturating_add(item.source.size_bytes));
+            .map(|item| item.source.size_bytes)
+            .chain(mirrors.iter().map(|m| m.size_bytes))
+            .fold(0u64, u64::saturating_add);
         // Before capturing we know logical capacity, not how small the archive will compress.
         let needed_bytes = size_bytes.saturating_mul(2);
         let (arch, free_bytes) = target
@@ -218,7 +326,7 @@ impl Choice {
         let target = Totals {
             node: self.to.clone(),
             arch,
-            count: items.len(),
+            count: items.len() + mirrors.iter().filter(|m| m.explicit).count(),
             size_bytes,
             needed_bytes,
             free_bytes,
@@ -236,16 +344,133 @@ impl Choice {
                 name: p.source.name,
                 reason: reason.clone(),
             }));
+            skipped.extend(mirrors.drain(..).filter(|m| m.explicit).map(|m| Skipped {
+                node: m.home,
+                id: m.template,
+                name: m.name,
+                reason: reason.clone(),
+            }));
         }
         Ok((
             Plan {
                 to: self.to.clone(),
                 mode: self.mode,
                 items,
+                mirrors,
                 skipped,
                 target,
             },
             occupied,
         ))
     }
+}
+
+async fn ready_source(
+    state: &AppState,
+    caller: &Caller,
+    routes: &[(String, ComputerId, String)],
+    from: &Review,
+    node: &str,
+    template: ComputerId,
+    version: u32,
+) -> bool {
+    let Some(series) = from.templates.iter().find(|t| t.id == template) else {
+        return false;
+    };
+    let TemplateSource::Mirror {
+        home_node,
+        home_template_id,
+    } = &series.source
+    else {
+        return series.source == TemplateSource::Local;
+    };
+    if *home_template_id != template
+        || !routes
+            .iter()
+            .any(|(home, id, to)| home == home_node && *id == template && to == node)
+    {
+        return false;
+    }
+    let Ok(home) = Remote::connect(state, caller, home_node).await else {
+        return false;
+    };
+    let Ok(review) = home.read::<Review>(EXPORTS).await else {
+        return false;
+    };
+    review.mirrors.get(&template).is_some_and(|mirrors| {
+        mirrors.iter().any(|m| {
+            m.node == node
+                && !m.stopping
+                && m.status == MirrorStatus::Synced
+                && m.versions.contains(&version)
+        })
+    }) && review
+        .versions
+        .iter()
+        .any(|s| s.template == template && s.version == version)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_mirror(
+    plans: &mut Vec<MirrorPlan>,
+    used: &mut HashSet<String>,
+    from: &Review,
+    to: &Review,
+    node: &str,
+    target: &str,
+    id: ComputerId,
+    version: u32,
+    explicit: bool,
+) -> Result<(), String> {
+    let template = from.templates.iter().find(|t| t.id == id).ok_or(LINKED)?;
+    let home = match &template.source {
+        TemplateSource::Local => node,
+        TemplateSource::Mirror { home_node, .. } if !explicit => home_node,
+        _ => return Err(LINKED.into()),
+    };
+    let source = from
+        .versions
+        .iter()
+        .find(|s| s.template == id && s.version == version)
+        .ok_or(NO_VERSION)?;
+    let existing = to.templates.iter().find(|t| t.id == id);
+    let held = to
+        .versions
+        .iter()
+        .any(|s| s.template == id && s.version == version && s.digest == source.digest);
+    if target == home {
+        return if held { Ok(()) } else { Err(LINKED.into()) };
+    }
+    if let Some(t) = existing
+        && !matches!(&t.source,TemplateSource::Mirror{home_node,..} if home_node==home)
+    {
+        return Err(LINKED.into());
+    }
+    if held && !explicit {
+        return Ok(());
+    }
+    let index = plans
+        .iter()
+        .position(|m| m.template == id && m.home == home)
+        .unwrap_or_else(|| {
+            let name = existing.map_or_else(|| propose(&template.name, used), |t| t.name.clone());
+            plans.push(MirrorPlan {
+                template: id,
+                name,
+                home: home.into(),
+                versions: Vec::new(),
+                size_bytes: 0,
+                existing: existing.is_some(),
+                explicit,
+            });
+            plans.len() - 1
+        });
+    let plan = &mut plans[index];
+    plan.explicit |= explicit;
+    if !held && !plan.versions.contains(&version) {
+        plan.versions.push(version);
+        plan.versions.sort_unstable();
+        plan.size_bytes = plan.size_bytes.saturating_add(source.size_bytes);
+    }
+    Ok(())
 }

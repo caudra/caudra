@@ -187,6 +187,17 @@ macro_rules! hooks_downgrade {
     };
 }
 
+/// Undoes schema 92.
+#[cfg(test)]
+macro_rules! template_mirrors_downgrade {
+    () => {
+        "DROP TABLE computer_template_mirrors; \
+         ALTER TABLE computer_templates DROP COLUMN source; \
+         ALTER TABLE computer_templates DROP COLUMN manager; \
+         ALTER TABLE computer_template_systems DROP COLUMN kept_for_pinned;\n"
+    };
+}
+
 /// Undoes schema 91.
 #[cfg(test)]
 macro_rules! computer_lifecycles_downgrade {
@@ -364,6 +375,7 @@ macro_rules! speed_responses_downgrade {
 macro_rules! collection_generations_downgrade {
     () => {
         concat!(
+            template_mirrors_downgrade!(),
             computer_lifecycles_downgrade!(),
             computers_downgrade!(),
             session_projections_downgrade!(),
@@ -880,7 +892,7 @@ const BUCKET_COLUMNS: &str = "bucket_start, provider, provider_account, model, c
     subscription, input_tokens, output_tokens, cache_creation, cache_read, cost, priced_turns, unpriced_turns,
     project, worktree";
 
-const SCHEMA_VERSION: i64 = COMPUTER_LIFECYCLES_VERSION;
+const SCHEMA_VERSION: i64 = TEMPLATE_MIRRORS_VERSION;
 const PROVIDER_ACCOUNTS_VERSION: i64 = 85;
 const REASONING_ESTIMATED_VERSION: i64 = 86;
 const ENDPOINT_USAGE_VERSION: i64 = 87;
@@ -888,6 +900,7 @@ const AGENT_HOLDER_VERSION: i64 = 88;
 const SESSION_PROJECTIONS_VERSION: i64 = 89;
 const COMPUTERS_VERSION: i64 = 90;
 const COMPUTER_LIFECYCLES_VERSION: i64 = 91;
+const TEMPLATE_MIRRORS_VERSION: i64 = 92;
 const APPLICATION_ID: i64 = i32::from_be_bytes(*b"CAUD") as i64;
 /// Pages copied per step of the pre-migration backup. The whole file is copied
 /// under the initialization lock, so this only bounds how long the backup holds
@@ -1965,6 +1978,11 @@ const MIGRATIONS: &[Migration] = &[
         to: COMPUTER_LIFECYCLES_VERSION,
         sql: crate::computers::LIFECYCLES,
     },
+    Migration {
+        from: COMPUTER_LIFECYCLES_VERSION,
+        to: TEMPLATE_MIRRORS_VERSION,
+        sql: crate::computers::TEMPLATE_MIRRORS,
+    },
 ];
 
 /// Schema 87: a named endpoint's spend is filed under `<class>:<name>`, never
@@ -2501,6 +2519,7 @@ fn full_schema() -> String {
             projections::COLUMNS,
             crate::computers::TABLES,
             crate::computers::LIFECYCLES,
+            crate::computers::TEMPLATE_MIRRORS,
         ]
         .concat(),
         usage_ledger = provider_account_names(USAGE_LEDGER_TABLE),
@@ -18986,6 +19005,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let fresh = schema_objects(&db);
         db.connection
             .execute_batch(concat!(
+                template_mirrors_downgrade!(),
                 computer_lifecycles_downgrade!(),
                 computers_downgrade!(),
                 session_projections_downgrade!(),
@@ -19023,6 +19043,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let fresh = schema_objects(&db);
         db.connection
             .execute_batch(concat!(
+                template_mirrors_downgrade!(),
                 computer_lifecycles_downgrade!(),
                 computers_downgrade!(),
                 session_projections_downgrade!(),
@@ -19057,6 +19078,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let fresh = schema_objects(&db);
         db.connection
             .execute_batch(concat!(
+                template_mirrors_downgrade!(),
                 computer_lifecycles_downgrade!(),
                 computers_downgrade!()
             ))
@@ -19083,6 +19105,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let fresh = schema_objects(&db);
         db.connection
             .execute_batch(concat!(
+                template_mirrors_downgrade!(),
                 computer_lifecycles_downgrade!(),
                 "INSERT INTO computers (computer_id, name, backend, image_ref, created_by, \
                      created_ms, used_ms, settings) \
@@ -19110,6 +19133,36 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
     }
 
     #[test]
+    fn template_mirrors_migration_keeps_published_versions_local() {
+        let (_temp, state) = state_dir();
+        let db = SessionDatabase::open_state(&state).unwrap();
+        let fresh = schema_objects(&db);
+        db.connection
+            .execute_batch(concat!(
+                template_mirrors_downgrade!(),
+                "INSERT INTO computers (computer_id, name, backend, image_ref, created_by, \
+                     created_ms, used_ms, settings) \
+                 VALUES ('pc_old', 'old', 'fake', 'image', 'user', 1, 1, '{}'); \
+                 INSERT INTO computer_templates VALUES ('pc_old', 'old', 1, 1, 3, 1); \
+                 INSERT INTO computer_template_systems (template_id,version,state,artifact,size_bytes,notes,sealed_ms) \
+                 VALUES ('pc_old', 1, 'published', '{}', 0, '', 1);"
+            ))
+            .unwrap();
+        db.connection
+            .pragma_update(None, "user_version", COMPUTER_LIFECYCLES_VERSION)
+            .unwrap();
+        drop(db);
+
+        let migrated = SessionDatabase::open_state(&state).unwrap();
+        assert_eq!(schema_objects(&migrated), fresh);
+        let local: bool = migrated.connection.query_row(
+            "SELECT json_extract(source,'$')='local' AND manager IS NULL AND NOT kept_for_pinned \
+             FROM computer_templates JOIN computer_template_systems USING(template_id) WHERE current_version=version",
+            [], |row| row.get(0)).unwrap();
+        assert!(local);
+    }
+
+    #[test]
     fn used_here_migration_keeps_every_collection_used_and_matches_the_fresh_schema() {
         let (_temp, state) = state_dir();
         let db = SessionDatabase::open_state(&state).unwrap();
@@ -19117,6 +19170,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let scope = Collection::new(SHARED_COLLECTION).unwrap().scope();
         db.connection
             .execute_batch(concat!(
+                template_mirrors_downgrade!(),
                 computer_lifecycles_downgrade!(),
                 computers_downgrade!(),
                 session_projections_downgrade!(),
@@ -19162,6 +19216,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let fresh = schema_objects(&db);
         db.connection
             .execute_batch(concat!(
+                template_mirrors_downgrade!(),
                 computer_lifecycles_downgrade!(),
                 computers_downgrade!(),
                 session_projections_downgrade!(),
@@ -19187,6 +19242,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let fresh = schema_objects(&db);
         db.connection
             .execute_batch(concat!(
+                template_mirrors_downgrade!(),
                 computer_lifecycles_downgrade!(),
                 computers_downgrade!(),
                 session_projections_downgrade!(),
@@ -21256,6 +21312,7 @@ CREATE TABLE subagent_history_items (
             .execute_batch(
                 &full_schema()
                     .replace(crate::computers::LIFECYCLES, "")
+                    .replace(crate::computers::TEMPLATE_MIRRORS, "")
                     .replace(crate::computers::TABLES, "")
                     .replace(projections::COLUMNS, "")
                     .replace(crate::agents::HOLDER_SESSION, "")
@@ -21422,6 +21479,7 @@ CREATE TABLE subagents (
             .execute_batch(
                 &full_schema()
                     .replace(crate::computers::LIFECYCLES, "")
+                    .replace(crate::computers::TEMPLATE_MIRRORS, "")
                     .replace(crate::computers::TABLES, "")
                     .replace(projections::COLUMNS, "")
                     .replace(crate::agents::HOLDER_SESSION, "")
@@ -22593,6 +22651,7 @@ CREATE TABLE subagents (
         database
             .connection
             .execute_batch(concat!(
+                template_mirrors_downgrade!(),
                 computer_lifecycles_downgrade!(),
                 computers_downgrade!(),
                 session_projections_downgrade!(),
@@ -22793,6 +22852,7 @@ CREATE TABLE subagents (
         database
             .connection
             .execute_batch(concat!(
+                template_mirrors_downgrade!(),
                 computer_lifecycles_downgrade!(),
                 computers_downgrade!(),
                 session_projections_downgrade!(),

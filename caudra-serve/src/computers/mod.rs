@@ -84,6 +84,8 @@ pub(crate) use service::ComputerService;
 use service::{ArchiveView, ImageView, RuntimeStatus};
 #[cfg(test)]
 pub(crate) use templates::{INITIAL_HOME_PATH, PATH as TEMPLATES_PATH};
+#[cfg(test)]
+pub(crate) use transfer::MIRRORS as NODE_MIRRORS;
 pub(crate) use unavailable::{COMPUTERS_PATH, DESKTOP_TICKET_PATH};
 use unavailable::{ErrorReply, REASON_UNAVAILABLE, UNAVAILABLE_MESSAGE};
 #[cfg(test)]
