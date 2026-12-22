@@ -234,6 +234,12 @@ pub use link::{
     pair_unless_paired, pause_mail, remove_hub, remove_mail_subscription, remove_node, reset_key,
     reset_key_preview, revoke_mail_token, revoke_node, services_in_force,
 };
+#[cfg(caudra_computers)]
+pub use link::{
+    HubProfileEdit, HubRules, NO_HUB_PROFILES_LINE, assign_hub_firewall, create_hub_firewall,
+    edit_hub_firewall, hub_firewall_lines, hub_firewall_profile_lines, import_hub_firewall,
+    remove_hub_firewall,
+};
 #[cfg(unix)]
 pub use node_instance::{NODE_RECORD_FILE, NodeRecord, read_node_record, restart_node};
 pub use node_instance::{NodeClaim, stop_node};
@@ -499,6 +505,15 @@ pub enum ServeError {
     RevokedNode { id: String },
     #[error("{name} is not a scope. The scopes are {known}")]
     UnknownScope { name: String, known: String },
+    #[error("the hub keeps no firewall profile {id}; list them with: caudra serve firewall list")]
+    NoSuchHubFirewallProfile { id: String },
+    #[error(
+        "{node} has no firewall profile of its own named {name}. Its profiles show in: caudra computer firewall list, with --node for a linked machine"
+    )]
+    NoSuchMachineFirewallProfile { node: String, name: String },
+    /// The hub refused a change to its firewall profiles, for the reason it answered.
+    #[error("{reason}")]
+    HubFirewallRefused { reason: String },
     /// The running server links no process, for the reason it answered.
     #[error("{reason}")]
     LinkingUnavailable { reason: String },

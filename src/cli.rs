@@ -69,6 +69,8 @@ const COMPUTER_COMMAND: &str = "computer";
 const COMPUTER_PATH_SEPARATOR: char = ':';
 const INVALID_FIREWALL_TARGET: &str = "Use ID:BOOT:REVISION from `computer firewall list`.";
 const INVALID_FIREWALL_PROFILE: &str = "Use a profile ID from `computer firewall list`.";
+const MACHINE_PROFILE_FORMAT: &str =
+    "Use NODE:NAME, a node id or self, then the name `computer firewall list` shows.";
 /// The one character besides lowercase letters and digits that a computer name holds.
 const COMPUTER_NAME_SEPARATOR: char = '-';
 const DEFAULT_HOME_GIB: u32 = 8;
@@ -2202,6 +2204,12 @@ pub enum ServeAction {
         #[command(subcommand)]
         action: NodesAction,
     },
+    /// List the firewall profiles this hub gives the machines it manages, change them, and choose
+    /// which machines get each
+    Firewall {
+        #[command(subcommand)]
+        action: HubFirewallAction,
+    },
     /// List, start, stop, or restart the processes that run new local chats
     /// when [serve] session_holders is on
     Sessions {
@@ -2439,6 +2447,106 @@ pub enum NodesAction {
         /// The node's id, as caudra serve nodes list prints it
         id: String,
     },
+}
+
+#[derive(Subcommand, Debug, PartialEq, Eq)]
+pub enum HubFirewallAction {
+    /// List each hub profile with the machines that hold it and whether each applied it
+    List,
+    /// Show a hub profile's rules and the computers each machine applied it to
+    Show {
+        /// The profile's id, as caudra serve firewall list prints it
+        id: String,
+    },
+    /// Add a hub profile. Give it to machines with assign
+    Create {
+        name: String,
+        #[command(flatten)]
+        rules: HubFirewallRules,
+        /// Give it to this hub and every machine it manages, including ones it manages later
+        #[arg(long)]
+        all: bool,
+    },
+    /// Rename a hub profile or replace its rules. Every machine that holds it applies the change
+    Edit {
+        /// The profile's id, as caudra serve firewall list prints it
+        id: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[command(flatten)]
+        rules: HubFirewallRules,
+    },
+    /// Give a hub profile to machines: node ids from caudra serve nodes list, or self for this hub
+    Assign {
+        /// The profile's id, as caudra serve firewall list prints it
+        id: String,
+        #[arg(
+            value_name = "NODE",
+            required_unless_present = "all",
+            conflicts_with = "all"
+        )]
+        nodes: Vec<String>,
+        /// Give it to this hub and every machine it manages, including ones it manages later
+        #[arg(long)]
+        all: bool,
+    },
+    /// Take a hub profile off machines. Their copies keep its rules as detached profiles
+    Withdraw {
+        /// The profile's id, as caudra serve firewall list prints it
+        id: String,
+        #[arg(
+            value_name = "NODE",
+            required_unless_present = "all",
+            conflicts_with = "all"
+        )]
+        nodes: Vec<String>,
+        /// Stop giving it to every machine, so only the machines named before keep it
+        #[arg(long)]
+        all: bool,
+    },
+    /// Delete a hub profile. Machines that held it keep its rules as detached profiles
+    Remove {
+        /// The profile's id, as caudra serve firewall list prints it
+        id: String,
+    },
+    /// Move a machine's own profile to the hub, which gives it back to that machine. Its
+    /// computers keep the same access
+    Import {
+        /// The machine's node id, or self for this hub, then the profile's name
+        #[arg(value_name = "NODE:NAME", value_parser = parse_machine_profile)]
+        profile: MachineProfile,
+    },
+}
+
+/// The rules of a hub profile, from the command line or a file.
+#[derive(Args, Debug, PartialEq, Eq)]
+pub struct HubFirewallRules {
+    #[arg(
+        long,
+        conflicts_with = "policy_file",
+        help = "Use offline, internet, a JSON policy or versioned presets such as github@1+development@1"
+    )]
+    pub policy: Option<String>,
+    /// Read a JSON policy from this file
+    #[arg(long, value_name = "PATH")]
+    pub policy_file: Option<PathBuf>,
+}
+
+/// One of a machine's own firewall profiles, by name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MachineProfile {
+    pub node: String,
+    pub name: String,
+}
+
+fn parse_machine_profile(input: &str) -> Result<MachineProfile, String> {
+    match input.split_once(':') {
+        Some((node, name)) if !node.is_empty() && !name.is_empty() => Ok(MachineProfile {
+            node: node.to_owned(),
+            name: name.to_owned(),
+        }),
+        _ => Err(MACHINE_PROFILE_FORMAT.to_owned()),
+    }
 }
 
 #[derive(Subcommand)]
@@ -3090,6 +3198,12 @@ mod tests {
     const AGENT_CWD: &str = "/tmp/builder";
     const AGENT_PROFILE: &str = "reviewer";
     const AGENT_NOT_PARSED: &str = "expected an agents create or edit";
+    const HUB_PROFILE_ID: &str = "fwp_01m232df0he19brhpvqh0g0vnj";
+    const HUB_PROFILE_NAME: &str = "Python";
+    const PRESETS: &str = "github@1+development@1";
+    const POLICY_FILE: &str = "/work/policy.json";
+    const MACHINE_PROFILE: &str = "node_38phrs88j1p40fz73ewyzqpehv:dev:python";
+    const MACHINE_PROFILE_NAME: &str = "dev:python";
     const PLUGIN_TOOL: &str = "probe_tool";
     const CAPITALIZED_PLUGIN_TOOL: &str = "ProbeTool";
 
@@ -3188,6 +3302,32 @@ mod tests {
         ServeAction::Nodes { action: NodesAction::Grant { id: NODE_ID.to_owned(), scopes: Vec::new(), none: true } } ;
         "grant_no_scope"
     )]
+    #[test_case(&["caudra", "serve", "firewall", "list"], ServeAction::Firewall { action: HubFirewallAction::List } ; "list_hub_profiles")]
+    #[test_case(
+        &["caudra", "serve", "firewall", "create", HUB_PROFILE_NAME, "--policy", PRESETS, "--all"],
+        ServeAction::Firewall { action: HubFirewallAction::Create { name: HUB_PROFILE_NAME.to_owned(), rules: HubFirewallRules { policy: Some(PRESETS.to_owned()), policy_file: None }, all: true } } ;
+        "create_hub_profile_for_all_machines"
+    )]
+    #[test_case(
+        &["caudra", "serve", "firewall", "edit", HUB_PROFILE_ID, "--policy-file", POLICY_FILE],
+        ServeAction::Firewall { action: HubFirewallAction::Edit { id: HUB_PROFILE_ID.to_owned(), name: None, rules: HubFirewallRules { policy: None, policy_file: Some(PathBuf::from(POLICY_FILE)) } } } ;
+        "edit_hub_profile_rules_from_a_file"
+    )]
+    #[test_case(
+        &["caudra", "serve", "firewall", "assign", HUB_PROFILE_ID, NODE_ID, "self"],
+        ServeAction::Firewall { action: HubFirewallAction::Assign { id: HUB_PROFILE_ID.to_owned(), nodes: vec![NODE_ID.to_owned(), "self".to_owned()], all: false } } ;
+        "assign_hub_profile"
+    )]
+    #[test_case(
+        &["caudra", "serve", "firewall", "withdraw", HUB_PROFILE_ID, "--all"],
+        ServeAction::Firewall { action: HubFirewallAction::Withdraw { id: HUB_PROFILE_ID.to_owned(), nodes: Vec::new(), all: true } } ;
+        "withdraw_hub_profile_from_all_machines"
+    )]
+    #[test_case(
+        &["caudra", "serve", "firewall", "import", MACHINE_PROFILE],
+        ServeAction::Firewall { action: HubFirewallAction::Import { profile: MachineProfile { node: NODE_ID.to_owned(), name: MACHINE_PROFILE_NAME.to_owned() } } } ;
+        "import_a_machine_profile_whose_name_has_a_colon"
+    )]
     fn serve_actions_ask_the_running_server(args: &[&str], expected: ServeAction) {
         let cli = Cli::try_parse_from(args).unwrap();
         assert!(matches!(
@@ -3197,6 +3337,18 @@ mod tests {
                 ..
             }) if action == expected
         ));
+    }
+
+    #[test_case(&["assign", HUB_PROFILE_ID], ErrorKind::MissingRequiredArgument ; "assign_to_nobody")]
+    #[test_case(&["withdraw", HUB_PROFILE_ID, NODE_ID, "--all"], ErrorKind::ArgumentConflict ; "withdraw_from_some_and_all")]
+    #[test_case(&["create", HUB_PROFILE_NAME, "--policy", PRESETS, "--policy-file", POLICY_FILE], ErrorKind::ArgumentConflict ; "rules_twice")]
+    #[test_case(&["import", NODE_ID], ErrorKind::ValueValidation ; "import_without_a_name")]
+    fn hub_firewall_refuses_unclear_commands(args: &[&str], expected: ErrorKind) {
+        let args = ["caudra", "serve", "firewall"].iter().chain(args);
+        assert_eq!(
+            Cli::try_parse_from(args).err().map(|error| error.kind()),
+            Some(expected)
+        );
     }
 
     #[test_case(&["caudra", "node", "restart"], NodeAction::Restart ; "restart")]

@@ -1,0 +1,500 @@
+//! What `caudra serve firewall` asks the running server about the firewall profiles it keeps for
+//! the machines it manages, and the lines it prints.
+
+use std::collections::BTreeMap;
+
+use caudra_computer::firewall::Policy;
+use caudra_storage::computers::FirewallProfileId;
+use caudra_storage::id::{Node, canonical_id};
+use http::Method;
+use serde::{Deserialize, Serialize};
+
+use super::command::unavailable;
+use super::hub_assignments::{HUB_ASSIGNMENTS_PATH, Outcome};
+use super::hub_firewall::{
+    HUB_FIREWALL_IMPORT_PATH, HUB_FIREWALL_PATH, HUB_FIREWALL_PROFILES_PATH, Holder, HolderStatus,
+    HubFirewallProfile, HubFirewallReply, ListedProfile,
+};
+use crate::ServeError;
+use crate::client::Client;
+use crate::computers::FIREWALLS_PATH;
+use crate::instance::{REQUEST_TIMEOUT, Running};
+use crate::node::{NODES_PREFIX, SELF_NODE};
+
+pub const NO_HUB_PROFILES_LINE: &str = "The hub keeps no firewall profiles. Create one with: caudra serve firewall create NAME --policy POLICY";
+const THIS_HUB: &str = "this hub";
+const ALL_MACHINES: &str = "all machines";
+const NO_MACHINES: &str = "given to no machine";
+const FIREWALL_PROFILE_KIND: &str = "firewall_profile";
+const LOCAL_SOURCE: &str = "local";
+const KEPT_ACCESS: &str =
+    "Its computers keep the same access. Change it from now on with: caudra serve firewall edit";
+
+/// What a hub profile's rules are: a policy, or presets the hub expands, kept by name.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HubRules {
+    Policy(Policy),
+    Presets(String),
+}
+
+/// A change to a hub profile: what it is named, its rules, and whether every machine gets it.
+#[derive(Debug, Default, Serialize)]
+pub struct HubProfileEdit {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(flatten)]
+    pub rules: Option<HubRules>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub all_nodes: Option<bool>,
+}
+
+#[derive(Serialize)]
+struct NewProfile<'a> {
+    name: &'a str,
+    #[serde(flatten)]
+    rules: &'a HubRules,
+    all_nodes: bool,
+}
+
+#[derive(Deserialize)]
+struct Saved {
+    profile: HubFirewallProfile,
+}
+
+#[derive(Serialize)]
+struct Import<'a> {
+    node: &'a str,
+    profile: FirewallProfileId,
+    revision: u64,
+}
+
+#[derive(Deserialize)]
+struct NodeFirewalls {
+    profiles: Vec<NodeProfile>,
+}
+
+#[derive(Deserialize)]
+struct NodeProfile {
+    id: FirewallProfileId,
+    name: String,
+    revision: u64,
+    #[serde(default)]
+    source: Option<Source>,
+}
+
+#[derive(Deserialize)]
+struct Source {
+    kind: String,
+}
+
+#[derive(Deserialize)]
+struct Revision {
+    revision: String,
+}
+
+#[derive(Serialize)]
+struct Resource<'a> {
+    kind: &'a str,
+    id: &'a str,
+}
+
+#[derive(Serialize)]
+struct Target<'a> {
+    node: &'a str,
+}
+
+#[derive(Serialize)]
+struct Change<'a> {
+    resource: Resource<'a>,
+    add: Vec<Target<'a>>,
+    remove: Vec<Target<'a>>,
+}
+
+#[derive(Serialize)]
+struct Changes<'a> {
+    changes: [Change<'a>; 1],
+}
+
+#[derive(Deserialize)]
+struct Assigned {
+    #[serde(default)]
+    results: Vec<NodeResult>,
+}
+
+#[derive(Deserialize)]
+struct NodeResult {
+    node: String,
+    outcome: Outcome,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    code: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Refusal {
+    error: String,
+}
+
+/// What `caudra serve firewall list` prints: each hub profile, then each machine that holds it
+/// and how far it is with it.
+pub fn hub_firewall_lines(running: &Running) -> Result<String, ServeError> {
+    let client = Client::new()?;
+    let listing = read(&client, running)?;
+    if listing.profiles.is_empty() {
+        return Ok(NO_HUB_PROFILES_LINE.to_owned());
+    }
+    let labels = labels(&client, running)?;
+    Ok(listing
+        .profiles
+        .iter()
+        .map(|listed| listed_lines(listed, &labels, false))
+        .collect::<Vec<_>>()
+        .join("\n"))
+}
+
+/// What `caudra serve firewall show` prints: hub profile `id` with its rules, and the computers
+/// each machine said took it.
+pub fn hub_firewall_profile_lines(running: &Running, id: &str) -> Result<String, ServeError> {
+    let client = Client::new()?;
+    let listing = read(&client, running)?;
+    let listed = listing
+        .profiles
+        .iter()
+        .find(|listed| listed.profile.id.to_string() == id)
+        .ok_or_else(|| ServeError::NoSuchHubFirewallProfile { id: id.to_owned() })?;
+    Ok(listed_lines(listed, &labels(&client, running)?, true))
+}
+
+/// Adds a hub profile, and answers what `caudra serve firewall create` prints.
+pub fn create_hub_firewall(
+    running: &Running,
+    name: &str,
+    rules: &HubRules,
+    all_nodes: bool,
+) -> Result<String, ServeError> {
+    let saved: Saved = Client::new()?
+        .json(
+            &running.record,
+            Method::POST,
+            HUB_FIREWALL_PROFILES_PATH,
+            Some(&NewProfile {
+                name,
+                rules,
+                all_nodes,
+            }),
+            REQUEST_TIMEOUT,
+        )
+        .map_err(refused)?;
+    Ok(format!(
+        "Added {}. Give it to machines with: caudra serve firewall assign {} NODE...",
+        profile_line(&saved.profile),
+        saved.profile.id
+    ))
+}
+
+/// Changes hub profile `id` as the hub has it now, and answers what `caudra serve firewall edit`
+/// prints.
+pub fn edit_hub_firewall(
+    running: &Running,
+    id: &str,
+    edit: &HubProfileEdit,
+) -> Result<String, ServeError> {
+    let client = Client::new()?;
+    let listing = read(&client, running)?;
+    let saved: Saved = client
+        .json_at(
+            &running.record,
+            Method::PUT,
+            &profile_path(id),
+            &listing.revision,
+            Some(edit),
+            REQUEST_TIMEOUT,
+        )
+        .map_err(refused)?;
+    Ok(format!(
+        "Saved {}. Machines that hold it apply it now.",
+        profile_line(&saved.profile)
+    ))
+}
+
+/// Deletes hub profile `id`, and answers what `caudra serve firewall remove` prints.
+pub fn remove_hub_firewall(running: &Running, id: &str) -> Result<String, ServeError> {
+    let client = Client::new()?;
+    let listing = read(&client, running)?;
+    let saved: Saved = client
+        .json_at(
+            &running.record,
+            Method::DELETE,
+            &profile_path(id),
+            &listing.revision,
+            None::<&()>,
+            REQUEST_TIMEOUT,
+        )
+        .map_err(refused)?;
+    Ok(format!(
+        "Deleted {}. Machines that held it keep its rules as a detached profile.",
+        saved.profile.name
+    ))
+}
+
+/// Gives hub profile `id` to `nodes` or, unless `give`, takes it off them, and answers what
+/// `caudra serve firewall assign` or `withdraw` prints: how it went on each.
+pub fn assign_hub_firewall(
+    running: &Running,
+    id: &str,
+    nodes: &[String],
+    give: bool,
+) -> Result<String, ServeError> {
+    let client = Client::new()?;
+    let read: Revision = client
+        .json(
+            &running.record,
+            Method::GET,
+            HUB_ASSIGNMENTS_PATH,
+            None::<&()>,
+            REQUEST_TIMEOUT,
+        )
+        .map_err(refused)?;
+    let nodes: Vec<String> = nodes.iter().map(|node| node_id(node)).collect();
+    let targets = nodes.iter().map(|node| Target { node }).collect();
+    let (add, remove) = if give {
+        (targets, Vec::new())
+    } else {
+        (Vec::new(), targets)
+    };
+    let changes = Changes {
+        changes: [Change {
+            resource: Resource {
+                kind: FIREWALL_PROFILE_KIND,
+                id,
+            },
+            add,
+            remove,
+        }],
+    };
+    let assigned: Assigned = client
+        .json_at(
+            &running.record,
+            Method::POST,
+            HUB_ASSIGNMENTS_PATH,
+            &read.revision,
+            Some(&changes),
+            REQUEST_TIMEOUT,
+        )
+        .map_err(refused)?;
+    let labels = labels(&client, running)?;
+    Ok(assigned
+        .results
+        .iter()
+        .map(|result| {
+            let line = format!(
+                "{}: {}",
+                machine(&result.node, &labels),
+                outcome_text(result.outcome)
+            );
+            match result.reason.as_deref().or(result.code.as_deref()) {
+                Some(said) => format!("{line}: {said}"),
+                None => line,
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n"))
+}
+
+/// Moves machine `node`'s own profile `name` to the hub, which gives it back to that machine,
+/// and answers what `caudra serve firewall import` prints.
+pub fn import_hub_firewall(
+    running: &Running,
+    node: &str,
+    name: &str,
+) -> Result<String, ServeError> {
+    let client = Client::new()?;
+    let node = node_id(node);
+    let listed: NodeFirewalls = client
+        .json(
+            &running.record,
+            Method::GET,
+            &format!("{NODES_PREFIX}{node}{FIREWALLS_PATH}"),
+            None::<&()>,
+            REQUEST_TIMEOUT,
+        )
+        .map_err(refused)?;
+    let own = listed
+        .profiles
+        .into_iter()
+        .find(|profile| {
+            profile.name == name
+                && profile
+                    .source
+                    .as_ref()
+                    .is_none_or(|source| source.kind == LOCAL_SOURCE)
+        })
+        .ok_or_else(|| ServeError::NoSuchMachineFirewallProfile {
+            node: node.clone(),
+            name: name.to_owned(),
+        })?;
+    let saved: Saved = client
+        .json(
+            &running.record,
+            Method::POST,
+            HUB_FIREWALL_IMPORT_PATH,
+            Some(&Import {
+                node: &node,
+                profile: own.id,
+                revision: own.revision,
+            }),
+            REQUEST_TIMEOUT,
+        )
+        .map_err(refused)?;
+    Ok(format!(
+        "Moved {name} to the hub as {}. {KEPT_ACCESS} {}",
+        profile_line(&saved.profile),
+        saved.profile.id
+    ))
+}
+
+fn read(client: &Client, running: &Running) -> Result<HubFirewallReply, ServeError> {
+    client
+        .json(
+            &running.record,
+            Method::GET,
+            HUB_FIREWALL_PATH,
+            None::<&()>,
+            REQUEST_TIMEOUT,
+        )
+        .map_err(refused)
+}
+
+/// Each paired node's label, by id.
+fn labels(client: &Client, running: &Running) -> Result<BTreeMap<String, String>, ServeError> {
+    Ok(client
+        .nodes(&running.record, REQUEST_TIMEOUT)
+        .map_err(unavailable)?
+        .into_iter()
+        .map(|node| (node.id, node.label))
+        .collect())
+}
+
+fn profile_path(id: &str) -> String {
+    format!("{HUB_FIREWALL_PROFILES_PATH}/{id}")
+}
+
+/// `node` as the hub names it: `self` for the hub's own machine, else a node id.
+fn node_id(node: &str) -> String {
+    if node == SELF_NODE {
+        SELF_NODE.to_owned()
+    } else {
+        canonical_id::<Node>(node)
+    }
+}
+
+/// The error a refusal stands for: why linking is off, or what the hub said.
+fn refused(error: ServeError) -> ServeError {
+    match unavailable(error) {
+        ServeError::Refused { said, status, pid } => match serde_json::from_str::<Refusal>(&said) {
+            Ok(refusal) => ServeError::HubFirewallRefused {
+                reason: refusal.error,
+            },
+            Err(_) => ServeError::Refused { pid, status, said },
+        },
+        error => error,
+    }
+}
+
+fn machine(node: &str, labels: &BTreeMap<String, String>) -> String {
+    if node == SELF_NODE {
+        return THIS_HUB.to_owned();
+    }
+    labels
+        .get(node)
+        .map_or_else(|| node.to_owned(), |label| format!("{node} ({label})"))
+}
+
+fn profile_line(profile: &HubFirewallProfile) -> String {
+    let reach = if profile.all_nodes {
+        format!("  {ALL_MACHINES}")
+    } else {
+        String::new()
+    };
+    format!(
+        "{}  {}  revision {}{reach}",
+        profile.id, profile.name, profile.revision
+    )
+}
+
+fn listed_lines(listed: &ListedProfile, labels: &BTreeMap<String, String>, full: bool) -> String {
+    let mut lines = vec![profile_line(&listed.profile)];
+    if full {
+        lines.push(format!(
+            "  {}",
+            serde_json::to_string(&listed.profile.policy).unwrap_or_default()
+        ));
+    }
+    if listed.holders.is_empty() {
+        lines.push(format!("  {NO_MACHINES}"));
+    }
+    for holder in &listed.holders {
+        lines.push(holder_line(holder, labels));
+        if full {
+            lines.extend(
+                holder
+                    .computers
+                    .iter()
+                    .map(|computer| match &computer.error {
+                        Some(error) => {
+                            format!("    {}  {}: {error}", computer.name, computer.status)
+                        }
+                        None => format!("    {}  {}", computer.name, computer.status),
+                    }),
+            );
+        }
+    }
+    lines.join("\n")
+}
+
+fn holder_line(holder: &Holder, labels: &BTreeMap<String, String>) -> String {
+    let status = status_text(holder.status);
+    let machine = machine(&holder.node, labels);
+    match (&holder.reason, holder.status) {
+        (Some(reason), HolderStatus::Failed) => format!("  {machine}: {status}: {reason}"),
+        _ => format!("  {machine}: {status}"),
+    }
+}
+
+fn status_text(status: HolderStatus) -> &'static str {
+    match status {
+        HolderStatus::Applied => "applied",
+        HolderStatus::Updating => "updating",
+        HolderStatus::Offline => "pending (offline)",
+        HolderStatus::Failed => "failed",
+    }
+}
+
+fn outcome_text(outcome: Outcome) -> &'static str {
+    match outcome {
+        Outcome::Assigned => "given",
+        Outcome::AlreadyAssigned => "already had it",
+        Outcome::Removed => "taken off",
+        Outcome::NotAssigned => "did not have it",
+        Outcome::Refused => "refused",
+        Outcome::Conflict => "conflict",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+    use test_case::test_case;
+
+    use super::{HubProfileEdit, HubRules};
+
+    const PRESETS: &str = "github@1";
+
+    #[test_case(HubProfileEdit { all_nodes: Some(true), ..HubProfileEdit::default() }, json!({ "all_nodes": true }) ; "reach_only")]
+    #[test_case(HubProfileEdit { rules: Some(HubRules::Presets(PRESETS.to_owned())), ..HubProfileEdit::default() }, json!({ "presets": PRESETS }) ; "presets")]
+    fn an_edit_sends_only_what_it_changes(edit: HubProfileEdit, sent: Value) {
+        assert_eq!(serde_json::to_value(&edit).unwrap(), sent);
+    }
+}

@@ -12,6 +12,8 @@ mod controls;
 mod dial;
 mod directory;
 #[cfg(caudra_computers)]
+mod firewall_command;
+#[cfg(caudra_computers)]
 mod firewall_sync;
 mod headless;
 mod hub_assignments;
@@ -140,6 +142,12 @@ pub use controls::{
 };
 pub use dial::LinkStore;
 use directory::announced_name;
+#[cfg(caudra_computers)]
+pub use firewall_command::{
+    HubProfileEdit, HubRules, NO_HUB_PROFILES_LINE, assign_hub_firewall, create_hub_firewall,
+    edit_hub_firewall, hub_firewall_lines, hub_firewall_profile_lines, import_hub_firewall,
+    remove_hub_firewall,
+};
 #[cfg(caudra_computers)]
 use firewall_sync::HubFirewall;
 #[cfg(caudra_computers)]

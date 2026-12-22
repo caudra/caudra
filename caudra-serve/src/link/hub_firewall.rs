@@ -518,8 +518,7 @@ pub(crate) enum HolderStatus {
 
 /// One node that holds a profile, given it by name or for all nodes, and how it stands, with
 /// what it last said.
-#[derive(Debug, Clone, Serialize)]
-#[cfg_attr(test, derive(Deserialize))]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Holder {
     pub node: String,
     pub assigned: bool,
@@ -534,15 +533,13 @@ pub(crate) struct Holder {
     pub at_ms: Option<u64>,
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[cfg_attr(test, derive(Deserialize))]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct ListedProfile {
     pub profile: HubFirewallProfile,
     pub holders: Vec<Holder>,
 }
 
-#[derive(Debug, Serialize)]
-#[cfg_attr(test, derive(Deserialize))]
+#[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct HubFirewallReply {
     pub revision: String,
     pub profiles: Vec<ListedProfile>,

@@ -9,7 +9,7 @@ use color_eyre::eyre::bail;
 use crate::cli::{Cli, ComputerAction};
 
 #[cfg(caudra_computers)]
-mod firewall;
+pub(super) mod firewall;
 #[cfg(caudra_computers)]
 mod launches;
 #[cfg(caudra_computers)]

@@ -15,7 +15,7 @@ use std::time::Duration;
 use axum::body::{self, Body, Bytes};
 use caudra_agent::peers::mail::{CommandAnswer, MailCommand};
 use caudra_storage::id::{MailTokenId, SessionId, SessionRef};
-use http::header::{AUTHORIZATION, CONTENT_TYPE, HOST};
+use http::header::{AUTHORIZATION, CONTENT_TYPE, HOST, IF_MATCH};
 use http::{Method, Request};
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
@@ -315,7 +315,7 @@ impl Client {
             Method::POST,
             &path,
             body,
-            session,
+            session.map(|session| (SESSION_HEADER, session.to_owned())),
             MAX_AGENT_REPLY_BYTES,
         );
         let reply = self.runtime.block_on(async {
@@ -473,11 +473,46 @@ impl Client {
         body: Option<&B>,
         timeout: Duration,
     ) -> Result<T, ServeError> {
+        self.json_with(record, method, path, None, body, timeout)
+    }
+
+    /// Sends `body` as JSON with `method` to `path`, which the server refuses unless what it
+    /// changes is still at `revision`, and reads the JSON reply.
+    pub(crate) fn json_at<T: DeserializeOwned, B: Serialize>(
+        &self,
+        record: &ServeRecord,
+        method: Method,
+        path: &str,
+        revision: &str,
+        body: Option<&B>,
+        timeout: Duration,
+    ) -> Result<T, ServeError> {
+        let tag = (IF_MATCH.as_str(), format!("\"{revision}\""));
+        self.json_with(record, method, path, Some(tag), body, timeout)
+    }
+
+    fn json_with<T: DeserializeOwned, B: Serialize>(
+        &self,
+        record: &ServeRecord,
+        method: Method,
+        path: &str,
+        header: Option<(&str, String)>,
+        body: Option<&B>,
+        timeout: Duration,
+    ) -> Result<T, ServeError> {
         let body = match body {
             Some(body) => Body::from(serde_json::to_vec(body).map_err(failed(record))?),
             None => Body::empty(),
         };
-        let reply = self.send(record, method, path, body, MAX_MAIL_REPLY_BYTES, timeout)?;
+        let reply = self.exchange_within(
+            record,
+            method,
+            path,
+            body,
+            header,
+            MAX_MAIL_REPLY_BYTES,
+            timeout,
+        )?;
         parse(record, &reply)
     }
 
@@ -501,10 +536,24 @@ impl Client {
         max_reply: usize,
         timeout: Duration,
     ) -> Result<Bytes, ServeError> {
+        self.exchange_within(record, method, path, body, None, max_reply, timeout)
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn exchange_within(
+        &self,
+        record: &impl Endpoint,
+        method: Method,
+        path: &str,
+        body: Body,
+        header: Option<(&str, String)>,
+        max_reply: usize,
+        timeout: Duration,
+    ) -> Result<Bytes, ServeError> {
         self.runtime.block_on(async {
             time::timeout(
                 timeout,
-                exchange(record, method, path, body, None, max_reply),
+                exchange(record, method, path, body, header, max_reply),
             )
             .await
             .unwrap_or_else(|elapsed| Err(unreachable(record, elapsed.into())))
@@ -524,7 +573,7 @@ async fn exchange(
     method: Method,
     path: &str,
     body: Body,
-    session: Option<&str>,
+    header: Option<(&str, String)>,
     max_reply: usize,
 ) -> Result<Bytes, ServeError> {
     let mut request = Request::builder()
@@ -533,8 +582,8 @@ async fn exchange(
         .header(HOST, LOCALHOST)
         .header(AUTHORIZATION, record.secret().bearer())
         .header(CONTENT_TYPE, APPLICATION_JSON);
-    if let Some(session) = session {
-        request = request.header(SESSION_HEADER, session);
+    if let Some((name, value)) = header {
+        request = request.header(name, value);
     }
     let request = request.body(body).map_err(failed(record))?;
     let (mut sender, connection) = http1::handshake(TokioIo::new(connect(record).await?))
