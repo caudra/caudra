@@ -2,6 +2,7 @@ import { test, expect, type Locator, type Page, type Route, type TestInfo } from
 import type { ChildProcess } from "node:child_process"
 import { join } from "node:path"
 
+import { selectAllTemplates } from "../client/src/computers/bulk"
 import { mirroredOn, mirrorOf, type TransferJob } from "../client/src/computers/transfers"
 import { linkNode, nodeMachine, runtime, signIn, stop } from "./linked-machine"
 import { selectionAction } from "./menus"
@@ -33,7 +34,8 @@ interface Listed {
 
 const machine = (page: Page, node: string) => page.locator(`[data-testid="computers-machine"][data-node="${node}"]`)
 const row = (scope: Locator, name: string) => scope.locator(`[data-testid="computer-row"][data-computer="${name}"]`)
-const templateRow = (page: Page, node: string, name: string) => page.locator(`[data-testid="templates-machine"][data-node="${node}"] [data-testid="template-row"][data-template="${name}"]`)
+const templatesOn = (page: Page, node: string) => page.locator(`[data-testid="templates-machine"][data-node="${node}"]`)
+const templateRow = (page: Page, node: string, name: string) => templatesOn(page, node).locator(`[data-testid="template-row"][data-template="${name}"]`)
 
 async function shot(page: Page, state: string, testInfo: TestInfo) {
   await page.screenshot({ path: join(process.env.E2E_ARTIFACTS!, `${testInfo.project.name}-transfers-${state}.png`), animations: "disabled" })
@@ -286,6 +288,14 @@ test("a person moves and copies computers between machines and the template they
       await expect(mirror).toHaveAttribute("data-source", "mirror")
       await expect(mirror).toContainText(mirrorOf(template, hubLabel))
       await expect(mirror.getByTestId("template-select")).toHaveCount(0)
+      await expect(templatesOn(page, id!).getByTestId("templates-select-all")).toHaveCount(0)
+      const all = templatesOn(page, SELF).getByRole("checkbox", { name: selectAllTemplates(hubLabel) })
+      await all.click()
+      await expect(home.getByTestId("template-select")).toBeChecked()
+      await expect(page.getByTestId("templates-bulk-summary")).toBeVisible()
+      await all.click()
+      await expect(home.getByTestId("template-select")).not.toBeChecked()
+      await expect(page.getByTestId("templates-bulk-summary")).toBeHidden()
       await shot(page, "mirrors", testInfo)
       await home.getByTestId("template-menu").click()
       await page.getByRole("menuitem").and(page.getByTestId("template-sync")).click()

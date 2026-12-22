@@ -4,6 +4,7 @@ import { toast } from "sonner"
 import { useShallow } from "zustand/react/shallow"
 
 import type { Computer, Template, TemplateMirror } from "@/computers/api"
+import { selectAllTemplates } from "@/computers/bulk"
 import { chosenKey, chosenOf } from "@/computers/selection"
 import { candidatesOf, computersOf, CURRENT, LOADING_TEMPLATES, NO_TEMPLATES, NO_VERSION_PILL, TEMPLATES_UNSUPPORTED, templateOutdated, versionText } from "@/computers/templates"
 import {
@@ -23,7 +24,7 @@ import { Button } from "#web/components/ui/button"
 import { MachineMark } from "#web/nodes/machine-mark"
 import { useOpenTemplate } from "./address"
 import { OFFLINE, OFFLINE_UNLISTED } from "./computer-card"
-import { SelectBox, selectionKeys, TemplatesBulkBar, useMachineSelection } from "./computer-selection"
+import { MachineBar, SelectBox, selectionKeys, TemplatesBulkBar, useMachineSelection } from "./computer-selection"
 import { useMachineName } from "./held"
 import { ComputerStatePill, FailedRead, sentence } from "./parts"
 import { TransferSheet, type TransferRequest } from "./transfer-dialog"
@@ -192,9 +193,20 @@ function MachineTemplates({ node, tools }: { node: NodeId; tools: RowTools | nul
       if (catalog.templates.length === 0) return <EmptyState icon={LayersIcon} data-testid="templates-empty">{NO_TEMPLATES}</EmptyState>
       const section = sectionOf(node, catalog.templates)
       return (
-        <ul className="flex flex-col gap-2" data-testid="templates" onKeyDown={tools ? selectionKeys(tools.selection, section) : undefined}>
-          {catalog.templates.map((template) => <TemplateRow key={template.id} node={node} template={template} listing={listing} section={section} tools={tools} />)}
-        </ul>
+        <>
+          {tools && section.length > 0 && (
+            <MachineBar
+              label={selectAllTemplates(machine)}
+              section={section}
+              selection={tools.selection.selection}
+              chooseAll={(on) => tools.selection.chooseAll(section, on)}
+              testId="templates"
+            />
+          )}
+          <ul className="flex flex-col gap-2" data-testid="templates" onKeyDown={tools ? selectionKeys(tools.selection, section) : undefined}>
+            {catalog.templates.map((template) => <TemplateRow key={template.id} node={node} template={template} listing={listing} section={section} tools={tools} />)}
+          </ul>
+        </>
       )
     }
   }

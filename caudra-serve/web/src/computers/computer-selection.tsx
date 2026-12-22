@@ -3,7 +3,7 @@ import { ArrowRightLeftIcon, CopyIcon, CopyPlusIcon, DownloadIcon, LoaderCircleI
 
 import type { Computer } from "@/computers/api"
 import {
-  CLEAR_SELECTION, outcomeLabel, powerOutcome, powerSkip, powerSummary, REMOVE_MANY_DETAIL, removeManyTitle, SELECT_ALL, SELECTED_COMPUTERS, selectAllComputers, selectComputer,
+  CLEAR_SELECTION, outcomeLabel, powerOutcome, powerSkip, powerSummary, REMOVE_MANY_DETAIL, removeManyTitle, SELECT_ALL, SELECTED_COMPUTERS, selectComputer,
   selectedLabel, stopDetail, stopTitle, type PowerAction, type PowerOutcome,
 } from "@/computers/bulk"
 import { chooseAll, NO_SELECTION, prune, range, selectionSummary, toggle, type Chosen, type MachineSelection } from "@/computers/selection"
@@ -64,16 +64,23 @@ function extending(event: MouseEvent): boolean {
   return event.shiftKey
 }
 
-/** The box that chooses every row of one machine's list, and the button that updates them all. */
-export function MachineBar({ machine, section, selection, chooseAll, updateAll }: { machine: string | null; section: readonly string[]; selection: MachineSelection; chooseAll: (on: boolean) => void; updateAll?: () => void }) {
+/** The box that chooses every row of one machine's list, named `label`, and the button that updates them all. */
+export function MachineBar({ label, section, selection, chooseAll, updateAll, testId = "computers" }: {
+  label: string
+  section: readonly string[]
+  selection: MachineSelection
+  chooseAll: (on: boolean) => void
+  updateAll?: () => void
+  testId?: string
+}) {
   const id = useId()
   const count = section.filter((key) => selection.keys.has(key)).length
   const all = count === 0 ? false : count === section.length ? true : "indeterminate"
   return (
-    <div className="flex flex-wrap items-center gap-x-4 gap-y-2" data-testid="computers-machine-bar">
+    <div className="flex flex-wrap items-center gap-x-4 gap-y-2" data-testid={`${testId}-machine-bar`}>
       {section.length > 0 && (
         <div className="flex items-center gap-2">
-          <Checkbox id={`${id}-all`} checked={all} onCheckedChange={() => chooseAll(count < section.length)} aria-label={selectAllComputers(machine)} className="pointer-coarse:size-5" data-testid="computers-select-all" />
+          <Checkbox id={`${id}-all`} checked={all} onCheckedChange={() => chooseAll(count < section.length)} aria-label={label} className="pointer-coarse:size-5" data-testid={`${testId}-select-all`} />
           <Label htmlFor={`${id}-all`} className="text-sm text-muted-foreground">{count > 0 ? selectedLabel(count) : SELECT_ALL}</Label>
         </div>
       )}

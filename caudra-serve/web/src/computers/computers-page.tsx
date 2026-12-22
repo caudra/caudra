@@ -4,6 +4,7 @@ import { MonitorIcon, PlusIcon, TimerIcon } from "lucide-react"
 import { useShallow } from "zustand/react/shallow"
 
 import { UNAVAILABLE, type Computer, type ComputerImage, type FailedCreate } from "@/computers/api"
+import { selectAllComputers } from "@/computers/bulk"
 import { FIREWALLS } from "@/computers/firewall"
 import { START_DISPOSABLE, type LaunchedTask } from "@/computers/launches"
 import { chosenKey, chosenOf } from "@/computers/selection"
@@ -146,7 +147,7 @@ function MachineComputers({ node, offline, unavailable, selection, updating, upd
       {listing && (listing.length + failed.length > 0 || hasTasks) && (
         <div className="flex flex-col gap-2" onKeyDown={keys}>
           {available && !updating && <UpdateBanner update={available} show={() => update(null)} dismiss={() => dismissUpdate(node)} />}
-          {section.length > 0 && <MachineBar machine={machine} section={section} selection={selection.selection} chooseAll={(on) => selection.chooseAll(section, on)} updateAll={() => update({ names: null })} />}
+          {section.length > 0 && <MachineBar label={selectAllComputers(machine)} section={section} selection={selection.selection} chooseAll={(on) => selection.chooseAll(section, on)} updateAll={() => update({ names: null })} />}
           <ComputerList node={node} listing={listing} failed={failed} images={images} reachable selection={selection} />
         </div>
       )}

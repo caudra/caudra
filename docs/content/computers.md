@@ -312,7 +312,7 @@ The agent calls `computer.transfer_plan({ names, to, mode })`, reviews the plan,
 
 A mirror is a copy of a template on another machine that gets each version the template publishes. Linked computers on that machine start from the mirror.
 
-1. In **Templates**, open a template's menu and choose **Copy to…**, or tick templates on any machines and choose **Copy to…** in the bar.
+1. In **Templates**, open a template's menu and choose **Copy to…**, or tick templates on any machines and choose **Copy to…** in the bar. The box above a machine's templates ticks all of them.
 2. Choose the machine and review what it gets, such as `v1, v2 · 1.2 GB`.
 
 Each version travels whole, so a version that changed little from the last still sends its full disk.

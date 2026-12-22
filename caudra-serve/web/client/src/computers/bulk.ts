@@ -40,6 +40,10 @@ export function selectAllComputers(machine: string | null): string {
   return machine === null ? "Select all computers" : `Select all computers on ${machine}`
 }
 
+export function selectAllTemplates(machine: string): string {
+  return `Select all templates on ${machine}`
+}
+
 export function removeManyTitle(count: number): string {
   return count === 1 ? "Remove 1 computer?" : `Remove ${count} computers?`
 }
