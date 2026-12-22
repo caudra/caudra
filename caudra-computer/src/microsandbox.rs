@@ -3,6 +3,7 @@
 
 mod homes;
 mod initial_home;
+mod loads;
 mod policy;
 mod templates;
 
@@ -892,6 +893,10 @@ impl ComputerBackend for MicrosandboxBackend {
     ) -> Result<Vec<String>, BackendError> {
         let cache = GlobalCache::new(&self.context.cache_dir())
             .map_err(|error| backend_error(error.into()))?;
+        let tmp = cache.tmp_dir().to_path_buf();
+        spawn_blocking(move || loads::sweep_abandoned(&tmp))
+            .await
+            .map_err(|error| BackendError::Runtime(error.to_string()))?;
         let (mut events, sender) = progress_channel();
         let options = ImageLoadOptions {
             tags: tags.to_vec(),
