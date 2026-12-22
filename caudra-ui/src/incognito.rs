@@ -27,6 +27,7 @@ const DISCLOSURE: &str = "Closing discards this chat. Caudra records usage. Your
 const INTERRUPTED: &str = "Interrupted. This turn won't be sent with follow-ups.";
 const UNAVAILABLE: &str =
     "Incognito accepts questions, /model <provider/model>, /incognito, /copy and /close.";
+const THOUGHT: &str = "Thought";
 const BUSY: &str = "Wait for the answer or press Esc to stop.";
 const EMPTY: &str =
     "Ask about this project. Follow-ups include only completed questions and answers.";
@@ -62,11 +63,13 @@ struct PrivateTab {
 
 struct Turn {
     exchange: Exchange,
+    thinking: String,
     error: Option<String>,
 }
 
 struct Running {
     exchange: Exchange,
+    thinking: String,
     activity: String,
     asks: VecDeque<Ask>,
     updates: Receiver<Update>,
@@ -215,6 +218,7 @@ impl PrivateTab {
                 question: request.question.clone(),
                 answer: String::new(),
             },
+            thinking: String::new(),
             activity: "Thinking…".into(),
             asks: VecDeque::new(),
             updates,
@@ -238,6 +242,7 @@ impl PrivateTab {
                 run.activity.clear();
                 run.exchange.answer.push_str(&text);
             }
+            Update::Thinking { text } => run.thinking.push_str(&text),
             Update::Tool { name } => run.activity = escape_terminal_controls(&name),
             Update::Permission { id, tool, detail } => {
                 let tool = escape_terminal_controls(&tool);
@@ -286,6 +291,7 @@ impl PrivateTab {
         if let Some(run) = self.running.take() {
             self.transcript.push(Turn {
                 exchange: run.exchange,
+                thinking: run.thinking,
                 error,
             });
             self.notice.clear();
@@ -514,15 +520,25 @@ impl PrivateTab {
         let turns = self
             .transcript
             .iter()
-            .map(|turn| (&turn.exchange, turn.error.as_deref()))
-            .chain(self.running.iter().map(|run| (&run.exchange, None)));
-        for (exchange, error) in turns {
+            .map(|turn| (&turn.exchange, &turn.thinking, turn.error.as_deref()))
+            .chain(
+                self.running
+                    .iter()
+                    .map(|run| (&run.exchange, &run.thinking, None)),
+            );
+        for (exchange, thinking, error) in turns {
             lines.extend(markdown::plain_lines(
                 &exchange.question,
                 "You: ",
                 t.user,
                 t.accent,
             ));
+            if !thinking.trim().is_empty() {
+                lines.push(Line::styled(THOUGHT, t.thinking));
+                let (thought, _) =
+                    markdown::text_to_rows(thinking, t.thinking, area.width.max(1), Vec::new());
+                lines.extend(thought.lines);
+            }
             let (answer, _) = markdown::text_to_rows(
                 &exchange.answer,
                 t.assistant,
@@ -604,6 +620,7 @@ mod tests {
 
     const QUESTION: &str = "Where is the parser?";
     const ANSWER: &str = "src/parse.rs";
+    const REASONING: &str = "The parser lives under src.";
     const DRAFT: &str = "an unsent follow-up";
     const PROJECT: &str = if cfg!(windows) {
         r"C:\project"
@@ -635,6 +652,7 @@ mod tests {
                 question: QUESTION.into(),
                 answer: String::new(),
             },
+            thinking: String::new(),
             activity: String::new(),
             asks: VecDeque::new(),
             updates,
@@ -726,6 +744,32 @@ mod tests {
         assert_eq!(request.history.len(), 1);
         assert_eq!(request.history[0].question, QUESTION);
         assert_eq!(request.history[0].answer, ANSWER);
+    }
+
+    #[test]
+    fn thinking_shows_above_the_answer_and_stays_after_it_finishes() {
+        let mut tabs = tabs();
+        let (events, _, _) = begin(&mut tabs);
+        let mut terminal = Terminal::new(TestBackend::new(100, 20)).unwrap();
+        events
+            .send(Update::Thinking {
+                text: REASONING.into(),
+            })
+            .unwrap();
+        assert!(tabs.drain());
+        let frame = terminal.draw(|frame| tabs.view(frame)).unwrap();
+        assert!(buffer_text(frame.buffer).contains(REASONING));
+        events
+            .send(Update::Done {
+                answer: ANSWER.into(),
+                items: Vec::new(),
+            })
+            .unwrap();
+        assert!(tabs.drain());
+        let frame = terminal.draw(|frame| tabs.view(frame)).unwrap();
+        let screen = buffer_text(frame.buffer);
+        let thought = screen.find(REASONING).expect("the thinking stays");
+        assert!(thought < screen.find(ANSWER).expect("the answer shows"));
     }
 
     #[test_case('y', true; "allow_once")]

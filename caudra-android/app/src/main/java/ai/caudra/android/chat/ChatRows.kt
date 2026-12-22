@@ -331,7 +331,7 @@ private fun copyText(): (String, String) -> Unit {
 }
 
 @Composable
-private fun Thought(text: String, streaming: Boolean) {
+internal fun Thought(text: String, streaming: Boolean, privateChat: Boolean = false) {
     val colors = MaterialTheme.colorScheme
     var open by rememberSaveable { mutableStateOf(true) }
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -346,7 +346,7 @@ private fun Thought(text: String, streaming: Boolean) {
             Icon(if (open) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore, null, Modifier.size(18.dp), tint = colors.onSurfaceVariant)
         }
         if (open) CompositionLocalProvider(LocalContentColor provides colors.onSurfaceVariant) {
-            Markdown(text, Modifier.padding(start = 26.dp), streaming = streaming)
+            Markdown(text, Modifier.padding(start = 26.dp), privateChat = privateChat, streaming = streaming)
         }
     }
 }

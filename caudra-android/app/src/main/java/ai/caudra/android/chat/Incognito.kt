@@ -113,11 +113,13 @@ private fun PrivateConversation(chat: PrivateChat, hide: (Boolean) -> Unit) {
                             Surface(Modifier.align(Alignment.End), shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.primaryContainer) {
                                 SelectionContainer { Text(turn.question, Modifier.padding(16.dp)) }
                             }
+                            val streaming = state.running && turn === state.turns.lastOrNull()
+                            if (turn.thinking.isNotBlank()) Thought(turn.thinking, streaming && turn.answer.isEmpty(), privateChat = true)
                             for (tool in turn.tools) Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 ToolIcon(toolIcon(tool))
                                 Text(toolName(tool), style = MaterialTheme.typography.labelLarge)
                             }
-                            if (turn.answer.isNotEmpty()) Markdown(turn.answer, privateChat = true, streaming = state.running && turn === state.turns.lastOrNull())
+                            if (turn.answer.isNotEmpty()) Markdown(turn.answer, privateChat = true, streaming = streaming)
                             turn.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                         }
                     }

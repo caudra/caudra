@@ -31,7 +31,7 @@ use crate::{AgentEvent, CancelToken, DoneReason, Envelope, EventSender, History,
 mod setup;
 
 pub const VERSION: u32 = 2;
-/// The version before chat steps, whose runs a node still reports as text and tool names.
+/// The version before chat steps, whose runs a node reports as text, thinking and tool names.
 pub const TEXT_ONLY_VERSION: u32 = 1;
 pub const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 const MAX_QUESTION_BYTES: usize = 64 * 1024;
@@ -185,6 +185,9 @@ impl Request {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Update {
     Text {
+        text: String,
+    },
+    Thinking {
         text: String,
     },
     Tool {
@@ -532,10 +535,11 @@ impl Relay<'_> {
     }
 }
 
-/// What a client that reads only text and tool names hears of `event`.
+/// What a client that reads only text, thinking and tool names hears of `event`.
 fn text_only(event: &AgentEvent) -> Option<Update> {
     match event {
         AgentEvent::TextDelta { text } => Some(Update::Text { text: text.clone() }),
+        AgentEvent::ThinkingDelta { text } => Some(Update::Thinking { text: text.clone() }),
         AgentEvent::ToolStart(start) => Some(Update::Tool {
             name: start.tool.to_string(),
         }),
@@ -559,8 +563,9 @@ mod tests {
     use super::{
         Exchange, INVALID_REQUEST, MAX_CHAT_BYTES, MAX_EFFORT_BYTES, MAX_QUESTION_BYTES,
         PermissionMode, REMINDER, Request, TEXT_ONLY_VERSION, TOO_LARGE, VERSION, allows_yolo,
-        detach, distrust,
+        detach, distrust, text_only,
     };
+    use crate::AgentEvent;
 
     const QUESTION: &str = "What changed?";
     const EFFORT: &str = "high";
@@ -731,6 +736,12 @@ mod tests {
             panic!("one message");
         };
         assert_eq!(message.developer_notice().is_some(), kept);
+    }
+
+    #[test_case(AgentEvent::TextDelta { text: ANSWER.into() }, json!({ "type": "text", "text": ANSWER }) ; "text")]
+    #[test_case(AgentEvent::ThinkingDelta { text: ANSWER.into() }, json!({ "type": "thinking", "text": ANSWER }) ; "thinking")]
+    fn a_text_only_client_hears_text_and_thinking(event: AgentEvent, frame: Value) {
+        assert_eq!(serde_json::to_value(text_only(&event)).unwrap(), frame);
     }
 
     #[test_case(" ".into(), INVALID_REQUEST; "blank")]
