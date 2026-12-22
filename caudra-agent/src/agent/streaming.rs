@@ -395,12 +395,16 @@ async fn forward_provider_events(
         if let ProviderEvent::ThinkingDelta { text } = &pe {
             run_started.get_or_insert_with(Instant::now);
             reasoning_text.push_str(text);
+        } else if matches!(pe, ProviderEvent::ThinkingProgress { .. }) {
+            run_started.get_or_insert_with(Instant::now);
         } else if matches!(pe, ProviderEvent::PromptProgress { .. }) {
             // A prefill ping is transport, not content. Ending the run on one
             // would split a single thinking block into several, and only the
             // first of those is paired with it, so a minute of reasoning would
             // be recorded as the millisecond before the first ping.
-        } else if let Some(started) = run_started.take() {
+        } else if let Some(started) = run_started.take()
+            && !reasoning_text.is_empty()
+        {
             reasoning.push(ForwardedReasoning {
                 text: mem::take(&mut reasoning_text),
                 duration: started.elapsed(),
@@ -480,6 +484,9 @@ async fn forward_provider_events(
                 AgentEvent::TextDelta { text }
             }
             ProviderEvent::ThinkingDelta { text } => AgentEvent::ThinkingDelta { text },
+            ProviderEvent::ThinkingProgress { estimated_tokens } => {
+                AgentEvent::ThinkingProgress { estimated_tokens }
+            }
             ProviderEvent::ThinkingBoundary => AgentEvent::ThinkingBoundary,
             ProviderEvent::ToolUseStart {
                 id,
@@ -570,7 +577,9 @@ async fn forward_provider_events(
     if prefilling && let Some(tx) = event_tx {
         let _ = tx.send(prefill_ended());
     }
-    if let Some(started) = run_started {
+    if let Some(started) = run_started
+        && !reasoning_text.is_empty()
+    {
         reasoning.push(ForwardedReasoning {
             text: reasoning_text,
             duration: started.elapsed(),
@@ -2836,9 +2845,21 @@ mod tests {
     fn provider_reasoning_boundary_splits_streamed_blocks() {
         let (tx, rx) = flume::unbounded();
         for event in [
-            ProviderEvent::ThinkingDelta {
-                text: "first".into(),
+            ProviderEvent::ThinkingProgress {
+                estimated_tokens: None,
             },
+            ProviderEvent::ThinkingProgress {
+                estimated_tokens: Some(100),
+            },
+            ProviderEvent::ThinkingBoundary,
+            ProviderEvent::ThinkingProgress {
+                estimated_tokens: None,
+            },
+            ProviderEvent::ThinkingDelta { text: "fir".into() },
+            ProviderEvent::ThinkingProgress {
+                estimated_tokens: Some(50),
+            },
+            ProviderEvent::ThinkingDelta { text: "st".into() },
             ProviderEvent::ThinkingBoundary,
             ProviderEvent::ThinkingDelta {
                 text: "second".into(),

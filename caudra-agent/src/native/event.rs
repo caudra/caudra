@@ -70,6 +70,9 @@ pub enum WireEvent {
     ThinkingDelta {
         text: String,
     },
+    ThinkingProgress {
+        estimated_tokens: Option<u64>,
+    },
     ThinkingBoundary,
     ToolPending {
         id: String,
@@ -387,6 +390,7 @@ impl WireEvent {
                 | Self::CacheHitSamples(_)
                 | Self::TokenCalibration(_)
                 | Self::PromptProgress { .. }
+                | Self::ThinkingProgress { .. }
                 | Self::ToolAdopted { .. }
                 | Self::ToolAbandoned { .. }
                 | Self::ChildUserMessage { .. }
@@ -607,6 +611,9 @@ impl Project for AgentEvent {
             },
             Self::TextDelta { text } => WireEvent::TextDelta { text: text.clone() },
             Self::ThinkingDelta { text } => WireEvent::ThinkingDelta { text: text.clone() },
+            Self::ThinkingProgress { estimated_tokens } => WireEvent::ThinkingProgress {
+                estimated_tokens: *estimated_tokens,
+            },
             Self::ThinkingBoundary => WireEvent::ThinkingBoundary,
             Self::ToolPending { id, name } => WireEvent::ToolPending {
                 id: id.clone(),
@@ -1082,6 +1089,9 @@ impl FromWire for AgentEvent {
             },
             WireEvent::TextDelta { text } => Self::TextDelta { text },
             WireEvent::ThinkingDelta { text } => Self::ThinkingDelta { text },
+            WireEvent::ThinkingProgress { estimated_tokens } => {
+                Self::ThinkingProgress { estimated_tokens }
+            }
             WireEvent::ThinkingBoundary => Self::ThinkingBoundary,
             WireEvent::ToolPending { id, name } => Self::ToolPending { id, name },
             WireEvent::ToolInputDelta {
@@ -1897,6 +1907,9 @@ pub(crate) mod tests {
             AgentEvent::ThinkingDelta {
                 text: TEXT.to_owned(),
             },
+            AgentEvent::ThinkingProgress {
+                estimated_tokens: Some(1350),
+            },
             AgentEvent::ThinkingBoundary,
             AgentEvent::ToolPending {
                 id: TOOL_ID.to_owned(),
@@ -2568,6 +2581,7 @@ pub(crate) mod tests {
                 "commission_span",
                 "prompt_progress",
                 "queue_changed",
+                "thinking_progress",
                 "token_calibration",
                 "tool_abandoned",
                 "tool_adopted",

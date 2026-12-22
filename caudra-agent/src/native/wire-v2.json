@@ -1,0 +1,5 @@
+{
+  "WireFrame": [
+    {"sequence": 42, "epoch": 3, "optional": true, "envelope": {"event": {"type": "thinking_progress", "body": {"estimated_tokens": 1350}}, "subagent": null, "run_id": 7, "task": null}}
+  ]
+}

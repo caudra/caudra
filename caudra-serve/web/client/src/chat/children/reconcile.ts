@@ -5,9 +5,9 @@ import { caudraMeta } from "@/acp/meta"
 import { carriedTurnTotals, structuredEventSchema, type StructuredEvent } from "@/acp/structured"
 import { isOpen } from "@/chat/calls"
 import { settleCallDecisions } from "@/chat/decisions"
-import { defined, toolKey } from "@/chat/draft"
-import { emptySession, reduce } from "@/chat/reducer"
-import { editTurns, NO_TURNS, NO_USAGE, transcriptKeys, type Turn, type Turns } from "@/chat/turns"
+import { defined, draftOf, settled, toolKey } from "@/chat/draft"
+import { emptySession, finishOpenThoughts, reduce } from "@/chat/reducer"
+import { NO_TURNS, NO_USAGE, transcriptKeys, type Turn, type Turns } from "@/chat/turns"
 import type { ChatEvent, ChatItem, ChatSession, Decision, MessageItem, ToolItem, Transcript } from "@/chat/types"
 import { TRANSCRIPT_PAGE_MESSAGES, type TaskRun, type TranscriptPage, type TranscriptSaved } from "@/orchestration/model"
 import { MAX_HAVE_ID_BYTES, MAX_HAVE_IDS } from "@/sessions/meta"
@@ -263,9 +263,12 @@ function promptId(event: ChatEvent): string | null {
 
 /** The child's live session with its running turn ended at `now`. */
 function turnEnded(live: ChatSession, now: number | null): ChatSession {
-  const turns = editTurns(live.turns)
-  turns.end("finished", now)
-  return { ...live, turn: null, turns: turns.done(), revision: live.revision + 1 }
+  const draft = draftOf(live, now, now)
+  finishOpenThoughts(draft)
+  draft.turns.end("finished", now)
+  draft.session.turn = null
+  draft.session.revision++
+  return settled(draft)
 }
 
 /** The last message or call the conversation shows, which a notice told before any live item follows. */

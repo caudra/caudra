@@ -480,10 +480,10 @@ test("a message says which model wrote it and how hard it thought, where its fir
   expect(session.entities["agent:m2"]).not.toHaveProperty("model")
 })
 
-function usage(input: number, output: number, costUsd: number | null): ChatEvent {
+function usage(input: number, output: number, costUsd: number | null, reasoning?: number): ChatEvent {
   return {
     type: "structured",
-    notification: { sessionId: SESSION, event: { type: "turnUsage", usage: { input_tokens: input, output_tokens: output, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 }, costUsd, model: MODEL, provider: "anthropic" } },
+    notification: { sessionId: SESSION, event: { type: "turnUsage", usage: { input_tokens: input, output_tokens: output, reasoning_output_tokens: reasoning, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 }, costUsd, model: MODEL, provider: "anthropic" } },
   } as ChatEvent
 }
 
@@ -493,16 +493,17 @@ test("a turn holds its prompt, its work in the order it arrived, how it ended, a
     chunk("m1", "Looking."),
     said("in_progress", {}, true),
     chunk("m2", "Found it."),
-    usage(10, 5, 0.5),
+    usage(10, 5, 0.5, 2),
   ], STARTED_AT)
-  const reported = reduce(first, [usage(30, 7, 0.75)], STARTED_AT)
+  const reported = reduce(first, [usage(30, 7, 0.75, 4)], STARTED_AT)
   const ended = reduce(reported, [{ type: "turn-ended", promptId: PROMPT, stopReason: "end_turn", error: null }], SETTLED_AT)
   const second = reduce(ended, [{ type: "prompt-sent", promptId: OTHER_PROMPT, messageId: "u2", text: "more" }, usage(1, 1, null), { type: "turn-ended", promptId: OTHER_PROMPT, stopReason: "cancelled", error: null }], SETTLED_AT)
   const [one, two] = second.turns.order.map((id) => second.turns.byId[id])
 
   expect(first.turns.order).toHaveLength(1)
   expect(one).toMatchObject({ prompt: "user:u1", items: ["agent:m1", `tool:${CALL}`, "agent:m2", `usage:${PROMPT}`], state: "finished", startedAt: STARTED_AT, endedAt: SETTLED_AT })
-  expect(one.usage).toMatchObject({ inputTokens: 40, outputTokens: 12, costUsd: 1.25, priced: 1, reports: 1 })
+  expect(one.usage).toMatchObject({ inputTokens: 40, outputTokens: 12, reasoningTokens: 6, costUsd: 1.25, priced: 1, reports: 1 })
+  expect(two.usage.reasoningTokens).toBeUndefined()
   expect(two).toMatchObject({ prompt: "user:u2", state: "cancelled" })
   expect(two.usage).toMatchObject({ inputTokens: 1, outputTokens: 1, priced: 0, reports: 1 })
   expect(second.totals).toMatchObject({ inputTokens: 41, outputTokens: 13, costUsd: 1.25, priced: 1, reports: 2 })
@@ -599,6 +600,38 @@ function thoughtPart(index: number): ChatEvent {
 function thinkingDuration(durationMs: number): ChatEvent {
   return { type: "structured", notification: { sessionId: SESSION, runId: null, event: { type: "thinkingDuration", messageId: REPLY, durationMs } } }
 }
+
+function progress(index: number, tokens: number | null | "done"): ChatEvent {
+  const thinkingProgress = tokens === "done" ? { done: true } : { estimatedTokens: tokens }
+  return { type: "update", update: { sessionUpdate: "agent_thought_chunk", messageId: `${REPLY}${THOUGHT_RUN}${index}`, content: { type: "text", text: "" }, _meta: { caudra: { thinkingProgress } } } }
+}
+
+test("thinking estimates belong to one part, never to the turn's usage or its saved summary", () => {
+  const session = reduce(emptySession(SESSION, DIR), [{ type: "turn-started", promptId: PROMPT }, progress(0, null)], STARTED_AT)
+  const live = reduce(session, [progress(0, 120), progress(0, 230), thoughtPart(0)], SETTLED_AT)
+  expect(itemsOf(live)).toMatchObject([{ thinkingProgress: { startedAt: STARTED_AT, estimatedTokens: 230 }, text: "**Part 0**\n\nBody." }])
+  expect(live.totals).toEqual(session.totals)
+  const next = reduce(live, [thinkingDuration(PART_DURATIONS[0]), progress(0, "done"), progress(1, null)], SETTLED_AT)
+  expect(itemsOf(next)[0]).not.toHaveProperty("thinkingProgress")
+  expect(itemsOf(next)[1]).toMatchObject({ text: "", thinkingProgress: { startedAt: SETTLED_AT, estimatedTokens: null } })
+  const ended = reduce(next, [progress(1, "done"), thinkingDuration(PART_DURATIONS[1])], SETTLED_AT)
+  expect(itemsOf(ended)).toMatchObject([{ durationMs: PART_DURATIONS[0] }])
+  expect(ended.turns.owner).toEqual(live.turns.owner)
+  expect(itemsOf(next)).toHaveLength(2)
+})
+
+test.each(["cancelled", "end_turn"] as const)("%s clears unfinished thinking without adding an empty summary", (stopReason) => {
+  const live = reduce(emptySession(SESSION, DIR), [{ type: "turn-started", promptId: PROMPT }, progress(0, null), progress(0, 150)], STARTED_AT)
+  const ended = reduce(live, [{ type: "turn-ended", promptId: PROMPT, stopReason, error: null }], SETTLED_AT)
+  expect(itemsOf(ended).filter((item) => item.type === "message")).toEqual([])
+  expect(ended.entities[`thought:${REPLY}${THOUGHT_RUN}0`]).toBeUndefined()
+  expect(itemsOf(live)).toHaveLength(1)
+})
+
+test("a replay and malformed progress cannot start a live clock", () => {
+  const session = reduce(emptySession(SESSION, DIR), [progress(0, null), progress(0, 120)])
+  expect(itemsOf(reduce(session, [progress(0, -1), progress(0, 0.5)], STARTED_AT))).toEqual([])
+})
 
 /** The server closes each part with its own notice, sent after the part's
  * last chunk and before the next part's first, so a notice is the latest part's. */

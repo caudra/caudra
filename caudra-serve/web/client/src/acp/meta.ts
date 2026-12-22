@@ -34,6 +34,13 @@ function count(value: unknown): number | null {
   return typeof value === "number" && Number.isInteger(value) && value >= 0 ? value : null
 }
 
+export function thinkingProgress(meta: unknown): { estimatedTokens: number | null } | "done" | null {
+  const progress = record(record(record(meta)?.caudra)?.thinkingProgress)
+  if (progress?.done === true) return "done"
+  const estimatedTokens = count(progress?.estimatedTokens)
+  return estimatedTokens !== null || progress?.estimatedTokens === null ? { estimatedTokens } : null
+}
+
 export function caudraMeta(meta: unknown): CaudraMeta {
   const caudra = record(record(meta)?.caudra)
   return {

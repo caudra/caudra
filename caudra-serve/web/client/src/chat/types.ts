@@ -46,6 +46,7 @@ export interface MessageItem extends DecisionHost {
   media?: MediaItem[]
   local?: "pending" | "accepted" | "echoed"
   durationMs?: number
+  thinkingProgress?: { startedAt: number; estimatedTokens: number | null } | "done"
   /** The model that wrote it, and its thinking level where it has one. */
   model?: string
   thinking?: string | null

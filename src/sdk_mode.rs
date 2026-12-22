@@ -3153,6 +3153,7 @@ impl EventPump {
                     self.emit_stream(events)?;
                 }
             }
+            AgentEvent::ThinkingProgress { .. } => {}
             AgentEvent::ThinkingBoundary => {
                 if self.include_partial_messages && parent_event {
                     let events = self.synth.thinking_boundary();

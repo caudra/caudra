@@ -111,6 +111,7 @@ pub(crate) const ERROR_HEADING: &str = "Error";
 /// The actions glyph is a bare `⋮`, so its tooltip names what is behind it.
 const MESSAGE_ACTION_TIP: &str = "Message details and actions";
 const THOUGHT_PREFIX: &str = "Thought";
+const DIGIT_GROUP_LEN: usize = 3;
 const INJECTED_SEARCH_PREFIX: &str = "injected> ";
 const THINKING_SEARCH_PREFIX: &str = "thinking> ";
 /// Separates a batch child's roster index from its parent's tool id. Not a
@@ -1087,6 +1088,7 @@ pub struct MessagesPanel {
     /// stamps history once the turn lands, and the header wants a number while
     /// the reply is still streaming.
     thinking_started: Option<Instant>,
+    thinking_token_estimate: Option<u64>,
     view: ViewMode,
     /// Which message auto is holding open. The cache only builds segments for
     /// new messages, so the card that stops being last has to be redrawn by
@@ -1220,6 +1222,7 @@ impl MessagesPanel {
             thinking_lines: ui_config.thinking_lines,
             streaming_reasoning_open: None,
             thinking_started: None,
+            thinking_token_estimate: None,
             view: ViewMode::default(),
             auto_open: None,
             pending_scroll_segment: None,
@@ -1307,7 +1310,7 @@ impl MessagesPanel {
     /// running nothing settled is last. A decision row reports on the card
     /// above it, so it never takes the end from that card.
     fn is_latest(&self, msg_index: usize) -> bool {
-        self.streaming_thinking.is_empty()
+        !self.thinking_is_live()
             && self.streaming_text.is_empty()
             && self.last_beside_decisions() == Some(msg_index)
     }
@@ -2253,6 +2256,15 @@ impl MessagesPanel {
         self.clear_hover();
         self.thinking_started.get_or_insert_with(Instant::now);
         self.streaming_thinking.push(text);
+    }
+
+    pub fn thinking_progress(&mut self, estimated_tokens: Option<u64>) {
+        self.clear_hover();
+        if estimated_tokens.is_none() {
+            self.flush_thinking();
+        }
+        self.thinking_started.get_or_insert_with(Instant::now);
+        self.thinking_token_estimate = estimated_tokens;
     }
 
     pub fn thinking_boundary(&mut self) {
@@ -3456,6 +3468,7 @@ impl MessagesPanel {
         self.streaming_role = DisplayRole::Assistant;
         self.streaming_reasoning_open = None;
         self.thinking_started = None;
+        self.thinking_token_estimate = None;
         self.forget_thinking_windows(|block| block == ThinkingWindow::Live);
         self.cancel_in_progress();
     }
@@ -4315,7 +4328,8 @@ impl MessagesPanel {
             (&self.streaming_text, false, self.streaming_kind()),
         ];
         for (stream, collapsed, kind) in streams {
-            if stream.is_empty() {
+            let live_thinking = kind == SegmentKind::Thinking && self.thinking_is_live();
+            if stream.is_empty() && !live_thinking {
                 continue;
             }
             if has_previous {
@@ -4816,7 +4830,7 @@ impl MessagesPanel {
             // `tick` reports that separately.
             Cadence::when(self.has_in_progress(), Cadence::SPINNER),
             Cadence::when(self.has_pending_decision(), Cadence::SPINNER),
-            Cadence::when(!self.streaming_thinking.is_empty(), Cadence::SPINNER),
+            Cadence::when(self.thinking_is_live(), Cadence::SPINNER),
             Cadence::when(smooth, Cadence::SMOOTH),
             Cadence::when(self.show_idle_splash(), self.idle_splash.cadence()),
             Cadence::when(inline_image::is_pending(), Cadence::PENDING),
@@ -4848,7 +4862,8 @@ impl MessagesPanel {
     /// open.
     fn has_foldable_body(msg: &DisplayMessage) -> bool {
         match msg.role {
-            DisplayRole::Thinking | DisplayRole::Injected => true,
+            DisplayRole::Thinking => !reasoning_summary(&msg.text).body.is_empty(),
+            DisplayRole::Injected => true,
             DisplayRole::Decision(..) | DisplayRole::AutopilotDecision(_) => {
                 msg.text.contains('\n')
             }
@@ -4856,8 +4871,12 @@ impl MessagesPanel {
         }
     }
 
+    pub fn thinking_is_live(&self) -> bool {
+        self.thinking_started.is_some() || !self.streaming_thinking.is_empty()
+    }
+
     fn streaming_thinking_collapsed(&self) -> bool {
-        !self.streaming_reasoning_open() && !self.streaming_thinking.is_empty()
+        !self.streaming_reasoning_open() && self.thinking_is_live()
     }
 
     fn streaming_collapsed_height(&self, width: u16) -> u16 {
@@ -4867,9 +4886,7 @@ impl MessagesPanel {
     }
 
     fn show_idle_splash(&self) -> bool {
-        self.messages.is_empty()
-            && self.streaming_thinking.is_empty()
-            && self.streaming_text.is_empty()
+        self.messages.is_empty() && !self.thinking_is_live() && self.streaming_text.is_empty()
     }
 
     pub fn view(
@@ -4970,7 +4987,7 @@ impl MessagesPanel {
             let content_width =
                 SegmentChrome::for_kind(SegmentKind::Thinking, width, 0).content_width(width);
             streaming_heights.push(wrapped_line_count(&collapsed_thinking_lines, content_width));
-        } else if !self.streaming_thinking.is_empty() {
+        } else if self.thinking_is_live() {
             let content_width =
                 SegmentChrome::for_kind(SegmentKind::Thinking, width, 0).content_width(width);
             self.streaming_thinking.tick();
@@ -5101,7 +5118,11 @@ impl MessagesPanel {
             (&self.streaming_text, false, self.streaming_kind()),
         ];
         for (sc, collapsed, kind) in streamed {
-            if sc.is_empty() || height_idx >= streaming_heights.len() || cursor.past_bottom() {
+            let live_thinking = kind == SegmentKind::Thinking && self.thinking_is_live();
+            if (sc.is_empty() && !live_thinking)
+                || height_idx >= streaming_heights.len()
+                || cursor.past_bottom()
+            {
                 continue;
             }
             if cached_count > 0 || height_idx > 0 {
@@ -5434,7 +5455,7 @@ impl MessagesPanel {
         let cached_count = self.cache.len();
         let mut segment_start = self.cache.total_height(width);
 
-        if !self.streaming_thinking.is_empty() {
+        if self.thinking_is_live() {
             let mut segment = if self.streaming_thinking_collapsed() {
                 let mut segment = Segment::with_lines(
                     self.build_streaming_collapsed_lines(),
@@ -5464,9 +5485,7 @@ impl MessagesPanel {
             None,
         );
         segment.set_kind(self.streaming_kind());
-        segment.set_margin_top(u16::from(
-            cached_count > 0 || !self.streaming_thinking.is_empty(),
-        ));
+        segment.set_margin_top(u16::from(cached_count > 0 || self.thinking_is_live()));
         segment.set_provenance(self.streaming_text.provenance().cloned());
         if let Some(fragment) =
             selection::extract_segment_fragment(&segment, segment_start, width, sel, msg_area)
@@ -6022,6 +6041,7 @@ impl MessagesPanel {
 
     fn flush_thinking(&mut self) {
         let started = self.thinking_started.take();
+        self.thinking_token_estimate = None;
         if self.streaming_thinking.is_empty() {
             return;
         }
@@ -6049,11 +6069,20 @@ impl MessagesPanel {
     }
 
     fn build_streaming_collapsed_lines(&self) -> Vec<Line<'static>> {
-        thought_line(
-            reasoning_summary(self.streaming_thinking.buffer()).title,
-            self.thinking_started.map(live_elapsed),
-            false,
-        )
+        self.live_thought_line(reasoning_summary(self.streaming_thinking.buffer()).title)
+    }
+
+    fn live_thought_line(&self, title: Option<&str>) -> Vec<Line<'static>> {
+        let mut header = thought_line(title, self.thinking_started.map(live_elapsed), false);
+        if let Some(count) = self.thinking_token_estimate
+            && let Some(line) = header.last_mut()
+        {
+            line.push_span(Span::styled(
+                format!(" · {}", estimated_tokens_label(count)),
+                theme::current().tool_dim,
+            ));
+        }
+        header
     }
 
     /// The open live block as the segment it will settle into: the rows, links,
@@ -6061,11 +6090,7 @@ impl MessagesPanel {
     /// of them can disagree about which rows the window took.
     fn streaming_thinking_segment(&self) -> Segment {
         let summary = self.streaming_reasoning();
-        let header = thought_line(
-            summary.title,
-            self.thinking_started.map(live_elapsed),
-            false,
-        );
+        let header = self.live_thought_line(summary.title);
         let content = &self.streaming_thinking;
         // A body with nothing in it still renders one line, which would leave
         // the card a row taller than the header it draws.
@@ -6173,6 +6198,10 @@ impl MessagesPanel {
 
     fn is_collapsed_streaming_thinking_row(&self, doc_row: u32, width: u16) -> bool {
         if !self.streaming_thinking_collapsed() {
+            return false;
+        }
+        let text = self.streaming_thinking.buffer();
+        if streaming_reasoning_summary(text, text).body.is_empty() {
             return false;
         }
         let spacer = u32::from(self.cache.len() > 0);
@@ -6966,6 +6995,19 @@ fn thought_line(title: Option<&str>, duration: Option<Duration>, done: bool) -> 
         ));
     }
     vec![Line::from(spans)]
+}
+
+fn estimated_tokens_label(count: u64) -> String {
+    let digits = count.to_string();
+    let mut grouped = String::with_capacity(digits.len() + digits.len() / DIGIT_GROUP_LEN);
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(DIGIT_GROUP_LEN) {
+            grouped.push(',');
+        }
+        grouped.push(digit);
+    }
+    let noun = if count == 1 { "token" } else { "tokens" };
+    format!("~{grouped} {noun}")
 }
 
 fn segment_kind(role: &DisplayRole) -> SegmentKind {

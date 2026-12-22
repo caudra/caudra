@@ -141,6 +141,7 @@ pub type OpenCalls = HashMap<String, Arc<str>>;
 pub struct MessageCursor {
     id: String,
     thoughts: ThoughtRuns,
+    progress: bool,
     /// The model and thinking level the message's request carried, until its
     /// first chunk has said them.
     stamp: Option<Meta>,
@@ -154,6 +155,7 @@ impl MessageCursor {
         Self {
             id,
             thoughts: ThoughtRuns::default(),
+            progress: false,
             stamp: None,
         }
     }
@@ -174,7 +176,7 @@ impl MessageCursor {
     }
 
     pub fn text(&mut self, text: &str) -> SessionUpdate {
-        self.thoughts.interrupt();
+        self.interrupt();
         let chunk = chunk(ContentBlock::Text(TextContent::new(text)), &self.id);
         SessionUpdate::AgentMessageChunk(self.stamp(chunk))
     }
@@ -182,6 +184,29 @@ impl MessageCursor {
     pub fn thought(&mut self, text: &str) -> SessionUpdate {
         let run = self.thoughts.chunk(text);
         self.thought_chunk(text, run)
+    }
+
+    pub(crate) fn thinking_progress(&mut self, estimated_tokens: Option<u64>) -> SessionUpdate {
+        self.progress = true;
+        self.progress_chunk(json!({"estimatedTokens": estimated_tokens}))
+    }
+
+    pub(crate) fn thinking_boundary(&mut self) -> Option<SessionUpdate> {
+        let done = self
+            .progress
+            .then(|| self.progress_chunk(json!({"done": true})));
+        self.interrupt();
+        done
+    }
+
+    fn progress_chunk(&self, progress: Value) -> SessionUpdate {
+        let mut update =
+            SessionUpdate::AgentThoughtChunk(self.thought_content("", self.thoughts.chunk_index()));
+        structured::extend(
+            &mut update,
+            json!({STRUCTURED_ONLY: true, "thinkingProgress": progress}),
+        );
+        update
     }
 
     /// A stored reasoning block, numbered as [`ThoughtRuns::block`] numbers it, which a
@@ -192,9 +217,13 @@ impl MessageCursor {
     }
 
     fn thought_chunk(&mut self, text: &str, run: usize) -> SessionUpdate {
-        let id = format!("{}{THOUGHT_ID_INFIX}{run}", self.id);
-        let chunk = chunk(ContentBlock::Text(TextContent::new(text)), &id);
+        let chunk = self.thought_content(text, run);
         SessionUpdate::AgentThoughtChunk(self.stamp(chunk))
+    }
+
+    fn thought_content(&self, text: &str, run: usize) -> ContentChunk {
+        let id = format!("{}{THOUGHT_ID_INFIX}{run}", self.id);
+        chunk(ContentBlock::Text(TextContent::new(text)), &id)
     }
 
     fn stamp(&mut self, chunk: ContentChunk) -> ContentChunk {
@@ -207,6 +236,7 @@ impl MessageCursor {
     /// Something other than thinking came between, so the next thought is a
     /// new block.
     pub fn interrupt(&mut self) {
+        self.progress = false;
         self.thoughts.interrupt();
     }
 }

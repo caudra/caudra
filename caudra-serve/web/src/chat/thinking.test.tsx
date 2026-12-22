@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test"
+import { afterEach, expect, spyOn, test } from "bun:test"
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
@@ -45,25 +45,31 @@ function thought(text: string, messageId = MESSAGE): ChatEvent {
   return { type: "update", update: { sessionUpdate: "agent_thought_chunk", messageId, content: { type: "text", text } } }
 }
 
+function progress(tokens: number | null | "done"): ChatEvent {
+  const thinkingProgress = tokens === "done" ? { done: true } : { estimatedTokens: tokens }
+  return { type: "update", update: { sessionUpdate: "agent_thought_chunk", messageId: MESSAGE, content: { type: "text", text: "" }, _meta: { caudra: { thinkingProgress } } } }
+}
+
 const ENDED: ChatEvent = { type: "turn-ended", promptId: PROMPT, stopReason: "end_turn", error: null }
 const took: ChatEvent = { type: "structured", notification: { sessionId: "s", runId: 1, event: { type: "thinkingDuration", messageId: MESSAGE, durationMs: TOOK_MS } } }
 const usage: ChatEvent = { type: "structured", notification: { sessionId: "s", runId: 1, event: { type: "turnUsage", usage: USAGE, costUsd: null, model: "m", provider: "p" } } }
 
 /** The thoughts of the transcript `events` make, drawn, and whatever the test sends next. */
 function drawn(...events: ChatEvent[]) {
-  let session: ChatSession = reduce(emptySession("s", null), [{ type: "turn-started", promptId: PROMPT }, ...events])
+  let session: ChatSession = reduce(emptySession("s", null), [{ type: "turn-started", promptId: PROMPT }, ...events], Date.now())
   const transcript = liveTranscript(session)
   const host = document.createElement("div")
   document.body.append(host)
   root = createRoot(host)
-  const draw = () => {
+  const draw = () => act(() => {
+    transcript.set(session)
     const thoughts = itemsOf(session).filter((item): item is MessageItem => item.type === "message" && item.role === "thought")
-    act(() => root!.render(
+    root!.render(
       <TranscriptContext value={transcript.source}>
         <ConversationRunning value={session.turn !== null}>{thoughts.map((item) => <Thinking key={item.key} item={item} />)}</ConversationRunning>
       </TranscriptContext>
-    ))
-  }
+    )
+  })
   draw()
   return {
     headers: () => [...host.querySelectorAll('[data-testid="thought"] .thought-title')].map((header) => header.textContent),
@@ -75,8 +81,7 @@ function drawn(...events: ChatEvent[]) {
     toggle: () => act(() => host.querySelector<HTMLButtonElement>("button.thought-line")!.click()),
     more: () => host.querySelector<HTMLButtonElement>(".thought-more"),
     send: (...more: ChatEvent[]) => {
-      session = reduce(session, more)
-      transcript.set(session)
+      session = reduce(session, more, Date.now())
       draw()
     },
   }
@@ -95,6 +100,28 @@ test("an Anthropic thought names nothing and is all body", () => {
   card.send(ENDED)
   expect(card.header()).toBe(THOUGHT_LABEL)
   expect(card.paragraphs()).toEqual(ANTHROPIC_PARAGRAPHS)
+})
+
+test("thinking starts before the row mounts, adds the estimate and settles into a single summary", () => {
+  const now = spyOn(Date, "now").mockReturnValueOnce(1_000).mockReturnValue(9_700)
+  try {
+    const card = drawn(progress(null))
+    const line = card.host.querySelector(".thought-line")!
+    expect(line.tagName).toBe("DIV")
+    expect(line.textContent).toBe("Thinking· 8.7s")
+    expect(card.host.querySelector(".thought-body")).toBeNull()
+    card.send(progress(650), progress(1_350))
+    expect(line.textContent).toBe("Thinking· 8.7s· ~1,350 tokens")
+    card.send(thought(ANTHROPIC_THOUGHT), progress("done"))
+    expect(card.headers()).toEqual([THOUGHT_LABEL])
+    expect(card.paragraphs()).toEqual(ANTHROPIC_PARAGRAPHS)
+    expect(card.time()).toBeNull()
+    expect(card.host.querySelector("time")).toBeNull()
+    card.send(took)
+    expect(card.time()).toBe(`${TIME_SEPARATOR}${formatElapsed(TOOK_MS)}`)
+  } finally {
+    now.mockRestore()
+  }
 })
 
 test.each([
@@ -142,6 +169,7 @@ test("a live title whose fence closes over several chunks never shows its markup
   const seen: { header: string | null; body: string }[] = []
   for (const chunk of TITLED_CHUNKS) {
     card.send(thought(chunk))
+    expect(card.host.querySelector("button.thought-line") !== null).toBe(card.body() !== "")
     seen.push({ header: card.header(), body: card.body() })
   }
   const titled = seen.findIndex(({ header }) => header !== THINKING_LABEL)
@@ -154,11 +182,19 @@ test("a live title whose fence closes over several chunks never shows its markup
   expect(card.header()).toBe(thoughtHeader(TITLE, false))
 })
 
-test("a settled thought that is only its title draws a plain header, not a fold that opens on nothing", () => {
-  const card = drawn(thought(`**${TITLE}**`), ENDED)
-  expect(card.header()).toBe(thoughtHeader(TITLE, false))
+test.each([true, false])("a title without a body has no fold when live=%s", (live) => {
+  const card = drawn(thought(`**${TITLE}**`))
+  if (!live) card.send(ENDED)
+  expect(card.header()).toBe(thoughtHeader(TITLE, live))
   expect(card.host.querySelector(".thought-line")?.tagName).toBe("DIV")
   expect(card.host.querySelector(".thought-line")?.hasAttribute("aria-expanded")).toBe(false)
+})
+
+test("a long heading stays readable when there is no body to open", () => {
+  const title = TITLE.repeat(24)
+  const card = drawn(thought(`**${title}**`), ENDED)
+  expect(card.header()).toContain(title)
+  expect(card.host.querySelector("button.thought-line")).toBeNull()
 })
 
 test("each reasoning part the server sends as its own thought shows its own title", () => {
