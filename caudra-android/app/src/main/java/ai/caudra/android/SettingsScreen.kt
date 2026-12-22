@@ -189,7 +189,7 @@ internal fun SettingsScreen(
                                 Page.Terminal -> TerminalSize(phone.terminalSize) { update(phone.copy(terminalSize = it)) }
                                 Page.Lock -> LockSettings(access)
                                 Page.Notifications -> notifications()
-                                Page.Privacy -> PrivacySettings(access.enabled, phone, update)
+                                Page.Privacy -> PrivacySettings(phone, update)
                                 Page.Storage -> OfflinePreviews(computer, previews, keep)
                                 Page.Connection -> Connection(computer, origin, offline, reconnect, forget)
                             }
@@ -228,18 +228,14 @@ private fun Choice(page: Page, value: String, current: Page?, open: (Page) -> Un
 }
 
 @Composable
-private fun PrivacySettings(appLock: Boolean, phone: PhoneOptions, update: (PhoneOptions) -> Unit) {
+private fun PrivacySettings(phone: PhoneOptions, update: (PhoneOptions) -> Unit) {
     val context = LocalContext.current
     val store = remember { LiveStore(context) }
     var previews by remember { mutableStateOf(store.previews) }
     var pending by remember { mutableStateOf<Previews?>(null) }
-    Preference("Screen security", appLock || phone.screenSecurity, enabled = !appLock) { update(phone.copy(screenSecurity = it)) }
+    Preference("Screen security", phone.screenSecurity) { update(phone.copy(screenSecurity = it)) }
     Text("Block screenshots and hide Caudra in Recents and screen recordings.", style = MaterialTheme.typography.bodyMedium)
     Text("Notification previews", Modifier.semantics { heading() }, style = MaterialTheme.typography.titleMedium)
-    if (appLock) {
-        Text("App lock keeps screen security on and hides notification titles and details. Your choices apply again if you turn off app lock.")
-        return
-    }
     fun select(next: Previews) {
         store.previews = next
         if (next > previews) LiveCards.clearPreviews(context)
