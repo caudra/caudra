@@ -43,7 +43,9 @@ use thiserror::Error;
 use tokio::task::{JoinHandle, spawn_blocking};
 
 use self::homes::Homes;
-use self::node::{BuildPin, GuestTarget, NodeDevices, NodeLaunch, NodeProcess};
+use self::node::{
+    ArtifactError, BuildPin, GuestTarget, NodeDevices, NodeLaunch, NodeProcess, matching_builds,
+};
 pub(crate) use self::policy::host_addresses;
 use crate::backend::{
     BackendError, Cancel, Capture, ComputerBackend, ComputerInfo, ComputerState, CreateSpec,
@@ -489,6 +491,16 @@ impl ComputerBackend for MicrosandboxBackend {
         launch: NodeLaunch,
     ) -> Result<NodeProcess, BackendError> {
         self.launch_node(name, launch).await
+    }
+
+    async fn node_builds(&self) -> Result<Vec<[u8; 32]>, BackendError> {
+        let home = self.context.config().home();
+        match spawn_blocking(move || matching_builds(&home)).await {
+            Ok(Ok(builds)) => Ok(builds),
+            Ok(Err(ArtifactError::Unstamped)) => Ok(Vec::new()),
+            Ok(Err(error)) => Err(BackendError::Invalid(error.to_string())),
+            Err(error) => Err(BackendError::Invalid(error.to_string())),
+        }
     }
 
     async fn reconcile_local_node(

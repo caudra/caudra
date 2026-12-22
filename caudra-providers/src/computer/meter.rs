@@ -13,14 +13,15 @@ use caudra_storage::usage_ledger::inference::{
 use caudra_storage::usage_ledger::{LedgerPurpose, UsageLedger};
 use flume::{Receiver, Sender};
 use futures_lite::future::{or, zip};
+use serde::Serialize;
 use serde_json::Value;
 use smol::{Timer, unblock};
 use url::{Host, Url};
 
 use super::{Call, Encoder, Event, Failure, Refusal, Request, Selected};
 use crate::model_data::current;
-use crate::provider::{Provider, ProviderKind};
-use crate::provider_accounts::registry::pinned_local_account;
+use crate::provider::{Provider, ProviderKind, built_in_specs};
+use crate::provider_accounts::registry::{local_accounts, pinned_local_account};
 use crate::provider_accounts::{RoutedProviderAccount, SelectionMode};
 use crate::providers::anthropic::shared::strip_long_context;
 use crate::providers::anthropic::{Anthropic, bedrock};
@@ -32,6 +33,8 @@ use crate::{
     StreamResponse, ThinkingConfig,
 };
 
+/// The output limit a choice suggests, where the model allows that much.
+const SUGGESTED_OUTPUT: u32 = 16_384;
 const FIRST_ATTEMPT: u32 = 1;
 const PROVIDER_QUEUE: usize = 8;
 const PROVIDER_TIMEOUT: Duration = Duration::from_secs(600);
@@ -65,6 +68,53 @@ pub struct Route {
     options: RequestOptions,
     output_cap: u32,
     backend: Backend,
+}
+
+/// A model and account a computer may be allowed to use.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Choice {
+    pub model: String,
+    pub account: String,
+    pub max_output: u32,
+    pub output_cap: u32,
+    /// The most one request may use at `output_cap`.
+    pub maximum: Amounts,
+}
+
+/// Every model and account of this machine whose cost Caudra can limit.
+pub fn choices(state: &StateDir) -> Vec<Choice> {
+    let data = current();
+    let providers = ProvidersConfig::load();
+    let anthropic = ProviderKind::Anthropic.to_string();
+    let mut specs = built_in_specs(&anthropic);
+    specs.extend(custom::declared_model_specs());
+    let mut choices = Vec::new();
+    for spec in specs {
+        let Some((slug, _)) = spec.split_once('/') else {
+            continue;
+        };
+        let Some(max_output) = Model::from_spec(&spec)
+            .ok()
+            .and_then(|model| model.max_output_tokens)
+        else {
+            continue;
+        };
+        let output_cap = max_output.min(SUGGESTED_OUTPUT);
+        for (account, _) in local_accounts(state, slug, &providers, &data).unwrap_or_default() {
+            let maximum =
+                Route::pinned(state, &spec, &account, output_cap).and_then(|route| route.maximum());
+            if let Ok(maximum) = maximum {
+                choices.push(Choice {
+                    model: spec.clone(),
+                    account,
+                    max_output,
+                    output_cap,
+                    maximum,
+                });
+            }
+        }
+    }
+    choices
 }
 
 #[derive(Clone)]
@@ -913,6 +963,7 @@ mod tests {
         use serde_json::from_value;
 
         use super::*;
+        use crate::computer::meter::choices;
         use crate::provider_accounts::registry::KEYLESS_PROVIDER_ACCOUNT;
 
         const CHILD_ENV: &str = "CAUDRA_TEST_COMPUTER_METER";
@@ -1011,6 +1062,11 @@ mod tests {
                 fixture.route =
                     Route::pinned(&fixture.scope.state, SPEC, KEYLESS_PROVIDER_ACCOUNT, CAP)
                         .unwrap();
+                let offered = choices(&fixture.scope.state);
+                assert_eq!(offered.len(), 1, "{offered:?}");
+                assert_eq!(offered[0].model, SPEC);
+                assert_eq!(offered[0].account, KEYLESS_PROVIDER_ACCOUNT);
+                assert_eq!(offered[0].max_output, WINDOW);
                 assert_eq!(
                     fixture.route.maximum(),
                     Ok(Amounts {
@@ -1049,6 +1105,7 @@ mod tests {
                 );
             }
             define(&base_url, |provider| provider["api_key"] = json!(KEY));
+            assert_eq!(choices(&fixture.scope.state), []);
             assert!(refusal(&fixture, KEYLESS_PROVIDER_ACCOUNT, CAP).is_some());
             define(&base_url, |provider| {
                 provider["models"][0]

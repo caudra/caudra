@@ -399,6 +399,26 @@ impl NodeRegistry {
     }
 
     #[cfg(caudra_computers)]
+    pub(in crate::link) fn remote_archive(
+        &self,
+        hub: NodeId,
+        host: NodeId,
+        computer: ComputerId,
+    ) -> Result<Option<[u8; 32]>> {
+        Ok(self
+            .read()?
+            .computers
+            .into_iter()
+            .find(|entry| {
+                entry.binding.hub == hub
+                    && entry.binding.host == host
+                    && entry.binding.computer == computer
+                    && entry.revoked_at.is_none()
+            })
+            .and_then(|entry| entry.archive_sha256))
+    }
+
+    #[cfg(caudra_computers)]
     pub(in crate::link) fn check_remote_stage(
         &self,
         binding: &ComputerBinding,

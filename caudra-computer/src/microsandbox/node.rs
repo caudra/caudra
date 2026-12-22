@@ -2,6 +2,7 @@ mod artifact;
 mod install;
 mod pipe;
 mod process;
+pub mod release;
 
 use std::fs::{self, File, Permissions};
 use std::io::{self, ErrorKind};
@@ -23,7 +24,9 @@ use super::backend_error;
 use super::homes::{Homes, check_locked, private_disk};
 use super::templates::home_mount;
 use crate::backend::BackendError;
-pub use artifact::{ArtifactError, BuildPin, GuestTarget, NodeArchive};
+pub use artifact::{
+    ArtifactError, BuildPin, GuestTarget, NodeArchive, RequiredBuild, matching_builds,
+};
 pub use caudra_link::WIRE_VERSION;
 pub use install::{Installation, NodeTransport};
 pub use pipe::relay_pipe;

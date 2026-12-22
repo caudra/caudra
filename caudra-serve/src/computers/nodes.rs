@@ -1,3 +1,4 @@
+use std::ops::Not;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -10,6 +11,7 @@ use caudra_computer::registry::RegistryError;
 use caudra_computer::runtime::home;
 use caudra_link::identity::Locator;
 use caudra_link::{CloseCode, LinkError};
+use caudra_providers::computer::meter::{self, Choice};
 use caudra_storage::auth::now_millis;
 use caudra_storage::computers::{ComputerNode, ComputerStore, Lifecycle, LifecycleError};
 use caudra_storage::id::{ComputerId, NodeId};
@@ -17,7 +19,7 @@ use http::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{ComputerRefusal, service, versioned};
+use super::{ComputerRefusal, NodeBuilds, service, versioned};
 use crate::auth::Principal;
 use crate::lifetime::Lifetime;
 use crate::link::{
@@ -56,6 +58,15 @@ enum Action {
     Remote {
         request: RemoteAction,
     },
+    /// Which verified Linux builds the machine that holds the computers has, `host` or this
+    /// one. `download` is the owner's consent to fetch the published one there.
+    Builds {
+        host: Option<NodeId>,
+        #[serde(default)]
+        download: bool,
+    },
+    /// The models and accounts of this hub that a computer may be allowed to use.
+    Models,
     Status {
         id: ComputerId,
     },
@@ -87,6 +98,12 @@ enum Action {
 #[derive(Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub(crate) enum Registration {
+    Builds {
+        view: Box<NodeBuilds>,
+    },
+    Models {
+        choices: Vec<Choice>,
+    },
     Funding {
         view: Box<FundingView>,
     },
@@ -130,6 +147,31 @@ pub(crate) enum Registration {
         enrollment: u64,
         boot: u64,
     },
+}
+
+#[derive(Serialize)]
+pub(super) struct Answer {
+    /// This hub's own ID, which names it as the host of its own computers in other actions.
+    hub: NodeId,
+    #[serde(flatten)]
+    registration: Registration,
+    /// The build chosen for the computer, which a status compares with the ones its host has.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    archive_sha256: Option<[u8; 32]>,
+    /// Whether the last restart of its node was never confirmed.
+    #[serde(skip_serializing_if = "Not::not")]
+    repair: bool,
+}
+
+impl Answer {
+    fn new(hub: NodeId, registration: Registration) -> Self {
+        Self {
+            hub,
+            registration,
+            archive_sha256: None,
+            repair: false,
+        }
+    }
 }
 
 fn changed() -> ComputerRefusal {
@@ -248,7 +290,7 @@ pub(super) async fn apply(
     Extension(principal): Extension<Principal>,
     Extension(lifetime): Extension<Lifetime>,
     body: Result<Json<Value>, JsonRejection>,
-) -> Result<Json<Registration>, ComputerRefusal> {
+) -> Result<Json<Answer>, ComputerRefusal> {
     if !matches!(principal, Principal::Device(_)) {
         return Err(ComputerRefusal::DeviceOnly);
     }
@@ -260,46 +302,65 @@ pub(super) async fn apply(
     let Json(body) = body?;
     let action = versioned(body, PROTOCOL, WRONG_PROTOCOL)?;
     let _hold = lifetime.hold(NODE_UPDATE_LIMIT);
+    let hub = links.own_id();
+    let answer = move |registration| Ok(Json(Answer::new(hub, registration)));
+    if let Action::Models = action {
+        let choices = spawn_blocking(move || meter::choices(&state.state_dir)).await?;
+        return answer(Registration::Models { choices });
+    }
     if let Action::Funding { request } = action {
         let view = links
             .computer_funding(request)
             .await
             .map_err(funding_refusal)?;
-        return Ok(Json(Registration::Funding {
+        return answer(Registration::Funding {
             view: Box::new(view),
-        }));
+        });
     }
     if let Action::Session { request } = action {
         let view = links
             .computer_session(state.computers.clone(), request)
             .await
             .map_err(session_refusal)?;
-        return Ok(Json(Registration::Session { view }));
+        return answer(Registration::Session { view });
     }
     if let Action::Archive { request } = action {
         let view = links
             .computer_archive(request)
             .await
             .map_err(session_refusal)?;
-        return Ok(Json(Registration::Archive { view }));
+        return answer(Registration::Archive { view });
     }
     if let Action::PrepareWorkspace { target, directory } = action {
         let (guest, instance, available) = links
             .prepare_computer_workspace(state.computers.as_deref(), target, directory)
             .await
             .map_err(unavailable)?;
-        return Ok(Json(Registration::Workspace {
+        return answer(Registration::Workspace {
             guest,
             instance,
             available,
-        }));
+        });
     }
     if let Action::Remote { request } = action {
-        return links
-            .remote_node(request)
-            .await
-            .map(Json)
-            .map_err(unavailable);
+        let archive_sha256 = links.remote_archive(&request).await.map_err(unavailable)?;
+        let registration = links.remote_node(request).await.map_err(unavailable)?;
+        return Ok(Json(Answer {
+            archive_sha256,
+            ..Answer::new(hub, registration)
+        }));
+    }
+    if let Action::Builds { host, download } = action {
+        let view = match host.filter(|host| *host != hub) {
+            Some(host) => links
+                .remote_builds(host, download)
+                .await
+                .map_err(unavailable)?,
+            None if download => service(&state)?.download_node().await?,
+            None => service(&state)?.node_builds().await?,
+        };
+        let view = Box::new(view);
+        return answer(Registration::Builds { view });
     }
     let service = service(&state)?;
     if let Action::Stage {
@@ -358,7 +419,7 @@ pub(super) async fn apply(
             }
         };
         state.projects.changes().computers();
-        return Ok(Json(result));
+        return answer(result);
     }
     let reviewed = if let Action::Enable {
         id,
@@ -393,6 +454,8 @@ pub(super) async fn apply(
         let mut store = ComputerStore::open(&state.state_dir)?;
         let result = match action {
             Action::Funding { .. }
+            | Action::Models
+            | Action::Builds { .. }
             | Action::Session { .. }
             | Action::Archive { .. }
             | Action::PrepareWorkspace { .. }
@@ -403,24 +466,28 @@ pub(super) async fn apply(
             }
             Action::Status { id } => {
                 let Some(node) = local(&store, &links, id)? else {
-                    return Ok(Json(Registration::Disabled));
+                    return answer(Registration::Disabled);
                 };
                 let enrollment = node.revision;
-                return Ok(Json(
-                    if let Some(boot) = links.connected_local_boot(&node)
-                        && store
-                            .node_for_boot(id, boot, now_millis())
-                            .map_err(RegistryError::from)?
-                            .as_ref()
-                            == Some(&node)
-                    {
-                        Registration::Connected { enrollment, boot }
-                    } else if links.local_computer_reserved(&node).map_err(unavailable)? {
-                        Registration::Registered { enrollment }
-                    } else {
-                        Registration::Unconfirmed { enrollment }
-                    },
-                ));
+                let registration = if let Some(boot) = links.connected_local_boot(&node)
+                    && store
+                        .node_for_boot(id, boot, now_millis())
+                        .map_err(RegistryError::from)?
+                        .as_ref()
+                        == Some(&node)
+                {
+                    Registration::Connected { enrollment, boot }
+                } else if links.local_computer_reserved(&node).map_err(unavailable)? {
+                    Registration::Registered { enrollment }
+                } else {
+                    Registration::Unconfirmed { enrollment }
+                };
+                return Ok(Json(Answer {
+                    hub,
+                    registration,
+                    archive_sha256: Some(node.archive_sha256),
+                    repair: node.restart_revision.is_some() && !node.restart_verified,
+                }));
             }
             Action::Enable { archive_sha256, .. } => {
                 verify_cache(archive_sha256)?;
@@ -446,7 +513,7 @@ pub(super) async fn apply(
             }
         };
         state.projects.changes().computers();
-        result.map(Json)
+        result.and_then(answer)
     })
     .await?
 }

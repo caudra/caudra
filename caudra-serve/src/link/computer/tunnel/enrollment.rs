@@ -17,9 +17,13 @@ use super::{
     EXCHANGE, Forwarding, LinkHub, MAX_FRAME, NODE_UPDATE_LIMIT, PAIR_LIMIT, Target, blocking,
     denied, now_ms,
 };
+use crate::computers::NodeBuilds;
 use crate::computers::nodes::Registration;
 #[cfg(not(test))]
 use crate::computers::nodes::verify_cache;
+
+/// A machine's builds list a few digests and how one download goes.
+const MAX_BUILDS: usize = 8192;
 
 #[cfg(test)]
 fn build() -> Result<String> {
@@ -96,6 +100,18 @@ pub(crate) enum RemoteAction {
 }
 
 #[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Request {
+    Inspect(Inspect),
+    Builds {
+        hub: NodeId,
+        host: NodeId,
+        epoch: Counter,
+        download: bool,
+    },
+}
+
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Inspect {
     hub: NodeId,
@@ -253,9 +269,28 @@ fn owned_store(state: &StateDir) -> Result<ComputerStore> {
 
 impl Forwarding {
     pub(super) async fn enrollment(self: &Arc<Self>, channel: &mut Channel) -> Result<()> {
-        let inspect: Inspect = timeout(EXCHANGE, read_json(channel, MAX_FRAME))
+        let request: Request = timeout(EXCHANGE, read_json(channel, MAX_FRAME))
             .await
             .map_err(|_| LinkError::Timeout)??;
+        let inspect = match request {
+            Request::Inspect(inspect) => inspect,
+            Request::Builds {
+                hub,
+                host,
+                epoch,
+                download,
+            } => {
+                if (hub, host, epoch) != (self.hub, self.host, self.epoch) {
+                    return Err(denied());
+                }
+                let builds = if download {
+                    self.service.download_node().await
+                } else {
+                    self.service.node_builds().await
+                };
+                return write_json(channel, &builds.map_err(|_| denied())?, MAX_BUILDS).await;
+            }
+        };
         if inspect.hub != self.hub
             || inspect.host != self.host
             || inspect.epoch != self.epoch
@@ -346,6 +381,41 @@ impl Forwarding {
 }
 
 impl LinkHub {
+    /// The Linux builds linked machine `host` has for its computers. `download` starts fetching
+    /// the published one there first.
+    pub(crate) async fn remote_builds(&self, host: NodeId, download: bool) -> Result<NodeBuilds> {
+        let hub = self.own_id();
+        let (link, epoch) = self.forwarding_link(host)?;
+        timeout(EXCHANGE, async {
+            let header = OpenHeader::new(
+                ChannelKind::ComputerEnrollment,
+                random_id()?.to_string(),
+                hub.to_string(),
+            );
+            let mut channel = link.open(header).await?;
+            let request = Request::Builds {
+                hub,
+                host,
+                epoch,
+                download,
+            };
+            write_json(&mut channel, &request, MAX_FRAME).await?;
+            read_json(&mut channel, MAX_BUILDS).await
+        })
+        .await
+        .map_err(|_| LinkError::Timeout)?
+    }
+
+    /// The build this hub chose for the computer whose status `action` asks for.
+    pub(crate) async fn remote_archive(&self, action: &RemoteAction) -> Result<Option<[u8; 32]>> {
+        let RemoteAction::Status { host, id } = action else {
+            return Ok(None);
+        };
+        let (hub, host, id) = (self.own_id(), *host, *id);
+        let pairing = Arc::clone(&self.pairing);
+        blocking(move || pairing.registry.remote_archive(hub, host, id)).await?
+    }
+
     pub(crate) async fn remote_node(&self, action: RemoteAction) -> Result<Registration> {
         let hub = self.own_id();
         let pairing = Arc::clone(&self.pairing);
@@ -468,7 +538,7 @@ impl LinkHub {
                 hub.to_string(),
             );
             let mut channel = link.open(header).await?;
-            write_json(&mut channel, &inspect, MAX_FRAME).await?;
+            write_json(&mut channel, &Request::Inspect(inspect.clone()), MAX_FRAME).await?;
             let review: Review = read_json(&mut channel, MAX_FRAME).await?;
             current()?;
             if !inspect.matches(&review)

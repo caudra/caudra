@@ -17,6 +17,7 @@ use tokio::time::sleep;
 
 use super::guest::root_script;
 use super::network::FIREWALL;
+use super::nodes::NodeUpdate;
 use super::{
     BusyRun, Computer, ComputerState, Computers, NetworkDevice, NodeWork, OperationLock,
     RegistryError, gone, runtime, until_cancelled,
@@ -85,6 +86,9 @@ pub struct UpdatePlan {
     pub skipped: Vec<UpdateSkip>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub remote: Vec<MirrorUpdate>,
+    /// The chosen computers that run a Caudra node, each updated apart from its packages.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nodes: Vec<NodeUpdate>,
 }
 
 /// What became of a follower a person agreed to restart.
@@ -250,7 +254,10 @@ impl Computers {
         listed: &[Computer],
         chosen: Vec<&Computer>,
     ) -> Result<UpdatePlan, RegistryError> {
-        let mut plan = UpdatePlan::default();
+        let mut plan = UpdatePlan {
+            nodes: self.node_updates(&chosen).await?,
+            ..UpdatePlan::default()
+        };
         for computer in chosen {
             let name = &computer.record.name;
             let (upgraded, linked) = match computer.lifecycle.kind {

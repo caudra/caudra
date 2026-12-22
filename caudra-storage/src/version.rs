@@ -15,7 +15,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use caudra_proxy::ProxyEnv;
 use caudra_proxy::client::{self, HttpClient, RequestTimeoutExt, TransportError};
 use http::header::AUTHORIZATION;
-use http::{HeaderValue, Request, StatusCode};
+use http::{HeaderValue, Request, StatusCode, Uri};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 
@@ -36,7 +36,10 @@ const MAX_CACHE_BYTES: usize = 4096;
 const CACHE_SCHEMA: u32 = 2;
 const CACHE_DIRECTORY: &str = "release-checks";
 const LOCK_MODE: u32 = 0o600;
-const CHECKSUM_ASSET: &str = "sha256sums.txt";
+pub const CHECKSUM_ASSET: &str = "sha256sums.txt";
+pub const CHECKSUM_BYTES: u64 = 64 * 1024;
+pub const CHECKSUM_INVALID: &str = "invalid release checksum manifest";
+pub const CHECKSUM_MISSING: &str = "release checksum manifest must list the asset exactly once";
 const UNIX_INSTALLER: &str = "install.sh";
 const WINDOWS_INSTALLER: &str = "install.ps1";
 const UPLOADED: &str = "uploaded";
@@ -166,6 +169,62 @@ pub enum VersionError {
     Cache(#[from] StorageError),
     #[error("system clock is before the Unix epoch")]
     Clock,
+}
+
+/// Where release `tag` publishes `asset`.
+pub fn asset_url(tag: &str, asset: &str) -> String {
+    format!("{DOWNLOAD_URL}/{tag}/{asset}")
+}
+
+/// Whether a release download may fetch `url`, which every redirect must pass too.
+pub fn asset_url_allowed(url: &str) -> bool {
+    url.parse::<Uri>().is_ok_and(|uri| {
+        uri.scheme_str() == Some("https")
+            && matches!(uri.port_u16(), None | Some(443))
+            && matches!(
+                uri.host(),
+                Some(
+                    "github.com"
+                        | "release-assets.githubusercontent.com"
+                        | "objects.githubusercontent.com"
+                )
+            )
+    })
+}
+
+/// The SHA-256 digest that a release's checksum `manifest` lists for asset `name`.
+pub fn expected_digest(manifest: &[u8], name: &str) -> Result<[u8; 32], &'static str> {
+    let text = std::str::from_utf8(manifest).map_err(|_| CHECKSUM_INVALID)?;
+    let mut expected = None;
+    let mut names = HashSet::new();
+    for line in text.lines() {
+        let (hash, filename) = line.split_once("  ").ok_or(CHECKSUM_INVALID)?;
+        if hash.len() != 64
+            || !hash.bytes().all(|b| b.is_ascii_hexdigit())
+            || !filename
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphanumeric)
+            || !filename
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"._+-".contains(&byte))
+        {
+            return Err(CHECKSUM_INVALID);
+        }
+        if filename == name && expected.replace(hash).is_some() {
+            return Err(CHECKSUM_MISSING);
+        }
+        if !names.insert(filename) {
+            return Err(CHECKSUM_INVALID);
+        }
+    }
+    let expected = expected.ok_or(CHECKSUM_MISSING)?;
+    let mut digest = [0; 32];
+    for (index, byte) in digest.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&expected[index * 2..index * 2 + 2], 16)
+            .map_err(|_| CHECKSUM_INVALID)?;
+    }
+    Ok(digest)
 }
 
 pub fn is_newer(latest: &str, current: &str) -> bool {

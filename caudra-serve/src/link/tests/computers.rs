@@ -853,7 +853,7 @@ fn transfer_an_unsettled_handoff_waits_aside_until_settled_or_abandoned() {
 #[test]
 fn remote_enrollment_requires_consent_and_revokes_while_offline() {
     const PATH: &str = "/computers/_node";
-    let (linked, _service) = computing();
+    let (linked, service) = computing();
     let made = created(&linked);
     let computer: ComputerId = serde_json::from_value(made[ID_FIELD].clone()).unwrap();
     let hub = linked.rig.hub.server.links().unwrap().own_id();
@@ -905,6 +905,14 @@ fn remote_enrollment_requires_consent_and_revokes_while_offline() {
     );
     assert!(!call(inspect.clone()).status.is_success());
     let open = reconnect(&mut node, open, vec![(hub, computer)]);
+    let builds = json!({"protocol":1, "action":"builds", "host":host, "download":false});
+    service
+        .fake_backend()
+        .unwrap()
+        .set_node_builds(vec![ARCHIVE]);
+    let builds = rig.send(Method::POST, &self_path(PATH), Some(builds));
+    assert_eq!(builds.status, StatusCode::OK, "{}", builds.body);
+    assert_eq!(json_of(&builds)["view"]["archives"], json!([ARCHIVE]));
     let mut missing = inspect.clone();
     missing["archive_sha256"] = json!(vec![0; 32]);
     assert!(!call(missing).status.is_success());
@@ -927,7 +935,12 @@ fn remote_enrollment_requires_consent_and_revokes_while_offline() {
     assert_eq!(binding.host, host);
     assert_eq!(binding.archive_sha256, ARCHIVE);
     assert_eq!(json_of(&reply), json_of(&enable(&review)));
-    assert_eq!(status(), json_of(&reply));
+    let registered = |digest: [u8; 32]| {
+        let mut registered = json_of(&reply);
+        registered["archive_sha256"] = json!(digest);
+        registered
+    };
+    assert_eq!(status(), registered(ARCHIVE));
     let stage = |revision, digest| {
         call(
             json!({"action":"stage", "host":host, "id":computer, "name":NAME,
@@ -953,7 +966,7 @@ fn remote_enrollment_requires_consent_and_revokes_while_offline() {
         ..binding
     };
     assert_eq!(store.node_enrollment(computer).unwrap().unwrap(), binding);
-    assert_eq!(status(), json_of(&reply));
+    assert_eq!(status(), registered(REPLACEMENT));
     let mut inspect = inspect;
     inspect["archive_sha256"] = json!(REPLACEMENT);
     assert!(call(inspect.clone()).status.is_success());

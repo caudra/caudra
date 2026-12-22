@@ -24,9 +24,9 @@ use crate::registry::update::{
     UNCHANGED_EXIT, UNSUPPORTED, UNSUPPORTED_EXIT, update_command,
 };
 use crate::registry::{
-    Computer, Computers, CreateRequest, FirewallAction, FirewallTarget, LinkedRequest,
-    RegistryError, RestartOutcome, UpdatePhase, UpdatePlan, UpdateProgress, UpdateReport,
-    UpdateResult, UpdateSkip,
+    Computer, Computers, CreateRequest, FirewallAction, FirewallTarget, LinkedRequest, NodeBuild,
+    NodeUpdateResult, RegistryError, RestartOutcome, UpdatePhase, UpdatePlan, UpdateProgress,
+    UpdateReport, UpdateResult, UpdateSkip,
 };
 
 const UBUNTU: &[u8] = b"ubuntu\n";
@@ -363,6 +363,126 @@ fn restarting_a_node_fences_the_old_process_but_keeps_the_boot(digest: [u8; 32])
         drop(terminal);
         owner.stop(NAME, None).await.unwrap();
         assert!(restart(revision + 1, digest).await.is_err());
+    });
+}
+
+#[test_case(true, NodeUpdateResult::Restarted; "running")]
+#[test_case(false, NodeUpdateResult::Staged; "stopped")]
+fn an_update_moves_an_enrolled_node_to_the_build_its_hub_needs(
+    keep_running: bool,
+    expected: NodeUpdateResult,
+) {
+    const NEW: [u8; 32] = [9; 32];
+    let fixture = Fixture::new();
+    user_image(&fixture, Some(IMAGE_USER));
+    block_on(async {
+        let computers = fixture.open().await;
+        let vm = computers
+            .create(online(NAME, Some(Policy::offline())))
+            .await
+            .unwrap();
+        computers.create(request(OTHER, IMAGE)).await.unwrap();
+        enroll(&fixture, &vm);
+        computers.stop(NAME, None).await.unwrap();
+        if keep_running {
+            computers.start(NAME, None).await.unwrap();
+        }
+        let boot = computers.lifecycle(vm.record.id).await.unwrap().boot;
+        let update = async || {
+            let plan = computers.plan_update(None).await.unwrap();
+            let [node] = plan.nodes.as_slice() else {
+                panic!("{:?}", plan.nodes);
+            };
+            assert_eq!((node.id, node.running), (vm.record.id, keep_running));
+            let results = computers
+                .update_nodes(&plan.nodes, &|_, _| {}, &Cancel::never())
+                .await;
+            (node.build, results)
+        };
+        let (build, results) = update().await;
+        assert_eq!(build, NodeBuild::Missing);
+        assert!(matches!(
+            results.as_slice(),
+            [NodeUpdateResult::Skipped { .. }]
+        ));
+        fixture.backend.set_node_builds(vec![NEW]);
+        assert_eq!(update().await, (NodeBuild::Ready, vec![expected]));
+        fixture.backend.set_node_builds(vec![[8; 32], NEW]);
+        assert_eq!(
+            update().await,
+            (NodeBuild::Current, vec![NodeUpdateResult::UpToDate])
+        );
+        assert_eq!(running(&computers, NAME).await, keep_running);
+        assert_eq!(computers.lifecycle(vm.record.id).await.unwrap().boot, boot);
+    });
+}
+
+#[test]
+fn a_node_that_is_answering_is_left_alone() {
+    let fixture = Fixture::new();
+    user_image(&fixture, Some(IMAGE_USER));
+    fixture.backend.set_node_builds(vec![[9; 32]]);
+    block_on(async {
+        let computers = fixture.open().await;
+        let vm = computers
+            .create(online(NAME, Some(Policy::offline())))
+            .await
+            .unwrap();
+        let binding = enroll(&fixture, &vm);
+        let plan = computers.plan_update(None).await.unwrap();
+        let update = async || {
+            computers
+                .update_nodes(&plan.nodes, &|_, _| {}, &Cancel::never())
+                .await
+                .remove(0)
+        };
+        let work = computers
+            .begin_node_work(&binding, vm.lifecycle.boot)
+            .await
+            .unwrap();
+        assert!(matches!(update().await, NodeUpdateResult::Skipped { .. }));
+        drop(work);
+        ComputerStore::open(&fixture.state)
+            .unwrap()
+            .revoke_node(&binding)
+            .unwrap();
+        assert!(matches!(update().await, NodeUpdateResult::Skipped { .. }));
+        assert!(fixture.backend.node_installs().is_empty());
+        let plan = computers.plan_update(None).await.unwrap();
+        assert!(plan.nodes.is_empty());
+    });
+}
+
+#[test]
+fn another_machines_node_is_updated_from_that_machine() {
+    let fixture = Fixture::new();
+    user_image(&fixture, Some(IMAGE_USER));
+    fixture.backend.set_node_builds(vec![[9; 32]]);
+    block_on(async {
+        let computers = fixture.open().await;
+        let vm = computers
+            .create(online(NAME, Some(Policy::offline())))
+            .await
+            .unwrap();
+        ComputerStore::open(&fixture.state)
+            .unwrap()
+            .enroll_node(
+                &vm.lifecycle,
+                NodeId::generate(),
+                NodeId::generate(),
+                ARCHIVE,
+                now_millis(),
+            )
+            .unwrap();
+        let plan = computers.plan_update(None).await.unwrap();
+        assert_eq!(plan.nodes[0].build, NodeBuild::OtherHub);
+        let results = computers
+            .update_nodes(&plan.nodes, &|_, _| {}, &Cancel::never())
+            .await;
+        assert!(matches!(
+            results.as_slice(),
+            [NodeUpdateResult::Skipped { .. }]
+        ));
     });
 }
 

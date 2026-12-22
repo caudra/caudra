@@ -51,6 +51,7 @@ use crate::progress::{Phase, Progress};
 mod admin;
 mod guest;
 mod network;
+mod nodes;
 mod templates;
 pub mod transfer;
 mod update;
@@ -64,6 +65,8 @@ pub use network::{
     AdoptedProfile, ComputerOutcome, FIREWALL_PROTOCOL, FirewallAction, FirewallTarget, HubProfile,
     MirrorOutcome, MirrorReport, UnreadHubProfile, sync_stored_hub_profiles,
 };
+#[cfg(debug_assertions)]
+pub use nodes::{NodeBuild, NodeUpdate, NodeUpdateResult};
 pub use templates::DETACHED_MIRROR;
 pub use templates::actions::{
     ADMIN_PROTOCOL, LifecycleView, SystemView, TEMPLATE_PROTOCOL, TRANSFER_PROTOCOL,
@@ -80,7 +83,6 @@ pub use templates::initial_home::InitialHomeRequest;
 pub use templates::jobs::ForegroundJob;
 use templates::runtime;
 pub use templates::{DraftRequest, LinkedRequest};
-#[cfg(debug_assertions)]
 pub use update::{CHECK as UPDATE_CHECK, DIRECT as UPDATE_DIRECT, update_command};
 pub use update::{
     FollowerRestart, RestartOutcome, UpdatePhase, UpdatePlan, UpdateProgress, UpdateReport,

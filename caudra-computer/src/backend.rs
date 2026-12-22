@@ -711,6 +711,11 @@ pub trait ComputerBackend: Send + Sync {
     ) -> Result<NodeProcess, BackendError> {
         Err(unsupported())
     }
+    /// The digests of the cached archives that hold the build a computer's Caudra needs, newest
+    /// first.
+    async fn node_builds(&self) -> Result<Vec<[u8; 32]>, BackendError> {
+        Ok(Vec::new())
+    }
     async fn reconcile_local_node(
         &self,
         name: &str,

@@ -105,7 +105,7 @@ mod local {
     use tokio::sync::mpsc;
     use tokio::time;
 
-    use super::update::{Update, stage_node};
+    use super::update::{Update, download_node, stage_node};
     use super::{firewall, launches, templates};
     use crate::cli::{
         Cli, ComputerAction, ComputerAdminArg, ComputerImageAction, ComputerNetworkArg, CopyEnd,
@@ -220,6 +220,11 @@ mod local {
                 runtime.block_on(install_kernel(yes))?;
                 return Ok(ExitCode::SUCCESS);
             }
+            ComputerAction::Update {
+                download_node: true,
+                json,
+                ..
+            } => return runtime.block_on(download_node(json)),
             ComputerAction::Image { action } => {
                 runtime.block_on(image(action, configuration(cli)?))?;
                 return Ok(ExitCode::SUCCESS);
@@ -841,10 +846,10 @@ mod local {
 
     /// A create's or a load's progress on stderr, drawn only when stderr is a terminal and
     /// cleared when dropped.
-    struct ProgressLine(Option<ProgressBar>);
+    pub(super) struct ProgressLine(Option<ProgressBar>);
 
     impl ProgressLine {
-        fn start() -> Self {
+        pub(super) fn start() -> Self {
             Self(io::stderr().is_terminal().then(|| {
                 let bar = ProgressBar::with_draw_target(None, ProgressDrawTarget::stderr())
                     .with_style(style(UNMEASURED_PROGRESS));
@@ -853,7 +858,7 @@ mod local {
             }))
         }
 
-        fn show(&self, progress: &Progress) {
+        pub(super) fn show(&self, progress: &Progress) {
             let Some(bar) = &self.0 else {
                 return;
             };

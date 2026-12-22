@@ -82,8 +82,8 @@ pub use desktop::desktop_clipboard;
 pub(crate) use firewall::PATH as FIREWALLS_PATH;
 #[cfg(debug_assertions)]
 pub use observe::desktop_element_call;
-pub(crate) use service::ComputerService;
 use service::{ArchiveView, ImageView, RuntimeStatus};
+pub(crate) use service::{ComputerService, NodeBuilds};
 #[cfg(test)]
 pub(crate) use templates::{INITIAL_HOME_PATH, PATH as TEMPLATES_PATH};
 #[cfg(test)]
@@ -1233,6 +1233,7 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     use super::relay::{Relay, RelayError};
+    use super::service::FAKE_NODE_DIGEST;
     use super::transfer::{EXPORTS, IMPORTS};
     use super::*;
     use crate::acp_socket::TICKET_PROTOCOL_PREFIX;
@@ -2479,6 +2480,70 @@ mod tests {
         assert_eq!(store.node_enrollment(id).unwrap(), None);
         assert!(links.reserve_local_computer(&node, reviewed.boot).is_err());
         assert_eq!(rig.settled(NAME)["state"], STOPPED);
+    }
+
+    #[test]
+    fn only_a_device_downloads_the_build_computers_need() {
+        let rig = Rig::start();
+        let device = rig.server.device_token();
+        let builds = |download: bool| {
+            Some(json!({
+                "protocol": nodes::PROTOCOL, "action": "builds", "download": download,
+            }))
+        };
+        let view = |download| {
+            let reply = rig.send(Method::POST, nodes::PATH, &device, builds(download));
+            assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+            json_of(&reply)["view"].clone()
+        };
+
+        let refused = rig.as_secret(Method::POST, nodes::PATH, builds(true));
+        assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.body);
+        let before = view(false);
+        assert_eq!(before["archives"], json!([]));
+        assert_eq!(before["download"]["state"], "idle");
+        assert_eq!(view(true)["download"]["state"], "downloading");
+        let deadline = Instant::now() + WAIT;
+        while view(false)["archives"] == json!([]) && Instant::now() < deadline {
+            thread::sleep(POLL);
+        }
+        assert_eq!(view(false)["archives"], json!([FAKE_NODE_DIGEST]));
+    }
+
+    #[test]
+    fn an_update_job_also_updates_the_node_of_an_enrolled_computer() {
+        const DIGEST: [u8; 32] = [9; 32];
+        let rig = Rig::start();
+        let backend = rig.server.server.computers().fake_backend().unwrap();
+        backend.set_node_builds(vec![FAKE_NODE_DIGEST]);
+        backend.add_image(
+            IMAGE,
+            ImageInfo {
+                labels: BTreeMap::from([(USER_LABEL.to_owned(), IMAGE_USER.to_owned())]),
+                ..ImageInfo::default()
+            },
+        );
+        let vm = rig.sized(false);
+        let id = serde_json::from_value(vm["id"].clone()).unwrap();
+        let mut store = ComputerStore::open(&rig.server.state_dir).unwrap();
+        let reviewed = store.lifecycle(id).unwrap().unwrap();
+        let links = rig.server.server.links().unwrap();
+        nodes::register(&mut store, links, &reviewed, DIGEST).unwrap();
+        let device = rig.server.device_token();
+        let chosen = || {
+            let status = json!({"protocol": nodes::PROTOCOL, "action": "status", "id": id});
+            json_of(&rig.send(Method::POST, nodes::PATH, &device, Some(status)))["archive_sha256"]
+                .clone()
+        };
+        assert_eq!(chosen(), json!(DIGEST));
+
+        let started = json_of(&update_request(&rig, json!({"action": "start"})));
+        assert_eq!(started["nodes"][0]["target"]["build"], "ready");
+        let ended = update_ended(&rig, &started["job"]);
+
+        assert_eq!(ended["finished"], true, "{ended}");
+        assert_eq!(ended["nodes"][0]["result"]["result"], "staged", "{ended}");
+        assert_eq!(chosen(), json!(FAKE_NODE_DIGEST));
     }
 
     #[test]

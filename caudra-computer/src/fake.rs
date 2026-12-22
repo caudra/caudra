@@ -135,6 +135,7 @@ struct FakeState {
     homes: HashMap<String, BTreeMap<String, FakeFile>>,
     launches: Vec<FreshSpec>,
     node_installs: Vec<(ComputerId, String, [u8; 32])>,
+    node_builds: Vec<[u8; 32]>,
     next_capture: u64,
     commands: HashMap<Command, CannedExec>,
     images: HashMap<String, ImageInfo>,
@@ -277,6 +278,11 @@ impl FakeBackend {
 
     pub fn node_installs(&self) -> Vec<(ComputerId, String, [u8; 32])> {
         self.state().node_installs.clone()
+    }
+
+    /// Makes `builds` the verified archives that match this hub, newest first.
+    pub fn set_node_builds(&self, builds: Vec<[u8; 32]>) {
+        self.state().node_builds = builds;
     }
 
     pub fn new() -> Self {
@@ -684,6 +690,10 @@ impl ComputerBackend for FakeBackend {
             return Err(BackendError::NotFound(name.into()));
         }
         Ok(())
+    }
+
+    async fn node_builds(&self) -> Result<Vec<[u8; 32]>, BackendError> {
+        Ok(self.state().node_builds.clone())
     }
 
     async fn reconcile_local_node(

@@ -1,13 +1,14 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::fs::{self, DirBuilder, File};
 use std::io::{self, BufReader, ErrorKind, Read, Seek};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 use caudra_link::WIRE_VERSION;
 use flate2::bufread::GzDecoder;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tar::Archive;
 use tempfile::NamedTempFile;
@@ -17,6 +18,9 @@ use super::private;
 
 const CACHE: &str = "caudra-node-builds";
 const CACHE_MODE: u32 = 0o700;
+const ARCHIVE_SUFFIX: &str = ".tar.gz";
+/// How many of the newest archives the cache keeps.
+const MAX_CACHED: usize = 4;
 pub(super) const MAX_ARCHIVE: u64 = 256 << 20;
 const MAX_EXPANDED: u64 = 512 << 20;
 const MAX_BINARY: u64 = 384 << 20;
@@ -34,12 +38,21 @@ const REVISION_LENGTHS: [usize; 2] = [40, 64];
 const BINARY: &str = "caudra";
 const LICENSES: &str = "licenses/";
 const MANIFEST: &str = "licenses/manifest.json";
+/// What each cached archive was found to be, so listing the builds reads a file only once.
+static CHECKED: Mutex<BTreeMap<PathBuf, (Stamp, bool)>> = Mutex::new(BTreeMap::new());
 const REQUIRED: [&str; 4] = [
     "licenses/LICENSE",
     "licenses/NOTICE",
     "licenses/ATTRIBUTION.txt",
     MANIFEST,
 ];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Stamp {
+    inode: u64,
+    size: u64,
+    changed: (i64, i64),
+}
 
 #[derive(Debug, Error)]
 pub enum ArtifactError {
@@ -137,11 +150,11 @@ impl BuildPin {
     }
 
     pub fn asset_name(&self) -> String {
-        format!("caudra-v{VERSION}-{}.tar.gz", self.target.triple())
+        asset_name(&self.target)
     }
 
     fn path(&self, directory: &Path) -> PathBuf {
-        directory.join(format!("{}.tar.gz", hex(&self.digest)))
+        directory.join(format!("{}{ARCHIVE_SUFFIX}", hex(&self.digest)))
     }
 
     pub fn stage_file(&self, home: &Path, path: &Path) -> Result<NodeArchive, ArtifactError> {
@@ -168,6 +181,9 @@ impl BuildPin {
         let file = staged
             .persist(self.path(&directory))
             .map_err(|error| error.error)?;
+        for (old, _) in archives(&directory)?.into_iter().skip(MAX_CACHED) {
+            fs::remove_file(old)?;
+        }
         File::open(directory)?.sync_all()?;
         Ok(NodeArchive {
             file,
@@ -231,7 +247,110 @@ impl NodeArchive {
     }
 }
 
-fn cache(home: &Path) -> io::Result<PathBuf> {
+/// The Linux build this Caudra needs inside a computer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequiredBuild {
+    pub version: String,
+    pub revision: String,
+    pub asset: String,
+}
+
+impl RequiredBuild {
+    pub fn for_local_hub() -> Result<Self, ArtifactError> {
+        Ok(Self {
+            version: VERSION.to_owned(),
+            revision: REVISION.ok_or(ArtifactError::Unstamped)?.to_owned(),
+            asset: asset_name(&GuestTarget::native()?),
+        })
+    }
+}
+
+/// The digests of the cached archives in `home` that hold exactly this hub's Linux build,
+/// newest first. Blocks.
+pub fn matching_builds(home: &Path) -> Result<Vec<[u8; 32]>, ArtifactError> {
+    RequiredBuild::for_local_hub()?;
+    let target = GuestTarget::native()?;
+    builds(home, |digest| {
+        BuildPin::for_local_hub(target.clone(), digest)
+    })
+}
+
+fn builds(
+    home: &Path,
+    pin: impl Fn([u8; 32]) -> Result<BuildPin, ArtifactError>,
+) -> Result<Vec<[u8; 32]>, ArtifactError> {
+    let directory = cache(home)?;
+    let mut checked = CHECKED.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut matching = Vec::new();
+    let archives = archives(&directory)?;
+    checked.retain(|path, _| !path.starts_with(&directory) || path.exists());
+    for (path, digest) in archives {
+        let Ok(metadata) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        let stamp = Stamp {
+            inode: metadata.ino(),
+            size: metadata.len(),
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        };
+        let matches = match checked.get(&path) {
+            Some((known, matches)) if *known == stamp => *matches,
+            _ => {
+                let matches = pin(digest)?.cached(home).is_ok();
+                checked.insert(path, (stamp, matches));
+                matches
+            }
+        };
+        if matches {
+            matching.push(digest);
+        }
+    }
+    Ok(matching)
+}
+
+/// The archives in the cache `directory` with the digest each is named after, newest first.
+fn archives(directory: &Path) -> io::Result<Vec<(PathBuf, [u8; 32])>> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(digest) = name
+            .to_str()
+            .and_then(|name| name.strip_suffix(ARCHIVE_SUFFIX))
+            .and_then(unhex)
+        else {
+            continue;
+        };
+        let metadata = entry.metadata()?;
+        found.push((
+            (metadata.mtime(), metadata.mtime_nsec()),
+            entry.path(),
+            digest,
+        ));
+    }
+    found.sort_by(|a, b| b.cmp(a));
+    Ok(found
+        .into_iter()
+        .map(|(_, path, digest)| (path, digest))
+        .collect())
+}
+
+fn asset_name(target: &GuestTarget) -> String {
+    format!("caudra-v{VERSION}-{}{ARCHIVE_SUFFIX}", target.triple())
+}
+
+fn unhex(text: &str) -> Option<[u8; 32]> {
+    let mut digest = [0; 32];
+    if text.len() != 2 * digest.len() || !text.is_ascii() {
+        return None;
+    }
+    for (index, byte) in digest.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&text[2 * index..2 * index + 2], 16).ok()?;
+    }
+    Some(digest)
+}
+
+pub(super) fn cache(home: &Path) -> io::Result<PathBuf> {
     let path = home.join(CACHE);
     if let Err(error) = DirBuilder::new().mode(CACHE_MODE).create(&path)
         && error.kind() != ErrorKind::AlreadyExists
@@ -396,6 +515,7 @@ fn check_elf(prefix: &[u8; ELF_PREFIX], target: &GuestTarget) -> Result<(), Arti
 mod tests {
     use std::fs;
     use std::os::unix::fs::symlink;
+    use std::time::{Duration, UNIX_EPOCH};
 
     use caudra_link::WIRE_VERSION;
     use flate2::Compression;
@@ -407,7 +527,8 @@ mod tests {
 
     use super::{
         ArtifactError, BINARY, BuildPin, CACHE, ELF_PREFIX, ELF_PROGRAM_HEADER, ELF64_LE,
-        GuestTarget, MANIFEST, PT_INTERP, PT_LOAD, REQUIRED, VERSION, hash, hex,
+        GuestTarget, MANIFEST, MAX_CACHED, PT_INTERP, PT_LOAD, REQUIRED, VERSION, archives, builds,
+        hash, hex,
     };
 
     const OFFSET: usize = 64;
@@ -490,6 +611,57 @@ mod tests {
         let (pin, data, _) = archive(fault);
         assert!(pin.stage(root.path(), data.as_slice()).is_err());
         assert_eq!(fs::read_dir(root.path().join(CACHE)).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn lists_only_the_builds_that_still_match() {
+        let root = TempDir::new().unwrap();
+        let home = root.path();
+        let (pin, data, _) = archive("");
+        let found = |revision: &str| {
+            builds(home, |digest| {
+                BuildPin::for_hub(pin.target.clone(), digest, revision, WIRE_VERSION)
+            })
+            .unwrap()
+        };
+        assert!(found(SOURCE).is_empty());
+        pin.stage(home, data.as_slice()).unwrap();
+        assert_eq!(found(SOURCE), [pin.digest]);
+        fs::write(pin.path(&home.join(CACHE)), DAMAGED).unwrap();
+        assert!(found(SOURCE).is_empty());
+        pin.stage(home, data.as_slice()).unwrap();
+        assert_eq!(found(SOURCE), [pin.digest]);
+    }
+
+    #[test]
+    fn another_revision_is_not_a_matching_build() {
+        let root = TempDir::new().unwrap();
+        let (pin, data, _) = archive("");
+        pin.stage(root.path(), data.as_slice()).unwrap();
+        let other = "f".repeat(SOURCE.len());
+        let found = builds(root.path(), |digest| {
+            BuildPin::for_hub(pin.target.clone(), digest, &other, WIRE_VERSION)
+        });
+        assert!(found.unwrap().is_empty());
+    }
+
+    #[test]
+    fn staging_keeps_the_newest_archives_only() {
+        let root = TempDir::new().unwrap();
+        let (pin, data, _) = archive("");
+        let directory = super::cache(root.path()).unwrap();
+        for index in 0..MAX_CACHED {
+            let old = directory.join(format!("{}.tar.gz", hex(&[index as u8; 32])));
+            fs::write(&old, DAMAGED).unwrap();
+            let file = fs::File::options().write(true).open(old).unwrap();
+            file.set_modified(UNIX_EPOCH + Duration::from_secs(index as u64))
+                .unwrap();
+        }
+        pin.stage(root.path(), data.as_slice()).unwrap();
+        let kept = archives(&directory).unwrap();
+        assert_eq!(kept.len(), MAX_CACHED);
+        assert_eq!(kept[0].1, pin.digest);
+        assert!(kept.iter().all(|(_, digest)| *digest != [0; 32]));
     }
 
     #[test_case(true; "redirected_cache_entry")]
