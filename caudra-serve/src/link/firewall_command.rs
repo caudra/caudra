@@ -10,10 +10,10 @@ use http::Method;
 use serde::{Deserialize, Serialize};
 
 use super::command::unavailable;
-use super::hub_assignments::{HUB_ASSIGNMENTS_PATH, Outcome};
+use super::hub_assignments::{FirewallAssignment, HUB_ASSIGNMENTS_PATH, Outcome, Resource};
 use super::hub_firewall::{
     HUB_FIREWALL_IMPORT_PATH, HUB_FIREWALL_PATH, HUB_FIREWALL_PROFILES_PATH, Holder, HolderStatus,
-    HubFirewallProfile, HubFirewallReply, ListedProfile,
+    HubFirewallProfile, HubFirewallReply, ListedProfile, NodeFirewalls,
 };
 use crate::ServeError;
 use crate::client::Client;
@@ -25,8 +25,6 @@ pub const NO_HUB_PROFILES_LINE: &str = "The hub keeps no firewall profiles. Crea
 const THIS_HUB: &str = "this hub";
 const ALL_MACHINES: &str = "all machines";
 const NO_MACHINES: &str = "given to no machine";
-const FIREWALL_PROFILE_KIND: &str = "firewall_profile";
-const LOCAL_SOURCE: &str = "local";
 const KEPT_ACCESS: &str =
     "Its computers keep the same access. Change it from now on with: caudra serve firewall edit";
 const WIDENS: &str = "The new rules let computers reach more. Computers that use the profile now:";
@@ -99,33 +97,8 @@ struct Import<'a> {
 }
 
 #[derive(Deserialize)]
-struct NodeFirewalls {
-    profiles: Vec<NodeProfile>,
-}
-
-#[derive(Deserialize)]
-struct NodeProfile {
-    id: FirewallProfileId,
-    name: String,
-    revision: u64,
-    #[serde(default)]
-    source: Option<Source>,
-}
-
-#[derive(Deserialize)]
-struct Source {
-    kind: String,
-}
-
-#[derive(Deserialize)]
 struct Revision {
     revision: String,
-}
-
-#[derive(Serialize)]
-struct Resource<'a> {
-    kind: &'a str,
-    id: &'a str,
 }
 
 #[derive(Serialize)]
@@ -135,7 +108,7 @@ struct Target<'a> {
 
 #[derive(Serialize)]
 struct Change<'a> {
-    resource: Resource<'a>,
+    resource: Resource,
     add: Vec<Target<'a>>,
     remove: Vec<Target<'a>>,
 }
@@ -370,10 +343,7 @@ pub fn assign_hub_firewall(
     };
     let changes = Changes {
         changes: [Change {
-            resource: Resource {
-                kind: FIREWALL_PROFILE_KIND,
-                id,
-            },
+            resource: Resource::FirewallProfile(FirewallAssignment { id: id.to_owned() }),
             add,
             remove,
         }],
@@ -428,13 +398,7 @@ pub fn import_hub_firewall(
     let own = listed
         .profiles
         .into_iter()
-        .find(|profile| {
-            profile.name == name
-                && profile
-                    .source
-                    .as_ref()
-                    .is_none_or(|source| source.kind == LOCAL_SOURCE)
-        })
+        .find(|profile| profile.name == name && profile.is_local())
         .ok_or_else(|| ServeError::NoSuchMachineFirewallProfile {
             node: node.clone(),
             name: name.to_owned(),

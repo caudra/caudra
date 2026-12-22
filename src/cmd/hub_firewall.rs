@@ -22,8 +22,8 @@ pub(super) use computers::run;
 
 #[cfg(caudra_computers)]
 mod computers {
-    use std::fs;
-    use std::io::{self, IsTerminal, Write};
+    use std::fs::File;
+    use std::io::{self, IsTerminal, Read, Write};
     use std::process::ExitCode;
 
     use caudra_serve::{
@@ -47,6 +47,9 @@ mod computers {
     const SAVE_QUESTION: &str = "Save? [y/N] ";
     const NOT_SAVED: &str = "Nothing was saved.";
     const YES_ANSWERS: [&str; 2] = ["y", "yes"];
+    /// Far more than a policy of the most rules takes, so a wrong path fails before it fills
+    /// memory.
+    const MAX_POLICY_FILE_BYTES: u64 = 1024 * 1024;
 
     pub(in crate::cmd) fn run(action: HubFirewallAction) -> Result<ExitCode> {
         let Some(running) = running_hub()? else {
@@ -150,8 +153,18 @@ mod computers {
     /// The rules `input` gives: presets by name, so the hub keeps them, else a policy.
     fn rules_of(input: &HubFirewallRules) -> Result<Option<HubRules>> {
         if let Some(path) = &input.policy_file {
-            let text =
-                fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+            let mut text = String::new();
+            File::open(path)
+                .and_then(|file| {
+                    file.take(MAX_POLICY_FILE_BYTES + 1)
+                        .read_to_string(&mut text)
+                })
+                .with_context(|| format!("read {}", path.display()))?;
+            ensure!(
+                u64::try_from(text.len()).is_ok_and(|bytes| bytes <= MAX_POLICY_FILE_BYTES),
+                "The policy file is over {} KiB, more than any firewall policy holds.",
+                MAX_POLICY_FILE_BYTES / 1024
+            );
             let policy = serde_json::from_str(&text).context(UNREADABLE_POLICY_FILE)?;
             return Ok(Some(HubRules::Policy(policy)));
         }
@@ -163,5 +176,40 @@ mod computers {
                 None => parse_policy(policy).map(HubRules::Policy),
             })
             .transpose()
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::fs;
+
+        use caudra_computer::firewall::Policy;
+        use caudra_serve::HubRules;
+        use tempfile::TempDir;
+        use test_case::test_case;
+
+        use super::{MAX_POLICY_FILE_BYTES, rules_of};
+        use crate::cli::HubFirewallRules;
+
+        const POLICY_FILE: &str = "policy.json";
+
+        #[test_case(0 => true ; "a_policy")]
+        #[test_case(MAX_POLICY_FILE_BYTES => false ; "a_policy_padded_past_the_cap")]
+        fn a_policy_file_reads_only_up_to_the_cap(padding: u64) -> bool {
+            let temp = TempDir::new().unwrap();
+            let path = temp.path().join(POLICY_FILE);
+            let policy = serde_json::to_string(&Policy::offline()).unwrap();
+            let padded = " ".repeat(usize::try_from(padding).unwrap()) + &policy;
+            fs::write(&path, padded).unwrap();
+            let input = HubFirewallRules {
+                policy: None,
+                policy_file: Some(path),
+            };
+
+            match rules_of(&input) {
+                Ok(Some(HubRules::Policy(read))) => read == Policy::offline(),
+                Ok(_) => panic!("the file named no policy"),
+                Err(_) => false,
+            }
+        }
     }
 }

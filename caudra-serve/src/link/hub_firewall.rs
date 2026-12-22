@@ -29,7 +29,6 @@ use caudra_storage::id::{ComputerId, HubFirewallProfileId};
 use caudra_storage::private_file::{PrivateFile, PrivateFileError};
 use http::{HeaderMap, StatusCode};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use super::hub_assignments::{NodeOutcome, UNKNOWN_FIREWALL_PROFILE_KIND, change_firewall};
 use super::hub_provider_accounts::{Failure, StoreError, tenures};
@@ -61,8 +60,8 @@ const MAX_STATUS_CHARS: usize = 32;
 /// How many computers, over every machine, one save of a profile names as reviewed.
 const MAX_REVIEWED: usize = 1024;
 const IMPORT_WITHIN: Duration = Duration::from_secs(30);
+/// The kind of source a machine's own profile names in its listing.
 const LOCAL_SOURCE: &str = "local";
-const KIND_FIELD: &str = "kind";
 const REVISION_REQUIRED: &str = "Send the ETag the firewall profiles were read with in If-Match";
 const STALE: &str = "The hub's firewall profiles changed since they were read, so nothing was saved. Read them again";
 const INVALID_BODY: &str = "Send {\"name\": ..., \"policy\": {...}} or {\"name\": ..., \"presets\": \"id@version+...\"}, with \"all_nodes\" optional";
@@ -71,10 +70,8 @@ const ONE_SOURCE: &str = "Send either a policy or presets, not both";
 const UNKNOWN: &str = "The hub keeps no firewall profile with this id";
 const NAME_TAKEN: &str = "Another hub firewall profile has this name";
 const NAME_TAKEN_KIND: &str = "name_taken";
-const INVALID_NAME: &str = "Name the profile with 1 to 80 characters";
 const INVALID_NAME_KIND: &str = "invalid_name";
 const INVALID_POLICY_KIND: &str = "invalid_policy";
-const TOO_MANY: &str = "The hub keeps at most 128 firewall profiles";
 const TOO_MANY_KIND: &str = "too_many";
 const NOT_LOCAL: &str =
     "Only one of the node's own firewall profiles moves to the hub, at the revision it lists";
@@ -554,17 +551,34 @@ struct Import {
 
 /// A node's firewall listing, of which an import reads the profiles.
 #[derive(Debug, Deserialize)]
-struct NodeFirewalls {
-    profiles: Vec<NodeProfile>,
+pub(super) struct NodeFirewalls {
+    pub profiles: Vec<NodeProfile>,
 }
 
 #[derive(Debug, Deserialize)]
-struct NodeProfile {
-    id: FirewallProfileId,
-    name: String,
-    revision: u64,
-    policy: Policy,
-    source: Value,
+pub(super) struct NodeProfile {
+    pub id: FirewallProfileId,
+    pub name: String,
+    pub revision: u64,
+    pub policy: Policy,
+    #[serde(default)]
+    source: Option<NodeProfileSource>,
+}
+
+/// Where a node's profile comes from, read by its kind alone, so a kind a later build adds
+/// still reads.
+#[derive(Debug, Deserialize)]
+struct NodeProfileSource {
+    kind: String,
+}
+
+impl NodeProfile {
+    /// Whether the node made the profile itself rather than took it from a hub.
+    pub(super) fn is_local(&self) -> bool {
+        self.source
+            .as_ref()
+            .is_none_or(|source| source.kind == LOCAL_SOURCE)
+    }
 }
 
 /// How a holder stands with a profile: it applied or could not apply its revision now, it held
@@ -699,9 +713,17 @@ impl IntoResponse for FirewallFailure {
                 UNKNOWN_FIREWALL_PROFILE_KIND,
             ),
             Self::NameTaken => refused(StatusCode::CONFLICT, NAME_TAKEN, NAME_TAKEN_KIND),
-            Self::InvalidName => refused(StatusCode::BAD_REQUEST, INVALID_NAME, INVALID_NAME_KIND),
+            Self::InvalidName => refused(
+                StatusCode::BAD_REQUEST,
+                &format!("Name the profile with 1 to {MAX_NAME_CHARS} characters"),
+                INVALID_NAME_KIND,
+            ),
             Self::Invalid(error) => refused(StatusCode::BAD_REQUEST, &error, INVALID_POLICY_KIND),
-            Self::TooMany => refused(StatusCode::CONFLICT, TOO_MANY, TOO_MANY_KIND),
+            Self::TooMany => refused(
+                StatusCode::CONFLICT,
+                &format!("The hub keeps at most {MAX_PROFILES} firewall profiles"),
+                TOO_MANY_KIND,
+            ),
             Self::TooManyReviewed => refused(
                 StatusCode::BAD_REQUEST,
                 &format!("Review at most {MAX_REVIEWED} computers in one save"),
@@ -883,9 +905,7 @@ async fn import(
         return FirewallFailure::NodeReply.into_response();
     };
     let Some(own) = listed.profiles.into_iter().find(|profile| {
-        profile.id == import.profile
-            && profile.revision == import.revision
-            && profile.source[KIND_FIELD] == LOCAL_SOURCE
+        profile.id == import.profile && profile.revision == import.revision && profile.is_local()
     }) else {
         return FirewallFailure::NotLocal.into_response();
     };
@@ -1028,13 +1048,14 @@ mod tests {
     use caudra_storage::id::{ComputerId, HubFirewallProfileId};
     use caudra_storage::private_file::PrivateFileError;
     use http::StatusCode;
+    use serde_json::{Value, json};
     use tempfile::TempDir;
     use test_case::test_case;
 
     use super::{
         FirewallFailure, FirewallStoreError, HolderReport, HolderReports, HolderStatus,
         HubFirewallStore, MAX_NAME_CHARS, MAX_REASON_CHARS, MAX_REPORTED_COMPUTERS,
-        MAX_STATUS_CHARS, ProfileChange, Rules, holder,
+        MAX_STATUS_CHARS, NodeProfile, ProfileChange, Rules, holder,
     };
 
     const NODE: &str = "node_one";
@@ -1079,7 +1100,7 @@ mod tests {
         assert_eq!(unchanged.revision, created.revision);
         assert!(unchanged.all_nodes);
 
-        let (_, renamed) = store
+        let (_, from_presets) = store
             .update(
                 revision,
                 &created.id.to_string(),
@@ -1089,9 +1110,26 @@ mod tests {
                 },
             )
             .unwrap();
-        assert_eq!(renamed.revision, created.revision + 1);
-        assert_eq!(renamed.presets.as_deref(), Some(PRESETS));
-        assert_ne!(renamed.digest, created.digest);
+        assert_eq!(from_presets.revision, created.revision + 1);
+        assert_eq!(from_presets.presets.as_deref(), Some(PRESETS));
+        assert_ne!(from_presets.digest, created.digest);
+    }
+
+    #[test_case(json!({}) => true ; "without_a_source")]
+    #[test_case(json!({ "source": { "kind": "local" } }) => true ; "local")]
+    #[test_case(json!({ "source": { "kind": "hub", "hub": "node_hub", "tenure": "t", "profile": "fwp_x" } }) => false ; "from_a_hub")]
+    #[test_case(json!({ "source": { "kind": "shared" } }) => false ; "of_a_kind_a_later_build_adds")]
+    fn a_node_profile_is_its_own_only_when_its_source_says_local(source: Value) -> bool {
+        let mut listed =
+            json!({ "id": 1, "name": NAME, "revision": 1, "policy": Policy::offline() });
+        listed
+            .as_object_mut()
+            .unwrap()
+            .extend(source.as_object().unwrap().clone());
+
+        serde_json::from_value::<NodeProfile>(listed)
+            .unwrap()
+            .is_local()
     }
 
     #[test_case(None ; "any_revision")]
