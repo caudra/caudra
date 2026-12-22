@@ -4,10 +4,12 @@ import ai.caudra.android.ConfirmSetting
 import ai.caudra.android.network.Server
 import ai.caudra.android.network.Session
 import ai.caudra.android.network.nodeId
+import ai.caudra.push.AlertChannel
+import ai.caudra.push.CategoryGroup
 import ai.caudra.push.LiveStore
-import ai.caudra.push.SESSIONS_CHANNEL
 import ai.caudra.push.promotionStatus
 import android.Manifest
+import android.app.NotificationManager
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
@@ -17,16 +19,21 @@ import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.NotificationsNone
 import androidx.compose.material3.AlertDialog
@@ -55,6 +62,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.dp
 import androidx.core.app.NotificationManagerCompat
 import androidx.lifecycle.compose.LifecycleResumeEffect
@@ -146,9 +155,9 @@ internal fun FollowControl(session: Session) {
     }
 }
 
-private fun Context.settings(promotion: Boolean = false, sessions: Boolean = false) {
+private fun Context.settings(promotion: Boolean = false, channel: AlertChannel? = null) {
     val pages = buildList {
-        if (sessions && Build.VERSION.SDK_INT >= 26) add(Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_CHANNEL_ID, SESSIONS_CHANNEL))
+        if (channel != null && Build.VERSION.SDK_INT >= 26) add(Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_CHANNEL_ID, channel.id))
         if (promotion && Build.VERSION.SDK_INT >= 36) add(Intent(Settings.ACTION_APP_NOTIFICATION_PROMOTION_SETTINGS))
         if (Build.VERSION.SDK_INT >= 26) add(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS))
         add(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null)))
@@ -284,19 +293,19 @@ internal fun Notifications(push: PushManager, hub: String) {
     val context = LocalContext.current
     val status by push.status.collectAsStateWithLifecycle()
     var allowed by remember { mutableStateOf(false) }
-    var blocked by remember { mutableStateOf(false) }
+    var blocked by remember { mutableStateOf(emptySet<String>()) }
     var disable by remember { mutableStateOf(false) }
     LifecycleResumeEffect(Unit) {
         allowed = NotificationManagerCompat.from(context).areNotificationsEnabled()
-        blocked = context.sessionsBlocked()
+        val manager = context.getSystemService(NotificationManager::class.java)
+        blocked = buildSet {
+            if (Build.VERSION.SDK_INT >= 26) manager.notificationChannels.filter { it.importance == NotificationManager.IMPORTANCE_NONE }.forEach { add(it.id) }
+            if (Build.VERSION.SDK_INT >= 28) manager.notificationChannelGroups.filter { it.isBlocked }.forEach { add(it.id) }
+        }
         onPauseOrDispose { }
     }
     val service = status.channels.find { it.saved }
     if (status.loading) LinearProgressIndicator(Modifier.fillMaxWidth())
-    if (allowed && blocked) {
-        Text("Android is blocking alerts in the Sessions category.")
-        OutlinedButton({ context.settings(sessions = true) }) { Text("Allow session alerts") }
-    }
     if (!allowed && status.enabled) Text("Android is blocking notifications. Allow them in system settings.")
     status.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
     status.message?.let { Text(it) }
@@ -305,15 +314,52 @@ internal fun Notifications(push: PushManager, hub: String) {
         DeliverySettings()
     } else if (!status.loading) Registration(push, status)
     if (status.enabled) TextButton({ disable = true }) { Text("Turn off for this hub") }
-    HorizontalDivider()
-    TextButton({ context.settings() }) { Text("Android notification settings") }
-    if (status.registered && allowed && !blocked) {
+    if (status.registered && allowed) {
         var testing by remember { mutableStateOf(false) }
         if (!testing) TextButton({ testing = true }) { Text("Missing alerts?") }
+        else if (CategoryGroup.Other.id in blocked) Text("Turn on Other in Android notification settings to receive a test.")
+        else if (AlertChannel.Tests.id in blocked) TextButton({ context.settings(channel = AlertChannel.Tests) }) { Text("Allow test notifications in Android settings") }
         else OutlinedButton(push::test, enabled = !status.loading) { Text("Send test notification") }
     }
+    HorizontalDivider()
+    if (allowed && Build.VERSION.SDK_INT >= 26) NotificationCategories(blocked) { context.settings(channel = it) }
+    OutlinedButton({ context.settings() }) { Text("Android notification settings") }
     if (disable) ConfirmSetting("Turn off alerts for $hub?", "This also removes its live progress cards. Other hubs won’t change.",
         "Turn off", { disable = false }, push::disable)
+}
+
+@Composable
+internal fun NotificationCategories(blocked: Set<String>, open: (AlertChannel?) -> Unit) {
+    Text("Notification categories", style = MaterialTheme.typography.titleMedium)
+    Text("Choose sounds, vibration and which alerts you receive across all hubs on this phone.", style = MaterialTheme.typography.bodyMedium)
+    Column {
+        for (group in CategoryGroup.entries) {
+            var expanded by rememberSaveable { mutableStateOf(false) }
+            val disabled = group.id in blocked
+            val categories = AlertChannel.entries.filter { it.group == group }
+            val off = categories.count { it.id in blocked }
+            Row(Modifier.fillMaxWidth().heightIn(min = 52.dp)
+                .clickable(role = Role.Button) { if (disabled) open(null) else expanded = !expanded }
+                .semantics { if (!disabled) stateDescription = if (expanded) "Expanded" else "Collapsed" },
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text(group.label, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
+                if (disabled || off > 0) Text(if (disabled) "Off" else "$off off", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Icon(when {
+                    disabled -> Icons.AutoMirrored.Rounded.OpenInNew
+                    expanded -> Icons.Rounded.ExpandLess
+                    else -> Icons.Rounded.ExpandMore
+                }, null)
+            }
+            if (expanded && !disabled) for (category in categories) {
+                Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable(role = Role.Button) { open(category) }.padding(start = 16.dp),
+                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text(category.label, Modifier.weight(1f))
+                    if (category.id in blocked) Text("Off", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Icon(Icons.AutoMirrored.Rounded.OpenInNew, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        }
+    }
 }
 
 @Composable

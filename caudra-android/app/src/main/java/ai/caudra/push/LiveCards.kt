@@ -1,7 +1,6 @@
 package ai.caudra.push
 
 import android.app.Notification
-import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.BroadcastReceiver
@@ -19,8 +18,6 @@ import androidx.core.os.bundleOf
 import org.json.JSONObject
 
 private const val TAG = "CaudraLive"
-internal const val LIVE_CHANNEL = "caudra.live"
-private const val CHANNEL_NAME = "Live progress"
 private const val NOTIFICATION_ID = 0
 private const val REVIEW_FIRST = "0"
 private const val WORKING_NEXT = "1"
@@ -220,10 +217,6 @@ internal object LiveCards {
     bundleOf("instance" to instance, "node" to node, "session" to session, "gen" to generation.toDouble())
 
   private fun card(context: Context, snapshot: LiveSnapshot, instance: String, now: Long, previews: Previews): Notification {
-    val manager = NotificationManagerCompat.from(context)
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-      manager.createNotificationChannel(NotificationChannel(LIVE_CHANNEL, CHANNEL_NAME, NotificationManager.IMPORTANCE_LOW))
-    }
     val text = cardText(snapshot, countsOnly = previews != Previews.Full)
     val content = notificationPreview(text.text)
     val open = PushNotifications.openIntent(context, snapshot.url, instance)

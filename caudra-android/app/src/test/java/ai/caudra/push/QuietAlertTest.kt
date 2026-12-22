@@ -12,11 +12,40 @@ import org.junit.Test
 class QuietAlertTest {
   private val finished = """{"id":"s","title":"Fix the flaky test","body":"Finished its turn","url":"caudra://n/self/s/s","finished":{"reply":"Patched the parser"}"""
 
+  @Test fun categoriesSeparateChatDecisionsOutcomesAndOtherAlerts() {
+    val chats = mapOf(
+      "question" to AlertChannel.Questions, "permission" to AlertChannel.Permissions,
+      "plan" to AlertChannel.Plans, "secret" to AlertChannel.Secrets, "browser" to AlertChannel.Handoffs,
+      "finished" to AlertChannel.Finished, "failed" to AlertChannel.Failed, "digest" to AlertChannel.Summaries,
+    )
+    val other = mapOf("app" to AlertChannel.Apps, "review" to AlertChannel.Inbox)
+    for ((alert, category) in chats + other) {
+      val channel = alertChannel(JSONObject().put("alert", alert))
+      assertEquals(category, channel)
+      assertEquals(if (alert in chats) CategoryGroup.Chats else CategoryGroup.Other, channel.group)
+    }
+    assertEquals(AlertChannel.Tests, alertChannel(JSONObject().put("id", "push-test")))
+    assertEquals(AlertChannel.Summaries, alertChannel(JSONObject().put("id", "digest")))
+    assertEquals(AlertChannel.entries.size, AlertChannel.entries.distinctBy { it.id }.size)
+  }
+
+  @Test fun quietHoursKeepAppAlertsSeparateFromSilentChatUpdates() {
+    val payload = JSONObject().put("quiet", true)
+    for (alert in listOf("finished", "digest")) {
+      assertEquals(AlertChannel.Quiet, alertChannel(payload.put("alert", alert)))
+    }
+    val app = alertChannel(payload.put("alert", "app"))
+    assertEquals(AlertChannel.QuietApps, app)
+    assertEquals(CategoryGroup.Other, app.group)
+    assertEquals(NotificationManager.IMPORTANCE_LOW, app.importance)
+  }
+
   @Test fun quietFinishGoesToTheLowImportanceChannel() {
     val quiet = alertChannel(JSONObject("$finished,\"quiet\":true}"))
     val loud = alertChannel(JSONObject("$finished}"))
     assertEquals(NotificationManager.IMPORTANCE_LOW, quiet.importance)
     assertEquals(NotificationManager.IMPORTANCE_HIGH, loud.importance)
+    assertEquals(AlertChannel.Finished, loud)
     assertNotEquals(loud.id, quiet.id)
   }
 
