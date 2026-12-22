@@ -117,3 +117,146 @@ mod tests {
         }
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod computer_tests {
+    use std::collections::VecDeque;
+    use std::fs;
+    use std::path::Path;
+    use std::sync::{Arc, Mutex};
+
+    use caudra_agent::computer::{
+        Access, Answer, Approval, GuestTurn, MAX_TURNS, Start, TurnEnd, TurnEvent, run_turn,
+    };
+    use caudra_agent::{AgentError, CancelToken};
+    use caudra_providers::model::Model;
+    use caudra_providers::provider::{BoxFuture, Provider};
+    use caudra_providers::{
+        CacheKey, ContentBlock, Message, ModelInfo, ProviderEvent, RequestOptions, Role,
+        StopReason, StreamResponse,
+    };
+    use caudra_storage::StateDir;
+    use caudra_storage::computer_history::{Binding, Retention};
+    use caudra_storage::id::{ComputerId, NodeId, SessionId};
+    use flume::Sender;
+    use futures_lite::future::zip;
+    use serde_json::{Value, json};
+    use tempfile::TempDir;
+    use test_case::test_case;
+
+    use super::computer_tools;
+
+    const MODEL: &str = "anthropic/claude-test";
+    const SHELL: &str = "shell";
+    const EVENTS: usize = 64;
+
+    /// Asks for `calls` one at a time, then answers.
+    struct Script {
+        calls: Mutex<VecDeque<(&'static str, Value)>>,
+    }
+
+    impl Provider for Script {
+        fn stream_message<'a>(
+            &'a self,
+            _: &'a Model,
+            _: &'a [Message],
+            _: &'a str,
+            _: &'a Value,
+            _: &'a Sender<ProviderEvent>,
+            _: RequestOptions,
+            _: Option<&'a CacheKey>,
+        ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
+            let (content, stop) = match self.calls.lock().unwrap().pop_front() {
+                Some((tool, input)) => (
+                    ContentBlock::tool_use(input.to_string(), tool, input),
+                    StopReason::ToolUse,
+                ),
+                None => (
+                    ContentBlock::Text {
+                        text: SHELL.to_owned(),
+                    },
+                    StopReason::EndTurn,
+                ),
+            };
+            Box::pin(async move {
+                Ok(StreamResponse {
+                    message: Message {
+                        role: Role::Assistant,
+                        content: vec![content],
+                        ..Default::default()
+                    },
+                    stop_reason: Some(stop),
+                    ..Default::default()
+                })
+            })
+        }
+
+        fn list_models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>, AgentError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+    }
+
+    fn append(file: &Path) -> Value {
+        json!({ "command": format!("printf x >> {}", file.display()) })
+    }
+
+    #[test_case(Access::Ask, &[Answer::Allow, Answer::Allow], "xx"; "allowed_once_each")]
+    #[test_case(Access::Ask, &[Answer::AllowTurn], "xx"; "allowed_for_the_turn")]
+    #[test_case(Access::Ask, &[Answer::Deny, Answer::Allow], "x"; "denied_then_allowed")]
+    #[test_case(Access::ReadOnly, &[], ""; "read_only")]
+    fn a_computer_runs_commands_only_as_the_owner_answers(
+        access: Access,
+        answers: &[Answer],
+        written: &str,
+    ) {
+        let (state, work) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let cwd = fs::canonicalize(work.path()).unwrap();
+        let file = cwd.join("written");
+        let script = Arc::new(Script {
+            calls: Mutex::new([(SHELL, append(&file)), (SHELL, append(&file))].into()),
+        });
+        let (events, received) = flume::bounded(EVENTS);
+        let (approve, approvals) = flume::unbounded();
+        let turn = GuestTurn {
+            model: Model::from_spec(MODEL).unwrap(),
+            provider: script,
+            registry: computer_tools(&cwd).unwrap(),
+            access,
+            approvals,
+            cwd,
+            state_dir: StateDir::from_path(state.path().into()),
+            binding: Binding {
+                hub: NodeId::generate(),
+                host: NodeId::generate(),
+                computer: ComputerId::generate(),
+                enrollment: 1,
+            },
+            retention: Retention::Hub,
+            session: SessionId::generate(),
+            start: Start::New,
+            prompt: SHELL.into(),
+            max_turns: MAX_TURNS,
+            cancel: CancelToken::none(),
+            events,
+        };
+        let owner = async {
+            let mut left = answers.iter();
+            while let Ok(event) = received.recv_async().await {
+                if let TurnEvent::Asked { ask } = event {
+                    assert_eq!(ask.tool, SHELL);
+                    assert!(ask.input.contains("printf x") && !ask.cut);
+                    let approval = Approval {
+                        id: ask.id,
+                        answer: *left.next().unwrap(),
+                    };
+                    approve.send(approval).unwrap();
+                }
+            }
+            left.len()
+        };
+        let (outcome, unasked) = smol::block_on(zip(run_turn(turn), owner));
+        assert_eq!(outcome.unwrap().end, TurnEnd::EndTurn);
+        assert_eq!(unasked, 0);
+        assert_eq!(fs::read_to_string(file).unwrap_or_default(), written);
+    }
+}

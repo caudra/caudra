@@ -5,12 +5,15 @@ use std::result::Result as StdResult;
 use std::sync::{Arc, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use caudra_agent::computer::{MAX_FAILURE_BYTES, MAX_PROMPT_BYTES, TurnEnd, TurnEvent};
+use caudra_agent::computer::{
+    Access, Answer, Approval, Ask, MAX_FAILURE_BYTES, MAX_PROMPT_BYTES, TurnEnd, TurnEvent,
+};
 use caudra_link::{LinkError, NodeId};
 use caudra_providers::computer::Failure;
 use caudra_storage::computer_history::{self, HistoryError, Retention};
 use caudra_storage::id::{CallId, ComputerId, SessionId};
 use caudra_storage::sessions::SessionDatabase;
+use flume::{Receiver, Sender};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::watch;
@@ -18,7 +21,7 @@ use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
 
 use super::history::scope;
-use super::turn::hub::{Ended, Payer};
+use super::turn::hub::{Ended, Payer, Turn};
 use super::turn::{Open, Refused, TurnStart};
 use super::{ComputerTarget, denied, valid};
 use crate::computers::ComputerService;
@@ -29,6 +32,7 @@ const MAX_TURNS: usize = 64;
 const MAX_EVENTS: usize = 16 * 1024;
 const MAX_LOG_BYTES: usize = 512 * 1024;
 const MAX_LABEL_BYTES: usize = 256;
+const MAX_ASKS: usize = 32;
 const WATCH: Duration = Duration::from_secs(25);
 /// How long a watcher waits for more once something arrived, so a fast answer costs few requests.
 const GATHER: Duration = Duration::from_millis(50);
@@ -43,6 +47,8 @@ pub(crate) enum SessionAction {
         account: String,
         /// The computer's own setting when absent.
         retention: Option<Retention>,
+        #[serde(default)]
+        access: Access,
         prompt: String,
     },
     Continue {
@@ -50,13 +56,21 @@ pub(crate) enum SessionAction {
         session: SessionId,
         model: String,
         account: String,
+        #[serde(default)]
+        access: Access,
         prompt: String,
     },
-    /// What the turn streamed past `after`, once there is any or the turn ended.
+    /// The turn once it changed past revision `seen` or ended, with the events past `after`.
     Watch {
         turn: TurnKey,
         #[serde(default)]
+        seen: u64,
+        #[serde(default)]
         after: usize,
+    },
+    Answer {
+        turn: TurnKey,
+        approval: Approval,
     },
     Cancel {
         turn: TurnKey,
@@ -94,6 +108,9 @@ pub(crate) struct TurnView {
     pub status: TurnStatus,
     pub events: Vec<TurnEvent>,
     pub next: usize,
+    pub revision: u64,
+    /// The calls that wait for the owner.
+    pub asks: Vec<Ask>,
 }
 
 #[derive(Debug, Error)]
@@ -108,6 +125,8 @@ pub(crate) enum SessionRefusal {
     Busy,
     #[error("This session has no turn on this hub.")]
     Missing,
+    #[error("This request no longer waits for an answer.")]
+    Answered,
     #[error("Caudra could not prepare the session's history on this hub.")]
     History(#[from] HistoryError),
     #[error(transparent)]
@@ -119,9 +138,51 @@ struct Log {
     bytes: usize,
     truncated: bool,
     status: TurnStatus,
+    revision: u64,
+    asks: Vec<Ask>,
 }
 
 impl Log {
+    fn new() -> Self {
+        Self {
+            events: Vec::new(),
+            bytes: 0,
+            truncated: false,
+            status: TurnStatus::Running,
+            revision: 0,
+            asks: Vec::new(),
+        }
+    }
+
+    /// Keeps `ask` for the owner, or says no when it could not be shown or told apart.
+    fn ask(&mut self, mut ask: Ask) -> Result<(), Approval> {
+        ask.limit();
+        shorten(&mut ask.tool, MAX_LABEL_BYTES);
+        if let Some(waiting) = self.asks.iter_mut().find(|waiting| waiting.id == ask.id) {
+            *waiting = ask;
+        } else if ask.id.len() <= MAX_LABEL_BYTES && self.asks.len() < MAX_ASKS {
+            self.asks.push(ask);
+        } else {
+            return Err(Approval {
+                id: ask.id,
+                answer: Answer::Deny,
+            });
+        }
+        Ok(())
+    }
+
+    fn settle(&mut self, id: &str) -> bool {
+        let waiting = self.asks.len();
+        self.asks.retain(|ask| ask.id != id);
+        self.asks.len() < waiting
+    }
+
+    fn end(&mut self, status: TurnStatus) {
+        self.status = status;
+        self.asks.clear();
+        self.revision += 1;
+    }
+
     fn push(&mut self, mut event: TurnEvent) {
         if self.truncated {
             return;
@@ -133,6 +194,7 @@ impl Log {
                 shorten(name, MAX_LABEL_BYTES);
                 id.len() + name.len()
             }
+            TurnEvent::Asked { .. } | TurnEvent::Settled { .. } => return,
             TurnEvent::Truncated => {
                 self.truncated = true;
                 0
@@ -170,11 +232,39 @@ struct Live {
     started: Instant,
     log: watch::Sender<Log>,
     cancel: CancellationToken,
+    approve: Sender<Approval>,
+    approvals: Receiver<Approval>,
 }
 
 impl Live {
     fn running(&self) -> bool {
         self.log.borrow().status == TurnStatus::Running
+    }
+
+    fn observe(&self, event: TurnEvent) {
+        let mut denied = None;
+        self.log.send_modify(|log| {
+            log.revision += 1;
+            match event {
+                TurnEvent::Asked { ask } => denied = log.ask(ask).err(),
+                TurnEvent::Settled { id } => {
+                    log.settle(&id);
+                }
+                event => log.push(event),
+            }
+        });
+        if let Some(denied) = denied {
+            let _ = self.approve.send(denied);
+        }
+    }
+
+    fn answer(&self, approval: Approval) -> bool {
+        let mut waited = false;
+        self.log.send_modify(|log| {
+            waited = log.settle(&approval.id);
+            log.revision += 1;
+        });
+        waited && self.approve.send(approval).is_ok()
     }
 
     fn view(&self, turn: TurnKey, after: usize) -> TurnView {
@@ -184,6 +274,8 @@ impl Live {
             status: log.status.clone(),
             events: log.since(after),
             next: log.events.len(),
+            revision: log.revision,
+            asks: log.asks.clone(),
         }
     }
 }
@@ -205,15 +297,13 @@ impl LiveTurns {
                 .map(|(key, _)| *key)?;
             self.0.remove(&oldest);
         }
+        let (approve, approvals) = flume::unbounded();
         let live = Arc::new(Live {
             started: Instant::now(),
-            log: watch::Sender::new(Log {
-                events: Vec::new(),
-                bytes: 0,
-                truncated: false,
-                status: TurnStatus::Running,
-            }),
+            log: watch::Sender::new(Log::new()),
             cancel,
+            approve,
+            approvals,
         });
         self.0.insert(key, Arc::clone(&live));
         Some(live)
@@ -227,6 +317,7 @@ struct Asked {
     model: String,
     account: String,
     retention: Option<Retention>,
+    access: Access,
     prompt: String,
 }
 
@@ -251,15 +342,21 @@ impl LinkHub {
         action: SessionAction,
     ) -> StdResult<TurnView, SessionRefusal> {
         let (target, asked) = match action {
-            SessionAction::Watch { turn, after } => {
+            SessionAction::Watch { turn, seen, after } => {
                 let live = self.live(&turn)?;
                 let mut log = live.log.subscribe();
-                let ready =
-                    |log: &Log| log.events.len() > after || log.status != TurnStatus::Running;
+                let ready = |log: &Log| log.revision > seen || log.status != TurnStatus::Running;
                 if timeout(WATCH, log.wait_for(ready)).await.is_ok() && live.running() {
                     sleep(GATHER).await;
                 }
                 return Ok(live.view(turn, after));
+            }
+            SessionAction::Answer { turn, approval } => {
+                let live = self.live(&turn)?;
+                if !live.answer(approval) {
+                    return Err(SessionRefusal::Answered);
+                }
+                return Ok(live.view(turn, 0));
             }
             SessionAction::Cancel { turn } => {
                 let live = self.live(&turn)?;
@@ -272,6 +369,7 @@ impl LinkHub {
                 model,
                 account,
                 retention,
+                access,
                 prompt,
             } => {
                 let key = TurnKey {
@@ -285,6 +383,7 @@ impl LinkHub {
                     model,
                     account,
                     retention,
+                    access,
                     prompt,
                 };
                 (target, asked)
@@ -294,6 +393,7 @@ impl LinkHub {
                 session,
                 model,
                 account,
+                access,
                 prompt,
             } => {
                 let key = TurnKey {
@@ -307,6 +407,7 @@ impl LinkHub {
                     model,
                     account,
                     retention: None,
+                    access,
                     prompt,
                 };
                 (target, asked)
@@ -355,7 +456,7 @@ impl LinkHub {
             .await
             .map_err(SessionRefusal::from)
             .and_then(|prepared| prepared);
-        let (payer, start, prompt) = match prepared {
+        let turn = match prepared {
             Ok(prepared) => prepared,
             Err(refusal) => {
                 self.turns().0.remove(&key);
@@ -365,8 +466,7 @@ impl LinkHub {
         let view = live.view(key, 0);
         let hub = Arc::clone(self);
         tokio::spawn(async move {
-            hub.follow_turn(service, &permit, payer, start, &prompt, &live)
-                .await;
+            hub.follow_turn(service, &permit, turn, &live).await;
         });
         self.computer_changed();
         Ok(view)
@@ -376,7 +476,7 @@ impl LinkHub {
         &self,
         permit: &ComputerPermit,
         asked: Asked,
-    ) -> StdResult<(Payer, TurnStart, String), SessionRefusal> {
+    ) -> StdResult<Turn, SessionRefusal> {
         let binding = permit.check(now_ms())?;
         let view = self.pairing.registry.inspect_funding(
             binding.hub,
@@ -415,31 +515,28 @@ impl LinkHub {
             session,
             open,
             retention,
+            access: asked.access,
             model: route.selected(),
         };
-        Ok((payer, start, asked.prompt))
+        Ok(Turn {
+            payer: Arc::new(payer),
+            start,
+            prompt: asked.prompt,
+        })
     }
 
     async fn follow_turn(
         self: &Arc<Self>,
         service: Option<Arc<ComputerService>>,
         permit: &Arc<ComputerPermit>,
-        payer: Payer,
-        start: TurnStart,
-        prompt: &str,
+        turn: Turn,
         live: &Live,
     ) {
-        let session = start.session;
-        let unsaved = matches!(start.open, Open::New { .. }) && start.retention == Retention::Hub;
-        let progress = |event| live.log.send_modify(|log| log.push(event));
-        let turn = self.computer_turn(
-            permit,
-            Arc::new(payer),
-            start,
-            prompt,
-            progress,
-            &live.cancel,
-        );
+        let session = turn.start.session;
+        let unsaved =
+            matches!(turn.start.open, Open::New { .. }) && turn.start.retention == Retention::Hub;
+        let progress = |event| live.observe(event);
+        let turn = self.computer_turn(permit, turn, progress, &live.approvals, &live.cancel);
         let status = match self.computer_work(service.as_deref(), permit, turn).await {
             Ok(Ended::Finished {
                 mut end,
@@ -467,7 +564,7 @@ impl LinkHub {
                 TurnStatus::Interrupted
             }
         };
-        live.log.send_modify(|log| log.status = status);
+        live.log.send_modify(|log| log.end(status));
         self.computer_changed();
     }
 
@@ -494,15 +591,6 @@ mod tests {
 
     const DELTA: &str = "delta";
 
-    fn log() -> Log {
-        Log {
-            events: Vec::new(),
-            bytes: 0,
-            truncated: false,
-            status: TurnStatus::Running,
-        }
-    }
-
     fn text(text: &str) -> TurnEvent {
         TurnEvent::Text { text: text.into() }
     }
@@ -517,7 +605,7 @@ mod tests {
 
     #[test]
     fn a_watcher_reads_joined_text_past_its_cursor() {
-        let mut log = log();
+        let mut log = Log::new();
         let tool = TurnEvent::ToolStarted {
             id: "call".into(),
             name: "file_read".into(),
@@ -533,13 +621,13 @@ mod tests {
 
     #[test]
     fn a_guest_cannot_grow_the_log_past_its_limits() {
-        let mut large = log();
+        let mut large = Log::new();
         large.push(text(&"x".repeat(MAX_LOG_BYTES)));
         large.push(text(DELTA));
         large.push(text(DELTA));
         assert_eq!(large.events[1..], [TurnEvent::Truncated]);
 
-        let mut many = log();
+        let mut many = Log::new();
         for _ in 0..MAX_EVENTS + 1 {
             many.push(text(DELTA));
         }
@@ -557,9 +645,39 @@ mod tests {
             assert!(turns.claim(key(), CancellationToken::new()).is_some());
         }
         assert!(turns.claim(key(), CancellationToken::new()).is_none());
-        live.log
-            .send_modify(|log| log.status = TurnStatus::Interrupted);
+        live.log.send_modify(|log| log.end(TurnStatus::Interrupted));
         assert!(turns.claim(key(), CancellationToken::new()).is_some());
         assert!(!turns.0.contains_key(&first));
+    }
+
+    #[test]
+    fn a_call_the_owner_cannot_be_shown_is_denied() {
+        let mut turns = LiveTurns::default();
+        let live = turns.claim(key(), CancellationToken::new()).unwrap();
+        let ask = |id: String| TurnEvent::Asked {
+            ask: Ask {
+                id,
+                tool: "shell".into(),
+                scopes: Vec::new(),
+                input: "x".repeat(MAX_LOG_BYTES),
+                cut: false,
+            },
+        };
+        for number in 0..MAX_ASKS {
+            live.observe(ask(number.to_string()));
+        }
+        assert!(live.approvals.try_recv().is_err());
+        assert!(live.log.borrow().asks.iter().all(|ask| ask.cut));
+        let deny = |id: String| Approval {
+            id,
+            answer: Answer::Deny,
+        };
+        for id in [DELTA.to_owned(), "x".repeat(MAX_LABEL_BYTES + 1)] {
+            live.observe(ask(id.clone()));
+            assert_eq!(live.approvals.try_recv().unwrap(), deny(id));
+        }
+        assert!(live.answer(deny("0".into())));
+        assert!(!live.answer(deny("0".into())));
+        assert_eq!(live.approvals.len(), 1);
     }
 }

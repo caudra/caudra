@@ -4,7 +4,7 @@
 
 use std::time::Duration;
 
-use caudra_agent::computer::{TurnEnd, TurnEvent};
+use caudra_agent::computer::{Access, Approval, TurnEnd, TurnEvent};
 use caudra_link::control::{read_json, write_json};
 use caudra_link::{LinkError, Result};
 use caudra_providers::computer::{
@@ -38,6 +38,7 @@ pub(super) struct TurnStart {
     pub session: SessionId,
     pub open: Open,
     pub retention: Retention,
+    pub access: Access,
     pub model: Selected,
 }
 
@@ -54,6 +55,7 @@ enum GuestFrame {
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 enum HubFrame {
     Model { event: ModelEvent },
+    Answer { approval: Approval },
     Cancel,
 }
 
@@ -121,6 +123,7 @@ pub(in crate::link::computer) mod guest {
     const MAX_ACTIVE: usize = 4;
     const PROGRESS_QUEUE: usize = 1024;
     const MODEL_QUEUE: usize = 64;
+    const ANSWER_QUEUE: usize = 64;
 
     pub type BuildTools = fn(&Path) -> Option<Arc<ToolRegistry>>;
 
@@ -217,6 +220,7 @@ pub(in crate::link::computer) mod guest {
         cancel: CancelToken,
         asked: Sender<Asked>,
         events: Sender<super::TurnEvent>,
+        approvals: Receiver<super::Approval>,
     }
 
     impl Run {
@@ -241,6 +245,8 @@ pub(in crate::link::computer) mod guest {
                 model,
                 provider: Arc::new(provider),
                 registry,
+                access: self.start.access,
+                approvals: self.approvals,
                 cwd,
                 state_dir: self.state,
                 binding: self.binding,
@@ -275,6 +281,7 @@ pub(in crate::link::computer) mod guest {
         };
         let (events, progress) = flume::bounded(PROGRESS_QUEUE);
         let (asked, requests) = flume::bounded(1);
+        let (approved, approvals) = flume::bounded(ANSWER_QUEUE);
         let (trigger, cancel) = CancelToken::new();
         let run = Run {
             home,
@@ -286,6 +293,7 @@ pub(in crate::link::computer) mod guest {
             cancel,
             asked,
             events,
+            approvals,
         };
         let mut turn = spawn_blocking(move || run.finish());
         let answering = Mutex::new(None::<Sender<ModelEvent>>);
@@ -322,6 +330,9 @@ pub(in crate::link::computer) mod guest {
             loop {
                 match receive(&mut reader, MAX_HUB_FRAME).await? {
                     HubFrame::Cancel => drop(trigger.take()),
+                    HubFrame::Answer { approval } => {
+                        let _ = approved.try_send(approval);
+                    }
                     HubFrame::Model { event } => {
                         let events = answering
                             .lock()
@@ -373,8 +384,8 @@ pub(super) mod hub {
     use tokio_util::sync::CancellationToken;
 
     use super::{
-        GuestFrame, HubFrame, MAX_GUEST_FRAME, MAX_HUB_FRAME, MAX_PROMPT_FRAME, Refused, TurnEnd,
-        TurnEvent, TurnStart, receive, send,
+        Approval, GuestFrame, HubFrame, MAX_GUEST_FRAME, MAX_HUB_FRAME, MAX_PROMPT_FRAME, Refused,
+        TurnEnd, TurnEvent, TurnStart, receive, send,
     };
     use crate::link::computer::sessions::{EXCHANGE, Request, denied, open};
     use crate::link::registry::computers::ComputerPermit;
@@ -393,6 +404,12 @@ pub(super) mod hub {
         pub model: String,
         pub account: String,
         pub parent: CallId,
+    }
+
+    pub(in crate::link::computer::sessions) struct Turn {
+        pub payer: Arc<Payer>,
+        pub start: TurnStart,
+        pub prompt: String,
     }
 
     pub(in crate::link) enum Ended {
@@ -507,10 +524,9 @@ pub(super) mod hub {
         pub(in crate::link::computer::sessions) async fn computer_turn(
             self: &Arc<Self>,
             permit: &Arc<ComputerPermit>,
-            payer: Arc<Payer>,
-            start: TurnStart,
-            prompt: &str,
+            turn: Turn,
             progress: impl Fn(TurnEvent),
+            approvals: &Receiver<Approval>,
             cancel: &CancellationToken,
         ) -> Result<Ended> {
             let binding = permit.check(now_ms())?;
@@ -519,13 +535,15 @@ pub(super) mod hub {
                 open(
                     &permit.connection()?.link,
                     binding,
-                    &Request::Turn { start },
+                    &Request::Turn {
+                        start: turn.start.clone(),
+                    },
                 ),
             )
             .await
             .map_err(|_| LinkError::Timeout)??;
             let result = self
-                .converse(&mut channel, permit, &payer, prompt, progress, cancel)
+                .converse(&mut channel, permit, &turn, progress, approvals, cancel)
                 .await;
             match &result {
                 Ok(_) => channel.close().await?,
@@ -540,16 +558,16 @@ pub(super) mod hub {
             self: &Arc<Self>,
             channel: &mut Channel,
             permit: &Arc<ComputerPermit>,
-            payer: &Arc<Payer>,
-            prompt: &str,
+            turn: &Turn,
             progress: impl Fn(TurnEvent),
+            approvals: &Receiver<Approval>,
             cancel: &CancellationToken,
         ) -> Result<Ended> {
             let mut funding = permit.funding();
-            if *funding.borrow_and_update() != payer.revision {
+            if *funding.borrow_and_update() != turn.payer.revision {
                 return Ok(Ended::FundingChanged);
             }
-            send(channel, &prompt, MAX_PROMPT_FRAME).await?;
+            send(channel, &turn.prompt, MAX_PROMPT_FRAME).await?;
             let (mut reader, mut writer) = split(channel);
             let (heard, frames) = flume::bounded(FRAMES);
             let (replies, outgoing) = flume::bounded::<HubFrame>(FRAMES);
@@ -568,7 +586,7 @@ pub(super) mod hub {
                 }
                 Err(denied())
             };
-            let turn = async {
+            let steps = async {
                 let mut answering = None::<Answering>;
                 let mut stopping = None::<Instant>;
                 let mut unfunded = false;
@@ -602,6 +620,9 @@ pub(super) mod hub {
                             }
                             replies.send_async(HubFrame::Cancel).await.map_err(|_| denied())?;
                         }
+                        Ok(approval) = approvals.recv_async() => {
+                            replies.send_async(HubFrame::Answer { approval }).await.map_err(|_| denied())?;
+                        }
                         event = answer => {
                             let event = event.unwrap_or(ModelEvent::Failed {
                                 failure: Failure::Refused { reason: Refusal::Internal },
@@ -622,7 +643,7 @@ pub(super) mod hub {
                                     let event = ModelEvent::Failed { failure: Failure::Cancelled };
                                     replies.send_async(HubFrame::Model { event }).await.map_err(|_| denied())?;
                                 } else {
-                                    answering = Some(self.answer(permit, payer, *request).await?);
+                                    answering = Some(self.answer(permit, &turn.payer, *request).await?);
                                 }
                             }
                             GuestFrame::Model { .. } => {
@@ -641,7 +662,7 @@ pub(super) mod hub {
             };
             tokio::select! {
                 biased;
-                ended = turn => ended,
+                ended = steps => ended,
                 ended = read => ended,
                 ended = write => ended,
             }

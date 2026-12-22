@@ -2,12 +2,14 @@
 //!
 //! The turn reaches nothing the host did not name: no model resolution, accounts, plugins, MCP,
 //! memory, hooks, peers, background work or side requests. Every provider failure ends the turn
-//! without a retry, a permission prompt is denied, and only calls whose effect only reads run.
+//! without a retry. Under [`Access::ReadOnly`] only calls whose effect only reads run and a
+//! permission prompt is denied. Under [`Access::Ask`] each prompt waits for the owner.
 //! The session row is created or matched to its enrollment before the model is asked. The history
 //! is saved before every model request, which is refused when the save fails, and again before
 //! [`run_turn`] returns.
 
 use std::fs;
+use std::iter;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -24,7 +26,7 @@ use caudra_storage::computer_history::{self, Binding, HistoryError, Retention};
 use caudra_storage::id::{SessionId, SessionRef};
 use caudra_storage::now_epoch;
 use caudra_storage::sessions::{SessionCursor, SessionDatabase, SessionError, SessionLease};
-use flume::{Sender, TrySendError};
+use flume::{Receiver, Sender, TrySendError};
 use futures_lite::future;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -36,7 +38,7 @@ use crate::agent::{
     SharedHistory, build_system_prompt, environment_block,
 };
 use crate::cancel::{CancelMap, CancelToken};
-use crate::permissions::PermissionManager;
+use crate::permissions::{PermissionAnswer, PermissionManager, PermissionRequest};
 use crate::prompt::ResolvedSlots;
 use crate::prompt::profile::{BUILTIN_PROFILE_NAME, PromptProfileCatalog};
 use crate::session::persist::SessionRecord;
@@ -45,9 +47,9 @@ use crate::tools::{
 };
 use crate::types::ToolDoneEvent;
 use crate::{
-    AgentConfig, AgentError, AgentEvent, AgentInput, AgentMode, DoneReason, Envelope, EventSender,
-    PermissionsConfig, StoredSession, SubagentHistoryStore, ThinkingConfig, ToolOutputLines,
-    load_stored_session_with_cursor, record_tool_call, template,
+    AgentConfig, AgentError, AgentEvent, AgentInput, AgentMode, AnswerBroker, DoneReason, Envelope,
+    EventSender, PermissionsConfig, StoredSession, SubagentHistoryStore, ThinkingConfig,
+    ToolOutputLines, load_stored_session_with_cursor, record_tool_call, template,
 };
 
 /// Turns past this many model requests end as [`TurnEnd::MaxTurns`], whatever the caller asks.
@@ -58,6 +60,8 @@ pub const MAX_PROMPT_BYTES: usize = 256 * 1024;
 pub const MAX_STREAMED_TEXT_BYTES: usize = 256 * 1024;
 pub const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 pub const MAX_FAILURE_BYTES: usize = 1024;
+/// How much of a call one [`Ask`] shows.
+pub const MAX_ASK_BYTES: usize = 16 * 1024;
 const LEASE_WAIT: Duration = Duration::from_secs(5);
 const RUN_ID: u64 = 1;
 const PROVIDER_FAILED: &str = "The model request failed";
@@ -70,12 +74,81 @@ pub enum Start {
     Resume,
 }
 
+/// What a turn's tools may do.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Access {
+    #[default]
+    ReadOnly,
+    /// Anything the owner allows when asked.
+    Ask,
+}
+
+/// A call that waits for the owner.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Ask {
+    pub id: String,
+    pub tool: String,
+    pub scopes: Vec<String>,
+    /// The call's input as JSON.
+    pub input: String,
+    /// Whether `scopes` or `input` leaves out part of the call.
+    pub cut: bool,
+}
+
+impl Ask {
+    fn new(request: PermissionRequest) -> Self {
+        let mut ask = Self {
+            id: request.id,
+            tool: request.tool.to_string(),
+            scopes: request.scopes,
+            input: request.input.to_string(),
+            cut: false,
+        };
+        ask.limit();
+        ask
+    }
+
+    /// Cuts the call to [`MAX_ASK_BYTES`], and says so.
+    pub fn limit(&mut self) {
+        let mut left = MAX_ASK_BYTES;
+        for text in iter::once(&mut self.input).chain(&mut self.scopes) {
+            let kept = text.floor_char_boundary(left);
+            self.cut |= kept < text.len();
+            text.truncate(kept);
+            left -= kept;
+        }
+        self.scopes.retain(|scope| !scope.is_empty());
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Answer {
+    Allow,
+    /// Allows calls like this one until the turn ends.
+    AllowTurn,
+    Deny,
+}
+
+/// The owner's answer to the [`Ask`] called `id`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Approval {
+    pub id: String,
+    pub answer: Answer,
+}
+
 pub struct GuestTurn {
     pub model: Model,
     /// The only provider the turn sends requests to.
     pub provider: Arc<dyn Provider>,
-    /// The tools the model may call. Only calls whose effect only reads run.
+    /// The tools the model may call, as far as `access` lets it.
     pub registry: Arc<ToolRegistry>,
+    pub access: Access,
+    /// The owner's answers under [`Access::Ask`].
+    pub approvals: Receiver<Approval>,
     /// An absolute, canonical directory the turn works in, which a resumed session must match.
     pub cwd: PathBuf,
     /// The guest's own state directory. An ephemeral one is refused.
@@ -108,6 +181,14 @@ pub enum TurnEvent {
         id: String,
         name: String,
         failed: bool,
+    },
+    /// A call waits for an [`Approval`].
+    Asked {
+        ask: Ask,
+    },
+    /// A call that waited no longer does.
+    Settled {
+        id: String,
     },
     Truncated,
 }
@@ -185,6 +266,8 @@ pub async fn run_turn(turn: GuestTurn) -> Result<TurnOutcome, TurnError> {
         model,
         provider,
         registry,
+        access,
+        approvals,
         cwd,
         state_dir,
         binding,
@@ -247,7 +330,15 @@ pub async fn run_turn(turn: GuestTurn) -> Result<TurnOutcome, TurnError> {
         committed,
         record: Arc::clone(&record),
     });
-    let filter = ToolFilter::All.reads_only();
+    let filter = match access {
+        Access::ReadOnly => ToolFilter::All.reads_only(),
+        Access::Ask => ToolFilter::All,
+    };
+    let permissions = Arc::new(PermissionManager::new_nonpersistent(
+        PermissionsConfig::default(),
+        cwd.clone(),
+        Arc::default(),
+    ));
     let vars = template::env_vars_at(&cwd);
     let tools = registry.definitions(
         &vars,
@@ -272,11 +363,7 @@ pub async fn run_turn(turn: GuestTurn) -> Result<TurnOutcome, TurnError> {
         config,
         tool_output_lines: ToolOutputLines::default(),
         tool_output_store: None,
-        permissions: Arc::new(PermissionManager::new_nonpersistent(
-            PermissionsConfig::default(),
-            cwd,
-            Arc::default(),
-        )),
+        permissions: Arc::clone(&permissions),
         session_id: None,
         secrets: None,
         cache_key: Some(CacheKey::session(&SessionRef::from(session_id))),
@@ -321,13 +408,30 @@ pub async fn run_turn(turn: GuestTurn) -> Result<TurnOutcome, TurnError> {
     )
     .with_cancel(cancel)
     .with_auto_compact(false);
-    let mut relay = Relay::new(&events);
-    let result = future::or(agent.run(input(prompt)), async {
+    let mode = match access {
+        Access::ReadOnly => AgentMode::ReadOnly,
+        Access::Ask => {
+            agent = agent.with_answers(Arc::new(AnswerBroker::default()));
+            AgentMode::Build
+        }
+    };
+    let mut relay = Relay::new(&events, &permissions);
+    let observed = async {
         while let Ok(envelope) = agent_rx.recv_async().await {
             relay.observe(&record, envelope);
         }
         future::pending().await
-    })
+    };
+    let answered = async {
+        while let Ok(approval) = approvals.recv_async().await {
+            permissions.answer(&approval.id, approval.answer.into());
+        }
+        future::pending().await
+    };
+    let result = future::or(
+        agent.run(input(prompt, mode)),
+        future::or(observed, answered),
+    )
     .await;
     let text = agent
         .response_text()
@@ -381,12 +485,22 @@ fn turn_config(max_turns: u32) -> AgentConfig {
     }
 }
 
-fn input(message: String) -> AgentInput {
+impl From<Answer> for PermissionAnswer {
+    fn from(answer: Answer) -> Self {
+        match answer {
+            Answer::Allow => Self::AllowOnce,
+            Answer::AllowTurn => Self::AllowSession,
+            Answer::Deny => Self::Deny,
+        }
+    }
+}
+
+fn input(message: String, mode: AgentMode) -> AgentInput {
     AgentInput {
         message,
         paste_ranges: Vec::new(),
         message_id: None,
-        mode: AgentMode::ReadOnly,
+        mode,
         plan: None,
         images: Vec::new(),
         documents: Vec::new(),
@@ -420,15 +534,17 @@ fn bounded(text: &str, limit: usize) -> &str {
 /// What the turn streams, sent without waiting on a slow reader.
 struct Relay<'a> {
     events: &'a Sender<TurnEvent>,
+    permissions: &'a PermissionManager,
     text_left: usize,
     truncated: bool,
     dropped: u64,
 }
 
 impl<'a> Relay<'a> {
-    fn new(events: &'a Sender<TurnEvent>) -> Self {
+    fn new(events: &'a Sender<TurnEvent>, permissions: &'a PermissionManager) -> Self {
         Self {
             events,
+            permissions,
             text_left: MAX_STREAMED_TEXT_BYTES,
             truncated: false,
             dropped: 0,
@@ -464,6 +580,18 @@ impl<'a> Relay<'a> {
                     failed: is_error,
                 }
             }
+            AgentEvent::PermissionRequest(request)
+            | AgentEvent::PermissionRequestUpdated(request) => {
+                let ask = Ask::new(*request);
+                let id = ask.id.clone();
+                if !self.send(TurnEvent::Asked { ask }) {
+                    self.permissions.answer(&id, PermissionAnswer::Deny);
+                }
+                return;
+            }
+            AgentEvent::PermissionRequestResolved { request_id, .. } => {
+                TurnEvent::Settled { id: request_id }
+            }
             _ => return,
         };
         self.send(event);
@@ -485,10 +613,12 @@ impl<'a> Relay<'a> {
         }
     }
 
-    fn send(&mut self, event: TurnEvent) {
-        if let Err(TrySendError::Full(_)) = self.events.try_send(event) {
+    fn send(&mut self, event: TurnEvent) -> bool {
+        let sent = self.events.try_send(event);
+        if let Err(TrySendError::Full(_)) = sent {
             self.dropped += 1;
         }
+        sent.is_ok()
     }
 }
 
@@ -705,6 +835,8 @@ mod tests {
                 model: Model::from_spec(MODEL).unwrap(),
                 provider: Arc::clone(&script) as Arc<dyn Provider>,
                 registry: Arc::new(ToolRegistry::new()),
+                access: Access::ReadOnly,
+                approvals: flume::bounded(0).1,
                 cwd: self.cwd.clone(),
                 state_dir: self.state_dir.clone(),
                 binding: self.binding.clone(),

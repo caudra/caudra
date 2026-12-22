@@ -7,7 +7,7 @@ use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::Duration;
 
-use caudra_agent::computer::{TurnEnd, TurnEvent};
+use caudra_agent::computer::{Access as ToolAccess, TurnEnd, TurnEvent};
 use caudra_computer::backend::ImageInfo;
 use caudra_computer::catalog::USER_LABEL;
 use caudra_computer::registry::{CreateRequest, USER_CREATOR};
@@ -288,6 +288,7 @@ impl Rig {
             model: MODEL.into(),
             account: ACCOUNT.into(),
             retention,
+            access: ToolAccess::ReadOnly,
             prompt: PROMPT.into(),
         })
         .await
@@ -299,6 +300,7 @@ impl Rig {
             session,
             model: MODEL.into(),
             account: ACCOUNT.into(),
+            access: ToolAccess::ReadOnly,
             prompt: FOLLOW_UP.into(),
         })
         .await
@@ -312,13 +314,13 @@ impl Rig {
     }
 
     async fn finish(&self, turn: TurnKey) -> (TurnStatus, String) {
-        let mut after = 0;
+        let (mut after, mut seen) = (0, 0);
         let mut answer = String::new();
         timeout(WAIT, async {
             loop {
                 let view = self
                     .hub
-                    .computer_session(None, SessionAction::Watch { turn, after })
+                    .computer_session(None, SessionAction::Watch { turn, seen, after })
                     .await
                     .unwrap();
                 for event in view.events {
@@ -326,7 +328,7 @@ impl Rig {
                         answer.push_str(&text);
                     }
                 }
-                after = view.next;
+                (after, seen) = (view.next, view.revision);
                 if view.status != TurnStatus::Running {
                     return (view.status, answer);
                 }
