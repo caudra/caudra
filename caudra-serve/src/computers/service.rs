@@ -9,7 +9,7 @@ use std::path::PathBuf;
 #[cfg(debug_assertions)]
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
 use caudra_browser::codrive::Waiting;
@@ -55,6 +55,7 @@ use super::updates::Updates;
 use super::windows::WindowReads;
 use crate::link::spawn_blocking;
 use crate::node::{NodeChanges, SessionNames};
+use crate::routes::AppState;
 use crate::terminal::Terminals;
 
 /// Set to `1` in a debug build, computers run on the in-memory backend, with an in-memory
@@ -285,6 +286,7 @@ pub(crate) struct ComputerService {
     codrives: CoDrives,
     pub(super) jobs: Jobs,
     pub(super) updates: Updates,
+    pub(crate) hub: OnceLock<Weak<AppState>>,
     names: Mutex<SessionNames>,
 }
 
@@ -337,6 +339,7 @@ impl ComputerService {
             codrives: CoDrives::default(),
             jobs: Jobs::default(),
             updates: Updates::default(),
+            hub: OnceLock::new(),
             names: Mutex::default(),
         }
     }

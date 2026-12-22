@@ -89,6 +89,7 @@ impl From<&TemplateSize> for Size {
 
 fn request(command: &TemplateCommand) -> Result<Request> {
     Ok(Request::Action(match command {
+        TemplateCommand::Copy { .. } | TemplateCommand::Mirrors { .. } => unreachable!(),
         TemplateCommand::Bases => return Ok(Request::Bases),
         TemplateCommand::List => TemplateAction::List,
         TemplateCommand::Draft {

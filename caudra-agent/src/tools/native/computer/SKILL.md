@@ -66,6 +66,12 @@ Images with a desktop, such as `desktop-ubuntu`, take desktop calls. On other im
 - `computer.handoff(name, reason)` hands the desktop to the user, for a sign-in, a captcha or a choice only they can make, and waits until they hand it back. It opens the desktop in the session's web pages and returns the user's `note`. When it returns `{ state: "waiting", hold }`, call `computer.handoff({ name, hold })` to keep waiting on the same hold. A `stopped` state means the user kept the desktop and wants you to stop waiting. Only one session at a time can hand a computer's desktop to the user.
 - After the user hands the desktop back, observe or take a new screenshot. Older screenshots and observations no longer work.
 
+## Move or copy across machines
+
+- Start with `const options = { names: ["dev", "laptop:work"], to: "lab", mode: "copy" as const }` and `const plan = await computer.transfer_plan(options)`. Use a node ID or unique label, or `self` for the hub. A plain name means the hub. Review what stops, any renames, the space needed, the mirrors to install and anything skipped.
+- Use `mode: "move"` only if the user wants the originals removed after transfer. Linked computers keep only `/home`. Copying a template makes a mirror that receives future versions. Use `template_mode: "fork"` to copy its draft as a new template with no published versions. Never move a template's home.
+- Call `await computer.transfer({ ...options, plan })` with the unchanged plan. To rename a copy, add `names_map: { [plan.items[0].id]: "second" }`. If the plan changed, review a new plan. Check each item's `result.status`. With `done: false`, call `computer.transfer_status(job)` to wait again. Both calls wait up to 8 minutes or the snippet deadline. Only this session can check its job, and the hub keeps only the last transfer.
+
 ## Update packages
 
 - `computer.update_plan(names)` shows what an update would do without changing anything. A linked computer stands for its template, so updating it upgrades the template and publishes its next version. `skipped` lists computers that are not updated, with why.
@@ -88,7 +94,8 @@ Images with a desktop, such as `desktop-ubuntu`, take desktop calls. On other im
 
 - `create`, `start`, `stop`, `remove` and `upload` ask every time, unless Caudra runs with `--yolo`.
 - `update` asks once for each computer it upgrades, each template it publishes, and restarting a template's linked computers. The user can allow each once, for the session, or always, and that holds only for that computer or template.
-- `images`, `list`, `get`, `update_plan`, `update_status` and opening the desktop ask nothing. Neither do calls on a terminal this session opened that attach to it with `terminal` or `open`, read it with `screen` or `since`, resize it, or close it. Typing into it asks as `shell` does. A rule that denies `computer` calls, in every computer or in that one, still refuses them.
+- `transfer` asks before moving or copying computers or templates unless a rule allows it for that source, destination and action.
+- `images`, `list`, `get`, `update_plan`, `update_status`, `transfer_plan`, `transfer_status` and opening the desktop ask nothing. Neither do calls on a terminal this session opened that attach to it with `terminal` or `open`, read it with `screen` or `since`, resize it, or close it. Typing into it asks as `shell` does. A rule that denies `computer` calls, in every computer or in that one, still refuses them.
 - `read` asks before it reads a file. The user can allow it once, for the session, or always, and that holds only in that computer.
 - Commands, opening a shell and keys you type into a terminal ask as `shell` does, and `write` and `download` ask as a file write does. What the user allows holds only in the computer they allowed it in.
 - `screenshot`, `observe`, `wait_for` and reading the clipboard ask. The user can allow them once, for the session, or always, and that holds only in that computer.

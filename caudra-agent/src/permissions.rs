@@ -16,6 +16,7 @@ pub use caudra_storage::permission_state::{
 pub use caudra_storage::sessions::PermissionMode;
 pub use command_pattern::{PatternFault, PatternGrade, PatternParts, grade_command_pattern};
 pub use sed_script::{sed_only_prints, sed_written_files};
+pub(crate) use structured::TRANSFER_KIND_ATTRIBUTE;
 pub(crate) use structured::hex_encode;
 pub use structured::{
     ALL_PROJECTS_HISTORY, AutoNote, AutopilotNote, BOARD_RESOURCE, COMMAND_EXACT_PREFIX,
@@ -32,12 +33,13 @@ pub use structured::{
     PermissionResourceSelector, PermissionRisk, PermissionRowGrant, PermissionRuleOption,
     PermissionRuleRecord, PermissionSubject, PolicyRule, PromptReason, READ_ONLY_MCP_TOOL_OPTION,
     ResourceCoverage, ResourceStanding, RuleOrigin, SESSION_HISTORY_READS_OPTION,
-    SESSION_HISTORY_RESOURCE, ScriptLanguage, SelectedInputError, SelectedPermissionArgument,
-    ShellOpacity, StructuredPermissionDecision, StructuredPermissionEffect,
-    StructuredPermissionRule, UnknownShellOpacity, all_in_computer, argument_constraint_matches,
-    canonical_json, canonical_json_sha256, escape_json_pointer_segment,
-    evaluate_structured_permission_rules, filesystem_permission_resource, json_pointer,
-    mcp_permission_intent, permission_rule_covers_request, permission_rule_covers_resource,
+    SESSION_HISTORY_RESOURCE, SOURCE_NODE_ATTRIBUTE, ScriptLanguage, SelectedInputError,
+    SelectedPermissionArgument, ShellOpacity, StructuredPermissionDecision,
+    StructuredPermissionEffect, StructuredPermissionRule, TARGET_NODE_ATTRIBUTE,
+    UnknownShellOpacity, all_in_computer, argument_constraint_matches, canonical_json,
+    canonical_json_sha256, escape_json_pointer_segment, evaluate_structured_permission_rules,
+    filesystem_permission_resource, json_pointer, mcp_permission_intent,
+    permission_rule_covers_request, permission_rule_covers_resource,
     permission_rule_intersects_request, permission_rules_cover_request,
     permission_rules_resource_standing, prepared_command_binding, resource_constraint_matches,
     selected_input, selected_input_digest, selected_input_pointer, update_presentation_coverage,

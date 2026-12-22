@@ -29,6 +29,7 @@ use caudra_config::computers::{
     MAX_PREVIEW_PNG_BYTES, MAX_SCREENSHOT_PNG_BYTES, is_observation_id, is_screenshot_id,
 };
 use caudra_storage::computers::ComputerKind;
+use caudra_storage::id::ComputerId;
 use caudra_storage::usage_ledger::LedgerPurpose;
 use jiff::Timestamp;
 #[cfg(unix)]
@@ -51,18 +52,20 @@ use self::wire::{
     DEFAULT_EXEC_TIMEOUT_SECS, DescribeReply, DesktopReply, ExecReply, HoldState, InputReply,
     MAX_EXEC_TIMEOUT_SECS, MIN_EXEC_TIMEOUT_SECS, MIN_WAIT_SECS, MarksReply, ObserveReply,
     PROTOCOL_VERSION, PointerButton, PreviewReply, PrivateKind, PrivateLaunch, ScreenshotReply,
-    UpdatePlanReply, UpdateTargetReply, WaitForReply,
+    TransferMode, TransferReview, UpdatePlanReply, UpdateTargetReply, WaitForReply,
 };
 use super::typst::{canonical, filesystem_intent};
 use crate::code::app_tabs::{self, Opening};
 use crate::code::gateway::OUTPUT_ID_FIELD;
 use crate::computer_run::{COMPOSE_SYSTEM, Driver, RunSpec};
 use crate::engine_run::{SideComposer, Sleep};
+use crate::permissions::TRANSFER_KIND_ATTRIBUTE;
 use crate::permissions::{
     COMPUTER_ACTION_ATTRIBUTE, COMPUTER_ATTRIBUTE, COMPUTER_CWD_ATTRIBUTE, COMPUTER_ENV_ATTRIBUTE,
     COMPUTER_OWN_TERMINAL_ATTRIBUTE, COMPUTER_OWN_TERMINAL_VALUE, ComputerAction,
     NORMALIZED_COMMAND_ATTRIBUTE, PermissionAuthorityProfile, PermissionPreview,
     PermissionResource, PermissionResourceAccess, PermissionResourceKind, PermissionRisk,
+    SOURCE_NODE_ATTRIBUTE, TARGET_NODE_ATTRIBUTE,
 };
 use crate::scratch;
 use crate::shell_environment::LocalShell;
@@ -195,6 +198,9 @@ const ACTIONS: &[&str] = &[
     "update",
     "update_plan",
     "update_status",
+    "transfer_plan",
+    "transfer",
+    "transfer_status",
 ];
 const RUN_ACTION: &str = "run";
 const STEP_ACTION: &str = "step";
@@ -249,6 +255,8 @@ const LINKED_RESET: &str = "only the private /home survives a restart";
 const DELETE_HOME: &str = "removing this computer deletes its private /home";
 const ANOTHER_SESSIONS: &str = "opened by another session";
 const UPDATE_RESOURCE: &str = "computer_update";
+const TRANSFER_RESOURCE: &str = "computer_transfer";
+const TRANSFER_CHANGED: &str = "The transfer plan changed. Call transfer_plan again.";
 const TEMPLATE_RESOURCE: &str = "computer_template";
 /// What an update's call leaves of the snippet's time to answer with the job as it stands.
 const UPDATE_MARGIN: Duration = Duration::from_secs(10);
@@ -497,15 +505,28 @@ static NODE_PARAM: ParamSchema = ParamSchema::Primitive {
 };
 static NAMES_PARAM: ParamSchema = ParamSchema::Array {
     items: &NAME_PARAM,
-    description: "For update and update_plan, the computers to update. A linked computer stands for its template.",
+    description: "Computers to update or transfer. Transfers accept node:name.",
 };
 static RESTART_FOLLOWERS_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::Bool,
     description: "For update, restart each template's running linked computers once it published a new version.",
 };
-static JOB_PARAM: ParamSchema = ParamSchema::Primitive {
-    kind: ParamKind::Integer,
-    description: "For update_status, the job an update answered.",
+static JOB_PARAM: ParamSchema = ParamSchema::Any {
+    description: "The job ID from an update or a transfer.",
+};
+static MODE_PARAM: ParamSchema = ParamSchema::Enum {
+    variants: &["move", "copy"],
+    description: "Move the computers or copy them and keep the originals.",
+};
+static TEMPLATE_MODE_PARAM: ParamSchema = ParamSchema::Enum {
+    variants: &["mirror", "fork"],
+    description: "Mirror published versions or copy the draft as a new template.",
+};
+static PLAN_PARAM: ParamSchema = ParamSchema::Any {
+    description: "The unchanged result of transfer_plan.",
+};
+static NAMES_MAP_PARAM: ParamSchema = ParamSchema::Any {
+    description: "Map source IDs in the transfer plan to new names.",
 };
 static PROPERTIES: &[Property] = &[
     (ACTION_FIELD, &ACTION_PARAM, true, &[]),
@@ -570,6 +591,11 @@ static PROPERTIES: &[Property] = &[
     ("names", &NAMES_PARAM, false, &[]),
     ("restart_followers", &RESTART_FOLLOWERS_PARAM, false, &[]),
     ("job", &JOB_PARAM, false, &[]),
+    ("to", &NODE_PARAM, false, &[]),
+    ("mode", &MODE_PARAM, false, &[]),
+    ("template_mode", &TEMPLATE_MODE_PARAM, false, &[]),
+    ("plan", &PLAN_PARAM, false, &[]),
+    ("names_map", &NAMES_MAP_PARAM, false, &[]),
 ];
 static SCHEMA: ParamSchema = ParamSchema::Object {
     properties: PROPERTIES,
@@ -644,6 +670,9 @@ impl Tool for ComputerTool {
             .get(ACTION_FIELD)
             .and_then(Value::as_str)
             .map(str::to_owned);
+        if fields.contains_key("plan") && action.as_deref() != Some("transfer") {
+            return Err(ParseError::custom("Only transfer accepts a plan."));
+        }
         let request = match action.as_deref() {
             Some(action @ ("images" | "list")) => {
                 fields.remove(ACTION_FIELD);
@@ -707,7 +736,20 @@ impl Tool for ComputerTool {
                 }
             }
             _ => {
-                let request = parsed(fields)?;
+                let request: AgentRequest = parsed(fields)?;
+                if request.hub_only() && node.is_some() {
+                    return Err(ParseError::custom(
+                        "Use node:name in names, not node, for transfers.",
+                    ));
+                }
+                if let AgentRequest::Transfer { names, .. }
+                | AgentRequest::TransferPlan { names, .. } = &request
+                    && names.is_empty()
+                {
+                    return Err(ParseError::custom(
+                        "Name at least one computer to transfer.",
+                    ));
+                }
                 if let AgentRequest::Update { names, .. } | AgentRequest::UpdatePlan { names } =
                     &request
                     && names.is_empty()
@@ -1340,6 +1382,91 @@ fn on_node(node: Option<&str>, id: &str) -> String {
     }
 }
 
+fn transfer_intent(
+    plan: TransferReview,
+    names: &BTreeMap<ComputerId, String>,
+) -> Result<PermissionIntent, ToolError> {
+    let action = match plan.mode {
+        TransferMode::Move => ComputerAction::Move,
+        TransferMode::Copy => ComputerAction::Copy,
+    };
+    let mut place = vec![format!("{} to `{}`", action.as_str(), plan.to)];
+    let mut resources = Vec::new();
+    let mut grant = |node: &str, id: ComputerId, name: &str, action: ComputerAction, kind: &str| {
+        resources.push(PermissionResource {
+            kind: PermissionResourceKind::Custom {
+                name: TRANSFER_RESOURCE.into(),
+            },
+            value: name.to_owned(),
+            access: Some(PermissionResourceAccess::Write),
+            protected: false,
+            requires_prompt: false,
+            attributes: BTreeMap::from([
+                (COMPUTER_ATTRIBUTE.to_owned(), id.to_string()),
+                (
+                    COMPUTER_ACTION_ATTRIBUTE.to_owned(),
+                    action.as_str().to_owned(),
+                ),
+                (SOURCE_NODE_ATTRIBUTE.to_owned(), node.to_owned()),
+                (TARGET_NODE_ATTRIBUTE.to_owned(), plan.to.clone()),
+                (TRANSFER_KIND_ATTRIBUTE.to_owned(), kind.to_owned()),
+            ]),
+        });
+    };
+    for item in plan.items {
+        let fork = item.template_mode.is_some();
+        grant(
+            &item.node,
+            item.id,
+            &item.name,
+            action,
+            if fork { "fork" } else { "computer" },
+        );
+        let target = names.get(&item.id).unwrap_or(&item.proposed_name);
+        let mut line = format!("`{}:{}` as `{target}`", item.node, item.name);
+        if fork {
+            line.push_str(" as a new template with a private draft");
+        }
+        if item.running {
+            line.push_str(" (stops for transfer)");
+        }
+        if plan.mode == TransferMode::Move {
+            line.push_str("; removes the original after the move");
+        }
+        place.push(line);
+    }
+    for mirror in plan.mirrors {
+        grant(
+            &mirror.home,
+            mirror.template,
+            &mirror.name,
+            ComputerAction::Copy,
+            "mirror",
+        );
+        let target = names.get(&mirror.template).unwrap_or(&mirror.name);
+        place.push(format!(
+            "installs mirror `{target}` from `{}` with versions {:?} and syncs future versions",
+            mirror.home, mirror.versions
+        ));
+    }
+    if resources.is_empty() {
+        return Err(ToolError::new(
+            ToolFailure::InvalidInput,
+            "Nothing to transfer. Check the skipped items in transfer_plan.",
+        ));
+    }
+    let scopes = resources.iter().map(|r| r.value.clone()).collect();
+    Ok(PermissionIntent::new(
+        PermissionScopes {
+            scopes,
+            ..PermissionScopes::default()
+        },
+        resources,
+        PermissionRisk::High,
+    )
+    .with_place(place.join(" · ")))
+}
+
 fn quoted(names: &[String]) -> String {
     names
         .iter()
@@ -1478,6 +1605,8 @@ impl ToolInvocation for ComputerCall {
                 | AgentRequest::WaitFor { .. }
                 | AgentRequest::Clipboard { text: None, .. }
                 | AgentRequest::UpdatePlan { .. }
+                | AgentRequest::TransferPlan { .. }
+                | AgentRequest::TransferStatus { .. }
                 | AgentRequest::UpdateStatus { .. },
             ) => ToolEffect::ReadOnly,
             _ => registered,
@@ -1657,8 +1786,37 @@ impl ToolInvocation for ComputerCall {
                     | AgentRequest::Published {}
                     | AgentRequest::List
                     | AgentRequest::UpdatePlan { .. }
+                    | AgentRequest::TransferPlan { .. }
+                    | AgentRequest::TransferStatus { .. }
                     | AgentRequest::UpdateStatus { .. } => {
                         metadata(action(request), BTreeMap::new())
+                    }
+                    AgentRequest::Transfer {
+                        names,
+                        to,
+                        mode,
+                        template_mode,
+                        plan,
+                        names_map,
+                        ..
+                    } => {
+                        let requested = AgentRequest::TransferPlan {
+                            names: names.clone(),
+                            to: to.clone(),
+                            mode: *mode,
+                            template_mode: *template_mode,
+                        };
+                        let mut fresh: Value = read_answer(ask(ctx, requested, &self.aim()).await)?;
+                        if let Some(space) = fresh.pointer_mut("/target/free_bytes") {
+                            *space = plan["target"]["free_bytes"].clone();
+                        }
+                        if &fresh != plan {
+                            return Err(ToolError::new(
+                                ToolFailure::InvalidInput,
+                                TRANSFER_CHANGED,
+                            ));
+                        }
+                        transfer_intent(read_answer(Ok(fresh))?, names_map)?
                     }
                     AgentRequest::Update {
                         names,
@@ -1731,6 +1889,8 @@ impl ToolInvocation for ComputerCall {
                     | AgentRequest::Launches { .. }
                     | AgentRequest::Firewall { .. }
                     | AgentRequest::Updates { .. }
+                    | AgentRequest::TemplateMirrors { .. }
+                    | AgentRequest::TransferCancel { .. }
                     | AgentRequest::Exec { .. }
                     | AgentRequest::Upload { .. }
                     | AgentRequest::Download { .. }
@@ -1845,6 +2005,20 @@ impl ToolInvocation for ComputerCall {
                 Request::Agent(request @ AgentRequest::WaitFor { .. }) => {
                     waited(ctx, request, aim).await
                 }
+                Request::Agent(
+                    mut request @ (AgentRequest::Transfer { .. }
+                    | AgentRequest::TransferStatus { .. }),
+                ) => match update_wait(ctx) {
+                    Ok(wait) => {
+                        if let AgentRequest::Transfer { wait_sec, .. }
+                        | AgentRequest::TransferStatus { wait_sec, .. } = &mut request
+                        {
+                            *wait_sec = wait;
+                        }
+                        ask(ctx, request, aim).await
+                    }
+                    Err(message) => Err(message),
+                },
                 Request::Agent(AgentRequest::Update {
                     names,
                     restart_followers,
@@ -2761,6 +2935,13 @@ fn header(request: &Request) -> String {
         Request::Agent(request @ AgentRequest::UpdateStatus { job, .. }) => {
             format!("{} {job}", action(request))
         }
+        Request::Agent(
+            request @ (AgentRequest::Transfer { names, to, .. }
+            | AgentRequest::TransferPlan { names, to, .. }),
+        ) => format!("{} {} to {to}", action(request), names.join(" ")),
+        Request::Agent(AgentRequest::TransferStatus { job, .. }) => {
+            format!("transfer_status {job}")
+        }
         Request::Agent(request) => {
             let value = serde_json::to_value(request).unwrap_or_default();
             let action = value[ACTION_FIELD].as_str().unwrap_or(NAME);
@@ -3145,9 +3326,10 @@ mod tests {
         JPEG_EXTENSION, LINKED_RESET, MARKS_SUFFIX, NAME, NODE_FIELD, NOTHING_TO_UPDATE,
         OBSERVE_DESKTOP, PNG_EXTENSION, PRIVATE_DIR_MODE, Pending, READ_CLIPBOARD, RUN_ACTION,
         Request, SCREENSHOT_FILE_MODE, SCREENSHOT_ONLY_NOTE, SHARED_SCREENSHOTS_DIR,
-        STARTS_STOPPED, TAKE_SCREENSHOT, TEMPLATE_RESOURCE, UNAVAILABLE, UNCHANGED_NOTE,
-        UNREADABLE_ANSWER, UNTRUSTED_NOTE, UPDATE_RESOURCE, UPGRADE_AS_ROOT, UPLOAD_ACTION, header,
-        permission_contract, read_approved, screenshots_dir, unavailable, write_approved,
+        STARTS_STOPPED, TAKE_SCREENSHOT, TEMPLATE_RESOURCE, TRANSFER_CHANGED, TRANSFER_RESOURCE,
+        UNAVAILABLE, UNCHANGED_NOTE, UNREADABLE_ANSWER, UNTRUSTED_NOTE, UPDATE_RESOURCE,
+        UPGRADE_AS_ROOT, UPLOAD_ACTION, header, permission_contract, read_approved,
+        screenshots_dir, unavailable, write_approved,
     };
     use crate::agent::tool_dispatch::{self, Emit};
     use crate::code::app_tabs::{AppTabHost, Opening};
@@ -3163,8 +3345,9 @@ mod tests {
         PermissionArgumentConstraint, PermissionAuthorityProfile, PermissionExecutorKind,
         PermissionLifetime, PermissionManager, PermissionPreview, PermissionRequest,
         PermissionResource, PermissionResourceAccess, PermissionResourceKind,
-        PermissionResourceSelector, PermissionRuleRecord, PermissionSubject,
-        StructuredPermissionEffect, StructuredPermissionRule, UnaskedStanding,
+        PermissionResourceSelector, PermissionRuleRecord, PermissionSubject, SOURCE_NODE_ATTRIBUTE,
+        StructuredPermissionEffect, StructuredPermissionRule, TARGET_NODE_ATTRIBUTE,
+        UnaskedStanding,
     };
     use crate::scratch;
     use crate::tool_output::shell_output_label;
@@ -3747,6 +3930,10 @@ mod tests {
     #[test_case(json!({"action": "update", "names": []}) ; "an_update_of_no_computer")]
     #[test_case(json!({"action": "update_plan"}) ; "a_plan_without_names")]
     #[test_case(json!({"action": "updates", "request": {"protocol": 1, "action": "list"}}) ; "user_only_updates")]
+    #[test_case(json!({"action":"transfer","names":[BOX],"to":LINKED_NODE,"mode":"copy"}) ; "transfer_without_plan")]
+    #[test_case(json!({"action":"transfer_plan","names":[],"to":LINKED_NODE,"mode":"move"}) ; "transfer_no_names")]
+    #[test_case(json!({"action":"transfer_status","job":ComputerId::generate(),"wait_sec":1}) ; "transfer_wait_is_private")]
+    #[test_case(json!({"action":"transfer_cancel","job":ComputerId::generate()}) ; "transfer_cancel_is_private")]
     fn malformed_calls_are_refused(input: Value) {
         assert!(ComputerTool.parse(&input).is_err());
     }
@@ -3900,6 +4087,119 @@ mod tests {
             panic!("the update was not sent");
         };
         assert_eq!(sent, Some(plan));
+    }
+
+    #[test_case("move")]
+    #[test_case("copy")]
+    fn transfer_asks_about_the_reviewed_route_and_mirrors(mode: &str) {
+        let id = ComputerId::generate();
+        let template = ComputerId::generate();
+        let plan = json!({"mode":mode,"to":LINKED_NODE,"items":[{"id":id,"node":"self","name":BOX,"proposed_name":BOX,"running":true}],
+            "mirrors":[{"template":template,"name":TEMPLATE,"home":"self","versions":[1],"size_bytes":1024,"explicit":false}],
+            "skipped":[],"target":{"needed_bytes":2048,"free_bytes":4096}});
+        let input = json!({"action":"transfer","names":[BOX],"to":LINKED_NODE,"mode":mode,"plan":plan,"names_map":{(id.to_string()):OTHER_BOX}});
+        let ctx = session_ctx();
+        let call = ComputerTool.parse(&input).unwrap();
+        let (fake, _turn) = installed(
+            None,
+            vec![
+                AgentReply::Ok(plan.clone()),
+                AgentReply::Ok(json!({"done":true})),
+            ],
+        );
+        let asked = smol::block_on(call.preflight(&ctx)).unwrap().unwrap();
+        assert_eq!(asked.risk, PermissionRisk::High);
+        assert!(!asked.scopes.force_prompt);
+        assert_eq!(asked.resources.len(), 2);
+        for (resource, (key, action)) in
+            asked.resources.iter().zip([(id, mode), (template, "copy")])
+        {
+            assert!(
+                matches!(&resource.kind, PermissionResourceKind::Custom { name } if name == TRANSFER_RESOURCE)
+            );
+            assert_eq!(resource.attributes[COMPUTER_ACTION_ATTRIBUTE], action);
+            assert_eq!(resource.attributes[COMPUTER_ATTRIBUTE], key.to_string());
+            assert_eq!(resource.attributes[SOURCE_NODE_ATTRIBUTE], "self");
+            assert_eq!(resource.attributes[TARGET_NODE_ATTRIBUTE], LINKED_NODE);
+            assert!(!resource.requires_prompt);
+        }
+        let place = asked.place.as_deref().unwrap();
+        for phrase in ["stops", TEMPLATE, OTHER_BOX, LINKED_NODE] {
+            assert!(place.contains(phrase), "{place}");
+        }
+        assert_eq!(place.contains("removes the original"), mode == "move");
+        let manager = manager_with(Vec::new(), false);
+        let mut grant = Asked {
+            intent: asked,
+            input,
+        };
+        assert!(!runs_unasked(&manager, &grant));
+        let (prompt, allowed) = enforced(
+            &manager,
+            &grant,
+            allow(COMPUTER_OPTION, PermissionLifetime::Conversation),
+        );
+        assert!(prompt.is_some() && allowed);
+        assert!(runs_unasked(&manager, &grant));
+        grant.intent.resources[0]
+            .attributes
+            .insert(TARGET_NODE_ATTRIBUTE.into(), OTHER_BOX.into());
+        assert!(!runs_unasked(&manager, &grant));
+        let result = smol::block_on(call.execute(&ctx));
+        assert!(result.output.is_ok());
+        let sent = fake.calls.lock().unwrap().pop().unwrap().request;
+        assert!(
+            matches!(sent,AgentRequest::Transfer {plan:approved,names_map,..} if approved==plan && names_map[&id]==OTHER_BOX)
+        );
+    }
+
+    #[test]
+    fn a_snippet_can_pass_the_transfer_plan_back_and_wait_for_its_job() {
+        let (sender, _events) = flume::unbounded();
+        let sender = EventSender::new(sender, 0);
+        let permissions = Arc::new(manager_with(Vec::new(), true));
+        let ctx = stub_ctx_asking(&AgentMode::Build, permissions, &sender);
+        crate::tools::native::register(&ctx.registry).unwrap();
+        let job = ComputerId::generate();
+        let plan = json!({"mode":"copy","to":LINKED_NODE,"items":[{"id":ComputerId::generate(),"node":"self","name":BOX,"proposed_name":BOX,"running":false}],"mirrors":[],"skipped":[],"target":{"needed_bytes":2048,"free_bytes":4096}});
+        let (fake, _turn) = installed(
+            None,
+            vec![
+                AgentReply::Ok(plan.clone()),
+                AgentReply::Ok(plan),
+                AgentReply::Ok(json!({"job":job,"done":false})),
+                AgentReply::Ok(json!({"job":job,"done":true})),
+            ],
+        );
+        install_runner(Arc::new(JsRunner::default()));
+        let snippet = format!(
+            "const options = {{ names: [{BOX:?}], to: {LINKED_NODE:?}, mode: 'copy' as const }}; const plan = await computer.transfer_plan(options); const started = await computer.transfer({{ ...options, plan }}); return await computer.transfer_status(started.job);"
+        );
+        let done = smol::block_on(tool_dispatch::run(
+            &ctx.registry,
+            None,
+            REQUEST_ID.to_owned(),
+            CODE_TOOL_NAME,
+            &json!({CODE_FIELD:snippet}),
+            &ctx,
+            Emit::Silent,
+        ));
+        assert!(!done.is_error, "{}", done.output.as_text());
+        let calls = fake.calls.lock().unwrap();
+        assert!(
+            matches!(calls.last().map(|c|&c.request),Some(AgentRequest::TransferStatus {job:id,..}) if *id==job)
+        );
+    }
+
+    #[test]
+    fn transfer_rejects_an_invented_plan_before_asking() {
+        let input = json!({"action":"transfer","names":[BOX],"to":LINKED_NODE,"mode":"move","plan":{"items":[]}});
+        let call = ComputerTool.parse(&input).unwrap();
+        let (_fake, _turn) = installed(None, vec![AgentReply::Ok(json!({"items":[{"name":BOX}]}))]);
+        let Err(error) = smol::block_on(call.preflight(&session_ctx())) else {
+            panic!("asked about a forged plan")
+        };
+        assert!(error.to_string().contains(TRANSFER_CHANGED));
     }
 
     fn computer_view(id: &str) -> Value {
@@ -4474,6 +4774,8 @@ mod tests {
     }
 
     #[test_case(json!({"action": "images"}), the_computer ; "images")]
+    #[test_case(json!({"action":"transfer_plan","names":[BOX],"to":LINKED_NODE,"mode":"copy"}), the_computer ; "transfer_plan")]
+    #[test_case(json!({"action":"transfer_status","job":ComputerId::generate()}), the_computer ; "transfer_status")]
     #[test_case(json!({"action": "images", "published":true}), the_computer ; "published_versions")]
     #[test_case(json!({"action": "list"}), the_computer ; "list")]
     #[test_case(json!({"action": "get", "name": BOX}), the_computer ; "get")]

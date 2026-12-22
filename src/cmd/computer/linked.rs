@@ -123,6 +123,8 @@ pub(super) fn run(action: ComputerAction, node: String) -> Result<ExitCode> {
     };
     match action {
         ComputerAction::Launch(_)
+        | ComputerAction::Move(_)
+        | ComputerAction::Copy { .. }
         | ComputerAction::Admin { .. }
         | ComputerAction::Update { .. } => {
             unreachable!()
@@ -203,6 +205,8 @@ pub(super) fn call(node: String, request: AgentRequest) -> AgentCall {
 fn request(action: &ComputerAction) -> Result<AgentRequest> {
     Ok(match action {
         ComputerAction::Launch(_)
+        | ComputerAction::Move(_)
+        | ComputerAction::Copy { .. }
         | ComputerAction::Admin { .. }
         | ComputerAction::Update { .. } => {
             unreachable!()

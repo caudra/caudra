@@ -581,6 +581,7 @@ mod tests {
         "computer.run",
         "computer.step",
         "computer.update",
+        "computer.transfer",
         "integrations.request",
         "apps.checkout",
         "apps.publish",

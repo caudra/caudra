@@ -857,6 +857,19 @@ pub enum ComputerAction {
     Start { name: String },
     /// Stop a computer. Linked computers lose all changes outside /home
     Stop { name: String },
+    /// Move computers to another machine and remove each original after its transfer succeeds
+    Move(TransferArgs),
+    /// Copy computers to another machine. Templates become mirrors unless you pass --fork
+    Copy {
+        #[command(flatten)]
+        transfer: TransferArgs,
+        /// Name the copy. Requires a single source
+        #[arg(long, value_name = "NEW")]
+        name: Option<String>,
+        /// Copy a template draft into a new template with no published versions
+        #[arg(long)]
+        fork: bool,
+    },
     /// Upgrade the packages of computers as root. Stopped computers start and stop again. A
     /// linked computer is updated through its template, which publishes a new version
     Update {
@@ -1193,8 +1206,49 @@ pub struct DisposableArgs {
     pub size: TemplateSize,
 }
 
+#[derive(Args, Debug, PartialEq, Eq)]
+pub struct TransferArgs {
+    /// Computer names. Use NODE:NAME for a source on a linked machine
+    #[arg(required = true, value_name = "NAME")]
+    pub names: Vec<String>,
+    /// Destination node ID or label, or self for the hub
+    #[arg(long, value_name = "NODE")]
+    pub to: String,
+    /// Approve the transfer without prompting. Required without a terminal
+    #[arg(long)]
+    pub yes: bool,
+    /// Print the result as JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
 #[derive(Subcommand, Debug, PartialEq, Eq)]
 pub enum TemplateCommand {
+    /// Mirror a template on another machine and sync future published versions
+    Copy {
+        /// Template name or NODE:NAME
+        name: String,
+        /// Destination node ID or label, or self for the hub
+        #[arg(long, value_name = "NODE")]
+        to: String,
+        /// Copy the draft as a new template instead of mirroring published versions
+        #[arg(long)]
+        fork: bool,
+        /// Approve without prompting. Required without a terminal
+        #[arg(long)]
+        yes: bool,
+    },
+    /// List a template's mirrors and their sync status
+    Mirrors {
+        /// Template name or NODE:NAME
+        name: String,
+        /// Stop syncing to this machine. Its copy stays usable
+        #[arg(long, value_name = "NODE")]
+        remove: Option<String>,
+        /// Approve removal without prompting. Required without a terminal
+        #[arg(long, requires = "remove")]
+        yes: bool,
+    },
     /// List local base images and the digests to check before creating a draft
     Bases,
     /// Show template IDs, revisions, sealed systems, published versions and their users
@@ -3299,6 +3353,10 @@ mod tests {
     #[test_case(&["caudra", "computer", "admin", COMPUTER, "restricted"], ComputerAction::Admin { name: COMPUTER.to_owned(), access: ComputerAdminArg::Restricted } ; "admin")]
     #[test_case(&["caudra", "computer", "start", COMPUTER], ComputerAction::Start { name: COMPUTER.to_owned() } ; "start")]
     #[test_case(&["caudra", "computer", "stop", COMPUTER], ComputerAction::Stop { name: COMPUTER.to_owned() } ; "stop")]
+    #[test_case(&["caudra", "computer", "move", COMPUTER, "laptop:dev", "--to", LINKED_NODE, "--yes", "--json"], ComputerAction::Move(TransferArgs { names: vec![COMPUTER.into(), "laptop:dev".into()], to: LINKED_NODE.into(), yes:true,json:true }) ; "transfer_move")]
+    #[test_case(&["caudra", "computer", "copy", COMPUTER,"--to",LINKED_NODE,"--name","second","--fork"], ComputerAction::Copy { transfer:TransferArgs { names: vec![COMPUTER.into()], to: LINKED_NODE.into(), yes:false,json:false },name:Some("second".into()),fork:true } ; "transfer_copy")]
+    #[test_case(&["caudra", "computer", "template","copy", COMPUTER,"--to",LINKED_NODE,"--yes","--fork","--json"], ComputerAction::Template {action:TemplateCommand::Copy { name:COMPUTER.into(),to:LINKED_NODE.into(),yes:true,fork:true },json:true} ; "transfer_template_fork")]
+    #[test_case(&["caudra", "computer", "template", "mirrors", COMPUTER,"--remove", LINKED_NODE,"--yes"], ComputerAction::Template {action:TemplateCommand::Mirrors { name:COMPUTER.into(),remove:Some(LINKED_NODE.into()),yes:true },json:false} ; "transfer_stop_mirror")]
     #[test_case(&["caudra", "computer", "update", COMPUTER, "--restart-followers"], ComputerAction::Update { names: vec![COMPUTER.to_owned()], all: false, restart_followers: true, json: false } ; "update")]
     #[test_case(&["caudra", "computer", "update", "--all", "--json"], ComputerAction::Update { names: Vec::new(), all: true, restart_followers: false, json: true } ; "update_all")]
     #[test_case(&["caudra", "computer", "set", COMPUTER, "--cpus", "8", "--disk-gib", "64", "--next-start"], ComputerAction::Set { name: COMPUTER.to_owned(), cpus: Some(8), memory_mib: None, disk_gib: Some(64), restart: false, next_start: true, dry_run: false } ; "set")]

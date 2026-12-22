@@ -15,7 +15,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use caudra_agent::tools::native::computer::wire::{
     AGENT_PATH, AgentCall, AgentReply, AgentRequest, ExecReply, PROTOCOL_VERSION, PointerButton,
-    ScreenshotReply,
+    ScreenshotReply, TransferMode,
 };
 use caudra_browser::codrive::RunEvent;
 use caudra_computer::backend::{Command, ImageInfo};
@@ -26,6 +26,7 @@ use caudra_computer::registry::{FIREWALL_PROTOCOL, TEMPLATE_PROTOCOL};
 use caudra_config::LinkService;
 use caudra_config::computers::ComputersConfig;
 use caudra_link::control::ProcessKind;
+use caudra_storage::id::{ComputerId, SessionId};
 use caudra_storage::sessions::PermissionMode;
 use futures_util::StreamExt;
 use http::{Method, StatusCode};
@@ -40,7 +41,7 @@ use super::{
 };
 use crate::acp_socket::{NODE_FIELD, TICKET_PROTOCOL_PREFIX};
 use crate::computer_reach::{LINKED_UNREACHABLE, forwarded};
-use crate::computers::transfers::{PATH as TRANSFERS, PLAN};
+use crate::computers::transfers::{HUB_ONLY, PATH as TRANSFERS, PLAN};
 use crate::computers::{
     COMPUTER_PATH, COMPUTERS_PATH, ComputerService, DESKTOP_ANOTHER_RUN, DESKTOP_CONNECT_PATH,
     DESKTOP_PROTOCOL, DESKTOP_TICKET_PATH, IMAGES_PATH, INITIAL_HOME_PATH, NAME_PLACEHOLDER,
@@ -306,6 +307,101 @@ fn targets(linked: &Linked) -> Value {
         .send(Method::GET, &self_path(COMPUTERS_PATH), None);
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
     json_of(&reply)
+}
+
+fn hub_call(
+    linked: &Linked,
+    session: Option<&str>,
+    request: AgentRequest,
+) -> Result<Value, String> {
+    let hub = &linked.rig.hub;
+    let asked = AgentCall {
+        user: session.is_none(),
+        session: session.map(str::to_owned),
+        ..call(request)
+    };
+    if session.is_some() {
+        hub.block_on(hub.server.sessions_reach().call(asked)).into()
+    } else {
+        replied(
+            &hub.send_without_origin(Method::POST, &self_path(AGENT_PATH), |req| {
+                req.bearer_auth(hub.server.secret().expose()).json(&asked)
+            }),
+        )
+        .into()
+    }
+}
+
+#[test_case(Via::Session ; "session")]
+#[test_case(Via::CommandLine ; "command line")]
+fn transfer_cannot_make_a_linked_machine_act_as_the_hub(via: Via) {
+    let (linked, _service) = computing();
+    let request = AgentRequest::TransferPlan {
+        names: vec![NAME.into()],
+        to: SELF_NODE.into(),
+        mode: TransferMode::Copy,
+        template_mode: None,
+    };
+    assert_eq!(agent(&linked, via, request), Err(HUB_ONLY.into()));
+}
+
+#[test_case(Some(SESSION); "session")]
+#[test_case(None; "command line")]
+fn transfer_requires_the_reviewed_plan_and_belongs_to_the_starting_session(session: Option<&str>) {
+    const DESTINATION: &str = "second";
+    let (linked, _service) = computing();
+    let made = created(&linked);
+    let id: ComputerId = serde_json::from_value(made[ID_FIELD].clone()).unwrap();
+    let names = vec![format!("{}:{NAME}", linked.id)];
+    let plan = hub_call(
+        &linked,
+        session,
+        AgentRequest::TransferPlan {
+            names: names.clone(),
+            to: SELF_NODE.into(),
+            mode: TransferMode::Copy,
+            template_mode: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(plan["items"][0][ID_FIELD], made[ID_FIELD]);
+    let start = |plan| {
+        hub_call(
+            &linked,
+            session,
+            AgentRequest::Transfer {
+                names: names.clone(),
+                to: SELF_NODE.into(),
+                mode: TransferMode::Copy,
+                template_mode: None,
+                plan,
+                names_map: BTreeMap::from([(id, DESTINATION.into())]),
+                wait_sec: Some(0),
+            },
+        )
+    };
+    let mut stale = plan.clone();
+    stale["items"][0]["running"] = json!(false);
+    assert!(start(stale).is_err());
+    let started = start(plan).unwrap();
+    let job = serde_json::from_value(started["job"].clone()).unwrap();
+    let status = |owner| {
+        hub_call(
+            &linked,
+            owner,
+            AgentRequest::TransferStatus {
+                job,
+                wait_sec: Some(WAIT.as_secs()),
+            },
+        )
+    };
+    let other = SessionId::generate().to_string();
+    assert!(status(Some(&other)).is_err());
+    assert!(hub_call(&linked, Some(SESSION), AgentRequest::TransferCancel { job }).is_err());
+    let ended = status(session).unwrap();
+    assert_eq!(ended["done"], true, "{ended}");
+    assert_eq!(ended["items"][0]["result"]["status"], "copied", "{ended}");
+    assert_eq!(targets(&linked)[0][NAME_FIELD], DESTINATION);
 }
 
 #[test_case("move", "moved")]

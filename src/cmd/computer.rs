@@ -17,6 +17,8 @@ mod linked;
 #[cfg(caudra_computers)]
 mod templates;
 #[cfg(caudra_computers)]
+mod transfer;
+#[cfg(caudra_computers)]
 mod update;
 
 #[cfg(not(caudra_computers))]
@@ -31,6 +33,9 @@ pub(super) fn run(_action: ComputerAction, _node: Option<String>, _cli: &Cli) ->
 /// Acts on the computers of linked machine `node`, or of this machine without one.
 #[cfg(caudra_computers)]
 pub(super) fn run(action: ComputerAction, node: Option<String>, cli: &Cli) -> Result<ExitCode> {
+    if let Some(command) = transfer::Command::from_action(&action) {
+        return command.run(node.as_deref());
+    }
     match node {
         Some(node) => linked::run(action, node),
         None => local::run(action, cli),
@@ -233,6 +238,7 @@ mod local {
             ComputerAction::Template { action, json } => {
                 runtime.block_on(templates::local(computers, &action, json))?;
             }
+            ComputerAction::Move(_) | ComputerAction::Copy { .. } => unreachable!(),
             ComputerAction::Update {
                 names,
                 all: _,
@@ -900,7 +906,7 @@ mod local {
         Ok(())
     }
 
-    fn confirm(question: &str) -> Result<bool> {
+    pub(super) fn confirm(question: &str) -> Result<bool> {
         eprint!("{question}");
         io::stderr().flush()?;
         let mut answer = String::new();

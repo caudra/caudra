@@ -12,7 +12,7 @@ use serde_json::Value;
 use workcell_shell::RenderedStream;
 
 /// Raised whenever a request or a reply changes shape.
-pub const PROTOCOL_VERSION: u32 = 17;
+pub const PROTOCOL_VERSION: u32 = 18;
 const SHA256_HEX: usize = 64;
 /// Where a terminal posts an [`AgentCall`], with the server's secret, below the prefix of the
 /// server's own node.
@@ -173,6 +173,65 @@ impl PrivateLaunch {
             ),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransferMode {
+    Move,
+    Copy,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TemplateMode {
+    Mirror,
+    Fork,
+}
+
+/// The fields shown at approval. Send the original plan back to the hub, including
+/// its identity, revision and firewall checks.
+#[derive(Deserialize)]
+pub struct TransferReview {
+    pub to: String,
+    pub mode: TransferMode,
+    pub items: Vec<TransferItem>,
+    pub mirrors: Vec<TransferMirror>,
+    pub skipped: Vec<TransferSkip>,
+    pub target: TransferSpace,
+}
+
+#[derive(Deserialize)]
+pub struct TransferItem {
+    pub id: ComputerId,
+    pub node: String,
+    pub name: String,
+    pub proposed_name: String,
+    pub running: bool,
+    pub template_mode: Option<TemplateMode>,
+}
+
+#[derive(Deserialize)]
+pub struct TransferMirror {
+    pub template: ComputerId,
+    pub home: String,
+    pub name: String,
+    pub versions: Vec<u32>,
+    pub size_bytes: u64,
+    pub explicit: bool,
+}
+
+#[derive(Deserialize)]
+pub struct TransferSkip {
+    pub name: String,
+    pub node: String,
+    pub reason: String,
+}
+
+#[derive(Deserialize)]
+pub struct TransferSpace {
+    pub needed_bytes: u64,
+    pub free_bytes: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -483,6 +542,35 @@ pub enum AgentRequest {
     Updates {
         request: Value,
     },
+    TransferPlan {
+        names: Vec<String>,
+        to: String,
+        mode: TransferMode,
+        template_mode: Option<TemplateMode>,
+    },
+    Transfer {
+        names: Vec<String>,
+        to: String,
+        mode: TransferMode,
+        template_mode: Option<TemplateMode>,
+        plan: Value,
+        #[serde(default)]
+        names_map: BTreeMap<ComputerId, String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wait_sec: Option<u64>,
+    },
+    TransferStatus {
+        job: ComputerId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wait_sec: Option<u64>,
+    },
+    TransferCancel {
+        job: ComputerId,
+    },
+    TemplateMirrors {
+        name: String,
+        remove: Option<String>,
+    },
 }
 
 /// What an update plan answers: the computers it upgrades and the ones it skips, with why.
@@ -572,6 +660,17 @@ pub enum ElementOp {
 }
 
 impl AgentRequest {
+    pub fn hub_only(&self) -> bool {
+        matches!(
+            self,
+            Self::TransferPlan { .. }
+                | Self::Transfer { .. }
+                | Self::TransferStatus { .. }
+                | Self::TransferCancel { .. }
+                | Self::TemplateMirrors { .. }
+        )
+    }
+
     /// Whether the request sends input to a desktop: a pointer, key or text event, an `act`, a
     /// clipboard write, or a new screen size.
     pub fn sends_input(&self) -> bool {
@@ -639,6 +738,11 @@ impl AgentRequest {
             | Self::UpdatePlan { .. }
             | Self::Update { .. }
             | Self::UpdateStatus { .. }
+            | Self::TransferPlan { .. }
+            | Self::Transfer { .. }
+            | Self::TransferStatus { .. }
+            | Self::TransferCancel { .. }
+            | Self::TemplateMirrors { .. }
             | Self::Updates { .. } => None,
         }
     }
@@ -692,6 +796,11 @@ impl AgentRequest {
             | Self::UpdatePlan { .. }
             | Self::Update { .. }
             | Self::UpdateStatus { .. }
+            | Self::TransferPlan { .. }
+            | Self::Transfer { .. }
+            | Self::TransferStatus { .. }
+            | Self::TransferCancel { .. }
+            | Self::TemplateMirrors { .. }
             | Self::Updates { .. } => None,
         }
     }
@@ -1054,7 +1163,10 @@ mod tests {
     #[test_case(json!({"action": "update", "names": [LINKED], "restart_followers": true, "wait_sec": WAIT_SEC}) ; "an_update")]
     #[test_case(json!({"action": "update_status", "job": JOB}) ; "a_status")]
     #[test_case(json!({"action": "updates", "request": {"protocol": 1, "action": "list"}}) ; "the_users_passthrough")]
-    fn an_update_request_reads_back_as_written(written: Value) {
+    #[test_case(json!({"action":"transfer_plan","names":[LINKED],"to":"self","mode":"copy","template_mode":"mirror"}) ; "transfer_plan")]
+    #[test_case(json!({"action":"transfer","names":[LINKED],"to":"self","mode":"copy","template_mode":"fork","plan":{"items":[]},"names_map":{},"wait_sec":WAIT_SEC}) ; "transfer")]
+    #[test_case(json!({"action":"transfer_status","job":ComputerId::generate()}) ; "transfer_status")]
+    fn a_job_request_reads_back_as_written(written: Value) {
         let request: AgentRequest = serde_json::from_value(written.clone()).unwrap();
 
         assert_eq!(serde_json::to_value(&request).unwrap(), written);

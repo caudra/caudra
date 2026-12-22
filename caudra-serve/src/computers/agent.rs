@@ -46,10 +46,10 @@ use workcell_shell::{OUTPUT_LIMIT_BYTES, OutputCapture, ShellStream, StreamDecod
 use super::codrive::Permit;
 use super::{
     ComputerRefusal, ComputerService, ComputerView, created, desktop, firewall, launches, observe,
-    plain, removed, service, started, stopped, templates, terminal_in, updates,
+    plain, removed, service, started, stopped, templates, terminal_in, transfers, updates,
 };
 use crate::Peer;
-use crate::auth::proven_session;
+use crate::auth::{Principal, proven_session};
 use crate::lifetime::Lifetime;
 use crate::node::{self, NodeState};
 use crate::terminal::{Inside, Printed, TerminalId, TerminalInfo};
@@ -139,6 +139,11 @@ async fn agent(
         }
     };
     let session = match caller {
+        Some(Extension(caller))
+            if call.request.hub_only() && matches!(caller.principal, Some(Principal::Hub(_))) =>
+        {
+            return Json(AgentReply::Error(transfers::HUB_ONLY.to_owned())).into_response();
+        }
         Some(Extension(caller)) => caller.session,
         None => proven_session(
             &state.state_dir,
@@ -459,6 +464,13 @@ async fn answer(state: &Arc<NodeState>, call: AgentCall) -> Result<Value, Comput
             }
             firewall::request(service, request).await?
         }
+        request @ (AgentRequest::TransferPlan { .. }
+        | AgentRequest::Transfer { .. }
+        | AgentRequest::TransferStatus { .. }
+        | AgentRequest::TransferCancel { .. }
+        | AgentRequest::TemplateMirrors { .. }) => {
+            transfers::request(service, request, call.user, session).await?
+        }
         AgentRequest::Updates { request } => {
             if !call.user || session.is_some() {
                 return Err(ComputerRefusal::Request {
@@ -763,7 +775,7 @@ fn updater(user: bool, session: Option<String>) -> Option<String> {
     (!user).then(|| session.unwrap_or_else(|| AGENT_CREATOR.to_owned()))
 }
 
-fn update_wait(wait_sec: Option<u64>) -> Duration {
+pub(super) fn update_wait(wait_sec: Option<u64>) -> Duration {
     wait_sec.map_or(UPDATE_WAIT, |secs| {
         Duration::from_secs(secs).min(UPDATE_WAIT)
     })

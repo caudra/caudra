@@ -108,6 +108,9 @@ pub(in crate::permissions) const WORKDIR_ATTRIBUTE: &str = "workdir";
 pub const COMPUTER_ATTRIBUTE: &str = "computer";
 /// What a call does in a computer, so a grant for one action never covers another.
 pub const COMPUTER_ACTION_ATTRIBUTE: &str = "computer_action";
+pub const SOURCE_NODE_ATTRIBUTE: &str = "source_node";
+pub const TARGET_NODE_ATTRIBUTE: &str = "target_node";
+pub const TRANSFER_KIND_ATTRIBUTE: &str = "transfer_kind";
 pub const COMPUTER_CWD_ATTRIBUTE: &str = "computer_cwd";
 /// The names of the variables a command in a computer is given, comma-separated.
 pub const COMPUTER_ENV_ATTRIBUTE: &str = "computer_env";

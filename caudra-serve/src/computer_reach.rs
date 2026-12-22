@@ -427,6 +427,9 @@ pub(crate) fn serve_sessions(
     app: &Arc<AppState>,
     runtime: Handle,
 ) -> Arc<dyn ComputerReach> {
+    if let Some(service) = &node.computers {
+        let _ = service.hub.set(Arc::downgrade(app));
+    }
     let reach: Arc<dyn ComputerReach> = Arc::new(OnHub {
         here: InProcess {
             node: Arc::downgrade(node),

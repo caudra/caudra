@@ -1,6 +1,7 @@
 //! Hub-owned transfers. Before the durable handoff we undo the target first; after
 //! it we only roll forward. No timeout or missing link is evidence of a stopped VM.
 
+mod calls;
 mod fleet;
 mod plan;
 pub(crate) mod sync;
@@ -18,6 +19,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
+use caudra_agent::tools::native::computer::wire::TransferMode as Mode;
 use caudra_computer::registry::TRANSFER_PROTOCOL;
 use caudra_computer::registry::transfer::{ExportClaim, ExportTicket, ImportTicket, Inventory};
 use caudra_storage::atomic_write;
@@ -34,7 +36,8 @@ use tokio::sync::{Mutex, watch};
 use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
 
-use self::plan::{Choice, MirrorPlan, Mode, Plan, Planned};
+pub(super) use self::calls::request;
+use self::plan::{Choice, MirrorPlan, Plan, Planned};
 use super::relay::Relay;
 use super::transfer::{EXPORTS, IMPORTS, SETTLE, STOP};
 use crate::access::{Action, Requester, Resource};
@@ -48,6 +51,7 @@ pub(crate) const PATH: &str = "/api/computers/_transfers";
 pub(crate) const PLAN: &str = "/api/computers/_transfers/plan";
 pub(crate) const MIRRORS: &str = "/api/computers/_mirrors";
 pub(crate) const UPDATES: &str = "/api/computers/_updates";
+pub(crate) const HUB_ONLY: &str = "Run transfers on the hub, not through another linked machine.";
 const JOB: &str = "/api/computers/_transfers/{job}";
 const JOURNAL: &str = "computer-transfer.json";
 const JOURNAL_VERSION: u32 = 1;
@@ -75,6 +79,8 @@ pub(crate) struct Transfers {
 #[derive(Clone, Serialize, Deserialize)]
 struct Job {
     job: ComputerId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    by: Option<String>,
     to: String,
     mode: Mode,
     items: Vec<Item>,
@@ -205,6 +211,15 @@ async fn start(
     Extension(caller): Extension<Caller>,
     Json(body): Json<Start>,
 ) -> Result<Json<Job>, Refusal> {
+    begin(state, caller, body, None).await.map(Json)
+}
+
+async fn begin(
+    state: Arc<AppState>,
+    caller: Caller,
+    body: Start,
+    by: Option<String>,
+) -> Result<Job, Refusal> {
     let transfers = &state.transfers;
     if let Some(reason) = transfers.blocked.get() {
         return Err(conflict(reason));
@@ -254,6 +269,7 @@ async fn start(
     }));
     let job = Job {
         job: ComputerId::generate(),
+        by,
         mode: plan.mode,
         to: plan.to,
         items,
@@ -286,7 +302,7 @@ async fn start(
         return Err(conflict(error.unwrap_or_else(|| BUSY.into())));
     }
     tokio::spawn(journal.run(state, plan.items, plan.mirrors));
-    Ok(Json(job))
+    Ok(job)
 }
 
 async fn status(
@@ -294,13 +310,11 @@ async fn status(
     Path(id): Path<ComputerId>,
     Query(query): Query<Wait>,
 ) -> Result<Json<Job>, Refusal> {
-    let mut watch = state.transfers.current.subscribe();
-    let _ = timeout(
-        Duration::from_secs(query.wait.min(MAX_WAIT)),
-        watch.wait_for(|job| job.as_ref().is_none_or(|job| job.job != id || job.done)),
-    )
-    .await;
-    state.transfers.lookup(id).map(Json)
+    state
+        .transfers
+        .wait(id, Duration::from_secs(query.wait.min(MAX_WAIT)))
+        .await
+        .map(Json)
 }
 
 async fn cancel(
@@ -313,6 +327,16 @@ async fn cancel(
 }
 
 impl Transfers {
+    async fn wait(&self, id: ComputerId, within: Duration) -> Result<Job, Refusal> {
+        let mut watch = self.current.subscribe();
+        let _ = timeout(
+            within,
+            watch.wait_for(|job| job.as_ref().is_none_or(|job| job.job != id || job.done)),
+        )
+        .await;
+        self.lookup(id)
+    }
+
     fn lookup(&self, id: ComputerId) -> Result<Job, Refusal> {
         self.current
             .borrow()

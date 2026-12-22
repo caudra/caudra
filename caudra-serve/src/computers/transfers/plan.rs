@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
+use caudra_agent::tools::native::computer::wire::{TemplateMode, TransferMode as Mode};
 use caudra_computer::name::{self, MAX_NAME_CHARS};
 use caudra_computer::registry::TRANSFER_PROTOCOL;
 use caudra_computer::registry::transfer::{Candidate, Review};
@@ -22,26 +23,12 @@ const LINKED: &str = "Wait for the template mirror to sync, or choose its home m
 const NO_VERSION: &str = "Publish a template version first.";
 const BUSY: &str = "this computer is busy or missing its disk";
 
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum Mode {
-    Move,
-    Copy,
-}
-
 #[derive(Deserialize)]
-struct Selected {
-    node: String,
-    id: ComputerId,
-    kind: Option<String>,
-    template_mode: Option<TemplateMode>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum TemplateMode {
-    Mirror,
-    Fork,
+pub(super) struct Selected {
+    pub node: String,
+    pub id: ComputerId,
+    pub kind: Option<String>,
+    pub template_mode: Option<TemplateMode>,
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -57,10 +44,10 @@ pub(super) struct MirrorPlan {
 
 #[derive(Deserialize)]
 pub(super) struct Choice {
-    items: Vec<Selected>,
-    to: String,
-    mode: Mode,
-    template_mode: Option<TemplateMode>,
+    pub items: Vec<Selected>,
+    pub to: String,
+    pub mode: Mode,
+    pub template_mode: Option<TemplateMode>,
 }
 
 #[derive(Serialize, Deserialize, PartialEq, Eq)]

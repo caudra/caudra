@@ -1,3 +1,4 @@
+use caudra_agent::tools::native::computer::wire::{AgentRequest, TemplateMode, TransferMode};
 use caudra_computer::fake::CannedExec;
 use caudra_computer::registry::{TEMPLATE_PROTOCOL, UPDATE_CHECK, update_command};
 use http::{Method, StatusCode};
@@ -6,9 +7,9 @@ use test_case::test_case;
 
 use super::{
     COMPUTER_PATH, HOME_GIB, ID_FIELD, IMAGES_PATH, Linked, NAME, NAME_PLACEHOLDER, RUNNING,
-    SELF_NODE, STOP_PATH, TEMPLATE_BASE, TEMPLATE_CPUS, TEMPLATE_DISK_GIB, TEMPLATE_MEMORY_MIB,
-    TEMPLATES_PATH, WAIT, computing, json_of, listed, of, self_path, start_transfer, targets,
-    transfer_result,
+    SELF_NODE, SESSION, STOP_PATH, TEMPLATE_BASE, TEMPLATE_CPUS, TEMPLATE_DISK_GIB,
+    TEMPLATE_MEMORY_MIB, TEMPLATES_PATH, WAIT, computing, hub_call, json_of, listed, of, self_path,
+    start_transfer, targets, transfer_result,
 };
 use crate::computers::NODE_MIRRORS;
 use crate::computers::transfers::{MIRRORS, PLAN, UPDATES};
@@ -177,6 +178,62 @@ fn transfer_detaches_a_mirror_without_losing_versions(unlink: bool) {
         json!({"action":"make_independent","template":id,"revision":mirror["revision"]}),
     );
     assert_eq!(catalog(&l, true)["source"], "local");
+}
+
+#[test]
+fn transfer_agents_can_mirror_but_not_move_a_template_or_stop_sync() {
+    let (l, _) = computing();
+    let id = draft(&l);
+    publish(&l, &id);
+    let name = format!("{}:{NAME}", l.id);
+    let plan = |mode| {
+        hub_call(
+            &l,
+            Some(SESSION),
+            AgentRequest::TransferPlan {
+                names: vec![name.clone()],
+                to: SELF_NODE.into(),
+                mode,
+                template_mode: Some(TemplateMode::Mirror),
+            },
+        )
+    };
+    assert!(plan(TransferMode::Move).is_err());
+    let approved = plan(TransferMode::Copy).unwrap();
+    assert_eq!(approved["mirrors"][0]["template"], id);
+    let ended = hub_call(
+        &l,
+        Some(SESSION),
+        AgentRequest::Transfer {
+            names: vec![name.clone()],
+            to: SELF_NODE.into(),
+            mode: TransferMode::Copy,
+            template_mode: Some(TemplateMode::Mirror),
+            plan: approved,
+            names_map: Default::default(),
+            wait_sec: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(ended["items"][0]["result"]["status"], "copied", "{ended}");
+    let mirrors = |session, remove| {
+        hub_call(
+            &l,
+            session,
+            AgentRequest::TemplateMirrors {
+                name: name.clone(),
+                remove,
+            },
+        )
+    };
+    assert_eq!(mirrors(None, None).unwrap()["mirrors"][0]["synced"], 1);
+    assert!(mirrors(Some(SESSION), Some(SELF_NODE.into())).is_err());
+    assert_eq!(
+        mirrors(None, Some(SELF_NODE.into())).unwrap()["stopping"],
+        SELF_NODE
+    );
+    sync(&l);
+    assert_eq!(catalog(&l, true)["source"], "detached");
 }
 
 #[test]
