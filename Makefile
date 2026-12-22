@@ -233,6 +233,8 @@ distribution-tests:
 	$(PYTHON) scripts/test-build-attribution.py
 	$(PYTHON) scripts/test-install.py
 	$(PYTHON) scripts/test-release.py
+	$(PYTHON) scripts/test-relay-inputs.py
+	$(PYTHON) scripts/test-relay-release.py
 	$(PYTHON) scripts/test-persisted-formats.py
 	$(PYTHON) scripts/test-feature-parity.py
 	$(PYTHON) scripts/test-check-syntax-locks.py

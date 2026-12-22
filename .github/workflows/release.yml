@@ -564,7 +564,7 @@ jobs:
 
   publish:
     name: Publish Release
-    needs: [validate, build-linux, build-other, android, sign-android]
+    needs: [validate, build-linux, build-other, android, sign-android, relay-image]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -603,8 +603,6 @@ jobs:
       contents: read
       packages: write
       id-token: write
-    env:
-      IMAGE: ghcr.io/caudra/caudra-relay
     steps:
       - uses: actions/checkout@v7
         with:
@@ -613,18 +611,13 @@ jobs:
       - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
         with:
           cosign-release: v3.1.4
-      - name: Build, push, and sign
+      - run: .github/scripts/retry.sh rustup toolchain install 1.100.1 --profile minimal
+      - name: Verify or build relay binary, refresh runtime, and sign
         env:
           GH_TOKEN: ${{ github.token }}
+          CAUDRA_RELAY_FORCE_REBUILD: ${{ vars.CAUDRA_RELAY_FORCE_REBUILD }}
         run: |
           set -euo pipefail
-          version=${GITHUB_REF_NAME#v}
           printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
           docker buildx create --use
-          docker buildx build --file caudra-relay/Dockerfile --platform linux/amd64 \
-            --provenance=false --tag "$IMAGE:$version" --push \
-            --metadata-file "$RUNNER_TEMP/relay-image.json" .
-          digest=$(jq -r '."containerimage.digest"' "$RUNNER_TEMP/relay-image.json")
-          [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
-          cosign sign --yes "$IMAGE@$digest"
-          echo "Relay image: \`$IMAGE@$digest\`" >> "$GITHUB_STEP_SUMMARY"
+          python3 scripts/relay_release.py

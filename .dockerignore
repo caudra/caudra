@@ -1,4 +1,5 @@
 .git
+.cargo/dev-dylib.toml
 target
 **/node_modules
 caudra-serve/web/dist
