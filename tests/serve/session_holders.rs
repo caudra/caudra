@@ -44,7 +44,7 @@ const PROMPT: &str = "Tell me when the server is back.";
 const BEFORE: &str = "Still here";
 const AFTER: &str = ", same turn.";
 const RUNNING: &str = "running";
-const STOPPED: &str = "stopped";
+const STOPPED: &str = "Session host stopped. Start the host to continue.";
 const START: &str = "start";
 const STOP: &str = "stop";
 const RESTART: &str = "restart";
@@ -467,23 +467,34 @@ fn active_turn_survives_serve(restart: Restart) {
 }
 
 #[test]
-fn manual_stop_survives_restart_and_load_until_explicit_start() {
+fn manual_stop_survives_recovery_but_opening_the_chat_starts_one_host() {
     let runtime = Runtime::new().expect("runtime");
     let mut chats = Chats::new(&provider(&runtime), true);
     let session = Acp::connect(&runtime, &chats).create(chats.home.0.path());
     let original = chats.running(&session, false);
     chats.applied(STOP, &session);
     chats.restart(Restart::InPlace);
-    let loaded = Acp::connect(&runtime, &chats).load(chats.home.0.path(), &session);
-    assert!(loaded["error"].is_object(), "{loaded}");
-    assert_eq!(entry(&chats.hosts()["hosts"], &session)["state"], STOPPED);
-    chats.applied(START, &session);
-    let loaded = Acp::connect(&runtime, &chats).load(chats.home.0.path(), &session);
-    assert!(loaded["result"].is_object(), "{loaded}");
-    assert_ne!(chats.running(&session, false).1, original.1);
+    chats.unhosted(&session);
+    let cwd = chats.home.0.path();
+    let mut first = Acp::connect(&runtime, &chats);
+    first.send(OPEN, "session/load", json!({"cwd": cwd, "sessionId": session, "mcpServers": [], "_meta":{"caudra":{"recoverHost":true}}}));
+    let refused = first.until(|frame, _| frame["id"] == OPEN);
+    assert_eq!(refused["error"]["message"], STOPPED);
+    chats.unhosted(&session);
+    let mut second = Acp::connect(&runtime, &chats);
+    let params = json!({"cwd": cwd, "sessionId": session, "mcpServers": []});
+    first.send(OPEN, "session/load", params.clone());
+    second.send(OPEN, "session/load", params);
+    first.result(OPEN);
+    let replacement = chats.running(&session, false);
+    assert_ne!(replacement.1, original.1);
+    second.result(OPEN);
+    assert_eq!(chats.running(&session, false), replacement);
     let results = chats.control(STOP, None);
     assert!(entry(&results, &session)["error"].is_null(), "{results}");
-    assert_eq!(entry(&chats.hosts()["hosts"], &session)["state"], STOPPED);
+    chats.unhosted(&session);
+    chats.applied(START, &session);
+    assert_ne!(chats.running(&session, false).1, replacement.1);
 }
 
 #[test]
@@ -578,7 +589,7 @@ fn migration_reopens_only_running_idle_hosts_after_consent(cli: bool) {
     chats.browser = Browser::signed_in(&chats.server.next_link(), Some(&chats.browser.token));
     // Check discovery before loading: a load could wake a sleeping host.
     assert_ne!(chats.running(&idle, false).1, original.1);
-    assert_eq!(entry(&chats.hosts()["hosts"], &stopped)["state"], STOPPED);
+    chats.unhosted(&stopped);
     let loaded = Acp::connect(&runtime, &chats).load(chats.home.0.path(), &idle);
     assert!(loaded["result"].is_object(), "{loaded}");
 }
@@ -667,9 +678,10 @@ fn loading_a_saved_unmanaged_chat_hosts_it_once() {
     assert_eq!(chats.running(&session, false), host);
     drop(first);
     chats.applied(STOP, &session);
+    chats.unhosted(&session);
     let loaded = Acp::connect(&runtime, &chats).load(&cwd, &session);
-    assert!(loaded["error"].is_object(), "{loaded}");
-    assert_eq!(entry(&chats.hosts()["hosts"], &session)["state"], STOPPED);
+    assert!(loaded["result"].is_object(), "{loaded}");
+    assert_ne!(chats.running(&session, false).1, host.1);
 }
 
 #[test_case(false ; "attached")]
@@ -688,7 +700,7 @@ fn deleting_a_hosted_session_removes_only_that_session(stopped: bool) {
         let lease = SessionLease::acquire(&state, id).expect("external lease");
         let refused = viewer.delete(&session);
         assert!(refused["error"].is_object(), "{refused}");
-        assert_eq!(entry(&chats.hosts()["hosts"], &session)["state"], STOPPED);
+        chats.unhosted(&session);
         drop(lease);
     } else {
         let host = chats.running(&session, false);

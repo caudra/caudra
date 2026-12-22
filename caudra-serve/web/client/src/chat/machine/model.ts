@@ -156,6 +156,7 @@ export interface Restoration {
   /** The reconnect it belongs to, whose replays run one at a time. */
   batch: number | null
   refresh: boolean
+  recoverHost: boolean
   stage: Stage
   /** The session's cwd and title as the load started. */
   cwd: string | null

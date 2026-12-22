@@ -149,7 +149,7 @@ These routes report on the server, rename it, and stop or restart it.
 | `build` | The server's build ID |
 | `hosts` | An array of objects with `session`, `state`, and `busy`. Each can also include `pid`, `generation`, `build`, and `version`. The generation identifies one run of a host |
 
-Each host's `state` is `running`, `sleeping`, `stopped`, or `unavailable`. Opening a chat wakes a sleeping host. A stopped host needs an explicit `start`.
+The `state` is `running` if the host answered and `unavailable` otherwise. The list omits stopped and sleeping hosts. Opening or reloading a chat starts its host again.
 
 `POST /api/session-hosts` takes a JSON object with `action` and one target:
 

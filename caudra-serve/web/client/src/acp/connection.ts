@@ -260,7 +260,7 @@ export interface AcpChannel {
   newSession: (cwd: string, model?: string, mode?: StartMode) => Promise<NewSessionResponse>
   /** The mode a session started in `cwd` without naming one opens in. */
   sessionDefaults: (cwd: string) => Promise<SessionDefaults>
-  loadSession: (sessionId: string, cwd: string) => Promise<LoadSessionResponse>
+  loadSession: (sessionId: string, cwd: string, recoverHost?: boolean) => Promise<LoadSessionResponse>
   sessionTranscript: (sessionId: string, cursor: number, snapshotId: string) => Promise<SessionPage>
   /** The server's sessions, newest first, a page at a time; only those in
    * `cwd` when it is given. */
@@ -580,8 +580,8 @@ export function connectAcp(socket: AcpSocket, events: AcpEvents): AcpChannel {
       return agent.request("session/new", { cwd, mcpServers: [], ...(Object.keys(caudra).length === 0 ? {} : { _meta: { caudra } }) })
     },
     sessionDefaults: async (cwd) => sessionDefaultsSchema.parse(await agent.request(SESSION_DEFAULTS, { cwd })),
-    loadSession: (sessionId, cwd) =>
-      agent.request("session/load", { sessionId, cwd, mcpServers: [], _meta: { caudra: { transcript: { tail: true } } } }),
+    loadSession: (sessionId, cwd, recoverHost) =>
+      agent.request("session/load", { sessionId, cwd, mcpServers: [], _meta: { caudra: { transcript: { tail: true }, ...(recoverHost && { recoverHost }) } } }),
     sessionTranscript: async (sessionId, cursor, snapshotId) =>
       sessionTranscriptResultSchema.parse(await agent.request(SESSION_TRANSCRIPT, { sessionId, cursor, snapshotId })),
     listSessions: (cursor, cwd, archived) => agent.request("session/list", { ...(cursor === undefined ? {} : { cursor }), ...(cwd === undefined ? {} : { cwd }), ...(archived ? { _meta: { caudra: { archived: true } } } : {}) }),

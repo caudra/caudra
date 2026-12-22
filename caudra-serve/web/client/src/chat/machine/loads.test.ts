@@ -538,7 +538,7 @@ test("a session held while the statuses named no holder stays held as they chang
   )
 })
 
-test("a session whose host was stopped waits for Start without a reason or a reload on reconnect, holding its prompts", () => {
+test("a stopped host stays parked on reconnect and holds its prompts until Start", () => {
   chatStory(
     given(),
     ...loading(),
@@ -576,9 +576,31 @@ test("stopping a loaded session's host stops it at once, and opening it again as
     readiness("loading"),
     staysPut(SESSION),
     effects.ignore("RefreshProjects"),
-    loadFails(HOST_STOPPED_CODE, HOST_STOPPED_MESSAGE),
+    loads(SESSION),
+    effects.ignore(...LOAD_SIDE_EFFECTS),
+    readiness("ready")
+  )
+})
+
+test("a remote stop parks the viewer until navigation back to the chat", () => {
+  chatStory(
+    given(),
+    ...selfReady(),
+    message({ type: "HostEnded", key: SELF, channel: 1, sessionId: SESSION }),
+    staysPut(SESSION),
+    effects.ignore("RefreshProjects"),
+    effects.resolve("Load", ({ restoration }) => ({ type: "LoadFailed", restoration, error: { code: HOST_STOPPED_CODE, message: HOST_STOPPED_MESSAGE } }), { recoverHost: true }),
+    readiness("stopped"),
+    message({ type: "Resumed", sessionId: SESSION }),
     effects.none(),
-    readiness("stopped")
+    ...alsoReady(OTHER),
+    message({ type: "Resumed", sessionId: SESSION }),
+    effects.expect("ShowSession", { sessionId: SESSION }),
+    staysPut(SESSION),
+    effects.ignore("RefreshProjects"),
+    effects.resolve("Load", ({ restoration }) => ({ type: "LoadAnswered", restoration, configOptions: [], meta: undefined }), { sessionId: SESSION, recoverHost: false }),
+    effects.ignore(...LOAD_SIDE_EFFECTS),
+    readiness("ready")
   )
 })
 
