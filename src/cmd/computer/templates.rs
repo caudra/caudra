@@ -7,7 +7,7 @@ use caudra_computer::registry::{
     TemplateResult, TemplateView,
 };
 use caudra_storage::auth::now_millis;
-use caudra_storage::computers::{ComputerKind, SystemId};
+use caudra_storage::computers::{ComputerKind, SystemId, TemplateSource};
 use caudra_storage::id::ComputerId;
 use color_eyre::Result;
 use color_eyre::eyre::{Context, bail};
@@ -23,6 +23,7 @@ const DRAFT: &str = "Starting the draft invalidates unpublished candidates. Chan
 const DELETE_HOME: &str = "Removing this computer also deletes its private /home.";
 const UNREADABLE: &str = "the machine returned an unexpected template reply";
 const UNSUPPORTED: &str = "This machine does not support templates.";
+const DETACHED: &str = "detached mirror: its home machine no longer sends versions. Make it independent to edit it here.";
 const PROTOCOL: &str = "protocol";
 
 pub(super) fn warn(action: &ComputerAction, kind: ComputerKind) {
@@ -155,6 +156,10 @@ fn request(command: &TemplateCommand) -> Result<Request> {
             id: target.id,
             revision: target.revision,
             version: None,
+        },
+        TemplateCommand::MakeIndependent(target) => TemplateAction::MakeIndependent {
+            template: target.template,
+            revision: target.revision,
         },
     }))
 }
@@ -336,9 +341,32 @@ impl Reply {
             (TemplateCommand::Follow(_), Self::Revision { revision }) => println!(
                 "Computer revision {revision}. Following the template on the next start. {RESET}"
             ),
+            (TemplateCommand::MakeIndependent(_), Self::Revision { revision }) => println!(
+                "Template revision {revision}. The template is your own now. Its draft runs offline from its newest version: edit it, then seal and publish."
+            ),
             _ => bail!(UNREADABLE),
         }
         Ok(())
+    }
+}
+
+/// Where the versions of template `name` come from, unless they are made on this machine.
+fn source_text(name: &str, source: &TemplateSource) -> Option<String> {
+    match source {
+        TemplateSource::Local => None,
+        TemplateSource::Mirror {
+            home_node,
+            home_label,
+            ..
+        } => {
+            let home = if home_label.is_empty() {
+                home_node
+            } else {
+                home_label
+            };
+            Some(format!("mirror of {name} on {home}"))
+        }
+        TemplateSource::Detached => Some(DETACHED.to_owned()),
     }
 }
 
@@ -351,6 +379,9 @@ fn print_template(view: TemplateView) {
         "{}  {}  revision {}  {current}",
         template.name, template.id, template.revision
     );
+    if let Some(source) = source_text(&template.name, &template.source) {
+        println!("  {source}");
+    }
     for system in view.systems {
         let version = system
             .version
@@ -373,13 +404,33 @@ fn print_template(view: TemplateView) {
 #[cfg(test)]
 mod tests {
     use caudra_computer::registry::TEMPLATE_PROTOCOL;
+    use caudra_storage::computers::TemplateSource;
+    use caudra_storage::id::ComputerId;
     use serde_json::{Value, json};
     use test_case::test_case;
 
-    use super::{UNREADABLE, print_linked};
+    use super::{DETACHED, UNREADABLE, print_linked, source_text};
     use crate::cli::TemplateCommand;
 
     const NODE: &str = "4b1d-9c2e";
+    const TEMPLATE: &str = "tpl";
+    const HUB: &str = "hub";
+
+    #[test_case(TemplateSource::Local, None ; "local")]
+    #[test_case(mirror(HUB), Some(format!("mirror of {TEMPLATE} on {HUB}")) ; "mirror")]
+    #[test_case(mirror(""), Some(format!("mirror of {TEMPLATE} on {NODE}")) ; "mirror_without_a_label")]
+    #[test_case(TemplateSource::Detached, Some(DETACHED.to_owned()) ; "detached")]
+    fn a_template_list_says_where_versions_come_from(source: TemplateSource, text: Option<String>) {
+        assert_eq!(source_text(TEMPLATE, &source), text);
+    }
+
+    fn mirror(label: &str) -> TemplateSource {
+        TemplateSource::Mirror {
+            home_node: NODE.to_owned(),
+            home_template_id: ComputerId::generate(),
+            home_label: label.to_owned(),
+        }
+    }
 
     #[test_case(json!([]); "unversioned_list")]
     #[test_case(json!({"protocol": TEMPLATE_PROTOCOL + 1, "supported": true, "templates": []}); "different_protocol")]

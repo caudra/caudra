@@ -60,6 +60,7 @@ use admin::restrict_spec;
 #[cfg(debug_assertions)]
 pub(crate) use admin::restricts_admin;
 pub use network::{FIREWALL_PROTOCOL, FirewallAction, FirewallTarget};
+pub use templates::DETACHED_MIRROR;
 pub use templates::actions::{
     ADMIN_PROTOCOL, LifecycleView, SystemView, TEMPLATE_PROTOCOL, TRANSFER_PROTOCOL,
     TemplateAction, TemplateResult, TemplateView,

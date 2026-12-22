@@ -1315,6 +1315,9 @@ pub enum TemplateCommand {
     },
     /// Follow the template's current version on each new start. Only /home persists
     Follow(LinkedRevision),
+    /// Turn a detached mirror into a template of its own. Its draft starts offline from the
+    /// newest version it holds
+    MakeIndependent(TemplateRevision),
 }
 
 #[derive(Args, Debug, PartialEq, Eq)]

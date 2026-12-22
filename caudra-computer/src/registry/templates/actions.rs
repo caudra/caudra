@@ -101,6 +101,11 @@ pub enum TemplateAction {
         id: ComputerId,
         admin: AdminAccess,
     },
+    /// Turns a detached mirror into a template of its own, with a draft from its newest version.
+    MakeIndependent {
+        template: ComputerId,
+        revision: u64,
+    },
 }
 
 pub enum TemplateResult {
@@ -194,6 +199,9 @@ impl Computers {
                 revision,
                 system,
             } => TemplateResult::Revision(self.retire_system(template, revision, system).await?),
+            TemplateAction::MakeIndependent { template, revision } => {
+                TemplateResult::Revision(self.make_independent(template, revision, None).await?)
+            }
             TemplateAction::Admin { id, admin } => {
                 if self
                     .with_store(move |store| store.template(id))

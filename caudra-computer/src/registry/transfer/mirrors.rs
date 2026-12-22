@@ -258,7 +258,7 @@ impl Computers {
 
     /// A mirror has no draft of its own, so the template becomes editable only once a draft
     /// booted from a published version holds a home and a disk of its own.
-    async fn make_independent(
+    pub(in crate::registry) async fn make_independent(
         &self,
         template: ComputerId,
         revision: u64,

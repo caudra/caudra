@@ -38,6 +38,7 @@ const UNSUPPORTED: &str = "this computer runtime does not support templates";
 const UNSUPPORTED_BASE: &str = "choose a trusted local copy of one of Caudra's catalog images";
 const BASE_IMAGE: &str = "base image digest";
 pub(super) const TEMPLATE_VERSION: &str = "template version";
+pub const DETACHED_MIRROR: &str = "This mirror is detached. Make it independent before you edit it or retire its versions, with Make independent on the Templates page or `caudra computer template make-independent`.";
 const MISSING_HOME: &str = "the computer has no private home disk";
 const NEEDS_RECOVERY: &str =
     "a previous operation did not finish. Recover the computer before starting it";
@@ -374,9 +375,7 @@ impl Computers {
                 )));
             }
             TemplateSource::Detached => {
-                return Err(RegistryError::Invalid(
-                    "This mirror is detached. Make it independent first.".into(),
-                ));
+                return Err(RegistryError::Invalid(DETACHED_MIRROR.into()));
             }
             TemplateSource::Local => (),
         }

@@ -1,6 +1,6 @@
 use caudra_agent::tools::native::computer::wire::{AgentRequest, TemplateMode, TransferMode};
 use caudra_computer::fake::CannedExec;
-use caudra_computer::registry::{TEMPLATE_PROTOCOL, UPDATE_CHECK, update_command};
+use caudra_computer::registry::{DETACHED_MIRROR, TEMPLATE_PROTOCOL, UPDATE_CHECK, update_command};
 use http::{Method, StatusCode};
 use serde_json::{Value, json};
 use test_case::test_case;
@@ -194,11 +194,21 @@ fn transfer_detaches_a_mirror_without_losing_versions(unlink: bool) {
     let mirror = catalog(&l, true);
     assert_eq!(mirror["source"], "detached", "{mirror}");
     assert_eq!(mirror["current"], 1);
-    post(
-        &l,
-        &self_path(NODE_MIRRORS),
-        json!({"action":"make_independent","template":id,"revision":mirror["revision"]}),
+    let refused = l.rig.send(
+        Method::POST,
+        &self_path(TEMPLATES_PATH),
+        Some(
+            json!({"protocol":TEMPLATE_PROTOCOL,"action":"seal","template":id,"revision":mirror["revision"]}),
+        ),
     );
+    assert!(refused.body.contains(DETACHED_MIRROR), "{}", refused.body);
+    let independent =
+        json!({"action":"make_independent","template":id,"revision":mirror["revision"]});
+    if unlink {
+        post(&l, &self_path(NODE_MIRRORS), independent);
+    } else {
+        template_at(&l, true, independent);
+    }
     let independent = catalog(&l, true);
     assert_eq!(independent["source"], "local");
     assert_eq!(independent["has_draft"], true, "{independent}");
