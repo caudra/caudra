@@ -39,6 +39,7 @@ const NODE_RECHECK: Duration = Duration::from_secs(1);
 const NODE: &str = "computer node";
 const LOCAL_ENROLLMENT: &str = "Choose a computer enrolled with this machine's hub.";
 const STOPPED: &str = "To stage a node update for the next boot, choose a stopped computer.";
+const NODE_DISKS: &str = "The private node disks aren't available. Stop the computer and start it normally before restarting the node.";
 const MAX_LINE: usize = 4096;
 const KEPT_LINES: usize = 3;
 const PUBLISH_NOTES: &str = "Package updates";
@@ -371,6 +372,92 @@ impl Computers {
             store
                 .stage_node_archive(&computer.lifecycle, &binding, digest, now_millis())
                 .map_err(RegistryError::from)
+        })
+        .await
+    }
+
+    pub async fn restart_local_node(
+        &self,
+        id: ComputerId,
+        revision: u64,
+        archive: &NodeArchive,
+    ) -> Result<(), RegistryError> {
+        let digest = archive
+            .local_digest()
+            .map_err(|error| RegistryError::Invalid(error.to_string()))?;
+        self.restart_node(id, revision, digest, |node, _| node.host == node.hub)
+            .await
+    }
+
+    pub async fn restart_linked_node(
+        &self,
+        binding: ComputerBinding,
+        revision: u64,
+        digest: [u8; 32],
+        authorized: impl Fn() -> bool + Send + 'static,
+    ) -> Result<(), RegistryError> {
+        self.restart_node(binding.computer, revision, digest, move |node, boot| {
+            node.host != node.hub
+                && node.host == binding.host
+                && node.hub == binding.hub
+                && node.revision == binding.revision
+                && node.expires_at == binding.expires_at
+                && boot == binding.boot
+                && authorized()
+        })
+        .await
+    }
+
+    pub(super) async fn restart_node(
+        &self,
+        id: ComputerId,
+        revision: u64,
+        digest: [u8; 32],
+        authorized: impl Fn(&ComputerNode, u64) -> bool + Send + 'static,
+    ) -> Result<(), RegistryError> {
+        let record = self.record_of(id).await?;
+        let name = &record.name;
+        let _maintenance = self.work_lock(id, name, true).await?;
+        let boot = self.lifecycle(id).await?.boot;
+        let node = self
+            .with_store(move |store| store.node_for_boot(id, boot, now_millis()))
+            .await?
+            .ok_or(LifecycleError::Changed(NODE))?;
+        let (computer, _access) = self.node_access(name, &node, boot).await?;
+        let runtime = runtime(&record, &computer.lifecycle);
+        let user = computer
+            .settings
+            .node_user()
+            .ok_or(LifecycleError::Changed(NODE))?;
+        let private_home = computer.settings.home_gib.is_some();
+        self.backend
+            .verify_node_disks(&runtime, id, private_home)
+            .await
+            .map_err(|_| RegistryError::Invalid(NODE_DISKS.into()))?;
+        let reviewed = computer.lifecycle;
+        let Some((claimed, authorized)) = self
+            .with_store(move |store| {
+                if !authorized(&node, boot) {
+                    return Err(LifecycleError::Changed(NODE));
+                }
+                Ok(store
+                    .claim_node_restart(&reviewed, &node, revision, digest, now_millis())?
+                    .map(|claimed| (claimed, authorized)))
+            })
+            .await?
+        else {
+            return Ok(());
+        };
+        let _in_use = self.in_use(name);
+        self.backend
+            .reconcile_local_node(&runtime, id, private_home, user, digest)
+            .await?;
+        self.check_node_boot(name, &claimed, boot).await?;
+        self.with_store(move |store| {
+            if !authorized(&claimed, boot) {
+                return Err(LifecycleError::Changed(NODE));
+            }
+            store.verify_node_restart(&claimed, boot, now_millis())
         })
         .await
     }

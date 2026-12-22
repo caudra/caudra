@@ -55,6 +55,13 @@ enum Action {
         enrollment: u64,
         archive_sha256: [u8; 32],
     },
+    Restart {
+        id: ComputerId,
+        enrollment: u64,
+        boot: u64,
+        revision: u64,
+        archive_sha256: [u8; 32],
+    },
 }
 
 #[derive(Serialize)]
@@ -71,6 +78,11 @@ pub(crate) enum Registration {
     },
     Staged {
         enrollment: u64,
+        archive_sha256: [u8; 32],
+    },
+    InstallationVerified {
+        enrollment: u64,
+        boot: u64,
         archive_sha256: [u8; 32],
     },
     Disabled,
@@ -187,12 +199,30 @@ pub(super) async fn apply(
         id,
         enrollment,
         archive_sha256,
+    }
+    | Action::Restart {
+        id,
+        enrollment,
+        archive_sha256,
+        ..
     } = action
     {
+        let restart = match action {
+            Action::Restart { boot, revision, .. } => Some((boot, revision)),
+            _ => None,
+        };
         let storage = state.state_dir.clone();
         let archive = spawn_blocking(move || {
             let store = ComputerStore::open(&storage)?;
             let binding = local(&store, &links, id)?.ok_or_else(changed)?;
+            if let Some((boot, revision)) = restart
+                && store
+                    .lifecycle(id)
+                    .map_err(RegistryError::from)?
+                    .is_none_or(|current| current.boot != boot || current.revision < revision)
+            {
+                return Err(changed());
+            }
             if binding.revision != enrollment
                 || !links
                     .local_computer_reserved(&binding)
@@ -203,16 +233,25 @@ pub(super) async fn apply(
             verify_cache(archive_sha256)
         })
         .await??;
-        service
-            .computers()
-            .await?
-            .stage_local_node(id, Some(enrollment), &archive)
-            .await?;
+        let computers = service.computers().await?;
+        let result = if let Some((boot, revision)) = restart {
+            computers.restart_local_node(id, revision, &archive).await?;
+            Registration::InstallationVerified {
+                enrollment,
+                boot,
+                archive_sha256,
+            }
+        } else {
+            computers
+                .stage_local_node(id, Some(enrollment), &archive)
+                .await?;
+            Registration::Staged {
+                enrollment,
+                archive_sha256,
+            }
+        };
         state.projects.changes().computers();
-        return Ok(Json(Registration::Staged {
-            enrollment,
-            archive_sha256,
-        }));
+        return Ok(Json(result));
     }
     let reviewed = if let Action::Enable {
         id,
@@ -246,7 +285,9 @@ pub(super) async fn apply(
     spawn_blocking(move || {
         let mut store = ComputerStore::open(&state.state_dir)?;
         let result = match action {
-            Action::Remote { .. } | Action::Stage { .. } => return Err(changed()),
+            Action::Remote { .. } | Action::Stage { .. } | Action::Restart { .. } => {
+                return Err(changed());
+            }
             Action::Status { id } => {
                 let Some(node) = local(&store, &links, id)? else {
                     return Ok(Json(Registration::Disabled));

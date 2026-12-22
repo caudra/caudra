@@ -11,7 +11,7 @@ use tokio::task::spawn_blocking;
 use tokio::time::timeout;
 
 use super::artifact::MAX_ARCHIVE;
-use super::{BuildPin, NodeArchive, NodeDevices};
+use super::{BuildPin, LinkLock, NodeArchive, NodeDevices};
 use crate::backend::BackendError;
 use crate::microsandbox::{MicrosandboxBackend, backend_error};
 
@@ -51,6 +51,8 @@ impl MicrosandboxBackend {
     ) -> Result<Installation, BackendError> {
         let (devices, home, transport, archive) =
             self.node_inputs(name, id, private_home, pin).await?;
+        let _lock =
+            NodeDevices::after_release(|| LinkLock::acquire(&devices.route.host_socket)).await?;
         devices
             .reconcile(
                 &self.sandboxes,
@@ -70,22 +72,45 @@ impl MicrosandboxBackend {
         private_home: bool,
         pin: BuildPin,
     ) -> Result<(NodeDevices, Option<PathBuf>, NodeTransport, NodeArchive), BackendError> {
+        let (devices, home, transport) = self.node_devices(name, id, private_home).await?;
         let root = self.context.config().home();
-        let devices = NodeDevices::existing(&root, id)?;
-        let home = private_home
-            .then(|| self.homes.existing(&id.to_string()))
-            .transpose()?;
         let archive = spawn_blocking(move || pin.cached(&root))
             .await
             .map_err(|_| failed())?
             .map_err(|error| BackendError::Invalid(error.to_string()))?;
+        Ok((devices, home, transport, archive))
+    }
+
+    async fn node_devices(
+        &self,
+        name: &str,
+        id: ComputerId,
+        private_home: bool,
+    ) -> Result<(NodeDevices, Option<PathBuf>, NodeTransport), BackendError> {
+        let devices = NodeDevices::existing(&self.context.config().home(), id)?;
+        let home = private_home
+            .then(|| self.homes.existing(&id.to_string()))
+            .transpose()?;
         let (saved, _) = self.configs(name).await?;
         let transport = if saved.spec.vsock.routes.is_empty() {
             NodeTransport::Pipe
         } else {
             NodeTransport::Vsock
         };
-        Ok((devices, home, transport, archive))
+        Ok((devices, home, transport))
+    }
+
+    pub(in crate::microsandbox) async fn check_node_devices(
+        &self,
+        name: &str,
+        id: ComputerId,
+        private_home: bool,
+    ) -> Result<(), BackendError> {
+        let (devices, home, transport) = self.node_devices(name, id, private_home).await?;
+        devices
+            .running(&self.sandboxes, name, home.as_deref(), &transport)
+            .await
+            .map(drop)
     }
 }
 

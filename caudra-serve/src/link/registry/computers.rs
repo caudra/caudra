@@ -85,6 +85,7 @@ impl Registry {
         binding: &ComputerBinding,
         revision: u64,
         digest: [u8; 32],
+        restart: bool,
         now: u64,
     ) -> Result<&mut ComputerTrust> {
         self.check_host(binding, now)?;
@@ -98,6 +99,7 @@ impl Registry {
                     && saved.revision == binding.revision
                     && saved.expires_at == binding.expires_at
                     && saved.boot <= binding.boot
+                    && !(restart && saved.boot == binding.boot && entry.state == BootState::Stopped)
                     && revision >= saved.revision
                     && entry.revoked_at.is_none()
                     && entry.state != BootState::Pending
@@ -332,10 +334,11 @@ impl NodeRegistry {
         binding: &ComputerBinding,
         revision: u64,
         digest: [u8; 32],
+        restart: bool,
         now: u64,
     ) -> Result<()> {
         self.read()?
-            .stage_target(binding, revision, digest, now)
+            .stage_target(binding, revision, digest, restart, now)
             .map(drop)
     }
 
@@ -345,14 +348,19 @@ impl NodeRegistry {
         binding: &ComputerBinding,
         revision: u64,
         digest: [u8; 32],
+        restart: bool,
         now: u64,
     ) -> Result<()> {
         self.update(|registry| {
-            let entry = registry.stage_target(binding, revision, digest, now)?;
+            let entry = registry.stage_target(binding, revision, digest, restart, now)?;
             entry.archive_sha256 = Some(digest);
             entry.archive_revision = Some(revision);
+            entry.state = if restart {
+                BootState::Running
+            } else {
+                BootState::Stopped
+            };
             entry.binding.boot = binding.boot;
-            entry.state = BootState::Stopped;
             Ok(())
         })
     }

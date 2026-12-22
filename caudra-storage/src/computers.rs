@@ -18,7 +18,7 @@ pub use lifecycle::{
     Pending, Reference,
 };
 pub use nodes::ComputerNode;
-pub(crate) use nodes::TABLES as NODE_BINDINGS;
+pub(crate) use nodes::{NODE_RESTART, TABLES as NODE_BINDINGS};
 pub use templates::{Sealed, SystemId, SystemState, Template, TemplateSystem};
 
 use crate::StateDir;

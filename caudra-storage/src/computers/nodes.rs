@@ -13,7 +13,13 @@ const REVISION: &str = "computer_nodes.revision";
 const BOOT: &str = "computer_lifecycles.boot";
 const EXPIRY: &str = "computer_nodes.expires_at";
 const REVOCATION_BATCH: i64 = 128;
-const COLUMNS: &str = "computer_id, hub, host, revision, expires_at, archive_sha256";
+const COLUMNS: &str = "computer_id, hub, host, revision, expires_at, archive_sha256, restart_revision, restart_verified";
+
+pub(crate) const NODE_RESTART: &str = r#"
+ALTER TABLE computer_nodes ADD COLUMN restart_revision INTEGER CHECK (restart_revision > revision);
+ALTER TABLE computer_nodes ADD COLUMN restart_verified INTEGER NOT NULL DEFAULT 0
+    CHECK (restart_verified = 0 OR (restart_verified = 1 AND restart_revision IS NOT NULL));
+"#;
 
 pub(crate) const TABLES: &str = r#"
 CREATE TABLE computer_nodes (
@@ -43,6 +49,8 @@ pub struct ComputerNode {
     pub revision: u64,
     pub expires_at: Option<u64>,
     pub archive_sha256: [u8; 32],
+    pub restart_revision: Option<u64>,
+    pub restart_verified: bool,
 }
 
 fn node(row: &Row<'_>) -> Result<ComputerNode, LifecycleError> {
@@ -56,6 +64,11 @@ fn node(row: &Row<'_>) -> Result<ComputerNode, LifecycleError> {
             .map(|end| from_i64(end, EXPIRY))
             .transpose()?,
         archive_sha256: row.get(5)?,
+        restart_revision: row
+            .get::<_, Option<i64>>(6)?
+            .map(|revision| from_i64(revision, REVISION))
+            .transpose()?,
+        restart_verified: row.get(7)?,
     })
 }
 
@@ -99,6 +112,8 @@ impl ComputerStore {
             revision,
             expires_at,
             archive_sha256,
+            restart_revision: None,
+            restart_verified: false,
         })
     }
 
@@ -162,7 +177,8 @@ impl ComputerStore {
         now: u64,
     ) -> Result<Vec<(ComputerNode, String, u64)>, LifecycleError> {
         let mut query = self.database.connection().prepare_cached(
-            "SELECT n.computer_id, n.hub, n.host, n.revision, n.expires_at, n.archive_sha256, c.name, l.boot \
+            "SELECT n.computer_id, n.hub, n.host, n.revision, n.expires_at, n.archive_sha256, \
+             n.restart_revision, n.restart_verified, c.name, l.boot \
              FROM computer_nodes n JOIN computer_lifecycles l USING(computer_id) JOIN computers c USING(computer_id) \
              WHERE n.hub = ?1 AND n.host = ?2 AND n.revoked = 0 AND (n.expires_at IS NULL OR n.expires_at > ?3) \
              AND l.boot_purpose = 'normal' AND l.intent IS NULL AND l.kind <> 'draft' AND l.deadline_ms IS n.expires_at"
@@ -174,7 +190,7 @@ impl ComputerStore {
         ])?;
         let mut candidates = Vec::new();
         while let Some(row) = rows.next()? {
-            candidates.push((node(row)?, row.get(6)?, from_i64(row.get(7)?, BOOT)?));
+            candidates.push((node(row)?, row.get(8)?, from_i64(row.get(9)?, BOOT)?));
         }
         Ok(candidates)
     }
@@ -186,34 +202,111 @@ impl ComputerStore {
         digest: [u8; 32],
         now: u64,
     ) -> Result<(), LifecycleError> {
+        self.select_node_archive(reviewed, binding, digest, now, None)
+            .map(drop)
+    }
+
+    pub fn claim_node_restart(
+        &mut self,
+        reviewed: &Lifecycle,
+        binding: &ComputerNode,
+        expected_revision: u64,
+        digest: [u8; 32],
+        now: u64,
+    ) -> Result<Option<ComputerNode>, LifecycleError> {
+        self.select_node_archive(reviewed, binding, digest, now, Some(expected_revision))
+    }
+
+    fn select_node_archive(
+        &mut self,
+        reviewed: &Lifecycle,
+        binding: &ComputerNode,
+        digest: [u8; 32],
+        now: u64,
+        restart: Option<u64>,
+    ) -> Result<Option<ComputerNode>, LifecycleError> {
         let transaction = self.immediate()?;
         let id = binding.computer;
         let state = required(&transaction, id)?;
         if state != *reviewed
             || state.pending.is_some()
+            || restart.is_some() && state.boot_purpose != BootPurpose::Normal
             || state.kind == ComputerKind::Draft
             || state.launch.deadline_ms != binding.expires_at
             || binding.expires_at.is_some_and(|end| end <= now)
         {
             return Err(LifecycleError::Changed(BINDING));
         }
+        let current = transaction
+            .query_row(
+                &format!(
+                    "SELECT {COLUMNS} FROM computer_nodes WHERE computer_id = ?1 AND revoked = 0"
+                ),
+                [id.to_string()],
+                |row| Ok(node(row)),
+            )
+            .optional()?
+            .transpose()?;
+        if current.as_ref() != Some(binding) {
+            return Err(LifecycleError::Changed(BINDING));
+        }
+        if let Some(expected) = restart {
+            if expected != state.revision {
+                if expected.checked_add(1) == Some(state.revision)
+                    && binding.restart_revision == Some(state.revision)
+                    && binding.restart_verified
+                    && binding.archive_sha256 == digest
+                {
+                    return Ok(None);
+                }
+                return Err(LifecycleError::Changed(BINDING));
+            }
+        } else if digest == binding.archive_sha256 {
+            return Ok(None);
+        }
+        let revision = bump(&transaction, id, state.revision)?;
+        let restart_revision = restart.map(|_| revision);
         let changed = transaction.execute(
-            "UPDATE computer_nodes SET archive_sha256 = ?1 WHERE computer_id = ?2 AND hub = ?3 \
-             AND host = ?4 AND revision = ?5 AND archive_sha256 = ?6 AND revoked = 0",
-            params![
-                digest,
-                id.to_string(),
-                binding.hub.as_bytes().as_slice(),
-                binding.host.as_bytes().as_slice(),
-                to_i64(binding.revision, REVISION)?,
-                binding.archive_sha256
-            ],
+            "UPDATE computer_nodes SET archive_sha256 = ?1, restart_revision = ?2, restart_verified = 0 \
+             WHERE computer_id = ?3 AND revoked = 0",
+            params![digest, restart_revision.map(|value| to_i64(value, REVISION)).transpose()?, id.to_string()],
         )?;
         if changed != 1 {
             return Err(LifecycleError::Changed(BINDING));
         }
-        if digest != binding.archive_sha256 {
-            bump(&transaction, id, state.revision)?;
+        transaction.commit()?;
+        Ok(Some(ComputerNode {
+            archive_sha256: digest,
+            restart_revision,
+            restart_verified: false,
+            ..binding.clone()
+        }))
+    }
+
+    pub fn verify_node_restart(
+        &mut self,
+        binding: &ComputerNode,
+        boot: u64,
+        now: u64,
+    ) -> Result<(), LifecycleError> {
+        let transaction = self.immediate()?;
+        let state = required(&transaction, binding.computer)?;
+        if Some(state.revision) != binding.restart_revision
+            || state.boot != boot
+            || state.pending.is_some()
+            || state.boot_purpose != BootPurpose::Normal
+            || binding.expires_at.is_some_and(|end| end <= now)
+        {
+            return Err(LifecycleError::Changed(BINDING));
+        }
+        let changed = transaction.execute(
+            "UPDATE computer_nodes SET restart_verified = 1 WHERE computer_id = ?1 AND revision = ?2 \
+             AND restart_revision = ?3 AND archive_sha256 = ?4 AND revoked = 0",
+            params![binding.computer.to_string(), to_i64(binding.revision, REVISION)?,
+                to_i64(state.revision, REVISION)?, binding.archive_sha256],
+        )?;
+        if changed != 1 {
+            return Err(LifecycleError::Changed(BINDING));
         }
         transaction.commit()?;
         Ok(())

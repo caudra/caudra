@@ -257,11 +257,15 @@ Caudra checks that the archive matches its version, source revision and link pro
 
 Add `--for-computer ID` to select this build for a stopped computer enrolled with the local hub. Use the ID from `caudra computer list --json`. Caudra installs or repairs the node at the next normal start. Starting the computer for a package upgrade does not install the node.
 
+To repair a running node without rebooting the computer, add `--restart-node REVISION` as well. Use `lifecycle.revision` from the same list. Wait for active turns and jobs to finish first. If you lose the reply, repeat the command with the same revision. A completed restart returns its result without restarting the node again.
+
+The command confirms the installation. The local hub reconnects the node separately. If you enabled the node after the computer started, stop the computer and start it normally once to attach the private disks.
+
 ### Allow a linked hub to enroll a computer
 
 On the machine that hosts the computer, run `caudra node --forward-computer HUB_ID:COMPUTER_ID`. Use the hub ID from `caudra link list` and the computer ID from `caudra computer list --json`. Repeat the flag for each pair. A name or wildcard does not work.
 
-The flag lets that hub enroll the computer and connect to its managed node. The hub owner still has to enable it. While the computer is stopped, the owner can select a verified build you cached on this machine for the next normal start. The computer keeps its pairing.
+The flag lets that hub enroll the computer and connect to its managed node. The hub owner still has to enable it. The owner can select a verified build you cached on this machine for the next normal start or restart just the node while the computer runs. The computer keeps its pairing.
 
 Starting `caudra node` without the flag stops forwarding. It does not erase the registration. Forwarding grants neither permission to download a build nor model access.
 

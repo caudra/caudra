@@ -34,6 +34,7 @@ pub(crate) use enrollment::{RemoteAction, Review};
 const MAX_FRAME: usize = 2048;
 const MAX_TUNNELS: usize = 8;
 const EXCHANGE: Duration = Duration::from_secs(15);
+const NODE_UPDATE_LIMIT: Duration = Duration::from_secs(420);
 
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -162,7 +163,7 @@ impl Forwarding {
             result = async {
                 let mut channel = responder.accept().await?;
                 let result = if enrollment {
-                    timeout(PAIR_LIMIT, self.enrollment(&mut channel)).await.unwrap_or(Err(LinkError::Timeout))
+                    timeout(NODE_UPDATE_LIMIT, self.enrollment(&mut channel)).await.unwrap_or(Err(LinkError::Timeout))
                 } else {
                     self.forward(&mut channel).await
                 };

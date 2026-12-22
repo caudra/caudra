@@ -620,7 +620,7 @@ pub enum Command {
         /// links to every paired hub
         #[arg(long = "hub", value_name = "HUB")]
         hubs: Vec<String>,
-        #[arg(long = "forward-computer", value_name = "HUB_ID:COMPUTER_ID", value_parser = parse_forwarding, help = "Let this hub enroll the computer, connect to its node and select a cached node update while the computer is stopped. Repeat for more computers")]
+        #[arg(long = "forward-computer", value_name = "HUB_ID:COMPUTER_ID", value_parser = parse_forwarding, help = "Let this hub enroll the computer, connect to its node and update or restart the node from a cached build. Repeat for more computers")]
         forwarding: Vec<(NodeId, ComputerId)>,
         /// What a hub lists this machine as when it links for the first
         /// time, the host name by default. A rename on the hub wins
@@ -894,9 +894,16 @@ pub enum ComputerAction {
             long,
             requires = "stage_node",
             value_name = "ID",
-            help = "Use this build on a stopped computer enrolled with the local hub at its next normal start"
+            help = "Select this build for a computer enrolled with the local hub. Without --restart-node the computer must be stopped"
         )]
         for_computer: Option<ComputerId>,
+        #[arg(
+            long,
+            requires = "for_computer",
+            value_name = "REVISION",
+            help = "Repair and restart only the node on a running computer. Pass lifecycle.revision from caudra computer list --json"
+        )]
+        restart_node: Option<u64>,
         #[arg(
             long,
             requires = "stage_node",
@@ -3375,10 +3382,11 @@ mod tests {
     #[test_case(&["caudra", "computer", "admin", COMPUTER, "restricted"], ComputerAction::Admin { name: COMPUTER.to_owned(), access: ComputerAdminArg::Restricted } ; "admin")]
     #[test_case(&["caudra", "computer", "start", COMPUTER], ComputerAction::Start { name: COMPUTER.to_owned() } ; "start")]
     #[test_case(&["caudra", "computer", "stop", COMPUTER], ComputerAction::Stop { name: COMPUTER.to_owned() } ; "stop")]
-    #[test_case(&["caudra", "computer", "update", COMPUTER, "--restart-followers"], ComputerAction::Update { names: vec![COMPUTER.to_owned()], all: false, stage_node: None, for_computer: None, sha256: None, restart_followers: true, json: false } ; "update")]
-    #[test_case(&["caudra", "computer", "update", "--all", "--json"], ComputerAction::Update { names: Vec::new(), all: true, stage_node: None, for_computer: None, sha256: None, restart_followers: false, json: true } ; "update_all")]
-    #[test_case(&["caudra", "computer", "update", "--stage-node", NODE_ARCHIVE, "--sha256", NODE_SHA], ComputerAction::Update { names: Vec::new(), all: false, stage_node: Some(PathBuf::from(NODE_ARCHIVE)), for_computer: None, sha256: Some([0xab; 32]), restart_followers: false, json: false } ; "stage_node")]
-    #[test_case(&["caudra", "computer", "update", "--stage-node", NODE_ARCHIVE, "--sha256", NODE_SHA, "--for-computer", TEMPLATE_ID], ComputerAction::Update { names: Vec::new(), all: false, stage_node: Some(PathBuf::from(NODE_ARCHIVE)), for_computer: Some(TEMPLATE_ID.parse().unwrap()), sha256: Some([0xab; 32]), restart_followers: false, json: false } ; "stage_node_for_a_computer")]
+    #[test_case(&["caudra", "computer", "update", COMPUTER, "--restart-followers"], ComputerAction::Update { names: vec![COMPUTER.to_owned()], all: false, stage_node: None, for_computer: None, restart_node: None, sha256: None, restart_followers: true, json: false } ; "update")]
+    #[test_case(&["caudra", "computer", "update", "--all", "--json"], ComputerAction::Update { names: Vec::new(), all: true, stage_node: None, for_computer: None, restart_node: None, sha256: None, restart_followers: false, json: true } ; "update_all")]
+    #[test_case(&["caudra", "computer", "update", "--stage-node", NODE_ARCHIVE, "--sha256", NODE_SHA], ComputerAction::Update { names: Vec::new(), all: false, stage_node: Some(PathBuf::from(NODE_ARCHIVE)), for_computer: None, restart_node: None, sha256: Some([0xab; 32]), restart_followers: false, json: false } ; "stage_node")]
+    #[test_case(&["caudra", "computer", "update", "--stage-node", NODE_ARCHIVE, "--sha256", NODE_SHA, "--for-computer", TEMPLATE_ID], ComputerAction::Update { names: Vec::new(), all: false, stage_node: Some(PathBuf::from(NODE_ARCHIVE)), for_computer: Some(TEMPLATE_ID.parse().unwrap()), restart_node: None, sha256: Some([0xab; 32]), restart_followers: false, json: false } ; "stage_node_for_a_computer")]
+    #[test_case(&["caudra", "computer", "update", "--stage-node", NODE_ARCHIVE, "--sha256", NODE_SHA, "--for-computer", TEMPLATE_ID, "--restart-node", "4"], ComputerAction::Update { names: Vec::new(), all: false, stage_node: Some(PathBuf::from(NODE_ARCHIVE)), for_computer: Some(TEMPLATE_ID.parse().unwrap()), restart_node: Some(4), sha256: Some([0xab; 32]), restart_followers: false, json: false } ; "restart_node_only")]
     #[test_case(&["caudra", "computer", "set", COMPUTER, "--cpus", "8", "--disk-gib", "64", "--next-start"], ComputerAction::Set { name: COMPUTER.to_owned(), cpus: Some(8), memory_mib: None, disk_gib: Some(64), restart: false, next_start: true, dry_run: false } ; "set")]
     #[test_case(&["caudra", "computer", "set", COMPUTER, "--memory-mib", "8192", "--restart", "--dry-run"], ComputerAction::Set { name: COMPUTER.to_owned(), cpus: None, memory_mib: Some(8192), disk_gib: None, restart: true, next_start: false, dry_run: true } ; "set_with_a_restart")]
     #[test_case(&["caudra", "computer", "rm", "--stop", COMPUTER], ComputerAction::Rm { name: COMPUTER.to_owned(), stop: true } ; "rm_stop")]
@@ -3433,6 +3441,8 @@ mod tests {
 
     #[test_case(&["caudra", "computer", "exec", COMPUTER] ; "exec_without_a_command")]
     #[test_case(&["caudra", "computer", "update", "--stage-node", NODE_ARCHIVE] ; "stage_without_digest")]
+    #[test_case(&["caudra", "computer", "update", "--stage-node", NODE_ARCHIVE, "--sha256", NODE_SHA, "--restart-node", "4"] ; "restart_without_id")]
+    #[test_case(&["caudra", "computer", "update", "--all", "--restart-node", "4"] ; "no_bulk_node_restart")]
     #[test_case(&["caudra", "computer", "update", "--all", "--for-computer", TEMPLATE_ID] ; "no_package_update_for_staging_target")]
     #[test_case(&["caudra", "computer", "update", "--stage-node", NODE_ARCHIVE, "--sha256", NODE_SHA, "--for-computer", COMPUTER] ; "stage_for_name")]
     #[test_case(&["caudra", "computer", "update", "--stage-node", NODE_ARCHIVE, "--sha256", "abcd"] ; "stage_short_digest")]

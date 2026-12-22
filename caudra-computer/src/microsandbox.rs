@@ -391,6 +391,15 @@ impl ComputerBackend for MicrosandboxBackend {
         NodeDevices::remove_after_stop(&self.context.config().home(), id).await
     }
 
+    async fn verify_node_disks(
+        &self,
+        name: &str,
+        id: ComputerId,
+        private_home: bool,
+    ) -> Result<(), BackendError> {
+        self.check_node_devices(name, id, private_home).await
+    }
+
     async fn start_node(
         &self,
         name: &str,

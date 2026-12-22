@@ -246,10 +246,18 @@ mod local {
             ComputerAction::Update {
                 stage_node: Some(archive),
                 for_computer: Some(id),
+                restart_node,
                 sha256,
                 json,
                 ..
-            } => return stage_node(&archive, sha256, json, Some((runtime, computers, id))),
+            } => {
+                return stage_node(
+                    &archive,
+                    sha256,
+                    json,
+                    Some((runtime, computers, id, restart_node)),
+                );
+            }
             ComputerAction::Update {
                 names,
                 restart_followers,

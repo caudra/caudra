@@ -75,7 +75,7 @@ impl ChannelKind {
             Self::Projects => "projects",
             Self::ComputerRevocations => "computer_revocations_v1",
             Self::ComputerTunnel => "computer_tunnel_v2",
-            Self::ComputerEnrollment => "computer_enrollment_v2",
+            Self::ComputerEnrollment => "computer_enrollment_v3",
             Self::Agent => "agent",
         }
     }

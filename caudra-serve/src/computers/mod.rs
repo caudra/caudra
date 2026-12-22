@@ -88,7 +88,7 @@ use unavailable::{ErrorReply, REASON_UNAVAILABLE, UNAVAILABLE_MESSAGE};
 pub(crate) use viewer::{DESKTOP_CONNECT_PATH, DESKTOP_PROTOCOL};
 
 pub(crate) const COMPUTER_PATH: &str = "/computers/{name}";
-const START_PATH: &str = "/computers/{name}/start";
+pub(crate) const START_PATH: &str = "/computers/{name}/start";
 const CANCEL_PATH: &str = "/computers/{name}/cancel";
 const RETRY_PATH: &str = "/computers/{name}/retry";
 pub(crate) const STOP_PATH: &str = "/computers/{name}/stop";

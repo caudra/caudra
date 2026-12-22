@@ -5,9 +5,7 @@ use caudra_computer::backend::ComputerState;
 use caudra_link::control::{ComputerBinding, Counter, read_json, write_json};
 use caudra_link::identity::{Locator, random_id};
 use caudra_link::{Channel, ChannelKind, LinkError, NodeId, OpenHeader, Result};
-use caudra_storage::computers::{
-    BootPurpose, ComputerKind, ComputerNode, ComputerStore, Lifecycle,
-};
+use caudra_storage::computers::{BootPurpose, ComputerKind, ComputerStore, Lifecycle};
 use caudra_storage::id::ComputerId;
 use caudra_storage::{StateDir, serve_lock_held};
 use serde::{Deserialize, Serialize};
@@ -15,7 +13,10 @@ use tokio::time::timeout;
 
 #[cfg(not(test))]
 use super::build;
-use super::{Forwarding, LinkHub, MAX_FRAME, PAIR_LIMIT, Target, blocking, denied, now_ms};
+use super::{
+    EXCHANGE, Forwarding, LinkHub, MAX_FRAME, NODE_UPDATE_LIMIT, PAIR_LIMIT, Target, blocking,
+    denied, now_ms,
+};
 use crate::computers::nodes::Registration;
 #[cfg(not(test))]
 use crate::computers::nodes::verify_cache;
@@ -46,6 +47,7 @@ pub(crate) struct Review {
     policy_revision: Counter,
     name: String,
     staged_revision: Option<u64>,
+    restart: bool,
 }
 
 #[derive(Clone, Deserialize, Serialize, PartialEq)]
@@ -75,6 +77,13 @@ pub(crate) enum RemoteAction {
         archive_sha256: [u8; 32],
         expected: Stage,
     },
+    Restart {
+        host: NodeId,
+        id: ComputerId,
+        name: String,
+        archive_sha256: [u8; 32],
+        expected: Stage,
+    },
     Disable {
         host: NodeId,
         id: ComputerId,
@@ -98,6 +107,7 @@ struct Inspect {
     archive_sha256: [u8; 32],
     enable: bool,
     stage: Option<Stage>,
+    restart: bool,
 }
 
 impl Inspect {
@@ -111,11 +121,12 @@ impl Inspect {
             && target.build == self.build
             && review.name == self.name
             && target.archive_sha256 == self.archive_sha256
+            && review.restart == self.restart
             && match (&self.stage, review.staged_revision) {
                 (Some(stage), Some(revision)) => {
                     stage.enrollment == binding.revision
                         && stage.boot == binding.boot
-                        && (stage.revision == revision
+                        && (!self.restart && stage.revision == revision
                             || stage.revision.checked_add(1) == Some(revision))
                 }
                 (None, None) => true,
@@ -149,6 +160,9 @@ impl Inspect {
             {
                 if let Some(stage) = &self.stage {
                     let repeated = node.archive_sha256 == self.archive_sha256
+                        && (!self.restart
+                            || node.restart_verified
+                                && node.restart_revision == Some(lifecycle.revision))
                         && stage.revision.checked_add(1) == Some(lifecycle.revision);
                     if stage.enrollment != node.revision
                         || stage.boot != lifecycle.boot
@@ -156,11 +170,13 @@ impl Inspect {
                     {
                         return Err(denied());
                     }
-                    staged_revision = Some(if node.archive_sha256 == self.archive_sha256 {
-                        lifecycle.revision
-                    } else {
-                        lifecycle.revision.checked_add(1).ok_or_else(denied)?
-                    });
+                    staged_revision = Some(
+                        if repeated || !self.restart && node.archive_sha256 == self.archive_sha256 {
+                            lifecycle.revision
+                        } else {
+                            lifecycle.revision.checked_add(1).ok_or_else(denied)?
+                        },
+                    );
                 }
                 node.revision
             }
@@ -186,6 +202,7 @@ impl Inspect {
             },
             name: self.name.clone(),
             staged_revision,
+            restart: self.restart,
         })
     }
 }
@@ -193,14 +210,6 @@ impl Inspect {
 impl Review {
     fn commit(&self, store: &mut ComputerStore, lifecycle: &Lifecycle) -> Result<()> {
         let binding = &self.target.binding;
-        let expected = ComputerNode {
-            hub: binding.hub,
-            host: binding.host,
-            computer: binding.computer,
-            revision: binding.revision,
-            expires_at: binding.expires_at,
-            archive_sha256: self.target.archive_sha256,
-        };
         if binding.boot != lifecycle.boot
             || binding.computer != lifecycle.computer
             || binding.expires_at != lifecycle.launch.deadline_ms
@@ -221,8 +230,13 @@ impl Review {
         if store
             .node_for_boot(binding.computer, binding.boot, now_ms())
             .map_err(io::Error::other)?
-            .as_ref()
-            != Some(&expected)
+            .is_none_or(|node| {
+                node.hub != binding.hub
+                    || node.host != binding.host
+                    || node.revision != binding.revision
+                    || node.expires_at != binding.expires_at
+                    || node.archive_sha256 != self.target.archive_sha256
+            })
         {
             return Err(denied());
         }
@@ -239,7 +253,9 @@ fn owned_store(state: &StateDir) -> Result<ComputerStore> {
 
 impl Forwarding {
     pub(super) async fn enrollment(self: &Arc<Self>, channel: &mut Channel) -> Result<()> {
-        let inspect: Inspect = read_json(channel, MAX_FRAME).await?;
+        let inspect: Inspect = timeout(EXCHANGE, read_json(channel, MAX_FRAME))
+            .await
+            .map_err(|_| LinkError::Timeout)??;
         if inspect.hub != self.hub
             || inspect.host != self.host
             || inspect.epoch != self.epoch
@@ -250,9 +266,14 @@ impl Forwarding {
         }
         let computers = self.service.computers().await.map_err(|_| denied())?;
         let vm = computers.get(&inspect.name).await.map_err(|_| denied())?;
+        let target_state = if inspect.restart {
+            ComputerState::Running
+        } else {
+            ComputerState::Stopped
+        };
         if vm.record.id != inspect.id
-            || inspect.stage.is_some()
-                && (!inspect.enable || vm.state != Some(ComputerState::Stopped))
+            || inspect.restart && inspect.stage.is_none()
+            || inspect.stage.is_some() && (!inspect.enable || vm.state != Some(target_state))
             || vm.settings.node_user().is_none()
             || !matches!(
                 vm.state,
@@ -264,6 +285,7 @@ impl Forwarding {
         let lifecycle = vm.lifecycle;
         let state = self.state.clone();
         let enable = inspect.enable;
+        let expected = inspect.stage.as_ref().map(|stage| stage.revision);
         let forwarding = Arc::clone(self);
         let (review, lifecycle) = blocking(move || {
             verify_cache(inspect.archive_sha256).map_err(|_| denied())?;
@@ -273,24 +295,39 @@ impl Forwarding {
         .await??;
         write_json(channel, &review, MAX_FRAME).await?;
         if enable {
-            let approved: Review = read_json(channel, MAX_FRAME).await?;
+            let approved: Review = timeout(EXCHANGE, read_json(channel, MAX_FRAME))
+                .await
+                .map_err(|_| LinkError::Timeout)??;
             if approved != review || self.policy.snapshot().revision != review.policy_revision {
                 return Err(denied());
             }
-            if approved.staged_revision.is_some() {
+            if let Some(expected) = expected {
                 let forwarding = Arc::clone(self);
-                computers
-                    .stage_linked_node(
-                        approved.target.binding,
-                        lifecycle,
-                        approved.target.archive_sha256,
-                        move || {
-                            matches!(serve_lock_held(&forwarding.state), Ok(false))
-                                && forwarding.policy.snapshot().revision == approved.policy_revision
-                        },
-                    )
-                    .await
-                    .map_err(|_| denied())?;
+                let authorized = move || {
+                    matches!(serve_lock_held(&forwarding.state), Ok(false))
+                        && forwarding.policy.snapshot().revision == approved.policy_revision
+                };
+                let target = approved.target;
+                if approved.restart {
+                    computers
+                        .restart_linked_node(
+                            target.binding,
+                            expected,
+                            target.archive_sha256,
+                            authorized,
+                        )
+                        .await
+                } else {
+                    computers
+                        .stage_linked_node(
+                            target.binding,
+                            lifecycle,
+                            target.archive_sha256,
+                            authorized,
+                        )
+                        .await
+                }
+                .map_err(|_| denied())?;
             } else {
                 let forwarding = Arc::clone(self);
                 blocking(move || {
@@ -312,6 +349,7 @@ impl LinkHub {
     pub(crate) async fn remote_node(&self, action: RemoteAction) -> Result<Registration> {
         let hub = self.own_id();
         let pairing = Arc::clone(&self.pairing);
+        let restart = matches!(action, RemoteAction::Restart { .. });
         let (host, id, name, archive_sha256, approved, stage) = match action {
             RemoteAction::Review {
                 host,
@@ -320,6 +358,13 @@ impl LinkHub {
                 archive_sha256,
             } => (host, id, name, archive_sha256, None, None),
             RemoteAction::Stage {
+                host,
+                id,
+                name,
+                archive_sha256,
+                expected,
+            }
+            | RemoteAction::Restart {
                 host,
                 id,
                 name,
@@ -396,6 +441,7 @@ impl LinkHub {
             archive_sha256,
             enable: approved.is_some() || stage.is_some(),
             stage,
+            restart,
         };
         if approved
             .as_ref()
@@ -410,7 +456,12 @@ impl LinkHub {
             }
             Ok(())
         };
-        timeout(PAIR_LIMIT, async {
+        let limit = if restart {
+            NODE_UPDATE_LIMIT
+        } else {
+            PAIR_LIMIT
+        };
+        timeout(limit, async {
             let header = OpenHeader::new(
                 ChannelKind::ComputerEnrollment,
                 random_id()?.to_string(),
@@ -434,6 +485,7 @@ impl LinkHub {
             }
             let binding = review.target.binding.clone();
             let enrollment = binding.revision;
+            let boot = binding.boot;
             let revision = review.staged_revision;
             blocking(move || {
                 if let Some(revision) = revision {
@@ -441,6 +493,7 @@ impl LinkHub {
                         &binding,
                         revision,
                         archive_sha256,
+                        restart,
                         now_ms(),
                     );
                 }
@@ -463,6 +516,7 @@ impl LinkHub {
                         &saved.target.binding,
                         revision,
                         archive_sha256,
+                        restart,
                         now_ms(),
                     );
                 }
@@ -472,7 +526,13 @@ impl LinkHub {
             })
             .await??;
             self.computer_changed();
-            Ok(if revision.is_some() {
+            Ok(if restart {
+                Registration::InstallationVerified {
+                    enrollment,
+                    boot,
+                    archive_sha256,
+                }
+            } else if revision.is_some() {
                 Registration::Staged {
                     enrollment,
                     archive_sha256,

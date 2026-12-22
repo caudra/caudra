@@ -45,7 +45,7 @@ use crate::computer_reach::{LINKED_UNREACHABLE, forwarded};
 use crate::computers::{
     COMPUTER_PATH, COMPUTERS_PATH, ComputerService, DESKTOP_ANOTHER_RUN, DESKTOP_CONNECT_PATH,
     DESKTOP_PROTOCOL, DESKTOP_TICKET_PATH, IMAGES_PATH, INITIAL_HOME_PATH, NAME_PLACEHOLDER,
-    SIZE_PATH, SIZE_PLAN_PATH, STOP_PATH, TEMPLATES_PATH,
+    SIZE_PATH, SIZE_PLAN_PATH, START_PATH, STOP_PATH, TEMPLATES_PATH,
     TERMINALS_PATH as COMPUTER_TERMINALS_PATH,
 };
 use crate::events::COMPUTERS_EVENT;
@@ -404,6 +404,7 @@ fn remote_enrollment_requires_consent_and_revokes_while_offline() {
     let hub = linked.rig.hub.server.links().unwrap().own_id();
     let host = linked.node.identity.public().node_id();
     let stop = linked.path(&of(STOP_PATH));
+    let start = linked.path(&of(START_PATH));
     let Linked {
         rig,
         mut node,
@@ -501,7 +502,57 @@ fn remote_enrollment_requires_consent_and_revokes_while_offline() {
     let mut inspect = inspect;
     inspect["archive_sha256"] = json!(REPLACEMENT);
     assert!(call(inspect.clone()).status.is_success());
+    let restart = |boot, revision, digest| {
+        call(
+            json!({"action":"restart", "host":host, "id":computer, "name":NAME,
+        "archive_sha256":digest, "expected":{"enrollment":binding.revision, "boot":boot, "revision":revision}}),
+        )
+    };
+    let stopped = store.lifecycle(computer).unwrap().unwrap();
+    assert!(
+        !restart(stopped.boot, revision(), ARCHIVE)
+            .status
+            .is_success()
+    );
+    let started = rig.send(Method::POST, &start, None);
+    assert_eq!(started.status, StatusCode::OK, "{}", started.body);
+    let current = store.lifecycle(computer).unwrap().unwrap();
+    assert!(current.boot > stopped.boot);
+    assert!(
+        !restart(stopped.boot, current.revision, ARCHIVE)
+            .status
+            .is_success()
+    );
+    assert!(
+        !restart(current.boot, current.revision, [0; 32])
+            .status
+            .is_success()
+    );
+    let verified = restart(current.boot, current.revision, ARCHIVE);
+    assert_eq!(verified.status, StatusCode::OK, "{}", verified.body);
+    assert_eq!(json_of(&verified)[STATE_FIELD], "installation_verified");
+    assert_eq!(
+        json_of(&verified),
+        json_of(&restart(current.boot, current.revision, ARCHIVE))
+    );
+    assert!(
+        !restart(current.boot, current.revision, REPLACEMENT)
+            .status
+            .is_success()
+    );
+    assert_eq!(revision(), current.revision + 1);
+    let binding = store
+        .node_for_boot(computer, current.boot, now_ms())
+        .unwrap()
+        .unwrap();
+    assert!(binding.restart_verified);
+    assert_eq!(binding.archive_sha256, ARCHIVE);
     policy.set_paused(true).unwrap();
+    assert!(
+        !restart(current.boot, revision(), REPLACEMENT)
+            .status
+            .is_success()
+    );
     assert!(!call(inspect).status.is_success());
     assert!(!stage(revision(), ARCHIVE).status.is_success());
     node.lose(open);

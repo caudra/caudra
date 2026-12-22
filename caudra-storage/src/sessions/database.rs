@@ -188,10 +188,21 @@ macro_rules! hooks_downgrade {
 }
 
 #[cfg(test)]
+macro_rules! node_restart_downgrade {
+    () => {
+        "ALTER TABLE computer_nodes DROP COLUMN restart_verified;\n\
+         ALTER TABLE computer_nodes DROP COLUMN restart_revision;\n"
+    };
+}
+
+#[cfg(test)]
 macro_rules! computer_nodes_downgrade {
     () => {
-        "DROP TRIGGER computer_node_removed; DROP TRIGGER computer_node_discarded;\n\
+        concat!(
+            node_restart_downgrade!(),
+            "DROP TRIGGER computer_node_removed; DROP TRIGGER computer_node_discarded;\n\
          DROP TABLE computer_nodes;\n"
+        )
     };
 }
 
@@ -912,7 +923,7 @@ const BUCKET_COLUMNS: &str = "bucket_start, provider, provider_account, model, c
     subscription, input_tokens, output_tokens, cache_creation, cache_read, cost, priced_turns, unpriced_turns,
     project, worktree";
 
-const SCHEMA_VERSION: i64 = COMPUTER_NODES_VERSION;
+const SCHEMA_VERSION: i64 = NODE_RESTART_VERSION;
 const PROVIDER_ACCOUNTS_VERSION: i64 = 85;
 const REASONING_ESTIMATED_VERSION: i64 = 86;
 const ENDPOINT_USAGE_VERSION: i64 = 87;
@@ -923,6 +934,7 @@ const COMPUTER_LIFECYCLES_VERSION: i64 = 91;
 const INFERENCE_VERSION: i64 = 92;
 const BOOT_PURPOSE_VERSION: i64 = 93;
 const COMPUTER_NODES_VERSION: i64 = 94;
+const NODE_RESTART_VERSION: i64 = 95;
 const APPLICATION_ID: i64 = i32::from_be_bytes(*b"CAUD") as i64;
 /// Pages copied per step of the pre-migration backup. The whole file is copied
 /// under the initialization lock, so this only bounds how long the backup holds
@@ -2015,6 +2027,11 @@ const MIGRATIONS: &[Migration] = &[
         to: COMPUTER_NODES_VERSION,
         sql: crate::computers::NODE_BINDINGS,
     },
+    Migration {
+        from: COMPUTER_NODES_VERSION,
+        to: NODE_RESTART_VERSION,
+        sql: crate::computers::NODE_RESTART,
+    },
 ];
 
 /// Schema 87: a named endpoint's spend is filed under `<class>:<name>`, never
@@ -2554,6 +2571,7 @@ fn full_schema() -> String {
             crate::usage_ledger::inference::TABLES,
             crate::computers::BOOT_PURPOSE,
             crate::computers::NODE_BINDINGS,
+            crate::computers::NODE_RESTART,
         ]
         .concat(),
         usage_ledger = provider_account_names(USAGE_LEDGER_TABLE),
@@ -21346,6 +21364,7 @@ CREATE TABLE subagent_history_items (
         connection
             .execute_batch(
                 &full_schema()
+                    .replace(crate::computers::NODE_RESTART, "")
                     .replace(crate::computers::NODE_BINDINGS, "")
                     .replace(crate::computers::BOOT_PURPOSE, "")
                     .replace(crate::usage_ledger::inference::TABLES, "")
@@ -21515,6 +21534,7 @@ CREATE TABLE subagents (
         connection
             .execute_batch(
                 &full_schema()
+                    .replace(crate::computers::NODE_RESTART, "")
                     .replace(crate::computers::NODE_BINDINGS, "")
                     .replace(crate::computers::BOOT_PURPOSE, "")
                     .replace(crate::usage_ledger::inference::TABLES, "")

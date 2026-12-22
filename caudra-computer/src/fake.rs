@@ -522,6 +522,21 @@ impl ComputerBackend for FakeBackend {
         Ok(())
     }
 
+    async fn verify_node_disks(
+        &self,
+        name: &str,
+        id: ComputerId,
+        private_home: bool,
+    ) -> Result<(), BackendError> {
+        if private_home {
+            self.verify_boot_home(name, id).await?;
+        }
+        if self.node_disks(name) != Some(id) {
+            return Err(BackendError::NotFound(name.into()));
+        }
+        Ok(())
+    }
+
     async fn reconcile_local_node(
         &self,
         name: &str,
@@ -530,12 +545,7 @@ impl ComputerBackend for FakeBackend {
         user: &str,
         digest: [u8; 32],
     ) -> Result<(), BackendError> {
-        if private_home {
-            self.verify_boot_home(name, id).await?;
-        }
-        if self.node_disks(name) != Some(id) {
-            return Err(BackendError::NotFound(name.into()));
-        }
+        self.verify_node_disks(name, id, private_home).await?;
         self.state()
             .node_installs
             .push((id, user.to_owned(), digest));

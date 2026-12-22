@@ -284,6 +284,126 @@ fn staging_a_node_archive_preserves_the_pairing_and_waits_for_a_normal_boot() {
     });
 }
 
+#[test_case(ARCHIVE; "repair_the_same_build")]
+#[test_case([9; 32]; "select_another_archive")]
+fn restarting_a_node_fences_the_old_process_but_keeps_the_boot(digest: [u8; 32]) {
+    let fixture = Fixture::new();
+    user_image(&fixture, Some(IMAGE_USER));
+    block_on(async {
+        let owner = fixture.open().await;
+        let other = fixture.open().await;
+        let vm = owner
+            .create(online(NAME, Some(Policy::offline())))
+            .await
+            .unwrap();
+        let id = vm.record.id;
+        let binding = enroll(&fixture, &vm);
+        let restart = |revision, digest| {
+            other.restart_node(id, revision, digest, |node, _| node.host == node.hub)
+        };
+        assert!(restart(binding.revision, digest).await.is_err());
+        assert_eq!(
+            owner.lifecycle(id).await.unwrap().revision,
+            binding.revision
+        );
+        owner.stop(NAME, None).await.unwrap();
+        owner.start(NAME, None).await.unwrap();
+        let before = owner.lifecycle(id).await.unwrap();
+        let revision = before.revision;
+        let active = owner.begin_node_work(&binding, before.boot).await.unwrap();
+        assert!(matches!(
+            restart(revision, digest).await,
+            Err(RegistryError::Busy(_))
+        ));
+        drop(active);
+        assert!(restart(revision + 1, digest).await.is_err());
+        assert!(
+            other
+                .restart_node(id, revision, digest, |_, _| false)
+                .await
+                .is_err()
+        );
+        assert_eq!(owner.lifecycle(id).await.unwrap(), before);
+        let terminal = owner.access(NAME, Some(&id)).await.unwrap();
+        restart(revision, digest).await.unwrap();
+        restart(revision, digest).await.unwrap();
+        assert!(restart(revision, [0; 32]).await.is_err());
+        assert_eq!(
+            fixture.backend.node_installs(),
+            [
+                (id, IMAGE_USER.to_owned(), ARCHIVE),
+                (id, IMAGE_USER.to_owned(), digest)
+            ]
+        );
+        assert!(
+            owner
+                .check_node_boot(NAME, &binding, before.boot)
+                .await
+                .is_err()
+        );
+        let store = ComputerStore::open(&fixture.state).unwrap();
+        let updated = store
+            .node_for_boot(id, before.boot, now_millis())
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated.revision, binding.revision);
+        assert_eq!(updated.restart_revision, Some(revision + 1));
+        assert!(updated.restart_verified);
+        assert_eq!(updated.archive_sha256, digest);
+        owner
+            .check_node_boot(NAME, &updated, before.boot)
+            .await
+            .unwrap();
+        assert_eq!(owner.lifecycle(id).await.unwrap().boot, before.boot);
+        assert_eq!(saved_policy(&owner, NAME).await, Policy::offline());
+        drop(terminal);
+        owner.stop(NAME, None).await.unwrap();
+        assert!(restart(revision + 1, digest).await.is_err());
+    });
+}
+
+#[test]
+fn a_restart_without_confirmation_cannot_replay_or_report_success() {
+    let fixture = Fixture::new();
+    user_image(&fixture, Some(IMAGE_USER));
+    block_on(async {
+        let owner = fixture.open().await;
+        let vm = owner
+            .create(online(NAME, Some(Policy::offline())))
+            .await
+            .unwrap();
+        let id = vm.record.id;
+        let binding = enroll(&fixture, &vm);
+        owner.stop(NAME, None).await.unwrap();
+        owner.start(NAME, None).await.unwrap();
+        let reviewed = owner.lifecycle(id).await.unwrap();
+        let mut store = ComputerStore::open(&fixture.state).unwrap();
+        let pending = store
+            .claim_node_restart(
+                &reviewed,
+                &binding,
+                reviewed.revision,
+                ARCHIVE,
+                now_millis(),
+            )
+            .unwrap()
+            .unwrap();
+        assert!(
+            owner
+                .restart_node(id, reviewed.revision, ARCHIVE, |_, _| true)
+                .await
+                .is_err()
+        );
+        assert_eq!(fixture.backend.node_installs().len(), 1);
+        store.revoke_node(&pending).unwrap();
+        assert!(
+            store
+                .verify_node_restart(&pending, reviewed.boot, now_millis())
+                .is_err()
+        );
+    });
+}
+
 #[test]
 fn node_work_and_package_upgrades_exclude_each_other_across_processes() {
     let fixture = Fixture::new();

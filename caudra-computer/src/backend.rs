@@ -642,6 +642,12 @@ pub trait ComputerBackend: Send + Sync {
         enabled: bool,
     ) -> Result<(), BackendError>;
     async fn remove_node_disks(&self, id: ComputerId) -> Result<(), BackendError>;
+    async fn verify_node_disks(
+        &self,
+        name: &str,
+        id: ComputerId,
+        private_home: bool,
+    ) -> Result<(), BackendError>;
     async fn start_node(
         &self,
         _name: &str,

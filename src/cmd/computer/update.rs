@@ -38,13 +38,25 @@ pub(super) fn stage_node(
     archive: &Path,
     digest: Option<[u8; 32]>,
     json: bool,
-    target: Option<(&Runtime, &Computers, ComputerId)>,
+    target: Option<(&Runtime, &Computers, ComputerId, Option<u64>)>,
 ) -> Result<ExitCode> {
     let pin = BuildPin::for_local_hub(GuestTarget::native()?, digest.ok_or_eyre(NEED_DIGEST)?)?;
     let verified = pin.stage_file(&home::resolve()?, archive)?;
     let asset = pin.asset_name();
     let sha256 = verified.archive_sha256();
-    if let Some((runtime, computers, id)) = target {
+    if let Some((runtime, computers, id, Some(revision))) = target {
+        runtime.block_on(computers.restart_local_node(id, revision, &verified))?;
+        if json {
+            println!(
+                "{}",
+                json!({"asset":asset, "sha256":sha256, "computer":id, "installation_verified":true, "restart_requested":true})
+            );
+        } else {
+            println!(
+                "Verified {asset} on {id}. The local hub will reconnect the node. The computer stayed running."
+            );
+        }
+    } else if let Some((runtime, computers, id, None)) = target {
         runtime.block_on(computers.stage_local_node(id, None, &verified))?;
         if json {
             println!(

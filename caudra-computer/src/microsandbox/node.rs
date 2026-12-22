@@ -148,11 +148,17 @@ impl NodeDevices {
     }
 
     pub(super) async fn remove_after_stop(home: &Path, id: ComputerId) -> Result<(), BackendError> {
+        Self::after_release(|| Self::try_remove(home, id)).await?
+    }
+
+    async fn after_release<T>(
+        mut acquire: impl FnMut() -> io::Result<T>,
+    ) -> Result<T, BackendError> {
         timeout(RELEASE_LIMIT, async {
             loop {
-                match Self::try_remove(home, id) {
+                match acquire() {
                     Err(error) if error.kind() == ErrorKind::WouldBlock => sleep(RETRY_LOCK).await,
-                    result => return result.map_err(link_error)?,
+                    result => return result.map_err(link_error),
                 }
             }
         })
@@ -259,9 +265,7 @@ fn node_options(target: &str) -> MountOptions {
 }
 
 fn link_error(error: io::Error) -> BackendError {
-    BackendError::Runtime(format!(
-        "cannot remove the computer's private link: {error}"
-    ))
+    BackendError::Runtime(format!("cannot lock the computer's private link: {error}"))
 }
 
 struct LinkLock {

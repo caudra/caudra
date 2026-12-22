@@ -697,7 +697,7 @@ mod tests {
         registry.reserve(&vm, Some(FIRST), PAIRED_AT).unwrap();
         assert!(
             registry
-                .check_remote_stage(&vm, revision, NEXT, LATER)
+                .check_remote_stage(&vm, revision, NEXT, false, LATER)
                 .is_err()
         );
         registry.confirm_remote(&vm, FIRST, LATER).unwrap();
@@ -716,16 +716,21 @@ mod tests {
         registry.activate_computer(&vm, LATER).unwrap();
         registry.pair_computer(&vm, &guest, LATER).unwrap();
         registry
-            .confirm_remote_stage(&vm, revision, NEXT, LATER)
+            .confirm_remote_stage(&vm, revision, NEXT, false, LATER)
             .unwrap();
         let reopened = NodeRegistry::open(&directory.path().canonicalize().unwrap()).unwrap();
         reopened
-            .confirm_remote_stage(&vm, revision, NEXT, LATER)
+            .confirm_remote_stage(&vm, revision, NEXT, false, LATER)
             .unwrap();
+        assert!(
+            reopened
+                .confirm_remote_stage(&vm, revision + 1, FIRST, true, LATER)
+                .is_err()
+        );
         assert!(reopened.activate_computer(&vm, LATER).is_err());
         assert!(
             reopened
-                .confirm_remote_stage(&vm, revision, FIRST, LATER)
+                .confirm_remote_stage(&vm, revision, FIRST, false, LATER)
                 .is_err()
         );
         assert_eq!(
@@ -734,10 +739,23 @@ mod tests {
         );
         let stopped = vm.clone();
         vm.boot += 1;
+        reopened
+            .confirm_remote_stage(&vm, revision + 1, FIRST, true, LATER)
+            .unwrap();
+        let reopened = NodeRegistry::open(&directory.path().canonicalize().unwrap()).unwrap();
         assert!(!reopened.activate_computer(&vm, LATER).unwrap());
         assert!(
             reopened
-                .confirm_remote_stage(&stopped, revision + 1, FIRST, LATER)
+                .confirm_remote_stage(&stopped, revision + 1, FIRST, false, LATER)
+                .is_err()
+        );
+        reopened
+            .confirm_remote_stage(&vm, revision + 1, FIRST, true, LATER)
+            .unwrap();
+        assert!(!reopened.activate_computer(&vm, LATER).unwrap());
+        assert!(
+            reopened
+                .confirm_remote_stage(&vm, revision, NEXT, false, LATER)
                 .is_err()
         );
         reopened.authorize_computer(&vm, &guest, LATER).unwrap();
