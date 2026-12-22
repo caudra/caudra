@@ -110,9 +110,70 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           ATTRIBUTION_LAYOUT: ${{ needs.validate.outputs.attribution-layout }}
 
+  computer-images:
+    name: Build ${{ matrix.image }} (${{ matrix.arch }})
+    needs: [validate, verify-rust]
+    runs-on: ${{ fromJSON(needs.validate.outputs.runners)[matrix.runner] }}
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [desktop-kali, dev-kali]
+        arch: [amd64, arm64]
+        include:
+          - arch: amd64
+            runner: linux_x64
+          - arch: arm64
+            runner: linux_arm64
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Free disk space for the image
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache
+      - name: Build and push unless this version is published
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          docker buildx create --use
+          python3 scripts/computer_images.py build --image ${{ matrix.image }} --arch ${{ matrix.arch }} --push
+
+  computer-catalog:
+    name: Publish the computer images
+    needs: [validate, computer-images]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Publish both platforms and pin them in the catalog
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          python3 scripts/computer_images.py publish
+      - uses: actions/upload-artifact@v7
+        with:
+          name: computer-catalog
+          path: computer-images/catalog.json
+          if-no-files-found: error
+          overwrite: true
+
   build-linux:
     name: Build (${{ matrix.target }})
-    needs: [validate, create-release]
+    needs: [validate, create-release, computer-catalog]
     runs-on: ${{ fromJSON(needs.validate.outputs.runners)[matrix.runner] }}
     env:
       ATTRIBUTION_LAYOUT: ${{ needs.validate.outputs.attribution-layout }}
@@ -131,6 +192,12 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+
+      - name: Embed the catalog of the published computer images
+        uses: actions/download-artifact@v8
+        with:
+          name: computer-catalog
+          path: computer-images
 
       - uses: ./.github/actions/web-ui
         with:
@@ -288,7 +355,7 @@ jobs:
 
   build-other:
     name: Build (${{ matrix.target }})
-    needs: [validate, create-release]
+    needs: [validate, create-release, computer-catalog]
     runs-on: ${{ fromJSON(needs.validate.outputs.runners)[matrix.runner] }}
     env:
       ATTRIBUTION_LAYOUT: ${{ needs.validate.outputs.attribution-layout }}
@@ -309,6 +376,12 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+
+      - name: Embed the catalog of the published computer images
+        uses: actions/download-artifact@v8
+        with:
+          name: computer-catalog
+          path: computer-images
 
       - uses: actions/setup-python@v7
         with:

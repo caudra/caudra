@@ -1151,11 +1151,18 @@ class ReleaseWorkflowTests(unittest.TestCase):
                     "runs-on: ${{ fromJSON(needs.validate.outputs.runners)[matrix.runner] }}",
                     body,
                 )
-                self.assertIn("needs: [validate, create-release]", body)
+                self.assertIn(
+                    "needs: [validate, create-release, computer-catalog]", body
+                )
                 entries = re.findall(r"- target: (\S+)\n\s+runner: (\S+)", body)
                 for target, runner in entries:
                     self.assertNotIn(target, targets)
                     targets[target] = runner
+            elif job == "computer-images":
+                self.assertIn(
+                    "runs-on: ${{ fromJSON(needs.validate.outputs.runners)[matrix.runner] }}",
+                    body,
+                )
             elif "runs-on:" in body:
                 self.assertEqual(
                     re.findall(r"(?m)^    runs-on: (\S+)$", body),
