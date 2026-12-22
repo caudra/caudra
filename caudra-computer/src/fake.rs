@@ -6,6 +6,7 @@ mod templates;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::File;
+use std::future::pending;
 use std::io::{BufReader, Read, Write};
 use std::mem;
 use std::path::{Path, PathBuf};
@@ -144,6 +145,8 @@ struct FakeState {
     held_create: Option<(Progress, Arc<Notify>)>,
     /// What the next save of a size tells once it waits, and what lets it go on.
     held_save: Option<(Arc<Notify>, Arc<Notify>)>,
+    /// What the next capture tells once it holds its disk and waits, as a long capture does.
+    held_capture: Option<Arc<Notify>>,
     /// How long each step of a create's download takes, for an image not on this machine.
     download_pace: Option<Duration>,
     /// How many starts to come find a published port taken, as if another process held it.
@@ -308,6 +311,13 @@ impl FakeBackend {
         release
     }
 
+    /// Makes the next capture take its disk, notify the answer, and then wait for good.
+    pub fn hold_next_capture(&self) -> Arc<Notify> {
+        let waiting = Arc::new(Notify::new());
+        self.state().held_capture = Some(Arc::clone(&waiting));
+        waiting
+    }
+
     /// Makes the next save of a size notify the first [`Notify`] and wait for the second.
     pub fn hold_next_save(&self) -> (Arc<Notify>, Arc<Notify>) {
         let (waiting, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
@@ -462,7 +472,15 @@ impl ComputerBackend for FakeBackend {
     }
 
     async fn capture(&self, name: &str, group: &str) -> Result<Capture, BackendError> {
-        self.state().capture(name, group)
+        let (capture, held) = {
+            let mut state = self.state();
+            (state.capture(name, group)?, state.held_capture.take())
+        };
+        if let Some(waiting) = held {
+            waiting.notify_one();
+            pending::<()>().await;
+        }
+        Ok(capture)
     }
 
     async fn recover_capture(
@@ -1193,7 +1211,7 @@ impl ExecRun for FakeRun {
     /// The canned events, then, for a command that hangs, nothing until it is killed.
     async fn next(&mut self) -> Result<Option<ExecEvent>, BackendError> {
         match self.events.pop_front() {
-            None if self.hangs => std::future::pending().await,
+            None if self.hangs => pending().await,
             event => Ok(event),
         }
     }

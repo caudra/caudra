@@ -45,8 +45,8 @@ const JOURNAL_VERSION: u32 = 3;
 const JOURNAL: &str = "journal.json";
 const GROUP_PREFIX: &str = "transfer-";
 const EXPIRY: Duration = Duration::from_secs(24 * 60 * 60);
-/// How long an abort waits for a stopped upload to let go of its stage.
-const UPLOAD_STOP: Duration = Duration::from_secs(10);
+/// How long an abort waits for a stopped upload or capture to let go of its stage.
+const ABORT_WAIT: Duration = Duration::from_secs(10);
 const PRIVATE_DIRECTORY: u32 = 0o700;
 const PRIVATE_FILE: u32 = 0o600;
 const OTHER_ACCESS: u32 = 0o077;
@@ -167,46 +167,47 @@ struct Stage {
     journal: Journal,
 }
 
-/// The uploads under way, by import, so an abort can end one whose sender went quiet.
+/// The uploads and captures under way, by stage, so an abort can end one whose sender went
+/// quiet or whose transfer was cancelled.
 #[derive(Default)]
-pub(super) struct Uploads(Mutex<HashMap<ComputerId, Arc<watch::Sender<bool>>>>);
+pub(super) struct Underway(Mutex<HashMap<ComputerId, Arc<watch::Sender<bool>>>>);
 
-/// Unlists its upload when the upload ends.
-struct Upload<'a> {
-    uploads: &'a Uploads,
+/// Unlists its work when the work ends.
+struct Listed<'a> {
+    underway: &'a Underway,
     id: ComputerId,
     stop: Arc<watch::Sender<bool>>,
 }
 
-impl Uploads {
+impl Underway {
     fn map(&self) -> MutexGuard<'_, HashMap<ComputerId, Arc<watch::Sender<bool>>>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn list(&self, id: ComputerId, stop: Arc<watch::Sender<bool>>) -> Upload<'_> {
+    fn list(&self, id: ComputerId, stop: Arc<watch::Sender<bool>>) -> Listed<'_> {
         self.map().insert(id, Arc::clone(&stop));
-        Upload {
-            uploads: self,
+        Listed {
+            underway: self,
             id,
             stop,
         }
     }
 
-    /// Ends the upload into `id`, if one runs, and waits until it lets go of the stage.
+    /// Ends the work on stage `id`, if any runs, and waits until it lets go of the stage.
     async fn stop(&self, id: ComputerId) {
         let Some(stop) = self.map().get(&id).cloned() else {
             return;
         };
         stop.send_replace(true);
-        if timeout(UPLOAD_STOP, stop.closed()).await.is_err() {
-            tracing::warn!(%id, "a cancelled upload is still writing");
+        if timeout(ABORT_WAIT, stop.closed()).await.is_err() {
+            tracing::warn!(%id, "a cancelled transfer stage is still in use");
         }
     }
 }
 
-impl Drop for Upload<'_> {
+impl Drop for Listed<'_> {
     fn drop(&mut self) {
-        let mut map = self.uploads.map();
+        let mut map = self.underway.map();
         if map
             .get(&self.id)
             .is_some_and(|s| Arc::ptr_eq(s, &self.stop))
@@ -518,16 +519,26 @@ impl Computers {
         job: Option<ComputerId>,
         stage: Option<ComputerId>,
     ) -> Result<ExportTicket, RegistryError> {
+        // Dropped after the cleanup, so an abort waiting on it finds the stage gone.
+        let stop = Arc::new(watch::Sender::new(false));
+        let mut stopped = stop.subscribe();
         let mut stage = Stage::create(&self.staging()?, stage, Phase::Exporting, None, job)?;
-        let exported = match source {
-            ExportSource::Computer { computer } => {
-                self.export_computer(&stage, computer, target_holds, job)
-                    .await
+        let _capture = self.underway.list(stage.id, stop);
+        let export = async {
+            match source {
+                ExportSource::Computer { computer } => {
+                    self.export_computer(&stage, computer, target_holds, job)
+                        .await
+                }
+                ExportSource::Template { template, version } => {
+                    self.export_template(&stage, template, version, target_holds)
+                        .await
+                }
             }
-            ExportSource::Template { template, version } => {
-                self.export_template(&stage, template, version, target_holds)
-                    .await
-            }
+        };
+        let exported = tokio::select! {
+            exported = export => exported,
+            _ = stopped.changed() => Err(invalid(ABORTED)),
         };
         let mut manifest = match exported {
             Ok(manifest) => manifest,
@@ -755,7 +766,7 @@ impl Computers {
         if file.metadata().map_err(storage)?.len() != range.start {
             return Err(invalid(OFFSET));
         }
-        let _upload = self.uploads.list(id, stop);
+        let _upload = self.underway.list(id, stop);
         let mut file = AsyncFile::from_std(file);
         let mut remaining = range.end - range.start;
         loop {
@@ -872,7 +883,7 @@ impl Computers {
 
     pub async fn abort_import(&self, id: ComputerId) -> Result<(), RegistryError> {
         let root = self.staging()?;
-        self.uploads.stop(id).await;
+        self.underway.stop(id).await;
         if !root.join(id.to_string()).try_exists().map_err(storage)? {
             return Ok(());
         }
@@ -886,8 +897,10 @@ impl Computers {
         self.cleanup(&stage).await
     }
 
+    /// Stops a capture still under way first, so a cancelled transfer frees its source at once.
     pub async fn delete_export(&self, id: ComputerId) -> Result<(), RegistryError> {
         let root = self.staging()?;
+        self.underway.stop(id).await;
         if !root.join(id.to_string()).try_exists().map_err(storage)? {
             return Ok(());
         }

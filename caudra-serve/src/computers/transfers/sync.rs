@@ -22,8 +22,8 @@ use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    AppState, CHANGED, Caller, EXPORTS, IMPORTS, MirrorPlan, Phase, Principal, Refusal, Relay,
-    Remote, conflict, report, upgrade,
+    AppState, CANCELLED, CHANGED, Caller, EXPORTS, IMPORTS, MirrorPlan, Phase, Principal, Refusal,
+    Relay, Remote, conflict, report, upgrade,
 };
 use crate::computers::relay::RelayError;
 use crate::computers::transfer::MIRRORS;
@@ -464,8 +464,14 @@ impl Subscription {
                     "protocol":TRANSFER_PROTOCOL,"template":template,"version":version,
                     "target_holds":holds,"stage":stage,
                 });
-                let export: ExportTicket =
-                    serde_json::from_value(home.post(EXPORTS, capture).await?).map_err(text)?;
+                let reply = tokio::select! {
+                    reply = home.post(EXPORTS, capture) => reply?,
+                    () = cancel.cancelled() => {
+                        self.discard(state, home, target).await?;
+                        return Err(CANCELLED.into());
+                    }
+                };
+                let export: ExportTicket = serde_json::from_value(reply).map_err(text)?;
                 self.pending.as_mut().ok_or(CHANGED)?.manifest = Some(export.manifest);
                 self.save(state)?;
             }

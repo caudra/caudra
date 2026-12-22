@@ -580,6 +580,24 @@ fn transfer_cancel_during_stream_releases_the_fence_and_restarts_the_source(item
     assert_eq!(targets(&linked), json!([]));
 }
 
+/// The node's capture never ends on its own, so only the cancel can end it.
+#[test]
+fn transfer_cancel_during_capture_stops_it_and_restarts_the_source() {
+    let (linked, service) = computing();
+    let backend = service.fake_backend().unwrap();
+    let capturing = backend.hold_next_capture();
+    let body = transfer_body(&linked, &created(&linked), "move");
+    let path = start_transfer(&linked, body);
+    wait_for_transfer(&linked, &path, &capturing);
+    let cancel = linked.rig.send(Method::DELETE, &path, None);
+    assert_eq!(cancel.status, StatusCode::OK, "{}", cancel.body);
+    assert_eq!(json_of(&cancel)["items"][0]["phase"], "capturing");
+    assert_eq!(transfer_result(&linked, &path)["status"], "cancelled");
+    assert_eq!(listed(&linked)[0][STATE_FIELD], RUNNING);
+    assert_eq!(targets(&linked), json!([]));
+    assert_eq!(backend.captures(), Vec::<String>::new());
+}
+
 /// The node holds the upload open after the hub stops sending, so only the abort can end it.
 #[test]
 fn transfer_cancel_to_a_linked_machine_ends_its_upload_and_restarts_the_source() {

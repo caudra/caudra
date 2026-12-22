@@ -608,8 +608,9 @@ fn settled(pending: &Pending, cancelled: bool, error: Option<String>) -> Outcome
     }
 }
 
-/// Commits or discards the target's copy, then releases the source. Every step repeats
-/// safely, and none runs for a step the journal shows never started.
+/// Commits or discards the target's copy, deletes the source's export, which stops a capture
+/// still under way, then releases the source. Every step repeats safely, and none runs for a
+/// step the journal shows never started.
 async fn finish(
     state: &AppState,
     caller: &Caller,
@@ -640,10 +641,10 @@ async fn finish(
         let source = Remote::connect(state, caller, from).await?;
         let remove = pending.commit && pending.claim.moving;
         source
-            .post(SETTLE, json!({"claim":pending.claim,"remove":remove}))
+            .delete(&format!("{EXPORTS}/{}", pending.export))
             .await?;
         source
-            .delete(&format!("{EXPORTS}/{}", pending.export))
+            .post(SETTLE, json!({"claim":pending.claim,"remove":remove}))
             .await?;
     }
     Ok(())
@@ -856,8 +857,12 @@ impl Journal {
             "protocol": TRANSFER_PROTOCOL, "job": self.job.job, "stage": stage,
             "computer": item.id, "target_holds": holds,
         });
-        let export: ExportTicket =
-            serde_json::from_value(source.post(EXPORTS, capture).await?).map_err(text)?;
+        let cancel = self.job.items[index].cancel.clone();
+        let reply = tokio::select! {
+            reply = source.post(EXPORTS, capture) => reply?,
+            () = cancel.cancelled() => return Err(CANCELLED.into()),
+        };
+        let export: ExportTicket = serde_json::from_value(reply).map_err(text)?;
         if export.export != stage {
             return Err(CHANGED.into());
         }

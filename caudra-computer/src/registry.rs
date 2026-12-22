@@ -570,7 +570,7 @@ pub struct Computers {
     cancels: Mutex<HashMap<String, Canceller>>,
     /// The boots of restricted computers whose restriction this process enforced.
     restricted_boots: Mutex<HashSet<(ComputerId, u64)>>,
-    uploads: transfer::Uploads,
+    underway: transfer::Underway,
 }
 
 /// The operations under way on each computer, by name, and when the last one on each ended.
@@ -675,7 +675,7 @@ impl Computers {
             creates: Creates::default(),
             cancels: Mutex::default(),
             restricted_boots: Mutex::default(),
-            uploads: transfer::Uploads::default(),
+            underway: transfer::Underway::default(),
         };
         if computers.supports_templates()
             && let Err(error) = computers.expire_transfers().await
