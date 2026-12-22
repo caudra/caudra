@@ -42,7 +42,7 @@ pub const MAX_KEYS: usize = 50;
 const ACCOUNT_SEPARATOR: char = '/';
 pub const MAX_SERIES_POINTS: i64 = 1_000;
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct UsageFilters {
     /// A provider with the endpoints whose spend counts under it, or one
     /// endpoint.

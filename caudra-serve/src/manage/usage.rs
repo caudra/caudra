@@ -13,6 +13,7 @@ use caudra_storage::cache_warming::{EpisodeKind, WarmingSummary, WarmingTotals};
 use caudra_storage::endpoint_usage::EndpointOwner;
 use caudra_storage::id::SessionId;
 use caudra_storage::sessions::{SessionDatabase, SessionError};
+use caudra_storage::usage_ledger::inference::ComputerUsage;
 use caudra_storage::usage_ledger::{
     SessionRow, SessionUsage, Split, Step, UsageFilters, UsageQuery, UsageReport, UsageReportError,
 };
@@ -119,6 +120,10 @@ struct Report {
     #[serde(flatten)]
     usage: UsageReport,
     warming: Vec<Warming>,
+    /// What each computer spent on this node's models, which the totals count too. Absent from a
+    /// filtered report, whose figures these would not match.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    computers: Vec<ComputerUsage>,
     /// The name this node shows each provider by, keyed by the slug its rows
     /// and filters name it by.
     provider_names: BTreeMap<String, String>,
@@ -258,6 +263,13 @@ async fn report(
                 UsageError::Query(error.to_string())
             }
         })?;
+        let second = |at: i64| at.max(0) as u64;
+        let computers = match database {
+            Some(database) if query.filters == UsageFilters::default() => {
+                database.computer_usage(second(query.from.unwrap_or(0))..second(to))?
+            }
+            _ => Vec::new(),
+        };
         Ok(Report {
             version,
             tz: tz.iana_name().unwrap_or(UTC).to_owned(),
@@ -267,6 +279,7 @@ async fn report(
             stale: CurrentNames::load().stale(&usage),
             usage,
             warming: warming(summary),
+            computers,
         })
     })
     .await
@@ -353,9 +366,12 @@ mod tests {
         EpisodeKind, EpisodeOutcome, WarmingSummary, WarmingTotals,
     };
     use caudra_storage::endpoint_usage::{UNGROUPED, UsageClass, endpoint_label};
-    use caudra_storage::id::SessionId;
+    use caudra_storage::id::{CallId, ComputerId, NodeId, RequestId, SessionId};
     use caudra_storage::paths::config_dir_path;
     use caudra_storage::sessions::{SESSIONS_DB_FILE, StoredTokenUsage};
+    use caudra_storage::usage_ledger::inference::{
+        Admission, Amounts, Attempt, Limits, Machine, Quota, Reservation,
+    };
     use caudra_storage::usage_ledger::{
         BUCKET_SECONDS, LedgerPurpose, MAX_SERIES_POINTS, TurnUsage, UsageLedger,
     };
@@ -539,6 +555,72 @@ mod tests {
             body["provider_names"],
             json!({PROVIDER: ProviderKind::Anthropic.display_name()})
         );
+        Ok(())
+    }
+
+    #[test_case("", 1 ; "a_whole_report")]
+    #[test_case("&provider=anthropic", 0 ; "a_filtered_report")]
+    #[test_case("&from=0&to=1", 0 ; "an_earlier_period")]
+    fn computer_spend_shows_only_where_the_totals_match_it(
+        query: &str,
+        rows: usize,
+    ) -> Result<(), Box<dyn Error>> {
+        let server = TestServer::start();
+        let machine = Machine {
+            host: NodeId::generate(),
+            computer: ComputerId::generate(),
+        };
+        let maximum = Amounts {
+            tokens: INPUT,
+            cost_micros: 1,
+        };
+        let quota = Quota {
+            maximum: maximum.clone(),
+            attempts: 1,
+            concurrent: 1,
+        };
+        let admission = UsageLedger::open(&server.state_dir)?.reserve_inference(
+            &Reservation {
+                id: Attempt {
+                    machine: machine.clone(),
+                    request: RequestId::generate(),
+                    number: 1,
+                },
+                guest: NodeId::generate(),
+                parent: CallId::generate(),
+                provider: PROVIDER.into(),
+                account: NESTED.into(),
+                model: MODEL.into(),
+                effort: None,
+                purpose: LedgerPurpose::Chat,
+                subscription: false,
+                maximum,
+            },
+            &Limits {
+                period: 0..i64::MAX as u64,
+                computer: quota.clone(),
+                parent: quota,
+            },
+        )?;
+        assert_eq!(admission, Admission::Dispatch);
+
+        let to = if query.contains("to=") {
+            String::new()
+        } else {
+            format!("&to={}", i64::MAX)
+        };
+        let response = get(&server, &format!("{USAGE_PATH}?step=month{to}{query}"));
+
+        assert_eq!(response.status, StatusCode::OK, "{}", response.body);
+        let body: Value = serde_json::from_str(&response.body)?;
+        let computers = body.get("computers").and_then(Value::as_array);
+        assert_eq!(computers.map_or(0, Vec::len), rows);
+        if let Some([row]) = computers.map(Vec::as_slice) {
+            assert_eq!(row["host"], json!(machine.host));
+            assert_eq!(row["computer"], json!(machine.computer));
+            assert_eq!(row["active"], 1);
+            assert_eq!(row["held"], json!({"tokens":INPUT,"cost_micros":1}));
+        }
         Ok(())
     }
 

@@ -1,3 +1,5 @@
+#[cfg(caudra_computers)]
+pub(super) mod archives;
 pub(super) mod history;
 #[cfg(caudra_computers)]
 pub(super) mod live;
@@ -10,11 +12,12 @@ use std::time::Duration;
 use caudra_link::control::{ComputerBinding, read_json, write_json};
 use caudra_link::identity::{Locator, random_id};
 use caudra_link::{Channel, ChannelKind, CloseCode, Link, LinkError, NodeId, OpenHeader, Result};
-use caudra_storage::id::{ComputerId, SessionId};
+use caudra_storage::id::ComputerId;
 use futures_lite::io::AsyncWriteExt;
 use serde::{Deserialize, Serialize};
 use tokio::time::timeout;
 
+use self::history::Pick;
 use self::turn::TurnStart;
 use super::{ComputerPermit, LinkHub, now_ms};
 use crate::computers::ComputerService;
@@ -37,7 +40,7 @@ pub(crate) struct ComputerTarget {
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
     PrepareWorkspace { directory: String },
-    History { after: Option<SessionId> },
+    History { pick: Pick },
     Turn { start: TurnStart },
 }
 
@@ -217,7 +220,7 @@ mod guest {
                         blocking(move || workspace(&home, &directory).is_some()).await?;
                     write_json(channel, &available, MAX_FRAME).await
                 }
-                Request::History { after } => history::send(channel, state, scope, after).await,
+                Request::History { pick } => history::send(channel, state, scope, pick).await,
                 Request::Turn { .. } => Err(denied()),
             }
         };

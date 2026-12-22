@@ -7,7 +7,7 @@ use thiserror::Error;
 use super::{LedgerPurpose, TurnUsage, UsageLedger};
 use crate::id::{CallId, ComputerId, NodeId, RequestId};
 use crate::now_epoch;
-use crate::sessions::{SessionError, from_i64, id_from_row, insert_usage, to_i64};
+use crate::sessions::{SessionDatabase, SessionError, from_i64, id_from_row, insert_usage, to_i64};
 
 const MICROS_PER_USD: f64 = 1_000_000.0;
 const MAX_LABEL_BYTES: usize = 256;
@@ -52,7 +52,7 @@ CREATE INDEX inference_active ON inference_attempts (host, computer, parent) WHE
 CREATE INDEX inference_unknown ON inference_attempts (state) WHERE state = 'unresolved';
 "#;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Machine {
     pub host: NodeId,
     pub computer: ComputerId,
@@ -161,14 +161,17 @@ impl From<rusqlite::Error> for InferenceError {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct ComputerUsage {
+    #[serde(flatten)]
     pub machine: Machine,
     pub attempts: u64,
     pub active: u64,
     pub unresolved: u64,
     pub settled: Amounts,
+    /// The part of the settled cost that a subscription covered.
     pub subscription_micros: u64,
+    /// The most that attempts without a known cost may have spent.
     pub held: Amounts,
 }
 
@@ -342,9 +345,12 @@ impl UsageLedger {
         }
         Ok(())
     }
+}
 
+impl SessionDatabase {
+    /// What each computer spent on models in `period`.
     pub fn computer_usage(&self, period: Range<u64>) -> Result<Vec<ComputerUsage>, SessionError> {
-        let mut statement = self.database.connection().prepare(
+        let mut statement = self.connection().prepare(
             "SELECT host, computer, count(*), sum(state = 'reserved'), sum(state = 'unresolved'),
                     sum(coalesce(tokens, 0)), sum(coalesce(cost_micros, 0)),
                     sum(CASE WHEN subscription THEN coalesce(cost_micros, 0) ELSE 0 END),
@@ -641,7 +647,7 @@ mod tests {
             Err(InferenceError::Spend)
         ));
         assert_eq!(
-            ledger.computer_usage(policy.period).unwrap()[0]
+            ledger.database.computer_usage(policy.period).unwrap()[0]
                 .settled
                 .cost_micros,
             COST
@@ -701,6 +707,7 @@ mod tests {
         assert_eq!(bucket.purpose, request.purpose.storage_name());
         assert_eq!(
             ledger
+                .database
                 .computer_usage(receipt.started_at..receipt.started_at + 1)
                 .unwrap(),
             [ComputerUsage {
@@ -718,6 +725,7 @@ mod tests {
         );
         assert!(
             ledger
+                .database
                 .computer_usage(0..receipt.started_at)
                 .unwrap()
                 .is_empty()
@@ -793,7 +801,10 @@ mod tests {
             ledger.reserve_inference(&request, &limits),
             Err(InferenceError::Spend)
         ));
-        let totals = ledger.computer_usage(limits.period.clone()).unwrap();
+        let totals = ledger
+            .database
+            .computer_usage(limits.period.clone())
+            .unwrap();
         assert_eq!(totals[0].held, MAXIMUM);
         assert_eq!((totals[0].active, totals[0].unresolved), (0, 1));
         ledger.settle_inference(&id, &known(false)).unwrap();
@@ -802,7 +813,7 @@ mod tests {
             Admission::Dispatch
         );
         assert_eq!(
-            ledger.computer_usage(limits.period).unwrap()[0].unresolved,
+            ledger.database.computer_usage(limits.period).unwrap()[0].unresolved,
             0
         );
     }
@@ -864,7 +875,10 @@ mod tests {
             ledger.reserve_inference(&first, &limits).unwrap(),
             Admission::Dispatch
         );
-        assert_eq!(ledger.computer_usage(limits.period).unwrap().len(), 2);
+        assert_eq!(
+            ledger.database.computer_usage(limits.period).unwrap().len(),
+            2
+        );
     }
 
     #[test_case(true; "same_attempt")]
@@ -895,7 +909,10 @@ mod tests {
             let dispatched = run(&mut second, &other);
             assert_ne!(writer.join().unwrap(), dispatched);
         });
-        assert_eq!(first.computer_usage(limits.period).unwrap()[0].attempts, 1);
+        assert_eq!(
+            first.database.computer_usage(limits.period).unwrap()[0].attempts,
+            1
+        );
     }
 
     #[test]
@@ -951,12 +968,14 @@ mod tests {
             Admission::Dispatch
         );
         assert_eq!(
-            ledger.computer_usage(0..1).unwrap()[0].settled.cost_micros,
+            ledger.database.computer_usage(0..1).unwrap()[0]
+                .settled
+                .cost_micros,
             COST
         );
         assert_eq!(ledger.buckets(None).unwrap()[0].bucket_start, 0);
         assert_eq!(
-            ledger.computer_usage(limits.period).unwrap()[0].held,
+            ledger.database.computer_usage(limits.period).unwrap()[0].held,
             MAXIMUM
         );
     }
@@ -975,7 +994,7 @@ mod tests {
         persistent
             .settle_inference(&request.id, &known(false))
             .unwrap();
-        let totals = persistent.computer_usage(limits().period).unwrap();
+        let totals = persistent.database.computer_usage(limits().period).unwrap();
         assert_eq!(totals[0].subscription_micros, COST);
         let buckets = persistent.buckets(None).unwrap();
         let bucket = &buckets[0];

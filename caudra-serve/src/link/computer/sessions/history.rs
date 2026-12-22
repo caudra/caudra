@@ -19,6 +19,31 @@ const INTERVAL: Duration = Duration::from_secs(10);
 const NEXT: Duration = Duration::from_millis(250);
 const MAX_TRANSFER: usize = MAX_SNAPSHOT_BYTES + MAX_FRAME;
 
+/// Which session the guest offers: the first unsaved one after another, or one it is asked for.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum Pick {
+    After(Option<SessionId>),
+    Only(SessionId),
+}
+
+impl Pick {
+    fn allows(self, id: SessionId) -> bool {
+        match self {
+            Self::After(after) => Some(id) > after,
+            Self::Only(only) => id == only,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::link::computer) enum Synced {
+    Unchanged,
+    Updated,
+    /// The computer still holds messages its archive lacks.
+    Behind,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Prefix {
@@ -32,7 +57,11 @@ struct Prefix {
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 enum Fetch {
     Skip,
-    Read { prefix: Option<Prefix> },
+    /// The owner deleted the archive, so the session stays inside the computer.
+    Forget,
+    Read {
+        prefix: Option<Prefix>,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -79,7 +108,7 @@ pub(super) async fn send(
     channel: &mut Channel,
     state: StateDir,
     binding: Binding,
-    after: Option<SessionId>,
+    pick: Pick,
 ) -> Result<()> {
     let guest = state.clone();
     let owner = binding.clone();
@@ -87,16 +116,31 @@ pub(super) async fn send(
         let Some(db) = SessionDatabase::open_existing_state(&guest).map_err(|_| denied())? else {
             return Ok::<_, LinkError>(None);
         };
-        Ok(computer_history::pending(&db, &owner, after)
-            .map_err(|_| denied())?
-            .into_iter()
-            .next())
+        match pick {
+            Pick::After(after) => computer_history::pending(&db, &owner, after)
+                .map(|pending| pending.into_iter().next()),
+            Pick::Only(id) => {
+                computer_history::is_pending(&db, &owner, id).map(|pending| pending.then_some(id))
+            }
+        }
+        .map_err(|_| denied())
     })
     .await??;
     write_json(channel, &next, MAX_FRAME).await?;
     let Some(id) = next else { return Ok(()) };
-    let Fetch::Read { prefix } = read_json(channel, MAX_FRAME).await? else {
-        return Ok(());
+    let prefix = match read_json(channel, MAX_FRAME).await? {
+        Fetch::Skip => return Ok(()),
+        Fetch::Forget => {
+            blocking(move || {
+                let db = SessionDatabase::open_existing_state(&state)
+                    .map_err(|_| denied())?
+                    .ok_or_else(denied)?;
+                computer_history::withdraw(&db, &binding, id).map_err(|_| denied())
+            })
+            .await??;
+            return write_json(channel, &(), MAX_FRAME).await;
+        }
+        Fetch::Read { prefix } => prefix,
     };
     let guest = state.clone();
     let owner = binding.clone();
@@ -132,21 +176,26 @@ async fn receive(
     channel: &mut Channel,
     state: &StateDir,
     permit: &Arc<ComputerPermit>,
-    after: &mut Option<SessionId>,
-) -> Result<bool> {
+    pick: Pick,
+    offered: &mut Option<SessionId>,
+) -> Result<Synced> {
     let next: Option<SessionId> = read_json(channel, MAX_FRAME).await?;
-    if next.is_some() && next <= *after {
+    if next.is_some_and(|id| !pick.allows(id)) {
         return Err(denied());
     }
-    *after = next;
-    let Some(id) = next else { return Ok(false) };
+    *offered = next;
+    let Some(id) = next else {
+        return Ok(Synced::Unchanged);
+    };
     let binding = scope(permit.check(now_ms())?);
     let storage = state.clone();
     let owner = binding.clone();
     let (fetch, previous) = blocking(move || {
         let db = SessionDatabase::open_read_only(&storage).map_err(|_| denied())?;
         if !computer_history::authorized(&db, &owner, id).map_err(|_| denied())? {
-            return Ok::<_, LinkError>((Fetch::Skip, None));
+            let deleted = computer_history::deleted(&db, &owner, id).map_err(|_| denied())?;
+            let answer = if deleted { Fetch::Forget } else { Fetch::Skip };
+            return Ok::<_, LinkError>((answer, None));
         }
         let previous = computer_history::archive(&db, &owner, id)
             .map_err(|_| denied())?
@@ -157,8 +206,13 @@ async fn receive(
     .await??;
     permit.check(now_ms())?;
     write_json(channel, &fetch, MAX_FRAME).await?;
-    if matches!(fetch, Fetch::Skip) {
-        return Ok(false);
+    match fetch {
+        Fetch::Skip => return Ok(Synced::Unchanged),
+        Fetch::Forget => {
+            read_json::<()>(channel, MAX_FRAME).await?;
+            return Ok(Synced::Unchanged);
+        }
+        Fetch::Read { .. } => (),
     }
     let Transfer {
         append,
@@ -190,31 +244,81 @@ async fn receive(
     .await??;
     write_json(channel, &result, MAX_FRAME).await?;
     read_json::<()>(channel, MAX_FRAME).await?;
-    Ok(result == Apply::Ack)
+    Ok(match result {
+        Apply::Ack => Synced::Updated,
+        Apply::Deleted => Synced::Unchanged,
+        Apply::Resnapshot { .. } => Synced::Behind,
+    })
 }
 
-pub(in crate::link::computer) async fn sync_one(
+async fn exchange(
     state: &StateDir,
     permit: &Arc<ComputerPermit>,
-    after: &mut Option<SessionId>,
-) -> Result<bool> {
+    pick: Pick,
+    offered: &mut Option<SessionId>,
+) -> Result<Synced> {
     let binding = permit.check(now_ms())?;
-    let mut channel = open(
-        &permit.connection()?.link,
-        binding,
-        &Request::History { after: *after },
-    )
-    .await?;
-    match receive(&mut channel, state, permit, after).await {
-        Ok(updated) => {
+    let link = &permit.connection()?.link;
+    let mut channel = open(link, binding, &Request::History { pick }).await?;
+    match receive(&mut channel, state, permit, pick, offered).await {
+        Ok(synced) => {
             channel.close().await?;
-            Ok(updated)
+            Ok(synced)
         }
         Err(error) => {
             let _ = channel.abort(error.close_code());
             Err(error)
         }
     }
+}
+
+/// Archives the first unsaved session past `after`. Once the computer has none at all, every
+/// archive of it is complete.
+pub(in crate::link::computer) async fn sync_one(
+    state: &StateDir,
+    permit: &Arc<ComputerPermit>,
+    after: &mut Option<SessionId>,
+) -> Result<Synced> {
+    let _archiving = permit.archiving().await;
+    let first = after.is_none();
+    let synced = exchange(state, permit, Pick::After(*after), after).await?;
+    if !first || after.is_some() {
+        return Ok(synced);
+    }
+    let state = state.clone();
+    let binding = scope(permit.binding());
+    let completed = blocking(move || {
+        let Some(db) = SessionDatabase::open_existing_state(&state).map_err(|_| denied())? else {
+            return Ok(false);
+        };
+        let behind = computer_history::any_incomplete(&db, &binding).map_err(|_| denied())?;
+        if behind {
+            computer_history::mark_complete(&db, &binding).map_err(|_| denied())?;
+        }
+        Ok::<_, LinkError>(behind)
+    })
+    .await??;
+    Ok(if completed { Synced::Updated } else { synced })
+}
+
+/// Archives what the computer saved of `session` and the hub does not hold yet.
+#[cfg(caudra_computers)]
+pub(super) async fn sync_session(
+    state: &StateDir,
+    permit: &Arc<ComputerPermit>,
+    session: SessionId,
+) -> Result<()> {
+    let _archiving = permit.archiving().await;
+    let synced = timeout(
+        EXCHANGE,
+        exchange(state, permit, Pick::Only(session), &mut None),
+    )
+    .await
+    .map_err(|_| LinkError::Timeout)??;
+    if synced == Synced::Behind {
+        return Err(denied());
+    }
+    Ok(())
 }
 
 pub(in crate::link::computer) async fn replicate(
@@ -226,8 +330,8 @@ pub(in crate::link::computer) async fn replicate(
     loop {
         let result = timeout(EXCHANGE, sync_one(state, permit, &mut after)).await;
         match result {
-            Ok(Ok(true)) => changed(),
-            Ok(Ok(false)) => (),
+            Ok(Ok(Synced::Updated)) => changed(),
+            Ok(Ok(_)) => (),
             _ => tracing::debug!("computer history sync interrupted"),
         }
         sleep(if after.is_some() && matches!(result, Ok(Ok(_))) {
@@ -247,12 +351,13 @@ pub(in crate::link::computer) mod tests {
     use caudra_providers::{ContentBlock, HistoryItem, Message, Role, expand_message};
     use caudra_storage::StateDir;
     use caudra_storage::computer_history::{
-        Retention, archive, authorize_archive, delete, pending, snapshot,
+        Retention, archive, authorize_archive, delete, mark_incomplete, pending, retention,
+        snapshot,
     };
     use caudra_storage::sessions::{Session, SessionDatabase};
     use serde_json::Value;
 
-    use super::{ComputerPermit, Prefix, now_ms, scope, sync_one};
+    use super::{ComputerPermit, Prefix, Synced, now_ms, scope, sync_one};
 
     const MODEL: &str = "fixture";
     const DIRECTORY: &str = "/guest/workspace";
@@ -275,7 +380,10 @@ pub(in crate::link::computer) mod tests {
             .create_computer_session(&private, &binding, Retention::GuestOnly)
             .unwrap();
         let mut after = None;
-        assert!(!sync_one(&remote, permit, &mut after).await.unwrap());
+        assert_eq!(
+            sync_one(&remote, permit, &mut after).await.unwrap(),
+            Synced::Unchanged
+        );
         assert!(after.is_none());
         let mut session = TestSession::new(MODEL, DIRECTORY);
         let id = session.id;
@@ -288,13 +396,19 @@ pub(in crate::link::computer) mod tests {
         let first = question.id;
         session.push_message(question);
         writer.save(&session, Some(&cursor)).unwrap();
-        assert!(!sync_one(&remote, permit, &mut after).await.unwrap());
+        assert_eq!(
+            sync_one(&remote, permit, &mut after).await.unwrap(),
+            Synced::Unchanged
+        );
         assert_eq!(after, Some(id));
         assert!(archive(&reader, &binding, id).unwrap().is_none());
         assert_eq!(pending(&writer, &binding, None).unwrap(), [id]);
         authorize_archive(&reader, &binding, id, Retention::Hub).unwrap();
         let read = || archive(&reader, &binding, id).unwrap().unwrap().snapshot;
-        assert!(sync_one(&remote, permit, &mut None).await.unwrap());
+        assert_eq!(
+            sync_one(&remote, permit, &mut None).await.unwrap(),
+            Synced::Updated
+        );
         assert_eq!(read().items.len(), 1);
         assert!(reader.session_title(id).unwrap().is_none());
         assert!(pending(&writer, &binding, None).unwrap().is_empty());
@@ -310,18 +424,42 @@ pub(in crate::link::computer) mod tests {
         let saved = snapshot(&writer, &binding, id).unwrap().unwrap();
         let prefix = Prefix::new(&read()).unwrap();
         assert!(prefix.matches(&saved).unwrap());
-        assert!(sync_one(&remote, permit, &mut None).await.unwrap());
+        assert_eq!(
+            sync_one(&remote, permit, &mut None).await.unwrap(),
+            Synced::Updated
+        );
         assert!(read() == saved);
         session.meta.rewrite_generation += 1;
         session.replace_messages(expand_message(&Message::user(ANSWER.into()), None));
         writer.save(&session, None).unwrap();
         writer.set_pinned(id, true).unwrap();
-        assert!(sync_one(&remote, permit, &mut None).await.unwrap());
+        assert_eq!(
+            sync_one(&remote, permit, &mut None).await.unwrap(),
+            Synced::Updated
+        );
         assert_eq!(read().items.len(), 1);
         assert!(read().pinned);
+        mark_incomplete(&reader, &binding, id).unwrap();
+        assert_eq!(
+            sync_one(&remote, permit, &mut None).await.unwrap(),
+            Synced::Updated
+        );
+        assert!(!archive(&reader, &binding, id).unwrap().unwrap().incomplete);
+        assert_eq!(
+            sync_one(&remote, permit, &mut None).await.unwrap(),
+            Synced::Unchanged
+        );
         delete(&reader, &binding, id).unwrap();
         writer.set_pinned(id, false).unwrap();
-        assert!(!sync_one(&remote, permit, &mut None).await.unwrap());
+        assert_eq!(
+            sync_one(&remote, permit, &mut None).await.unwrap(),
+            Synced::Unchanged
+        );
         assert!(archive(&reader, &binding, id).unwrap().is_none());
+        assert!(pending(&writer, &binding, None).unwrap().is_empty());
+        assert_eq!(
+            retention(&writer, &binding, id).unwrap(),
+            Some(Retention::GuestOnly)
+        );
     }
 }

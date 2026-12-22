@@ -49,6 +49,19 @@ pub fn authorized(
     )?)
 }
 
+/// Whether the owner deleted the archive of `id`, so the computer must stop sending it.
+pub fn deleted(
+    db: &SessionDatabase,
+    binding: &Binding,
+    id: SessionId,
+) -> Result<bool, HistoryError> {
+    Ok(db.connection().query_row(
+        "SELECT EXISTS(SELECT 1 FROM computer_archives WHERE scope = ?1 AND session_id = ?2 AND deleted = 1)",
+        params![binding.scope(db)?, id.as_bytes()],
+        |row| row.get(0),
+    )?)
+}
+
 pub fn authorize_archive(
     db: &SessionDatabase,
     binding: &Binding,

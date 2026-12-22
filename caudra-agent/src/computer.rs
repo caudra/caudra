@@ -302,12 +302,17 @@ pub async fn run_turn(turn: GuestTurn) -> Result<TurnOutcome, TurnError> {
             (session, cursor)
         }
         Start::Resume => {
-            if computer_history::retention(&db, &binding, session_id)? != Some(retention) {
+            let stored = computer_history::retention(&db, &binding, session_id)?;
+            let withdrawn = stored == Some(Retention::Hub) && retention == Retention::GuestOnly;
+            if stored != Some(retention) && !withdrawn {
                 return Err(TurnError::Mismatch);
             }
             let (session, cursor) = load_stored_session_with_cursor(session_id, &state_dir)?;
             if session.cwd != cwd_text || session.meta.pending_revert.is_some() {
                 return Err(TurnError::Mismatch);
+            }
+            if withdrawn {
+                computer_history::withdraw(&db, &binding, session_id)?;
             }
             (session, cursor)
         }
@@ -935,7 +940,6 @@ mod tests {
         }
     }
 
-    #[test_case(|turn| turn.retention = Retention::GuestOnly; "other_retention")]
     #[test_case(|turn| turn.binding = binding(); "other_enrollment")]
     #[test_case(|turn| turn.session = SessionId::generate(); "unknown_session")]
     #[test_case(|turn| turn.cwd = fs::canonicalize(turn.state_dir.path()).unwrap(); "other_directory")]
@@ -950,6 +954,25 @@ mod tests {
             Err(TurnError::Mismatch)
         ));
         assert!(script.seen.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_session_stays_inside_the_computer_once_the_hub_dropped_its_archive() {
+        let fixture = Fixture::new();
+        fixture.first_answer();
+        let retention = || {
+            let db = SessionDatabase::open(&fixture.state_dir).unwrap();
+            computer_history::retention(&db, &fixture.binding, fixture.session).unwrap()
+        };
+        assert_eq!(retention(), Some(Retention::Hub));
+        let resume = |kept| {
+            let (mut turn, ..) = fixture.turn(Start::Resume, FOLLOW_UP, vec![Reply::Text(SECOND)]);
+            turn.retention = kept;
+            smol::block_on(run_turn(turn))
+        };
+        assert_eq!(resume(Retention::GuestOnly).unwrap().end, TurnEnd::EndTurn);
+        assert_eq!(retention(), Some(Retention::GuestOnly));
+        assert!(matches!(resume(Retention::Hub), Err(TurnError::Mismatch)));
     }
 
     #[test]

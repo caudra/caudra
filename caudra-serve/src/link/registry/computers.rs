@@ -10,7 +10,8 @@ use caudra_storage::auth::now_millis;
 use caudra_storage::computers::ComputerNode;
 use caudra_storage::id::ComputerId;
 use serde::{Deserialize, Serialize};
-use tokio::{sync::watch, time};
+use tokio::sync::{Mutex, MutexGuard, watch};
+use tokio::time;
 use tokio_util::sync::CancellationToken;
 
 use self::funding::Funding;
@@ -34,9 +35,20 @@ pub(in crate::link) struct ComputerPermit {
     stop: CancellationToken,
     funding: watch::Sender<u64>,
     connected: OnceLock<ComputerConnection>,
+    archiving: Mutex<()>,
 }
 
 impl ComputerPermit {
+    /// What the permit covers, whether or not it still holds.
+    pub(in crate::link) fn binding(&self) -> &ComputerBinding {
+        &self.binding
+    }
+
+    /// Held by whoever compares the computer's sessions with their archives, one at a time.
+    pub(in crate::link) async fn archiving(&self) -> MutexGuard<'_, ()> {
+        self.archiving.lock().await
+    }
+
     pub(in crate::link) fn publish(&self, connection: ComputerConnection) -> Result<()> {
         self.check(now_millis())?;
         self.connected.set(connection).map_err(|_| denied())
@@ -339,6 +351,7 @@ impl NodeRegistry {
             stop: CancellationToken::new(),
             funding: watch::Sender::new(revision),
             connected: OnceLock::new(),
+            archiving: Mutex::default(),
         });
         routes.push(Arc::downgrade(&permit));
         Ok(permit)

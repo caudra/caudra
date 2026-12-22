@@ -21,14 +21,14 @@ use caudra_storage::computer_history::{self, Retention};
 use caudra_storage::computers::{ComputerNode, ComputerStore};
 use caudra_storage::id::SessionId;
 use caudra_storage::sessions::SessionDatabase;
-use caudra_storage::usage_ledger::UsageLedger;
 use caudra_storage::usage_ledger::inference::{Amounts, ComputerUsage, Quota};
 use flume::{Receiver, Sender};
-use serde_json::{Value, from_value, json};
+use serde_json::{Value, from_value, json, to_value};
 use tempfile::TempDir;
 use tokio::task::{JoinHandle, yield_now};
 use tokio::time::timeout;
 
+use super::archives::ArchiveAction;
 use super::history::scope;
 use super::live::{SessionAction, SessionRefusal, TurnKey, TurnStatus};
 use super::turn::Refused;
@@ -338,13 +338,43 @@ impl Rig {
         .unwrap()
     }
 
+    async fn list(&self) -> Value {
+        let action = ArchiveAction::List {
+            host: self.binding.host,
+            id: self.binding.computer,
+            before: None,
+        };
+        to_value(self.hub.computer_archive(action).await.unwrap()).unwrap()
+    }
+
+    async fn read(&self, session: SessionId) -> Result<Value, SessionRefusal> {
+        let action = ArchiveAction::Read {
+            host: self.binding.host,
+            id: self.binding.computer,
+            enrollment: self.binding.revision,
+            session,
+        };
+        let view = self.hub.computer_archive(action).await?;
+        Ok(to_value(view).unwrap())
+    }
+
+    async fn delete(&self, session: SessionId) -> Result<(), SessionRefusal> {
+        let action = ArchiveAction::Delete {
+            host: self.binding.host,
+            id: self.binding.computer,
+            enrollment: self.binding.revision,
+            session,
+        };
+        self.hub.computer_archive(action).await.map(|_| ())
+    }
+
     fn authorized(&self, session: SessionId) -> bool {
         let db = SessionDatabase::open_state(&self.state).unwrap();
         computer_history::authorized(&db, &scope(&self.binding), session).unwrap()
     }
 
     fn usage(&self) -> ComputerUsage {
-        UsageLedger::open(&self.state)
+        SessionDatabase::open_state(&self.state)
             .unwrap()
             .computer_usage(0..i64::MAX as u64)
             .unwrap()
@@ -408,6 +438,10 @@ async fn scenario() {
     let usage = rig.usage();
     assert_eq!((usage.attempts, usage.active), (1, 0));
     assert_eq!(usage.settled.tokens, TOKENS);
+    let archive = rig.read(turn.session).await.unwrap();
+    assert_eq!(archive["incomplete"], false);
+    let items = archive["items"].to_string();
+    assert!(items.contains(PROMPT) && items.contains(ANSWER));
 
     assert_eq!(rig.resume(turn.session).await.unwrap(), turn);
     let call = rig.call().await;
@@ -420,6 +454,30 @@ async fn scenario() {
     rig.call().await.answer.send(()).unwrap();
     assert_eq!(rig.finish(private).await.0, answered());
     assert!(!rig.authorized(private.session));
+    let list = rig.list().await;
+    assert_eq!(list["answering"], json!([]));
+    assert_eq!(list["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(list["sessions"][0]["session"], json!(turn.session));
+
+    let dropped = rig.start(".", None).await.unwrap();
+    let call = rig.call().await;
+    assert_eq!(rig.list().await["answering"], json!([dropped.session]));
+    assert!(matches!(
+        rig.delete(dropped.session).await,
+        Err(SessionRefusal::Busy)
+    ));
+    call.answer.send(()).unwrap();
+    assert_eq!(rig.finish(dropped).await.0, answered());
+    rig.delete(dropped.session).await.unwrap();
+    rig.resume(dropped.session).await.unwrap();
+    let call = rig.call().await;
+    assert!(call.body.to_string().contains(PROMPT));
+    call.answer.send(()).unwrap();
+    assert_eq!(rig.finish(dropped).await.0, answered());
+    assert!(matches!(
+        rig.read(dropped.session).await,
+        Err(SessionRefusal::Unarchived)
+    ));
 
     let absent = rig.start("absent", None).await.unwrap();
     let refused = |reason| TurnStatus::Refused { reason };
@@ -469,4 +527,11 @@ async fn scenario() {
         )))
     ));
     assert!(rig.calls.try_recv().is_err());
+
+    assert_eq!(rig.list().await["sessions"][0]["incomplete"], true);
+    let archive = rig.read(turn.session).await.unwrap();
+    assert_eq!(archive["incomplete"], true);
+    assert!(archive["items"].to_string().contains(FOLLOW_UP));
+    rig.delete(turn.session).await.unwrap();
+    assert_eq!(rig.list().await["sessions"], json!([]));
 }

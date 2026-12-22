@@ -13,7 +13,8 @@ mod computer;
 pub use computer::managed_computer_node;
 #[cfg(caudra_computers)]
 pub(crate) use computer::{
-    ComputerTarget, RemoteAction, Review, SessionAction, SessionRefusal, TurnView,
+    ArchiveAction, ArchiveView, ComputerTarget, RemoteAction, Review, SessionAction,
+    SessionRefusal, TurnView,
 };
 mod controls;
 mod dial;

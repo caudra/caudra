@@ -7,6 +7,8 @@ mod sessions;
 #[cfg(caudra_computers)]
 pub(crate) use sessions::ComputerTarget;
 #[cfg(caudra_computers)]
+pub(crate) use sessions::archives::{ArchiveAction, ArchiveView};
+#[cfg(caudra_computers)]
 pub(super) use sessions::live::LiveTurns;
 #[cfg(caudra_computers)]
 pub(crate) use sessions::live::{SessionAction, SessionRefusal, TurnView};

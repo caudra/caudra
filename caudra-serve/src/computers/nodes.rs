@@ -21,8 +21,8 @@ use super::{ComputerRefusal, service, versioned};
 use crate::auth::Principal;
 use crate::lifetime::Lifetime;
 use crate::link::{
-    ComputerTarget, FundingAction, FundingError, FundingView, LinkHub, RemoteAction, Review,
-    SessionAction, SessionRefusal, TurnView, spawn_blocking,
+    ArchiveAction, ArchiveView, ComputerTarget, FundingAction, FundingError, FundingView, LinkHub,
+    RemoteAction, Review, SessionAction, SessionRefusal, TurnView, spawn_blocking,
 };
 use crate::node::NodeState;
 
@@ -49,6 +49,9 @@ enum Action {
     },
     Session {
         request: SessionAction,
+    },
+    Archive {
+        request: ArchiveAction,
     },
     Remote {
         request: RemoteAction,
@@ -89,6 +92,9 @@ pub(crate) enum Registration {
     },
     Session {
         view: TurnView,
+    },
+    Archive {
+        view: ArchiveView,
     },
     Workspace {
         guest: NodeId,
@@ -157,7 +163,7 @@ fn session_refusal(refusal: SessionRefusal) -> ComputerRefusal {
         SessionRefusal::Unfunded | SessionRefusal::Busy | SessionRefusal::Answered => {
             StatusCode::CONFLICT
         }
-        SessionRefusal::Missing => StatusCode::NOT_FOUND,
+        SessionRefusal::Missing | SessionRefusal::Unarchived => StatusCode::NOT_FOUND,
         SessionRefusal::History(_) => StatusCode::INTERNAL_SERVER_ERROR,
     };
     ComputerRefusal::Request {
@@ -268,6 +274,13 @@ pub(super) async fn apply(
             .await
             .map_err(session_refusal)?;
         return Ok(Json(Registration::Session { view }));
+    }
+    if let Action::Archive { request } = action {
+        let view = links
+            .computer_archive(request)
+            .await
+            .map_err(session_refusal)?;
+        return Ok(Json(Registration::Archive { view }));
     }
     if let Action::PrepareWorkspace { target, directory } = action {
         let (guest, instance, available) = links
@@ -380,6 +393,7 @@ pub(super) async fn apply(
         let result = match action {
             Action::Funding { .. }
             | Action::Session { .. }
+            | Action::Archive { .. }
             | Action::PrepareWorkspace { .. }
             | Action::Remote { .. }
             | Action::Stage { .. }

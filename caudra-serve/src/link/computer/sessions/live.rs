@@ -10,7 +10,7 @@ use caudra_agent::computer::{
 };
 use caudra_link::{LinkError, NodeId};
 use caudra_providers::computer::Failure;
-use caudra_storage::computer_history::{self, HistoryError, Retention};
+use caudra_storage::computer_history::{self, Binding, HistoryError, Retention};
 use caudra_storage::id::{CallId, ComputerId, SessionId};
 use caudra_storage::sessions::SessionDatabase;
 use flume::{Receiver, Sender};
@@ -20,7 +20,7 @@ use tokio::sync::watch;
 use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
 
-use super::history::scope;
+use super::history::{scope, sync_session};
 use super::turn::hub::{Ended, Payer, Turn};
 use super::turn::{Open, Refused, TurnStart};
 use super::{ComputerTarget, denied, valid};
@@ -127,7 +127,9 @@ pub(crate) enum SessionRefusal {
     Missing,
     #[error("This request no longer waits for an answer.")]
     Answered,
-    #[error("Caudra could not prepare the session's history on this hub.")]
+    #[error("This hub has no copy of that session.")]
+    Unarchived,
+    #[error("Caudra could not read or save the session's history on this hub.")]
     History(#[from] HistoryError),
     #[error(transparent)]
     Link(#[from] LinkError),
@@ -322,6 +324,16 @@ struct Asked {
 }
 
 impl LinkHub {
+    /// The sessions of one computer that are answering now.
+    pub(super) fn answering(&self, host: NodeId, id: ComputerId) -> Vec<SessionId> {
+        self.turns()
+            .0
+            .iter()
+            .filter(|(turn, live)| turn.host == host && turn.id == id && live.running())
+            .map(|(turn, _)| turn.session)
+            .collect()
+    }
+
     fn turns(&self) -> MutexGuard<'_, LiveTurns> {
         self.computer_turns
             .lock()
@@ -533,11 +545,24 @@ impl LinkHub {
         live: &Live,
     ) {
         let session = turn.start.session;
-        let unsaved =
-            matches!(turn.start.open, Open::New { .. }) && turn.start.retention == Retention::Hub;
+        let kept = turn.start.retention == Retention::Hub;
+        let unsaved = kept && matches!(turn.start.open, Open::New { .. });
         let progress = |event| live.observe(event);
         let turn = self.computer_turn(permit, turn, progress, &live.approvals, &live.cancel);
-        let status = match self.computer_work(service.as_deref(), permit, turn).await {
+        let work = async {
+            let ended = turn.await?;
+            let archived = !kept || sync_session(&self.store, permit, session).await.is_ok();
+            Ok((ended, archived))
+        };
+        let (ended, archived) = match self.computer_work(service.as_deref(), permit, work).await {
+            Ok((ended, archived)) => (Ok(ended), archived),
+            Err(error) => (Err(error), !kept),
+        };
+        if !archived {
+            self.change_archive(permit, session, computer_history::mark_incomplete)
+                .await;
+        }
+        let status = match ended {
             Ok(Ended::Finished {
                 mut end,
                 dropped,
@@ -554,7 +579,8 @@ impl LinkHub {
             }
             Ok(Ended::Refused(reason)) => {
                 if unsaved && reason != Refused::Unavailable {
-                    self.forget_archive(permit, session).await;
+                    self.change_archive(permit, session, computer_history::delete)
+                        .await;
                 }
                 TurnStatus::Refused { reason }
             }
@@ -568,19 +594,23 @@ impl LinkHub {
         self.computer_changed();
     }
 
-    /// Withdraws the archive of a session the computer never opened.
-    async fn forget_archive(&self, permit: &ComputerPermit, session: SessionId) {
+    /// Marks the archive of `session` after a turn that could not bring it up to date.
+    async fn change_archive(
+        &self,
+        permit: &ComputerPermit,
+        session: SessionId,
+        change: fn(&SessionDatabase, &Binding, SessionId) -> StdResult<(), HistoryError>,
+    ) {
+        let _archiving = permit.archiving().await;
         let state = self.store.clone();
-        let Ok(scope) = permit.check(now_ms()).map(scope) else {
-            return;
-        };
-        let forgotten = blocking(move || {
+        let scope = scope(permit.binding());
+        let changed = blocking(move || {
             let db = SessionDatabase::open_state(&state)?;
-            computer_history::delete(&db, &scope, session)
+            change(&db, &scope, session)
         })
         .await;
-        if !matches!(forgotten, Ok(Ok(()))) {
-            tracing::warn!(%session, "could not withdraw the archive of a refused computer session");
+        if !matches!(changed, Ok(Ok(()))) {
+            tracing::warn!(%session, "could not mark the archive of a computer session");
         }
     }
 }
