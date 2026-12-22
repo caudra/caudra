@@ -476,7 +476,7 @@ export function createChatRuntime(
       case "Load":
         over(
           effect.channel,
-          (through) => through.loadSession(effect.sessionId, effect.cwd),
+          (through) => through.loadSession(effect.sessionId, effect.cwd, effect.recoverHost),
           (loaded) => ({ type: "LoadAnswered", restoration: effect.restoration, configOptions: loaded.configOptions ?? [], meta: loaded._meta, modesMeta: loaded.modes?._meta }),
           (error) => ({ type: "LoadFailed", restoration: effect.restoration, error })
         )

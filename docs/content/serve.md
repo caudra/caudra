@@ -222,19 +222,20 @@ session_holders = true
 The default is `false`. With the setting on, each new local chat in the web UI or mobile app gets its own host. Resuming a saved local chat there also starts a host if no process owns the chat, even if you started it in the TUI. The host opens no terminal.
 
 - Active chats stay with their current process. Turning the setting off leaves existing hosts in place.
-- Listing sessions, reading history, and checking status never start a host. [Manually stopped hosts](#stop-and-start-a-session-host) stay stopped.
+- Listing sessions, reading history, and checking status never start a host.
 - The setting does not affect linked nodes, active TUIs, standalone ACP sessions, apps, automations, or subagents.
 - Serve warns if you use `--ephemeral` or an unsupported platform.
 - If a host fails to start, Serve reports the error instead of starting the chat inside the server.
 
 ### Stop and start a session host
 
-Closing a chat tab disconnects that viewer, and `Stop` in the composer cancels the current turn. Both leave the host running.
+Choose `Stop host` in the web session menu or `Stop idle hosts` on the `Session hosts` page. Open tabs keep your draft and leave the host stopped.
 
-| How the host stops | How to resume the saved session |
-|---|---|
-| After 30 continuous minutes without viewers or pending work, even while Serve is down | Open the chat to wake the host |
-| `Stop host` in the web session menu or `Stop idle hosts` on the `Session hosts` page | Choose `Start host`. Restoring a tab keeps your draft and leaves the host stopped |
+Reopen the chat or reload the page to start the host again. In an open tab, you can also choose `Start host`.
+
+Closing a tab disconnects that viewer. `Stop` in the composer cancels the current turn. Both leave the host running. After 30 continuous minutes without viewers or pending work, the host goes to sleep even if Serve is down.
+
+`Session hosts` lists running hosts and hosts that do not answer. Stopped and sleeping hosts disappear from the list. Their chats stay in the session list.
 
 ### Update session hosts
 

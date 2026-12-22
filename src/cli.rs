@@ -2220,8 +2220,9 @@ pub enum SessionsAction {
         /// The session's id
         id: SessionId,
     },
-    /// Save and stop an idle session's host, which then stays stopped until
-    /// started. Works without a running server
+    #[command(
+        about = "Save and stop an idle session's host, even without a running server. Reopening the chat starts the host again"
+    )]
     Stop {
         /// The session's id
         #[arg(required_unless_present = "idle", conflicts_with = "idle")]

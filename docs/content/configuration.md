@@ -1153,7 +1153,7 @@ The [web server](/docs/serve/) reads `[serve]` at startup to restrict browser ac
 |-------|------|---------|-------------|
 | `allowed_hosts` | string[] | `[]` | More host names the web server answers to on any port, besides localhost and the addresses it listens on, such as a Tailscale MagicDNS name `"box.tailnet.ts.net"`. Any other name gets 421 |
 | `allowed_origins` | string[] | `[]` | Origins of pages that may send the web server requests that change something and open its sockets, besides the server's own, such as a TLS proxy at `"https://box.tailnet.ts.net"`. Any other origin gets 403 |
-| `session_holders` | bool | `false` | Runs local web and mobile chats in separate processes so work continues across server restarts. Applies to new chats and to saved chats you resume when no process owns them. Manually stopped hosts stay stopped. Requires Linux or macOS and persistent sessions |
+| `session_holders` | bool | `false` | Runs local web and mobile chats in separate processes so work continues across server restarts. Applies to new chats and to saved chats you resume when no process owns them. Reopening a chat starts its stopped host. Requires Linux or macOS and persistent sessions |
 
 Only the global `caudra.toml` accepts `[serve]`. Even an empty table invalidates `.caudra/caudra.toml`.
 

@@ -37,6 +37,7 @@ use uuid::Uuid;
 use super::held_terminals::{self, Stop};
 use super::restart::{binary_runs, invoked_binary};
 use super::serve::told_to;
+use placement::Intent;
 use wire::{Request, Status, ask};
 
 pub(super) use placement::connect;
@@ -125,9 +126,6 @@ impl Record {
     }
 
     fn describe(&self, dir: &Path) -> Value {
-        if self.state != State::Running {
-            return json!({"session":self.session,"state":self.state,"busy":false});
-        }
         match self.request(dir, Request::Status) {
             Ok((status, _)) => {
                 json!({"session":self.session,"state":self.state,"busy":status.busy,"build":status.build,"version":status.version,"pid":status.pid,"generation":self.generation})
@@ -338,7 +336,7 @@ impl Holders {
     fn channel(
         &self,
         session: Option<SessionId>,
-        observe: bool,
+        intent: Intent,
         max_line: usize,
         controller: Option<String>,
     ) -> Result<Option<UnixStream>> {
@@ -348,10 +346,10 @@ impl Holders {
             controller,
         };
         let generation = match session {
-            Some(id) if observe => Record::read(&self.dir, id)?
+            Some(id) if intent == Intent::Observe => Record::read(&self.dir, id)?
                 .filter(|record| record.state == State::Running)
                 .map(|record| record.generation),
-            Some(id) => self.resume(id)?,
+            Some(id) => self.resume(id, intent)?,
             None if self.enabled => Some(transport::launch(&self.dir)?),
             None => None,
         };
@@ -384,14 +382,14 @@ impl Holders {
         }))
     }
 
-    fn resume(&self, session: SessionId) -> Result<Option<String>> {
+    fn resume(&self, session: SessionId, intent: Intent) -> Result<Option<String>> {
         let guard = operation_file(&self.dir, session)?;
         guard.lock()?;
         if let Some(record) = Record::read(&self.dir, session)? {
             return match record.state {
-                State::Stopped => bail!(STOPPED),
+                State::Stopped if intent == Intent::Recover => bail!(STOPPED),
                 State::Running => Ok(Some(record.generation)),
-                State::Sleeping => self.start(session).map(Some),
+                State::Sleeping | State::Stopped => self.start(session).map(Some),
             };
         }
         if !self.enabled || session_holder(&self.storage, session, LEASE_TIMEOUT)?.is_some() {
@@ -630,6 +628,7 @@ fn manage(dir: &Path, holders: Option<&Holders>, request: Option<HostRequest>) -
     let Some(request) = request else {
         let hosts: Vec<_> = Record::all(dir)?
             .iter()
+            .filter(|record| record.state == State::Running)
             .map(|record| record.describe(dir))
             .collect();
         return Ok(
@@ -752,6 +751,31 @@ mod tests {
     use tempfile::tempdir;
 
     use super::{Record, State, change, manage, operation, owner_lock};
+
+    #[test]
+    fn listing_omits_inactive_hosts_but_keeps_unreachable_ones() {
+        let dir = tempdir().unwrap();
+        let running = SessionId::generate();
+        for (session, state) in [
+            (SessionId::generate(), State::Sleeping),
+            (SessionId::generate(), State::Stopped),
+            (running, State::Running),
+        ] {
+            Record {
+                session,
+                generation: new_generation(),
+                state,
+                cwd: None,
+            }
+            .write(dir.path())
+            .unwrap();
+        }
+        let listed = manage(dir.path(), None, None).unwrap();
+        let hosts = listed["hosts"].as_array().unwrap();
+        assert_eq!(hosts.len(), 1);
+        assert_eq!(hosts[0]["session"], running.to_string());
+        assert_eq!(hosts[0]["state"], "unavailable");
+    }
 
     #[test]
     fn stopping_a_sleeping_host_survives_reload_without_starting_it() {

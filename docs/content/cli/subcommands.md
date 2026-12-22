@@ -335,9 +335,9 @@ The login service runs with `--no-startup-link`. Run `caudra serve` for a sign-i
 
 | Command | Action |
 |---|---|
-| `list` | Show local session hosts and their builds |
+| `list` | Show running local hosts and their builds. Mark hosts that do not answer as `unavailable` |
 | `start <ID>` | Start a host for a saved local session that no process owns |
-| `stop <ID>` | Save an idle session and stop its host until you start it again |
+| `stop <ID>` | Save an idle session and stop its host. Reopening or reloading the chat starts it again |
 | `restart <ID>` | Reload an idle session in a new host with the current binary |
 | `stop --idle` | Stop all idle hosts and report busy ones |
 | `restart --idle` | Restart all idle hosts and report busy ones |

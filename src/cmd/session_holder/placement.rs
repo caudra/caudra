@@ -53,6 +53,30 @@ const REQUEST_REFUSED: &str = "_caudra/request/refused";
 const CANCEL_REQUEST: &str = "$/cancel_request";
 const ID_POINTER: &str = "/id";
 const REQUEST_ID_POINTER: &str = "/params/requestId";
+const RECOVER_HOST: &str = "/params/_meta/caudra/recoverHost";
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Intent {
+    Open,
+    Recover,
+    Observe,
+}
+
+impl Intent {
+    fn for_request(method: &str, line: &[u8]) -> Self {
+        match method {
+            SESSION_OBSERVE => Self::Observe,
+            SESSION_LOAD | SESSION_RESUME
+                if serde_json::from_slice::<Value>(line).is_ok_and(|request| {
+                    request.pointer(RECOVER_HOST).and_then(Value::as_bool) == Some(true)
+                }) =>
+            {
+                Self::Recover
+            }
+            _ => Self::Open,
+        }
+    }
+}
 
 /// Where a session goes: a channel to its host, `None` for the in-process
 /// host. A `None` session asks for a host for a new one.
@@ -60,7 +84,7 @@ trait Placer: Clone + Send + Sync + 'static {
     fn place(
         &self,
         session: Option<SessionId>,
-        observe: bool,
+        intent: Intent,
         max_line: usize,
         controller: Option<String>,
     ) -> Result<Option<StdUnixStream>>;
@@ -70,11 +94,11 @@ impl Placer for Holders {
     fn place(
         &self,
         session: Option<SessionId>,
-        observe: bool,
+        intent: Intent,
         max_line: usize,
         controller: Option<String>,
     ) -> Result<Option<StdUnixStream>> {
-        self.channel(session, observe, max_line, controller)
+        self.channel(session, intent, max_line, controller)
     }
 }
 
@@ -395,7 +419,7 @@ impl<P: Placer> Router<P> {
         };
         match (placing, envelope.id) {
             (Some(placing), Some(id)) if self.initialize.is_some() => {
-                self.place(placing, method == SESSION_OBSERVE, id, line);
+                self.place(placing, Intent::for_request(&method, &line), id, line);
             }
             (_, id) => {
                 let mut backend = placed.unwrap_or(LOCAL);
@@ -436,7 +460,7 @@ impl<P: Placer> Router<P> {
     fn place(
         &mut self,
         placing: Option<(SessionId, String)>,
-        observe: bool,
+        intent: Intent,
         id: Value,
         line: Vec<u8>,
     ) {
@@ -448,10 +472,10 @@ impl<P: Placer> Router<P> {
         let (max_line, controller) = (self.max_line, self.controller.clone());
         let events = self.events.clone();
         smol::spawn(async move {
-            let placed =
-                smol::unblock(move || placer.place(session, observe, max_line, controller))
-                    .await
-                    .and_then(|stream| Ok(stream.map(UnixStream::try_from).transpose()?));
+            let observe = intent == Intent::Observe;
+            let placed = smol::unblock(move || placer.place(session, intent, max_line, controller))
+                .await
+                .and_then(|stream| Ok(stream.map(UnixStream::try_from).transpose()?));
             let placement = Placement {
                 placing,
                 observe,
@@ -783,11 +807,11 @@ mod tests {
         fn place(
             &self,
             session: Option<SessionId>,
-            observe: bool,
+            intent: Intent,
             _max_line: usize,
             _controller: Option<String>,
         ) -> Result<Option<StdUnixStream>> {
-            if observe && !self.running {
+            if intent == Intent::Observe && !self.running {
                 return Ok(None);
             }
             self.asked.lock().unwrap().push(session);
@@ -915,6 +939,22 @@ mod tests {
             assert_eq!(wired.local.next().await["id"], 3);
         });
         assert_eq!(*placer.asked.lock().unwrap(), [None]);
+    }
+
+    #[test_case(SESSION_LOAD, true, Intent::Recover)]
+    #[test_case(SESSION_LOAD, false, Intent::Open)]
+    #[test_case(SESSION_RESUME, true, Intent::Recover)]
+    #[test_case(SESSION_OBSERVE, true, Intent::Observe)]
+    fn recovery_applies_only_to_interactive_loads(method: &str, recover: bool, expected: Intent) {
+        let line = request(
+            1,
+            method,
+            json!({"_meta":{"caudra":{"recoverHost":recover}}}),
+        );
+        assert_eq!(
+            Intent::for_request(method, &serde_json::to_vec(&line).unwrap()),
+            expected
+        );
     }
 
     #[test_case(Ok(None) ; "an_unmanaged_session_stays_local")]
