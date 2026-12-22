@@ -468,13 +468,13 @@ struct MirrorRoute<'a> {
 /// no longer mirrors this one has to go before the template can be mirrored there again.
 pub(crate) fn detached_there(name: &str, machine: &str) -> String {
     format!(
-        "{machine} keeps a detached mirror of {name} that no longer syncs. Remove {name} on {machine}, then review again."
+        "{machine} keeps a detached mirror of {name} that no longer syncs, so it can't take {name} from here. To replace it, make it independent on {machine}, retire its versions, then remove it."
     )
 }
 
 pub(crate) fn independent_there(name: &str, machine: &str) -> String {
     format!(
-        "{machine} has its own template {name}, made independent from this one. Remove it on {machine}, then review again."
+        "{machine} has its own template {name}, made independent from this one, so it can't take {name} from here. To replace it, retire its versions on {machine}, then remove it."
     )
 }
 
