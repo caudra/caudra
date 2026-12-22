@@ -2,7 +2,7 @@ use super::editor::{PermissionAuthorityProvider, PermissionPublication};
 use super::{
     BOUNDARY_UNVERIFIABLE_PREFIX, ConfiguredPolicy, PermissionBroker, PermissionLifetime,
     PermissionPolicyError, PermissionRuleRecord, PluginRuleStore, ReadRoots, SharedPermissionState,
-    builtin_rules, configured_policy, physical_boundary_check, shared_policy,
+    builtin_rules, configured_policy, physical_boundary_check, project_read_rules, shared_policy,
 };
 use super::{
     PermissionRequest,
@@ -373,6 +373,23 @@ impl PermissionManager {
         plugin_rules: Arc<PluginRuleStore>,
     ) -> Self {
         Self::build(config, cwd, plugin_rules, None, None)
+    }
+
+    /// A manager that asks for every change, scratch files included, and for every read outside
+    /// `project`, which must be canonical.
+    pub fn asking_for_changes(project: PathBuf) -> Self {
+        let mut manager = Self::new_nonpersistent(
+            PermissionsConfig::default(),
+            project.clone(),
+            Arc::default(),
+        );
+        let context = manager
+            .project
+            .get_mut()
+            .unwrap_or_else(|error| error.into_inner());
+        context.builtin_rules = project_read_rules(&project);
+        context.read_roots = Arc::new(ReadRoots::project(project));
+        manager
     }
 
     pub(super) fn build(

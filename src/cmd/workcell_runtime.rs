@@ -148,6 +148,9 @@ mod computer_tests {
 
     const MODEL: &str = "anthropic/claude-test";
     const SHELL: &str = "shell";
+    const WRITE: &str = "file_write";
+    const READ: &str = "file_read";
+    const PATCH: &str = "file_apply_patch";
     const EVENTS: usize = 64;
 
     /// Asks for `calls` one at a time, then answers.
@@ -200,30 +203,25 @@ mod computer_tests {
         json!({ "command": format!("printf x >> {}", file.display()) })
     }
 
-    #[test_case(Access::Ask, &[Answer::Allow, Answer::Allow], "xx"; "allowed_once_each")]
-    #[test_case(Access::Ask, &[Answer::AllowTurn], "xx"; "allowed_for_the_turn")]
-    #[test_case(Access::Ask, &[Answer::Deny, Answer::Allow], "x"; "denied_then_allowed")]
-    #[test_case(Access::ReadOnly, &[], ""; "read_only")]
-    fn a_computer_runs_commands_only_as_the_owner_answers(
+    /// Runs one turn in `cwd` that makes `calls`, and returns each call the owner was asked about.
+    fn turn(
+        cwd: &Path,
         access: Access,
+        calls: Vec<(&'static str, Value)>,
         answers: &[Answer],
-        written: &str,
-    ) {
-        let (state, work) = (TempDir::new().unwrap(), TempDir::new().unwrap());
-        let cwd = fs::canonicalize(work.path()).unwrap();
-        let file = cwd.join("written");
-        let script = Arc::new(Script {
-            calls: Mutex::new([(SHELL, append(&file)), (SHELL, append(&file))].into()),
-        });
+    ) -> Vec<String> {
+        let state = TempDir::new().unwrap();
         let (events, received) = flume::bounded(EVENTS);
         let (approve, approvals) = flume::unbounded();
         let turn = GuestTurn {
             model: Model::from_spec(MODEL).unwrap(),
-            provider: script,
-            registry: computer_tools(&cwd).unwrap(),
+            provider: Arc::new(Script {
+                calls: Mutex::new(calls.into()),
+            }),
+            registry: computer_tools(cwd).unwrap(),
             access,
             approvals,
-            cwd,
+            cwd: cwd.to_owned(),
             state_dir: StateDir::from_path(state.path().into()),
             binding: Binding {
                 hub: NodeId::generate(),
@@ -241,10 +239,11 @@ mod computer_tests {
         };
         let owner = async {
             let mut left = answers.iter();
+            let mut asked = Vec::new();
             while let Ok(event) = received.recv_async().await {
                 if let TurnEvent::Asked { ask } = event {
-                    assert_eq!(ask.tool, SHELL);
-                    assert!(ask.input.contains("printf x") && !ask.cut);
+                    assert!(!ask.cut);
+                    asked.push(ask.tool);
                     let approval = Approval {
                         id: ask.id,
                         answer: *left.next().unwrap(),
@@ -252,11 +251,69 @@ mod computer_tests {
                     approve.send(approval).unwrap();
                 }
             }
-            left.len()
+            assert_eq!(left.len(), 0);
+            asked
         };
-        let (outcome, unasked) = smol::block_on(zip(run_turn(turn), owner));
+        let (outcome, asked) = smol::block_on(zip(run_turn(turn), owner));
         assert_eq!(outcome.unwrap().end, TurnEnd::EndTurn);
-        assert_eq!(unasked, 0);
+        asked
+    }
+
+    #[test_case(Access::Ask, &[Answer::Allow, Answer::Allow], "xx"; "allowed_once_each")]
+    #[test_case(Access::Ask, &[Answer::AllowTurn], "xx"; "allowed_for_the_turn")]
+    #[test_case(Access::Ask, &[Answer::Deny, Answer::Allow], "x"; "denied_then_allowed")]
+    #[test_case(Access::ReadOnly, &[], ""; "read_only")]
+    fn a_computer_runs_commands_only_as_the_owner_answers(
+        access: Access,
+        answers: &[Answer],
+        written: &str,
+    ) {
+        let work = TempDir::new().unwrap();
+        let cwd = fs::canonicalize(work.path()).unwrap();
+        let file = cwd.join("written");
+        let calls = vec![(SHELL, append(&file)), (SHELL, append(&file))];
+        let asked = turn(&cwd, access, calls, answers);
+        assert!(asked.iter().all(|tool| tool == SHELL));
         assert_eq!(fs::read_to_string(file).unwrap_or_default(), written);
+    }
+
+    #[test_case(Access::Ask, &[Answer::Allow], true; "allowed")]
+    #[test_case(Access::Ask, &[Answer::Deny], false; "denied")]
+    #[test_case(Access::ReadOnly, &[], false; "read_only")]
+    fn a_computer_changes_files_only_as_the_owner_answers(
+        access: Access,
+        answers: &[Answer],
+        changed: bool,
+    ) {
+        let work = TempDir::new().unwrap();
+        let cwd = fs::canonicalize(work.path()).unwrap();
+        let file = cwd.join("written");
+        let write = json!({ "filePath": file, "content": SHELL });
+        let patch = json!({
+            "patchText": "*** Begin Patch\n*** Add File: patched\n+shell\n*** End Patch",
+        });
+        for (tool, input, file) in [(WRITE, write, file), (PATCH, patch, cwd.join("patched"))] {
+            let asked = turn(&cwd, access, vec![(tool, input)], answers);
+            assert_eq!(asked, vec![tool; answers.len()]);
+            assert_eq!(file.exists(), changed);
+        }
+    }
+
+    #[test]
+    fn a_computer_reads_another_checkout_only_as_the_owner_answers() {
+        let (main, linked) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let cwd = fs::canonicalize(main.path()).unwrap();
+        let other = fs::canonicalize(linked.path()).unwrap();
+        let record = cwd.join(".git/worktrees/linked");
+        fs::create_dir_all(&record).unwrap();
+        fs::write(cwd.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(record.join("gitdir"), other.join(".git").to_str().unwrap()).unwrap();
+        fs::write(record.join("commondir"), "../..").unwrap();
+        fs::write(other.join(".git"), format!("gitdir: {}", record.display())).unwrap();
+        fs::write(cwd.join("inside"), SHELL).unwrap();
+        fs::write(other.join("notes"), SHELL).unwrap();
+        let read = |file| (READ, json!({ "filePath": file }));
+        let calls = vec![read(cwd.join("inside")), read(other.join("notes"))];
+        assert_eq!(turn(&cwd, Access::Ask, calls, &[Answer::Deny]), [READ]);
     }
 }

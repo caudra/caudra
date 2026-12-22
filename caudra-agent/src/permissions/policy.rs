@@ -180,6 +180,18 @@ pub(super) fn builtin_rules(read_roots: &ReadRoots) -> Vec<PermissionRule> {
     rules
 }
 
+/// The rules of a run whose every change asks: only reads inside `project` are allowed.
+pub(super) fn project_read_rules(project: &Path) -> Vec<PermissionRule> {
+    PROJECT_READ_TOOLS
+        .iter()
+        .map(|tool| PermissionRule {
+            tool: ToolKey::native(*tool),
+            scope: Some(format!("{}/**", project.display())),
+            effect: Effect::Allow,
+        })
+        .collect()
+}
+
 /// Reading the project is what the read tools are already allowed to do without
 /// asking, so a shell line that only observes and can only reach inside the
 /// project earns the same treatment. Without this the classifier only kept plan

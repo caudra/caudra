@@ -3,8 +3,9 @@
 //! The turn reaches nothing the host did not name: no model resolution, accounts, plugins, MCP,
 //! memory, hooks, peers, background work or side requests. A conversation that no longer fits is
 //! summarized by the same model, through the same provider. Every provider failure ends the turn
-//! without a retry, except that a summary too long for the model is asked for again on less. Under [`Access::ReadOnly`] only calls whose effect only reads run and a
-//! permission prompt is denied. Under [`Access::Ask`] each prompt waits for the owner.
+//! without a retry, except that a summary too long for the model is asked for again on less. Under
+//! [`Access::ReadOnly`] only calls whose effect only reads run and a permission prompt is denied.
+//! Under [`Access::Ask`] each prompt waits for the owner, and every change prompts.
 //! The session row is created or matched to its enrollment before the model is asked. The history
 //! is saved before every model request, which is refused when the save fails, and again before
 //! [`run_turn`] returns.
@@ -45,13 +46,14 @@ use crate::prompt::ResolvedSlots;
 use crate::prompt::profile::{BUILTIN_PROFILE_NAME, PromptProfileCatalog};
 use crate::session::persist::SessionRecord;
 use crate::tools::{
-    DescriptionContext, FileReadTracker, PathLocks, ToolAudience, ToolFilter, ToolRegistry,
+    DescriptionContext, FileReadTracker, PathLocks, SHELL_TOOL_NAME, ToolAudience, ToolFilter,
+    ToolRegistry,
 };
 use crate::types::ToolDoneEvent;
 use crate::{
     AgentConfig, AgentError, AgentEvent, AgentInput, AgentMode, AnswerBroker, DoneReason, Envelope,
-    EventSender, PermissionsConfig, StoredSession, SubagentHistoryStore, ThinkingConfig,
-    ToolOutputLines, load_stored_session_with_cursor, record_tool_call, template,
+    EventSender, StoredSession, SubagentHistoryStore, ThinkingConfig, ToolOutputLines,
+    load_stored_session_with_cursor, record_tool_call, template,
 };
 
 /// Turns past this many model requests end as [`TurnEnd::MaxTurns`], whatever the caller asks.
@@ -64,6 +66,8 @@ pub const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 pub const MAX_FAILURE_BYTES: usize = 1024;
 /// How much of a call one [`Ask`] shows.
 pub const MAX_ASK_BYTES: usize = 16 * 1024;
+/// A shell line can read any file the guest's user can, so a turn that asks nobody has none.
+const ASKS_FIRST: &[&str] = &[SHELL_TOOL_NAME];
 const LEASE_WAIT: Duration = Duration::from_secs(5);
 const RUN_ID: u64 = 1;
 const PROVIDER_FAILED: &str = "The model request failed";
@@ -341,14 +345,10 @@ pub async fn run_turn(turn: GuestTurn) -> Result<TurnOutcome, TurnError> {
         record: Arc::clone(&record),
     });
     let filter = match access {
-        Access::ReadOnly => ToolFilter::All.reads_only(),
+        Access::ReadOnly => ToolFilter::All.excluding(ASKS_FIRST).reads_only(),
         Access::Ask => ToolFilter::All,
     };
-    let permissions = Arc::new(PermissionManager::new_nonpersistent(
-        PermissionsConfig::default(),
-        cwd.clone(),
-        Arc::default(),
-    ));
+    let permissions = Arc::new(PermissionManager::asking_for_changes(cwd.clone()));
     let vars = template::env_vars_at(&cwd);
     let tools = registry.definitions(
         &vars,
