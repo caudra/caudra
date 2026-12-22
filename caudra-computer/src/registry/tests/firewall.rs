@@ -12,7 +12,7 @@ use crate::firewall::Policy;
 use crate::registry::network::{UNKNOWN_PRESET, WRONG_DIGEST};
 use crate::registry::{
     Computer, Computers, FirewallAction, FirewallTarget, HubProfile, MirrorOutcome, MirrorReport,
-    RegistryError,
+    RegistryError, UnreadHubProfile,
 };
 
 const PROFILE: &str = "packages";
@@ -23,6 +23,7 @@ const HUB: &str = "node_hub";
 const TENURE: &str = "tenure";
 const HUB_SOURCE: &str = "hub";
 const DETACHED_SOURCE: &str = "detached";
+const UNREAD_REASON: &str = "unknown field `quota`";
 
 fn target(computer: &Computer, revision: u64) -> FirewallTarget {
     FirewallTarget {
@@ -297,7 +298,7 @@ fn a_hub_profile_edit_reaches_running_followers_live_and_a_withdrawal_keeps_the_
         let computer = online(&computers, NAME).await;
         let id = HubFirewallProfileId::generate();
         let first = computers
-            .sync_hub_profiles(HUB, TENURE, &[hub_profile(id, 1, Policy::offline())])
+            .sync_hub_profiles(HUB, TENURE, &[hub_profile(id, 1, Policy::offline())], &[])
             .await
             .unwrap();
         assert_eq!(applied(&first[0]), []);
@@ -327,7 +328,7 @@ fn a_hub_profile_edit_reaches_running_followers_live_and_a_withdrawal_keeps_the_
         ));
 
         let unreviewed = computers
-            .sync_hub_profiles(HUB, TENURE, &[hub_profile(id, 2, Policy::internet())])
+            .sync_hub_profiles(HUB, TENURE, &[hub_profile(id, 2, Policy::internet())], &[])
             .await
             .unwrap();
         assert!(
@@ -343,7 +344,7 @@ fn a_hub_profile_edit_reaches_running_followers_live_and_a_withdrawal_keeps_the_
         };
 
         let second = computers
-            .sync_hub_profiles(HUB, TENURE, &[reviewed])
+            .sync_hub_profiles(HUB, TENURE, &[reviewed], &[])
             .await
             .unwrap();
 
@@ -352,7 +353,10 @@ fn a_hub_profile_edit_reaches_running_followers_live_and_a_withdrawal_keeps_the_
             fixture.backend.enforced_policy(NAME),
             Some(Policy::internet())
         );
-        computers.sync_hub_profiles(HUB, TENURE, &[]).await.unwrap();
+        computers
+            .sync_hub_profiles(HUB, TENURE, &[], &[])
+            .await
+            .unwrap();
         let listed = computers
             .firewall_action(FirewallAction::List)
             .await
@@ -365,19 +369,21 @@ fn a_hub_profile_edit_reaches_running_followers_live_and_a_withdrawal_keeps_the_
     });
 }
 
-#[test_case(Some("github@9"), false => Some(format!("{UNKNOWN_PRESET} github@9")) ; "unknown_preset")]
-#[test_case(None, true => Some(WRONG_DIGEST.to_owned()) ; "wrong_digest")]
-#[test_case(Some("github@1"), false => None ; "known_preset")]
+#[test_case(Some("github@9"), false, false => Some(format!("{UNKNOWN_PRESET} github@9")) ; "unknown_preset")]
+#[test_case(None, true, false => Some(WRONG_DIGEST.to_owned()) ; "wrong_digest")]
+#[test_case(None, false, true => Some(UNREAD_REASON.to_owned()) ; "unread")]
+#[test_case(Some("github@1"), false, false => None ; "known_preset")]
 fn a_hub_profile_this_machine_cannot_read_fails_and_keeps_the_copy(
     presets: Option<&str>,
     wrong_digest: bool,
+    unread: bool,
 ) -> Option<String> {
     let fixture = Fixture::new();
     block_on(async {
         let computers = fixture.open().await;
         let id = HubFirewallProfileId::generate();
         computers
-            .sync_hub_profiles(HUB, TENURE, &[hub_profile(id, 1, Policy::offline())])
+            .sync_hub_profiles(HUB, TENURE, &[hub_profile(id, 1, Policy::offline())], &[])
             .await
             .unwrap();
         let mut next = hub_profile(id, 2, Policy::internet());
@@ -385,9 +391,20 @@ fn a_hub_profile_this_machine_cannot_read_fails_and_keeps_the_copy(
         if wrong_digest {
             next.digest = Policy::offline().digest().unwrap();
         }
+        let (read, unread) = match unread {
+            true => (
+                Vec::new(),
+                vec![UnreadHubProfile {
+                    id,
+                    revision: 2,
+                    reason: UNREAD_REASON.to_owned(),
+                }],
+            ),
+            false => (vec![next], Vec::new()),
+        };
 
         let reports = computers
-            .sync_hub_profiles(HUB, TENURE, &[next])
+            .sync_hub_profiles(HUB, TENURE, &read, &unread)
             .await
             .unwrap();
 

@@ -29,7 +29,7 @@ use caudra_computer::microsandbox::{MicrosandboxBackend, OpenError};
 use caudra_computer::progress::{Phase, Progress, Report};
 use caudra_computer::registry::{
     Computer, Computers, CreateRequest, HubProfile, MirrorReport, Opened, RegistryError,
-    sync_stored_hub_profiles,
+    UnreadHubProfile, sync_stored_hub_profiles,
 };
 use caudra_computer::runtime::home;
 use caudra_computer::runtime::kernel::{self, KernelError, KernelOffer, KernelStatus};
@@ -675,6 +675,7 @@ impl ComputerService {
         hub: &str,
         tenure: &str,
         profiles: Vec<HubProfile>,
+        unread: Vec<UnreadHubProfile>,
     ) -> Result<Vec<MirrorReport>, ComputerRefusal> {
         let (state_dir, from) = (self.state_dir.clone(), hub.to_owned());
         let holds_any = spawn_blocking(move || {
@@ -685,18 +686,22 @@ impl ComputerService {
                 |profile| matches!(&profile.source, ProfileSource::Hub { hub, .. } if *hub == from),
             ))
         });
-        if profiles.is_empty() && !holds_any.await?? {
+        if profiles.is_empty() && unread.is_empty() && !holds_any.await?? {
             return Ok(Vec::new());
         }
         let reports = match self.computers().await {
-            Ok(computers) => computers.sync_hub_profiles(hub, tenure, &profiles).await?,
+            Ok(computers) => {
+                computers
+                    .sync_hub_profiles(hub, tenure, &profiles, &unread)
+                    .await?
+            }
             Err(ComputerRefusal::RuntimeMissing) => {
                 let (state_dir, hub, tenure) =
                     (self.state_dir.clone(), hub.to_owned(), tenure.to_owned());
                 spawn_blocking(move || {
                     let mut store = ComputerStore::open(&state_dir)?;
                     Ok::<_, ComputerRefusal>(sync_stored_hub_profiles(
-                        &mut store, &hub, &tenure, &profiles,
+                        &mut store, &hub, &tenure, &profiles, &unread,
                     )?)
                 })
                 .await??

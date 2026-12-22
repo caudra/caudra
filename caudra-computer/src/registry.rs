@@ -60,7 +60,7 @@ use admin::restrict_spec;
 pub(crate) use admin::restricts_admin;
 pub use network::{
     AdoptedProfile, ComputerOutcome, FIREWALL_PROTOCOL, FirewallAction, FirewallTarget, HubProfile,
-    MirrorOutcome, MirrorReport, sync_stored_hub_profiles,
+    MirrorOutcome, MirrorReport, UnreadHubProfile, sync_stored_hub_profiles,
 };
 pub use templates::actions::{
     ADMIN_PROTOCOL, LifecycleView, SystemView, TEMPLATE_PROTOCOL, TemplateAction, TemplateResult,

@@ -143,6 +143,15 @@ pub struct HubProfile {
     pub reviewed: Vec<ComputerId>,
 }
 
+/// A hub profile this build could not read, by the id and revision the hub gave it, and why.
+/// Its copy keeps the rules it holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnreadHubProfile {
+    pub id: HubFirewallProfileId,
+    pub revision: u64,
+    pub reason: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AdoptedProfile {
@@ -761,12 +770,14 @@ impl Computers {
     /// machine in `tenure`, to `profiles`, and answers what it made of each. A copy whose rules
     /// changed replaces the policy of each computer that follows it as a profile edit does: now
     /// for a running one, at its next start for a stopped one. Every other copy of a hub
-    /// detaches, keeping its rules, but those of profiles this machine could not take.
+    /// detaches, keeping its rules, but those of profiles this machine could not take and of
+    /// those `unread`.
     pub async fn sync_hub_profiles(
         &self,
         hub: &str,
         tenure: &str,
         profiles: &[HubProfile],
+        unread: &[UnreadHubProfile],
     ) -> Result<Vec<MirrorReport>, RegistryError> {
         let _turn = self.firewall_turn().await;
         let local = self.with_store(|store| store.profiles()).await?;
@@ -775,7 +786,7 @@ impl Computers {
             kept,
             taken,
             mut reports,
-        } = planned(hub, profiles, &local);
+        } = planned(hub, profiles, unread, &local);
         let (hub_id, tenure_id) = (hub.to_owned(), tenure.to_owned());
         let synced = self
             .with_store(move |store| {
@@ -888,6 +899,7 @@ pub fn sync_stored_hub_profiles(
     hub: &str,
     tenure: &str,
     profiles: &[HubProfile],
+    unread: &[UnreadHubProfile],
 ) -> Result<Vec<MirrorReport>, RegistryError> {
     let local = store.profiles()?;
     let Planned {
@@ -895,7 +907,7 @@ pub fn sync_stored_hub_profiles(
         kept,
         taken,
         mut reports,
-    } = planned(hub, profiles, &local);
+    } = planned(hub, profiles, unread, &local);
     let synced = store.sync_mirrors(hub, tenure, &desired, &kept, now_millis())?;
     detached(hub, &synced.detached);
     let records = store.list()?;
@@ -962,12 +974,30 @@ struct Planned<'a> {
     reports: Vec<MirrorReport>,
 }
 
-fn planned<'a>(hub: &str, profiles: &'a [HubProfile], local: &[FirewallProfile]) -> Planned<'a> {
+fn planned<'a>(
+    hub: &str,
+    profiles: &'a [HubProfile],
+    unread: &[UnreadHubProfile],
+    local: &[FirewallProfile],
+) -> Planned<'a> {
     let mut planned = Planned {
         desired: Vec::new(),
-        kept: Vec::new(),
+        kept: unread.iter().map(|profile| profile.id).collect(),
         taken: Vec::new(),
-        reports: Vec::new(),
+        reports: unread
+            .iter()
+            .map(|profile| {
+                tracing::warn!(%hub, profile = %profile.id, revision = profile.revision, reason = %profile.reason, "could not read a hub firewall profile");
+                MirrorReport {
+                    id: profile.id,
+                    revision: profile.revision,
+                    outcome: MirrorOutcome::Failed {
+                        reason: profile.reason.clone(),
+                        retrying: false,
+                    },
+                }
+            })
+            .collect(),
     };
     for profile in profiles {
         match mirrored(profile) {

@@ -17,7 +17,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use caudra_computer::registry::{HubProfile, MirrorOutcome, MirrorReport};
+use caudra_computer::registry::{HubProfile, MirrorOutcome, MirrorReport, UnreadHubProfile};
 use caudra_link::control::{Control, FIREWALL_FEATURE};
 use caudra_link::identity::{Locator, random_id};
 use caudra_link::{
@@ -26,6 +26,7 @@ use caudra_link::{
 use futures_lite::future;
 use futures_lite::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, split};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use tokio::sync::{mpsc, watch};
 use tokio::time;
 
@@ -65,6 +66,10 @@ const OTHER_HUB: &str = "the profiles name another hub";
 const TOO_MANY: &str = "the hub sent more firewall profiles than a node takes";
 const NOT_SENT: &str = "the node reported a profile it was not sent";
 const CLOSED_INSIDE: &str = "the firewall channel closed inside a frame";
+const UNNAMED_PROFILE: &str = "the hub sent a firewall profile without an id and revision";
+const UPDATE_TO_READ: &str = "Update Caudra on this machine to read it";
+const ID_FIELD: &str = "id";
+const REVISION_FIELD: &str = "revision";
 
 /// One frame of a `firewall` channel.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,13 +81,56 @@ pub(super) enum FirewallFrame {
     Profiles {
         seq: u64,
         hub: String,
-        profiles: Vec<HubProfile>,
+        profiles: Vec<Lenient<HubProfile>>,
     },
     /// Node: what it made of each profile of set `seq`.
     Report {
         seq: u64,
-        reports: Vec<MirrorReport>,
+        reports: Vec<Lenient<MirrorReport>>,
     },
+}
+
+/// One item of a frame's list, read on its own, so an item that names a field this build does
+/// not know spoils only itself, not the frame.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub(super) enum Lenient<T> {
+    Read(T),
+    Unread(Value),
+}
+
+/// The profiles a set holds that this build reads, and those it does not, by the id and
+/// revision the hub gave each. A profile without them breaks the protocol, as the node cannot
+/// tell which copy keeps its rules.
+fn sorted(
+    offered: Vec<Lenient<HubProfile>>,
+) -> Result<(Vec<HubProfile>, Vec<UnreadHubProfile>), SyncError> {
+    let mut profiles = Vec::new();
+    let mut unread = Vec::new();
+    for profile in offered {
+        match profile {
+            Lenient::Read(profile) => profiles.push(profile),
+            Lenient::Unread(value) => {
+                let id = value
+                    .get(ID_FIELD)
+                    .and_then(|id| serde_json::from_value(id.clone()).ok());
+                let revision = value.get(REVISION_FIELD).and_then(Value::as_u64);
+                let (Some(id), Some(revision)) = (id, revision) else {
+                    return Err(SyncError::Protocol(UNNAMED_PROFILE));
+                };
+                let error = serde_json::from_value::<HubProfile>(value)
+                    .err()
+                    .map(|error| error.to_string())
+                    .unwrap_or_default();
+                unread.push(UnreadHubProfile {
+                    id,
+                    revision,
+                    reason: format!("{error}. {UPDATE_TO_READ}"),
+                });
+            }
+        }
+    }
+    Ok((profiles, unread))
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -418,7 +466,7 @@ impl HubChannel {
         let frame = FirewallFrame::Profiles {
             seq: self.seq,
             hub: self.links.own_id().to_string(),
-            profiles: profiles.clone(),
+            profiles: profiles.iter().cloned().map(Lenient::Read).collect(),
         };
         write_frame(writer, &frame).await?;
         tracing::debug!(node = %self.node, seq = self.seq, profiles = profiles.len(), "sent a node its firewall profiles");
@@ -426,12 +474,23 @@ impl HubChannel {
         Ok(true)
     }
 
-    /// Keeps what the node said of the set sent last. A report of an older set is stale, and
-    /// one of a later set, or of a profile the set did not name, breaks the protocol.
+    /// Keeps what the node said of the set sent last, but what this build does not read. A
+    /// report of an older set is stale, and one of a later set, or of a profile the set did not
+    /// name, breaks the protocol.
     async fn receive(&mut self, frame: FirewallFrame) -> Result<(), SyncError> {
         let FirewallFrame::Report { seq, reports } = frame else {
             return Err(SyncError::Protocol(OUT_OF_TURN));
         };
+        let reports: Vec<MirrorReport> = reports
+            .into_iter()
+            .filter_map(|report| match report {
+                Lenient::Read(report) => Some(report),
+                Lenient::Unread(report) => {
+                    tracing::debug!(node = %self.node, seq, %report, "dropped a firewall report this build does not read");
+                    None
+                }
+            })
+            .collect();
         let Some(sent) = self.sent.as_ref().filter(|_| seq <= self.seq) else {
             return Err(SyncError::Protocol(OUT_OF_TURN));
         };
@@ -463,22 +522,28 @@ impl HubChannel {
 }
 
 /// Brings this machine's copies of hub `hub`'s profiles, while it manages the machine in
-/// `tenure`, to `profiles`, in a task of its own that a closed channel does not cut short, and
-/// answers what it made of each: each failed for the reason its computers could not be read.
+/// `tenure`, to `profiles`, keeping those of the profiles `unread`, in a task of its own that a
+/// closed channel does not cut short, and answers what it made of each: each failed for the
+/// reason its computers could not be read.
 async fn mirror(
     computers: &Arc<ComputerService>,
     hub: &str,
     tenure: &str,
     profiles: Vec<HubProfile>,
+    unread: Vec<UnreadHubProfile>,
 ) -> Vec<MirrorReport> {
     let asked: Vec<_> = profiles
         .iter()
         .map(|profile| (profile.id, profile.revision))
+        .chain(unread.iter().map(|profile| (profile.id, profile.revision)))
         .collect();
     let (computers, from, during) = (Arc::clone(computers), hub.to_owned(), tenure.to_owned());
-    let synced =
-        tokio::spawn(async move { computers.sync_hub_profiles(&from, &during, profiles).await })
-            .await;
+    let synced = tokio::spawn(async move {
+        computers
+            .sync_hub_profiles(&from, &during, profiles, unread)
+            .await
+    })
+    .await;
     let reason = match synced {
         Ok(Ok(reports)) => return reports,
         Ok(Err(error)) => error.to_string(),
@@ -512,7 +577,7 @@ pub(crate) async fn keep_own_firewalls(links: Arc<LinkHub>, computers: Arc<Compu
         let reading = Arc::clone(&links);
         match blocking(move || node_profiles(&reading, SELF_NODE)).await {
             Ok(Ok(Some((tenure, profiles)))) if failing || sent.as_ref() != Some(&profiles) => {
-                let reports = mirror(&computers, &own, &tenure, profiles.clone()).await;
+                let reports = mirror(&computers, &own, &tenure, profiles.clone(), Vec::new()).await;
                 failing = retrying(&reports);
                 sent = Some(profiles);
                 links.firewall.reports.note(SELF_NODE, &tenure, reports);
@@ -699,6 +764,14 @@ async fn sync_over(
     served
 }
 
+/// Set `seq` as the node read it.
+#[derive(Clone)]
+struct Received {
+    seq: u64,
+    profiles: Vec<HubProfile>,
+    unread: Vec<UnreadHubProfile>,
+}
+
 /// A node's end of its firewall channel.
 struct NodeChannel {
     hub: String,
@@ -708,7 +781,7 @@ struct NodeChannel {
     managers: Managers,
     computers: Arc<ComputerService>,
     /// The set received last.
-    latest: Option<(u64, Vec<HubProfile>)>,
+    latest: Option<Received>,
     /// Whether a copy of the set failed for a cause that can pass, which applies it again a
     /// while later.
     failing: bool,
@@ -746,24 +819,30 @@ impl NodeChannel {
         if hub != self.hub {
             return Err(SyncError::Protocol(OTHER_HUB));
         }
-        if self
-            .latest
-            .as_ref()
-            .is_some_and(|(latest, _)| seq <= *latest)
-        {
+        if self.latest.as_ref().is_some_and(|latest| seq <= latest.seq) {
             return Err(SyncError::Protocol(OUT_OF_TURN));
         }
         if profiles.len() > MAX_PROFILES {
             return Err(SyncError::Protocol(TOO_MANY));
         }
-        self.latest = Some((seq, profiles));
+        let (profiles, unread) = sorted(profiles)?;
+        self.latest = Some(Received {
+            seq,
+            profiles,
+            unread,
+        });
         self.apply(writer).await
     }
 
     /// Brings the copies to the set received last, while the hub still manages the node in
     /// the tenure the channel opened in, and says what it made of each.
     async fn apply(&mut self, writer: &mut (impl AsyncWrite + Unpin)) -> Result<(), SyncError> {
-        let Some((seq, profiles)) = self.latest.clone() else {
+        let Some(Received {
+            seq,
+            profiles,
+            unread,
+        }) = self.latest.clone()
+        else {
             return Ok(());
         };
         let (managers, hub, tenure) = (
@@ -779,21 +858,96 @@ impl NodeChannel {
             &self.hub,
             &self.tenure.to_string(),
             profiles,
+            unread,
         )
         .await;
         self.failing = retrying(&reports);
+        let reports = reports.into_iter().map(Lenient::Read).collect();
         write_frame(writer, &FirewallFrame::Report { seq, reports }).await
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use caudra_computer::firewall::Policy;
+    use caudra_computer::registry::HubProfile;
+    use caudra_storage::id::HubFirewallProfileId;
     use futures_lite::future;
+    use serde_json::{Value, json};
     use test_case::test_case;
 
-    use super::{FirewallFrame, MAX_FIREWALL_FRAME, SyncError, read_frame, write_frame};
+    use super::{
+        FirewallFrame, ID_FIELD, MAX_FIREWALL_FRAME, REVISION_FIELD, SyncError, UNNAMED_PROFILE,
+        UPDATE_TO_READ, read_frame, sorted, write_frame,
+    };
 
     const SEQ: u64 = 3;
+    const HUB: &str = "node_hub";
+    const NAME: &str = "Build";
+    const NEW_FIELD: &str = "quota";
+
+    fn profile() -> HubProfile {
+        HubProfile {
+            id: HubFirewallProfileId::generate(),
+            name: NAME.to_owned(),
+            revision: 2,
+            digest: Policy::offline().digest().unwrap(),
+            policy: Policy::offline(),
+            presets: None,
+            adopt: None,
+            reviewed: Vec::new(),
+        }
+    }
+
+    /// The set `profiles` names as a hub sends it, through a frame's bytes.
+    fn sent(profiles: Vec<Value>) -> Result<FirewallFrame, SyncError> {
+        let frame = json!({ "type": "profiles", "seq": SEQ, "hub": HUB, "profiles": profiles });
+        let body = serde_json::to_vec(&frame).unwrap();
+        let mut bytes = u32::try_from(body.len()).unwrap().to_be_bytes().to_vec();
+        bytes.extend(body);
+        future::block_on(read_frame(&mut bytes.as_slice())).map(Option::unwrap)
+    }
+
+    #[test]
+    fn a_profile_this_build_does_not_read_spoils_only_itself() {
+        let (read, unknown) = (profile(), profile());
+        let mut unread = serde_json::to_value(&unknown).unwrap();
+        unread[NEW_FIELD] = json!(1);
+
+        let Ok(FirewallFrame::Profiles { profiles, .. }) =
+            sent(vec![serde_json::to_value(&read).unwrap(), unread])
+        else {
+            panic!("the frame did not read");
+        };
+        let (profiles, unread) = sorted(profiles).unwrap();
+
+        assert_eq!(profiles, [read]);
+        assert_eq!(
+            unread
+                .iter()
+                .map(|profile| (profile.id, profile.revision))
+                .collect::<Vec<_>>(),
+            [(unknown.id, unknown.revision)]
+        );
+        assert!(unread[0].reason.contains(NEW_FIELD), "{}", unread[0].reason);
+        assert!(unread[0].reason.ends_with(UPDATE_TO_READ));
+    }
+
+    #[test_case(ID_FIELD ; "id")]
+    #[test_case(REVISION_FIELD ; "revision")]
+    fn a_profile_without_its_name_breaks_the_protocol(field: &str) {
+        let mut nameless = serde_json::to_value(profile()).unwrap();
+        nameless.as_object_mut().unwrap().remove(field);
+
+        let Ok(FirewallFrame::Profiles { profiles, .. }) = sent(vec![nameless]) else {
+            panic!("the frame did not read");
+        };
+
+        assert!(matches!(
+            sorted(profiles),
+            Err(SyncError::Protocol(UNNAMED_PROFILE))
+        ));
+    }
 
     #[test_case(FirewallFrame::Hello { v: 1 } ; "hello")]
     #[test_case(FirewallFrame::Report { seq: SEQ, reports: Vec::new() } ; "report")]
