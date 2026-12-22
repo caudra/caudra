@@ -372,6 +372,8 @@ export function turnEndText(status: TurnStatus): { text: string; tone: "info" | 
 /** A turn as the page shows it while it runs: every event so far, and where the next look starts. */
 export interface LiveTurn {
   session: string
+  /** When the hub began it, which tells the turns of a session apart. Null until the hub told of it. */
+  started: number | null
   /** What the person asked, which the hub's events leave out. */
   prompt: string | null
   status: TurnStatus
@@ -381,11 +383,16 @@ export interface LiveTurn {
   revision: number
 }
 
-/** `turn` with the events `view` adds. A view that starts elsewhere than `turn` ends adds none. */
-export function withView(turn: LiveTurn, after: number, view: TurnView): LiveTurn {
-  if (view.revision < turn.revision) return turn
-  const events = after === turn.next ? [...turn.events, ...view.events] : turn.events
-  return { ...turn, status: view.status, asks: view.asks, events, next: after === turn.next ? view.next : turn.next, revision: view.revision }
+/** The turn of `session` before the hub told of it. */
+export function unseenTurn(session: string, prompt: string | null = null): LiveTurn {
+  return { session, started: null, prompt, status: { state: "running" }, events: [], asks: [], next: 0, revision: 0 }
+}
+
+/** `turn` with the events `view` adds, or the other turn that `view` tells of from its start. */
+export function withView(turn: LiveTurn, view: TurnView): LiveTurn {
+  const same = turn.started === null || turn.started === view.started_ms
+  const before = same ? turn : unseenTurn(turn.session)
+  return { ...before, started: view.started_ms, status: view.status, asks: view.asks, events: [...before.events, ...view.events], next: view.next, revision: view.revision }
 }
 
 export type LiveBlock = { kind: "text"; text: string } | { kind: "tool"; id: string; name: string; state: "running" | "done" | "failed" } | { kind: "note"; text: string }

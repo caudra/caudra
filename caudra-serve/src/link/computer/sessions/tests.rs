@@ -35,7 +35,7 @@ use super::archives::ArchiveAction;
 use super::ask::client::AskError;
 use super::ask::client::tests::ask;
 use super::history::scope;
-use super::live::{SessionAction, SessionRefusal, TurnKey, TurnStatus};
+use super::live::{SessionAction, SessionRefusal, TurnKey, TurnStatus, TurnView};
 use super::turn::Refused;
 use super::turn::guest::GuestTools;
 use super::{ASK_SOCKET, ComputerTarget, serve};
@@ -327,16 +327,28 @@ impl Rig {
             .unwrap()
     }
 
+    async fn watch(
+        &self,
+        turn: TurnKey,
+        started_ms: Option<u64>,
+        seen: u64,
+        after: usize,
+    ) -> TurnView {
+        let watch = SessionAction::Watch {
+            turn,
+            started_ms,
+            seen,
+            after,
+        };
+        self.hub.computer_session(None, watch).await.unwrap()
+    }
+
     async fn finish(&self, turn: TurnKey) -> (TurnStatus, String) {
         let (mut after, mut seen) = (0, 0);
         let mut answer = String::new();
         timeout(WAIT, async {
             loop {
-                let view = self
-                    .hub
-                    .computer_session(None, SessionAction::Watch { turn, seen, after })
-                    .await
-                    .unwrap();
+                let view = self.watch(turn, None, seen, after).await;
                 for event in view.events {
                     if let TurnEvent::Text { text } = event {
                         answer.push_str(&text);
@@ -546,8 +558,13 @@ async fn scenario() {
     let unknown = rig.resume(SessionId::generate()).await.unwrap();
     assert_eq!(rig.finish(unknown).await.0, refused(Refused::Mismatch));
 
+    let before = rig.watch(turn, None, 0, 0).await;
     rig.resume(turn.session).await.unwrap();
     let held = rig.call().await;
+    let watched = rig.watch(turn, Some(before.started_ms), u64::MAX, before.next);
+    let later = timeout(WAIT, watched).await.unwrap();
+    assert!(later.started_ms > before.started_ms);
+    assert_eq!(later.status, TurnStatus::Running);
     rig.ask(SessionAction::Cancel { turn }).await.unwrap();
     let cancelled = TurnStatus::Ended {
         end: TurnEnd::Cancelled,

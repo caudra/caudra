@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::result::Result as StdResult;
 use std::sync::{Arc, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use caudra_agent::computer::{
     Access, Answer, Approval, Ask, MAX_FAILURE_BYTES, MAX_PROMPT_BYTES, TurnEnd, TurnEvent,
@@ -61,9 +61,12 @@ pub(crate) enum SessionAction {
         access: Access,
         prompt: String,
     },
-    /// The turn once it changed past revision `seen` or ended, with the events past `after`.
+    /// The turn once it changed past revision `seen` or ended, with the events past `after`. Once another turn runs
+    /// in the session than the one that began at `started_ms`, that one at once and from its start.
     Watch {
         turn: TurnKey,
+        #[serde(default)]
+        started_ms: Option<u64>,
         #[serde(default)]
         seen: u64,
         #[serde(default)]
@@ -106,6 +109,8 @@ pub(crate) enum TurnStatus {
 #[derive(Serialize, Deserialize)]
 pub(crate) struct TurnView {
     pub turn: TurnKey,
+    /// Tells apart the turns of one session.
+    pub started_ms: u64,
     pub status: TurnStatus,
     pub events: Vec<TurnEvent>,
     pub next: usize,
@@ -237,7 +242,7 @@ fn shorten(text: &mut String, limit: usize) {
 }
 
 pub(super) struct Live {
-    started: Instant,
+    started_ms: u64,
     log: watch::Sender<Log>,
     cancel: CancellationToken,
     approve: Sender<Approval>,
@@ -293,6 +298,7 @@ impl Live {
         let log = self.log.borrow();
         TurnView {
             turn,
+            started_ms: self.started_ms,
             status: log.status.clone(),
             events: log.since(after),
             next: log.events.len(),
@@ -307,21 +313,23 @@ pub(in crate::link) struct LiveTurns(HashMap<TurnKey, Arc<Live>>);
 
 impl LiveTurns {
     fn claim(&mut self, key: TurnKey, cancel: CancellationToken) -> Option<Arc<Live>> {
-        if self.0.get(&key).is_some_and(|live| live.running()) {
+        let before = self.0.get(&key);
+        if before.is_some_and(|live| live.running()) {
             return None;
         }
+        let started_ms = before.map_or(0, |live| live.started_ms + 1).max(now_ms());
         if self.0.len() >= MAX_TURNS && !self.0.contains_key(&key) {
             let oldest = self
                 .0
                 .iter()
                 .filter(|(_, live)| !live.running())
-                .min_by_key(|(_, live)| live.started)
+                .min_by_key(|(_, live)| live.started_ms)
                 .map(|(key, _)| *key)?;
             self.0.remove(&oldest);
         }
         let (approve, approvals) = flume::unbounded();
         let live = Arc::new(Live {
-            started: Instant::now(),
+            started_ms,
             log: watch::Sender::new(Log::new()),
             cancel,
             approve,
@@ -385,8 +393,16 @@ impl LinkHub {
         action: SessionAction,
     ) -> StdResult<TurnView, SessionRefusal> {
         let (target, asked) = match action {
-            SessionAction::Watch { turn, seen, after } => {
+            SessionAction::Watch {
+                turn,
+                started_ms,
+                seen,
+                after,
+            } => {
                 let live = self.live(&turn)?;
+                if started_ms.is_some_and(|started_ms| started_ms != live.started_ms) {
+                    return Ok(live.view(turn, 0));
+                }
                 return Ok(live.watch(turn, seen, after).await);
             }
             SessionAction::Answer { turn, approval } => {
@@ -717,6 +733,19 @@ mod tests {
         live.log.send_modify(|log| log.end(TurnStatus::Interrupted));
         assert!(turns.claim(key(), CancellationToken::new()).is_some());
         assert!(!turns.0.contains_key(&first));
+    }
+
+    #[test]
+    fn each_turn_of_a_session_starts_at_another_time() {
+        let mut turns = LiveTurns::default();
+        let turn = key();
+        let mut last = 0;
+        for _ in 0..MAX_TURNS {
+            let live = turns.claim(turn, CancellationToken::new()).unwrap();
+            assert!(live.started_ms > last);
+            last = live.started_ms;
+            live.log.send_modify(|log| log.end(TurnStatus::Interrupted));
+        }
     }
 
     #[test]

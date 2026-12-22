@@ -3,7 +3,7 @@ import { expect, test } from "bun:test"
 import type { FundingView, ModelChoice, SessionItem, TurnEvent, TurnStatus, TurnView } from "@/computers/node-api"
 import {
   accessDraft, accessOf, accessSummary, canRunCaudra, choiceKey, folderOf, joinTurn, LIMIT_INVALID, LIMIT_OVER_DAY, limitProblems, liveBlocks, nodeOutdated, readyBuild, suggestedLimits, transcriptBlocks, turnEndText,
-  withView, type LiveTurn,
+  unseenTurn, withView, type LiveTurn,
 } from "@/computers/sessions"
 
 const PROMPT = "List the files"
@@ -13,10 +13,11 @@ const CHOICE: ModelChoice = { model: "local/small", account: "work", max_output:
 const LARGE: ModelChoice = { ...CHOICE, model: "local/large", maximum: { tokens: 3_000_000, cost_micros: 9_000_000 } }
 const FUNDING: FundingView = { review: { revision: 0 }, access: null, default_initiation: "guest", default_retention: "hub" }
 const RUNNING: TurnStatus = { state: "running" }
+const STARTED = 1_000
 
 const item = (id: string, content: SessionItem["content"], change: Partial<SessionItem> = {}): SessionItem => ({ id, supersedes: null, subagent: null, partial: false, content, ...change })
-const turn = (change: Partial<LiveTurn> = {}): LiveTurn => ({ session: "ses_a", prompt: PROMPT, status: RUNNING, events: [], asks: [], next: 0, revision: 0, ...change })
-const view = (change: Partial<TurnView>): TurnView => ({ turn: { host: "node_a", id: "pc_a", session: "ses_a" }, status: RUNNING, events: [], next: 0, revision: 1, asks: [], ...change })
+const turn = (change: Partial<LiveTurn> = {}): LiveTurn => ({ session: "ses_a", started: STARTED, prompt: PROMPT, status: RUNNING, events: [], asks: [], next: 0, revision: 0, ...change })
+const view = (change: Partial<TurnView>): TurnView => ({ turn: { host: "node_a", id: "pc_a", session: "ses_a" }, started_ms: STARTED, status: RUNNING, events: [], next: 0, revision: 1, asks: [], ...change })
 
 test("suggested limits leave room for the largest request and stay within the day", () => {
   const small = suggestedLimits([CHOICE])
@@ -80,12 +81,13 @@ test("a build is ready only on a machine with the hub's own build, and another c
   expect(nodeOutdated({ ...status, archive_sha256: [9, 9] }, { ...builds, archives: [] })).toBe(false)
 })
 
-test("a turn grows by what each look adds, and an older or misplaced look adds nothing", () => {
-  const first = withView(turn(), 0, view({ events: [{ type: "text", text: "There " }], next: 1, revision: 2 }))
-  const second = withView(first, 1, view({ events: [{ type: "text", text: "are" }], next: 2, revision: 3 }))
+test("a turn grows by what each look adds, and another turn starts from nothing", () => {
+  const first = withView(unseenTurn("ses_a", PROMPT), view({ events: [{ type: "text", text: "There " }], next: 1, revision: 2 }))
+  const second = withView(first, view({ events: [{ type: "text", text: "are" }], next: 2, revision: 3 }))
   expect(liveBlocks(second.events)).toEqual([{ kind: "text", text: "There are" }])
-  expect(withView(second, 2, view({ revision: 1 }))).toBe(second)
-  expect(withView(second, 0, view({ events: first.events, next: 1, revision: 4 })).events).toBe(second.events)
+  expect(second.prompt).toBe(PROMPT)
+  const other = withView(second, view({ started_ms: STARTED + 1, events: [{ type: "text", text: "Yes." }], next: 1, revision: 1 }))
+  expect(other).toEqual(turn({ started: STARTED + 1, prompt: null, events: [{ type: "text", text: "Yes." }], next: 1, revision: 1 }))
 })
 
 test("a tool shows once with how it stands, and asks show elsewhere", () => {

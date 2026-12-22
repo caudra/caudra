@@ -20,6 +20,7 @@ const SESSION = "ses_a"
 const ARCHIVE = [1, 2, 3]
 const PROMPT = "List the files"
 const ANSWER = "There are two files."
+const AGAIN = "Now there are three."
 const ASK = "ask_1"
 const REFUSED = "This hub may not reach the computer"
 const CHOICE = { model: "local/small", account: "work", max_output: 8192, output_cap: 4096, maximum: { tokens: 1000, cost_micros: 1000 } }
@@ -28,7 +29,7 @@ const ACCESS = { initiation: "guest", retention: "hub", models: [{ model: CHOICE
 const CONNECTED = { state: "connected", enrollment: 4, boot: 7, archive_sha256: ARCHIVE }
 const BUILDS = { version: "1.0.0", revision: "a".repeat(40), asset: "caudra.tar.gz", archives: [ARCHIVE], url: "https://example.test/caudra.tar.gz", download: { state: "idle" } }
 const ENTRY = { enrollment: 4, session: SESSION, title: "Files", model: CHOICE.model, created_at: 1, updated_at: Date.UTC(2026, 11, 1) / 1000, turns: 1, pinned: false, incomplete: false }
-const TURN = { turn: { host: HUB, id: ID, session: SESSION }, status: { state: "running" }, events: [], next: 0, revision: 1, asks: [] }
+const TURN = { turn: { host: HUB, id: ID, session: SESSION }, started_ms: 1, status: { state: "running" }, events: [], next: 0, revision: 1, asks: [] }
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 const mounted: Root[] = []
@@ -199,6 +200,39 @@ test("a new session streams its answer and sends the owner's reply to what it as
   await press("computer-approval-allow")
   expect(sent.find((body) => body.request?.action === "answer")!.request).toMatchObject({ approval: { id: ASK, answer: "allow" } })
   expect(allowed).toBe(true)
+})
+
+test("a session that answers again after its turn ended here is followed, and watched only while it runs", async () => {
+  const ended = { state: "ended", end: { type: "end_turn" }, failure: null }
+  const said = (text: string) => [{ type: "text", text }]
+  let answering: string[] = []
+  const { sent } = await mount("running", (action, body) => {
+    if (action === "status") return CONNECTED
+    if (action === "builds") return { state: "builds", view: BUILDS }
+    if (action.startsWith("funding")) return { state: "funding", view: { review: {}, access: ACCESS, default_initiation: "guest", default_retention: "hub" } }
+    if (action === "session/start") return { state: "session", view: TURN }
+    if (action === "session/watch") {
+      if (answering.length === 0) return { state: "session", view: { ...TURN, status: ended, events: said(ANSWER), next: 1, revision: 2 } }
+      return body.request!.started_ms === 1 ? { state: "session", view: { ...TURN, started_ms: 2, events: said(AGAIN), next: 1 } } : undefined
+    }
+    if (action === "archive/list") return { view: { state: "list", sessions: [], answering } }
+    return undefined
+  })
+  const watched = () => sent.filter((body) => body.request?.action === "watch").map(({ request }) => [request!.started_ms, request!.seen, request!.after])
+  await press("computer-session-new")
+  await type("computer-session-prompt", PROMPT)
+  await press("computer-session-start")
+  await settled()
+  expect(watched()).toEqual([[1, 1, 0]])
+  answering = [SESSION]
+  await press("computer-sessions-back")
+  await settled()
+  await act(async () => testId("computer-session-row")!.querySelector("button")!.click())
+  await settled()
+  await settled()
+  expect(watched()).toEqual([[1, 1, 0], [1, 2, 1], [2, 1, 1]])
+  expect([...document.querySelectorAll('[data-testid="computer-session-live"]')].map((live) => live.textContent)).toEqual([ANSWER, AGAIN])
+  expect(testId("computer-session-stop")).not.toBeNull()
 })
 
 test("the hub's copy stays readable while the computer is stopped, and says what it may lack", async () => {

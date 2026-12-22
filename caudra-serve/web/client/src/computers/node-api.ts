@@ -75,6 +75,8 @@ const turnEventSchema = z.discriminatedUnion("type", [
 ])
 const turnSchema = z.object({
   turn: z.object({ host: z.string(), id: z.string(), session: z.string() }),
+  /** Tells apart the turns of one session. */
+  started_ms: z.number(),
   status: turnStatusSchema,
   events: z.array(turnEventSchema),
   next: z.number(),
@@ -199,8 +201,9 @@ export interface ComputerNodeApi {
   setFunding: (review: FundingReview, access: ModelAccess | null) => Promise<FundingView>
   start: (target: SessionTarget, start: SessionStart) => Promise<TurnView>
   resume: (target: SessionTarget, session: string, next: SessionContinue) => Promise<TurnView>
-  /** The turn once it changed past revision `seen` or ended, with the events past `after`. */
-  watch: (host: string, id: string, session: string, seen: number, after: number) => Promise<TurnView>
+  /** The turn once it changed past revision `seen` or ended, with the events past `after`. Once another turn runs in
+   * the session than the one that began at `started`, that one at once and from its start. */
+  watch: (host: string, id: string, session: string, started: number | null, seen: number, after: number) => Promise<TurnView>
   answer: (host: string, id: string, session: string, ask: string, answer: ApprovalAnswer) => Promise<TurnView>
   cancel: (host: string, id: string, session: string) => Promise<TurnView>
   sessions: (host: string, id: string, before: string | null) => Promise<SessionList>
@@ -248,7 +251,7 @@ export function computerNodeApi(fetch: Fetch, storage: TokenStorage): ComputerNo
     setFunding: (review, access) => (access === null ? funding("disable", { review }) : funding("set", { review, access })),
     start: (target, start) => session("start", { target, ...start }),
     resume: (target, id, next) => session("continue", { target, session: id, ...next }),
-    watch: (host, id, key, seen, after) => session("watch", { turn: { host, id, session: key }, seen, after }),
+    watch: (host, id, key, started_ms, seen, after) => session("watch", { turn: { host, id, session: key }, started_ms, seen, after }),
     answer: (host, id, key, ask, answer) => session("answer", { turn: { host, id, session: key }, approval: { id: ask, answer } }),
     cancel: (host, id, key) => session("cancel", { turn: { host, id, session: key } }),
     sessions: async (host, id, before) => listSchema.parse(await archive("list", { host, id, before })),

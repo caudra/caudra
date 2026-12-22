@@ -49,7 +49,7 @@ export function SessionView({ node, host, id, session, entry, target, access, co
     <section className="flex flex-col gap-3" data-testid="computer-session" data-session={session}>
       <div className="flex flex-wrap items-center gap-2">
         <Button size="sm" variant="ghost" className={TALL} onClick={back} data-testid="computer-sessions-back"><ArrowLeftIcon aria-hidden />{BACK_TO_SESSIONS}</Button>
-        <h3 className="min-w-0 flex-1 font-medium break-words">{entry?.title ?? turn?.prompt ?? session}</h3>
+        <h3 className="min-w-0 flex-1 font-medium break-words">{entry?.title || turn?.prompt || session}</h3>
         {running && <StatusPill size="sm" tone="busy" icon={LoaderCircleIcon} spin label={ANSWERING} />}
         {entry?.incomplete && !running && <StatusPill size="sm" tone="warn" label={INCOMPLETE} title={INCOMPLETE_DETAIL} />}
         {entry && !running && <DeleteCopy host={host} id={id} entry={entry} deleted={back} />}
@@ -73,11 +73,12 @@ function StoredTurns({ node, host, id, entry, control }: { node: NodeId; host: s
   const { page, items, error, more } = useTranscript(node, host, id, entry.enrollment, entry.session, running ? 0 : 1)
   const revision = page?.revision ?? null
   const [began, setBegan] = useState<number | null>(null)
-  const ran = useRef(false)
+  const ran = useRef<number | null>(null)
+  const started = running ? turn.started : null
   useEffect(() => {
-    if (running) setBegan((before) => (ran.current ? (before ?? revision) : revision))
-    ran.current = running
-  }, [running, revision])
+    if (started !== null) setBegan((before) => (ran.current === started ? (before ?? revision) : revision))
+    ran.current = started
+  }, [started, revision])
   const copied = turn !== null && !running && page !== null && !page.incomplete && page.next === null && revision !== began
   const blocks = useMemo(() => transcriptBlocks(items), [items])
   const joined = joinTurn(blocks, turn, copied)

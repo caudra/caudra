@@ -1,4 +1,4 @@
-import { useId, useState, type FormEvent, type ReactNode } from "react"
+import { useEffect, useId, useState, type FormEvent, type ReactNode } from "react"
 import { BotIcon, DownloadIcon, LoaderCircleIcon, MessageSquareIcon, PlusIcon, RefreshCwIcon, SparklesIcon, TerminalIcon } from "lucide-react"
 
 import { computerRefusal, type Computer, type ComputerRefusal } from "@/computers/api"
@@ -259,10 +259,11 @@ function Sessions({ node, host, computer, target, access, quiet }: { node: NodeI
   const [creating, setCreating] = useState(false)
   const ready = target !== null && access !== null
   const place = placeText(computer.name, machine)
-  const show = (session: string) => {
-    if (control.turn?.session !== session && answering.includes(session)) control.attach(session)
-    setOpen(session)
-  }
+  const { attach } = control
+  const following = control.turn?.session === open && control.turn?.status.state === "running"
+  useEffect(() => {
+    if (open !== null && !following && answering.includes(open)) attach(open)
+  }, [open, answering, following, attach])
   if (open !== null)
     return (
       <SessionView
@@ -292,7 +293,7 @@ function Sessions({ node, host, computer, target, access, quiet }: { node: NodeI
       {!empty && ready && <Button size="sm" className={`self-start ${TALL}`} onClick={() => setCreating(true)} data-testid="computer-session-new"><PlusIcon aria-hidden />{NEW_SESSION}</Button>}
       <ul className="flex flex-col gap-2" data-testid="computer-sessions">
         {unlisted.map((session) => (
-          <ListCard key={session} icon={MessageSquareIcon} title={session} pills={<StatusPill size="sm" tone="busy" label={ANSWERING} />} onOpen={() => show(session)} wholeCard data-testid="computer-session-row" data-session={session} />
+          <ListCard key={session} icon={MessageSquareIcon} title={session} pills={<StatusPill size="sm" tone="busy" label={ANSWERING} />} onOpen={() => setOpen(session)} wholeCard data-testid="computer-session-row" data-session={session} />
         ))}
         {sessions?.map((entry) => (
           <ListCard
@@ -306,7 +307,7 @@ function Sessions({ node, host, computer, target, access, quiet }: { node: NodeI
               </>
             }
             meta={<><span>{entry.model}</span><span>· {turnsText(entry.turns)} ·</span><When at={entry.updated_at * MS_PER_SECOND} /></>}
-            onOpen={() => show(entry.session)}
+            onOpen={() => setOpen(entry.session)}
             wholeCard
             data-testid="computer-session-row"
             data-session={entry.session}

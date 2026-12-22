@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 
 import { computerRefusal, type Computer, type ComputerRefusal } from "@/computers/api"
 import type { ApprovalAnswer, FundingView, ModelChoice, NodeBuilds, NodeStatus, SessionEntry, SessionItem, SessionTarget, TranscriptPage, TurnView } from "@/computers/node-api"
-import { withView, type LiveTurn } from "@/computers/sessions"
+import { unseenTurn, withView, type LiveTurn } from "@/computers/sessions"
 import { Refused } from "@/lib/api"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import { nodeComputers, useApp } from "@/store"
@@ -219,13 +219,11 @@ export interface TurnControl {
   error: ComputerRefusal | null
   /** Shows the turn `view` answers and follows it to its end. */
   follow: (view: TurnView, prompt: string | null) => void
-  /** Follows the turn that session `session` runs already. */
+  /** Follows the turn that session `session` runs already, after the one that shows when it is of that session. */
   attach: (session: string) => void
   answer: (ask: string, answer: ApprovalAnswer) => Promise<ComputerRefusal | null>
   cancel: () => Promise<ComputerRefusal | null>
 }
-
-const NEW_TURN = { status: { state: "running" as const }, events: [], asks: [], next: 0, revision: 0 }
 
 /** One turn in computer `id` of `host`, followed until it ends. */
 export function useComputerTurn(host: string, id: string): TurnControl {
@@ -235,15 +233,16 @@ export function useComputerTurn(host: string, id: string): TurnControl {
   const [error, setError] = useState<ComputerRefusal | null>(null)
   const latest = useRef<LiveTurn | null>(null)
   const show = useCallback((next: LiveTurn) => {
+    const before = latest.current
+    if (before?.session !== next.session) setPast([])
+    else if (before.started !== null && before.started !== next.started) setPast((turns) => [...turns, before])
     latest.current = next
     setTurn(next)
+    setError(null)
   }, [])
   const [followed, setFollowed] = useState<{ session: string; count: number } | null>(null)
   const begin = useCallback((next: LiveTurn) => {
-    const before = latest.current
-    setPast((turns) => (before?.session === next.session ? [...turns, before] : []))
     show(next)
-    setError(null)
     setFollowed((before) => ({ session: next.session, count: (before?.count ?? 0) + 1 }))
   }, [show])
   useEffect(() => {
@@ -251,14 +250,13 @@ export function useComputerTurn(host: string, id: string): TurnControl {
     let current = true
     let timer: ReturnType<typeof setTimeout> | undefined
     const look = async () => {
-      while (current) {
-        const seen = latest.current
-        if (seen === null || seen.status.state !== "running") return
+      for (let seen = latest.current; seen !== null; ) {
         try {
-          const view = await api.watch(host, id, followed.session, seen.revision, seen.next)
+          const view = await api.watch(host, id, followed.session, seen.started, seen.revision, seen.next)
           if (!current) return
-          show(withView(seen, seen.next, view))
-          setError(null)
+          seen = withView(seen, view)
+          show(seen)
+          if (seen.status.state !== "running") return
         } catch (failure) {
           if (!current) return
           if (failure instanceof Refused && failure.status === NOT_FOUND) {
@@ -290,8 +288,8 @@ export function useComputerTurn(host: string, id: string): TurnControl {
     turn,
     past,
     error,
-    follow: (view, prompt) => begin(withView({ ...NEW_TURN, session: view.turn.session, prompt }, 0, view)),
-    attach: useCallback((session) => begin({ ...NEW_TURN, session, prompt: null }), [begin]),
+    follow: (view, prompt) => begin(withView(unseenTurn(view.turn.session, prompt), view)),
+    attach: useCallback((session) => begin(latest.current?.session === session ? latest.current : unseenTurn(session)), [begin]),
     answer: (ask, answer) => settle((session) => api.answer(host, id, session, ask, answer)),
     cancel: () => settle((session) => api.cancel(host, id, session)),
   }
