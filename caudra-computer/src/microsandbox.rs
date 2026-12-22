@@ -368,20 +368,18 @@ impl ComputerBackend for MicrosandboxBackend {
         &self,
         capture: &Capture,
         path: &Path,
-        base: Option<&str>,
         images: &[String],
     ) -> Result<(), BackendError> {
-        self.archive(capture, path, base, images).await
+        self.archive(capture, path, images).await
     }
 
     async fn load_capture(
         &self,
         capture: &Capture,
         path: &Path,
-        base: Option<&str>,
         limit: u64,
     ) -> Result<(), BackendError> {
-        self.unarchive(capture, path, base, limit).await
+        self.unarchive(capture, path, limit).await
     }
 
     async fn discard_staged_capture(&self, group: &str) -> Result<(), BackendError> {

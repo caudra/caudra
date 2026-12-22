@@ -1552,10 +1552,8 @@ mod tests {
                 StatusCode::NO_CONTENT
             );
         }
-        assert_eq!(
-            json_of(&rig.as_secret(Method::GET, IMPORTS, None))["target_holds"]["snapshots"],
-            json!([])
-        );
+        let backend = rig.server.server.computers().fake_backend().unwrap();
+        assert_eq!(backend.captures(), Vec::<String>::new());
     }
 
     fn of(path: &str, name: &str) -> String {

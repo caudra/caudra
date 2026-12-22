@@ -117,7 +117,7 @@ fn sync(l: &Linked) -> Value {
     result["mirrors"][0].clone()
 }
 #[test]
-fn transfer_linked_move_syncs_deltas_and_keeps_a_retired_pin() {
+fn transfer_linked_move_syncs_new_versions_and_keeps_a_retired_pin() {
     let (l, _) = computing();
     let id = draft(&l);
     publish(&l, &id);
@@ -136,8 +136,7 @@ fn transfer_linked_move_syncs_deltas_and_keeps_a_retired_pin() {
         refused.body
     );
     let second = publish(&l, &id);
-    let status = sync(&l);
-    assert!(status["base"].is_string(), "{status}");
+    sync(&l);
     assert_eq!(catalog(&l, true)["current"], 2);
     assert_eq!(catalog(&l, false)["mirrors"][0]["versions"], json!([1, 2]));
     post(

@@ -65,7 +65,6 @@ const NOT_PRIVATE: &str = "the transfer directory is not private";
 const NOT_PUBLISHED: &str = "choose a published template version";
 const DISPOSABLE: &str = "Disposable computers and previews can't be moved or copied";
 const OTHER_JOB: &str = "this import belongs to another transfer";
-const BASE_MISSING: &str = "the base snapshot is missing; start a full transfer";
 const ABORTED: &str = "the transfer was cancelled";
 
 #[derive(Debug)]
@@ -112,7 +111,6 @@ pub struct ExportManifest {
     pub record: Value,
     pub parts: Vec<Part>,
     pub snapshot: Option<String>,
-    pub base: Option<String>,
     pub root_gib: u32,
     /// The hub job the source exported for. The target registers the import only for it.
     #[serde(default)]
@@ -276,12 +274,10 @@ impl ExportManifest {
             || (self.root_gib != 0) != root.is_some()
             || home.is_some_and(|part| part.size > max_bytes)
             || self.snapshot.is_some() != root.is_some()
-            || self.base.is_some() && !matches!(self.kind, Kind::Template)
             || self
                 .snapshot
-                .iter()
-                .chain(&self.base)
-                .any(|s| !s.strip_prefix("sha256:").is_some_and(digest))
+                .as_ref()
+                .is_some_and(|s| !s.strip_prefix("sha256:").is_some_and(digest))
         {
             return Err(invalid(INVALID));
         }
@@ -627,7 +623,7 @@ impl Computers {
             Some(capture) => {
                 let saved = self
                     .backend
-                    .save_capture(&capture, &stage.path.join(ROOT), None, &target.images)
+                    .save_capture(&capture, &stage.path.join(ROOT), &target.images)
                     .await;
                 self.backend.remove_capture(&capture).await?;
                 saved?;
@@ -642,14 +638,13 @@ impl Computers {
             record,
             parts: stage.parts(home.is_some(), snapshot.is_some()).await?,
             snapshot,
-            base: None,
             root_gib: if linked { 0 } else { settings.disk_gib },
             job: None,
         })
     }
 
-    /// A delta needs the target's base to be an exact prefix of this version's layers. When
-    /// the runtime refuses the base, the version goes whole.
+    /// Each version goes whole: a sealed version is one layer holding every change since the
+    /// draft began, so no earlier version is a base it could build on.
     async fn export_template(
         &self,
         stage: &Stage,
@@ -667,34 +662,10 @@ impl Computers {
             .find(|s| s.version == Some(version))
             .ok_or_else(|| invalid(NOT_PUBLISHED))?;
         let disk = SystemDisk::read(system)?;
-        let base = systems
-            .iter()
-            .filter(published)
-            .filter(|s| s.version.is_some_and(|v| v < version))
-            .filter_map(|s| Some((s.version?, SystemDisk::read(s).ok()?.capture.digest)))
-            .filter(|(_, digest)| target.snapshots.contains(digest))
-            .max_by_key(|(v, _)| *v)
-            .map(|(_, digest)| digest);
         let draft = self.record_of(template).await?;
-        let path = stage.path.join(ROOT);
-        let saved = self
-            .backend
-            .save_capture(&disk.capture, &path, base.as_deref(), &target.images)
-            .await;
-        let base = match saved {
-            Err(BackendError::Invalid(_)) if base.is_some() => {
-                if let Err(error) = fs::remove_file(&path)
-                    && error.kind() != ErrorKind::NotFound
-                {
-                    return Err(storage(error));
-                }
-                self.backend
-                    .save_capture(&disk.capture, &path, None, &target.images)
-                    .await?;
-                None
-            }
-            saved => saved.map(|()| base)?,
-        };
+        self.backend
+            .save_capture(&disk.capture, &stage.path.join(ROOT), &target.images)
+            .await?;
         drop(removal);
         Ok(ExportManifest {
             protocol: TRANSFER_PROTOCOL,
@@ -706,7 +677,6 @@ impl Computers {
             }),
             parts: stage.parts(false, true).await?,
             snapshot: Some(disk.capture.digest),
-            base,
             root_gib: disk.root_gib,
             job: None,
         })
@@ -734,11 +704,6 @@ impl Computers {
         manifest.check(self.backend.free_bytes()?, self.config.max_disk_gib)?;
         if manifest.job != job {
             return Err(invalid(OTHER_JOB));
-        }
-        if let Some(base) = &manifest.base
-            && !self.backend.digests().await?.snapshots.contains(base)
-        {
-            return Err(invalid(BASE_MISSING));
         }
         Stage::create(
             &self.staging()?,
@@ -834,12 +799,10 @@ impl Computers {
         stage.save()?;
         let result = async {
             if let Some(capture) = &imported.capture {
-                let manifest = stage.manifest()?;
                 self.backend
                     .load_capture(
                         capture,
                         &stage.path.join(ROOT),
-                        manifest.base.as_deref(),
                         u64::from(self.config.max_disk_gib) * GIB,
                     )
                     .await?;
@@ -1000,7 +963,6 @@ mod tests {
                 sha256: "0".repeat(SHA256_LEN),
             }],
             snapshot: None,
-            base: None,
             root_gib: 0,
             job: None,
         };

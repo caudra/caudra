@@ -3400,7 +3400,7 @@ mod tests {
             let result = receiver.finish_import(id).await;
             if corrupt {
                 assert_eq!(result.unwrap_err().to_string(), MISMATCH);
-                assert!(target.backend.digests().await.unwrap().snapshots.is_empty());
+                assert!(target.backend.captures().is_empty());
             } else {
                 let installed = result.unwrap();
                 assert_eq!(installed.home, Some(id));
@@ -3423,7 +3423,7 @@ mod tests {
             let reopened = target.open().await;
             assert!(reopened.import_status(id).is_err());
             assert!(!path.exists());
-            assert!(target.backend.digests().await.unwrap().snapshots.is_empty());
+            assert!(target.backend.captures().is_empty());
             target
                 .backend
                 .create_home(&id.to_string(), HOME_GIB)
@@ -3432,20 +3432,12 @@ mod tests {
         });
     }
 
-    #[test_case(true, false; "target_has_base")]
-    #[test_case(false, false; "full_snapshot")]
-    #[test_case(true, true; "base_no_longer_below_the_version")]
-    fn transfer_distinguishes_template_versions_and_linked_homes(has_base: bool, rebuilt: bool) {
+    #[test]
+    fn transfer_distinguishes_template_versions_and_linked_homes() {
         let source = Fixture::new();
         block_on(async {
             let (computers, template) = draft(&source).await;
             let version = publish(&computers, template, FIRST).await;
-            let holds = if has_base {
-                source.backend.digests().await.unwrap()
-            } else {
-                Default::default()
-            };
-            let base = holds.snapshots.first().cloned().filter(|_| !rebuilt);
             let linked = computers
                 .new_linked(linked(template, version))
                 .await
@@ -3460,22 +3452,18 @@ mod tests {
             assert!(home.manifest.snapshot.is_none());
             assert_eq!(home.manifest.record["version"], version);
             computers.start(NAME, Some(&template)).await.unwrap();
-            if rebuilt {
-                let draft = computers.get(NAME).await.unwrap();
-                source
-                    .backend
-                    .forget_lineage(&runtime(&draft.record, &draft.lifecycle));
-            }
             let version = publish(&computers, template, SECOND).await;
             let export = computers
-                .prepare_export(ExportSource::Template { template, version }, holds)
+                .prepare_export(
+                    ExportSource::Template { template, version },
+                    Default::default(),
+                )
                 .await
                 .unwrap();
-            assert_eq!(export.manifest.base, base);
             assert_eq!(export.manifest.parts.len(), 1);
             assert!(matches!(export.manifest.kind, Kind::Template));
             computers.delete_export(export.export).await.unwrap();
-            assert_eq!(source.backend.digests().await.unwrap().snapshots.len(), 2);
+            assert_eq!(source.backend.captures().len(), 2);
         });
     }
 

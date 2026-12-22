@@ -837,9 +837,7 @@ impl Journal {
         let to = self.job.to.clone();
         let source = Remote::connect(state, caller, &item.node).await?;
         let target = Remote::connect(state, caller, &to).await?;
-        let mut holds = target.read::<Inventory>(IMPORTS).await?.target_holds;
-        // A computer's disks never build on a template's snapshot.
-        holds.snapshots.clear();
+        let holds = target.read::<Inventory>(IMPORTS).await?.target_holds;
         self.phase(state, index, Phase::Stopping)?;
         let pending = self.pending()?;
         pending.stop_sent = true;

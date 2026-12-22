@@ -32,70 +32,40 @@ impl MicrosandboxBackend {
             .iter()
             .filter_map(|image| image.manifest_digest().map(str::to_owned))
             .collect();
-        let mut snapshots = Vec::new();
-        for group in self
-            .context
-            .snapshots()
-            .list()
-            .await
-            .map_err(template_error)?
-        {
-            for checkpoint in group.checkpoints().await.map_err(template_error)? {
-                snapshots.push(checkpoint.digest().to_owned());
-            }
-        }
-        Ok(Digests { images, snapshots })
+        Ok(Digests { images })
     }
 
     pub(super) async fn archive(
         &self,
         capture: &Capture,
         path: &Path,
-        base: Option<&str>,
         images: &[String],
     ) -> Result<(), BackendError> {
         let checkpoint = self.checked_capture(capture).await?;
         let manifest = checkpoint.manifest().await.map_err(template_error)?;
         let bundled = !images.contains(&manifest.image.manifest_digest);
         Box::pin(checkpoint.save_with(path, |options| {
-            let options = if bundled {
+            if bundled {
                 options.with_image()
             } else {
                 options
-            };
-            match base {
-                Some(digest) => options.since(digest),
-                None => options,
             }
         }))
         .await
-        .map_err(|error| match error {
-            // The runtime refuses a base that is not a prefix of this snapshot's layers.
-            MicrosandboxError::InvalidConfig(reason) if base.is_some() => {
-                BackendError::Invalid(reason)
-            }
-            error => template_error(error),
-        })
+        .map_err(template_error)
     }
 
     pub(super) async fn unarchive(
         &self,
         capture: &Capture,
         path: &Path,
-        base: Option<&str>,
         limit: u64,
     ) -> Result<(), BackendError> {
         disk_id(&capture.group)?;
         Box::pin(self.context.snapshots().load_with(
             &capture.group,
             &[path.to_owned()],
-            |options| {
-                let options = options.maximum_disk_bytes(limit);
-                match base {
-                    Some(digest) => options.base(digest),
-                    None => options,
-                }
-            },
+            |options| options.maximum_disk_bytes(limit),
         ))
         .await
         .map_err(template_error)?;

@@ -485,7 +485,6 @@ pub struct Capture {
 #[serde(default)]
 pub struct Digests {
     pub images: Vec<String>,
-    pub snapshots: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -628,7 +627,6 @@ pub trait ComputerBackend: Send + Sync {
         &self,
         _capture: &Capture,
         _path: &Path,
-        _base: Option<&str>,
         _images: &[String],
     ) -> Result<(), BackendError> {
         Err(unsupported())
@@ -637,7 +635,6 @@ pub trait ComputerBackend: Send + Sync {
         &self,
         _capture: &Capture,
         _path: &Path,
-        _base: Option<&str>,
         _limit: u64,
     ) -> Result<(), BackendError> {
         Err(unsupported())

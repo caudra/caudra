@@ -40,9 +40,6 @@ pub(super) struct FakeCapture {
     image: String,
     separate_home: bool,
     files: Files,
-    /// Every snapshot below it and its own digest last.
-    #[serde(default)]
-    pub(super) layers: Vec<String>,
 }
 
 impl FakeBackend {
@@ -108,8 +105,6 @@ impl FakeState {
             let path = Path::new(path);
             !(path.starts_with(SHARED_MEMORY) || separate_home && path.starts_with(HOME))
         });
-        computer.layers.push(digest.clone());
-        let layers = computer.layers.clone();
         let (disk_gib, image) = (computer.spec.disk_gib, computer.spec.image.clone());
         self.captures.insert(
             group.into(),
@@ -120,7 +115,6 @@ impl FakeState {
                 image,
                 separate_home,
                 files,
-                layers,
             },
         );
         Ok(Capture {
@@ -231,7 +225,7 @@ impl FakeState {
         if self.computers.contains_key(&spec.name) {
             return Err(BackendError::AlreadyExists(spec.name.clone()));
         }
-        let (image, mut files, layers) = match &spec.source {
+        let (image, mut files) = match &spec.source {
             FreshSource::Draft { image } => {
                 let digest = image.rsplit_once('@').map(|(_, digest)| digest);
                 if !self
@@ -241,7 +235,7 @@ impl FakeState {
                 {
                     return Err(BackendError::ImageNotFound(image.clone()));
                 }
-                (image.clone(), Files::new(), Vec::new())
+                (image.clone(), Files::new())
             }
             FreshSource::Capture(capture) => {
                 let saved = self.checked_capture(capture)?;
@@ -253,11 +247,7 @@ impl FakeState {
                 if spec.size.disk_gib < saved.disk_gib {
                     return Err(BackendError::Invalid(DISK_ONLY_GROWS.into()));
                 }
-                (
-                    saved.image.clone(),
-                    saved.files.clone(),
-                    saved.layers.clone(),
-                )
+                (saved.image.clone(), saved.files.clone())
             }
         };
         if let Some(id) = &spec.home {
@@ -296,7 +286,6 @@ impl FakeState {
             },
             files,
             jobs: BTreeMap::new(),
-            layers,
         };
         computer.boot()?;
         let info = computer.info(&spec.name);

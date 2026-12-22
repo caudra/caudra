@@ -55,7 +55,6 @@ struct Subscription {
     pending: Option<Pending>,
     stopping: bool,
     managed: bool,
-    last_base: Option<String>,
     /// What the last reviewed restart did to each follower on the mirror machine.
     restarted: Vec<FollowerRestart>,
     #[serde(skip)]
@@ -171,7 +170,7 @@ pub(super) async fn run(state: &AppState, action: Action) -> Result<Value, Strin
         }
         let result = sub.sync(state, &state.stop).await;
         results.push(json!({
-            "home":sub.home,"node":sub.to,"template":sub.template,"base":sub.last_base,
+            "home":sub.home,"node":sub.to,"template":sub.template,
             "restarted":sub.restarted,"error":result.err(),
         }));
     }
@@ -205,7 +204,6 @@ pub(super) async fn subscribe(
             pending: None,
             stopping: false,
             managed: false,
-            last_base: None,
             restarted: Vec::new(),
             progress: None,
         });
@@ -458,13 +456,7 @@ impl Subscription {
                     imported: false,
                 });
                 self.save(state)?;
-                let mut holds = target.read::<Inventory>(IMPORTS).await?.target_holds;
-                holds.snapshots.retain(|d| {
-                    review
-                        .versions
-                        .iter()
-                        .any(|v| v.template == template && &v.digest == d)
-                });
+                let holds = target.read::<Inventory>(IMPORTS).await?.target_holds;
                 let stage = self.pending.as_ref().ok_or(CHANGED)?.export;
                 let capture = json!({
                     "protocol":TRANSFER_PROTOCOL,"template":template,"version":version,
@@ -472,7 +464,6 @@ impl Subscription {
                 });
                 let export: ExportTicket =
                     serde_json::from_value(home.post(EXPORTS, capture).await?).map_err(text)?;
-                self.last_base = export.manifest.base.clone();
                 self.pending.as_mut().ok_or(CHANGED)?.manifest = Some(export.manifest);
                 self.save(state)?;
             }
