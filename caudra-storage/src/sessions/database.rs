@@ -39,6 +39,7 @@ use std::time::{Duration, Instant};
 
 use crate::auth::now_millis;
 use crate::cache_warming::WarmingSummary;
+use crate::computer_history::{self, Binding, HistoryError, Retention};
 use crate::permission_state::{
     PermissionHistoryScan, RawPermissionSession, RawPermissionSnapshot,
     validate_conversation_record, validate_review_only_change,
@@ -188,10 +189,20 @@ macro_rules! hooks_downgrade {
 }
 
 #[cfg(test)]
+macro_rules! computer_history_downgrade {
+    () => {
+        "DROP TRIGGER computer_history_saved; DROP TABLE computer_history; DROP TABLE computer_archives;\n"
+    };
+}
+
+#[cfg(test)]
 macro_rules! node_restart_downgrade {
     () => {
-        "ALTER TABLE computer_nodes DROP COLUMN restart_verified;\n\
-         ALTER TABLE computer_nodes DROP COLUMN restart_revision;\n"
+        concat!(
+            computer_history_downgrade!(),
+            "ALTER TABLE computer_nodes DROP COLUMN restart_verified;\n\
+             ALTER TABLE computer_nodes DROP COLUMN restart_revision;\n"
+        )
     };
 }
 
@@ -923,7 +934,7 @@ const BUCKET_COLUMNS: &str = "bucket_start, provider, provider_account, model, c
     subscription, input_tokens, output_tokens, cache_creation, cache_read, cost, priced_turns, unpriced_turns,
     project, worktree";
 
-const SCHEMA_VERSION: i64 = NODE_RESTART_VERSION;
+const SCHEMA_VERSION: i64 = 96;
 const PROVIDER_ACCOUNTS_VERSION: i64 = 85;
 const REASONING_ESTIMATED_VERSION: i64 = 86;
 const ENDPOINT_USAGE_VERSION: i64 = 87;
@@ -2032,6 +2043,11 @@ const MIGRATIONS: &[Migration] = &[
         to: NODE_RESTART_VERSION,
         sql: crate::computers::NODE_RESTART,
     },
+    Migration {
+        from: NODE_RESTART_VERSION,
+        to: SCHEMA_VERSION,
+        sql: computer_history::TABLES,
+    },
 ];
 
 /// Schema 87: a named endpoint's spend is filed under `<class>:<name>`, never
@@ -2572,6 +2588,7 @@ fn full_schema() -> String {
             crate::computers::BOOT_PURPOSE,
             crate::computers::NODE_BINDINGS,
             crate::computers::NODE_RESTART,
+            computer_history::TABLES,
         ]
         .concat(),
         usage_ledger = provider_account_names(USAGE_LEDGER_TABLE),
@@ -5025,6 +5042,30 @@ impl SessionDatabase {
             .map(|(cursor, _)| cursor)
     }
 
+    pub fn create_computer_session<M: Serialize, U: Serialize, T: Serialize>(
+        &mut self,
+        session: &Session<M, U, T>,
+        binding: &Binding,
+        retention: Retention,
+    ) -> Result<SessionCursor, HistoryError> {
+        let scope = binding.scope(self)?;
+        if retention == Retention::Incognito {
+            return Err(HistoryError::Private);
+        }
+        if session.base_write_version.load(Ordering::Acquire) >= 0
+            || !session.messages.is_empty()
+            || !session.tool_outputs.is_empty()
+            || !session.subagent_messages.is_empty()
+            || session.forked_outputs.is_some()
+            || session.forked_tasks.is_some()
+            || session.meta.rewrite_generation != 0
+        {
+            return Err(HistoryError::NotNew);
+        }
+        let pin = (scope, retention == Retention::Hub);
+        Ok(self.save_full(session, None, &[], &[], Some(pin))?.0)
+    }
+
     /// [`SessionDatabase::save`], committing `usage` with the snapshot so one
     /// commit carries both. The inner result says whether the entries were
     /// written; the snapshot commits either way.
@@ -5087,6 +5128,7 @@ impl SessionDatabase {
             cursor.map(SessionCursor::write_version),
             usage,
             journal,
+            None,
         )
     }
 
@@ -6205,6 +6247,7 @@ impl SessionDatabase {
         expected_write_version: Option<i64>,
         usage: &[LedgerEntry<'_>],
         journal: &[JournalEntry],
+        computer: Option<(Vec<u8>, bool)>,
     ) -> Result<(SessionCursor, Result<(), SessionError>), SessionError>
     where
         M: Serialize,
@@ -6268,6 +6311,12 @@ impl SessionDatabase {
                         return Err(SessionError::AlreadyExists { id: session.id });
                     }
                     Err(error) => return Err(error),
+                }
+                if let Some((scope, replicate)) = computer {
+                    transaction.execute(
+                        "INSERT INTO computer_history(session_id, scope, revision) VALUES (?1, ?2, ?3)",
+                        params![session.id.as_bytes(), scope, replicate],
+                    )?;
                 }
                 if let Some(forked) = &session.forked_outputs {
                     copy_saved_outputs(&transaction, forked.source, session.id, &forked.ids)?;
@@ -18021,6 +18070,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
     #[test_case(SHELL_HOST_DOWNGRADE, SHELL_HOST_PREVIOUS_SCHEMA; "shell_host_from_forty_two")]
     #[test_case(USAGE_NO_COST_ESTIMATE_DOWNGRADE, USAGE_NO_COST_ESTIMATE_PREVIOUS_SCHEMA; "usage_cost_estimates_from_forty_one")]
     #[test_case(SPEED_SAMPLES_DOWNGRADE, SPEED_SAMPLES_PREVIOUS_SCHEMA; "speed_samples_from_seventy_five")]
+    #[test_case(computer_history_downgrade!(), NODE_RESTART_VERSION; "computer_history_from_ninety_five")]
     fn added_tables_migrate_from_the_schema_before_them(downgrade: &str, previous: i64) {
         let (_temp, state) = state_dir();
         let database = SessionDatabase::open_state(&state).unwrap();
@@ -21365,6 +21415,7 @@ CREATE TABLE subagent_history_items (
             .execute_batch(
                 &full_schema()
                     .replace(crate::computers::NODE_RESTART, "")
+                    .replace(computer_history::TABLES, "")
                     .replace(crate::computers::NODE_BINDINGS, "")
                     .replace(crate::computers::BOOT_PURPOSE, "")
                     .replace(crate::usage_ledger::inference::TABLES, "")
@@ -21535,6 +21586,7 @@ CREATE TABLE subagents (
             .execute_batch(
                 &full_schema()
                     .replace(crate::computers::NODE_RESTART, "")
+                    .replace(computer_history::TABLES, "")
                     .replace(crate::computers::NODE_BINDINGS, "")
                     .replace(crate::computers::BOOT_PURPOSE, "")
                     .replace(crate::usage_ledger::inference::TABLES, "")

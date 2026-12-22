@@ -368,6 +368,12 @@ const = "SCHEMA_VERSION"
 kind = "database"
 
 [[tracked]]
+name = "computer-history"
+path = "caudra-storage/src/computer_history.rs"
+const = "HISTORY_VERSION"
+kind = "protocol"
+
+[[tracked]]
 name = "session-stream-projection"
 path = "caudra-storage/src/sessions/projections.rs"
 const = "PROJECTION_FORMAT"
