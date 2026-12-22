@@ -267,6 +267,10 @@ describe("a delegation card", () => {
     expect(shown.querySelector(".delegation-head .tool-clock")!.textContent).toBe("")
   })
 
+  test.each([[40, ""], [1_200, "1.2s"]])("a child that ran %d ms says %p", (durationMs, said) => {
+    expect(card(subagent({ state: "completed", durationMs }), {}).querySelector(".delegation-head .tool-clock")!.textContent).toBe(said)
+  })
+
   test("the four tabs show empty states when the child has no data", () => {
     const shown = card(subagent({ thinking: undefined, tokens: 0 }), {})
     expect([...shown.querySelectorAll('[role="tab"]')].map((tab) => tab.textContent)).toEqual(["Activity", BRIEF, CHILD_DETAILS, "Results"])

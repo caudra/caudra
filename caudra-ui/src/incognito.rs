@@ -1,8 +1,10 @@
 use std::collections::VecDeque;
 use std::mem;
+use std::time::Instant;
 
+use caudra_agent::AgentEvent;
 use caudra_agent::cancel::{CancelToken, CancelTrigger};
-use caudra_agent::incognito::{self, Control, Decision, Exchange, Host, Request, Update};
+use caudra_agent::incognito::{self, Control, Decision, Exchange, Host, Request, Steps, Update};
 use caudra_storage::sessions::PermissionMode;
 use caudra_workbench::text_field::keyboard_text;
 use color_eyre::eyre::{Result, eyre};
@@ -16,6 +18,7 @@ use smol::Task;
 
 use crate::clipboard::{ClipboardState, CopyResult};
 use crate::components::escape_terminal_controls;
+use crate::components::prompt_progress::{self, PromptProgress, PromptRate};
 use crate::components::text_editor::{EditorKey, TextEditor};
 use crate::event_loop::AGENT_SHUTDOWN_TIMEOUT;
 use crate::input::InputReader;
@@ -71,6 +74,8 @@ struct Running {
     exchange: Exchange,
     thinking: String,
     activity: String,
+    prefill: Option<PromptProgress>,
+    rate: PromptRate,
     asks: VecDeque<Ask>,
     updates: Receiver<Update>,
     decisions: Sender<Control>,
@@ -82,6 +87,27 @@ struct Ask {
     prompt: String,
     scroll: u16,
     reviewed: bool,
+}
+
+/// A run as a tab draws it: text, thinking and tool names, and how much of the prompt is read.
+struct TabSteps;
+
+impl Steps for TabSteps {
+    fn steps(&mut self, event: &AgentEvent) -> Vec<Update> {
+        let update = match *event {
+            AgentEvent::PromptProgress {
+                processed,
+                total,
+                cache,
+            } => Some(Update::Prefill {
+                processed,
+                total,
+                cache,
+            }),
+            _ => incognito::text_only(event),
+        };
+        update.into_iter().collect()
+    }
 }
 
 impl Tabs {
@@ -220,6 +246,8 @@ impl PrivateTab {
             },
             thinking: String::new(),
             activity: "Thinking…".into(),
+            prefill: None,
+            rate: PromptRate::default(),
             asks: VecDeque::new(),
             updates,
             decisions,
@@ -231,7 +259,7 @@ impl PrivateTab {
             events,
             answers,
             cancel,
-            None,
+            Some(Box::new(TabSteps)),
         ))
     }
 
@@ -244,6 +272,22 @@ impl PrivateTab {
             }
             Update::Thinking { text } => run.thinking.push_str(&text),
             Update::Tool { name } => run.activity = escape_terminal_controls(&name),
+            Update::Prefill {
+                processed,
+                total,
+                cache,
+            } => {
+                run.prefill = (processed < total).then_some(PromptProgress {
+                    processed,
+                    total,
+                    cache,
+                });
+                if run.prefill.is_some() {
+                    run.rate.sample(processed, Instant::now());
+                } else {
+                    run.rate.reset();
+                }
+            }
             Update::Permission { id, tool, detail } => {
                 let tool = escape_terminal_controls(&tool);
                 let detail = detail
@@ -484,6 +528,11 @@ impl PrivateTab {
         .areas(content);
         self.page = chat.height.max(1);
         self.view_chat(frame, chat);
+        if let Some(run) = &self.running
+            && let Some(progress) = run.prefill
+        {
+            prompt_progress::render(frame, chat, progress, &run.rate);
+        }
         let activity = if !self.notice.is_empty() {
             &self.notice
         } else if let Some(run) = &self.running {
@@ -604,10 +653,11 @@ pub fn run_incognito(host: Host, cwd: String, model: Option<String>) -> Result<(
 mod tests {
     use std::collections::VecDeque;
     use std::sync::Arc;
+    use std::time::{Duration, Instant};
 
-    use caudra_agent::CancelToken;
-    use caudra_agent::incognito::{Control, Exchange, Host, Update};
+    use caudra_agent::incognito::{Control, Exchange, Host, Steps, Update};
     use caudra_agent::tools::ToolRegistry;
+    use caudra_agent::{AgentEvent, CancelToken};
     use caudra_storage::StateDir;
     use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
     use flume::{Receiver, Sender};
@@ -615,7 +665,8 @@ mod tests {
     use ratatui::backend::TestBackend;
     use test_case::test_case;
 
-    use super::{Action, Running, SWITCH, Tabs, UNAVAILABLE};
+    use super::{Action, Running, SWITCH, TabSteps, Tabs, UNAVAILABLE};
+    use crate::components::prompt_progress::{PROMPT_PROGRESS_LABEL, PromptRate};
     use crate::components::{buffer_text, key};
 
     const QUESTION: &str = "Where is the parser?";
@@ -654,6 +705,8 @@ mod tests {
             },
             thinking: String::new(),
             activity: String::new(),
+            prefill: None,
+            rate: PromptRate::default(),
             asks: VecDeque::new(),
             updates,
             decisions,
@@ -770,6 +823,36 @@ mod tests {
         let screen = buffer_text(frame.buffer);
         let thought = screen.find(REASONING).expect("the thinking stays");
         assert!(thought < screen.find(ANSWER).expect("the answer shows"));
+    }
+
+    #[test]
+    fn the_prompt_shows_how_fast_it_is_read_until_the_answer_starts() {
+        const RATE_UNIT: &str = "tok/s";
+        let mut tabs = tabs();
+        let (events, _, _) = begin(&mut tabs);
+        let mut terminal = Terminal::new(TestBackend::new(100, 20)).unwrap();
+        let measured_from = Instant::now().checked_sub(Duration::from_secs(1)).unwrap();
+        tabs.tabs[0]
+            .running
+            .as_mut()
+            .unwrap()
+            .rate
+            .sample(0, measured_from);
+        for (processed, total, shows) in [(1_000, 4_000, true), (0, 0, false)] {
+            let progress = AgentEvent::PromptProgress {
+                processed,
+                total,
+                cache: 0,
+            };
+            for update in TabSteps.steps(&progress) {
+                events.send(update).unwrap();
+            }
+            assert!(tabs.drain());
+            let frame = terminal.draw(|frame| tabs.view(frame)).unwrap();
+            let screen = buffer_text(frame.buffer);
+            assert_eq!(screen.contains(PROMPT_PROGRESS_LABEL), shows, "{screen}");
+            assert_eq!(screen.contains(RATE_UNIT), shows, "{screen}");
+        }
     }
 
     #[test_case('y', true; "allow_once")]

@@ -165,12 +165,7 @@ export function OutputBox({
       <p className="output-box-status" data-testid="output-box-status">
         <span className="output-box-state">
           {status.label}
-          {status.running && status.since !== undefined && (
-            <>
-              {status.label !== null && STATUS_SEPARATOR}
-              <Clock since={status.since} format={formatClock} />
-            </>
-          )}
+          {status.running && status.since !== undefined && <Clock since={status.since} format={formatClock} prefix={status.label === null ? "" : STATUS_SEPARATOR} />}
         </span>
         {above !== null && <span className="output-box-above">{above}</span>}
         <Button type="button" variant="ghost" size="icon-xs" aria-label={WRAP_LINES} title={WRAP_LINES} aria-pressed={wrap} onClick={() => setWrap(!wrap)}>

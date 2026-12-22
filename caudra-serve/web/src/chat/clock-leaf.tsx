@@ -1,6 +1,6 @@
 import { useLayoutEffect, useRef } from "react"
 
-import { createClock, type Clock as ClockApi } from "@/chat/clock"
+import { createClock, rowElapsed, type Clock as ClockApi } from "@/chat/clock"
 
 let shared: ClockApi | null = null
 
@@ -18,9 +18,13 @@ function pageClock(): ClockApi {
   return shared
 }
 
-/** How long it is since `since`, as `format` says it, kept current by the page's clock without rendering again. */
-export function Clock({ since, format, className }: { since: number; format?: (ms: number) => string; className?: string }) {
+/** How long it is since `since`, as `format` says it after `prefix`, kept current by the page's
+ * clock without rendering again. Empty for the first second. */
+export function Clock({ since, format, prefix = "", className }: { since: number; format?: (ms: number) => string; prefix?: string; className?: string }) {
   const element = useRef<HTMLTimeElement>(null)
-  useLayoutEffect(() => pageClock().watch(element.current!, since, format), [since, format])
+  useLayoutEffect(() => pageClock().watch(element.current!, since, (ms) => {
+    const elapsed = rowElapsed(ms, format)
+    return elapsed === null ? "" : `${prefix}${elapsed}`
+  }), [since, format, prefix])
   return <time ref={element} className={className} data-testid="clock" />
 }

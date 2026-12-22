@@ -169,7 +169,7 @@ Attached images and image tool results open from thumbnails. Stored PDF attachme
 
 Tool calls show as cards with structured results, live shell output, annotations, and decision summaries.
 
-- Commands, `code` snippets, subagents, image generation, and MCP tools show on the card how long they have run. Other calls show it in the card's `⋮`.
+- Commands, `code` snippets, subagents, image generation, and MCP tools show on the card how long they have run. Other calls show it in the card's `⋮`. A time under one second also shows only there.
 - Consecutive routine calls fold into work summaries, with failures marked.
 - Consecutive notices about the environment, mode, or memory fold into a count. Select the count to see the titles, then a title to read its details. Errors and notices that need action stay visible.
 - Click anywhere on a card's or a summary's line to open or fold it.
@@ -195,6 +195,7 @@ A side question asks the model about the conversation without adding to it. To a
 
 - The model answers from the conversation so far, with read-only tools, and the answer never joins the conversation.
 - The answer's text, reasoning, and tool calls stream into the panel of every tab on the session. The panel shows the thread as one conversation, with each question as a prompt and tool calls as cards. Its row menus offer only copy, review, and cite actions.
+- If the provider reports how much of the prompt it has read, the panel shows the same `Processing prompt` bar and read rate as [the status line](#tool-output) until each response starts.
 - A question asked in another tab, on another device, or with `/btw` in the TUI that holds the session shows there too, under `Asked from` and who asked it. The TUI shows the questions a browser asks the same way.
 - A follow-up continues the side conversation. Select `New thread` beside Close to start without the earlier questions.
 - While the model answers, `Stop` replaces `Ask` in the message box. You can draft a follow-up, but you need to send it yourself once the answer ends. Stopping the side answer keeps your draft and leaves the main chat running.
@@ -374,7 +375,7 @@ Prompts and replies render Markdown:
 - [Pele](https://pele.run) draws Mermaid diagrams in the page's light or dark theme. It draws every Mermaid diagram type with the diagram's own styles and configuration, and leaves out links and images. A diagram over 16 KiB or 500 edges, or one Pele cannot read, stays as source.
 - No renderer loads scripts or fonts from another server.
 
-Reasoning opens by default. Select its title to fold or reopen it. The row shows `Thinking` with a running clock while the model reasons, then a title and duration when available.
+Reasoning opens by default. Select its title to fold or reopen it. The row shows `Thinking` with a running clock while the model reasons, then a title and duration when available. A duration under one second shows only in the row's `⋮`.
 
 Live reasoning shows up to 10 lines. It follows the newest lines like live command output. Click or tap inside the window and scroll up to pause. Scroll to the end or select `Resume` to follow new output again.
 

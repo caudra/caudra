@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 
-import { createClock, formatElapsed, TICK_MS } from "@/chat/clock"
+import { createClock, formatElapsed, rowElapsed, TICK_MS } from "@/chat/clock"
 
 test.each<[number, string]>([
   [-50, "<0.1s"],
@@ -18,6 +18,15 @@ test.each<[number, string]>([
   [3_900_000, "1h 5m"],
 ])("%d ms reads as %s", (ms, text) => {
   expect(formatElapsed(ms)).toBe(text)
+})
+
+test.each<[number, string | null]>([
+  [0, null],
+  [999, null],
+  [1_000, "1.0s"],
+  [12_900, "12s"],
+])("a row says of %d ms %p", (ms, text) => {
+  expect(rowElapsed(ms)).toBe(text)
 })
 
 function page() {
