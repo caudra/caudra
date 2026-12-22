@@ -355,9 +355,11 @@ function PresetPicker({ catalog, policy, refs, edit, disabled }: { catalog: Fire
   )
 }
 
-export function PolicyEditor({ node, policy, edit, disabled, presets }: { node: NodeId; policy: FirewallPolicy; edit?: EditPolicy; disabled: boolean; presets?: PresetRef[] }) {
+/** Edits `policy`, offering the presets `offered` lists, or else those `node` lists. */
+export function PolicyEditor({ node, policy, edit, disabled, presets, offered }: { node: NodeId; policy: FirewallPolicy; edit?: EditPolicy; disabled: boolean; presets?: PresetRef[]; offered?: FirewallPreset[] }) {
   const id = useId()
   const catalog = useApp((state) => nodeFirewalls(state, node).catalog)
+  const presetCatalog = offered ?? (catalog?.state === "ready" ? catalog.presets : undefined)
   const [selected, setSelected] = useState<PresetRef[]>([])
   const [rules, setRules] = useState(policy.rules)
   const change: EditPolicy = (next, refs = []) => {
@@ -376,7 +378,7 @@ export function PolicyEditor({ node, policy, edit, disabled, presets }: { node: 
   const setAll = (next: FirewallRule[]) => change(policyOf("restricted", next))
   return (
     <>
-      {edit && catalog?.state === "ready" && (catalog.presets || !!presets?.length) && <PresetPicker catalog={catalog.presets ?? []} refs={presets ?? selected} policy={policy} edit={change} disabled={disabled} />}
+      {edit && (presetCatalog || !!presets?.length) && <PresetPicker catalog={presetCatalog ?? []} refs={presets ?? selected} policy={policy} edit={change} disabled={disabled} />}
       <ModeChoice mode={policy.mode} choose={choose} disabled={disabled || !edit} />
       <p className="text-sm" data-testid="firewall-effective">{effectiveText(policy)}</p>
       {policy.mode !== "offline" && <p className="text-xs text-muted-foreground">{DESTINATION_LIMIT}</p>}

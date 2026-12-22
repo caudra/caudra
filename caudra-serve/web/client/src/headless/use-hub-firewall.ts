@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useState } from "react"
 
-import type { FirewallPolicy, FirewallProfile } from "@/computers/firewall"
-import { holderStatus, hubRefusal, leavingHub, listedProfile, STALE_HUB_PROFILES, STALE_MACHINES, THIS_HUB, type HubFirewallListing, type HubProfileChange } from "@/computers/hub-firewall"
+import type { FirewallPolicy } from "@/computers/firewall"
+import { holderStatus, hubRefusal, listedProfile, STALE_HUB_PROFILES, STALE_MACHINES, THIS_HUB, type HubFirewallListing, type HubProfileChange } from "@/computers/hub-firewall"
 import { changesOf, hubHolds, planOf, rowsOf, type NodeRow } from "@/headless/use-hub-assignments"
 import type { AssignmentsReply, HubResource, NodeOutcome } from "@/hub-provider-accounts/api"
-import { SELF_NODE, type NodeId } from "@/lib/node"
+import { SELF_NODE } from "@/lib/node"
 import { listedNodes, useApp, type HubFirewall } from "@/store"
 
 /** How often the page reads the hub's profiles again while a machine is still applying one. */
@@ -27,18 +27,6 @@ export function useHubFirewall(watching: boolean): HubFirewall {
     return () => clearInterval(timer)
   }, [refresh, polling])
   return hub
-}
-
-/** Reads `node`'s profiles again every few seconds while it holds a copy this hub withdrew or deleted, until the machine
- * shows it detached. */
-export function useHubCopiesSettling(node: NodeId, profiles: readonly FirewallProfile[]) {
-  const refresh = useApp((state) => state.refreshFirewalls)
-  const leaving = useApp((state) => profiles.some((profile) => leavingHub(state.hubFirewall.listing, state.info?.node_id ?? null, node, profile)))
-  useEffect(() => {
-    if (!leaving) return
-    const timer = setInterval(() => void refresh(node), UPDATING_POLL_MS)
-    return () => clearInterval(timer)
-  }, [refresh, node, leaving])
 }
 
 /** What a save of a hub profile sends: the profile, then which machines get it. */

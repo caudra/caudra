@@ -266,7 +266,7 @@ function HubProfileSheet({ id, close }: { id: string | null; close: () => void }
             <Field id={`${fieldId}-name`} label={PROFILE_NAME} problem={nameProblem}>
               <Input id={`${fieldId}-name`} value={name} autoComplete="off" disabled={editor.saving} aria-invalid={nameProblem !== null} aria-describedby={nameProblem ? `${fieldId}-name-hint` : undefined} onChange={(event) => setName(event.target.value)} className="pointer-coarse:min-h-11" data-testid="hub-profile-name" />
             </Field>
-            <PolicyEditor node={SELF_NODE} policy={draft} edit={setDraft} disabled={editor.saving} />
+            <PolicyEditor node={SELF_NODE} policy={draft} edit={setDraft} disabled={editor.saving} offered={listing?.presets} />
             {editor.assignments === null && editor.failure === null ? <p role="status" className="text-sm text-muted-foreground">{LOADING_HUB_PROFILES}</p> : <Machines editor={editor} disabled={editor.saving} />}
             {policyChanged && followers.map((machine) => <Followers key={machine.node} followers={machine.followers} policy={draft} title={affectedOn(machine.machine)} />)}
             {access.prompt}

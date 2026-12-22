@@ -136,20 +136,26 @@ pub struct MirrorSync {
     pub detached: Vec<FirewallProfile>,
 }
 
+/// How a computer's firewall or a profile stands, which moves with each change a page shows,
+/// a hub copy detaching or renamed without new rules among them.
 #[derive(Debug, PartialEq, Eq)]
 pub struct FirewallRevision {
     id: String,
     revision: i64,
     applied: Option<i64>,
     boot: Option<i64>,
+    name: Option<String>,
+    source: Option<String>,
+    hub: Option<String>,
 }
 
 impl ComputerStore {
     pub fn firewall_revisions(&self) -> Result<Vec<FirewallRevision>, LifecycleError> {
         let mut statement = self.database.connection().prepare_cached(
-            "SELECT computer_id, firewall_revision, firewall_applied, firewall_applied_boot \
+            "SELECT computer_id, firewall_revision, firewall_applied, firewall_applied_boot, \
+                 NULL, NULL, NULL \
              FROM computer_lifecycles WHERE firewall_revision > 0 \
-             UNION ALL SELECT CAST(profile_id AS TEXT), revision, NULL, NULL \
+             UNION ALL SELECT CAST(profile_id AS TEXT), revision, NULL, NULL, name, source, hub \
              FROM computer_firewall_profiles ORDER BY 1",
         )?;
         let rows = statement.query_map([], |row| {
@@ -158,6 +164,9 @@ impl ComputerStore {
                 revision: row.get(1)?,
                 applied: row.get(2)?,
                 boot: row.get(3)?,
+                name: row.get(4)?,
+                source: row.get(5)?,
+                hub: row.get(6)?,
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -730,6 +739,7 @@ mod tests {
     const INTERNET: &str = r#"{"mode":"internet"}"#;
     const PACKAGES: &str = r#"{"mode":"restricted","rules":["deb.debian.org:443"]}"#;
     const PROFILE_NAME: &str = "packages";
+    const OTHER_NAME: &str = "mirrors";
     const NOW: u64 = 9_000;
 
     fn running(store: &mut ComputerStore, name: &str) -> (ComputerId, u64) {
@@ -865,6 +875,27 @@ mod tests {
             .update_profile(kept.id, kept.revision, &[], OFFLINE, NOW)
             .unwrap();
         assert_eq!(store.profile(local.id).unwrap().unwrap().policy, OFFLINE);
+    }
+
+    #[test]
+    fn firewall_revisions_move_when_a_hub_copy_is_renamed_detached_or_kept() {
+        let (_temp, mut store) = fixture();
+        let hub_profile = HubFirewallProfileId::generate();
+        let sync = |store: &mut ComputerStore, mirrors: &[HubMirror]| {
+            store.sync_mirrors(HUB, TENURE, mirrors, &[], NOW).unwrap();
+            store.firewall_revisions().unwrap()
+        };
+        let copied = sync(&mut store, &[mirror(hub_profile, PROFILE_NAME, OFFLINE)]);
+        let copy = store.profiles().unwrap().remove(0);
+
+        let renamed = sync(&mut store, &[mirror(hub_profile, OTHER_NAME, OFFLINE)]);
+        let detached = sync(&mut store, &[]);
+        store.keep_as_local(copy.id, copy.revision).unwrap();
+        let kept = store.firewall_revisions().unwrap();
+
+        assert_ne!(renamed, copied);
+        assert_ne!(detached, renamed);
+        assert_ne!(kept, detached);
     }
 
     #[test]

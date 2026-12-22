@@ -4,7 +4,6 @@ import { join } from "node:path"
 
 import { bulkSummary } from "../client/src/computers/bulk"
 import { BULK_DONE, SOURCE_LABELS } from "../client/src/computers/hub-firewall"
-import { SELF_NODE } from "../client/src/lib/node"
 import { linkNode, nodeMachine, runtime, signIn, stop } from "./linked-machine"
 import { openServerPage } from "./settings"
 
@@ -34,17 +33,16 @@ async function expectFullWidth(page: Page, sheet: Locator, info: TestInfo) {
   if (info.project.use.hasTouch) expect((await sheet.boundingBox())!.width).toBeCloseTo(page.viewportSize()!.width, 0)
 }
 
-/** Downloads the computers' kernel on the hub and on `node`, which reviewing firewall rules needs. */
-async function installKernels(page: Page, node: string) {
+/** Downloads the computers' kernel on `node`, whose computers apply its firewall profiles. Making and editing hub
+ * profiles needs none on the hub. */
+async function installKernel(page: Page, node: string) {
   await page.goto(COMPUTERS_PAGE)
-  for (const machine of [SELF_NODE, node]) {
-    const section = page.locator(`[data-testid="computers-machine"][data-node="${machine}"]`)
-    await expect(section).toHaveAttribute("data-offline", "false")
-    const download = section.getByTestId("computers-download-kernel")
-    await expect(download.or(section.getByTestId("computers-empty"))).toBeVisible()
-    if (await download.isVisible()) await download.click()
-    await expect(section.getByTestId("computers-runtime")).toBeHidden()
-  }
+  const section = page.locator(`[data-testid="computers-machine"][data-node="${node}"]`)
+  await expect(section).toHaveAttribute("data-offline", "false")
+  const download = section.getByTestId("computers-download-kernel")
+  await expect(download.or(section.getByTestId("computers-empty"))).toBeVisible()
+  if (await download.isVisible()) await download.click()
+  await expect(section.getByTestId("computers-runtime")).toBeHidden()
 }
 
 /** Fails unless the selection bar's last action did all `count` items, which it then names only by number. */
@@ -84,7 +82,7 @@ test("hub firewall profiles reach a linked machine, take over its own, and leave
     await openServerPage(page, "nodes")
     const linked = await linkNode(page, hub, node, label)
     box = linked.node
-    await installKernels(page, linked.id)
+    await installKernel(page, linked.id)
     await page.goto(FIREWALLS_PAGE)
     const there = machine(page, linked.id)
 
@@ -93,6 +91,7 @@ test("hub firewall profiles reach a linked machine, take over its own, and leave
       const sheet = page.getByTestId("hub-profile-sheet")
       await expectFullWidth(page, sheet, info)
       await sheet.getByTestId("hub-profile-name").fill(shared)
+      await expect(sheet.locator(`[data-testid^="firewall-preset-"]`).first()).toBeVisible()
       await allow(sheet, PYPI)
       await sheet.locator(`[data-testid="hub-profile-machine"][data-node="${linked.id}"]`).getByRole("checkbox").click()
       await expectNoOverflow(page)

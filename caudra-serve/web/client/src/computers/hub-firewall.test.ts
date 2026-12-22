@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 
 import { policyOf, sourceOf } from "@/computers/firewall"
-import { holderComputers, holderStatus, hubFirewallApi, hubOriginOf, HUB_FIREWALL_PATH, leavingHub, nameFree, usedOnText, type HubFirewallListing, type HubHolder } from "@/computers/hub-firewall"
+import { holderComputers, holderStatus, hubFirewallApi, hubOriginOf, HUB_FIREWALL_PATH, nameFree, usedOnText, type HubFirewallListing, type HubHolder } from "@/computers/hub-firewall"
 import { machineRows } from "@/headless/use-hub-firewall"
 import { SELF_NODE } from "@/lib/node"
 import type { TokenStorage } from "@/store/shell"
@@ -9,8 +9,6 @@ import { testNodeId } from "@/test/ids"
 
 const STORAGE: TokenStorage = { getItem: () => null, setItem: () => {}, removeItem: () => {} }
 const LAPTOP = testNodeId("laptop")
-const DESKTOP = testNodeId("desktop")
-const HUB_ID = "node_hub"
 const PROFILE_ID = "fwp_python"
 const REVISION = 3
 const STORE_REVISION = "7"
@@ -18,7 +16,6 @@ const STALE_MESSAGE = "The hub's firewall profiles changed since they were read"
 const PROFILE = { id: PROFILE_ID, name: "Python", policy: policyOf("restricted", []), revision: REVISION, digest: "d", updated_ms: 1, all_nodes: false }
 const HOLDER: HubHolder = { node: LAPTOP, assigned: true, status: "applied", reported_revision: REVISION, computers: [{ id: "cmp_dev", name: "dev", status: "live" }] }
 const LISTING: HubFirewallListing = { revision: STORE_REVISION, profiles: [{ profile: PROFILE, holders: [HOLDER, { ...HOLDER, node: SELF_NODE, computers: [] }] }] }
-const copyOf = (profile: string, hub = HUB_ID) => ({ source: { kind: "hub" as const, hub, tenure: "t", profile } })
 
 test.each([
   ["a current report", HOLDER, "applied"],
@@ -46,20 +43,6 @@ test("a node's copy finds its hub profile only on the hub that keeps it", () => 
   expect(hubOriginOf(LISTING, { source: { kind: "detached", hub: "other", profile: "fwp_other" } })).toBeUndefined()
   expect(hubOriginOf(LISTING, {})).toBeUndefined()
   expect(sourceOf({})).toEqual({ kind: "local" })
-})
-
-test.each([
-  ["a copy the machine still holds", LAPTOP, copyOf(PROFILE_ID), false],
-  ["a copy withdrawn from the machine", DESKTOP, copyOf(PROFILE_ID), true],
-  ["a copy of a deleted profile", LAPTOP, copyOf("fwp_gone"), true],
-  ["another hub's copy", LAPTOP, copyOf("fwp_gone", "node_other"), false],
-  ["a detached copy", LAPTOP, { source: { kind: "detached" as const, hub: HUB_ID, profile: "fwp_gone" } }, false],
-] as const)("%s is leaving the hub: %p", (_case, node, profile, expected) => {
-  expect(leavingHub(LISTING, HUB_ID, node, profile)).toBe(expected)
-})
-
-test("nothing is leaving the hub before its profiles are read", () => {
-  expect(leavingHub(null, HUB_ID, LAPTOP, copyOf("fwp_gone"))).toBe(false)
 })
 
 test("a name another hub profile has is taken, whatever its case", () => {

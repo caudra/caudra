@@ -457,7 +457,7 @@ async fn answer(state: &Arc<NodeState>, call: AgentCall) -> Result<Value, Comput
                     message: USER_FIREWALL.to_owned(),
                 });
             }
-            firewall::request(service, request).await?
+            firewall::request(Ok(service), request).await?
         }
         AgentRequest::Updates { request } => {
             if !call.user || session.is_some() {

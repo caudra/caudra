@@ -1,6 +1,6 @@
 import { z } from "zod"
 
-import { firewallPolicySchema, type FirewallPolicy, type FirewallProfile, type FirewallView } from "@/computers/firewall"
+import { firewallPolicySchema, presetSchema, type FirewallPolicy, type FirewallProfile, type FirewallView } from "@/computers/firewall"
 import { outcomeSchema } from "@/hub-provider-accounts/api"
 import { Refused, signedIn } from "@/lib/api"
 import { nodeIdSchema, type NodeId } from "@/lib/node"
@@ -43,6 +43,7 @@ const holderSchema = z.object({
 const listingSchema = z.object({
   revision: z.string(),
   profiles: z.array(z.object({ profile: hubProfileSchema, holders: z.array(holderSchema) })),
+  presets: z.array(presetSchema).optional(),
 })
 const profileReplySchema = z.object({ revision: z.string(), profile: hubProfileSchema, results: z.array(outcomeSchema).default([]) })
 const refusalSchema = z.object({ kind: z.string() })
@@ -202,13 +203,6 @@ export function listedProfile(listing: HubFirewallListing | null, id: string): L
 /** The hub profile a node's `profile` copies, when the hub that copied it is this one. */
 export function hubOriginOf(listing: HubFirewallListing | null, profile: Pick<FirewallProfile, "source">): ListedHubProfile | undefined {
   return profile.source && profile.source.kind !== "local" ? listedProfile(listing, profile.source.profile) : undefined
-}
-
-/** Whether `node` still holds `profile` as a copy from hub `hub` although that hub withdrew or deleted it, which the
- * machine turns into a detached copy once it hears. */
-export function leavingHub(listing: HubFirewallListing | null, hub: string | null, node: NodeId, profile: Pick<FirewallProfile, "source">): boolean {
-  if (listing === null || profile.source?.kind !== "hub" || profile.source.hub !== hub) return false
-  return !listedProfile(listing, profile.source.profile)?.holders.some((holder) => holder.node === node)
 }
 
 /** A machine's copy of hub profile `id` among its `profiles`. */

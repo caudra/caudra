@@ -179,7 +179,7 @@ To share rules, open `Firewalls` and choose `New profile`. Editing an individual
 
 A hub profile is a firewall profile that the hub keeps and gives to the machines you choose. Each machine keeps a copy, and its computers use the copy like any other profile. You edit a hub profile only on the hub. `caudra serve firewall` does the same from a shell, as [`caudra serve`](/docs/cli/subcommands/#caudra-serve-firewall) describes.
 
-1. On the hub, open `Firewalls` and choose `New hub profile`. Adding rules needs the computers' kernel on the hub, as in [Set up](#set-up).
+1. On the hub, open `Firewalls` and choose `New hub profile`. The hub doesn't need the computers' kernel for this. Only machines whose computers use the profile need it.
 2. Name the profile, add its rules, and check the machines under `Machines`. `All machines` gives it to the hub and every machine the hub [manages](/docs/serve/nodes/#manage-a-node), including ones it manages later.
 3. Choose `Create profile`. `Status on each machine` shows `Applied`, `Updating`, `Pending (offline)`, or `Failed` with the reason, and lists the computers each machine changed.
 

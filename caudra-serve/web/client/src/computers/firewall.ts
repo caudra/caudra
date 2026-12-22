@@ -74,7 +74,7 @@ const profileSourceSchema = z.discriminatedUnion("kind", [
 ])
 const profileSchema = z.object({ id: z.number(), name: z.string(), revision: z.number(), policy: firewallPolicySchema, source: profileSourceSchema.optional() })
 export const presetRefSchema = z.object({ id: z.string().min(1), version: z.number().int().positive() })
-const presetSchema = presetRefSchema.extend({ name: z.string(), policy: firewallPolicySchema.extend({ version: z.literal(POLICY_VERSION) }) })
+export const presetSchema = presetRefSchema.extend({ name: z.string(), policy: firewallPolicySchema.extend({ version: z.literal(POLICY_VERSION) }) })
 const catalogSchema = z.object({ protocol: z.literal(FIREWALL_PROTOCOL), computers: z.array(viewSchema), profiles: z.array(profileSchema), presets: z.array(presetSchema).optional() })
 const reviewSchema = z.object({
   policy: firewallPolicySchema,

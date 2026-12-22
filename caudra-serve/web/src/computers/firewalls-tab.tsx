@@ -69,7 +69,6 @@ import {
 } from "@/computers/hub-firewall"
 import { useNodeComputers } from "@/headless/use-computers"
 import { useNodeFirewalls } from "@/headless/use-firewalls"
-import { useHubCopiesSettling } from "@/headless/use-hub-firewall"
 import type { NodeId } from "@/lib/node"
 import { isComputerRefusal, machineLabel, nodeFirewalls, nodeOffline, useApp } from "@/store"
 import { EmptyState } from "#web/components/surfaces/empty-state"
@@ -92,7 +91,6 @@ import { actionsFor, FailedRead } from "./parts"
 import { ProfilesBulkBar, type ChosenProfile } from "./profile-selection"
 
 const NEW_PROFILE_POLICY = policyOf("restricted", [])
-const NO_PROFILES_READ: readonly FirewallProfile[] = []
 
 /** Whether the bar can take a machine's profile: its own or a detached copy, never a hub's live copy. */
 const selectable = (profile: FirewallProfile) => sourceOf(profile).kind !== "hub"
@@ -403,7 +401,6 @@ function MachineFirewalls({ node, choosing }: { node: NodeId; choosing: Choosing
   const [replacing, setReplacing] = useState<FirewallProfile | null>(null)
   const [said, setSaid] = useState<string | null>(null)
   const [refusal, setRefusal] = useState<ComputerRefusal | null>(null)
-  useHubCopiesSettling(node, catalog?.state === "ready" ? catalog.profiles : NO_PROFILES_READ)
   const keep = async (profile: FirewallProfile) => {
     setSaid(null)
     setRefusal(null)

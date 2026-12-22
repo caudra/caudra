@@ -15,7 +15,7 @@ use axum::extract::{Path as UrlPath, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Extension, Json, Router};
-use caudra_computer::firewall::{FirewallError, Policy};
+use caudra_computer::firewall::{FirewallError, Policy, Preset, presets};
 use caudra_computer::registry::{
     AdoptedProfile, ComputerOutcome, HubProfile, MirrorOutcome, MirrorReport,
 };
@@ -543,6 +543,9 @@ pub(crate) struct ListedProfile {
 pub(crate) struct HubFirewallReply {
     pub revision: String,
     pub profiles: Vec<ListedProfile>,
+    /// The presets this build offers, which a hub that runs no computers lists too.
+    #[serde(skip_deserializing)]
+    pub presets: &'static [Preset],
 }
 
 #[derive(Debug, Serialize)]
@@ -887,6 +890,7 @@ pub(super) fn listing(links: &LinkHub) -> Result<HubFirewallReply, FirewallFailu
     Ok(HubFirewallReply {
         revision: stored.revision.to_string(),
         profiles,
+        presets: presets(),
     })
 }
 

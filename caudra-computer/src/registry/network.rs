@@ -84,6 +84,42 @@ pub enum FirewallAction {
     },
 }
 
+impl FirewallAction {
+    /// Answers the actions that read neither the store nor a computer, so a machine without the
+    /// computers' runtime, such as a hub that runs none, still reviews and checks rules. `None`
+    /// for every other action.
+    pub fn answer_without_runtime(&self) -> Option<Result<Value, RegistryError>> {
+        match self {
+            Self::Review { policy } => Some(review(policy)),
+            Self::Check {
+                policy,
+                destination,
+                protocol_name,
+                port,
+            } => Some(check(policy, destination, *protocol_name, *port)),
+            _ => None,
+        }
+    }
+}
+
+fn review(policy: &Policy) -> Result<Value, RegistryError> {
+    Ok(json!(policy.normalize()?))
+}
+
+fn check(
+    policy: &Policy,
+    destination: &str,
+    protocol: Protocol,
+    port: u16,
+) -> Result<Value, RegistryError> {
+    Ok(json!(policy.check(
+        destination,
+        protocol,
+        port,
+        &host_addresses()?
+    )?))
+}
+
 /// A firewall profile of the hub that manages this machine, as the hub sends it: its id, name and
 /// revision, its normalized policy and that policy's digest, and the presets, `id@version`
 /// joined by `+`, it was made of. `adopt` names this machine's own profile, at the revision the
@@ -629,18 +665,13 @@ impl Computers {
                     json!({"protocol":FIREWALL_PROTOCOL, "computers":computers, "profiles":profiles, "presets":presets()}),
                 )
             }
-            FirewallAction::Review { policy } => Ok(json!(policy.normalize()?)),
+            FirewallAction::Review { policy } => review(&policy),
             FirewallAction::Check {
                 policy,
                 destination,
                 protocol_name,
                 port,
-            } => Ok(json!(policy.check(
-                &destination,
-                protocol_name,
-                port,
-                &host_addresses()?
-            )?)),
+            } => check(&policy, &destination, protocol_name, port),
             FirewallAction::Apply { target, policy } => {
                 let source = FirewallSource::Own(policy.to_json()?);
                 self.apply_to_one(target, policy, source).await
