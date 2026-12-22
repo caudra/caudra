@@ -1,9 +1,11 @@
+pub(super) mod history;
+
 use std::time::Duration;
 
 use caudra_link::control::{ComputerBinding, read_json, write_json};
 use caudra_link::identity::{Locator, random_id};
-use caudra_link::{ChannelKind, CloseCode, Link, LinkError, NodeId, OpenHeader, Result};
-use caudra_storage::id::ComputerId;
+use caudra_link::{Channel, ChannelKind, CloseCode, Link, LinkError, NodeId, OpenHeader, Result};
+use caudra_storage::id::{ComputerId, SessionId};
 use futures_lite::io::AsyncWriteExt;
 use serde::{Deserialize, Serialize};
 use tokio::time::timeout;
@@ -29,6 +31,7 @@ pub(crate) struct ComputerTarget {
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
     PrepareWorkspace { directory: String },
+    History { after: Option<SessionId> },
 }
 
 fn denied() -> LinkError {
@@ -116,23 +119,23 @@ impl LinkHub {
     }
 }
 
-pub(super) async fn prepare(
-    link: &Link,
-    binding: &ComputerBinding,
-    directory: String,
-) -> Result<bool> {
+async fn open(link: &Link, binding: &ComputerBinding, request: &Request) -> Result<Channel> {
     let header = OpenHeader::new(
         ChannelKind::ComputerSession,
         random_id()?.to_string(),
         binding.hub.to_string(),
     );
     let mut channel = link.open(header).await?;
-    write_json(
-        &mut channel,
-        &Request::PrepareWorkspace { directory },
-        MAX_FRAME,
-    )
-    .await?;
+    write_json(&mut channel, request, MAX_FRAME).await?;
+    Ok(channel)
+}
+
+pub(super) async fn prepare(
+    link: &Link,
+    binding: &ComputerBinding,
+    directory: String,
+) -> Result<bool> {
+    let mut channel = open(link, binding, &Request::PrepareWorkspace { directory }).await?;
     let available = read_json(&mut channel, MAX_FRAME).await?;
     channel.close().await?;
     Ok(available)
@@ -150,11 +153,13 @@ mod guest {
 
     use caudra_link::control::{read_json, write_json};
     use caudra_link::{Channel, ChannelKind, CloseCode, Link, LinkError, Result};
+    use caudra_storage::StateDir;
+    use caudra_storage::computer_history::Binding;
     use futures_lite::io::AsyncWriteExt;
     use tokio::task::JoinSet;
     use tokio::time::timeout;
 
-    use super::{EXCHANGE, MAX_FRAME, Request, valid};
+    use super::{EXCHANGE, MAX_FRAME, Request, history, valid};
     use crate::link::blocking;
     use crate::roots::Roots;
 
@@ -183,13 +188,34 @@ mod guest {
         Roots::resolved(vec![root]).resolve(&path)
     }
 
-    async fn handle(channel: &mut Channel, home: PathBuf) -> Result<()> {
-        let Request::PrepareWorkspace { directory } = read_json(channel, MAX_FRAME).await?;
-        let available = blocking(move || workspace(&home, &directory).is_some()).await?;
-        write_json(channel, &available, MAX_FRAME).await
+    async fn handle(
+        channel: &mut Channel,
+        home: PathBuf,
+        state: StateDir,
+        scope: Binding,
+    ) -> Result<()> {
+        match read_json(channel, MAX_FRAME).await? {
+            Request::PrepareWorkspace { directory } => {
+                let available = blocking(move || workspace(&home, &directory).is_some()).await?;
+                write_json(channel, &available, MAX_FRAME).await
+            }
+            Request::History { after } => history::send(channel, state, scope, after).await,
+        }
     }
 
-    pub(in crate::link::computer) async fn serve(link: Link, home: PathBuf) -> Result<()> {
+    pub(in crate::link::computer) async fn serve(
+        link: Link,
+        home: PathBuf,
+        storage: PathBuf,
+    ) -> Result<()> {
+        let binding = link
+            .ready()
+            .await?
+            .peer
+            .computer
+            .ok_or(LinkError::Authentication)?;
+        let scope = history::scope(&binding);
+        let state = StateDir::from_path(storage);
         let mut sessions = JoinSet::new();
         loop {
             let (header, responder) = tokio::select! {
@@ -202,11 +228,13 @@ mod guest {
                 continue;
             }
             let home = home.clone();
+            let scope = scope.clone();
+            let state = state.clone();
             sessions.spawn(async move {
                 let Ok(mut channel) = responder.accept().await else {
                     return;
                 };
-                match timeout(EXCHANGE, handle(&mut channel, home))
+                match timeout(EXCHANGE, handle(&mut channel, home, state, scope))
                     .await
                     .unwrap_or(Err(LinkError::Timeout))
                 {

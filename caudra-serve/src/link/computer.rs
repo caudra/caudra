@@ -15,7 +15,6 @@ pub(super) use tunnel::Forwarding;
 #[cfg(caudra_computers)]
 pub(crate) use tunnel::{RemoteAction, Review};
 
-use std::future::pending;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -168,21 +167,18 @@ pub(super) struct ComputerLink {
 }
 
 impl ComputerLink {
-    async fn serve<G>(
+    async fn serve<F: Future<Output = Result<()>>>(
         &self,
         session: Session,
         version: String,
-        ready: impl FnOnce(Link) -> Result<G>,
+        ready: impl FnOnce(Link) -> F,
     ) -> Result<()> {
         let binding = self.permit.check(now_ms())?;
         let options = options(&session, binding, ProcessKind::Server, version)?;
         tokio::select! {
             biased;
             () = self.permit.ended() => Err(LinkError::Closed(CloseCode::Revoked)),
-            result = drive(session, options, |link| async move {
-                let _guard = ready(link)?;
-                pending().await
-            }) => result,
+            result = drive(session, options, ready) => result,
         }
     }
 
@@ -276,7 +272,6 @@ impl HubAuthenticator for ComputerLink {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(not(caudra_computers))]
     use std::future::pending;
     use std::sync::Arc;
 
@@ -417,6 +412,12 @@ mod tests {
                         allowed
                     );
                 }
+                super::sessions::history::tests::exchange(
+                    &route.permit,
+                    guest_home.path(),
+                    root.path(),
+                )
+                .await;
             }
             if revoke {
                 registry
@@ -437,15 +438,19 @@ mod tests {
                 drive(guest, node, |link| async {
                     node_tx.send(()).unwrap();
                     #[cfg(caudra_computers)]
-                    return super::sessions::serve(link, guest_home.path().canonicalize().unwrap())
-                        .await;
+                    return super::sessions::serve(
+                        link,
+                        guest_home.path().canonicalize().unwrap(),
+                        guest_home.path().join("sessions"),
+                    )
+                    .await;
                     #[cfg(not(caudra_computers))]
                     {
                         drop(link);
                         pending().await
                     }
                 }),
-                route.serve(hub, BUILD.into(), |link| {
+                route.serve(hub, BUILD.into(), |link| async {
                     let via = WorkHost::Local(ComputerNode {
                         computer: binding.computer,
                         hub: host,
@@ -462,7 +467,7 @@ mod tests {
                         via,
                     })?;
                     hub_tx.send(()).unwrap();
-                    Ok(())
+                    pending().await
                 }),
                 stop
             )

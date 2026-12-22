@@ -14,6 +14,7 @@ use tokio::time::sleep;
 use tokio_util::compat::TokioAsyncReadCompatExt;
 use tokio_util::task::AbortOnDropHandle;
 
+use super::sessions::history;
 use super::{ComputerLink, ComputerPermit, LinkHub, blocking, build, now_ms};
 use crate::computers::ComputerService;
 use crate::link::registry::computers::{ComputerConnection, WorkHost};
@@ -182,7 +183,7 @@ impl LinkHub {
         let session = route.accept(&self.acceptor, host, frames).await?;
         let guest = session.peer_identity().node_id();
         route
-            .serve(session, version, |link| {
+            .serve(session, version, |link| async move {
                 let connected = Connected {
                     hub: self,
                     permit: &route.permit,
@@ -191,7 +192,7 @@ impl LinkHub {
                     .permit
                     .publish(ComputerConnection { link, guest, via })?;
                 connected.changed();
-                Ok(connected)
+                history::replicate(&self.store, &route.permit, || connected.changed()).await
             })
             .await
     }

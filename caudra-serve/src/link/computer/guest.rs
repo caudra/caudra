@@ -127,7 +127,10 @@ fn run(value: &[u8]) -> Result<()> {
                 .parent()
                 .ok_or(LinkError::Authentication)?
                 .to_path_buf();
-            drive(session, options, |link| super::sessions::serve(link, home)).await
+            drive(session, options, |link| {
+                super::sessions::serve(link, home, state.join("sessions"))
+            })
+            .await
         })
 }
 

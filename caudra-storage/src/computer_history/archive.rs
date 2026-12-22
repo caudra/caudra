@@ -23,6 +23,18 @@ pub struct Archive {
     pub incomplete: bool,
 }
 
+pub fn authorized(
+    db: &SessionDatabase,
+    binding: &Binding,
+    id: SessionId,
+) -> Result<bool, HistoryError> {
+    Ok(db.connection().query_row(
+        "SELECT EXISTS(SELECT 1 FROM computer_archives WHERE scope = ?1 AND session_id = ?2 AND deleted = 0)",
+        params![binding.scope(db)?, id.as_bytes()],
+        |row| row.get(0),
+    )?)
+}
+
 pub fn authorize_archive(
     db: &SessionDatabase,
     binding: &Binding,

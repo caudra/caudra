@@ -10,7 +10,8 @@ use crate::sessions::{MAX_TITLE_BYTES, SessionDatabase, SessionError, id_from_ro
 mod archive;
 mod guest;
 pub use archive::{
-    Apply, Archive, apply, archive, archived_sessions, authorize_archive, delete, mark_incomplete,
+    Apply, Archive, apply, archive, archived_sessions, authorize_archive, authorized, delete,
+    mark_incomplete,
 };
 pub use guest::{acknowledge, pending, retention, set_bookmarks, snapshot};
 

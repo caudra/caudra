@@ -38,7 +38,7 @@ use crate::{
 
 pub const MAX_CONTROL_MESSAGE: usize = 16 * 1024;
 pub const ADDRESSES_FEATURE: &str = "addresses";
-pub const COMPUTER_NODE_FEATURE: &str = "computer_session_v1";
+pub const COMPUTER_NODE_FEATURE: &str = "computer_session_v2";
 /// Offered by a process that takes [`Message::DirectCandidates`].
 pub const DIRECT_FEATURE: &str = "direct";
 /// The most candidates one [`Message::DirectCandidates`] names.

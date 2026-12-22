@@ -637,7 +637,12 @@ mod tests {
                     .unwrap();
                     drive(session, opts, |link| async {
                         ready.send(()).unwrap();
-                        sessions::serve(link, guest.path().canonicalize().unwrap()).await
+                        sessions::serve(
+                            link,
+                            guest.path().canonicalize().unwrap(),
+                            guest.path().join("sessions"),
+                        )
+                        .await
                     })
                     .await
                 };
