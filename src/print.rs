@@ -471,6 +471,7 @@ pub fn run(
         match event {
             AgentEvent::TextDelta { .. }
             | AgentEvent::ThinkingDelta { .. }
+            | AgentEvent::ThinkingProgress { .. }
             | AgentEvent::ThinkingBoundary => {}
             AgentEvent::ToolPending { .. }
             | AgentEvent::ToolInputDelta { .. }

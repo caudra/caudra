@@ -1226,7 +1226,7 @@ data: [DONE]\n";
                     ProviderEvent::ToolUseStart { .. } => {}
                     ProviderEvent::ToolInputDelta { .. } => {}
                     ProviderEvent::PromptProgress { .. } => {}
-                    ProviderEvent::ThinkingBoundary => {}
+                    ProviderEvent::ThinkingProgress { .. } | ProviderEvent::ThinkingBoundary => {}
                     ProviderEvent::ToolAliases { .. }
                     | ProviderEvent::ToolInputReady { .. }
                     | ProviderEvent::ProviderAccountRouted { .. }

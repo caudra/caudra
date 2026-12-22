@@ -228,6 +228,9 @@ pub enum Event {
     ThinkingDelta {
         text: String,
     },
+    ThinkingProgress {
+        estimated_tokens: Option<u64>,
+    },
     ThinkingBoundary,
     ToolUseStart {
         id: String,
@@ -346,6 +349,9 @@ impl<T: Transport> ComputerProvider<T> {
                 Event::ResponseHead => ProviderEvent::ResponseHead,
                 Event::TextDelta { text } => ProviderEvent::TextDelta { text },
                 Event::ThinkingDelta { text } => ProviderEvent::ThinkingDelta { text },
+                Event::ThinkingProgress { estimated_tokens } => {
+                    ProviderEvent::ThinkingProgress { estimated_tokens }
+                }
                 Event::ThinkingBoundary => ProviderEvent::ThinkingBoundary,
                 Event::ToolUseStart { id, name } => ProviderEvent::ToolUseStart {
                     id,
@@ -813,6 +819,9 @@ impl Encoder {
             ProviderEvent::ResponseHead => Event::ResponseHead,
             ProviderEvent::TextDelta { text } => Event::TextDelta { text },
             ProviderEvent::ThinkingDelta { text } => Event::ThinkingDelta { text },
+            ProviderEvent::ThinkingProgress { estimated_tokens } => {
+                Event::ThinkingProgress { estimated_tokens }
+            }
             ProviderEvent::ThinkingBoundary => Event::ThinkingBoundary,
             ProviderEvent::ToolUseStart { id, name, .. } => Event::ToolUseStart {
                 id,
@@ -1007,6 +1016,7 @@ mod tests {
     const COMMAND: &str = "ls";
     const PROMPT: &str = "List the files.";
     const OUTPUT: &str = "Cargo.toml";
+    const THOUGHT_TOKENS: u64 = 12;
     const THOUGHT: &str = "I should list them.";
     const SIGNATURE: &str = "signature";
     const PNG_DATA: &str = "iVBORw0KGgo=";
@@ -1163,6 +1173,9 @@ mod tests {
                 aliases: Some(aliases.clone()),
             },
             ProviderEvent::ResponseHead,
+            ProviderEvent::ThinkingProgress {
+                estimated_tokens: Some(THOUGHT_TOKENS),
+            },
             ProviderEvent::ThinkingDelta {
                 text: THOUGHT.into(),
             },
@@ -1222,6 +1235,7 @@ mod tests {
             events.as_slice(),
             [
                 ProviderEvent::ResponseHead,
+                ProviderEvent::ThinkingProgress { estimated_tokens: Some(THOUGHT_TOKENS) },
                 ProviderEvent::ThinkingDelta { .. },
                 ProviderEvent::ToolUseStart { name: started, source_ordinal: None, .. },
                 ProviderEvent::ToolInputReady { name: ready, invalid_input: None, .. },

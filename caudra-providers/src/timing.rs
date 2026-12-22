@@ -307,7 +307,9 @@ impl Marks {
             } => {
                 self.visible_bytes = self.visible_bytes.saturating_add(streamed.len() as u64);
             }
-            ProviderEvent::ToolInputReady { .. } | ProviderEvent::ThinkingBoundary => {}
+            ProviderEvent::ToolInputReady { .. }
+            | ProviderEvent::ThinkingProgress { .. }
+            | ProviderEvent::ThinkingBoundary => {}
         }
         self.first_event.get_or_insert(at);
         let visible = matches!(

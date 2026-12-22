@@ -21,7 +21,7 @@ export function isStreaming(transcript: Pick<Transcript, "entities" | "turns">, 
   for (let index = items.length - 1; index >= 0; index--) {
     const item = transcript.entities[items[index]]
     if (!written(item)) continue
-    return item.key === key && item.type === "message" && item.durationMs === undefined
+    return item.key === key && item.type === "message" && item.durationMs === undefined && item.thinkingProgress !== "done"
   }
   return false
 }

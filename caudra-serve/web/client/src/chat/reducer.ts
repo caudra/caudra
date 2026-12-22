@@ -1,12 +1,12 @@
 import type { ContentBlock } from "@agentclientprotocol/sdk"
 
-import { modeInForce, omittedCount, peerCommission, transcriptSeam } from "@/acp/meta"
+import { modeInForce, omittedCount, peerCommission, thinkingProgress, transcriptSeam } from "@/acp/meta"
 import { ACTIVE_TASKS } from "@/acp/tasks"
 import { attribution, type Attribution, type BatchEntry, type DeferredOutput, type StructuredEvent, type StructuredNotification, type ToolOutput } from "@/acp/structured"
 import { executionOf, isOpen } from "@/chat/calls"
 import { childCallId, childPath } from "@/chat/child-calls"
 import { recordDecision, type DecisionEvent } from "@/chat/decisions"
-import { applyTool, callFields, defined, draftOf, markOpen, mint, nestedChild, notice, put, settled, tool, type Draft } from "@/chat/draft"
+import { applyTool, callFields, defined, draftOf, markOpen, mint, nestedChild, notice, put, removeItem, settled, tool, type Draft } from "@/chat/draft"
 import { NO_PREFILL, prefillAfter } from "@/chat/prefill"
 import { isDeferred } from "@/chat/question"
 import { withoutTaskOutput, withTaskOutput } from "@/chat/task-output"
@@ -182,6 +182,36 @@ function appendText(draft: Draft, role: Role, messageId: string | null, text: st
     : { ...message, text: message.text + text, ...merged, ...(role === "user" ? reported : by) })
 }
 
+function finishThought(draft: Draft, item: MessageItem, durationMs?: number) {
+  if (item.durationMs !== undefined) return
+  if (item.text.trim() === "") return removeItem(draft, item.key)
+  const { thinkingProgress: _progress, ...thought } = item
+  put(draft, durationMs === undefined ? { ...thought, thinkingProgress: "done" } : { ...thought, durationMs })
+}
+
+export function finishOpenThoughts(draft: Draft) {
+  for (const key of lastTurn(draft.turns.done())?.items ?? []) {
+    const item = draft.entities[key]
+    if (item.type === "message" && item.thinkingProgress && item.thinkingProgress !== "done") finishThought(draft, item)
+  }
+}
+
+function updateThought(draft: Draft, messageId: string, meta: unknown) {
+  const progress = thinkingProgress(meta)
+  if (progress === null) return
+  const key = `thought:${messageId}`
+  const item = draft.entities[key] as MessageItem | undefined
+  if (item?.durationMs !== undefined || item?.thinkingProgress === "done") return
+  if (progress === "done") {
+    if (item) finishThought(draft, item)
+    return
+  }
+  if (draft.now === null) return
+  const startedAt = item?.thinkingProgress?.startedAt ?? draft.now
+  const thought: MessageItem = item ?? { type: "message", key, role: "thought", text: "", ...attribution(meta) }
+  put(draft, { ...thought, thinkingProgress: { startedAt, ...progress } })
+}
+
 /** Shows every open call whose maker `ended` names as one the server never
  * settled, so no card spins after the turn or subagent whose end it missed. */
 function unsettle(draft: Draft, ended: (subagentId: string | null) => boolean) {
@@ -192,6 +222,7 @@ function usageOf(event: Extract<StructuredEvent, { type: "turnUsage" | "turnTota
   return {
     inputTokens: event.usage.input_tokens,
     outputTokens: event.usage.output_tokens,
+    ...(event.usage.reasoning_output_tokens ? { reasoningTokens: event.usage.reasoning_output_tokens } : {}),
     cacheReadTokens: event.usage.cache_read_input_tokens,
     cacheWriteTokens: event.usage.cache_creation_input_tokens,
     costUsd: event.costUsd ?? 0,
@@ -279,9 +310,13 @@ function structured(draft: Draft, notification: StructuredNotification) {
     }
     case "thinkingDuration": {
       const ended = thoughtsOf(draft, event.messageId).at(-1)
-      if (ended !== undefined) put(draft, { ...ended, durationMs: event.durationMs })
+      if (ended !== undefined) finishThought(draft, ended, event.durationMs)
       return
     }
+    case "stream_reset":
+    case "retry":
+      finishOpenThoughts(draft)
+      return
     case "compacting":
     case "compaction_done":
       put(draft, { type: "compaction", key: `compaction:${turnKey}`, complete: event.type === "compaction_done" })
@@ -410,6 +445,9 @@ function apply(draft: Draft, event: Exclude<ChatEvent, { type: "reset" }>) {
         case "user_message_chunk":
         case "agent_message_chunk":
         case "agent_thought_chunk":
+          if (update.sessionUpdate === "agent_thought_chunk" && update.messageId && update.content.type === "text" && update.content.text === "") {
+            return updateThought(draft, update.messageId, update._meta)
+          }
           appendText(
             draft,
             CHUNK_ROLES[update.sessionUpdate],
@@ -484,6 +522,7 @@ function apply(draft: Draft, event: Exclude<ChatEvent, { type: "reset" }>) {
       markOpen(draft, (item) => item.call.execution === "cancelling", (run) => ({ ...run, execution: executionOf(run.wire) }))
       return
     case "turn-ended": {
+      finishOpenThoughts(draft)
       // A normal send is answered without echoing its prompt to the sender.
       if (event.error === null && session.turn?.promptId === event.promptId) {
         const prompt = draft.entities[lastTurn(draft.turns.done())?.prompt ?? ""]
@@ -563,6 +602,7 @@ function apply(draft: Draft, event: Exclude<ChatEvent, { type: "reset" }>) {
       draft.now = draft.live
       return
     case "closed":
+      finishOpenThoughts(draft)
       session.readiness = "closed"
       session.closedFor = event.worktree
       session.interrupted = null

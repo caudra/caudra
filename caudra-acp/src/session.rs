@@ -1582,9 +1582,15 @@ impl EventPump {
                 },
                 AgentEvent::TextDelta { text } => streamed(&mut reply).text(&text),
                 AgentEvent::ThinkingDelta { text } => streamed(&mut reply).thought(&text),
+                AgentEvent::ThinkingProgress { estimated_tokens } => {
+                    streamed(&mut reply).thinking_progress(estimated_tokens)
+                }
                 AgentEvent::ThinkingBoundary => {
-                    interrupt(&mut reply);
-                    continue;
+                    let Some(done) = reply.as_mut().and_then(MessageCursor::thinking_boundary)
+                    else {
+                        continue;
+                    };
+                    done
                 }
                 AgentEvent::ToolPending { id, name } => {
                     let Some(update) = calls.pending(&registry, &id, &name) else {
@@ -3891,6 +3897,68 @@ mod tests {
             thought_timeline(&frames),
             [thought(0), took.clone(), thought(1), took]
         );
+    }
+
+    #[test]
+    fn thinking_progress_preserves_the_summary_id_and_stamp() {
+        let id = MessageId::generate();
+        let events = vec![
+            AgentEvent::MessageStarted {
+                id,
+                model: "model".into(),
+                thinking: None,
+            },
+            AgentEvent::ThinkingProgress {
+                estimated_tokens: None,
+            },
+            AgentEvent::ThinkingBoundary,
+            AgentEvent::ThinkingProgress {
+                estimated_tokens: None,
+            },
+            AgentEvent::ThinkingProgress {
+                estimated_tokens: Some(1350),
+            },
+            AgentEvent::ThinkingDelta {
+                text: FIRST_PART.into(),
+            },
+            AgentEvent::ThinkingBoundary,
+            AgentEvent::ThinkingDelta {
+                text: SECOND_PART.into(),
+            },
+        ];
+        let frames = pump_frames(
+            |pump| {
+                pump.outbound.structured(true);
+                pump
+            },
+            events,
+        );
+        let chunks: Vec<_> = frames
+            .iter()
+            .map(|frame| &frame["params"]["update"])
+            .filter(|update| update["sessionUpdate"] == THOUGHT_CHUNK)
+            .collect();
+        let thought = |run: usize| json!(format!("{id}{}{run}", translate::THOUGHT_ID_INFIX));
+        let took = json!(structured::THINKING_DURATION);
+        assert_eq!(
+            thought_timeline(&frames),
+            [
+                thought(0),
+                thought(0),
+                thought(0),
+                thought(0),
+                thought(0),
+                took.clone(),
+                thought(0),
+                thought(1),
+                took
+            ]
+        );
+        let meta = |i: usize| &chunks[i]["_meta"][META_NAMESPACE];
+        assert_eq!(meta(0)["thinkingProgress"], json!({"estimatedTokens":null}));
+        assert_eq!(meta(3)["thinkingProgress"]["estimatedTokens"], 1350);
+        assert_eq!(meta(4)[structured::MODEL], "model");
+        assert_eq!(meta(5)["thinkingProgress"], json!({"done":true}));
     }
 
     #[test_case(vec![done(DoneReason::Cancelled)] ; "stopped_turn")]

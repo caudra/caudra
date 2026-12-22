@@ -721,7 +721,22 @@ impl ChildWork {
             AgentEvent::ThinkingDelta { text } => {
                 route.child_update(ctx, info, child.streamed().thought(&text));
             }
-            AgentEvent::ThinkingBoundary => interrupt_reply(&mut child.reply),
+            AgentEvent::ThinkingProgress { estimated_tokens } => {
+                route.child_update(
+                    ctx,
+                    info,
+                    child.streamed().thinking_progress(estimated_tokens),
+                );
+            }
+            AgentEvent::ThinkingBoundary => {
+                if let Some(done) = child
+                    .reply
+                    .as_mut()
+                    .and_then(MessageCursor::thinking_boundary)
+                {
+                    route.child_update(ctx, info, done);
+                }
+            }
             AgentEvent::PermissionRequest(request) => {
                 let target = route.ask_target(ctx, info, child, &request.id);
                 let card = SessionCalls::ask_card(

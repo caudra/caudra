@@ -3607,6 +3607,9 @@ pub enum AgentEvent {
     ThinkingDelta {
         text: String,
     },
+    ThinkingProgress {
+        estimated_tokens: Option<u64>,
+    },
     ThinkingBoundary,
     ToolPending {
         id: String,
@@ -4633,7 +4636,10 @@ impl SubagentActivity {
         match event {
             // A title needs the whole block, which one delta does not carry;
             // whoever accumulates the stream fills it in.
-            AgentEvent::ThinkingDelta { .. } => Some(Self::Thinking { title: None }),
+            AgentEvent::ThinkingDelta { .. }
+            | AgentEvent::ThinkingProgress {
+                estimated_tokens: None,
+            } => Some(Self::Thinking { title: None }),
             AgentEvent::TextDelta { .. } => Some(Self::Responding),
             // The input is still streaming, so the header is whatever the
             // arguments have revealed so far: nothing at first, then the one

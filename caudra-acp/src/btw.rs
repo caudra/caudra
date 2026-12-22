@@ -497,10 +497,15 @@ impl AsideRun {
             }
             AgentEvent::TextDelta { text } => vec![streamed(&mut self.reply).text(text)],
             AgentEvent::ThinkingDelta { text } => vec![streamed(&mut self.reply).thought(text)],
-            AgentEvent::ThinkingBoundary => {
-                interrupt(&mut self.reply);
-                Vec::new()
+            AgentEvent::ThinkingProgress { estimated_tokens } => {
+                vec![streamed(&mut self.reply).thinking_progress(*estimated_tokens)]
             }
+            AgentEvent::ThinkingBoundary => self
+                .reply
+                .as_mut()
+                .and_then(MessageCursor::thinking_boundary)
+                .into_iter()
+                .collect(),
             AgentEvent::PermissionRequest(request) => {
                 self.calls.asked(&request.id).into_iter().collect()
             }

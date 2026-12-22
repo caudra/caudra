@@ -158,6 +158,31 @@ test("a machine that answers in steps streams them, skips the ones this page doe
   expect(second.sent).toEqual([{ version: 2, cwd: PLACE.cwd, question: FOLLOW_UP, items: [ITEM], chat: body!.chat }])
 })
 
+test("incognito shows estimates only while thinking and sends back only the server's items", async () => {
+  const { chats, opened } = setup(undefined, STEPS)
+  await chats.available(SELF_NODE)
+  const id = chats.start({ ...PLACE, text: SECRET })
+  const first = await opened()
+  const send = (text: string, thinkingProgress?: object) => first.message({
+    type: "session",
+    update: { sessionUpdate: "agent_thought_chunk", messageId: "m1", content: { type: "text", text }, _meta: { caudra: { thinkingProgress } } },
+  })
+  const items = () => itemsOf(chats.getState()[id]!.session).slice(1)
+  send("", { estimatedTokens: null })
+  send("", { estimatedTokens: 1_350, private: SECRET })
+  expect(items()).toMatchObject([{ text: "", thinkingProgress: { estimatedTokens: 1_350 } }])
+  expect(JSON.stringify(items())).not.toContain(SECRET)
+  send("Read the fixture.")
+  send("", { done: true })
+  expect(items()).toMatchObject([{ text: "Read the fixture.", thinkingProgress: "done" }])
+  expect(items()[0]).not.toHaveProperty("durationMs")
+  first.message({ type: "done", answer: REPLY, items: [ITEM] })
+  chats.draft(id, FOLLOW_UP)
+  chats.send(id)
+  const second = await opened()
+  expect(second.sent[0]).toEqual({ version: 2, cwd: PLACE.cwd, question: FOLLOW_UP, items: [ITEM], chat: expect.any(String) })
+})
+
 test("a machine that offers YOLO hears the switch mid-turn, settles prompts, and runs the next turn at the chosen effort", async () => {
   const { chats, opened } = setup(undefined, { ...STEPS, yolo: true })
   expect(await chats.available(SELF_NODE)).toBe(true)

@@ -703,6 +703,15 @@ describe("a child's conversation from live frames and saved pages", () => {
     expect(turnFacts(conversation.shown, "user:guidance")).toMatchObject({ running: false, durationMs: ENDED_AT - GUIDED_AT })
   })
 
+  test("a child that stops before its summary leaves no empty thought", () => {
+    let conversation = newConversation(CHILD, CHILD_SESSION, null, false)
+    for (const frame of liveFrames(PROMPT)) conversation = applyLive(conversation, update(frame), PROMPTED_AT)
+    const start = { ...chunk("thought", "first:thought:0", ""), _meta: { caudra: { thinkingProgress: { estimatedTokens: null } } } }
+    conversation = applyLive(conversation, update(start), PROMPTED_AT)
+    expect(shownKeys(conversation)).toEqual(EXPECTED_KEYS.slice(0, 2))
+    expect(shownKeys(applyEnd(conversation, ENDED_AT))).toEqual(["user:prompt"])
+  })
+
   test("a prompt from a load keeps no time, as no one knows when it came", () => {
     let conversation = newConversation(CHILD, CHILD_SESSION, null, false)
     for (const frame of liveFrames(PROMPT)) conversation = applyLive(conversation, update(frame), null)

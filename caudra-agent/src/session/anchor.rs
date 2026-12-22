@@ -129,6 +129,10 @@ pub struct ThoughtRuns {
 }
 
 impl ThoughtRuns {
+    pub fn chunk_index(&self) -> usize {
+        self.runs - usize::from(self.thinking)
+    }
+
     /// The run a streamed chunk of thinking belongs to: the open one, else a new one.
     pub fn chunk(&mut self, text: &str) -> usize {
         if !self.thinking {
@@ -137,7 +141,7 @@ impl ThoughtRuns {
             self.runs += 1;
         }
         self.said |= !text.is_empty();
-        self.runs - 1
+        self.chunk_index()
     }
 
     /// The run a stored reasoning block belongs to. Live, a block that says anything after

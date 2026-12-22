@@ -831,6 +831,7 @@ pub(crate) fn event(event: &AgentEvent) -> Option<Value> {
         | AgentEvent::MessageStarted { .. }
         | AgentEvent::TextDelta { .. }
         | AgentEvent::ThinkingDelta { .. }
+        | AgentEvent::ThinkingProgress { .. }
         | AgentEvent::ThinkingBoundary
         | AgentEvent::ToolInputDelta { .. }
         | AgentEvent::ToolStart(_)
@@ -911,7 +912,7 @@ pub(crate) struct Stream {
     policy: CardPolicy,
     calls: HashMap<String, (ToolEffect, String)>,
     message: String,
-    thinking: Option<Instant>,
+    thinking: Option<(Instant, bool)>,
     injected_user: Option<String>,
     notices: LiveNotices,
 }
@@ -1180,15 +1181,22 @@ impl Stream {
                 self.message = id.to_string();
                 self.thinking = None;
             }
-            AgentEvent::ThinkingDelta { .. } => {
-                self.thinking.get_or_insert_with(Instant::now);
+            AgentEvent::ThinkingProgress {
+                estimated_tokens: None,
+            } => {
+                self.thinking = Some((Instant::now(), false));
+            }
+            AgentEvent::ThinkingDelta { text } if !text.is_empty() => {
+                self.thinking
+                    .get_or_insert_with(|| (Instant::now(), true))
+                    .1 = true;
             }
             AgentEvent::ThinkingBoundary
             | AgentEvent::TextDelta { .. }
             | AgentEvent::ToolPending { .. }
             | AgentEvent::TurnComplete(_)
             | AgentEvent::Done { .. } => {
-                if let Some(start) = self.thinking.take() {
+                if let Some((start, true)) = self.thinking.take() {
                     return Some(
                         json!({ "type": THINKING_DURATION, "messageId": self.message, "durationMs": start.elapsed().as_millis() }),
                     );

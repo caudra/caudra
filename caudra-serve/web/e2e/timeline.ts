@@ -5,7 +5,7 @@ import { join } from "node:path"
 import { CLOSE_CONVERSATION, OPEN_CONVERSATION } from "../client/src/chat/children/words"
 import { JUMP_TO_LATEST } from "../client/src/chat/follow"
 import { CLOSE_OUTPUT } from "../client/src/chat/shell-view"
-import { STREAM_PARTS } from "./model"
+import { STREAM_PARTS, STREAM_THOUGHT } from "./model"
 
 /** The label of a call's rendered HTML page, from `HtmlRender` in `src/chat/tools/bodies/registry.ts`. */
 const RENDERED_PAGE = "Rendered page"
@@ -25,15 +25,27 @@ export const jumpToLatest = new RegExp(`^${JUMP_TO_LATEST}`)
 
 export async function expectStreamingReply(chat: Locator, whileRunning?: () => Promise<void>) {
   const { modelOrigin } = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
-  let remaining = STREAM_PARTS.length - 1
+  let remaining = STREAM_THOUGHT.length + STREAM_PARTS.length - 1
   const release = async () => {
     await chat.page().request.post(`${modelOrigin}/release`)
     remaining--
   }
   const list = chat.getByTestId("message-list")
+  const thought = list.getByTestId("thought")
   const reply = list.getByTestId("agent-message").locator(".markdown")
+  let reasoning = ""
   let answer = ""
   try {
+    for (const part of STREAM_THOUGHT) {
+      reasoning += part
+      const live = thought.getByRole("group", { name: "Live reasoning" })
+      await expect(live).toHaveText(reasoning)
+      await expect(live).toBeInViewport()
+      await expect(list).toHaveAttribute("aria-busy", "true")
+      await expect(reply).toHaveCount(0)
+      await whileRunning?.()
+      await release()
+    }
     for (const [index, part] of STREAM_PARTS.entries()) {
       answer += part
       const live = index < STREAM_PARTS.length - 1
@@ -46,6 +58,7 @@ export async function expectStreamingReply(chat: Locator, whileRunning?: () => P
         await release()
       }
     }
+    await expect(thought.locator(".thought-body")).toHaveText(reasoning)
   } finally {
     while (remaining > 0) await release()
   }

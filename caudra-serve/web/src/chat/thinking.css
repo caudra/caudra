@@ -40,11 +40,11 @@ button.thought-line:hover {
 }
 .thought-title {
   min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
+  white-space: normal;
 }
-.thought-time {
+.thought-time,
+.thought-estimate {
   flex: none;
 }
 .thought-body .markdown {

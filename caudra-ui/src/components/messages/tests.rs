@@ -6999,6 +6999,29 @@ fn an_autopilot_row_with_nothing_to_hide_never_folds(row: DisplayMessage, shown:
     );
 }
 
+#[test_case(false ; "live")]
+#[test_case(true ; "settled")]
+fn a_thought_with_only_a_heading_has_no_fold(settled: bool) {
+    let mut panel = MessagesPanel::new(
+        UiConfig {
+            show_thinking: false,
+            typewriter_ms_per_char: 0,
+            ..UiConfig::default()
+        },
+        EventHandle::disconnected_for_test(),
+    );
+    panel.thinking_delta("**Solo trace**");
+    if settled {
+        panel.flush();
+    }
+    let area = Rect::new(0, 0, 80, 10);
+    let terminal = render(&mut panel, area.width, area.height);
+    assert!(buffer_text(&terminal).contains("Solo trace"));
+    panel.update_hover(area.y, area.x, area, false, Path::new(NO_PROJECT));
+    assert!(panel.hover.is_none());
+    assert!(!panel.handle_click(0, area));
+}
+
 #[test]
 fn streaming_collapsed_thinking_header_responds_to_hover() {
     let mut panel = MessagesPanel::new(
@@ -8842,7 +8865,7 @@ fn a_streaming_thought_takes_the_same_room_as_a_settled_one() {
 
     let mut msg = DisplayMessage::new(DisplayRole::Thinking, "weighing options".into());
     msg.body_open = Some(false);
-    panel.streaming_thinking.clear();
+    panel.stream_reset();
     panel.push(msg);
     render(&mut panel, 80, 24);
 
@@ -9307,6 +9330,120 @@ fn reasoning_boundary_completes_one_block_and_starts_another() {
     assert_eq!(panel.messages[0].text, "**First**\n\nbody");
     assert!(panel.messages[0].thinking_duration.is_some());
     assert_eq!(panel.streaming_thinking.buffer(), "**Second**\n\nbody");
+}
+
+const LIVE_THINKING_FOR: Duration = Duration::from_millis(8_700);
+const LIVE_THINKING_CLOCK: &str = "Thinking · 8.7s";
+const LIVE_THINKING_ESTIMATE: u64 = 1_350;
+const LIVE_THINKING_TOKENS: &str = "~1,350 tokens";
+
+fn progress_panel(show_thinking: bool) -> MessagesPanel {
+    MessagesPanel::new(
+        UiConfig {
+            show_thinking,
+            typewriter_ms_per_char: 0,
+            ..UiConfig::default()
+        },
+        EventHandle::disconnected_for_test(),
+    )
+}
+
+#[test_case(true ; "open")]
+#[test_case(false ; "collapsed")]
+fn thinking_progress_draws_before_any_text(show_thinking: bool) {
+    let _clock = FrozenClock::at(LIVE_THINKING_FOR);
+    let mut panel = progress_panel(show_thinking);
+    panel.thinking_progress(None);
+    panel.thinking_delta("");
+
+    let text = buffer_text(&render(&mut panel, 80, 10));
+    assert!(text.contains(LIVE_THINKING_CLOCK), "{text}");
+    assert!(!text.contains("tokens"), "{text}");
+    assert_eq!(panel.last_total_lines, 1);
+    assert_eq!(panel.cadence(), Cadence::SPINNER);
+
+    panel.thinking_progress(Some(LIVE_THINKING_ESTIMATE));
+    let text = buffer_text(&render(&mut panel, 80, 10));
+    let expected = format!("{LIVE_THINKING_CLOCK} · {LIVE_THINKING_TOKENS}");
+    assert!(text.contains(&expected), "{text}");
+    assert!(!panel.handle_click(0, Rect::new(0, 0, 80, 10)));
+}
+
+#[test_case(true ; "open")]
+#[test_case(false ; "collapsed")]
+fn a_live_summary_keeps_its_clock_and_token_estimate(show_thinking: bool) {
+    let _clock = FrozenClock::at(LIVE_THINKING_FOR);
+    let mut panel = progress_panel(show_thinking);
+    panel.thinking_progress(None);
+    panel.thinking_progress(Some(LIVE_THINKING_ESTIMATE));
+    let started = panel.thinking_started;
+    panel.thinking_delta("**Reviewing**\n\nBody details");
+
+    assert_eq!(panel.thinking_started, started);
+    let text = buffer_text(&render(&mut panel, 80, 10));
+    let expected = format!("Thinking: Reviewing · 8.7s · {LIVE_THINKING_TOKENS}");
+    assert!(text.contains(&expected), "{text}");
+    assert_eq!(text.contains("Body details"), show_thinking, "{text}");
+}
+
+#[test]
+fn a_new_thinking_block_settles_the_last_one_and_drops_its_estimate() {
+    let _clock = FrozenClock::at(LIVE_THINKING_FOR);
+    let mut panel = progress_panel(true);
+    panel.thinking_progress(None);
+    panel.thinking_delta("first");
+    panel.thinking_progress(Some(LIVE_THINKING_ESTIMATE));
+    panel.thinking_progress(None);
+
+    assert_eq!(panel.messages.len(), 1);
+    assert_eq!(panel.messages[0].text, "first");
+    assert_eq!(panel.messages[0].thinking_duration, Some(LIVE_THINKING_FOR));
+    let text = buffer_text(&render(&mut panel, 80, 10));
+    assert!(text.contains(LIVE_THINKING_CLOCK), "{text}");
+    assert!(!text.contains("tokens"), "{text}");
+}
+
+#[test_case(MessagesPanel::thinking_boundary ; "block_stop")]
+#[test_case(MessagesPanel::flush ; "finish")]
+#[test_case(MessagesPanel::stream_reset ; "reset")]
+fn ending_an_empty_thinking_block_leaves_nothing(end: fn(&mut MessagesPanel)) {
+    let mut panel = progress_panel(true);
+    panel.thinking_progress(None);
+    panel.thinking_progress(Some(LIVE_THINKING_ESTIMATE));
+    end(&mut panel);
+
+    assert!(!panel.thinking_is_live());
+    assert!(panel.thinking_token_estimate.is_none());
+    assert_eq!(panel.messages.len(), 0);
+}
+
+#[test]
+fn text_below_an_empty_thinking_block_keeps_its_row_and_link() {
+    const URL: &str = "https://example.com";
+    const TEXT_ROW: u32 = 2;
+    let mut panel = progress_panel(true);
+    panel.text_delta(&format!("[docs]({URL})"));
+    panel.thinking_progress(None);
+    let text = buffer_text(&render(&mut panel, 80, 10));
+
+    assert!(text.contains("Thinking"), "{text}");
+    assert_eq!(panel.last_total_lines, TEXT_ROW + 1);
+    assert!((0..panel.viewport_width).any(|col| {
+        panel
+            .streaming_link_at(TEXT_ROW, col, panel.viewport_width)
+            .as_deref()
+            == Some(URL)
+    }));
+    let copied = extract_entire_document(&mut panel);
+    assert!(copied.contains("docs"), "{copied}");
+}
+
+#[test_case(1, "~1 token" ; "one")]
+#[test_case(999, "~999 tokens" ; "ungrouped")]
+#[test_case(1_350, "~1,350 tokens" ; "thousands")]
+#[test_case(1_234_567, "~1,234,567 tokens" ; "millions")]
+fn token_estimates_group_their_digits(count: u64, expected: &str) {
+    assert_eq!(estimated_tokens_label(count), expected);
 }
 
 #[test_case(Duration::from_millis(420), "Thought: t · 420ms" ; "sub_second_stays_in_millis")]

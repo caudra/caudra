@@ -186,7 +186,11 @@ enum Delta {
     #[serde(rename = "text_delta")]
     Text { text: String },
     #[serde(rename = "thinking_delta")]
-    Thinking { thinking: String },
+    Thinking {
+        #[serde(default)]
+        thinking: String,
+        estimated_tokens: Option<u64>,
+    },
     #[serde(rename = "signature_delta")]
     Signature { signature: String },
     #[serde(rename = "input_json_delta")]
@@ -712,6 +716,7 @@ pub(super) struct EventParser {
     invalid_tool_inputs: HashMap<String, InvalidToolInput>,
     message_stopped: bool,
     current_block_idx: usize,
+    thinking_tokens: Option<u64>,
     usage: TokenUsage,
     stop_reason: Option<StopReason>,
     oauth_tool_names: Option<HashMap<String, String>>,
@@ -734,6 +739,7 @@ impl EventParser {
             invalid_tool_inputs: HashMap::new(),
             message_stopped: false,
             current_block_idx: 0,
+            thinking_tokens: None,
             usage: TokenUsage::default(),
             stop_reason: None,
             oauth_tool_names,
@@ -763,6 +769,17 @@ impl EventParser {
             "content_block_start" => match serde_json::from_str::<ContentBlockStartEvent>(data) {
                 Ok(ev) => {
                     self.current_block_idx = ev.index;
+                    if matches!(
+                        ev.content_block,
+                        SseContentBlock::Thinking | SseContentBlock::RedactedThinking { .. }
+                    ) {
+                        self.thinking_tokens = Some(0);
+                        event_tx
+                            .send_async(ProviderEvent::ThinkingProgress {
+                                estimated_tokens: None,
+                            })
+                            .await?;
+                    }
                     match ev.content_block {
                         SseContentBlock::Text => {
                             self.content_blocks.push(ContentBlock::Text {
@@ -813,11 +830,24 @@ impl EventParser {
                                     .await?;
                             }
                         }
-                        Delta::Thinking { thinking } => {
-                            if !thinking.is_empty() {
-                                if let Some(ContentBlock::Thinking { thinking: t, .. }) = block {
-                                    t.push_str(&thinking);
-                                }
+                        Delta::Thinking {
+                            thinking,
+                            estimated_tokens,
+                        } => {
+                            if let Some(total) = &mut self.thinking_tokens
+                                && let Some(delta) = estimated_tokens.filter(|n| *n > 0)
+                            {
+                                *total = total.saturating_add(delta);
+                                event_tx
+                                    .send_async(ProviderEvent::ThinkingProgress {
+                                        estimated_tokens: Some(*total),
+                                    })
+                                    .await?;
+                            }
+                            if !thinking.is_empty()
+                                && let Some(ContentBlock::Thinking { thinking: t, .. }) = block
+                            {
+                                t.push_str(&thinking);
                                 event_tx
                                     .send_async(ProviderEvent::ThinkingDelta { text: thinking })
                                     .await?;
@@ -846,6 +876,9 @@ impl EventParser {
                 Err(e) => warn!(error = %e, "failed to parse content_block_delta"),
             },
             "content_block_stop" => {
+                if self.thinking_tokens.take().is_some() {
+                    event_tx.send_async(ProviderEvent::ThinkingBoundary).await?;
+                }
                 if let Some(ContentBlock::ToolUse {
                     id, name, input, ..
                 }) = self.content_blocks.get_mut(self.current_block_idx)

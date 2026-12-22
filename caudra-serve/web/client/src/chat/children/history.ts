@@ -85,7 +85,7 @@ export function historyOf(transcript: Transcript | undefined): History {
 function stillOpen(item: ChatItem | undefined): boolean {
   if (item?.type === "tool") return isOpen(item.call.execution)
   if (item?.type === "compaction") return !item.complete
-  return item?.type === "message" && item.role !== "user" && item.durationMs === undefined
+  return item?.type === "message" && item.role !== "user" && item.durationMs === undefined && item.thinkingProgress !== "done"
 }
 
 /** The turn running last: the latest with a prompt or a step. A turn holding
