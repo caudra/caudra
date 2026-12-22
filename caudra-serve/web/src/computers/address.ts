@@ -1,7 +1,7 @@
 import { useRouter } from "@tanstack/react-router"
 
 import type { GroupId } from "@/center/model"
-import type { NodeId } from "@/lib/node"
+import { nodeIdSchema, type NodeId } from "@/lib/node"
 import { isComputerRefusal, useApp } from "@/store"
 import { usePhoneLayout } from "#web/hooks/use-mobile"
 import { onFleetPage, useLeaveFleet, useShowPanel, type AppRouter } from "#web/router"
@@ -13,10 +13,11 @@ export const FIREWALLS_TAB = "firewalls"
 const TABS = [TEMPLATES_TAB, FIREWALLS_TAB] as const
 
 /** What the Computers page's address keeps: whether it shows templates or firewalls, whether the dialog that makes a
- * new computer or template, or the sheet that starts a disposable computer, is open, and the hub firewall profile being
- * edited. */
+ * new computer or template, or the sheet that starts a disposable computer, is open, the machine that dialog starts on,
+ * and the hub firewall profile being edited. */
 export interface ComputersSearch {
   create?: true
+  node?: NodeId
   disposable?: true
   tab?: (typeof TABS)[number]
   profile?: string
@@ -28,8 +29,9 @@ function flag(value: unknown): boolean {
 
 export function computersSearch(search: Record<string, unknown>): ComputersSearch {
   const tab = TABS.find((candidate) => candidate === search.tab)
+  const node = nodeIdSchema.safeParse(search.node)
   return {
-    ...(flag(search.create) ? { create: true } : {}),
+    ...(flag(search.create) ? { create: true, ...(node.success && { node: node.data }) } : {}),
     ...(flag(search.disposable) ? { disposable: true } : {}),
     ...(tab ? { tab } : {}),
     ...(tab === FIREWALLS_TAB && typeof search.profile === "string" && search.profile !== "" ? { profile: search.profile } : {}),
@@ -55,11 +57,19 @@ export function useShowTemplates(): () => void {
   return () => void router?.navigate({ to: COMPUTERS_PATH, search: { tab: TEMPLATES_TAB } })
 }
 
-/** Shows the Computers page with the New computer dialog open, from a component that may render outside the router, as
- * in its own tests, where it does nothing. */
-export function useNewComputer(): () => void {
+/** Shows the Computers page with the dialog that makes a computer or template open, on machine `node` when given, from
+ * a component that may render outside the router, as in its own tests, where it does nothing. */
+function useCreate(tab?: typeof TEMPLATES_TAB): (node?: NodeId) => void {
   const router = useRouter({ warn: false }) as AppRouter | undefined
-  return () => void router?.navigate({ to: COMPUTERS_PATH, search: { create: true } })
+  return (node) => void router?.navigate({ to: COMPUTERS_PATH, search: { ...(tab && { tab }), create: true, ...(node && { node }) }, replace: router.latestLocation.pathname === COMPUTERS_PATH })
+}
+
+export function useNewComputer(): (node?: NodeId) => void {
+  return useCreate()
+}
+
+export function useNewTemplate(): (node?: NodeId) => void {
+  return useCreate(TEMPLATES_TAB)
 }
 
 /** Shows the Computers page with the Start disposable sheet open, from a component that may render outside the router,

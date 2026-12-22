@@ -18,8 +18,6 @@ import {
   firewallOutdated,
   followerProblem,
   followersOf,
-  DESTINATION_LIMIT,
-  effectiveText,
   LOADING_FIREWALLS,
   MAX_PROFILE_NAME,
   modeText,
@@ -69,8 +67,10 @@ import {
 } from "@/computers/hub-firewall"
 import { useNodeComputers } from "@/headless/use-computers"
 import { useNodeFirewalls } from "@/headless/use-firewalls"
+import { useHubFirewall } from "@/headless/use-hub-firewall"
 import type { NodeId } from "@/lib/node"
 import { isComputerRefusal, machineLabel, nodeComputers, nodeFirewalls, nodeOffline, useApp, type AppState } from "@/store"
+import { ActionCard } from "#web/components/surfaces/action-card"
 import { EmptyState } from "#web/components/surfaces/empty-state"
 import { ListCard, RowMenu } from "#web/components/surfaces/list-card"
 import { Notice } from "#web/components/surfaces/notice"
@@ -84,8 +84,12 @@ import { useFocusReturn } from "#web/hooks/use-focus-return"
 import { isTextField } from "#web/lib/soft-keyboard"
 import { MachineMark } from "#web/nodes/machine-mark"
 import { NO_SELECTION, pick, type Selection } from "#web/workbench/selection"
+import { useNewComputer } from "./address"
+import { BuiltInPresets } from "./built-in-presets"
 import { OFFLINE, OFFLINE_UNLISTED } from "./computer-card"
-import { Checker, Limits, PolicyEditor, RefusalNotice, RuleList, useAccessReview } from "./firewall-rules"
+import { canCreate } from "./creatable"
+import { NEW_COMPUTER } from "./create-dialog"
+import { Checker, Limits, PolicyEditor, RefusalNotice, useAccessReview } from "./firewall-rules"
 import { FirewallButton, Followers, ProfileSelect, ResultList } from "./firewall-sheet"
 import { HubProfiles } from "./hub-profiles"
 import { actionsFor, FailedRead } from "./parts"
@@ -242,8 +246,9 @@ function ProfileSheet({ node, profile: id, initial, views, close }: { node: Node
   )
 }
 
-/** Switches the computers on detached profile `profile` to another of the machine's profiles, then deletes it. */
-function ReplaceSheet({ node, profile, profiles, views, close }: { node: NodeId; profile: FirewallProfile; profiles: FirewallProfile[]; views: FirewallView[]; close: () => void }) {
+/** Switches the computers on detached profile `profile` to another of the machine's profiles, then deletes it. `create`
+ * leaves it to make a profile while the machine has no other. */
+function ReplaceSheet({ node, profile, profiles, views, create, close }: { node: NodeId; profile: FirewallProfile; profiles: FirewallProfile[]; views: FirewallView[]; create: () => void; close: () => void }) {
   const id = useId()
   const returnFocus = useFocusReturn(true)
   const machine = useApp((state) => machineLabel(state, node)) ?? node
@@ -296,7 +301,7 @@ function ReplaceSheet({ node, profile, profiles, views, close }: { node: NodeId;
           {said && <p role="status" className="text-sm" data-testid="profile-replace-said">{said}</p>}
           {refusal && <RefusalNotice refusal={refusal} testId="profile-replace-refused" />}
           {others.length === 0 ? (
-            <Notice tone="info" data-testid="profile-replace-none">{REPLACE_NONE}</Notice>
+            <Notice tone="info" action={<Button type="button" size="sm" variant="outline" className="pointer-coarse:min-h-11" onClick={create} data-testid="profile-replace-create">{NEW_PROFILE}</Button>} data-testid="profile-replace-none">{REPLACE_NONE}</Notice>
           ) : (
             <div className="flex flex-col gap-1 text-sm">
               <span id={`${id}-using`} className="font-medium">{REPLACE_USING}</span>
@@ -391,8 +396,9 @@ interface Choosing {
   editOnHub: (id: string) => void
 }
 
-/** `node`'s profiles and the firewall of each of its computers, read while it is linked, or why it shows none. */
-function MachineFirewalls({ node, choosing }: { node: NodeId; choosing: Choosing }) {
+/** `node`'s profiles and the firewall of each of its computers, read while it is linked, or why it shows none. `presets` adds the built-in
+ * presets, while no hub section shows them. */
+function MachineFirewalls({ node, choosing, presets = false }: { node: NodeId; choosing: Choosing; presets?: boolean }) {
   const offline = useApp((state) => nodeOffline(state, node))
   const { listing, error: listingError } = useNodeComputers(node, !offline)
   const { catalog, error } = useNodeFirewalls(node, !offline)
@@ -402,6 +408,9 @@ function MachineFirewalls({ node, choosing }: { node: NodeId; choosing: Choosing
   const machine = useApp((state) => machineLabel(state, node)) ?? node
   const [editing, setEditing] = useState<number | FirewallPolicy | undefined>(undefined)
   const [replacing, setReplacing] = useState<FirewallProfile | null>(null)
+  const newComputer = useNewComputer()
+  const canAdd = useApp((state) => canCreate(state, node))
+  const create = () => setEditing(NEW_PROFILE_POLICY)
   const [said, setSaid] = useState<string | null>(null)
   const [refusal, setRefusal] = useState<ComputerRefusal | null>(null)
   const keep = async (profile: FirewallProfile) => {
@@ -418,37 +427,23 @@ function MachineFirewalls({ node, choosing }: { node: NodeId; choosing: Choosing
   if (catalog.state === "outdated") return <Notice tone="warning" data-testid="firewalls-outdated">{firewallOutdated(machine)}</Notice>
   return (
     <div className="flex flex-col gap-4">
-      {catalog.presets && <section className="flex flex-col gap-2" aria-labelledby={`presets-${node}`}>
-        <h3 id={`presets-${node}`} className="text-sm font-medium">Built-in presets</h3>
-        <p className="text-xs text-muted-foreground">Duplicate a preset to customize it as a shared profile. {DESTINATION_LIMIT}</p>
-        <div className="divide-y rounded-lg border">
-          {catalog.presets.map((preset) => (
-            <details key={preset.id} className="px-3 text-sm" data-testid={`preset-${preset.id}`}>
-              <summary className="cursor-pointer py-3 pointer-coarse:min-h-11">{preset.name} <span className="text-muted-foreground">v{preset.version}</span></summary>
-              <div className="flex flex-col items-stretch gap-2 pb-3">
-                <p>{effectiveText(preset.policy)}</p>
-                {preset.policy.mode === "restricted" && <RuleList rules={preset.policy.rules} disabled />}
-                <Button size="sm" variant="outline" className="self-start pointer-coarse:min-h-11" onClick={() => setEditing(preset.policy)} data-testid="preset-duplicate">Duplicate as profile</Button>
-              </div>
-            </details>
-          ))}
-        </div>
-      </section>}
       <section className="flex flex-col gap-2" aria-labelledby={`profiles-${node}`}>
         <div className="flex flex-wrap items-center gap-2">
           <div className="flex min-w-0 flex-1 basis-64 flex-col">
             <h3 id={`profiles-${node}`} className="text-sm font-medium">{PROFILES}</h3>
             <p className="text-xs text-muted-foreground">{PROFILES_DETAIL}</p>
           </div>
-          <Button size="sm" variant="outline" className="pointer-coarse:min-h-11" onClick={() => setEditing(NEW_PROFILE_POLICY)} data-testid="profile-new">
-            <PlusIcon aria-hidden />
-            {NEW_PROFILE}
-          </Button>
+          {catalog.profiles.length > 0 && (
+            <Button size="sm" variant="outline" className="pointer-coarse:min-h-11" onClick={create} data-testid="profile-new">
+              <PlusIcon aria-hidden />
+              {NEW_PROFILE}
+            </Button>
+          )}
         </div>
         {said && <p role="status" className="text-sm" data-testid="profile-said">{said}</p>}
         {refusal && <RefusalNotice refusal={refusal} testId="profile-refused" />}
         {catalog.profiles.length === 0 ? (
-          <EmptyState compact icon={ShieldCheckIcon} data-testid="profiles-empty">{NO_PROFILES}</EmptyState>
+          <ActionCard title={NEW_PROFILE} detail={NO_PROFILES} onClick={create} data-testid="profile-new" />
         ) : (
           <ul className="flex flex-col gap-2" data-testid="profiles">
             {catalog.profiles.map((profile) => {
@@ -467,10 +462,13 @@ function MachineFirewalls({ node, choosing }: { node: NodeId; choosing: Choosing
           </ul>
         )}
       </section>
+      {presets && catalog.presets && <BuiltInPresets presets={catalog.presets} duplicate={setEditing} />}
       <section className="flex flex-col gap-2" aria-labelledby={`firewall-computers-${node}`}>
         <h3 id={`firewall-computers-${node}`} className="text-sm font-medium">{COMPUTERS}</h3>
         {listing.length === 0 ? (
-          <EmptyState compact icon={MonitorIcon}>{NO_FIREWALL_COMPUTERS}</EmptyState>
+          canAdd
+            ? <ActionCard title={NEW_COMPUTER} detail={NO_FIREWALL_COMPUTERS} onClick={() => newComputer(node)} data-testid="firewall-computers-empty" />
+            : <EmptyState compact icon={MonitorIcon} data-testid="firewall-computers-empty">{NO_FIREWALL_COMPUTERS}</EmptyState>
         ) : (
           <ul className="flex flex-col gap-2" data-testid="firewall-computers">
             {listing.filter((computer) => computer.state !== "creating").map((computer) => <ComputerRow key={computer.id} node={node} computer={computer} />)}
@@ -478,7 +476,7 @@ function MachineFirewalls({ node, choosing }: { node: NodeId; choosing: Choosing
         )}
       </section>
       {editing !== undefined && <ProfileSheet node={node} profile={typeof editing === "number" ? editing : null} initial={typeof editing === "number" ? undefined : editing} views={catalog.computers} close={() => setEditing(undefined)} />}
-      {replacing && <ReplaceSheet node={node} profile={replacing} profiles={catalog.profiles} views={catalog.computers} close={() => setReplacing(null)} />}
+      {replacing && <ReplaceSheet node={node} profile={replacing} profiles={catalog.profiles} views={catalog.computers} create={() => { setReplacing(null); create() }} close={() => setReplacing(null)} />}
     </div>
   )
 }
@@ -515,7 +513,8 @@ function useChoosable(machines: readonly NodeId[]): ChosenProfile[] {
 }
 
 /** The hub's firewall profiles, then each machine's profiles and computers, grouped by machine once any is linked.
- * `editing` names the hub profile whose sheet the address opens. */
+ * A server on its own shows no hub section until it keeps a hub profile. `editing` names the hub profile whose sheet the
+ * address opens. */
 export function FirewallsTab({ machines, editing, edit }: { machines: NodeId[]; editing: string | undefined; edit: (id: string | undefined) => void }) {
   const choosable = useChoosable(machines)
   const [selection, setSelection] = useState<Selection>(NO_SELECTION)
@@ -524,6 +523,8 @@ export function FirewallsTab({ machines, editing, edit }: { machines: NodeId[]; 
   if (shown.length !== selection.paths.size) setSelection({ paths: new Set(shown), anchor: selection.anchor !== null && keys.includes(selection.anchor) ? selection.anchor : null })
   const chosen = choosable.filter((item) => selection.paths.has(item.key))
   const grouped = machines.length > 1
+  const { listing } = useHubFirewall(true)
+  const hub = grouped || (listing?.profiles.length ?? 0) > 0
   const choosing: Choosing = {
     selection,
     select: (key, adding) => setSelection((current) => pick(current, keys, key, adding ? "add" : "toggle")),
@@ -541,8 +542,8 @@ export function FirewallsTab({ machines, editing, edit }: { machines: NodeId[]; 
   }
   return (
     <div className="flex flex-col gap-6" onKeyDown={shortcuts}>
-      <HubProfiles grouped={grouped} editing={editing} edit={edit} />
-      {grouped ? machines.map((node) => <MachineSection key={node} node={node} choosing={choosing} />) : <MachineFirewalls node={machines[0]!} choosing={choosing} />}
+      {hub && <HubProfiles editing={editing} edit={edit} />}
+      {grouped ? machines.map((node) => <MachineSection key={node} node={node} choosing={choosing} />) : <MachineFirewalls node={machines[0]!} choosing={choosing} presets={!hub} />}
       <ProfilesBulkBar
         chosen={chosen}
         grouped={grouped}

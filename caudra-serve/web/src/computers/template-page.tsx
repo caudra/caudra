@@ -62,6 +62,7 @@ import { useNodeComputers, useWatchTemplates } from "@/headless/use-computers"
 import { nodeIdSchema, type NodeId } from "@/lib/node"
 import { isComputerRefusal, machineLabel, nodeComputers, nodeOffline, useApp } from "@/store"
 import { When } from "#web/apps/manage/parts"
+import { ActionCard } from "#web/components/surfaces/action-card"
 import { ConfirmAction } from "#web/components/surfaces/confirm-action"
 import { EmptyState } from "#web/components/surfaces/empty-state"
 import { ListCard, RowMenu } from "#web/components/surfaces/list-card"
@@ -420,7 +421,11 @@ function TemplateView({ node, template, listing }: { node: NodeId; template: Tem
         </Section>
       )}
       <Section title={LINKED_COMPUTERS} count={linked.length} testId="template-linked">
-        {linked.length === 0 ? <EmptyState compact>{NO_LINKED}</EmptyState> : (
+        {linked.length === 0 ? (
+          versions.length === 0
+            ? <EmptyState compact>{NO_LINKED}</EmptyState>
+            : <ActionCard title={NEW_LINKED} detail={NO_LINKED} onClick={() => setLinking(null)} data-testid="template-linked-new" />
+        ) : (
           <ul className="flex flex-col gap-2">{linked.map((computer) => <ComputerCard key={computer.name} node={node} computer={computer} images={null} reachable />)}</ul>
         )}
       </Section>

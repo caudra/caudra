@@ -18,7 +18,8 @@ import { useComputerTransfers } from "@/headless/use-computer-transfers"
 import { useComputerUpdate } from "@/headless/use-computer-updates"
 import { useNodeFirewalls } from "@/headless/use-firewalls"
 import { SELF_NODE, type NodeId } from "@/lib/node"
-import { everyMachine, machineLabel, nodeComputers, nodeOffline, useApp, type AppState } from "@/store"
+import { everyMachine, machineLabel, nodeComputers, nodeOffline, useApp } from "@/store"
+import { ActionCard } from "#web/components/surfaces/action-card"
 import { EmptyState } from "#web/components/surfaces/empty-state"
 import { Notice } from "#web/components/surfaces/notice"
 import { StatusPill } from "#web/components/surfaces/status-pill"
@@ -29,9 +30,10 @@ import { usePhoneLayout } from "#web/hooks/use-mobile"
 import topics from "#web/docs/topics.json"
 import { PageHeader } from "#web/fleet/layout"
 import { MachineMark } from "#web/nodes/machine-mark"
-import { computersSearch, COMPUTERS_PATH, FIREWALLS_TAB, TEMPLATES_TAB, useOpenTemplate, type ComputersSearch } from "./address"
+import { computersSearch, COMPUTERS_PATH, FIREWALLS_TAB, TEMPLATES_TAB, useNewComputer, useOpenTemplate, type ComputersSearch } from "./address"
 import { ComputerCard, OFFLINE, OFFLINE_LISTED, OFFLINE_UNLISTED, type RowDrag, type RowSelection } from "./computer-card"
 import { ComputersBulkBar, MachineBar, selectionKeys, useMachineSelection, type ChosenComputer } from "./computer-selection"
+import { creatable, templatable } from "./creatable"
 import { NEW_COMPUTER } from "./create-dialog"
 import { FirewallsTab } from "./firewalls-tab"
 import { FleetUpdateDialog } from "./fleet-update-dialog"
@@ -48,7 +50,7 @@ import { UpdateBanner, UpdateDialog, type UpdateRequest } from "./update-dialog"
 export { DESKTOP, OFFLINE, OFFLINE_LISTED, OFFLINE_UNLISTED } from "./computer-card"
 
 export const COMPUTERS_DETAIL = "Virtual machines on this server and the machines linked to it. Each has its own disk and terminals, and you and your agents share them."
-export const NO_COMPUTERS = "No computers yet. Create one to get a Linux machine separate from this server."
+export const NO_COMPUTERS = "No computers yet. Each one is a Linux machine separate from its host."
 const HOST_REQUIREMENTS = "To host computers, use Linux with KVM or the ARM64 build of Caudra on an Apple Silicon Mac with macOS 14 or later."
 export const NO_SERVICE = `This server does not run computers. ${HOST_REQUIREMENTS}`
 export const NO_MACHINE_SERVICE = `This machine does not run computers. ${HOST_REQUIREMENTS}`
@@ -120,6 +122,7 @@ function MachineComputers({ node, offline, unavailable, selection, updating, upd
   useNodeFirewalls(node, !offline && listing !== null && listing.length > 0)
   const refresh = useApp((state) => state.refreshComputers)
   const retry = () => void refresh(node)
+  const newComputer = useNewComputer()
   const installed = runtime?.installed ?? false
   const failed = runtime?.failed ?? []
   const hasTasks = useApp((state) => (state.computerTasks[node] ?? NO_TASKS).length > 0)
@@ -143,7 +146,12 @@ function MachineComputers({ node, offline, unavailable, selection, updating, upd
       {runtimeError && <FailedRead refusal={runtimeError} retry={retry} data-testid="computers-runtime-failed" />}
       {runtime && <RuntimeCard node={node} runtime={runtime} />}
       {listing === null && !error && <p role="status" className="text-sm text-muted-foreground">{LOADING_COMPUTERS}</p>}
-      {listing?.length === 0 && failed.length === 0 && !hasTasks && installed && <EmptyState icon={MonitorIcon} action={<HowComputersWork />} data-testid="computers-empty">{NO_COMPUTERS}</EmptyState>}
+      {listing?.length === 0 && failed.length === 0 && !hasTasks && installed && (
+        <div className="flex flex-col items-start gap-1">
+          <ActionCard title={NEW_COMPUTER} detail={NO_COMPUTERS} onClick={() => newComputer(node)} data-testid="computers-empty" />
+          <HowComputersWork />
+        </div>
+      )}
       {listing && (listing.length + failed.length > 0 || hasTasks) && (
         <div className="flex flex-col gap-2" onKeyDown={keys}>
           {available && !updating && <UpdateBanner update={available} show={() => update(null)} dismiss={() => dismissUpdate(node)} />}
@@ -262,16 +270,6 @@ function ComputersTab({ machines, grouped }: { machines: NodeId[]; grouped: bool
   )
 }
 
-/** The machines a computer may be created on now: linked, and with the kernel installed. */
-function creatable(state: AppState): NodeId[] {
-  return everyMachine(state).filter((node) => !nodeOffline(state, node) && nodeComputers(state, node).runtime?.installed === true)
-}
-
-/** The machines a template may be made on now: those a computer may be created on, which answered templates. */
-function templatable(state: AppState): NodeId[] {
-  return creatable(state).filter((node) => nodeComputers(state, node).templates?.state === "ready")
-}
-
 const TABS = [["computers", COMPUTERS_TAB], [TEMPLATES_TAB, TEMPLATES], [FIREWALLS_TAB, FIREWALLS]] as const
 
 /** The computers of the server's own node and of each machine linked to it, grouped by machine once any is linked, the
@@ -333,10 +331,10 @@ export function ComputersPage() {
       ) : (
         <ComputersTab machines={grouped ? machines : [SELF_NODE]} grouped={grouped} />
       )}
-      {search.create && !search.tab && creatableNow.length > 0 && <CreateComputerDialog machines={creatableNow} close={() => showCreate(false)} />}
+      {search.create && !search.tab && creatableNow.length > 0 && <CreateComputerDialog machines={creatableNow} on={search.node} close={() => showCreate(false)} />}
       {search.disposable && !search.tab && creatableNow.length > 0 && <StartDisposableSheet machines={creatableNow} close={() => showDisposable(false)} />}
       {transferShown && <TransferDialog />}
-      {search.create && templates && templatableNow.length > 0 && <NewTemplateDialog machines={templatableNow} close={() => showCreate(false)} created={openTemplate} />}
+      {search.create && templates && templatableNow.length > 0 && <NewTemplateDialog machines={templatableNow} on={search.node} close={() => showCreate(false)} created={openTemplate} />}
     </>
   )
 }

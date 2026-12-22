@@ -49,6 +49,7 @@ async function installKernel(page: Page, node: string) {
   await expect(download.or(section.getByTestId("computers-empty"))).toBeVisible()
   if (await download.isVisible()) await download.click()
   await expect(section.getByTestId("computers-runtime")).toBeHidden()
+  await expect(section.getByTestId("computers-empty")).toBeVisible()
 }
 
 /** Creates computer `name` on `node` behind the firewall and has it follow the machine's profile `profile`, as the
@@ -129,8 +130,26 @@ test("hub firewall profiles reach a linked machine, take over its own, and leave
     const linked = await linkNode(page, hub, node, label)
     box = linked.node
     await installKernel(page, linked.id)
+    await expectNoOverflow(page)
+    await shot(page, "no-computers", info)
     await page.goto(FIREWALLS_PAGE)
     const there = machine(page, linked.id)
+
+    await test.step("the hub lists the built-in presets once, and duplicating one starts a hub profile", async () => {
+      await expect(there.getByTestId("profile-new")).toBeVisible()
+      await expect(page.getByTestId("built-in-presets")).toHaveCount(1)
+      await shot(page, "empty", info)
+      const preset = page.getByTestId("hub-profiles").getByTestId("preset-web")
+      await preset.locator("summary").click()
+      await preset.getByTestId("preset-duplicate").click()
+      const sheet = page.getByTestId("hub-profile-sheet")
+      await expect(sheet.getByTestId("firewall-rule")).toHaveCount(2)
+      await page.keyboard.press("Escape")
+      await expect(sheet).toBeHidden()
+      await there.getByTestId("firewall-computers-empty").scrollIntoViewIfNeeded()
+      await expectNoOverflow(page)
+      await shot(page, "empty-machine", info)
+    })
 
     await test.step("a hub profile chosen for the machine is applied there", async () => {
       await page.getByTestId("hub-profile-new").click()

@@ -173,13 +173,13 @@ For example, to allow HTTPS to one host, add its exact name and TCP port `443`. 
 
 Review changes before applying them. On a running computer, a confirmed change closes connections the new rules forbid. `Block internet now` switches just that computer to `Offline` and detaches it from any shared profile. A stopped computer uses its saved policy on the next start.
 
-To share rules, open `Firewalls` and choose `New profile`. Editing an individual computer affects only that computer. For a profile edit, review every affected computer and check each result. Some changes can succeed while others fail.
+To share rules, open `Firewalls` and choose `New profile` on the machine. Editing an individual computer affects only that computer. For a profile edit, review every affected computer and check each result. Some changes can succeed while others fail.
 
 ### Hub firewall profiles
 
 A hub profile is a firewall profile that the hub keeps and gives to the machines you choose. Each machine keeps a copy, and its computers use the copy like any other profile. You edit a hub profile only on the hub. `caudra serve firewall` does the same from a shell, as [`caudra serve`](/docs/cli/subcommands/#caudra-serve-firewall) describes.
 
-1. On the hub, open `Firewalls` and choose `New hub profile`. The button shows once the hub links a machine or keeps a hub profile. The hub doesn't need the computers' kernel for this. Only machines whose computers use the profile need it.
+1. On the hub, open `Firewalls` and choose `New hub profile`. The option shows once the hub links a machine or keeps a hub profile. The hub doesn't need the computers' kernel for this. Only machines whose computers use the profile need it.
 2. Name the profile, add its rules, and check the machines under `Machines`. `All machines` gives it to the hub and every machine the hub [manages](/docs/serve/nodes/#manage-a-node), including ones it manages later.
 3. Choose `Create profile`. `Status on each machine` shows `Applied`, `Updating`, `Pending (offline)`, `Needs review`, or `Failed` with the reason, and lists the computers each machine changed. A machine retries a failure it can recover from every minute while linked.
 
@@ -198,7 +198,7 @@ When the hub takes a profile off a machine or deletes it, the machine keeps the 
 
 ### Choose firewall presets
 
-Open `Firewalls` to see the exact destinations, protocols and ports in each built-in preset. Choose presets under `Network` when starting a disposable or creating a computer from a template or an image with networking enabled. You can also apply presets to an existing computer.
+Open `Firewalls` to see the exact destinations, protocols and ports in each built-in preset. Once the hub links a machine or keeps a hub profile, the presets are under `Hub profiles`. Choose presets under `Network` when starting a disposable or creating a computer from a template or an image with networking enabled. You can also apply presets to an existing computer.
 
 | Preset | Access |
 |---|---|
@@ -210,7 +210,7 @@ Open `Firewalls` to see the exact destinations, protocols and ports in each buil
 | `Kali updates` | TCP ports 80 and 443 on `kali.download`, Kali's mirror host |
 | `Internet` | Public TCP and UDP, except ports reserved for name resolution |
 
-Combine presets to allow all their destinations. Choose `Offline` or `Internet` alone. `Web browsing` already covers every port in the other restricted presets. To customize a preset for several computers, choose `Duplicate as profile`.
+Combine presets to allow all their destinations. Choose `Offline` or `Internet` alone. `Web browsing` already covers every port in the other restricted presets. To customize a preset for several computers, choose `Duplicate as profile`. Under `Hub profiles`, the copy is a hub profile you can give to any machine.
 
 Presets have version numbers. A saved shortcut, profile or computer keeps its copy of the rules when a preset changes. Select the new version to review its rules. Confirm any wider access before applying it. A shortcut never saves your confirmation.
 

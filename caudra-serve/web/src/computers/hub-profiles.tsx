@@ -70,12 +70,12 @@ import {
   type ListedHubProfile,
   type MachineUsage,
 } from "@/computers/hub-firewall"
-import { useHubFirewall, useHubProfileEditor, type HubProfileEditor } from "@/headless/use-hub-firewall"
+import { useHubProfileEditor, type HubProfileEditor } from "@/headless/use-hub-firewall"
 import { OUTCOME_LABELS, outcomeReason } from "@/hub-provider-accounts/text"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import { machineLabel, nodeFirewalls, nodeOffline, useApp, type AppState } from "@/store"
+import { ActionCard } from "#web/components/surfaces/action-card"
 import { ConfirmAction } from "#web/components/surfaces/confirm-action"
-import { EmptyState } from "#web/components/surfaces/empty-state"
 import { ListCard, RowMenu } from "#web/components/surfaces/list-card"
 import { Notice } from "#web/components/surfaces/notice"
 import { StatusPill } from "#web/components/surfaces/status-pill"
@@ -87,6 +87,7 @@ import { Sheet, SheetBody, SheetContent, SheetDescription, SheetFooter, SheetHea
 import { Switch } from "#web/components/ui/switch"
 import { Field } from "#web/env/env-sections"
 import { useFocusReturn } from "#web/hooks/use-focus-return"
+import { BuiltInPresets } from "./built-in-presets"
 import { Checker, Limits, PolicyEditor, useAccessReview } from "./firewall-rules"
 import { Followers, ResultList } from "./firewall-sheet"
 import { actionsFor } from "./parts"
@@ -250,15 +251,15 @@ function Results({ editor, listed }: { editor: HubProfileEditor; listed: ListedH
 }
 
 /** Makes a hub profile, or changes hub profile `id` and which machines get it, showing first the computers each machine
- * changes and then how each machine took it. */
-function HubProfileSheet({ id, close }: { id: string | null; close: () => void }) {
+ * changes and then how each machine took it. A new one starts from `initial` when given. */
+function HubProfileSheet({ id, initial, close }: { id: string | null; initial?: FirewallPolicy; close: () => void }) {
   const fieldId = useId()
   const returnFocus = useFocusReturn(true)
   const editor = useHubProfileEditor(id, true)
   const listing = useApp((state) => state.hubFirewall.listing)
   const [base, setBase] = useState(editor.listed?.profile)
   const [name, setName] = useState(base?.name ?? "")
-  const [draft, setDraft] = useState<FirewallPolicy>(base?.policy ?? NEW_POLICY)
+  const [draft, setDraft] = useState<FirewallPolicy>(base?.policy ?? initial ?? NEW_POLICY)
   const [said, setSaid] = useState<string | null>(null)
   const creating = editor.profileId === null
   const current = editor.listed?.profile
@@ -360,21 +361,25 @@ function HubProfileSheet({ id, close }: { id: string | null; close: () => void }
   )
 }
 
-/** The hub's firewall profiles, each with how far each machine is with it, shown while this hub links machines or keeps
- * any. `editing` names the profile whose sheet the address opens. */
-export function HubProfiles({ grouped, editing, edit }: { grouped: boolean; editing: string | undefined; edit: (id: string | undefined) => void }) {
-  const { listing, error } = useHubFirewall(true)
+/** The hub's firewall profiles, each with how far each machine is with it, and the built-in presets they can start from.
+ * `editing` names the profile whose sheet the address opens. */
+export function HubProfiles({ editing, edit }: { editing: string | undefined; edit: (id: string | undefined) => void }) {
+  const { listing, error } = useApp((state) => state.hubFirewall)
   const api = useApp((state) => state.hubFirewallApi)
   const refresh = useApp((state) => state.refreshHubFirewall)
   const [removing, setRemoving] = useState<HubProfile | null>(null)
   const [failure, setFailure] = useState<string | null>(null)
   const [reading, setReading] = useState(false)
+  const [initial, setInitial] = useState<FirewallPolicy | undefined>(undefined)
   const profiles = listing?.profiles ?? []
   const shown = listing !== null
   useEffect(() => {
     if (editing !== undefined && shown) document.getElementById(`hub-profile-${editing}`)?.scrollIntoView({ block: "center" })
   }, [editing, shown])
-  if (!grouped && profiles.length === 0) return null
+  const create = (policy?: FirewallPolicy) => {
+    setInitial(policy)
+    edit(NEW)
+  }
   const reload = async () => {
     setReading(true)
     await refresh()
@@ -391,32 +396,37 @@ export function HubProfiles({ grouped, editing, edit }: { grouped: boolean; edit
     }
   }
   return (
-    <section className="flex min-w-0 flex-col gap-2" aria-labelledby="hub-profiles" data-testid="hub-profiles">
-      <div className="flex flex-wrap items-center gap-2">
-        <div className="flex min-w-0 flex-1 basis-64 flex-col">
-          <h2 id="hub-profiles" className="text-sm font-medium">{HUB_PROFILES}</h2>
-          <p className="text-xs text-muted-foreground">{HUB_PROFILES_DETAIL}</p>
+    <section className="flex min-w-0 flex-col gap-4" aria-labelledby="hub-profiles" data-testid="hub-profiles">
+      <div className="flex flex-col gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="flex min-w-0 flex-1 basis-64 flex-col">
+            <h2 id="hub-profiles" className="text-sm font-medium">{HUB_PROFILES}</h2>
+            <p className="text-xs text-muted-foreground">{HUB_PROFILES_DETAIL}</p>
+          </div>
+          <Button size="sm" variant="ghost" className="pointer-coarse:min-h-11" disabled={reading} aria-busy={reading} onClick={() => void reload()} data-testid="hub-profiles-refresh">
+            <RefreshCwIcon aria-hidden className={cn(reading && "animate-spin motion-reduce:animate-none")} />
+            {REFRESH}
+          </Button>
+          {profiles.length > 0 && (
+            <Button size="sm" variant="outline" className="pointer-coarse:min-h-11" onClick={() => create()} data-testid="hub-profile-new">
+              <PlusIcon aria-hidden />
+              {NEW_HUB_PROFILE}
+            </Button>
+          )}
         </div>
-        <Button size="sm" variant="ghost" className="pointer-coarse:min-h-11" disabled={reading} aria-busy={reading} onClick={() => void reload()} data-testid="hub-profiles-refresh">
-          <RefreshCwIcon aria-hidden className={cn(reading && "animate-spin motion-reduce:animate-none")} />
-          {REFRESH}
-        </Button>
-        <Button size="sm" variant="outline" className="pointer-coarse:min-h-11" disabled={listing === null} onClick={() => edit(NEW)} data-testid="hub-profile-new">
-          <PlusIcon aria-hidden />
-          {NEW_HUB_PROFILE}
-        </Button>
+        {failure && <Notice tone="danger" role="alert" data-testid="hub-profiles-failed">{failure}</Notice>}
+        {error && <Notice tone="danger" role="alert" data-testid="hub-profiles-unreadable">{error.message}</Notice>}
+        {listing === null && !error && <p role="status" className="text-sm text-muted-foreground">{LOADING_HUB_PROFILES}</p>}
+        {listing !== null && (profiles.length === 0 ? (
+          <ActionCard title={NEW_HUB_PROFILE} detail={NO_HUB_PROFILES} onClick={() => create()} data-testid="hub-profile-new" />
+        ) : (
+          <ul className="flex flex-col gap-2" data-testid="hub-profile-list">
+            {profiles.map((listed) => <HubProfileCard key={listed.profile.id} listed={listed} edit={() => edit(listed.profile.id)} remove={() => setRemoving(listed.profile)} />)}
+          </ul>
+        ))}
       </div>
-      {failure && <Notice tone="danger" role="alert" data-testid="hub-profiles-failed">{failure}</Notice>}
-      {error && <Notice tone="danger" role="alert" data-testid="hub-profiles-unreadable">{error.message}</Notice>}
-      {listing === null && !error && <p role="status" className="text-sm text-muted-foreground">{LOADING_HUB_PROFILES}</p>}
-      {listing !== null && (profiles.length === 0 ? (
-        <EmptyState compact icon={ServerIcon} data-testid="hub-profiles-empty">{NO_HUB_PROFILES}</EmptyState>
-      ) : (
-        <ul className="flex flex-col gap-2" data-testid="hub-profile-list">
-          {profiles.map((listed) => <HubProfileCard key={listed.profile.id} listed={listed} edit={() => edit(listed.profile.id)} remove={() => setRemoving(listed.profile)} />)}
-        </ul>
-      ))}
-      {editing !== undefined && listing !== null && <HubProfileSheet key={editing} id={editing === NEW ? null : editing} close={() => edit(undefined)} />}
+      {listing?.presets && <BuiltInPresets presets={listing.presets} duplicate={create} />}
+      {editing !== undefined && listing !== null && <HubProfileSheet key={editing} id={editing === NEW ? null : editing} initial={initial} close={() => edit(undefined)} />}
       <ConfirmAction
         open={removing !== null}
         onOpenChange={(open) => { if (!open) setRemoving(null) }}

@@ -137,8 +137,11 @@ test("the Templates tab says a node too old for templates offers none, and a cur
   act(() => mounted.pop()!.unmount())
 
   await mount("computers", [], { protocol: 1, supported: true, templates: [] })
-  expect(testId("templates-empty")!.textContent).toBe(NO_TEMPLATES)
+  expect(testId("templates-empty")!.textContent).toContain(NO_TEMPLATES)
   expect(testId("template-new")!.hasAttribute("disabled")).toBe(false)
+  await act(async () => testId("templates-empty")!.click())
+  await settled()
+  expect(testId("template-new-dialog")).not.toBeNull()
 })
 
 test("sealing a running draft asks first, then stops it by its boot and seals the template revision it showed", async () => {

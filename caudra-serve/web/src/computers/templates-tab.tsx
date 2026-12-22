@@ -6,7 +6,7 @@ import { useShallow } from "zustand/react/shallow"
 import type { Computer, Template, TemplateMirror } from "@/computers/api"
 import { selectAllTemplates } from "@/computers/bulk"
 import { chosenKey, chosenOf } from "@/computers/selection"
-import { candidatesOf, computersOf, CURRENT, LOADING_TEMPLATES, NO_TEMPLATES, NO_VERSION_PILL, TEMPLATES_UNSUPPORTED, templateOutdated, versionText } from "@/computers/templates"
+import { candidatesOf, computersOf, CURRENT, LOADING_TEMPLATES, NEW_TEMPLATE, NO_TEMPLATES, NO_VERSION_PILL, TEMPLATES_UNSUPPORTED, templateOutdated, versionText } from "@/computers/templates"
 import {
   COPY_AS_NEW, COPY_TO, DETACHED, DETACHED_DETAIL, homeText, MAKE_INDEPENDENT, MIRROR_READ_ONLY, mirroredOn, mirrorHome, mirrorOf, mirrorPill, OPEN_HOME, STOP_MIRRORING, stopMirrorDetail, stopMirrorTitle, SYNC_NOW,
   type TemplateMode,
@@ -15,6 +15,7 @@ import { useNodeComputers, useWatchTemplates } from "@/headless/use-computers"
 import type { NodeId } from "@/lib/node"
 import { machineLabel, nodeComputers, nodeOffline, useApp, type AppState } from "@/store"
 import { When } from "#web/apps/manage/parts"
+import { ActionCard } from "#web/components/surfaces/action-card"
 import { ConfirmAction } from "#web/components/surfaces/confirm-action"
 import { EmptyState } from "#web/components/surfaces/empty-state"
 import { ListCard, RowMenu, type RowAction } from "#web/components/surfaces/list-card"
@@ -22,9 +23,10 @@ import { Notice } from "#web/components/surfaces/notice"
 import { StatusPill } from "#web/components/surfaces/status-pill"
 import { Button } from "#web/components/ui/button"
 import { MachineMark } from "#web/nodes/machine-mark"
-import { useOpenTemplate } from "./address"
+import { useNewTemplate, useOpenTemplate } from "./address"
 import { OFFLINE, OFFLINE_UNLISTED } from "./computer-card"
 import { MachineBar, SelectBox, selectionKeys, TemplatesBulkBar, useMachineSelection } from "./computer-selection"
+import { canMakeTemplate } from "./creatable"
 import { useMachineName } from "./held"
 import { ComputerStatePill, FailedRead, sentence } from "./parts"
 import { TransferSheet, type TransferRequest } from "./transfer-dialog"
@@ -184,6 +186,8 @@ function MachineTemplates({ node, tools }: { node: NodeId; tools: RowTools | nul
   const refresh = useApp((state) => state.refreshComputers)
   const machine = useApp((state) => machineLabel(state, node)) ?? node
   const retry = () => void refresh(node)
+  const newTemplate = useNewTemplate()
+  const makeable = useApp((state) => canMakeTemplate(state, node))
   if (offline) return <Notice tone="warning" data-testid="templates-offline">{OFFLINE_UNLISTED}</Notice>
   if (templatesError) return <FailedRead refusal={templatesError} retry={retry} data-testid="templates-failed" />
   if (error) return <FailedRead refusal={error} retry={retry} data-testid="computers-failed" />
@@ -194,7 +198,11 @@ function MachineTemplates({ node, tools }: { node: NodeId; tools: RowTools | nul
     case "unsupported":
       return <Notice tone="info" data-testid="templates-unsupported">{TEMPLATES_UNSUPPORTED}</Notice>
     case "ready": {
-      if (catalog.templates.length === 0) return <EmptyState icon={LayersIcon} data-testid="templates-empty">{NO_TEMPLATES}</EmptyState>
+      if (catalog.templates.length === 0) {
+        return makeable
+          ? <ActionCard title={NEW_TEMPLATE} detail={NO_TEMPLATES} onClick={() => newTemplate(node)} data-testid="templates-empty" />
+          : <EmptyState icon={LayersIcon} data-testid="templates-empty">{NO_TEMPLATES}</EmptyState>
+      }
       const section = sectionOf(node, catalog.templates)
       return (
         <>

@@ -16,6 +16,7 @@ import { machineLabel, nodeOffline, useApp } from "@/store"
 import { NO_STATUS, terminalKey } from "@/store/terminals"
 import { terminalName, type TerminalInfo } from "@/terminal/api"
 import { When } from "#web/apps/manage/parts"
+import { ActionCard } from "#web/components/surfaces/action-card"
 import { DetailList, DetailRow } from "#web/components/surfaces/details"
 import { EmptyState } from "#web/components/surfaces/empty-state"
 import { ListCard } from "#web/components/surfaces/list-card"
@@ -27,12 +28,12 @@ import { formatTime } from "@/devices/text"
 import { PageHeader } from "#web/fleet/layout"
 import { INLINE_MARK } from "#web/hub-provider-accounts/manage-nodes"
 import { MachineMark } from "#web/nodes/machine-mark"
-import { COMPUTERS_PATH, useShowCenterTab } from "./address"
+import { COMPUTERS_PATH, useOpenComputerTerminal, useShowCenterTab } from "./address"
 import { AdminDialog } from "./admin-dialog"
 import { PendingCopyNotice } from "./copy-dialog"
 import { FirewallButton, useFirewallOf } from "./firewall-sheet"
 import { DraftNotice, KindPills, useTemplateOf } from "./lifecycle"
-import { ComputerActions, ComputerLogs, ComputerStatePill, CreationProgress, FailedCreateCard, FailedRead, NextStartPill } from "./parts"
+import { ComputerActions, ComputerLogs, ComputerStatePill, CreationProgress, FailedCreateCard, FailedRead, NextStartPill, OPEN_TERMINAL } from "./parts"
 import { useTransferHold } from "./held"
 import { ChangeSizeDialog } from "./size-dialog"
 
@@ -110,7 +111,24 @@ function TerminalRow({ node, terminal }: { node: NodeId; terminal: TerminalInfo 
 
 function TerminalsSection({ node, computer }: { node: NodeId; computer: Computer }) {
   const terminals = useComputerTerminals(node, computer.name)
-  if (terminals.length === 0) return <EmptyState compact icon={SquareTerminalIcon}>{isRunning(computer) ? NO_TERMINALS : NOT_RUNNING}</EmptyState>
+  const openTerminal = useOpenComputerTerminal()
+  const held = useTransferHold(node, computer)
+  const [opening, setOpening] = useState(false)
+  const [failure, setFailure] = useState<string | null>(null)
+  const open = async () => {
+    setOpening(true)
+    setFailure(await openTerminal(node, computer.name))
+    setOpening(false)
+  }
+  if (terminals.length === 0) {
+    if (!isRunning(computer) || held) return <EmptyState compact icon={SquareTerminalIcon}>{isRunning(computer) ? NO_TERMINALS : NOT_RUNNING}</EmptyState>
+    return (
+      <div className="flex flex-col gap-2">
+        <ActionCard icon={SquareTerminalIcon} title={OPEN_TERMINAL} detail={NO_TERMINALS} disabled={opening} aria-busy={opening} onClick={() => void open()} data-testid="computer-terminals-empty" />
+        {failure && <Notice tone="danger" role="alert" data-testid="computer-terminal-open-failed">{failure}</Notice>}
+      </div>
+    )
+  }
   return <ul className="flex flex-col gap-2" data-testid="computer-terminals">{terminals.map((terminal) => <TerminalRow key={terminal.id} node={node} terminal={terminal} />)}</ul>
 }
 

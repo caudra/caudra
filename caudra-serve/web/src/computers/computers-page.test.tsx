@@ -6,8 +6,11 @@ import { createRoot, type Root } from "react-dom/client"
 import { linkedNode, listing, LINKED } from "@/chat/machine/fixtures"
 import { ADMIN_RESTRICTED_PILL, ADMIN_STOP_FIRST } from "@/computers/admin"
 import { computerPath, computersPath, type Computer, type ComputerImage, type RuntimeStatus, type TransferProgress } from "@/computers/api"
+import { FIREWALL_PROTOCOL, firewallsPath, type FirewallPreset } from "@/computers/firewall"
+import { HUB_FIREWALL_PATH } from "@/computers/hub-firewall"
 import { memoryWarning } from "@/computers/size"
 import { UPDATES_ROUTE } from "@/computers/updates"
+import { SELF_NODE } from "@/lib/node"
 import type { LinkedNode } from "@/nodes/api"
 import { createAppStore, StoreContext } from "@/store"
 import { TooltipProvider } from "#web/components/ui/tooltip"
@@ -53,6 +56,8 @@ const LINKED_LIST = computersPath(LINKED)
 const LINKED_RUNTIME = `${LINKED_LIST}/runtime`
 const LINKED_NAME = "remote-dev"
 const LINKED_IMAGE = "docker.io/library/debian:stable"
+const PRESET_HOST = "pypi.org"
+const PRESET: FirewallPreset = { id: "python", version: 1, name: "Python", policy: { version: 1, mode: "restricted", rules: [{ destination: PRESET_HOST, protocol: "tcp", port: 443, subdomains: false }] } }
 
 interface Sent {
   path: string
@@ -284,6 +289,9 @@ test("the card leaves once the kernel is installed, and with no computers the pa
   expect(testId("computers-runtime")).toBeNull()
   expect(testId("computers-empty")!.textContent).toContain(NO_COMPUTERS)
   expect(testId("computer-new")!.hasAttribute("disabled")).toBe(false)
+  await act(async () => testId("computers-empty")!.click())
+  await settled()
+  expect(testId("computer-create-dialog")).not.toBeNull()
 })
 
 test.each([
@@ -450,6 +458,38 @@ test("a computer is created on the only machine with its kernel installed", asyn
   await act(async () => testId("computer-create-submit")!.click())
   await settled()
   expect(sent).toEqual([{ path: LINKED_LIST, method: "POST", body: { name: LINKED_NAME, image: LINKED_IMAGE } }])
+})
+
+test("an empty machine's card creates a computer on that machine", async () => {
+  const { sent } = await mount(machines([], [], { own: INSTALLED, linked: INSTALLED }), undefined, [linkedNode()])
+  await act(async () => testId("computers-empty", sections()[1]!)!.click())
+  await settled()
+  await act(async () => type(testId("computer-create-reference") as HTMLInputElement, LINKED_IMAGE))
+  await act(async () => type(testId("computer-create-name") as HTMLInputElement, LINKED_NAME))
+  await act(async () => testId("computer-create-submit")!.click())
+  await settled()
+  expect(sent).toEqual([{ path: LINKED_LIST, method: "POST", body: { name: LINKED_NAME, image: LINKED_IMAGE } }])
+})
+
+const HUB_PROFILE = { id: "hfp_python", name: "Python", policy: PRESET.policy, revision: 1, digest: "sha256:1", updated_ms: 1 }
+
+test.each([
+  ["a server on its own shows them with its profiles", [], [], "profile-sheet", false],
+  ["a hub that links a machine shows them once, with its hub profiles", [linkedNode()], [], "hub-profile-sheet", true],
+  ["a server on its own that keeps a hub profile shows them with those", [], [{ profile: HUB_PROFILE, holders: [] }], "hub-profile-sheet", true],
+])("the built-in presets: %s, and duplicating one starts a profile there with its rules", async (_, nodes, profiles, sheet, inHub) => {
+  const machine = machines([], [], { own: INSTALLED, linked: INSTALLED })
+  await mount((path, method) => {
+    if (path === HUB_FIREWALL_PATH) return Response.json({ revision: "1", profiles, presets: [PRESET] })
+    if (path === firewallsPath(SELF_NODE) || path === firewallsPath(LINKED)) return Response.json({ protocol: FIREWALL_PROTOCOL, computers: [], profiles: [], presets: [PRESET] })
+    return machine(path, method)
+  }, "/hub/computers?tab=firewalls", nodes)
+  const presets = document.querySelectorAll<HTMLElement>('[data-testid="built-in-presets"]')
+  expect(presets).toHaveLength(1)
+  expect(testId("hub-profiles")?.contains(presets[0]!) ?? false).toBe(inHub)
+  await act(async () => testId("preset-duplicate", presets[0]!)!.click())
+  await settled()
+  expect(testId("firewall-rule", testId(sheet)!)!.textContent).toContain(PRESET_HOST)
 })
 
 test.each([

@@ -12,11 +12,11 @@ import { LinkedForm } from "./template-dialogs"
 /** The Select value of starting from an image, which no template ID takes. */
 const FROM_IMAGE_VALUE = " image"
 
-/** Creates a computer on one of `machines`, the first unless the person picks another, then from an image or, once that
+/** Creates a computer on one of `machines`, `on` or else the first unless the person picks another, then from an image or, once that
  * machine answered templates, linked to one of its published templates. */
-export function CreateComputerDialog({ machines, close }: { machines: NodeId[]; close: () => void }) {
+export function CreateComputerDialog({ machines, on, close }: { machines: NodeId[]; on?: NodeId; close: () => void }) {
   const id = useId()
-  const [picked, setPicked] = useState<NodeId | null>(null)
+  const [picked, setPicked] = useState<NodeId | null>(on ?? null)
   const node = picked !== null && machines.includes(picked) ? picked : machines[0]!
   useWatchTemplates(node)
   const catalog = useApp((state) => nodeComputers(state, node).templates)

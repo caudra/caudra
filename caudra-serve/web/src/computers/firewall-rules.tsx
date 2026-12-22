@@ -44,6 +44,7 @@ import {
   SERVICE_PORTS,
   serviceLabel,
   SERVICES,
+  BUILT_IN_PRESETS,
   combinePresets,
   DESTINATION_LIMIT,
   OFFLINE_POLICY,
@@ -346,7 +347,7 @@ function PresetPicker({ catalog, policy, refs, edit, disabled }: { catalog: Fire
   }
   return (
     <fieldset className="min-w-0 space-y-1.5" disabled={disabled}>
-      <legend className="text-sm font-medium">Built-in presets</legend>
+      <legend className="text-sm font-medium">{BUILT_IN_PRESETS}</legend>
       <p className="text-xs text-muted-foreground">Choose presets to replace the rules below with an editable copy. Offline and Internet apply alone.</p>
       {!selected && <Notice tone="warning" data-testid="firewall-preset-changed">The saved presets ({refs.map((ref) => `${ref.id} v${ref.version}`).join(", ")}) changed or are unavailable. The saved rules still apply. Select a current preset to review its rules.</Notice>}
       <div className="flex flex-wrap gap-1.5">
