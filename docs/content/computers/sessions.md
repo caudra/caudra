@@ -9,7 +9,7 @@ Caudra can run inside a [computer](/docs/computers/), with that computer's files
 flowchart LR
   You[You, on the hub's web UI] --> Hub[Hub: keys, limits, usage, kept copies]
   Hub --> Model[Model provider]
-  Hub <--> Guest[Caudra in the computer: agent, files, commands]
+  Hub --> Guest[Caudra in the computer: agent, files, commands]
 ```
 
 This is separate from the `computer` module, with which a session on your own machine [works in a computer](/docs/computers/#agents). A session in a computer sees only that computer.
