@@ -27,6 +27,7 @@ use super::local::{RECHECK, invalidated};
 use super::{LinkHub, PAIR_LIMIT, blocking, build, now_ms};
 use crate::access::Scope;
 use crate::computers::ComputerService;
+use crate::computers::nodes::NODE_UPDATE_LIMIT;
 use crate::link::channels::Served;
 use crate::link::{LinkStore, LiveNodePolicy, NodeKind, PolicyAdmission};
 pub(crate) use enrollment::{RemoteAction, Review};
@@ -34,7 +35,6 @@ pub(crate) use enrollment::{RemoteAction, Review};
 const MAX_FRAME: usize = 2048;
 const MAX_TUNNELS: usize = 8;
 const EXCHANGE: Duration = Duration::from_secs(15);
-const NODE_UPDATE_LIMIT: Duration = Duration::from_secs(420);
 
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]

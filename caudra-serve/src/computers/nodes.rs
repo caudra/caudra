@@ -1,4 +1,5 @@
 use std::sync::{Arc, Weak};
+use std::time::Duration;
 
 use axum::extract::State;
 use axum::extract::rejection::JsonRejection;
@@ -17,11 +18,13 @@ use serde_json::Value;
 
 use super::{ComputerRefusal, service, versioned};
 use crate::auth::Principal;
+use crate::lifetime::Lifetime;
 use crate::link::{LinkHub, RemoteAction, Review, spawn_blocking};
 use crate::node::NodeState;
 
 pub(super) const PATH: &str = "/computers/_node";
 pub(super) const PROTOCOL: u32 = 1;
+pub(crate) const NODE_UPDATE_LIMIT: Duration = Duration::from_secs(420);
 const WRONG_PROTOCOL: &str = "Update Caudra before changing which computers can run sessions.";
 const CHANGED: &str = "computer node";
 pub(super) const BUILD_MISSING: &str =
@@ -175,6 +178,7 @@ pub(super) fn register(
 pub(super) async fn apply(
     State(state): State<Arc<NodeState>>,
     Extension(principal): Extension<Principal>,
+    Extension(lifetime): Extension<Lifetime>,
     body: Result<Json<Value>, JsonRejection>,
 ) -> Result<Json<Registration>, ComputerRefusal> {
     if !matches!(principal, Principal::Device(_)) {
@@ -187,6 +191,7 @@ pub(super) async fn apply(
         .ok_or(ComputerRefusal::Unavailable)?;
     let Json(body) = body?;
     let action = versioned(body, PROTOCOL, WRONG_PROTOCOL)?;
+    let _hold = lifetime.hold(NODE_UPDATE_LIMIT);
     if let Action::Remote { request } = action {
         return links
             .remote_node(request)
