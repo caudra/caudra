@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react"
+import { useShallow } from "zustand/react/shallow"
 
 import type { FirewallPolicy } from "@/computers/firewall"
 import { holderStatus, hubRefusal, listedProfile, STALE_HUB_PROFILES, STALE_MACHINES, THIS_HUB, type HubFirewallListing, type HubProfile, type HubProfileChange } from "@/computers/hub-firewall"
@@ -8,24 +9,38 @@ import { SELF_NODE } from "@/lib/node"
 import { listedNodes, useApp, type HubFirewall } from "@/store"
 
 /** How often the page reads the hub's profiles again while a machine is still applying one. */
-const UPDATING_POLL_MS = 2_000
+export const UPDATING_POLL_MS = 2_000
+/** How often while a machine that failed tries again on its own, twice per `RETRY_FAILED` in
+ * `caudra-serve/src/link/firewall_sync.rs`. */
+export const RETRYING_POLL_MS = 30_000
+/** The longest wait between reads while the hub fails to answer. */
+export const MAX_POLL_MS = 60_000
 
-const updating = (listing: HubFirewallListing | null) =>
-  listing?.profiles.some(({ profile, holders }) => holders.some((holder) => holderStatus(holder, profile) === "updating")) ?? false
+/** How long to wait before reading `listing` again: soon while a machine applies a profile, slower while one that failed
+ * retries, longer after each of `failures` reads in a row that failed, and `null` while nothing is on its way. */
+export function pollDelay(listing: HubFirewallListing | null, failures: number): number | null {
+  const holders = listing?.profiles.flatMap(({ profile, holders }) => holders.map((holder) => ({ status: holderStatus(holder, profile), retrying: holder.retrying ?? false }))) ?? []
+  const base = holders.some(({ status }) => status === "updating") ? UPDATING_POLL_MS : holders.some(({ status, retrying }) => status === "failed" && retrying) ? RETRYING_POLL_MS : null
+  return base === null ? null : Math.min(base * 2 ** failures, MAX_POLL_MS)
+}
 
-/** The hub's firewall profiles, read while `watching` and again every few seconds while a machine is applying one. */
+/** The hub's profiles, read while `watching`, again when a machine comes online, and on a timer while a machine is
+ * applying one or retrying one that failed. */
 export function useHubFirewall(watching: boolean): HubFirewall {
   const refresh = useApp((state) => state.refreshHubFirewall)
   const hub = useApp((state) => state.hubFirewall)
-  const polling = watching && updating(hub.listing)
+  const online = useApp(useShallow((state) => listedNodes(state).filter((node) => node.online).map((node) => node.id)))
+  const [failed, setFailed] = useState({ read: hub, count: 0 })
+  if (failed.read !== hub) setFailed({ read: hub, count: hub.error === null ? 0 : failed.count + 1 })
+  const delay = watching ? pollDelay(hub.listing, failed.count) : null
   useEffect(() => {
     if (watching) void refresh()
-  }, [refresh, watching])
+  }, [refresh, watching, online])
   useEffect(() => {
-    if (!polling) return
-    const timer = setInterval(() => void refresh(), UPDATING_POLL_MS)
-    return () => clearInterval(timer)
-  }, [refresh, polling])
+    if (delay === null) return
+    const timer = setTimeout(() => void refresh(), delay)
+    return () => clearTimeout(timer)
+  }, [refresh, delay, hub])
   return hub
 }
 

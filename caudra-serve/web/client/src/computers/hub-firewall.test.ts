@@ -2,7 +2,7 @@ import { expect, test } from "bun:test"
 
 import { policyOf, sourceOf, type FirewallCatalog } from "@/computers/firewall"
 import { holderComputers, holderDetail, holderStatus, hubFirewallApi, hubOriginOf, HUB_FIREWALL_PATH, machineUsage, moveRefusal, nameFree, usedOnText, type HubFirewallListing, type HubHolder } from "@/computers/hub-firewall"
-import { machineRows } from "@/headless/use-hub-firewall"
+import { machineRows, MAX_POLL_MS, pollDelay, RETRYING_POLL_MS, UPDATING_POLL_MS } from "@/headless/use-hub-firewall"
 import { SELF_NODE } from "@/lib/node"
 import type { TokenStorage } from "@/store/shell"
 import { testNodeId } from "@/test/ids"
@@ -65,6 +65,18 @@ test.each([
   ["the machine refuses it", { node: LAPTOP, resource: RESOURCE, outcome: "refused" }, "Created on the hub, but couldn't assign it to Laptop. It keeps using its own profile."],
 ] as const)("a move where %s says so", (_case, result, expected) => {
   expect(moveRefusal({ results: [result] }, "Laptop")).toBe(expected)
+})
+
+test.each([
+  ["every machine applied it", [HOLDER], 0, null],
+  ["a machine is applying it", [{ ...HOLDER, reported_revision: REVISION - 1 }], 0, UPDATING_POLL_MS],
+  ["a machine failed and retries", [{ ...HOLDER, status: "failed", retrying: true }], 0, RETRYING_POLL_MS],
+  ["a machine failed for good", [{ ...HOLDER, status: "failed" }], 0, null],
+  ["a machine is offline", [{ ...HOLDER, status: "offline" }], 0, null],
+  ["the hub failed to answer twice", [{ ...HOLDER, reported_revision: REVISION - 1 }], 2, UPDATING_POLL_MS * 4],
+  ["the hub keeps failing to answer", [{ ...HOLDER, reported_revision: REVISION - 1 }], 10, MAX_POLL_MS],
+] as const)("the page reads the hub's profiles again when %s", (_case, holders, failures, expected) => {
+  expect(pollDelay({ revision: STORE_REVISION, profiles: [{ profile: PROFILE, holders: [...holders] }] }, failures)).toBe(expected)
 })
 
 test("a hub profile counts its machines and the computers they last named", () => {

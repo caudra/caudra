@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState, type FormEvent } from "react"
-import { LoaderCircleIcon, PencilIcon, PlusIcon, ServerIcon, Trash2Icon } from "lucide-react"
+import { cn } from "cn"
+import { LoaderCircleIcon, PencilIcon, PlusIcon, RefreshCwIcon, ServerIcon, Trash2Icon } from "lucide-react"
 import { useShallow } from "zustand/react/shallow"
 
 import {
@@ -50,6 +51,7 @@ import {
   NO_RESULTS,
   ON_RECONNECT,
   PROFILE_GONE,
+  REFRESH,
   RESULTS,
   REVIEW_AGAIN,
   SAVE,
@@ -357,12 +359,18 @@ export function HubProfiles({ grouped, editing, edit }: { grouped: boolean; edit
   const refresh = useApp((state) => state.refreshHubFirewall)
   const [removing, setRemoving] = useState<HubProfile | null>(null)
   const [failure, setFailure] = useState<string | null>(null)
+  const [reading, setReading] = useState(false)
   const profiles = listing?.profiles ?? []
   const shown = listing !== null
   useEffect(() => {
     if (editing !== undefined && shown) document.getElementById(`hub-profile-${editing}`)?.scrollIntoView({ block: "center" })
   }, [editing, shown])
   if (!grouped && profiles.length === 0) return null
+  const reload = async () => {
+    setReading(true)
+    await refresh()
+    setReading(false)
+  }
   const remove = async (profile: HubProfile) => {
     setFailure(null)
     try {
@@ -380,6 +388,10 @@ export function HubProfiles({ grouped, editing, edit }: { grouped: boolean; edit
           <h2 id="hub-profiles" className="text-sm font-medium">{HUB_PROFILES}</h2>
           <p className="text-xs text-muted-foreground">{HUB_PROFILES_DETAIL}</p>
         </div>
+        <Button size="sm" variant="ghost" className="pointer-coarse:min-h-11" disabled={reading} aria-busy={reading} onClick={() => void reload()} data-testid="hub-profiles-refresh">
+          <RefreshCwIcon aria-hidden className={cn(reading && "animate-spin motion-reduce:animate-none")} />
+          {REFRESH}
+        </Button>
         <Button size="sm" variant="outline" className="pointer-coarse:min-h-11" disabled={listing === null} onClick={() => edit(NEW)} data-testid="hub-profile-new">
           <PlusIcon aria-hidden />
           {NEW_HUB_PROFILE}

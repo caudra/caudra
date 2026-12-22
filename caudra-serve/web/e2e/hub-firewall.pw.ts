@@ -185,7 +185,7 @@ test("hub firewall profiles reach a linked machine, take over its own, and leave
 
     await test.step("rules widened without a review wait on the machine until someone reviews its computers", async () => {
       await changeOnHub(page, shared, INTERNET)
-      await page.reload()
+      await page.getByTestId("hub-profiles-refresh").click()
       const holder = hubCard(page, shared).locator(`[data-testid="hub-profile-holder"][data-holder="${linked.id}"]`)
       await expect(holder).toHaveAttribute("data-status", "unreviewed", { timeout: SYNC_TIMEOUT })
       await hubCard(page, shared).getByTestId("hub-profile-menu").click()
