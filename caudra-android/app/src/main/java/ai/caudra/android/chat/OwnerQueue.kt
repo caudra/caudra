@@ -5,7 +5,7 @@ import org.json.JSONObject
 internal const val QUEUE_PREFIX = "_caudra/queue/"
 internal const val QUEUE_CHANGED = "${QUEUE_PREFIX}changed"
 internal const val QUEUE_STALE = "The queue changed. Check the latest prompts before trying again."
-internal const val QUEUE_UNKNOWN = "Check the queue and conversation before trying again. The computer didn’t confirm the change."
+internal const val QUEUE_UNKNOWN = "Couldn’t confirm the change. Check the queue and conversation before trying again."
 internal const val QUEUE_TIMEOUT = 15_000L
 private const val MAX_ITEMS = 1024
 private const val MAX_SUMMARY = 4096

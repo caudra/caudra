@@ -3,8 +3,6 @@ package ai.caudra.android
 import android.Manifest
 import android.content.pm.PackageManager
 import android.os.Build
-import androidx.compose.ui.platform.LocalContext
-import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -27,6 +25,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
@@ -48,23 +47,27 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+
+private enum class PairStep { Start, Help, Scan, Paste }
 
 @Composable
 fun Pairing(busy: Boolean, problem: String?, cancel: (() -> Unit)?, pair: (String) -> Unit) {
-    var paste by remember { mutableStateOf(false) }
-    var scan by remember { mutableStateOf(false) }
-    var help by remember { mutableStateOf(false) }
+    var step by rememberSaveable { mutableStateOf(PairStep.Start) }
     var cameraError by remember { mutableStateOf(false) }
     var link by remember { mutableStateOf("") }
     val context = LocalContext.current
@@ -87,46 +90,67 @@ fun Pairing(busy: Boolean, problem: String?, cancel: (() -> Unit)?, pair: (Strin
     }
     val camera = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { allowed ->
         cameraError = !allowed
-        scan = allowed
+        step = if (allowed) PairStep.Scan else PairStep.Start
     }
     val back: () -> Unit = {
-        if (scan || paste) { scan = false; paste = false; link = "" } else cancel?.invoke()
+        if (step == PairStep.Start) cancel?.invoke() else {
+            step = PairStep.Start
+            link = ""
+        }
     }
-    val canBack = !busy && (scan || paste || cancel != null)
+    val canBack = !busy && (step != PairStep.Start || cancel != null)
     BackHandler(canBack, back)
     Surface(Modifier.fillMaxSize()) {
         Box(Modifier.safeDrawingPadding().imePadding(), contentAlignment = Alignment.Center) {
-            Column(Modifier.widthIn(max = 480.dp).verticalScroll(rememberScrollState()).padding(28.dp, 56.dp),
+            Column(Modifier.widthIn(max = 480.dp).verticalScroll(rememberScrollState()).padding(28.dp, 40.dp),
                 horizontalAlignment = Alignment.CenterHorizontally) {
-                if (scan) {
+                if (step == PairStep.Help) {
+                    Text("Set up a hub", style = MaterialTheme.typography.headlineMedium)
+                    SelectionContainer { Text(stringResource(R.string.pair_steps), Modifier.padding(vertical = 24.dp)) }
+                    Button(back, Modifier.fillMaxWidth().heightIn(min = 56.dp)) { Text("Back to pairing") }
+                    return@Column
+                }
+                if (step == PairStep.Scan) {
                     Scanner(Modifier.fillMaxWidth().height(280.dp).clip(RoundedCornerShape(32.dp)),
-                        onError = { scan = false; cameraError = true },
-                        onCode = { scan = false; connect(it) })
+                        onError = { step = PairStep.Start; cameraError = true },
+                        onCode = { step = PairStep.Start; connect(it) })
                 } else {
                     PairArt()
                 }
-                Spacer(Modifier.height(32.dp))
-                Text(when {
-                    scan -> "Point at the QR code"
-                    paste -> "Paste your sign-in link"
+                Spacer(Modifier.height(24.dp))
+                Text(when (step) {
+                    PairStep.Scan -> "Point at the QR code"
+                    PairStep.Paste -> "Paste your sign-in link"
                     else -> stringResource(R.string.pair_title)
                 }, style = MaterialTheme.typography.headlineLarge, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center)
                 Spacer(Modifier.height(12.dp))
-                Text(if (paste || scan) "Use a fresh code from Caudra on your computer. It expires after five minutes."
+                Text(if (step != PairStep.Start) "Use a code from your own hub. It works once and expires in five minutes."
                     else stringResource(R.string.pair_intro), textAlign = TextAlign.Center,
                     color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyLarge)
-                Spacer(Modifier.height(32.dp))
+                if (step == PairStep.Start && !busy) {
+                    Spacer(Modifier.height(24.dp))
+                    Surface(Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.surfaceContainer) {
+                        Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text("Run this on the hub to get a QR code", style = MaterialTheme.typography.titleMedium)
+                            SelectionContainer {
+                                Text("caudra mobile setup", fontFamily = FontFamily.Monospace, color = MaterialTheme.colorScheme.primary)
+                            }
+                            Text("Already set up? Type /pair-phone in Caudra for a fresh code.", style = MaterialTheme.typography.bodyMedium)
+                        }
+                    }
+                }
+                Spacer(Modifier.height(24.dp))
                 if (busy) {
                     CircularProgressIndicator()
                 } else {
                     val error = when {
-                        denied -> "Allow local network access in Android Settings to reach this computer, or use a Caudra Connect link."
+                        denied -> "Allow local network access in Android Settings to reach this hub, or use a Caudra Connect link."
                         cameraError -> "Camera unavailable. Paste your sign-in link instead."
                         else -> problem
                     }
                     if (error != null) Text(error, Modifier.padding(bottom = 16.dp), color = MaterialTheme.colorScheme.error)
                     val action = Modifier.fillMaxWidth().heightIn(min = 56.dp)
-                    if (paste) {
+                    if (step == PairStep.Paste) {
                         OutlinedTextField(link, { link = it }, Modifier.fillMaxWidth(),
                             label = { Text("Sign-in link") }, singleLine = true,
                             visualTransformation = PasswordVisualTransformation(),
@@ -134,23 +158,19 @@ fun Pairing(busy: Boolean, problem: String?, cancel: (() -> Unit)?, pair: (Strin
                         Spacer(Modifier.height(16.dp))
                         Button({ val value = link.trim(); link = ""; connect(value) }, action, enabled = link.isNotBlank()) { Text("Connect") }
                     } else {
-                        if (!scan) {
+                        if (step == PairStep.Start) {
                             Button({ camera.launch(Manifest.permission.CAMERA) }, action) {
                                 Icon(Icons.Rounded.QrCodeScanner, null)
                                 Text(stringResource(R.string.scan), Modifier.padding(start = 10.dp))
                             }
                             Spacer(Modifier.height(12.dp))
                         }
-                        FilledTonalButton({ paste = true; scan = false; cameraError = false }, action) {
+                        FilledTonalButton({ step = PairStep.Paste; cameraError = false }, action) {
                             Icon(Icons.Rounded.ContentPaste, null, Modifier.size(20.dp))
                             Text(stringResource(R.string.paste), Modifier.padding(start = 10.dp))
                         }
                     }
-                    TextButton({ help = !help }, Modifier.padding(top = 12.dp)) { Text(stringResource(R.string.pair_help)) }
-                    if (help) {
-                        Text(stringResource(R.string.pair_steps))
-                        Text(stringResource(R.string.clean_install), Modifier.padding(top = 12.dp), style = MaterialTheme.typography.bodySmall)
-                    }
+                    if (step == PairStep.Start) TextButton({ step = PairStep.Help }, Modifier.padding(top = 8.dp)) { Text(stringResource(R.string.pair_help)) }
                 }
             }
             if (canBack) IconButton(back, Modifier.align(Alignment.TopStart)) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Back") }

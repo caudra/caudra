@@ -147,10 +147,10 @@ class SettingsTest {
         list()
         open("Connection")
         ui.onNodeWithText("Reconnect").assertDoesNotExist()
-        ui.onNodeWithText("Forget this computer").performScrollTo().performClick()
+        ui.onNodeWithText("Forget this hub").performScrollTo().performClick()
         ui.onNodeWithText("Cancel").performClick()
         ui.runOnIdle { assertFalse(forgotten) }
-        ui.onNodeWithText("Forget this computer").performClick()
+        ui.onNodeWithText("Forget this hub").performClick()
         ui.onNodeWithText("Forget").performClick()
         ui.runOnIdle { assertTrue(forgotten) }
     }

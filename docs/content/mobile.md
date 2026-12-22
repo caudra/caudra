@@ -16,14 +16,14 @@ Preview, stable, and local test builds install as separate apps. Pair each one y
 
 ## Pair a server
 
-Pairing signs the app in to `caudra serve` on the computer that runs your sessions.
+Your **hub** is the machine running `caudra serve`. Pair your phone with the hub to reach its sessions and [linked nodes](/docs/serve/nodes/).
 
-1. On that computer, run setup for the way the phone reaches it:
+1. On the hub, run setup for the way the phone reaches it:
 
    | Command | Address | Use it |
    | --- | --- | --- |
    | `caudra mobile setup`, then choose [Caudra Connect](/docs/connect/) | A private HTTPS address | Away from home |
-   | `caudra mobile setup --lan IP`, with the computer's LAN address for `IP` | The LAN address, over plain HTTP | On a trusted network. Join the same network on your phone |
+   | `caudra mobile setup --lan IP`, with the hub's LAN address for `IP` | The LAN address, over plain HTTP | On a trusted network. Join the same network on your phone |
 
 2. Answer whether to start the server at login. Restarting stops sessions running inside the server. [Session hosts](/docs/serve/#session-hosts) keep running.
 3. When the QR code appears, tap `Scan QR code` in the app.
@@ -34,10 +34,10 @@ On Android 17 or later, allow local network access when you pair over a LAN. The
 
 | To | Do |
 | --- | --- |
-| Forget a server on this phone | Tap the computer name, then `Settings` > `Connection` > `Forget this computer`. This also deletes its drafts and queued messages on the phone |
+| Forget a hub on this phone | Tap the hub name, then `Settings` > `Connection` > `Forget this hub`. This also deletes its drafts and queued messages on the phone |
 | Revoke a sign-in on the server | Sign the device out in [Devices](/docs/serve/sign-in/#devices) |
-| Switch computers | Tap the computer name at the top of `Home` |
-| Pair another server | Tap `Connect another computer` in the same list |
+| Switch hubs | Tap the hub name at the top of `Home` |
+| Pair another hub | Tap `Connect another hub` in the same list |
 
 ### Pair a server the app already has
 
@@ -202,7 +202,11 @@ Use `Attach file` to add an image, a PDF, or a UTF-8 text file. You can also [sh
 
 ### Devices and archived sessions
 
-Tap the computer name, then `Settings` to change notifications, terminal text size, or chat preferences. Use [Devices in the web UI](/docs/serve/sign-in/#devices) to revoke a sign-in.
+Tap the hub name, then `Settings` to change notifications, terminal text size, or chat preferences. Use [Devices in the web UI](/docs/serve/sign-in/#devices) to revoke a sign-in.
+
+`App lock` requires a strong biometric or your Android screen lock to access saved hubs and their nodes. It needs Android 11 or later and a hardware-backed key. Choose how soon to lock after leaving Caudra, or tap `Lock now`.
+
+`Privacy` controls screenshots and notification previews separately. By default, Android can take screenshots outside incognito chats and notifications show titles and details. Turn on `Screen security` to block screenshots and hide Caudra in Recents.
 
 Open `Archived sessions` to find sessions you archived.
 
@@ -224,14 +228,14 @@ A permission request opens a sheet that names the asking agent and asks about th
 - A block too long to show ends with a note such as `And 12 more lines.`
 - The buttons stay in view. If the request does not fit on screen, scroll to the end before choosing `Allow once`.
 
-The sheet offers to allow the call only when it shows the whole request in a form you can read. It shows `Review on the computer to allow this call.` instead for a request with any of these:
+The sheet offers to allow the call only when it shows the whole request in a form you can read. It shows `Review this call in the web app to allow it.` instead for a request with any of these:
 
 - A command or target longer than 60 lines
 - More than 3 blank lines in a row
 - A character that does not show
 - A number the phone cannot hold exactly
 
-To remember a decision, choose its lifetime and confirm. When the phone cannot show the scope, deny the call or review it on the computer. Answers do not wait in the offline queue.
+To remember a decision, choose its lifetime and confirm. When the phone cannot show the scope, deny the call or review it in the web app. Answers do not wait in the offline queue.
 
 ### Review a turn
 
@@ -252,7 +256,7 @@ Read the reply and expand tool calls to see the edits made during the turn. For 
 
 A card's session stays on its machine and in its project. If the checkout disappears, the app tells you why it cannot start the session. If the card or issue changes, review the update and confirm again. The app keeps your edits to the card prompt.
 
-### Move a session from the computer
+### Move a session from the TUI {#move-a-session-from-the-computer}
 
 If you see `Session in use`, close the session in the TUI that holds it, then reconnect on the phone. For a transfer without closing it yourself, use [Move a session to the server](/docs/serve/composer/#take-over-a-session) in the web UI.
 
@@ -291,7 +295,7 @@ When a terminal program asks to copy text to your phone, choose `Allow once` or 
 
 ### Usage
 
-Check provider quotas and usage on the computer with `/usage`.
+Check provider quotas and usage in the TUI with `/usage`.
 
 ### Inbox
 
@@ -331,7 +335,7 @@ A message you send while disconnected waits above the composer, and goes out whe
 - Waiting messages go out in order. A retry does not start a second turn.
 - On an older server, a message that may have gone out before the connection dropped waits for you to `Resend` or `Cancel` it.
 
-Turn on `Keep offline previews` under `Settings` > `Privacy & storage` to save recent session titles, project names, and message previews on the phone. Forgetting a computer removes its drafts and queued messages.
+Turn on `Keep offline previews` under `Settings` > `Storage` to save recent session titles, project names, and message previews on the phone. Forgetting a hub removes its drafts and queued messages.
 
 ### Export diagnostics
 

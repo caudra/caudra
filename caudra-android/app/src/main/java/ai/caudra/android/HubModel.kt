@@ -200,9 +200,9 @@ internal class HubModel(app: Application) : AndroidViewModel(app) {
                 throw e
             } catch (e: Exception) {
                 val failure = when {
-                    e is ServerError && e.status in setOf(400, 401, 403) -> "That code didn’t work. Get a fresh one on your computer."
+                    e is ServerError && e.status in setOf(400, 401, 403) -> "That code didn’t work. Run caudra serve pair on the hub for a fresh code."
                     !link.contains("#code=") -> "Paste the whole sign-in link, including the code."
-                    else -> "Couldn’t verify this computer. Check the connection and try a fresh code."
+                    else -> "Couldn’t verify this hub. Check the connection and try a fresh code."
                 }
                 mutable.update { it.copy(busy = false, problem = failure) }
             }

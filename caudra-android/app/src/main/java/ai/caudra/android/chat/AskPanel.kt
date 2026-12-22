@@ -79,7 +79,7 @@ private const val KEYS = "Keys"
 private const val PREVIEW_LABEL = "The screen around the target"
 private const val THIS_CALL_ONLY = "This decision applies to this call only."
 private const val AS_LONG_AS_NAMED = "An allow below lasts as long as it says."
-private const val REVIEW_ON_COMPUTER = "Review on the computer to allow this call."
+private const val REVIEW_ON_WEB = "Review this call in the web app to allow it."
 private const val SCROLL_TO_ALLOW = "Scroll to the end to allow"
 private const val REMEMBER = "Remember a decision"
 private const val ALLOW_ONCE = "Allow once"
@@ -93,8 +93,8 @@ private const val DISMISS = "Dismiss"
 private const val DECLINE = "Decline"
 private const val SCROLL_TO_ANSWER = "Scroll to the end to answer"
 private const val ANSWER_EVERY = "Check your answers and fill in the required fields."
-private const val ANSWER_ON_COMPUTER = "This app can't answer this question. Answer it on the computer, or dismiss it."
-private const val UNSUPPORTED_REQUEST = "This app can't show this request in full. Answer it on the computer, or decline it."
+private const val ANSWER_ON_WEB = "Answer this question in the web app, or dismiss it here."
+private const val UNSUPPORTED_REQUEST = "This app can’t show the full request. Answer it in the web app, or decline it here."
 private const val ALLOW_ALWAYS_KIND = "allow_always"
 private const val PREVIEW_ASPECT = 240f / 108f
 private const val MAX_PREVIEW_PIXELS = 4_194_304L
@@ -308,7 +308,7 @@ private fun PermissionCard(ask: PermissionAsk, seen: Boolean, controller: ChatCo
             target.details.forEach { Muted(it) }
         }
     }
-    Muted(if (!faithful) REVIEW_ON_COMPUTER else if (once != null) THIS_CALL_ONLY else AS_LONG_AS_NAMED)
+    Muted(if (!faithful) REVIEW_ON_WEB else if (once != null) THIS_CALL_ONLY else AS_LONG_AS_NAMED)
     if (faithful && !seen && (once != null || lasting.any { it.kind == ALLOW_ALWAYS_KIND })) Muted(SCROLL_TO_ALLOW)
     if (faithful && once != null) Button({ controller.select(ask, once, seen) }, enabled = seen) { Text(ALLOW_ONCE) }
     if (faithful && lasting.isNotEmpty()) {
@@ -386,7 +386,7 @@ private fun QuestionCard(ask: QuestionAsk, seen: Boolean, controller: ChatContro
         return
     }
     when {
-        !ask.answerable -> Muted(ANSWER_ON_COMPUTER)
+        !ask.answerable -> Muted(ANSWER_ON_WEB)
         !seen -> Muted(SCROLL_TO_ANSWER)
         reply == null -> Muted(ANSWER_EVERY)
     }

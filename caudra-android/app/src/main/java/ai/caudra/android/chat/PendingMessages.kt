@@ -58,7 +58,7 @@ internal fun PendingMessages(state: ChatState, controller: ChatController) {
                     val supported = state.attachments.accepts(entry.files)
                     if (state.phase == Phase.Ready && !supported) Text(UNSUPPORTED_ATTACHMENT, color = MaterialTheme.colorScheme.error)
                     if (entry.delivery == Delivery.Uncertain) {
-                        Text("This may have reached your computer. Removing it here won’t stop work already started.", color = MaterialTheme.colorScheme.error)
+                        Text("This may have reached the agent. Removing it here won’t stop work already started.", color = MaterialTheme.colorScheme.error)
                     }
                     FlowRow {
                         TextButton({ controller.takeBack(entry, true); expanded = false }) { Text("Edit") }
@@ -72,7 +72,7 @@ internal fun PendingMessages(state: ChatState, controller: ChatController) {
                                     Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                                         Text(controls.summary)
                                         if (entry.delivery == Delivery.Uncertain && !state.retrySafe) {
-                                            Text("This computer could run the same request twice. Check the conversation first.", color = MaterialTheme.colorScheme.error)
+                                            Text("The agent could run the same request twice. Check the conversation first.", color = MaterialTheme.colorScheme.error)
                                         }
                                         if (entry.text.isNotEmpty()) Text(entry.text)
                                         entry.files.forEach { Text(it.label) }
