@@ -16,6 +16,8 @@ const PYPI = "pypi.org"
 const GITHUB = "github.com"
 const PROFILE_ADDRESS = /[?&]profile=/
 const DEVICE_TOKEN = "caudra-device-token"
+const INTERNET = { version: 1, mode: "internet", rules: [] as [] }
+const OFFLINE = { version: 1, mode: "offline", rules: [] as [] }
 const nodeComputers = (node: string) => `/api/n/${node}/computers`
 
 const hubCard = (page: Page, name: string) => page.locator(`[data-testid="hub-profile"][data-profile="${name}"]`)
@@ -73,17 +75,16 @@ async function removeComputer(page: Page, node: string, name: string) {
   }, [DEVICE_TOKEN, nodeComputers(node), name] as const)
 }
 
-/** Opens hub profile `name` to the whole internet through the API without naming any computer as reviewed, as a script
- * that skips the review would. */
-async function widenUnreviewed(page: Page, name: string) {
-  const failure = await page.evaluate(async ([key, path, name]) => {
+/** Changes hub profile `name`'s rules to `policy` through the API without naming any computer as reviewed, as a script
+ * or another person would. */
+async function changeOnHub(page: Page, name: string, policy: { version: number; mode: string; rules: [] }) {
+  const failure = await page.evaluate(async ([key, path, name, policy]) => {
     const headers = { Authorization: `Bearer ${localStorage.getItem(key)}`, "Content-Type": "application/json" }
     const listing = (await (await fetch(path, { headers })).json()) as { revision: string; profiles: { profile: { id: string; name: string } }[] }
     const { id } = listing.profiles.find((listed) => listed.profile.name === name)!.profile
-    const policy = { version: 1, mode: "internet", rules: [] }
     const saved = await fetch(`${path}/profiles/${id}`, { method: "PUT", headers: { ...headers, "If-Match": `"${listing.revision}"` }, body: JSON.stringify({ policy }) })
     return saved.ok ? null : await saved.text()
-  }, [DEVICE_TOKEN, HUB_FIREWALL_PATH, name] as const)
+  }, [DEVICE_TOKEN, HUB_FIREWALL_PATH, name, policy] as const)
   expect(failure).toBeNull()
 }
 
@@ -182,7 +183,7 @@ test("hub firewall profiles reach a linked machine, take over its own, and leave
     })
 
     await test.step("rules widened without a review wait on the machine until someone reviews its computers", async () => {
-      await widenUnreviewed(page, shared)
+      await changeOnHub(page, shared, INTERNET)
       await page.reload()
       const holder = hubCard(page, shared).locator(`[data-testid="hub-profile-holder"][data-holder="${linked.id}"]`)
       await expect(holder).toHaveAttribute("data-status", "unreviewed", { timeout: SYNC_TIMEOUT })
@@ -202,6 +203,28 @@ test("hub firewall profiles reach a linked machine, take over its own, and leave
       await expect(sheet).toBeHidden()
       await removeComputer(page, linked.id, follower)
       await expect(there.locator(`[data-testid="firewall-computer"][data-computer="${follower}"]`)).toHaveCount(0)
+    })
+
+    await test.step("rules someone changes while the sheet is open wait for a review before a save", async () => {
+      await hubCard(page, shared).getByTestId("hub-profile-menu").click()
+      await page.getByTestId("hub-profile-edit").click()
+      const sheet = page.getByTestId("hub-profile-sheet")
+      await expect(sheet.getByTestId("hub-profile-name")).toHaveValue(shared)
+      await changeOnHub(page, shared, OFFLINE)
+      await sheet.getByTestId("firewall-mode-restricted").check()
+      await allow(sheet, PYPI)
+      const save = sheet.getByTestId("hub-profile-save")
+      await save.click()
+      await expect(sheet.getByTestId("hub-profile-conflict")).toBeInViewport()
+      await expect(save).toBeDisabled()
+      await shot(page, "conflict", info)
+      await sheet.getByTestId("hub-profile-review").click()
+      await expect(sheet.getByTestId("hub-profile-conflict")).toBeHidden()
+      await expect(sheet.getByTestId("firewall-rule").filter({ hasText: PYPI })).toBeVisible()
+      await save.click()
+      await expect(sheet.getByTestId("hub-profile-said")).toBeVisible()
+      await page.keyboard.press("Escape")
+      await expect(sheet).toBeHidden()
     })
 
     await test.step("a machine's own profile moves to the hub from the selection bar", async () => {

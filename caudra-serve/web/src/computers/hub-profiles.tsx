@@ -1,4 +1,4 @@
-import { useEffect, useId, useState, type FormEvent } from "react"
+import { useEffect, useId, useRef, useState, type FormEvent } from "react"
 import { LoaderCircleIcon, PencilIcon, PlusIcon, ServerIcon, Trash2Icon } from "lucide-react"
 import { useShallow } from "zustand/react/shallow"
 
@@ -15,6 +15,7 @@ import {
   policyOf,
   PROFILE_NAME,
   PROFILE_NAME_PROBLEM,
+  REVIEW,
   samePolicy,
   type FirewallPolicy,
   type FirewallView,
@@ -33,6 +34,7 @@ import {
   HOLDER_LABELS,
   HOLDER_TONES,
   holderStatus,
+  HUB_PROFILE_CHANGED,
   HUB_PROFILES,
   HUB_PROFILES_DETAIL,
   hubRefusal,
@@ -229,30 +231,48 @@ function HubProfileSheet({ id, close }: { id: string | null; close: () => void }
   const returnFocus = useFocusReturn(true)
   const editor = useHubProfileEditor(id, true)
   const listing = useApp((state) => state.hubFirewall.listing)
-  const [base] = useState(editor.listed?.profile)
+  const [base, setBase] = useState(editor.listed?.profile)
   const [name, setName] = useState(base?.name ?? "")
   const [draft, setDraft] = useState<FirewallPolicy>(base?.policy ?? NEW_POLICY)
   const [said, setSaid] = useState<string | null>(null)
   const creating = editor.profileId === null
   const current = editor.listed?.profile
   const gone = !creating && listing !== null && current === undefined
+  const conflict = !creating && current !== undefined && current.revision !== base?.revision
   const followers = useHubFollowers(editor.profileId, editor.listed?.holders.map((holder) => holder.node) ?? [])
-  const lines = current ? changeLines(current.policy, draft) : []
+  const lines = base ? changeLines(base.policy, draft) : []
   const typedName = name.trim()
   const nameProblem = name === "" && creating ? null : typedName === "" || [...typedName].length > MAX_PROFILE_NAME ? PROFILE_NAME_PROBLEM : !nameFree(listing, typedName, editor.profileId) ? NAME_TAKEN : null
-  const policyChanged = current === undefined || !samePolicy(current.policy, draft)
+  const policyChanged = base === undefined || !samePolicy(base.policy, draft)
   const reviewAgain = current !== undefined && (editor.listed?.holders.some((holder) => holderStatus(holder, current) === "unreviewed") ?? false)
   const reviewing = !creating && (policyChanged || reviewAgain)
   const reviewed = reviewing ? Object.fromEntries(followers.map((machine) => [machine.node, machine.followers.map((follower) => follower.id)])) : null
-  const changed = creating || policyChanged || reviewAgain || typedName !== current?.name || editor.machinesChanged
-  const access = useAccessReview(followers.flatMap((machine) => machine.followers), draft, editor.profileId, editor.saving)
-  const ready = access.ready && !editor.saving && !gone && editor.assignments !== null && typedName !== "" && nameProblem === null && changed
+  const changed = creating || policyChanged || reviewAgain || typedName !== base?.name || editor.machinesChanged
+  const access = useAccessReview(followers.flatMap((machine) => machine.followers), draft, editor.profileId, editor.saving || conflict)
+  const ready = access.ready && !editor.saving && !gone && !conflict && editor.assignments !== null && typedName !== "" && nameProblem === null && changed
+
+  /** Takes the profile as the hub has it now as the one being edited, keeping what the person changed. */
+  const reviewLatest = () => {
+    if (current) {
+      if (name === base?.name) setName(current.name)
+      if (base && samePolicy(base.policy, draft)) setDraft(current.policy)
+      setBase(current)
+    }
+    editor.review()
+  }
+  const conflictNotice = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    if (conflict) conflictNotice.current?.scrollIntoView({ block: "nearest" })
+  }, [conflict])
+  const reviewButton = <Button type="button" size="xs" variant="outline" className="pointer-coarse:min-h-11" onClick={reviewLatest} data-testid="hub-profile-review">{REVIEW}</Button>
 
   const submit = async (event: FormEvent) => {
     event.preventDefault()
     if (!ready) return
     setSaid(null)
-    await editor.save({ name: typedName, policy: draft, policyChanged, reviewed })
+    const saved = await editor.save({ name: typedName, policy: draft, policyChanged, reviewed }, base)
+    if (saved === null) return
+    setBase(saved)
     setSaid(savedText(typedName))
   }
 
@@ -267,7 +287,9 @@ function HubProfileSheet({ id, close }: { id: string | null; close: () => void }
           <SheetBody className="flex flex-col gap-4 py-4">
             {said && editor.failure === null && editor.stale === null && <p role="status" className="text-sm" data-testid="hub-profile-said">{said}</p>}
             {editor.failure && <Notice tone="danger" role="alert" data-testid="hub-profile-failed">{editor.failure}</Notice>}
-            {editor.stale && <Notice tone="warning" role="alert" data-testid="hub-profile-stale">{editor.stale}</Notice>}
+            {conflict ? (
+              <Notice ref={conflictNotice} tone="warning" role="alert" action={reviewButton} data-testid="hub-profile-conflict">{HUB_PROFILE_CHANGED}</Notice>
+            ) : editor.stale && !gone && <Notice tone="warning" role="alert" action={reviewButton} data-testid="hub-profile-stale">{editor.stale}</Notice>}
             {gone && <Notice tone="warning" role="alert" data-testid="hub-profile-gone">{PROFILE_GONE}</Notice>}
             <Field id={`${fieldId}-name`} label={PROFILE_NAME} problem={nameProblem}>
               <Input id={`${fieldId}-name`} value={name} autoComplete="off" disabled={editor.saving} aria-invalid={nameProblem !== null} aria-describedby={nameProblem ? `${fieldId}-name-hint` : undefined} onChange={(event) => setName(event.target.value)} className="pointer-coarse:min-h-11" data-testid="hub-profile-name" />

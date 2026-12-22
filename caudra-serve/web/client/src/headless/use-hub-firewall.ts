@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react"
 
 import type { FirewallPolicy } from "@/computers/firewall"
-import { holderStatus, hubRefusal, listedProfile, STALE_HUB_PROFILES, STALE_MACHINES, THIS_HUB, type HubFirewallListing, type HubProfileChange } from "@/computers/hub-firewall"
+import { holderStatus, hubRefusal, listedProfile, STALE_HUB_PROFILES, STALE_MACHINES, THIS_HUB, type HubFirewallListing, type HubProfile, type HubProfileChange } from "@/computers/hub-firewall"
 import { changesOf, hubHolds, planOf, rowsOf, type NodeRow } from "@/headless/use-hub-assignments"
 import type { AssignmentsReply, HubResource, NodeOutcome } from "@/hub-provider-accounts/api"
 import { SELF_NODE } from "@/lib/node"
@@ -56,6 +56,8 @@ export function useHubProfileEditor(id: string | null, open: boolean) {
   const listing = useApp((state) => state.hubFirewall.listing)
   const listed = useApp(listedNodes)
   const [profileId, setProfileId] = useState(id)
+  /** The revision of the hub's profiles the person reviewed, which a save changes them at. */
+  const [revision, setRevision] = useState(listing?.revision ?? null)
   const [assignments, setAssignments] = useState<AssignmentsReply | null>(null)
   const [edits, setEdits] = useState<ReadonlyMap<string, boolean>>(new Map())
   const [allNodes, setAllNodes] = useState<boolean | null>(null)
@@ -97,26 +99,41 @@ export function useHubProfileEditor(id: string | null, open: boolean) {
   const plan = allChosen ? { add: planned.add.filter((row) => !row.managed), remove: planned.remove } : planned
   const machinesChanged = plan.add.length + plan.remove.length > 0 || allNodes !== null
 
-  const save = async (draft: HubProfileDraft) => {
-    if (assignments === null || listing === null) return
+  /** Takes the hub's profiles as listed now as the ones the person reviewed. */
+  const review = () => {
+    setRevision(listing?.revision ?? null)
+    setStale(null)
+  }
+
+  /** Saves `draft` against the profile as `base` had it, answering the profile as saved, `null` when the save failed. */
+  const save = async (draft: HubProfileDraft, base: HubProfile | undefined): Promise<HubProfile | null> => {
+    if (assignments === null || revision === null) return null
     setSaving(true)
     setFailure(null)
     setStale(null)
     let phase: "profile" | "machines" = "profile"
+    let savedProfile = base ?? null
     try {
-      let saved = profileId
-      if (saved === null) {
-        saved = (await api.create({ name: draft.name, policy: draft.policy, all_nodes: allChosen })).profile.id
-        setProfileId(saved)
-      } else if (listedNow !== undefined) {
+      if (profileId === null) {
+        const created = await api.create({ name: draft.name, policy: draft.policy, all_nodes: allChosen })
+        savedProfile = created.profile
+        setProfileId(created.profile.id)
+        setRevision(created.revision)
+      } else if (base !== undefined) {
         const change: HubProfileChange = {
-          ...(draft.name !== listedNow.profile.name ? { name: draft.name } : {}),
+          ...(draft.name !== base.name ? { name: draft.name } : {}),
           ...(draft.policyChanged ? { policy: draft.policy } : {}),
           ...(allNodes !== null ? { all_nodes: allNodes } : {}),
           ...(draft.reviewed !== null ? { reviewed: draft.reviewed } : {}),
         }
-        if (Object.keys(change).length > 0) await api.update(listing.revision, saved, change)
+        if (Object.keys(change).length > 0) {
+          const updated = await api.update(revision, base.id, change)
+          savedProfile = updated.profile
+          setRevision(updated.revision)
+        }
       }
+      const saved = savedProfile?.id
+      if (saved === undefined) return null
       setAllNodes(null)
       phase = "machines"
       if (plan.add.length + plan.remove.length > 0) {
@@ -127,18 +144,20 @@ export function useHubProfileEditor(id: string | null, open: boolean) {
         setResults([])
       }
       setEdits(new Map())
+      return savedProfile
     } catch (error) {
       const refusal = hubRefusal(error)
       if (refusal.stale) setStale(phase === "profile" ? STALE_HUB_PROFILES : STALE_MACHINES)
       else setFailure(refusal.message)
       await readAssignments()
+      return phase === "machines" ? savedProfile : null
     } finally {
       await refreshHub()
       setSaving(false)
     }
   }
 
-  return { profileId, listed: listedNow, assignments, rows, chosen, choose, allChosen, chooseAll, plan, machinesChanged, save, saving, failure, stale, results, clearResults: () => setResults(null) }
+  return { profileId, listed: listedNow, assignments, rows, chosen, choose, allChosen, chooseAll, plan, machinesChanged, save, review, saving, failure, stale, results, clearResults: () => setResults(null) }
 }
 
 export type HubProfileEditor = ReturnType<typeof useHubProfileEditor>
