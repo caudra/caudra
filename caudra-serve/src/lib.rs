@@ -159,7 +159,7 @@ use apps::AppFrames;
 use assets::{print_assets, web_ui_build};
 use auth::{Auth, Hosts, Principal, Secret};
 #[cfg(caudra_computers)]
-use computers::ComputerService;
+use computers::{ComputerService, transfers::Transfers};
 use connect::Connect;
 use device_proof::{KeyAge, PairingKey, PairingUnavailable};
 use device_sessions::DeviceSessions;
@@ -1037,6 +1037,8 @@ impl Server {
             restarts: access.restarts.clone(),
             sockets,
             nodes: Nodes::new(own_node, links),
+            #[cfg(caudra_computers)]
+            transfers: Transfers::default(),
             events,
             hosts: Hosts::new(reachable, &access.allowed_hosts),
             allowed_origins: access.allowed_origins,
@@ -1052,6 +1054,8 @@ impl Server {
             triggers,
             state_dir: state_dir.clone(),
         });
+        #[cfg(caudra_computers)]
+        state.transfers.recover(&state, runtime.handle());
         #[cfg(all(not(test), caudra_computers))]
         computer_reach::serve_sessions(&node_state, &state, runtime.handle().clone());
         #[cfg(all(test, caudra_computers))]

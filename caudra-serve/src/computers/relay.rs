@@ -1,6 +1,8 @@
 //! Hub-side transport. The caller resolves the two nodes with the computer service scope.
 
 use std::mem;
+#[cfg(test)]
+use std::sync::Arc;
 use std::time::Instant;
 
 use axum::body::{Body, to_bytes};
@@ -12,6 +14,8 @@ use http::header::{CONTENT_LENGTH, CONTENT_RANGE, RANGE};
 use http::{Request, StatusCode};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
+#[cfg(test)]
+use tokio::sync::Notify;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
@@ -26,6 +30,8 @@ pub(crate) struct Relay<'a> {
     pub target: &'a dyn Node,
     pub import: ComputerId,
     pub caller: &'a Caller,
+    #[cfg(test)]
+    pub pause_send: Option<Arc<Notify>>,
 }
 
 #[derive(Debug, Error)]
@@ -128,6 +134,22 @@ impl Relay<'_> {
                     let _ = send.send(sha256_hex(mem::take(&mut hash)));
                 }
             });
+        #[cfg(test)]
+        let stream = {
+            let pause = self.pause_send.clone();
+            let cancelled = cancel.clone();
+            stream.then(move |chunk| {
+                let pause = pause.clone();
+                let cancelled = cancelled.clone();
+                async move {
+                    if let Some(ready) = pause {
+                        ready.notify_one();
+                        cancelled.cancelled().await;
+                    }
+                    chunk
+                }
+            })
+        };
         let request = Request::put(format!("{import}/parts/{}", part.name))
             .extension(self.caller.clone())
             .header(CONTENT_RANGE, range)

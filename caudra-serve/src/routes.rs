@@ -49,6 +49,8 @@ use crate::commissions;
 use crate::compression::COMPRESSIBLE_ROUTE;
 use crate::compression::compressed;
 use crate::computers::DESKTOP_TICKET_PATH;
+#[cfg(caudra_computers)]
+use crate::computers::transfers::{self, Transfers};
 use crate::connect::{self, Connect, ConnectLink};
 use crate::detect_language;
 use crate::device_proof::{
@@ -268,6 +270,8 @@ pub(crate) struct AppState {
     pub restarts: Option<Restarts>,
     pub sockets: Arc<Sockets>,
     pub nodes: Nodes,
+    #[cfg(caudra_computers)]
+    pub transfers: Transfers,
     pub events: EventHub,
     pub hosts: Hosts,
     pub allowed_origins: Vec<String>,
@@ -330,11 +334,13 @@ pub(crate) fn router(state: Arc<AppState>) -> Router {
         .merge(hub_name::routes())
         .merge(apps::api_routes())
         .merge(crate::session_hosts::routes())
-        .merge(command_line)
-        .route_layer(middleware::from_fn_with_state(
-            Arc::clone(&state),
-            require_credential,
-        ));
+        .merge(command_line);
+    #[cfg(caudra_computers)]
+    let api = api.merge(transfers::routes(&state));
+    let api = api.route_layer(middleware::from_fn_with_state(
+        Arc::clone(&state),
+        require_credential,
+    ));
     let same_origin = pages(Router::new())
         .route(
             LOGIN_PATH,

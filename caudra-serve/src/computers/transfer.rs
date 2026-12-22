@@ -12,7 +12,8 @@ use axum::{Extension, Json, Router};
 use caudra_computer::backend::Digests;
 use caudra_computer::registry::TRANSFER_PROTOCOL;
 use caudra_computer::registry::transfer::{
-    ExportManifest, ExportSource, ExportTicket, ImportTicket, Imported, Inventory,
+    ExportClaim, ExportManifest, ExportSource, ExportTicket, ImportTicket, Imported, Inventory,
+    Review,
 };
 use caudra_storage::id::ComputerId;
 use http::header::{ACCEPT_RANGES, CACHE_CONTROL, CONTENT_RANGE, CONTENT_TYPE, RANGE};
@@ -27,11 +28,16 @@ use crate::routes::NO_STORE;
 
 pub(super) const EXPORTS: &str = "/computers/_exports";
 pub(super) const IMPORTS: &str = "/computers/_imports";
+pub(super) const STOP: &str = "/computers/_exports/stop";
+pub(super) const SETTLE: &str = "/computers/_exports/settle";
 const EXPORT: &str = "/computers/_exports/{export}";
 const IMPORT: &str = "/computers/_imports/{import}";
 const DOWNLOAD: &str = "/computers/_exports/{export}/parts/{part}";
 const UPLOAD: &str = "/computers/_imports/{import}/parts/{part}";
 const VERIFY: &str = "/computers/_imports/{import}/verify";
+const ADOPT: &str = "/computers/_imports/{import}/adopt";
+const ACTIVATE: &str = "/computers/_imports/{import}/activate";
+const COMMIT: &str = "/computers/_imports/{import}/commit";
 const METADATA_LIMIT: usize = 2 * 1024 * 1024;
 const WRONG_PROTOCOL: &str = "update Caudra on this machine to transfer computers";
 const ONLY_PERSON: &str = "only a person can transfer computers";
@@ -39,6 +45,7 @@ const BAD_RANGE: &str = "send one byte range with the part's total size";
 
 #[derive(Deserialize)]
 struct ExportRequest {
+    job: Option<ComputerId>,
     #[serde(flatten)]
     source: ExportSource,
     #[serde(default)]
@@ -47,13 +54,18 @@ struct ExportRequest {
 
 pub(super) fn routes() -> Router<Arc<NodeState>> {
     Router::new()
-        .route(EXPORTS, post(export))
+        .route(EXPORTS, get(review).post(export))
+        .route(STOP, post(stop))
+        .route(SETTLE, post(settle))
         .route(EXPORT, delete(delete_export))
         .route(DOWNLOAD, get(download))
         .route(IMPORTS, get(inventory).post(import))
         .route(IMPORT, get(status).delete(abort))
         .route(UPLOAD, put(upload))
         .route(VERIFY, post(verify))
+        .route(ADOPT, post(adopt))
+        .route(ACTIVATE, post(activate))
+        .route(COMMIT, post(commit))
         .layer(DefaultBodyLimit::max(METADATA_LIMIT))
         .route_layer(middleware::from_fn(person_only))
 }
@@ -63,7 +75,7 @@ async fn person_only(
     request: Request,
     next: Next,
 ) -> Result<Response, ComputerRefusal> {
-    if caller.session.is_some() {
+    if caller.session.is_some() || caller.principal.as_ref().and_then(|p| p.acting()).is_none() {
         return Err(ComputerRefusal::Request {
             status: StatusCode::FORBIDDEN,
             message: ONLY_PERSON.into(),
@@ -94,7 +106,7 @@ async fn export(
         .mutate(move |computers| async move {
             Ok(Json(
                 computers
-                    .prepare_export(request.source, request.target_holds)
+                    .export_for_job(request.source, request.target_holds, request.job)
                     .await?,
             ))
         })
@@ -218,6 +230,95 @@ async fn abort(
     service(&state)?
         .mutate(move |computers| async move {
             computers.abort_import(id).await?;
+            Ok(StatusCode::NO_CONTENT)
+        })
+        .await
+}
+
+#[derive(Deserialize)]
+struct Settle {
+    claim: ExportClaim,
+    remove: bool,
+}
+
+#[derive(Deserialize)]
+struct Adopt {
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct Activate {
+    start: bool,
+}
+
+async fn review(State(state): State<Arc<NodeState>>) -> Result<Json<Review>, ComputerRefusal> {
+    Ok(Json(
+        service(&state)?
+            .computers()
+            .await?
+            .transfer_review()
+            .await?,
+    ))
+}
+
+async fn stop(
+    State(state): State<Arc<NodeState>>,
+    Json(claim): Json<ExportClaim>,
+) -> Result<StatusCode, ComputerRefusal> {
+    service(&state)?
+        .mutate(move |computers| async move {
+            computers.stop_for_export(&claim).await?;
+            Ok(StatusCode::NO_CONTENT)
+        })
+        .await
+}
+
+async fn settle(
+    State(state): State<Arc<NodeState>>,
+    Json(body): Json<Settle>,
+) -> Result<StatusCode, ComputerRefusal> {
+    service(&state)?
+        .mutate(move |computers| async move {
+            computers.settle_export(&body.claim, body.remove).await?;
+            Ok(StatusCode::NO_CONTENT)
+        })
+        .await
+}
+
+async fn adopt(
+    State(state): State<Arc<NodeState>>,
+    Path(id): Path<ComputerId>,
+    Json(body): Json<Adopt>,
+) -> Result<StatusCode, ComputerRefusal> {
+    service(&state)?
+        .mutate(move |computers| async move {
+            computers.adopt_import(id, &body.name).await?;
+            Ok(StatusCode::NO_CONTENT)
+        })
+        .await
+}
+
+async fn activate(
+    State(state): State<Arc<NodeState>>,
+    Path(id): Path<ComputerId>,
+    Json(body): Json<Activate>,
+) -> Result<StatusCode, ComputerRefusal> {
+    service(&state)?
+        .mutate(move |computers| async move {
+            computers.activate_import(id, body.start).await?;
+            Ok(StatusCode::NO_CONTENT)
+        })
+        .await
+}
+
+async fn commit(
+    State(state): State<Arc<NodeState>>,
+    Path(id): Path<ComputerId>,
+    Json(body): Json<Activate>,
+) -> Result<StatusCode, ComputerRefusal> {
+    service(&state)?
+        .mutate(move |computers| async move {
+            computers.commit_import(id, body.start).await?;
             Ok(StatusCode::NO_CONTENT)
         })
         .await

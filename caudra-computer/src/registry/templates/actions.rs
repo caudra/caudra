@@ -11,6 +11,7 @@ use super::{
     AdminAccess, Computer, Computers, DraftRequest, LinkedRequest, PREVIEW_CREATOR, RegistryError,
     SystemDisk,
 };
+use crate::registry::transfer::destination;
 
 pub const TEMPLATE_PROTOCOL: u32 = 1;
 pub const TRANSFER_PROTOCOL: u32 = 1;
@@ -28,6 +29,8 @@ pub struct LifecycleView {
     pub boot: u64,
     pub revision: u64,
     pub pending: Option<Intent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transferring_to: Option<String>,
     pub deadline_ms: Option<u64>,
     #[serde(default)]
     pub task: bool,
@@ -47,6 +50,7 @@ impl From<&Lifecycle> for LifecycleView {
             boot: state.boot,
             revision: state.revision,
             pending: state.pending.as_ref().map(|pending| pending.intent),
+            transferring_to: destination(state),
             deadline_ms: state.launch.deadline_ms,
             task: state.launch.job.is_some(),
             preview: state.launch.by.as_deref() == Some(PREVIEW_CREATOR),

@@ -1,5 +1,10 @@
 //! A transfer owns its staging files and imported disks until registration takes them over.
 
+mod independent;
+
+pub use independent::{Candidate, ExportClaim, FirewallBinding, Review};
+pub(super) use independent::{destination, fenced};
+
 use std::collections::BTreeMap;
 use std::env::consts::ARCH;
 use std::fmt::{Display, Write as _};
@@ -11,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
-use caudra_storage::computers::{ComputerKind, Intent, SystemState};
+use caudra_storage::computers::{ComputerKind, SystemState};
 use caudra_storage::id::ComputerId;
 use futures_util::{Stream, StreamExt};
 use rustix::process::geteuid;
@@ -122,6 +127,9 @@ enum Phase {
     Receiving,
     Installing,
     Verified,
+    Adopting,
+    Adopted,
+    Committed,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -404,8 +412,17 @@ impl Computers {
         source: ExportSource,
         target_holds: Digests,
     ) -> Result<ExportTicket, RegistryError> {
+        self.export_for_job(source, target_holds, None).await
+    }
+
+    pub async fn export_for_job(
+        &self,
+        source: ExportSource,
+        target_holds: Digests,
+        job: Option<ComputerId>,
+    ) -> Result<ExportTicket, RegistryError> {
         let mut stage = Stage::create(&self.staging()?, Phase::Exporting, None)?;
-        let manifest = match self.export_files(&stage, source, target_holds).await {
+        let manifest = match self.export_files(&stage, source, target_holds, job).await {
             Ok(manifest) => manifest,
             Err(error) => {
                 self.cleanup(&stage).await?;
@@ -429,19 +446,18 @@ impl Computers {
         stage: &Stage,
         source: ExportSource,
         target: Digests,
+        job: Option<ComputerId>,
     ) -> Result<ExportManifest, RegistryError> {
         let lifecycle = self.lifecycle.lock().await;
         let removal = self.removal.write().await;
         let (kind, record, capture, root_gib, base, home) = match source {
             ExportSource::Computer { computer } => {
                 let found = self.record_of(computer).await?;
-                let (record, _lease) = self.lease(&found.name, Some(&computer)).await?;
+                let (record, _lease) = self
+                    .lock_expected(&found.name, Some(&computer), true)
+                    .await?;
                 let state = self.at_boot(computer, None).await?;
-                if state
-                    .pending
-                    .as_ref()
-                    .is_some_and(|pending| pending.intent != Intent::Export)
-                {
+                if !independent::may_capture(&state, job) {
                     return Err(RegistryError::Busy(found.name));
                 }
                 let kind = match state.kind {
@@ -648,6 +664,9 @@ impl Computers {
         if stage.journal.phase == Phase::Verified {
             return Ok(imported);
         }
+        if !matches!(stage.journal.phase, Phase::Receiving | Phase::Installing) {
+            return Err(invalid(BUSY));
+        }
         if stage.journal.phase == Phase::Installing {
             self.rollback(&stage).await?;
         }
@@ -700,14 +719,32 @@ impl Computers {
     }
 
     async fn cleanup(&self, stage: &Stage) -> Result<(), RegistryError> {
-        if !matches!(stage.journal.phase, Phase::Exported | Phase::Receiving) {
+        if matches!(stage.journal.phase, Phase::Adopting | Phase::Adopted) {
+            self.undo_adoption(stage.id).await?;
+        }
+        if stage.journal.phase == Phase::Committed {
+            let id = stage.id;
+            if self
+                .with_store(move |store| store.lifecycle(id))
+                .await?
+                .as_ref()
+                .is_some_and(independent::adopting)
+            {
+                return Err(invalid(BUSY));
+            }
+            self.backend.discard_staged_capture(&stage.group()).await?;
+        } else if !matches!(stage.journal.phase, Phase::Exported | Phase::Receiving) {
             self.rollback(stage).await?;
         }
         remove_dir_all(&stage.path).await.map_err(storage)
     }
 
     pub async fn abort_import(&self, id: ComputerId) -> Result<(), RegistryError> {
-        let stage = Stage::open(&self.staging()?, id)?;
+        let root = self.staging()?;
+        if !root.join(id.to_string()).try_exists().map_err(storage)? {
+            return Ok(());
+        }
+        let stage = Stage::open(&root, id)?;
         if stage.is_export() {
             return Err(invalid(MISSING));
         }
@@ -733,6 +770,10 @@ impl Computers {
             let Ok(stage) = Stage::open(&root, id) else {
                 continue;
             };
+            // Only the hub's durable decision can resolve a provisional registration.
+            if matches!(stage.journal.phase, Phase::Adopting | Phase::Adopted) {
+                continue;
+            }
             let latest = fs::read_dir(&stage.path)
                 .map_err(storage)?
                 .map(|file| file?.metadata()?.modified())

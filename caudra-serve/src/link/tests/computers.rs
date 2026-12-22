@@ -29,6 +29,7 @@ use futures_util::StreamExt;
 use http::{Method, StatusCode};
 use serde_json::{Value, json};
 use test_case::test_case;
+use tokio::sync::Notify;
 use tokio::time;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -37,21 +38,22 @@ use super::{
 };
 use crate::acp_socket::{NODE_FIELD, TICKET_PROTOCOL_PREFIX};
 use crate::computer_reach::{LINKED_UNREACHABLE, forwarded};
+use crate::computers::transfers::{PATH as TRANSFERS, PLAN};
 use crate::computers::{
     COMPUTER_PATH, COMPUTERS_PATH, ComputerService, DESKTOP_ANOTHER_RUN, DESKTOP_CONNECT_PATH,
     DESKTOP_PROTOCOL, DESKTOP_TICKET_PATH, IMAGES_PATH, INITIAL_HOME_PATH, NAME_PLACEHOLDER,
-    SIZE_PATH, SIZE_PLAN_PATH, STOP_PATH, TEMPLATES_PATH,
+    SIZE_PATH, SIZE_PLAN_PATH, START_PATH, STOP_PATH, TEMPLATES_PATH,
     TERMINALS_PATH as COMPUTER_TERMINALS_PATH,
 };
 use crate::events::COMPUTERS_EVENT;
 use crate::link::{LiveNodePolicy, NodePolicy, SESSION_HEADER};
-use crate::node::Caller;
+use crate::node::{Caller, SELF_NODE};
 use crate::roots::Roots;
 use crate::routes::NODE_OFFLINE;
 use crate::terminal::{
     TERMINAL_CONNECT_PATH, TERMINAL_PROTOCOL, TERMINAL_TICKET_PATH, TERMINALS_PATH, Terminals,
 };
-use crate::test_server::Reply;
+use crate::test_server::{Reply, self_path};
 
 const NAME: &str = "dev";
 const TEMPLATE_BASE: &str = "desktop-ubuntu";
@@ -264,6 +266,217 @@ fn listed(linked: &Linked) -> Value {
         .send(Method::GET, &linked.path(COMPUTERS_PATH), None);
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
     json_of(&reply)
+}
+
+fn transfer_body(linked: &Linked, made: &Value, mode: &str) -> Value {
+    let mut body =
+        json!({"items":[{"node":linked.id, "id":made[ID_FIELD]}], "to":SELF_NODE, "mode":mode});
+    let reply = linked.rig.send(Method::POST, PLAN, Some(body.clone()));
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    let plan = json_of(&reply);
+    assert_eq!(plan["skipped"], json!([]), "{plan}");
+    assert!(plan["items"][0]["firewall"]["inline"].is_object(), "{plan}");
+    body["plan"] = plan;
+    body
+}
+
+fn start_transfer(linked: &Linked, body: Value) -> String {
+    let reply = linked.rig.send(Method::POST, TRANSFERS, Some(body));
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    format!("{TRANSFERS}/{}", json_of(&reply)["job"].as_str().unwrap())
+}
+
+fn transfer_result(linked: &Linked, path: &str) -> Value {
+    let reply = linked.rig.send(
+        Method::GET,
+        &format!("{path}?wait={}", WAIT.as_secs()),
+        None,
+    );
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    let job = json_of(&reply);
+    assert_eq!(job["done"], true, "{job}");
+    job["items"][0]["result"].clone()
+}
+
+fn targets(linked: &Linked) -> Value {
+    let reply = linked
+        .rig
+        .send(Method::GET, &self_path(COMPUTERS_PATH), None);
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    json_of(&reply)
+}
+
+#[test_case("move", "moved")]
+#[test_case("copy", "copied")]
+#[test_case("move", "failed")]
+fn transfer_running_computer(mode: &str, status: &str) {
+    let (linked, _service) = computing();
+    let made = created(&linked);
+    let body = transfer_body(&linked, &made, mode);
+    let firewall = body["plan"]["items"][0]["firewall"].clone();
+    if status == "failed" {
+        linked
+            .rig
+            .hub
+            .server
+            .computers()
+            .fake_backend()
+            .unwrap()
+            .fail_next_create();
+    }
+    let result = transfer_result(&linked, &start_transfer(&linked, body));
+    assert_eq!(result["status"], status, "{result}");
+    let source = listed(&linked);
+    if status == "moved" {
+        assert_eq!(source, json!([]));
+    } else {
+        assert_eq!(source[0][STATE_FIELD], RUNNING, "{source}");
+        assert_eq!(source[0][ID_FIELD], made[ID_FIELD]);
+    }
+    let target = targets(&linked);
+    if status == "failed" {
+        assert_eq!(target, json!([]));
+    } else {
+        assert_eq!(target[0][STATE_FIELD], RUNNING, "{target}");
+        assert_eq!(target[0][ID_FIELD], result[ID_FIELD]);
+        assert_ne!(target[0][ID_FIELD], made[ID_FIELD]);
+        for field in ["admin", "cpus", "disk_gib", "memory_mib", "image"] {
+            assert_eq!(target[0][field], made[field], "{target}");
+        }
+        let mut back = json!({
+            "items":[{"node":SELF_NODE,"id":result[ID_FIELD]}], "mode":"move", "to":linked.id,
+        });
+        let review = linked.rig.send(Method::POST, PLAN, Some(back.clone()));
+        assert_eq!(review.status, StatusCode::OK, "{}", review.body);
+        back["plan"] = json_of(&review);
+        assert_eq!(back["plan"]["items"][0]["firewall"], firewall, "{back}");
+        if status == "moved" {
+            let returned = transfer_result(&linked, &start_transfer(&linked, back));
+            assert_eq!(returned["status"], "moved", "{returned}");
+            assert_eq!(targets(&linked), json!([]));
+            assert_eq!(listed(&linked)[0][STATE_FIELD], RUNNING);
+        }
+    }
+}
+
+#[test]
+fn transfer_same_machine_is_skipped_without_a_stop() {
+    let (linked, _service) = computing();
+    let made = created(&linked);
+    let mut body = json!({
+        "items":[{"node":linked.id, "id":made[ID_FIELD]}], "to":linked.id, "mode":"move",
+    });
+    let reply = linked.rig.send(Method::POST, PLAN, Some(body.clone()));
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    body["plan"] = json_of(&reply);
+    let reason = format!("already on {}", linked.id);
+    assert_eq!(body["plan"]["skipped"][0][REASON_FIELD], reason);
+    let result = transfer_result(&linked, &start_transfer(&linked, body));
+    assert_eq!(result, json!({"status":"skipped", "reason":reason}));
+    assert_eq!(listed(&linked)[0]["lifecycle"], made["lifecycle"]);
+}
+
+#[test]
+fn transfer_reviews_power_state_and_offers_an_editable_name_on_collision() {
+    let (linked, _service) = computing();
+    let made = created(&linked);
+    let plan = || transfer_body(&linked, &made, "copy");
+    let stale = plan();
+    let stopped = linked
+        .rig
+        .send(Method::POST, &linked.path(&of(STOP_PATH)), None);
+    assert_eq!(stopped.status, StatusCode::OK, "{}", stopped.body);
+    assert_eq!(
+        linked.rig.send(Method::POST, TRANSFERS, Some(stale)).status,
+        StatusCode::CONFLICT
+    );
+    let first = transfer_result(&linked, &start_transfer(&linked, plan()));
+    assert_eq!(first["status"], "copied", "{first}");
+    let mut second = plan();
+    assert_eq!(second["plan"]["items"][0]["proposed_name"], "dev-2");
+    second["names"] = json!({(made[ID_FIELD].as_str().unwrap()):"other"});
+    let result = transfer_result(&linked, &start_transfer(&linked, second));
+    assert_eq!(result["status"], "copied", "{result}");
+    let target = targets(&linked);
+    let computers = target.as_array().unwrap();
+    assert_eq!(computers.len(), 2);
+    assert!(
+        computers
+            .iter()
+            .any(|computer| computer[NAME_FIELD] == "other")
+    );
+    assert!(
+        computers
+            .iter()
+            .all(|computer| computer[STATE_FIELD] == STOPPED)
+    );
+    assert_eq!(listed(&linked)[0][STATE_FIELD], STOPPED);
+}
+
+fn wait_for_transfer(linked: &Linked, path: &str, reached: &Notify) {
+    if linked
+        .rig
+        .hub
+        .block_on(async { time::timeout(WAIT, reached.notified()).await })
+        .is_err()
+    {
+        panic!("{}", linked.rig.send(Method::GET, path, None).body);
+    }
+    let source = listed(linked);
+    assert_eq!(source[0][STATE_FIELD], STOPPED, "{source}");
+    assert_eq!(
+        source[0]["lifecycle"]["transferring_to"], SELF_NODE,
+        "{source}"
+    );
+    for (method, path) in [(Method::POST, START_PATH), (Method::DELETE, COMPUTER_PATH)] {
+        let reply = linked.rig.send(method, &linked.path(&of(path)), None);
+        assert_eq!(reply.status, StatusCode::CONFLICT, "{}", reply.body);
+    }
+}
+
+#[test]
+fn transfer_cancel_during_stream_releases_the_fence_and_restarts_the_source() {
+    let (linked, _service) = computing();
+    let state = linked.rig.hub.server.state();
+    let sending = state.transfers.pause_send.get_or_init(Arc::default);
+    let body = transfer_body(&linked, &created(&linked), "move");
+    let path = start_transfer(&linked, body.clone());
+    wait_for_transfer(&linked, &path, sending);
+    let second = linked.rig.send(Method::POST, TRANSFERS, Some(body));
+    assert_eq!(second.status, StatusCode::CONFLICT);
+    let cancel = linked.rig.send(Method::DELETE, &path, None);
+    assert_eq!(cancel.status, StatusCode::OK);
+    let item = &json_of(&cancel)["items"][0];
+    assert_eq!(item["phase"], "sending");
+    assert!(item["bytes"].as_u64().unwrap() > 0);
+    assert_eq!(transfer_result(&linked, &path)["status"], "cancelled");
+    assert_eq!(listed(&linked)[0][STATE_FIELD], RUNNING);
+    assert_eq!(targets(&linked), json!([]));
+}
+
+#[test_case(false; "rolls back before handoff")]
+#[test_case(true; "finishes after handoff")]
+fn transfer_recovers_after_target_activation(committed: bool) {
+    let (linked, _service) = computing();
+    let hub = &linked.rig.hub.server;
+    let state = hub.state();
+    let (_, stopped) = state
+        .transfers
+        .interrupt
+        .get_or_init(|| (committed, Notify::new()));
+    let path = start_transfer(&linked, transfer_body(&linked, &created(&linked), "move"));
+    wait_for_transfer(&linked, &path, stopped);
+    state.transfers.recover(&state, &hub.runtime);
+    let result = transfer_result(&linked, &path);
+    if committed {
+        assert_eq!(result["status"], "moved", "{result}");
+        assert_eq!(listed(&linked), json!([]));
+        assert_eq!(targets(&linked)[0][STATE_FIELD], RUNNING);
+    } else {
+        assert_eq!(result["status"], "failed", "{result}");
+        assert_eq!(listed(&linked)[0][STATE_FIELD], RUNNING);
+        assert_eq!(targets(&linked), json!([]));
+    }
 }
 
 #[test]

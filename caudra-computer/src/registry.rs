@@ -2304,7 +2304,11 @@ impl Computers {
         name: &str,
         expected: Option<&ComputerId>,
     ) -> Result<(ComputerRecord, Option<OperationLock>), RegistryError> {
-        self.lock_expected(name, expected, true).await
+        let held = self.lock_expected(name, expected, true).await?;
+        if transfer::fenced(&self.lifecycle(held.0.id).await?) {
+            return Err(RegistryError::Busy(name.to_owned()));
+        }
+        Ok(held)
     }
 
     async fn access(

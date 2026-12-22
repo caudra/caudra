@@ -62,7 +62,7 @@ fn home_user(settings: &ComputerSettings) -> Result<&str, RegistryError> {
         .ok_or_else(|| RegistryError::Invalid(UNSUPPORTED_BASE.to_owned()))
 }
 
-fn claim(plan: Option<String>) -> Claim {
+pub(super) fn claim(plan: Option<String>) -> Claim {
     Claim {
         owner: USER_CREATOR.to_owned(),
         plan,
@@ -445,14 +445,14 @@ impl Computers {
         Ok((FreshSource::Capture(disk.capture), disk.admin))
     }
 
-    async fn boot_private(
+    pub(super) async fn boot_private(
         &self,
         record: &ComputerRecord,
         state: &Lifecycle,
         source: Option<(FreshSource, AdminAccess)>,
-        new_home_policy: Option<Policy>,
+        initial_policy: Option<Policy>,
     ) -> Result<(), RegistryError> {
-        let new_home = new_home_policy.is_some();
+        let new_home = initial_policy.is_some() && state.kind != ComputerKind::Independent;
         let mut settings = decode(record)?;
         if let Some((_, admin)) = source
             && admin != settings.admin
@@ -491,7 +491,7 @@ impl Computers {
                 .vnc_port
                 .zip(port)
                 .map(|(guest, host)| PublishedPort { host, guest });
-            let (policy, revision) = self.fresh_policy(record.id, new_home_policy).await?;
+            let (policy, revision) = self.fresh_policy(record.id, initial_policy).await?;
             let spec = FreshSpec {
                 name: name.clone(),
                 source,
@@ -532,7 +532,7 @@ impl Computers {
         check_deadline(state, now_millis())
     }
 
-    async fn end_boot(
+    pub(super) async fn end_boot(
         &self,
         record: &ComputerRecord,
         state: &Lifecycle,
@@ -563,7 +563,7 @@ impl Computers {
         Ok(())
     }
 
-    async fn drop_private_record(
+    pub(super) async fn drop_private_record(
         &self,
         record: &ComputerRecord,
         kind: ComputerKind,
@@ -590,7 +590,7 @@ impl Computers {
         Ok(())
     }
 
-    async fn begin_operation(
+    pub(super) async fn begin_operation(
         &self,
         lifecycle: &Lifecycle,
         intent: Intent,
@@ -602,7 +602,11 @@ impl Computers {
             .await
     }
 
-    async fn finish_operation(&self, lease: Lease, running: bool) -> Result<(), RegistryError> {
+    pub(super) async fn finish_operation(
+        &self,
+        lease: Lease,
+        running: bool,
+    ) -> Result<(), RegistryError> {
         self.with_store(move |store| store.finish(&lease, running))
             .await?;
         Ok(())
@@ -760,7 +764,7 @@ impl Computers {
         Ok(record.id)
     }
 
-    async fn discard_private(
+    pub(super) async fn discard_private(
         &self,
         record: &ComputerRecord,
         state: &Lifecycle,

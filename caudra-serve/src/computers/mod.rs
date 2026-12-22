@@ -12,15 +12,12 @@ mod launches;
 mod observe;
 #[cfg(test)]
 mod parity;
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "the hub transfer job will consume the relay")
-)]
-pub(crate) mod relay;
+mod relay;
 mod service;
 mod streams;
 mod templates;
 mod transfer;
+pub(crate) mod transfers;
 mod unavailable;
 mod updates;
 mod viewer;
@@ -93,7 +90,7 @@ use unavailable::{ErrorReply, REASON_UNAVAILABLE, UNAVAILABLE_MESSAGE};
 pub(crate) use viewer::{DESKTOP_CONNECT_PATH, DESKTOP_PROTOCOL};
 
 pub(crate) const COMPUTER_PATH: &str = "/computers/{name}";
-const START_PATH: &str = "/computers/{name}/start";
+pub(crate) const START_PATH: &str = "/computers/{name}/start";
 const CANCEL_PATH: &str = "/computers/{name}/cancel";
 const RETRY_PATH: &str = "/computers/{name}/retry";
 pub(crate) const STOP_PATH: &str = "/computers/{name}/stop";
@@ -1474,6 +1471,7 @@ mod tests {
                 target: node.as_ref(),
                 import: ticket.import,
                 caller: &caller,
+                pause_send: None,
             };
             let get = |range: String| {
                 HttpRequest::get(format!("{source}/parts/{}", part.name))

@@ -16,6 +16,12 @@ const = "JOURNAL_VERSION"
 kind = "journal"
 
 [[tracked]]
+name = "hub-computer-transfers"
+path = "caudra-serve/src/computers/transfers.rs"
+const = "JOURNAL_VERSION"
+kind = "journal"
+
+[[tracked]]
 name = "link-node-key"
 path = "caudra-link/src/identity.rs"
 const = "IDENTITY_VERSION"
