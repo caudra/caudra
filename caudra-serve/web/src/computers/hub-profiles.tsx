@@ -17,6 +17,7 @@ import {
   PROFILE_NAME_PROBLEM,
   REVIEW,
   samePolicy,
+  TRY_AGAIN,
   type FirewallPolicy,
   type FirewallView,
 } from "@/computers/firewall"
@@ -42,6 +43,7 @@ import {
   LOADING_HUB_PROFILES,
   MACHINES,
   MACHINES_DETAIL,
+  machineLines,
   machineUsage,
   nameFree,
   NEW_HUB_PROFILE,
@@ -52,8 +54,10 @@ import {
   ON_RECONNECT,
   PROFILE_GONE,
   REFRESH,
+  renamedLine,
   RESULTS,
   REVIEW_AGAIN,
+  REVIEWED_LINE,
   SAVE,
   savedText,
   SAVING,
@@ -223,7 +227,7 @@ function Results({ editor, listed }: { editor: HubProfileEditor; listed: ListedH
     <section className="flex flex-col gap-2" aria-labelledby="hub-profile-results" data-testid="hub-profile-results">
       <h3 id="hub-profile-results" className="text-sm font-medium">{RESULTS}</h3>
       {listed?.holders.length === 0 && outcomes.length === 0 && <p className="text-xs text-muted-foreground">{NO_RESULTS}</p>}
-      <ul className="flex flex-col gap-2">
+      <ul className="flex flex-col gap-2" aria-live="polite">
         {outcomes.map((result) => (
           <li key={`outcome-${result.node}`} className="flex min-h-11 flex-wrap items-center gap-x-2 gap-y-1 rounded-lg border px-2.5 py-1.5 text-sm" data-testid="hub-profile-outcome" data-node={result.node} data-outcome={result.outcome}>
             <span className="min-w-0 flex-1 basis-40 break-all">{name(result.node)}</span>
@@ -291,6 +295,12 @@ function HubProfileSheet({ id, close }: { id: string | null; close: () => void }
   useEffect(() => {
     if (conflict) conflictNotice.current?.scrollIntoView({ block: "nearest" })
   }, [conflict])
+  const summary = [
+    ...lines,
+    ...(base && typedName !== "" && typedName !== base.name ? [renamedLine(typedName)] : []),
+    ...machineLines(editor.plan, editor.allNodes),
+    ...(reviewAgain && !policyChanged ? [REVIEWED_LINE] : []),
+  ]
   const reviewButton = <Button type="button" size="xs" variant="outline" className="pointer-coarse:min-h-11" onClick={reviewLatest} data-testid="hub-profile-review">{REVIEW}</Button>
 
   const submit = async (event: FormEvent) => {
@@ -313,7 +323,11 @@ function HubProfileSheet({ id, close }: { id: string | null; close: () => void }
           </SheetHeader>
           <SheetBody className="flex flex-col gap-4 py-4">
             {said && editor.failure === null && editor.stale === null && <p role="status" className="text-sm" data-testid="hub-profile-said">{said}</p>}
-            {editor.failure && <Notice tone="danger" role="alert" data-testid="hub-profile-failed">{editor.failure}</Notice>}
+            {editor.failure && (
+              <Notice tone="danger" role="alert" action={editor.assignments === null && <Button type="button" size="xs" variant="outline" className="pointer-coarse:min-h-11" onClick={editor.retryAssignments} data-testid="hub-profile-retry">{TRY_AGAIN}</Button>} data-testid="hub-profile-failed">
+                {editor.failure}
+              </Notice>
+            )}
             {conflict ? (
               <Notice ref={conflictNotice} tone="warning" role="alert" action={reviewButton} data-testid="hub-profile-conflict">{HUB_PROFILE_CHANGED}</Notice>
             ) : editor.stale && !gone && <Notice tone="warning" role="alert" action={reviewButton} data-testid="hub-profile-stale">{editor.stale}</Notice>}
@@ -327,14 +341,14 @@ function HubProfileSheet({ id, close }: { id: string | null; close: () => void }
             {reviewing && usage.filter((machine) => machine.reachable && machine.followers.length > 0).map((machine) => <Followers key={machine.node} followers={machine.followers} policy={draft} title={affectedOn(machine.machine)} />)}
             {reviewing && unreachable.map((machine) => <Unreachable key={machine.node} machine={machine.machine} known={machine.known} followers={machine.followers} />)}
             {access.prompt}
-            {editor.results !== null && <Results editor={editor} listed={editor.listed} />}
+            {(editor.results !== null || (editor.listed?.holders.length ?? 0) > 0) && <Results editor={editor} listed={editor.listed} />}
             <Checker node={SELF_NODE} policy={draft} />
             <Limits />
           </SheetBody>
           <SheetFooter className="border-t bg-muted/50 pb-[max(1rem,env(safe-area-inset-bottom))]">
             {!creating && (
               <ul aria-label={CHANGES} className="flex max-h-28 flex-col gap-0.5 overflow-auto text-xs break-words" data-testid="hub-profile-diff">
-                {lines.length === 0 ? <li className="text-muted-foreground">{NO_CHANGES}</li> : lines.map((line) => <li key={line}>{line}</li>)}
+                {summary.length === 0 ? <li className="text-muted-foreground">{NO_CHANGES}</li> : summary.map((line) => <li key={line}>{line}</li>)}
               </ul>
             )}
             <div className="grid grid-cols-2 gap-2 sm:flex sm:justify-end">

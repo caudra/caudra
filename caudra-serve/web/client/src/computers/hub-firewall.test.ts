@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 
 import { policyOf, sourceOf, type FirewallCatalog } from "@/computers/firewall"
-import { holderComputers, holderDetail, holderStatus, hubFirewallApi, hubOriginOf, HUB_FIREWALL_PATH, machineUsage, moveRefusal, nameFree, usedOnText, type HubFirewallListing, type HubHolder } from "@/computers/hub-firewall"
+import { ALL_MACHINES_ON, holderComputers, holderDetail, holderStatus, hubFirewallApi, hubOriginOf, HUB_FIREWALL_PATH, machineLines, machineUsage, moveRefusal, nameFree, usedOnText, type HubFirewallListing, type HubHolder } from "@/computers/hub-firewall"
 import { machineRows, MAX_POLL_MS, pollDelay, RETRYING_POLL_MS, UPDATING_POLL_MS } from "@/headless/use-hub-firewall"
 import { SELF_NODE } from "@/lib/node"
 import type { TokenStorage } from "@/store/shell"
@@ -77,6 +77,14 @@ test.each([
   ["the hub keeps failing to answer", [{ ...HOLDER, reported_revision: REVISION - 1 }], 10, MAX_POLL_MS],
 ] as const)("the page reads the hub's profiles again when %s", (_case, holders, failures, expected) => {
   expect(pollDelay({ revision: STORE_REVISION, profiles: [{ profile: PROFILE, holders: [...holders] }] }, failures)).toBe(expected)
+})
+
+test.each([
+  ["nothing changes", { add: [], remove: [] }, null, []],
+  ["a machine gets it and another loses it", { add: [{ label: "Laptop" }], remove: [{ label: "Desk" }] }, null, ["Gives it to Laptop", "Takes it off Desk"]],
+  ["it goes to every machine", { add: [], remove: [] }, true, [ALL_MACHINES_ON]],
+] as const)("the summary says so when %s", (_case, plan, allNodes, expected) => {
+  expect(machineLines(plan, allNodes)).toEqual([...expected])
 })
 
 test("a hub profile counts its machines and the computers they last named", () => {

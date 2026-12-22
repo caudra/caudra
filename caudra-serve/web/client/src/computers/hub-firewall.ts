@@ -298,6 +298,25 @@ export function moveRefusal(reply: Pick<HubProfileReply, "results">, machine: st
   return `Created on the hub, but couldn't assign it to ${machine}${why ? `: ${why.replace(TRAILING_STOP, "")}` : ""}. It keeps using its own profile.`
 }
 
+export const REVIEWED_LINE = "Lets the computers held back take these rules"
+export const ALL_MACHINES_ON = "Gives it to all machines"
+export const ALL_MACHINES_OFF = "Gives it only to the machines chosen"
+
+export function renamedLine(name: string): string {
+  return `Renames it ${name}`
+}
+
+/** What a save changes of which machines get a profile, by label: those it `add`s and `remove`s, and whether it goes to
+ * all of them, `null` when that stays. */
+export function machineLines(plan: { add: readonly { label: string }[]; remove: readonly { label: string }[] }, allNodes: boolean | null): string[] {
+  const labels = (rows: readonly { label: string }[]) => rows.map((row) => row.label).join(", ")
+  return [
+    ...(allNodes === null ? [] : [allNodes ? ALL_MACHINES_ON : ALL_MACHINES_OFF]),
+    ...(plan.add.length > 0 ? [`Gives it to ${labels(plan.add)}`] : []),
+    ...(plan.remove.length > 0 ? [`Takes it off ${labels(plan.remove)}`] : []),
+  ]
+}
+
 export function keptText(name: string): string {
   return `${name} is now this machine's own profile.`
 }

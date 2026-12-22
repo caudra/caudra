@@ -172,7 +172,12 @@ export function useHubProfileEditor(id: string | null, open: boolean) {
     }
   }
 
-  return { profileId, listed: listedNow, assignments, rows, chosen, choose, allChosen, chooseAll, plan, machinesChanged, save, review, saving, failure, stale, results, clearResults: () => setResults(null) }
+  const retryAssignments = () => {
+    setFailure(null)
+    void readAssignments()
+  }
+
+  return { profileId, listed: listedNow, assignments, retryAssignments, rows, chosen, choose, allChosen, allNodes, chooseAll, plan, machinesChanged, save, review, saving, failure, stale, results, clearResults: () => setResults(null) }
 }
 
 export type HubProfileEditor = ReturnType<typeof useHubProfileEditor>

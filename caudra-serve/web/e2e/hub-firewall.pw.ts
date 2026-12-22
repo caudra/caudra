@@ -4,7 +4,7 @@ import { join } from "node:path"
 
 import { bulkSummary } from "../client/src/computers/bulk"
 import { FIREWALL_PROTOCOL } from "../client/src/computers/firewall"
-import { BULK_DONE, HUB_FIREWALL_PATH, SOURCE_LABELS } from "../client/src/computers/hub-firewall"
+import { BULK_DONE, HUB_FIREWALL_PATH, REVIEWED_LINE, SOURCE_LABELS } from "../client/src/computers/hub-firewall"
 import { linkNode, nodeMachine, runtime, signIn, stop } from "./linked-machine"
 import { openServerPage } from "./settings"
 
@@ -159,6 +159,7 @@ test("hub firewall profiles reach a linked machine, take over its own, and leave
       await expect(page).toHaveURL(PROFILE_ADDRESS)
       const sheet = page.getByTestId("hub-profile-sheet")
       await expect(sheet.getByTestId("hub-profile-name")).toHaveValue(shared)
+      await expect(sheet.locator(`[data-testid="hub-profile-result"][data-node="${linked.id}"]`)).toHaveAttribute("data-status", "applied")
       await page.keyboard.press("Escape")
       await expect(sheet).toBeHidden()
       await expect(page).not.toHaveURL(PROFILE_ADDRESS)
@@ -193,6 +194,7 @@ test("hub firewall profiles reach a linked machine, take over its own, and leave
       await page.getByTestId("hub-profile-edit").click()
       const sheet = page.getByTestId("hub-profile-sheet")
       await expect(sheet.getByTestId("hub-profile-review-again")).toBeVisible()
+      await expect(sheet.getByTestId("hub-profile-diff")).toHaveText(REVIEWED_LINE)
       await expect(sheet.getByTestId("firewall-follower").filter({ hasText: follower })).toBeVisible()
       const save = sheet.getByTestId("hub-profile-save")
       await expect(save).toBeDisabled()
