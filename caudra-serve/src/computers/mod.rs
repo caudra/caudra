@@ -344,7 +344,9 @@ fn registry_status(error: &RegistryError) -> (StatusCode, &'static str) {
             | LifecycleError::State { .. }
             | LifecycleError::Unpublished(_)
             | LifecycleError::Referenced(_) => (StatusCode::CONFLICT, REASON_CHANGED),
-            LifecycleError::HubProfile(_) => (StatusCode::CONFLICT, REASON_HUB_MANAGED),
+            LifecycleError::HubProfile(_) | LifecycleError::StillOnHub(_) => {
+                (StatusCode::CONFLICT, REASON_HUB_MANAGED)
+            }
             LifecycleError::DetachedProfile(_) => (StatusCode::CONFLICT, REASON_DETACHED),
         },
         RegistryError::Replaced(_) => (StatusCode::CONFLICT, REASON_INVALID),

@@ -302,6 +302,12 @@ fn a_given_profile_reaches_the_node_and_an_edit_applies_live() {
     let edit = edit_on_node(&linked, &copy, &copy["revision"], &computer);
     assert_eq!(edit.status, StatusCode::CONFLICT, "{}", edit.body);
     assert_eq!(json_of(&edit)["reason"], HUB_MANAGED);
+    let kept = firewall_request(
+        &linked,
+        json!({ "action": "keep_profile", "profile": copy["id"], "revision": copy["revision"] }),
+    );
+    assert_eq!(kept.status, StatusCode::CONFLICT, "{}", kept.body);
+    assert_eq!(json_of(&kept)["reason"], HUB_MANAGED);
 
     at_now(
         rig,

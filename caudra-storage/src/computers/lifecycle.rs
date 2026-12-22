@@ -95,6 +95,10 @@ pub enum LifecycleError {
         "firewall profile `{0}` was detached from its hub; use it as a local profile before editing it"
     )]
     DetachedProfile(String),
+    #[error(
+        "firewall profile `{0}` is still managed by the hub; withdraw it on the hub, then use it as a local profile once it detaches"
+    )]
+    StillOnHub(String),
 }
 
 impl From<SessionError> for LifecycleError {

@@ -405,7 +405,8 @@ impl ComputerStore {
         Ok(detached)
     }
 
-    /// Makes detached profile `profile`, at `expected_revision`, a local one.
+    /// Makes detached profile `profile`, at `expected_revision`, a local one. A local profile
+    /// stays as it is, and a copy the hub still manages is refused.
     pub fn keep_as_local(
         &mut self,
         profile: FirewallProfileId,
@@ -414,10 +415,13 @@ impl ComputerStore {
         let transaction = self.immediate()?;
         let found = profile_in(&transaction, profile)?
             .ok_or_else(|| LifecycleError::missing(PROFILE, profile))?;
-        if found.revision != expected_revision
-            || !matches!(found.source, ProfileSource::Detached { .. })
-        {
-            return Err(LifecycleError::Changed(PROFILE));
+        match found.source {
+            ProfileSource::Hub { .. } => return Err(LifecycleError::StillOnHub(found.name)),
+            _ if found.revision != expected_revision => {
+                return Err(LifecycleError::Changed(PROFILE));
+            }
+            ProfileSource::Local => return Ok(found),
+            ProfileSource::Detached { .. } => (),
         }
         transaction.execute(
             "UPDATE computer_firewall_profiles SET source = 'local', hub = NULL, tenure = NULL, \
@@ -821,6 +825,14 @@ mod tests {
             store.remove_profile(copy.id, copy.revision),
             Err(LifecycleError::HubProfile(_))
         ));
+        assert!(matches!(
+            store.keep_as_local(copy.id, copy.revision),
+            Err(LifecycleError::StillOnHub(_))
+        ));
+        assert_eq!(
+            store.keep_as_local(local.id, local.revision).unwrap(),
+            local
+        );
         let again = store
             .sync_mirrors(
                 HUB,
