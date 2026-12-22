@@ -142,7 +142,10 @@ async fn probe(sandboxes: &Sandboxes, home: &Path, image: &str, nic: bool) -> Re
     } else {
         builder.disable_network()
     };
-    let vm = devices.attach(builder).create_detached().await?;
+    let vm = devices
+        .attach(builder, NodeTransport::Vsock)
+        .create_detached()
+        .await?;
     verify(sandboxes, &devices, nic).await?;
     let pin = fixture(home)?;
     reconcile(sandboxes, &devices, home, &pin, Installation::Installed).await?;
@@ -290,7 +293,10 @@ async fn restore(
             .disable_network()
             .max_duration(LIFETIME)
     };
-    let restored = devices.attach(fresh(FIRST)).create_detached().await?;
+    let restored = devices
+        .attach(fresh(FIRST), NodeTransport::Vsock)
+        .create_detached()
+        .await?;
     verify(sandboxes, devices, false).await?;
     script(&restored, PREPARE, IMAGE_USER).await?;
     script(&restored, RESTRICT, IMAGE_USER).await?;
@@ -400,7 +406,7 @@ async fn linked_disks(sandboxes: &Sandboxes, home: &Path, image: &str) -> Result
     spec.name = FIRST.into();
     spec.source = FreshSource::Capture(capture.clone());
     spec.home = Some(id.to_string());
-    spec.node = Some(id);
+    spec.node = Some((id, NodeTransport::Vsock));
     let pin = fixture(home)?;
     for (mode, action, expected) in [
         ("new", WRITE_NODE, Installation::Installed),

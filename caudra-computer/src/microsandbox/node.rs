@@ -194,17 +194,33 @@ impl NodeDevices {
         })
     }
 
-    pub fn attach(&self, builder: SandboxBuilder) -> SandboxBuilder {
-        self.mounts()
+    pub fn attach(&self, builder: SandboxBuilder, transport: NodeTransport) -> SandboxBuilder {
+        let builder = self
+            .mounts()
             .into_iter()
-            .fold(builder, SandboxBuilder::add_volume_mount)
-            .vsock_route(self.route.clone())
+            .fold(builder, SandboxBuilder::add_volume_mount);
+        match transport {
+            NodeTransport::Vsock => builder.vsock_route(self.route.clone()),
+            NodeTransport::Pipe => builder,
+        }
     }
 
     pub fn attach_disks(&self, builder: SandboxModificationBuilder) -> SandboxModificationBuilder {
         self.mounts()
             .into_iter()
             .fold(builder, SandboxModificationBuilder::mount)
+    }
+
+    pub(super) fn verify_over(
+        &self,
+        transport: NodeTransport,
+        config: &SandboxConfig,
+        home: Option<&Path>,
+    ) -> Result<(), BackendError> {
+        match transport {
+            NodeTransport::Vsock => self.verify(config, home),
+            NodeTransport::Pipe => self.verify_disks_only(config, home),
+        }
     }
 
     pub fn verify(&self, config: &SandboxConfig, home: Option<&Path>) -> Result<(), BackendError> {

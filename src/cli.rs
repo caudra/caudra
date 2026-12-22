@@ -624,7 +624,7 @@ pub enum Command {
         /// links to every paired hub
         #[arg(long = "hub", value_name = "HUB")]
         hubs: Vec<String>,
-        #[arg(long = "forward-computer", value_name = "HUB_ID:COMPUTER_ID", value_parser = parse_forwarding, help = "Let this hub enroll the computer, connect to its node and update or restart the node from a cached build. Repeat for more computers")]
+        #[arg(long = "forward-computer", value_name = "HUB_ID:COMPUTER_ID", value_parser = parse_forwarding, help = "Let this hub enroll the computer, connect to its node, install or restart Caudra in it, and have this machine download Caudra's own Linux build. Repeat for more computers")]
         forwarding: Vec<(NodeId, ComputerId)>,
         /// What a hub lists this machine as when it links for the first
         /// time, the host name by default. A rename on the hub wins

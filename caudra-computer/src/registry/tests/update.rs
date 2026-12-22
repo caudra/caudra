@@ -19,6 +19,7 @@ use super::{
 use crate::backend::Cancel;
 use crate::fake::{CannedExec, FakeBackend};
 use crate::firewall::{Policy, package_mirrors};
+use crate::microsandbox::node::NodeTransport;
 use crate::registry::update::{
     CHECK, DIRECT, FOLLOWER_CHANGED, MIRRORS, MIRRORS_BLOCKED, NO_NETWORK, TEMPORARY,
     UNCHANGED_EXIT, UNSUPPORTED, UNSUPPORTED_EXIT, update_command,
@@ -861,7 +862,7 @@ fn a_template_update_publishes_a_version_its_followers_restart_into() {
         );
         assert_eq!(
             fixture.backend.launches().last().unwrap().node,
-            Some(binding.computer)
+            Some((binding.computer, NodeTransport::Vsock))
         );
         assert_eq!(restarted.len(), 1);
         assert!(restarted[0].name == OTHER && restarted[0].outcome == RestartOutcome::Restarted);

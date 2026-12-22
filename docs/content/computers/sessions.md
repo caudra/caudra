@@ -37,12 +37,12 @@ Turning on Caudra installs it in a private disk of the computer. It spends nothi
 | Template draft or preview | No |
 
 - A template, a clone, or a copy never carries Caudra along. Turn it on again in the new computer.
-- A computer that runs Caudra cannot [move](/docs/computers/#move-and-copy-computers) to another machine. You can copy it.
+- A computer that runs Caudra cannot [move](/docs/computers/#move-and-copy-computers) to another machine. You can copy it, but stop a computer that is linked to a template first. That copy keeps `/home` and starts from the template's system.
 - Sessions run as the image's user, whether [administrator access](/docs/computers/#administrator-access) is allowed or restricted.
 
 ### Turn off Caudra in a computer
 
-**Turn off…** on the **Sessions** tab stops a session that is answering and ends the computer's access to your models. Copies kept on the hub stay. You can no longer open sessions that were kept only in the computer. Removing the computer, or discarding a disposable, does the same.
+**Turn off…** on the **Sessions** tab stops a session that is answering and ends the computer's access to your models. A model request that was already sent may still finish, and its cost counts. Copies kept on the hub stay. You can no longer open sessions that were kept only in the computer. Removing the computer, or discarding a disposable, does the same.
 
 ## Allow models and set limits
 
@@ -51,7 +51,7 @@ Turning on Caudra installs it in a private disk of the computer. It spends nothi
 - The list shows models with a known price, context window, and output limit. Anthropic needs an account with an API key. Your own [custom providers](/docs/providers/#providers-toml) work too, and a local one may have a price of zero. Subscription sign-ins and Amazon Bedrock are not offered.
 - You can allow up to 16 models. The first is used when a program in the computer names none.
 - **Limits for one turn** and **Limits for one day** cap the cost. **More limits** caps tokens, requests, and requests at once.
-- The hub refuses a request before it sends it when the request could go over a limit. A request that was cut off counts with the most it may have cost, because its real cost is unknown.
+- The hub refuses a request before it sends it when the request could go over a limit. It counts a long conversation by its size, so set a turn limit well above the cost of one request. A request that was cut off counts with the most it may have cost, because its real cost is unknown.
 - Saving a change stops a session that is answering in the computer. **Remove access** ends all model use and leaves Caudra installed.
 
 **Who can start a turn** decides whether programs in the computer may ask for one:
@@ -74,8 +74,8 @@ Turning on Caudra installs it in a private disk of the computer. It spends nothi
 
 | Tools | What the agent may do |
 |---|---|
-| `Read only` | Read and search files. This is the default |
-| `Ask first` | Also change files and run commands. Each call waits for your answer on the hub: **Allow once**, **Allow for this turn**, or **Deny** |
+| `Read only` | Read and search files in the session's folder. It runs no commands. This is the default |
+| `Ask first` | Also change files and run commands. Each call waits for your answer on the hub: **Allow once**, **Allow for this turn**, or **Deny**. A command that only reads inside the session's folder does not wait |
 
 The answer appears as the model writes it. Closing the page does not stop the session, and you can open it again from the list. **Stop** ends the turn. To continue, open the session and send another prompt. Each prompt chooses its model and tools anew, so `Ask first` does not carry over.
 
@@ -88,6 +88,7 @@ Sessions in computers have these limits:
 - No subagents, MCP servers, plugins, memory, web tools, or images.
 - `AGENTS.md` files and skills in the project are not loaded. Name the file in your prompt if the agent should read it.
 - A turn ends after 64 steps.
+- One computer answers in up to four sessions at once.
 - A session continues only in the computer it ran in.
 
 ## Where transcripts are kept
@@ -118,7 +119,7 @@ The first form lists the sessions, and the second prints one. For a computer you
 
 In `/computers`, `Enter` opens a session and `Esc` goes back. `n` and `p` move between messages, `y` copies the transcript, and `Ctrl+R` reads the copies again.
 
-Starting a session, allowing models, and answering permission prompts work only from a signed-in browser or phone. Otherwise a program running as you could raise its own limits.
+Starting a session, allowing models, and answering permission prompts need a signed-in browser or phone, and no command does them. This does not stop a program that runs as you on the hub, because it can sign in as you.
 
 ## Ask from inside the computer
 
@@ -183,7 +184,7 @@ A computer on a [linked machine](/docs/computers/#on-linked-machines) can run se
 3. On the hub, [turn on Caudra](#turn-on-caudra-in-a-computer) in the computer.
 
 - Repeat the flag for each computer. It takes IDs, not names or wildcards. `caudra link list` prints the hub's ID, and `caudra computer list --json` the computer's.
-- The flag lets the hub install, update, and restart Caudra in that computer and connect to it. It downloads nothing and allows no model.
+- The flag lets the hub install, update, and restart Caudra in that computer and connect to it. On the hub, **Download** has this machine get the Linux archive of its own Caudra version from the GitHub release. The flag allows no model.
 - Starting the node without the flag ends the hub's access and leaves Caudra installed.
 - The hub pays for the sessions and keeps their copies. The traffic between the hub and Caudra in the computer passes through the linked machine encrypted, but whoever controls that machine controls the computer.
 - A disposable on a linked machine cannot run sessions, because the flag needs the ID of a computer that exists.

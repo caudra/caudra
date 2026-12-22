@@ -17,7 +17,7 @@ use tokio::sync::watch;
 
 use crate::firewall::Policy;
 use crate::machine::{self, Machine};
-use crate::microsandbox::node::{NodeLaunch, NodeProcess};
+use crate::microsandbox::node::{NodeLaunch, NodeProcess, NodeTransport};
 use crate::progress::Report;
 
 /// What a terminal in a computer runs: bash when the image has it, else sh, as a login shell.
@@ -510,7 +510,8 @@ pub struct FreshSpec {
     pub source: FreshSource,
     pub size: Size,
     pub home: Option<String>,
-    pub node: Option<ComputerId>,
+    /// Whose private Caudra disks to attach, and how its Caudra reaches the host.
+    pub node: Option<(ComputerId, NodeTransport)>,
     pub desktop: Option<PublishedPort>,
     pub max_duration: Option<Duration>,
     pub policy: Policy,
@@ -579,7 +580,7 @@ impl FreshSpec {
         if let Some(home) = &self.home {
             disk_id(home)?;
         }
-        if let Some(id) = self.node
+        if let Some((id, _)) = self.node
             && self
                 .home
                 .as_ref()

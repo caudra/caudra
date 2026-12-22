@@ -21,6 +21,7 @@ use crate::backend::{
 };
 use crate::catalog::{CatalogImage, ImageCapabilities};
 use crate::firewall::Policy;
+use crate::microsandbox::node::NodeTransport;
 use crate::progress::{Phase, Progress};
 
 pub(super) mod actions;
@@ -609,12 +610,16 @@ impl Computers {
                 .zip(port)
                 .map(|(guest, host)| PublishedPort { host, guest });
             let (policy, revision) = self.fresh_policy(record.id, initial_policy).await?;
+            let transport = match state.kind {
+                ComputerKind::Disposable => NodeTransport::Pipe,
+                _ => NodeTransport::Vsock,
+            };
             let spec = FreshSpec {
                 name: name.clone(),
                 source,
                 size,
                 home: settings.home_gib.map(|_| record.id.to_string()),
-                node: node.as_ref().map(|node| node.computer),
+                node: node.as_ref().map(|node| (node.computer, transport)),
                 policy,
                 desktop,
                 max_duration,

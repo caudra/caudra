@@ -273,7 +273,7 @@ impl FakeState {
             state: ComputerState::Stopped,
             booted: None,
             home: spec.home.clone(),
-            node: spec.node,
+            node: spec.node.map(|(id, _)| id),
             expires,
             policy: Some(policy),
             enforced: None,

@@ -26,9 +26,11 @@ const NEEDS_INSTALL: i32 = 4;
 const FAILED: &str = "Could not verify or install Caudra on the computer's private disk.";
 const UNSAFE_HOME: &str = "Could not prepare private Caudra state for the computer's user.";
 
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NodeTransport {
+    /// A private route, which stays with the VM until it is removed, so its system cannot be
+    /// captured.
     Vsock,
     Pipe,
 }
@@ -108,7 +110,7 @@ impl MicrosandboxBackend {
     ) -> Result<(), BackendError> {
         let (devices, home, transport) = self.node_devices(name, id, private_home).await?;
         devices
-            .running(&self.sandboxes, name, home.as_deref(), &transport)
+            .running(&self.sandboxes, name, home.as_deref(), transport)
             .await
             .map(drop)
     }
@@ -124,7 +126,7 @@ impl NodeDevices {
         user: &str,
         archive: NodeArchive,
     ) -> Result<Installation, BackendError> {
-        let vm = self.running(sandboxes, name, home, &transport).await?;
+        let vm = self.running(sandboxes, name, home, transport).await?;
         timeout(INSTALL_LIMIT, async {
             if !matches!(user, "ubuntu" | "kali") || run(&vm, PREPARE, &[user]).await? != 0 {
                 return Err(BackendError::Invalid(UNSAFE_HOME.into()));
@@ -140,7 +142,7 @@ impl NodeDevices {
         sandboxes: &Sandboxes,
         name: &str,
         home: Option<&Path>,
-        transport: &NodeTransport,
+        transport: NodeTransport,
     ) -> Result<Sandbox, BackendError> {
         let record = sandboxes
             .get_for_control(name)
@@ -154,10 +156,7 @@ impl NodeDevices {
             .into_iter()
             .flatten()
         {
-            match transport {
-                NodeTransport::Vsock => self.verify(&config, home)?,
-                NodeTransport::Pipe => self.verify_disks_only(&config, home)?,
-            }
+            self.verify_over(transport, &config, home)?;
         }
         sandboxes.get(name).await.map_err(backend_error)
     }

@@ -296,11 +296,13 @@ impl MicrosandboxBackend {
             .pull_policy(PullPolicy::Never);
         let mut builder = with_policy(builder, policy.clone());
         let devices = match spec.node {
-            Some(id) => NodeDevices::provision(&self.context.config().home(), id).await,
+            Some((id, transport)) => NodeDevices::provision(&self.context.config().home(), id)
+                .await
+                .map(|devices| (devices, transport)),
             None => None,
         };
-        if let Some(devices) = &devices {
-            builder = devices.attach(builder);
+        if let Some((devices, transport)) = &devices {
+            builder = devices.attach(builder, *transport);
         }
         if let Some(port) = &spec.desktop {
             builder = builder.port(port.host, port.guest);
@@ -320,8 +322,8 @@ impl MicrosandboxBackend {
             let saved = record.config().map_err(|_| wrong_settings())?;
             let active = record.active_config().map_err(|_| wrong_settings())?;
             for config in [saved, active.ok_or_else(wrong_settings)?] {
-                if let Some(devices) = &devices {
-                    devices.verify(&config, home.as_deref())?;
+                if let Some((devices, transport)) = &devices {
+                    devices.verify_over(*transport, &config, home.as_deref())?;
                 } else if home_mount(&config)? != home.as_deref() {
                     return Err(wrong_settings());
                 }

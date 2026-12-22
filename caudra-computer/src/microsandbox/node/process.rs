@@ -133,7 +133,7 @@ impl MicrosandboxBackend {
             ),
         };
         let vm = devices
-            .running(&self.sandboxes, name, home.as_deref(), &transport)
+            .running(&self.sandboxes, name, home.as_deref(), transport)
             .await?;
         check_launch(&vm, &user, &archive).await?;
         let home = format!("/home/{user}");
