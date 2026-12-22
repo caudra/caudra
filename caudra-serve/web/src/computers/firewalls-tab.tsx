@@ -1,4 +1,4 @@
-import { useId, useState, type FormEvent } from "react"
+import { useId, useState, type FormEvent, type KeyboardEvent } from "react"
 import { LoaderCircleIcon, MonitorIcon, PlusIcon, ReplaceIcon, ServerIcon, ShieldCheckIcon, Trash2Icon } from "lucide-react"
 import { useShallow } from "zustand/react/shallow"
 
@@ -70,7 +70,7 @@ import {
 import { useNodeComputers } from "@/headless/use-computers"
 import { useNodeFirewalls } from "@/headless/use-firewalls"
 import type { NodeId } from "@/lib/node"
-import { isComputerRefusal, machineLabel, nodeFirewalls, nodeOffline, useApp } from "@/store"
+import { isComputerRefusal, machineLabel, nodeComputers, nodeFirewalls, nodeOffline, useApp, type AppState } from "@/store"
 import { EmptyState } from "#web/components/surfaces/empty-state"
 import { ListCard, RowMenu } from "#web/components/surfaces/list-card"
 import { Notice } from "#web/components/surfaces/notice"
@@ -81,6 +81,7 @@ import { Input } from "#web/components/ui/input"
 import { Sheet, SheetBody, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from "#web/components/ui/sheet"
 import { Field } from "#web/env/env-sections"
 import { useFocusReturn } from "#web/hooks/use-focus-return"
+import { isTextField } from "#web/lib/soft-keyboard"
 import { MachineMark } from "#web/nodes/machine-mark"
 import { NO_SELECTION, pick, type Selection } from "#web/workbench/selection"
 import { OFFLINE, OFFLINE_UNLISTED } from "./computer-card"
@@ -91,6 +92,8 @@ import { actionsFor, FailedRead } from "./parts"
 import { ProfilesBulkBar, type ChosenProfile } from "./profile-selection"
 
 const NEW_PROFILE_POLICY = policyOf("restricted", [])
+/** With Ctrl or Command, chooses every profile the tab shows. */
+const SELECT_ALL_KEY = "a"
 
 /** Whether the bar can take a machine's profile: its own or a detached copy, never a hub's live copy. */
 const selectable = (profile: FirewallProfile) => sourceOf(profile).kind !== "hub"
@@ -495,9 +498,15 @@ function MachineSection({ node, choosing }: { node: NodeId; choosing: Choosing }
   )
 }
 
-/** Each machine's own profiles across the tab, in the order shown, which the bar can move to the hub or delete. */
+/** Whether `node`'s section shows its profiles: it is online and the page read both its firewalls and its computers. */
+function showsProfiles(state: AppState, node: NodeId): boolean {
+  const computers = nodeComputers(state, node)
+  return !nodeOffline(state, node) && nodeFirewalls(state, node).error === null && computers.listing !== null && computers.error === null
+}
+
+/** Each machine's own profiles the tab shows, in the order shown, which the bar can move to the hub or delete. */
 function useChoosable(machines: readonly NodeId[]): ChosenProfile[] {
-  const catalogs = useApp(useShallow((state) => machines.map((node) => nodeFirewalls(state, node).catalog)))
+  const catalogs = useApp(useShallow((state) => machines.map((node) => (showsProfiles(state, node) ? nodeFirewalls(state, node).catalog : null))))
   return machines.flatMap((node, index) => {
     const catalog = catalogs[index]
     if (catalog?.state !== "ready") return []
@@ -511,6 +520,8 @@ export function FirewallsTab({ machines, editing, edit }: { machines: NodeId[]; 
   const choosable = useChoosable(machines)
   const [selection, setSelection] = useState<Selection>(NO_SELECTION)
   const keys = choosable.map((item) => item.key)
+  const shown = [...selection.paths].filter((key) => keys.includes(key))
+  if (shown.length !== selection.paths.size) setSelection({ paths: new Set(shown), anchor: selection.anchor !== null && keys.includes(selection.anchor) ? selection.anchor : null })
   const chosen = choosable.filter((item) => selection.paths.has(item.key))
   const grouped = machines.length > 1
   const choosing: Choosing = {
@@ -518,8 +529,18 @@ export function FirewallsTab({ machines, editing, edit }: { machines: NodeId[]; 
     select: (key, adding) => setSelection((current) => pick(current, keys, key, adding ? "add" : "toggle")),
     editOnHub: edit,
   }
+  const shortcuts = (event: KeyboardEvent<HTMLDivElement>) => {
+    if (event.defaultPrevented || !(event.target instanceof Element) || !event.currentTarget.contains(event.target) || isTextField(event.target)) return
+    if (event.key === "Escape" && chosen.length > 0) {
+      event.preventDefault()
+      setSelection(NO_SELECTION)
+    } else if (event.key.toLowerCase() === SELECT_ALL_KEY && (event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey && keys.length > 0) {
+      event.preventDefault()
+      setSelection({ paths: new Set(keys), anchor: selection.anchor })
+    }
+  }
   return (
-    <div className="flex flex-col gap-6">
+    <div className="flex flex-col gap-6" onKeyDown={shortcuts}>
       <HubProfiles grouped={grouped} editing={editing} edit={edit} />
       {grouped ? machines.map((node) => <MachineSection key={node} node={node} choosing={choosing} />) : <MachineFirewalls node={machines[0]!} choosing={choosing} />}
       <ProfilesBulkBar

@@ -16,6 +16,7 @@ const PYPI = "pypi.org"
 const GITHUB = "github.com"
 const PROFILE_ADDRESS = /[?&]profile=/
 const DEVICE_TOKEN = "caudra-device-token"
+const SELECT_ALL = "ControlOrMeta+a"
 const INTERNET = { version: 1, mode: "internet", rules: [] as [] }
 const OFFLINE = { version: 1, mode: "offline", rules: [] as [] }
 const nodeComputers = (node: string) => `/api/n/${node}/computers`
@@ -238,8 +239,16 @@ test("hub firewall profiles reach a linked machine, take over its own, and leave
       const row = profileRow(there, own)
       await expect(row).toHaveAttribute("data-source", "local")
       await expect(profileRow(there, shared).getByTestId("profile-select")).toHaveCount(0)
-      await row.getByTestId("profile-select").click()
+      const choose = row.getByTestId("profile-select")
       const bar = page.getByTestId("profiles-bulk-bar")
+      await choose.focus()
+      await page.keyboard.press(SELECT_ALL)
+      await expect(choose).toBeChecked()
+      await expect(bar).toBeVisible()
+      await page.keyboard.press("Escape")
+      await expect(choose).not.toBeChecked()
+      await expect(bar).toBeHidden()
+      await choose.click()
       await expect(bar).toBeVisible()
       await expectNoOverflow(page)
       await shot(page, "selected", info)
