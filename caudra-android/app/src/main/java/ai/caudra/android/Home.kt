@@ -17,6 +17,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -41,10 +42,12 @@ import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.FrontHand
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.NotificationsActive
+import androidx.compose.material.icons.rounded.NotificationsOff
 import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.PendingActions
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Terminal
+import androidx.compose.material.icons.rounded.ViewKanban
 import androidx.compose.material3.Card
 import androidx.compose.material3.Button
 import androidx.compose.material3.CardDefaults
@@ -165,7 +168,7 @@ internal fun Home(sessions: List<Session>, last: String?, open: (Session) -> Uni
             }
         }
         if (lead == null) {
-            item { Text("Start a chat here. Caudra works on your computer and asks you here when it needs an answer.", color = MaterialTheme.colorScheme.onSurfaceVariant) }
+            item { Text("Start a chat to put an agent to work. Requests for your input will appear here.", color = MaterialTheme.colorScheme.onSurfaceVariant) }
         } else {
             item(lead.key) { Priority(lead) { open(lead) } }
         }
@@ -207,7 +210,7 @@ internal fun OfflineHome(copy: SavedSessions?, reconnect: () -> Unit) {
     LazyColumn(contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp)) {
         item {
             Heading("You’re offline")
-            Text("Reconnect to see what’s happening on your computer.")
+            Text("Reconnect to see the latest activity on your hub.")
             Button(reconnect, Modifier.padding(vertical = 16.dp)) { Text("Reconnect") }
         }
         if (copy != null && copy.rows.isNotEmpty()) {
@@ -305,16 +308,16 @@ private fun SessionActions(session: Session, menu: MutableState<Boolean>, follow
             if (follow != null) DropdownMenuItem(text = { Text(follow.label) }, enabled = follow.enabled, onClick = {
                 menu.value = false
                 follow.click()
-            })
+            }, leadingIcon = { Icon(if (follow.following) Icons.Rounded.NotificationsOff else Icons.Rounded.NotificationsActive, null) })
             if (arrange != null) {
                 DropdownMenuItem(text = { Text(session.pinLabel) }, onClick = {
                     menu.value = false
                     arrange(session, SessionChange.Pin)
-                })
+                }, leadingIcon = { Icon(Icons.Rounded.PushPin, null) })
                 DropdownMenuItem(text = { Text(ARCHIVE) }, enabled = session.archivable, onClick = {
                     menu.value = false
                     arrange(session, SessionChange.Archive)
-                })
+                }, leadingIcon = { Icon(Icons.Rounded.Archive, null) })
             }
         }
     }
@@ -471,7 +474,7 @@ internal fun SessionSwitcher(sessions: List<Session>, current: String, dismiss: 
 internal fun Workspace(sessions: List<Session>, filter: Filter, changeFilter: (Filter) -> Unit, open: (Session) -> Unit,
     change: ((Session, SessionChange) -> Unit)? = null, archived: (() -> Unit)? = null,
     project: String? = null, select: (String?) -> Unit = {}, refresh: Int = 0, files: ((Place) -> Unit)? = null,
-    initialProjects: Boolean = false, load: suspend () -> Catalog = { Catalog(emptyList()) }) {
+    initialProjects: Boolean = false, board: ((Place) -> Unit)? = null, load: suspend () -> Catalog = { Catalog(emptyList()) }) {
     var query by rememberSaveable { mutableStateOf("") }
     var projects by rememberSaveable { mutableStateOf(initialProjects) }
     var catalog by remember { mutableStateOf<Catalog?>(null) }
@@ -509,8 +512,12 @@ internal fun Workspace(sessions: List<Session>, filter: Filter, changeFilter: (F
             if (project != null) {
                 selected?.let { Text("${it.machine} · ${it.root}", style = MaterialTheme.typography.bodyMedium) }
                 if (selected == null && catalog != null) Text("This checkout is no longer available.")
-                Row {
+                FlowRow {
                     TextButton({ select(null); query = ""; changeFilter(Filter.All) }) { Text("All projects") }
+                    if (selected != null && board != null) TextButton({ board(selected) }) {
+                        Icon(Icons.Rounded.ViewKanban, null, Modifier.size(18.dp))
+                        Text("Board", Modifier.padding(start = 8.dp))
+                    }
                     if (selected != null && selected.project.isNotBlank() && files != null) TextButton({ files(selected) }) {
                         Icon(Icons.Rounded.FolderOpen, null, Modifier.size(18.dp))
                         Text("Files", Modifier.padding(start = 8.dp))

@@ -8,7 +8,7 @@ import type { ActionLogView } from "../client/src/lib/action-log"
 import { choosePlace, openPlacePicker } from "./actions"
 import { linkNode, nodeMachine, runtime, stop } from "./linked-machine"
 import { openServerPage } from "./settings"
-import { SMOKE_PROMPT, SMOKE_REPLY } from "./model"
+import { SMOKE_PROMPT, SMOKE_REPLY, THINK_PROMPT, THINK_REPLY, THINK_TEXT } from "./model"
 import { chooseTab, openNewTab } from "./tabs"
 
 const exec = promisify(execFile)
@@ -21,6 +21,11 @@ const FOLLOW_UP_TEXT = "Say that once more for the private follow-up."
 const BUN = process.versions.bun === undefined ? "bun" : process.execPath
 const FIXTURE = "fixture.txt"
 const CONTENT = "Hello from a private fixture."
+const CHAT_OPTIONS = "Chat options"
+const EFFORT_PICKER = "picker-effort"
+const PERMISSIONS_PICKER = "picker-permissions"
+const ASK = "Ask"
+const YOLO = "YOLO"
 
 async function signIn(page: Page) {
   const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
@@ -119,6 +124,32 @@ test("the selected linked node runs the private read without opening a session",
   } finally {
     await stop(linked.node)
   }
+})
+
+test("an incognito chat picks its effort and permissions in the composer and shows its thinking before the answer", async ({ page }, info) => {
+  test.setTimeout(120_000)
+  const root = await projectRoot(`incognito-options-${info.project.name}`)
+  await signIn(page)
+  const chat = await startIncognito(page, root, SMOKE_PROMPT)
+  await expect(chat.getByTestId("message-list").getByText(SMOKE_REPLY)).toBeVisible()
+
+  const options = chat.getByRole("group", { name: CHAT_OPTIONS })
+  await expect(options.getByTestId(EFFORT_PICKER)).toBeVisible()
+  const permissions = options.getByTestId(PERMISSIONS_PICKER)
+  await expect(permissions).toHaveText(ASK)
+  await permissions.click()
+  await page.getByRole("option", { name: YOLO, exact: true }).click()
+  await expect(permissions).toHaveText(YOLO)
+
+  await chat.getByRole("textbox", { name: FOLLOW_UP }).fill(THINK_PROMPT)
+  await chat.getByRole("button", { name: SEND }).click()
+  await expect(chat.getByTestId("thought").last()).toContainText(THINK_TEXT.split("\n").at(-1)!)
+  await expect(chat.getByTestId("message-list").getByText(THINK_REPLY)).toHaveCount(0)
+  const { modelOrigin } = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
+  await page.request.post(`${modelOrigin}/release`)
+  await expect(chat.getByTestId("message-list").getByText(THINK_REPLY)).toBeVisible()
+  await expect(permissions).toHaveText(YOLO)
+  if (info.project.name === "desktop") await page.screenshot({ path: info.outputPath("incognito-options.png") })
 })
 
 test("closing an incognito chat discards it and hands the keyboard to the tab shown next", async ({ page }, info) => {

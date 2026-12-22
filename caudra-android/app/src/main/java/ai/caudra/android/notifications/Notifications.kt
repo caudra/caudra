@@ -49,6 +49,7 @@ import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -159,17 +160,22 @@ private fun Context.settings(promotion: Boolean = false, sessions: Boolean = fal
 }
 
 @Composable
-internal fun NotificationSetup(push: PushManager, computer: String, settings: () -> Unit) {
+internal fun NotificationSetup(push: PushManager, hub: String, settings: () -> Unit) {
     val status by push.status.collectAsStateWithLifecycle()
+    val enable = rememberEnableAlerts(push, status.serverId) { granted ->
+        if (granted) settings() else push.decline()
+    }
     if (!status.offer) return
-    NotificationOffer(computer, status.channels, push::decline) { service ->
-        if (service != null) push.enable(service.id) else push.decline()
-        settings()
+    NotificationOffer(hub, status.channels, push::decline) { service ->
+        if (service != null) enable(service) else {
+            push.decline()
+            settings()
+        }
     }
 }
 
 @Composable
-internal fun NotificationOffer(computer: String, channels: List<PushChannel>, decline: () -> Unit, select: (PushChannel?) -> Unit) {
+internal fun NotificationOffer(hub: String, channels: List<PushChannel>, decline: () -> Unit, select: (PushChannel?) -> Unit) {
     val service = defaultChannel(channels)
     val choosing = service == null && channels.isNotEmpty()
     val explanation = when {
@@ -183,12 +189,12 @@ internal fun NotificationOffer(computer: String, channels: List<PushChannel>, de
         title = { Text("Get session alerts?") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text(computer, style = MaterialTheme.typography.titleMedium)
+                Text(hub, style = MaterialTheme.typography.titleMedium)
                 Text("Get notified when a session needs your input or finishes while you’re away. $explanation")
                 if (choosing) channels.forEach { option ->
                     Button({ select(option) }, Modifier.fillMaxWidth()) { Text("Use ${option.name}") }
                 }
-                Text("To change this later, tap the computer name, then Settings and Notifications.")
+                Text("To change this later, tap the hub name, then Settings and Notifications.")
             }
         },
         confirmButton = {
@@ -212,52 +218,67 @@ internal fun LiveProgressSettings() {
     }
     HorizontalDivider()
     Text("Live progress", style = MaterialTheme.typography.titleMedium)
-    Text("Press and hold a session or tap the bell in a chat to follow one turn in Android notifications. If the session is idle, the turn must start within two minutes. You can follow up to eight sessions per computer.", style = MaterialTheme.typography.bodyMedium)
+    Text("Press and hold a session or tap the bell in a chat to follow one turn in Android notifications. If the session is idle, the turn must start within two minutes. You can follow up to eight sessions per hub.", style = MaterialTheme.typography.bodyMedium)
     Preference("Follow turns I start on this phone", follow) { follow = it; store.followTurns = it }
     if (promotion == "blocked") TextButton({ context.settings(true) }) { Text("Allow live updates in Android settings") }
 }
 
 @Composable
-private fun Registration(push: PushManager, status: PushStatus) {
+private fun rememberEnableAlerts(push: PushManager, serverId: String?, result: (Boolean) -> Unit): (PushChannel) -> Unit {
     val context = LocalContext.current
-    var change by remember { mutableStateOf<PushChannel?>(null) }
-    var channel by remember(status.serverId) { mutableStateOf<String?>(null) }
-    var denied by remember { mutableStateOf(false) }
+    var channel by rememberSaveable(serverId) { mutableStateOf<String?>(null) }
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        denied = !granted
-        if (granted && status.serverId == push.status.value.serverId) channel?.let(push::enable)
+        val selected = channel ?: return@rememberLauncherForActivityResult
         channel = null
+        if (serverId == push.status.value.serverId) {
+            if (granted) push.enable(selected)
+            result(granted)
+        }
     }
-    fun enable(option: PushChannel) {
+    return { option ->
         when {
-            status.serverId != push.status.value.serverId -> return
-            NotificationManagerCompat.from(context).areNotificationsEnabled() -> push.enable(option.id)
-            Build.VERSION.SDK_INT >= 33 && !denied -> {
+            serverId != push.status.value.serverId -> Unit
+            NotificationManagerCompat.from(context).areNotificationsEnabled() -> {
+                push.enable(option.id)
+                result(true)
+            }
+            Build.VERSION.SDK_INT >= 33 -> {
                 channel = option.id
                 permission.launch(Manifest.permission.POST_NOTIFICATIONS)
             }
             else -> context.settings()
         }
     }
+}
+
+@Composable
+private fun Registration(push: PushManager, status: PushStatus) {
+    val context = LocalContext.current
+    var change by remember { mutableStateOf<PushChannel?>(null) }
+    var denied by remember { mutableStateOf(false) }
+    val request = rememberEnableAlerts(push, status.serverId) { denied = !it }
+    fun enable(option: PushChannel) {
+        if (denied && !NotificationManagerCompat.from(context).areNotificationsEnabled()) context.settings() else request(option)
+    }
     if (denied) TextButton({ context.settings() }) { Text("Allow notifications in Android settings") }
     if (status.channels.isEmpty()) {
         Text("No push service found. Install a UnifiedPush distributor such as ntfy, then check again.")
         OutlinedButton(push::sync) { Text("Check again") }
     } else {
-        Text("Get alerts when a session needs you or finishes. The push service carries encrypted alerts for all computers on this phone.")
+        Text("Get alerts when a session needs you or finishes. The push service carries encrypted alerts for all hubs on this phone.")
         val switching = status.channels.any { it.saved }
         status.channels.forEach { option ->
             Button({ if (switching && !option.saved) change = option else enable(option) }) { Text("Use ${option.name}") }
         }
     }
     change?.let { option ->
-        ConfirmSetting("Switch to ${option.name}?", "This changes the push service for every computer on this phone. Alerts may pause while they reconnect.",
+        ConfirmSetting("Switch to ${option.name}?", "This changes the push service for every hub on this phone. Alerts may pause while they reconnect.",
             "Switch", { change = null }) { enable(option) }
     }
 }
 
 @Composable
-internal fun Notifications(push: PushManager, computer: String) {
+internal fun Notifications(push: PushManager, hub: String) {
     val context = LocalContext.current
     val status by push.status.collectAsStateWithLifecycle()
     var allowed by remember { mutableStateOf(false) }
@@ -281,7 +302,7 @@ internal fun Notifications(push: PushManager, computer: String) {
         Text("Session alerts via ${service?.name ?: "the push service"}", style = MaterialTheme.typography.titleMedium)
         DeliverySettings()
     } else if (!status.loading) Registration(push, status)
-    if (status.enabled) TextButton({ disable = true }) { Text("Turn off for this computer") }
+    if (status.enabled) TextButton({ disable = true }) { Text("Turn off for this hub") }
     HorizontalDivider()
     TextButton({ context.settings() }) { Text("Android notification settings") }
     if (status.registered && allowed && !blocked) {
@@ -289,7 +310,7 @@ internal fun Notifications(push: PushManager, computer: String) {
         if (!testing) TextButton({ testing = true }) { Text("Missing alerts?") }
         else OutlinedButton(push::test, enabled = !status.loading) { Text("Send test notification") }
     }
-    if (disable) ConfirmSetting("Turn off alerts for $computer?", "This also removes its live progress cards. Other computers won’t change.",
+    if (disable) ConfirmSetting("Turn off alerts for $hub?", "This also removes its live progress cards. Other hubs won’t change.",
         "Turn off", { disable = false }, push::disable)
 }
 

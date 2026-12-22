@@ -86,7 +86,7 @@ internal fun Destination(state: ChatState, controller: ChatController) {
         Column(Modifier.padding(horizontal = 24.dp).imePadding()) {
             Text("Choose a checkout", style = MaterialTheme.typography.titleLarge)
             OutlinedTextField(query, { query = it }, Modifier.fillMaxWidth().padding(vertical = 12.dp), singleLine = true,
-                placeholder = { Text("Search projects, branches or computers") })
+                placeholder = { Text("Search projects, branches or nodes") })
             val choices = state.places.filter { it.matches(query) }
             LazyColumn(Modifier.weight(1f, fill = false)) {
                 if (choices.isEmpty()) item { Text("No matching checkouts") }

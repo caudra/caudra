@@ -344,9 +344,12 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::slice;
     use std::sync::Mutex;
+    use std::time::Duration;
 
     use caudra_config::decisions::DecisionsConfig;
-    use caudra_config::{AgentConfig, DefaultEffect, PermissionsConfig};
+    use caudra_config::{
+        AgentConfig, DefaultEffect, Effect, PermissionRule, PermissionsConfig, ToolKey,
+    };
     use caudra_providers::provider::{BoxFuture, Provider};
     use caudra_providers::{
         CacheKey, ContentBlock, DOCUMENT_OMITTED_PREFIX, DocumentSource, ImageMediaType, Message,
@@ -376,7 +379,7 @@ mod tests {
     use crate::code::tool_module::READ_ONLY_UNAVAILABLE;
     use crate::context::{ContextKey, ContextStore};
     use crate::decisions::Decisions;
-    use crate::incognito::{Relay, Update};
+    use crate::incognito::{Control, Decision, Relay, Update};
     use crate::mcp::recognised_stub_session;
     use crate::memory::compactor::Ledger;
     use crate::permissions::{PermissionManager, PermissionMode};
@@ -646,11 +649,33 @@ mod tests {
             replies: VecDeque<Result<StreamResponse, AgentError>>,
             mode: PermissionMode,
         ) -> Self {
+            Self::deciding(replies, mode, vec![])
+        }
+
+        /// Asks before running `command` in the shell while in Ask mode.
+        fn asking(command: &str, responses: Vec<StreamResponse>) -> Self {
+            let ask = PermissionRule {
+                tool: ToolKey::native(SHELL_TOOL_NAME),
+                scope: Some(command.into()),
+                effect: Effect::Ask,
+            };
+            Self::deciding(
+                responses.into_iter().map(Ok).collect(),
+                PermissionMode::Ask,
+                vec![ask],
+            )
+        }
+
+        fn deciding(
+            replies: VecDeque<Result<StreamResponse, AgentError>>,
+            mode: PermissionMode,
+            rules: Vec<PermissionRule>,
+        ) -> Self {
             let (tx, events) = flume::unbounded();
             let permissions = Arc::new(PermissionManager::new_nonpersistent(
                 PermissionsConfig {
                     default: DefaultEffect::Allow,
-                    rules: vec![],
+                    rules,
                     ..Default::default()
                 },
                 PathBuf::from(PROJECT),
@@ -1074,6 +1099,7 @@ mod tests {
             rx: fixture.events,
             events: &events,
             decisions: flume::unbounded().1,
+            allows_yolo: true,
             steps: Mutex::new(None),
         };
         let mut history = History::default();
@@ -1124,6 +1150,7 @@ mod tests {
         }
     }
 
+    const PROMPT_WAIT: Duration = Duration::from_secs(10);
     const START_STEP: &str = "start";
     const DONE_STEP: &str = "done";
 
@@ -1159,6 +1186,7 @@ mod tests {
             rx: fixture.events,
             events: &events,
             decisions: flume::unbounded().1,
+            allows_yolo: true,
             steps: Mutex::new(Some(Box::new(NamedSteps))),
         };
         smol::block_on(relay.answer(
@@ -1186,6 +1214,69 @@ mod tests {
             updates
                 .iter()
                 .any(|update| matches!(update, Update::Usage { .. }))
+        );
+    }
+
+    #[test_case(true ; "allowed")]
+    #[test_case(false ; "capped")]
+    fn yolo_mid_turn_settles_a_prompt_only_where_allowed(allows_yolo: bool) {
+        let root = TempDir::new().unwrap();
+        let fixture = Fixture::asking(
+            READ_ONLY_COMMAND,
+            calling(
+                SHELL_TOOL_NAME,
+                json!({COMMAND_FIELD: READ_ONLY_COMMAND}),
+                0,
+            ),
+        );
+        let (events, updates) = flume::unbounded();
+        let (control, decisions) = flume::unbounded();
+        let relay = Relay {
+            ledger: Ledger {
+                state: StateDir::from_path(root.path().join(STATE_DIR)),
+                cwd: PROJECT.into(),
+            },
+            rx: fixture.events,
+            events: &events,
+            decisions,
+            allows_yolo,
+            steps: Mutex::new(Some(Box::new(NamedSteps))),
+        };
+        let steer = async {
+            loop {
+                if let Update::Permission { id, .. } = updates.recv_async().await.unwrap() {
+                    control.send(Control::Yolo(true)).unwrap();
+                    if !allows_yolo {
+                        let deny = Decision {
+                            id: id.clone(),
+                            allow: false,
+                        };
+                        control.send(deny.into()).unwrap();
+                    }
+                    return id;
+                }
+            }
+        };
+        let mut history = History::default();
+        let (reply, asked) = smol::block_on(future::or(
+            future::zip(
+                relay.answer(&fixture.ctx, &fixture.prefix, &mut history, QUESTION.into()),
+                steer,
+            ),
+            async {
+                smol::Timer::after(PROMPT_WAIT).await;
+                panic!("the read never settled");
+            },
+        ));
+        assert_eq!(reply.unwrap(), ANSWER);
+        let (content, error) = result(&history);
+        assert_eq!(error, !allows_yolo, "{content}");
+        assert_eq!(content.contains(RAN), allows_yolo);
+        assert_eq!(fixture.ctx.permissions.is_yolo(), allows_yolo);
+        assert!(
+            updates
+                .try_iter()
+                .any(|update| matches!(update, Update::Settled { id } if id == asked))
         );
     }
 
@@ -1634,6 +1725,7 @@ mod tests {
             rx: fixture.events,
             events: &flume::unbounded().0,
             decisions: flume::unbounded().1,
+            allows_yolo: true,
             steps: Mutex::new(None),
         };
         let mut history = History::default();

@@ -2,12 +2,21 @@ package ai.caudra.android
 
 import android.view.Window
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.material3.Icon
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
 
 private val daylight = lightColorScheme(
@@ -50,4 +59,10 @@ internal fun AppTheme(window: Window, content: @Composable () -> Unit) {
 @Composable
 fun CaudraTheme(dark: Boolean = isSystemInDarkTheme(), content: @Composable () -> Unit) {
     MaterialTheme(colorScheme = if (dark) night else daylight, content = content)
+}
+
+@Composable
+internal fun RowScope.ActionLabel(icon: ImageVector, label: String, color: Color = LocalContentColor.current) {
+    Icon(icon, null, Modifier.size(18.dp), tint = color)
+    Text(label, Modifier.padding(start = 6.dp), color = color)
 }

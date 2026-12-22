@@ -4,6 +4,12 @@ import ai.caudra.android.network.HardwareUnavailable
 import ai.caudra.android.network.LockAction
 import ai.caudra.android.network.PairingVault
 import ai.caudra.android.network.ServerClient
+import ai.caudra.android.notifications.TrackerApplication
+import ai.caudra.push.AnswerKeys
+import ai.caudra.push.LiveStore
+import ai.caudra.push.Previews
+import ai.caudra.push.notificationPreviews
+import android.app.Instrumentation
 import android.app.KeyguardManager
 import android.content.ContextWrapper
 import android.os.Build
@@ -12,7 +18,9 @@ import java.io.File
 import java.io.IOException
 import java.util.UUID
 import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
@@ -38,6 +46,32 @@ class PairingVaultTest {
             assertThrows(IllegalStateException::class.java) { vault.challenge(LockAction.Disable) }
             assertArrayEquals(truncated, file.readBytes())
         } finally {
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test fun lockedHubAllowsChosenPreviewsButNotHubAccessOrNotificationAnswers() {
+        val directory = File(app.cacheDir, UUID.randomUUID().toString())
+        val context = object : ContextWrapper(app) {
+            val isolated by lazy { Instrumentation.newApplication(TrackerApplication::class.java, this) as TrackerApplication }
+            override fun getApplicationContext() = isolated
+            override fun getNoBackupFilesDir() = directory
+            override fun getSharedPreferences(name: String, mode: Int) = app.getSharedPreferences(directory.name, mode)
+        }
+        directory.mkdir()
+        try {
+            File(directory, "pairings.v1").writeText("Caudra lock v1\n")
+            assertTrue(context.isolated.vault.access.value.locked)
+            assertThrows(IOException::class.java) { ServerClient(context) {}.servers() }
+            assertFalse(context.isolated.phone.value.screenSecurity)
+            assertEquals(Previews.Full, context.notificationPreviews)
+            for (choice in Previews.entries) {
+                LiveStore(context).previews = choice
+                assertEquals(choice, context.notificationPreviews)
+                assertNull(AnswerKeys.read(context, "hub"))
+            }
+        } finally {
+            app.deleteSharedPreferences(directory.name)
             directory.deleteRecursively()
         }
     }

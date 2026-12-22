@@ -1,5 +1,6 @@
 package ai.caudra.android.chat
 
+import ai.caudra.android.ActionLabel
 import ai.caudra.android.detectSideSwipe
 import ai.caudra.android.hintTop
 import ai.caudra.android.rememberSlide
@@ -30,6 +31,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.DisableSelection
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Code
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.automirrored.rounded.FactCheck
+import androidx.compose.material.icons.rounded.FormatQuote
+import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.MoreHoriz
@@ -191,32 +197,32 @@ private fun RowActions(
 ) {
     val context = LocalContext.current
     DropdownMenu(true, close) {
-        if (details != null) DropdownMenuItem({ Text(EXECUTION_DETAILS) }, { close(); details() })
+        if (details != null) DropdownMenuItem({ Text(EXECUTION_DETAILS) }, { close(); details() }, leadingIcon = { Icon(Icons.Rounded.Info, null) })
         sources.forEach { source ->
             val action = when (source.label) {
                 "Tool call" -> "Copy input"
                 "Tool result" -> "Copy output"
                 else -> "Copy"
             }
-            DropdownMenuItem({ Text(action) }, { close(); copy(action, source.text) })
+            DropdownMenuItem({ Text(action) }, { close(); copy(action, source.text) }, leadingIcon = { Icon(Icons.Rounded.ContentCopy, null) })
         }
         if (entry is Message && entry.role == Role.Agent) {
             DropdownMenuItem({ Text("Copy as Markdown") }, {
                 close()
                 copy("Markdown", if (entry.text.length <= MAX_ACTION_CHARS) closeOpenBlocks(entry.text) else entry.text)
-            })
+            }, leadingIcon = { Icon(Icons.Rounded.Code, null) })
         }
         if (inPager) return@DropdownMenu
         if (entry is Message) DropdownMenuItem({ Text("Cite in composer") }, {
             close()
             if (entry.text.length > MAX_ACTION_CHARS) Toast.makeText(context, ACTION_TOO_LARGE, Toast.LENGTH_LONG).show()
             else cite(quoteMessage(entry.text))
-        }, enabled = enabled)
+        }, leadingIcon = { Icon(Icons.Rounded.FormatQuote, null) }, enabled = enabled)
         if (sources.isNotEmpty()) DropdownMenuItem({ Text("Review passages") }, {
             close()
             if (sources.any { it.text.length > MAX_ACTION_CHARS }) Toast.makeText(context, ACTION_TOO_LARGE, Toast.LENGTH_LONG).show()
             else review(sources)
-        }, enabled = enabled)
+        }, leadingIcon = { Icon(Icons.AutoMirrored.Rounded.FactCheck, null) }, enabled = enabled)
     }
 }
 
@@ -307,7 +313,7 @@ internal fun CodeBlock(block: Block.Code, copyLabel: String? = null) {
 @Composable
 internal fun CopyCode(label: String, text: String) {
     val copy = copyText()
-    TextButton({ copy(label, text) }, enabled = text.isNotEmpty()) { Text(label) }
+    TextButton({ copy(label, text) }, enabled = text.isNotEmpty()) { ActionLabel(Icons.Rounded.ContentCopy, label) }
 }
 
 @Composable
@@ -331,7 +337,7 @@ private fun copyText(): (String, String) -> Unit {
 }
 
 @Composable
-private fun Thought(text: String, streaming: Boolean) {
+internal fun Thought(text: String, streaming: Boolean, privateChat: Boolean = false) {
     val colors = MaterialTheme.colorScheme
     var open by rememberSaveable { mutableStateOf(true) }
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -346,7 +352,7 @@ private fun Thought(text: String, streaming: Boolean) {
             Icon(if (open) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore, null, Modifier.size(18.dp), tint = colors.onSurfaceVariant)
         }
         if (open) CompositionLocalProvider(LocalContentColor provides colors.onSurfaceVariant) {
-            Markdown(text, Modifier.padding(start = 26.dp), streaming = streaming)
+            Markdown(text, Modifier.padding(start = 26.dp), privateChat = privateChat, streaming = streaming)
         }
     }
 }

@@ -218,6 +218,7 @@ pylint:
 	ty check scripts/
 
 distribution-tests:
+	$(PYTHON) scripts/test-ci-gate.py
 	$(PYTHON) scripts/test-ci-runners.py
 	$(PYTHON) scripts/test-runner-check.py
 	$(PYTHON) scripts/test-sweep-target.py
@@ -225,6 +226,7 @@ distribution-tests:
 	$(PYTHON) scripts/test-time-command.py
 	$(PYTHON) scripts/test-make.py
 	$(PYTHON) scripts/test-nextest.py
+	$(PYTHON) scripts/test-nextest-trial.py
 	$(PYTHON) scripts/test-changed-tests.py
 	$(PYTHON) scripts/test-changed-lint.py
 	$(PYTHON) scripts/test-host-jobserver.py
@@ -233,6 +235,8 @@ distribution-tests:
 	$(PYTHON) scripts/test-build-attribution.py
 	$(PYTHON) scripts/test-install.py
 	$(PYTHON) scripts/test-release.py
+	$(PYTHON) scripts/test-relay-inputs.py
+	$(PYTHON) scripts/test-relay-release.py
 	$(PYTHON) scripts/test-persisted-formats.py
 	$(PYTHON) scripts/test-feature-parity.py
 	$(PYTHON) scripts/test-check-syntax-locks.py

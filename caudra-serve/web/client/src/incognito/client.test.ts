@@ -14,6 +14,8 @@ const TEXT_ONLY = { version: 1 }
 const STEPS = { version: 1, versions: [1, 2] }
 const CALL = "call-1"
 const ITEM = { kind: "user", text: SECRET }
+const EFFORT = "high"
+const APPROVAL = "approval"
 
 function socket() {
   const listeners = new Listeners()
@@ -154,6 +156,57 @@ test("a machine that answers in steps streams them, skips the ones this page doe
   chats.send(id)
   const second = await opened()
   expect(second.sent).toEqual([{ version: 2, cwd: PLACE.cwd, question: FOLLOW_UP, items: [ITEM], chat: body!.chat }])
+})
+
+test("a machine that offers YOLO hears the switch mid-turn, settles prompts, and runs the next turn at the chosen effort", async () => {
+  const { chats, opened } = setup(undefined, { ...STEPS, yolo: true })
+  expect(await chats.available(SELF_NODE)).toBe(true)
+  const id = chats.start({ ...PLACE, text: SECRET, effort: EFFORT })
+  const first = await opened()
+  expect(first.sent[0]).toMatchObject({ version: 2, effort: EFFORT })
+  expect(first.sent[0]).not.toHaveProperty("yolo")
+  first.message({ type: "permission", id: APPROVAL, tool: "file_read", detail: "Read README" })
+  chats.yolo(id, true)
+  expect(first.sent.at(-1)).toEqual({ type: "yolo", on: true })
+  first.message({ type: "settled", id: APPROVAL })
+  expect(chats.getState()[id]?.permissions).toEqual([])
+  first.message({ type: "done", answer: REPLY })
+  chats.draft(id, FOLLOW_UP)
+  chats.send(id)
+  const second = await opened()
+  expect(second.sent[0]).toMatchObject({ effort: EFFORT, yolo: true })
+})
+
+test("a switch made before the machine has the question reaches it right after, and one made after the turn never does", async () => {
+  const { chats, opened } = setup(undefined, { ...STEPS, yolo: true })
+  await chats.available(SELF_NODE)
+  const id = chats.start({ ...PLACE, text: SECRET })
+  chats.yolo(id, true)
+  const first = await opened()
+  expect(first.sent).toEqual([expect.not.objectContaining({ yolo: true }), { type: "yolo", on: true }])
+  first.message({ type: "done", answer: REPLY })
+  chats.yolo(id, false)
+  expect(first.sent).toHaveLength(2)
+})
+
+test("a machine from before chat options answers in steps without the chosen effort", async () => {
+  const { chats, opened } = setup(undefined, STEPS)
+  await chats.available(SELF_NODE)
+  expect(chats.takesOptions(SELF_NODE)).toBe(false)
+  chats.start({ ...PLACE, text: SECRET, effort: EFFORT })
+  const first = await opened()
+  expect(first.sent[0]).toMatchObject({ version: 2 })
+  expect(first.sent[0]).not.toHaveProperty("effort")
+})
+
+test("a machine that withholds YOLO never hears the switch", async () => {
+  const { chats, opened } = setup(undefined, { ...STEPS, yolo: false })
+  await chats.available(SELF_NODE)
+  const id = chats.start({ ...PLACE, text: SECRET })
+  const first = await opened()
+  chats.yolo(id, true)
+  expect(chats.getState()[id]?.yolo).toBe(false)
+  expect(first.sent).toHaveLength(1)
 })
 
 test("suspend keeps two drafts but sign-out clears them and pending requests", async () => {

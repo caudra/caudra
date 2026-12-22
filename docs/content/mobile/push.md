@@ -16,7 +16,7 @@ The push service cannot read [the alert's contents](#what-the-push-service-sees)
 
 ## Turn notifications on
 
-When you pair a computer, the app can ask `Get session alerts?`. Choose a push service or tap `Turn on alerts`. To decide later, tap `Not now`. Tap the computer name, then `Settings` > `Notifications` to change this choice.
+After you pair a hub, the app can ask `Get session alerts?`. Choose a push service or tap `Turn on alerts`, then allow notifications if Android asks. To decide later, tap `Not now`. Tap the hub name, then `Settings` > `Notifications` to change this choice.
 
 ## What sends a notification
 
@@ -42,7 +42,7 @@ The public Android lock screen alert shows the session title, or `Caudra session
 
 ## Answer from a notification
 
-On Android, you can answer a permission request or a question from its notification. This needs Android 11 or later, a screen lock, and a verified HTTPS address for the paired server.
+On Android, you can answer a permission request or a question from its notification. This needs Android 11 or later, a screen lock, and a verified HTTPS address for the paired hub. If you use `App lock` or hide notification details, open Caudra to answer instead.
 
 - Deny a call.
 - Allow a call once, if the full operation and target fit.
@@ -115,7 +115,7 @@ To silence one session, tap `Controls` in its chat's header, then `Notifications
 
 A snoozed or muted session sends no alerts, including permission requests and questions, and stays on the home screen with a muted bell icon. Alerts held back are not sent when the snooze or mute ends, but a session that waits for you still shows under `Needs you`.
 
-To set `Quiet hours`, tap the computer name, then `Settings` > `Notifications`. Finished turns and errors wait during quiet hours and arrive as one summary alert when quiet hours end.
+To set `Quiet hours`, tap the hub name, then `Settings` > `Notifications`. Finished turns and errors wait during quiet hours and arrive as one summary alert when quiet hours end.
 
 `Finished turns` picks how the phone shows a session that finishes its turn:
 
@@ -134,7 +134,7 @@ To set `Quiet hours`, tap the computer name, then `Settings` > `Notifications`. 
 With notifications on, a turn you start on the phone gets a progress card that updates even after you close the app.
 
 - The card shows the session state, running subagent and shell counts, and the todo list as steps when the agent keeps one, such as `Step 2 of 5` with that step's text.
-- To follow another session, press and hold its row or tap the bell in the chat. If the session is idle, the next turn must start within two minutes. You can follow up to eight sessions per computer.
+- To follow another session, press and hold its row or tap the bell in the chat. If the session is idle, the next turn must start within two minutes. You can follow up to eight sessions per hub.
 - On Android 16 and later, a Live Update shows a progress bar for one session. With several sessions, it shows steps for the first two, with sessions that need you first. Tap a session button to open its chat.
 - Tap the combined card to open `Active sessions`. Tap a step line for the task list, or `Unpin` to stop following one session. Swiping the combined card away stops updates for all its sessions.
 
@@ -143,18 +143,19 @@ When Live Updates are unavailable, Android shows ongoing notifications. Open `Se
 | Control | What it does |
 | --- | --- |
 | `Follow turns I start on this phone` | Turn it off to follow only the sessions you choose |
-| `Show counts instead of task text in new updates` | Hides task text on new cards |
 | `Allow live updates in Android settings` | Opens Android settings when Android blocks Live Updates |
+
+To show progress counts without task text, open `Settings` > `Privacy` > `Notification previews` and choose `Session titles only` or `Hide titles and details`.
 
 ## Push services on Android
 
 The Android app receives notifications through Google or through a [UnifiedPush](https://unifiedpush.org/) distributor installed on the phone, such as [ntfy](https://ntfy.sh/), Sunup, or NextPush. Google push delivers through Firebase Cloud Messaging. The app offers Google only when Google Play services is installed and enabled. A build made without Google push offers only distributors.
 
-If you have more than one push service, choose one when the app asks. Changing the service affects every paired computer on the phone. Some distributors, including ntfy, need Android's battery optimization turned off to deliver while the phone sleeps.
+If you have more than one push service, choose one when the app asks. Changing the service affects every paired hub on the phone. Some distributors, including ntfy, need Android's battery optimization turned off to deliver while the phone sleeps.
 
 ## Check notifications
 
-Tap the computer name, then `Settings` > `Notifications`. Check that Android allows notifications and that the `Sessions` category is on. Once the phone is registered, tap `Missing alerts?`, then `Send test notification`. The app waits up to 60 seconds for the test to arrive.
+Tap the hub name, then `Settings` > `Notifications`. Check that Android allows notifications and that the `Sessions` category is on. Once the phone is registered, tap `Missing alerts?`, then `Send test notification`. The app waits up to 60 seconds for the test to arrive.
 
 ## What the push service sees
 

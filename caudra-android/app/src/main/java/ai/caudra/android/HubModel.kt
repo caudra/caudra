@@ -67,6 +67,7 @@ internal class HubModel(app: Application) : AndroidViewModel(app) {
     private val preferences = app.getSharedPreferences("navigation", Context.MODE_PRIVATE)
     private val cache = SessionCache(app)
     val phone = (app as TrackerApplication).phone
+    val profiles = HubProfiles(app)
     private val outboxes = mutableMapOf<String, Outbox>()
     private val launches = mutableMapOf<String, Launches>()
     private val drafts = mutableMapOf<String, ChatDrafts>()
@@ -200,9 +201,9 @@ internal class HubModel(app: Application) : AndroidViewModel(app) {
                 throw e
             } catch (e: Exception) {
                 val failure = when {
-                    e is ServerError && e.status in setOf(400, 401, 403) -> "That code didn’t work. Get a fresh one on your computer."
+                    e is ServerError && e.status in setOf(400, 401, 403) -> "That code didn’t work. Run caudra serve pair on the hub for a fresh code."
                     !link.contains("#code=") -> "Paste the whole sign-in link, including the code."
-                    else -> "Couldn’t verify this computer. Check the connection and try a fresh code."
+                    else -> "Couldn’t verify this hub. Check the connection and try a fresh code."
                 }
                 mutable.update { it.copy(busy = false, problem = failure) }
             }
@@ -236,6 +237,7 @@ internal class HubModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             push.forget(server)
             shares.forget(server)
+            profiles.update(server.id, HubProfile())
             preferences.edit().remove("last.${server.id}").remove("terminal.${server.id}").apply()
             launches(server).forget()
             launches.remove(server.id)

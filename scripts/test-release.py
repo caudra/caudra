@@ -1096,7 +1096,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
             "actions/download-artifact": "v8",
             "actions/create-github-app-token": "v3",
             "actions/setup-python": "v7",
-            "nixbuild/nix-quick-install-action": "v35",
+            "nixbuild/nix-quick-install-action": "v36",
         }
         for workflow in (
             *WORKFLOWS.glob("*.yml"),
@@ -1354,8 +1354,21 @@ class ReleaseWorkflowTests(unittest.TestCase):
             ["verify-nix"],
         )
 
+    def selections(self, jobs):
+        selections = {}
+        for job, body in jobs.items():
+            if job in ("changes", "ci-pass"):
+                continue
+            self.assertRegex(body, r"needs: (changes|\[changes, )")
+            groups = re.findall(
+                r"(?m)^    if: needs\.changes\.outputs\.([a-z]+) == 'true'$", body
+            )
+            self.assertEqual(len(groups), 1, job)
+            selections[job] = groups[0]
+        return selections
+
     def test_reusable_calls_force_all_gates_at_the_callers_exact_commit(self):
-        for name in ("rust", "nix"):
+        for name, groups in (("rust", ["desktop", "android"]), ("nix", ["code"])):
             with self.subTest(workflow=name):
                 header, jobs = self.workflow(name)
                 self.assertIn("workflow_call:", header)
@@ -1364,20 +1377,30 @@ class ReleaseWorkflowTests(unittest.TestCase):
                 self.assertIn("pull_request:", header)
                 self.assertIn("push:", header)
                 changes = jobs["changes"]
-                self.assertIn(
-                    "code: ${{ inputs.source-sha != '' && 'true' || steps.filter.outputs.code }}",
-                    changes,
+                self.assertEqual(
+                    re.findall(
+                        r"(?m)^      ([a-z]+): \$\{\{ \(inputs\.source-sha != '' "
+                        r"\|\| steps\.filter\.outcome == 'skipped'\) && 'true' "
+                        r"\|\| steps\.filter\.outputs\.\1 \}\}$",
+                        changes,
+                    ),
+                    groups,
                 )
+                self.assertEqual(
+                    re.findall(r"(?m)^            ([a-z]+):$", changes), groups
+                )
+                self.assertEqual(set(self.selections(jobs).values()), set(groups))
                 self.assertIn('test "$SOURCE_SHA" = "$GITHUB_SHA"', changes)
                 self.assertIn(
                     "SOURCE_SHA: ${{ inputs.source-sha || github.sha }}", changes
                 )
                 self.assertIn("uses: dorny/paths-filter@v4", changes)
-                self.assertIn("if: inputs.source-sha == ''", changes)
+                self.assertIn(
+                    "if: inputs.source-sha == '' && (github.event_name != 'pull_request' || "
+                    "(github.event.pull_request.changed_files > 0 && github.event.pull_request.changed_files < 3000))",
+                    changes,
+                )
                 for job, body in jobs.items():
-                    if job not in ("changes", "ci-pass"):
-                        self.assertRegex(body, r"needs: (changes|\[changes, )")
-                        self.assertIn("if: needs.changes.outputs.code == 'true'", body)
                     for checkout in body.split("uses: actions/checkout@v7")[1:]:
                         self.assertTrue(
                             checkout.startswith(
@@ -1387,7 +1410,9 @@ class ReleaseWorkflowTests(unittest.TestCase):
                             job,
                         )
 
-    def test_reusable_aggregates_cannot_hide_failed_cancelled_or_skipped_gates(self):
+    def test_reusable_aggregates_require_selected_jobs_and_skip_only_unselected_ones(
+        self,
+    ):
         for name in ("rust", "nix"):
             with self.subTest(workflow=name):
                 _, jobs = self.workflow(name)
@@ -1399,16 +1424,98 @@ class ReleaseWorkflowTests(unittest.TestCase):
                     {job.strip() for job in needs[1].split(",")},
                     set(jobs) - {"ci-pass"},
                 )
-                for guard in (
-                    "if: always()",
-                    "needs.changes.result != 'success'",
-                    "contains(needs.*.result, 'failure')",
-                    "contains(needs.*.result, 'cancelled')",
-                    "needs.changes.outputs.code == 'true' && contains(needs.*.result, 'skipped')",
-                    "inputs.source-sha != '' && needs.changes.outputs.code != 'true'",
-                    "run: exit 1",
-                ):
-                    self.assertIn(guard, aggregate)
+                self.assertIn("    if: always()\n", aggregate)
+                self.assertNotIn("continue-on-error", aggregate)
+                steps = aggregate.split("\n      - ")[1:]
+                self.assertEqual(len(steps), 3)
+                self.assertTrue(steps[0].startswith("uses: actions/checkout@v7"))
+                self.assertEqual(steps[1], "run: python3 scripts/test-ci-gate.py")
+                command, environment = steps[2].split("\n        env:\n")
+                arguments = re.sub(r"^run: (>-)?", "", command).split()
+                self.assertEqual(arguments[:2], ["python3", "scripts/ci-gate.py"])
+                gated = {
+                    job: group
+                    for group, members in (
+                        argument.split("=") for argument in arguments[2:]
+                    )
+                    for job in members.split(",")
+                }
+                self.assertEqual(gated, self.selections(jobs))
+                self.assertEqual(
+                    environment.split("\n"),
+                    [
+                        "          NEEDS: ${{ toJSON(needs) }}",
+                        "          FORCED: ${{ inputs.source-sha != '' }}",
+                        "",
+                    ],
+                )
+
+    def test_only_superseded_pull_request_validation_runs_are_cancelled(self):
+        for name in (
+            "rust",
+            "nix",
+            "python",
+            "syntax-parity",
+            "grammar-fuzz",
+            "computer-images",
+        ):
+            with self.subTest(workflow=name):
+                header, _ = self.workflow(name)
+                self.assertEqual(header.count("concurrency:"), 1)
+                self.assertIn(
+                    "\nconcurrency:\n"
+                    f"  group: {name}-${{{{ github.event_name == 'pull_request' && "
+                    "format('pr-{0}', github.event.pull_request.number) || "
+                    "format('run-{0}', github.run_id) }}\n"
+                    "  cancel-in-progress: ${{ github.event_name == 'pull_request' }}\n",
+                    header,
+                )
+        for workflow in WORKFLOWS.glob("*.yml"):
+            with self.subTest(workflow=workflow.name):
+                self.assertNotRegex(workflow.read_text(), r"cancel-in-progress: true")
+
+    def test_ci_caches_are_written_only_from_main_pushes(self):
+        main = "github.event_name == 'push' && github.ref == 'refs/heads/main'"
+        _, nix = self.workflow("nix")
+        store = nix["build"].split("uses: nix-community/cache-nix-action@v7\n", 1)[1]
+        store = store.split("\n      - ", 1)[0]
+        for setting in (
+            f"save: ${{{{ {main} }}}}",
+            f"purge: ${{{{ {main} }}}}",
+            "restore-prefixes-first-match: nix-${{ runner.os }}-",
+        ):
+            self.assertIn(setting, store)
+        _, rust = self.workflow("rust")
+        e2e = rust["web-e2e"]
+        self.assertNotIn("permissions:", e2e)
+        self.assertEqual(
+            re.findall(r"uses: (actions/cache[^\s]*)", e2e),
+            [
+                f"actions/cache/restore@{CACHE_ACTION_VERSION}",
+                f"actions/cache/save@{CACHE_ACTION_VERSION}",
+            ],
+        )
+        save = e2e.split(f"uses: actions/cache/save@{CACHE_ACTION_VERSION}\n", 1)[1]
+        self.assertEqual(
+            save.split("\n      - ", 1)[0].splitlines(),
+            [
+                (
+                    f"        if: {main} && matrix.shard == 1 "
+                    "&& steps.chromium.outputs.cache-hit != 'true'"
+                ),
+                "        with:",
+                "          key: ${{ steps.chromium.outputs.cache-primary-key }}",
+                "          path: ~/.cache/ms-playwright",
+            ],
+        )
+        order = (
+            "id: chromium",
+            "playwright install --with-deps chromium",
+            "uses: actions/cache/save@",
+            "name: Run the browser specs",
+        )
+        positions = [e2e.index(step) for step in order]
+        self.assertEqual(positions, sorted(positions))
 
     def test_existing_platform_and_locked_source_gates_are_preserved(self):
         _, rust = self.workflow("rust")
@@ -1482,7 +1589,8 @@ class ReleaseWorkflowTests(unittest.TestCase):
             'sudo chmod 600 "$swapfile"',
             'sudo mkswap "$swapfile"',
             'sudo swapon "$swapfile"',
-            "uses: nixbuild/nix-quick-install-action@v35",
+            "uses: nixbuild/nix-quick-install-action@v36",
+            "nix_version: 2.35.6",
         )
         positions = [nix["build"].index(command) for command in swap_commands]
         self.assertEqual(positions, sorted(positions))

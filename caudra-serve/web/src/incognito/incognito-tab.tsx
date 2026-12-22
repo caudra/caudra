@@ -9,6 +9,10 @@ import { useCloseTabs } from "#web/center/close-tabs"
 import { MessageList } from "#web/chat/message-list"
 import { Button } from "#web/components/ui/button"
 import { ComposerFrame, ComposerInput, ComposerStop, ComposerSubmit } from "#web/composer/frame"
+import { DEFAULT_EFFORT_NAME, OptionPicker } from "#web/composer/pickers"
+import { EFFORT_OPTION, PERMISSIONS_OPTION } from "@/acp/wire"
+import type { SelectOption } from "@/controls/model"
+import { startModels } from "@/sessions/start"
 import { DISCLOSURE, INCOGNITO, useIncognito, useIncognitoTranscript, type PrivateChat } from "@/incognito"
 import { baseName } from "@/lib/paths"
 import { MachineMark } from "#web/nodes/machine-mark"
@@ -21,8 +25,59 @@ export const STOP = "Stop"
 export const ALLOW_ONCE = "Allow once"
 export const DENY = "Deny"
 export const CLOSE_INCOGNITO = "Close incognito chat"
+export const CHAT_OPTIONS = "Chat options"
+const EFFORT_NAME = "Effort"
+const DEFAULT_EFFORT = "default"
+const ASK = "ask"
+const YOLO = "yolo"
 /** No session holds the chat, so its rows offer copying alone: citing or reviewing one would keep its text in a saved session's draft. */
 const SERVICES: ChatServices = { sideThread: true }
+
+function permissionsOption(yolo: boolean): SelectOption {
+  return {
+    type: "select",
+    id: PERMISSIONS_OPTION,
+    name: "Permissions",
+    description: "When a tool call needs approval. Incognito chats only read.",
+    currentValue: yolo ? YOLO : ASK,
+    options: [
+      { value: ASK, name: "Ask", description: "Ask before each call that needs approval" },
+      { value: YOLO, name: "YOLO", description: "Run every call without asking" },
+    ],
+  }
+}
+
+function effortOption(efforts: string[], chosen: string | undefined, fallback: string | undefined): SelectOption {
+  return {
+    type: "select",
+    id: EFFORT_OPTION,
+    name: EFFORT_NAME,
+    currentValue: chosen ?? fallback ?? DEFAULT_EFFORT,
+    options: [...(fallback === undefined ? [{ value: DEFAULT_EFFORT, name: DEFAULT_EFFORT_NAME }] : []), ...efforts.map((effort) => ({ value: effort, name: effort }))],
+  }
+}
+
+/** The effort and permission pickers a session's composer bar shows, for the chat's next turn. */
+function ChatOptions({ chat }: { chat: PrivateChat }) {
+  const chats = useApp((state) => state.incognito)
+  const model = useApp((state) => {
+    const catalog = startModels(state, chat.node)
+    return catalog?.models.find((item) => item.id === (chat.model ?? catalog.defaultModel))
+  })
+  const efforts = chats.takesOptions(chat.node) && model ? model.efforts : []
+  if (efforts.length === 0 && !chat.offersYolo) return null
+  return (
+    <div className="composer-bar">
+      <div className="composer-pickers" role="group" aria-label={CHAT_OPTIONS}>
+        {efforts.length > 0 && (
+          <OptionPicker option={effortOption(efforts, chat.effort, model?.defaultEffort)} ready={!chat.running}
+            choose={(value) => chats.effort(chat.id, value === DEFAULT_EFFORT ? undefined : value)} />
+        )}
+        {chat.offersYolo && <OptionPicker option={permissionsOption(chat.yolo)} ready choose={(value) => chats.yolo(chat.id, value === YOLO)} />}
+      </div>
+    </div>
+  )
+}
 
 function Permissions({ chat }: { chat: PrivateChat }) {
   const decide = useApp((state) => state.incognito.decide)
@@ -119,6 +174,7 @@ export default function IncognitoTab({ id, tab, focused }: { id: TabId; tab: Ext
               data-testid="incognito-prompt"
             />
           </ComposerFrame>
+          <ChatOptions chat={chat} />
         </form>
       </div>
     </div>

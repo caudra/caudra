@@ -327,6 +327,9 @@ impl IncognitoSetup {
             .default_model()
             .ok()
             .map(|model| model.spec());
+        host.thinking = config
+            .always_thinking
+            .map(caudra_providers::ThinkingConfig::from);
         host.timeouts = self.timeouts;
         host.max_permission_mode = max_permission_mode;
         Ok((host, runtime))
