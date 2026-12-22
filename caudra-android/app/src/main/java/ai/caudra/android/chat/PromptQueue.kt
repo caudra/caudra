@@ -11,6 +11,14 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.rounded.ArrowDownward
+import androidx.compose.material.icons.rounded.ArrowUpward
+import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.automirrored.rounded.AssistantDirection
+import androidx.compose.material.icons.rounded.SkipNext
+import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -39,6 +47,17 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
 
 private class QueueChoice(val queue: OwnerQueue, val item: WaitingPrompt, val action: QueueAction, val original: String? = null)
+
+private fun QueueAction.icon() = when (this) {
+    QueueAction.Edit -> Icons.Rounded.Edit
+    QueueAction.Up -> Icons.Rounded.ArrowUpward
+    QueueAction.Down -> Icons.Rounded.ArrowDownward
+    QueueAction.Guide -> Icons.AutoMirrored.Rounded.AssistantDirection
+    QueueAction.Next -> Icons.Rounded.SkipNext
+    QueueAction.Replace -> Icons.Rounded.SwapHoriz
+    QueueAction.Send -> Icons.AutoMirrored.Rounded.Send
+    QueueAction.Delete -> Icons.Rounded.DeleteOutline
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -103,7 +122,8 @@ internal fun PromptQueue(queue: OwnerQueue, mode: String?, controller: ChatContr
                             IconButton({ expanded = true }, enabled = !busy) { Icon(Icons.Rounded.MoreHoriz, "Queued prompt actions") }
                             if (expanded) DropdownMenu(true, { expanded = false }) {
                                 actions.forEach { action ->
-                                    DropdownMenuItem({ Text(action.label) }, { expanded = false; select(item, action) })
+                                    DropdownMenuItem({ Text(action.label) }, { expanded = false; select(item, action) },
+                                        leadingIcon = { Icon(action.icon(), null) })
                                 }
                             }
                         }

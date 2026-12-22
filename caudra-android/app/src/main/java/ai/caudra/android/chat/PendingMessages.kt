@@ -1,5 +1,10 @@
 package ai.caudra.android.chat
 
+import ai.caudra.android.ActionLabel
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
@@ -61,11 +66,11 @@ internal fun PendingMessages(state: ChatState, controller: ChatController) {
                         Text("This may have reached the agent. Removing it here won’t stop work already started.", color = MaterialTheme.colorScheme.error)
                     }
                     FlowRow {
-                        TextButton({ controller.takeBack(entry, true); expanded = false }) { Text("Edit") }
-                        TextButton({ controller.takeBack(entry, false) }) { Text("Remove") }
+                        TextButton({ controller.takeBack(entry, true); expanded = false }) { ActionLabel(Icons.Rounded.Edit, "Edit") }
+                        TextButton({ controller.takeBack(entry, false) }) { ActionLabel(Icons.Rounded.DeleteOutline, "Remove") }
                         if (supported && entry == state.pending.first() && state.canSend && controls != null && state.inFlight == null) {
                             var confirm by remember(controls, entry) { mutableStateOf(false) }
-                            TextButton({ confirm = true }) { Text("Review and send") }
+                            TextButton({ confirm = true }) { ActionLabel(Icons.AutoMirrored.Rounded.Send, "Review and send") }
                             if (confirm) AlertDialog(onDismissRequest = { confirm = false },
                                 title = { Text(if (entry.delivery == Delivery.Uncertain) "Send again?" else "Send message?") },
                                 text = {

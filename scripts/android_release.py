@@ -42,7 +42,7 @@ def fingerprint(tag: str) -> str:
         .decode()
         .split("\0")
     )
-    paths = {"THIRD_PARTY_LICENSES/JNA.txt"}
+    paths = {"THIRD_PARTY_LICENSES/JNA.txt", "caudra-serve/web/src/lib/file-icons.ts"}
     for path in files:
         if (
             not path
@@ -66,6 +66,8 @@ def fingerprint(tag: str) -> str:
         if entry["checksum"] in checksums:
             paths.update(entry["license_files"] + entry["notice_files"])
     inputs = hashlib.sha256(f"v1:{variant}:{ABIS}:{BUILD_TOOLS}:google-push=1".encode())
+    web = json.loads((ROOT / "caudra-serve/web/package.json").read_text())
+    inputs.update(web["devDependencies"]["material-icon-theme"].encode())
     for path in sorted(paths):
         inputs.update(f"\0{path}\0{digest(ROOT / path)}".encode())
     return inputs.hexdigest()

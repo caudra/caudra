@@ -233,6 +233,11 @@ abstract class GuardedActivity : FragmentActivity() {
         }
     }
 
+    internal fun lockNow() {
+        prompt.automatic = false
+        vault.lock()
+    }
+
     @Composable
     protected fun GuardedContent(content: @Composable () -> Unit) {
         val access by vault.access.collectAsState()
@@ -317,5 +322,5 @@ internal fun LockSettings(access: Access) {
         }
     }
     Text("If Android closes Caudra, you’ll need to unlock it again.", style = MaterialTheme.typography.bodyMedium)
-    TextButton({ prompt.automatic = false; activity.vault.lock() }, enabled = !prompt.busy) { Text("Lock now") }
+    TextButton(activity::lockNow, enabled = !prompt.busy) { ActionLabel(Icons.Rounded.Lock, "Lock now") }
 }

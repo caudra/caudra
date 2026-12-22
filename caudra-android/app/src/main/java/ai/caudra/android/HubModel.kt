@@ -67,6 +67,7 @@ internal class HubModel(app: Application) : AndroidViewModel(app) {
     private val preferences = app.getSharedPreferences("navigation", Context.MODE_PRIVATE)
     private val cache = SessionCache(app)
     val phone = (app as TrackerApplication).phone
+    val profiles = HubProfiles(app)
     private val outboxes = mutableMapOf<String, Outbox>()
     private val launches = mutableMapOf<String, Launches>()
     private val drafts = mutableMapOf<String, ChatDrafts>()
@@ -236,6 +237,7 @@ internal class HubModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             push.forget(server)
             shares.forget(server)
+            profiles.update(server.id, HubProfile())
             preferences.edit().remove("last.${server.id}").remove("terminal.${server.id}").apply()
             launches(server).forget()
             launches.remove(server.id)

@@ -1,9 +1,12 @@
 package ai.caudra.android
 
 import ai.caudra.android.apps.AppsScreen
+import ai.caudra.android.chat.AttachmentException
 import ai.caudra.android.chat.ChatScreen
+import ai.caudra.android.chat.Draft
 import ai.caudra.android.chat.Incognito
 import ai.caudra.android.files.ProjectFiles
+import ai.caudra.android.files.rememberProjectFiles
 import ai.caudra.android.inbox.Inbox
 import ai.caudra.android.network.Server
 import ai.caudra.android.network.Session
@@ -14,9 +17,13 @@ import ai.caudra.android.notifications.Notifications
 import ai.caudra.android.notifications.WithAlertSettings
 import ai.caudra.android.notifications.WithSessionFollows
 import ai.caudra.android.share.ShareDestination
+import ai.caudra.android.share.mergeShare
 import ai.caudra.android.terminal.Terminals
 import ai.caudra.android.workspace.ArchivedSessions
 import ai.caudra.android.workspace.Place
+import ai.caudra.android.workspace.ProjectQueue
+import ai.caudra.android.workspace.QueueApi
+import ai.caudra.android.workspace.QueueRoute
 import ai.caudra.android.workspace.SessionActions
 import ai.caudra.android.workspace.catalog
 import android.content.Intent
@@ -50,7 +57,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Apps
-import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Inbox
@@ -60,12 +66,10 @@ import androidx.compose.material.icons.rounded.Workspaces
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationRail
@@ -128,6 +132,7 @@ class MainActivity : GuardedActivity() {
             CompositionLocalProvider(LocalPhone provides model.phone.value) {
                 GuardedContent {
                     val state by model.state.collectAsStateWithLifecycle()
+                    val access by vault.access.collectAsStateWithLifecycle()
                     val server = state.active
                     when {
                         !state.ready || (state.busy && !state.pairing) -> Loading()
@@ -139,7 +144,7 @@ class MainActivity : GuardedActivity() {
                             LaunchedEffect(problem) { problem?.let { Toast.makeText(this@MainActivity, it.message, Toast.LENGTH_LONG).show() } }
                             if (drafts == null) Loading() else CompositionLocalProvider(LocalDrafts provides drafts.orEmpty()) {
                                 WithAlertSettings(model.client, server) {
-                                    WithSessionFollows(model.push, server) { Dashboard(model, state, server) }
+                                    WithSessionFollows(model.push, server) { Dashboard(model, state, server, if (access.enabled) ::lockNow else null) }
                                 }
                             }
                         }
@@ -219,7 +224,9 @@ private fun Loading() {
 }
 
 @Composable
-private fun Dashboard(model: HubModel, state: HubState, server: Server) {
+private fun Dashboard(model: HubModel, state: HubState, server: Server, lock: (() -> Unit)?) {
+    val profile = model.profiles.display(server)
+    val name = profile.label(state.servers.map(model.profiles::display))
     var tab by rememberSaveable { mutableStateOf(Tab.Home) }
     var filter by rememberSaveable { mutableStateOf(Filter.All) }
     var menu by remember { mutableStateOf(false) }
@@ -251,6 +258,7 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server) {
         else state.sessions?.map { if (seen.isNew(it)) it.copy(unseen = true) else it }
     }
     val holder = rememberSaveableStateHolder()
+    val chatState = key(selected, destinationKey, draftGeneration) { rememberSaveableStateHolder() }
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
     fun workspace(showProjects: Boolean) {
@@ -300,8 +308,22 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server) {
             }
         }
     }
+    val launches = model.launches(server)
+    val board = launches.route
+    fun openBoard(place: Place) { launches.route = QueueRoute(place) }
+    fun showChat(row: Session) {
+        model.opened(row)
+        selected = row.key
+    }
+    fun open(row: Session) {
+        val target = model.state.value.resolve(server, row.node, row.id, row.blocker)
+        if (target?.node == row.node) {
+            launches.route = null
+            showChat(target)
+        } else Toast.makeText(model.getApplication(), "This session changed. Check the session list.", Toast.LENGTH_SHORT).show()
+    }
     val share by model.shares.state.collectAsStateWithLifecycle()
-    if (state.showingPrivate || files != null) {
+    if (state.showingPrivate || files != null || board != null) {
         LaunchedEffect(share != null, state.link) {
             val action = when {
                 share != null -> "choose where to share"
@@ -309,7 +331,11 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server) {
                 state.link != null -> "open the notification"
                 else -> return@LaunchedEffect
             }
-            val screen = if (state.showingPrivate) "incognito chat" else "the file explorer"
+            val screen = when {
+                state.showingPrivate -> "incognito chat"
+                board != null -> "the board"
+                else -> "the file explorer"
+            }
             Toast.makeText(model.getApplication(), "Leave $screen to $action.", Toast.LENGTH_LONG).show()
         }
     }
@@ -319,7 +345,37 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server) {
     }
     val checkout = files
     if (checkout != null) {
-        ProjectFiles(model.client, server, checkout) { files = null; projectRefresh++ }
+        val browser = rememberProjectFiles(model.client, server, checkout)
+        if (board == null) {
+            if (conversation == null) ProjectFiles(browser, checkout, draft = { text ->
+                if (model.state.value.active == server) {
+                    val drafts = model.drafts(server).messages
+                    val route = "new:${checkout.key}"
+                    try {
+                        drafts[route] = mergeShare(drafts[route] ?: Draft(), Draft(text))
+                        destinationKey = checkout.key
+                        selected = ""
+                        draftGeneration++
+                    } catch (error: AttachmentException) {
+                        Toast.makeText(model.getApplication(), error.message, Toast.LENGTH_LONG).show()
+                    }
+                }
+            }) { files = null; projectRefresh++ }
+            else key(chatState) {
+                ChatScreen(model.client, server, conversation.session, if (state.offline) emptyList() else sessions.orEmpty(),
+                    model.drafts(server), outbox, { selected = null; model.refresh() }, model::opened, ::open, destinationKey, state.last, ::openBoard, model.push,
+                    presented = if (state.link != null || !state.live) null else ({ model.presented(server, it) }))
+            }
+            return
+        }
+    }
+    if (board != null) {
+        val api = remember(model, server) { QueueApi(model.client, server) }
+        ProjectQueue(board, api, launches, { launches.route = null }) { launch, leave ->
+            ChatScreen(model.client, server, null, if (state.offline) emptyList() else sessions.orEmpty(),
+                model.drafts(server), outbox, leave, model::opened, ::open, board.place.key, state.last, ::openBoard, model.push, launch,
+                presented = if (state.link != null || !state.live) null else ({ model.presented(server, it) }))
+        }
         return
     }
     if (share != null) {
@@ -376,15 +432,6 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server) {
             NotificationTarget.Home -> Unit
         }
     }
-    fun showChat(row: Session) {
-        model.opened(row)
-        selected = row.key
-    }
-    fun open(row: Session) {
-        val target = model.state.value.resolve(server, row.node, row.id, row.blocker)
-        if (target?.node == row.node) showChat(target)
-        else Toast.makeText(model.getApplication(), "This session changed. Check the session list.", Toast.LENGTH_SHORT).show()
-    }
     val destination = overlay
     if (destination != null) {
         BackHandler { overlay = null }
@@ -395,12 +442,12 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server) {
             }
             Overlay.Settings, Overlay.Notifications -> {
                 val status by model.push.status.collectAsStateWithLifecycle()
-                val name = server.label(state.servers)
                 SettingsScreen(
                     hub = name, offline = state.offline, origin = model.client.lastOrigin(server), push = status,
                     previews = state.keepPreviews, update = model.phone::update, keep = { model.previews(server, it) },
                     reconnect = model::refresh, forget = { model.forget(server) }, alerts = destination == Overlay.Notifications,
                     close = { overlay = null },
+                    appearance = { HubAppearance(server, model.profiles) },
                 ) { Notifications(model.push, name) }
             }
             Overlay.Inbox -> holder.SaveableStateProvider(Overlay.Inbox) {
@@ -424,7 +471,7 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server) {
         model.refresh()
     }
     if (tab == Tab.Home && selected == null && !menu && state.link == null && !state.offline && state.sessions != null) {
-        NotificationSetup(model.push, server.label(state.servers)) { overlay = Overlay.Notifications }
+        NotificationSetup(model.push, name) { overlay = Overlay.Notifications }
     }
     val start: (String?) -> Unit = { destinationKey = it; selected = "" }
     val select: (Tab) -> Unit = { tab = it; selected = null; fromInbox = false }
@@ -446,7 +493,8 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server) {
                         Column(Modifier.weight(1f).windowInsetsPadding(insets).widthIn(max = 780.dp).align(Alignment.CenterHorizontally)) {
                             Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                                 TextButton({ menu = true }, Modifier.weight(1f, fill = false)) {
-                                    Text(server.label(state.servers), Modifier.weight(1f, fill = false), style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                    HubAvatar(profile.name, model.profiles.color(server), compact = true)
+                                    Text(name, Modifier.weight(1f, fill = false).padding(start = 8.dp), style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
                                     Icon(Icons.Rounded.ExpandMore, "Switch hub")
                                 }
                                 Row {
@@ -476,8 +524,8 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server) {
                                             select(Tab.Workspace)
                                         }, state.terminal?.title) { overlay = Overlay.ResumeTerminal }
                                         else -> Workspace(sessions, filter, { filter = it }, ::open, { row, action -> change(row, action) },
-                                            { overlay = Overlay.Archived }, workspaceTarget, { workspaceTarget = it }, projectRefresh, { files = it }, initialProjects = projects) {
-                                            catalog(server.name) { model.client.request(server, "GET", it) }
+                                            { overlay = Overlay.Archived }, workspaceTarget, { workspaceTarget = it }, projectRefresh, { selected = null; files = it }, initialProjects = projects, board = ::openBoard) {
+                                            catalog(name) { model.client.request(server, "GET", it) }
                                         }
                                     }
                                 }
@@ -503,11 +551,13 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server) {
                 conversation?.let { chat ->
                     Box(Modifier.weight(1f)) {
                         NavigationGestures(!state.offline && !menu, { workspace(false) }, { workspace(true) }, ::terminals) {
-                            key(selected, destinationKey, draftGeneration) {
-                                ChatScreen(model.client, server, chat.session, if (state.offline) emptyList() else sessions.orEmpty(),
-                                    model.drafts(server), outbox, close, model::opened, ::open, destinationKey, state.last, model.launches(server), model.push,
-                                    presented = if (menu || state.link != null || !state.live) null else ({ model.presented(server, it) }),
-                                    startPrivate = if (state.incognito == null) ({ place -> close(); model.openPrivate(place) }) else null)
+                            key(chatState) {
+                                chatState.SaveableStateProvider("conversation") {
+                                    ChatScreen(model.client, server, chat.session, if (state.offline) emptyList() else sessions.orEmpty(),
+                                        model.drafts(server), outbox, close, model::opened, ::open, destinationKey, state.last, ::openBoard, model.push,
+                                        presented = if (menu || state.link != null || !state.live) null else ({ model.presented(server, it) }),
+                                        startPrivate = if (state.incognito == null) ({ place -> close(); model.openPrivate(place) }) else null)
+                                }
                             }
                         }
                     }
@@ -515,8 +565,10 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server) {
             }
         }
     }
-    if (menu) Servers(state.servers, server, model.client::lastOrigin, { menu = false }, { menu = false; model.select(it) },
-        { menu = false; model.pairing(true) }, { menu = false; overlay = Overlay.Settings })
+    if (menu) HubSwitcher(state, server, model.profiles, model.client::lastOrigin, dismiss = { menu = false },
+        select = { menu = false; model.select(it) }, reconnect = { menu = false; model.refresh() },
+        settings = { menu = false; overlay = Overlay.Settings }, add = { menu = false; model.pairing(true) },
+        lock = lock?.let { now -> { menu = false; now() } })
 }
 
 @Composable
@@ -532,29 +584,4 @@ private fun QueuedChats(held: List<Session>, open: (Session) -> Unit) {
                 held.forEach { row -> TextButton({ open(row) }) { Text(row.title) } }
             }
         }, confirmButton = { TextButton({ choosing = false }) { Text("Close") } })
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun Servers(servers: List<Server>, current: Server, lastOrigin: (Server) -> String?, dismiss: () -> Unit, select: (Server) -> Unit, add: () -> Unit, settings: () -> Unit) {
-    ModalBottomSheet(onDismissRequest = dismiss) {
-        Column(Modifier.verticalScroll(rememberScrollState())) {
-            Row(Modifier.fillMaxWidth().padding(horizontal = 24.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text("Hubs", Modifier.weight(1f), style = MaterialTheme.typography.headlineSmall)
-                TextButton(settings) { Text("Settings") }
-            }
-            servers.forEach { server ->
-                TextButton({ if (current.id == server.id) dismiss() else select(server) }, Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
-                    Column(Modifier.weight(1f)) {
-                        Text(server.label(servers), style = MaterialTheme.typography.titleMedium)
-                        if (servers.any { it.id != server.id && it.name == server.name }) {
-                            lastOrigin(server)?.let { Text(it, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium) }
-                        }
-                    }
-                    if (current.id == server.id) Icon(Icons.Rounded.Check, "Selected")
-                }
-            }
-            TextButton(add, Modifier.padding(horizontal = 16.dp)) { Text("Connect another hub") }
-        }
-    }
 }
