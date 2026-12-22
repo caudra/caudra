@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.aspectRatio
@@ -103,6 +104,7 @@ private const val SEND = "Send answer"
 private const val SEND_ALL = "Send answers"
 private const val REVIEW_ANSWERS = "Review answers"
 private const val MAX_HEADING = 28
+private val ACTION_PADDING = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
 private const val ADD_NOTE = "Add note"
 private const val NOTE_LABEL = "Note for the agent"
 private const val DISMISS = "Dismiss"
@@ -452,11 +454,12 @@ private fun ColumnScope.QuestionCard(ask: QuestionAsk, scroll: ScrollState, head
     val send = if (ask.questions.size == 1) SEND else SEND_ALL
     val label = if (skips && reply != null) REVIEW_ANSWERS else send
     Actions(scroll, SCROLL_TO_ANSWER.takeUnless { seen }) { compact ->
-        if (ask.takesNote) OutlinedButton({ noting = true }) {
+        if (ask.takesNote) OutlinedButton({ noting = true }, contentPadding = ACTION_PADDING) {
             val action = if (note.isBlank()) ADD_NOTE else "Edit note"
             if (compact) Text(action) else ActionLabel(Icons.Rounded.EditNote, action)
         }
-        Button({ if (skips) reviewing = true else controller.submit(ask, drafts, seen, note) }, Modifier.weight(1f), enabled = seen && reply != null) {
+        Button({ if (skips) reviewing = true else controller.submit(ask, drafts, seen, note) }, Modifier.weight(1f),
+            contentPadding = ACTION_PADDING, enabled = seen && reply != null) {
             if (compact || skips) Text(label) else ActionLabel(Icons.AutoMirrored.Rounded.Send, label)
         }
     }

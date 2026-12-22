@@ -21,11 +21,13 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -63,6 +65,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -154,12 +157,20 @@ internal fun highlights(sessions: List<Session>, last: String?): Highlights {
     } }.toMap())
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun RefreshableList(refreshing: Boolean, refresh: () -> Unit, padding: PaddingValues, content: LazyListScope.() -> Unit) {
+    PullToRefreshBox(refreshing, refresh, Modifier.fillMaxSize()) {
+        LazyColumn(Modifier.fillMaxSize(), contentPadding = padding, content = content)
+    }
+}
+
 @Composable
 internal fun Home(sessions: List<Session>, last: String?, open: (Session) -> Unit, show: (Filter) -> Unit,
-    terminal: String? = null, resume: (() -> Unit)? = null) {
+    terminal: String? = null, resume: (() -> Unit)? = null, refreshing: Boolean = false, refresh: () -> Unit = {}) {
     val (lead, sections) = remember(sessions, last) { highlights(sessions, last) }
     val waiting = sessions.count { it.group == Filter.Waiting }
-    LazyColumn(contentPadding = PaddingValues(start = 20.dp, end = 20.dp, bottom = 108.dp)) {
+    RefreshableList(refreshing, refresh, PaddingValues(start = 20.dp, end = 20.dp, bottom = 108.dp)) {
         item("title") {
             if (waiting == 0) Heading(if (lead == null) "Your first session" else "Pick up where you left off")
             else Row(Modifier.clickable { show(Filter.Waiting) }, verticalAlignment = Alignment.CenterVertically) {
@@ -206,8 +217,8 @@ internal fun Home(sessions: List<Session>, last: String?, open: (Session) -> Uni
 }
 
 @Composable
-internal fun OfflineHome(copy: SavedSessions?, reconnect: () -> Unit) {
-    LazyColumn(contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp)) {
+internal fun OfflineHome(copy: SavedSessions?, refreshing: Boolean = false, reconnect: () -> Unit) {
+    RefreshableList(refreshing, reconnect, PaddingValues(horizontal = 20.dp, vertical = 12.dp)) {
         item {
             Heading("You’re offline")
             Text("Reconnect to see the latest activity on your hub.")
@@ -474,18 +485,22 @@ internal fun SessionSwitcher(sessions: List<Session>, current: String, dismiss: 
 internal fun Workspace(sessions: List<Session>, filter: Filter, changeFilter: (Filter) -> Unit, open: (Session) -> Unit,
     change: ((Session, SessionChange) -> Unit)? = null, archived: (() -> Unit)? = null,
     project: String? = null, select: (String?) -> Unit = {}, refresh: Int = 0, files: ((Place) -> Unit)? = null,
-    initialProjects: Boolean = false, board: ((Place) -> Unit)? = null, load: suspend () -> Catalog = { Catalog(emptyList()) }) {
+    initialProjects: Boolean = false, board: ((Place) -> Unit)? = null,
+    refreshing: Boolean = false, pull: () -> Unit = {}, load: suspend () -> Catalog = { Catalog(emptyList()) }) {
     var query by rememberSaveable { mutableStateOf("") }
     var projects by rememberSaveable { mutableStateOf(initialProjects) }
     var catalog by remember { mutableStateOf<Catalog?>(null) }
+    var loading by remember { mutableStateOf(false) }
     LaunchedEffect(refresh) {
+        loading = true
         catalog = try {
             load()
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
-            Catalog(emptyList(), incomplete = true)
+            Catalog(catalog?.places.orEmpty(), incomplete = true)
         }
+        loading = false
     }
     val selected = catalog?.places?.find { it.key == project }
     val locations = remember(sessions, catalog) { sessions.associate { it.key to catalog?.forSession(it) } }
@@ -495,7 +510,7 @@ internal fun Workspace(sessions: List<Session>, filter: Filter, changeFilter: (F
             .sortedWith(sessionOrder)
     }
     val visible = remember(matches, filter) { if (filter == Filter.All) matches else matches.filter { it.group == filter } }
-    LazyColumn(contentPadding = PaddingValues(start = 20.dp, end = 20.dp, bottom = 108.dp)) {
+    RefreshableList(refreshing || (loading && catalog != null), pull, PaddingValues(start = 20.dp, end = 20.dp, bottom = 108.dp)) {
         item("search") {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Box(Modifier.weight(1f)) { Heading(selected?.title ?: if (projects) "Projects" else "Sessions") }

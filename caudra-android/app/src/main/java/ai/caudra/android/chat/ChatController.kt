@@ -35,6 +35,7 @@ import kotlinx.coroutines.yield
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import org.json.JSONArray
 import org.json.JSONObject
 
 private const val GET = "GET"
@@ -59,7 +60,11 @@ private const val OUTBOX_ERROR = "Couldn’t update saved messages. Check this p
 private const val PROMPT_RETRY = "promptRetry"
 private const val SESSION_IN_USE = -32001
 private const val PAGE_TIMEOUT_MS = 30_000L
-private const val HELD = "Another process has this session open. Check its link to the server, then reconnect."
+private const val CONFIG_TIMEOUT_MS = 30_000L
+internal const val CONFIG_TIMEOUT = "The hub didn't confirm the change. Reconnect to check the session settings."
+private const val HOLDER_TIMEOUT_MS = 2_000L
+private const val HELD = "The hub couldn't open this session while it was in use. If you have it open in a terminal, close it there, then reconnect."
+private const val TRANSFERABLE = "Close this session in the terminal, or use the web app to move it to the hub. Then reconnect here."
 
 interface ChatLink {
     val machine: String get() = ""
@@ -112,6 +117,11 @@ internal data class ChatState(
     val canCompose: Boolean
         get() = queueReady && inFlight == null && (canSend || (phase is Phase.Offline && !phase.held && sessionId != null && !sending))
     val held get() = pending.filterNot { it.messageId == inFlight }
+
+    fun canConfigure(option: String): Boolean {
+        if (phase != Phase.Ready || sessionId == null || configuring || sending || stopping || (inFlight != null && !running)) return false
+        return option == MODEL_OPTION || option == EFFORT_OPTION || canSend
+    }
 }
 
 private sealed interface Frame {
@@ -243,12 +253,16 @@ internal class ChatController(
         val connection = current ?: return
         val id = sessionId ?: return
         val state = state.value
-        if (!state.canSend) return
+        if (!state.canConfigure(configId)) return
         val params = state.controls?.params(id, configId, value) ?: return
         mutableState.update { it.copy(configuring = true, notice = null) }
         scope.launch {
             try {
-                val response = connection.peer.request(SET_CONFIG_OPTION, params)
+                val response = withTimeoutOrNull(CONFIG_TIMEOUT_MS) { connection.peer.request(SET_CONFIG_OPTION, params) }
+                if (response == null) {
+                    lost(connection, CONFIG_TIMEOUT)
+                    return@launch
+                }
                 if (connection === current) mutableState.update {
                     it.copy(controls = it.controls?.updated(response) ?: ChatControls(emptyList(), null, null))
                 }
@@ -257,7 +271,10 @@ internal class ChatController(
             } catch (failure: Exception) {
                 if (connection === current) mutableState.update { it.copy(notice = reason(failure)) }
             } finally {
-                if (connection === current) mutableState.update { it.copy(configuring = false) }
+                if (connection === current) {
+                    mutableState.update { it.copy(configuring = false) }
+                    drain()
+                }
             }
         }
     }
@@ -743,8 +760,13 @@ internal class ChatController(
         } catch (failure: Exception) {
             if (connection == null || current === connection) {
                 frames.close()
-                if (failure is RpcError && failure.code == SESSION_IN_USE) lost(connection, HELD, held = true)
-                else lost(connection, if (state.value.queueReady) reason(failure) else OUTBOX_ERROR)
+                if (failure is RpcError && failure.code == SESSION_IN_USE) {
+                    lost(connection, HELD, held = true)
+                    val blocked = state.value.phase
+                    if (canTransfer()) mutableState.update {
+                        if (it.phase === blocked) it.copy(phase = Phase.Offline(TRANSFERABLE, held = true)) else it
+                    }
+                } else lost(connection, if (state.value.queueReady) reason(failure) else OUTBOX_ERROR)
             }
         }
     }
@@ -1072,6 +1094,27 @@ internal class ChatController(
         if (!transcript.changed && (title == null || title == state.value.title) && progress === state.value.progress) return
         val entries = if (transcript.changed) transcript.snapshot() else state.value.entries
         mutableState.update { it.copy(entries = entries, title = title ?: it.title, progress = progress) }
+    }
+
+    private suspend fun canTransfer(): Boolean {
+        val id = sessionId ?: return false
+        val path = "${nodePrefix(host ?: node)}/sessions/held"
+        return try {
+            withTimeoutOrNull(HOLDER_TIMEOUT_MS) {
+                val response = link.request(GET, path)
+                withContext(worker) {
+                    val held = JSONArray(response)
+                    (0 until held.length()).any { index ->
+                        val row = held.optJSONObject(index) ?: return@any false
+                        row.text("id") == id && row.opt("takeOver") == true
+                    }
+                }
+            } == true
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            false
+        }
     }
 
     private fun lost(connection: Connection?, reason: String, held: Boolean = false) {

@@ -27,6 +27,7 @@ import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextRange
 import androidx.test.platform.app.InstrumentationRegistry
+import kotlinx.coroutines.CompletableDeferred
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -41,21 +42,29 @@ class ProjectFilesTest {
     @get:Rule val ui = createComposeRule()
     private val place = Place("App", "/repo", "project", "tree", "main")
     private var draft = ""
+    private var listing = CompletableDeferred(Unit)
     private val source = START + "\n".repeat(100) + "fun end() = 0"
     private val api = FilesApi({ method, path, _ ->
         check(method == "GET")
         if (path.endsWith("git/status")) """{"staged":[],"unstaged":[{"path":"Main.kt","status":"M"}],"conflicts":[],"untracked":[],"truncated":false}"""
-        else """{"entries":[{"path":"Main.kt","kind":"file"}]}"""
+        else {
+            listing.await()
+            """{"entries":[{"path":"Main.kt","kind":"file"}]}"""
+        }
     }, place) { Opened.Text(source, sha256(source.encodeToByteArray())) }
     private val files = ProjectFilesState(api)
 
     @After fun close() = files.dispose()
 
-    private fun open() {
+    private fun browse() {
         ui.runOnIdle { files.start() }
         ui.setContent { CaudraTheme { ProjectFiles(files, place, { draft = it }) {} } }
         ui.waitUntil { files.marks["Main.kt"] == "M" }
         ui.onNodeWithText("Modified").assertIsDisplayed()
+    }
+
+    private fun open() {
+        browse()
         ui.onNodeWithText("Main.kt").performClick()
     }
 
@@ -74,6 +83,17 @@ class ProjectFilesTest {
         val results = mutableListOf<TextLayoutResult>()
         ui.onNodeWithText(source).performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(results) }
         return results.single()
+    }
+
+    @Test fun pullingRefreshesTheFolderWithoutHidingItsFiles() {
+        browse()
+        ui.runOnIdle { listing = CompletableDeferred() }
+        ui.onNodeWithText("Main.kt").pullDown()
+        ui.runOnIdle { assertTrue(files.refreshing(files.directory)) }
+        ui.onNodeWithText("Main.kt").assertIsDisplayed()
+        ui.runOnIdle { listing.complete(Unit) }
+        ui.waitUntil { !files.refreshing(files.directory) }
+        ui.onNodeWithText("Main.kt").assertIsDisplayed()
     }
 
     @Test fun numberGutterExtendsTheSelectionAcrossLines() {

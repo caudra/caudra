@@ -5,10 +5,12 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.height
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
+import androidx.compose.ui.test.hasProgressBarRangeInfo
 import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -47,6 +49,28 @@ class PermissionPanelTest {
         val options = JSONArray("""[{"kind":"allow_once","optionId":"once","name":"Allow once"},{"kind":"allow_always","optionId":"always","name":"Always allow"}]""")
         val params = JSONObject().put("sessionId", "s").put("toolCall", call).put("options", options)
         return parseAsk(Inbound.Request(RpcId.Number(7), REQUEST_PERMISSION, params)) as PermissionAsk
+    }
+
+    @Test fun aRunningTurnIsNotASettingsRequest() {
+        val choices = listOf(ControlChoice("first", "First", null), ControlChoice("second", "Second", null))
+        val model = ControlOption(MODEL_OPTION, "Model", null, "first", listOf(ControlGroup(null, choices, null)), null)
+        val controls = ChatControls(listOf(model), null, null)
+        val running = ChatState(Phase.Ready, "s", running = true, controls = controls)
+        val state = mutableStateOf(running)
+        ui.setContent { CaudraTheme {
+            ControlsSheet(controls, state.value, {}, { id, value ->
+                assertEquals(MODEL_OPTION, id)
+                assertEquals("second", value)
+                state.value = running.copy(configuring = true)
+            })
+        } }
+        val spinner = ui.onNode(hasProgressBarRangeInfo(ProgressBarRangeInfo.Indeterminate))
+        spinner.assertDoesNotExist()
+        ui.onNodeWithText("Model").assertIsEnabled().performClick()
+        ui.onNodeWithText("Second").performClick()
+        spinner.assertIsDisplayed()
+        ui.runOnIdle { state.value = running }
+        spinner.assertDoesNotExist()
     }
 
     @Test fun skippingAnAnswerNeedsReviewAndCustomAnswersClearSinglePicks() {

@@ -30,6 +30,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -41,6 +42,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -89,6 +91,7 @@ private fun Header(title: String, server: String, back: () -> Unit, refresh: (()
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun Listing(api: InboxApi, server: String, queue: Queue, switch: (Queue) -> Unit, open: (Approval) -> Boolean, back: () -> Unit) {
     val lifecycle by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
@@ -135,13 +138,14 @@ private fun Listing(api: InboxApi, server: String, queue: Queue, switch: (Queue)
         return
     }
 
-    BackHandler(onBack = back)
-    Header("Inbox", server, back) {
-        if (!loading) {
-            notice = null
-            reload()
-        }
+    fun refreshList() {
+        if (loading) return
+        notice = null
+        reload()
     }
+
+    BackHandler(onBack = back)
+    Header("Inbox", server, back, ::refreshList)
     Row(Modifier.padding(horizontal = 20.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         for (choice in Queue.entries) {
             FilterChip(queue == choice, onClick = { switch(choice) }, label = { Text(choice.title) })
@@ -152,35 +156,37 @@ private fun Listing(api: InboxApi, server: String, queue: Queue, switch: (Queue)
     val current = page
     if (loading && current == null) Loading()
     if (current == null) return
-    if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
+    if (loading && more) LinearProgressIndicator(Modifier.fillMaxWidth())
     if (current.paused) Notice("Message delivery is paused on this server.")
     val groups = remember(current) { current.entries.groupBy { it.kind } }
-    LazyColumn(state = scroll, contentPadding = PaddingValues(bottom = 24.dp)) {
-        if (groups.isEmpty()) item {
-            Notice(if (queue == Queue.Inbox) "Nothing needs your attention." else "No commissions yet.")
-        }
-        for (kind in Kind.entries) {
-            val rows = groups[kind] ?: continue
-            val extra = current.more[kind] ?: 0
-            item {
-                val count = if (extra > 0) "${rows.size} of ${rows.size + extra}" else rows.size.toString()
-                Text("${kind.title} · $count", Modifier.padding(start = 20.dp, top = 20.dp, bottom = 4.dp),
-                    style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
+    PullToRefreshBox(loading && !more, ::refreshList, Modifier.fillMaxSize()) {
+        LazyColumn(Modifier.fillMaxSize(), scroll, contentPadding = PaddingValues(bottom = 24.dp)) {
+            if (groups.isEmpty()) item {
+                Notice(if (queue == Queue.Inbox) "Nothing needs your attention." else "No commissions yet.")
             }
-            items(rows) { row ->
-                InboxRow(row, enabled = !loading) {
-                    notice = null
-                    if (row.kind != Kind.APPROVAL) selected = row
-                    else if (row.approval == null || !open(row.approval)) {
-                        notice = "This request changed or is no longer available."
-                        reload()
+            for (kind in Kind.entries) {
+                val rows = groups[kind] ?: continue
+                val extra = current.more[kind] ?: 0
+                item {
+                    val count = if (extra > 0) "${rows.size} of ${rows.size + extra}" else rows.size.toString()
+                    Text("${kind.title} · $count", Modifier.padding(start = 20.dp, top = 20.dp, bottom = 4.dp),
+                        style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
+                }
+                items(rows) { row ->
+                    InboxRow(row, enabled = !loading) {
+                        notice = null
+                        if (row.kind != Kind.APPROVAL) selected = row
+                        else if (row.approval == null || !open(row.approval)) {
+                            notice = "This request changed or is no longer available."
+                            reload()
+                        }
                     }
                 }
             }
-        }
-        if (current.next != null) item {
-            OutlinedButton(onClick = { reload(append = true) }, enabled = !loading,
-                modifier = Modifier.fillMaxWidth().padding(20.dp)) { Text("Show more") }
+            if (current.next != null) item {
+                OutlinedButton(onClick = { reload(append = true) }, enabled = !loading,
+                    modifier = Modifier.fillMaxWidth().padding(20.dp)) { Text("Show more") }
+            }
         }
     }
 }
