@@ -82,7 +82,7 @@ You can also tap the chat title to open the switcher. It has a `Terminals` butto
 
 For a session that works or waits for you, tap its step line to see the current task and the steps around it. The list tells you when earlier or later steps are missing.
 
-Use `Refresh sessions` to reload the list. If the phone is offline, tap `Reconnect`.
+Pull down at the top of Home, Workspace, Inbox, a file list or Archived sessions to refresh. You can also tap `Refresh sessions` on Home or in Workspace. If the phone is offline, tap `Reconnect`.
 
 ### Read and edit project files
 
@@ -216,6 +216,10 @@ You can also open a subagent from the call that started it. Swipe between siblin
 
 Use `Attach file` to add an image, a PDF, or a UTF-8 text file. You can also [share files to Caudra](#share-to-caudra) from another app. Use `Controls` to choose among the modes, models, and [permission settings](/docs/permissions/) available to this session.
 
+You can choose the model and effort for your next prompt while the agent works or waits for an answer. Wait until the session is idle to change its mode or permissions.
+
+Tap a thumbnail to zoom in, a PDF to turn pages, or a text file to preview it. You can preview attachments before sending, in queued messages and in chat. Older messages may have only a file label if the hub no longer has the attachment.
+
 ### Devices and archived sessions
 
 Tap the hub name, then `Settings` to change notifications, terminal text size, or chat preferences. Use [Devices in the web UI](/docs/serve/sign-in/#devices) to revoke a sign-in.
@@ -227,6 +231,8 @@ Tap the hub name, then `Settings` to change notifications, terminal text size, o
 Open `Archived sessions` to find sessions you archived.
 
 ### Approve a call
+
+For questions, choose an answer or tap `Write another answer`. `Add note` lets you include context for the agent. The buttons stay at the bottom as you scroll. If you skip an optional question, `Review answers` shows what you left blank before you send.
 
 A permission request opens a sheet that names the asking agent and asks about the call the way the terminal prompt does, such as `Allow shell command?`. A tool Caudra does not ship keeps its name in the title.
 
@@ -281,7 +287,7 @@ A card's session stays on its machine and in its project. If the checkout disapp
 
 ### Move a session from the TUI {#move-a-session-from-the-computer}
 
-If you see `Session in use`, close the session in the TUI that holds it, then reconnect on the phone. For a transfer without closing it yourself, use [Move a session to the server](/docs/serve/composer/#take-over-a-session) in the web UI.
+`Session in use` means the hub could not open the session because another process or connection had it open. Try `Reconnect`. If it stays in use, close the session in the terminal that holds it, then reconnect. When the hub offers a transfer, you can also [move the session to the server](/docs/serve/composer/#take-over-a-session) in the web app.
 
 A [linked TUI](/docs/serve/link-tui/) can serve a session directly. It does not need to move the session first.
 

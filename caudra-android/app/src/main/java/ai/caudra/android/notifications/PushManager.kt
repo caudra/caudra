@@ -18,12 +18,10 @@ import ai.caudra.push.PREFERENCES
 import ai.caudra.push.PushEvents
 import ai.caudra.push.PushNotifications
 import ai.caudra.push.PushStore
-import ai.caudra.push.SESSIONS_CHANNEL
 import ai.caudra.push.catchUpAfter
 import ai.caudra.push.parseMissed
 import ai.caudra.push.pushChannels
 import android.app.Application
-import android.app.NotificationManager
 import android.content.Context
 import android.os.Build
 import android.os.Bundle
@@ -80,9 +78,6 @@ private class PushProblem(val detail: String) : Exception()
 
 internal fun defaultChannel(channels: List<PushChannel>): PushChannel? =
     channels.firstOrNull { it.saved } ?: channels.singleOrNull()
-
-internal fun Context.sessionsBlocked() = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
-    getSystemService(NotificationManager::class.java).getNotificationChannel(SESSIONS_CHANNEL)?.importance == NotificationManager.IMPORTANCE_NONE
 
 internal fun registrationFailure(reason: String?): String {
     if (reason == null || !reason.matches(Regex("GOOGLE:[A-Z0-9_]{1,64}"))) return REGISTRATION_FAILED

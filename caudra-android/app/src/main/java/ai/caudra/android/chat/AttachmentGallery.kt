@@ -56,7 +56,7 @@ private fun Thumbnail(file: Attachment, scale: ContentScale) {
 @Composable
 internal fun AttachmentThumbnail(file: Attachment, index: Int, count: Int, enabled: Boolean, open: () -> Unit, remove: () -> Unit) {
     val colors = MaterialTheme.colorScheme
-    val label = "${file.name}, image ${index + 1} of $count"
+    val label = if (count == 1) file.name else "${file.name}, image ${index + 1} of $count"
     Surface(Modifier.size(104.dp, 80.dp), shape = RoundedCornerShape(16.dp), color = colors.surfaceContainerHigh) {
         Box {
             Box(Modifier.fillMaxSize().clickable(role = Role.Button, onClick = open)

@@ -22,6 +22,7 @@ private const val OUTPUT_LIMIT = 8192
 private const val DEFERRED_OUTPUT = "Large output"
 private const val LABEL_LIMIT = 128
 private const val LABEL_COUNT = 8
+private const val MAX_INLINE_CHARS = 16 * 1024 * 1024
 private const val MORE_ATTACHMENTS = "More attachments…"
 private val ATTACHED_TEXT = Regex("""(?m)^--- attachment:[A-Za-z0-9_-]+/([^\r\n]+) ---\n""")
 
@@ -45,7 +46,7 @@ internal sealed interface Entry {
     val key: String
 }
 
-internal data class Message(override val key: String, val role: Role, val text: String) : Entry
+internal data class Message(override val key: String, val role: Role, val text: String, val sent: SentContent? = null) : Entry
 
 internal data class Compaction(override val key: String) : Entry
 
@@ -76,18 +77,7 @@ internal fun blockText(block: JSONObject?): String = when (block?.text("type")) 
     else -> ""
 }
 
-private fun label(kind: String, name: String?): String {
-    if (name.isNullOrEmpty() || name.length > LABEL_LIMIT || name.isBlank() || !safeText(name) ||
-        name.any { it in "[]<>`/\\:\uFFFD" }) return kind
-    return "$kind: $name"
-}
-
-private fun sentLabel(file: String): String = when (val kind = file.substringBefore(": ")) {
-    "Image", "Text file", "PDF" -> label(kind, file.substringAfter(": ", ""))
-    else -> label("File", file)
-}
-
-private fun filename(encoded: String): String? {
+private fun decodedName(encoded: String): String? {
     if (encoded.length > LABEL_LIMIT * 9) return null
     return try {
         URLDecoder.decode(encoded.replace("+", "%2B"), "UTF-8")
@@ -96,36 +86,56 @@ private fun filename(encoded: String): String? {
     }
 }
 
-private fun resourceLabel(block: JSONObject): String {
+private fun resourceFile(block: JSONObject): SentFile {
     val resource = block.optJSONObject("resource") ?: block
-    val kind = when {
-        resource.text("mimeType") == "application/pdf" -> "PDF"
-        resource.has("text") -> "Text file"
-        else -> "File"
-    }
     val name = resource.text("name") ?: resource.text("uri")?.takeIf { it.startsWith("attachment:") }
-        ?.substringAfterLast('/', "")?.let(::filename)
-    return label(kind, name)
+        ?.substringAfterLast('/', "")?.let(::decodedName)
+    val text = resource.text("text")
+    return when {
+        resource.text("mimeType") == PDF_TYPE -> SentFile(FileKind.Pdf, fileName(name), inlinePdf(resource.text("blob")))
+        text != null -> textFile(name, text)
+        else -> SentFile(FileKind.Other, fileName(name))
+    }
 }
 
-private class Prompt(private var text: String = "", sent: List<String>? = null) {
-    private val labels = mutableListOf<String>()
-    private val local = sent.orEmpty().take(LABEL_COUNT + 1).map(::sentLabel)
+private fun imageFile(block: JSONObject): SentFile {
+    val stored = block.optJSONObject("_meta")?.optJSONObject("caudra")?.optJSONObject("media")
+    return SentFile(FileKind.Image, media = if (stored != null) storedImage(stored) else inlineImage(block.text("mimeType"), block.text("data")))
+}
+
+private fun documentFile(document: JSONObject) = SentFile(FileKind.Pdf, fileName(document.text("filename")),
+    document.optJSONObject("stored")?.let(::storedPdf), pages = (document.opt("page_count") as? Int)?.takeIf { it > 0 })
+
+private class Prompt(private var text: String = "", sent: List<SentFile>? = null) {
+    private var files = sent.orEmpty().take(LABEL_COUNT + 1)
+    private var documents = emptyList<SentFile>()
     private var awaitingText = sent != null
-    private var documents = emptyList<String>()
-    val unconfirmed get() = awaitingText && labels.isEmpty() && documents.isEmpty()
+    private var awaitingFiles = sent != null
+    val unconfirmed get() = awaitingText && awaitingFiles && documents.isEmpty()
+    val inlineChars get() = files.sumOf { (it.media as? ToolImage.Inline)?.data?.length ?: it.text?.length ?: 0 }
 
     fun apply(update: JSONObject) {
         val block = update.optJSONObject("content")
         when (block?.text("type")) {
             "text" -> block.text("text")?.takeIf { it.isNotEmpty() }?.let(::append)
-            "image" -> if (labels.size <= LABEL_COUNT) labels += "Image"
-            "resource", "resource_link" -> if (labels.size <= LABEL_COUNT) labels += resourceLabel(block)
+            "image" -> add { imageFile(block) }
+            "resource", "resource_link" -> add { resourceFile(block) }
         }
         val pdfs = update.optJSONObject("_meta")?.optJSONObject("caudra")?.optJSONArray("documents") ?: return
-        documents = (0 until minOf(pdfs.length(), LABEL_COUNT + 1)).mapNotNull { i ->
-            pdfs.optJSONObject(i)?.let { label("PDF", it.text("filename")) }
-        }
+        documents = (0 until minOf(pdfs.length(), LABEL_COUNT + 1)).mapNotNull { pdfs.optJSONObject(it)?.let(::documentFile) }
+        if (documents.isNotEmpty()) files = files.filterNot { it.kind == FileKind.Pdf }
+    }
+
+    fun dropInline() {
+        files = files.map { if (it.media is ToolImage.Inline || it.text != null) it.copy(media = null, text = null) else it }
+    }
+
+    private fun add(read: () -> SentFile) {
+        if (awaitingFiles) files = emptyList()
+        awaitingFiles = false
+        if (files.size > LABEL_COUNT) return
+        val file = read()
+        if (file.kind != FileKind.Pdf || documents.isEmpty()) files = files + file
     }
 
     private fun append(body: String) {
@@ -133,24 +143,28 @@ private class Prompt(private var text: String = "", sent: List<String>? = null) 
         awaitingText = false
         var heading = ATTACHED_TEXT.find(body)
         text += if (heading == null) body else body.substring(0, heading.range.first).removeSuffix("\n")
-        while (heading != null && labels.size <= LABEL_COUNT) {
-            labels += label("Text file", filename(heading.groupValues[1]))
-            heading = heading.next()
+        while (heading != null && files.size <= LABEL_COUNT) {
+            val next = heading.next()
+            val name = decodedName(heading.groupValues[1])
+            val start = heading.range.last + 1
+            add { textFile(name, if (next == null) body.substring(start) else body.substring(start, next.range.first).removeSuffix("\n")) }
+            heading = next
         }
     }
 
-    fun display(): String {
-        val shown = labels.ifEmpty { local }
-        if (shown.isEmpty() && documents.isEmpty()) return text
-        val files = if (documents.isEmpty()) shown else shown.filterNot { it == "PDF" || it.startsWith("PDF: ") } + documents
-        return buildString {
+    fun message(key: String): Message? {
+        val shown = files + documents
+        if (shown.isEmpty()) return if (text.isEmpty()) null else Message(key, Role.User, text)
+        val sent = SentContent(text, shown.take(LABEL_COUNT), shown.size > LABEL_COUNT)
+        val labelled = buildString {
             append(text)
-            for (file in files.take(LABEL_COUNT)) {
+            for (file in sent.files) {
                 if (isNotEmpty()) appendLine()
-                append(file)
+                append(file.label)
             }
-            if (files.size > LABEL_COUNT) appendLine().append(MORE_ATTACHMENTS)
+            if (sent.more) appendLine().append(MORE_ATTACHMENTS)
         }
+        return Message(key, Role.User, labelled, sent)
     }
 }
 
@@ -189,6 +203,7 @@ internal class Transcript(private val page: String = "") {
     private val entries = ArrayList<Entry>()
     private val positions = HashMap<String, Int>()
     private val prompts = HashMap<String, Prompt>()
+    private val inline = LinkedHashMap<String, Int>()
     private var imageEcho: ToolImage.Stored? = null
     private var minted = 0
     private val writers = HashMap<String, TodoProgress?>()
@@ -213,6 +228,7 @@ internal class Transcript(private val page: String = "") {
         entries.clear()
         positions.clear()
         prompts.clear()
+        inline.clear()
         writers.clear()
         batchWrites.clear()
         latest = null
@@ -225,24 +241,30 @@ internal class Transcript(private val page: String = "") {
     fun prepend(earlier: Transcript) {
         val prefix = earlier.entries.filterNot { positions.containsKey(it.key) }
         if (prefix.isNotEmpty()) {
+            val newer = inline.toMap()
+            inline.clear()
+            inline.putAll(earlier.inline.filterKeys { it !in positions })
+            inline.putAll(newer)
             entries.addAll(0, prefix)
             earlier.prompts.forEach { (key, prompt) -> prompts.putIfAbsent(key, prompt) }
             entries.forEachIndexed { index, entry -> positions[entry.key] = index }
             changed = true
+            trimInline()
         }
         earlier.writers.forEach { (key, list) -> if (key !in writers) writers[key] = list }
         if (earlier.latest != null) latest = newestWriter()
         if (plan == null) plan = earlier.plan
     }
 
-    fun sent(messageId: String, text: String, labels: List<String> = emptyList()) {
-        showPrompt("${Role.User.prefix}:$messageId", Prompt(text, labels))
+    fun sent(messageId: String, text: String, files: List<SentFile> = emptyList()) {
+        showPrompt("${Role.User.prefix}:$messageId", Prompt(text, files))
     }
 
     fun withdraw(messageId: String) {
         val key = "${Role.User.prefix}:$messageId"
         if (prompts[key]?.unconfirmed == true) {
             prompts.remove(key)
+            inline.remove(key)
             remove { it.key == key }
         }
     }
@@ -327,12 +349,23 @@ internal class Transcript(private val page: String = "") {
     }
 
     private fun showPrompt(key: String, prompt: Prompt) {
-        val text = prompt.display()
-        if (text.isEmpty()) return
+        val message = prompt.message(key) ?: return
         prompts[key] = prompt
-        val message = Message(key, Role.User, text)
         val position = positions[key]
         if (position == null) put(message) else replace(position, message)
+        val chars = prompt.inlineChars
+        if (chars == 0) inline.remove(key) else inline[key] = chars
+        trimInline()
+    }
+
+    private fun trimInline() {
+        while (inline.values.sum() > MAX_INLINE_CHARS) {
+            val key = inline.keys.first()
+            inline.remove(key)
+            val prompt = prompts.getValue(key)
+            prompt.dropInline()
+            prompt.message(key)?.let { replace(positions.getValue(key), it) }
+        }
     }
 
     private fun chunk(role: Role, update: JSONObject) {

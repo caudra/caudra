@@ -336,25 +336,27 @@ private fun Editor(note: PassageNote, existing: Boolean, cancel: () -> Unit, rem
     val over = trimmed.length > MAX_TEXT
     val focus = remember { FocusRequester() }
     LaunchedEffect(Unit) { focus.requestFocus() }
-    Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(bottom = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Header(noteLabel(note)) {
-            if (existing) IconButton(remove) { Icon(Icons.Rounded.DeleteOutline, DELETE, tint = colors.error) }
+    Column(Modifier.fillMaxWidth().padding(bottom = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Header(noteLabel(note)) {
+                if (existing) IconButton(remove) { Icon(Icons.Rounded.DeleteOutline, DELETE, tint = colors.error) }
+            }
+            Box(Modifier.padding(horizontal = 20.dp).quoteBar(colors.primary).heightIn(max = 160.dp).verticalScroll(rememberScrollState())) {
+                Text(note.quote, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+            }
+            OutlinedTextField(
+                comment,
+                { comment = it },
+                Modifier.fillMaxWidth().padding(horizontal = 20.dp).focusRequester(focus),
+                label = { Text(NOTE) },
+                placeholder = { Text(NOTE_HINT) },
+                isError = over,
+                supportingText = if (over) ({ Text(tooLong(trimmed.length)) }) else null,
+                keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
+                minLines = 3,
+                maxLines = 6,
+            )
         }
-        Box(Modifier.padding(horizontal = 20.dp).quoteBar(colors.primary).heightIn(max = 160.dp).verticalScroll(rememberScrollState())) {
-            Text(note.quote, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
-        }
-        OutlinedTextField(
-            comment,
-            { comment = it },
-            Modifier.fillMaxWidth().padding(horizontal = 20.dp).focusRequester(focus),
-            label = { Text(NOTE) },
-            placeholder = { Text(NOTE_HINT) },
-            isError = over,
-            supportingText = if (over) ({ Text(tooLong(trimmed.length)) }) else null,
-            keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
-            minLines = 3,
-            maxLines = 6,
-        )
         Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)) {
             TextButton(cancel) { Text(CANCEL) }
             Button({ save(note.copy(comment = trimmed)) }, enabled = trimmed.isNotEmpty() && !over) { Text(SAVE) }

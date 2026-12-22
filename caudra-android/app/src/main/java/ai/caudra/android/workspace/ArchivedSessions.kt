@@ -33,6 +33,7 @@ import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -62,6 +63,7 @@ internal fun ArchivedSessions(client: ServerClient, server: Server, onBack: () -
         val scope = rememberCoroutineScope()
         var rows by remember { mutableStateOf(emptyList<Session>()) }
         var busy by remember { mutableStateOf(false) }
+        var refreshing by remember { mutableStateOf(false) }
         var error by remember { mutableStateOf<String?>(null) }
 
         suspend fun request(failure: String, action: suspend () -> Unit): Boolean {
@@ -81,9 +83,12 @@ internal fun ArchivedSessions(client: ServerClient, server: Server, onBack: () -
         }
 
         suspend fun refresh() {
+            if (busy) return
+            refreshing = true
             request("Could not load archived sessions from ${server.name}.") {
                 rows = client.sessions(server, archived = true).distinctBy { it.sessionKey }
             }
+            refreshing = false
         }
 
         suspend fun restore(session: Session) {
@@ -119,11 +124,13 @@ internal fun ArchivedSessions(client: ServerClient, server: Server, onBack: () -
             snackbarHost = { SnackbarHost(snackbar) },
         ) { padding ->
             Column(Modifier.fillMaxSize().padding(padding), horizontalAlignment = Alignment.CenterHorizontally) {
-                if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+                if (busy && !refreshing) LinearProgressIndicator(Modifier.fillMaxWidth())
                 error?.let {
                     Text(it, Modifier.padding(16.dp).semantics { liveRegion = LiveRegionMode.Polite }, color = MaterialTheme.colorScheme.error)
                 }
-                ArchiveList(rows, busy, showEmpty = error == null && !busy) { scope.launch { restore(it) } }
+                PullToRefreshBox(refreshing, { scope.launch { refresh() } }, Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
+                    ArchiveList(rows, busy, showEmpty = error == null && !busy) { scope.launch { restore(it) } }
+                }
             }
         }
     }
@@ -138,7 +145,7 @@ private fun ArchiveList(rows: List<Session>, busy: Boolean, showEmpty: Boolean, 
             listOf(session.title, session.machine, session.cwd, session.preview).any { it.contains(term, ignoreCase = true) }
         }
     }
-    LazyColumn(Modifier.widthIn(max = 780.dp).fillMaxWidth(), contentPadding = PaddingValues(vertical = 12.dp)) {
+    LazyColumn(Modifier.widthIn(max = 780.dp).fillMaxSize(), contentPadding = PaddingValues(vertical = 12.dp)) {
         if (rows.isNotEmpty()) item("search") {
             OutlinedTextField(
                 query, { query = it }, Modifier.fillMaxWidth().padding(horizontal = 16.dp), singleLine = true,

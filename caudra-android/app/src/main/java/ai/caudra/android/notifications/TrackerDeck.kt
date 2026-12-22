@@ -30,6 +30,7 @@ import ai.caudra.push.notificationPreviews
 import ai.caudra.push.parseLive
 import ai.caudra.push.parseUnfollows
 import ai.caudra.push.post
+import ai.caudra.push.registerCategories
 import ai.caudra.push.timedOut
 import ai.caudra.push.timeoutMillis
 import android.app.Application
@@ -160,6 +161,11 @@ class TrackerApplication : Application(), LivePresentation {
     internal val phone by lazy { PhonePreferences(this) }
     internal val vault by lazy { PairingVault(this) }
     internal val protection by lazy { LockLifecycle(vault) }
+
+    override fun onCreate() {
+        super.onCreate()
+        if (Build.VERSION.SDK_INT >= 26) getSystemService(NotificationManager::class.java).registerCategories()
+    }
 
     override fun presentLive(instance: String, payload: JSONObject?): Boolean {
         if (Build.VERSION.SDK_INT < 36) return false

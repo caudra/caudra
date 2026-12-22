@@ -66,7 +66,7 @@ import okhttp3.Response
 internal const val MAX_IMAGE_BYTES = 8L * 1024 * 1024
 private const val MAX_IMAGE_PIXELS = 4_194_304L
 private const val MAX_DIMENSION = 32_768
-private const val DISPLAY_LIMIT = 4096
+internal const val DISPLAY_LIMIT = 4096
 private const val MAX_ZOOM = 6f
 private val rasterExtensions = setOf("png", "jpg", "jpeg", "webp", "gif")
 internal val LocalChatImage = compositionLocalOf<((String) -> Unit)?> { null }
@@ -102,10 +102,10 @@ internal fun imagePath(path: String, root: String, cwd: String): String? {
     return relative.joinToString("/").takeIf { it.isNotEmpty() }
 }
 
-internal fun imageBytes(response: Response, hash: String?): ByteArray {
+internal fun imageBytes(response: Response, hash: String?, limit: Long = MAX_IMAGE_BYTES): ByteArray {
     require(response.code == 200)
     val source = requireNotNull(response.body).source()
-    require(!source.request(MAX_IMAGE_BYTES + 1))
+    require(!source.request(limit + 1))
     val bytes = source.readByteArray()
     require(sha256(bytes) == hash)
     return bytes
@@ -143,7 +143,7 @@ internal suspend fun loadImage(client: ServerClient, server: Server, session: Se
 
 @Composable
 internal fun ChatImage(path: String, load: suspend () -> ImageBitmap, actions: @Composable () -> Unit = {}, close: () -> Unit) {
-    ImageDialog(path, actions, close) { ImagePage(path, load) }
+    ImageDialog(path, actions, close = close) { ImagePage(path, load) }
 }
 
 @Composable
@@ -162,13 +162,16 @@ internal fun rememberImage(id: String, load: suspend () -> ImageBitmap): Result<
 }
 
 @Composable
-internal fun ImageDialog(title: String, actions: @Composable () -> Unit, close: () -> Unit, content: @Composable ColumnScope.() -> Unit) {
+internal fun ImageDialog(
+    title: String, actions: @Composable () -> Unit = {}, closeLabel: String = "Close image", close: () -> Unit,
+    content: @Composable ColumnScope.() -> Unit,
+) {
     FullScreenDialog(close) {
         Column(Modifier.safeDrawingPadding().padding(12.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(title, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 actions()
-                IconButton(close) { Icon(Icons.Rounded.Close, "Close image") }
+                IconButton(close) { Icon(Icons.Rounded.Close, closeLabel) }
             }
             content()
         }
@@ -214,11 +217,16 @@ internal fun ImagePage(path: String, load: suspend () -> ImageBitmap, zoom: Imag
         }
         return
     }
+    ZoomableImage(bitmap, path.substringAfterLast('/'), zoom)
+}
+
+@Composable
+internal fun ZoomableImage(bitmap: ImageBitmap, description: String, zoom: ImageZoom) {
     Column(Modifier.fillMaxSize()) {
         val gestures = rememberTransformableState { factor, pan, _ -> zoom.transform(factor, pan) }
         Box(Modifier.weight(1f).fillMaxWidth().clipToBounds().onSizeChanged { zoom.resize(it, bitmap.width, bitmap.height) }
             .transformable(gestures, canPan = { zoom.canPan })) {
-            Image(bitmap, path.substringAfterLast('/'), Modifier.fillMaxSize().graphicsLayer {
+            Image(bitmap, description, Modifier.fillMaxSize().graphicsLayer {
                 scaleX = zoom.scale
                 scaleY = zoom.scale
                 translationX = zoom.offset.x

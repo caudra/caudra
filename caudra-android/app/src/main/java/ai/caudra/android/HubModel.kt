@@ -50,6 +50,7 @@ internal data class HubState(
     val sessions: List<Session>? = null,
     val offline: Boolean = false,
     val live: Boolean = false,
+    val refreshing: Boolean = false,
     val seen: Seen? = null,
     val saved: SavedSessions? = null,
     val keepPreviews: Boolean = true,
@@ -288,7 +289,7 @@ internal class HubModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun loseStatus() {
-        mutable.update { state -> state.copy(live = false, sessions = state.sessions?.map { it.unavailable() }) }
+        mutable.update { state -> state.copy(live = false, refreshing = false, sessions = state.sessions?.map { it.unavailable() }) }
     }
 
     fun networkChanged() {
@@ -297,9 +298,10 @@ internal class HubModel(app: Application) : AndroidViewModel(app) {
         refresh()
     }
 
-    fun refresh() {
+    fun refresh(indicate: Boolean = false) {
         val server = state.value.active ?: return
         if (!foreground || state.value.pairing) return
+        if (indicate) mutable.update { it.copy(refreshing = true) }
         observing?.cancel()
         observing = viewModelScope.launch {
             launch {
@@ -327,15 +329,15 @@ internal class HubModel(app: Application) : AndroidViewModel(app) {
             }
             var revision = 0L
             client.updates(server).catch {
-                mutable.update { it.copy(offline = true, live = false) }
+                mutable.update { it.copy(offline = true, live = false, refreshing = false) }
             }.collect { feed ->
                 val rows = feed.rows
                 if (rows == null) {
-                    mutable.update { it.copy(offline = true, live = false) }
+                    mutable.update { it.copy(offline = true, live = false, refreshing = false) }
                     return@collect
                 }
                 if (state.value.offline) push.sync()
-                mutable.update { it.copy(sessions = rows, offline = false, live = feed.live) }
+                mutable.update { it.copy(sessions = rows, offline = false, live = feed.live, refreshing = false) }
                 if (feed.revision == revision) return@collect
                 revision = feed.revision
                 launch {

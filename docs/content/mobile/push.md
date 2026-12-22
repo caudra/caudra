@@ -18,6 +18,15 @@ The push service cannot read [the alert's contents](#what-the-push-service-sees)
 
 After you pair a hub, the app can ask `Get session alerts?`. Choose a push service or tap `Turn on alerts`, then allow notifications if Android asks. To decide later, tap `Not now`. Tap the hub name, then `Settings` > `Notifications` to change this choice.
 
+## Choose notification sounds and categories on Android
+
+On Android 8 or later, allow notifications, then tap the hub name and open `Settings` > `Notifications`. Under `Notification categories`, expand a group and tap a category to change its sound or vibration, or turn it off. Your choices apply to all hubs on this phone.
+
+- `Chats` separates questions, permissions, secret requests, plans, browser and computer handoffs, finished turns, failed turns, summaries, quiet updates and live progress.
+- `Other` covers inbox reviews, app alerts, quiet app alerts and test notifications.
+
+For example, silence `Finished turns` but leave `Permission requests` and `Failed turns` on. If you turned off `Sessions` before upgrading, its new categories stay off until you enable them.
+
 ## What sends a notification
 
 Session alerts cover the server and its [linked processes](/docs/serve/nodes/). The alert names the session and says one of these:
@@ -125,7 +134,7 @@ To set `Quiet hours`, tap the hub name, then `Settings` > `Notifications`. Finis
 | `Silently` | An alert in the notification shade without sound or a banner (Android only, `Quiet session updates` channel) |
 | `In one summary` | One alert for turns finishing within 15 minutes of the first, such as `3 sessions finished`. Tap for the home screen |
 
-- Outside quiet hours, an error alerts with sound whichever you pick.
+- Outside quiet hours, errors use `Failed turns` regardless of your choice for finished turns.
 - The server skips a summary while the app is open, and forgets the turns it collected for one when it restarts.
 - Each device keeps its own settings on the server, and signing the phone out deletes them at once.
 
@@ -155,7 +164,7 @@ If you have more than one push service, choose one when the app asks. Changing t
 
 ## Check notifications
 
-Tap the hub name, then `Settings` > `Notifications`. Check that Android allows notifications and that the `Sessions` category is on. Once the phone is registered, tap `Missing alerts?`, then `Send test notification`. The app waits up to 60 seconds for the test to arrive.
+Tap the hub name, then `Settings` > `Notifications`. Check that Android allows notifications and that the [category you want](#choose-notification-sounds-and-categories-on-android) is on. Once the phone is registered, tap `Missing alerts?`, then `Send test notification`. The app waits up to 60 seconds for the test to arrive. A successful test checks delivery, not whether Android allows other categories.
 
 ## What the push service sees
 
