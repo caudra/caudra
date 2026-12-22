@@ -11,7 +11,7 @@ use caudra_storage::computer_history::{self, Archive, ArchiveEntry, Binding, Con
 use caudra_storage::computers::ComputerStore;
 use caudra_storage::id::{ComputerId, NodeId, SessionId};
 use caudra_storage::sessions::SessionDatabase;
-use caudra_terminal_host::alert::visible_text;
+use caudra_terminal_host::alert::{printable_text, visible_text};
 use color_eyre::Result;
 use color_eyre::eyre::{Context, bail, eyre};
 use jiff::Timestamp;
@@ -105,24 +105,12 @@ impl Source {
         let Some(db) = SessionDatabase::open_existing_state(state)? else {
             bail!(NOT_KEPT);
         };
-        let entries = self.entries(&db)?;
+        let entries = computer_history::every_archive(&db, self.hub, self.host, self.computer)?;
         match session {
             None => write_list(out, &entries, json),
             Some(session) => {
                 write_transcript(out, session, self.archive(&db, &entries, session)?, json)
             }
-        }
-    }
-
-    fn entries(&self, db: &SessionDatabase) -> Result<Vec<ArchiveEntry>> {
-        let mut entries: Vec<ArchiveEntry> = Vec::new();
-        loop {
-            let before = entries.last().map(|entry| entry.session);
-            let page = computer_history::archives(db, self.hub, self.host, self.computer, before)?;
-            if page.is_empty() {
-                return Ok(entries);
-            }
-            entries.extend(page);
         }
     }
 
@@ -214,7 +202,7 @@ fn write_transcript(
     }
     for item in &items {
         writeln!(out, "\n{}", heading(&item.content))?;
-        let text = printable(item.content.text());
+        let text = printable_text(item.content.text());
         for line in text.lines() {
             writeln!(out, "  {line}")?;
         }
@@ -235,13 +223,6 @@ fn heading(content: &Content) -> String {
         Content::ToolResult { is_error: true, .. } => format!("{RESULT}, {FAILED}"),
         Content::ToolResult { .. } => RESULT.to_owned(),
     }
-}
-
-/// `text` without the control characters a program in the computer could steer a terminal with.
-fn printable(text: &str) -> String {
-    text.chars()
-        .filter(|character| matches!(character, '\n' | '\t') || !character.is_control())
-        .collect()
 }
 
 fn time(seconds: u64) -> String {

@@ -4,8 +4,9 @@ use test_case::test_case;
 
 use super::{
     Apply, Binding, Content, HistoryError, MAX_HISTORY_TEXT, MAX_TEXT, Retention, Snapshot,
-    acknowledge, any_incomplete, apply, archive, archives, authorize_archive, delete, is_pending,
-    mark_complete, mark_incomplete, pending, retention, set_bookmarks, snapshot, withdraw,
+    acknowledge, any_incomplete, apply, archive, archives, authorize_archive, delete,
+    every_archive, is_pending, kept_computers, mark_complete, mark_incomplete, pending, retention,
+    set_bookmarks, snapshot, withdraw,
 };
 use crate::StateDir;
 use crate::id::{ComputerId, ItemId, MessageId, NodeId, SessionId};
@@ -343,6 +344,44 @@ fn archives_of_every_enrollment_are_listed_newest_first() {
             .iter()
             .any(|entry| entry.enrollment == second.enrollment)
     );
+    let every = every_archive(&hub, first.hub, first.host, first.computer).unwrap();
+    assert_eq!(every, entries);
+}
+
+#[test]
+fn a_kept_computer_is_named_once_and_only_to_its_own_hub() {
+    let (_guest, mut guest) = database();
+    let (_hub, mut hub) = database();
+    let first = binding();
+    let again = Binding {
+        enrollment: first.enrollment + 1,
+        ..first.clone()
+    };
+    let linked = Binding {
+        host: NodeId::generate(),
+        computer: ComputerId::generate(),
+        ..first.clone()
+    };
+    let emptied = Binding {
+        computer: ComputerId::generate(),
+        ..first.clone()
+    };
+    for scope in [&first, &again, &linked, &emptied, &binding()] {
+        let session = TestSession::new(MODEL, PRIVATE);
+        guest
+            .create_computer_session(&session, scope, Retention::Hub)
+            .unwrap();
+        authorize_archive(&hub, scope, session.id, Retention::Hub).unwrap();
+        apply(&mut hub, scope, &read(&guest, scope, session.id), 0).unwrap();
+        if scope == &emptied {
+            delete(&hub, scope, session.id).unwrap();
+        }
+    }
+    let mut kept = kept_computers(&hub, first.hub).unwrap();
+    kept.sort_unstable();
+    let mut expected = [first, linked].map(|scope| (scope.host, scope.computer));
+    expected.sort_unstable();
+    assert_eq!(kept, expected);
 }
 
 #[test]

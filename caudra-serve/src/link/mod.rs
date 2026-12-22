@@ -166,8 +166,8 @@ pub(crate) use firewall_sync::keep_own_firewalls;
 pub(crate) use headless::machine_name;
 pub use headless::{
     HeadlessNode, LinkedProcess, NO_PAIRED_HUB_LINE, NODE_READY_LINE, NodeError, NodeParts,
-    NodePolicy, hub_lines, hub_status, manage_hub, own_node_id, pair_hub, pair_unless_paired,
-    remove_hub, reset_key, reset_key_preview,
+    NodePolicy, hub_lines, hub_status, linked_labels, manage_hub, own_node_id, pair_hub,
+    pair_unless_paired, remove_hub, reset_key, reset_key_preview,
 };
 use hub_library::{Watch, keep_own_grants, reconciled};
 use hub_mcp::McpSignIns;

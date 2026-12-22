@@ -2,6 +2,9 @@
 
 use std::process::ExitCode;
 
+use caudra_serve::{NodeError, linked_labels, own_node_id};
+use caudra_storage::StateDir;
+use caudra_ui::KnownMachines;
 use color_eyre::Result;
 #[cfg(not(caudra_computers))]
 use color_eyre::eyre::bail;
@@ -22,6 +25,27 @@ mod templates;
 mod transfer;
 #[cfg(caudra_computers)]
 mod update;
+
+const INVALID_NODE_ID: &str = "this machine's link key names no valid node id";
+
+/// The machines this one knows, as `/computers` names them. A machine without a link key has no
+/// id, and so keeps no session of a computer.
+pub(super) fn known_machines(state: &StateDir) -> Result<KnownMachines, String> {
+    let own = match own_node_id(state) {
+        Ok(id) => id.parse().map_err(|_| INVALID_NODE_ID.to_owned())?,
+        Err(NodeError::NoKey) => return Ok(KnownMachines::default()),
+        Err(error) => return Err(error.to_string()),
+    };
+    let labels = linked_labels(state)
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .filter_map(|(id, label)| Some((id.parse().ok()?, label)))
+        .collect();
+    Ok(KnownMachines {
+        own: Some(own),
+        labels,
+    })
+}
 
 #[cfg(not(caudra_computers))]
 const UNSUPPORTED_HOST: &str =

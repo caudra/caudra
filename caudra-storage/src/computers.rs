@@ -192,6 +192,13 @@ impl ComputerStore {
         })
     }
 
+    /// Reads the records without making or migrating a database.
+    pub fn open_read_only(state: &StateDir) -> Result<Self, ComputerStoreError> {
+        Ok(Self {
+            database: SessionDatabase::open_read_only(state)?,
+        })
+    }
+
     pub fn insert(&mut self, record: &ComputerRecord) -> Result<(), ComputerStoreError> {
         let transaction = self.immediate()?;
         insert_record(&transaction, record)?;

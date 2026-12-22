@@ -167,6 +167,49 @@ pub fn archive(
     }))
 }
 
+/// Each computer that `hub` keeps an archive of, with the machine it is or was on.
+pub fn kept_computers(
+    db: &SessionDatabase,
+    hub: NodeId,
+) -> Result<Vec<(NodeId, ComputerId)>, HistoryError> {
+    let [first, last] = scopes(hub.as_bytes().to_vec());
+    let mut statement = db.connection().prepare(
+        "SELECT DISTINCT substr(scope, 17, 16), substr(scope, 33, 16) FROM computer_archives
+         WHERE scope BETWEEN ?1 AND ?2 AND items IS NOT NULL",
+    )?;
+    let mut rows = statement.query(params![first, last])?;
+    let mut computers = Vec::new();
+    while let Some(row) = rows.next()? {
+        computers.push((id_from_row(row, 0)?, id_from_row(row, 1)?));
+    }
+    Ok(computers)
+}
+
+/// The least and the greatest scope that start with `prefix`.
+fn scopes(prefix: Vec<u8>) -> [Vec<u8>; 2] {
+    let mut last = prefix.clone();
+    last.resize(SCOPE_BYTES, u8::MAX);
+    [prefix, last]
+}
+
+/// Every page of [`archives`].
+pub fn every_archive(
+    db: &SessionDatabase,
+    hub: NodeId,
+    host: NodeId,
+    computer: ComputerId,
+) -> Result<Vec<ArchiveEntry>, HistoryError> {
+    let mut entries: Vec<ArchiveEntry> = Vec::new();
+    loop {
+        let before = entries.last().map(|entry| entry.session);
+        let page = archives(db, hub, host, computer, before)?;
+        if page.is_empty() {
+            return Ok(entries);
+        }
+        entries.extend(page);
+    }
+}
+
 /// The archives of every enrollment of `computer`, newest first, a page at a time.
 pub fn archives(
     db: &SessionDatabase,
@@ -175,14 +218,14 @@ pub fn archives(
     computer: ComputerId,
     before: Option<SessionId>,
 ) -> Result<Vec<ArchiveEntry>, HistoryError> {
-    let first = [
-        hub.as_bytes().as_slice(),
-        host.as_bytes(),
-        computer.as_bytes(),
-    ]
-    .concat();
-    let mut last = first.clone();
-    last.resize(SCOPE_BYTES, u8::MAX);
+    let [first, last] = scopes(
+        [
+            hub.as_bytes().as_slice(),
+            host.as_bytes(),
+            computer.as_bytes(),
+        ]
+        .concat(),
+    );
     let mut statement = db.connection().prepare(
         "SELECT session_id, substr(scope, ?1), summary ->> '$.title', summary ->> '$.model', summary ->> '$.created_at',
                 summary ->> '$.updated_at', summary ->> '$.turns', summary ->> '$.pinned', incomplete

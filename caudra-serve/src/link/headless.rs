@@ -318,6 +318,20 @@ pub fn own_node_id(state_dir: &StateDir) -> Result<String, NodeError> {
     Ok(identity.node_id().to_string())
 }
 
+/// What this machine calls each machine that paired with its server, by node id.
+pub fn linked_labels(state_dir: &StateDir) -> Result<BTreeMap<String, String>, NodeError> {
+    let root = match state_dir.persistent_path().canonicalize() {
+        Ok(root) => root,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(error) => return Err(error.into()),
+    };
+    Ok(NodeRegistry::open(&root.join(SERVE_DIRECTORY))?
+        .list()?
+        .into_iter()
+        .filter_map(|node| Some((node.id, node.label?)))
+        .collect())
+}
+
 /// Hands management of this machine to hub `name`, or with `None` stops
 /// every hub managing it, and answers what `caudra link manage` prints.
 pub fn manage_hub(store: &LinkStore, name: Option<&str>) -> Result<String, NodeError> {

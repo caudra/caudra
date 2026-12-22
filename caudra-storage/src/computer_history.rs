@@ -15,7 +15,8 @@ mod guest;
 mod transcript;
 pub use archive::{
     Apply, Archive, ArchiveEntry, any_incomplete, apply, archive, archives, authorize_archive,
-    authorized, delete, deleted, mark_complete, mark_incomplete, retract,
+    authorized, delete, deleted, every_archive, kept_computers, mark_complete, mark_incomplete,
+    retract,
 };
 pub use guest::{acknowledge, is_pending, pending, retention, set_bookmarks, snapshot, withdraw};
 

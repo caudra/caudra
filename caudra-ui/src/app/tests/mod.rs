@@ -24,6 +24,7 @@ use crate::components::command::{
     ASIDE_CATCHUP, ASIDE_COMMANDS, ASIDE_NEW, BUILTIN_COMMANDS, CommandPalette, ParsedCommand,
 };
 
+use crate::components::computers_modal::tests::no_machines;
 use crate::components::context_modal::{
     EXPANDED_TITLE as CONTEXT_EXPANDED_TITLE, TITLE as CONTEXT_TITLE,
 };
@@ -3032,6 +3033,11 @@ fn open_skills_modal(app: &mut App) {
 
 fn open_storage_modal(app: &mut App) {
     app.storage_modal.open(false);
+}
+
+fn open_computers_modal(app: &mut App) {
+    let state = app.storage.clone();
+    app.computers_modal.open(&state, no_machines);
 }
 
 fn open_system_prompt_modal(app: &mut App) {
