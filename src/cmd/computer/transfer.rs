@@ -346,10 +346,19 @@ fn show_plan(plan: &TransferReview, renames: &BTreeMap<ComputerId, String>) {
     }
     for mirror in &plan.mirrors {
         let name = renames.get(&mirror.template).unwrap_or(&mirror.name);
+        let home = plan.label(&mirror.home);
+        if mirror.versions.is_empty() {
+            eprintln!("  {to} already mirrors {name} from {home} and has every version.");
+            continue;
+        }
+        let versions = mirror
+            .versions
+            .iter()
+            .map(|version| format!("v{version}"))
+            .collect::<Vec<_>>()
+            .join(", ");
         eprintln!(
-            "  Mirror {name} from {}: versions {:?}, {}. Future versions sync automatically.",
-            plan.label(&mirror.home),
-            mirror.versions,
+            "  Mirror {name} from {home}: {versions}, {}. Future versions sync automatically.",
             HumanBytes(mirror.size_bytes)
         );
     }
