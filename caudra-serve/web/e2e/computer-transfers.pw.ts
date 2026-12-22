@@ -4,6 +4,7 @@ import { join } from "node:path"
 
 import { mirroredOn, mirrorOf, type TransferJob } from "../client/src/computers/transfers"
 import { linkNode, nodeMachine, runtime, signIn, stop } from "./linked-machine"
+import { selectionAction } from "./menus"
 import { openServerPage } from "./settings"
 
 const COMPUTERS_PAGE = "/hub/computers"
@@ -74,17 +75,6 @@ async function publishTemplate(page: Page, name: string, follower: string) {
   await call(page, "DELETE", `${computersOn(SELF)}/${preview.computer.name}?stop=true`)
   await send({ action: "publish", template: id, revision: await revision(), system, notes: "" })
   await send({ action: "link", name: follower, template: id, version: 1, follow: true, home_gib: HOME_GIB, size: TEMPLATE_SIZE })
-}
-
-/** Presses one of the bar's actions, which a phone keeps in its menu. */
-async function barAction(page: Page, testId: string, testInfo: TestInfo) {
-  const bar = page.getByTestId("computers-bulk-bar")
-  if (testInfo.project.name === PHONE) {
-    await bar.getByTestId("computers-bulk-more").click()
-    await page.getByRole("menuitem").and(page.getByTestId(testId)).click()
-  } else {
-    await bar.getByTestId(testId).click()
-  }
 }
 
 /** Picks `node` in the review's machine list when it asks, and waits for the review of what goes there. */
@@ -215,7 +205,7 @@ test("a person moves and copies computers between machines and the template they
       if (phone) await row(here, second).getByTestId("computer-select").click()
       else await row(here, second).getByTestId("computer-select").click({ modifiers: ["Shift"] })
       await expect(summary).toHaveText("2 selected")
-      await barAction(page, "computers-bulk-move", testInfo)
+      await selectionAction(page, "computers-bulk-move")
       const sheet = await review(page, id!)
       const clash = sheet.locator(`[data-testid="transfer-item"][data-computer="${first}"]`)
       await expect(clash.getByTestId("transfer-name")).toBeVisible()
@@ -236,7 +226,7 @@ test("a person moves and copies computers between machines and the template they
 
     await test.step("copying a computer leaves it where it was", async () => {
       await row(there, kept).getByTestId("computer-select").click()
-      await barAction(page, "computers-bulk-copy", testInfo)
+      await selectionAction(page, "computers-bulk-copy")
       const sheet = await review(page, SELF)
       await expect(sheet.getByTestId("transfer-start")).toHaveText(`Copy 1 computer to ${hubLabel}`)
       await sheet.getByTestId("transfer-start").click()
@@ -253,7 +243,7 @@ test("a person moves and copies computers between machines and the template they
       try {
         await row(here, follower).getByTestId("computer-select").click()
         await row(here, kept).getByTestId("computer-select").click()
-        await barAction(page, "computers-bulk-move", testInfo)
+        await selectionAction(page, "computers-bulk-move")
         const sheet = await review(page, id!)
         await sheet.getByTestId("transfer-start").click()
         const dialog = page.getByTestId("transfer-dialog")
@@ -278,7 +268,7 @@ test("a person moves and copies computers between machines and the template they
     await test.step("moving a linked computer installs its template's mirror first", async () => {
       for (const name of [first, renamed, second, kept]) await call(page, "POST", `${computersOn(id!)}/${name}/stop`)
       await row(here, follower).getByTestId("computer-select").click()
-      await barAction(page, "computers-bulk-move", testInfo)
+      await selectionAction(page, "computers-bulk-move")
       const sheet = await review(page, id!)
       await expect(sheet.getByTestId("transfer-dependencies").locator(`[data-testid="transfer-mirror"][data-template="${template}"]`)).toContainText("v1")
       await shot(page, "mirror-first", testInfo)
