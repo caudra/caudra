@@ -248,6 +248,68 @@ A linked computer is updated through its template. Caudra upgrades the template'
 
 `caudra computer update` prints each step and a line for each computer, and exits with 1 when an update or a restart failed. `--restart-followers` restarts a template's running linked computers once it published, and `--json` prints the results as JSON. Ctrl-C cancels, and the computers the update started stop again.
 
+When the ticked computers are on several machines, **Update** updates them together. The dialog groups the plan by machine, lists the linked computers on every machine that could restart onto the new versions, and names any machine it could not reach.
+
+## Move and copy computers
+
+A move sends computers to another machine the hub links and removes each original once its copy is ready. A copy leaves the originals where they are. Both work in any direction between the hub and its [linked machines](#on-linked-machines).
+
+1. Tick computers on one or more machines. The bar at the foot of the page counts them, such as `3 computers on 2 machines`. Shift-click ticks a range in one machine's list, Ctrl-A or Cmd-A ticks a whole list, and Escape clears the selection.
+2. Choose **Move to…** or **Copy to…** in the bar. On a desktop, you can also drag ticked computers onto another machine's heading to move them there.
+3. Choose the machine. The list shows each machine's processor and free disk space, and says why a machine cannot take the computers.
+4. Review the plan and choose the button that names it, such as **Move 3 computers to web-2**.
+
+The review lists:
+
+- the computers that stop, and those that start again afterwards
+- the template versions the machine installs first, under **Templates installed first**
+- the firewall each copy gets, and the space the transfer needs
+- the computers Caudra skips, each with the reason
+
+A computer whose name the machine already uses gets a new name in an editable field. **Rename** changes the name of any other copy. When something changes after the review, such as a computer that started or a name that got taken, Caudra refuses to start and asks you to review again.
+
+The progress dialog shows each computer's step, the bytes sent, and the speed. **Cancel** stops one computer and **Cancel all** stops the rest. **Close** keeps the transfer running behind a button in the page header, such as `Moving 2 of 3 · 410 MB/s`, which opens the dialog again. While a transfer holds a computer, its row says so, such as `Moving to web-2…`, and offers no actions until the transfer ends. Reopening the page shows a transfer that still runs.
+
+How a transfer treats each computer:
+
+- A running computer stops while Caudra copies its disk. After a move, it starts on the new machine. After a copy, the original and the copy both run.
+- A linked computer keeps only its `/home`. The new machine gets a [mirror](#mirror-a-template-on-another-machine) of its template first, and the computer keeps the version it was on.
+- Disposables and template drafts are skipped. Copy a template from the **Templates** tab instead.
+- A transfer between two linked machines passes through the hub, so it may be slower. The review marks those computers.
+- One transfer runs at a time.
+
+When Caudra cannot confirm how a transfer ended, for example because a machine went offline, the dialog lists the computer under **Needs attention** and Caudra keeps trying. The original stays locked until then. **Abandon…** stops the retries, and the original stays locked, so you cannot start, change, or remove it.
+
+From a shell, `caudra computer move NAME... --to NODE` moves computers and `caudra computer copy NAME... --to NODE` copies them. Write `NODE:NAME` for a computer on a linked machine, and `self` for the hub. `--name NEW` names the copy when `copy` copies one computer. `--yes` approves without a prompt, which a run without a terminal needs, and `--json` prints the result as JSON.
+
+The agent calls `computer.transfer_plan({ names, to, mode })`, reviews the plan, then passes it unchanged to `computer.transfer`. `computer.transfer_status(job)` waits for a job that is still running.
+
+### Mirror a template on another machine
+
+A mirror is a copy of a template on another machine that gets each version the template publishes. Linked computers on that machine start from the mirror.
+
+1. In **Templates**, open a template's menu and choose **Copy to…**, or tick templates on any machines and choose **Copy to…** in the bar.
+2. Choose the machine and review what it gets, such as `v1, v2 · 1.2 GB`.
+
+**Copy as new template…** copies the draft into a template of its own on the other machine. It has no published versions and no link to the original.
+
+A template with mirrors names its home and the machines that mirror it, such as `Home: hub · Mirrored on web-2, laptop`, with a status for each machine:
+
+| Status | Meaning |
+|---|---|
+| `Synced v3` | The mirror has every published version up to v3. |
+| `Syncing` | New versions are on their way. |
+| `Failed` | The last sync failed. The reason shows under the statuses. |
+| `Offline` | The machine is offline. It syncs once the machine links again. |
+| `Not allowed` | The machine does not let the hub manage its computers. |
+
+- Caudra syncs mirrors every 15 seconds. **Sync now** in the template's menu syncs every mirror at once.
+- **Stop mirroring to web-2** stops new versions reaching that machine. The versions it holds stay, and its linked computers keep running.
+- A mirror's row says `Mirror of NAME on MACHINE` with **Open home**. Change the template on its home machine.
+- A mirror whose home stopped sending versions, because you stopped mirroring or unlinked the home machine, shows **Detached**. Computers keep using its versions. **Make independent** turns it into a template of its own, with a draft you can edit.
+
+From a shell, `caudra computer template copy NAME --to NODE` mirrors a template, and `--fork` copies it as a new template. `caudra computer template mirrors NAME` lists its mirrors and their status, and `--remove NODE` stops mirroring to that machine. The agent can copy a template by naming it in `computer.transfer`, as a mirror or with `template_mode: "fork"`, but cannot stop mirroring.
+
 ## Idle computers
 
 `caudra serve`, or `caudra node` on a linked machine, stops a computer after 60 minutes of idle time unless it is disposable. [What survives a stop](#choose-what-survives-a-stop) depends on the computer. A computer is idle while no terminal is open in it, nobody watches its desktop, and no command, run, or agent call uses it. A `caudra computer exec` or `shell` counts as use while it runs. `idle_stop_minutes` in [`[computers]`](/docs/configuration/#computers) sets the time. Set it to `0` to disable idle stop.
@@ -275,7 +337,7 @@ Each row shows the computer's state, image and creator. `Open desktop` appears w
 
 The agent can use `computer.images({ published: true })` to find published versions. With approval, `computer.create` can pin a linked computer to a version or start a disposable for that session. Both start offline. Only you can edit a draft, publish a version other than through an [update](#update-computers), change administrator access, clone disks, keep a disposable or widen its firewall.
 
-The agent drives computers with the `computer` module of [`code`](/docs/code/#modules). `exec` runs a command to its end and returns its output, filtered as `shell` output is. `terminal` opens a shell the agent types into with `send` and reads with `since` or `screen`. `read`, `write`, `upload`, and `download` move files in and out as the image's user. `update` [upgrades the packages](#update-computers) of computers the agent names, and `update_plan` shows what it would do first. `await help("computer")` returns every call with its signature.
+The agent drives computers with the `computer` module of [`code`](/docs/code/#modules). `exec` runs a command to its end and returns its output, filtered as `shell` output is. `terminal` opens a shell the agent types into with `send` and reads with `since` or `screen`. `read`, `write`, `upload`, and `download` move files in and out as the image's user. `update` [upgrades the packages](#update-computers) of computers the agent names, and `update_plan` shows what it would do first. `transfer` [moves or copies](#move-and-copy-computers) them to another machine after `transfer_plan`. `await help("computer")` returns every call with its signature.
 
 On an image with a desktop, such as `desktop-ubuntu`, the agent can also use the desktop. `screenshot` saves a picture of the screen on your machine for the agent to look at. `click`, `double_click`, `move`, `drag`, and `scroll` point at places in that screenshot, `type` and `key` send keystrokes, and `clipboard` reads or sets the clipboard. The agent takes a screenshot before its first click or keystroke, since those go through the connection the screenshot opened. The agent still runs shell work with `exec` and terminals, which are faster and return text. On an image without a desktop, these calls fail with "image has no desktop".
 
@@ -340,6 +402,7 @@ A computer keeps the agent's commands away from your machine, and your permissio
 - Clicking, typing, pressing keys, acting on an observed element, setting the clipboard, and resizing the desktop ask. You can allow them once or for the conversation, never always, because typing into the desktop can run any command there. That holds only in that computer. A rule that denies `computer` calls refuses all desktop calls. The prompt for a click, drag, scroll, or `act` shows the screen around the target with a red marker, and the prompt for typing or keys spells out each key. The terminal UI names the file that holds the picture.
 - Reading a file in a computer asks. You can allow it once, for the session, or always, and that holds only in that computer.
 - [Updating](#update-computers) a computer asks, and so does updating through a template. The template's prompt says that it publishes a new version and names the linked computers that get it. Restarting those that run asks too. You can allow each once, for the session, or always, and that holds only in that computer or template, across its restarts. The agent can update only computers it may use, and it waits up to 8 minutes for the result before it checks again.
+- [Moving or copying](#move-and-copy-computers) computers or templates asks, naming each computer, the machines it leaves and goes to, and whether it moves or copies. What you allow holds only for that computer, source, destination, and action. Planning a transfer and checking its job ask nothing.
 - Running a command, opening a shell, and typing into a terminal ask as `shell` commands do, and writing or downloading a file asks as a file write does. The prompt names the computer, and what you allow holds only in that computer.
 - Nothing you allowed for `shell` on your machine applies inside a computer, and a grant in one computer never reaches another.
 - A command you denied for `shell` is denied in every computer, whether `exec` runs it or the agent types it into a terminal. A denied command pattern denies every command in a computer, since Caudra cannot check a pattern there.
