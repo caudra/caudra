@@ -1,9 +1,11 @@
 import { expect, type Locator, type Page, type TestInfo } from "@playwright/test"
+import { readFile } from "node:fs/promises"
 import { join } from "node:path"
 
 import { CLOSE_CONVERSATION, OPEN_CONVERSATION } from "../client/src/chat/children/words"
 import { JUMP_TO_LATEST } from "../client/src/chat/follow"
 import { CLOSE_OUTPUT } from "../client/src/chat/shell-view"
+import { STREAM_PARTS } from "./model"
 
 /** The label of a call's rendered HTML page, from `HtmlRender` in `src/chat/tools/bodies/registry.ts`. */
 const RENDERED_PAGE = "Rendered page"
@@ -20,6 +22,34 @@ export const CALL_STEP = '[data-testid="delegation-step"]:not([data-phase])'
 
 /** The jump button, whatever count of new rows it adds. */
 export const jumpToLatest = new RegExp(`^${JUMP_TO_LATEST}`)
+
+export async function expectStreamingReply(chat: Locator, whileRunning?: () => Promise<void>) {
+  const { modelOrigin } = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
+  let remaining = STREAM_PARTS.length - 1
+  const release = async () => {
+    await chat.page().request.post(`${modelOrigin}/release`)
+    remaining--
+  }
+  const list = chat.getByTestId("message-list")
+  const reply = list.getByTestId("agent-message").locator(".markdown")
+  let answer = ""
+  try {
+    for (const [index, part] of STREAM_PARTS.entries()) {
+      answer += part
+      const live = index < STREAM_PARTS.length - 1
+      await expect(reply).toHaveCount(1)
+      await expect(reply.locator("p")).toHaveText(answer.split("\n\n"))
+      await expect(list).toHaveAttribute("aria-busy", String(live))
+      await expect(reply.locator("p").last()).toBeInViewport()
+      if (live) {
+        await whileRunning?.()
+        await release()
+      }
+    }
+  } finally {
+    while (remaining > 0) await release()
+  }
+}
 
 /** The delegation card of a child, found by its id, or by its label where a spec cannot know the id. */
 export function delegationCard(page: Page, child: { id: string } | { label: string }): Locator {

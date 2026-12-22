@@ -120,6 +120,9 @@ const FENCED_COPY_ROW_MSG: &str = "the rendered fixture must contain the selecte
 const FENCED_COPY_WRAP_MSG: &str = "only the narrow fixture must soft-wrap the command";
 const FENCED_COMMAND_COPY_MSG: &str = "a command selection copies exact code without hidden fences";
 const FENCED_SOURCE_COPY_MSG: &str = "a complete block selection keeps the original Markdown";
+const COPIED_TABLE: &str = "| Name | Qty |\n| :--- | ---: |\n| **apple** | 42 |\n| pear | 42 |";
+const TABLE_COPY_MSG: &str =
+    "a table selection copies the cell text it covers, or the whole table's Markdown";
 const FIRST_RENDER_IDS: [&str; 6] = ["read", "closed", "full", "plain", "mcp", "batch"];
 const FIRST_RENDER_BODY_ROWS: usize = 40;
 const FIRST_RENDER_WINDOW_ROWS: u32 = 5;
@@ -3486,6 +3489,44 @@ fn copying_two_code_blocks_and_prose_preserves_source_markdown(width: u16) {
                 expected,
                 "{FENCED_SOURCE_COPY_MSG}: {anchor:?} to {cursor:?}"
             );
+        }
+    }
+}
+
+#[test_case("ppl", "ppl", "ppl"; "partial_formatted_cell")]
+#[test_case("Qty", "apple", "Qty\napple"; "header_and_body")]
+#[test_case("fore.", "Na", "fore.\n\nNa"; "prose_into_the_table")]
+#[test_case("pear", "After.", "pear\t42\n\nAfter."; "the_table_into_prose")]
+#[test_case("Name", "After.", "| Name | Qty |\n| :--- | ---: |\n| **apple** | 42 |\n| pear | 42 |\n\nAfter."; "whole_table_and_prose")]
+fn table_selections_copy_what_they_cover(from: &str, to: &str, expected: &str) {
+    let source = format!("Before.\n\n{COPIED_TABLE}\n\nAfter.");
+    for width in [FENCED_COPY_WIDTH, FENCED_COPY_NARROW] {
+        for streaming in [false, true] {
+            let mut panel = if streaming {
+                let mut panel = MessagesPanel::new(
+                    UiConfig {
+                        typewriter_ms_per_char: 0,
+                        ..UiConfig::default()
+                    },
+                    EventHandle::disconnected_for_test(),
+                );
+                panel.streaming_text.set_buffer(&source);
+                panel
+            } else {
+                panel_with_msgs(&[&source], width, FENCED_COPY_HEIGHT)
+            };
+            let area = Rect::new(0, 0, width, FENCED_COPY_HEIGHT);
+            let shown = buffer_text(&render(&mut panel, width, FENCED_COPY_HEIGHT));
+            let (start, _) = message_selection_ends(&shown, from);
+            let (_, end) = message_selection_ends(&shown, to);
+            for (anchor, cursor) in [(start, end), (end, start)] {
+                let selection = make_sel(area, anchor, cursor);
+                assert_eq!(
+                    panel.extract_selection_text(&selection, area),
+                    expected,
+                    "{TABLE_COPY_MSG}: width {width}, streaming {streaming}"
+                );
+            }
         }
     }
 }

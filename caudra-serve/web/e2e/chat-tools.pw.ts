@@ -54,6 +54,7 @@ const WRITE_LINES = 40
 const WRITE_CARD = JSON.parse(readFileSync(new URL("card-file_write.json", FIXTURES), "utf8")).card
 const COPY_FIRST = "Read **carefully** first."
 const COPY_SECOND = "Then run:\n\n```sh\nls -la\n```\n\nand then."
+const COPY_TABLE = "| **Name** | Count |\n| --- | ---: |\n| Alpine | `42` |"
 
 /** The command block of the call the scripted model streams. */
 const DRAFTED_CODE = '[data-row-key*="tool:fixture-"] [data-testid="code-block"] code'
@@ -676,11 +677,7 @@ async function copied(page: Page, from: CopyPoint, to: CopyPoint) {
       }
       throw new Error(`No text node in ${row} holds ${text}`)
     }
-    const range = document.createRange()
-    range.setStart(...point(from, false))
-    range.setEnd(...point(to, true))
-    document.getSelection()!.removeAllRanges()
-    document.getSelection()!.addRange(range)
+    document.getSelection()!.setBaseAndExtent(...point(from, false), ...point(to, true))
     const seen = window as unknown as { copiedEvent?: { text: string; prevented: boolean } }
     delete seen.copiedEvent
     document.addEventListener("copy", (event) => {
@@ -703,5 +700,18 @@ test("copying the conversation gives its Markdown, a section a row across rows",
   expect(await copied(page, first("carefully"), first(" first.", 4))).toEqual({ text: "**carefully** fir", prevented: true })
   expect(await copied(page, first("Read "), second("then."))).toEqual({ text: `## Assistant\n\n${COPY_FIRST}\n\n---\n\n## Assistant\n\n${COPY_SECOND}`, prevented: true })
   expect(await copied(page, second("-la"), second("-la"))).toMatchObject({ prevented: false })
+  await page.getByTestId("stop").click()
+})
+
+test("copying part of a table gives selected text, the whole table gives Markdown", async ({ page }) => {
+  await start(page)
+  await reply(page, "copy-table", `Before.\n\n${COPY_TABLE}\n\nAfter.`)
+  await expect(page.locator('[data-row-key="agent:copy-table"] td').last()).toHaveText("42")
+  const point = (text: string, at?: number) => ({ row: "copy-table", text, at })
+  expect(await copied(page, point("Alpine", 2), point("Alpine", 5))).toEqual({ text: "pin", prevented: true })
+  expect(await copied(page, point("Name", 4), point("Alpine", 0))).toEqual({ text: "Count", prevented: true })
+  expect(await copied(page, point("42", 1), point("Name", 2))).toEqual({ text: "me\tCount\nAlpine\t4", prevented: true })
+  expect(await copied(page, point("Name"), point("42"))).toEqual({ text: COPY_TABLE, prevented: true })
+  expect(await copied(page, point("Before."), point("Alpine", 2))).toEqual({ text: "Before.\n\nName\tCount\nAl", prevented: true })
   await page.getByTestId("stop").click()
 })

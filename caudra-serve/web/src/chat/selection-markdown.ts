@@ -17,7 +17,7 @@ import {
   viewLabel,
   type Section,
 } from "@/chat/copy-markdown"
-import { SOURCE_ATOMIC, SOURCE_END, SOURCE_START } from "@/chat/source-spans"
+import { SOURCE_ATOMIC, SOURCE_END, SOURCE_START, SOURCE_TABLE } from "@/chat/source-spans"
 import type { Execution } from "@/chat/types"
 
 /** Marks the element agent Markdown draws in, whose source `holdMarkdownSource` keeps. */
@@ -96,10 +96,11 @@ function outermostAtomic(element: Element | null, host: Element): Element | null
 }
 
 /** Where in `source`, the Markdown `host` draws, the point `node`, `offset`
- * falls. A point inside a construct that copies whole, such as a code block
- * or a table, stands for its start or end. Anywhere else the text between
+ * falls. A point inside a construct that copies whole, such as a code block,
+ * stands for its start or end. Anywhere else the text between
  * the elements around the point is matched against the source between them. */
 function sourcePoint(host: Element, source: string, node: Node, offset: number, edge: "start" | "end"): number {
+  if (!host.contains(node)) return edge === "start" ? 0 : source.length
   const scope = stampedAbove(isElement(node) ? node : node.parentElement, host)
   const atomic = outermostAtomic(scope, host)
   if (atomic !== null) return offsetOf(atomic, edge === "start" ? SOURCE_START : SOURCE_END)
@@ -127,11 +128,49 @@ function sourcePoint(host: Element, source: string, node: Node, offset: number, 
   return from + sourceOffset(source.slice(from, to), rendered, segment.toString().length)
 }
 
+function tableAt(host: Element, node: Node): Element | null {
+  if (!host.contains(node)) return null
+  return (isElement(node) ? node : node.parentElement)?.closest(`[${SOURCE_TABLE}]`) ?? null
+}
+
+function tableSlice(table: Element, source: string, range: Range): string {
+  const rows: string[] = []
+  let complete = true
+  let allCells = true
+  for (const row of table.querySelectorAll("tr")) {
+    if (!complete && !range.intersectsNode(row)) continue
+    const cells: string[] = []
+    for (const cell of row.children) {
+      const covered = range.intersectsNode(cell)
+      if (!covered) allCells = false
+      const walker = document.createTreeWalker(cell, NodeFilter.SHOW_TEXT)
+      let text = ""
+      let empty = true
+      for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+        if (!node.textContent || node.parentElement?.closest(SKIPPED)) continue
+        empty = false
+        const selected = range.intersectsNode(node) ? clamped(node as Text, range) : ""
+        if (selected !== node.textContent) complete = false
+        text += selected
+      }
+      if (covered && (empty || text !== "")) cells.push(text)
+    }
+    if (cells.length > 0) rows.push(cells.join("\t"))
+  }
+  const text = rows.join("\n")
+  if (complete && (allCells || text.trim() !== "")) return source.slice(offsetOf(table, SOURCE_START), offsetOf(table, SOURCE_END))
+  return text
+}
+
 /** The Markdown source of the part of `host` that `range` covers. */
 function markdownSlice(host: Element, source: string, range: Range): string {
-  const start = host.contains(range.startContainer) ? sourcePoint(host, source, range.startContainer, range.startOffset, "start") : 0
-  const end = host.contains(range.endContainer) ? sourcePoint(host, source, range.endContainer, range.endOffset, "end") : source.length
-  return closeOpenBlocks(source.slice(start, Math.max(start, end)))
+  const first = tableAt(host, range.startContainer)
+  const last = tableAt(host, range.endContainer)
+  if (first && first === last) return tableSlice(first, source, range)
+  const start = first ? offsetOf(first, SOURCE_END) : sourcePoint(host, source, range.startContainer, range.startOffset, "start")
+  const end = last ? offsetOf(last, SOURCE_START) : sourcePoint(host, source, range.endContainer, range.endOffset, "end")
+  const middle = closeOpenBlocks(source.slice(start, end))
+  return (first ? tableSlice(first, source, range) : "") + middle + (last ? tableSlice(last, source, range) : "")
 }
 
 /** Text a walk writes, with the line breaks and spaces its elements ask for. */
@@ -178,8 +217,9 @@ class Writer {
     if (this.lines++ > 0) this.out += "\n"
   }
 
-  text(): string {
-    return this.out.trim()
+  text(root: Element, range: Range): string {
+    const text = tableAt(root, range.startContainer) ? this.out : this.out.trimStart()
+    return tableAt(root, range.endContainer) ? text : text.trimEnd()
   }
 }
 
@@ -223,7 +263,7 @@ function serialize(root: Element | null | undefined, range: Range, skip: Element
     if (spaced) writer.space()
   }
   walk(root, 0, root.tagName === "PRE", false)
-  return writer.text()
+  return writer.text(root, range)
 }
 
 function headerOf(call: Element): Element | undefined {

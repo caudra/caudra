@@ -712,8 +712,14 @@ pub(crate) fn text_to_painted_at(text: &str, style: Style, width: u16, base: u32
             .as_ref()
             .map(|range| range.start + base..range.end + base);
         for span in &mut line.spans {
-            if let SpanSource::Range(source) = span {
-                source.range = source.range.start + base..source.range.end + base;
+            match span {
+                SpanSource::Range(source) => {
+                    source.range = source.range.start + base..source.range.end + base;
+                }
+                SpanSource::Cell(cell) => {
+                    cell.table = cell.table.start + base..cell.table.end + base;
+                }
+                SpanSource::Chrome | SpanSource::Unknown | SpanSource::TableBorder => {}
             }
         }
     }

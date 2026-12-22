@@ -12,6 +12,7 @@ import { copyAsMarkdown, MESSAGE_LIST, selectionMarkdown, THOUGHT_TITLE } from "
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 
 const MIXED = "# Title with **bold**\n\nA paragraph with `code` and *italic*.\n\n- first item\n- second item\n\n```rust\nfn main() {}\n```\n\n| Name | Value |\n| --- | --- |\n| foo | 42 |\n\nTrailing text."
+const TABLE = "| **Name** | Type | Cost |\n| :--- | :---: | ---: |\n| [*Alpine*](#alpine) | | `a\\|b` |\n| 水𐐷山 | red &amp; blue | **last** |"
 const PROMPT = "Run **it**"
 const REPLY = "Done, see `out.txt`."
 const COMMAND = "ls -la"
@@ -99,12 +100,10 @@ describe("copying one reply", () => {
     expect(selectionMarkdown(between(pointIn(list, "beta"), pointIn(list, "beta", 4)), list)).toBe("- beta")
   })
 
-  test.each<[string, string, string]>([
-    ["a code block", "ls", "Intro.\n\n```sh\nls\n```"],
-    ["a table", "42", "Intro.\n\n| Name | Value |\n| --- | --- |\n| foo | 42 |"],
-  ])("a sweep that ends inside %s copies all of it", async (_name, inside, expected) => {
+  test("a sweep that ends inside a code block copies all of it", async () => {
+    const expected = "Intro.\n\n```sh\nls\n```"
     const list = await mount(<Reply text={`${expected}\n\nAfter.`} />)
-    expect(selectionMarkdown(between(pointIn(list, "Intro"), pointIn(list, inside, 1)), list)).toBe(expected)
+    expect(selectionMarkdown(between(pointIn(list, "Intro"), pointIn(list, "ls", 1)), list)).toBe(expected)
   })
 
   test("a streaming reply, its words each in a span, copies the same source", async () => {
@@ -127,6 +126,55 @@ describe("copying one reply", () => {
   test("a sweep inside one code block is left to the browser", async () => {
     const list = await mount(<Reply text={"```sh\nls -la\n```"} />)
     expect(selectionMarkdown(between(pointIn(list, "ls"), pointIn(list, "ls", 2)), list)).toBeNull()
+  })
+})
+
+describe("copying a table", () => {
+  test.each([false, true])("copies selected cell text with streaming=%s", async (streaming) => {
+    const list = await mount(<Reply text={TABLE} streaming={streaming} />)
+    if (streaming) expect(list.querySelector("td [data-stream-word]")).not.toBeNull()
+    expect(selectionMarkdown(between(pointIn(list, "Alpine", 1), pointIn(list, "Alpine", 5)), list)).toBe("lpin")
+    expect(selectionMarkdown(between(pointIn(list, "Name", 4), pointIn(list, "Cost")), list)).toBe("Type")
+    expect(selectionMarkdown(between(pointIn(list, "Cost", 4), pointIn(list, "Alpine", 2)), list)).toBe("Al")
+    expect(selectionMarkdown(between(pointIn(list, "水𐐷山", 1), pointIn(list, "水𐐷山", 3)), list)).toBe("𐐷")
+    expect(selectionMarkdown(between(pointIn(list, "Type", 2), pointIn(list, "blue", 2)), list)).toBe("pe\tCost\nAlpine\t\ta|b\n水𐐷山\tred & bl")
+    expect(selectionMarkdown(between(pointIn(list, "Name"), pointIn(list, "last", 4)), list)).toBe(TABLE)
+  })
+
+  test("a row selection keeps its empty cells", async () => {
+    const list = await mount(<Reply text={"| A | B | C |\n| - | - | - |\n| | center | |"} />)
+    expect(selectionMarkdown(whole(list.querySelector("tbody tr")!), list)).toBe("\tcenter\t")
+  })
+
+  test("an empty table still distinguishes a row from the whole table", async () => {
+    const text = "| | |\n| - | - |\n| | |"
+    const list = await mount(<Reply text={text} />)
+    expect(selectionMarkdown(whole(list.querySelector("tbody tr")!), list)).toBe("\t")
+    expect(selectionMarkdown(whole(list.querySelector("table")!), list)).toBe(text)
+  })
+
+  test("a partial copy keeps the selected HTML but omits markup from plain text", async () => {
+    const list = await mount(<Reply text={TABLE} />)
+    document.getSelection()!.addRange(between(pointIn(list, "Name", 1), pointIn(list, "Type", 2)))
+    const data = new DataTransfer()
+    copyAsMarkdown(new ClipboardEvent("copy", { cancelable: true, clipboardData: data }), list)
+    expect(data.getData("text/plain")).toBe("ame\tTy")
+    expect(data.getData("text/html")).toMatch(/<strong[^>]*>ame<\/strong>/)
+  })
+
+  test("only the covered table text replaces its source beside prose", async () => {
+    const list = await mount(<Reply text={`Intro **here**.\n\n${TABLE}\n\nAfter *that*.`} />)
+    const intro = pointIn(list, "Intro")
+    const after = pointIn(list, "After", 5)
+    expect(selectionMarkdown(between(intro, pointIn(list, "Alpine", 2)), list)).toBe("Intro **here**.\n\nName\tType\tCost\nAl")
+    expect(selectionMarkdown(between(pointIn(list, "blue", 1), after), list)).toBe("lue\tlast\n\nAfter")
+    expect(selectionMarkdown(between(intro, pointIn(list, "last", 4)), list)).toBe(`Intro **here**.\n\n${TABLE}`)
+    expect(selectionMarkdown(between(pointIn(list, "Name"), after), list)).toBe(`${TABLE}\n\nAfter`)
+  })
+
+  test("a sweep across tables keeps the complete table and prose between them", async () => {
+    const list = await mount(<Reply text={`| Left |\n| --- |\n| Alpha |\n\nNext **up**.\n\n${TABLE}\n\n| Right |\n| --- |\n| Beta |`} />)
+    expect(selectionMarkdown(between(pointIn(list, "Alpha", 2), pointIn(list, "Right", 3)), list)).toBe(`pha\n\nNext **up**.\n\n${TABLE}\n\nRig`)
   })
 })
 

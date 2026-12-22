@@ -8,7 +8,8 @@ import type { ActionLogView } from "../client/src/lib/action-log"
 import { choosePlace, openPlacePicker } from "./actions"
 import { linkNode, nodeMachine, runtime, stop } from "./linked-machine"
 import { openServerPage } from "./settings"
-import { SMOKE_PROMPT, SMOKE_REPLY, THINK_PROMPT, THINK_REPLY, THINK_TEXT } from "./model"
+import { SMOKE_PROMPT, SMOKE_REPLY, STREAM_PROMPT, THINK_PROMPT, THINK_REPLY, THINK_TEXT } from "./model"
+import { expectStreamingReply } from "./timeline"
 import { chooseTab, openNewTab } from "./tabs"
 
 const exec = promisify(execFile)
@@ -56,6 +57,12 @@ async function startIncognito(page: Page, root: string, question: string) {
 const storedText = (page: Page) => page.evaluate(() => {
   const log = (window as unknown as { __caudraActions: ActionLogView }).__caudraActions
   return JSON.stringify([localStorage, sessionStorage, log.entries()])
+})
+
+test("an incognito reply grows before the turn ends", async ({ page }, info) => {
+  const root = await projectRoot(`private-stream-${info.project.name}`)
+  await signIn(page)
+  await expectStreamingReply(await startIncognito(page, root, STREAM_PROMPT))
 })
 
 test("an incognito chat answers and takes follow-ups in a tab of its own, and nothing of it outlives the page", async ({ page }, info) => {
