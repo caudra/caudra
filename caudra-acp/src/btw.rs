@@ -1112,6 +1112,7 @@ mod tests {
     )); "tool_decision")]
     #[test_case(AgentEvent::ToolOutput { id: TOOL_CALL_ID.into(), content: READ.into() }; "tool_output")]
     #[test_case(AgentEvent::ToolAnnotation { id: TOOL_CALL_ID.into(), annotation: SUMMARY.into() }; "tool_annotation")]
+    #[test_case(AgentEvent::PromptProgress { processed: 1_000, total: 4_000, cache: 500 }; "prompt_progress")]
     fn an_aside_wraps_the_main_tool_notice_without_publishing_it_to_chat(event: AgentEvent) {
         let (outbound, frames) = Outbound::channel();
         outbound.structured(true);
@@ -1289,38 +1290,20 @@ mod tests {
     }
 
     #[test]
-    fn incognito_and_side_question_runs_tell_their_prompt_progress() {
-        let told_progress =
-            json!({"type": "prompt_progress", "processed": 1_000, "total": 4_000, "cache": 500});
-        let progress = AgentEvent::PromptProgress {
+    fn an_incognito_run_tells_how_much_of_the_prompt_was_read() {
+        let mut steps = IncognitoSteps::new(Arc::default(), Path::new(FIXTURE_CWD));
+        let told = steps.steps(&AgentEvent::PromptProgress {
             processed: 1_000,
             total: 4_000,
             cache: 500,
-        };
-        let told = IncognitoSteps::new(Arc::default(), Path::new(FIXTURE_CWD)).steps(&progress);
+        });
         let [Update::Event { notification }] = &told[..] else {
-            panic!("one notice, for the progress")
+            panic!("expected one notice of the progress")
         };
-        assert_eq!(notification["event"], told_progress);
-        assert!(notification["runId"].is_null());
-
-        let (outbound, frames) = Outbound::channel();
-        outbound.structured(true);
-        let projection = AsideProjection {
-            sid: &SessionId::new(SID),
-            registry: &ToolRegistry::default(),
-            cwd: Path::new(FIXTURE_CWD),
-            home: None,
-            outbound: &outbound,
-        };
-        AsideStream::default().observe(&projection, aside_step(progress));
-        let side = frames.try_recv().unwrap().message();
-        assert_eq!(side["method"], BTW_UPDATE);
-        assert_eq!(side["params"]["type"], EVENT_STEP);
-        let notification = &side["params"]["notification"];
-        assert_eq!(notification["event"], told_progress);
-        assert_eq!(notification["runId"], RUN_ID);
-        assert!(frames.is_empty());
+        assert_eq!(
+            notification["event"],
+            json!({"type": "prompt_progress", "processed": 1_000, "total": 4_000, "cache": 500})
+        );
     }
 
     #[test]

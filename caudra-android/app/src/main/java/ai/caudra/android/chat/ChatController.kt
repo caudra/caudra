@@ -109,6 +109,7 @@ internal data class ChatState(
     val retrySafe: Boolean = false,
     val owner: OwnerQueue? = null,
     val progress: TodoProgress? = null,
+    val prefill: Prefill? = null,
 ) {
     val canQueue get() = phase == Phase.Ready && running && !stopping && !sending && !configuring &&
         asks.isEmpty() && held.isEmpty() && owner?.features?.contains("queue/messageId") == true
@@ -750,7 +751,7 @@ internal class ChatController(
                 complete = loaded == null || !History.partial(loaded)
                 val progress = transcript.progress(complete)
                 mutableState.update { it.copy(phase = Phase.Ready, retrySafe = PROMPT_RETRY in features, attachments = attachments,
-                    entries = entries, title = renamed ?: transcript.title ?: it.title, progress = progress,
+                    entries = entries, title = renamed ?: transcript.title ?: it.title, progress = progress, prefill = transcript.prefill,
                     controls = loaded?.let(::controls), history = loaded?.let(History::fromLoad)) }
                 if (loaded != null) sessionFeatures(opened, loaded)
                 drain()
@@ -1091,9 +1092,10 @@ internal class ChatController(
         if (state.value.phase == Phase.Connecting) return
         val title = renamed ?: transcript.title
         val progress = transcript.progress(complete)
-        if (!transcript.changed && (title == null || title == state.value.title) && progress === state.value.progress) return
+        if (!transcript.changed && (title == null || title == state.value.title) && progress === state.value.progress &&
+            transcript.prefill === state.value.prefill) return
         val entries = if (transcript.changed) transcript.snapshot() else state.value.entries
-        mutableState.update { it.copy(entries = entries, title = title ?: it.title, progress = progress) }
+        mutableState.update { it.copy(entries = entries, title = title ?: it.title, progress = progress, prefill = transcript.prefill) }
     }
 
     private suspend fun canTransfer(): Boolean {

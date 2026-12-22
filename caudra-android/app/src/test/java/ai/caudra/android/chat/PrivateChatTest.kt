@@ -13,6 +13,7 @@ import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okio.ByteString
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -57,13 +58,13 @@ private class PrivateSocket(val listener: WebSocketListener) : WebSocket {
     fun push(text: String) = listener.onMessage(this, text)
 }
 
-private class PrivateServer(private val scope: TestScope) {
+private class PrivateServer(private val scope: TestScope, version: Int = PRIVATE_TEXT) {
     val requests = mutableListOf<String>()
     val sockets = mutableListOf<PrivateSocket>()
     var projects = PROJECTS
     var nodes = NODES
     var ticket: suspend () -> String = { """{"ticket":"once"}""" }
-    val chat = PrivateChat(target, scope.backgroundScope, ::request, ::connect)
+    val chat = PrivateChat(target, version, scope.backgroundScope, ::request, ::connect)
     val state get() = chat.state.value
 
     private suspend fun request(method: String, path: String): String {
@@ -96,13 +97,15 @@ private class PrivateServer(private val scope: TestScope) {
 
 class PrivateChatTest {
     @Test fun exactNodeAndCapabilityVersionOnly() = runTest {
-        assertTrue(availablePrivate(target) { assertEquals(PATH, it); """{"version":1}""" })
-        for (reply in listOf("{}", "{version:1}", """{"version":"1"}""", """{"version":2}""", """{"version":1} {}""")) {
-            assertFalse(availablePrivate(target) { reply })
+        assertEquals(PRIVATE_TEXT, privateVersion(target) { assertEquals("$PATH?versions", it); """{"version":1}""" })
+        assertEquals(PRIVATE_STEPS, privateVersion(target) { """{"version":1,"versions":[1,2],"yolo":false}""" })
+        assertEquals(PRIVATE_TEXT, privateVersion(target) { """{"version":1,"versions":[1,3]}""" })
+        for (reply in listOf("{}", "{version:1}", """{"version":"1"}""", """{"version":1,"versions":[3]}""", """{"version":1} {}""", "[".repeat(32_768))) {
+            assertNull(privateVersion(target) { reply })
         }
-        assertFalse(availablePrivate(target) { throw IOException() })
+        assertNull(privateVersion(target) { throw IOException() })
         try {
-            availablePrivate(target) { throw CancellationException() }
+            privateVersion(target) { throw CancellationException() }
             throw AssertionError("Cancellation swallowed")
         } catch (_: CancellationException) {
             Unit
@@ -157,6 +160,63 @@ class PrivateChatTest {
         assertEquals("first", pair.getString("question"))
         assertEquals("final", pair.getString("answer"))
         last.push(DONE)
+    }
+
+    private fun session(update: JSONObject) = JSONObject().put("type", "session").put("update", update).toString()
+
+    private fun progress(processed: Long) =
+        JSONObject().put("type", "event").put("notification", promptProgress(processed).put("runId", JSONObject.NULL)).toString()
+
+    @Test fun stepsShowPromptProgressToolsAndSeparateMessages() = runTest {
+        val server = PrivateServer(this, PRIVATE_STEPS)
+        val socket = server.ask()
+        socket.push(progress(2_500))
+        assertEquals(25, server.state.prefill?.percent)
+        socket.push(session(chunk("agent_thought_chunk", "look", "m1:thought:0")))
+        assertNull(server.state.prefill)
+        socket.push(session(chunk("agent_message_chunk", "Reading", "m1")))
+        val call = JSONObject().put("sessionUpdate", "tool_call").put("toolCallId", "c").put("title", "a.kt")
+            .put("_meta", JSONObject().put("caudra", JSONObject().put("toolName", "file_read")))
+        repeat(2) { socket.push(session(call)) }
+        socket.push(session(JSONObject().put("sessionUpdate", "tool_call_update").put("toolCallId", "c").put("rawOutput", "x".repeat(1024 * 1024))))
+        for (skipped in listOf("""{"type":"later","nested":[{}]}""", """{"type":"session","update":{"sessionUpdate":"later"}}""",
+            """{"type":"event","notification":{"event":{"type":"batch_progress"}}}""")) socket.push(skipped)
+        socket.push(session(chunk("agent_message_chunk", "Do", "m2")))
+        socket.push(session(chunk("agent_message_chunk", "ne", "m2")))
+        assertEquals(PrivateTurn("question", "Reading\n\nDone", listOf("file_read"), thinking = "look"), server.state.turns.single())
+        socket.push(ASK)
+        socket.push("""{"type":"settled","id":"1"}""")
+        assertTrue(server.state.permissions.isEmpty())
+        socket.push(progress(5_000))
+        server.chat.stop()
+        assertNull(server.state.prefill)
+    }
+
+    @Test fun stepsReturnTheMachinesOwnRecordOfFinishedTurns() = runTest {
+        val server = PrivateServer(this, PRIVATE_STEPS)
+        val items = """[{"type":"message","content":[{"text":"a/b","n":1}]}]"""
+        val first = server.ask("first")
+        val body = first.sent.single()
+        assertEquals(setOf("version", "question", "cwd", "items", "chat"), body.keys().asSequence().toSet())
+        assertEquals(PRIVATE_STEPS, body.getInt("version"))
+        assertEquals(0, body.getJSONArray("items").length())
+        first.push("""{"type":"done","answer":"final","items":$items}""")
+        assertEquals("final", server.state.turns.single().answer)
+        server.ask("failed").push("""{"type":"error","message":"refused"}""")
+        val last = server.ask("last").sent.single()
+        assertEquals(JSONArray(items).toString(), last.getJSONArray("items").toString())
+        assertEquals(body.getString("chat"), last.getString("chat"))
+    }
+
+    @Test fun stepsRefuseMalformedAndUnboundedReplies() = runTest {
+        val server = PrivateServer(this, PRIVATE_STEPS)
+        for (message in listOf("[]", "{\"type\":\"later\",\"deep\":" + "[".repeat(32_768), """{"type":"done","answer":" ","items":[]}""", DONE + DONE,
+            """{"type":"settled","id":1}""", session(chunk("agent_message_chunk", "x".repeat(1024 * 1024 + 1), "m")))) {
+            val socket = server.ask()
+            socket.push(message)
+            assertTrue(message.take(40), socket.cancelled)
+            assertNotNull(server.state.turns.last().error)
+        }
     }
 
     @Test fun reviewBelongsToOnePermissionEvenWhenIdAndEvidenceRepeat() = runTest {

@@ -4,9 +4,11 @@ import ai.caudra.android.CaudraTheme
 import ai.caudra.android.SessionSwitcher
 import ai.caudra.android.key
 import ai.caudra.android.network.Session
+import android.text.format.DateUtils
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
@@ -32,6 +34,7 @@ import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeUp
 import androidx.compose.ui.unit.dp
+import androidx.test.platform.app.InstrumentationRegistry
 import okio.Buffer
 import org.junit.Assert.assertEquals
 import org.junit.Rule
@@ -51,6 +54,47 @@ class ConversationTest {
         ui.onNodeWithText("Reading the tests and fixtures").assertDoesNotExist()
         ui.onNodeWithText("Thinking").performClick()
         ui.onNodeWithText("Reading the tests and fixtures").assertIsDisplayed()
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test fun moreShowsWhenAMessageWasWritten() {
+        val old = "msg_01h455vb4pex5vsknk084sn02q"
+        val rows = listOf(Message("user:${MessageIds.next()}", Role.User, "Question"), Message("agent:$old", Role.Agent, "Answer"),
+            Message("agent#1", Role.Agent, "Undated"))
+        val row = mutableStateOf(rows[0])
+        ui.setContent { CaudraTheme { key(row.value.key) { EntryRow(row.value, { error("No output") }, true, {}, {}) } } }
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        fun open(label: String) = ui.onNode(SemanticsMatcher.keyIsDefined(SemanticsActions.CustomActions))
+            .performCustomAccessibilityActionWithLabel("$label actions")
+        val sent = MessageIds.createdAt(entryId(rows[0].key)!!)!!
+        open("Your message")
+        ui.onNodeWithText("Sent ${DateUtils.formatDateTime(context, sent, DateUtils.FORMAT_SHOW_TIME)}").assertIsDisplayed()
+        ui.runOnIdle { row.value = rows[1] }
+        open("Reply")
+        ui.onNodeWithText("Created ", substring = true).assertIsDisplayed()
+        ui.onNodeWithText("2023", substring = true).assertIsDisplayed()
+        ui.runOnIdle { row.value = rows[2] }
+        open("Reply")
+        ui.onNodeWithText("Copy").assertIsDisplayed()
+        ui.onNodeWithText("Created ", substring = true).assertDoesNotExist()
+    }
+
+    @Test fun aLongPromptShowsHowMuchWasReadUntilItStops() {
+        val quick = Prefill(620, 1_000, 200, monotonicMs() + 60_000)
+        val slow = quick.copy(startedAt = monotonicMs() - 2_000, perSecond = 1_234.0)
+        val state = mutableStateOf(ChatState(Phase.Ready, running = true, prefill = quick))
+        ui.setContent { CaudraTheme { Conversation(state.value, rememberLazyListState(), false, {}, {}, {}) { emptyList() } } }
+        ui.onNodeWithText("Working…").assertIsDisplayed()
+        ui.runOnIdle { state.value = state.value.copy(prefill = slow) }
+        ui.onNodeWithContentDescription("Reading prompt, 50%").performClick()
+        ui.onNodeWithText("620 of 1,000 tokens").assertIsDisplayed()
+        ui.onNodeWithText("200 from cache").assertIsDisplayed()
+        ui.onNodeWithText("About 1 s left").assertIsDisplayed()
+        ui.runOnIdle { state.value = state.value.copy(stopping = true) }
+        ui.onNodeWithText("200 from cache").assertDoesNotExist()
+        ui.onNodeWithText("Stopping…").assertIsDisplayed()
+        ui.runOnIdle { state.value = state.value.copy(stopping = false, prefill = null) }
+        ui.onNodeWithText("Working…").assertIsDisplayed()
     }
 
     @OptIn(ExperimentalTestApi::class)

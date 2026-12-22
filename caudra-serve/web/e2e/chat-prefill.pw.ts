@@ -3,11 +3,12 @@ import { execFile } from "node:child_process"
 import { readFile } from "node:fs/promises"
 import { promisify } from "node:util"
 
-import { CHILD_A_LABEL, CHILD_A_WAIT, CHILDREN_PROMPT, HOLD_PROMPT, HOLD_STATUS } from "./model"
-import { closeConversation, delegationCard, jumpToLatest, openConversation, shoot } from "./timeline"
+import { CHILD_A_LABEL, CHILD_A_WAIT, CHILDREN_PROMPT, HOLD_PROMPT, HOLD_STATUS, PREFILL_PROMPT, SMOKE_PROMPT, SMOKE_REPLY } from "./model"
+import { closeConversation, delegationCard, expectPrefill, jumpToLatest, openConversation, shoot } from "./timeline"
 import { MS_PER_SECOND, percentOf, rateLabel } from "../client/src/chat/prefill"
 import { PREFILL_FACTS, PROCESSING_PROMPT, prefillText } from "../client/src/status/prefill-words"
 import { startSession } from "./actions"
+import { chatAction } from "./menus"
 
 const SHOTS = "prefill"
 const TOTAL = 48_000
@@ -251,6 +252,17 @@ test("a request's prefill shows in the strip with its cached share, its rate aft
   await expect(page.getByTestId("chat")).toHaveAttribute("data-busy", "false")
   await expect(meter).toHaveCount(0)
   expect((await box(strip)).height).toBe(resting.strip.height)
+})
+
+test("a side question shows how fast each request's prompt is read until its response starts", async ({ page }, info) => {
+  await openSession(page, SMOKE_PROMPT)
+  await expect(page.getByText(SMOKE_REPLY, { exact: true })).toBeVisible({ timeout: REPLY_WAIT_MS })
+  await expect(page.getByTestId("chat")).toHaveAttribute("data-busy", "false")
+  await chatAction(page, "open-btw", info.project.use.isMobile === true)
+  const panel = page.getByTestId("btw-panel")
+  const side = panel.getByTestId("btw-input")
+  await side.fill(PREFILL_PROMPT)
+  await expectPrefill(panel, () => side.press("Enter"), () => shoot(page, info, SHOTS, "10-side-question"))
 })
 
 test("a child's prefill takes a row of its own over its composer, so it moves, covers and blocks nothing, and is gone at its first text", async ({ page, request }, info) => {

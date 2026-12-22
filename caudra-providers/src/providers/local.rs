@@ -138,7 +138,7 @@ impl LocalEndpoint {
 
         if matches!(self.protocol, Some(Protocol::OpenaiResponses)) {
             let mut body = responses::build_body(model, messages, system, tools);
-            body["return_progress"] = Value::Bool(true);
+            body[RETURN_PROGRESS] = Value::Bool(true);
             // TODO: wire thinking budget into responses API when llama.cpp supports it
             return Ok(WireRequest::post(responses::responses_url(auth)?, body));
         }
@@ -146,6 +146,9 @@ impl LocalEndpoint {
         let mut body = self.compat.build_body(model, messages, system, tools);
         if self.thinking_budget_field {
             thinking.apply_local_thinking(&mut body, model);
+        }
+        if matches!(self.discovery_mode, DiscoveryMode::LlamaCpp) {
+            body[RETURN_PROGRESS] = Value::Bool(true);
         }
         Ok(WireRequest::post(self.compat.chat_url(auth), body))
     }
@@ -217,6 +220,7 @@ impl Provider for LocalEndpoint {
     }
 }
 
+const RETURN_PROGRESS: &str = "return_progress";
 const LLAMACPP_DEFAULT_CTX: u32 = 128_000;
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -640,6 +644,41 @@ mod tests {
 
         assert_eq!(wire.url, format!("{TEST_BASE_URL}{path}"));
         assert!(!wire.url.contains(TEST_API_KEY), "{CREDENTIAL_IN_URL}");
+    }
+
+    #[test_case(&LLAMACPP, None, Some(true) ; "llama_cpp_chat_completions")]
+    #[test_case(&LLAMACPP, Some(Protocol::OpenaiResponses), Some(true) ; "llama_cpp_responses")]
+    #[test_case(&OLLAMA, None, None ; "ollama_chat_completions")]
+    fn only_llama_cpp_is_asked_for_prompt_progress(
+        config: &'static LocalEndpointConfig,
+        protocol: Option<Protocol>,
+        asked: Option<bool>,
+    ) {
+        let endpoint = LocalEndpoint::build(
+            config,
+            TEST_TIMEOUTS,
+            None,
+            Some(TEST_HOST.into()),
+            protocol,
+        )
+        .unwrap();
+        let model = Model::from_spec(config.default_model).unwrap();
+
+        let wire = endpoint
+            .wire_request(
+                &model,
+                &[],
+                "",
+                &Value::Null,
+                &RequestOptions::default(),
+                None,
+            )
+            .unwrap();
+
+        assert_eq!(
+            wire.body.get(RETURN_PROGRESS).and_then(Value::as_bool),
+            asked
+        );
     }
 
     #[test]

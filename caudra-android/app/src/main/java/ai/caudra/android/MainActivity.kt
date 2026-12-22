@@ -561,7 +561,7 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server, lock: ((
                                     ChatScreen(model.client, server, chat.session, if (state.offline) emptyList() else sessions.orEmpty(),
                                         model.drafts(server), outbox, close, model::opened, ::open, destinationKey, state.last, ::openBoard, model.push,
                                         presented = if (menu || state.link != null || !state.live) null else ({ model.presented(server, it) }),
-                                        startPrivate = if (state.incognito == null) ({ place -> close(); model.openPrivate(place) }) else null)
+                                        startPrivate = if (state.incognito == null) ({ place, version -> close(); model.openPrivate(place, version) }) else null)
                                 }
                             }
                         }

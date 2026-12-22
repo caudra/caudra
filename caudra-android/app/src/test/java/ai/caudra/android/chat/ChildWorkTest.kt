@@ -88,6 +88,20 @@ class ChildWorkTest {
         assertEquals(listOf(CHILD), work.state.value.map { it.id })
     }
 
+    @Test fun promptProgressBelongsToTheChildThatReadsIt() = runTest {
+        val work = work()
+        work.receive(SUBAGENT_SPAWNED, spawned(CHILD))
+        assertFalse(work.receive(STRUCTURED_EVENT, promptProgress(1_000).put("sessionId", ROOT)))
+        work.flush()
+        assertNull(work.child().prefill)
+        work.receive(STRUCTURED_EVENT, promptProgress(2_000).put("sessionId", childSession(ROOT, CHILD)))
+        work.flush()
+        assertEquals(20, work.child().prefill?.percent)
+        work.receive(SESSION_UPDATE, childUpdate(CHILD, chunk("agent_message_chunk", "hello", "m1")))
+        work.flush()
+        assertNull(work.child().prefill)
+    }
+
     @Test fun spawnedFromAForeignParentSessionIsDropped() = runTest {
         val work = work()
         work.receive(SUBAGENT_SPAWNED, spawned(CHILD, parent = "elsewhere"))

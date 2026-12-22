@@ -5,7 +5,9 @@ import { join } from "node:path"
 import { CLOSE_CONVERSATION, OPEN_CONVERSATION } from "../client/src/chat/children/words"
 import { JUMP_TO_LATEST } from "../client/src/chat/follow"
 import { CLOSE_OUTPUT } from "../client/src/chat/shell-view"
-import { STREAM_PARTS, STREAM_THOUGHT } from "./model"
+import { MS_PER_SECOND, percentOf, rateLabel } from "../client/src/chat/prefill"
+import { PROCESSING_PROMPT, prefillText } from "../client/src/status/prefill-words"
+import { PREFILL_REPLY, PREFILL_REQUESTS, STREAM_PARTS, STREAM_THOUGHT } from "./model"
 
 /** The label of a call's rendered HTML page, from `HtmlRender` in `src/chat/tools/bodies/registry.ts`. */
 const RENDERED_PAGE = "Rendered page"
@@ -22,6 +24,49 @@ export const CALL_STEP = '[data-testid="delegation-step"]:not([data-phase])'
 
 /** The jump button, whatever count of new rows it adds. */
 export const jumpToLatest = new RegExp(`^${JUMP_TO_LATEST}`)
+
+/** Between two progress frames, long enough for the second to measure a rate. */
+const PREFILL_SAMPLE_MS = 500
+
+/** `pane` shows the progress `ask` sets off for `PREFILL_PROMPT`: each request's until its response starts. */
+export async function expectPrefill(pane: Locator, ask: () => Promise<void>, measured: () => Promise<void>) {
+  const page = pane.page()
+  const { modelOrigin } = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
+  let remaining = PREFILL_REQUESTS.flat().length
+  const release = async () => {
+    await page.request.post(`${modelOrigin}/release`)
+    remaining--
+  }
+  const meter = pane.getByTestId("prefill")
+  const bar = meter.getByRole("progressbar", { name: PROCESSING_PROMPT })
+  const rate = meter.getByTestId("prefill-rate")
+  const [[first, second], [next]] = PREFILL_REQUESTS
+  const now = await page.evaluate(() => Date.now())
+  await page.clock.setFixedTime(now)
+  try {
+    await ask()
+    await expect(bar).toHaveAttribute("aria-valuetext", prefillText(first))
+    await expect(rate).toHaveCount(0)
+
+    await page.clock.setFixedTime(now + PREFILL_SAMPLE_MS)
+    await release()
+    await expect(bar).toHaveAttribute("aria-valuenow", String(percentOf(second.processed, second.total)))
+    await expect(rate).toHaveText(rateLabel(((second.processed - first.processed) * MS_PER_SECOND) / PREFILL_SAMPLE_MS))
+    await expect(bar).toBeInViewport()
+    await measured()
+
+    await release()
+    await expect(bar).toHaveAttribute("aria-valuetext", prefillText(next))
+    await expect(rate).toHaveCount(0)
+    await expect(pane.getByTestId("tool-card")).toBeVisible()
+
+    await release()
+    await expect(pane.getByText(PREFILL_REPLY, { exact: true })).toBeVisible()
+    await expect(meter).toHaveCount(0)
+  } finally {
+    while (remaining > 0) await release()
+  }
+}
 
 export async function expectStreamingReply(chat: Locator, whileRunning?: () => Promise<void>) {
   const { modelOrigin } = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
