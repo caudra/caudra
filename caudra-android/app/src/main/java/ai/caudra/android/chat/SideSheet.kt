@@ -180,7 +180,7 @@ private fun SideThread(side: SideConversation, exchanges: List<SideExchange>, re
     val newest = latest?.let { "${it.id}:${it.entries.lastOrNull()?.key}" }
     val start = rememberStreamStart(newest, latest?.entries?.size ?: 0, side.busy)
     val colors = MaterialTheme.colorScheme
-    ConversationList(rememberLazyListState(), side.busy, working = { Working(side.stopping != null) }) {
+    ConversationList(rememberLazyListState(), side.busy, working = { Working(side.stopping != null, side.active?.prefill) }) {
         for (exchange in exchanges.asReversed()) {
             val id = exchange.id
             val status = when (exchange.outcome) {
