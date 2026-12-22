@@ -452,13 +452,16 @@ pub fn migration_lock_pids(state_dir: &StateDir) -> io::Result<Vec<u32>> {
 /// tells it: one of its descriptors on the lease file carries an exclusive whole-file flock, as
 /// [`SessionLease::acquire`] takes it. Unlike the owner record beside the lock, which any process
 /// of the user can rewrite, a process passes only by holding that lock. A shared flock or a POSIX
-/// record lock never stands in for the lease. A process whose descriptors cannot be read fails the
-/// check.
+/// record lock never stands in for the lease. A process that exited holds nothing, and one whose
+/// descriptors cannot be read fails the check.
 #[cfg(target_os = "linux")]
 pub fn holds_session_lease(state_dir: &StateDir, id: SessionId, pid: u32) -> io::Result<bool> {
     let root = state_dir.for_class(StateClass::Persistent);
     match lock_file(&root.path().join(active_lease_name(id)))? {
-        Some(lease) => holds_lock(pid, &lease, Holders::ExclusiveFlock),
+        Some(lease) => match holds_lock(pid, &lease, Holders::ExclusiveFlock) {
+            Err(error) if exited(&error) => Ok(false),
+            held => held,
+        },
         None => Ok(false),
     }
 }
@@ -594,10 +597,12 @@ fn process_ids() -> io::Result<BTreeSet<u32>> {
 /// Whether reading a process's descriptors failed because it exited or belongs to another user.
 #[cfg(target_os = "linux")]
 fn out_of_reach(error: &io::Error) -> bool {
-    matches!(
-        error.kind(),
-        ErrorKind::NotFound | ErrorKind::PermissionDenied
-    ) || error.raw_os_error() == Some(Errno::SRCH.raw_os_error())
+    error.kind() == ErrorKind::PermissionDenied || exited(error)
+}
+
+#[cfg(target_os = "linux")]
+fn exited(error: &io::Error) -> bool {
+    error.kind() == ErrorKind::NotFound || error.raw_os_error() == Some(Errno::SRCH.raw_os_error())
 }
 
 /// Whether a descriptor of process `pid` on `file` carries a lock that `holders` counts. The kernel
