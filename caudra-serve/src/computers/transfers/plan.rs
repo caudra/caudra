@@ -6,7 +6,7 @@ use caudra_agent::tools::native::computer::wire::{
 };
 use caudra_computer::name::{self, MAX_NAME_CHARS};
 use caudra_computer::registry::TRANSFER_PROTOCOL;
-use caudra_computer::registry::transfer::{Candidate, Review};
+use caudra_computer::registry::transfer::{Candidate, FirewallMapping, Review};
 use caudra_storage::computers::{ComputerKind, MirrorStatus, TemplateSource};
 use caudra_storage::id::ComputerId;
 use http::StatusCode;
@@ -63,6 +63,8 @@ pub(super) struct Planned {
     pub node: String,
     #[serde(flatten)]
     pub source: Candidate,
+    /// How the copy gets its firewall on the target.
+    pub target_firewall: FirewallMapping,
     pub proposed_name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub template_mode: Option<TemplateMode>,
@@ -329,8 +331,13 @@ impl Choice {
                     }
                     _ => Route::Direct,
                 };
+                let copies = target
+                    .as_ref()
+                    .map(|(_, review)| review.hub_profiles.as_slice())
+                    .unwrap_or_default();
                 items.push(Planned {
                     node,
+                    target_firewall: source.firewall.onto(&to_label, copies),
                     source: source.clone(),
                     proposed_name,
                     template_mode,

@@ -14,10 +14,11 @@ use http::{Method, StatusCode};
 use serde_json::{Value, json};
 use test_case::test_case;
 
-use super::computers::{computing_node, created, json_of};
+use super::computers::{computing_node, created, json_of, start_transfer, transfer_result};
 use super::hub_assignments::{ASSIGNED, change_now, nodes, outcome, outcomes};
 use super::hub_provider_accounts::{etag, managed, tell_management};
 use super::{Linked, Rig, eventually};
+use crate::computers::transfers::PLAN;
 use crate::computers::{ComputerService, FIREWALLS_PATH};
 use crate::instance::SERVE_DIRECTORY;
 use crate::link::LinkHub;
@@ -41,6 +42,8 @@ const RESTRICTED: &str = "restricted";
 const OFFLINE: &str = "offline";
 const INTERNET: &str = "internet";
 const LIVE: &str = "live";
+const MOVE: &str = "move";
+const MOVED: &str = "moved";
 const APPLIED: &str = "applied";
 const FAILED: &str = "failed";
 const UNREVIEWED: &str = "unreviewed";
@@ -559,4 +562,52 @@ fn the_hub_takes_a_profile_for_all_nodes_and_one_given_to_itself() {
         copy_in(&own_listing, &everywhere).is_some(),
         "{own_listing}"
     );
+}
+
+/// A computer moved to a machine that holds the same hub profile follows that machine's copy, and
+/// one moved where the profile is not given takes its rules as its own, as the review says.
+#[test_case(true ; "given_everywhere")]
+#[test_case(false ; "given_to_the_node_only")]
+fn a_moved_computer_follows_its_hub_profile_where_the_target_has_it(everywhere: bool) {
+    let (linked, _service) = firewalled();
+    let rig = &linked.rig;
+    let id = add(rig, PROFILE_NAME, offline(), everywhere);
+    let computer = created(&linked);
+    if !everywhere {
+        give(rig, &id, &linked.id);
+    }
+    until_held(rig, &id, &linked.id, APPLIED, 1);
+    let copy = until_copied(&linked, &id, HUB_SOURCE);
+    attach(&linked, &computer, &copy);
+    if everywhere {
+        until_held(rig, &id, SELF_NODE, APPLIED, 1);
+    }
+    let mut body = json!({
+        "items": [{ "node": linked.id, "id": computer["id"] }], "to": SELF_NODE, "mode": MOVE,
+    });
+
+    let review = rig.send(Method::POST, PLAN, Some(body.clone()));
+
+    assert_eq!(review.status, StatusCode::OK, "{}", review.body);
+    let plan = json_of(&review);
+    let mapped = &plan["items"][0]["target_firewall"];
+    assert_eq!(
+        mapped["destination"]["hub_profile"]["profile"] == id.as_str(),
+        everywhere,
+        "{plan}"
+    );
+    assert_eq!(mapped["reason"].is_string(), !everywhere, "{plan}");
+    body["plan"] = plan;
+    let result = transfer_result(&linked, &start_transfer(&linked, body));
+    assert_eq!(result["status"], MOVED, "{result}");
+    let listing = json_of(&rig.send(Method::GET, &self_path(FIREWALLS_PATH), None));
+    let moved = listing["computers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|view| view["id"] == result["id"])
+        .unwrap();
+    let followed = copy_in(&listing, &id).map_or(Value::Null, |held| held["id"].clone());
+    assert_eq!(moved["profile"], followed, "{listing}");
+    assert_eq!(moved["policy"]["mode"], OFFLINE, "{listing}");
 }

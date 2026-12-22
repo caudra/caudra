@@ -1,15 +1,19 @@
+use std::io::{self, Read};
 use std::sync::Arc;
 
+use bytes::Bytes;
 use caudra_config::computers::ComputerNetwork;
 use caudra_storage::computers::{ComputerStore, FirewallSource, LifecycleError};
 use caudra_storage::id::HubFirewallProfileId;
-use serde_json::from_value;
+use futures_util::stream;
+use serde_json::{Value, from_value};
 use test_case::test_case;
 
-use super::{CAPACITY_LOCK, Fixture, IMAGE, NAME, OTHER, block_on, request};
+use super::{CAPACITY_LOCK, Fixture, IMAGE, NAME, OTHER, block_on, claimed, request};
 use crate::fake::{FakeBackend, PolicyFailure};
 use crate::firewall::Policy;
 use crate::registry::network::{UNKNOWN_PRESET, WRONG_DIGEST};
+use crate::registry::transfer::{ExportSource, FirewallBinding};
 use crate::registry::{
     Computer, Computers, FirewallAction, FirewallTarget, HubProfile, MirrorOutcome, MirrorReport,
     RegistryError, UnreadHubProfile,
@@ -425,4 +429,108 @@ fn a_hub_profile_this_machine_cannot_read_fails_and_keeps_the_copy(
             MirrorOutcome::Applied { .. } | MirrorOutcome::Unreviewed { .. } => None,
         }
     })
+}
+
+/// Copies the only computer of `computers`, stopped, to `receiver` and answers the copy there.
+async fn copied(computers: &Computers, receiver: &Computers) -> Computer {
+    let claim = claimed(computers).await;
+    let job = Some(claim.job);
+    let computer = claim.source.id;
+    let export = computers
+        .export_for_job(
+            ExportSource::Computer { computer },
+            Default::default(),
+            job,
+            None,
+        )
+        .await
+        .unwrap();
+    let id = receiver
+        .prepare_import(export.manifest.clone(), job, None)
+        .await
+        .unwrap()
+        .import;
+    for part in &export.manifest.parts {
+        let (mut file, _) = computers.export_part(export.export, &part.name).unwrap();
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).unwrap();
+        let body = stream::iter([Ok::<_, io::Error>(Bytes::from(bytes))]);
+        receiver
+            .receive_part(id, &part.name, 0..part.size, part.size, body)
+            .await
+            .unwrap();
+    }
+    receiver.finish_import(id).await.unwrap();
+    receiver.adopt_import(id, NAME, job).await.unwrap();
+    receiver.activate_import(id, false, job).await.unwrap();
+    receiver.commit_import(id, false, job).await.unwrap();
+    receiver.get(NAME).await.unwrap()
+}
+
+/// A computer that follows a hub profile's copy follows the target's copy only while it holds
+/// the same rules, and otherwise takes the rules it had as its own, never wider ones.
+#[test_case(Some(Policy::offline()), true ; "same_rules")]
+#[test_case(Some(Policy::internet()), false ; "other_rules")]
+#[test_case(None, false ; "no_copy")]
+fn a_transferred_computer_follows_the_targets_copy_of_its_hub_profile(
+    held: Option<Policy>,
+    follows: bool,
+) {
+    let source = Fixture::new();
+    let target_machine = Fixture::new();
+    block_on(async {
+        let computers = source.open().await;
+        let receiver = target_machine.open().await;
+        let computer = online(&computers, NAME).await;
+        let id = HubFirewallProfileId::generate();
+        computers
+            .sync_hub_profiles(HUB, TENURE, &[hub_profile(id, 1, Policy::offline())], &[])
+            .await
+            .unwrap();
+        let listed = computers
+            .firewall_action(FirewallAction::List)
+            .await
+            .unwrap();
+        let copy = &listed["profiles"][0];
+        computers
+            .firewall_action(FirewallAction::Attach {
+                target: target(&computer, INITIAL),
+                profile: from_value(copy["id"].clone()).unwrap(),
+                revision: copy["revision"].as_u64().unwrap(),
+            })
+            .await
+            .unwrap();
+        let given: Vec<HubProfile> = held
+            .map(|policy| hub_profile(id, 1, policy))
+            .into_iter()
+            .collect();
+        receiver
+            .sync_hub_profiles(HUB, TENURE, &given, &[])
+            .await
+            .unwrap();
+
+        let copies = receiver.transfer_review().await.unwrap().hub_profiles;
+        let mapping = computers.transfer_review().await.unwrap().computers[0]
+            .firewall
+            .onto(OTHER, &copies);
+        let moved = copied(&computers, &receiver).await;
+
+        assert_eq!(
+            matches!(mapping.destination, FirewallBinding::HubProfile(_)),
+            follows
+        );
+        assert_eq!(mapping.reason.is_none(), follows, "{:?}", mapping.reason);
+        let view = receiver.network_view(&moved).await.unwrap();
+        let held_copy = receiver
+            .firewall_action(FirewallAction::List)
+            .await
+            .unwrap()["profiles"][0]["id"]
+            .clone();
+        let followed = if follows { held_copy } else { Value::Null };
+        assert_eq!(view["profile"], followed, "{view}");
+        assert_eq!(
+            from_value::<Policy>(view["policy"].clone()).unwrap(),
+            Policy::offline()
+        );
+    });
 }

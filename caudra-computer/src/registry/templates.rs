@@ -10,6 +10,7 @@ use caudra_storage::computers::{
 use caudra_storage::id::ComputerId;
 use serde::{Deserialize, Serialize};
 
+use super::network::FirstFirewall;
 use super::{
     AdminAccess, Computer, ComputerSettings, Computers, Creating, RegistryError, USER_CREATOR,
     check_size, decode, encode, free_loopback_port, name, port_taken, secret,
@@ -423,7 +424,7 @@ impl Computers {
             if cancel.is_cancelled() {
                 return Err(RegistryError::Cancelled(record.name.clone()));
             }
-            self.boot_private(&record, &state, Some(source), Some(firewall))
+            self.boot_private(&record, &state, Some(source), Some(firewall.into()))
                 .await?;
             if cancel.is_cancelled() {
                 return Err(RegistryError::Cancelled(record.name.clone()));
@@ -481,7 +482,7 @@ impl Computers {
         record: &ComputerRecord,
         state: &Lifecycle,
         source: Option<(FreshSource, AdminAccess)>,
-        initial_policy: Option<Policy>,
+        initial_policy: Option<FirstFirewall>,
     ) -> Result<(), RegistryError> {
         let new_home = initial_policy.is_some() && !super::transfer::fenced(state);
         let mut settings = decode(record)?;

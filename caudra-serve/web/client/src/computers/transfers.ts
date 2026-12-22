@@ -29,8 +29,11 @@ export const NAME_RULES = "Use up to 63 lowercase letters, digits and hyphens, s
 export type TransferMode = "move" | "copy"
 export type TemplateMode = "mirror" | "fork"
 
+/** How the copy gets its firewall on the target: `FirewallMapping` in `caudra-computer/src/registry/transfer/independent.rs`. */
 const firewallSchema = z.object({
   source: z.discriminatedUnion("kind", [z.object({ kind: z.literal("own") }), z.object({ kind: z.literal("profile"), name: z.string() })]),
+  /** `hub_profile` when the copy follows the target's copy of the source's hub profile. */
+  destination: z.object({ hub_profile: z.object({ profile: z.string() }).optional() }),
   /** Why the copy's firewall differs from how the source gets its rules. */
   reason: z.string().nullable(),
 })
@@ -42,7 +45,7 @@ const plannedSchema = z.object({
   kind: z.string(),
   running: z.boolean(),
   size_bytes: z.number(),
-  firewall: firewallSchema,
+  target_firewall: firewallSchema,
   proposed_name: z.string(),
   /** Set on a template chosen as a template of its own there, whose draft the transfer copies. */
   template_mode: z.enum(["mirror", "fork"]).optional(),
@@ -282,12 +285,18 @@ export function dialogTitle(mode: TransferMode, machine: string | null): string 
   return machine === null ? `${verb(mode)} to another machine` : `${verb(mode)} to ${machine}`
 }
 
+function firewallNote(firewall: PlannedComputer["target_firewall"], machine: string): string {
+  if (firewall.reason !== null) return firewall.reason
+  if (firewall.destination.hub_profile !== undefined && firewall.source.kind === "profile") return `Follows hub profile ${firewall.source.name} on ${machine}.`
+  return KEEPS_FIREWALL
+}
+
 /** What a computer goes through, beside its name in the review. */
-export function itemNotes(item: Pick<PlannedComputer, "stops" | "restarts" | "route" | "firewall">, mode: TransferMode, machine: string): string[] {
+export function itemNotes(item: Pick<PlannedComputer, "stops" | "restarts" | "route" | "target_firewall">, mode: TransferMode, machine: string): string[] {
   const notes: string[] = []
   if (item.restarts) notes.push(`Stops while it's copied, then runs again here and on ${machine}.`)
   else if (item.stops) notes.push(mode === "move" ? `Stops, then starts again on ${machine}.` : `Stops while it's copied.`)
-  notes.push(item.firewall.reason ?? KEEPS_FIREWALL)
+  notes.push(firewallNote(item.target_firewall, machine))
   if (item.route === "relayed") notes.push(RELAYED)
   return notes
 }

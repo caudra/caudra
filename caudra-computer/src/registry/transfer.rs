@@ -6,7 +6,7 @@ pub(super) use mirrors::making_independent;
 pub use mirrors::{MirrorAction, Published};
 
 pub use independent::{
-    Candidate, ExportClaim, FirewallBinding, FirewallMapping, FirewallOrigin, Review,
+    Candidate, ExportClaim, FirewallBinding, FirewallMapping, FirewallOrigin, HubCopy, Review,
 };
 pub(super) use independent::{destination, fenced};
 

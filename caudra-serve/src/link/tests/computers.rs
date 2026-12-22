@@ -299,13 +299,13 @@ fn transfer_body(linked: &Linked, made: &Value, mode: &str) -> Value {
     body
 }
 
-fn start_transfer(linked: &Linked, body: Value) -> String {
+pub(super) fn start_transfer(linked: &Linked, body: Value) -> String {
     let reply = linked.rig.send(Method::POST, TRANSFERS, Some(body));
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
     format!("{TRANSFERS}/{}", json_of(&reply)["job"].as_str().unwrap())
 }
 
-fn transfer_result(linked: &Linked, path: &str) -> Value {
+pub(super) fn transfer_result(linked: &Linked, path: &str) -> Value {
     transfer_ended(linked, path)["items"][0]["result"].clone()
 }
 

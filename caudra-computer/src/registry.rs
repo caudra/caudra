@@ -992,7 +992,7 @@ impl Computers {
         }
         let firewall = if spec.firewall.is_some() && self.backend.supports_firewall() {
             Some(
-                self.fresh_policy(computer, spec.firewall.clone())
+                self.fresh_policy(computer, spec.firewall.clone().map(Into::into))
                     .await
                     .map_err(Unmade::before_vm)?,
             )

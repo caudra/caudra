@@ -13,7 +13,7 @@ const NOT_ALLOWED = "web-2 does not let this hub manage its computers"
 
 function planned(name: string, change: Partial<PlannedComputer> = {}): PlannedComputer {
   return {
-    node: SELF_NODE, id: `cmp_${name}`, name, kind: "independent", running: false, size_bytes: GIB, firewall: { source: { kind: "own" }, reason: null },
+    node: SELF_NODE, id: `cmp_${name}`, name, kind: "independent", running: false, size_bytes: GIB, target_firewall: { source: { kind: "own" }, destination: {}, reason: null },
     proposed_name: name, route: "direct", stops: false, restarts: false, ...change,
   }
 }
@@ -60,7 +60,8 @@ test.each([
   [planned("a", { stops: true }), "move", ["Stops, then starts again on web-2.", KEEPS_FIREWALL]],
   [planned("a", { stops: true }), "copy", ["Stops while it's copied.", KEEPS_FIREWALL]],
   [planned("a", { stops: true, restarts: true }), "copy", ["Stops while it's copied, then runs again here and on web-2.", KEEPS_FIREWALL]],
-  [planned("a", { route: "relayed", firewall: { source: { kind: "own" }, reason: "web-2 has no profile dev, so it keeps its own rules." } }), "move", ["web-2 has no profile dev, so it keeps its own rules.", RELAYED]],
+  [planned("a", { route: "relayed", target_firewall: { source: { kind: "profile", name: "dev" }, destination: {}, reason: "web-2 doesn't have hub profile dev, so the computer gets the same rules as its own." } }), "move", ["web-2 doesn't have hub profile dev, so the computer gets the same rules as its own.", RELAYED]],
+  [planned("a", { target_firewall: { source: { kind: "profile", name: "dev" }, destination: { hub_profile: { profile: "fwp_dev" } }, reason: null } }), "move", ["Follows hub profile dev on web-2."]],
 ] as const)("a computer's notes say what it goes through: %#", (item, mode, notes) => {
   expect(itemNotes(item, mode, "web-2")).toEqual([...notes])
 })

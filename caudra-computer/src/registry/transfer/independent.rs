@@ -6,10 +6,10 @@ use std::path::{Path, PathBuf};
 
 use caudra_config::computers::ComputerNetwork;
 use caudra_storage::computers::{
-    ComputerKind, ComputerRecord, Firewall, FirewallProfileId, Intent, Lifecycle, Mirror, Origin,
-    Template,
+    ComputerKind, ComputerRecord, Firewall, FirewallProfile, FirewallProfileId, Intent, Lifecycle,
+    Mirror, Origin, ProfileSource, Template,
 };
-use caudra_storage::id::ComputerId;
+use caudra_storage::id::{ComputerId, HubFirewallProfileId};
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
@@ -18,7 +18,7 @@ use crate::backend::{BackendError, FreshSource, Usage};
 use crate::catalog::oci_arch;
 use crate::firewall::Policy;
 use crate::name;
-use crate::registry::network::unconfirmed;
+use crate::registry::network::{FirstFirewall, unconfirmed};
 use crate::registry::templates::{claim, runtime};
 use crate::registry::{
     Computer, ComputerSettings, Computers, RegistryError, decode, volatile_desktop,
@@ -38,6 +38,8 @@ const RECEIPT_VERSION: u32 = 1;
 #[serde(rename_all = "snake_case")]
 pub enum FirewallBinding {
     Inline(Policy),
+    /// The target's copy of the same hub profile, holding the same rules.
+    HubProfile(HubCopy),
 }
 
 /// Where the source's rules come from.
@@ -49,7 +51,35 @@ pub enum FirewallOrigin {
         id: FirewallProfileId,
         revision: u64,
         name: String,
+        /// Set when the profile is a hub profile's copy.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hub: Option<HubCopy>,
     },
+}
+
+/// A machine's copy of a hub firewall profile: the hub, the profile's id there, and the digest
+/// of the rules the copy holds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HubCopy {
+    pub hub: String,
+    pub profile: HubFirewallProfileId,
+    pub digest: String,
+}
+
+impl HubCopy {
+    fn of(profile: &FirewallProfile) -> Result<Option<Self>, RegistryError> {
+        let ProfileSource::Hub {
+            hub, profile: id, ..
+        } = &profile.source
+        else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            hub: hub.clone(),
+            profile: *id,
+            digest: Policy::parse(&profile.policy)?.digest()?,
+        }))
+    }
 }
 
 /// What the destination's firewall will be, and why it differs from the source's binding.
@@ -68,6 +98,45 @@ impl FirewallMapping {
             Err(RegistryError::Invalid(UNCONFIRMED.into()))
         } else {
             Ok(())
+        }
+    }
+
+    /// The mapping onto `machine`, which holds `copies`: a computer that follows a hub profile
+    /// follows the copy there that holds the same rules, and takes its rules as its own when
+    /// there is none.
+    pub fn onto(&self, machine: &str, copies: &[HubCopy]) -> Self {
+        let FirewallOrigin::Profile {
+            name,
+            hub: Some(followed),
+            ..
+        } = &self.source
+        else {
+            return self.clone();
+        };
+        let held = copies
+            .iter()
+            .find(|copy| copy.hub == followed.hub && copy.profile == followed.profile);
+        let (destination, reason) = match held {
+            Some(copy) if copy.digest == followed.digest => {
+                (FirewallBinding::HubProfile(copy.clone()), None)
+            }
+            Some(_) => (
+                self.destination.clone(),
+                Some(format!(
+                    "The copy of hub profile {name} on {machine} has other rules, so the computer keeps its current rules as its own."
+                )),
+            ),
+            None => (
+                self.destination.clone(),
+                Some(format!(
+                    "{machine} doesn't have hub profile {name}, so the computer gets the same rules as its own."
+                )),
+            ),
+        };
+        Self {
+            destination,
+            reason,
+            ..self.clone()
         }
     }
 }
@@ -127,18 +196,17 @@ impl Receipt {
     }
 }
 
-impl FirewallBinding {
-    fn resolve(
-        settings: &ComputerSettings,
-        firewall: Option<Firewall>,
-    ) -> Result<Self, RegistryError> {
-        let policy = match firewall {
-            Some(saved) => Policy::parse(&saved.policy)?,
-            None if settings.network == ComputerNetwork::Public => Policy::internet(),
-            None => Policy::offline(),
-        };
-        Ok(Self::Inline(policy))
-    }
+/// The rules a computer carries as its own: its saved firewall, or what its network setting
+/// allows when it has none.
+fn carried(
+    settings: &ComputerSettings,
+    firewall: Option<Firewall>,
+) -> Result<Policy, RegistryError> {
+    Ok(match firewall {
+        Some(saved) => Policy::parse(&saved.policy)?,
+        None if settings.network == ComputerNetwork::Public => Policy::internet(),
+        None => Policy::offline(),
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -180,6 +248,9 @@ pub struct Review {
     pub versions: Vec<Published>,
     #[serde(default)]
     pub mirrors: BTreeMap<ComputerId, Vec<Mirror>>,
+    /// This machine's copies of hub firewall profiles.
+    #[serde(default)]
+    pub hub_profiles: Vec<HubCopy>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -239,19 +310,22 @@ impl Computers {
             None => None,
         };
         let (source, reason) = match profile {
-            Some(profile) => (
-                FirewallOrigin::Profile {
+            Some(profile) => {
+                let hub = HubCopy::of(&profile)?;
+                let reason = hub.is_none().then(|| LOCAL_PROFILE.to_owned());
+                let origin = FirewallOrigin::Profile {
                     id: profile.id,
                     revision: profile.revision,
                     name: profile.name,
-                },
-                Some(LOCAL_PROFILE.to_owned()),
-            ),
+                    hub,
+                };
+                (origin, reason)
+            }
             None => (FirewallOrigin::Own, None),
         };
         Ok(FirewallMapping {
             source,
-            destination: FirewallBinding::resolve(settings, firewall)?,
+            destination: FirewallBinding::Inline(carried(settings, firewall)?),
             reason,
             unconfirmed,
         })
@@ -330,6 +404,10 @@ impl Computers {
                     .await?,
             );
         }
+        let mut hub_profiles = Vec::new();
+        for profile in self.with_store(|store| store.profiles()).await? {
+            hub_profiles.extend(HubCopy::of(&profile)?);
+        }
         Ok(Review {
             protocol: TRANSFER_PROTOCOL,
             mirror_protocol: TRANSFER_PROTOCOL,
@@ -339,6 +417,7 @@ impl Computers {
             templates,
             versions,
             mirrors,
+            hub_profiles,
         })
     }
 
@@ -537,8 +616,12 @@ impl Computers {
         {
             return Err(invalid(UNCONFIRMED));
         }
-        let FirewallBinding::Inline(policy) =
-            FirewallBinding::resolve(&decode(&source)?, firewall)?;
+        let origin: Option<FirewallOrigin> =
+            serde_json::from_value(manifest.record["firewall_source"].clone()).map_err(invalid)?;
+        let first = match self.held_copy(origin).await? {
+            Some(copy) => FirstFirewall::Profile(copy),
+            None => FirstFirewall::Own(carried(&decode(&source)?, firewall)?),
+        };
         let fresh = if state.kind == ComputerKind::Linked {
             let version =
                 serde_json::from_value(manifest.record["version"].clone()).map_err(invalid)?;
@@ -556,7 +639,7 @@ impl Computers {
         // The SDK materializes a snapshot by launching it. Keep the create fence until
         // that first boot has prepared the private control files and restored the power state.
         if let Err(error) = self
-            .boot_private(&record, &state, Some(fresh), Some(policy))
+            .boot_private(&record, &state, Some(fresh), Some(first))
             .await
         {
             if matches!(
@@ -624,6 +707,26 @@ impl Computers {
         self.finish_operation(state.lease().ok_or_else(|| invalid(WRONG_JOB))?, start)
             .await?;
         self.cleanup(&stage).await
+    }
+
+    /// This machine's copy of the hub profile `origin` follows, while it holds the same rules.
+    async fn held_copy(
+        &self,
+        origin: Option<FirewallOrigin>,
+    ) -> Result<Option<FirewallProfile>, RegistryError> {
+        let Some(FirewallOrigin::Profile {
+            hub: Some(followed),
+            ..
+        }) = origin
+        else {
+            return Ok(None);
+        };
+        for profile in self.with_store(|store| store.profiles()).await? {
+            if HubCopy::of(&profile)?.as_ref() == Some(&followed) {
+                return Ok(Some(profile));
+            }
+        }
+        Ok(None)
     }
 
     pub(super) async fn undo_adoption(&self, id: ComputerId) -> Result<(), RegistryError> {

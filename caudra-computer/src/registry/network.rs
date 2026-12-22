@@ -200,6 +200,18 @@ pub struct ComputerOutcome {
     pub error: Option<String>,
 }
 
+/// A new computer's first firewall: rules of its own, or a profile of this machine it follows.
+pub(super) enum FirstFirewall {
+    Own(Policy),
+    Profile(FirewallProfile),
+}
+
+impl From<Policy> for FirstFirewall {
+    fn from(policy: Policy) -> Self {
+        Self::Own(policy)
+    }
+}
+
 struct Held {
     computer: Computer,
     _lock: Option<OperationLock>,
@@ -281,15 +293,26 @@ impl Computers {
     pub(super) async fn fresh_policy(
         &self,
         id: ComputerId,
-        initial: Option<Policy>,
+        initial: Option<FirstFirewall>,
     ) -> Result<(Policy, u64), RegistryError> {
         if initial.is_none()
             && let Some(policy) = self.boot_policy(id).await?
         {
             return Ok(policy);
         }
-        let policy = initial.unwrap_or_else(Policy::offline);
-        let source = FirewallSource::Own(policy.to_json()?);
+        let (policy, source) = match initial.unwrap_or_else(|| Policy::offline().into()) {
+            FirstFirewall::Own(policy) => {
+                let source = FirewallSource::Own(policy.to_json()?);
+                (policy, source)
+            }
+            FirstFirewall::Profile(profile) => (
+                Policy::parse(&profile.policy)?,
+                FirewallSource::Profile {
+                    id: profile.id,
+                    revision: profile.revision,
+                },
+            ),
+        };
         let revision = self
             .with_store(move |store| store.set_firewall(id, 0, &source))
             .await?;

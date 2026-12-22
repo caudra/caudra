@@ -329,6 +329,13 @@ fn show_plan(plan: &TransferReview, renames: &BTreeMap<ComputerId, String>) {
             plan.label(&item.node),
             item.name
         );
+        if let Some(reason) = item
+            .target_firewall
+            .as_ref()
+            .and_then(|firewall| firewall.reason.as_ref())
+        {
+            eprintln!("    {reason}");
+        }
     }
     if plan.mode == TransferMode::Move && !plan.items.is_empty() {
         eprintln!("Each successful move removes the original.");

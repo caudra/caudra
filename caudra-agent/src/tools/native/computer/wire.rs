@@ -224,6 +224,14 @@ pub struct TransferItem {
     /// A running source starts again once its copy is made.
     #[serde(default)]
     pub restarts: bool,
+    #[serde(default)]
+    pub target_firewall: Option<TransferFirewall>,
+}
+
+/// How a copy gets its firewall on the target, and why it differs from the source's.
+#[derive(Deserialize)]
+pub struct TransferFirewall {
+    pub reason: Option<String>,
 }
 
 /// How a transfer's bytes travel. A relayed one passes through the hub between two other
