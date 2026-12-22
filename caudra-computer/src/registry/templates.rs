@@ -95,9 +95,9 @@ pub struct LinkedRequest {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct SystemDisk {
-    capture: Capture,
-    root_gib: u32,
+pub(super) struct SystemDisk {
+    pub(super) capture: Capture,
+    pub(super) root_gib: u32,
     /// Builds that predate the field refuse a version that restricts administrator access,
     /// rather than start it unrestricted.
     #[serde(default, skip_serializing_if = "AdminAccess::is_allowed")]
@@ -105,7 +105,7 @@ struct SystemDisk {
 }
 
 impl SystemDisk {
-    fn read(system: &TemplateSystem) -> Result<Self, RegistryError> {
+    pub(super) fn read(system: &TemplateSystem) -> Result<Self, RegistryError> {
         serde_json::from_str(&system.artifact).map_err(|error| {
             RegistryError::Invalid(format!("cannot read the saved system: {error}"))
         })

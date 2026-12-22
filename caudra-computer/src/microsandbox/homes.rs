@@ -68,6 +68,27 @@ impl Homes {
 
     pub(super) async fn copy(&self, source: &str, target: &str) -> Result<(), BackendError> {
         let source = self.existing(source)?;
+        self.import(source, target).await
+    }
+
+    pub(super) async fn export(&self, source: &str, path: PathBuf) -> Result<(), BackendError> {
+        let source = self.existing(source)?;
+        spawn_blocking(move || {
+            let source = lock_disk(&source)?;
+            let output = File::options()
+                .write(true)
+                .create_new(true)
+                .mode(PRIVATE_FILE)
+                .open(path)?;
+            copy_file_handles(&source, &output)?;
+            output.sync_all()
+        })
+        .await
+        .map_err(|error| BackendError::Runtime(error.to_string()))?
+        .map_err(disk_error)
+    }
+
+    pub(super) async fn import(&self, source: PathBuf, target: &str) -> Result<(), BackendError> {
         self.install(target, move |_, file| {
             let source = lock_disk(&source)?;
             let needed = source.metadata()?.blocks().saturating_mul(STAT_BLOCK_BYTES);

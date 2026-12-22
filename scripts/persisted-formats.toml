@@ -10,6 +10,12 @@
 # Exempt consts carry the reason they cannot break a rollback within a minor.
 
 [[tracked]]
+name = "computer-transfer"
+path = "caudra-computer/src/registry/transfer.rs"
+const = "JOURNAL_VERSION"
+kind = "journal"
+
+[[tracked]]
 name = "link-node-key"
 path = "caudra-link/src/identity.rs"
 const = "IDENTITY_VERSION"

@@ -12,9 +12,15 @@ mod launches;
 mod observe;
 #[cfg(test)]
 mod parity;
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "the hub transfer job will consume the relay")
+)]
+pub(crate) mod relay;
 mod service;
 mod streams;
 mod templates;
+mod transfer;
 mod unavailable;
 mod updates;
 mod viewer;
@@ -637,6 +643,7 @@ struct InstallBody {
 /// The routes a device token or the secret opens.
 pub(crate) fn routes() -> Router<Arc<NodeState>> {
     Router::new()
+        .merge(transfer::routes())
         .route(COMPUTERS_PATH, get(list).post(create))
         .route(templates::PATH, get(templates::list).post(templates::apply))
         .route(
@@ -1181,9 +1188,11 @@ mod tests {
     use std::collections::BTreeMap;
     use std::fs;
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::thread;
     use std::time::{Duration, Instant};
 
+    use axum::body::{Body, to_bytes};
     use caudra_computer::archive::write_test_archive;
     use caudra_computer::backend::ImageInfo;
     use caudra_computer::catalog::USER_LABEL;
@@ -1192,13 +1201,18 @@ mod tests {
     };
     use caudra_computer::name::RESERVED_NAMES;
     use caudra_computer::progress::Phase;
+    use caudra_computer::registry::TRANSFER_PROTOCOL;
+    use caudra_computer::registry::transfer::{ExportTicket, ImportTicket};
     use caudra_computer::registry::{
         MAX_PROJECT_BYTES, TEMPLATE_PROTOCOL, UPDATE_DIRECT, update_command,
     };
     use caudra_config::ComputersConfig;
+    use caudra_storage::id::SessionId;
     use futures_util::{SinkExt, StreamExt};
     use http::Method;
+    use http::Request as HttpRequest;
     use http::header::{CACHE_CONTROL, CONTENT_TYPE, ORIGIN, SEC_WEBSOCKET_PROTOCOL};
+    use http::header::{CONTENT_RANGE, RANGE};
     use serde_json::{Value, json};
     use tempfile::TempDir;
     use test_case::test_case;
@@ -1207,11 +1221,16 @@ mod tests {
     use tokio_tungstenite::tungstenite::Message;
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
     use tokio_tungstenite::{WebSocketStream, client_async};
+    use tokio_util::sync::CancellationToken;
 
+    use super::relay::{Relay, RelayError};
+    use super::transfer::{EXPORTS, IMPORTS};
     use super::*;
     use crate::acp_socket::TICKET_PROTOCOL_PREFIX;
     use crate::auth::HubCaller;
     use crate::devices::DeviceId;
+    use crate::link::Selection;
+    use crate::node::{Caller, NodeLookup, SELF_NODE};
     use crate::routes::NO_STORE;
     use crate::terminal::{
         OUTPUT_TAG, TERMINAL_CONNECT_PATH, TERMINAL_PATH, TERMINAL_PROTOCOL, TERMINAL_TICKET_PATH,
@@ -1409,6 +1428,122 @@ mod tests {
 
     fn json_of(reply: &Reply) -> Value {
         serde_json::from_str(&reply.body).unwrap()
+    }
+
+    #[test_case(false; "full")]
+    #[test_case(true; "resumed")]
+    fn transfer_relay_streams_a_stopped_computer(resume: bool) {
+        let rig = Rig::start();
+        let computer = rig.sized(false);
+        let inventory = json_of(&rig.as_secret(Method::GET, IMPORTS, None));
+        assert_eq!(inventory["protocol"], TRANSFER_PROTOCOL);
+        let request = json!({"protocol":TRANSFER_PROTOCOL, "computer":computer["id"], "target_holds":inventory["target_holds"]});
+        let reply = rig.as_secret(Method::POST, EXPORTS, Some(request));
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        let export: ExportTicket = serde_json::from_str(&reply.body).unwrap();
+        let reply = rig.as_secret(Method::POST, IMPORTS, Some(json!(export.manifest)));
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        let ticket: ImportTicket = serde_json::from_str(&reply.body).unwrap();
+        let part = &export.manifest.parts[0];
+        let import = format!("{IMPORTS}/{}", ticket.import);
+        let source = format!("{EXPORTS}/{}", export.export);
+        rig.server.block_on(async {
+            let state = rig.server.server.state.upgrade().unwrap();
+            let NodeLookup::Found(node, _) =
+                state.nodes.lookup(SELF_NODE, &Selection::default()).await
+            else {
+                unreachable!()
+            };
+            let caller = Caller {
+                principal: Some(Principal::Cli),
+                same_origin: true,
+                session: None,
+            };
+            let agent = Caller {
+                session: Some(SessionId::generate()),
+                ..caller.clone()
+            };
+            let denied = HttpRequest::get(&import)
+                .extension(agent)
+                .body(Body::empty())
+                .unwrap();
+            assert_eq!(node.http(denied).await.status(), StatusCode::FORBIDDEN);
+            let relay = Relay {
+                source: node.as_ref(),
+                export: export.export,
+                target: node.as_ref(),
+                import: ticket.import,
+                caller: &caller,
+            };
+            let get = |range: String| {
+                HttpRequest::get(format!("{source}/parts/{}", part.name))
+                    .extension(caller.clone())
+                    .header(RANGE, range)
+                    .body(Body::empty())
+                    .unwrap()
+            };
+            let unsatisfiable = node.http(get(format!("bytes={}-", part.size))).await;
+            assert_eq!(unsatisfiable.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+            if resume {
+                let first = node.http(get("bytes=0-0".into())).await;
+                assert_eq!(first.status(), StatusCode::PARTIAL_CONTENT);
+                let byte = to_bytes(first.into_body(), 1).await.unwrap();
+                let put = |body| {
+                    HttpRequest::put(format!("{import}/parts/{}", part.name))
+                        .extension(caller.clone())
+                        .header(CONTENT_RANGE, format!("bytes 0-0/{}", part.size))
+                        .body(body)
+                        .unwrap()
+                };
+                assert_eq!(
+                    node.http(put(Body::from("xx"))).await.status(),
+                    StatusCode::BAD_REQUEST
+                );
+                assert_eq!(
+                    node.http(put(Body::from(byte.clone()))).await.status(),
+                    StatusCode::OK
+                );
+                assert_eq!(
+                    node.http(put(Body::from(byte))).await.status(),
+                    StatusCode::BAD_REQUEST
+                );
+            }
+            let cancelled = CancellationToken::new();
+            cancelled.cancel();
+            assert!(matches!(
+                relay.copy_part(part, &cancelled, |_, _| {}).await,
+                Err(RelayError::Cancelled)
+            ));
+            let sent = Arc::new(AtomicU64::default());
+            let observed = sent.clone();
+            relay
+                .copy_part(part, &CancellationToken::new(), move |n, _| {
+                    observed.store(n, Ordering::Relaxed)
+                })
+                .await
+                .unwrap();
+            assert_eq!(sent.load(Ordering::Relaxed), part.size);
+        });
+        let verified = rig.as_secret(Method::POST, &format!("{import}/verify"), None);
+        assert_eq!(verified.status, StatusCode::OK, "{}", verified.body);
+        assert_eq!(
+            json_of(&verified)["capture"]["digest"],
+            json!(export.manifest.snapshot)
+        );
+        assert_eq!(
+            json_of(&rig.as_secret(Method::GET, &import, None))["verified"],
+            true
+        );
+        for path in [import, source] {
+            assert_eq!(
+                rig.as_secret(Method::DELETE, &path, None).status,
+                StatusCode::NO_CONTENT
+            );
+        }
+        assert_eq!(
+            json_of(&rig.as_secret(Method::GET, IMPORTS, None))["target_holds"]["snapshots"],
+            json!([])
+        );
     }
 
     fn of(path: &str, name: &str) -> String {
@@ -2004,6 +2139,7 @@ mod tests {
         let listing = || json_of(&rig.as_secret(Method::GET, templates::PATH, None));
         let revision = || listing()["templates"][0]["revision"].clone();
         assert_eq!(listing()["initial_home"], templates::INITIAL_HOME_PROTOCOL);
+        assert_eq!(listing()["transfer"], TRANSFER_PROTOCOL);
         let home = initial_home_draft(&rig, id, boot, &revision());
         let incomplete = json!({"protocol":TEMPLATE_PROTOCOL,"action":"pin","id":id,"revision":draft["lifecycle"]["revision"]});
         assert_eq!(request(incomplete).status, StatusCode::UNPROCESSABLE_ENTITY);

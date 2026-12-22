@@ -5,16 +5,18 @@
 mod templates;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::iter;
 use std::mem;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
+use std::{fmt, fs, iter};
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Value, json};
+use tempfile::TempDir;
 use tokio::sync::Notify;
 use tokio::sync::mpsc::{Receiver, Sender, channel};
 use tokio::time::sleep;
@@ -26,7 +28,7 @@ pub use self::templates::{
 use crate::archive;
 use crate::backend::{
     BackendError, Cancel, Capture, Command, ComputerBackend, ComputerInfo, ComputerState,
-    CreateSpec, ExecEvent, ExecRun, ExecSpec, FileRead, FileSlice, FreshSpec, ImageInfo,
+    CreateSpec, Digests, ExecEvent, ExecRun, ExecSpec, FileRead, FileSlice, FreshSpec, ImageInfo,
     JobSummary, LogTail, PtyAttachment, PtyEvent, PtyJob, PtySize, PtySpec, PublishedPort, Resize,
     ResizeEffect, ResizePlan, Size, SizeField,
 };
@@ -89,13 +91,27 @@ pub struct CannedExec {
 }
 
 /// A file in a fake computer.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum FakeFile {
-    Regular(Bytes),
+    Regular(
+        #[serde(
+            serialize_with = "serialize_bytes",
+            deserialize_with = "deserialize_bytes"
+        )]
+        Bytes,
+    ),
     /// A device, socket or directory.
     Special,
     /// A file of this many bytes, which a read past the size check fails on.
     Huge(u64),
+}
+
+fn serialize_bytes<S: Serializer>(bytes: &Bytes, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_bytes(bytes)
+}
+
+fn deserialize_bytes<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Bytes, D::Error> {
+    Vec::<u8>::deserialize(deserializer).map(Bytes::from)
 }
 
 #[derive(Default)]
@@ -108,6 +124,7 @@ pub struct FakeBackend {
 
 #[derive(Default)]
 struct FakeState {
+    transfers: Option<TempDir>,
     computers: BTreeMap<String, FakeComputer>,
     captures: HashMap<String, FakeCapture>,
     homes: HashMap<String, BTreeMap<String, FakeFile>>,
@@ -238,6 +255,10 @@ impl FakeComputer {
         }
         plan
     }
+}
+
+fn transfer_error(error: impl fmt::Display) -> BackendError {
+    BackendError::Runtime(error.to_string())
 }
 
 impl FakeBackend {
@@ -449,6 +470,87 @@ impl ComputerBackend for FakeBackend {
 
     async fn remove_capture(&self, capture: &Capture) -> Result<(), BackendError> {
         self.state().remove_capture(capture)
+    }
+
+    fn transfer_root(&self) -> Result<PathBuf, BackendError> {
+        let mut state = self.state();
+        if let Some(dir) = &state.transfers {
+            return Ok(dir.path().join("transfers"));
+        }
+        let dir = TempDir::new().map_err(transfer_error)?;
+        Ok(state.transfers.insert(dir).path().join("transfers"))
+    }
+
+    fn free_bytes(&self) -> Result<u64, BackendError> {
+        Ok(u64::MAX)
+    }
+
+    async fn digests(&self) -> Result<Digests, BackendError> {
+        let state = self.state();
+        Ok(Digests {
+            images: state
+                .images
+                .values()
+                .filter_map(|image| image.digest.clone())
+                .collect(),
+            snapshots: state
+                .captures
+                .values()
+                .map(|capture| capture.digest.clone())
+                .collect(),
+        })
+    }
+
+    async fn save_capture(
+        &self,
+        capture: &Capture,
+        path: &Path,
+        _: Option<&str>,
+        _: &[String],
+    ) -> Result<(), BackendError> {
+        let state = self.state();
+        let archive =
+            serde_json::to_vec(state.checked_capture(capture)?).map_err(transfer_error)?;
+        fs::write(path, archive).map_err(transfer_error)
+    }
+
+    async fn load_capture(
+        &self,
+        capture: &Capture,
+        path: &Path,
+        _: Option<&str>,
+        _: u64,
+    ) -> Result<(), BackendError> {
+        let saved: FakeCapture = serde_json::from_slice(&fs::read(path).map_err(transfer_error)?)
+            .map_err(transfer_error)?;
+        let mut state = self.state();
+        if saved.digest != capture.digest || state.captures.contains_key(&capture.group) {
+            return Err(BackendError::Invalid(
+                "the imported snapshot does not match".into(),
+            ));
+        }
+        state.captures.insert(capture.group.clone(), saved);
+        Ok(())
+    }
+
+    async fn discard_staged_capture(&self, group: &str) -> Result<(), BackendError> {
+        self.state().captures.remove(group);
+        Ok(())
+    }
+
+    async fn save_home(&self, id: &str, path: &Path) -> Result<(), BackendError> {
+        let state = self.state();
+        let files = state
+            .homes
+            .get(id)
+            .ok_or_else(|| BackendError::NotFound(id.into()))?;
+        fs::write(path, serde_json::to_vec(files).map_err(transfer_error)?).map_err(transfer_error)
+    }
+
+    async fn load_home(&self, id: &str, path: &Path) -> Result<(), BackendError> {
+        let files = serde_json::from_slice(&fs::read(path).map_err(transfer_error)?)
+            .map_err(transfer_error)?;
+        self.state().install_home(id, files)
     }
 
     async fn create_home(&self, id: &str, disk_gib: u32) -> Result<(), BackendError> {

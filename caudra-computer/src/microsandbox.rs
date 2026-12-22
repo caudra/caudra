@@ -34,6 +34,7 @@ use microsandbox_image::{
     progress_channel,
 };
 use oci_client::errors::{OciDistributionError, OciErrorCode};
+use rustix::fs::statvfs;
 use serde::Deserialize;
 use thiserror::Error;
 use tokio::task::JoinHandle;
@@ -42,8 +43,8 @@ use self::homes::Homes;
 pub(crate) use self::policy::host_addresses;
 use crate::backend::{
     BackendError, Cancel, Capture, ComputerBackend, ComputerInfo, ComputerState, CreateSpec,
-    ExecEvent, ExecRun, ExecSpec, FileRead, FileSlice, FreshSpec, ImageInfo, JobSummary, LogTail,
-    ProcessSpec, PtyAttachment, PtyEvent, PtyJob, PtySize, PtySpec, PublishedPort, Resize,
+    Digests, ExecEvent, ExecRun, ExecSpec, FileRead, FileSlice, FreshSpec, ImageInfo, JobSummary,
+    LogTail, ProcessSpec, PtyAttachment, PtyEvent, PtyJob, PtySize, PtySpec, PublishedPort, Resize,
     ResizeEffect, ResizePlan, Size, SizeField, guest_cpus,
 };
 use crate::catalog::oci_arch;
@@ -347,6 +348,52 @@ impl ComputerBackend for MicrosandboxBackend {
 
     async fn remove_capture(&self, capture: &Capture) -> Result<(), BackendError> {
         self.delete_capture(capture).await
+    }
+
+    fn transfer_root(&self) -> Result<PathBuf, BackendError> {
+        Ok(self.capacity_lock.with_file_name("caudra-transfers"))
+    }
+
+    fn free_bytes(&self) -> Result<u64, BackendError> {
+        let space = statvfs(self.capacity_lock.with_file_name("."))
+            .map_err(|error| BackendError::Runtime(error.to_string()))?;
+        Ok(space.f_bavail.saturating_mul(space.f_frsize))
+    }
+
+    async fn digests(&self) -> Result<Digests, BackendError> {
+        self.local_digests().await
+    }
+
+    async fn save_capture(
+        &self,
+        capture: &Capture,
+        path: &Path,
+        base: Option<&str>,
+        images: &[String],
+    ) -> Result<(), BackendError> {
+        self.archive(capture, path, base, images).await
+    }
+
+    async fn load_capture(
+        &self,
+        capture: &Capture,
+        path: &Path,
+        base: Option<&str>,
+        limit: u64,
+    ) -> Result<(), BackendError> {
+        self.unarchive(capture, path, base, limit).await
+    }
+
+    async fn discard_staged_capture(&self, group: &str) -> Result<(), BackendError> {
+        self.discard_group(group).await
+    }
+
+    async fn save_home(&self, id: &str, path: &Path) -> Result<(), BackendError> {
+        self.homes.export(id, path.to_owned()).await
+    }
+
+    async fn load_home(&self, id: &str, path: &Path) -> Result<(), BackendError> {
+        self.homes.import(path.to_owned(), id).await
     }
 
     async fn create_home(&self, id: &str, disk_gib: u32) -> Result<(), BackendError> {
