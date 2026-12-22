@@ -23,7 +23,7 @@ use crate::model_data::current;
 use crate::provider::{Provider, ProviderKind, built_in_specs};
 use crate::provider_accounts::registry::{local_accounts, pinned_local_account};
 use crate::provider_accounts::{RoutedProviderAccount, SelectionMode};
-use crate::providers::anthropic::shared::strip_long_context;
+use crate::providers::anthropic::shared::{LONG_CONTEXT_WINDOW, strip_long_context};
 use crate::providers::anthropic::{Anthropic, bedrock};
 use crate::providers::openai::responses::RESPONSES_PATH;
 use crate::providers::openai_compat::CHAT_COMPLETIONS_PATH;
@@ -40,6 +40,10 @@ const PROVIDER_QUEUE: usize = 8;
 const PROVIDER_TIMEOUT: Duration = Duration::from_secs(600);
 const DELIVERY_TIMEOUT: Duration = Duration::from_secs(5);
 const MICROS_PER_USD: f64 = 1_000_000.0;
+/// More than a provider adds to a request before it counts the tokens.
+const INPUT_OVERHEAD: u64 = 4096;
+/// More than any provider bills for one image, however few bytes it takes.
+const IMAGE_TOKENS: u64 = 8192;
 const MESSAGES_PATH: &str = "/v1/messages";
 const UNSUPPORTED: Failure = Failure::Refused {
     reason: Refusal::Unsupported,
@@ -225,7 +229,30 @@ impl Route {
         }
     }
 
+    /// The most a request that fills the model's window may use.
     pub fn maximum(&self) -> Result<Amounts, Failure> {
+        self.amounts(u64::from(self.model.context_window))
+    }
+
+    /// The most input the provider may bill for a request of `bytes` with `images`. A token takes
+    /// at least one byte. A window that is only the prompt budget Caudra keeps to does not stop a
+    /// computer from sending more.
+    fn input_bound(&self, bytes: u64, images: u64) -> u64 {
+        let model = &self.model;
+        let budget = model.window_excludes_output
+            || model
+                .entry
+                .as_ref()
+                .is_some_and(|entry| entry.window_excludes_output);
+        let accepted = if budget {
+            model.context_window.max(LONG_CONTEXT_WINDOW)
+        } else {
+            model.context_window
+        };
+        (bytes + INPUT_OVERHEAD + images * IMAGE_TOKENS).min(accepted.into())
+    }
+
+    fn amounts(&self, input: u64) -> Result<Amounts, Failure> {
         let model = &self.model;
         if self.slug != model.provider.as_ref()
             || self.billing != model.billing
@@ -242,7 +269,6 @@ impl Route {
         {
             return Err(UNSUPPORTED);
         }
-        let input = u64::from(model.context_window);
         let output = u64::from(self.output_cap);
         let cost_micros = if self.backend == Backend::Local {
             if model.pricing != ModelPricing::ZERO || self.billing.is_subscription() {
@@ -289,7 +315,8 @@ impl Route {
         })
     }
 
-    fn check_wire(&self, call: &Call) -> Result<(), Failure> {
+    /// Refuses a request whose cost has no limit, and returns how many bytes it sends.
+    fn check_wire(&self, call: &Call) -> Result<u64, Failure> {
         let wire = self
             .provider
             .wire_request(
@@ -341,11 +368,17 @@ impl Route {
         {
             return Err(UNSUPPORTED);
         }
-        Ok(())
+        let bytes = serde_json::to_vec(body).map_err(|_| INTERNAL)?.len();
+        Ok(bytes as u64)
     }
 
-    fn reserve(&mut self, scope: &Scope, request: Request) -> Result<(Call, Attempt), Failure> {
-        let maximum = self.maximum()?;
+    fn reserve(
+        &mut self,
+        scope: &Scope,
+        request: Request,
+    ) -> Result<(Call, Attempt, u64), Failure> {
+        self.maximum()?;
+        let images = request.image_count() as u64;
         self.model.max_output_tokens = Some(self.output_cap);
         let purpose = scope.purpose.storage_name();
         let mut call = request
@@ -353,7 +386,7 @@ impl Route {
             .map_err(|e| Failure::from(&e))?;
         call.options = self.options.clamped(&self.model);
         call.options.purpose = Some(purpose);
-        self.check_wire(&call)?;
+        let input = self.input_bound(self.check_wire(&call)?, images);
         let reservation = Reservation {
             id: Attempt {
                 machine: scope.machine.clone(),
@@ -368,11 +401,11 @@ impl Route {
             effort: call.options.thinking.label_for(&self.model),
             purpose: scope.purpose,
             subscription: self.billing.is_subscription(),
-            maximum,
+            maximum: self.amounts(input)?,
         };
         let mut ledger = UsageLedger::open(&scope.state).map_err(|_| INTERNAL)?;
         match ledger.reserve_inference(&reservation, &scope.limits) {
-            Ok(Admission::Dispatch) => Ok((call, reservation.id)),
+            Ok(Admission::Dispatch) => Ok((call, reservation.id, input)),
             Err(InferenceError::Storage(_)) => Err(INTERNAL),
             Ok(Admission::Existing) | Err(_) => Err(DENIED),
         }
@@ -446,9 +479,9 @@ async fn run(
     if events.is_disconnected() || cancel.try_recv().is_ok() {
         return Err(Failure::Cancelled);
     }
-    let (route, call, id, state) = unblock(move || {
-        let (call, id) = route.reserve(&scope, request)?;
-        Ok::<_, Failure>((route, call, id, scope.state))
+    let (route, call, id, input, state) = unblock(move || {
+        let (call, id, input) = route.reserve(&scope, request)?;
+        Ok::<_, Failure>((route, call, id, input, scope.state))
     })
     .await?;
     let (tx, rx) = flume::bounded(PROVIDER_QUEUE);
@@ -516,8 +549,7 @@ async fn run(
     let usage = response.and_then(|response| route.usage(response, elapsed));
     let valid = usage.is_some()
         && response.is_some_and(|r| {
-            r.usage.total_input() <= u64::from(route.model.context_window)
-                && r.usage.output <= u64::from(route.output_cap)
+            r.usage.total_input() <= input && r.usage.output <= u64::from(route.output_cap)
         });
     let outcome = usage.map_or(Outcome::Unresolved, |usage| Outcome::Known {
         usage,
@@ -576,7 +608,10 @@ mod tests {
     use tempfile::TempDir;
     use test_case::test_case;
 
-    use super::{Backend, DENIED, FIRST_ATTEMPT, INTERNAL, Route, Scope, UNSUPPORTED, dispatch};
+    use super::{
+        Backend, DENIED, FIRST_ATTEMPT, IMAGE_TOKENS, INPUT_OVERHEAD, INTERNAL,
+        LONG_CONTEXT_WINDOW, Route, Scope, UNSUPPORTED, dispatch,
+    };
     use crate::computer::{Event, Failure, Request};
     use crate::provider::{BoxFuture, Provider};
     use crate::provider_accounts::{ProviderAccountTier, RoutedProviderAccount, SelectionMode};
@@ -591,6 +626,7 @@ mod tests {
     const URL: &str = "http://127.0.0.1/v1/chat/completions";
     const CAP: u32 = 20;
     const WINDOW: u32 = 100;
+    const BUDGET: u32 = 50_000;
     const MAXIMUM: Amounts = Amounts {
         tokens: 120,
         cost_micros: 1_200,
@@ -822,6 +858,34 @@ mod tests {
             .await;
             (result, rx.drain().collect())
         }
+    }
+
+    #[test_case(false, 10, 0, INPUT_OVERHEAD + 10; "short_request")]
+    #[test_case(false, 10, 1, INPUT_OVERHEAD + IMAGE_TOKENS + 10; "image")]
+    #[test_case(false, u64::from(BUDGET), 0, BUDGET.into(); "window_the_provider_enforces")]
+    #[test_case(true, u64::from(BUDGET), 0, INPUT_OVERHEAD + u64::from(BUDGET); "past_a_prompt_budget")]
+    #[test_case(true, u64::MAX / 2, 0, LONG_CONTEXT_WINDOW.into(); "all_the_provider_takes")]
+    fn a_request_reserves_the_most_its_bytes_may_cost(
+        budget: bool,
+        bytes: u64,
+        images: u64,
+        input: u64,
+    ) {
+        let mut route = Fixture::new(Reply::Success).route;
+        route.model.context_window = BUDGET;
+        route.model.window_excludes_output = budget;
+        assert_eq!(route.input_bound(bytes, images), input);
+        assert_eq!(route.amounts(input).unwrap().tokens, input + u64::from(CAP));
+    }
+
+    #[test]
+    fn a_request_past_the_prompt_budget_is_refused_before_it_is_sent() {
+        let mut fixture = Fixture::new(Reply::Success);
+        fixture.route.model.window_excludes_output = true;
+        let (result, _) = smol::block_on(fixture.run());
+        assert_eq!(result, Err(DENIED));
+        assert_eq!(fixture.fake.calls.load(Ordering::SeqCst), 0);
+        assert!(fixture.receipt().is_none());
     }
 
     #[test]

@@ -22,7 +22,7 @@ pub use guest::{acknowledge, is_pending, pending, retention, set_bookmarks, snap
 
 pub const HISTORY_VERSION: u8 = 1;
 /// The most a session's messages take as JSON.
-const MAX_HISTORY_BYTES: usize = 48 * 1024 * 1024;
+pub const MAX_HISTORY_BYTES: usize = 48 * 1024 * 1024;
 /// The most text a session's messages hold. A computer drops its oldest tool output and
 /// reasoning before a session grows past it.
 pub const MAX_HISTORY_TEXT: usize = 16 * 1024 * 1024;
@@ -193,6 +193,31 @@ impl Content {
     }
 }
 
+impl Item {
+    /// How many bytes of text and names it holds, unless one of them breaks its limits.
+    pub fn size(&self) -> Result<usize, HistoryError> {
+        let (call_id, tool) = match &self.content {
+            Content::ToolCall { call_id, name } => (Some(call_id), Some(name)),
+            Content::ToolResult { call_id, .. } => (Some(call_id), None),
+            _ => (None, None),
+        };
+        let mut size = self.content.text().len();
+        if size > MAX_TEXT {
+            return Err(HistoryError::Limit);
+        }
+        for value in [self.subagent.as_ref(), call_id, tool]
+            .into_iter()
+            .flatten()
+        {
+            if !name(value) {
+                return Err(HistoryError::Invalid);
+            }
+            size += value.len();
+        }
+        Ok(size)
+    }
+}
+
 fn name(value: &str) -> bool {
     !value.is_empty() && value.len() <= MAX_NAME && !value.chars().any(char::is_control)
 }
@@ -255,29 +280,17 @@ impl Snapshot {
         let mut total = 0;
         for item in &self.items {
             let stream = item.subagent.as_deref();
-            if stream.is_some_and(|s| !name(s))
-                || [item.parent_id, item.supersedes]
-                    .into_iter()
-                    .flatten()
-                    .any(|id| !ids.contains(&(stream, id)))
+            item.size()?;
+            if [item.parent_id, item.supersedes]
+                .into_iter()
+                .flatten()
+                .any(|id| !ids.contains(&(stream, id)))
                 || !ids.insert((stream, item.id))
             {
                 return Err(HistoryError::Invalid);
             }
-            let named = match &item.content {
-                Content::ToolCall {
-                    call_id,
-                    name: tool,
-                } => name(call_id) && name(tool),
-                Content::ToolResult { call_id, .. } => name(call_id),
-                _ => true,
-            };
-            if !named {
-                return Err(HistoryError::Invalid);
-            }
-            let bytes = item.content.text().len();
-            total += bytes;
-            if bytes > MAX_TEXT || total > MAX_HISTORY_TEXT {
+            total += item.content.text().len();
+            if total > MAX_HISTORY_TEXT {
                 return Err(HistoryError::Limit);
             }
         }

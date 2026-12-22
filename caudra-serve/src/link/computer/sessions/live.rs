@@ -22,7 +22,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::history::{scope, sync_session};
 use super::turn::hub::{Ended, Payer, Turn};
-use super::turn::{Open, Refused, TurnStart};
+use super::turn::{MAX_ANSWERING, Open, Refused, TurnStart};
 use super::{ComputerTarget, denied, valid};
 use crate::computers::ComputerService;
 use crate::link::registry::computers::ComputerPermit;
@@ -133,6 +133,10 @@ pub(crate) enum SessionRefusal {
     HubOnly,
     #[error("This session is still answering. Wait for it to finish, or stop it first.")]
     Busy,
+    #[error(
+        "This computer is already answering in {MAX_ANSWERING} sessions. Wait for one to finish, or stop one first."
+    )]
+    Crowded,
     #[error("This session has no turn on this hub.")]
     Missing,
     #[error("This request no longer waits for an answer.")]
@@ -308,25 +312,45 @@ impl Live {
     }
 }
 
+/// A new turn, and the finished one that made room for it.
+struct Claim {
+    live: Arc<Live>,
+    displaced: Option<(TurnKey, Arc<Live>)>,
+}
+
 #[derive(Default)]
 pub(in crate::link) struct LiveTurns(HashMap<TurnKey, Arc<Live>>);
 
 impl LiveTurns {
-    fn claim(&mut self, key: TurnKey, cancel: CancellationToken) -> Option<Arc<Live>> {
-        let before = self.0.get(&key);
-        if before.is_some_and(|live| live.running()) {
-            return None;
+    /// Starts a turn, unless its session or as many others of its computer as may still answer.
+    fn claim(
+        &mut self,
+        key: TurnKey,
+        cancel: CancellationToken,
+    ) -> StdResult<Claim, SessionRefusal> {
+        let running = self.running(key.host, key.id);
+        if running.contains(&key.session) {
+            return Err(SessionRefusal::Busy);
         }
-        let started_ms = before.map_or(0, |live| live.started_ms + 1).max(now_ms());
-        if self.0.len() >= MAX_TURNS && !self.0.contains_key(&key) {
-            let oldest = self
-                .0
+        if running.len() >= MAX_ANSWERING {
+            return Err(SessionRefusal::Crowded);
+        }
+        let place = if self.0.len() >= MAX_TURNS && !self.0.contains_key(&key) {
+            self.0
                 .iter()
                 .filter(|(_, live)| !live.running())
                 .min_by_key(|(_, live)| live.started_ms)
-                .map(|(key, _)| *key)?;
-            self.0.remove(&oldest);
-        }
+                .map(|(key, _)| *key)
+                .ok_or(SessionRefusal::Busy)?
+        } else {
+            key
+        };
+        let displaced = self.0.remove(&place).map(|live| (place, live));
+        let started_ms = displaced
+            .as_ref()
+            .filter(|(turn, _)| *turn == key)
+            .map_or(0, |(_, live)| live.started_ms + 1)
+            .max(now_ms());
         let (approve, approvals) = flume::unbounded();
         let live = Arc::new(Live {
             started_ms,
@@ -336,7 +360,21 @@ impl LiveTurns {
             approvals,
         });
         self.0.insert(key, Arc::clone(&live));
-        Some(live)
+        Ok(Claim { live, displaced })
+    }
+
+    /// Takes back the claim on `key`, as if it was never made.
+    fn release(&mut self, key: TurnKey, displaced: Option<(TurnKey, Arc<Live>)>) {
+        self.0.remove(&key);
+        self.0.extend(displaced);
+    }
+
+    fn running(&self, host: NodeId, id: ComputerId) -> Vec<SessionId> {
+        self.0
+            .iter()
+            .filter(|(turn, live)| turn.host == host && turn.id == id && live.running())
+            .map(|(turn, _)| turn.session)
+            .collect()
     }
 }
 
@@ -365,12 +403,7 @@ pub(super) struct Asked {
 impl LinkHub {
     /// The sessions of one computer that are answering now.
     pub(super) fn answering(&self, host: NodeId, id: ComputerId) -> Vec<SessionId> {
-        self.turns()
-            .0
-            .iter()
-            .filter(|(turn, live)| turn.host == host && turn.id == id && live.running())
-            .map(|(turn, _)| turn.session)
-            .collect()
+        self.turns().running(host, id)
     }
 
     fn turns(&self) -> MutexGuard<'_, LiveTurns> {
@@ -500,10 +533,7 @@ impl LinkHub {
             return Err(SessionRefusal::Incognito);
         }
         let key = asked.key;
-        let live = self
-            .turns()
-            .claim(key, self.stop.child_token())
-            .ok_or(SessionRefusal::Busy)?;
+        let Claim { live, displaced } = self.turns().claim(key, self.stop.child_token())?;
         let hub = Arc::clone(self);
         let reviewed = Arc::clone(permit);
         let prepared = blocking(move || hub.prepare_turn(&reviewed, asked))
@@ -513,7 +543,7 @@ impl LinkHub {
         let turn = match prepared {
             Ok(prepared) => prepared,
             Err(refusal) => {
-                self.turns().0.remove(&key);
+                self.turns().release(key, displaced);
                 return Err(refusal);
             }
         };
@@ -724,15 +754,58 @@ mod tests {
     fn a_running_turn_is_never_replaced_or_evicted() {
         let mut turns = LiveTurns::default();
         let first = key();
-        let live = turns.claim(first, CancellationToken::new()).unwrap();
-        assert!(turns.claim(first, CancellationToken::new()).is_none());
+        let live = turns.claim(first, CancellationToken::new()).unwrap().live;
+        assert!(turns.claim(first, CancellationToken::new()).is_err());
         for _ in 1..MAX_TURNS {
-            assert!(turns.claim(key(), CancellationToken::new()).is_some());
+            assert!(turns.claim(key(), CancellationToken::new()).is_ok());
         }
-        assert!(turns.claim(key(), CancellationToken::new()).is_none());
+        assert!(turns.claim(key(), CancellationToken::new()).is_err());
         live.log.send_modify(|log| log.end(TurnStatus::Interrupted));
-        assert!(turns.claim(key(), CancellationToken::new()).is_some());
+        assert!(turns.claim(key(), CancellationToken::new()).is_ok());
         assert!(!turns.0.contains_key(&first));
+    }
+
+    #[test]
+    fn a_refused_turn_gives_back_the_finished_ones_it_displaced() {
+        let mut turns = LiveTurns::default();
+        let mut finish = |turn| {
+            let live = turns.claim(turn, CancellationToken::new()).unwrap().live;
+            live.log.send_modify(|log| log.end(TurnStatus::Interrupted));
+            live
+        };
+        let oldest = key();
+        let mut kept = vec![(oldest, finish(oldest))];
+        for _ in 1..MAX_TURNS {
+            let turn = key();
+            kept.push((turn, finish(turn)));
+        }
+        for turn in [oldest, key()] {
+            let claim = turns.claim(turn, CancellationToken::new()).unwrap();
+            assert!(claim.displaced.is_some());
+            turns.release(turn, claim.displaced);
+            assert_eq!(turns.0.len(), MAX_TURNS);
+            for (turn, live) in &kept {
+                assert!(Arc::ptr_eq(&turns.0[turn], live));
+            }
+        }
+    }
+
+    #[test]
+    fn one_computer_answers_in_a_few_sessions_at_once() {
+        let mut turns = LiveTurns::default();
+        let first = key();
+        let session = || TurnKey {
+            session: SessionId::generate(),
+            ..first
+        };
+        for _ in 0..MAX_ANSWERING {
+            assert!(turns.claim(session(), CancellationToken::new()).is_ok());
+        }
+        assert!(matches!(
+            turns.claim(session(), CancellationToken::new()),
+            Err(SessionRefusal::Crowded)
+        ));
+        assert!(turns.claim(key(), CancellationToken::new()).is_ok());
     }
 
     #[test]
@@ -741,7 +814,7 @@ mod tests {
         let turn = key();
         let mut last = 0;
         for _ in 0..MAX_TURNS {
-            let live = turns.claim(turn, CancellationToken::new()).unwrap();
+            let live = turns.claim(turn, CancellationToken::new()).unwrap().live;
             assert!(live.started_ms > last);
             last = live.started_ms;
             live.log.send_modify(|log| log.end(TurnStatus::Interrupted));
@@ -751,7 +824,7 @@ mod tests {
     #[test]
     fn a_call_the_owner_cannot_be_shown_is_denied() {
         let mut turns = LiveTurns::default();
-        let live = turns.claim(key(), CancellationToken::new()).unwrap();
+        let live = turns.claim(key(), CancellationToken::new()).unwrap().live;
         let ask = |id: String| TurnEvent::Asked {
             ask: Ask {
                 id,

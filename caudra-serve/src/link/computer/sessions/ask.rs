@@ -177,6 +177,7 @@ pub(in crate::link) mod client {
     use caudra_link::LinkError;
     use caudra_link::control::{read_json, write_json};
     use caudra_storage::id::SessionId;
+    use caudra_terminal_host::alert::printable_text;
     use thiserror::Error;
     use tokio::net::UnixStream;
     use tokio::runtime::Builder;
@@ -279,7 +280,9 @@ pub(in crate::link) mod client {
         };
         loop {
             match read_json(&mut stream, MAX_REPLY_FRAME).await? {
-                Reply::Refused { message } => return Err(AskError::Refused(message)),
+                Reply::Refused { message } => {
+                    return Err(AskError::Refused(printable_text(&message)));
+                }
                 Reply::Turn { view } => {
                     if let Some(finished) = screen.show(&view)? {
                         return Ok(finished);

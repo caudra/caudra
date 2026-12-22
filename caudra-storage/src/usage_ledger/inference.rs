@@ -236,9 +236,12 @@ impl UsageLedger {
         limits
             .computer
             .check(&tx, reservation, &limits.period, None)?;
-        limits
-            .parent
-            .check(&tx, reservation, &limits.period, Some(reservation.parent))?;
+        limits.parent.check(
+            &tx,
+            reservation,
+            &(0..limits.period.end),
+            Some(reservation.parent),
+        )?;
         tx.execute(
             "INSERT INTO inference_attempts (host, computer, request, attempt, guest, parent,
                  provider, account, model, effort, purpose, subscription, ephemeral, started_at,
@@ -977,6 +980,32 @@ mod tests {
         assert_eq!(
             ledger.database.computer_usage(limits.period).unwrap()[0].held,
             MAXIMUM
+        );
+    }
+
+    #[test]
+    fn a_turn_past_midnight_keeps_what_it_spent() {
+        let (_temp, _state, mut ledger) = setup();
+        let mut request = reservation();
+        reserve(&mut ledger, &request);
+        ledger.settle_inference(&request.id, &known(false)).unwrap();
+        ledger
+            .database
+            .connection()
+            .execute("UPDATE inference_attempts SET started_at = 0", [])
+            .unwrap();
+        request.id.request = RequestId::generate();
+        let mut limits = limits();
+        limits.period.start = 1;
+        limits.parent.attempts = 1;
+        assert!(matches!(
+            ledger.reserve_inference(&request, &limits),
+            Err(InferenceError::Requests)
+        ));
+        request.parent = CallId::generate();
+        assert_eq!(
+            ledger.reserve_inference(&request, &limits).unwrap(),
+            Admission::Dispatch
         );
     }
 

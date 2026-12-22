@@ -23,6 +23,8 @@ const MAX_GUEST_FRAME: usize = MAX_REQUEST_BYTES + ENVELOPE;
 const MAX_HUB_FRAME: usize = MAX_ANSWER_BYTES + ENVELOPE;
 /// The longest prompt a turn takes, once JSON escapes each of its bytes.
 pub(super) const MAX_PROMPT_FRAME: usize = caudra_agent::computer::MAX_PROMPT_BYTES * 6 + 2;
+/// How many sessions of one computer answer at once.
+pub(super) const MAX_ANSWERING: usize = 4;
 pub(super) const DELIVER: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -114,13 +116,12 @@ pub(in crate::link::computer) mod guest {
     use tokio::time::timeout;
 
     use super::{
-        GuestFrame, HubFrame, MAX_GUEST_FRAME, MAX_HUB_FRAME, MAX_PROMPT_FRAME, Open, Refused,
-        TurnStart, receive, send,
+        GuestFrame, HubFrame, MAX_ANSWERING, MAX_GUEST_FRAME, MAX_HUB_FRAME, MAX_PROMPT_FRAME,
+        Open, Refused, TurnStart, receive, send,
     };
     use crate::link::computer::sessions::guest::{WORKSPACE, workspace};
     use crate::link::computer::sessions::{EXCHANGE, denied};
 
-    const MAX_ACTIVE: usize = 4;
     const PROGRESS_QUEUE: usize = 1024;
     const MODEL_QUEUE: usize = 64;
     const ANSWER_QUEUE: usize = 64;
@@ -140,7 +141,7 @@ pub(in crate::link::computer) mod guest {
             Arc::new(Self {
                 build,
                 built: Mutex::default(),
-                active: Arc::new(Semaphore::new(MAX_ACTIVE)),
+                active: Arc::new(Semaphore::new(MAX_ANSWERING)),
             })
         }
 
@@ -392,7 +393,9 @@ pub(super) mod hub {
     use crate::link::{LinkHub, blocking, now_ms};
 
     const DAY: u64 = 24 * 60 * 60;
-    const FRAMES: usize = 64;
+    /// Parsed guest frames that wait. One may be as large as a model request.
+    const GUEST_FRAMES: usize = 1;
+    const HUB_FRAMES: usize = 64;
     const EVENTS: usize = 64;
     /// How long the guest has to save a turn the hub stopped.
     const STOPPING: Duration = Duration::from_secs(30);
@@ -569,8 +572,8 @@ pub(super) mod hub {
             }
             send(channel, &turn.prompt, MAX_PROMPT_FRAME).await?;
             let (mut reader, mut writer) = split(channel);
-            let (heard, frames) = flume::bounded(FRAMES);
-            let (replies, outgoing) = flume::bounded::<HubFrame>(FRAMES);
+            let (heard, frames) = flume::bounded(GUEST_FRAMES);
+            let (replies, outgoing) = flume::bounded::<HubFrame>(HUB_FRAMES);
             let read = async {
                 loop {
                     let frame = receive::<GuestFrame>(&mut reader, MAX_GUEST_FRAME).await;

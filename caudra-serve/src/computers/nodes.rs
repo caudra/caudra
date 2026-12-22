@@ -213,6 +213,7 @@ fn session_refusal(refusal: SessionRefusal) -> ComputerRefusal {
         SessionRefusal::Unfunded
         | SessionRefusal::HubOnly
         | SessionRefusal::Busy
+        | SessionRefusal::Crowded
         | SessionRefusal::Answered => StatusCode::CONFLICT,
         SessionRefusal::Missing | SessionRefusal::Unarchived => StatusCode::NOT_FOUND,
         SessionRefusal::History(_) => StatusCode::INTERNAL_SERVER_ERROR,

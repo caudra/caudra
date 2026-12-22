@@ -134,10 +134,25 @@ impl Source {
     }
 }
 
+/// `value` as JSON. JSON leaves DEL and the C1 control characters as they are, and a program in the
+/// computer could steer a terminal with them.
+fn json_line(value: &impl Serialize) -> Result<String> {
+    let json = serde_json::to_string(value)?;
+    let mut line = String::with_capacity(json.len());
+    for character in json.chars() {
+        if character.is_control() {
+            line.push_str(&format!("\\u{:04x}", u32::from(character)));
+        } else {
+            line.push(character);
+        }
+    }
+    Ok(line)
+}
+
 fn write_list(out: &mut impl Write, entries: &[ArchiveEntry], json: bool) -> Result<()> {
     if json {
         for entry in entries {
-            writeln!(out, "{}", serde_json::to_string(entry)?)?;
+            writeln!(out, "{}", json_line(entry)?)?;
         }
         return Ok(());
     }
@@ -187,7 +202,7 @@ fn write_transcript(
             incomplete,
             items: &items,
         };
-        writeln!(out, "{}", serde_json::to_string(&transcript)?)?;
+        writeln!(out, "{}", json_line(&transcript)?)?;
         return Ok(());
     }
     writeln!(
@@ -251,8 +266,8 @@ mod tests {
     const MODEL: &str = "mock/model";
     const TITLE: &str = "Files";
     const PROMPT: &str = "List the files";
-    const ANSWER: &str = "One file\u{1b}[2J";
-    const PLAIN_ANSWER: &str = "One file[2J";
+    const ANSWER: &str = "One file\u{1b}[2J\u{9b}2J";
+    const PLAIN_ANSWER: &str = "One file[2J2J";
 
     fn item(content: Value) -> Value {
         json!({"id": ItemId::generate(), "parent_id": null, "supersedes": null,

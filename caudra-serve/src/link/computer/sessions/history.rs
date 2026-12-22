@@ -6,7 +6,7 @@ use caudra_link::control::{ComputerBinding, read_json, write_json};
 use caudra_link::{Channel, LinkError, Result};
 use caudra_storage::StateDir;
 use caudra_storage::computer_history::{
-    self, Apply, Binding, Item, MAX_HISTORY_TEXT, MAX_ITEMS, MAX_TEXT, Snapshot,
+    self, Apply, Binding, Item, MAX_HISTORY_BYTES, MAX_HISTORY_TEXT, MAX_ITEMS, MAX_TEXT, Snapshot,
 };
 use caudra_storage::id::SessionId;
 use caudra_storage::sessions::SessionDatabase;
@@ -262,14 +262,18 @@ async fn receive(
         return Err(denied());
     }
     items.truncate(kept);
-    let mut text = 0;
+    let (mut text, mut size) = (0, 0);
     while items.len() < total {
         let mut next: Vec<Item> = read_json(channel, MAX_PAGE_FRAME).await?;
-        text += next
-            .iter()
-            .map(|item| item.content.text().len())
-            .sum::<usize>();
-        if next.is_empty() || next.len() > total - items.len() || text > MAX_HISTORY_TEXT {
+        for item in &next {
+            text += item.content.text().len();
+            size += item.size().map_err(|_| denied())?;
+        }
+        if next.is_empty()
+            || next.len() > total - items.len()
+            || text > MAX_HISTORY_TEXT
+            || size > MAX_HISTORY_BYTES
+        {
             return Err(denied());
         }
         items.append(&mut next);
