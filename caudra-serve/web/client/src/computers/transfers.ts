@@ -44,6 +44,8 @@ const plannedSchema = z.object({
   size_bytes: z.number(),
   firewall: firewallSchema,
   proposed_name: z.string(),
+  /** Set on a template chosen as a template of its own there, whose draft the transfer copies. */
+  template_mode: z.enum(["mirror", "fork"]).optional(),
   /** A relayed transfer passes through the hub between two other machines. */
   route: z.enum(["direct", "relayed"]),
   stops: z.boolean(),
@@ -251,9 +253,21 @@ export function chosenMirrors(plan: Pick<TransferPlan, "mirrors">): MirrorPlan[]
   return plan.mirrors.filter((mirror) => mirror.explicit)
 }
 
+/** The computers a plan carries, apart from the templates chosen to become templates of their own there. */
+export function plannedComputers(plan: Pick<TransferPlan, "items">): PlannedComputer[] {
+  return plan.items.filter((item) => item.template_mode === undefined)
+}
+
+/** The templates a plan copies as templates of their own, with no link to where they came from. */
+export function plannedForks(plan: Pick<TransferPlan, "items">): PlannedComputer[] {
+  return plan.items.filter((item) => item.template_mode === "fork")
+}
+
 /** What the plan carries, such as "3 computers" or "2 computers and 1 template". */
 function carried(plan: Pick<TransferPlan, "items" | "mirrors">): string {
-  const parts = [plan.items.length > 0 && counted(plan.items.length, "computer"), chosenMirrors(plan).length > 0 && counted(chosenMirrors(plan).length, "template")]
+  const computers = plannedComputers(plan).length
+  const templates = chosenMirrors(plan).length + plannedForks(plan).length
+  const parts = [computers > 0 && counted(computers, "computer"), templates > 0 && counted(templates, "template")]
   return parts.filter(Boolean).join(" and ")
 }
 

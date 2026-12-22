@@ -4,9 +4,9 @@ import { useShallow } from "zustand/react/shallow"
 
 import type { ComputerRefusal } from "@/computers/api"
 import {
-  BACK, CHANGED_SINCE, CHOOSE_MACHINE, chosenMirrors, COMPUTERS, dialogTitle, INSTALLED_FIRST, itemNotes, machineFacts, mirrorNotes, MOVES_REMOVE, nameProblem, NO_OTHER_MACHINE, PLAN_CHANGED,
+  BACK, CHANGED_SINCE, CHOOSE_MACHINE, chosenMirrors, COMPUTERS, dialogTitle, INSTALLED_FIRST, itemNotes, machineFacts, plannedComputers, plannedForks, mirrorNotes, MOVES_REMOVE, nameProblem, NO_OTHER_MACHINE, PLAN_CHANGED,
   READING_MACHINES, RELAYED, renames, REVIEW_AGAIN, REVIEWING, spaceText, startLabel, TEMPLATES, unusable, WILL_SKIP,
-  type MirrorPlan, type PlannedComputer, type ReviewedPlan, type TemplateMode, type TransferMode, type TransferPick, type TransferPlan,
+  type MirrorPlan, type PlannedComputer, type ReviewedPlan, type TransferMode, type TransferPick, type TransferPlan,
 } from "@/computers/transfers"
 import type { NodeId } from "@/lib/node"
 import { everyMachine, isComputerRefusal, nodeOffline, useApp } from "@/store"
@@ -128,7 +128,7 @@ export function TransferSheet({ request, started, close }: { request: TransferRe
           ) : reviewed === null || machine === null ? (
             <Notice tone="danger" role="alert" data-testid="transfer-refused"><ServerText message={probeProblem(shown) ?? ""} /></Notice>
           ) : (
-            <Review plan={reviewed.plan} picks={picks} machine={machine} name={name} names={names} problems={problems} rename={(id, value) => setNames((current) => ({ ...current, [id]: value }))} disabled={starting} />
+            <Review plan={reviewed.plan} machine={machine} name={name} names={names} problems={problems} rename={(id, value) => setNames((current) => ({ ...current, [id]: value }))} disabled={starting} />
           )}
           {stale && (
             <Notice tone="warning" role="alert" action={<Button size="sm" variant="outline" className={TALL} onClick={() => void reviewAgain()} data-testid="transfer-review-again">{REVIEW_AGAIN}</Button>} data-testid="transfer-stale">
@@ -229,7 +229,6 @@ function Group({ title, count, children, testId }: { title: string; count: numbe
 
 interface ReviewProps {
   plan: TransferPlan
-  picks: TransferPick[]
   machine: string
   name: (node: string) => string
   names: Readonly<Record<string, string>>
@@ -240,19 +239,21 @@ interface ReviewProps {
 
 /** What the plan does, by kind: the computers and what each goes through, the templates chosen, the mirrors their
  * linked computers need first, and what it leaves out and why. */
-function Review({ plan, picks, machine, name, names, problems, rename, disabled }: ReviewProps) {
+function Review({ plan, machine, name, names, problems, rename, disabled }: ReviewProps) {
   const chosen = chosenMirrors(plan)
+  const forks = plannedForks(plan)
+  const computers = plannedComputers(plan)
   const needed = plan.mirrors.filter((mirror) => !mirror.explicit)
-  const templateMode = (mirror: MirrorPlan): TemplateMode => picks.find((pick) => pick.id === mirror.template)?.template_mode ?? "mirror"
   const field = { machine, names, problems, rename, disabled }
   return (
     <>
       {unusable(plan) !== null && <Notice tone="warning" data-testid="transfer-nothing">{unusable(plan)}</Notice>}
-      <Group title={COMPUTERS} count={plan.items.length} testId="transfer-computers">
-        {plan.items.map((item) => <ComputerRow key={item.id} item={item} mode={plan.mode} from={name(item.node)} field={field} />)}
+      <Group title={COMPUTERS} count={computers.length} testId="transfer-computers">
+        {computers.map((item) => <ComputerRow key={item.id} item={item} mode={plan.mode} from={name(item.node)} field={field} />)}
       </Group>
-      <Group title={TEMPLATES} count={chosen.length} testId="transfer-templates">
-        {chosen.map((mirror) => <MirrorRow key={mirror.template} mirror={mirror} note={templateMode(mirror) === "fork" ? FORK_NOTE : MIRROR_NOTE} from={name(mirror.home)} field={field} />)}
+      <Group title={TEMPLATES} count={chosen.length + forks.length} testId="transfer-templates">
+        {chosen.map((mirror) => <MirrorRow key={mirror.template} mirror={mirror} note={MIRROR_NOTE} from={name(mirror.home)} field={field} />)}
+        {forks.map((item) => <ComputerRow key={item.id} item={item} mode={plan.mode} from={name(item.node)} field={field} note={FORK_NOTE} />)}
       </Group>
       <Group title={INSTALLED_FIRST} count={needed.length} testId="transfer-dependencies">
         {needed.map((mirror) => <MirrorRow key={mirror.template} mirror={mirror} note={DEPENDENCY_NOTE} from={name(mirror.home)} field={field} />)}
@@ -313,15 +314,16 @@ function NameField({ id, original, proposed, field }: { id: string; original: st
   )
 }
 
-function ComputerRow({ item, mode, from, field }: { item: PlannedComputer; mode: TransferMode; from: string; field: NameFieldProps }) {
+function ComputerRow({ item, mode, from, field, note }: { item: PlannedComputer; mode: TransferMode; from: string; field: NameFieldProps; note?: string }) {
   return (
-    <li className="flex flex-col gap-1.5 py-2" data-testid="transfer-item" data-computer={item.name} data-route={item.route}>
+    <li className="flex flex-col gap-1.5 py-2" data-testid={note ? "transfer-fork" : "transfer-item"} data-computer={item.name} data-route={item.route}>
       <span className="flex flex-wrap items-center gap-x-2 gap-y-1">
         <span className="font-medium break-all">{item.name}</span>
         <span className="text-xs text-muted-foreground">{from}</span>
         {item.running && <StatusPill size="sm" tone="ok" label={RUNNING} />}
       </span>
       <ul className="flex flex-col gap-0.5 text-xs text-muted-foreground">
+        {note && <li>{note}</li>}
         {itemNotes(item, mode, field.machine).map((note) => (
           <li key={note} className={note === RELAYED ? "flex items-start gap-1 text-amber-700 dark:text-amber-400" : undefined} data-testid={note === RELAYED ? "transfer-relayed" : undefined}>
             {note === RELAYED && <TriangleAlertIcon aria-hidden className="mt-px size-3.5 shrink-0" />}

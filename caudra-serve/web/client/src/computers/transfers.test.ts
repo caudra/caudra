@@ -44,6 +44,7 @@ test.each([
   [plan({ items: [planned("a"), planned("b"), planned("c")] }), "Move 3 computers to web-2"],
   [plan({ mode: "copy", items: [planned("a")], mirrors: [mirror("base", { explicit: true }), mirror("dep")] }), "Copy 1 computer and 1 template to web-2"],
   [plan({ mode: "copy", mirrors: [mirror("base", { explicit: true })] }), "Copy 1 template to web-2"],
+  [plan({ mode: "copy", items: [planned("a"), planned("base", { template_mode: "fork" })], mirrors: [mirror("web", { explicit: true })] }), "Copy 1 computer and 2 templates to web-2"],
   [plan(), "Move nothing"],
 ])("the review's button names what goes and where: %#", (reviewed, label) => {
   expect(startLabel(reviewed, "web-2")).toBe(label)
