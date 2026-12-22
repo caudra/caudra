@@ -112,11 +112,16 @@ To run a tool on the phone, open it under `Tools`. Enter JSON input, or leave `{
 
 1. Choose a project and checkout.
 2. For a separate Git branch, turn on `New worktree`. Uncommitted changes stay in the original checkout.
-3. Write your prompt and tap `Send`. [Shared content and prompt links](#share-to-caudra) open as drafts.
+3. Tap the line under the title to choose the model, effort and [permissions](/docs/permissions/). `Default` uses the setting of the node.
+4. Write your prompt and tap `Send`. [Shared content and prompt links](#share-to-caudra) open as drafts.
 
 Caudra creates the worktree only when you start. If the session fails to start after that, retry in the new worktree.
 
+This device remembers the model, effort and permissions for each node. It keeps a separate effort for each model. If a node no longer offers the model you chose, new chats use its default until the model returns. If the session does not confirm a choice, Caudra returns your prompt to the composer and asks you to check `Controls`.
+
 Choose [Incognito](/docs/sessions/#incognito-sessions) for a read-only chat that stays on this device only while the app runs. Going back keeps the chat open. Discard it to clear the conversation and draft.
+
+An incognito chat starts with the model and effort you last chose. Tap the line under its title to change them for the next question. `Permissions` switches between `Ask` and `YOLO` right away, including during an answer. The device remembers this choice for incognito chats only, so `YOLO` there does not change your other sessions. Older nodes do not offer effort or `YOLO`.
 
 ### Chat
 
