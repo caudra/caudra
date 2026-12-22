@@ -942,6 +942,17 @@ pub enum ComputerAction {
         #[arg(long)]
         json: bool,
     },
+    /// List the sessions that ran inside a computer and that this machine keeps, or print one.
+    /// They stay readable while the computer is off, and by its ID after it is removed
+    Sessions {
+        /// The computer's name or ID
+        computer: String,
+        /// The session to print. Lists the sessions when left out
+        session: Option<SessionId>,
+        /// Print each session, or the whole transcript, as a line of JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Change a computer's CPUs, memory or disk, and say when each change takes effect. A
     /// running computer takes what it can now; asks before restarting for the rest. Not with
     /// --node
@@ -3673,6 +3684,7 @@ mod tests {
     #[test_case(&["caudra", "computer", "update", "--stage-node", NODE_ARCHIVE, "--sha256", NODE_SHA, "--for-computer", TEMPLATE_ID, "--restart-node", "4"], ComputerAction::Update { names: Vec::new(), all: false, stage_node: Some(PathBuf::from(NODE_ARCHIVE)), download_node: false, for_computer: Some(TEMPLATE_ID.parse().unwrap()), restart_node: Some(4), sha256: Some([0xab; 32]), restart_followers: false, json: false } ; "restart_node_only")]
     #[test_case(&["caudra", "computer", "set", COMPUTER, "--cpus", "8", "--disk-gib", "64", "--next-start"], ComputerAction::Set { name: COMPUTER.to_owned(), cpus: Some(8), memory_mib: None, disk_gib: Some(64), restart: false, next_start: true, dry_run: false } ; "set")]
     #[test_case(&["caudra", "computer", "set", COMPUTER, "--memory-mib", "8192", "--restart", "--dry-run"], ComputerAction::Set { name: COMPUTER.to_owned(), cpus: None, memory_mib: Some(8192), disk_gib: None, restart: true, next_start: false, dry_run: true } ; "set_with_a_restart")]
+    #[test_case(&["caudra", "computer", "sessions", COMPUTER, "--json"], ComputerAction::Sessions { computer: COMPUTER.to_owned(), session: None, json: true } ; "sessions")]
     #[test_case(&["caudra", "computer", "rm", "--stop", COMPUTER], ComputerAction::Rm { name: COMPUTER.to_owned(), stop: true } ; "rm_stop")]
     #[test_case(&["caudra", "computer", "exec", COMPUTER, "--", "ls", "-la", "/"], ComputerAction::Exec { name: COMPUTER.to_owned(), command: vec!["ls".to_owned(), "-la".to_owned(), "/".to_owned()] } ; "exec")]
     #[test_case(&["caudra", "computer", "shell", COMPUTER], ComputerAction::Shell { name: COMPUTER.to_owned() } ; "shell")]
