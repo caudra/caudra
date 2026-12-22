@@ -12,8 +12,8 @@ const PERCENT = 100
 /** Keeps the details clear of the screen's edges on a phone. */
 const EDGE_PX = 8
 /** The pane whose prompt field takes focus when the bar holding it goes. */
-const PANE = '[data-testid="child-view"], [data-testid="parent-lane"]'
-const FIELD = '[data-testid="prompt"], [data-testid="child-composer"] textarea'
+const PANE = '[data-testid="child-view"], [data-testid="parent-lane"], [data-testid="incognito-chat"], [data-testid="btw-panel"]'
+const FIELD = '[data-testid="prompt"], [data-testid="child-composer"] textarea, [data-testid="incognito-prompt"], [data-testid="btw-input"]'
 
 function share(part: number, total: number): number {
   return total > 0 ? Math.min(PERCENT, (part / total) * PERCENT) : 0

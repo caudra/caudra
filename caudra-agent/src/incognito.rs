@@ -213,6 +213,14 @@ pub enum Update {
     Event {
         notification: Value,
     },
+    /// How much of the prompt the provider has read, for a chat drawn in this process. A socket
+    /// client reads it as an `event`, and an older one fails its turn on a type it does not know.
+    #[serde(skip)]
+    Prefill {
+        processed: u32,
+        total: u32,
+        cache: u32,
+    },
     Done {
         answer: String,
         /// The chat's turns so far, for the next request to send back.
@@ -224,7 +232,7 @@ pub enum Update {
     },
 }
 
-/// Draws a run's events as the steps of a chat, as `session` and `event` updates.
+/// Draws a run's events as the steps of a chat.
 pub trait Steps: Send {
     fn steps(&mut self, event: &AgentEvent) -> Vec<Update>;
 }
@@ -260,7 +268,7 @@ pub(crate) fn filter(ctx: &ToolContext) -> ToolFilter {
     ToolFilter::reads_among(ASIDE_TOOLS, &configured.intersect(&ctx.tool_ceiling))
 }
 
-/// Answers `request`, reporting its run through `steps` when the request asks for chat steps.
+/// Answers `request`, reporting its run through `steps`, else as text, thinking and tool names.
 pub async fn run(
     host: Host,
     request: Request,
@@ -269,7 +277,6 @@ pub async fn run(
     cancel: CancelToken,
     steps: Option<Box<dyn Steps>>,
 ) {
-    let steps = steps.filter(|_| request.version == VERSION);
     let end = match start(host, request, &events, decisions, cancel, steps)
         .with_subscriber(NoSubscriber::default())
         .await
@@ -536,7 +543,7 @@ impl Relay<'_> {
 }
 
 /// What a client that reads only text, thinking and tool names hears of `event`.
-fn text_only(event: &AgentEvent) -> Option<Update> {
+pub fn text_only(event: &AgentEvent) -> Option<Update> {
     match event {
         AgentEvent::TextDelta { text } => Some(Update::Text { text: text.clone() }),
         AgentEvent::ThinkingDelta { text } => Some(Update::Thinking { text: text.clone() }),
@@ -742,6 +749,16 @@ mod tests {
     #[test_case(AgentEvent::ThinkingDelta { text: ANSWER.into() }, json!({ "type": "thinking", "text": ANSWER }) ; "thinking")]
     fn a_text_only_client_hears_text_and_thinking(event: AgentEvent, frame: Value) {
         assert_eq!(serde_json::to_value(text_only(&event)).unwrap(), frame);
+    }
+
+    #[test]
+    fn a_text_only_client_hears_no_prompt_progress() {
+        let progress = AgentEvent::PromptProgress {
+            processed: 1,
+            total: 2,
+            cache: 0,
+        };
+        assert!(text_only(&progress).is_none());
     }
 
     #[test_case(" ".into(), INVALID_REQUEST; "blank")]

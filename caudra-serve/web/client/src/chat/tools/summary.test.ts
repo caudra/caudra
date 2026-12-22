@@ -49,6 +49,8 @@ test.each<[string, ToolItem[], string]>([
   ["a failure", [tool("file_read"), tool("shell", "failed")], "Read 1 file and ran 1 command · 6.0s · 1 failed"],
   ["a cancellation", [tool("shell", "cancelled")], "Ran 1 command · 6.0s · 1 cancelled"],
   ["a command still running, with no time yet", [tool("file_read"), tool("shell", "running", null)], "Read 1 file and ran 1 command · 1 running"],
+  ["commands that took under a second together", [tool("shell", "succeeded", 400), tool("shell", "succeeded", 500)], "Ran 2 commands"],
+  ["short commands that add up to a second", [tool("shell", "succeeded", 600), tool("shell", "succeeded", 600)], "Ran 2 commands · 1.2s"],
   ["a command the server never timed", [tool("shell", "succeeded", null)], "Ran 1 command"],
   ["calls left behind, however they ended", [tool("file_read"), abandoned("succeeded"), abandoned("failed"), abandoned("cancelled")], "Read 1 file and ran 3 commands · 18s · 3 abandoned"],
 ])("%s", (_name, tools, text) => {

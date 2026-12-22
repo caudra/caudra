@@ -1,5 +1,6 @@
-import { expect, test } from "bun:test"
+import { expect, spyOn, test } from "bun:test"
 
+import { NO_PREFILL } from "@/chat/prefill"
 import { itemsOf } from "@/chat/reducer"
 import { createIncognito } from "@/incognito/client"
 import { SELF_NODE } from "@/lib/node"
@@ -181,6 +182,38 @@ test("incognito shows estimates only while thinking and sends back only the serv
   chats.send(id)
   const second = await opened()
   expect(second.sent[0]).toEqual({ version: 2, cwd: PLACE.cwd, question: FOLLOW_UP, items: [ITEM], chat: expect.any(String) })
+})
+
+test.each<[string, (turn: ReturnType<typeof socket>, chats: ReturnType<typeof createIncognito>, id: string) => void]>([
+  ["its answer", (turn) => turn.message({ type: "done", answer: REPLY })],
+  ["an error", (turn) => turn.message({ type: "error", message: "The provider failed" })],
+  ["Stop", (_turn, chats, id) => chats.stop(id)],
+])("each request shows its prefill until the response begins, and %s clears it", async (_name, end) => {
+  const now = spyOn(Date, "now").mockReturnValue(0)
+  const { chats, opened } = setup(undefined, STEPS)
+  await chats.available(SELF_NODE)
+  const id = chats.start({ ...PLACE, text: SECRET })
+  const turn = await opened()
+  const prefill = () => chats.getState()[id]!.session.prefill
+  const read = (processed: number, at: number, total = 4_000) => {
+    now.mockReturnValue(at)
+    turn.message({ type: "event", notification: { sessionId: "incognito", runId: null, eventId: `event-${at}`, event: { type: "prompt_progress", processed, total, cache: 0 } } })
+  }
+  const session = (update: object) => turn.message({ type: "session", update })
+  read(0, 0)
+  expect(prefill()).toMatchObject({ progress: { processed: 0, total: 4_000 }, rate: { perSecond: null } })
+  read(1_000, 500)
+  expect(prefill()).toMatchObject({ progress: { processed: 1_000, total: 4_000 }, rate: { perSecond: 2_000 } })
+  read(0, 600, 0)
+  expect(prefill()).toBe(NO_PREFILL)
+  session({ sessionUpdate: "agent_thought_chunk", messageId: "m1", content: { type: "text", text: "Reading." } })
+  turn.message({ type: "usage", input: 1, output: 1, cost: null })
+  session({ sessionUpdate: "tool_call", toolCallId: CALL, title: "Read README", kind: "read", status: "completed" })
+  read(2_000, 1_000)
+  expect(prefill()).toMatchObject({ progress: { processed: 2_000 }, rate: { perSecond: null } })
+  end(turn, chats, id)
+  expect(prefill()).toBe(NO_PREFILL)
+  now.mockRestore()
 })
 
 test("a machine that offers YOLO hears the switch mid-turn, settles prompts, and runs the next turn at the chosen effort", async () => {
