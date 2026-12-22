@@ -14,6 +14,10 @@ const JSON_TYPE = "application/json"
 /** How the hub refuses a change made against profiles that moved on since they were read. */
 const STALE_STATUS = 412
 
+const NO_REASON = "no reason given"
+const RETRYING = "Retrying automatically."
+const TRAILING_STOP = /\.$/
+
 const HOLDER_STATUSES = ["applied", "updating", "offline", "failed", "unreviewed"] as const
 
 /** How one computer took a hub profile: `ComputerOutcome` in `caudra-computer/src/registry/network.rs`. */
@@ -37,6 +41,8 @@ const holderSchema = z.object({
   status: z.enum(HOLDER_STATUSES).catch("offline"),
   reported_revision: z.number().optional(),
   reason: z.string().optional(),
+  /** Whether the machine, linked now, tries again a while after it failed. */
+  retrying: z.boolean().optional(),
   computers: z.array(computerOutcomeSchema).default([]),
   at_ms: z.number().optional(),
 })
@@ -172,7 +178,7 @@ export function holderStatus(holder: HubHolder, profile: Pick<HubProfile, "revis
 /** What `holder`'s pill says on hover or tap, for `machine`. */
 export function holderDetail(machine: string, holder: HubHolder, status: HolderStatus): string {
   if (status === "applied") return `${machine} applied it.`
-  if (status === "failed") return `${machine} couldn't apply it: ${holder.reason ?? "no reason given."}`
+  if (status === "failed") return `${machine} couldn't apply it: ${(holder.reason ?? NO_REASON).replace(TRAILING_STOP, "")}.${holder.retrying ? ` ${RETRYING}` : ""}`
   if (status === "offline") return `${machine} is offline. It applies the profile when it reconnects.`
   if (status === "unreviewed") return `${machine} kept the old rules on computers nobody reviewed, as these rules give them more access. Open the profile to review them.`
   return `Waiting for ${machine} to apply it.`

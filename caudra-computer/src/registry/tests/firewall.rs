@@ -397,7 +397,8 @@ fn a_hub_profile_this_machine_cannot_read_fails_and_keeps_the_copy(
             .unwrap();
         assert_eq!(listed["profiles"][0]["source"]["kind"], HUB_SOURCE);
         match &reports[0].outcome {
-            MirrorOutcome::Failed { reason } => {
+            MirrorOutcome::Failed { reason, retrying } => {
+                assert!(!retrying, "{reason}");
                 assert_eq!(
                     listed["profiles"][0]["policy"],
                     serde_json::to_value(Policy::offline()).unwrap()

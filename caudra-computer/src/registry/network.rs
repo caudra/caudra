@@ -161,13 +161,23 @@ pub struct MirrorReport {
 
 /// Applied, with how each computer that follows the copy stands now; held back, as the rules
 /// would let a computer nobody reviewed reach more, with the computers that follow the copy;
-/// or failed and why. A copy held back or failed keeps the rules it held.
+/// or failed and why, and whether the machine tries again a while later, which only helps when
+/// the cause can pass, unlike rules this build cannot read. A copy held back or failed keeps the
+/// rules it held.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum MirrorOutcome {
-    Applied { computers: Vec<ComputerOutcome> },
-    Unreviewed { computers: Vec<ComputerOutcome> },
-    Failed { reason: String },
+    Applied {
+        computers: Vec<ComputerOutcome>,
+    },
+    Unreviewed {
+        computers: Vec<ComputerOutcome>,
+    },
+    Failed {
+        reason: String,
+        #[serde(default)]
+        retrying: bool,
+    },
 }
 
 /// How one computer stands with its firewall: `live`, `next_start`, `unknown`, `busy`, or
@@ -779,6 +789,7 @@ impl Computers {
                     .await
                     .unwrap_or_else(|error| MirrorOutcome::Failed {
                         reason: error.to_string(),
+                        retrying: true,
                     });
             tracing::info!(%hub, profile = %profile.id, revision = profile.revision, changed = matches!(plan, MirrorPlan::Changed(_)), ?outcome, "updated a hub firewall profile");
             reports.push(MirrorReport {
@@ -929,6 +940,7 @@ pub fn sync_stored_hub_profiles(
             Ok(()) => MirrorOutcome::Applied { computers },
             Err(error) => MirrorOutcome::Failed {
                 reason: error.to_string(),
+                retrying: true,
             },
         };
         tracing::info!(%hub, profile = %profile.id, revision = profile.revision, ?outcome, "updated a hub firewall profile while no computer runs");
@@ -975,7 +987,10 @@ fn planned<'a>(hub: &str, profiles: &'a [HubProfile], local: &[FirewallProfile])
                 planned.reports.push(MirrorReport {
                     id: profile.id,
                     revision: profile.revision,
-                    outcome: MirrorOutcome::Failed { reason },
+                    outcome: MirrorOutcome::Failed {
+                        reason,
+                        retrying: false,
+                    },
                 });
             }
         }

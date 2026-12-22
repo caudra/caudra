@@ -35,8 +35,8 @@ const HELD_BACK: &str =
 const UNREPORTED: &str =
     "hasn't reported which computers use it. Any that do keep their access until you review them";
 const NO_FOLLOWERS: &str = "no computers";
-const UNREVIEWED: &str =
-    "held back: computers changed since review. Review them with: caudra serve firewall review";
+const UNREVIEWED: &str = "held back: it gives computers nobody reviewed more access. Review them with: caudra serve firewall review";
+const RETRYING: &str = "(retrying automatically)";
 
 /// What a hub profile's rules are: a policy, or presets the hub expands, kept by name.
 #[derive(Debug, Clone, Serialize)]
@@ -566,6 +566,9 @@ fn holder_line(
     let status = status_text(holder.status);
     let machine = machine(&holder.node, labels);
     match (&holder.reason, holder.status) {
+        (Some(reason), HolderStatus::Failed) if holder.retrying => {
+            format!("  {machine}: {status}: {reason} {RETRYING}")
+        }
         (Some(reason), HolderStatus::Failed) => format!("  {machine}: {status}: {reason}"),
         (_, HolderStatus::Unreviewed) => format!("  {machine}: {status} {}", profile.id),
         _ => format!("  {machine}: {status}"),

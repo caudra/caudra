@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 
 import { policyOf, sourceOf } from "@/computers/firewall"
-import { holderComputers, holderStatus, hubFirewallApi, hubOriginOf, HUB_FIREWALL_PATH, nameFree, usedOnText, type HubFirewallListing, type HubHolder } from "@/computers/hub-firewall"
+import { holderComputers, holderDetail, holderStatus, hubFirewallApi, hubOriginOf, HUB_FIREWALL_PATH, nameFree, usedOnText, type HubFirewallListing, type HubHolder } from "@/computers/hub-firewall"
 import { machineRows } from "@/headless/use-hub-firewall"
 import { SELF_NODE } from "@/lib/node"
 import type { TokenStorage } from "@/store/shell"
@@ -27,6 +27,13 @@ test.each([
   ["an open sync without a report", { ...HOLDER, status: "updating", reported_revision: undefined }, "updating"],
 ] as const)("%s reads as %p", (_case, holder, expected) => {
   expect(holderStatus(holder, PROFILE)).toBe(expected)
+})
+
+test.each([
+  ["a failure the machine retries", { ...HOLDER, status: "failed", reason: "the disk is full.", retrying: true }, "Laptop couldn't apply it: the disk is full. Retrying automatically."],
+  ["a failure it does not", { ...HOLDER, status: "failed", reason: "unknown preset" }, "Laptop couldn't apply it: unknown preset."],
+] as const)("%s says so", (_case, holder, expected) => {
+  expect(holderDetail("Laptop", holder, "failed")).toBe(expected)
 })
 
 test("a hub profile counts its machines and the computers they last named", () => {

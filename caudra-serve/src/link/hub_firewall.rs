@@ -6,6 +6,7 @@
 //! its status.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Not;
 use std::path::Path;
 use std::slice;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -204,8 +205,9 @@ impl HolderReports {
 /// computers, each once.
 fn bounded(outcome: MirrorOutcome) -> MirrorOutcome {
     match outcome {
-        MirrorOutcome::Failed { reason } => MirrorOutcome::Failed {
+        MirrorOutcome::Failed { reason, retrying } => MirrorOutcome::Failed {
             reason: clipped(reason, MAX_REASON_CHARS),
+            retrying,
         },
         MirrorOutcome::Applied { computers } => MirrorOutcome::Applied {
             computers: bounded_computers(computers),
@@ -575,6 +577,9 @@ pub(crate) struct Holder {
     pub reported_revision: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// Whether the holder, linked now, tries again a while after it failed.
+    #[serde(skip_serializing_if = "Not::not", default)]
+    pub retrying: bool,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub computers: Vec<ComputerOutcome>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -968,12 +973,14 @@ fn holder(
         (None, true) => HolderStatus::Updating,
         (None, false) => HolderStatus::Offline,
     };
-    let (reason, computers) = match report.map(|report| &report.outcome) {
-        Some(MirrorOutcome::Failed { reason }) => (Some(reason.clone()), Vec::new()),
-        Some(MirrorOutcome::Applied { computers } | MirrorOutcome::Unreviewed { computers }) => {
-            (None, computers.clone())
+    let (reason, retrying, computers) = match report.map(|report| &report.outcome) {
+        Some(MirrorOutcome::Failed { reason, retrying }) => {
+            (Some(reason.clone()), *retrying && syncing, Vec::new())
         }
-        None => (None, Vec::new()),
+        Some(MirrorOutcome::Applied { computers } | MirrorOutcome::Unreviewed { computers }) => {
+            (None, false, computers.clone())
+        }
+        None => (None, false, Vec::new()),
     };
     Holder {
         node: node.to_owned(),
@@ -981,6 +988,7 @@ fn holder(
         status,
         reported_revision: report.map(|report| report.revision),
         reason,
+        retrying,
         computers,
         at_ms: report.map(|report| report.at_ms),
     }
@@ -995,8 +1003,9 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        FirewallFailure, HolderReports, HubFirewallStore, MAX_NAME_CHARS, MAX_REASON_CHARS,
-        MAX_REPORTED_COMPUTERS, MAX_STATUS_CHARS, ProfileChange, Rules,
+        FirewallFailure, HolderReport, HolderReports, HolderStatus, HubFirewallStore,
+        MAX_NAME_CHARS, MAX_REASON_CHARS, MAX_REPORTED_COMPUTERS, MAX_STATUS_CHARS, ProfileChange,
+        Rules, holder,
     };
 
     const NODE: &str = "node_one";
@@ -1007,6 +1016,7 @@ mod tests {
     const OTHER_NAME: &str = "Deploy";
     const PRESETS: &str = "github@1";
     const UNKNOWN_PRESETS: &str = "github@9";
+    const REASON: &str = "the disk is full";
 
     fn store() -> (TempDir, HubFirewallStore) {
         let temp = TempDir::new().unwrap();
@@ -1126,6 +1136,32 @@ mod tests {
         );
         assert_eq!(reports.of(NODE, first.id), None);
         assert!(reports.of(NODE, second.id).is_some());
+    }
+
+    #[test_case(true, true => true ; "linked")]
+    #[test_case(true, false => false ; "unlinked")]
+    #[test_case(false, true => false ; "for_a_cause_that_does_not_pass")]
+    fn a_failed_holder_retries_only_while_linked_and_the_cause_can_pass(
+        retrying: bool,
+        syncing: bool,
+    ) -> bool {
+        let (_temp, store) = store();
+        let (_, profile) = store.create(None, NAME, offline(), false, None).unwrap();
+        let report = HolderReport {
+            tenure: TENURE.to_owned(),
+            revision: profile.revision,
+            outcome: MirrorOutcome::Failed {
+                reason: REASON.to_owned(),
+                retrying,
+            },
+            at_ms: 0,
+        };
+
+        let held = holder(NODE, true, &profile, Some(&report), syncing);
+
+        assert_eq!(held.status, HolderStatus::Failed);
+        assert_eq!(held.reason.as_deref(), Some(REASON));
+        held.retrying
     }
 
     #[test]

@@ -4,7 +4,8 @@
 //! of profiles the node holds, again each time it changes; the node brings its copies to that
 //! set, applying a changed one to the computers that follow it, and says how each went, which
 //! the hub keeps as the holder's status. The hub's own machine takes its set in the hub's
-//! process. A node whose sync failed applies the set again a while later.
+//! process. A node whose sync failed for a cause that can pass applies the set again a while
+//! later.
 //!
 //! Once its hub no longer manages it, as after a hand-over, a removal or a revocation, the node
 //! detaches that hub's copies, which keep their rules. A link that only dropped changes
@@ -172,6 +173,14 @@ fn incoming<T>(
         future::pending().await
     };
     (frames, reading)
+}
+
+/// Whether a copy of the set failed for a cause that can pass, which applies it again a while
+/// later.
+fn retrying(reports: &[MirrorReport]) -> bool {
+    reports
+        .iter()
+        .any(|report| matches!(report.outcome, MirrorOutcome::Failed { retrying: true, .. }))
 }
 
 fn failed(reports: &[MirrorReport]) -> bool {
@@ -483,6 +492,7 @@ async fn mirror(
             revision,
             outcome: MirrorOutcome::Failed {
                 reason: reason.clone(),
+                retrying: true,
             },
         })
         .collect()
@@ -503,7 +513,7 @@ pub(crate) async fn keep_own_firewalls(links: Arc<LinkHub>, computers: Arc<Compu
         match blocking(move || node_profiles(&reading, SELF_NODE)).await {
             Ok(Ok(Some((tenure, profiles)))) if failing || sent.as_ref() != Some(&profiles) => {
                 let reports = mirror(&computers, &own, &tenure, profiles.clone()).await;
-                failing = failed(&reports);
+                failing = retrying(&reports);
                 sent = Some(profiles);
                 links.firewall.reports.note(SELF_NODE, &tenure, reports);
             }
@@ -696,7 +706,8 @@ struct NodeChannel {
     computers: Arc<ComputerService>,
     /// The set received last.
     latest: Option<(u64, Vec<HubProfile>)>,
-    /// Whether a copy of the set failed, which applies it again a while later.
+    /// Whether a copy of the set failed for a cause that can pass, which applies it again a
+    /// while later.
     failing: bool,
 }
 
@@ -767,7 +778,7 @@ impl NodeChannel {
             profiles,
         )
         .await;
-        self.failing = failed(&reports);
+        self.failing = retrying(&reports);
         write_frame(writer, &FirewallFrame::Report { seq, reports }).await
     }
 }
