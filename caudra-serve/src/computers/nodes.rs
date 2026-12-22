@@ -22,7 +22,7 @@ use crate::auth::Principal;
 use crate::lifetime::Lifetime;
 use crate::link::{
     ComputerTarget, FundingAction, FundingError, FundingView, LinkHub, RemoteAction, Review,
-    spawn_blocking,
+    SessionAction, SessionRefusal, TurnView, spawn_blocking,
 };
 use crate::node::NodeState;
 
@@ -46,6 +46,9 @@ enum Action {
     PrepareWorkspace {
         target: ComputerTarget,
         directory: String,
+    },
+    Session {
+        request: SessionAction,
     },
     Remote {
         request: RemoteAction,
@@ -83,6 +86,9 @@ enum Action {
 pub(crate) enum Registration {
     Funding {
         view: Box<FundingView>,
+    },
+    Session {
+        view: TurnView,
     },
     Workspace {
         guest: NodeId,
@@ -138,6 +144,23 @@ fn funding_refusal(error: FundingError) -> ComputerRefusal {
     ComputerRefusal::Request {
         status,
         message: error.to_string(),
+    }
+}
+
+fn session_refusal(refusal: SessionRefusal) -> ComputerRefusal {
+    let status = match refusal {
+        SessionRefusal::Link(LinkError::Closed(CloseCode::PolicyDenied | CloseCode::Revoked)) => {
+            return changed();
+        }
+        SessionRefusal::Link(error) => return unavailable(error),
+        SessionRefusal::Invalid | SessionRefusal::Incognito => StatusCode::UNPROCESSABLE_ENTITY,
+        SessionRefusal::Unfunded | SessionRefusal::Busy => StatusCode::CONFLICT,
+        SessionRefusal::Missing => StatusCode::NOT_FOUND,
+        SessionRefusal::History(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    ComputerRefusal::Request {
+        status,
+        message: refusal.to_string(),
     }
 }
 
@@ -236,6 +259,13 @@ pub(super) async fn apply(
         return Ok(Json(Registration::Funding {
             view: Box::new(view),
         }));
+    }
+    if let Action::Session { request } = action {
+        let view = links
+            .computer_session(state.computers.clone(), request)
+            .await
+            .map_err(session_refusal)?;
+        return Ok(Json(Registration::Session { view }));
     }
     if let Action::PrepareWorkspace { target, directory } = action {
         let (guest, instance, available) = links
@@ -347,6 +377,7 @@ pub(super) async fn apply(
         let mut store = ComputerStore::open(&state.state_dir)?;
         let result = match action {
             Action::Funding { .. }
+            | Action::Session { .. }
             | Action::PrepareWorkspace { .. }
             | Action::Remote { .. }
             | Action::Stage { .. }

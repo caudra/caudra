@@ -641,6 +641,7 @@ mod tests {
                             link,
                             guest.path().canonicalize().unwrap(),
                             guest.path().join("sessions"),
+                            sessions::turn::guest::GuestTools::none(),
                         )
                         .await
                     })

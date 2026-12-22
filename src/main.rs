@@ -75,7 +75,7 @@ fn main() -> ExitCode {
         return code;
     }
     #[cfg(target_os = "linux")]
-    if let Some(code) = caudra_serve::managed_computer_node() {
+    if let Some(code) = caudra_serve::managed_computer_node(cmd::computer_tools) {
         return code;
     }
     if let Some(code) = cmd::migration_probe() {

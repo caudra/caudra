@@ -78,7 +78,7 @@ impl ChannelKind {
             Self::ComputerRevocations => "computer_revocations_v1",
             Self::ComputerTunnel => "computer_tunnel_v2",
             Self::ComputerEnrollment => "computer_enrollment_v3",
-            Self::ComputerWork => "computer_work_v1",
+            Self::ComputerWork => "computer_work_v2",
             Self::ComputerSession => COMPUTER_NODE_FEATURE,
             Self::Agent => "agent",
         }

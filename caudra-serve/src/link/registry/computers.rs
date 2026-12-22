@@ -66,7 +66,7 @@ impl ComputerPermit {
         !self.stop.is_cancelled()
     }
 
-    #[cfg(all(test, caudra_computers))]
+    #[cfg(caudra_computers)]
     pub(in crate::link) fn funding(&self) -> watch::Receiver<u64> {
         self.funding.subscribe()
     }

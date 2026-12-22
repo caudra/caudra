@@ -7,6 +7,10 @@ mod sessions;
 #[cfg(caudra_computers)]
 pub(crate) use sessions::ComputerTarget;
 #[cfg(caudra_computers)]
+pub(super) use sessions::live::LiveTurns;
+#[cfg(caudra_computers)]
+pub(crate) use sessions::live::{SessionAction, SessionRefusal, TurnView};
+#[cfg(caudra_computers)]
 mod tunnel;
 #[cfg(target_os = "linux")]
 pub use guest::managed_computer_node;
@@ -442,6 +446,7 @@ mod tests {
                         link,
                         guest_home.path().canonicalize().unwrap(),
                         guest_home.path().join("sessions"),
+                        super::sessions::turn::guest::GuestTools::none(),
                     )
                     .await;
                     #[cfg(not(caudra_computers))]

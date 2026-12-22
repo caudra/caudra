@@ -1,4 +1,9 @@
 pub(super) mod history;
+#[cfg(caudra_computers)]
+pub(super) mod live;
+#[cfg(all(test, caudra_computers))]
+mod tests;
+pub(super) mod turn;
 
 use std::time::Duration;
 
@@ -10,6 +15,7 @@ use futures_lite::io::AsyncWriteExt;
 use serde::{Deserialize, Serialize};
 use tokio::time::timeout;
 
+use self::turn::TurnStart;
 use super::{ComputerPermit, LinkHub, now_ms};
 use crate::computers::ComputerService;
 use crate::link::registry::computers::WorkHost;
@@ -32,6 +38,7 @@ pub(crate) struct ComputerTarget {
 enum Request {
     PrepareWorkspace { directory: String },
     History { after: Option<SessionId> },
+    Turn { start: TurnStart },
 }
 
 fn denied() -> LinkError {
@@ -150,6 +157,7 @@ mod guest {
     use std::io::ErrorKind;
     use std::os::unix::fs::MetadataExt;
     use std::path::{Path, PathBuf};
+    use std::sync::Arc;
 
     use caudra_link::control::{read_json, write_json};
     use caudra_link::{Channel, ChannelKind, CloseCode, Link, LinkError, Result};
@@ -159,14 +167,15 @@ mod guest {
     use tokio::task::JoinSet;
     use tokio::time::timeout;
 
-    use super::{EXCHANGE, MAX_FRAME, Request, history, valid};
+    use super::turn::guest::{self as turns, GuestTools};
+    use super::{EXCHANGE, MAX_FRAME, Request, denied, history, valid};
     use crate::link::blocking;
     use crate::roots::Roots;
 
-    const WORKSPACE: &str = "workspace";
+    pub(super) const WORKSPACE: &str = "workspace";
     const MAX_OPEN: usize = 8;
 
-    fn workspace(home: &Path, directory: &str) -> Option<PathBuf> {
+    pub(super) fn workspace(home: &Path, directory: &str) -> Option<PathBuf> {
         if !valid(directory) {
             return None;
         }
@@ -193,20 +202,35 @@ mod guest {
         home: PathBuf,
         state: StateDir,
         scope: Binding,
+        tools: Arc<GuestTools>,
     ) -> Result<()> {
-        match read_json(channel, MAX_FRAME).await? {
-            Request::PrepareWorkspace { directory } => {
-                let available = blocking(move || workspace(&home, &directory).is_some()).await?;
-                write_json(channel, &available, MAX_FRAME).await
-            }
-            Request::History { after } => history::send(channel, state, scope, after).await,
+        let request = timeout(EXCHANGE, read_json(channel, MAX_FRAME))
+            .await
+            .map_err(|_| LinkError::Timeout)??;
+        if let Request::Turn { start } = request {
+            return turns::serve(channel, home, state, scope, tools, start).await;
         }
+        let answer = async {
+            match request {
+                Request::PrepareWorkspace { directory } => {
+                    let available =
+                        blocking(move || workspace(&home, &directory).is_some()).await?;
+                    write_json(channel, &available, MAX_FRAME).await
+                }
+                Request::History { after } => history::send(channel, state, scope, after).await,
+                Request::Turn { .. } => Err(denied()),
+            }
+        };
+        timeout(EXCHANGE, answer)
+            .await
+            .map_err(|_| LinkError::Timeout)?
     }
 
     pub(in crate::link::computer) async fn serve(
         link: Link,
         home: PathBuf,
         storage: PathBuf,
+        tools: Arc<GuestTools>,
     ) -> Result<()> {
         let binding = link
             .ready()
@@ -230,14 +254,12 @@ mod guest {
             let home = home.clone();
             let scope = scope.clone();
             let state = state.clone();
+            let tools = Arc::clone(&tools);
             sessions.spawn(async move {
                 let Ok(mut channel) = responder.accept().await else {
                     return;
                 };
-                match timeout(EXCHANGE, handle(&mut channel, home, state, scope))
-                    .await
-                    .unwrap_or(Err(LinkError::Timeout))
-                {
+                match handle(&mut channel, home, state, scope, tools).await {
                     Ok(()) => {
                         let _ = channel.close().await;
                     }

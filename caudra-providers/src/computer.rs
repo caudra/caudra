@@ -9,7 +9,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tracing::warn;
 
-use crate::model::{Model, ModelInfo, TokenUsage};
+use crate::model::{
+    Billing, Model, ModelFamily, ModelInfo, ModelPricing, ThinkingSupport, TokenUsage,
+};
 use crate::provider::{BoxFuture, Provider};
 use crate::{
     AgentError, CacheKey, ContentBlock, ImageMediaType, ImageSource, InvalidToolInput, Message,
@@ -93,6 +95,51 @@ impl From<ProtocolError> for AgentError {
         Self::Config {
             message: error.to_string(),
         }
+    }
+}
+
+/// The model the hub picked for a turn, as much of it as the guest needs to build requests. The
+/// guest never learns the account, the endpoint or the price.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Selected {
+    pub spec: String,
+    pub context_window: u32,
+    pub max_output_tokens: u32,
+    pub vision: bool,
+    pub tool_examples: bool,
+    pub reasoning: ReasoningTransport,
+}
+
+impl Selected {
+    pub fn model(&self) -> Option<Model> {
+        let (provider, id) = self
+            .spec
+            .split_once('/')
+            .filter(|(provider, id)| !provider.is_empty() && !id.is_empty())?;
+        (self.context_window > 0 && self.max_output_tokens > 0).then(|| Model {
+            model_revision: 0,
+            manifest: None,
+            entry: None,
+            id: id.to_owned(),
+            provider: provider.into(),
+            family: ModelFamily::Generic,
+            supports_tool_examples_override: Some(self.tool_examples),
+            thinking_override: Some(ThinkingSupport::No),
+            supports_vision_override: Some(self.vision),
+            supports_cache_breakpoints_override: None,
+            supports_pdf: false,
+            pricing: ModelPricing::ZERO,
+            dated_rates: None,
+            discovered_free: false,
+            catalog_free: false,
+            max_output_tokens: Some(self.max_output_tokens),
+            context_window: self.context_window,
+            window_excludes_output: false,
+            thinking_fields: None,
+            reasoning_options: Default::default(),
+            billing: Billing::Api,
+        })
     }
 }
 

@@ -40,6 +40,8 @@ mod subcmd;
 mod tui;
 mod usage;
 mod workcell_runtime;
+#[cfg(target_os = "linux")]
+pub use workcell_runtime::computer_tools;
 mod worktree;
 
 use std::any::Any;

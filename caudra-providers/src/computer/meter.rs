@@ -17,7 +17,7 @@ use serde_json::Value;
 use smol::{Timer, unblock};
 use url::{Host, Url};
 
-use super::{Call, Encoder, Event, Failure, Refusal, Request};
+use super::{Call, Encoder, Event, Failure, Refusal, Request, Selected};
 use crate::model_data::current;
 use crate::provider::{Provider, ProviderKind};
 use crate::provider_accounts::registry::pinned_local_account;
@@ -161,6 +161,18 @@ impl Route {
             options: route.options.clamped(&route.model),
         })?;
         Ok(route)
+    }
+
+    pub fn selected(&self) -> Selected {
+        let model = &self.model;
+        Selected {
+            spec: model.spec(),
+            context_window: model.context_window,
+            max_output_tokens: self.output_cap,
+            vision: model.supports_vision(),
+            tool_examples: model.supports_tool_examples(),
+            reasoning: self.provider.reasoning_transport(model),
+        }
     }
 
     pub fn maximum(&self) -> Result<Amounts, Failure> {

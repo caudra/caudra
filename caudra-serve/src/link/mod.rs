@@ -12,7 +12,9 @@ mod computer;
 #[cfg(target_os = "linux")]
 pub use computer::managed_computer_node;
 #[cfg(caudra_computers)]
-pub(crate) use computer::{ComputerTarget, RemoteAction, Review};
+pub(crate) use computer::{
+    ComputerTarget, RemoteAction, Review, SessionAction, SessionRefusal, TurnView,
+};
 mod controls;
 mod dial;
 mod directory;
@@ -541,6 +543,9 @@ pub(crate) struct LinkHub {
     /// unresolved. It funds no computer until then.
     #[cfg(caudra_computers)]
     inference_recovered: AtomicBool,
+    /// The turns the owner runs in computers, and the last ones that ended.
+    #[cfg(caudra_computers)]
+    computer_turns: Mutex<computer::LiveTurns>,
     /// Starts the hub's end of each link on a clock that stands still.
     #[cfg(test)]
     still_clocks: AtomicBool,
@@ -615,6 +620,8 @@ impl LinkHub {
             mcp_sign_ins: McpSignIns::default(),
             #[cfg(caudra_computers)]
             inference_recovered: AtomicBool::default(),
+            #[cfg(caudra_computers)]
+            computer_turns: Mutex::default(),
             #[cfg(test)]
             still_clocks: AtomicBool::default(),
         };

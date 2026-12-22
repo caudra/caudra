@@ -5,6 +5,7 @@ use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_io::Async;
@@ -22,6 +23,7 @@ use tokio_util::compat::{
     FuturesAsyncReadCompatExt, FuturesAsyncWriteCompatExt, TokioAsyncReadCompatExt,
 };
 
+use super::sessions::turn::guest::{BuildTools, GuestTools};
 use super::{build, drive, now_ms, options};
 
 const MAX_BOOTSTRAP: usize = 1024;
@@ -30,7 +32,7 @@ const HOST_CID: u32 = 2;
 const CONNECT: Duration = Duration::from_secs(10);
 const PRIVATE_STATE: &str = "/var/lib/caudra-node/user";
 
-pub fn managed_computer_node() -> Option<ExitCode> {
+pub fn managed_computer_node(build: BuildTools) -> Option<ExitCode> {
     let mut args = env::args_os().skip(1);
     if args.next()? != "node" || args.next()? != MANAGED_NODE {
         return None;
@@ -41,7 +43,7 @@ pub fn managed_computer_node() -> Option<ExitCode> {
     else {
         return Some(ExitCode::FAILURE);
     };
-    Some(match run(value.as_encoded_bytes()) {
+    Some(match run(value.as_encoded_bytes(), build) {
         Ok(()) => ExitCode::SUCCESS,
         Err(_) => ExitCode::FAILURE,
     })
@@ -71,7 +73,8 @@ fn private_state() -> Result<PathBuf> {
     Ok(state)
 }
 
-fn run(value: &[u8]) -> Result<()> {
+fn run(value: &[u8], tools: BuildTools) -> Result<()> {
+    let tools = GuestTools::new(tools);
     let NodeBootstrap {
         binding,
         transport,
@@ -128,7 +131,7 @@ fn run(value: &[u8]) -> Result<()> {
                 .ok_or(LinkError::Authentication)?
                 .to_path_buf();
             drive(session, options, |link| {
-                super::sessions::serve(link, home, state.join("sessions"))
+                super::sessions::serve(link, home, state.join("sessions"), Arc::clone(&tools))
             })
             .await
         })

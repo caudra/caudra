@@ -72,6 +72,19 @@ impl WorkcellRuntime {
     }
 }
 
+/// The tools of the sessions that run inside a computer, working under `root`.
+#[cfg(target_os = "linux")]
+pub fn computer_tools(root: &Path) -> Option<Arc<ToolRegistry>> {
+    let registry = Arc::new(ToolRegistry::new());
+    WorkcellHost::new(root)
+        .inspect_err(|error| tracing::warn!(%error, "could not start a computer's tools"))
+        .ok()?
+        .register_computer(&registry)
+        .inspect_err(|error| tracing::warn!(%error, "could not register a computer's tools"))
+        .ok()?;
+    Some(registry)
+}
+
 /// Makes the JavaScript runtime the `code` tool's runner and starts compiling it, so the first
 /// snippet waits less without holding up registration.
 fn install_code_runner() {
