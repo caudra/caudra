@@ -65,7 +65,6 @@ pub use network::{
     AdoptedProfile, ComputerOutcome, FIREWALL_PROTOCOL, FirewallAction, FirewallTarget, HubProfile,
     MirrorOutcome, MirrorReport, UnreadHubProfile, sync_stored_hub_profiles,
 };
-#[cfg(debug_assertions)]
 pub use nodes::{NodeBuild, NodeUpdate, NodeUpdateResult};
 pub use templates::DETACHED_MIRROR;
 pub use templates::actions::{
