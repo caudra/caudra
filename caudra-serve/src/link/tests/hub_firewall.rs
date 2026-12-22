@@ -7,6 +7,7 @@
 use std::fs;
 use std::sync::Arc;
 
+use caudra_agent::tools::native::computer::wire::TransferFirewall;
 use caudra_computer::registry::{FIREWALL_PROTOCOL, FirewallAction};
 use caudra_link::Management;
 use http::header::IF_MATCH;
@@ -604,6 +605,12 @@ fn a_moved_computer_follows_its_hub_profile_where_the_target_has_it(everywhere: 
         "{plan}"
     );
     assert_eq!(mapped["reason"].is_string(), !everywhere, "{plan}");
+    let read: TransferFirewall = serde_json::from_value(mapped.clone()).unwrap();
+    assert_eq!(
+        read.follows_hub_profile(),
+        everywhere.then(|| copy["name"].as_str().unwrap()),
+        "{plan}"
+    );
     body["plan"] = plan;
     let result = transfer_result(&linked, &start_transfer(&linked, body));
     assert_eq!(result["status"], MOVED, "{result}");

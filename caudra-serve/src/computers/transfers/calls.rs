@@ -136,7 +136,8 @@ async fn dispatch(
                     )
                     .await
                     .map_err(conflict)?;
-                return Ok(json!({"template":template,"stopping":node}));
+                let labels = BTreeMap::from([(node.clone(), label(&node))]);
+                return Ok(json!({"template":template,"stopping":node,"labels":labels}));
             }
             let labels: BTreeMap<_, _> = mirrors
                 .iter()

@@ -259,14 +259,17 @@ async fn mirrors(
         },
     )
     .await?;
+    let labels: BTreeMap<String, String> =
+        serde_json::from_value(answer["labels"].clone()).unwrap_or_default();
     if json {
         println!("{answer}");
     } else if let Some(node) = answer["stopping"].as_str() {
-        println!("Stopping sync to {node}.");
+        println!(
+            "Stopping sync to {}.",
+            labels.get(node).map_or(node, String::as_str)
+        );
     } else {
         let mirrors: Vec<Mirror> = serde_json::from_value(answer["mirrors"].clone())?;
-        let labels: BTreeMap<String, String> =
-            serde_json::from_value(answer["labels"].clone()).unwrap_or_default();
         if mirrors.is_empty() {
             println!("No mirrors.");
         }
@@ -329,12 +332,13 @@ fn show_plan(plan: &TransferReview, renames: &BTreeMap<ComputerId, String>) {
             plan.label(&item.node),
             item.name
         );
-        if let Some(reason) = item
-            .target_firewall
-            .as_ref()
-            .and_then(|firewall| firewall.reason.as_ref())
-        {
-            eprintln!("    {reason}");
+        if let Some(firewall) = &item.target_firewall {
+            if let Some(profile) = firewall.follows_hub_profile() {
+                eprintln!("    Follows hub profile {profile} on {to}.");
+            }
+            if let Some(reason) = &firewall.reason {
+                eprintln!("    {reason}");
+            }
         }
     }
     if plan.mode == TransferMode::Move && !plan.items.is_empty() {

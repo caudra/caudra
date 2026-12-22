@@ -131,15 +131,25 @@ fn transfer_linked_move_syncs_new_versions_and_keeps_a_retired_pin() {
     let label = l.rig.node(&l.id).unwrap()["label"].clone();
     assert_eq!(mirror["source"]["mirror"]["home_label"], label);
     assert_eq!(mirror["has_draft"], false);
-    let refused=l.rig.send(Method::POST,&self_path(TEMPLATES_PATH),Some(json!({"protocol":TEMPLATE_PROTOCOL,"action":"seal","template":id,"revision":mirror["revision"]})));
-    assert!(
-        !refused.status.is_success()
-            && refused
-                .body
-                .contains(&format!("Edit it on {}.", label.as_str().unwrap())),
-        "{}",
-        refused.body
-    );
+    let sealed = json!({"action":"seal","template":id,"revision":mirror["revision"]});
+    let mut preview = sealed.clone();
+    preview["action"] = json!("preview");
+    preview["system"] = mirror["systems"][0]["id"].clone();
+    for mut body in [sealed, preview] {
+        body["protocol"] = json!(TEMPLATE_PROTOCOL);
+        let action = body["action"].clone();
+        let refused = l
+            .rig
+            .send(Method::POST, &self_path(TEMPLATES_PATH), Some(body));
+        assert!(
+            !refused.status.is_success()
+                && refused
+                    .body
+                    .contains(&format!("Edit it on {}.", label.as_str().unwrap())),
+            "{action}: {}",
+            refused.body
+        );
+    }
     let second = publish(&l, &id);
     sync(&l);
     assert_eq!(catalog(&l, true)["current"], 2);
@@ -299,12 +309,14 @@ fn transfer_agents_can_mirror_but_not_move_a_template_or_stop_sync() {
             },
         )
     };
-    assert_eq!(mirrors(None, None).unwrap()["mirrors"][0]["synced"], 1);
+    let listed = mirrors(None, None).unwrap();
+    assert_eq!(listed["mirrors"][0]["synced"], 1);
     assert!(mirrors(Some(SESSION), Some(SELF_NODE.into())).is_err());
-    assert_eq!(
-        mirrors(None, Some(SELF_NODE.into())).unwrap()["stopping"],
-        SELF_NODE
-    );
+    let stopping = mirrors(None, Some(SELF_NODE.into())).unwrap();
+    assert_eq!(stopping["stopping"], SELF_NODE);
+    let label = &stopping["labels"][SELF_NODE];
+    assert!(label.is_string(), "{stopping}");
+    assert_eq!(label, &listed["labels"][SELF_NODE]);
     sync(&l);
     assert_eq!(catalog(&l, true)["source"], "detached");
 }

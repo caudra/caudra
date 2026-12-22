@@ -308,6 +308,7 @@ impl Computers {
         revision: u64,
         system: SystemId,
     ) -> Result<Computer, RegistryError> {
+        let draft = self.draft_record(template).await?;
         let candidate = self.system(system).await?;
         if candidate.template != template
             || !matches!(
@@ -318,7 +319,6 @@ impl Computers {
         {
             return Err(LifecycleError::Changed(TEMPLATE_VERSION).into());
         }
-        let draft = self.draft_record(template).await?;
         let mut settings = decode(&draft)?;
         settings.network = ComputerNetwork::None;
         settings.revision = 0;

@@ -63,9 +63,10 @@ struct Target {
     lifecycle: Option<LifecycleView>,
 }
 
-pub(super) fn run(action: ComputerAction, node: String) -> Result<ExitCode> {
+/// Runs `action` on linked machine `given`, its name or id, which the hints it prints repeat.
+pub(super) fn run(action: ComputerAction, given: String) -> Result<ExitCode> {
     let state_dir = StateDir::resolve().context("resolve state directory")?;
-    let node = linked_machine(&state_dir, &node).map_err(|error| eyre!(error))?;
+    let node = linked_machine(&state_dir, &given).map_err(|error| eyre!(error))?;
     let reach = computer_reach(state_dir);
     if let ComputerAction::Launch(command) = action {
         let host = launches::Host::Linked(launches::Remote {
@@ -119,7 +120,7 @@ pub(super) fn run(action: ComputerAction, node: String) -> Result<ExitCode> {
         (AgentReply::Error(refusal), ComputerAction::Rm { name, stop: false })
             if refusal == RegistryError::Running(name.clone()).to_string() =>
         {
-            bail!(running_hint(name, Some(&node)))
+            bail!(running_hint(name, Some(&given)))
         }
         (AgentReply::Error(refusal), _) => bail!(refusal),
     };
@@ -135,7 +136,7 @@ pub(super) fn run(action: ComputerAction, node: String) -> Result<ExitCode> {
             return firewall::print(&action, &answer, json);
         }
         ComputerAction::Template { action, json } => {
-            templates::print_linked(&action, answer, json, &node)?
+            templates::print_linked(&action, answer, json, &given)?
         }
         ComputerAction::List { json } => print_list(&answer, json)?,
         ComputerAction::Create { name, .. } => {

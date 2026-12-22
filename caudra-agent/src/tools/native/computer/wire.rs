@@ -14,6 +14,8 @@ use workcell_shell::RenderedStream;
 /// Raised whenever a request or a reply changes shape.
 pub const PROTOCOL_VERSION: u32 = 18;
 const SHA256_HEX: usize = 64;
+/// How a transfer plan names a firewall that follows the target's copy of a hub profile.
+const HUB_PROFILE_BINDING: &str = "hub_profile";
 /// Where a terminal posts an [`AgentCall`], with the server's secret, below the prefix of the
 /// server's own node.
 pub const AGENT_PATH: &str = "/computers/agent";
@@ -232,6 +234,25 @@ pub struct TransferItem {
 #[derive(Deserialize)]
 pub struct TransferFirewall {
     pub reason: Option<String>,
+    #[serde(default)]
+    source: Option<FirewallSource>,
+    #[serde(default)]
+    destination: Value,
+}
+
+impl TransferFirewall {
+    /// The name of the hub profile the copy follows on the target, through that machine's copy of
+    /// it.
+    pub fn follows_hub_profile(&self) -> Option<&str> {
+        self.destination.get(HUB_PROFILE_BINDING)?;
+        self.source.as_ref()?.name.as_deref()
+    }
+}
+
+#[derive(Deserialize)]
+struct FirewallSource {
+    #[serde(default)]
+    name: Option<String>,
 }
 
 /// How a transfer's bytes travel. A relayed one passes through the hub between two other
