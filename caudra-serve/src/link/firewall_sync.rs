@@ -652,7 +652,8 @@ enum Synced {
 
 /// Opens a firewall channel over `link` and syncs `node` over it until it ends or `changes`
 /// says which hub manages the node may have changed, setting `reopen` back to its first wait
-/// once the hub took it.
+/// once the hub sent a set over it, so a hub that accepts the channel and closes it at once is
+/// asked again less and less often.
 async fn sync_over(
     link: &Link,
     store: &LinkStore,
@@ -668,7 +669,6 @@ async fn sync_over(
     );
     let channel = link.open(header).await?;
     let id = channel.id();
-    *reopen = REOPEN_FIRST;
     let (reader, mut writer) = split(channel);
     let (frames, reading) = incoming(reader);
     let served: Result<Synced, SyncError> = future::or(
@@ -684,6 +684,9 @@ async fn sync_over(
         },
     )
     .await;
+    if node.latest.is_some() {
+        *reopen = REOPEN_FIRST;
+    }
     match &served {
         Err(error) if error.broke_protocol() => {
             tracing::warn!(hub = %node.hub, %error, "closed the firewall channel to a hub that broke its protocol");
