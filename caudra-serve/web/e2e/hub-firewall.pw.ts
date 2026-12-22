@@ -3,6 +3,7 @@ import type { ChildProcess } from "node:child_process"
 import { join } from "node:path"
 
 import { bulkSummary } from "../client/src/computers/bulk"
+import { FIREWALL_PROTOCOL } from "../client/src/computers/firewall"
 import { BULK_DONE, SOURCE_LABELS } from "../client/src/computers/hub-firewall"
 import { linkNode, nodeMachine, runtime, signIn, stop } from "./linked-machine"
 import { openServerPage } from "./settings"
@@ -14,6 +15,8 @@ const SYNC_TIMEOUT = 30_000
 const PYPI = "pypi.org"
 const GITHUB = "github.com"
 const PROFILE_ADDRESS = /[?&]profile=/
+const DEVICE_TOKEN = "caudra-device-token"
+const nodeComputers = (node: string) => `/api/n/${node}/computers`
 
 const hubCard = (page: Page, name: string) => page.locator(`[data-testid="hub-profile"][data-profile="${name}"]`)
 const machine = (page: Page, node: string) => page.locator(`[data-testid="firewalls-machine"][data-node="${node}"]`)
@@ -45,6 +48,31 @@ async function installKernel(page: Page, node: string) {
   await expect(section.getByTestId("computers-runtime")).toBeHidden()
 }
 
+/** Creates computer `name` on `node` behind the firewall and has it follow the machine's profile `profile`, as the
+ * browser signed in. */
+async function follow(page: Page, node: string, name: string, profile: string) {
+  const failure = await page.evaluate(async ([key, computers, name, profile, protocol]) => {
+    const headers = { Authorization: `Bearer ${localStorage.getItem(key)}`, "Content-Type": "application/json" }
+    const [image] = (await (await fetch(`${computers}/images`, { headers })).json()) as { id: string }[]
+    const network = { version: 1, mode: "offline", rules: [] }
+    const created = await fetch(computers, { method: "POST", headers, body: JSON.stringify({ name, image: image!.id, network }) })
+    if (!created.ok) return `create: ${await created.text()}`
+    const catalog = (await (await fetch(`${computers}/_firewalls`, { headers })).json()) as { computers: { id: string; name: string; boot: number; revision: number }[]; profiles: { id: number; name: string; revision: number }[] }
+    const computer = catalog.computers.find((row) => row.name === name)!
+    const copy = catalog.profiles.find((row) => row.name === profile)!
+    const target = { id: computer.id, boot: computer.boot, revision: computer.revision }
+    const attached = await fetch(`${computers}/_firewalls`, { method: "POST", headers, body: JSON.stringify({ protocol, action: "attach", target, profile: copy.id, revision: copy.revision }) })
+    return attached.ok ? null : `attach: ${await attached.text()}`
+  }, [DEVICE_TOKEN, nodeComputers(node), name, profile, FIREWALL_PROTOCOL] as const)
+  expect(failure).toBeNull()
+}
+
+async function removeComputer(page: Page, node: string, name: string) {
+  await page.evaluate(async ([key, computers, name]) => {
+    await fetch(`${computers}/${name}?stop=true`, { method: "DELETE", headers: { Authorization: `Bearer ${localStorage.getItem(key)}` } })
+  }, [DEVICE_TOKEN, nodeComputers(node), name] as const)
+}
+
 /** Fails unless the selection bar's last action did all `count` items, which it then names only by number. */
 async function expectAllDone(page: Page, done: string, count: number) {
   await expect(page.getByTestId("profiles-bulk-outcomes").getByRole("status")).toHaveText(bulkSummary(done, Array.from({ length: count }, () => ({ outcome: "done" as const }))))
@@ -74,6 +102,7 @@ test("hub firewall profiles reach a linked machine, take over its own, and leave
   test.skip(RELEASE_BUILD.test(hub.binary), "a release build runs no in-memory computers")
   const shared = `e2e-shared-${info.project.name}`
   const own = `e2e-own-${info.project.name}`
+  const follower = `e2e-fw-${info.project.name}`
   const label = `firewall box ${info.project.name}`
   const node = await nodeMachine(hub, `fw-${info.project.name}`)
   let box: ChildProcess | undefined
@@ -116,6 +145,28 @@ test("hub firewall profiles reach a linked machine, take over its own, and leave
       await page.keyboard.press("Escape")
       await expect(sheet).toBeHidden()
       await expect(page).not.toHaveURL(PROFILE_ADDRESS)
+    })
+
+    await test.step("widening a hub profile a computer uses asks to allow the access first", async () => {
+      await follow(page, linked.id, follower, shared)
+      await expect(there.locator(`[data-testid="firewall-computer"][data-computer="${follower}"]`)).toBeVisible()
+      await hubCard(page, shared).getByTestId("hub-profile-menu").click()
+      await page.getByTestId("hub-profile-edit").click()
+      const sheet = page.getByTestId("hub-profile-sheet")
+      await expect(sheet.getByTestId("hub-profile-name")).toHaveValue(shared)
+      await allow(sheet, GITHUB)
+      await expect(sheet.getByTestId("firewall-follower").filter({ hasText: follower })).toBeVisible()
+      const save = sheet.getByTestId("hub-profile-save")
+      await expect(save).toBeDisabled()
+      await sheet.getByTestId("firewall-consent").click()
+      await expectNoOverflow(page)
+      await shot(page, "widen", info)
+      await save.click()
+      await expect(sheet.locator(`[data-testid="hub-profile-result"][data-node="${linked.id}"]`)).toHaveAttribute("data-status", "applied", { timeout: SYNC_TIMEOUT })
+      await page.keyboard.press("Escape")
+      await expect(sheet).toBeHidden()
+      await removeComputer(page, linked.id, follower)
+      await expect(there.locator(`[data-testid="firewall-computer"][data-computer="${follower}"]`)).toHaveCount(0)
     })
 
     await test.step("a machine's own profile moves to the hub from the selection bar", async () => {

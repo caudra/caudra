@@ -139,13 +139,15 @@ function HubProfileCard({ listed, edit, remove }: { listed: ListedHubProfile; ed
 
 /** The computers each machine runs on a copy of hub profile `id`, as each machine was last read. */
 function useHubFollowers(id: string | null, nodes: readonly NodeId[]): { node: NodeId; machine: string; followers: FirewallView[] }[] {
-  return useApp(useShallow((state) => nodes.flatMap((node) => {
-    const { catalog } = nodeFirewalls(state, node)
+  const catalogs = useApp(useShallow((state) => nodes.map((node) => nodeFirewalls(state, node).catalog)))
+  const machines = useApp(useShallow((state) => nodes.map((node) => holderName(state, node))))
+  return nodes.flatMap((node, at) => {
+    const catalog = catalogs[at]
     const mirror = id !== null && catalog?.state === "ready" ? mirrorOf(catalog.profiles, id) : undefined
     if (!mirror || catalog?.state !== "ready") return []
     const followers = followersOf(mirror.id, catalog.computers)
-    return followers.length === 0 ? [] : [{ node, machine: holderName(state, node), followers }]
-  })))
+    return followers.length === 0 ? [] : [{ node, machine: machines[at] ?? node, followers }]
+  })
 }
 
 function Machines({ editor, disabled }: { editor: HubProfileEditor; disabled: boolean }) {
