@@ -194,11 +194,21 @@ pub enum TemplateMode {
 #[derive(Deserialize)]
 pub struct TransferReview {
     pub to: String,
+    /// What people call each machine the plan names, by its ID.
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
     pub mode: TransferMode,
     pub items: Vec<TransferItem>,
     pub mirrors: Vec<TransferMirror>,
     pub skipped: Vec<TransferSkip>,
     pub target: TransferSpace,
+}
+
+impl TransferReview {
+    /// The label of machine `id`, or the ID when the hub sent none.
+    pub fn label<'a>(&'a self, id: &'a str) -> &'a str {
+        self.labels.get(id).map_or(id, String::as_str)
+    }
 }
 
 #[derive(Deserialize)]

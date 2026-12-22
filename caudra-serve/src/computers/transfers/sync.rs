@@ -284,7 +284,9 @@ impl Subscription {
             .as_ref()
             .is_some_and(|r| r.mirror_protocol != TRANSFER_PROTOCOL)
         {
-            return Err(upgrade(&from));
+            return Err(upgrade(
+                home.as_ref().map_or(from.as_str(), |h| h.label.as_str()),
+            ));
         }
         let series = review.as_ref().and_then(|r| {
             r.templates
@@ -421,7 +423,7 @@ impl Subscription {
         wanted.dedup();
         let mut review: Review = target.read(EXPORTS).await?;
         if review.mirror_protocol != TRANSFER_PROTOCOL {
-            return Err(upgrade(target.id));
+            return Err(upgrade(&target.label));
         }
         if let Some(pending) = &self.pending
             && (!wanted.contains(&pending.version)
@@ -533,7 +535,7 @@ impl Subscription {
                     MIRRORS,
                     json!({
                         "action":INSTALL,"import":pending.import,"home":self.home,
-                        "name":self.name,"template":template,"version":version,
+                        "home_label":home.label,"name":self.name,"template":template,"version":version,
                     }),
                 )
                 .await?;

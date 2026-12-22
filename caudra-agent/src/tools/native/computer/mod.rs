@@ -1409,7 +1409,8 @@ fn transfer_intent(
         TransferMode::Move => ComputerAction::Move,
         TransferMode::Copy => ComputerAction::Copy,
     };
-    let mut place = vec![format!("{} to `{}`", action.as_str(), plan.to)];
+    let to = plan.label(&plan.to).to_owned();
+    let mut place = vec![format!("{} to `{to}`", action.as_str())];
     let mut resources = Vec::new();
     let mut grant = |node: &str, id: ComputerId, name: &str, action: ComputerAction, kind: &str| {
         resources.push(PermissionResource {
@@ -1432,7 +1433,7 @@ fn transfer_intent(
             ]),
         });
     };
-    for item in plan.items {
+    for item in &plan.items {
         let fork = item.template_mode.is_some();
         grant(
             &item.node,
@@ -1442,15 +1443,15 @@ fn transfer_intent(
             if fork { "fork" } else { "computer" },
         );
         let target = names.get(&item.id).unwrap_or(&item.proposed_name);
-        let mut line = format!("`{}:{}` as `{target}`", item.node, item.name);
+        let mut line = format!("`{}:{}` as `{target}`", plan.label(&item.node), item.name);
         if fork {
             line.push_str(" as a new template with a private draft");
         }
         if item.running {
-            line.push_str(if item.restarts {
-                " (stops for transfer, then starts again)"
+            line.push_str(&if item.restarts {
+                format!(" (stops while it's copied, then runs again here and on `{to}`)")
             } else {
-                " (stops for transfer)"
+                format!(" (stops here, then starts on `{to}`)")
             });
         }
         if item.route == Some(TransferRoute::Relayed) {
@@ -1461,7 +1462,7 @@ fn transfer_intent(
         }
         place.push(line);
     }
-    for mirror in plan.mirrors {
+    for mirror in &plan.mirrors {
         grant(
             &mirror.home,
             mirror.template,
@@ -1472,7 +1473,8 @@ fn transfer_intent(
         let target = names.get(&mirror.template).unwrap_or(&mirror.name);
         place.push(format!(
             "installs mirror `{target}` from `{}` with versions {:?} and syncs future versions",
-            mirror.home, mirror.versions
+            plan.label(&mirror.home),
+            mirror.versions
         ));
     }
     if resources.is_empty() {

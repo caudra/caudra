@@ -4,7 +4,6 @@ use std::sync::{Arc, Weak};
 use caudra_agent::tools::native::computer::wire::{AgentRequest, TemplateMode};
 use caudra_computer::registry::transfer::Review;
 use caudra_storage::computers::ComputerKind;
-use caudra_storage::id::{Node as NodeKind, canonical_id};
 use http::StatusCode;
 use serde_json::{Value, json};
 
@@ -23,6 +22,8 @@ const NEED_HUB: &str = "Start `caudra serve` on the hub to transfer computers.";
 const PERSON_ONLY: &str = "Only a person can cancel transfers or stop mirroring a template.";
 const NO_SESSION: &str = "A transfer needs a verified session or a command from the user.";
 const STOP_MIRROR: &str = "stop";
+/// The hub, when it has neither a chosen name nor a host name.
+const HUB_LABEL: &str = "the hub";
 const TEMPLATE_MOVE: &str =
     "A template's home cannot move. Copy the template as a mirror or fork instead.";
 
@@ -105,6 +106,7 @@ async fn dispatch(
         AgentRequest::TemplateMirrors { name, remove } if session.is_none() => {
             let nodes = nodes(&state).await?;
             let (home, name) = source(&nodes, &name)?;
+            let label = |id: &str| machine_label(&state, &nodes, id);
             let remote = Remote::connect(&state, &caller, &home)
                 .await
                 .map_err(conflict)?;
@@ -113,16 +115,19 @@ async fn dispatch(
                 .templates
                 .iter()
                 .find(|t| t.name == name)
-                .ok_or_else(|| conflict(format!("No template named {name} on {home}.")))?
+                .ok_or_else(|| conflict(format!("No template named {name} on {}.", label(&home))))?
                 .id;
             let mirrors = review
                 .mirrors
                 .get(&template)
-                .ok_or_else(|| conflict(super::upgrade(&home)))?;
+                .ok_or_else(|| conflict(super::upgrade(&label(&home))))?;
             if let Some(node) = remove {
                 let node = machine(&nodes, &node)?;
                 if !mirrors.iter().any(|m| m.node == node) {
-                    return Err(conflict(format!("{name} has no mirror on {node}.")));
+                    return Err(conflict(format!(
+                        "{name} has no mirror on {}.",
+                        label(&node)
+                    )));
                 }
                 remote
                     .post(
@@ -133,7 +138,11 @@ async fn dispatch(
                     .map_err(conflict)?;
                 return Ok(json!({"template":template,"stopping":node}));
             }
-            return Ok(json!({"template":template,"mirrors":mirrors}));
+            let labels: BTreeMap<_, _> = mirrors
+                .iter()
+                .map(|m| (m.node.clone(), label(&m.node)))
+                .collect();
+            return Ok(json!({"template":template,"mirrors":mirrors,"labels":labels}));
         }
         _ => return Err(Refusal(StatusCode::FORBIDDEN, PERSON_ONLY.into())),
     };
@@ -145,7 +154,7 @@ async fn dispatch(
     Ok(json!(result))
 }
 
-async fn nodes(state: &AppState) -> Result<Vec<NodeView>, Refusal> {
+pub(super) async fn nodes(state: &AppState) -> Result<Vec<NodeView>, Refusal> {
     state
         .nodes
         .links()
@@ -155,23 +164,30 @@ async fn nodes(state: &AppState) -> Result<Vec<NodeView>, Refusal> {
         .map_err(|error| conflict(error.to_string()))
 }
 
+/// What people call machine `id`: its label, or the hub's name for the hub itself.
+pub(super) async fn machine_name(state: &AppState, id: &str) -> String {
+    machine_label(state, &nodes(state).await.unwrap_or_default(), id)
+}
+
+pub(super) fn machine_label(state: &AppState, nodes: &[NodeView], id: &str) -> String {
+    if id == SELF_NODE {
+        return state
+            .hub_name
+            .info()
+            .name
+            .unwrap_or_else(|| HUB_LABEL.into());
+    }
+    nodes
+        .iter()
+        .find(|n| n.id == id)
+        .map_or_else(|| id.into(), |n| n.label.clone())
+}
+
 fn machine(nodes: &[NodeView], name: &str) -> Result<String, Refusal> {
     if name == SELF_NODE {
         return Ok(SELF_NODE.into());
     }
-    let id = canonical_id::<NodeKind>(name);
-    let active = nodes.iter().filter(|n| n.revoked_at.is_none());
-    if let Some(node) = active.clone().find(|n| n.id == id) {
-        return Ok(node.id.clone());
-    }
-    let mut matches = active.filter(|n| n.label == name);
-    match (matches.next(), matches.next()) {
-        (Some(node), None) => Ok(node.id.clone()),
-        (None, _) => Err(conflict(format!("No linked machine named {name}."))),
-        _ => Err(conflict(format!(
-            "More than one machine is named {name}. Use its node ID."
-        ))),
-    }
+    NodeView::find(nodes, name).map_err(conflict)
 }
 
 fn source<'a>(nodes: &[NodeView], name: &'a str) -> Result<(String, &'a str), Refusal> {

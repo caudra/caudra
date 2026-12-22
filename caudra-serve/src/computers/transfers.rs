@@ -497,14 +497,16 @@ impl Transfers {
 struct Remote<'a> {
     node: Arc<dyn Node>,
     caller: &'a Caller,
-    id: &'a str,
+    /// What people call the machine, for messages.
+    label: String,
 }
 
 impl<'a> Remote<'a> {
-    async fn connect(state: &AppState, caller: &'a Caller, id: &'a str) -> Result<Self, String> {
+    async fn connect(state: &AppState, caller: &'a Caller, id: &str) -> Result<Self, String> {
         let selection = Selection::default()
             .for_http(EXPORTS, true)
             .ok_or_else(|| UNKNOWN.to_owned())?;
+        let label = calls::machine_name(state, id).await;
         let node = reach(
             &state.nodes,
             id,
@@ -515,10 +517,14 @@ impl<'a> Remote<'a> {
         )
         .await
         .map_err(|reply| match reply.status() {
-            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => format!("{id} {NOT_ALLOWED}"),
-            _ => format!("{UNREACHABLE} {id}"),
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => format!("{label} {NOT_ALLOWED}"),
+            _ => format!("{UNREACHABLE} {label}"),
         })?;
-        Ok(Self { node, caller, id })
+        Ok(Self {
+            node,
+            caller,
+            label,
+        })
     }
 
     async fn send(&self, method: Method, path: &str, data: Value) -> Result<Value, String> {
@@ -548,14 +554,14 @@ impl<'a> Remote<'a> {
                     StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
                 )
             {
-                return Err(upgrade(self.id));
+                return Err(upgrade(&self.label));
             }
             let reason = value
                 .as_ref()
                 .ok()
                 .and_then(|v| v["error"].as_str())
                 .unwrap_or_else(|| status.canonical_reason().unwrap_or(FAILED));
-            return Err(format!("{}: {reason}", self.id));
+            return Err(format!("On {}: {reason}", self.label));
         }
         value.map_err(text)
     }
@@ -563,7 +569,7 @@ impl<'a> Remote<'a> {
     async fn read<T: DeserializeOwned>(&self, path: &str) -> Result<T, String> {
         let value = self.send(Method::GET, path, Value::Null).await?;
         if value["protocol"] != TRANSFER_PROTOCOL {
-            return Err(upgrade(self.id));
+            return Err(upgrade(&self.label));
         }
         serde_json::from_value(value).map_err(text)
     }

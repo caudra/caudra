@@ -32,7 +32,7 @@ use crate::client::{Client, Endpoint, MAX_AGENT_REPLY_BYTES};
 use crate::computers::{CALL_TIMEOUT, reply};
 use crate::instance::{ServeRecord, ServiceHost, read_record, record_path, service_host};
 use crate::lifetime::Lifetime;
-use crate::link::Selection;
+use crate::link::{NodeView, Selection};
 use crate::node::{Caller, NodeState, Nodes, SELF_NODE};
 use crate::node_instance::{NodeRecord, read_node_record};
 use crate::routes::{self, AppState};
@@ -468,6 +468,22 @@ fn keep(reach: Arc<dyn ComputerReach>, stop: CancellationToken) {
 
 /// How this process's sessions reach computers: as the `caudra node` it runs decides while that
 /// node lives, else over the socket of the `caudra serve` or `caudra node` of `state_dir`.
+/// The ID of linked machine `name`, given by its ID or its label, as the `caudra serve` of
+/// `state_dir` knows it. Without a running server it is `name`, and the call that follows says
+/// why it cannot reach the machine.
+pub fn linked_machine(state_dir: &StateDir, name: &str) -> Result<String, String> {
+    if name == SELF_NODE {
+        return Ok(name.to_owned());
+    }
+    let Ok(Published::Serve(record)) = published(state_dir, host_of(state_dir)) else {
+        return Ok(name.to_owned());
+    };
+    let nodes = Client::new()
+        .and_then(|client| client.nodes(&record, CALL_TIMEOUT))
+        .map_err(|error| format!("{UNREACHABLE}: {error}"))?;
+    NodeView::find(&nodes, name)
+}
+
 pub fn computer_reach(state_dir: StateDir) -> Arc<dyn ComputerReach> {
     let kept = KEPT
         .lock()

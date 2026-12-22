@@ -256,6 +256,7 @@ impl Computers {
                                 && let TemplateSource::Mirror {
                                     home_node,
                                     home_template_id,
+                                    ..
                                 } = self.template(id).await?.source
                             {
                                 if let Some(target) = plan.remote.iter_mut().find(|t| {

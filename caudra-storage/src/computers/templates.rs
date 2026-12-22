@@ -776,7 +776,7 @@ mod tests {
         let metadata = home.get(DRAFT).unwrap().unwrap();
         let saved = home.system(system).unwrap().unwrap();
         target
-            .install_mirror(LINKED, DRAFT, &metadata, &saved, Some(version))
+            .install_mirror(LINKED, DRAFT, DRAFT, &metadata, &saved, Some(version))
             .unwrap();
         assert!(target.lifecycle(id).unwrap().is_none());
         target.detach_unmanaged(DRAFT, Some(LINKED)).unwrap();
@@ -791,7 +791,7 @@ mod tests {
         );
         assert!(
             target
-                .install_mirror(LINKED, DRAFT, &metadata, &saved, Some(version))
+                .install_mirror(LINKED, DRAFT, DRAFT, &metadata, &saved, Some(version))
                 .is_err()
         );
         let lease = linked(&mut target, id, None);

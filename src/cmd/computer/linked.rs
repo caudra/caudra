@@ -17,7 +17,7 @@ use caudra_computer::registry::{
     AdminAccess, LifecycleView, RegistryError, TEMPLATE_PROTOCOL, TemplateAction,
 };
 use caudra_config::computers::ComputerNetwork;
-use caudra_serve::computer_reach;
+use caudra_serve::{computer_reach, linked_machine};
 use caudra_storage::StateDir;
 use caudra_storage::id::ComputerId;
 use color_eyre::Result;
@@ -64,7 +64,9 @@ struct Target {
 }
 
 pub(super) fn run(action: ComputerAction, node: String) -> Result<ExitCode> {
-    let reach = computer_reach(StateDir::resolve().context("resolve state directory")?);
+    let state_dir = StateDir::resolve().context("resolve state directory")?;
+    let node = linked_machine(&state_dir, &node).map_err(|error| eyre!(error))?;
+    let reach = computer_reach(state_dir);
     if let ComputerAction::Launch(command) = action {
         let host = launches::Host::Linked(launches::Remote {
             node: &node,

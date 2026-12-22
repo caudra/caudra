@@ -12,6 +12,7 @@ use caudra_storage::id::ComputerId;
 use http::StatusCode;
 use serde::{Deserialize, Serialize};
 
+use super::calls::{machine_label, nodes};
 use super::{AppState, Caller, EXPORTS, Refusal, Remote, conflict, sync, upgrade};
 use crate::node::SELF_NODE;
 
@@ -94,6 +95,9 @@ struct Totals {
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
 pub(super) struct Plan {
     pub to: String,
+    /// What people call each machine the plan names, by its ID.
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
     pub mode: Mode,
     pub items: Vec<Planned>,
     pub mirrors: Vec<MirrorPlan>,
@@ -106,6 +110,7 @@ impl Plan {
     /// the selection still fits shows in what is skipped.
     pub(super) fn same_as(&self, mut prior: Self) -> bool {
         prior.target.free_bytes = self.target.free_bytes;
+        prior.labels.clone_from(&self.labels);
         prior.target.send_bytes = self.target.send_bytes;
         prior.target.needed_bytes = self.target.needed_bytes;
         for (before, now) in prior.items.iter_mut().zip(&self.items) {
@@ -119,6 +124,7 @@ impl Plan {
         mut names: BTreeMap<ComputerId, String>,
         mut occupied: HashSet<String>,
     ) -> Result<(), Refusal> {
+        let to = self.labels.get(&self.to).unwrap_or(&self.to).clone();
         for mirror in &mut self.mirrors {
             if !mirror.existing {
                 if let Some(name) = names.remove(&mirror.template) {
@@ -128,7 +134,7 @@ impl Plan {
                 if !occupied.insert(mirror.name.clone()) {
                     return Err(conflict(format!(
                         "{} is already in use on {}",
-                        mirror.name, self.to
+                        mirror.name, to
                     )));
                 }
             }
@@ -142,7 +148,7 @@ impl Plan {
             if !occupied.insert(item.proposed_name.clone()) {
                 return Err(conflict(format!(
                     "{} is already in use on {}",
-                    item.proposed_name, self.to
+                    item.proposed_name, to
                 )));
             }
         }
@@ -174,6 +180,9 @@ impl Choice {
         if self.items.is_empty() {
             return Err(Refusal(StatusCode::BAD_REQUEST, NO_ITEMS.into()));
         }
+        let nodes = nodes(state).await.unwrap_or_default();
+        let label = |id: &str| machine_label(state, &nodes, id);
+        let to_label = label(&self.to);
         let mut machines = HashMap::new();
         for id in self.items.iter().map(|item| &item.node).chain([&self.to]) {
             if machines.contains_key(id) {
@@ -237,7 +246,7 @@ impl Choice {
                 _ if explicit && self.mode == Mode::Move => Some(MOVE_TEMPLATE.into()),
                 (_, _, None) if !mirror => Some(MISSING.into()),
                 (Ok((from, _)), Ok((to, _)), _) if node == self.to || Arc::ptr_eq(from, to) => {
-                    Some(format!("already on {}", self.to))
+                    Some(format!("already on {to_label}"))
                 }
                 (_, _, Some(c)) if c.kind == ComputerKind::Disposable => Some(DISPOSABLE.into()),
                 (_, _, Some(c)) if c.kind == ComputerKind::Draft && !explicit => {
@@ -250,18 +259,20 @@ impl Choice {
                 }
                 (Ok((_, from)), Ok((_, to)), _) if from.arch != to.arch => Some(format!(
                     "{} runs {}; this computer is {}. Choose an {} machine for this computer.",
-                    self.to, to.arch, from.arch, from.arch
+                    to_label, to.arch, from.arch, from.arch
                 )),
                 (Ok((_, from)), Ok((_, to)), _)
                     if (explicit || computer.is_some_and(|c| c.kind == ComputerKind::Linked))
                         && (from.mirror_protocol != TRANSFER_PROTOCOL
                             || to.mirror_protocol != TRANSFER_PROTOCOL) =>
                 {
-                    Some(upgrade(if from.mirror_protocol != TRANSFER_PROTOCOL {
-                        &node
-                    } else {
-                        &self.to
-                    }))
+                    Some(upgrade(&label(
+                        if from.mirror_protocol != TRANSFER_PROTOCOL {
+                            &node
+                        } else {
+                            &self.to
+                        },
+                    )))
                 }
                 (Ok((_, from)), Ok((_, to)), _)
                     if mirror || computer.is_some_and(|c| c.kind == ComputerKind::Linked) =>
@@ -342,9 +353,8 @@ impl Choice {
             .unwrap_or_default();
         if needed_bytes > free_bytes {
             let reason = format!(
-                "needs {} GiB, {} has {} GiB free",
+                "needs {} GiB, {to_label} has {} GiB free",
                 needed_bytes.div_ceil(GIB),
-                self.to,
                 free_bytes / GIB
             );
             skipped.extend(items.drain(..).map(|p| Skipped {
@@ -368,9 +378,18 @@ impl Choice {
             needed_bytes,
             free_bytes,
         };
+        let labels = items
+            .iter()
+            .map(|item| &item.node)
+            .chain(skipped.iter().map(|skip| &skip.node))
+            .chain(mirrors.iter().map(|mirror| &mirror.home))
+            .chain([&self.to])
+            .map(|id| (id.clone(), label(id)))
+            .collect();
         Ok((
             Plan {
                 to: self.to.clone(),
+                labels,
                 mode: self.mode,
                 items,
                 mirrors,
@@ -397,6 +416,7 @@ async fn ready_source(
     let TemplateSource::Mirror {
         home_node,
         home_template_id,
+        ..
     } = &series.source
     else {
         return series.source == TemplateSource::Local;

@@ -202,7 +202,7 @@ pub use browser::{
 };
 pub use caudra_link::{CloseCode, LinkError};
 #[cfg(caudra_computers)]
-pub use computer_reach::computer_reach;
+pub use computer_reach::{computer_reach, linked_machine};
 #[cfg(not(caudra_computers))]
 pub use computers::reach::computer_reach;
 #[cfg(all(caudra_computers, debug_assertions))]

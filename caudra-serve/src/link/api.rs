@@ -165,6 +165,25 @@ pub(crate) struct NodeView {
     pub incompatible: bool,
 }
 
+impl NodeView {
+    /// The ID of the linked machine `name` names by its ID or its label, among `nodes`.
+    pub(crate) fn find(nodes: &[Self], name: &str) -> Result<String, String> {
+        let id = canonical_id::<Node>(name);
+        let active = nodes.iter().filter(|n| n.revoked_at.is_none());
+        if let Some(node) = active.clone().find(|n| n.id == id) {
+            return Ok(node.id.clone());
+        }
+        let mut matches = active.filter(|n| n.label == name);
+        match (matches.next(), matches.next()) {
+            (Some(node), None) => Ok(node.id.clone()),
+            (None, _) => Err(format!("No linked machine named {name}.")),
+            _ => Err(format!(
+                "More than one machine is named {name}. Use its node ID."
+            )),
+        }
+    }
+}
+
 /// One process of a node with a link open.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct InstanceView {

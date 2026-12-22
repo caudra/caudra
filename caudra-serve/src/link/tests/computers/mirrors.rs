@@ -128,10 +128,15 @@ fn transfer_linked_move_syncs_new_versions_and_keeps_a_retired_pin() {
     assert_eq!(listed(&l).as_array().unwrap().len(), 1);
     let mirror = catalog(&l, true);
     assert_eq!(mirror["source"]["mirror"]["home_node"], l.id);
+    let label = l.rig.node(&l.id).unwrap()["label"].clone();
+    assert_eq!(mirror["source"]["mirror"]["home_label"], label);
     assert_eq!(mirror["has_draft"], false);
     let refused=l.rig.send(Method::POST,&self_path(TEMPLATES_PATH),Some(json!({"protocol":TEMPLATE_PROTOCOL,"action":"seal","template":id,"revision":mirror["revision"]})));
     assert!(
-        !refused.status.is_success() && refused.body.contains(&l.id),
+        !refused.status.is_success()
+            && refused
+                .body
+                .contains(&format!("Edit it on {}.", label.as_str().unwrap())),
         "{}",
         refused.body
     );

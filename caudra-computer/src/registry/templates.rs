@@ -359,9 +359,18 @@ impl Computers {
     async fn draft_record(&self, template: ComputerId) -> Result<ComputerRecord, RegistryError> {
         let draft = self.template(template).await?;
         match draft.source {
-            TemplateSource::Mirror { home_node, .. } => {
+            TemplateSource::Mirror {
+                home_node,
+                home_label,
+                ..
+            } => {
+                let home = if home_label.is_empty() {
+                    home_node
+                } else {
+                    home_label
+                };
                 return Err(RegistryError::Invalid(format!(
-                    "This template is a mirror. Edit it on {home_node}."
+                    "This template is a mirror. Edit it on {home}."
                 )));
             }
             TemplateSource::Detached => {

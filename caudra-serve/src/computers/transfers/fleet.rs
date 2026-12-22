@@ -125,6 +125,7 @@ async fn group(state: &AppState, caller: &Caller, items: Vec<Selected>) -> Resul
                 TemplateSource::Mirror {
                     home_node,
                     home_template_id,
+                    ..
                 } => {
                     let route = (home_node.clone(), *home_template_id, node.clone());
                     if !groups.routes.contains(&route) {

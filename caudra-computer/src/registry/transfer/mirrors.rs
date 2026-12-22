@@ -35,6 +35,8 @@ pub enum MirrorAction {
     Install {
         import: ComputerId,
         home: String,
+        /// The home machine's label, which people on the mirror machine see.
+        home_label: String,
         name: String,
         template: ComputerId,
         version: u32,
@@ -114,6 +116,7 @@ impl Computers {
             MirrorAction::Install {
                 import,
                 home,
+                home_label,
                 name,
                 template,
                 version,
@@ -159,7 +162,14 @@ impl Computers {
                 stage.journal.phase = Phase::Mirroring;
                 stage.save()?;
                 self.with_store(move |store| {
-                    store.install_mirror(&manager, &home, &metadata, &system, series.current)
+                    store.install_mirror(
+                        &manager,
+                        &home,
+                        &home_label,
+                        &metadata,
+                        &system,
+                        series.current,
+                    )
                 })
                 .await?;
             }

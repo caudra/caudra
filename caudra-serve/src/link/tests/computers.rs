@@ -481,7 +481,9 @@ fn transfer_same_machine_is_skipped_without_a_stop() {
     let reply = linked.rig.send(Method::POST, PLAN, Some(body.clone()));
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
     body["plan"] = json_of(&reply);
-    let reason = format!("already on {}", linked.id);
+    let label = linked.rig.node(&linked.id).unwrap()["label"].clone();
+    assert_eq!(body["plan"]["labels"][&linked.id], label);
+    let reason = format!("already on {}", label.as_str().unwrap());
     assert_eq!(body["plan"]["skipped"][0][REASON_FIELD], reason);
     let result = transfer_result(&linked, &start_transfer(&linked, body));
     assert_eq!(result, json!({"status":"skipped", "reason":reason}));

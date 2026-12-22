@@ -201,7 +201,7 @@ impl<'a> Command<'a> {
                     println!("{reply}");
                 } else {
                     for item in &status.items {
-                        println!("{}", result_text(item, &status.to));
+                        println!("{}", result_text(item, &review));
                     }
                 }
                 return Ok(exit_code(&status.items, cancelled));
@@ -218,7 +218,7 @@ impl<'a> Command<'a> {
                     None => phase,
                 };
                 if shown.insert(item.id, text.clone()).as_ref() != Some(&text) {
-                    eprintln!("{}:{}: {text}", item.node, item.name);
+                    eprintln!("{}:{}: {text}", review.label(&item.node), item.name);
                 }
             }
             if let Some(reason) = status.recovering {
@@ -265,11 +265,14 @@ async fn mirrors(
         println!("Stopping sync to {node}.");
     } else {
         let mirrors: Vec<Mirror> = serde_json::from_value(answer["mirrors"].clone())?;
+        let labels: BTreeMap<String, String> =
+            serde_json::from_value(answer["labels"].clone()).unwrap_or_default();
         if mirrors.is_empty() {
             println!("No mirrors.");
         }
         for mirror in mirrors {
-            println!("{}", mirror_text(&mirror));
+            let node = labels.get(&mirror.node).unwrap_or(&mirror.node);
+            println!("{node}: {}", mirror_text(&mirror));
         }
     }
     Ok(ExitCode::SUCCESS)
@@ -297,9 +300,9 @@ fn show_plan(plan: &TransferReview, renames: &BTreeMap<ComputerId, String>) {
         TransferMode::Move => "Move",
         TransferMode::Copy => "Copy",
     };
+    let to = plan.label(&plan.to);
     eprintln!(
-        "{mode} to {}: about {} to send, needs up to {}, {} free.",
-        plan.to,
+        "{mode} to {to}: about {} to send, needs up to {}, {} free.",
         HumanBytes(plan.target.send_bytes),
         HumanBytes(plan.target.needed_bytes),
         HumanBytes(plan.target.free_bytes)
@@ -307,9 +310,9 @@ fn show_plan(plan: &TransferReview, renames: &BTreeMap<ComputerId, String>) {
     for item in &plan.items {
         let target = renames.get(&item.id).unwrap_or(&item.proposed_name);
         let stop = match (item.running, item.restarts) {
-            (true, true) => " (stops for transfer, then starts again)",
-            (true, false) => " (stops for transfer)",
-            _ => "",
+            (true, true) => format!(" (stops while it's copied, then runs again here and on {to})"),
+            (true, false) => format!(" (stops here, then starts on {to})"),
+            _ => String::new(),
         };
         let fork = if item.template_mode.is_some() {
             " as a new template"
@@ -323,7 +326,8 @@ fn show_plan(plan: &TransferReview, renames: &BTreeMap<ComputerId, String>) {
         };
         eprintln!(
             "  {}:{} -> {target}{fork}{stop}{relayed}",
-            item.node, item.name
+            plan.label(&item.node),
+            item.name
         );
     }
     if plan.mode == TransferMode::Move && !plan.items.is_empty() {
@@ -333,13 +337,18 @@ fn show_plan(plan: &TransferReview, renames: &BTreeMap<ComputerId, String>) {
         let name = renames.get(&mirror.template).unwrap_or(&mirror.name);
         eprintln!(
             "  Mirror {name} from {}: versions {:?}, {}. Future versions sync automatically.",
-            mirror.home,
+            plan.label(&mirror.home),
             mirror.versions,
             HumanBytes(mirror.size_bytes)
         );
     }
     for skip in &plan.skipped {
-        eprintln!("  Skipping {}:{}: {}", skip.node, skip.name, skip.reason);
+        eprintln!(
+            "  Skipping {}:{}: {}",
+            plan.label(&skip.node),
+            skip.name,
+            skip.reason
+        );
     }
 }
 
@@ -354,14 +363,13 @@ fn mirror_text(mirror: &Mirror) -> String {
         MirrorStatus::Offline => "offline".to_owned(),
         MirrorStatus::Failed { error } => format!("failed: {error}"),
     };
-    format!("{}: {version}, {state}", mirror.node)
+    format!("{version}, {state}")
 }
 
 #[derive(Deserialize)]
 struct Status {
     job: ComputerId,
     done: bool,
-    to: String,
     items: Vec<Item>,
     recovering: Option<String>,
 }
@@ -386,8 +394,9 @@ enum Outcome {
     Cancelled,
 }
 
-fn result_text(item: &Item, to: &str) -> String {
-    let src = format!("{}:{}", item.node, item.name);
+fn result_text(item: &Item, plan: &TransferReview) -> String {
+    let src = format!("{}:{}", plan.label(&item.node), item.name);
+    let to = plan.label(&plan.to);
     let dest = &item.proposed_name;
     match &item.result {
         Some(Outcome::Copied) => format!("Copied {src} to {to}:{dest}."),
@@ -424,18 +433,26 @@ mod tests {
     use std::process::ExitCode;
     use test_case::test_case;
 
-    #[test_case(json!({"status":"moved","id":ComputerId::generate()}),"Moved self:dev to lab:second.",ExitCode::SUCCESS ; "moved")]
-    #[test_case(json!({"status":"copied","id":ComputerId::generate()}),"Copied self:dev to lab:second.",ExitCode::SUCCESS ; "copied")]
-    #[test_case(json!({"status":"failed","error":"offline"}),"Failed to transfer self:dev: offline",ExitCode::FAILURE ; "failed")]
-    #[test_case(json!({"status":"skipped","reason":"busy"}),"Skipped self:dev: busy",ExitCode::FAILURE ; "skipped")]
-    #[test_case(json!({"status":"cancelled"}),"Cancelled self:dev.",ExitCode::from(INTERRUPTED_EXIT) ; "cancelled")]
+    const TARGET: &str = "node_1hbntvdmyy8kz5dt0sgnhkydxe";
+
+    #[test_case(json!({"status":"moved","id":ComputerId::generate()}),"Moved hub:dev to lab:second.",ExitCode::SUCCESS ; "moved")]
+    #[test_case(json!({"status":"copied","id":ComputerId::generate()}),"Copied hub:dev to lab:second.",ExitCode::SUCCESS ; "copied")]
+    #[test_case(json!({"status":"failed","error":"offline"}),"Failed to transfer hub:dev: offline",ExitCode::FAILURE ; "failed")]
+    #[test_case(json!({"status":"skipped","reason":"busy"}),"Skipped hub:dev: busy",ExitCode::FAILURE ; "skipped")]
+    #[test_case(json!({"status":"cancelled"}),"Cancelled hub:dev.",ExitCode::from(INTERRUPTED_EXIT) ; "cancelled")]
     fn transfer_result(result: Value, text: &str, code: ExitCode) {
         let item: Item = serde_json::from_value(json!({
             "id": ComputerId::generate(), "node": "self", "name": "dev",
             "proposed_name": "second", "phase": "preparing", "result": result,
         }))
         .unwrap();
-        assert_eq!(result_text(&item, "lab"), text);
+        let plan = serde_json::from_value(json!({
+            "to": TARGET, "labels": {"self": "hub", TARGET: "lab"}, "mode": "move",
+            "items": [], "mirrors": [], "skipped": [],
+            "target": {"needed_bytes": 0, "free_bytes": 0},
+        }))
+        .unwrap();
+        assert_eq!(result_text(&item, &plan), text);
         assert_eq!(exit_code(&[item], false), code);
     }
 }

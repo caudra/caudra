@@ -35,8 +35,13 @@ pub enum TemplateSource {
     #[default]
     Local,
     Mirror {
+        /// The home machine as the managing hub names it, which routes the mirror's sync.
         home_node: String,
         home_template_id: ComputerId,
+        /// The home machine's label when the hub last installed a version, for people on any
+        /// machine: `home_node` means another machine to everyone but the hub.
+        #[serde(default)]
+        home_label: String,
     },
     Detached,
 }
@@ -210,6 +215,7 @@ impl ComputerStore {
         &mut self,
         manager: &str,
         home: &str,
+        home_label: &str,
         metadata: &ComputerRecord,
         system: &TemplateSystem,
         current: Option<u32>,
@@ -224,9 +230,12 @@ impl ComputerStore {
         let source = TemplateSource::Mirror {
             home_node: home.into(),
             home_template_id: template,
+            home_label: home_label.into(),
         };
         if let Some(existing) = template_in(&tx, template)? {
-            if existing.source != source || !managed(&tx, template, manager)? {
+            if !matches!(&existing.source, TemplateSource::Mirror { home_node, home_template_id, .. } if home_node == home && *home_template_id == template)
+                || !managed(&tx, template, manager)?
+            {
                 return Err(LifecycleError::Changed(MIRROR));
             }
             if tx
@@ -253,8 +262,8 @@ impl ComputerStore {
                 to_i64(system.sealed_ms,"sealed_ms")?,system.published_ms.map(|n|to_i64(n,"published_ms")).transpose()?])?;
         tx.execute(
             "UPDATE computer_templates SET last_version=max(last_version,?2),revision=revision+1, \
-             current_version=CASE WHEN ?2=?3 THEN ?2 ELSE current_version END WHERE template_id=?1",
-            params![key, version, current],
+             current_version=CASE WHEN ?2=?3 THEN ?2 ELSE current_version END,source=?4 WHERE template_id=?1",
+            params![key, version, current, encode(&source)?],
         )?;
         tx.commit()?;
         Ok(true)
