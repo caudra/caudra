@@ -329,7 +329,7 @@ test("a thought says it is thinking, with its clock, until it ends, and its open
   const thought = page.getByTestId("thought")
   const title = thought.locator(".thought-title")
   await expect(title).toHaveText(THINKING_LABEL, { timeout: 15000 })
-  await expect(thought.locator(".thought-time").getByTestId("clock")).toBeVisible()
+  await expect(thought.locator('.thought-time[data-testid="clock"]')).toBeVisible()
 
   await expect(thought.locator("button.thought-line")).toHaveAttribute("aria-expanded", "true")
   const reasoning = thought.getByRole("group", { name: LIVE_REASONING, exact: true })

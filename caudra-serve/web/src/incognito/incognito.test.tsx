@@ -6,6 +6,7 @@ import { activeTab, tabId, type CenterTab } from "@/center/model"
 import { itemsOf } from "@/chat/reducer"
 import { UNAVAILABLE } from "@/incognito"
 import { nodePrefix, SELF_NODE, type NodeId } from "@/lib/node"
+import { prefillText } from "@/status/prefill-words"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
 import { TEST_PAGE } from "@/test/page"
 import { Listeners, type Socket } from "@/transport/socket"
@@ -225,6 +226,25 @@ test("a turn streams its answer and tools, asks once for each permission, and ta
   expect(sockets[1]!.sent).toEqual([expect.objectContaining({ question: FOLLOW_UP_TEXT, history: [{ question: QUESTION, answer: ANSWER }] })])
   const asked = itemsOf(store.getState().incognito.getState()[id]!.session).filter((item) => item.type === "message" && item.role === "user")
   expect(asked).toMatchObject([{ text: QUESTION }, { text: FOLLOW_UP_TEXT }])
+})
+
+test("the prompt's prefill shows over the composer, and its focus moves to the prompt as the answer starts", async () => {
+  const { store, sockets } = setup()
+  const { view } = chatTab(store)
+  const { container } = render(store, view)
+  await settle()
+  const turn = sockets[0]!
+  act(() => turn.open())
+  const bar = () => container.querySelector<HTMLElement>('[data-testid="incognito-prefill"] [data-testid="prefill-bar"]')
+  expect(bar()).toBeNull()
+
+  act(() => turn.say({ type: "event", notification: { sessionId: "incognito", runId: null, event: { type: "prompt_progress", processed: 1_000, total: 4_000, cache: 500 } } }))
+  expect(bar()?.getAttribute("aria-valuetext")).toBe(prefillText({ processed: 1_000, total: 4_000, cache: 500 }))
+  act(() => bar()!.focus())
+  act(() => turn.say({ type: "text", text: ANSWER }))
+
+  expect(bar()).toBeNull()
+  expect(document.activeElement === container.querySelector('[data-testid="incognito-prompt"]')).toBe(true)
 })
 
 test("Enter sends a follow-up once, only after the current turn ends", async () => {

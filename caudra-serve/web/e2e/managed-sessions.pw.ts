@@ -133,6 +133,7 @@ test("stopped hosts leave Manage and reopen with the chat and its draft", async 
   await expect(input).toHaveValue(SMOKE_PROMPT)
   expect(loads.filter((id) => id === sessionId)).toHaveLength(1)
 
+  await expect.poll(async () => (await hostOf(page, sessionId))?.state).toBe("running")
   await page.goto(HOSTS_PAGE)
   await expect(row).toHaveAttribute("data-state", "running")
   await row.getByTestId("host-stop").click()
@@ -142,6 +143,7 @@ test("stopped hosts leave Manage and reopen with the chat and its draft", async 
   await expect(chat.getByTestId("send")).toBeEnabled()
   await expect(chat.getByTestId("host-stopped")).toHaveCount(0)
   await expect(input).toHaveValue(SMOKE_PROMPT)
+  await expect.poll(async () => (await hostOf(page, sessionId))?.state).toBe("running")
   await input.press("Enter")
   await expect(chat.getByText(SMOKE_REPLY, { exact: true })).toHaveCount(2)
   await expect.poll(async () => (await hostOf(page, sessionId))?.state).toBe("running")

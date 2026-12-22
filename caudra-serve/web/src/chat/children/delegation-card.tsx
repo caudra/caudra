@@ -1,7 +1,7 @@
 import { ArrowUpRightIcon, BotIcon, BracesIcon, BrainIcon, ChevronRightIcon, SquareIcon, type LucideIcon } from "lucide-react"
 import { createContext, memo, useContext, useMemo, useReducer, useState, type ComponentProps, type ReactNode } from "react"
 
-import { formatElapsed } from "@/chat/clock"
+import { rowElapsed } from "@/chat/clock"
 import { Clock } from "#web/chat/clock-leaf"
 import { CodeBlock } from "#web/chat/code-block"
 import { Streaming } from "@/chat/streaming"
@@ -83,7 +83,7 @@ export function ChildUsage({ subagent }: { subagent: Subagent }) {
  * learned shows no time while it works, rather than a clock from the wrong start. */
 export function ChildTime({ subagent }: { subagent: Subagent }) {
   if (subagent.state === "working" && subagent.startedAt !== undefined) return <Clock since={subagent.startedAt} className="tool-clock" />
-  return <span className="tool-clock">{subagent.state === "working" || subagent.durationMs === undefined ? "" : formatElapsed(subagent.durationMs)}</span>
+  return <span className="tool-clock">{subagent.state === "working" || subagent.durationMs === undefined ? "" : rowElapsed(subagent.durationMs)}</span>
 }
 
 export function StandingIcons({ standing }: { standing: Standing }) {

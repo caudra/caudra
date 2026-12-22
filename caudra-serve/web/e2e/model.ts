@@ -2,8 +2,13 @@
  * each sent only once the spec releases it. */
 type ScriptedCall = { name: string } & ({ arguments: Record<string, unknown> } | { parts: string[] })
 
+/** How much of the prompt a response says it has read, as llama.cpp says it. */
+type PromptProgress = { processed: number; total: number; cache: number }
+
 export interface ScriptedTurn {
   hold?: boolean
+  /** Sent before the response, which waits for a release after each. */
+  prefill?: readonly PromptProgress[]
   text?: string
   parts?: string[]
   thinking?: string | string[]
@@ -16,6 +21,14 @@ export interface Scenario {
   prompt: string
   turns: ScriptedTurn[]
 }
+
+/** Two requests that report their prompt progress, with a read between them. */
+export const PREFILL_PROMPT = "Report how fast the scripted prompt is read."
+export const PREFILL_REPLY = "The scripted prompt is read."
+export const PREFILL_REQUESTS = [
+  [{ processed: 8_000, total: 48_000, cache: 8_000 }, { processed: 20_000, total: 48_000, cache: 8_000 }],
+  [{ processed: 49_000, total: 50_000, cache: 48_000 }],
+] as const
 
 export const SMOKE_PROMPT = "Read the local fixture for the web smoke test."
 export const SMOKE_REPLY = "The local fixture says hello. The scripted reply is complete."
@@ -712,6 +725,7 @@ export const SCENARIOS: Scenario[] = [{
   ] },
   { prompt: W8D_SHELL_PROMPT, turns: [{ tool: { name: "shell", arguments: { command: "printf 'w8d shell\\n'" } } }, { text: W8D_SHELL_REPLY }] },
   { prompt: DRAFT_PROMPT, turns: [{ tool: { name: "shell", parts: DRAFT_PARTS } }, { text: DRAFT_REPLY }] },
+  { prompt: PREFILL_PROMPT, turns: [{ prefill: PREFILL_REQUESTS[0], tool: { name: "file_read", arguments: { filePath: "fixture.txt" } } }, { prefill: PREFILL_REQUESTS[1], text: PREFILL_REPLY }] },
   { prompt: THINK_PROMPT, turns: [{ thinking: THINK_TEXT, hold: true, tool: { name: "file_read", arguments: { filePath: "fixture.txt" } } }, { text: THINK_REPLY }] },
   { prompt: TODOS_PROMPT, turns: [{ tool: { name: "todo_write", parts: [TODOS_ARGUMENTS.slice(0, TODOS_CUT), TODOS_ARGUMENTS.slice(TODOS_CUT)] } }, { text: TODOS_REPLY }] },
   { prompt: TODOS_NEXT_PROMPT, turns: [{ text: TODOS_NEXT_REPLY }] },
@@ -883,6 +897,10 @@ export function scriptedModel(record: (entry: unknown) => void) {
             held.add(release)
             request.signal.addEventListener("abort", release, { once: true })
           })
+          for (const prompt_progress of turn.prefill ?? []) {
+            controller.enqueue(encoder.encode(`data: ${JSON.stringify({ id: "scripted", object: "chat.completion.chunk", model: "scripted", choices: [], prompt_progress })}\n\n`))
+            await released()
+          }
           if (Array.isArray(turn.thinking)) {
             for (const part of turn.thinking) {
               send({ reasoning_content: part })
