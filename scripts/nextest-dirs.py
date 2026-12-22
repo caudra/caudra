@@ -20,7 +20,9 @@ BASES = {
 
 def main() -> None:
     darwin = sys.platform == "darwin"
-    root = tempfile.mkdtemp(prefix="caudra-test-", dir="/private/tmp" if darwin else None)
+    root = tempfile.mkdtemp(
+        prefix="caudra-test-", dir="/private/tmp" if darwin else None
+    )
     with open(os.environ["NEXTEST_ENV"], "a", encoding="utf-8") as env:
         if darwin:
             env.write(f"TMPDIR={root}\n")

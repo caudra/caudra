@@ -100,6 +100,7 @@ jobs:
               - "scripts/cargo-cache.mk"
               - ".cargo/config.toml"
               - ".github/scripts/retry.sh"
+              - ".github/scripts/watch-test.sh"
               - "!caudra-android/**"
             android:
               - "caudra-android/**"
@@ -292,24 +293,7 @@ jobs:
           CAUDRA_SERIAL_HEAVY_UNITS: 1
           NEXTEST_TEST_THREADS: 2
           SHARD: ${{ matrix.shard }}
-        run: |
-          make test-all ARGS="--locked --no-fail-fast --partition count:$SHARD/$SHARDS" &
-          tests=$!
-          while sleep 10 && kill -0 "$tests" 2>/dev/null; do
-            memory=$(awk '/^MemAvailable:/ {print int($2 / 1024)}' /proc/meminfo)
-            swap=$(awk '/^SwapTotal:/ {total = $2} /^SwapFree:/ {free = $2} END {print int((total - free) / 1024)}' /proc/meminfo)
-            disk=$(df -BM --output=avail / | tail -1 | tr -dc 0-9)
-            echo "resources: ${memory} MiB memory available, ${swap} MiB swap used, ${disk} MiB free on /"
-            if [ "$memory" -lt 1024 ] || [ "$disk" -lt 2048 ]; then
-              ps -eo rss,comm --sort=-rss | head -15
-              du -sh target ~/.cache/sccache 2>/dev/null
-              pkill -P "$tests"
-              kill "$tests"
-              echo "::error::stopped make test-all before the runner ran out of memory or disk"
-              exit 1
-            fi
-          done
-          wait "$tests"
+        run: bash .github/scripts/watch-test.sh make test-all ARGS="--locked --no-fail-fast --partition count:$SHARD/$SHARDS"
       # Lives here to reuse the warm target dir instead of building the graph twice.
       - name: Run make gen-docs-check
         if: matrix.shard == 1
