@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use caudra_config::LinkService;
-use caudra_link::control::{ComputerBinding, Counter, ProcessKind, read_json, write_json};
+use caudra_link::control::{ComputerBinding, Counter, Message, ProcessKind, read_json, write_json};
 use caudra_link::identity::{Locator, random_id};
 use caudra_link::transport::records;
 use caudra_link::{
@@ -362,7 +362,8 @@ impl LinkHub {
                 sleep(RECHECK).await;
             }
         };
-        tokio::select! {
+        let id = channel.id();
+        let result = tokio::select! {
             biased;
             () = route.permit.ended() => Err(LinkError::Closed(CloseCode::Revoked)),
             result = replaced => result,
@@ -381,7 +382,14 @@ impl LinkHub {
                 }).await.map_err(|_| LinkError::Timeout)??;
                 self.accept_computer(&route, binding.host, records(channel), version).await
             } => result,
+        };
+        if let Err(error) = &result {
+            let _ = link.control().send(Message::ChannelClosed {
+                channel: id.to_string(),
+                code: error.close_code(),
+            });
         }
+        result
     }
 }
 
@@ -547,7 +555,19 @@ mod tests {
                     .unwrap();
                     drive(session, opts, || ready.send(()).unwrap()).await
                 };
-                let _ = tokio::join!(relay(channel.compat(), machine), guest);
+                let (forwarded, _) = tokio::join!(relay(channel.compat(), machine), guest);
+                if !lost {
+                    let error = forwarded.unwrap_err();
+                    assert!(
+                        matches!(
+                            error
+                                .get_ref()
+                                .and_then(|cause| cause.downcast_ref::<LinkError>()),
+                            Some(LinkError::Closed(CloseCode::Revoked))
+                        ),
+                        "{error}"
+                    );
+                }
             };
             let end = async {
                 reached.await.unwrap();
