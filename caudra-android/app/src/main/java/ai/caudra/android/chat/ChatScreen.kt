@@ -169,7 +169,7 @@ internal fun ChatScreen(
     outbox: Outbox, onBack: () -> Unit, onCreated: (Session) -> Unit, open: (Session) -> Unit,
     destination: String?, last: String?, queue: (Place) -> Unit, push: PushManager, handoff: Launch? = null,
     presented: (suspend (Session) -> Unit)? = null,
-    startPrivate: ((Place) -> Unit)? = null,
+    startPrivate: ((Place, Int) -> Unit)? = null,
 ) {
     var created by rememberSaveable { mutableStateOf(handoff?.session) }
     var createdNode by rememberSaveable { mutableStateOf(handoff?.shown?.item?.place?.node ?: SELF_NODE) }
@@ -255,9 +255,9 @@ internal fun ChatScreen(
     val back = { if (state.source == null || !state.sending) onBack() }
     BackHandler(enabled = !reviewing, onBack = back)
     val privateTarget = state.place?.takeIf { startPrivate != null && state.sessionId == null && state.fresh == null && state.phase == Phase.Ready }
-    var supported by remember(privateTarget?.key) { mutableStateOf(false) }
+    var supported by remember(privateTarget?.key) { mutableStateOf<Int?>(null) }
     LaunchedEffect(privateTarget?.key) {
-        if (privateTarget != null) supported = availablePrivate(client, server, privateTarget)
+        if (privateTarget != null) supported = privateVersion(client, server, privateTarget)
     }
     var image by remember(route) { mutableStateOf<String?>(null) }
     val showImage = remember(route) { { path: String -> image = path } }
@@ -290,7 +290,7 @@ internal fun ChatScreen(
             onBack = back,
             queue = queue,
             handoff = handoff,
-            startPrivate = startPrivate.takeIf { supported },
+            startPrivate = supported?.let { version -> startPrivate?.let { start -> { place -> start(place, version) } } },
             onReview = current?.let { { reviewing = true } },
             onNext = next?.let { { open(it) } },
             onSwitch = if (canSwitch) ({ switching = true }) else null,
@@ -588,7 +588,8 @@ internal fun Conversation(
     val start = rememberStreamStart(newest, state.entries.size, state.running && state.phase == Phase.Ready)
     ConversationList(list, state.running, jump = jumpLabel(list, state), working = {
         val steps = state.progress?.active
-        if (steps != null && !state.stopping && state.phase == Phase.Ready) StepLine(steps) else Working(state.stopping)
+        if (steps != null && !state.stopping && state.phase == Phase.Ready) StepLine(steps, lastingPrefill(state.prefill))
+        else Working(state.stopping, state.prefill)
     }) {
         items(state.entries.asReversed(), key = { it.key }, contentType = { it::class }) {
             val streaming = state.running && it.key == newest

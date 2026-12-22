@@ -15,6 +15,7 @@ private const val PLAN = "plan"
 private const val TODO_LIST = "TodoList"
 private const val BATCH = "Batch"
 private const val SUCCESS = "Success"
+private val ANSWERS = setOf(AGENT_CHUNK, THOUGHT_CHUNK, TOOL_CALL)
 internal const val TOOL_KEY_PREFIX = "tool:"
 private const val DEFAULT_TOOL_TITLE = "Tool call"
 private const val DEFAULT_TOOL_KIND = "other"
@@ -199,7 +200,7 @@ private fun batchList(batch: JSONObject?): TodoProgress? {
     return null
 }
 
-internal class Transcript(private val page: String = "") {
+internal class Transcript(private val page: String = "", private val now: () -> Long = ::monotonicMs) {
     private val entries = ArrayList<Entry>()
     private val positions = HashMap<String, Int>()
     private val prompts = HashMap<String, Prompt>()
@@ -215,6 +216,9 @@ internal class Transcript(private val page: String = "") {
         private set
 
     var changed = false
+        private set
+
+    var prefill: Prefill? = null
         private set
 
     fun snapshot(): List<Entry> {
@@ -234,6 +238,7 @@ internal class Transcript(private val page: String = "") {
         latest = null
         plan = null
         imageEcho = null
+        prefill = null
         title = null
         changed = true
     }
@@ -279,6 +284,7 @@ internal class Transcript(private val page: String = "") {
     fun apply(update: JSONObject) {
         val echo = imageEcho
         imageEcho = null
+        if (update.text("sessionUpdate") in ANSWERS) prefill = null
         when (update.text("sessionUpdate")) {
             USER_CHUNK -> user(update, echo)
             AGENT_CHUNK -> chunk(Role.Agent, update)
@@ -296,6 +302,7 @@ internal class Transcript(private val page: String = "") {
     fun event(params: JSONObject) {
         val event = params.optJSONObject("event") ?: return
         when (event.text("type")) {
+            PROMPT_PROGRESS -> prefill = prefill.after(event, now())
             "batch_progress", "code_progress" -> {
                 var id = event.text("id") ?: return
                 val path = ArrayDeque<Int>()

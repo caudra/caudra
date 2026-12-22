@@ -303,7 +303,8 @@ private fun AgentConversation(
         CompositionLocalProvider(LocalDelegations provides links) {
             ConversationList(list, running, working = {
                 val activity = agent.activity
-                if (activity.isNullOrBlank() || agent.stopping) Working(agent.stopping)
+                val prefill = lastingPrefill(agent.prefill)
+                if (activity.isNullOrBlank() || agent.stopping || prefill != null) Working(agent.stopping, prefill)
                 else Text(activity.replaceFirstChar(Char::uppercase), style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }) {
                 agent.error?.let { item("failure") { Text(it, color = MaterialTheme.colorScheme.error) } }
