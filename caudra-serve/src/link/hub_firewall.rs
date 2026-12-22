@@ -2,9 +2,10 @@
 //! `/api/hub-firewall`: each a name and a normalized policy, with a revision that moves on with
 //! each edit and the digest of its rules. `/api/hub-assignments` gives a profile to a node, and
 //! a profile for all nodes reaches every node the hub manages and the hub's own machine. The
-//! file keeps what each holder last said of each profile, which the listing reads as its status.
+//! hub keeps in memory what each holder last said of each profile, which the listing reads as
+//! its status.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::slice;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -51,6 +52,9 @@ pub(crate) const MAX_PROFILES: usize = 128;
 const MAX_NAME_CHARS: usize = 80;
 /// How much of a holder's reason the hub keeps.
 const MAX_REASON_CHARS: usize = 512;
+/// How many computers of one holder's report the hub keeps for each profile.
+const MAX_REPORTED_COMPUTERS: usize = 256;
+const MAX_STATUS_CHARS: usize = 32;
 const IMPORT_WITHIN: Duration = Duration::from_secs(30);
 const LOCAL_SOURCE: &str = "local";
 const KIND_FIELD: &str = "kind";
@@ -132,8 +136,7 @@ fn is_false(value: &bool) -> bool {
 
 /// What a holder last said of one profile, in the tenure the hub managed it in, `""` for the
 /// hub's own machine.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct HolderReport {
     pub tenure: String,
     pub revision: u64,
@@ -147,16 +150,77 @@ pub(crate) struct Stored {
     version: u32,
     pub revision: u64,
     pub profiles: Vec<HubFirewallProfile>,
-    /// What each holder said of each profile, by node and profile id.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub reports: BTreeMap<String, BTreeMap<String, HolderReport>>,
 }
 
-impl Stored {
-    pub(crate) fn profile(&self, id: &str) -> Option<&HubFirewallProfile> {
-        self.profiles
-            .iter()
-            .find(|profile| profile.id.to_string() == id)
+/// What each holder said last of the profiles it holds, by node and profile, kept in memory apart
+/// from the profiles, so no report grows their file or holds up an edit. A holder says it again
+/// each time its sync opens. Each report is bounded, and a holder's replaces what it said before.
+#[derive(Default)]
+pub(crate) struct HolderReports(
+    Mutex<HashMap<String, HashMap<HubFirewallProfileId, HolderReport>>>,
+);
+
+impl HolderReports {
+    fn held(&self) -> MutexGuard<'_, HashMap<String, HashMap<HubFirewallProfileId, HolderReport>>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Keeps what `node`, in `tenure`, said of the whole set it was sent, in place of what it
+    /// said before.
+    pub(crate) fn note(&self, node: &str, tenure: &str, reports: Vec<MirrorReport>) {
+        let at_ms = now_millis();
+        let kept = reports
+            .into_iter()
+            .map(|report| {
+                let held = HolderReport {
+                    tenure: tenure.to_owned(),
+                    revision: report.revision,
+                    outcome: bounded(report.outcome),
+                    at_ms,
+                };
+                (report.id, held)
+            })
+            .collect();
+        self.held().insert(node.to_owned(), kept);
+    }
+
+    fn of(&self, node: &str, profile: HubFirewallProfileId) -> Option<HolderReport> {
+        self.held()
+            .get(node)
+            .and_then(|reports| reports.get(&profile))
+            .cloned()
+    }
+}
+
+/// `outcome` as the hub keeps it: each text clipped, and at most [`MAX_REPORTED_COMPUTERS`]
+/// computers, each once.
+fn bounded(outcome: MirrorOutcome) -> MirrorOutcome {
+    match outcome {
+        MirrorOutcome::Failed { reason } => MirrorOutcome::Failed {
+            reason: clipped(reason, MAX_REASON_CHARS),
+        },
+        MirrorOutcome::Applied { computers } => {
+            let mut seen = HashSet::new();
+            let computers = computers
+                .into_iter()
+                .filter(|computer| seen.insert(computer.id))
+                .take(MAX_REPORTED_COMPUTERS)
+                .map(|computer| ComputerOutcome {
+                    id: computer.id,
+                    name: clipped(computer.name, MAX_NAME_CHARS),
+                    status: clipped(computer.status, MAX_STATUS_CHARS),
+                    error: computer.error.map(|error| clipped(error, MAX_REASON_CHARS)),
+                })
+                .collect();
+            MirrorOutcome::Applied { computers }
+        }
+    }
+}
+
+fn clipped(text: String, chars: usize) -> String {
+    match text.char_indices().nth(chars) {
+        Some((end, _)) => text[..end].to_owned(),
+        None => text,
     }
 }
 
@@ -198,15 +262,11 @@ impl HubFirewallStore {
     }
 
     /// Saves what `change` made of the store, unless it answered `None`, with the revision
-    /// moved on when `edit`, and answers the store as saved.
-    fn save<E>(
+    /// moved on, and answers the store as saved.
+    fn save(
         &self,
-        edit: bool,
-        mut change: impl FnMut(&mut Stored) -> Result<Option<()>, E>,
-    ) -> Result<Option<Stored>, E>
-    where
-        E: From<FirewallStoreError>,
-    {
+        mut change: impl FnMut(&mut Stored) -> Result<Option<()>, FirewallFailure>,
+    ) -> Result<Option<Stored>, FirewallFailure> {
         let _writing = self.writing();
         loop {
             let snapshot = self.file.load().map_err(FirewallStoreError::from)?;
@@ -214,9 +274,7 @@ impl HubFirewallStore {
             if change(&mut stored)?.is_none() {
                 return Ok(None);
             }
-            if edit {
-                stored.revision += 1;
-            }
+            stored.revision += 1;
             let bytes = serde_json::to_vec(&stored).map_err(|_| FirewallStoreError::Corrupt)?;
             match self.file.compare_exchange(&snapshot.revision, Some(&bytes)) {
                 Ok(_) => return Ok(Some(stored)),
@@ -248,7 +306,7 @@ impl HubFirewallStore {
             all_nodes,
             imported_from,
         };
-        let saved = self.save(true, |stored| {
+        let saved = self.save(|stored| {
             if expected.is_some_and(|expected| expected != stored.revision) {
                 return Err(FirewallFailure::Stale);
             }
@@ -279,7 +337,7 @@ impl HubFirewallStore {
             .map(|rules| rules.policy.digest().map_err(FirewallFailure::invalid))
             .transpose()?;
         let mut changed = None;
-        let saved = self.save(true, |stored| {
+        let saved = self.save(|stored| {
             if stored.revision != expected {
                 return Err(FirewallFailure::Stale);
             }
@@ -324,15 +382,14 @@ impl HubFirewallStore {
         Ok((saved.map_or(expected, |stored| stored.revision), profile))
     }
 
-    /// Removes profile `id`, and what its holders said of it, while the store is at
-    /// `expected`.
+    /// Removes profile `id` while the store is at `expected`.
     pub(super) fn remove(
         &self,
         expected: u64,
         id: &str,
     ) -> Result<(u64, HubFirewallProfile), FirewallFailure> {
         let mut removed = None;
-        let saved = self.save(true, |stored| {
+        let saved = self.save(|stored| {
             if stored.revision != expected {
                 return Err(FirewallFailure::Stale);
             }
@@ -342,56 +399,10 @@ impl HubFirewallStore {
                 .position(|profile| profile.id.to_string() == id)
                 .ok_or(FirewallFailure::Unknown)?;
             removed = Some(stored.profiles.remove(at));
-            for reports in stored.reports.values_mut() {
-                reports.remove(id);
-            }
-            stored.reports.retain(|_, reports| !reports.is_empty());
             Ok(Some(()))
         })?;
         let profile = removed.ok_or(FirewallFailure::Unknown)?;
         Ok((saved.map_or(expected, |stored| stored.revision), profile))
-    }
-
-    /// Keeps what `node`, in `tenure`, said of the profiles it was sent, those the hub keeps
-    /// still, with the store's revision as it was.
-    pub(crate) fn note_reports(
-        &self,
-        node: &str,
-        tenure: &str,
-        reports: Vec<MirrorReport>,
-    ) -> Result<(), FirewallStoreError> {
-        let at_ms = now_millis();
-        self.save(false, |stored: &mut Stored| {
-            let kept: Vec<(String, HolderReport)> = reports
-                .iter()
-                .filter(|report| stored.profile(&report.id.to_string()).is_some())
-                .map(|report| {
-                    let outcome = match &report.outcome {
-                        MirrorOutcome::Failed { reason } => MirrorOutcome::Failed {
-                            reason: reason.chars().take(MAX_REASON_CHARS).collect(),
-                        },
-                        applied => applied.clone(),
-                    };
-                    let held = HolderReport {
-                        tenure: tenure.to_owned(),
-                        revision: report.revision,
-                        outcome,
-                        at_ms,
-                    };
-                    (report.id.to_string(), held)
-                })
-                .collect();
-            if kept.is_empty() {
-                return Ok::<_, FirewallStoreError>(None);
-            }
-            stored
-                .reports
-                .entry(node.to_owned())
-                .or_default()
-                .extend(kept);
-            Ok(Some(()))
-        })?;
-        Ok(())
     }
 }
 
@@ -851,6 +862,7 @@ pub(super) fn listing(links: &LinkHub) -> Result<HubFirewallReply, FirewallFailu
     let (_, held) = links.hub_provider_accounts.held(&tenures)?;
     let stored = links.firewall().store.read()?;
     let syncing = links.firewall().syncing_now();
+    let reports = &links.firewall().reports;
     let tenure_of = |node: &str| match node == SELF_NODE {
         true => Some(String::new()),
         false => tenures.get(node).map(ToString::to_string),
@@ -873,12 +885,16 @@ pub(super) fn listing(links: &LinkHub) -> Result<HubFirewallReply, FirewallFailu
             let holders = holders
                 .into_iter()
                 .map(|(node, assigned)| {
-                    let report = stored
-                        .reports
-                        .get(node)
-                        .and_then(|reports| reports.get(&id))
+                    let report = reports
+                        .of(node, profile.id)
                         .filter(|report| tenure_of(node).as_deref() == Some(&report.tenure));
-                    holder(node, assigned, profile, report, syncing.contains(node))
+                    holder(
+                        node,
+                        assigned,
+                        profile,
+                        report.as_ref(),
+                        syncing.contains(node),
+                    )
                 })
                 .collect();
             ListedProfile {
@@ -927,11 +943,20 @@ fn holder(
 #[cfg(test)]
 mod tests {
     use caudra_computer::firewall::Policy;
+    use caudra_computer::registry::{ComputerOutcome, MirrorOutcome, MirrorReport};
+    use caudra_storage::id::{ComputerId, HubFirewallProfileId};
     use tempfile::TempDir;
     use test_case::test_case;
 
-    use super::{FirewallFailure, HubFirewallStore, ProfileChange, Rules};
+    use super::{
+        FirewallFailure, HolderReports, HubFirewallStore, MAX_NAME_CHARS, MAX_REASON_CHARS,
+        MAX_REPORTED_COMPUTERS, MAX_STATUS_CHARS, ProfileChange, Rules,
+    };
 
+    const NODE: &str = "node_one";
+    const TENURE: &str = "tenure";
+    /// Two bytes in UTF-8, so clipping by bytes would cut it.
+    const LONG: &str = "é";
     const NAME: &str = "Build";
     const OTHER_NAME: &str = "Deploy";
     const PRESETS: &str = "github@1";
@@ -1010,6 +1035,51 @@ mod tests {
         let stale = store.remove(revision + 1, &created.id.to_string());
 
         assert!(matches!(stale, Err(FirewallFailure::Stale)));
+    }
+
+    fn reported(computers: Vec<ComputerOutcome>) -> MirrorReport {
+        MirrorReport {
+            id: HubFirewallProfileId::generate(),
+            revision: 1,
+            outcome: MirrorOutcome::Applied { computers },
+        }
+    }
+
+    #[test]
+    fn a_report_keeps_each_computer_once_clipped_and_replaces_the_last() {
+        let reports = HolderReports::default();
+        let computer = |id| ComputerOutcome {
+            id,
+            name: LONG.repeat(MAX_NAME_CHARS),
+            status: LONG.repeat(MAX_STATUS_CHARS + 1),
+            error: Some(LONG.repeat(MAX_REASON_CHARS + 1)),
+        };
+        let repeated = ComputerId::generate();
+        let mut computers = vec![computer(repeated); 2];
+        computers.extend((0..MAX_REPORTED_COMPUTERS).map(|_| computer(ComputerId::generate())));
+        let first = reported(computers);
+        reports.note(NODE, TENURE, vec![first.clone()]);
+        let second = reported(Vec::new());
+
+        let kept = reports.of(NODE, first.id).unwrap();
+        reports.note(NODE, TENURE, vec![second.clone()]);
+
+        let MirrorOutcome::Applied { computers } = kept.outcome else {
+            panic!("{kept:?}");
+        };
+        assert_eq!(computers.len(), MAX_REPORTED_COMPUTERS);
+        assert_eq!(
+            computers.iter().filter(|kept| kept.id == repeated).count(),
+            1
+        );
+        assert_eq!(computers[0].name.chars().count(), MAX_NAME_CHARS);
+        assert_eq!(computers[0].status.chars().count(), MAX_STATUS_CHARS);
+        assert_eq!(
+            computers[0].error.as_ref().unwrap().chars().count(),
+            MAX_REASON_CHARS
+        );
+        assert_eq!(reports.of(NODE, first.id), None);
+        assert!(reports.of(NODE, second.id).is_some());
     }
 
     #[test]

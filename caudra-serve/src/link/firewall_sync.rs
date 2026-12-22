@@ -29,7 +29,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::time;
 
 use super::dial::LinkStore;
-use super::hub_firewall::{HubFirewallStore, MAX_PROFILES};
+use super::hub_firewall::{HolderReports, HubFirewallStore, MAX_PROFILES};
 use super::hub_provider_accounts::managed_in;
 use super::library_sync::{close_broken, enrolled};
 use super::{LinkHub, NodeKind, blocking};
@@ -184,6 +184,7 @@ fn failed(reports: &[MirrorReport]) -> bool {
 /// its node the set it holds.
 pub(crate) struct HubFirewall {
     pub store: HubFirewallStore,
+    pub reports: HolderReports,
     syncing: Mutex<HashSet<String>>,
     changed: watch::Sender<u64>,
 }
@@ -192,6 +193,7 @@ impl HubFirewall {
     pub(super) fn open(serve_directory: &Path) -> Result<Self, LinkError> {
         Ok(Self {
             store: HubFirewallStore::open(serve_directory)?,
+            reports: HolderReports::default(),
             syncing: Mutex::default(),
             changed: watch::Sender::new(0),
         })
@@ -443,14 +445,11 @@ impl HubChannel {
                 tracing::info!(node = %self.node, seq, profiles = reports.len(), "a node holds the firewall profiles it was given")
             }
         }
-        let (links, node, tenure) = (
-            Arc::clone(&self.links),
-            self.node.clone(),
-            sent.tenure.clone(),
-        );
-        blocking(move || links.firewall.store.note_reports(&node, &tenure, reports))
-            .await?
-            .map_err(|error| SyncError::Hub(error.to_string()))
+        self.links
+            .firewall
+            .reports
+            .note(&self.node, &sent.tenure, reports);
+        Ok(())
     }
 }
 
@@ -506,17 +505,7 @@ pub(crate) async fn keep_own_firewalls(links: Arc<LinkHub>, computers: Arc<Compu
                 let reports = mirror(&computers, &own, &tenure, profiles.clone()).await;
                 failing = failed(&reports);
                 sent = Some(profiles);
-                let noting = Arc::clone(&links);
-                let noted = blocking(move || {
-                    noting
-                        .firewall
-                        .store
-                        .note_reports(SELF_NODE, &tenure, reports)
-                })
-                .await;
-                if let Ok(Err(error)) = noted {
-                    tracing::warn!(%error, "could not keep what this machine made of the hub's firewall profiles");
-                }
+                links.firewall.reports.note(SELF_NODE, &tenure, reports);
             }
             Ok(Ok(_)) => {}
             Ok(Err(error)) => {
