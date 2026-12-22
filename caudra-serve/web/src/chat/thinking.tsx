@@ -5,7 +5,7 @@ import { CITE_THINKING } from "#web/chat/cite-source"
 import type { MessageItem } from "@/chat/types"
 import { Clock } from "#web/chat/clock-leaf"
 import { brief } from "@/chat/budget"
-import { formatElapsed } from "@/chat/clock"
+import { rowElapsed } from "@/chat/clock"
 import { FollowOutput, ReleaseOutput } from "#web/chat/follow-output"
 import { useFollowingWindow } from "#web/chat/following-window"
 import { Markdown } from "#web/chat/markdown"
@@ -111,7 +111,7 @@ export function Thinking({ item }: { item: MessageItem }) {
   const details = messageDetails(item, live ? undefined : item.durationMs)
   const detailsKey = useRowDetailsKey(details, true)
   const foldable = body !== ""
-  const time = live ? <Clock since={progress?.startedAt ?? mountedAt} /> : item.durationMs !== undefined && formatElapsed(item.durationMs)
+  const took = item.durationMs === undefined ? null : rowElapsed(item.durationMs)
   if (!live && item.text === "") return null
   const line = (
     <>
@@ -120,7 +120,7 @@ export function Thinking({ item }: { item: MessageItem }) {
       </span>
       <BrainIcon className="tool-icon" aria-hidden />
       <span className="thought-title">{header}</span>
-      {time && <span className="thought-time">· {time}</span>}
+      {live ? <Clock since={progress?.startedAt ?? mountedAt} prefix="· " className="thought-time" /> : took !== null && <span className="thought-time">· {took}</span>}
       {tokens != null && <span className="thought-estimate">· ~{tokens.toLocaleString("en-US")} {tokens === 1 ? "token" : "tokens"}</span>}
     </>
   )

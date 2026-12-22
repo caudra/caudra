@@ -24,6 +24,7 @@ import {
   WINDOWED_FROM_LINES,
   widestLine,
   printedText,
+  ranFor,
   readerText,
   roomPieces,
   shellRawText,
@@ -166,6 +167,15 @@ describe("what a box draws", () => {
     [3_723_000, "1:02:03"],
   ])("a clock at %d ms reads %s", (ms, shown) => {
     expect(formatClock(ms)).toBe(shown)
+  })
+
+  test.each<[string, number | null, number | undefined, string | null]>([
+    ["its result's time", 1_200, 5_000, "1.2s"],
+    ["its call's time where it has no result", null, 5_000, "5.0s"],
+    ["nothing of a time under a second", 40, undefined, null],
+    ["nothing where neither says", null, undefined, null],
+  ])("an ended command shows %s", (_, resultMs, callMs, said) => {
+    expect(ranFor(resultMs === null ? null : { Shell: { ...SHELL, duration_ms: resultMs } }, callMs)).toBe(said)
   })
 
   test("a running call shows its tail, else what its updates carry", () => {

@@ -34,6 +34,7 @@ import { Highlights, useChipField, useLocalDraft, withChips } from "#web/compose
 import { SuggestionPopup, useSuggestionKeys } from "#web/composer/suggestion-popup"
 import { useClickOutside } from "#web/hooks/use-click-outside"
 import { moveKeyboardTo } from "#web/lib/soft-keyboard"
+import { PrefillMeter } from "#web/status/prefill"
 import { chatOpenFor, sessionFeatures, useApp } from "@/store"
 import { btwAboutOpen, btwOrigin } from "@/store/btw"
 
@@ -94,6 +95,7 @@ export default function BtwPanel({ sessionId }: { sessionId: string }) {
   const running = btwRunning(thread)
   const followed = thread.exchanges.at(-1)
   const waiting = followed?.outcome === "pending" && lastKey(followed.answer.turns) === null
+  const prefill = thread.exchanges.findLast((exchange) => exchange.outcome === "pending")?.answer.prefill
   const failure = followed?.outcome === "failed" ? followed.error ?? SIDE_FAILED : ""
   const taskId = native ? btwTask(thread) : undefined
   const suggested = features.includes(BTW_SUGGEST_FEATURE) && about?.questions !== undefined
@@ -210,7 +212,18 @@ export default function BtwPanel({ sessionId }: { sessionId: string }) {
       <ServicesContext value={services}>
         <MessageList transcript={transcript} sessionId={sessionId} scope={scope} label={SIDE_THREAD} running={running} footer={footer} />
       </ServicesContext>
-      {waiting && <p className="shrink-0 px-4 pb-2 text-xs text-muted-foreground" role="status">{ANSWERING}</p>}
+      {running && (
+        <div className="status-strip" data-testid="btw-strip">
+          <div className="status-lane">
+            {prefill?.progress ? (
+              <span className="status-activity" data-activity="working">
+                <span className="status-dot" aria-hidden />
+                <PrefillMeter progress={prefill.progress} perSecond={prefill.rate.perSecond} />
+              </span>
+            ) : waiting && <p role="status">{ANSWERING}</p>}
+          </div>
+        </div>
+      )}
       <p className="sr-only" role="alert">{failure}</p>
       <SidePanelFooter className="relative @container" data-keyboard-surface>
         {trigger && <SuggestionPopup kind="command" {...palette.popup} />}

@@ -18,6 +18,11 @@ export function formatElapsed(ms: number): string {
   return `${Math.floor(whole / HOUR_S)}h ${Math.floor((whole % HOUR_S) / MINUTE_S)}m`
 }
 
+/** What a row says of a time: nothing below a second, which its details still say. */
+export function rowElapsed(ms: number, format: (ms: number) => string = formatElapsed): string | null {
+  return ms < SECOND_MS ? null : format(ms)
+}
+
 /** What a clock needs of the page, so a test can stand in for it. */
 export interface ClockEnv {
   now: () => number

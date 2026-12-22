@@ -1,5 +1,5 @@
 import { isOpen } from "@/chat/calls"
-import { formatElapsed } from "@/chat/clock"
+import { rowElapsed } from "@/chat/clock"
 import { PROBLEM_LABELS, problemOf, STATE_LABELS, type Problem } from "@/chat/tools/model"
 import { toolEntry, type WorkKind } from "@/chat/tools/registry"
 import type { Execution, ToolItem } from "@/chat/types"
@@ -76,13 +76,13 @@ export function workSummary(tools: readonly ToolItem[]): WorkSummary {
   const problems = new Map<Problem, number>()
   let open = 0
   let abandoned = 0
-  let took: number | null = null
+  let took = 0
   for (const { call } of tools) {
     const entry = toolEntry(call.structured?.card?.family, call.toolName)
     const kind = entry.work ?? OTHER
     counts.set(kind, (counts.get(kind) ?? 0) + 1)
     if (isOpen(call.execution)) open++
-    else if (entry.timed && call.durationMs !== undefined) took = (took ?? 0) + call.durationMs
+    else if (entry.timed && call.durationMs !== undefined) took += call.durationMs
     if (call.provenance === "abandoned") {
       abandoned++
       continue
@@ -98,7 +98,7 @@ export function workSummary(tools: readonly ToolItem[]): WorkSummary {
   const wentWrong = [...problems.values()].reduce((sum, count) => sum + count, 0)
   const facts = [
     said === "" ? "" : said[0].toUpperCase() + said.slice(1),
-    took === null ? "" : formatElapsed(took),
+    rowElapsed(took) ?? "",
     ...OPEN_STATES.map(([execution, say]) => (states.has(execution) ? say(states.get(execution)!) : "")),
     failed > 0 ? `${failed} failed` : "",
     ...[...problems].map(([problem, count]) => `${count} ${PROBLEM_LABELS[problem].counted}`),

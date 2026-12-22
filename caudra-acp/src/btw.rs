@@ -463,6 +463,7 @@ impl AsideRun {
             | AgentEvent::Decision(_)
             | AgentEvent::DecisionPending(_)
             | AgentEvent::DecisionSettled(_)
+            | AgentEvent::PromptProgress { .. }
             | AgentEvent::ToolAnnotation { .. }
             | AgentEvent::ToolOutput { .. } => {
                 self.cards
@@ -1285,6 +1286,41 @@ mod tests {
         };
         assert_eq!(notice["sessionId"], INCOGNITO_SESSION);
         assert!(notice["runId"].is_null());
+    }
+
+    #[test]
+    fn incognito_and_side_question_runs_tell_their_prompt_progress() {
+        let told_progress =
+            json!({"type": "prompt_progress", "processed": 1_000, "total": 4_000, "cache": 500});
+        let progress = AgentEvent::PromptProgress {
+            processed: 1_000,
+            total: 4_000,
+            cache: 500,
+        };
+        let told = IncognitoSteps::new(Arc::default(), Path::new(FIXTURE_CWD)).steps(&progress);
+        let [Update::Event { notification }] = &told[..] else {
+            panic!("one notice, for the progress")
+        };
+        assert_eq!(notification["event"], told_progress);
+        assert!(notification["runId"].is_null());
+
+        let (outbound, frames) = Outbound::channel();
+        outbound.structured(true);
+        let projection = AsideProjection {
+            sid: &SessionId::new(SID),
+            registry: &ToolRegistry::default(),
+            cwd: Path::new(FIXTURE_CWD),
+            home: None,
+            outbound: &outbound,
+        };
+        AsideStream::default().observe(&projection, aside_step(progress));
+        let side = frames.try_recv().unwrap().message();
+        assert_eq!(side["method"], BTW_UPDATE);
+        assert_eq!(side["params"]["type"], EVENT_STEP);
+        let notification = &side["params"]["notification"];
+        assert_eq!(notification["event"], told_progress);
+        assert_eq!(notification["runId"], RUN_ID);
+        assert!(frames.is_empty());
     }
 
     #[test]

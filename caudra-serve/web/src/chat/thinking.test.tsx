@@ -202,16 +202,21 @@ test("each reasoning part the server sends as its own thought shows its own titl
   expect(card.headers()).toEqual(PARTS.map(([title]) => thoughtHeader(title, false)))
 })
 
-test("a live thought shows how long it has thought, and once the server says how long it took, that time", () => {
-  const card = drawn(thought(ANTHROPIC_THOUGHT))
-  expect(card.time()).toStartWith(TIME_SEPARATOR)
-  expect(card.host.querySelector('.thought-time [data-testid="clock"]')).not.toBeNull()
+test("a live thought's clock is blank for its first second, and gives way to the time the server says it took", () => {
+  const now = spyOn(Date, "now").mockReturnValue(Date.now())
+  try {
+    const card = drawn(thought(ANTHROPIC_THOUGHT))
+    expect(card.host.querySelector('.thought-time[data-testid="clock"]')).not.toBeNull()
+    expect(card.time()).toBe("")
 
-  card.send(took)
+    card.send(took)
 
-  expect(card.header()).toBe(THOUGHT_LABEL)
-  expect(card.time()).toBe(`${TIME_SEPARATOR}${formatElapsed(TOOK_MS)}`)
-  expect(card.host.querySelector('[data-testid="clock"]')).toBeNull()
+    expect(card.header()).toBe(THOUGHT_LABEL)
+    expect(card.time()).toBe(`${TIME_SEPARATOR}${formatElapsed(TOOK_MS)}`)
+    expect(card.host.querySelector('[data-testid="clock"]')).toBeNull()
+  } finally {
+    now.mockRestore()
+  }
 })
 
 test("a thought the server never timed, as a reload replays it, shows no time once settled", () => {

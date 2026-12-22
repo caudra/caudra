@@ -57,6 +57,13 @@ test("all quiet shows one checked chip timed by the longest wait", () => {
   expect(host.querySelector('[data-tone="quiet"]')?.textContent).toBe("◆ checked 1.2s")
 })
 
+test("a decision under a second says its time in its details alone", async () => {
+  const host = render(<DecisionChips decisions={[{ ...quiet, took: 40 }]} />)
+  expect(host.querySelector('[data-tone="quiet"]')?.textContent).toBe("◆ checked")
+  await act(async () => host.querySelector<HTMLButtonElement>("button")!.click())
+  expect(document.querySelector(".decision-detail-time")?.textContent).toBe("<0.1s")
+})
+
 test("the decision button opens the verdict without opening the folded tool", async () => {
   const host = render(<ToolView item={{ type: "tool", id: "root", key: "tool:decision-test", early: null, decisions: [note], call: { ...runAt("completed"), title: "read", toolName: "file_read", kind: null, content: [], rawInput: null, rawOutput: null, subagentId: null } }} />)
   const button = host.querySelector<HTMLButtonElement>(".decision-chips")!
