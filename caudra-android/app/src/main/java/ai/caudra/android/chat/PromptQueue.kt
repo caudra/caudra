@@ -16,7 +16,7 @@ import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
-import androidx.compose.material.icons.rounded.AssistantDirection
+import androidx.compose.material.icons.automirrored.rounded.AssistantDirection
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.MoreHoriz
@@ -52,7 +52,7 @@ private fun QueueAction.icon() = when (this) {
     QueueAction.Edit -> Icons.Rounded.Edit
     QueueAction.Up -> Icons.Rounded.ArrowUpward
     QueueAction.Down -> Icons.Rounded.ArrowDownward
-    QueueAction.Guide -> Icons.Rounded.AssistantDirection
+    QueueAction.Guide -> Icons.AutoMirrored.Rounded.AssistantDirection
     QueueAction.Next -> Icons.Rounded.SkipNext
     QueueAction.Replace -> Icons.Rounded.SwapHoriz
     QueueAction.Send -> Icons.AutoMirrored.Rounded.Send
