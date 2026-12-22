@@ -1,8 +1,9 @@
 //! One agent turn inside a computer's guest, on the provider and tools the host hands in.
 //!
 //! The turn reaches nothing the host did not name: no model resolution, accounts, plugins, MCP,
-//! memory, hooks, peers, background work or side requests. Every provider failure ends the turn
-//! without a retry. Under [`Access::ReadOnly`] only calls whose effect only reads run and a
+//! memory, hooks, peers, background work or side requests. A conversation that no longer fits is
+//! summarized by the same model, through the same provider. Every provider failure ends the turn
+//! without a retry, except that a summary too long for the model is asked for again on less. Under [`Access::ReadOnly`] only calls whose effect only reads run and a
 //! permission prompt is denied. Under [`Access::Ask`] each prompt waits for the owner.
 //! The session row is created or matched to its enrollment before the model is asked. The history
 //! is saved before every model request, which is refused when the save fails, and again before
@@ -28,6 +29,7 @@ use caudra_storage::now_epoch;
 use caudra_storage::sessions::{SessionCursor, SessionDatabase, SessionError, SessionLease};
 use flume::{Receiver, Sender, TrySendError};
 use futures_lite::future;
+use http::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
@@ -65,6 +67,7 @@ pub const MAX_ASK_BYTES: usize = 16 * 1024;
 const LEASE_WAIT: Duration = Duration::from_secs(5);
 const RUN_ID: u64 = 1;
 const PROVIDER_FAILED: &str = "The model request failed";
+const TOO_LONG: &str = "The conversation is too long for the model";
 const NOT_SAVED: &str = "The session could not be saved, so the model was not asked";
 
 /// Whether the turn opens a new session or continues one this enrollment already holds.
@@ -190,6 +193,8 @@ pub enum TurnEvent {
     Settled {
         id: String,
     },
+    /// The conversation is being summarized so it fits the model. The summary is not streamed.
+    Compacting,
     Truncated,
 }
 
@@ -412,7 +417,7 @@ pub async fn run_turn(turn: GuestTurn) -> Result<TurnOutcome, TurnError> {
         },
     )
     .with_cancel(cancel)
-    .with_auto_compact(false);
+    .with_auto_compact(true);
     let mode = match access {
         Access::ReadOnly => AgentMode::ReadOnly,
         Access::Ask => {
@@ -542,6 +547,7 @@ struct Relay<'a> {
     permissions: &'a PermissionManager,
     text_left: usize,
     truncated: bool,
+    compacting: bool,
     dropped: u64,
 }
 
@@ -552,6 +558,7 @@ impl<'a> Relay<'a> {
             permissions,
             text_left: MAX_STREAMED_TEXT_BYTES,
             truncated: false,
+            compacting: false,
             dropped: 0,
         }
     }
@@ -597,13 +604,21 @@ impl<'a> Relay<'a> {
             AgentEvent::PermissionRequestResolved { request_id, .. } => {
                 TurnEvent::Settled { id: request_id }
             }
+            AgentEvent::Compacting => {
+                self.compacting = true;
+                TurnEvent::Compacting
+            }
+            AgentEvent::CompactionDone { .. } => {
+                self.compacting = false;
+                return;
+            }
             _ => return,
         };
         self.send(event);
     }
 
     fn text(&mut self, text: String) {
-        if self.truncated {
+        if self.truncated || self.compacting {
             return;
         }
         match self.text_left.checked_sub(text.len()) {
@@ -685,6 +700,9 @@ fn final_error(error: AgentError) -> AgentError {
     match error {
         AgentError::Cancelled => AgentError::Cancelled,
         AgentError::Config { message } => AgentError::Config { message },
+        error if error.is_context_overflow() => {
+            AgentError::api(StatusCode::PAYLOAD_TOO_LARGE.as_u16(), TOO_LONG)
+        }
         error => AgentError::Config {
             message: match error.status() {
                 Some(status) => format!("{PROVIDER_FAILED} ({}, {status})", error.kind()),
@@ -713,6 +731,7 @@ mod tests {
     const REMINDER: &str = "<system-reminder>";
     const FIRST: &str = "first answer";
     const SECOND: &str = "second answer";
+    const SUMMARY: &str = "a summary of the conversation";
     const OVERLOADED: &str = "overloaded";
     const UNREGISTERED_TOOL: &str = "shell";
     const CALL_ID: &str = "call-1";
@@ -720,6 +739,9 @@ mod tests {
 
     enum Reply {
         Text(&'static str),
+        /// An answer whose request filled the model's window.
+        Full(&'static str),
+        TooLong,
         Call,
         Fail,
         Hang,
@@ -736,7 +758,7 @@ mod tests {
     impl Provider for Script {
         fn stream_message<'a>(
             &'a self,
-            _: &'a Model,
+            model: &'a Model,
             messages: &'a [Message],
             _: &'a str,
             _: &'a Value,
@@ -747,9 +769,16 @@ mod tests {
             self.seen.lock().unwrap().push(messages.to_vec());
             self.saved.lock().unwrap().push((self.stored)());
             let reply = self.replies.lock().unwrap().pop_front().unwrap();
+            let usage = TokenUsage {
+                input: match reply {
+                    Reply::Full(_) => u64::from(model.context_window),
+                    _ => 0,
+                },
+                ..TokenUsage::default()
+            };
             Box::pin(async move {
                 let (content, stop) = match reply {
-                    Reply::Text(text) => {
+                    Reply::Text(text) | Reply::Full(text) => {
                         event_tx
                             .send(ProviderEvent::TextDelta { text: text.into() })
                             .unwrap();
@@ -766,6 +795,10 @@ mod tests {
                         )],
                         StopReason::ToolUse,
                     ),
+                    Reply::TooLong => {
+                        let status = StatusCode::PAYLOAD_TOO_LARGE.as_u16();
+                        return Err(AgentError::api(status, OVERLOADED));
+                    }
                     Reply::Fail => return Err(AgentError::api(503, OVERLOADED)),
                     Reply::Hang => {
                         self.started.send(()).unwrap();
@@ -779,6 +812,7 @@ mod tests {
                         ..Default::default()
                     },
                     stop_reason: Some(stop),
+                    usage,
                     ..Default::default()
                 })
             })
@@ -929,6 +963,11 @@ mod tests {
         );
         saved.retain(|item| !matches!(item, Content::User { text } if text.trim().is_empty()));
         assert!(saved == [user(PROMPT), assistant(FIRST), user(FOLLOW_UP)]);
+        let db = SessionDatabase::open(&fixture.state_dir).unwrap();
+        assert_eq!(
+            db.session_title(fixture.session).unwrap().as_deref(),
+            Some(PROMPT)
+        );
         let items = fixture.items();
         for expected in [
             user(PROMPT),
@@ -1013,6 +1052,52 @@ mod tests {
         assert!(!message.contains(OVERLOADED));
         assert_eq!(script.seen.lock().unwrap().len(), 1);
         assert!(fixture.items().contains(&user(PROMPT)));
+    }
+
+    #[test_case(vec![Reply::Text(SUMMARY)]; "at_once")]
+    #[test_case(vec![Reply::TooLong, Reply::Text(SUMMARY)]; "after_a_refused_request")]
+    fn a_conversation_that_fills_the_model_is_summarized(summary: Vec<Reply>) {
+        let fixture = Fixture::new();
+        let requests = summary.len() + 2;
+        let mut replies = vec![Reply::Full(FIRST)];
+        replies.extend(summary);
+        replies.push(Reply::Text(SECOND));
+        let (turn, script, events, _) = fixture.turn(Start::New, PROMPT, replies);
+        let outcome = smol::block_on(run_turn(turn)).unwrap();
+        assert_eq!(outcome.end, TurnEnd::EndTurn);
+        assert_eq!(outcome.text.as_deref(), Some(SECOND));
+        assert_eq!(
+            events.try_iter().collect::<Vec<_>>(),
+            [
+                TurnEvent::Text { text: FIRST.into() },
+                TurnEvent::Compacting,
+                TurnEvent::Text {
+                    text: SECOND.into()
+                },
+            ]
+        );
+        let seen = script.seen.lock().unwrap();
+        assert_eq!(seen.len(), requests);
+        let continued = seen.last().unwrap();
+        let holds = |text| {
+            continued
+                .iter()
+                .any(|message| message.first_text_content() == Some(text))
+        };
+        assert!(holds(SUMMARY));
+        assert!(!holds(FIRST));
+        let items = fixture.items();
+        for expected in [
+            user(PROMPT),
+            assistant(FIRST),
+            Content::Assistant {
+                text: SUMMARY.into(),
+                summary: true,
+            },
+            assistant(SECOND),
+        ] {
+            assert!(items.contains(&expected));
+        }
     }
 
     #[test]

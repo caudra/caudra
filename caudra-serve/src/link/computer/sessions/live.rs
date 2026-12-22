@@ -202,6 +202,7 @@ impl Log {
                 id.len() + name.len()
             }
             TurnEvent::Asked { .. } | TurnEvent::Settled { .. } => return,
+            TurnEvent::Compacting => 0,
             TurnEvent::Truncated => {
                 self.truncated = true;
                 0

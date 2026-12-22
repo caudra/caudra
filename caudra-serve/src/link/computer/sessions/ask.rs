@@ -313,6 +313,9 @@ pub(in crate::link) mod client {
                     TurnEvent::ToolFinished {
                         name, failed: true, ..
                     } => self.note(&format!("{name} failed"))?,
+                    TurnEvent::Compacting => {
+                        self.note("Summarizing the conversation so it fits the model")?;
+                    }
                     TurnEvent::Truncated => {
                         self.note("Part of the answer was too long to show here")?;
                     }
