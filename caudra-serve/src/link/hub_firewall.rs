@@ -813,12 +813,12 @@ async fn remove(
     };
     answered(&state, move |links| {
         let (revision, profile) = links.firewall().store.remove(expected, &id)?;
-        let withdrawn = links.hub_provider_accounts.withdraw_firewall(&id)?;
-        for node in &withdrawn {
+        tracing::info!(acting = ?principal.acting(), profile = %profile.id, name = %profile.name, "removed a hub firewall profile");
+        let withdrawn = links.hub_provider_accounts.withdraw_firewall(&id);
+        links.firewall_changed();
+        for node in &withdrawn? {
             tracing::info!(acting = ?principal.acting(), %node, profile = %profile.id, revision = profile.revision, "withdrew hub firewall profile");
         }
-        tracing::info!(acting = ?principal.acting(), profile = %profile.id, name = %profile.name, "removed a hub firewall profile");
-        links.firewall_changed();
         Ok(profile_reply(revision, profile, Vec::new()))
     })
     .await
