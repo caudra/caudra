@@ -6,6 +6,8 @@ import ai.caudra.android.chat.safeText
 import ai.caudra.android.network.Server
 import ai.caudra.android.network.ServerClient
 import ai.caudra.android.network.ServerError
+import ai.caudra.android.review.GitStatus
+import ai.caudra.android.review.parseStatus
 import ai.caudra.android.workspace.Place
 import java.io.IOException
 import java.nio.charset.CharacterCodingException
@@ -53,6 +55,24 @@ internal data class Entry(val path: String, val kind: Kind, val symlink: Boolean
 }
 
 internal data class Listing(val entries: List<Entry>, val truncated: Boolean)
+
+internal fun GitStatus.marks(): Map<String, String> = buildMap {
+    for ((group, entries) in groups) for (entry in entries) {
+        val path = entry.path.trimEnd('/')
+        if (!safePath(path)) continue
+        val code = when (group) {
+            "conflicts" -> "U"
+            "untracked" -> "?"
+            else -> entry.status
+        }
+        if (this[path] != "U") put(path, code)
+        var parent = parentOf(path)
+        while (parent.isNotEmpty()) {
+            if (code == "U") put(parent, code) else putIfAbsent(parent, "M")
+            parent = parentOf(parent)
+        }
+    }
+}
 
 internal sealed interface Opened {
     data class Text(val contents: String, val hash: String) : Opened
@@ -110,10 +130,13 @@ internal class FilesApi(private val send: suspend (String, String, JSONObject?) 
     private val base = place.workbenchId()?.let { "${nodePrefix(place.node)}/worktrees/${pathSegment(it)}/" }
 
     val available get() = base != null
+    val worktree = place.tree != null
 
     private fun route(name: String) = checkNotNull(base) + name
 
     private fun located(name: String, path: String) = "${route(name)}?path=${pathSegment(path)}"
+
+    suspend fun status() = parseStatus(send(GET, route("git/status"), null))
 
     suspend fun list(directory: String): Listing {
         require(directory == ROOT || safePath(directory))

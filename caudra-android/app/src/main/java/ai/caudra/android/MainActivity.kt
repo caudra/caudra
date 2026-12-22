@@ -1,9 +1,12 @@
 package ai.caudra.android
 
 import ai.caudra.android.apps.AppsScreen
+import ai.caudra.android.chat.AttachmentException
 import ai.caudra.android.chat.ChatScreen
+import ai.caudra.android.chat.Draft
 import ai.caudra.android.chat.Incognito
 import ai.caudra.android.files.ProjectFiles
+import ai.caudra.android.files.rememberProjectFiles
 import ai.caudra.android.inbox.Inbox
 import ai.caudra.android.network.Server
 import ai.caudra.android.network.Session
@@ -14,6 +17,7 @@ import ai.caudra.android.notifications.Notifications
 import ai.caudra.android.notifications.WithAlertSettings
 import ai.caudra.android.notifications.WithSessionFollows
 import ai.caudra.android.share.ShareDestination
+import ai.caudra.android.share.mergeShare
 import ai.caudra.android.terminal.Terminals
 import ai.caudra.android.workspace.ArchivedSessions
 import ai.caudra.android.workspace.Place
@@ -341,8 +345,29 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server, lock: ((
     }
     val checkout = files
     if (checkout != null) {
-        ProjectFiles(model.client, server, checkout) { files = null; projectRefresh++ }
-        return
+        val browser = rememberProjectFiles(model.client, server, checkout)
+        if (board == null) {
+            if (conversation == null) ProjectFiles(browser, checkout, draft = { text ->
+                if (model.state.value.active == server) {
+                    val drafts = model.drafts(server).messages
+                    val route = "new:${checkout.key}"
+                    try {
+                        drafts[route] = mergeShare(drafts[route] ?: Draft(), Draft(text))
+                        destinationKey = checkout.key
+                        selected = ""
+                        draftGeneration++
+                    } catch (error: AttachmentException) {
+                        Toast.makeText(model.getApplication(), error.message, Toast.LENGTH_LONG).show()
+                    }
+                }
+            }) { files = null; projectRefresh++ }
+            else key(chatState) {
+                ChatScreen(model.client, server, conversation.session, if (state.offline) emptyList() else sessions.orEmpty(),
+                    model.drafts(server), outbox, { selected = null; model.refresh() }, model::opened, ::open, destinationKey, state.last, ::openBoard, model.push,
+                    presented = if (state.link != null || !state.live) null else ({ model.presented(server, it) }))
+            }
+            return
+        }
     }
     if (board != null) {
         val api = remember(model, server) { QueueApi(model.client, server) }
@@ -499,7 +524,7 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server, lock: ((
                                             select(Tab.Workspace)
                                         }, state.terminal?.title) { overlay = Overlay.ResumeTerminal }
                                         else -> Workspace(sessions, filter, { filter = it }, ::open, { row, action -> change(row, action) },
-                                            { overlay = Overlay.Archived }, workspaceTarget, { workspaceTarget = it }, projectRefresh, { files = it }, initialProjects = projects, board = ::openBoard) {
+                                            { overlay = Overlay.Archived }, workspaceTarget, { workspaceTarget = it }, projectRefresh, { selected = null; files = it }, initialProjects = projects, board = ::openBoard) {
                                             catalog(name) { model.client.request(server, "GET", it) }
                                         }
                                     }

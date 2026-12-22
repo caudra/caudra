@@ -84,6 +84,20 @@ For a session that works or waits for you, tap its step line to see the current 
 
 Use `Refresh sessions` to reload the list. If the phone is offline, tap `Reconnect`.
 
+### Read and edit project files
+
+In `Workspace` > `Projects`, choose a project or worktree and tap `Files`. Git labels show changes in a worktree. Tap `Refresh` to check again.
+
+Open a text file and tap `Find in file` to highlight matches. Use the arrows to move between them. Line numbers follow the file, even when a long line wraps.
+
+Tap a line number to select that line. To extend the selection, press and hold another line number. You can also select text with Android’s selection handles. Open `More actions` to see which lines you picked.
+
+- `Copy reference` copies a path like `src/main.kt:12-18`.
+- `Explain with agent` adds the full lines and their path to a new session draft for that checkout. The excerpt includes unsaved edits.
+- `Request changes` lets you describe the edit first. Tap `Review draft` to open the message with the selected lines.
+
+Nothing goes to the agent until you tap `Send`. Back returns to the file.
+
 ### Check Apps on the phone
 
 `Apps` lists the selected server's apps. Tap an app to use its interface. Apps without an interface open their tools.
