@@ -265,6 +265,7 @@ How an update treats each computer:
 - If you block internet access during an update, the block stays in place. If Caudra exits during the update, temporary mirror access can last until Caudra checks the running computer again or the computer restarts.
 - Behind such a firewall, Kali downloads from `kali.download`, which the `Kali updates` preset allows, instead of the redirector in the image's sources.
 - Disposables and computers created with `--network none` are skipped.
+- In a computer that [runs sessions](/docs/computers/sessions/#update-caudra-in-a-computer), Caudra itself is updated after the packages and reported on its own. A failed package upgrade does not stop it.
 
 A linked computer is updated through its template. Caudra upgrades the template's draft, stops it, seals the result, tests it in a preview and publishes it as the next version. Linked computers that follow the template get the version at their next start. A pinned computer keeps its version. When the draft was running before the update, Caudra upgrades it but publishes nothing, so your work in the draft is not sealed without you. Stop the draft and update again, or seal and publish it yourself.
 
@@ -272,27 +273,9 @@ A linked computer is updated through its template. Caudra upgrades the template'
 
 When the ticked computers are on several machines, **Update** updates them together. The dialog groups the plan by machine, lists the linked computers on every machine that could restart onto the new versions, and names any machine it could not reach.
 
-### Cache a Caudra build for offline use
+## Run sessions in a computer
 
-Run `caudra computer update --stage-node ARCHIVE --sha256 DIGEST` on the machine that hosts the computers. Use the Linux musl archive for that machine's CPU, including the Linux ARM64 archive on Apple Silicon. Get the expected SHA-256 digest from a trusted release checksum list or your own build system.
-
-Caudra checks that the archive matches its version, source revision and link protocol. It caches the verified archive without downloading anything, starting a computer or granting model access. The command refuses builds without a source revision.
-
-Add `--for-computer ID` to select this build for a stopped computer enrolled with the local hub. Use the ID from `caudra computer list --json`. Caudra installs or repairs the node at the next normal start. Starting the computer for a package upgrade does not install the node.
-
-To repair a running node without rebooting the computer, add `--restart-node REVISION` as well. Use `lifecycle.revision` from the same list. Wait for active turns and jobs to finish first. If you lose the reply, repeat the command with the same revision. A completed restart returns its result without restarting the node again.
-
-The command confirms the installation. The local hub reconnects the node separately. If you enabled the node after the computer started, stop the computer and start it normally once to attach the private disks.
-
-When you ask the hub to prepare a workspace, the node creates `~/workspace` inside the computer if needed. Put projects in that directory. The node checks each directory in the project path and refuses symbolic links. The connection alone does not keep an idle computer running.
-
-### Allow a linked hub to enroll a computer
-
-On the machine that hosts the computer, run `caudra node --forward-computer HUB_ID:COMPUTER_ID`. Use the hub ID from `caudra link list` and the computer ID from `caudra computer list --json`. Repeat the flag for each pair. A name or wildcard does not work.
-
-The flag lets that hub enroll the computer and connect to its managed node. The hub owner still has to enable it. The owner can select a verified build you cached on this machine for the next normal start or restart just the node while the computer runs. The computer keeps its pairing.
-
-Starting `caudra node` without the flag stops forwarding. It does not erase the registration. Forwarding grants neither permission to download a build nor model access.
+Caudra can run inside a computer and work with its files and commands, while your hub keeps the API keys and limits what the computer may spend. [Sessions in computers](/docs/computers/sessions/) covers how to turn it on, allow models, read the transcripts later, and keep the Caudra in each computer up to date.
 
 ## Move and copy computers
 
@@ -321,7 +304,7 @@ How a transfer treats each computer:
 - A linked computer keeps only its `/home`. The new machine gets a [mirror](#mirror-a-template-on-another-machine) of its template first, and the computer keeps the version it was on.
 - A computer that uses a [hub profile](#hub-firewall-profiles) uses the new machine's copy of it. When the hub hasn't given that machine the profile, or its copy has other rules, the computer keeps the rules it had as its own, and the review says why. A computer on a machine's own profile always keeps the rules as its own.
 - Caudra sends what a disk holds, not its size. A home of 8 GiB that holds 200 MB sends about 200 MB and takes about 200 MB on the new machine.
-- A move skips a computer that has Caudra enabled inside it, because its pairing and sessions can't move. You can copy it. The copy keeps the projects and files, and starts without Caudra enabled.
+- A move skips a computer that [runs sessions](/docs/computers/sessions/), because its connection to the hub and its sessions cannot move. You can copy it. The copy keeps the projects and files, and starts with Caudra turned off.
 - Disposables and template drafts are skipped. Copy a template from the **Templates** tab instead.
 - A transfer between two linked machines passes through the hub, so it may be slower. The review marks those computers.
 - One transfer runs at a time.

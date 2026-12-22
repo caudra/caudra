@@ -291,6 +291,10 @@ A card's session stays on its machine and in its project. If the checkout disapp
 
 A [linked TUI](/docs/serve/link-tui/) can serve a session directly. It does not need to move the session first.
 
+### Computers
+
+Tap `Computers` at the top of `Home` to see the computers of your hub and its linked machines. Open one to [run Caudra inside it](/docs/computers/sessions/). You can turn Caudra on, choose its models and limits, start or continue a session, and read the copies your hub keeps while the computer is off. Start disposable computers from the web app.
+
 ### Terminals
 
 The app opens shells on the server and its linked machines. The shell keeps running when you leave the terminal or put the app in the background. When you come back, the app replays the screen but does not repeat clipboard writes, bells, or notifications.
