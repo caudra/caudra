@@ -175,7 +175,7 @@ class ComputersTest {
     @Test fun anApprovalIsAnsweredOnceAndTheTurnCanStop() {
         node = CONNECTED
         answering = """["s1"]"""
-        turn = """{"view":{"turn":{"host":"hub","id":"c1","session":"s1"},"status":{"state":"running"},"events":[],"next":1,"revision":1,
+        turn = """{"view":{"turn":{"host":"hub","id":"c1","session":"s1"},"started_ms":1,"status":{"state":"running"},"events":[],"next":1,"revision":1,
             "asks":[{"id":"a1","tool":"shell","input":"make","scopes":["make"],"cut":false}]}}"""
         openSession()
         waitFor(ALLOW_ONCE)

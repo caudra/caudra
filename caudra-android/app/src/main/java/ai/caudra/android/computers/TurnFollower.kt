@@ -10,22 +10,26 @@ import kotlinx.coroutines.flow.collectLatest
 
 private const val WATCH_RETRY_MS = 3_000L
 
-/** A turn as the app shows it: every event so far, and where the next look starts. `prompt` is null for a turn that
- * began elsewhere, as the hub's events leave it out. */
+/** A turn as the app shows it: every event so far, and where the next look starts. `started` is null until the hub told
+ * of it. `prompt` is null for a turn that began elsewhere, as the hub's events leave it out. */
 internal data class LiveTurn(
-    val session: String, val prompt: String?, val status: TurnStatus = TurnStatus.Running, val events: List<TurnEvent> = emptyList(),
+    val session: String, val prompt: String?, val started: Long? = null, val status: TurnStatus = TurnStatus.Running, val events: List<TurnEvent> = emptyList(),
     val asks: List<Ask> = emptyList(), val next: Long = 0, val revision: Long = 0,
 ) {
     val running get() = status == TurnStatus.Running
 
-    /** This turn with what `view` adds, null when `view` tells of a newer turn in the same session. */
-    fun with(view: TurnView): LiveTurn? = if (view.revision < revision) null
-    else copy(status = view.status, events = events + view.events, asks = view.asks, next = view.next, revision = view.revision)
+    /** This turn with what `view` adds, or the other turn that `view` tells of from its start. */
+    fun with(view: TurnView): LiveTurn {
+        val before = if (started == null || started == view.started) this else LiveTurn(session, null)
+        return before.copy(
+            started = view.started, status = view.status, events = before.events + view.events, asks = view.asks, next = view.next, revision = view.revision,
+        )
+    }
 }
 
 /** The one turn the app follows in a computer. `began` and `ended` hear the turns that start and end here. */
 internal class TurnFollower(
-    private val watch: suspend (session: String, seen: Long, after: Long) -> TurnView,
+    private val watch: suspend (LiveTurn) -> TurnView,
     private val began: () -> Unit = {},
     private val ended: (session: String) -> Unit = {},
 ) {
@@ -41,25 +45,24 @@ internal class TurnFollower(
 
     /** Shows the turn that `view` answers a prompt with. */
     fun follow(view: TurnView, prompt: String) {
-        begin(LiveTurn(view.session, prompt))
-        show(requireNotNull(turn?.with(view)))
+        begin(LiveTurn(view.session, prompt).with(view))
     }
 
-    /** Shows the turn that `session` runs already. */
-    fun attach(session: String) = begin(LiveTurn(session, null))
+    /** Shows the turn that `session` runs already, after the one that shows when it is of that session. */
+    fun attach(session: String) = begin(turn?.takeIf { it.session == session }?.copy(status = TurnStatus.Running) ?: LiveTurn(session, null))
 
     private fun begin(next: LiveTurn) {
-        val before = turn
-        past = if (before?.session == next.session) past + before else emptyList()
-        turn = next
-        lost = null
-        began()
+        show(next)
         begun.value++
     }
 
     private fun show(next: LiveTurn) {
+        val before = turn?.takeIf { it.session == next.session }
+        val other = before == null || before.started != null && before.started != next.started
+        if (other) past = if (before == null) emptyList() else past + before
         turn = next
         lost = null
+        if (other) began()
         if (!next.running) ended(next.session)
     }
 
@@ -71,7 +74,7 @@ internal class TurnFollower(
         while (true) {
             val seen = turn?.takeIf { it.running } ?: return
             val view = try {
-                watch(seen.session, seen.revision, seen.next)
+                watch(seen)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
@@ -86,9 +89,7 @@ internal class TurnFollower(
                 continue
             }
             if (turn !== seen) return
-            val next = seen.with(view)
-            if (next == null) return attach(seen.session)
-            show(next)
+            show(seen.with(view))
         }
     }
 }

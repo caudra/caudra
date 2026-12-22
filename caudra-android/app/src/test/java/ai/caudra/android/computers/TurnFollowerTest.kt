@@ -17,19 +17,21 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
+private data class Look(val session: String, val started: Long?, val seen: Long, val after: Long)
+
 @OptIn(ExperimentalCoroutinesApi::class)
 class TurnFollowerTest {
     private val finished = TurnStatus.Ended(TurnEnd.Finished)
-    private val asked = mutableListOf<Triple<String, Long, Long>>()
+    private val asked = mutableListOf<Look>()
     private val ended = mutableListOf<String>()
     private val answers = ArrayDeque<suspend () -> TurnView>()
-    private val follower = TurnFollower({ session, seen, after ->
-        asked += Triple(session, seen, after)
+    private val follower = TurnFollower({
+        asked += Look(it.session, it.started, it.revision, it.next)
         answers.removeFirstOrNull()?.invoke() ?: awaitCancellation()
     }, ended = ended::add)
 
-    private fun view(revision: Long, text: String, next: Long, status: TurnStatus = TurnStatus.Running, session: String = "s") =
-        TurnView(session, status, listOf(TurnEvent.Said(text)), next, revision, emptyList())
+    private fun view(revision: Long, text: String, next: Long, status: TurnStatus = TurnStatus.Running, session: String = "s", started: Long = 1) =
+        TurnView(session, started, status, listOf(TurnEvent.Said(text)), next, revision, emptyList())
 
     private fun text() = follower.turn!!.events.filterIsInstance<TurnEvent.Said>().joinToString("") { it.text }
 
@@ -39,22 +41,34 @@ class TurnFollowerTest {
         follower.follow(view(2, "a", 4), "prompt")
         backgroundScope.launch { follower.run() }
         runCurrent()
-        assertEquals(listOf(Triple("s", 2L, 4L), Triple("s", 5L, 7L)), asked)
+        assertEquals(listOf(Look("s", 1, 2, 4), Look("s", 1, 5, 7)), asked)
         assertEquals("abc", text())
         assertEquals("prompt", follower.turn?.prompt)
         assertEquals(listOf("s"), ended)
     }
 
-    @Test fun aLowerRevisionIsAnotherTurnReadFromItsStart() = runTest {
-        answers += { view(3, "tail", 2, finished) }
-        answers += { view(3, "whole new answer", 2, finished) }
+    @Test fun anotherTurnOfTheSessionStartsFromNothing() = runTest {
+        answers += { view(9, "new ", 6, started = 2) }
+        answers += { view(10, "answer", 7, finished, started = 2) }
         follower.follow(view(8, "old", 6), "prompt")
         backgroundScope.launch { follower.run() }
         runCurrent()
-        assertEquals(listOf(Triple("s", 8L, 6L), Triple("s", 0L, 0L)), asked)
+        assertEquals(listOf(Look("s", 1, 8, 6), Look("s", 2, 9, 6)), asked)
         assertEquals(listOf("prompt"), follower.past.map { it.prompt })
         assertNull(follower.turn?.prompt)
-        assertEquals("whole new answer", text())
+        assertEquals("new answer", text())
+    }
+
+    @Test fun aSessionThatAnswersAgainShowsAnEndedTurnOnce() = runTest {
+        answers += { view(3, "", 4, finished) }
+        follower.follow(view(3, "a", 4, finished), "prompt")
+        backgroundScope.launch { follower.run() }
+        follower.attach("s")
+        runCurrent()
+        assertEquals(listOf(Look("s", 1, 3, 4)), asked)
+        assertTrue(follower.past.isEmpty())
+        assertEquals("a", text())
+        assertFalse(follower.turn!!.running)
     }
 
     @Test fun aLostConnectionIsRetriedFromWhatShows() = runTest {
@@ -111,6 +125,6 @@ class TurnFollowerTest {
         assertEquals("two", follower.turn?.session)
         assertTrue(follower.turn!!.events.isEmpty())
         assertTrue(follower.past.isEmpty())
-        assertNotNull(asked.single { it.first == "two" })
+        assertNotNull(asked.single { it.session == "two" })
     }
 }

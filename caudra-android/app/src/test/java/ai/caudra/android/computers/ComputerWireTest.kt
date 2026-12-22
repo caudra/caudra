@@ -79,7 +79,7 @@ class ComputerWireTest {
     }
 
     @Test fun everyTurnStateParses() {
-        fun turn(status: String) = parseTurn("""{"view":{"turn":{"host":"h","id":"c","session":"s"},"status":$status,"events":[],"next":2,"revision":3,"asks":[]}}""").status
+        fun turn(status: String) = parseTurn("""{"view":{"turn":{"host":"h","id":"c","session":"s"},"started_ms":1,"status":$status,"events":[],"next":2,"revision":3,"asks":[]}}""").status
         assertEquals(TurnStatus.Running, turn("""{"state":"running"}"""))
         for (end in TurnEnd.entries.filter { it != TurnEnd.Unknown }) {
             assertEquals(TurnStatus.Ended(end), turn("""{"state":"ended","end":{"type":"${end.wire}"},"failure":null}"""))
@@ -98,7 +98,7 @@ class ComputerWireTest {
     @Test fun eventsAndAsksParseAndUnknownEventsAreSkipped() {
         val ask = """{"id":"a","tool":"shell","scopes":["ls"],"input":"ls -l","cut":true}"""
         val view = parseTurn(
-            """{"view":{"turn":{"host":"h","id":"c","session":"s"},"status":{"state":"running"},"next":9,"revision":3,"asks":[$ask],"events":[
+            """{"view":{"turn":{"host":"h","id":"c","session":"s"},"started_ms":8,"status":{"state":"running"},"next":9,"revision":3,"asks":[$ask],"events":[
             {"type":"text","text":"hi"},{"type":"tool_started","id":"t","name":"shell"},{"type":"tool_finished","id":"t","name":"shell","failed":true},
             {"type":"asked","ask":$ask},{"type":"settled","id":"a"},{"type":"compacting"},{"type":"truncated"},{"type":"image","url":"x"}]}}""",
         )
@@ -110,6 +110,7 @@ class ComputerWireTest {
             view.events,
         )
         assertEquals(9L, view.next)
+        assertEquals(8L, view.started)
         assertEquals(listOf(Ask("a", "shell", listOf("ls"), "ls -l", true)), view.asks)
     }
 

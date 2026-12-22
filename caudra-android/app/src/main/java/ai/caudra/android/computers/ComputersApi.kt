@@ -135,9 +135,11 @@ internal class ComputersApi(private val hub: HubCall, private val parsing: Corou
     private fun named(host: String, id: String, session: String) =
         JSONObject().put("turn", JSONObject().put("host", host).put("id", id).put("session", session))
 
-    /** The turn once it changed past revision `seen` or ended, with the events past `after`. */
-    suspend fun watch(host: String, id: String, session: String, seen: Long, after: Long): TurnView =
-        session("watch", named(host, id, session).put("seen", seen).put("after", after), WATCH_SECONDS)
+    /** The turn once it changed past revision `seen` or ended, with the events past `after`. Once another turn runs in
+     * the session than the one that began at `started`, that one at once and from its start. */
+    suspend fun watch(host: String, id: String, session: String, started: Long?, seen: Long, after: Long): TurnView = session(
+        "watch", named(host, id, session).put("started_ms", started ?: JSONObject.NULL).put("seen", seen).put("after", after), WATCH_SECONDS,
+    )
 
     suspend fun answer(host: String, id: String, session: String, ask: String, answer: Approval): TurnView =
         session("answer", named(host, id, session).put("approval", JSONObject().put("id", ask).put("answer", answer.wire)))

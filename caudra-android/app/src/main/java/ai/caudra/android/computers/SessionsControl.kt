@@ -63,7 +63,7 @@ internal class SessionsControl(
         private set
     /** By approval, the person's answer to it. */
     val replies = mutableStateMapOf<String, Reply>()
-    val follower = TurnFollower({ session, seen, after -> api.watch(named(), id, session, seen, after) }, ::turnBegan, ::turnEnded)
+    val follower = TurnFollower({ api.watch(named(), id, it.session, it.started, it.revision, it.next) }, ::turnBegan, ::turnEnded)
     private var pages = 1
     private val known = mutableMapOf<String, OpenSession>()
     private val endedMeanwhile = mutableSetOf<String>()

@@ -34,8 +34,9 @@ internal sealed interface TurnEvent {
 }
 
 /** A turn as the hub answers it. `next` counts the hub's own events, which may be more than `events` holds. */
+/** `started` tells apart the turns of one session. */
 internal data class TurnView(
-    val session: String, val status: TurnStatus, val events: List<TurnEvent>, val next: Long, val revision: Long, val asks: List<Ask>,
+    val session: String, val started: Long, val status: TurnStatus, val events: List<TurnEvent>, val next: Long, val revision: Long, val asks: List<Ask>,
 )
 
 /** A session whose copy the hub keeps. Its times are in seconds since 1970. */
@@ -93,7 +94,7 @@ private fun ask(row: JSONObject) =
 internal fun parseTurn(text: String): TurnView {
     val row = view(text)
     return TurnView(
-        row.getJSONObject("turn").getString("session"), status(row.getJSONObject("status")),
+        row.getJSONObject("turn").getString("session"), row.getLong("started_ms"), status(row.getJSONObject("status")),
         row.objects("events").mapNotNull(::event), row.getLong("next"), row.getLong("revision"), row.objects("asks").map(::ask),
     )
 }

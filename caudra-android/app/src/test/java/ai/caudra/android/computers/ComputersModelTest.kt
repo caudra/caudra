@@ -44,7 +44,7 @@ private class FakeHub : HubCall {
 
     fun computer(id: String = "c1") = """{"id":"$id","name":"dev","state":"$state","lifecycle":{"kind":"independent","boot":$boot,"revision":${boot * 10}}}"""
 
-    fun turn(revision: Int, status: String = "running", text: String = "hi") = """{"view":{"turn":{"host":"$HUB","id":"c1","session":"s1"},
+    fun turn(revision: Int, status: String = "running", text: String = "hi", started: Int = 1) = """{"view":{"turn":{"host":"$HUB","id":"c1","session":"s1"},"started_ms":$started,
         "status":${if (status == "running") """{"state":"running"}""" else """{"state":"ended","end":{"type":"$status"},"failure":null}"""},
         "events":[{"type":"text","text":"$text"}],"next":$revision,"revision":$revision,"asks":[]}}"""
 
@@ -266,7 +266,7 @@ class ComputersModelTest {
     @Test fun openingASessionThatAnswersFollowsItEvenAfterAnEarlierTurnEndedHere() = runTest {
         hub.connected()
         val control = opened()
-        val answers = ArrayDeque(listOf(hub.turn(3, "end_turn", "one"), hub.turn(2, "end_turn", "two")))
+        val answers = ArrayDeque(listOf(hub.turn(3, "end_turn", "one"), hub.turn(2, "end_turn", "two", started = 2)))
         hub.answers["session/watch"] = { answers.removeFirst() }
         hub.answers["archive/list"] = { """{"view":{"state":"list","sessions":[],"answering":${if (answers.isEmpty()) "[]" else "[\"s1\"]"}}}""" }
         control.sessions.open("s1")
