@@ -14,7 +14,7 @@ const JSON_TYPE = "application/json"
 /** How the hub refuses a change made against profiles that moved on since they were read. */
 const STALE_STATUS = 412
 
-const HOLDER_STATUSES = ["applied", "updating", "offline", "failed"] as const
+const HOLDER_STATUSES = ["applied", "updating", "offline", "failed", "unreviewed"] as const
 
 /** How one computer took a hub profile: `ComputerOutcome` in `caudra-computer/src/registry/network.rs`. */
 const computerOutcomeSchema = z.object({ id: z.string(), name: z.string(), status: z.string(), error: z.string().optional() })
@@ -66,6 +66,9 @@ export interface HubProfileChange {
   name?: string
   policy?: FirewallPolicy
   all_nodes?: boolean
+  /** The computers of each machine, by node, whose access change the person saving reviewed. A machine holds back rules
+   * that let a computer outside its list reach more. */
+  reviewed?: Record<string, string[]>
 }
 
 /** Why the hub refused a change, and whether it was because its profiles moved on since they were read. */
@@ -141,8 +144,9 @@ export const RESULTS = "Status on each machine"
 export const NO_RESULTS = "No machine gets this profile."
 export const NOT_MOVABLE = "Only this machine's own profiles move to the hub."
 export const STILL_USED = "Computers still use it."
-export const HOLDER_LABELS: Record<HolderStatus, string> = { applied: "Applied", updating: "Updating", offline: "Pending (offline)", failed: "Failed" }
-export const HOLDER_TONES: Record<HolderStatus, PillTone> = { applied: "ok", updating: "busy", offline: "muted", failed: "error" }
+export const HOLDER_LABELS: Record<HolderStatus, string> = { applied: "Applied", updating: "Updating", offline: "Pending (offline)", failed: "Failed", unreviewed: "Needs review" }
+export const HOLDER_TONES: Record<HolderStatus, PillTone> = { applied: "ok", updating: "busy", offline: "muted", failed: "error", unreviewed: "warn" }
+export const REVIEW_AGAIN = "These rules give more access to computers nobody reviewed, so their machines keep the old rules for them. Review the computers below, then save."
 export const SOURCE_LABELS = { hub: "Hub", detached: "Detached from hub" } as const
 export const SOURCE_DETAILS = {
   hub: "The hub manages this profile. Edit it on the hub.",
@@ -161,7 +165,7 @@ function countText(count: number, one: string, many: string): string {
 /** How `holder` stands with `profile`: a report of an older revision reads as still on its way. */
 export function holderStatus(holder: HubHolder, profile: Pick<HubProfile, "revision">): HolderStatus {
   const current = holder.reported_revision === profile.revision
-  if (current && (holder.status === "applied" || holder.status === "failed")) return holder.status
+  if (current && (holder.status === "applied" || holder.status === "failed" || holder.status === "unreviewed")) return holder.status
   return holder.status === "offline" ? "offline" : "updating"
 }
 
@@ -170,6 +174,7 @@ export function holderDetail(machine: string, holder: HubHolder, status: HolderS
   if (status === "applied") return `${machine} applied it.`
   if (status === "failed") return `${machine} couldn't apply it: ${holder.reason ?? "no reason given."}`
   if (status === "offline") return `${machine} is offline. It applies the profile when it reconnects.`
+  if (status === "unreviewed") return `${machine} kept the old rules on computers nobody reviewed, as these rules give them more access. Open the profile to review them.`
   return `Waiting for ${machine} to apply it.`
 }
 

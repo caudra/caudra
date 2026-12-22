@@ -4,7 +4,7 @@ import { join } from "node:path"
 
 import { bulkSummary } from "../client/src/computers/bulk"
 import { FIREWALL_PROTOCOL } from "../client/src/computers/firewall"
-import { BULK_DONE, SOURCE_LABELS } from "../client/src/computers/hub-firewall"
+import { BULK_DONE, HUB_FIREWALL_PATH, SOURCE_LABELS } from "../client/src/computers/hub-firewall"
 import { linkNode, nodeMachine, runtime, signIn, stop } from "./linked-machine"
 import { openServerPage } from "./settings"
 
@@ -71,6 +71,20 @@ async function removeComputer(page: Page, node: string, name: string) {
   await page.evaluate(async ([key, computers, name]) => {
     await fetch(`${computers}/${name}?stop=true`, { method: "DELETE", headers: { Authorization: `Bearer ${localStorage.getItem(key)}` } })
   }, [DEVICE_TOKEN, nodeComputers(node), name] as const)
+}
+
+/** Opens hub profile `name` to the whole internet through the API without naming any computer as reviewed, as a script
+ * that skips the review would. */
+async function widenUnreviewed(page: Page, name: string) {
+  const failure = await page.evaluate(async ([key, path, name]) => {
+    const headers = { Authorization: `Bearer ${localStorage.getItem(key)}`, "Content-Type": "application/json" }
+    const listing = (await (await fetch(path, { headers })).json()) as { revision: string; profiles: { profile: { id: string; name: string } }[] }
+    const { id } = listing.profiles.find((listed) => listed.profile.name === name)!.profile
+    const policy = { version: 1, mode: "internet", rules: [] }
+    const saved = await fetch(`${path}/profiles/${id}`, { method: "PUT", headers: { ...headers, "If-Match": `"${listing.revision}"` }, body: JSON.stringify({ policy }) })
+    return saved.ok ? null : await saved.text()
+  }, [DEVICE_TOKEN, HUB_FIREWALL_PATH, name] as const)
+  expect(failure).toBeNull()
 }
 
 /** Fails unless the selection bar's last action did all `count` items, which it then names only by number. */
@@ -161,6 +175,27 @@ test("hub firewall profiles reach a linked machine, take over its own, and leave
       await sheet.getByTestId("firewall-consent").click()
       await expectNoOverflow(page)
       await shot(page, "widen", info)
+      await save.click()
+      await expect(sheet.locator(`[data-testid="hub-profile-result"][data-node="${linked.id}"]`)).toHaveAttribute("data-status", "applied", { timeout: SYNC_TIMEOUT })
+      await page.keyboard.press("Escape")
+      await expect(sheet).toBeHidden()
+    })
+
+    await test.step("rules widened without a review wait on the machine until someone reviews its computers", async () => {
+      await widenUnreviewed(page, shared)
+      await page.reload()
+      const holder = hubCard(page, shared).locator(`[data-testid="hub-profile-holder"][data-holder="${linked.id}"]`)
+      await expect(holder).toHaveAttribute("data-status", "unreviewed", { timeout: SYNC_TIMEOUT })
+      await hubCard(page, shared).getByTestId("hub-profile-menu").click()
+      await page.getByTestId("hub-profile-edit").click()
+      const sheet = page.getByTestId("hub-profile-sheet")
+      await expect(sheet.getByTestId("hub-profile-review-again")).toBeVisible()
+      await expect(sheet.getByTestId("firewall-follower").filter({ hasText: follower })).toBeVisible()
+      const save = sheet.getByTestId("hub-profile-save")
+      await expect(save).toBeDisabled()
+      await sheet.getByTestId("firewall-consent").click()
+      await expectNoOverflow(page)
+      await shot(page, "review-again", info)
       await save.click()
       await expect(sheet.locator(`[data-testid="hub-profile-result"][data-node="${linked.id}"]`)).toHaveAttribute("data-status", "applied", { timeout: SYNC_TIMEOUT })
       await page.keyboard.press("Escape")

@@ -275,6 +275,7 @@ fn hub_profile(id: HubFirewallProfileId, revision: u64, policy: Policy) -> HubPr
         policy,
         presets: None,
         adopt: None,
+        reviewed: Vec::new(),
     }
 }
 
@@ -284,7 +285,7 @@ fn applied(report: &MirrorReport) -> Vec<(String, String)> {
             .iter()
             .map(|computer| (computer.name.clone(), computer.status.clone()))
             .collect(),
-        MirrorOutcome::Failed { reason } => panic!("{reason}"),
+        outcome => panic!("{outcome:?}"),
     }
 }
 
@@ -325,8 +326,24 @@ fn a_hub_profile_edit_reaches_running_followers_live_and_a_withdrawal_keeps_the_
             Err(RegistryError::Lifecycle(error)) if matches!(*error, LifecycleError::HubProfile(_))
         ));
 
-        let second = computers
+        let unreviewed = computers
             .sync_hub_profiles(HUB, TENURE, &[hub_profile(id, 2, Policy::internet())])
+            .await
+            .unwrap();
+        assert!(
+            matches!(&unreviewed[0].outcome, MirrorOutcome::Unreviewed { computers } if computers[0].id == computer.record.id)
+        );
+        assert_eq!(
+            fixture.backend.enforced_policy(NAME),
+            Some(Policy::offline())
+        );
+        let reviewed = HubProfile {
+            reviewed: vec![computer.record.id],
+            ..hub_profile(id, 2, Policy::internet())
+        };
+
+        let second = computers
+            .sync_hub_profiles(HUB, TENURE, &[reviewed])
             .await
             .unwrap();
 
@@ -387,7 +404,7 @@ fn a_hub_profile_this_machine_cannot_read_fails_and_keeps_the_copy(
                 );
                 Some(reason.clone())
             }
-            MirrorOutcome::Applied { .. } => None,
+            MirrorOutcome::Applied { .. } | MirrorOutcome::Unreviewed { .. } => None,
         }
     })
 }

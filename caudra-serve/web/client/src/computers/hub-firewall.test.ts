@@ -20,6 +20,8 @@ const LISTING: HubFirewallListing = { revision: STORE_REVISION, profiles: [{ pro
 test.each([
   ["a current report", HOLDER, "applied"],
   ["a current failure", { ...HOLDER, status: "failed", reason: "no" }, "failed"],
+  ["a current hold back", { ...HOLDER, status: "unreviewed" }, "unreviewed"],
+  ["a hold back of an older revision", { ...HOLDER, status: "unreviewed", reported_revision: REVISION - 1 }, "updating"],
   ["a report of an older revision", { ...HOLDER, reported_revision: REVISION - 1 }, "updating"],
   ["an older report while offline", { ...HOLDER, status: "offline", reported_revision: REVISION - 1 }, "offline"],
   ["an open sync without a report", { ...HOLDER, status: "updating", reported_revision: undefined }, "updating"],

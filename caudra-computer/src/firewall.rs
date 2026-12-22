@@ -31,7 +31,8 @@ pub struct Policy {
     pub rules: Vec<Rule>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Ordered by how much a computer reaches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Mode {
     Offline,
@@ -222,6 +223,25 @@ impl Policy {
             },
             warnings,
         })
+    }
+
+    /// Whether `next` lets a computer reach anything this policy does not: a wider mode, or a
+    /// rule none of this policy's rules covers.
+    pub fn widens(&self, next: &Self) -> Result<bool, FirewallError> {
+        let (before, _) = self.effective()?;
+        let (after, _) = next.effective()?;
+        let reach = |policy: &Self, entries: &[Entry<'_>]| match policy.mode {
+            Mode::Restricted if entries.is_empty() => Mode::Offline,
+            mode => mode,
+        };
+        let (from, to) = (reach(self, &before), reach(next, &after));
+        if from != to {
+            return Ok(to > from);
+        }
+        Ok(to == Mode::Restricted
+            && after
+                .iter()
+                .any(|entry| !before.iter().any(|held| held.covers(entry))))
     }
 
     pub fn check(

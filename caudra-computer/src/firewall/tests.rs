@@ -4,8 +4,8 @@ use std::net::IpAddr;
 use test_case::test_case;
 
 use super::{
-    DNS, FirewallError, MAX_RULES, Policy, Protocol, Reason, Rule, Warning, WarningKind, presets,
-    unknown_preset,
+    DNS, FirewallError, MAX_RULES, PUBLIC_ADDRESSES, Policy, Protocol, Reason, Rule, Warning,
+    WarningKind, presets, unknown_preset,
 };
 
 const NAME: &str = "packages.example.com";
@@ -420,6 +420,17 @@ fn equal_policies_share_a_digest_whatever_their_spelling() {
         normalized.digest().unwrap(),
         Policy::offline().digest().unwrap()
     );
+}
+
+#[test_case(Policy::offline(), Policy::internet(), true ; "offline_to_internet")]
+#[test_case(Policy::internet(), Policy::restricted(vec![https(NAME)]), false ; "internet_to_restricted")]
+#[test_case(Policy::restricted(Vec::new()), Policy::offline(), false ; "empty_restricted_to_offline")]
+#[test_case(Policy::offline(), Policy::restricted(vec![https(NAME)]), true ; "offline_to_a_rule")]
+#[test_case(Policy::restricted(vec![https(NAME)]), Policy::restricted(vec![https(OTHER)]), true ; "another_destination")]
+#[test_case(Policy::restricted(vec![https(NAME), https(OTHER)]), Policy::restricted(vec![https(OTHER)]), false ; "fewer_destinations")]
+#[test_case(Policy::restricted(vec![https(PUBLIC_ADDRESSES)]), Policy::restricted(vec![https(NAME)]), false ; "covered_by_public")]
+fn a_policy_widens_when_it_reaches_more(before: Policy, next: Policy, widens: bool) {
+    assert_eq!(before.widens(&next).unwrap(), widens);
 }
 
 #[test]

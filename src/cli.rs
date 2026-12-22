@@ -2467,7 +2467,8 @@ pub enum HubFirewallAction {
         #[arg(long)]
         all: bool,
     },
-    /// Rename a hub profile or replace its rules. Every machine that holds it applies the change
+    /// Rename a hub profile or replace its rules. Every machine that holds it applies the change.
+    /// Rules that let computers reach more list those computers first and ask to confirm
     Edit {
         /// The profile's id, as caudra serve firewall list prints it
         id: String,
@@ -2475,6 +2476,19 @@ pub enum HubFirewallAction {
         name: Option<String>,
         #[command(flatten)]
         rules: HubFirewallRules,
+        /// Save without asking after listing the computers whose access widens. Required
+        /// outside a terminal
+        #[arg(long)]
+        confirm: bool,
+    },
+    /// Let the computers a machine held back a hub profile's rules for take them, after listing
+    /// them. Machines hold back rules that let computers nobody reviewed reach more
+    Review {
+        /// The profile's id, as caudra serve firewall list prints it
+        id: String,
+        /// Save without asking after listing the computers. Required outside a terminal
+        #[arg(long)]
+        confirm: bool,
     },
     /// Give a hub profile to machines: node ids from caudra serve nodes list, or self for this hub
     Assign {
@@ -3309,8 +3323,8 @@ mod tests {
         "create_hub_profile_for_all_machines"
     )]
     #[test_case(
-        &["caudra", "serve", "firewall", "edit", HUB_PROFILE_ID, "--policy-file", POLICY_FILE],
-        ServeAction::Firewall { action: HubFirewallAction::Edit { id: HUB_PROFILE_ID.to_owned(), name: None, rules: HubFirewallRules { policy: None, policy_file: Some(PathBuf::from(POLICY_FILE)) } } } ;
+        &["caudra", "serve", "firewall", "edit", HUB_PROFILE_ID, "--policy-file", POLICY_FILE, "--confirm"],
+        ServeAction::Firewall { action: HubFirewallAction::Edit { id: HUB_PROFILE_ID.to_owned(), name: None, rules: HubFirewallRules { policy: None, policy_file: Some(PathBuf::from(POLICY_FILE)) }, confirm: true } } ;
         "edit_hub_profile_rules_from_a_file"
     )]
     #[test_case(

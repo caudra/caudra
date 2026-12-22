@@ -136,6 +136,11 @@ pub struct HubProfile {
     pub presets: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adopt: Option<AdoptedProfile>,
+    /// The computers of this machine someone reviewed taking these rules. A copy whose rules
+    /// would let a computer reach more takes them only while every computer following it is
+    /// among these.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reviewed: Vec<ComputerId>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -154,12 +159,14 @@ pub struct MirrorReport {
     pub outcome: MirrorOutcome,
 }
 
-/// Applied, with how each computer that follows the copy stands now, or failed and why. A failed
-/// copy keeps the rules it held.
+/// Applied, with how each computer that follows the copy stands now; held back, as the rules
+/// would let a computer nobody reviewed reach more, with the computers that follow the copy;
+/// or failed and why. A copy held back or failed keeps the rules it held.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum MirrorOutcome {
     Applied { computers: Vec<ComputerOutcome> },
+    Unreviewed { computers: Vec<ComputerOutcome> },
     Failed { reason: String },
 }
 
@@ -767,12 +774,12 @@ impl Computers {
             .await?;
         detached(hub, &synced.detached);
         for (plan, profile) in synced.plans.into_iter().zip(taken) {
-            let outcome = match self.mirror(&plan, profile).await {
-                Ok(computers) => MirrorOutcome::Applied { computers },
-                Err(error) => MirrorOutcome::Failed {
-                    reason: error.to_string(),
-                },
-            };
+            let outcome =
+                self.mirror(&plan, profile)
+                    .await
+                    .unwrap_or_else(|error| MirrorOutcome::Failed {
+                        reason: error.to_string(),
+                    });
             tracing::info!(%hub, profile = %profile.id, revision = profile.revision, changed = matches!(plan, MirrorPlan::Changed(_)), ?outcome, "updated a hub firewall profile");
             reports.push(MirrorReport {
                 id: profile.id,
@@ -783,13 +790,13 @@ impl Computers {
         Ok(reports)
     }
 
-    /// Replaces the policy of a changed copy, and answers how each computer that follows it
-    /// stands.
+    /// Replaces the policy of a changed copy, unless that lets a computer nobody reviewed reach
+    /// more, and answers how each computer that follows it stands.
     async fn mirror(
         &self,
         plan: &MirrorPlan,
         profile: &HubProfile,
-    ) -> Result<Vec<ComputerOutcome>, RegistryError> {
+    ) -> Result<MirrorOutcome, RegistryError> {
         let copy = plan.profile();
         let mut targets = Vec::new();
         let mut followers = Vec::new();
@@ -805,11 +812,15 @@ impl Computers {
                 followers.push(computer);
             }
         }
+        let ids: Vec<ComputerId> = targets.iter().map(|target| target.id).collect();
+        let held_back = unreviewed(plan, profile, &ids)?;
         let views = match plan {
-            MirrorPlan::Changed(_) if !targets.is_empty() && !self.backend.supports_firewall() => {
+            MirrorPlan::Changed(_)
+                if !held_back && !targets.is_empty() && !self.backend.supports_firewall() =>
+            {
                 return Err(RegistryError::Invalid(UNAVAILABLE.to_owned()));
             }
-            MirrorPlan::Changed(_) => {
+            MirrorPlan::Changed(_) if !held_back => {
                 let digest = Some(profile.digest.clone());
                 self.apply_shared(
                     copy.id,
@@ -829,8 +840,34 @@ impl Computers {
                 Value::Array(views)
             }
         };
-        serde_json::from_value(views).map_err(|error| RegistryError::Invalid(error.to_string()))
+        let computers = serde_json::from_value(views)
+            .map_err(|error| RegistryError::Invalid(error.to_string()))?;
+        Ok(match held_back {
+            true => MirrorOutcome::Unreviewed { computers },
+            false => MirrorOutcome::Applied { computers },
+        })
     }
+}
+
+/// Whether `plan` changes a copy's rules to `profile`'s, which let a computer reach more, while
+/// one of `followers` is not among the computers reviewed to take them.
+fn unreviewed(
+    plan: &MirrorPlan,
+    profile: &HubProfile,
+    followers: &[ComputerId],
+) -> Result<bool, RegistryError> {
+    let MirrorPlan::Changed(copy) = plan else {
+        return Ok(false);
+    };
+    let unseen: Vec<&ComputerId> = followers
+        .iter()
+        .filter(|follower| !profile.reviewed.contains(follower))
+        .collect();
+    if unseen.is_empty() || !Policy::parse(&copy.policy)?.widens(&profile.policy)? {
+        return Ok(false);
+    }
+    tracing::warn!(profile = %profile.id, revision = profile.revision, computers = ?unseen, "held back hub firewall rules that would let computers nobody reviewed reach more");
+    Ok(true)
 }
 
 /// [`Computers::sync_hub_profiles`] on a machine whose runtime is not installed, where no computer
@@ -862,9 +899,10 @@ pub fn sync_stored_hub_profiles(
                 followers.push(record);
             }
         }
+        let ids: Vec<ComputerId> = followers.iter().map(|record| record.id).collect();
+        let held_back = unreviewed(&plan, profile, &ids)?;
         let applied = match plan {
-            MirrorPlan::Changed(_) => {
-                let ids: Vec<ComputerId> = followers.iter().map(|record| record.id).collect();
+            MirrorPlan::Changed(_) if !held_back => {
                 let policy = profile.policy.to_json()?;
                 store.update_mirror(
                     copy.id,
@@ -877,18 +915,18 @@ pub fn sync_stored_hub_profiles(
             }
             _ => Ok(()),
         };
+        let computers = followers
+            .into_iter()
+            .map(|record| ComputerOutcome {
+                id: record.id,
+                name: record.name.clone(),
+                status: NEXT_START.to_owned(),
+                error: None,
+            })
+            .collect();
         let outcome = match applied {
-            Ok(()) => MirrorOutcome::Applied {
-                computers: followers
-                    .into_iter()
-                    .map(|record| ComputerOutcome {
-                        id: record.id,
-                        name: record.name.clone(),
-                        status: NEXT_START.to_owned(),
-                        error: None,
-                    })
-                    .collect(),
-            },
+            Ok(()) if held_back => MirrorOutcome::Unreviewed { computers },
+            Ok(()) => MirrorOutcome::Applied { computers },
             Err(error) => MirrorOutcome::Failed {
                 reason: error.to_string(),
             },

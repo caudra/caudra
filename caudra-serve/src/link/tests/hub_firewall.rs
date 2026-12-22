@@ -39,9 +39,11 @@ const UNKNOWN_PRESETS: &str = "github@9";
 const UNKNOWN_PRESET_REASON: &str = "unknown preset github@9";
 const RESTRICTED: &str = "restricted";
 const OFFLINE: &str = "offline";
+const INTERNET: &str = "internet";
 const LIVE: &str = "live";
 const APPLIED: &str = "applied";
 const FAILED: &str = "failed";
+const UNREVIEWED: &str = "unreviewed";
 const OFFLINE_STATUS: &str = "offline";
 const HUB_SOURCE: &str = "hub";
 const DETACHED_SOURCE: &str = "detached";
@@ -61,6 +63,10 @@ fn offline() -> Value {
 
 fn restricted() -> Value {
     json!({ "version": 1, "mode": RESTRICTED, "rules": [] })
+}
+
+fn internet() -> Value {
+    json!({ "version": 1, "mode": INTERNET, "rules": [] })
 }
 
 fn links(rig: &Rig) -> Arc<LinkHub> {
@@ -308,6 +314,27 @@ fn a_given_profile_reaches_the_node_and_an_edit_applies_live() {
     assert_eq!(view["policy"]["mode"], RESTRICTED);
     assert_eq!(view["profile"], copy["id"]);
     assert_eq!(view["status"], LIVE);
+}
+
+/// An edit that lets the node's computer reach more waits on the node until a save names that
+/// computer as reviewed.
+#[test]
+fn a_wider_edit_waits_until_the_computers_that_take_it_are_reviewed() {
+    let (linked, _service, id, computer) = following();
+    let rig = &linked.rig;
+
+    at_now(rig, Method::PUT, &id, Some(json!({ "policy": internet() })));
+
+    let held = until_held(rig, &id, &linked.id, UNREVIEWED, 2);
+    assert_eq!(held["computers"][0]["id"], computer["id"]);
+    assert_eq!(computer_view(&linked, &computer)["policy"]["mode"], OFFLINE);
+    let reviewed = json!({ linked.id.as_str(): [computer["id"]] });
+    at_now(rig, Method::PUT, &id, Some(json!({ "reviewed": reviewed })));
+    until_held(rig, &id, &linked.id, APPLIED, 3);
+    assert_eq!(
+        computer_view(&linked, &computer)["policy"]["mode"],
+        INTERNET
+    );
 }
 
 /// A node that drops its link keeps its copy as it was, shows as offline, and takes the edit

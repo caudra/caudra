@@ -236,9 +236,9 @@ pub use link::{
 };
 #[cfg(caudra_computers)]
 pub use link::{
-    HubProfileEdit, HubRules, NO_HUB_PROFILES_LINE, assign_hub_firewall, create_hub_firewall,
-    edit_hub_firewall, hub_firewall_lines, hub_firewall_profile_lines, import_hub_firewall,
-    remove_hub_firewall,
+    HubFirewallReview, HubProfileEdit, HubRules, NO_HUB_PROFILES_LINE, assign_hub_firewall,
+    create_hub_firewall, edit_hub_firewall, hub_firewall_lines, hub_firewall_profile_lines,
+    import_hub_firewall, remove_hub_firewall, review_hub_firewall,
 };
 #[cfg(unix)]
 pub use node_instance::{NODE_RECORD_FILE, NodeRecord, read_node_record, restart_node};

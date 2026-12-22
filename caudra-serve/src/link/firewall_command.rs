@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use caudra_computer::firewall::Policy;
 use caudra_storage::computers::FirewallProfileId;
-use caudra_storage::id::{Node, canonical_id};
+use caudra_storage::id::{ComputerId, Node, canonical_id};
 use http::Method;
 use serde::{Deserialize, Serialize};
 
@@ -29,6 +29,14 @@ const FIREWALL_PROFILE_KIND: &str = "firewall_profile";
 const LOCAL_SOURCE: &str = "local";
 const KEPT_ACCESS: &str =
     "Its computers keep the same access. Change it from now on with: caudra serve firewall edit";
+const WIDENS: &str = "The new rules let computers reach more. Computers that use the profile now:";
+const HELD_BACK: &str =
+    "These machines held back the profile's rules until you review the computers that use it:";
+const UNREPORTED: &str =
+    "hasn't reported which computers use it. Any that do keep their access until you review them";
+const NO_FOLLOWERS: &str = "no computers";
+const UNREVIEWED: &str =
+    "held back: computers changed since review. Review them with: caudra serve firewall review";
 
 /// What a hub profile's rules are: a policy, or presets the hub expands, kept by name.
 #[derive(Debug, Clone, Serialize)]
@@ -47,6 +55,27 @@ pub struct HubProfileEdit {
     pub rules: Option<HubRules>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub all_nodes: Option<bool>,
+    /// The computers reviewed on each machine, which [`edit_hub_firewall`] takes from its
+    /// review.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reviewed: Option<BTreeMap<String, Vec<ComputerId>>>,
+}
+
+impl HubProfileEdit {
+    /// Whether it changes nothing, so that saving it only lets computers a machine held back the
+    /// rules for take them.
+    pub fn reviews_only(&self) -> bool {
+        self.name.is_none() && self.rules.is_none() && self.all_nodes.is_none()
+    }
+}
+
+/// What saving an edit does to computers, read with the hub's profiles at `revision`.
+pub struct HubFirewallReview {
+    /// On each machine that holds the profile, the computers whose access widens or that held
+    /// back its rules until reviewed. `None` when no computer needs a review.
+    pub preview: Option<String>,
+    revision: String,
+    reviewed: Option<BTreeMap<String, Vec<ComputerId>>>,
 }
 
 #[derive(Serialize)]
@@ -194,22 +223,97 @@ pub fn create_hub_firewall(
     ))
 }
 
-/// Changes hub profile `id` as the hub has it now, and answers what `caudra serve firewall edit`
-/// prints.
-pub fn edit_hub_firewall(
+/// What saving `edit` of hub profile `id` does to computers, as each machine last said: with
+/// rules that let a computer reach more, every machine that holds it. An `edit` that changes
+/// nothing reviews the machines that held back the profile's rules until reviewed.
+pub fn review_hub_firewall(
     running: &Running,
     id: &str,
     edit: &HubProfileEdit,
-) -> Result<String, ServeError> {
+) -> Result<HubFirewallReview, ServeError> {
     let client = Client::new()?;
     let listing = read(&client, running)?;
-    let saved: Saved = client
+    let listed = listing
+        .profiles
+        .iter()
+        .find(|listed| listed.profile.id.to_string() == id)
+        .ok_or_else(|| ServeError::NoSuchHubFirewallProfile { id: id.to_owned() })?;
+    let next = match &edit.rules {
+        Some(HubRules::Policy(policy)) => Some(policy.clone()),
+        Some(HubRules::Presets(presets)) => Policy::from_presets(presets).ok(),
+        None => None,
+    };
+    let widens = next.is_some_and(|next| listed.profile.policy.widens(&next).unwrap_or(true));
+    let held: Vec<&Holder> = listed
+        .holders
+        .iter()
+        .filter(|holder| {
+            widens || (edit.reviews_only() && holder.status == HolderStatus::Unreviewed)
+        })
+        .collect();
+    if held.is_empty() {
+        return Ok(HubFirewallReview {
+            preview: None,
+            revision: listing.revision,
+            reviewed: None,
+        });
+    }
+    let labels = labels(&client, running)?;
+    let mut reviewed = match widens {
+        true => BTreeMap::new(),
+        false => listed.profile.reviewed.clone(),
+    };
+    let lines: Vec<String> = held
+        .iter()
+        .map(|holder| {
+            reviewed.insert(
+                holder.node.clone(),
+                holder
+                    .computers
+                    .iter()
+                    .map(|computer| computer.id)
+                    .collect(),
+            );
+            let machine = machine(&holder.node, &labels);
+            let names: Vec<&str> = holder
+                .computers
+                .iter()
+                .map(|computer| computer.name.as_str())
+                .collect();
+            match (holder.reported_revision, names.is_empty()) {
+                (None, _) => format!("  {machine}: {UNREPORTED}"),
+                (Some(_), true) => format!("  {machine}: {NO_FOLLOWERS}"),
+                (Some(_), false) => format!("  {machine}: {}", names.join(", ")),
+            }
+        })
+        .collect();
+    let heading = if widens { WIDENS } else { HELD_BACK };
+    Ok(HubFirewallReview {
+        preview: Some(format!("{heading}\n{}", lines.join("\n"))),
+        revision: listing.revision,
+        reviewed: Some(reviewed),
+    })
+}
+
+/// Saves `edit` of hub profile `id`, as `review` read the hub, with the computers it named as
+/// reviewed, and answers what `caudra serve firewall edit` or `review` prints.
+pub fn edit_hub_firewall(
+    running: &Running,
+    id: &str,
+    edit: HubProfileEdit,
+    review: HubFirewallReview,
+) -> Result<String, ServeError> {
+    let edit = HubProfileEdit {
+        reviewed: review.reviewed,
+        ..edit
+    };
+    let saved: Saved = Client::new()?
         .json_at(
             &running.record,
             Method::PUT,
             &profile_path(id),
-            &listing.revision,
-            Some(edit),
+            &review.revision,
+            Some(&edit),
             REQUEST_TIMEOUT,
         )
         .map_err(refused)?;
@@ -436,7 +540,7 @@ fn listed_lines(listed: &ListedProfile, labels: &BTreeMap<String, String>, full:
         lines.push(format!("  {NO_MACHINES}"));
     }
     for holder in &listed.holders {
-        lines.push(holder_line(holder, labels));
+        lines.push(holder_line(holder, &listed.profile, labels));
         if full {
             lines.extend(
                 holder
@@ -454,11 +558,16 @@ fn listed_lines(listed: &ListedProfile, labels: &BTreeMap<String, String>, full:
     lines.join("\n")
 }
 
-fn holder_line(holder: &Holder, labels: &BTreeMap<String, String>) -> String {
+fn holder_line(
+    holder: &Holder,
+    profile: &HubFirewallProfile,
+    labels: &BTreeMap<String, String>,
+) -> String {
     let status = status_text(holder.status);
     let machine = machine(&holder.node, labels);
     match (&holder.reason, holder.status) {
         (Some(reason), HolderStatus::Failed) => format!("  {machine}: {status}: {reason}"),
+        (_, HolderStatus::Unreviewed) => format!("  {machine}: {status} {}", profile.id),
         _ => format!("  {machine}: {status}"),
     }
 }
@@ -469,6 +578,7 @@ fn status_text(status: HolderStatus) -> &'static str {
         HolderStatus::Updating => "updating",
         HolderStatus::Offline => "pending (offline)",
         HolderStatus::Failed => "failed",
+        HolderStatus::Unreviewed => UNREVIEWED,
     }
 }
 

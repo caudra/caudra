@@ -23,7 +23,7 @@ use caudra_computer::registry::{
 use caudra_link::LinkError;
 use caudra_storage::auth::now_millis;
 use caudra_storage::computers::FirewallProfileId;
-use caudra_storage::id::HubFirewallProfileId;
+use caudra_storage::id::{ComputerId, HubFirewallProfileId};
 use caudra_storage::private_file::{PrivateFile, PrivateFileError};
 use http::{HeaderMap, StatusCode};
 use serde::{Deserialize, Serialize};
@@ -55,6 +55,8 @@ const MAX_REASON_CHARS: usize = 512;
 /// How many computers of one holder's report the hub keeps for each profile.
 const MAX_REPORTED_COMPUTERS: usize = 256;
 const MAX_STATUS_CHARS: usize = 32;
+/// How many computers, over every machine, one save of a profile names as reviewed.
+const MAX_REVIEWED: usize = 1024;
 const IMPORT_WITHIN: Duration = Duration::from_secs(30);
 const LOCAL_SOURCE: &str = "local";
 const KIND_FIELD: &str = "kind";
@@ -97,6 +99,11 @@ pub(crate) struct HubFirewallProfile {
     pub all_nodes: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub imported_from: Option<ImportedFrom>,
+    /// The computers of each machine, by node, someone reviewed taking these rules. A machine
+    /// holds back rules that let a computer reach more unless every computer following its copy
+    /// is among them.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub reviewed: BTreeMap<String, Vec<ComputerId>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -126,6 +133,7 @@ impl HubFirewallProfile {
                     profile: imported.profile,
                     revision: imported.revision,
                 }),
+            reviewed: self.reviewed.get(node).cloned().unwrap_or_default(),
         }
     }
 }
@@ -199,22 +207,28 @@ fn bounded(outcome: MirrorOutcome) -> MirrorOutcome {
         MirrorOutcome::Failed { reason } => MirrorOutcome::Failed {
             reason: clipped(reason, MAX_REASON_CHARS),
         },
-        MirrorOutcome::Applied { computers } => {
-            let mut seen = HashSet::new();
-            let computers = computers
-                .into_iter()
-                .filter(|computer| seen.insert(computer.id))
-                .take(MAX_REPORTED_COMPUTERS)
-                .map(|computer| ComputerOutcome {
-                    id: computer.id,
-                    name: clipped(computer.name, MAX_NAME_CHARS),
-                    status: clipped(computer.status, MAX_STATUS_CHARS),
-                    error: computer.error.map(|error| clipped(error, MAX_REASON_CHARS)),
-                })
-                .collect();
-            MirrorOutcome::Applied { computers }
-        }
+        MirrorOutcome::Applied { computers } => MirrorOutcome::Applied {
+            computers: bounded_computers(computers),
+        },
+        MirrorOutcome::Unreviewed { computers } => MirrorOutcome::Unreviewed {
+            computers: bounded_computers(computers),
+        },
     }
+}
+
+fn bounded_computers(computers: Vec<ComputerOutcome>) -> Vec<ComputerOutcome> {
+    let mut seen = HashSet::new();
+    computers
+        .into_iter()
+        .filter(|computer| seen.insert(computer.id))
+        .take(MAX_REPORTED_COMPUTERS)
+        .map(|computer| ComputerOutcome {
+            id: computer.id,
+            name: clipped(computer.name, MAX_NAME_CHARS),
+            status: clipped(computer.status, MAX_STATUS_CHARS),
+            error: computer.error.map(|error| clipped(error, MAX_REASON_CHARS)),
+        })
+        .collect()
 }
 
 fn clipped(text: String, chars: usize) -> String {
@@ -305,6 +319,7 @@ impl HubFirewallStore {
             updated_ms: now_millis(),
             all_nodes,
             imported_from,
+            reviewed: BTreeMap::new(),
         };
         let saved = self.save(|stored| {
             if expected.is_some_and(|expected| expected != stored.revision) {
@@ -323,7 +338,8 @@ impl HubFirewallStore {
     }
 
     /// Changes profile `id` as `change` asks while the store is at `expected`. Its revision
-    /// moves on when its name or rules changed.
+    /// moves on when its name, rules, or reviewed computers changed, so each holder's report of
+    /// the last revision reads as on its way until the holder took the change.
     pub(super) fn update(
         &self,
         expected: u64,
@@ -332,6 +348,13 @@ impl HubFirewallStore {
     ) -> Result<(u64, HubFirewallProfile), FirewallFailure> {
         let name = change.name.as_deref().map(checked_name).transpose()?;
         let rules = change.rules()?;
+        if change
+            .reviewed
+            .as_ref()
+            .is_some_and(|reviewed| reviewed.values().map(Vec::len).sum::<usize>() > MAX_REVIEWED)
+        {
+            return Err(FirewallFailure::TooManyReviewed);
+        }
         let digest = rules
             .as_ref()
             .map(|rules| rules.policy.digest().map_err(FirewallFailure::invalid))
@@ -363,7 +386,15 @@ impl HubFirewallStore {
                 edited.presets.clone_from(&rules.presets);
                 edited.digest.clone_from(digest);
             }
-            if edited.name != profile.name || edited.digest != profile.digest {
+            match &change.reviewed {
+                Some(reviewed) => edited.reviewed.clone_from(reviewed),
+                None if edited.digest != profile.digest => edited.reviewed.clear(),
+                None => {}
+            }
+            if edited.name != profile.name
+                || edited.digest != profile.digest
+                || edited.reviewed != profile.reviewed
+            {
                 edited.revision += 1;
                 edited.updated_ms = now_millis();
             }
@@ -480,6 +511,10 @@ pub(crate) struct ProfileChange {
     pub presets: Option<String>,
     #[serde(default)]
     pub all_nodes: Option<bool>,
+    /// The computers of each machine, by node, the person saving reviewed taking the rules.
+    /// Without it, a change of rules leaves none reviewed.
+    #[serde(default)]
+    pub reviewed: Option<BTreeMap<String, Vec<ComputerId>>>,
 }
 
 impl ProfileChange {
@@ -516,13 +551,15 @@ struct NodeProfile {
     source: Value,
 }
 
-/// How a holder stands with a profile: it applied or could not apply its revision now, its
-/// sync is open and it has not said so yet, or it is not linked.
+/// How a holder stands with a profile: it applied or could not apply its revision now, it held
+/// it back as it lets computers nobody reviewed reach more, its sync is open and it has not said
+/// so yet, or it is not linked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum HolderStatus {
     Applied,
     Failed,
+    Unreviewed,
     Updating,
     Offline,
 }
@@ -579,6 +616,7 @@ pub(super) enum FirewallFailure {
     InvalidName,
     Invalid(String),
     TooMany,
+    TooManyReviewed,
     NotLocal,
     NodeReply,
 }
@@ -635,6 +673,11 @@ impl IntoResponse for FirewallFailure {
             Self::InvalidName => refused(StatusCode::BAD_REQUEST, INVALID_NAME, INVALID_NAME_KIND),
             Self::Invalid(error) => refused(StatusCode::BAD_REQUEST, &error, INVALID_POLICY_KIND),
             Self::TooMany => refused(StatusCode::CONFLICT, TOO_MANY, TOO_MANY_KIND),
+            Self::TooManyReviewed => refused(
+                StatusCode::BAD_REQUEST,
+                &format!("Review at most {MAX_REVIEWED} computers in one save"),
+                TOO_MANY_KIND,
+            ),
             Self::NotLocal => refused(StatusCode::CONFLICT, NOT_LOCAL, NOT_LOCAL_KIND),
             Self::NodeReply => refused(StatusCode::BAD_GATEWAY, NODE_REPLY, NODE_REPLY_KIND),
         }
@@ -921,12 +964,15 @@ fn holder(
     let status = match (current.map(|report| &report.outcome), syncing) {
         (Some(MirrorOutcome::Applied { .. }), _) => HolderStatus::Applied,
         (Some(MirrorOutcome::Failed { .. }), _) => HolderStatus::Failed,
+        (Some(MirrorOutcome::Unreviewed { .. }), _) => HolderStatus::Unreviewed,
         (None, true) => HolderStatus::Updating,
         (None, false) => HolderStatus::Offline,
     };
     let (reason, computers) = match report.map(|report| &report.outcome) {
         Some(MirrorOutcome::Failed { reason }) => (Some(reason.clone()), Vec::new()),
-        Some(MirrorOutcome::Applied { computers }) => (None, computers.clone()),
+        Some(MirrorOutcome::Applied { computers } | MirrorOutcome::Unreviewed { computers }) => {
+            (None, computers.clone())
+        }
         None => (None, Vec::new()),
     };
     Holder {

@@ -48,6 +48,7 @@ import {
   NO_RESULTS,
   PROFILE_GONE,
   RESULTS,
+  REVIEW_AGAIN,
   SAVE,
   savedText,
   SAVING,
@@ -105,8 +106,8 @@ function HolderPill({ holder, profile }: { holder: HubHolder; profile: HubProfil
 function HolderProblem({ holder, profile }: { holder: HubHolder; profile: HubProfile }) {
   const name = useApp((state) => holderName(state, holder.node))
   const status = holderStatus(holder, profile)
-  if (status !== "failed") return null
-  return <p className="text-xs text-destructive" data-testid="hub-profile-holder-error">{holderDetail(name, holder, status)}</p>
+  if (status !== "failed" && status !== "unreviewed") return null
+  return <p className={status === "failed" ? "text-xs text-destructive" : "text-xs text-amber-700 dark:text-amber-400"} data-testid="hub-profile-holder-error" data-status={status}>{holderDetail(name, holder, status)}</p>
 }
 
 function HubProfileCard({ listed, edit, remove }: { listed: ListedHubProfile; edit: () => void; remove: () => void }) {
@@ -240,7 +241,10 @@ function HubProfileSheet({ id, close }: { id: string | null; close: () => void }
   const typedName = name.trim()
   const nameProblem = name === "" && creating ? null : typedName === "" || [...typedName].length > MAX_PROFILE_NAME ? PROFILE_NAME_PROBLEM : !nameFree(listing, typedName, editor.profileId) ? NAME_TAKEN : null
   const policyChanged = current === undefined || !samePolicy(current.policy, draft)
-  const changed = creating || policyChanged || typedName !== current?.name || editor.machinesChanged
+  const reviewAgain = current !== undefined && (editor.listed?.holders.some((holder) => holderStatus(holder, current) === "unreviewed") ?? false)
+  const reviewing = !creating && (policyChanged || reviewAgain)
+  const reviewed = reviewing ? Object.fromEntries(followers.map((machine) => [machine.node, machine.followers.map((follower) => follower.id)])) : null
+  const changed = creating || policyChanged || reviewAgain || typedName !== current?.name || editor.machinesChanged
   const access = useAccessReview(followers.flatMap((machine) => machine.followers), draft, editor.profileId, editor.saving)
   const ready = access.ready && !editor.saving && !gone && editor.assignments !== null && typedName !== "" && nameProblem === null && changed
 
@@ -248,7 +252,7 @@ function HubProfileSheet({ id, close }: { id: string | null; close: () => void }
     event.preventDefault()
     if (!ready) return
     setSaid(null)
-    await editor.save({ name: typedName, policy: draft, policyChanged })
+    await editor.save({ name: typedName, policy: draft, policyChanged, reviewed })
     setSaid(savedText(typedName))
   }
 
@@ -270,7 +274,8 @@ function HubProfileSheet({ id, close }: { id: string | null; close: () => void }
             </Field>
             <PolicyEditor node={SELF_NODE} policy={draft} edit={setDraft} disabled={editor.saving} offered={listing?.presets} />
             {editor.assignments === null && editor.failure === null ? <p role="status" className="text-sm text-muted-foreground">{LOADING_HUB_PROFILES}</p> : <Machines editor={editor} disabled={editor.saving} />}
-            {policyChanged && followers.map((machine) => <Followers key={machine.node} followers={machine.followers} policy={draft} title={affectedOn(machine.machine)} />)}
+            {reviewAgain && !policyChanged && <Notice tone="warning" data-testid="hub-profile-review-again">{REVIEW_AGAIN}</Notice>}
+            {reviewing && followers.map((machine) => <Followers key={machine.node} followers={machine.followers} policy={draft} title={affectedOn(machine.machine)} />)}
             {access.prompt}
             {editor.results !== null && <Results editor={editor} listed={editor.listed} />}
             <Checker node={SELF_NODE} policy={draft} />

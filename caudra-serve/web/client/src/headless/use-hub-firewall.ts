@@ -35,6 +35,8 @@ export interface HubProfileDraft {
   policy: FirewallPolicy
   /** Whether the rules differ from the profile as read. */
   policyChanged: boolean
+  /** The computers of each machine, by node, the access review showed, sent with a change of rules or a review again. */
+  reviewed: Record<string, string[]> | null
 }
 
 /** This hub's row and each paired node's for hub profile `id`, `null` for one not made yet. The hub comes first. */
@@ -111,6 +113,7 @@ export function useHubProfileEditor(id: string | null, open: boolean) {
           ...(draft.name !== listedNow.profile.name ? { name: draft.name } : {}),
           ...(draft.policyChanged ? { policy: draft.policy } : {}),
           ...(allNodes !== null ? { all_nodes: allNodes } : {}),
+          ...(draft.reviewed !== null ? { reviewed: draft.reviewed } : {}),
         }
         if (Object.keys(change).length > 0) await api.update(listing.revision, saved, change)
       }
