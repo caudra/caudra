@@ -10,7 +10,8 @@ use caudra_agent::tools::native::computer::ComputerReach;
 use caudra_agent::tools::native::computer::wire::{AgentReply, AgentRequest};
 use caudra_computer::backend::Cancel;
 use caudra_computer::registry::{
-    Computers, UpdatePhase, UpdateProgress, UpdateReport, UpdateResult, UpdateSkip, UpdateTarget,
+    Computers, RestartOutcome, UpdatePhase, UpdateProgress, UpdateReport, UpdateResult, UpdateSkip,
+    UpdateTarget,
 };
 use color_eyre::Result;
 use color_eyre::eyre::{Context, bail};
@@ -181,9 +182,13 @@ async fn restart_followers(computers: &Computers, target: &UpdateTarget) -> Vec<
     match computers.restart_followers(target.id).await {
         Ok(restarted) => restarted
             .into_iter()
-            .map(|(name, result)| Restarted {
-                name,
-                error: result.err().map(|error| error.to_string()),
+            .map(|follower| Restarted {
+                name: follower.name,
+                error: match follower.outcome {
+                    RestartOutcome::Restarted => None,
+                    RestartOutcome::Failed { error }
+                    | RestartOutcome::Skipped { reason: error } => Some(error),
+                },
             })
             .collect(),
         Err(error) => vec![Restarted {

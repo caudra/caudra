@@ -13,19 +13,39 @@
 name = "computer-transfer"
 path = "caudra-computer/src/registry/transfer.rs"
 const = "JOURNAL_VERSION"
+# v2 binds each stage to the hub job it was made for.
 kind = "journal"
 
 [[tracked]]
 name = "hub-template-mirrors"
 path = "caudra-serve/src/computers/transfers/sync.rs"
 const = "JOURNAL_VERSION"
+# v2 names both stages before asking for them, and keeps each follower restart's outcome.
 kind = "journal"
 
 [[tracked]]
 name = "hub-computer-transfers"
 path = "caudra-serve/src/computers/transfers.rs"
 const = "JOURNAL_VERSION"
+# v2 names both stages before asking for them, records each step a node may have taken,
+# and adds the progress sequence and mirror rows.
 kind = "journal"
+
+[[tracked]]
+name = "hub-computer-transfer-settlements"
+path = "caudra-serve/src/computers/transfers/settle.rs"
+const = "VERSION"
+# v1 is the hub's list of handoffs it could not confirm, under
+# `<state>/computer-transfer-settlements.json`, each with the journaled step it reached.
+kind = "journal"
+
+[[tracked]]
+name = "computer-transfer-settle-receipt"
+path = "caudra-computer/src/registry/transfer/independent.rs"
+const = "RECEIPT_VERSION"
+# v1 is the source's note of a restart a settle still owes, `settled-<job>-<computer>`
+# in the staging directory: the boot and revision it released.
+kind = "record"
 
 [[tracked]]
 name = "link-node-key"

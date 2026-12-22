@@ -8,8 +8,10 @@ use axum::extract::State;
 use axum::extract::rejection::JsonRejection;
 use caudra_computer::backend::{Cancel, Canceller};
 use caudra_computer::registry::{
-    Computers, UpdatePlan, UpdateProgress, UpdateReport, UpdateResult,
+    Computers, FollowerRestart, RestartOutcome, UpdatePlan, UpdateProgress, UpdateReport,
+    UpdateResult,
 };
+use caudra_storage::computers::ReviewedFollower;
 use caudra_storage::id::ComputerId;
 use http::StatusCode;
 use serde::{Deserialize, Serialize};
@@ -28,17 +30,25 @@ const MAX_WAIT: u64 = 30;
 const WRONG_PROTOCOL: &str = "update Caudra on both machines to update computers";
 pub(super) const UNKNOWN_JOB: &str = "this update ended a while ago and is no longer listed";
 const RUNNING: &str = "an update is running already. Wait for it to end or cancel it";
+const NAMES_OR_IDS: &str = "choose computers by name or by ID, not both";
 
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Action {
     Plan {
         names: Option<Vec<String>>,
+        ids: Option<Vec<ComputerId>>,
     },
     Start {
         names: Option<Vec<String>>,
+        ids: Option<Vec<ComputerId>>,
         #[serde(default)]
         restart_followers: bool,
+        /// The followers here a person agreed to restart. Unset restarts every running one.
+        followers: Option<Vec<ReviewedFollower>>,
+        /// The followers on each mirror machine a person agreed to restart.
+        #[serde(default)]
+        mirrors: BTreeMap<String, Vec<ReviewedFollower>>,
     },
     List,
     Status {
@@ -83,13 +93,25 @@ struct Job {
 struct Item {
     progress: Option<UpdateProgress>,
     result: Option<UpdateResult>,
-    restarted: Vec<Restarted>,
+    restarted: Vec<FollowerRestart>,
 }
 
-#[derive(Clone, Serialize)]
-struct Restarted {
-    name: String,
-    error: Option<String>,
+/// Which followers of a template an update publishes restart right away.
+pub(super) enum Restarts {
+    None,
+    /// Every one running here once the version is published.
+    Running,
+    /// Only those a person reviewed, here and on its mirrors.
+    Reviewed {
+        local: Vec<ReviewedFollower>,
+        mirrors: BTreeMap<String, Vec<ReviewedFollower>>,
+    },
+}
+
+impl From<bool> for Restarts {
+    fn from(restart: bool) -> Self {
+        if restart { Self::Running } else { Self::None }
+    }
 }
 
 impl Updates {
@@ -124,7 +146,7 @@ impl Updates {
         }
     }
 
-    fn restarted(&self, id: u64, index: usize, restarted: Vec<Restarted>) {
+    fn restarted(&self, id: u64, index: usize, restarted: Vec<FollowerRestart>) {
         if let Some(item) = lock(&self.jobs)
             .get_mut(&id)
             .and_then(|job| job.items.get_mut(index))
@@ -161,20 +183,20 @@ pub(super) async fn request(
     body: Value,
 ) -> Result<Value, ComputerRefusal> {
     match versioned(body, PROTOCOL, WRONG_PROTOCOL)? {
-        Action::Plan { names } => {
-            let computers = service.computers().await?;
-            Ok(json!(computers.plan_update(names.as_deref()).await?))
-        }
+        Action::Plan { names, ids } => Ok(json!(plan(service, names, ids).await?)),
         Action::Start {
             names,
+            ids,
             restart_followers,
+            followers,
+            mirrors,
         } => {
-            let plan = service
-                .computers()
-                .await?
-                .plan_update(names.as_deref())
-                .await?;
-            let job = start(service, plan, restart_followers, None).await?;
+            let plan = plan(service, names, ids).await?;
+            let restarts = match followers {
+                Some(local) if restart_followers => Restarts::Reviewed { local, mirrors },
+                _ => restart_followers.into(),
+            };
+            let job = start(service, plan, restarts, None).await?;
             status(service, job).await
         }
         Action::List => {
@@ -212,12 +234,30 @@ pub(super) async fn request(
     }
 }
 
+async fn plan(
+    service: &ComputerService,
+    names: Option<Vec<String>>,
+    ids: Option<Vec<ComputerId>>,
+) -> Result<UpdatePlan, ComputerRefusal> {
+    let computers = service.computers().await?;
+    Ok(match (names, ids) {
+        (Some(_), Some(_)) => {
+            return Err(ComputerRefusal::Request {
+                status: StatusCode::UNPROCESSABLE_ENTITY,
+                message: NAMES_OR_IDS.to_owned(),
+            });
+        }
+        (None, Some(ids)) => computers.plan_update_ids(&ids).await?,
+        (names, None) => computers.plan_update(names.as_deref()).await?,
+    })
+}
+
 /// Starts updating as `plan` plans it, in a task of its own, for the session `by` names or the
 /// user. Its job's id.
 pub(super) async fn start(
     service: &Arc<ComputerService>,
     plan: UpdatePlan,
-    restart_followers: bool,
+    restarts: Restarts,
     by: Option<String>,
 ) -> Result<u64, ComputerRefusal> {
     let computers = service.computers().await?;
@@ -249,7 +289,7 @@ pub(super) async fn start(
         id,
         plan,
         cancel,
-        restart_followers,
+        restarts,
     ));
     Ok(id)
 }
@@ -260,7 +300,7 @@ async fn run(
     id: u64,
     plan: UpdatePlan,
     cancel: Cancel,
-    restart_followers: bool,
+    restarts: Restarts,
 ) {
     let report = |index, report| {
         if service.updates.record(id, index, report) {
@@ -268,29 +308,33 @@ async fn run(
         }
     };
     let results = computers.update_all(&plan.targets, &report, &cancel).await;
-    if restart_followers {
-        for (index, (target, result)) in plan.targets.iter().zip(&results).enumerate() {
-            let UpdateResult::Published { version } = result else {
-                continue;
-            };
-            if let Err(error) = computers.restart_mirrors(target.id, *version).await {
-                tracing::warn!(%error,template=%target.id,"could not queue mirror follower restarts");
+    for (index, (target, result)) in plan.targets.iter().zip(&results).enumerate() {
+        let UpdateResult::Published { version } = *result else {
+            continue;
+        };
+        let restarted = match &restarts {
+            Restarts::None => continue,
+            Restarts::Running => computers.restart_followers(target.id).await,
+            Restarts::Reviewed { local, mirrors } => {
+                if let Err(error) = computers
+                    .restart_mirrors(target.id, version, mirrors.clone())
+                    .await
+                {
+                    tracing::warn!(%error,template=%target.id,"could not queue mirror follower restarts");
+                }
+                computers.restart_reviewed(target.id, version, local).await
             }
-            let restarted = match computers.restart_followers(target.id).await {
-                Ok(restarted) => restarted
-                    .into_iter()
-                    .map(|(name, result)| Restarted {
-                        name,
-                        error: result.err().map(|error| error.to_string()),
-                    })
-                    .collect(),
-                Err(error) => vec![Restarted {
-                    name: target.name.clone(),
-                    error: Some(error.to_string()),
-                }],
-            };
-            service.updates.restarted(id, index, restarted);
-        }
+        };
+        let restarted = restarted.unwrap_or_else(|error| {
+            vec![FollowerRestart {
+                id: target.id,
+                name: target.name.clone(),
+                outcome: RestartOutcome::Failed {
+                    error: error.to_string(),
+                },
+            }]
+        });
+        service.updates.restarted(id, index, restarted);
     }
     service.updates.finish(id);
     service.updates.prune();

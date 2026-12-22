@@ -40,6 +40,9 @@ pub(super) struct FakeCapture {
     image: String,
     separate_home: bool,
     files: Files,
+    /// Every snapshot below it and its own digest last.
+    #[serde(default)]
+    pub(super) layers: Vec<String>,
 }
 
 impl FakeBackend {
@@ -87,15 +90,15 @@ impl FakeComputer {
 impl FakeState {
     pub(super) fn capture(&mut self, name: &str, group: &str) -> Result<Capture, BackendError> {
         disk_id(group)?;
+        if self.captures.contains_key(group) {
+            return Err(BackendError::Invalid("the capture already exists".into()));
+        }
         let computer = self
             .computers
-            .get(name)
+            .get_mut(name)
             .ok_or_else(|| BackendError::NotFound(name.into()))?;
         if computer.state != ComputerState::Stopped {
             return Err(BackendError::StillRunning(name.into()));
-        }
-        if self.captures.contains_key(group) {
-            return Err(BackendError::Invalid("the capture already exists".into()));
         }
         self.next_capture += 1;
         let digest = format!("sha256:{:064x}", self.next_capture);
@@ -105,15 +108,19 @@ impl FakeState {
             let path = Path::new(path);
             !(path.starts_with(SHARED_MEMORY) || separate_home && path.starts_with(HOME))
         });
+        computer.layers.push(digest.clone());
+        let layers = computer.layers.clone();
+        let (disk_gib, image) = (computer.spec.disk_gib, computer.spec.image.clone());
         self.captures.insert(
             group.into(),
             FakeCapture {
                 digest: digest.clone(),
                 source: Some(name.into()),
-                disk_gib: computer.spec.disk_gib,
-                image: computer.spec.image.clone(),
+                disk_gib,
+                image,
                 separate_home,
                 files,
+                layers,
             },
         );
         Ok(Capture {
@@ -224,7 +231,7 @@ impl FakeState {
         if self.computers.contains_key(&spec.name) {
             return Err(BackendError::AlreadyExists(spec.name.clone()));
         }
-        let (image, mut files) = match &spec.source {
+        let (image, mut files, layers) = match &spec.source {
             FreshSource::Draft { image } => {
                 let digest = image.rsplit_once('@').map(|(_, digest)| digest);
                 if !self
@@ -234,7 +241,7 @@ impl FakeState {
                 {
                     return Err(BackendError::ImageNotFound(image.clone()));
                 }
-                (image.clone(), Files::new())
+                (image.clone(), Files::new(), Vec::new())
             }
             FreshSource::Capture(capture) => {
                 let saved = self.checked_capture(capture)?;
@@ -246,7 +253,11 @@ impl FakeState {
                 if spec.size.disk_gib < saved.disk_gib {
                     return Err(BackendError::Invalid(DISK_ONLY_GROWS.into()));
                 }
-                (saved.image.clone(), saved.files.clone())
+                (
+                    saved.image.clone(),
+                    saved.files.clone(),
+                    saved.layers.clone(),
+                )
             }
         };
         if let Some(id) = &spec.home {
@@ -285,6 +296,7 @@ impl FakeState {
             },
             files,
             jobs: BTreeMap::new(),
+            layers,
         };
         computer.boot()?;
         let info = computer.info(&spec.name);

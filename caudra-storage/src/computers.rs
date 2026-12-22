@@ -18,7 +18,7 @@ pub use lifecycle::{
     Reference,
 };
 pub(crate) use mirrors::TEMPLATE_MIRRORS;
-pub use mirrors::{Mirror, MirrorStatus, TemplateSource};
+pub use mirrors::{Mirror, MirrorRestart, MirrorStatus, ReviewedFollower, TemplateSource};
 pub use templates::{Sealed, SystemId, SystemState, Template, TemplateSystem};
 
 use crate::StateDir;

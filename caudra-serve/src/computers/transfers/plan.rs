@@ -1,7 +1,9 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
-use caudra_agent::tools::native::computer::wire::{TemplateMode, TransferMode as Mode};
+use caudra_agent::tools::native::computer::wire::{
+    TemplateMode, TransferMode as Mode, TransferRoute as Route,
+};
 use caudra_computer::name::{self, MAX_NAME_CHARS};
 use caudra_computer::registry::TRANSFER_PROTOCOL;
 use caudra_computer::registry::transfer::{Candidate, Review};
@@ -11,17 +13,22 @@ use http::StatusCode;
 use serde::{Deserialize, Serialize};
 
 use super::{AppState, Caller, EXPORTS, Refusal, Remote, conflict, sync, upgrade};
+use crate::node::SELF_NODE;
 
+pub(super) const TEMPLATE_KIND: &str = "template";
 const GIB: u64 = 1 << 30;
 const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
 const NO_ITEMS: &str = "choose one or more computers";
 const MISSING: &str = "the computer no longer exists";
 const REPEATED: &str = "choose each computer only once";
-const TEMPORARY: &str = "temporary";
+const DISPOSABLE: &str = "Disposable computers and previews can't be moved or copied.";
 const TEMPLATE: &str = "Choose Copy as new template to copy a draft.";
+const MOVE_TEMPLATE: &str = "Templates can be copied, not moved.";
 const LINKED: &str = "Wait for the template mirror to sync, or choose its home machine.";
 const NO_VERSION: &str = "Publish a template version first.";
-const BUSY: &str = "this computer is busy or missing its disk";
+const BUSY: &str = "This computer is busy. Wait for it to finish, then review again.";
+const NO_DISK: &str = "Caudra cannot find this computer's disk on its machine.";
+const RENAME_UNPLANNED: &str = "choose a new name only for a computer in this plan";
 
 #[derive(Deserialize)]
 pub(super) struct Selected {
@@ -58,6 +65,11 @@ pub(super) struct Planned {
     pub proposed_name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub template_mode: Option<TemplateMode>,
+    pub route: Route,
+    /// The transfer stops the running source first.
+    pub stops: bool,
+    /// The source starts again afterwards, as a copy leaves it.
+    pub restarts: bool,
 }
 
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
@@ -102,9 +114,7 @@ impl Plan {
     ) -> Result<(), Refusal> {
         for mirror in &mut self.mirrors {
             if !mirror.existing {
-                if mirror.explicit
-                    && let Some(name) = names.remove(&mirror.template)
-                {
+                if let Some(name) = names.remove(&mirror.template) {
                     mirror.name = name;
                 }
                 name::validate(&mirror.name).map_err(|e| conflict(e.to_string()))?;
@@ -130,9 +140,7 @@ impl Plan {
             }
         }
         if !names.is_empty() {
-            return Err(conflict(
-                "choose a new name only for a computer in this plan",
-            ));
+            return Err(conflict(RENAME_UNPLANNED));
         }
         Ok(())
     }
@@ -172,6 +180,10 @@ impl Choice {
             .await;
             machines.insert(id.clone(), response);
         }
+        let hub = Remote::connect(state, caller, SELF_NODE)
+            .await
+            .ok()
+            .map(|remote| remote.node);
         let target = &machines[&self.to];
         let occupied: HashSet<_> = target
             .as_ref()
@@ -205,7 +217,7 @@ impl Choice {
                 .as_ref()
                 .ok()
                 .and_then(|(_, r)| r.templates.iter().find(|t| t.id == id));
-            let explicit = item.kind.as_deref() == Some("template");
+            let explicit = item.kind.as_deref() == Some(TEMPLATE_KIND);
             let template_mode = explicit.then(|| {
                 item.template_mode
                     .or(self.template_mode)
@@ -215,21 +227,23 @@ impl Choice {
             let reason = match (source, target, computer) {
                 (Err(error), _, _) | (_, Err(error), _) => Some(error.clone()),
                 _ if explicit && template.is_none() => Some(MISSING.into()),
-                _ if explicit && self.mode == Mode::Move => {
-                    Some("Templates can be copied, not moved.".into())
-                }
+                _ if explicit && self.mode == Mode::Move => Some(MOVE_TEMPLATE.into()),
                 (_, _, None) if !mirror => Some(MISSING.into()),
                 (Ok((from, _)), Ok((to, _)), _) if node == self.to || Arc::ptr_eq(from, to) => {
                     Some(format!("already on {}", self.to))
                 }
-                (_, _, Some(c)) if c.kind == ComputerKind::Disposable => Some(TEMPORARY.into()),
+                (_, _, Some(c)) if c.kind == ComputerKind::Disposable => Some(DISPOSABLE.into()),
                 (_, _, Some(c)) if c.kind == ComputerKind::Draft && !explicit => {
                     Some(TEMPLATE.into())
                 }
+                (_, _, Some(c)) if c.missing && !mirror => Some(NO_DISK.into()),
                 (_, _, Some(c)) if c.busy && !mirror => Some(BUSY.into()),
+                (_, _, Some(c)) if c.firewall.unconfirmed && !mirror => {
+                    c.firewall.check().err().map(|e| e.to_string())
+                }
                 (Ok((_, from)), Ok((_, to)), _) if from.arch != to.arch => Some(format!(
-                    "{} runs {}; this computer is {}",
-                    self.to, to.arch, from.arch
+                    "{} runs {}; this computer is {}. Choose an {} machine for this computer.",
+                    self.to, to.arch, from.arch, from.arch
                 )),
                 (Ok((_, from)), Ok((_, to)), _)
                     if (explicit || computer.is_some_and(|c| c.kind == ComputerKind::Linked))
@@ -260,18 +274,16 @@ impl Choice {
                         {
                             Some(LINKED.into())
                         }
-                        Some((template, version)) => plan_mirror(
-                            &mut mirrors,
-                            &mut used,
-                            from,
-                            to,
-                            &node,
-                            &self.to,
-                            template,
-                            version,
-                            mirror,
-                        )
-                        .err(),
+                        Some((template, version)) => {
+                            let route = MirrorRoute {
+                                from,
+                                to,
+                                node: &node,
+                                target: &self.to,
+                            };
+                            plan_mirror(&mut mirrors, &mut used, &route, template, version, mirror)
+                                .err()
+                        }
                     }
                 }
                 _ => None,
@@ -291,11 +303,22 @@ impl Choice {
             } else if !mirror && let Some(source) = computer {
                 name::validate(&source.name).map_err(|e| conflict(e.to_string()))?;
                 let proposed_name = propose(&source.name, &mut used);
+                let route = match (&machines[&node], target, &hub) {
+                    (Ok((from, _)), Ok((to, _)), Some(hub))
+                        if !Arc::ptr_eq(from, hub) && !Arc::ptr_eq(to, hub) =>
+                    {
+                        Route::Relayed
+                    }
+                    _ => Route::Direct,
+                };
                 items.push(Planned {
                     node,
                     source: source.clone(),
                     proposed_name,
                     template_mode,
+                    route,
+                    stops: source.running,
+                    restarts: source.running && self.mode == Mode::Copy,
                 });
             }
         }
@@ -310,14 +333,6 @@ impl Choice {
             .as_ref()
             .map(|(_, r)| (r.arch.clone(), r.free_bytes.min(MAX_SAFE_INTEGER)))
             .unwrap_or_default();
-        let target = Totals {
-            node: self.to.clone(),
-            arch,
-            count: items.len() + mirrors.iter().filter(|m| m.explicit).count(),
-            size_bytes,
-            needed_bytes,
-            free_bytes,
-        };
         if needed_bytes > free_bytes {
             let reason = format!(
                 "needs {} GiB, {} has {} GiB free",
@@ -338,6 +353,14 @@ impl Choice {
                 reason: reason.clone(),
             }));
         }
+        let target = Totals {
+            node: self.to.clone(),
+            arch,
+            count: items.len() + mirrors.iter().filter(|m| m.explicit).count(),
+            size_bytes,
+            needed_bytes,
+            free_bytes,
+        };
         Ok((
             Plan {
                 to: self.to.clone(),
@@ -397,18 +420,28 @@ async fn ready_source(
         .any(|s| s.template == template && s.version == version)
 }
 
-#[allow(clippy::too_many_arguments)]
+/// The machine a template version comes from and the one it goes to.
+struct MirrorRoute<'a> {
+    from: &'a Review,
+    to: &'a Review,
+    node: &'a str,
+    target: &'a str,
+}
+
 fn plan_mirror(
     plans: &mut Vec<MirrorPlan>,
     used: &mut HashSet<String>,
-    from: &Review,
-    to: &Review,
-    node: &str,
-    target: &str,
+    route: &MirrorRoute<'_>,
     id: ComputerId,
     version: u32,
     explicit: bool,
 ) -> Result<(), String> {
+    let MirrorRoute {
+        from,
+        to,
+        node,
+        target,
+    } = *route;
     let template = from.templates.iter().find(|t| t.id == id).ok_or(LINKED)?;
     let home = match &template.source {
         TemplateSource::Local => node,

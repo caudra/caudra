@@ -161,7 +161,7 @@ use auth::{Auth, Hosts, Principal, Secret};
 #[cfg(caudra_computers)]
 use computers::{
     ComputerService,
-    transfers::{Transfers, sync},
+    transfers::{Transfers, settle, sync},
 };
 use connect::Connect;
 use device_proof::{KeyAge, PairingKey, PairingUnavailable};
@@ -1061,6 +1061,8 @@ impl Server {
         state.transfers.recover(&state, runtime.handle());
         #[cfg(caudra_computers)]
         runtime.spawn(sync::worker(Arc::clone(&state)));
+        #[cfg(caudra_computers)]
+        runtime.spawn(settle::worker(Arc::clone(&state)));
         #[cfg(all(not(test), caudra_computers))]
         computer_reach::serve_sessions(&node_state, &state, runtime.handle().clone());
         #[cfg(all(test, caudra_computers))]

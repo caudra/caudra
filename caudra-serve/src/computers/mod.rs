@@ -330,6 +330,7 @@ fn registry_status(error: &RegistryError) -> (StatusCode, &'static str) {
         }
         RegistryError::Creating(_) => (StatusCode::CONFLICT, REASON_CREATING),
         RegistryError::Busy(_) => (StatusCode::CONFLICT, REASON_BUSY),
+        RegistryError::TransferCommitted => (StatusCode::CONFLICT, REASON_CHANGED),
         RegistryError::Lifecycle(error) => match error.as_ref() {
             LifecycleError::Store(_) => (StatusCode::INTERNAL_SERVER_ERROR, REASON_FAILED),
             LifecycleError::Missing { .. } => (StatusCode::NOT_FOUND, REASON_NOT_FOUND),
@@ -1429,9 +1430,10 @@ mod tests {
         serde_json::from_str(&reply.body).unwrap()
     }
 
-    #[test_case(false; "full")]
-    #[test_case(true; "resumed")]
-    fn transfer_relay_streams_a_stopped_computer(resume: bool) {
+    #[test_case(false, false; "full")]
+    #[test_case(true, false; "resumed")]
+    #[test_case(false, true; "dropped_part_resumes_from_the_received_offset")]
+    fn transfer_relay_streams_a_stopped_computer(resume: bool, dropped: bool) {
         let rig = Rig::start();
         let computer = rig.sized(false);
         let inventory = json_of(&rig.as_secret(Method::GET, IMPORTS, None));
@@ -1440,7 +1442,11 @@ mod tests {
         let reply = rig.as_secret(Method::POST, EXPORTS, Some(request));
         assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
         let export: ExportTicket = serde_json::from_str(&reply.body).unwrap();
-        let reply = rig.as_secret(Method::POST, IMPORTS, Some(json!(export.manifest)));
+        let reply = rig.as_secret(
+            Method::POST,
+            IMPORTS,
+            Some(json!({"manifest":export.manifest})),
+        );
         assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
         let ticket: ImportTicket = serde_json::from_str(&reply.body).unwrap();
         let part = &export.manifest.parts[0];
@@ -1474,6 +1480,7 @@ mod tests {
                 import: ticket.import,
                 caller: &caller,
                 pause_send: None,
+                truncate: dropped.then(Arc::default),
             };
             let get = |range: String| {
                 HttpRequest::get(format!("{source}/parts/{}", part.name))
@@ -1523,6 +1530,11 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(sent.load(Ordering::Relaxed), part.size);
+            if let Some(truncate) = &relay.truncate {
+                let half = part.size / 2;
+                assert!(half > 0);
+                assert_eq!(*truncate.offsets.lock().unwrap(), [0, half]);
+            }
         });
         let verified = rig.as_secret(Method::POST, &format!("{import}/verify"), None);
         assert_eq!(verified.status, StatusCode::OK, "{}", verified.body);

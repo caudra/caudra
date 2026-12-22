@@ -78,7 +78,8 @@ pub use templates::{DraftRequest, LinkedRequest};
 #[cfg(debug_assertions)]
 pub use update::{CHECK as UPDATE_CHECK, DIRECT as UPDATE_DIRECT, update_command};
 pub use update::{
-    UpdatePhase, UpdatePlan, UpdateProgress, UpdateReport, UpdateResult, UpdateSkip, UpdateTarget,
+    FollowerRestart, RestartOutcome, UpdatePhase, UpdatePlan, UpdateProgress, UpdateReport,
+    UpdateResult, UpdateSkip, UpdateTarget,
 };
 
 /// `created_by` for a computer a person made rather than a session.
@@ -185,6 +186,8 @@ pub enum RegistryError {
     Creating(String),
     #[error("another operation is changing computer `{0}`. Try again when it finishes")]
     Busy(String),
+    #[error("this transfer already registered its computer, so it can no longer be undone")]
+    TransferCommitted,
     #[error("could not lock computer `{name}`: {source}")]
     OperationLock {
         name: String,
@@ -2737,7 +2740,7 @@ mod tests {
     use tokio::task::JoinHandle;
     use tokio::time::timeout;
 
-    use super::transfer::{ExportSource, Kind, MISMATCH};
+    use super::transfer::{ExportClaim, ExportSource, Kind, MISMATCH};
     use super::{
         AdminAccess, BOOT_SHELL, Computer, ComputerSettings, Computers, CreateRequest,
         DEFAULT_LIFETIME_MINUTES, DETACH_ARGV0, DETACH_SCRIPT, DesktopState, DisposableRequest,
@@ -2806,6 +2809,8 @@ mod tests {
     const CAPACITY_WAIT: Duration = Duration::from_millis(100);
     const REFUSE_SETTINGS: &str = "CREATE TRIGGER refuse_settings BEFORE UPDATE OF settings ON computers BEGIN SELECT RAISE(FAIL, 'refused'); END;";
     const UNREADABLE_SETTINGS: &str = "UPDATE computers SET settings = 'not settings';";
+    const REFUSE_RELEASE: &str = "CREATE TRIGGER refuse_release BEFORE UPDATE OF intent ON computer_lifecycles WHEN NEW.intent IS NULL BEGIN SELECT RAISE(FAIL, 'refused'); END;";
+    const ALLOW_RELEASE: &str = "DROP TRIGGER refuse_release;";
     const VNC_GREETING: &[u8] = b"RFB 003.008\n";
     const BOOT_CHUNK: usize = 4096;
     const STALL: Duration = Duration::from_secs(1);
@@ -3364,7 +3369,7 @@ mod tests {
             assert_eq!(export.manifest.parts.len(), 2);
             let receiver = target.open().await;
             let id = receiver
-                .prepare_import(export.manifest.clone())
+                .prepare_import(export.manifest.clone(), None, None)
                 .await
                 .unwrap()
                 .import;
@@ -3423,9 +3428,10 @@ mod tests {
         });
     }
 
-    #[test_case(true; "target_has_base")]
-    #[test_case(false; "full_snapshot")]
-    fn transfer_distinguishes_template_versions_and_linked_homes(has_base: bool) {
+    #[test_case(true, false; "target_has_base")]
+    #[test_case(false, false; "full_snapshot")]
+    #[test_case(true, true; "base_no_longer_below_the_version")]
+    fn transfer_distinguishes_template_versions_and_linked_homes(has_base: bool, rebuilt: bool) {
         let source = Fixture::new();
         block_on(async {
             let (computers, template) = draft(&source).await;
@@ -3435,7 +3441,7 @@ mod tests {
             } else {
                 Default::default()
             };
-            let base = holds.snapshots.first().cloned();
+            let base = holds.snapshots.first().cloned().filter(|_| !rebuilt);
             let linked = computers
                 .new_linked(linked(template, version))
                 .await
@@ -3450,6 +3456,12 @@ mod tests {
             assert!(home.manifest.snapshot.is_none());
             assert_eq!(home.manifest.record["version"], version);
             computers.start(NAME, Some(&template)).await.unwrap();
+            if rebuilt {
+                let draft = computers.get(NAME).await.unwrap();
+                source
+                    .backend
+                    .forget_lineage(&runtime(&draft.record, &draft.lifecycle));
+            }
             let version = publish(&computers, template, SECOND).await;
             let export = computers
                 .prepare_export(ExportSource::Template { template, version }, holds)
@@ -3460,6 +3472,102 @@ mod tests {
             assert!(matches!(export.manifest.kind, Kind::Template));
             computers.delete_export(export.export).await.unwrap();
             assert_eq!(source.backend.digests().await.unwrap().snapshots.len(), 2);
+        });
+    }
+
+    async fn running(computers: &Computers) -> bool {
+        computers
+            .get(NAME)
+            .await
+            .unwrap()
+            .state
+            .is_some_and(|state| state.is_up())
+    }
+
+    async fn claimed(computers: &Computers) -> ExportClaim {
+        let source = computers
+            .transfer_review()
+            .await
+            .unwrap()
+            .computers
+            .remove(0);
+        let claim = ExportClaim {
+            job: ComputerId::generate(),
+            to: OTHER.to_owned(),
+            source,
+            moving: false,
+        };
+        computers.stop_for_export(&claim).await.unwrap();
+        claim
+    }
+
+    #[test]
+    fn a_repeated_settle_never_restarts_a_computer_its_user_stopped() {
+        let fixture = Fixture::new();
+        block_on(async {
+            let computers = fixture.open().await;
+            computers.create(request(NAME, IMAGE)).await.unwrap();
+            let claim = claimed(&computers).await;
+            assert!(!running(&computers).await);
+            computers.settle_export(&claim, false).await.unwrap();
+            assert!(running(&computers).await);
+            computers.stop(NAME, None).await.unwrap();
+            computers.settle_export(&claim, false).await.unwrap();
+            assert!(!running(&computers).await);
+        });
+    }
+
+    #[test]
+    fn a_committed_import_refuses_abort_and_its_commit_repeats() {
+        let source = Fixture::new();
+        let target = Fixture::new();
+        block_on(async {
+            let computers = source.open().await;
+            computers.create(request(NAME, IMAGE)).await.unwrap();
+            let claim = claimed(&computers).await;
+            let job = Some(claim.job);
+            let computer = claim.source.id;
+            let export = computers
+                .export_for_job(
+                    ExportSource::Computer { computer },
+                    Default::default(),
+                    job,
+                    None,
+                )
+                .await
+                .unwrap();
+            let receiver = target.open().await;
+            let id = receiver
+                .prepare_import(export.manifest.clone(), job, None)
+                .await
+                .unwrap()
+                .import;
+            for part in &export.manifest.parts {
+                let (mut file, _) = computers.export_part(export.export, &part.name).unwrap();
+                let mut bytes = Vec::new();
+                file.read_to_end(&mut bytes).unwrap();
+                let body = stream::iter([Ok::<_, io::Error>(Bytes::from(bytes))]);
+                receiver
+                    .receive_part(id, &part.name, 0..part.size, part.size, body)
+                    .await
+                    .unwrap();
+            }
+            receiver.finish_import(id).await.unwrap();
+            receiver.adopt_import(id, NAME, job).await.unwrap();
+            receiver.activate_import(id, false, job).await.unwrap();
+            target.database(REFUSE_RELEASE);
+            assert!(receiver.commit_import(id, false, job).await.is_err());
+            assert!(matches!(
+                receiver.abort_import(id).await,
+                Err(RegistryError::TransferCommitted)
+            ));
+            target.database(ALLOW_RELEASE);
+            for _ in 0..2 {
+                receiver.commit_import(id, false, job).await.unwrap();
+            }
+            receiver.abort_import(id).await.unwrap();
+            assert!(receiver.import_status(id).is_err());
+            assert_eq!(receiver.get(NAME).await.unwrap().record.id, id);
         });
     }
 

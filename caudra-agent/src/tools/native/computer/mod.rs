@@ -52,7 +52,7 @@ use self::wire::{
     DEFAULT_EXEC_TIMEOUT_SECS, DescribeReply, DesktopReply, ExecReply, HoldState, InputReply,
     MAX_EXEC_TIMEOUT_SECS, MIN_EXEC_TIMEOUT_SECS, MIN_WAIT_SECS, MarksReply, ObserveReply,
     PROTOCOL_VERSION, PointerButton, PreviewReply, PrivateKind, PrivateLaunch, ScreenshotReply,
-    TransferMode, TransferReview, UpdatePlanReply, UpdateTargetReply, WaitForReply,
+    TransferMode, TransferReview, TransferRoute, UpdatePlanReply, UpdateTargetReply, WaitForReply,
 };
 use super::typst::{canonical, filesystem_intent};
 use crate::code::app_tabs::{self, Opening};
@@ -1428,7 +1428,14 @@ fn transfer_intent(
             line.push_str(" as a new template with a private draft");
         }
         if item.running {
-            line.push_str(" (stops for transfer)");
+            line.push_str(if item.restarts {
+                " (stops for transfer, then starts again)"
+            } else {
+                " (stops for transfer)"
+            });
+        }
+        if item.route == Some(TransferRoute::Relayed) {
+            line.push_str(" (relayed through the hub)");
         }
         if plan.mode == TransferMode::Move {
             line.push_str("; removes the original after the move");

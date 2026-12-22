@@ -1,9 +1,13 @@
 //! Hub-side transport. The caller resolves the two nodes with the computer service scope.
 
+#[cfg(test)]
+use std::collections::BTreeSet;
+#[cfg(test)]
+use std::future::ready;
 use std::mem;
 #[cfg(test)]
-use std::sync::Arc;
-use std::time::Instant;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use axum::body::{Body, to_bytes};
 use axum::response::Response;
@@ -17,12 +21,19 @@ use thiserror::Error;
 #[cfg(test)]
 use tokio::sync::Notify;
 use tokio::sync::oneshot;
+use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 
 use super::transfer::{EXPORTS, IMPORTS};
 use crate::node::{Caller, Node};
 
 const STATUS_LIMIT: usize = 4096;
+const ATTEMPTS: u32 = 8;
+#[cfg(not(test))]
+const FIRST_RETRY: Duration = Duration::from_millis(500);
+#[cfg(test)]
+const FIRST_RETRY: Duration = Duration::ZERO;
+const MAX_RETRY: Duration = Duration::from_secs(30);
 
 pub(crate) struct Relay<'a> {
     pub source: &'a dyn Node,
@@ -32,6 +43,8 @@ pub(crate) struct Relay<'a> {
     pub caller: &'a Caller,
     #[cfg(test)]
     pub pause_send: Option<Arc<Notify>>,
+    #[cfg(test)]
+    pub truncate: Option<Arc<Truncate>>,
 }
 
 #[derive(Debug, Error)]
@@ -48,6 +61,26 @@ pub(crate) enum RelayError {
     Changed,
     #[error("invalid transfer request: {0}")]
     Request(#[from] http::Error),
+}
+
+impl RelayError {
+    fn resumable(&self) -> bool {
+        match self {
+            Self::Incomplete => true,
+            Self::Source(status) | Self::Target(status) => {
+                status.is_server_error() || *status == StatusCode::REQUEST_TIMEOUT
+            }
+            Self::Cancelled | Self::Changed | Self::Request(_) => false,
+        }
+    }
+}
+
+/// Test hook: cut the first attempt of each part short and record every attempt's offset.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct Truncate {
+    cut: Mutex<BTreeSet<String>>,
+    pub offsets: Mutex<Vec<u64>>,
 }
 
 impl Relay<'_> {
@@ -70,17 +103,34 @@ impl Relay<'_> {
 
     /// Progress is cumulative bytes in this part and bytes/sec on this attempt. Only the
     /// destination can verify a resumed part's entire digest, including its earlier prefix.
+    /// A lost link or a node error resumes from the bytes the target already holds.
     pub(crate) async fn copy_part(
         &self,
         part: &Part,
         cancel: &CancellationToken,
-        progress: impl FnMut(u64, u64) + Send + 'static,
+        progress: impl FnMut(u64, u64) + Clone + Send + 'static,
     ) -> Result<(), RelayError> {
-        tokio::select! {
-            biased;
-            () = cancel.cancelled() => Err(RelayError::Cancelled),
-            result = self.stream(part, cancel.clone(), progress) => result,
+        let mut delay = FIRST_RETRY;
+        for attempt in 1..=ATTEMPTS {
+            let result = tokio::select! {
+                biased;
+                () = cancel.cancelled() => Err(RelayError::Cancelled),
+                result = self.stream(part, cancel.clone(), progress.clone()) => result,
+            };
+            match result {
+                Err(error) if attempt < ATTEMPTS && error.resumable() => {
+                    tracing::info!(%error, attempt, part = %part.name, "resuming transfer part");
+                    tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => return Err(RelayError::Cancelled),
+                        () = sleep(delay) => (),
+                    }
+                    delay = (delay * 2).min(MAX_RETRY);
+                }
+                result => return result,
+            }
         }
+        Err(RelayError::Incomplete)
     }
 
     async fn stream(
@@ -115,25 +165,41 @@ impl Relay<'_> {
         {
             return Err(RelayError::Source(reply.status()));
         }
-        let (send, digest) = oneshot::channel();
+        let (send, mut digest) = oneshot::channel();
         let mut send = Some(send);
         let mut hash = Sha256::new();
         let mut sent = offset;
         let started = Instant::now();
-        let stream = reply
-            .into_body()
-            .into_data_stream()
-            .inspect_ok(move |chunk| {
-                hash.update(chunk);
-                sent += chunk.len() as u64;
-                let rate = (sent - offset) as f64 / started.elapsed().as_secs_f64();
-                progress(sent, rate as u64);
-                if sent == size
-                    && let Some(send) = send.take()
-                {
-                    let _ = send.send(sha256_hex(mem::take(&mut hash)));
+        let stream = reply.into_body().into_data_stream();
+        #[cfg(test)]
+        let stream = {
+            let mut budget = u64::MAX;
+            if let Some(truncate) = &self.truncate {
+                truncate.offsets.lock().unwrap().push(offset);
+                if truncate.cut.lock().unwrap().insert(part.name.clone()) {
+                    budget = (size - offset) / 2;
                 }
-            });
+            }
+            stream
+                .map_ok(move |mut chunk| {
+                    let keep = budget.min(chunk.len() as u64);
+                    budget -= keep;
+                    chunk.truncate(keep as usize);
+                    chunk
+                })
+                .try_filter(|chunk| ready(!chunk.is_empty()))
+        };
+        let stream = stream.inspect_ok(move |chunk| {
+            hash.update(chunk);
+            sent += chunk.len() as u64;
+            let rate = (sent - offset) as f64 / started.elapsed().as_secs_f64();
+            progress(sent, rate as u64);
+            if sent == size
+                && let Some(send) = send.take()
+            {
+                let _ = send.send(sha256_hex(mem::take(&mut hash)));
+            }
+        });
         #[cfg(test)]
         let stream = {
             let pause = self.pause_send.clone();
@@ -157,10 +223,11 @@ impl Relay<'_> {
             .body(Body::from_stream(
                 stream.take_until(cancel.cancelled_owned()),
             ))?;
-        if self.received(self.target.http(request).await, part).await? != size {
+        let received = self.received(self.target.http(request).await, part).await;
+        let actual = digest.try_recv().map_err(|_| RelayError::Incomplete)?;
+        if received? != size {
             return Err(RelayError::Incomplete);
         }
-        let actual = digest.await.map_err(|_| RelayError::Incomplete)?;
         if offset == 0 && actual != part.sha256 {
             return Err(RelayError::Changed);
         }

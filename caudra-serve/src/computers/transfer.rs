@@ -44,14 +44,42 @@ const METADATA_LIMIT: usize = 2 * 1024 * 1024;
 const WRONG_PROTOCOL: &str = "update Caudra on this machine to transfer computers";
 const ONLY_PERSON: &str = "only a person can transfer computers";
 const BAD_RANGE: &str = "send one byte range with the part's total size";
+const ONE_SOURCE: &str = "name one computer, or one template and its version";
 
+/// Flat on purpose: serde can't refuse unknown fields through a flattened or untagged enum.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ExportRequest {
     job: Option<ComputerId>,
-    #[serde(flatten)]
-    source: ExportSource,
+    stage: Option<ComputerId>,
+    computer: Option<ComputerId>,
+    template: Option<ComputerId>,
+    version: Option<u32>,
     #[serde(default)]
     target_holds: Digests,
+}
+
+impl ExportRequest {
+    fn source(&self) -> Result<ExportSource, ComputerRefusal> {
+        match (self.computer, self.template, self.version) {
+            (Some(computer), None, None) => Ok(ExportSource::Computer { computer }),
+            (None, Some(template), Some(version)) => {
+                Ok(ExportSource::Template { template, version })
+            }
+            _ => Err(ComputerRefusal::Request {
+                status: StatusCode::UNPROCESSABLE_ENTITY,
+                message: ONE_SOURCE.into(),
+            }),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImportRequest {
+    manifest: ExportManifest,
+    job: Option<ComputerId>,
+    stage: Option<ComputerId>,
 }
 
 pub(super) fn routes() -> Router<Arc<NodeState>> {
@@ -121,11 +149,12 @@ async fn export(
 ) -> Result<Json<ExportTicket>, ComputerRefusal> {
     let Json(body) = body?;
     let request: ExportRequest = versioned(body, TRANSFER_PROTOCOL, WRONG_PROTOCOL)?;
+    let source = request.source()?;
     service(&state)?
         .mutate(move |computers| async move {
             Ok(Json(
                 computers
-                    .export_for_job(request.source, request.target_holds, request.job)
+                    .export_for_job(source, request.target_holds, request.job, request.stage)
                     .await?,
             ))
         })
@@ -176,14 +205,14 @@ async fn delete_export(
 
 async fn import(
     State(state): State<Arc<NodeState>>,
-    body: Result<Json<ExportManifest>, JsonRejection>,
+    body: Result<Json<ImportRequest>, JsonRejection>,
 ) -> Result<Json<ImportTicket>, ComputerRefusal> {
-    let Json(manifest) = body?;
+    let Json(request) = body?;
     Ok(Json(
         service(&state)?
             .computers()
             .await?
-            .prepare_import(manifest)
+            .prepare_import(request.manifest, request.job, request.stage)
             .await?,
     ))
 }
@@ -263,11 +292,13 @@ struct Settle {
 #[derive(Deserialize)]
 struct Adopt {
     name: String,
+    job: Option<ComputerId>,
 }
 
 #[derive(Deserialize)]
 struct Activate {
     start: bool,
+    job: Option<ComputerId>,
 }
 
 async fn review(State(state): State<Arc<NodeState>>) -> Result<Json<Review>, ComputerRefusal> {
@@ -311,7 +342,7 @@ async fn adopt(
 ) -> Result<StatusCode, ComputerRefusal> {
     service(&state)?
         .mutate(move |computers| async move {
-            computers.adopt_import(id, &body.name).await?;
+            computers.adopt_import(id, &body.name, body.job).await?;
             Ok(StatusCode::NO_CONTENT)
         })
         .await
@@ -324,7 +355,7 @@ async fn activate(
 ) -> Result<StatusCode, ComputerRefusal> {
     service(&state)?
         .mutate(move |computers| async move {
-            computers.activate_import(id, body.start).await?;
+            computers.activate_import(id, body.start, body.job).await?;
             Ok(StatusCode::NO_CONTENT)
         })
         .await
@@ -337,7 +368,7 @@ async fn commit(
 ) -> Result<StatusCode, ComputerRefusal> {
     service(&state)?
         .mutate(move |computers| async move {
-            computers.commit_import(id, body.start).await?;
+            computers.commit_import(id, body.start, body.job).await?;
             Ok(StatusCode::NO_CONTENT)
         })
         .await
@@ -345,9 +376,37 @@ async fn commit(
 
 #[cfg(test)]
 mod tests {
-    use super::content_range;
+    use super::{ExportRequest, content_range};
+    use caudra_storage::id::ComputerId;
+    use serde_json::{Map, Value, json};
     use std::ops::Range;
     use test_case::test_case;
+
+    const VERSION: &str = "version";
+    const UNKNOWN: &str = "extra";
+
+    #[test_case(&["computer"], true; "computer")]
+    #[test_case(&["template", VERSION, "job", "stage"], true; "template_version")]
+    #[test_case(&["computer", UNKNOWN], false; "unknown_field")]
+    #[test_case(&["computer", "template", VERSION], false; "both_sources")]
+    #[test_case(&["template"], false; "template_without_version")]
+    #[test_case(&[], false; "no_source")]
+    fn export_request_names_exactly_one_source(fields: &[&str], accepted: bool) {
+        let body: Map<String, Value> = fields
+            .iter()
+            .map(|&field| {
+                let value = match field {
+                    VERSION | UNKNOWN => json!(1),
+                    _ => json!(ComputerId::generate()),
+                };
+                (field.to_owned(), value)
+            })
+            .collect();
+        let parsed = serde_json::from_value::<ExportRequest>(Value::Object(body))
+            .ok()
+            .and_then(|request| request.source().ok());
+        assert_eq!(parsed.is_some(), accepted);
+    }
 
     #[test_case("bytes 0-0/1", Some((0..1, 1)); "single_byte")]
     #[test_case("bytes 4-7/12", Some((4..8, 12)); "middle_segment")]

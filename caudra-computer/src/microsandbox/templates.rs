@@ -69,7 +69,13 @@ impl MicrosandboxBackend {
             }
         }))
         .await
-        .map_err(template_error)
+        .map_err(|error| match error {
+            // The runtime refuses a base that is not a prefix of this snapshot's layers.
+            MicrosandboxError::InvalidConfig(reason) if base.is_some() => {
+                BackendError::Invalid(reason)
+            }
+            error => template_error(error),
+        })
     }
 
     pub(super) async fn unarchive(

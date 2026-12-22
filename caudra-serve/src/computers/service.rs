@@ -575,6 +575,9 @@ impl ComputerService {
         let Some(computers) = self.recorded().await else {
             return Vec::new();
         };
+        if let Err(error) = computers.expire_transfers().await {
+            tracing::warn!(%error, "could not delete expired transfer files");
+        }
         let listed = match computers.list().await {
             Ok(listed) => listed,
             Err(error) => {

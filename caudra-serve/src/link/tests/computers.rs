@@ -6,6 +6,7 @@ mod mirrors;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::Instant;
 
@@ -41,7 +42,8 @@ use super::{
 };
 use crate::acp_socket::{NODE_FIELD, TICKET_PROTOCOL_PREFIX};
 use crate::computer_reach::{LINKED_UNREACHABLE, forwarded};
-use crate::computers::transfers::{HUB_ONLY, PATH as TRANSFERS, PLAN};
+use crate::computers::transfers::settle::ATTENTION;
+use crate::computers::transfers::{HUB_ONLY, PATH as TRANSFERS, PLAN, REFUSED_SETTLE, SETTLEMENT};
 use crate::computers::{
     COMPUTER_PATH, COMPUTERS_PATH, ComputerService, DESKTOP_ANOTHER_RUN, DESKTOP_CONNECT_PATH,
     DESKTOP_PROTOCOL, DESKTOP_TICKET_PATH, IMAGES_PATH, INITIAL_HOME_PATH, NAME_PLACEHOLDER,
@@ -93,6 +95,8 @@ const REASON_FIELD: &str = "reason";
 const REASON_CHANGED: &str = "changed";
 /// A route under a computer that no Caudra serves, as the size routes are to an older one.
 const UNKNOWN_ROUTE: &str = "/computers/{name}/unknown";
+const JOB_PLACEHOLDER: &str = "{job}";
+const INDEX_PLACEHOLDER: &str = "{index}";
 
 /// How an agent's call reaches the hub.
 #[derive(Clone, Copy)]
@@ -153,18 +157,21 @@ fn json_of(reply: &Reply) -> Value {
 /// Creates computer [`NAME`] on the node from the hub's page, and answers it once the create
 /// settled, within [`WAIT`].
 fn created(linked: &Linked) -> Value {
+    created_as(linked, NAME)
+}
+
+fn created_as(linked: &Linked, name: &str) -> Value {
     let reply = linked.rig.send(
         Method::POST,
         &linked.path(COMPUTERS_PATH),
-        Some(json!({ NAME_FIELD: NAME, "image": IMAGE })),
+        Some(json!({ NAME_FIELD: name, "image": IMAGE })),
     );
     assert_eq!(reply.status, StatusCode::ACCEPTED, "{}", reply.body);
     assert_eq!(json_of(&reply)[STATE_FIELD], CREATING);
+    let path = linked.path(&COMPUTER_PATH.replace(NAME_PLACEHOLDER, name));
     let deadline = Instant::now() + WAIT;
     loop {
-        let got = linked
-            .rig
-            .send(Method::GET, &linked.path(&of(COMPUTER_PATH)), None);
+        let got = linked.rig.send(Method::GET, &path, None);
         assert_eq!(got.status, StatusCode::OK, "{}", got.body);
         let computer = json_of(&got);
         if computer[STATE_FIELD] != CREATING || Instant::now() > deadline {
@@ -278,7 +285,10 @@ fn transfer_body(linked: &Linked, made: &Value, mode: &str) -> Value {
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
     let plan = json_of(&reply);
     assert_eq!(plan["skipped"], json!([]), "{plan}");
-    assert!(plan["items"][0]["firewall"]["inline"].is_object(), "{plan}");
+    assert!(
+        plan["items"][0]["firewall"]["destination"]["inline"].is_object(),
+        "{plan}"
+    );
     body["plan"] = plan;
     body
 }
@@ -290,6 +300,10 @@ fn start_transfer(linked: &Linked, body: Value) -> String {
 }
 
 fn transfer_result(linked: &Linked, path: &str) -> Value {
+    transfer_ended(linked, path)["items"][0]["result"].clone()
+}
+
+fn transfer_ended(linked: &Linked, path: &str) -> Value {
     let reply = linked.rig.send(
         Method::GET,
         &format!("{path}?wait={}", WAIT.as_secs()),
@@ -298,7 +312,7 @@ fn transfer_result(linked: &Linked, path: &str) -> Value {
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
     let job = json_of(&reply);
     assert_eq!(job["done"], true, "{job}");
-    job["items"][0]["result"].clone()
+    job
 }
 
 fn targets(linked: &Linked) -> Value {
@@ -532,8 +546,9 @@ fn wait_for_transfer(linked: &Linked, path: &str, reached: &Notify) {
     }
 }
 
-#[test]
-fn transfer_cancel_during_stream_releases_the_fence_and_restarts_the_source() {
+#[test_case(false; "the_job")]
+#[test_case(true; "its_item")]
+fn transfer_cancel_during_stream_releases_the_fence_and_restarts_the_source(item: bool) {
     let (linked, _service) = computing();
     let state = linked.rig.hub.server.state();
     let sending = state.transfers.pause_send.get_or_init(Arc::default);
@@ -542,7 +557,12 @@ fn transfer_cancel_during_stream_releases_the_fence_and_restarts_the_source() {
     wait_for_transfer(&linked, &path, sending);
     let second = linked.rig.send(Method::POST, TRANSFERS, Some(body));
     assert_eq!(second.status, StatusCode::CONFLICT);
-    let cancel = linked.rig.send(Method::DELETE, &path, None);
+    let target = if item {
+        format!("{path}/items/0")
+    } else {
+        path.clone()
+    };
+    let cancel = linked.rig.send(Method::DELETE, &target, None);
     assert_eq!(cancel.status, StatusCode::OK);
     let item = &json_of(&cancel)["items"][0];
     assert_eq!(item["phase"], "sending");
@@ -575,6 +595,67 @@ fn transfer_recovers_after_target_activation(committed: bool) {
         assert_eq!(listed(&linked)[0][STATE_FIELD], RUNNING);
         assert_eq!(targets(&linked), json!([]));
     }
+}
+
+#[test]
+fn transfer_an_unsettled_handoff_waits_aside_until_settled_or_abandoned() {
+    const SECOND: &str = "second";
+    let (linked, _service) = computing();
+    let state = linked.rig.hub.server.state();
+    state.transfers.refuse_settle.store(true, Ordering::Relaxed);
+    let needs_attention = |result: &Value| {
+        let error = result["error"].as_str().unwrap_or_default();
+        assert_eq!(result["status"], "failed", "{result}");
+        assert!(
+            error.starts_with(ATTENTION) && error.ends_with(REFUSED_SETTLE),
+            "{result}"
+        );
+    };
+    let first = start_transfer(&linked, transfer_body(&linked, &created(&linked), "move"));
+    needs_attention(&transfer_result(&linked, &first));
+    let made = created_as(&linked, SECOND);
+    let second = start_transfer(&linked, transfer_body(&linked, &made, "copy"));
+    let ended = transfer_ended(&linked, &second);
+    needs_attention(&ended["items"][0]["result"]);
+    let overview = || json_of(&linked.rig.send(Method::GET, TRANSFERS, None));
+    let listed_now = overview();
+    assert_eq!(listed_now["job"]["job"], ended["job"], "{listed_now}");
+    assert_eq!(listed_now["settlements"].as_array().unwrap().len(), 2);
+    let first_job = first.rsplit('/').next().unwrap();
+    let abandon = SETTLEMENT
+        .replace(JOB_PLACEHOLDER, first_job)
+        .replace(INDEX_PLACEHOLDER, "0");
+    let abandoned = linked.rig.send(Method::DELETE, &abandon, None);
+    assert_eq!(abandoned.status, StatusCode::OK, "{}", abandoned.body);
+    let remaining = &json_of(&abandoned)["settlements"];
+    assert_eq!(remaining[0]["job"], ended["job"], "{remaining}");
+    assert_eq!(
+        linked.rig.send(Method::DELETE, &abandon, None).status,
+        StatusCode::NOT_FOUND
+    );
+    state
+        .transfers
+        .refuse_settle
+        .store(false, Ordering::Relaxed);
+    state.transfers.retry_settlements();
+    let since = format!("{second}?since={}&wait={}", ended["seq"], WAIT.as_secs());
+    let settled = json_of(&linked.rig.send(Method::GET, &since, None));
+    assert_eq!(
+        settled["items"][0]["result"]["status"], "copied",
+        "{settled}"
+    );
+    assert_eq!(overview()["settlements"], json!([]));
+    let source = listed(&linked);
+    let fenced = source
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|computer| computer[NAME_FIELD] == NAME)
+        .unwrap();
+    assert_eq!(
+        fenced["lifecycle"]["transferring_to"], SELF_NODE,
+        "{source}"
+    );
 }
 
 #[test]

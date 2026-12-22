@@ -1,8 +1,15 @@
+use std::collections::BTreeMap;
+
 use rusqlite::{Transaction, params};
 use serde::{Deserialize, Serialize};
 
-use super::lifecycle::{LifecycleError, Reference, TEMPLATE};
-use super::templates::{SystemState, TemplateSystem, references_in, template_in};
+use super::lifecycle::{
+    Claim, Intent, Lease, LifecycleError, Reference, TEMPLATE, claim_in, held, insert_draft,
+    release, required,
+};
+use super::templates::{
+    SystemId, SystemState, TemplateSystem, references_in, system_in, template_in,
+};
 use super::{ComputerRecord, ComputerStore, insert_record};
 use crate::id::ComputerId;
 use crate::sessions::{deserialize_json, to_i64};
@@ -21,7 +28,6 @@ CREATE TABLE computer_template_mirrors (
 "#;
 const MIRROR: &str = "template mirror";
 const STATE: &str = "computer_template_mirrors.state";
-const REVISION: &str = "computer_templates.revision";
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -52,7 +58,21 @@ pub struct Mirror {
     pub status: MirrorStatus,
     pub pending: Vec<u32>,
     pub stopping: bool,
-    pub restart: Option<u32>,
+    pub restart: Option<MirrorRestart>,
+}
+
+/// A follower a person agreed to restart, as it was then.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReviewedFollower {
+    pub id: ComputerId,
+    pub boot: u64,
+}
+
+/// The followers on a mirror to restart once `version` is installed there.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MirrorRestart {
+    pub version: u32,
+    pub followers: Vec<ReviewedFollower>,
 }
 
 fn encode(value: &impl Serialize) -> Result<String, LifecycleError> {
@@ -154,15 +174,27 @@ impl ComputerStore {
         Ok(())
     }
 
+    /// Queues `version` for each mirror `followers` names, and the restart of those followers
+    /// once it is installed there. Other mirrors restart nothing.
     pub fn restart_mirrors(
         &mut self,
         template: ComputerId,
         version: u32,
+        followers: &BTreeMap<String, Vec<ReviewedFollower>>,
     ) -> Result<(), LifecycleError> {
         let tx = self.immediate()?;
-        let changed=tx.execute(
-            "UPDATE computer_template_mirrors SET state=json_set(state,'$.restart',?2,'$.status','syncing') \
-             WHERE template_id=?1",params![template.to_string(),version])?;
+        let mut changed = 0;
+        for (node, reviewed) in followers {
+            let restart = encode(&MirrorRestart {
+                version,
+                followers: reviewed.clone(),
+            })?;
+            changed += tx.execute(
+                "UPDATE computer_template_mirrors SET state=json_insert(json_set(state,'$.restart',json(?3),'$.status','syncing'),'$.pending[#]',?4) \
+                 WHERE template_id=?1 AND node=?2",
+                params![template.to_string(), node, restart, version],
+            )?;
+        }
         if changed > 0 {
             // A sync already in flight must not acknowledge a restart it never saw.
             tx.execute(
@@ -294,20 +326,65 @@ impl ComputerStore {
         Ok(())
     }
 
-    pub fn make_independent(
+    /// Gives a detached mirror an editable draft that boots from `system`. The create claim
+    /// holds it until [`Self::finish_independent`] makes the template local.
+    pub fn begin_independent(
         &mut self,
         template: ComputerId,
         revision: u64,
-    ) -> Result<u64, LifecycleError> {
+        system: SystemId,
+        claim: &Claim,
+    ) -> Result<Lease, LifecycleError> {
         let tx = self.immediate()?;
-        let changed=tx.execute(
-            "UPDATE computer_templates SET source=?3,revision=revision+1 WHERE template_id=?1 AND revision=?2 AND source=?4",
-            params![template.to_string(),to_i64(revision,REVISION)?,encode(&TemplateSource::Local)?,encode(&TemplateSource::Detached)?])?;
+        let detached = template_in(&tx, template)?
+            .filter(|home| home.source == TemplateSource::Detached && home.revision == revision);
+        let published = system_in(&tx, system)?
+            .filter(|s| s.template == template && s.state == SystemState::Published);
+        if detached.is_none() || published.is_none() {
+            return Err(LifecycleError::Changed(MIRROR));
+        }
+        insert_draft(&tx, template)?;
+        tx.execute(
+            "UPDATE computer_lifecycles SET system_id=?2 WHERE computer_id=?1",
+            params![template.to_string(), system.get()],
+        )?;
+        let lease = claim_in(&tx, &required(&tx, template)?, Intent::Create, claim)?;
+        tx.commit()?;
+        Ok(lease)
+    }
+
+    pub fn finish_independent(&mut self, lease: &Lease) -> Result<u64, LifecycleError> {
+        let tx = self.immediate()?;
+        let lifecycle = held(&tx, lease)?;
+        release(&tx, &lifecycle, None)?;
+        let key = lease.computer.to_string();
+        let changed = tx.execute(
+            "UPDATE computer_templates SET source=?2,revision=revision+1 WHERE template_id=?1 AND source=?3",
+            params![key, encode(&TemplateSource::Local)?, encode(&TemplateSource::Detached)?],
+        )?;
         if changed == 0 {
             return Err(LifecycleError::Changed(MIRROR));
         }
+        let revision = template_in(&tx, lease.computer)?
+            .ok_or(LifecycleError::Changed(MIRROR))?
+            .revision;
         tx.commit()?;
-        Ok(revision + 1)
+        Ok(revision)
+    }
+
+    /// Takes back a draft [`Self::begin_independent`] started, leaving the mirror detached.
+    pub fn undo_independent(
+        &mut self,
+        template: ComputerId,
+        plan: &str,
+    ) -> Result<(), LifecycleError> {
+        let tx = self.immediate()?;
+        tx.execute(
+            "DELETE FROM computer_lifecycles WHERE computer_id=?1 AND intent=?2 AND intent_plan=?3",
+            params![template.to_string(), Intent::Create.as_str(), plan],
+        )?;
+        tx.commit()?;
+        Ok(())
     }
 }
 

@@ -2,9 +2,12 @@
 
 mod independent;
 mod mirrors;
+pub(super) use mirrors::making_independent;
 pub use mirrors::{MirrorAction, Published};
 
-pub use independent::{Candidate, ExportClaim, FirewallBinding, Review};
+pub use independent::{
+    Candidate, ExportClaim, FirewallBinding, FirewallMapping, FirewallOrigin, Review,
+};
 pub(super) use independent::{destination, fenced};
 
 use std::collections::BTreeMap;
@@ -18,7 +21,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
-use caudra_storage::computers::{ComputerKind, SystemState};
+use caudra_storage::computers::{ComputerKind, SystemState, TemplateSystem};
 use caudra_storage::id::ComputerId;
 use futures_util::{Stream, StreamExt};
 use rustix::process::geteuid;
@@ -35,8 +38,9 @@ use super::{Computers, RegistryError, TRANSFER_PROTOCOL, decode, runtime};
 use crate::backend::{BackendError, Capture, Digests};
 use crate::catalog::oci_arch;
 
-const JOURNAL_VERSION: u32 = 1;
+const JOURNAL_VERSION: u32 = 2;
 const JOURNAL: &str = "journal.json";
+const GROUP_PREFIX: &str = "transfer-";
 const EXPIRY: Duration = Duration::from_secs(24 * 60 * 60);
 const PRIVATE_DIRECTORY: u32 = 0o700;
 const PRIVATE_FILE: u32 = 0o600;
@@ -52,9 +56,13 @@ const BUSY: &str = "this transfer is in use";
 const OFFSET: &str = "the upload range does not match the received bytes or the part size";
 pub(super) const MISMATCH: &str = "the received file does not match its SHA-256 digest";
 const PROTOCOL: &str = "update Caudra on this machine to transfer computers";
+const NOT_PRIVATE: &str = "the transfer directory is not private";
+const NOT_PUBLISHED: &str = "choose a published template version";
+const DISPOSABLE: &str = "Disposable computers and previews can't be moved or copied";
+const OTHER_JOB: &str = "this import belongs to another transfer";
+const BASE_MISSING: &str = "the base snapshot is missing; start a full transfer";
 
-#[derive(Debug, Deserialize)]
-#[serde(untagged, deny_unknown_fields)]
+#[derive(Debug)]
 pub enum ExportSource {
     Computer { computer: ComputerId },
     Template { template: ComputerId, version: u32 },
@@ -100,6 +108,9 @@ pub struct ExportManifest {
     pub snapshot: Option<String>,
     pub base: Option<String>,
     pub root_gib: u32,
+    /// The hub job the source exported for. The target registers the import only for it.
+    #[serde(default)]
+    pub job: Option<ComputerId>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -140,6 +151,7 @@ struct Journal {
     version: u32,
     phase: Phase,
     manifest: Option<ExportManifest>,
+    job: Option<ComputerId>,
 }
 
 struct Stage {
@@ -239,17 +251,26 @@ impl ExportManifest {
 }
 
 impl Stage {
+    /// A hub that chose `id` itself can find and remove the stage after a lost reply.
     fn create(
         root: &Path,
+        id: Option<ComputerId>,
         phase: Phase,
         manifest: Option<ExportManifest>,
+        job: Option<ComputerId>,
     ) -> Result<Self, RegistryError> {
-        let id = ComputerId::generate();
+        let id = id.unwrap_or_else(ComputerId::generate);
         let path = root.join(id.to_string());
         DirBuilder::new()
             .mode(PRIVATE_DIRECTORY)
             .create(&path)
-            .map_err(storage)?;
+            .map_err(|error| {
+                if error.kind() == ErrorKind::AlreadyExists {
+                    invalid(BUSY)
+                } else {
+                    storage(error)
+                }
+            })?;
         let directory = lock(&path)?;
         let stage = Self {
             id,
@@ -259,6 +280,7 @@ impl Stage {
                 version: JOURNAL_VERSION,
                 phase,
                 manifest,
+                job,
             },
         };
         if let Err(error) = stage.save() {
@@ -295,7 +317,15 @@ impl Stage {
     }
 
     fn group(&self) -> String {
-        format!("transfer-{}", self.id.body())
+        format!("{GROUP_PREFIX}{}", self.id.body())
+    }
+
+    fn owned_by(&self, job: Option<ComputerId>) -> Result<(), RegistryError> {
+        if self.journal.job == job {
+            Ok(())
+        } else {
+            Err(invalid(OTHER_JOB))
+        }
     }
 
     fn manifest(&self) -> Result<&ExportManifest, RegistryError> {
@@ -303,6 +333,16 @@ impl Stage {
             .manifest
             .as_ref()
             .ok_or_else(|| invalid(MISSING))
+    }
+
+    async fn parts(&self, home: bool, root: bool) -> Result<Vec<Part>, RegistryError> {
+        let mut parts = Vec::new();
+        for (name, present) in [(HOME, home), (ROOT, root)] {
+            if present {
+                parts.push(inspect(self.path.join(name), name.into()).await?);
+            }
+        }
+        Ok(parts)
     }
 
     fn is_export(&self) -> bool {
@@ -396,7 +436,7 @@ impl Computers {
             || metadata.uid() != geteuid().as_raw()
             || metadata.mode() & OTHER_ACCESS != 0
         {
-            return Err(invalid("the transfer directory is not private"));
+            return Err(invalid(NOT_PRIVATE));
         }
         Ok(root)
     }
@@ -415,23 +455,36 @@ impl Computers {
         source: ExportSource,
         target_holds: Digests,
     ) -> Result<ExportTicket, RegistryError> {
-        self.export_for_job(source, target_holds, None).await
+        self.export_for_job(source, target_holds, None, None).await
     }
 
+    /// `stage` names the export, so a hub that lost the reply can still remove it.
     pub async fn export_for_job(
         &self,
         source: ExportSource,
         target_holds: Digests,
         job: Option<ComputerId>,
+        stage: Option<ComputerId>,
     ) -> Result<ExportTicket, RegistryError> {
-        let mut stage = Stage::create(&self.staging()?, Phase::Exporting, None)?;
-        let manifest = match self.export_files(&stage, source, target_holds, job).await {
+        let mut stage = Stage::create(&self.staging()?, stage, Phase::Exporting, None, job)?;
+        let exported = match source {
+            ExportSource::Computer { computer } => {
+                self.export_computer(&stage, computer, target_holds, job)
+                    .await
+            }
+            ExportSource::Template { template, version } => {
+                self.export_template(&stage, template, version, target_holds)
+                    .await
+            }
+        };
+        let mut manifest = match exported {
             Ok(manifest) => manifest,
             Err(error) => {
                 self.cleanup(&stage).await?;
                 return Err(error);
             }
         };
+        manifest.job = job;
         stage.journal.manifest = Some(manifest);
         stage.journal.phase = Phase::Exported;
         if let Err(error) = stage.save() {
@@ -444,142 +497,163 @@ impl Computers {
         })
     }
 
-    async fn export_files(
+    /// The global locks cover only the checks. The computer's own operation lock, and for a
+    /// job its export fence, keep it still while its disks are copied.
+    async fn export_computer(
         &self,
         stage: &Stage,
-        source: ExportSource,
+        computer: ComputerId,
         target: Digests,
         job: Option<ComputerId>,
     ) -> Result<ExportManifest, RegistryError> {
         let lifecycle = self.lifecycle.lock().await;
-        let removal = self.removal.write().await;
-        let (kind, record, capture, root_gib, base, home) = match source {
-            ExportSource::Computer { computer } => {
-                let found = self.record_of(computer).await?;
-                let (record, _lease) = self
-                    .lock_expected(&found.name, Some(&computer), true)
-                    .await?;
-                let state = self.at_boot(computer, None).await?;
-                if !independent::may_capture(&state, job) {
-                    return Err(RegistryError::Busy(found.name));
-                }
-                let kind = match state.kind {
-                    ComputerKind::Disposable => {
-                        return Err(invalid(
-                            "disposable computers and previews cannot be transferred",
-                        ));
-                    }
-                    ComputerKind::Linked => Kind::Linked,
-                    ComputerKind::Independent => Kind::Independent,
-                    ComputerKind::Draft => Kind::Draft,
-                };
-                let linked = matches!(kind, Kind::Linked);
-                let name = runtime(&record, &state);
-                let settings = decode(&record)?;
-                let home = settings.home_gib.map(|_| computer);
-                match self.backend.info(&name).await {
-                    Ok(info) if info.state.is_up() => {
-                        return Err(RegistryError::Running(found.name));
-                    }
-                    Ok(_) if home.is_some() => {
-                        self.backend
-                            .verify_home(&name, &computer.to_string())
-                            .await?
-                    }
-                    Ok(_) => (),
-                    Err(BackendError::NotFound(_)) if linked => (),
-                    Err(error) => return Err(error.into()),
-                }
-                let version = if linked {
-                    self.with_store(move |store| store.resolve(computer))
-                        .await?
-                        .and_then(|system| system.version)
-                } else {
-                    None
-                };
-                if linked && (version.is_none() || home.is_none()) {
-                    return Err(invalid(INVALID));
-                }
-                let firewall = self.stored_firewall(computer).await?;
-                let metadata = json!({"computer":record,"lifecycle":state,"firewall":firewall,"version":version});
-                let capture = if linked {
-                    None
-                } else {
-                    Some(self.backend.capture(&name, &stage.group()).await?)
-                };
-                if let Some(id) = home {
-                    self.backend
-                        .save_home(&id.to_string(), &stage.path.join(HOME))
-                        .await?;
-                }
-                (
-                    kind,
-                    metadata,
-                    capture,
-                    if linked { 0 } else { settings.disk_gib },
-                    None,
-                    home.is_some(),
-                )
-            }
-            ExportSource::Template { template, version } => {
-                let series = self.template(template).await?;
-                let systems = self.systems(template).await?;
-                let system = systems
-                    .iter()
-                    .find(|s| s.version == Some(version) && s.state == SystemState::Published)
-                    .ok_or_else(|| invalid("choose a published template version"))?;
-                let disk = SystemDisk::read(system)?;
-                let base = systems
-                    .iter()
-                    .filter(|s| s.version.is_some_and(|v| v < version))
-                    .filter_map(|s| Some((s.version?, SystemDisk::read(s).ok()?.capture.digest)))
-                    .filter(|(_, digest)| target.snapshots.contains(digest))
-                    .max_by_key(|(v, _)| *v)
-                    .map(|(_, digest)| digest);
-                let draft = self.record_of(template).await?;
-                (
-                    Kind::Template,
-                    json!({"template":series,"system":system,"settings":decode(&draft)?,"image_ref":draft.image_ref,"image_digest":draft.image_digest}),
-                    Some(disk.capture),
-                    disk.root_gib,
-                    base,
-                    false,
-                )
-            }
+        let removal = self.removal.read().await;
+        let found = self.record_of(computer).await?;
+        let (record, _lease) = self
+            .lock_expected(&found.name, Some(&computer), true)
+            .await?;
+        let state = self.at_boot(computer, None).await?;
+        if !independent::may_capture(&state, job) {
+            return Err(RegistryError::Busy(found.name));
+        }
+        let kind = match state.kind {
+            ComputerKind::Disposable => return Err(invalid(DISPOSABLE)),
+            ComputerKind::Linked => Kind::Linked,
+            ComputerKind::Independent => Kind::Independent,
+            ComputerKind::Draft => Kind::Draft,
         };
+        let linked = matches!(kind, Kind::Linked);
+        let name = runtime(&record, &state);
+        let settings = decode(&record)?;
+        let home = settings.home_gib.map(|_| computer);
+        match self.backend.info(&name).await {
+            Ok(info) if info.state.is_up() => {
+                return Err(RegistryError::Running(found.name));
+            }
+            Ok(_) if home.is_some() => {
+                self.backend
+                    .verify_home(&name, &computer.to_string())
+                    .await?
+            }
+            Ok(_) => (),
+            Err(BackendError::NotFound(_)) if linked => (),
+            Err(error) => return Err(error.into()),
+        }
+        let version = if linked {
+            self.with_store(move |store| store.resolve(computer))
+                .await?
+                .and_then(|system| system.version)
+        } else {
+            None
+        };
+        if linked && (version.is_none() || home.is_none()) {
+            return Err(invalid(INVALID));
+        }
+        let firewall = self.stored_firewall(computer).await?;
+        let source = self.firewall_mapping(&settings, firewall.clone()).await?;
+        source.check()?;
         drop(removal);
         drop(lifecycle);
-        let mut names = Vec::new();
-        if home {
-            names.push(HOME);
-        }
-        if let Some(capture) = &capture {
+        let record = json!({
+            "computer": record, "lifecycle": state, "firewall": firewall,
+            "firewall_source": source.source, "version": version,
+        });
+        let capture = if linked {
+            None
+        } else {
+            Some(self.backend.capture(&name, &stage.group()).await?)
+        };
+        if let Some(id) = home {
             self.backend
-                .save_capture(
-                    capture,
-                    &stage.path.join(ROOT),
-                    base.as_deref(),
-                    &target.images,
-                )
+                .save_home(&id.to_string(), &stage.path.join(HOME))
                 .await?;
-            if capture.group == stage.group() {
-                self.backend.remove_capture(capture).await?;
+        }
+        let snapshot = match capture {
+            Some(capture) => {
+                let saved = self
+                    .backend
+                    .save_capture(&capture, &stage.path.join(ROOT), None, &target.images)
+                    .await;
+                self.backend.remove_capture(&capture).await?;
+                saved?;
+                Some(capture.digest)
             }
-            names.push(ROOT);
-        }
-        let mut parts = Vec::new();
-        for name in names {
-            parts.push(inspect(stage.path.join(name), name.into()).await?);
-        }
+            None => None,
+        };
         Ok(ExportManifest {
             protocol: TRANSFER_PROTOCOL,
             arch: oci_arch(ARCH).into(),
             kind,
             record,
-            parts,
-            snapshot: capture.map(|c| c.digest),
+            parts: stage.parts(home.is_some(), snapshot.is_some()).await?,
+            snapshot,
+            base: None,
+            root_gib: if linked { 0 } else { settings.disk_gib },
+            job: None,
+        })
+    }
+
+    /// A delta needs the target's base to be an exact prefix of this version's layers. When
+    /// the runtime refuses the base, the version goes whole.
+    async fn export_template(
+        &self,
+        stage: &Stage,
+        template: ComputerId,
+        version: u32,
+        target: Digests,
+    ) -> Result<ExportManifest, RegistryError> {
+        let removal = self.removal.read().await;
+        let series = self.template(template).await?;
+        let systems = self.systems(template).await?;
+        let published = |s: &&TemplateSystem| s.state == SystemState::Published;
+        let system = systems
+            .iter()
+            .filter(published)
+            .find(|s| s.version == Some(version))
+            .ok_or_else(|| invalid(NOT_PUBLISHED))?;
+        let disk = SystemDisk::read(system)?;
+        let base = systems
+            .iter()
+            .filter(published)
+            .filter(|s| s.version.is_some_and(|v| v < version))
+            .filter_map(|s| Some((s.version?, SystemDisk::read(s).ok()?.capture.digest)))
+            .filter(|(_, digest)| target.snapshots.contains(digest))
+            .max_by_key(|(v, _)| *v)
+            .map(|(_, digest)| digest);
+        let draft = self.record_of(template).await?;
+        let path = stage.path.join(ROOT);
+        let saved = self
+            .backend
+            .save_capture(&disk.capture, &path, base.as_deref(), &target.images)
+            .await;
+        let base = match saved {
+            Err(BackendError::Invalid(_)) if base.is_some() => {
+                if let Err(error) = fs::remove_file(&path)
+                    && error.kind() != ErrorKind::NotFound
+                {
+                    return Err(storage(error));
+                }
+                self.backend
+                    .save_capture(&disk.capture, &path, None, &target.images)
+                    .await?;
+                None
+            }
+            saved => saved.map(|()| base)?,
+        };
+        drop(removal);
+        Ok(ExportManifest {
+            protocol: TRANSFER_PROTOCOL,
+            arch: oci_arch(ARCH).into(),
+            kind: Kind::Template,
+            record: json!({
+                "template": series, "system": system, "settings": decode(&draft)?,
+                "image_ref": draft.image_ref, "image_digest": draft.image_digest,
+            }),
+            parts: stage.parts(false, true).await?,
+            snapshot: Some(disk.capture.digest),
             base,
-            root_gib,
+            root_gib: disk.root_gib,
+            job: None,
         })
     }
 
@@ -595,19 +669,30 @@ impl Computers {
         ))
     }
 
+    /// Only `job` may register the import later, and only when the source exported for it.
     pub async fn prepare_import(
         &self,
         manifest: ExportManifest,
+        job: Option<ComputerId>,
+        stage: Option<ComputerId>,
     ) -> Result<ImportTicket, RegistryError> {
         manifest.check(self.backend.free_bytes()?, self.config.max_disk_gib)?;
+        if manifest.job != job {
+            return Err(invalid(OTHER_JOB));
+        }
         if let Some(base) = &manifest.base
             && !self.backend.digests().await?.snapshots.contains(base)
         {
-            return Err(invalid(
-                "the base snapshot is missing; start a full transfer",
-            ));
+            return Err(invalid(BASE_MISSING));
         }
-        Stage::create(&self.staging()?, Phase::Receiving, Some(manifest))?.ticket()
+        Stage::create(
+            &self.staging()?,
+            stage,
+            Phase::Receiving,
+            Some(manifest),
+            job,
+        )?
+        .ticket()
     }
 
     pub fn import_status(&self, id: ComputerId) -> Result<ImportTicket, RegistryError> {
@@ -755,23 +840,43 @@ impl Computers {
         if stage.is_export() {
             return Err(invalid(MISSING));
         }
+        if stage.journal.phase == Phase::Committed {
+            return Err(RegistryError::TransferCommitted);
+        }
         self.cleanup(&stage).await
     }
 
     pub async fn delete_export(&self, id: ComputerId) -> Result<(), RegistryError> {
-        let stage = Stage::open(&self.staging()?, id)?;
+        let root = self.staging()?;
+        if !root.join(id.to_string()).try_exists().map_err(storage)? {
+            return Ok(());
+        }
+        let stage = Stage::open(&root, id)?;
         if !stage.is_export() {
             return Err(invalid(MISSING));
         }
         self.cleanup(&stage).await
     }
 
-    pub(super) async fn expire_transfers(&self) -> Result<(), RegistryError> {
+    pub async fn expire_transfers(&self) -> Result<(), RegistryError> {
         let root = self.staging()?;
         let now = SystemTime::now();
         for entry in fs::read_dir(&root).map_err(storage)? {
             let entry = entry.map_err(storage)?;
-            let Ok(id) = entry.file_name().to_string_lossy().parse::<ComputerId>() else {
+            let file_name = entry.file_name().to_string_lossy().into_owned();
+            if file_name.starts_with(independent::RECEIPT_PREFIX) {
+                let age = entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .map_err(storage)?;
+                if now.duration_since(age).unwrap_or_default() >= EXPIRY
+                    && let Err(error) = fs::remove_file(entry.path())
+                {
+                    tracing::warn!(%error, file = %file_name, "could not delete an expired transfer receipt");
+                }
+                continue;
+            }
+            let Ok(id) = file_name.parse::<ComputerId>() else {
                 continue;
             };
             let Ok(stage) = Stage::open(&root, id) else {
@@ -830,6 +935,7 @@ mod tests {
             snapshot: None,
             base: None,
             root_gib: 0,
+            job: None,
         };
         assert_eq!(
             manifest.check(available, DISK_GIB).unwrap_err().to_string(),

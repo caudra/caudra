@@ -8,8 +8,10 @@ use std::time::Duration;
 
 use axum::Json;
 use axum::extract::State;
-use caudra_computer::registry::TRANSFER_PROTOCOL;
-use caudra_computer::registry::transfer::{ExportTicket, ImportTicket, Inventory, Review};
+use caudra_computer::registry::transfer::{
+    ExportManifest, ExportTicket, ImportTicket, Inventory, Review,
+};
+use caudra_computer::registry::{FollowerRestart, TRANSFER_PROTOCOL};
 use caudra_storage::atomic_write;
 use caudra_storage::computers::{Mirror, MirrorStatus, TemplateSource};
 use caudra_storage::id::ComputerId;
@@ -20,8 +22,8 @@ use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    AppState, CHANGED, Caller, EXPORTS, IMPORTS, Job, MirrorPlan, Phase, Principal, Refusal, Relay,
-    Remote, conflict, upgrade,
+    AppState, CHANGED, Caller, EXPORTS, IMPORTS, MirrorPlan, Phase, Principal, Refusal, Relay,
+    Remote, conflict, report, upgrade,
 };
 use crate::computers::relay::RelayError;
 use crate::computers::transfer::MIRRORS;
@@ -29,10 +31,16 @@ use crate::devices::DeviceId;
 use crate::node::SELF_NODE;
 
 const DIRECTORY: &str = "computer-mirrors";
-const JOURNAL_VERSION: u32 = 1;
+const JOURNAL_VERSION: u32 = 2;
 const INTERVAL: Duration = Duration::from_secs(15);
 const OFFLINE: &str = "The mirror machine is offline.";
 const UNLINKED: &str = "This template is no longer mirrored here.";
+const DETACH: &str = "detach";
+const FORGET: &str = "forget";
+const SAVE: &str = "save";
+const INSTALL: &str = "install";
+const RECONCILE: &str = "reconcile";
+const RESTART: &str = "restart";
 
 #[derive(Serialize, Deserialize)]
 struct Subscription {
@@ -48,15 +56,21 @@ struct Subscription {
     stopping: bool,
     managed: bool,
     last_base: Option<String>,
+    /// What the last reviewed restart did to each follower on the mirror machine.
+    restarted: Vec<FollowerRestart>,
     #[serde(skip)]
     progress: Option<(ComputerId, usize)>,
 }
 
+/// The hub names both stages before asking for them, so a lost reply leaves nothing it
+/// cannot find and delete.
 #[derive(Serialize, Deserialize)]
 struct Pending {
     version: u32,
-    export: ExportTicket,
+    export: ComputerId,
     import: ComputerId,
+    manifest: Option<ExportManifest>,
+    imported: bool,
 }
 
 #[derive(Deserialize)]
@@ -103,18 +117,32 @@ pub(super) async fn apply(
     run(&state, action).await.map(Json).map_err(conflict)
 }
 
+/// Synchronizes every [`INTERVAL`], or sooner when [`wake`] asks, and keeps the last
+/// results for status readers that must not wait on a slow machine.
 pub(crate) async fn worker(state: Arc<AppState>) {
+    let transfers = &state.transfers;
     tokio::select! {
         () = state.stop.cancelled() => (),
         () = async {
             loop {
-                if let Err(error) = run(&state, Action::Sync).await {
-                    tracing::warn!(%error,"cannot synchronize template mirrors");
+                match run(&state, Action::Sync).await {
+                    Ok(mut results) => {
+                        transfers.mirrors.send_replace(results["mirrors"].take());
+                    }
+                    Err(error) => tracing::warn!(%error, "cannot synchronize template mirrors"),
                 }
-                sleep(INTERVAL).await;
+                tokio::select! {
+                    () = sleep(INTERVAL) => (),
+                    () = transfers.wake_sync.notified() => (),
+                }
             }
         } => (),
     }
+}
+
+pub(super) fn wake(state: &AppState) -> Value {
+    state.transfers.wake_sync.notify_one();
+    state.transfers.mirrors.borrow().clone()
 }
 
 pub(super) fn routes(state: &AppState) -> Result<Vec<(String, ComputerId, String)>, String> {
@@ -142,20 +170,23 @@ pub(super) async fn run(state: &AppState, action: Action) -> Result<Value, Strin
             sub.save(state)?;
         }
         let result = sub.sync(state, &state.stop).await;
-        results.push(json!({"home":sub.home,"node":sub.to,"template":sub.template,"base":sub.last_base,"error":result.err()}));
+        results.push(json!({
+            "home":sub.home,"node":sub.to,"template":sub.template,"base":sub.last_base,
+            "restarted":sub.restarted,"error":result.err(),
+        }));
     }
     Ok(json!({"mirrors":results}))
 }
 
+/// `progress` names the job and the row that shows this mirror's install.
 pub(super) async fn subscribe(
     state: &AppState,
     caller: &Caller,
-    job: &Job,
-    index: usize,
+    to: &str,
+    progress: (ComputerId, usize),
     plan: &MirrorPlan,
+    cancel: &CancellationToken,
 ) -> Result<(), String> {
-    let cancel = &job.cancel;
-    let to = job.to.as_str();
     let mut sub = subscriptions(state)?
         .into_iter()
         .find(|s| s.home == plan.home && s.to == to && s.template == plan.template)
@@ -175,9 +206,10 @@ pub(super) async fn subscribe(
             stopping: false,
             managed: false,
             last_base: None,
+            restarted: Vec::new(),
             progress: None,
         });
-    sub.progress = Some((job.job, index));
+    sub.progress = Some(progress);
     sub.requested.extend(&plan.versions);
     sub.requested.sort_unstable();
     sub.requested.dedup();
@@ -270,15 +302,19 @@ impl Subscription {
             self.stopping = true;
             self.save(state)?;
             if !target_gone {
-                target?
-                    .post(MIRRORS, json!({"action":"detach","template":self.template}))
+                let target = target?;
+                if let Ok(home) = &home {
+                    self.discard(state, home, &target).await?;
+                }
+                target
+                    .post(MIRRORS, json!({"action":DETACH,"template":self.template}))
                     .await?;
             }
             if !home_gone {
                 home?
                     .post(
                         MIRRORS,
-                        json!({"action":"forget","template":self.template,"node":self.to}),
+                        json!({"action":FORGET,"template":self.template,"node":self.to}),
                     )
                     .await?;
             }
@@ -297,12 +333,14 @@ impl Subscription {
             stopping: false,
             restart: None,
         });
-        let save =
-            |mirror: Mirror| {
-                home.post(MIRRORS,json!({
-                "action":"save","template":series.id,"revision":series.revision,"mirror":mirror,
-            }))
-            };
+        let save = |mirror: Mirror| {
+            home.post(
+                MIRRORS,
+                json!({
+                    "action":SAVE,"template":series.id,"revision":series.revision,"mirror":mirror,
+                }),
+            )
+        };
         if previous.is_none() {
             save(mirror.clone()).await?;
         }
@@ -319,12 +357,23 @@ impl Subscription {
         {
             return Ok(());
         }
+        let online = to == SELF_NODE || view(&to).is_some_and(|v| v.online);
         let result = match target {
-            Err(_) => {
+            Err(_) if !online => {
                 mirror.status = MirrorStatus::Offline;
                 Err(OFFLINE.into())
             }
+            Err(error) => {
+                mirror.status = MirrorStatus::Failed {
+                    error: error.clone(),
+                };
+                Err(error)
+            }
             Ok(target) => {
+                if mirror.status != MirrorStatus::Syncing {
+                    mirror.status = MirrorStatus::Syncing;
+                    save(mirror.clone()).await?;
+                }
                 let result = self
                     .install(state, &home, &target, source, &mut mirror, cancel)
                     .await;
@@ -378,13 +427,13 @@ impl Subscription {
         }
         if let Some(pending) = &self.pending
             && (!wanted.contains(&pending.version)
+                || pending.manifest.is_none()
                 || review
                     .versions
                     .iter()
                     .any(|s| s.template == template && s.version == pending.version))
         {
-            self.pending = None;
-            self.save(state)?;
+            self.discard(state, home, target).await?;
         }
         for version in wanted {
             if !published.contains(&version) {
@@ -397,7 +446,18 @@ impl Subscription {
             {
                 continue;
             }
-            if self.pending.as_ref().is_none_or(|p| p.version != version) {
+            if self.pending.as_ref().is_some_and(|p| p.version != version) {
+                self.discard(state, home, target).await?;
+            }
+            if self.pending.is_none() {
+                self.pending = Some(Pending {
+                    version,
+                    export: ComputerId::generate(),
+                    import: ComputerId::generate(),
+                    manifest: None,
+                    imported: false,
+                });
+                self.save(state)?;
                 let mut holds = target.read::<Inventory>(IMPORTS).await?.target_holds;
                 holds.snapshots.retain(|d| {
                     review
@@ -405,44 +465,57 @@ impl Subscription {
                         .iter()
                         .any(|v| v.template == template && &v.digest == d)
                 });
-                let capture = json!({"protocol":TRANSFER_PROTOCOL,"template":template,"version":version,"target_holds":holds});
+                let stage = self.pending.as_ref().ok_or(CHANGED)?.export;
+                let capture = json!({
+                    "protocol":TRANSFER_PROTOCOL,"template":template,"version":version,
+                    "target_holds":holds,"stage":stage,
+                });
                 let export: ExportTicket =
                     serde_json::from_value(home.post(EXPORTS, capture).await?).map_err(text)?;
-                let ticket: ImportTicket =
-                    serde_json::from_value(target.post(IMPORTS, json!(export.manifest)).await?)
-                        .map_err(text)?;
                 self.last_base = export.manifest.base.clone();
-                self.pending = Some(Pending {
-                    version,
-                    export,
-                    import: ticket.import,
-                });
+                self.pending.as_mut().ok_or(CHANGED)?.manifest = Some(export.manifest);
+                self.save(state)?;
+            }
+            let pending = self.pending.as_mut().ok_or(CHANGED)?;
+            let manifest = pending.manifest.clone().ok_or(CHANGED)?;
+            if !pending.imported {
+                target
+                    .delete(&format!("{IMPORTS}/{}", pending.import))
+                    .await?;
+                let ticket: ImportTicket = serde_json::from_value(
+                    target
+                        .post(IMPORTS, json!({"manifest":manifest,"stage":pending.import}))
+                        .await?,
+                )
+                .map_err(text)?;
+                if ticket.import != pending.import {
+                    return Err(CHANGED.into());
+                }
+                pending.imported = true;
                 self.save(state)?;
             }
             let pending = self.pending.as_ref().ok_or(CHANGED)?;
             let relay = Relay {
                 source: home.node.as_ref(),
-                export: pending.export.export,
+                export: pending.export,
                 target: target.node.as_ref(),
                 import: pending.import,
                 caller: home.caller,
                 #[cfg(test)]
                 pause_send: None,
+                #[cfg(test)]
+                truncate: None,
             };
-            for part in &pending.export.manifest.parts {
-                let progress = self.progress;
+            let total = manifest.parts.iter().map(|part| part.size).sum::<u64>();
+            let mut previous = 0;
+            for part in &manifest.parts {
                 let current = state.transfers.current.clone();
-                let total = part.size;
+                let progress = self.progress;
                 let result = relay
                     .copy_part(part, cancel, move |bytes, rate| {
-                        if let Some((id, index)) = progress {
-                            current.send_modify(|current| {
-                                if let Some(job) = current
-                                    && job.job == id
-                                {
-                                    job.items[index].phase = Phase::Sending { bytes, total, rate };
-                                }
-                            });
+                        if let Some((job, index)) = progress {
+                            let bytes = previous + bytes;
+                            report(&current, job, index, Phase::Sending { bytes, total, rate });
                         }
                     })
                     .await;
@@ -454,11 +527,11 @@ impl Subscription {
                         RelayError::Source(StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND)
                             | RelayError::Target(StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND)
                     ) {
-                        self.pending = None;
-                        self.save(state)?;
+                        self.discard(state, home, target).await?;
                     }
                     return Err(text(error));
                 }
+                previous += part.size;
             }
             let import = format!("{IMPORTS}/{}", pending.import);
             target
@@ -468,29 +541,36 @@ impl Subscription {
                 .post(
                     MIRRORS,
                     json!({
-                        "action":"install","import":pending.import,"home":self.home,
+                        "action":INSTALL,"import":pending.import,"home":self.home,
                         "name":self.name,"template":template,"version":version,
                     }),
                 )
                 .await?;
-            let _ = target.delete(&import).await;
-            let _ = home
-                .delete(&format!("{EXPORTS}/{}", pending.export.export))
-                .await;
-            self.pending = None;
-            self.save(state)?;
+            self.discard(state, home, target).await?;
             review = target.read(EXPORTS).await?;
         }
-        target.post(MIRRORS,json!({"action":"reconcile","template":template,"current":current,"published":published})).await?;
-        if mirror.restart.is_some()
-            && let Some(version) = current
+        target
+            .post(
+                MIRRORS,
+                json!({
+                    "action":RECONCILE,"template":template,"current":current,"published":published,
+                }),
+            )
+            .await?;
+        if let Some(restart) = &mirror.restart
+            && published.contains(&restart.version)
         {
-            target
+            let reply = target
                 .post(
                     MIRRORS,
-                    json!({"action":"restart","template":template,"version":version}),
+                    json!({
+                        "action":RESTART,"template":template,"version":restart.version,
+                        "followers":restart.followers,
+                    }),
                 )
                 .await?;
+            self.restarted = serde_json::from_value(reply["restarted"].clone()).map_err(text)?;
+            self.save(state)?;
         }
         let actual: Review = target.read(EXPORTS).await?;
         mirror.versions = actual
@@ -504,5 +584,24 @@ impl Subscription {
         mirror.pending.clear();
         mirror.restart = None;
         Ok(())
+    }
+
+    /// Deletes both stages before forgetting them, so nothing is left for expiry to find.
+    async fn discard(
+        &mut self,
+        state: &AppState,
+        home: &Remote<'_>,
+        target: &Remote<'_>,
+    ) -> Result<(), String> {
+        let Some(pending) = &self.pending else {
+            return Ok(());
+        };
+        target
+            .delete(&format!("{IMPORTS}/{}", pending.import))
+            .await?;
+        home.delete(&format!("{EXPORTS}/{}", pending.export))
+            .await?;
+        self.pending = None;
+        self.save(state)
     }
 }

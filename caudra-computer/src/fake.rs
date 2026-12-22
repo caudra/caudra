@@ -76,6 +76,7 @@ pub const FAILED_START: &str = "fake backend: the start failed as the test asked
 const NEEDS_RESTART: &str = "fake backend: this change needs a restart";
 const DISK_ONLY_GROWS: &str = "fake backend: a disk only grows";
 const UNTAGGED: &str = "fake backend: an archive image has no tags";
+const NOT_A_BASE: &str = "fake backend: the base is not a layer below this snapshot";
 
 /// The output a command replays.
 #[derive(Debug, Clone, Default)]
@@ -169,6 +170,8 @@ struct FakeComputer {
     restricted: bool,
     /// The paths read or written, each with the guest user it ran as, in order.
     file_users: Vec<(String, Option<String>)>,
+    /// The snapshots its disk sits on, oldest first.
+    layers: Vec<String>,
 }
 
 impl FakeComputer {
@@ -342,6 +345,14 @@ impl FakeBackend {
         self.state().forget(name);
     }
 
+    /// Makes computer `name`'s next capture share no layers with the earlier ones, as a
+    /// rebuilt disk does.
+    pub fn forget_lineage(&self, name: &str) {
+        if let Some(computer) = self.state().computers.get_mut(name) {
+            computer.layers.clear();
+        }
+    }
+
     /// Puts `file` at `path` in a running computer.
     pub fn put_file(&self, name: &str, path: &str, file: FakeFile) -> Result<(), BackendError> {
         self.with_running(name, |computer| {
@@ -505,12 +516,20 @@ impl ComputerBackend for FakeBackend {
         &self,
         capture: &Capture,
         path: &Path,
-        _: Option<&str>,
+        base: Option<&str>,
         _: &[String],
     ) -> Result<(), BackendError> {
         let state = self.state();
-        let archive =
-            serde_json::to_vec(state.checked_capture(capture)?).map_err(transfer_error)?;
+        let saved = state.checked_capture(capture)?;
+        if let Some(base) = base
+            && !saved
+                .layers
+                .split_last()
+                .is_some_and(|(_, below)| below.iter().any(|layer| layer == base))
+        {
+            return Err(BackendError::Invalid(NOT_A_BASE.into()));
+        }
+        let archive = serde_json::to_vec(saved).map_err(transfer_error)?;
         fs::write(path, archive).map_err(transfer_error)
     }
 
@@ -712,6 +731,7 @@ impl ComputerBackend for FakeBackend {
             jobs: BTreeMap::new(),
             restricted: false,
             file_users: Vec::new(),
+            layers: Vec::new(),
         };
         computer.booted = Some(computer.size());
         let info = computer.info(&spec.name);

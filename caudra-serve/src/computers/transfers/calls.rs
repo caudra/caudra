@@ -8,7 +8,7 @@ use caudra_storage::id::{Node as NodeKind, canonical_id};
 use http::StatusCode;
 use serde_json::{Value, json};
 
-use super::plan::Selected;
+use super::plan::{Selected, TEMPLATE_KIND};
 use super::{
     AppState, CHANGED, Caller, Choice, EXPORTS, Mode, Principal, Refusal, Remote, Start, UNKNOWN,
     begin, conflict,
@@ -22,6 +22,7 @@ use crate::node::SELF_NODE;
 const NEED_HUB: &str = "Start `caudra serve` on the hub to transfer computers.";
 const PERSON_ONLY: &str = "Only a person can cancel transfers or stop mirroring a template.";
 const NO_SESSION: &str = "A transfer needs a verified session or a command from the user.";
+const STOP_MIRROR: &str = "stop";
 const TEMPLATE_MOVE: &str =
     "A template's home cannot move. Copy the template as a mirror or fork instead.";
 
@@ -126,7 +127,7 @@ async fn dispatch(
                 remote
                     .post(
                         MIRRORS,
-                        json!({"action":"stop","template":template,"node":node}),
+                        json!({"action":STOP_MIRROR,"template":template,"node":node}),
                     )
                     .await
                     .map_err(conflict)?;
@@ -136,7 +137,10 @@ async fn dispatch(
         }
         _ => return Err(Refusal(StatusCode::FORBIDDEN, PERSON_ONLY.into())),
     };
-    let mut result = state.transfers.wait(job, update_wait(wait_sec)).await?;
+    let mut result = state
+        .transfers
+        .wait(job, update_wait(wait_sec), None)
+        .await?;
     result.by = None;
     Ok(json!(result))
 }
@@ -201,7 +205,7 @@ async fn named(
             if mode == Mode::Move {
                 return Err(conflict(TEMPLATE_MOVE));
             }
-            (template.id, Some("template".into()))
+            (template.id, Some(TEMPLATE_KIND.into()))
         } else {
             let computer = review
                 .computers

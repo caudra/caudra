@@ -101,6 +101,12 @@ fn desktop(record: &ComputerRecord) -> Result<Option<PublishedPort>, RegistryErr
         .map(|(guest, host)| PublishedPort { host, guest }))
 }
 
+/// Whether a boot would refuse `saved`: a change the runtime never confirmed, unless it
+/// only takes the network away.
+pub(super) fn unconfirmed(saved: &Firewall, policy: &Policy) -> bool {
+    saved.revision != saved.applied_revision && policy.mode != Mode::Offline
+}
+
 fn disabled(computer: &Computer) -> bool {
     matches!(computer.network_device(), NetworkDevice::None)
 }
@@ -129,7 +135,7 @@ impl Computers {
             return Ok(None);
         };
         let policy = Policy::parse(&saved.policy)?;
-        if saved.revision != saved.applied_revision && policy.mode != Mode::Offline {
+        if unconfirmed(&saved, &policy) {
             return Err(RegistryError::Invalid(UNKNOWN.to_owned()));
         }
         Ok(Some((policy, saved.revision)))

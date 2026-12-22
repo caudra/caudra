@@ -1,18 +1,24 @@
 use std::collections::BTreeMap;
 use std::env::consts::ARCH;
+use std::fs;
+use std::io::{ErrorKind, Write};
+use std::path::{Path, PathBuf};
 
 use caudra_config::computers::ComputerNetwork;
 use caudra_storage::computers::{
-    ComputerKind, ComputerRecord, Firewall, Intent, Lifecycle, Mirror, Origin, Template,
+    ComputerKind, ComputerRecord, Firewall, FirewallProfileId, Intent, Lifecycle, Mirror, Origin,
+    Template,
 };
 use caudra_storage::id::ComputerId;
 use serde::{Deserialize, Serialize};
+use tempfile::NamedTempFile;
 
 use super::{GIB, INVALID, Kind, Phase, Published, Stage, TRANSFER_PROTOCOL, invalid, storage};
 use crate::backend::{BackendError, FreshSource};
 use crate::catalog::oci_arch;
 use crate::firewall::Policy;
 use crate::name;
+use crate::registry::network::unconfirmed;
 use crate::registry::templates::{claim, runtime};
 use crate::registry::{
     Computer, ComputerSettings, Computers, RegistryError, decode, volatile_desktop,
@@ -22,11 +28,103 @@ const ADOPT: &str = "transfer:adopt";
 const CHANGED: &str = "the computer changed after review; check the transfer again";
 const WRONG_JOB: &str = "another transfer owns this computer";
 const NOT_VERIFIED: &str = "verify this import before registering it";
+const UNCONFIRMED: &str = "This computer's firewall has a change it hasn't applied yet. Start it once or review its firewall, then try again.";
+const LOCAL_PROFILE: &str =
+    "Firewall profiles stay on their machine, so the copy gets the same rules of its own.";
+pub(super) const RECEIPT_PREFIX: &str = "settled-";
+const RECEIPT_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FirewallBinding {
     Inline(Policy),
+}
+
+/// Where the source's rules come from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum FirewallOrigin {
+    Own,
+    Profile {
+        id: FirewallProfileId,
+        revision: u64,
+        name: String,
+    },
+}
+
+/// What the destination's firewall will be, and why it differs from the source's binding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FirewallMapping {
+    pub source: FirewallOrigin,
+    pub destination: FirewallBinding,
+    pub reason: Option<String>,
+    /// A saved change no boot confirmed, which a transfer refuses to carry.
+    pub unconfirmed: bool,
+}
+
+impl FirewallMapping {
+    pub fn check(&self) -> Result<(), RegistryError> {
+        if self.unconfirmed {
+            Err(RegistryError::Invalid(UNCONFIRMED.into()))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// What a settle that released the fence still owes: the restart, unless the computer
+/// changed since.
+#[derive(Serialize, Deserialize)]
+struct Receipt {
+    version: u32,
+    boot: u64,
+    revision: u64,
+}
+
+impl Receipt {
+    fn path(root: &Path, request: &ExportClaim) -> PathBuf {
+        root.join(format!(
+            "{RECEIPT_PREFIX}{}-{}",
+            request.job, request.source.id
+        ))
+    }
+
+    fn save(path: &Path, state: &Lifecycle) -> Result<(), RegistryError> {
+        let receipt = Self {
+            version: RECEIPT_VERSION,
+            boot: state.boot,
+            revision: state.revision,
+        };
+        let parent = path.parent().ok_or_else(|| invalid(INVALID))?;
+        let mut file = NamedTempFile::new_in(parent).map_err(storage)?;
+        file.write_all(&serde_json::to_vec(&receipt).map_err(storage)?)
+            .map_err(storage)?;
+        file.as_file().sync_all().map_err(storage)?;
+        file.persist(path).map_err(storage)?;
+        Ok(())
+    }
+
+    /// Whether the restart is still owed: the computer has not booted or changed since the
+    /// fence came off.
+    fn owed(path: &Path, state: &Lifecycle) -> Result<bool, RegistryError> {
+        let bytes = match fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(storage(error)),
+        };
+        Ok(serde_json::from_slice::<Self>(&bytes).is_ok_and(|receipt| {
+            receipt.version == RECEIPT_VERSION
+                && receipt.boot == state.boot
+                && receipt.revision == state.revision
+        }))
+    }
+
+    fn remove(path: &Path) -> Result<(), RegistryError> {
+        match fs::remove_file(path) {
+            Err(error) if error.kind() != ErrorKind::NotFound => Err(storage(error)),
+            _ => Ok(()),
+        }
+    }
 }
 
 impl FirewallBinding {
@@ -53,11 +151,14 @@ pub struct Candidate {
     pub version: Option<u32>,
     pub running: bool,
     pub busy: bool,
+    /// The runtime no longer finds its disk.
+    #[serde(default)]
+    pub missing: bool,
     pub boot: u64,
     pub revision: u64,
     pub settings_revision: u64,
     pub firewall_revision: u64,
-    pub firewall: FirewallBinding,
+    pub firewall: FirewallMapping,
     pub size_bytes: u64,
 }
 
@@ -119,11 +220,45 @@ pub(super) fn may_capture(state: &Lifecycle, job: Option<ComputerId>) -> bool {
 }
 
 impl Computers {
+    pub(super) async fn firewall_mapping(
+        &self,
+        settings: &ComputerSettings,
+        firewall: Option<Firewall>,
+    ) -> Result<FirewallMapping, RegistryError> {
+        let unconfirmed = match &firewall {
+            Some(saved) => unconfirmed(saved, &Policy::parse(&saved.policy)?),
+            None => false,
+        };
+        let profile = match firewall.as_ref().and_then(|saved| saved.profile) {
+            Some(id) => self.with_store(move |store| store.profile(id)).await?,
+            None => None,
+        };
+        let (source, reason) = match profile {
+            Some(profile) => (
+                FirewallOrigin::Profile {
+                    id: profile.id,
+                    revision: profile.revision,
+                    name: profile.name,
+                },
+                Some(LOCAL_PROFILE.to_owned()),
+            ),
+            None => (FirewallOrigin::Own, None),
+        };
+        Ok(FirewallMapping {
+            source,
+            destination: FirewallBinding::resolve(settings, firewall)?,
+            reason,
+            unconfirmed,
+        })
+    }
+
     async fn candidate(&self, computer: Computer) -> Result<Candidate, RegistryError> {
         let id = computer.record.id;
         let settings = &computer.settings;
         let state = &computer.lifecycle;
-        let firewall = FirewallBinding::resolve(settings, self.stored_firewall(id).await?)?;
+        let firewall = self
+            .firewall_mapping(settings, self.stored_firewall(id).await?)
+            .await?;
         Ok(Candidate {
             id,
             name: computer.record.name,
@@ -138,9 +273,8 @@ impl Computers {
                 _ => state.pinned,
             },
             running: computer.state.is_some_and(|s| s.is_up()),
-            busy: state.pending.is_some()
-                || computer.progress.is_some()
-                || computer.state.is_none(),
+            busy: state.pending.is_some() || computer.progress.is_some(),
+            missing: computer.state.is_none(),
             boot: state.boot,
             revision: state.revision,
             settings_revision: settings.revision,
@@ -188,6 +322,7 @@ impl Computers {
     }
 
     pub async fn stop_for_export(&self, request: &ExportClaim) -> Result<(), RegistryError> {
+        request.source.firewall.check()?;
         let _lifecycle = self.lifecycle.lock().await;
         let _removal = self.removal.write().await;
         let source = &request.source;
@@ -195,6 +330,7 @@ impl Computers {
         let computer = self.get(&source.name).await?;
         let state = computer.lifecycle.clone();
         if source.busy
+            || source.missing
             || source.kind == ComputerKind::Disposable
             || (source.kind == ComputerKind::Draft && request.moving)
             || &self.candidate(computer).await? != source
@@ -226,12 +362,13 @@ impl Computers {
         let _removal = self.removal.write().await;
         let source = &request.source;
         let id = source.id;
+        let receipt = Receipt::path(&self.staging()?, request);
         if self
             .with_store(move |store| store.lifecycle(id))
             .await?
             .is_none()
         {
-            return Ok(());
+            return Receipt::remove(&receipt);
         }
         let (record, _lock) = self.lock_expected(&source.name, Some(&id), true).await?;
         let state = self.lifecycle(id).await?;
@@ -250,19 +387,22 @@ impl Computers {
                 return self.discard_private(&record, &state).await;
             }
             self.finish_operation(lease, false).await?;
+            if !source.running {
+                return Ok(());
+            }
+            Receipt::save(&receipt, &self.lifecycle(id).await?)?;
         } else if remove {
             return Err(invalid(WRONG_JOB));
-        } else if state.revision != source.revision.saturating_add(2) || state.boot != source.boot {
-            return Ok(());
+        } else if !Receipt::owed(&receipt, &state)? {
+            return Receipt::remove(&receipt);
         }
-        if source.running
-            && (state.kind == ComputerKind::Linked
-                || !self
-                    .backend
-                    .info(&runtime(&record, &state))
-                    .await?
-                    .state
-                    .is_up())
+        if state.kind == ComputerKind::Linked
+            || !self
+                .backend
+                .info(&runtime(&record, &state))
+                .await?
+                .state
+                .is_up()
         {
             let start = if volatile_desktop(&decode(&record)?) {
                 self.start_private(&record, &self.lifecycle(id).await?, None)
@@ -278,15 +418,22 @@ impl Computers {
                     Some(serde_json::to_string(request).map_err(invalid)?),
                 )
                 .await?;
+                Receipt::remove(&receipt)?;
                 return Err(error);
             }
         }
-        Ok(())
+        Receipt::remove(&receipt)
     }
 
-    pub async fn adopt_import(&self, id: ComputerId, name: &str) -> Result<(), RegistryError> {
+    pub async fn adopt_import(
+        &self,
+        id: ComputerId,
+        name: &str,
+        job: Option<ComputerId>,
+    ) -> Result<(), RegistryError> {
         name::validate(name)?;
         let mut stage = Stage::open(&self.staging()?, id)?;
+        stage.owned_by(job)?;
         if stage.journal.phase != Phase::Verified {
             return Err(invalid(NOT_VERIFIED));
         }
@@ -337,8 +484,14 @@ impl Computers {
         Ok(())
     }
 
-    pub async fn activate_import(&self, id: ComputerId, start: bool) -> Result<(), RegistryError> {
+    pub async fn activate_import(
+        &self,
+        id: ComputerId,
+        start: bool,
+        job: Option<ComputerId>,
+    ) -> Result<(), RegistryError> {
         let mut stage = Stage::open(&self.staging()?, id)?;
+        stage.owned_by(job)?;
         if stage.journal.phase != Phase::Adopting {
             return Err(invalid(NOT_VERIFIED));
         }
@@ -352,8 +505,13 @@ impl Computers {
         let manifest = stage.manifest()?;
         let source: ComputerRecord =
             serde_json::from_value(manifest.record["computer"].clone()).map_err(invalid)?;
-        let firewall =
+        let firewall: Option<Firewall> =
             serde_json::from_value(manifest.record["firewall"].clone()).map_err(invalid)?;
+        if let Some(saved) = &firewall
+            && unconfirmed(saved, &Policy::parse(&saved.policy)?)
+        {
+            return Err(invalid(UNCONFIRMED));
+        }
         let FirewallBinding::Inline(policy) =
             FirewallBinding::resolve(&decode(&source)?, firewall)?;
         let fresh = if state.kind == ComputerKind::Linked {
@@ -392,7 +550,13 @@ impl Computers {
         stage.save()
     }
 
-    pub async fn commit_import(&self, id: ComputerId, start: bool) -> Result<(), RegistryError> {
+    /// Registration takes the disks over, so the stage goes with it.
+    pub async fn commit_import(
+        &self,
+        id: ComputerId,
+        start: bool,
+        job: Option<ComputerId>,
+    ) -> Result<(), RegistryError> {
         let root = self.staging()?;
         // A lost commit reply can outlive the staging directory. Never infer success
         // from the missing stage alone: registration must have released its fence.
@@ -405,6 +569,7 @@ impl Computers {
             };
         }
         let mut stage = Stage::open(&root, id)?;
+        stage.owned_by(job)?;
         if !matches!(stage.journal.phase, Phase::Adopted | Phase::Committed) {
             return Err(invalid(NOT_VERIFIED));
         }
@@ -414,7 +579,7 @@ impl Computers {
         let state = self.lifecycle(id).await?;
         if !adopting(&state) {
             return if stage.journal.phase == Phase::Committed {
-                Ok(())
+                self.cleanup(&stage).await
             } else {
                 Err(invalid(WRONG_JOB))
             };
@@ -432,7 +597,8 @@ impl Computers {
         stage.journal.phase = Phase::Committed;
         stage.save()?;
         self.finish_operation(state.lease().ok_or_else(|| invalid(WRONG_JOB))?, start)
-            .await
+            .await?;
+        self.cleanup(&stage).await
     }
 
     pub(super) async fn undo_adoption(&self, id: ComputerId) -> Result<(), RegistryError> {

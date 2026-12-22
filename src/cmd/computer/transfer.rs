@@ -5,7 +5,7 @@ use std::slice;
 
 use caudra_agent::tools::native::computer::ComputerReach;
 use caudra_agent::tools::native::computer::wire::{
-    AgentReply, AgentRequest, TemplateMode, TransferMode, TransferReview,
+    AgentReply, AgentRequest, TemplateMode, TransferMode, TransferReview, TransferRoute,
 };
 use caudra_serve::computer_reach;
 use caudra_storage::StateDir;
@@ -305,17 +305,25 @@ fn show_plan(plan: &TransferReview, renames: &BTreeMap<ComputerId, String>) {
     );
     for item in &plan.items {
         let target = renames.get(&item.id).unwrap_or(&item.proposed_name);
-        let stop = if item.running {
-            " (stops for transfer)"
-        } else {
-            ""
+        let stop = match (item.running, item.restarts) {
+            (true, true) => " (stops for transfer, then starts again)",
+            (true, false) => " (stops for transfer)",
+            _ => "",
         };
         let fork = if item.template_mode.is_some() {
             " as a new template"
         } else {
             ""
         };
-        eprintln!("  {}:{} -> {target}{fork}{stop}", item.node, item.name);
+        let relayed = if item.route == Some(TransferRoute::Relayed) {
+            " (relayed through the hub)"
+        } else {
+            ""
+        };
+        eprintln!(
+            "  {}:{} -> {target}{fork}{stop}{relayed}",
+            item.node, item.name
+        );
     }
     if plan.mode == TransferMode::Move && !plan.items.is_empty() {
         eprintln!("Each successful move removes the original.");

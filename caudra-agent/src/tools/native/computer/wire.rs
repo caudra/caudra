@@ -209,6 +209,20 @@ pub struct TransferItem {
     pub proposed_name: String,
     pub running: bool,
     pub template_mode: Option<TemplateMode>,
+    #[serde(default)]
+    pub route: Option<TransferRoute>,
+    /// A running source starts again once its copy is made.
+    #[serde(default)]
+    pub restarts: bool,
+}
+
+/// How a transfer's bytes travel. A relayed one passes through the hub between two other
+/// machines, so it crosses two links.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransferRoute {
+    Direct,
+    Relayed,
 }
 
 #[derive(Deserialize)]

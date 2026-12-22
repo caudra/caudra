@@ -16,23 +16,34 @@ use crate::computers::transfers::{MIRRORS, PLAN, UPDATES};
 
 const FOLLOWER: &str = "work";
 const PINNED: &str = "pinned";
+const UNKNOWN_NODE: &str = "nowhere";
 
 fn post(l: &Linked, path: &str, body: Value) -> Value {
     let reply = l.rig.send(Method::POST, path, Some(body));
     assert_eq!(reply.status, StatusCode::OK, "{path}: {}", reply.body);
     json_of(&reply)
 }
-fn catalog(l: &Linked, target: bool) -> Value {
-    let path = if target {
-        self_path(TEMPLATES_PATH)
+/// `path` on the hub when `target`, else on the linked machine.
+fn at(l: &Linked, target: bool, path: &str) -> String {
+    if target {
+        self_path(path)
     } else {
-        l.path(TEMPLATES_PATH)
-    };
-    json_of(&l.rig.send(Method::GET, &path, None))["templates"][0].clone()
+        l.path(path)
+    }
 }
-fn template(l: &Linked, mut body: Value) -> Value {
+fn catalog(l: &Linked, target: bool) -> Value {
+    json_of(
+        &l.rig
+            .send(Method::GET, &at(l, target, TEMPLATES_PATH), None),
+    )["templates"][0]
+        .clone()
+}
+fn template(l: &Linked, body: Value) -> Value {
+    template_at(l, false, body)
+}
+fn template_at(l: &Linked, target: bool, mut body: Value) -> Value {
     body["protocol"] = json!(TEMPLATE_PROTOCOL);
-    post(l, &l.path(TEMPLATES_PATH), body)
+    post(l, &at(l, target, TEMPLATES_PATH), body)
 }
 fn size() -> Value {
     json!({"cpus":TEMPLATE_CPUS,"memory_mib":TEMPLATE_MEMORY_MIB,"disk_gib":TEMPLATE_DISK_GIB})
@@ -54,14 +65,20 @@ fn draft(l: &Linked) -> Value {
     draft["computer"][ID_FIELD].clone()
 }
 fn publish(l: &Linked, id: &Value) -> Value {
-    let system = template(
+    publish_at(l, false, id)
+}
+fn publish_at(l: &Linked, target: bool, id: &Value) -> Value {
+    let revision = || catalog(l, target)["revision"].clone();
+    let system = template_at(
         l,
-        json!({"action":"seal","template":id,"revision":catalog(l,false)["revision"]}),
+        target,
+        json!({"action":"seal","template":id,"revision":revision()}),
     )["system"]
         .clone();
-    let preview = template(
+    let preview = template_at(
         l,
-        json!({"action":"preview","template":id,"revision":catalog(l,false)["revision"],"system":system}),
+        target,
+        json!({"action":"preview","template":id,"revision":revision(),"system":system}),
     );
     let path = COMPUTER_PATH.replace(
         NAME_PLACEHOLDER,
@@ -69,13 +86,14 @@ fn publish(l: &Linked, id: &Value) -> Value {
     );
     let reply = l.rig.send(
         Method::DELETE,
-        &format!("{}?stop=true", l.path(&path)),
+        &format!("{}?stop=true", at(l, target, &path)),
         None,
     );
     assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.body);
-    template(
+    template_at(
         l,
-        json!({"action":"publish","template":id,"revision":catalog(l,false)["revision"],"system":system,"notes":""}),
+        target,
+        json!({"action":"publish","template":id,"revision":revision(),"system":system,"notes":""}),
     );
     system
 }
@@ -177,7 +195,13 @@ fn transfer_detaches_a_mirror_without_losing_versions(unlink: bool) {
         &self_path(NODE_MIRRORS),
         json!({"action":"make_independent","template":id,"revision":mirror["revision"]}),
     );
-    assert_eq!(catalog(&l, true)["source"], "local");
+    let independent = catalog(&l, true);
+    assert_eq!(independent["source"], "local");
+    assert_eq!(independent["has_draft"], true, "{independent}");
+    let stopped = l.rig.send(Method::POST, &self_path(&of(STOP_PATH)), None);
+    assert_eq!(stopped.status, StatusCode::OK, "{}", stopped.body);
+    publish_at(&l, true, &id);
+    assert_eq!(catalog(&l, true)["current"], 2);
 }
 
 #[test]
@@ -301,7 +325,7 @@ fn transfer_copy_then_update_via_mirror_restarts_both_followers() {
     let started = post(
         &l,
         UPDATES,
-        json!({"action":"start","items":items,"restart_followers":true}),
+        json!({"action":"start","items":items,"restart_followers":true,"followers":plan["followers"]}),
     );
     let status = post(
         &l,
@@ -309,6 +333,17 @@ fn transfer_copy_then_update_via_mirror_restarts_both_followers() {
         json!({"action":"status","jobs":started["machines"],"wait":WAIT.as_secs()}),
     );
     assert_eq!(status["finished"], true, "{status}");
+    let mut jobs = started["machines"].clone();
+    jobs.as_array_mut()
+        .unwrap()
+        .push(json!({"node":UNKNOWN_NODE,"job":started["machines"][0]["job"]}));
+    let partial = post(&l, UPDATES, json!({"action":"status","jobs":jobs}));
+    assert_eq!(partial["finished"], false, "{partial}");
+    assert_eq!(partial["machines"][0]["node"], l.id, "{partial}");
+    assert_eq!(partial["machines"][0]["finished"], true, "{partial}");
+    assert_eq!(partial["machines"][1]["node"], UNKNOWN_NODE, "{partial}");
+    assert!(partial["machines"][1]["error"].is_string(), "{partial}");
+    sync(&l);
     assert_eq!(catalog(&l, true)["current"], 2, "{status}");
     assert_ne!(home()["lifecycle"]["boot"], before["lifecycle"]["boot"]);
     assert_ne!(

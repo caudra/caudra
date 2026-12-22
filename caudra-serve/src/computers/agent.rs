@@ -510,7 +510,7 @@ async fn answer(state: &Arc<NodeState>, call: AgentCall) -> Result<Value, Comput
                 _ => {}
             }
             let by = updater(call.user, session);
-            let job = updates::start(service, planned, restart_followers, by).await?;
+            let job = updates::start(service, planned, restart_followers.into(), by).await?;
             updates::wait(service, job, update_wait(wait_sec)).await?
         }
         AgentRequest::UpdateStatus { job, wait_sec } => {

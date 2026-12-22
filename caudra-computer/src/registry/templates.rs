@@ -856,6 +856,9 @@ impl Computers {
                 return Ok(true);
             }
             match lease.intent {
+                Intent::Create if super::transfer::making_independent(&state) => {
+                    self.undo_independent(&record, &state).await?
+                }
                 Intent::Create | Intent::Discard => self.discard_private(&record, &state).await?,
                 Intent::Start | Intent::Stop => {
                     self.end_boot(&record, &state, state.kind == ComputerKind::Linked)
