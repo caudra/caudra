@@ -243,10 +243,17 @@ Read the reply and expand tool calls to see the edits made during the turn. For 
 
 ### Hand work to Caudra
 
-`Project queue` lists the open cards on the project's [board](/docs/board/). When a connected [code host](/docs/integrations/) serves the project's repository, it also lists the open issues assigned to you there.
+Open `Workspace` > `Projects`, choose a checkout and tap `Board` to manage its [cards](/docs/board/). Swipe between lanes or tap a lane name. The edges of adjacent lanes stay in view. The board includes empty and done lanes and hides archived cards.
 
-1. In `New session`, choose a project, then tap `Project queue`.
-2. On a card, tap `Start session` or `Start in new worktree`. On an issue, tap `Hand to Caudra`.
+- Tap `+` in a lane to create a card. Give it a title and optionally add a description and labels.
+- Tap a card to edit it, move it to another lane, or move it up or down in its lane. `Delete` asks for confirmation and leaves linked sessions intact.
+- If someone else edits the card while you work, compare their version with yours. `Reapply my edits` keeps the fields you changed and takes the rest from the hub. Review the result before you tap `Save changes`.
+- Tap `Refresh` to get changes from other devices or agents.
+
+You can also start a session from a card or an assigned issue:
+
+1. In `New session`, choose a project, then tap `Board`.
+2. Tap an open card, then `Start session` or `Start in new worktree`. For an issue from a [connected code host](/docs/integrations/), tap `Issues`, then `Hand to Caudra`.
 3. Review the checkout and message in `New session`.
 
 | Source | Action |

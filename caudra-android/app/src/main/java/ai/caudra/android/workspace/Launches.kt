@@ -1,12 +1,12 @@
 package ai.caudra.android.workspace
 
+import ai.caudra.android.files.workbenchId
 import ai.caudra.android.network.ServerError
 import ai.caudra.android.network.Session
 import android.content.SharedPreferences
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import org.json.JSONArray
 import org.json.JSONException
@@ -15,8 +15,9 @@ import org.json.JSONObject
 private const val LINK_TTL = 24 * 60 * 60 * 1000L
 
 internal class QueueRoute(val place: Place) {
-    val id = UUID.randomUUID().toString()
     var selected by mutableStateOf<Launch?>(null)
+    var card by mutableStateOf<CardPanel?>(null)
+    var lane by mutableStateOf<String?>(null)
 }
 
 internal class Launch(
@@ -50,7 +51,7 @@ internal class Launches(
         check(!forgotten && !launched(item))
         return Launch(source, fresh, api::read) { id ->
             if (!forgotten && started.add(key(item)) && item.card) {
-                val link = JSONObject().put("node", item.place.node).put("tree", item.place.tree)
+                val link = JSONObject().put("node", item.place.node).put("tree", item.place.workbenchId())
                     .put("card", item.key).put("session", id).put("at", System.currentTimeMillis())
                 storage.edit().putString("${item.place.node}/$id", link.toString()).apply()
                 saved()

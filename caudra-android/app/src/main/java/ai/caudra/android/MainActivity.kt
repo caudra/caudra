@@ -17,6 +17,9 @@ import ai.caudra.android.share.ShareDestination
 import ai.caudra.android.terminal.Terminals
 import ai.caudra.android.workspace.ArchivedSessions
 import ai.caudra.android.workspace.Place
+import ai.caudra.android.workspace.ProjectQueue
+import ai.caudra.android.workspace.QueueApi
+import ai.caudra.android.workspace.QueueRoute
 import ai.caudra.android.workspace.SessionActions
 import ai.caudra.android.workspace.catalog
 import android.content.Intent
@@ -251,6 +254,7 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server) {
         else state.sessions?.map { if (seen.isNew(it)) it.copy(unseen = true) else it }
     }
     val holder = rememberSaveableStateHolder()
+    val chatState = key(selected, destinationKey, draftGeneration) { rememberSaveableStateHolder() }
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
     fun workspace(showProjects: Boolean) {
@@ -300,8 +304,22 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server) {
             }
         }
     }
+    val launches = model.launches(server)
+    val board = launches.route
+    fun openBoard(place: Place) { launches.route = QueueRoute(place) }
+    fun showChat(row: Session) {
+        model.opened(row)
+        selected = row.key
+    }
+    fun open(row: Session) {
+        val target = model.state.value.resolve(server, row.node, row.id, row.blocker)
+        if (target?.node == row.node) {
+            launches.route = null
+            showChat(target)
+        } else Toast.makeText(model.getApplication(), "This session changed. Check the session list.", Toast.LENGTH_SHORT).show()
+    }
     val share by model.shares.state.collectAsStateWithLifecycle()
-    if (state.showingPrivate || files != null) {
+    if (state.showingPrivate || files != null || board != null) {
         LaunchedEffect(share != null, state.link) {
             val action = when {
                 share != null -> "choose where to share"
@@ -309,7 +327,11 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server) {
                 state.link != null -> "open the notification"
                 else -> return@LaunchedEffect
             }
-            val screen = if (state.showingPrivate) "incognito chat" else "the file explorer"
+            val screen = when {
+                state.showingPrivate -> "incognito chat"
+                board != null -> "the board"
+                else -> "the file explorer"
+            }
             Toast.makeText(model.getApplication(), "Leave $screen to $action.", Toast.LENGTH_LONG).show()
         }
     }
@@ -320,6 +342,15 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server) {
     val checkout = files
     if (checkout != null) {
         ProjectFiles(model.client, server, checkout) { files = null; projectRefresh++ }
+        return
+    }
+    if (board != null) {
+        val api = remember(model, server) { QueueApi(model.client, server) }
+        ProjectQueue(board, api, launches, { launches.route = null }) { launch, leave ->
+            ChatScreen(model.client, server, null, if (state.offline) emptyList() else sessions.orEmpty(),
+                model.drafts(server), outbox, leave, model::opened, ::open, board.place.key, state.last, ::openBoard, model.push, launch,
+                presented = if (state.link != null || !state.live) null else ({ model.presented(server, it) }))
+        }
         return
     }
     if (share != null) {
@@ -375,15 +406,6 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server) {
             NotificationTarget.Inbox -> overlay = Overlay.Inbox
             NotificationTarget.Home -> Unit
         }
-    }
-    fun showChat(row: Session) {
-        model.opened(row)
-        selected = row.key
-    }
-    fun open(row: Session) {
-        val target = model.state.value.resolve(server, row.node, row.id, row.blocker)
-        if (target?.node == row.node) showChat(target)
-        else Toast.makeText(model.getApplication(), "This session changed. Check the session list.", Toast.LENGTH_SHORT).show()
     }
     val destination = overlay
     if (destination != null) {
@@ -476,7 +498,7 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server) {
                                             select(Tab.Workspace)
                                         }, state.terminal?.title) { overlay = Overlay.ResumeTerminal }
                                         else -> Workspace(sessions, filter, { filter = it }, ::open, { row, action -> change(row, action) },
-                                            { overlay = Overlay.Archived }, workspaceTarget, { workspaceTarget = it }, projectRefresh, { files = it }, initialProjects = projects) {
+                                            { overlay = Overlay.Archived }, workspaceTarget, { workspaceTarget = it }, projectRefresh, { files = it }, initialProjects = projects, board = ::openBoard) {
                                             catalog(server.name) { model.client.request(server, "GET", it) }
                                         }
                                     }
@@ -503,11 +525,13 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server) {
                 conversation?.let { chat ->
                     Box(Modifier.weight(1f)) {
                         NavigationGestures(!state.offline && !menu, { workspace(false) }, { workspace(true) }, ::terminals) {
-                            key(selected, destinationKey, draftGeneration) {
-                                ChatScreen(model.client, server, chat.session, if (state.offline) emptyList() else sessions.orEmpty(),
-                                    model.drafts(server), outbox, close, model::opened, ::open, destinationKey, state.last, model.launches(server), model.push,
-                                    presented = if (menu || state.link != null || !state.live) null else ({ model.presented(server, it) }),
-                                    startPrivate = if (state.incognito == null) ({ place -> close(); model.openPrivate(place) }) else null)
+                            key(chatState) {
+                                chatState.SaveableStateProvider("conversation") {
+                                    ChatScreen(model.client, server, chat.session, if (state.offline) emptyList() else sessions.orEmpty(),
+                                        model.drafts(server), outbox, close, model::opened, ::open, destinationKey, state.last, ::openBoard, model.push,
+                                        presented = if (menu || state.link != null || !state.live) null else ({ model.presented(server, it) }),
+                                        startPrivate = if (state.incognito == null) ({ place -> close(); model.openPrivate(place) }) else null)
+                                }
                             }
                         }
                     }

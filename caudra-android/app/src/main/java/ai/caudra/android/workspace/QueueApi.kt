@@ -2,14 +2,19 @@ package ai.caudra.android.workspace
 
 import ai.caudra.android.chat.nodePrefix
 import ai.caudra.android.chat.pathSegment
+import ai.caudra.android.files.workbenchId
 import ai.caudra.android.network.Server
 import ai.caudra.android.network.ServerClient
+import ai.caudra.android.network.ServerError
 import java.io.IOException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
 
 internal const val CARD_GONE = "This card is no longer on the board."
+internal const val CARD_CHANGED = "This card changed. Refresh the board before deleting it."
 internal const val UNLINKED = "The server did not confirm the card link."
 private const val QUEUE_LIMIT = 20
 private const val MAX_ISSUE_PAGES = 4
@@ -30,14 +35,18 @@ internal data class Handoff(val item: QueueItem, val text: String, val stamp: St
     fun unchanged(current: Handoff) = current.item == item && current.stamp == stamp && current.text == text
 }
 
-private data class BoardLane(val id: String, val name: String, val done: Boolean)
+internal data class BoardLane(val id: String, val name: String, val done: Boolean)
 
-private data class BoardCard(
+internal data class BoardCard(
     val id: String, val lane: String, val title: String, val description: String, val revision: Long,
-    val archived: Boolean, val sessions: List<String>,
-)
+    val archived: Boolean, val sessions: List<String>, val labels: List<String>,
+) {
+    fun item(place: Place, laneName: String) = QueueItem(title, laneName, true, id, place)
+}
 
-private class QueueBoard(val lanes: List<BoardLane>, val cards: List<BoardCard>) {
+internal class QueueBoard(val lanes: List<BoardLane>, val cards: List<BoardCard>) {
+    private val byLane = cards.filterNot { it.archived }.groupBy { it.lane }
+    fun inLane(id: String) = byLane[id].orEmpty()
     fun laneName(id: String) = lanes.firstOrNull { it.id == id }?.name.orEmpty()
 }
 
@@ -57,17 +66,22 @@ private fun JSONObject.nullableString(key: String): String? = when (val value = 
     else -> throw JSONException(key)
 }
 
+private fun parseCard(card: JSONObject) = BoardCard(
+    card.getString("id"), card.getString("lane"), card.getString("title"), card.getString("description"),
+    card.getLong("revision"), card.get("archivedAt") != JSONObject.NULL,
+    card.getJSONArray("sessions").rows { it }.filter { it.optString("how") == "launched" }.map { it.getString("session") },
+    card.getJSONArray("labels").let { labels -> List(labels.length()) { labels.getString(it) } },
+)
+
+internal class StaleCard(val latest: BoardCard) : IOException()
+
 private fun parseBoard(value: JSONObject) = QueueBoard(
     value.getJSONArray("lanes").rows { BoardLane(it.getString("id"), it.getString("name"), it.getBoolean("done")) },
-    value.getJSONArray("cards").rows { card ->
-        BoardCard(
-            card.getString("id"), card.getString("lane"), card.getString("title"), card.getString("description"),
-            card.getLong("revision"), card.get("archivedAt") != JSONObject.NULL,
-            card.getJSONArray("sessions").rows { it }.filter { it.optString("how") == "launched" }.map { it.getString("session") },
-        )
-    },
+    value.getJSONArray("cards").rows(::parseCard),
 ).also { board ->
-    if (board.cards.distinctBy { it.id }.size != board.cards.size || board.lanes.distinctBy { it.id }.size != board.lanes.size) {
+    val lanes = board.lanes.mapTo(mutableSetOf()) { it.id }
+    if (lanes.isEmpty() || lanes.size != board.lanes.size || board.cards.any { it.lane !in lanes } ||
+        board.cards.distinctBy { it.id }.size != board.cards.size) {
         throw IOException(UNREADABLE)
     }
 }
@@ -125,14 +139,45 @@ internal class QueueApi(private val send: suspend (method: String, path: String,
 
     private suspend fun get(path: String) = send("GET", path, null)
 
-    private suspend fun board(node: String, worktree: String) = reply(get("${worktreePath(node, worktree)}/board"), ::parseBoard)
+    private fun path(place: Place) = "${worktreePath(place.node, place.workbenchId() ?: throw IOException(UNNAMED))}/board"
 
-    suspend fun cards(place: Place): List<QueueItem> {
-        val tree = place.tree ?: return emptyList()
-        val board = board(place.node, tree)
-        val open = board.lanes.filterNot(BoardLane::done).map(BoardLane::id)
-        return board.cards.filter { !it.archived && it.lane in open }.sortedBy { open.indexOf(it.lane) }.take(QUEUE_LIMIT)
-            .map { QueueItem(it.title, board.laneName(it.lane), true, it.id, place) }
+    private suspend fun snapshot(text: String) = withContext(Dispatchers.Default) { reply(text, ::parseBoard) }
+
+    suspend fun board(place: Place) = snapshot(get(path(place)))
+
+    private suspend fun change(place: Place, action: String, body: JSONObject) =
+        snapshot(send("POST", "${path(place)}/card/$action", body))
+
+    suspend fun save(place: Place, card: BoardCard?, lane: String, title: String, description: String, labels: List<String>): QueueBoard {
+        require(title.isNotBlank())
+        val body = JSONObject().put("title", title.trim()).put("description", description).put("labels", JSONArray(labels))
+        if (card == null) return change(place, "create", body.put("lane", lane))
+        return try {
+            change(place, "update", body.put("card", card.id).put("revision", card.revision))
+        } catch (error: ServerError) {
+            if (error.status != 409) throw error
+            val latest = try {
+                parseCard(JSONObject(error.body).getJSONObject("current"))
+            } catch (_: JSONException) {
+                throw error
+            }
+            if (latest.id != card.id || latest.archived || latest.revision <= card.revision) throw error
+            throw StaleCard(latest)
+        }
+    }
+
+    suspend fun move(place: Place, card: BoardCard, lane: String, before: String? = null, after: String? = null): QueueBoard {
+        require(before == null || after == null)
+        val body = JSONObject().put("card", card.id).put("lane", lane)
+        if (before != null || after != null) return change(place, "move", body.put("before", before).put("after", after))
+        return change(place, "update", body.put("revision", card.revision))
+    }
+
+    suspend fun delete(place: Place, card: BoardCard): QueueBoard {
+        val latest = board(place).cards.find { it.id == card.id }
+        if (latest == null || latest.archived) throw IOException(CARD_GONE)
+        if (latest.revision != card.revision) throw IOException(CARD_CHANGED)
+        return change(place, "delete", JSONObject().put("card", card.id))
     }
 
     private suspend fun remote(place: Place): Remote? = place.remote ?: place.tree?.let { tree ->
@@ -168,7 +213,7 @@ internal class QueueApi(private val send: suspend (method: String, path: String,
             val text = issueDraft(issue)
             return Handoff(item.copy(title = "${issue.key}: ${issue.title}", detail = issue.state), text, text)
         }
-        val board = board(item.place.node, item.place.tree ?: throw IOException(CARD_GONE))
+        val board = board(item.place)
         val card = board.cards.firstOrNull { it.id == item.key && !it.archived && board.lanes.any { lane -> lane.id == it.lane && !lane.done } }
             ?: throw IOException(CARD_GONE)
         val current = item.copy(title = card.title, detail = board.laneName(card.lane))
@@ -177,7 +222,7 @@ internal class QueueApi(private val send: suspend (method: String, path: String,
 
     suspend fun link(node: String, worktree: String, card: String, sessionId: String) {
         val body = JSONObject().put("card", card).put("session", sessionId).put("launched", true)
-        val board = reply(send("POST", "${worktreePath(node, worktree)}/board/card/link", body), ::parseBoard)
+        val board = snapshot(send("POST", "${worktreePath(node, worktree)}/board/card/link", body))
         if (board.cards.none { it.id == card && sessionId in it.sessions }) throw IOException(UNLINKED)
     }
 }

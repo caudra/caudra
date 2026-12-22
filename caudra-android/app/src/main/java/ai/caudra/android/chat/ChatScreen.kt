@@ -15,12 +15,8 @@ import ai.caudra.android.review.ReviewScreen
 import ai.caudra.android.workspace.Destination
 import ai.caudra.android.workspace.Fresh
 import ai.caudra.android.workspace.Launch
-import ai.caudra.android.workspace.Launches
 import ai.caudra.android.workspace.Place
-import ai.caudra.android.workspace.ProjectQueue
-import ai.caudra.android.workspace.QueueApi
 import ai.caudra.android.workspace.QueueReview
-import ai.caudra.android.workspace.QueueRoute
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.clickable
@@ -169,12 +165,10 @@ internal class ChatDrafts(val messages: DraftStore) {
 internal fun ChatScreen(
     client: ServerClient, server: Server, session: Session?, live: List<Session>, drafts: ChatDrafts,
     outbox: Outbox, onBack: () -> Unit, onCreated: (Session) -> Unit, open: (Session) -> Unit,
-    destination: String?, last: String?, launches: Launches, push: PushManager, handoff: Launch? = null,
+    destination: String?, last: String?, queue: (Place) -> Unit, push: PushManager, handoff: Launch? = null,
     presented: (suspend (Session) -> Unit)? = null,
     startPrivate: ((Place) -> Unit)? = null,
 ) {
-    var queueId by rememberSaveable { mutableStateOf<String?>(null) }
-    val queue = queueId?.let { id -> launches.route?.takeIf { it.id == id } }
     var created by rememberSaveable { mutableStateOf(handoff?.session) }
     var createdNode by rememberSaveable { mutableStateOf(handoff?.shown?.item?.place?.node ?: SELF_NODE) }
     var target by rememberSaveable { mutableStateOf(destination) }
@@ -189,16 +183,15 @@ internal fun ChatScreen(
             side = opening?.let { drafts.sides["${it.node}/${it.id}"] } ?: SideConversation())
     }
     DisposableEffect(controller) {
-        if (queue == null) controller.start()
+        controller.start()
         onDispose { controller.close() }
     }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
-    DisposableEffect(lifecycle, controller, queue) {
-        if (queue != null) controller.pause()
+    DisposableEffect(lifecycle, controller) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_STOP -> controller.pause()
-                Lifecycle.Event.ON_RESUME -> if (queue == null) controller.resume()
+                Lifecycle.Event.ON_RESUME -> controller.resume()
                 else -> Unit
             }
         }
@@ -259,14 +252,6 @@ internal fun ChatScreen(
     }
     val back = { if (state.source == null || !state.sending) onBack() }
     BackHandler(enabled = !reviewing, onBack = back)
-    val pendingQueue = queue
-    if (pendingQueue != null) {
-        val api = remember(client, server) { QueueApi(client, server) }
-        ProjectQueue(pendingQueue, api, launches, { launches.route = null; queueId = null }) { launch, leave ->
-            ChatScreen(client, server, null, live, drafts, outbox, leave, onCreated, open, pendingQueue.place.key, last, launches, push, launch, presented)
-        }
-        return
-    }
     val privateTarget = state.place?.takeIf { startPrivate != null && state.sessionId == null && state.fresh == null && state.phase == Phase.Ready }
     var supported by remember(privateTarget?.key) { mutableStateOf(false) }
     LaunchedEffect(privateTarget?.key) {
@@ -301,7 +286,7 @@ internal fun ChatScreen(
             controller = controller,
             project = session?.project,
             onBack = back,
-            queue = { place -> QueueRoute(place).let { launches.route = it; queueId = it.id } },
+            queue = queue,
             handoff = handoff,
             startPrivate = startPrivate.takeIf { supported },
             onReview = current?.let { { reviewing = true } },
@@ -684,9 +669,9 @@ private fun Welcome(state: ChatState, controller: ChatController, queue: (Place)
             }
             Destination(state, controller)
             FlowRow(horizontalArrangement = Arrangement.Center) {
-                if (state.place?.tree != null) TextButton({ queue(state.place) }, enabled = state.canSend) {
+                if (state.place != null) TextButton({ queue(state.place) }, enabled = state.canSend) {
                     Icon(Icons.Rounded.ListAlt, null, Modifier.size(18.dp))
-                    Text("Project queue", Modifier.padding(start = 8.dp))
+                    Text("Board", Modifier.padding(start = 8.dp))
                 }
                 if (state.place != null && startPrivate != null) TextButton({ startPrivate(state.place) }, enabled = state.canSend) {
                     Icon(Icons.Rounded.VisibilityOff, null, Modifier.size(18.dp))
