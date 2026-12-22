@@ -6,8 +6,8 @@ use caudra_link::control::ComputerBinding;
 use caudra_link::{ComputerInvitation, NodeId};
 use caudra_storage::auth::now_millis;
 use caudra_storage::computers::{
-    BootPurpose, ComputerKind, ComputerNode, ComputerStoreError, Firewall, Lifecycle,
-    LifecycleError, ReviewedFollower, TemplateSource,
+    BootPurpose, ComputerKind, ComputerNode, ComputerRecord, ComputerStoreError, Firewall,
+    Lifecycle, LifecycleError, ReviewedFollower, TemplateSource,
 };
 use caudra_storage::id::ComputerId;
 use futures_util::future::join_all;
@@ -588,7 +588,8 @@ impl Computers {
         binding: &ComputerNode,
         boot: u64,
     ) -> Result<(), RegistryError> {
-        self.node_access(name, binding, boot).await.map(drop)
+        let record = self.expected(name, Some(&binding.computer)).await?;
+        self.verify_node(&record, binding, boot).await.map(drop)
     }
 
     pub async fn start_managed_node(
@@ -637,12 +638,24 @@ impl Computers {
         binding: &ComputerNode,
         boot: u64,
     ) -> Result<(Computer, Option<OperationLock>), RegistryError> {
+        let (record, access) = self.access(name, Some(&binding.computer)).await?;
+        let computer = self.verify_node(&record, binding, boot).await?;
+        Ok((computer, access))
+    }
+
+    /// Reads without the computer's lock, so checking a node again and again never refuses
+    /// someone who stops or changes the computer.
+    async fn verify_node(
+        &self,
+        record: &ComputerRecord,
+        binding: &ComputerNode,
+        boot: u64,
+    ) -> Result<Computer, RegistryError> {
         let id = binding.computer;
-        let (record, access) = self.access(name, Some(&id)).await?;
-        let state = self.ready_at(&record, Some(boot)).await?;
+        let state = self.ready_at(record, Some(boot)).await?;
         let computer = self.get(&record.name).await?;
         if computer.lifecycle != state || computer.state != Some(ComputerState::Running) {
-            return Err(RegistryError::Busy(record.name));
+            return Err(RegistryError::Busy(record.name.clone()));
         }
         self.check_node_firewall(&computer).await?;
         let active = self
@@ -651,7 +664,7 @@ impl Computers {
         if active.as_ref() != Some(binding) || computer.settings.node_user().is_none() {
             return Err(LifecycleError::Changed(NODE).into());
         }
-        Ok((computer, access))
+        Ok(computer)
     }
 
     async fn update_checked(

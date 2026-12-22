@@ -1,5 +1,5 @@
 use std::future::pending;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use caudra_config::ComputersConfig;
@@ -13,11 +13,11 @@ use test_case::test_case;
 use tokio::time::timeout;
 
 use super::{
-    FIRST, Fixture, IMAGE, IMAGE_USER, NAME, OTHER, block_on, draft, linked, preview, publish,
-    request, restricted_request, user_image,
+    CAPACITY_LOCK, FIRST, Fixture, IMAGE, IMAGE_USER, NAME, OTHER, block_on, draft, linked,
+    preview, publish, request, restricted_request, user_image,
 };
 use crate::backend::Cancel;
-use crate::fake::CannedExec;
+use crate::fake::{CannedExec, FakeBackend};
 use crate::firewall::{Policy, package_mirrors};
 use crate::registry::update::{
     CHECK, DIRECT, FOLLOWER_CHANGED, MIRRORS, MIRRORS_BLOCKED, NO_NETWORK, TEMPORARY,
@@ -410,7 +410,10 @@ fn a_restart_without_confirmation_cannot_replay_or_report_success() {
 
 #[test]
 fn node_work_and_package_upgrades_exclude_each_other_across_processes() {
-    let fixture = Fixture::new();
+    let mut fixture = Fixture::new();
+    fixture.backend = Arc::new(FakeBackend::with_capacity_lock(
+        fixture.state.path().join(CAPACITY_LOCK),
+    ));
     user_image(&fixture, Some(IMAGE_USER));
     ubuntu(&fixture, MIRRORS, 0);
     block_on(async {
@@ -423,6 +426,13 @@ fn node_work_and_package_upgrades_exclude_each_other_across_processes() {
         let id = vm.record.id;
         let boot = vm.lifecycle.boot;
         let binding = enroll(&fixture, &vm);
+        let changing = other.operation_lock(id, NAME).await.unwrap();
+        assert!(matches!(
+            owner.access(NAME, Some(&id)).await,
+            Err(RegistryError::Busy(_))
+        ));
+        owner.check_node_boot(NAME, &binding, boot).await.unwrap();
+        drop(changing);
         let turn = owner.begin_node_work(&binding, boot).await.unwrap();
         let job = other.begin_node_work(&binding, boot).await.unwrap();
         drop(turn);
