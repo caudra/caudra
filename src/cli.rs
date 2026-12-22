@@ -1021,6 +1021,11 @@ pub enum FirewallCommand {
         )]
         confirm: bool,
     },
+    #[command(about = "Keep a profile detached from its hub as this machine's own")]
+    KeepProfile {
+        #[command(flatten)]
+        profile: FirewallProfileArgs,
+    },
     #[command(about = "Delete an unused firewall profile")]
     DeleteProfile {
         #[command(flatten)]
@@ -2509,11 +2514,19 @@ pub enum NodesAction {
 #[derive(Subcommand, Debug, PartialEq, Eq)]
 pub enum HubFirewallAction {
     /// List each hub profile with the machines that hold it and whether each applied it
-    List,
-    /// Show a hub profile's rules and the computers each machine applied it to
+    List {
+        /// Print the hub's listing as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show a hub profile's presets, rules, and the computers each machine applied it to,
+    /// marking those that need a review
     Show {
         /// The profile's id, as caudra serve firewall list prints it
         id: String,
+        /// Print the profile and its machines as JSON
+        #[arg(long)]
+        json: bool,
     },
     /// Add a hub profile. Give it to machines with assign
     Create {
@@ -2547,7 +2560,8 @@ pub enum HubFirewallAction {
         #[arg(long)]
         confirm: bool,
     },
-    /// Give a hub profile to machines: node ids from caudra serve nodes list, or self for this hub
+    /// Give a hub profile to machines: labels or node IDs from caudra serve nodes list, or self
+    /// for this hub
     Assign {
         /// The profile's id, as caudra serve firewall list prints it
         id: String,
@@ -2561,7 +2575,8 @@ pub enum HubFirewallAction {
         #[arg(long)]
         all: bool,
     },
-    /// Take a hub profile off machines. Their copies keep its rules as detached profiles
+    /// Take a hub profile off machines, named as for assign. Their copies keep its rules as
+    /// detached profiles
     Withdraw {
         /// The profile's id, as caudra serve firewall list prints it
         id: String,
@@ -2583,9 +2598,12 @@ pub enum HubFirewallAction {
     /// Move a machine's own profile to the hub, which gives it back to that machine. Its
     /// computers keep the same access
     Import {
-        /// The machine's node id, or self for this hub, then the profile's name
+        /// The machine's label or node ID, or self for this hub, then the profile's name
         #[arg(value_name = "NODE:NAME", value_parser = parse_machine_profile)]
         profile: MachineProfile,
+        /// Name it NEW on the hub, as when the hub keeps a profile of the same name
+        #[arg(long, value_name = "NEW")]
+        name: Option<String>,
     },
 }
 
@@ -3373,7 +3391,7 @@ mod tests {
         ServeAction::Nodes { action: NodesAction::Grant { id: NODE_ID.to_owned(), scopes: Vec::new(), none: true } } ;
         "grant_no_scope"
     )]
-    #[test_case(&["caudra", "serve", "firewall", "list"], ServeAction::Firewall { action: HubFirewallAction::List } ; "list_hub_profiles")]
+    #[test_case(&["caudra", "serve", "firewall", "list", "--json"], ServeAction::Firewall { action: HubFirewallAction::List { json: true } } ; "list_hub_profiles")]
     #[test_case(
         &["caudra", "serve", "firewall", "create", HUB_PROFILE_NAME, "--policy", PRESETS, "--all"],
         ServeAction::Firewall { action: HubFirewallAction::Create { name: HUB_PROFILE_NAME.to_owned(), rules: HubFirewallRules { policy: Some(PRESETS.to_owned()), policy_file: None }, all: true } } ;
@@ -3396,7 +3414,7 @@ mod tests {
     )]
     #[test_case(
         &["caudra", "serve", "firewall", "import", MACHINE_PROFILE],
-        ServeAction::Firewall { action: HubFirewallAction::Import { profile: MachineProfile { node: NODE_ID.to_owned(), name: MACHINE_PROFILE_NAME.to_owned() } } } ;
+        ServeAction::Firewall { action: HubFirewallAction::Import { profile: MachineProfile { node: NODE_ID.to_owned(), name: MACHINE_PROFILE_NAME.to_owned() }, name: None } } ;
         "import_a_machine_profile_whose_name_has_a_colon"
     )]
     fn serve_actions_ask_the_running_server(args: &[&str], expected: ServeAction) {

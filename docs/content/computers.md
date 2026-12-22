@@ -183,7 +183,7 @@ A hub profile is a firewall profile that the hub keeps and gives to the machines
 2. Name the profile, add its rules, and check the machines under `Machines`. `All machines` gives it to the hub and every machine the hub [manages](/docs/serve/nodes/#manage-a-node), including ones it manages later.
 3. Choose `Create profile`. `Status on each machine` shows `Applied`, `Updating`, `Pending (offline)`, `Needs review`, or `Failed` with the reason, and lists the computers each machine changed. A machine retries a failure it can recover from every minute while linked.
 
-Only computers that use a profile get its rules. When an edit lets them reach more, the sheet lists them under each machine and asks you to allow the access before you save. A machine the hub can't reach shows the computers it last reported, and applies the change when it reconnects. If a computer starts using the profile after your review, its machine keeps the old rules for it and shows `Needs review`. Open the profile and save again, or run `caudra serve firewall review`.
+Only computers that use a profile get its rules. When an edit lets them reach more, the sheet lists them under each machine and asks you to allow the access before you save. A machine the hub can't reach shows the computers it last reported, and applies the change when it reconnects. If a computer starts using the profile after your review, its machine keeps the whole profile at the old rules, for every computer there that uses it, and shows `Needs review`. Each machine holds one version of a profile. Open the profile and save again, or run `caudra serve firewall review`.
 
 A machine lists its copy under `Profiles` with a `Hub` label. `Edit on hub` opens the hub profile. When you choose a profile for a computer, the list shows the `Hub` copies apart from `This machine`'s own. A machine that is offline during a save applies the change when it reconnects.
 
@@ -194,7 +194,7 @@ A machine lists its copy under `Profiles` with a `Hub` label. `Edit on hub` open
 | Delete several profiles at once | Check them and choose `Delete`. The page skips profiles that computers still use. |
 | Take a hub profile off a machine | Clear the machine under `Machines`, or delete the hub profile. |
 
-When the hub takes a profile off a machine or deletes it, the machine keeps the rules as a `Detached from hub` profile, and its computers keep the same access. In the profile's menu, choose `Use as local profile` to make it the machine's own. Choose `Replace with…` to move its computers to another profile, after which Caudra deletes the detached copy.
+When the hub takes a profile off a machine or deletes it, the machine keeps the rules as a `Detached from hub` profile, and its computers keep the same access. In the profile's menu, choose `Use as local profile` to make it the machine's own, or run `caudra computer firewall keep-profile`. Choose `Replace with…` to move its computers to another profile, after which Caudra deletes the detached copy.
 
 ### Choose firewall presets
 

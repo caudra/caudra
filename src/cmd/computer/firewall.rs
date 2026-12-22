@@ -113,6 +113,10 @@ pub(super) fn request(command: &FirewallCommand) -> Result<FirewallAction> {
                 policy: policy(input)?,
             }
         }
+        FirewallCommand::KeepProfile { profile } => FirewallAction::KeepProfile {
+            profile: profile.profile,
+            revision: profile.profile_revision,
+        },
         FirewallCommand::DeleteProfile { profile, .. } => FirewallAction::RemoveProfile {
             profile: profile.profile,
             revision: profile.profile_revision,
@@ -331,7 +335,7 @@ pub(super) fn print(command: &FirewallCommand, answer: &Value, json: bool) -> Re
                 }
             }
         }
-        FirewallCommand::CreateProfile { .. } => {
+        FirewallCommand::CreateProfile { .. } | FirewallCommand::KeepProfile { .. } => {
             let profile = Profile::deserialize(answer).context(UNREADABLE)?;
             if !json {
                 profile.print()?;
@@ -435,6 +439,16 @@ mod tests {
             request(&parse(&args).unwrap()).unwrap_err().to_string(),
             DUPLICATE_TARGET
         );
+    }
+
+    #[test]
+    fn keep_profile_names_the_detached_copy_at_its_revision() {
+        let command =
+            parse(&["keep-profile", "--profile", "7", "--profile-revision", "2"]).unwrap();
+        let FirewallAction::KeepProfile { profile, revision } = request(&command).unwrap() else {
+            unreachable!()
+        };
+        assert_eq!((profile.get(), revision), (7, 2));
     }
 
     #[test]

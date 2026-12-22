@@ -345,7 +345,7 @@ The login service runs with `--no-startup-link`. Run `caudra serve` for a sign-i
 
 ### `caudra serve firewall`
 
-`caudra serve firewall` manages [hub firewall profiles](/docs/computers/#hub-firewall-profiles) through the running server. Name a profile by the ID that `list` prints and a machine by its node ID from `caudra serve nodes list`, or `self` for the hub.
+`caudra serve firewall` manages [hub firewall profiles](/docs/computers/#hub-firewall-profiles) through the running server. Name a profile by the ID that `list` prints and a machine by its label or node ID from `caudra serve nodes list`, or `self` for the hub.
 
 ```bash
 caudra serve firewall create packages --policy github@1+development@1
@@ -355,15 +355,15 @@ caudra serve firewall list
 
 | Command | Action |
 |---|---|
-| `list` | Show each hub profile with the machines that hold it and whether each applied it |
-| `show <ID>` | Show a profile's rules and the computers each machine applied it to |
+| `list` | Show each hub profile with the machines that hold it and whether each applied it. `--json` prints the hub's listing |
+| `show <ID>` | Show a profile's presets, rules, and the computers each machine applied it to, marking those that need a review. `--json` prints it as JSON |
 | `create <NAME>` | Add a profile. `--all` gives it to the hub and every machine it manages, including ones it manages later |
 | `edit <ID>` | Rename a profile with `--name` or replace its rules. Every machine that holds it applies the change. Rules that let computers reach more list those computers first and ask to save. Outside a terminal, add `--confirm` |
 | `review <ID>` | List the computers whose machines kept a profile's old rules because nobody reviewed them, then save so they take the new rules. Outside a terminal, add `--confirm` |
 | `assign <ID> <NODE>...` | Give a profile to machines. `--all` gives it to every machine instead |
 | `withdraw <ID> <NODE>...` | Take a profile off machines, which keep its rules as a detached profile. `--all` stops giving it to every machine, and only the machines it was assigned to by name keep it |
 | `remove <ID>` | Delete a profile. Machines that held it keep its rules as a detached profile |
-| `import <NODE>:<NAME>` | Move a machine's own profile to the hub, which gives it back to that machine. Its computers keep the same access |
+| `import <NODE>:<NAME>` | Move a machine's own profile to the hub, which gives it back to that machine. Its computers keep the same access. `--name NEW` names it on the hub, as when the hub already has a profile of that name |
 
 `assign` and `import` exit with status 1 when a machine refuses the profile. After a refused `import`, the hub keeps the profile and the machine keeps its own.
 
@@ -702,7 +702,7 @@ caudra computer firewall apply <id> --boot <n> --revision <n> --policy "$policy"
 caudra computer firewall block <id> --boot <n> --revision <n>
 ```
 
-`create-profile` saves a named policy. `attach` assigns it to a computer. `update-profile` requires a `--target ID:BOOT:REVISION` for each computer using the profile. Check every result before retrying. `delete-profile` removes an unused profile.
+`create-profile` saves a named policy. `attach` assigns it to a computer. `update-profile` requires a `--target ID:BOOT:REVISION` for each computer using the profile. Check every result before retrying. `delete-profile` removes an unused profile. `keep-profile` makes a `detached` copy the machine's own profile.
 
 ## `caudra config`
 

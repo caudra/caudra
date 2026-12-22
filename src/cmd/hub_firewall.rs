@@ -60,8 +60,10 @@ mod computers {
             ..HubProfileEdit::default()
         };
         let said: HubFirewallSaid = match action {
-            HubFirewallAction::List => hub_firewall_lines(&running)?.into(),
-            HubFirewallAction::Show { id } => hub_firewall_profile_lines(&running, &id)?.into(),
+            HubFirewallAction::List { json } => hub_firewall_lines(&running, json)?.into(),
+            HubFirewallAction::Show { id, json } => {
+                hub_firewall_profile_lines(&running, &id, json)?.into()
+            }
             HubFirewallAction::Create { name, rules, all } => {
                 let rules = rules_of(&rules)?.ok_or_eyre(RULES_REQUIRED)?;
                 create_hub_firewall(&running, &name, &rules, all)?.into()
@@ -109,8 +111,8 @@ mod computers {
                 assign_hub_firewall(&running, &id, &nodes, false)?
             }
             HubFirewallAction::Remove { id } => remove_hub_firewall(&running, &id)?.into(),
-            HubFirewallAction::Import { profile } => {
-                import_hub_firewall(&running, &profile.node, &profile.name)?
+            HubFirewallAction::Import { profile, name } => {
+                import_hub_firewall(&running, &profile.node, &profile.name, name.as_deref())?
             }
         };
         println!("{}", said.lines);

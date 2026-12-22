@@ -335,16 +335,16 @@ The hub keeps firewall profiles and gives each to the machines you choose. The `
 `GET /api/hub-firewall` returns the store's `revision` in the `ETag` and `{"revision", "profiles": [{"profile", "holders"}]}`.
 
 - `profile` has `id`, `name`, `policy`, `presets` when made from presets, `revision`, and `all_nodes`.
-- Each holder is `{"node", "assigned", "status", "reported_revision", "reason", "computers"}`, with `self` for the hub. `status` is `applied`, `failed`, `updating`, or `offline`. A holder whose `reported_revision` differs from the profile's is still applying it.
+- Each holder is `{"node", "assigned", "status", "reported_revision", "reason", "computers", "unreviewed"}`, with `self` for the hub. `status` is `applied`, `failed`, `unreviewed`, `updating`, or `offline`. `unreviewed` means the machine kept the profile's old rules because the new ones let computers nobody reviewed reach more. `unreviewed` lists the IDs of those computers. A holder whose `reported_revision` differs from the profile's is still applying it.
 
 | Route | Effect |
 | --- | --- |
 | `POST /api/hub-firewall/profiles` | Adds `{"name", "policy"}` or `{"name", "presets": "github@1+development@1"}`, with `all_nodes` optional |
 | `PUT /api/hub-firewall/profiles/{id}` | Changes any of `name`, `policy` or `presets`, and `all_nodes` |
 | `DELETE /api/hub-firewall/profiles/{id}` | Deletes the profile. Machines keep detached copies |
-| `POST /api/hub-firewall/import` | Moves a node's own profile `{"node", "profile", "revision"}` to the hub and gives it back to that node |
+| `POST /api/hub-firewall/import` | Moves a node's own profile `{"node", "profile", "revision"}` to the hub, renamed when `name` is given, and gives it back to that node |
 
-`PUT` and `DELETE` need the `ETag` in `If-Match` and return `412` with `kind: "stale_revision"` when the profiles changed since. Refusals carry `kind`: `invalid_body`, `invalid_name`, `invalid_policy`, `name_taken`, `too_many` past 128 profiles, `not_local` when the import names no local profile at that revision, or `node_reply`. To give a profile to named nodes, send `{"kind": "firewall_profile", "id"}` through the [bulk assignment API](#bulk-assignment-api).
+`PUT` and `DELETE` need the `ETag` in `If-Match` and return `412` with `kind: "stale_revision"` when the profiles changed since. Refusals carry `kind`: `invalid_body`, `invalid_name`, `invalid_policy`, `name_taken` with the ID of the profile that has the name, `too_many` past 128 profiles, `not_local` when the import names no local profile at that revision, or `node_reply`. To give a profile to named nodes, send `{"kind": "firewall_profile", "id"}` through the [bulk assignment API](#bulk-assignment-api).
 
 ## Managing nodes in bulk
 

@@ -514,6 +514,14 @@ pub enum ServeError {
         "{node} has no firewall profile of its own named {name}. Its profiles show in: caudra computer firewall list, with --node for a linked machine"
     )]
     NoSuchMachineFirewallProfile { node: String, name: String },
+    #[error(
+        "the hub already keeps firewall profile {id} named {name}. Give the moved profile another name with --name NEW"
+    )]
+    HubFirewallNameTaken { name: String, id: String },
+    #[error(
+        "{reason} Name a linked machine by its label or node ID from caudra serve nodes list, or self for the hub's own machine"
+    )]
+    UnknownMachine { reason: String },
     /// The hub refused a change to its firewall profiles, for the reason it answered.
     #[error("{reason}")]
     HubFirewallRefused { reason: String },

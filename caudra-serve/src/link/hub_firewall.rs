@@ -341,8 +341,12 @@ impl HubFirewallStore {
             if stored.profiles.len() >= MAX_PROFILES {
                 return Err(FirewallFailure::TooMany);
             }
-            if stored.profiles.iter().any(|held| held.name == profile.name) {
-                return Err(FirewallFailure::NameTaken);
+            if let Some(held) = stored
+                .profiles
+                .iter()
+                .find(|held| held.name == profile.name)
+            {
+                return Err(FirewallFailure::NameTaken(held.id));
             }
             stored.profiles.push(profile.clone());
             Ok(Some(()))
@@ -378,12 +382,12 @@ impl HubFirewallStore {
                 return Err(FirewallFailure::Stale);
             }
             if let Some(name) = &name
-                && stored
+                && let Some(held) = stored
                     .profiles
                     .iter()
-                    .any(|held| held.name == *name && held.id.to_string() != id)
+                    .find(|held| held.name == *name && held.id.to_string() != id)
             {
-                return Err(FirewallFailure::NameTaken);
+                return Err(FirewallFailure::NameTaken(held.id));
             }
             let profile = stored
                 .profiles
@@ -610,6 +614,9 @@ pub(crate) struct Holder {
     pub retrying: bool,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub computers: Vec<ComputerOutcome>,
+    /// The computers among `computers` that keep the old rules until someone reviews them.
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub unreviewed: Vec<ComputerId>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub at_ms: Option<u64>,
 }
@@ -645,7 +652,8 @@ pub(super) enum FirewallFailure {
     Store(FirewallStoreError),
     Stale,
     Unknown,
-    NameTaken,
+    /// Another profile, this one, has the name.
+    NameTaken(HubFirewallProfileId),
     InvalidName,
     Invalid(String),
     TooMany,
@@ -712,7 +720,11 @@ impl IntoResponse for FirewallFailure {
                 UNKNOWN,
                 UNKNOWN_FIREWALL_PROFILE_KIND,
             ),
-            Self::NameTaken => refused(StatusCode::CONFLICT, NAME_TAKEN, NAME_TAKEN_KIND),
+            Self::NameTaken(held) => refused(
+                StatusCode::CONFLICT,
+                &format!("{NAME_TAKEN}: {held}"),
+                NAME_TAKEN_KIND,
+            ),
             Self::InvalidName => refused(
                 StatusCode::BAD_REQUEST,
                 &format!("Name the profile with 1 to {MAX_NAME_CHARS} characters"),
@@ -1026,6 +1038,15 @@ fn holder(
         }
         None => (None, false, Vec::new()),
     };
+    let reviewed = profile.reviewed.get(node);
+    let unreviewed = match status {
+        HolderStatus::Unreviewed => computers
+            .iter()
+            .map(|computer| computer.id)
+            .filter(|id| !reviewed.is_some_and(|ids| ids.contains(id)))
+            .collect(),
+        _ => Vec::new(),
+    };
     Holder {
         node: node.to_owned(),
         assigned,
@@ -1034,6 +1055,7 @@ fn holder(
         reason,
         retrying,
         computers,
+        unreviewed,
         at_ms: report.map(|report| report.at_ms),
     }
 }
@@ -1142,7 +1164,7 @@ mod tests {
 
         let again = store.create(None, NAME, offline(), false, None);
 
-        assert!(matches!(again, Err(FirewallFailure::NameTaken)));
+        assert!(matches!(again, Err(FirewallFailure::NameTaken(_))));
         assert!(
             store
                 .create(None, OTHER_NAME, offline(), false, None)

@@ -330,6 +330,7 @@ fn a_wider_edit_waits_until_the_computers_that_take_it_are_reviewed() {
 
     let held = until_held(rig, &id, &linked.id, UNREVIEWED, 2);
     assert_eq!(held["computers"][0]["id"], computer["id"]);
+    assert_eq!(held["unreviewed"], json!([computer["id"]]));
     assert_eq!(computer_view(&linked, &computer)["policy"]["mode"], OFFLINE);
     let reviewed = json!({ linked.id.as_str(): [computer["id"]] });
     at_now(rig, Method::PUT, &id, Some(json!({ "reviewed": reviewed })));
