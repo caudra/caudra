@@ -27,7 +27,20 @@ const targetSchema = z.object({
   linked: z.array(z.string()),
 })
 const skipSchema = z.object({ name: z.string(), reason: z.string() })
-const planSchema = z.object({ targets: z.array(targetSchema), skipped: z.array(skipSchema) })
+/** How the build in a computer that runs Caudra compares with the one its hub needs: `NodeBuild` in
+ * `caudra-computer/src/registry/nodes.rs`. */
+const nodeTargetSchema = z.object({ id: z.string(), name: z.string(), running: z.boolean(), build: z.enum(["current", "ready", "repair", "missing", "other_hub"]) })
+const nodeResultSchema = z.discriminatedUnion("result", [
+  z.object({ result: z.literal("up_to_date") }),
+  z.object({ result: z.literal("cancelled") }),
+  z.object({ result: z.literal("restarted") }),
+  z.object({ result: z.literal("staged") }),
+  z.object({ result: z.literal("skipped"), reason: z.string() }),
+  z.object({ result: z.literal("failed"), error: z.string() }),
+])
+/** Older machines, whose computers run no Caudra, name none. */
+const planNodesSchema = z.array(nodeTargetSchema).default([])
+const planSchema = z.object({ targets: z.array(targetSchema), skipped: z.array(skipSchema), nodes: planNodesSchema })
 export const UPDATE_PHASES = ["waiting", "starting", "upgrading", "stopping", "sealing", "previewing", "publishing"] as const
 /** How one computer's update goes: `UpdateProgress` in `caudra-computer/src/registry/update.rs`. */
 const progressSchema = z.object({
@@ -62,6 +75,7 @@ const jobSchema = z.object({
   finished: z.boolean(),
   items: z.array(itemSchema),
   skipped: z.array(skipSchema),
+  nodes: z.array(z.object({ target: nodeTargetSchema, result: nodeResultSchema.nullable() })).default([]),
 })
 const jobsSchema = z.object({ jobs: z.array(jobSchema) })
 const refusalSchema = z.object({ error: z.string(), reason: z.string() })
@@ -84,6 +98,8 @@ export type FleetPlan = z.infer<typeof fleetPlanSchema>
 export type FleetMachinePlan = FleetPlan["machines"][number]
 export type FleetFollower = z.infer<typeof fleetFollowerSchema>
 export type FleetStart = z.infer<typeof fleetStartSchema>["machines"]
+export type NodeUpdateTarget = z.infer<typeof nodeTargetSchema>
+export type NodeUpdateResult = z.infer<typeof nodeResultSchema>
 export type UpdateSkip = z.infer<typeof skipSchema>
 export type UpdatePlan = z.infer<typeof planSchema>
 export type UpdatePhase = (typeof UPDATE_PHASES)[number]
@@ -118,6 +134,8 @@ export const UPDATE_DETAIL = "Caudra upgrades the system packages of each comput
 export const READING_PLAN = "Checking what to update…"
 export const NOTHING_TO_UPDATE = "None of these computers can be updated."
 export const WILL_UPDATE = "To update"
+export const NODES = "Caudra in computers"
+export const NODES_DETAIL = "Updated after the packages. A running computer keeps running while its Caudra restarts."
 export const WILL_SKIP = "Skipped"
 export const TEMPLATE = "Template"
 export const STOPPED_NOTE = "Stopped. Starts for the update, then stops again."
@@ -250,17 +268,51 @@ function computers(count: number): string {
   return count === 1 ? "1 computer" : `${count} computers`
 }
 
+/** Whether an update has anything to do. */
+export function planStarts(plan: UpdatePlan): boolean {
+  return plan.targets.length > 0 || plan.nodes.some((node) => node.build === "ready" || node.build === "repair")
+}
+
+/** What an update does with Caudra in a computer. */
+export function nodeNote(node: NodeUpdateTarget): string {
+  switch (node.build) {
+    case "current":
+      return "Up to date."
+    case "ready":
+      return node.running ? "Gets this machine's build. Only Caudra restarts." : "Gets this machine's build at its next start."
+    case "repair":
+      return "Its last restart was never confirmed, so it is installed again."
+    case "missing":
+      return "This machine has no matching build yet. Download it on the computer's Sessions tab."
+    case "other_hub":
+      return "It belongs to the hub on another machine. Update it from there."
+  }
+}
+
+/** How the update of Caudra in a computer reads, null while it waits. */
+export function nodeResultText(result: NodeUpdateResult | null): { label: string; tone: PillTone; detail: string | null } {
+  if (result === null) return { label: WAITING, tone: "muted", detail: null }
+  switch (result.result) {
+    case "restarted":
+      return { label: "Updated", tone: "ok", detail: null }
+    case "staged":
+      return { label: "Ready", tone: "ok", detail: "Installed when the computer next starts." }
+    default:
+      return resultText(result)
+  }
+}
+
 /** What a plan comes to in one line, such as "Updates 3 computers, 1 of them a template. Skips 1." */
 export function planSummary(plan: UpdatePlan): string {
   const count = plan.targets.length
   const templates = plan.targets.filter((target) => target.template).length
   const which = templates === 0 ? "" : count === 1 ? ", a template" : `, ${templates} of them ${templates === 1 ? "a template" : "templates"}`
-  const updates = count === 0 ? "Updates nothing." : `Updates ${computers(count)}${which}.`
+  const updates = count === 0 ? (planStarts(plan) ? "Updates no system packages." : "Updates nothing.") : `Updates ${computers(count)}${which}.`
   return plan.skipped.length === 0 ? updates : `${updates} Skips ${plan.skipped.length}.`
 }
 
 export function startLabel(count: number): string {
-  return `Update ${computers(count)}`
+  return count === 0 ? UPDATE : `Update ${computers(count)}`
 }
 
 export function updateTitle(machine: string | null): string {
@@ -289,7 +341,8 @@ export function resultText(result: UpdateResult): { label: string; tone: PillTon
 
 /** How far `job` got, such as "2 of 3 done". */
 export function jobProgress(job: UpdateJob): string {
-  return `${job.items.filter((item) => item.result !== null).length} of ${job.items.length} done`
+  const steps = [...job.items, ...job.nodes]
+  return `${steps.filter((step) => step.result !== null).length} of ${steps.length} done`
 }
 
 /** What `job`'s items came to, such as "2 updated, 1 failed". */
@@ -299,11 +352,16 @@ export function jobSummary(job: UpdateJob): string {
     const label = item.result === null ? WAITING : resultText(item.result).label
     counts.set(label, (counts.get(label) ?? 0) + 1)
   }
-  return [...counts].map(([label, count]) => `${count} ${label.toLowerCase()}`).join(", ") || "Nothing updated"
+  const nodes = job.nodes.filter(({ result }) => result?.result === "restarted" || result?.result === "staged").length
+  const failed = job.nodes.filter(({ result }) => result?.result === "failed").length
+  const parts = [...counts].map(([label, count]) => `${count} ${label.toLowerCase()}`)
+  if (nodes > 0) parts.push(`Caudra updated in ${computers(nodes)}`)
+  if (failed > 0) parts.push(`Caudra not updated in ${computers(failed)}`)
+  return parts.join(", ") || "Nothing updated"
 }
 
 export function jobBanner(job: UpdateJob): string {
-  return job.finished ? `Update finished: ${jobSummary(job)}.` : `Updating ${computers(job.items.length)}, ${jobProgress(job)}.`
+  return job.finished ? `Update finished: ${jobSummary(job)}.` : `Updating ${computers(new Set([...job.items, ...job.nodes].map(({ target }) => target.id)).size)}, ${jobProgress(job)}.`
 }
 
 /** The items whose template published a version that linked computers follow, which may restart onto it. */

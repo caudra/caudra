@@ -4,7 +4,7 @@ import { toast } from "sonner"
 
 import type { ComputerRefusal } from "@/computers/api"
 import {
-  FOLLOWERS_ACROSS, FOLLOWERS_ACROSS_DETAIL, fleetUpdateTitle, READING_PLAN, RUNNING, silent, startLabel, STOPPED, STOPPED_FOLLOWER, unavailableText, UPDATE_DETAIL,
+  FOLLOWERS_ACROSS, FOLLOWERS_ACROSS_DETAIL, fleetUpdateTitle, planStarts, READING_PLAN, RUNNING, silent, startLabel, STOPPED, STOPPED_FOLLOWER, unavailableText, UPDATE_DETAIL,
   type FleetFollower, type FleetPick, type FleetPlan,
 } from "@/computers/updates"
 import { isComputerRefusal, useApp } from "@/store"
@@ -124,7 +124,7 @@ export function FleetUpdateDialog({ picks, close }: { picks: FleetPick[]; close:
         <DialogFooter>
           <DialogClose asChild><Button variant="outline" className={TALL}>{refused.length > 0 ? CLOSE : CANCEL}</Button></DialogClose>
           {refused.length === 0 && (
-            <Button className={TALL} disabled={count === 0 || starting} aria-busy={starting} onClick={() => void confirm()} data-testid="computer-fleet-update-start">
+            <Button className={TALL} disabled={ready === null || !ready.machines.some((machine) => !silent(machine) && planStarts(machine)) || starting} aria-busy={starting} onClick={() => void confirm()} data-testid="computer-fleet-update-start">
               {starting && <LoaderCircleIcon aria-hidden className="animate-spin motion-reduce:animate-none" />}
               {startLabel(count)}
             </Button>

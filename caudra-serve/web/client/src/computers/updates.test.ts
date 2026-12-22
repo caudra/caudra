@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 
 import {
-  isUpdating, planSummary, restartable, restartTargets, resultText, runningJob, RUNNING_DRAFT_NOTE, STOPPED_NOTE, targetNotes, type UpdateFollower, type UpdateItem, type UpdateJob,
+  isUpdating, jobBanner, planStarts, planSummary, restartable, restartTargets, resultText, runningJob, RUNNING_DRAFT_NOTE, STOPPED_NOTE, targetNotes, type UpdateFollower, type UpdateItem, type UpdateJob,
   type UpdateResult, type UpdateTarget, UPDATE_PROTOCOL,
 } from "@/computers/updates"
 
@@ -14,7 +14,7 @@ function item(of: UpdateTarget, result: UpdateResult | null, followers: UpdateFo
 }
 
 function job(id: number, finished: boolean, items: UpdateItem[]): UpdateJob {
-  return { protocol: UPDATE_PROTOCOL, job: id, finished, items, skipped: [] }
+  return { protocol: UPDATE_PROTOCOL, job: id, finished, items, skipped: [], nodes: [] }
 }
 
 const FOLLOWERS: UpdateFollower[] = [
@@ -24,13 +24,35 @@ const FOLLOWERS: UpdateFollower[] = [
 ]
 
 test.each([
-  [{ targets: [target("dev")], skipped: [] }, "Updates 1 computer."],
-  [{ targets: [target("web", { template: true })], skipped: [] }, "Updates 1 computer, a template."],
-  [{ targets: [target("dev"), target("web", { template: true })], skipped: [{ name: "tmp", reason: "temporary" }] }, "Updates 2 computers, 1 of them a template. Skips 1."],
-  [{ targets: [target("web", { template: true }), target("api", { template: true })], skipped: [] }, "Updates 2 computers, 2 of them templates."],
-  [{ targets: [], skipped: [{ name: "tmp", reason: "temporary" }] }, "Updates nothing. Skips 1."],
+  [{ targets: [target("dev")], skipped: [], nodes: [] }, "Updates 1 computer."],
+  [{ targets: [target("web", { template: true })], skipped: [], nodes: [] }, "Updates 1 computer, a template."],
+  [{ targets: [target("dev"), target("web", { template: true })], skipped: [{ name: "tmp", reason: "temporary" }], nodes: [] }, "Updates 2 computers, 1 of them a template. Skips 1."],
+  [{ targets: [target("web", { template: true }), target("api", { template: true })], skipped: [], nodes: [] }, "Updates 2 computers, 2 of them templates."],
+  [{ targets: [], skipped: [{ name: "tmp", reason: "temporary" }], nodes: [] }, "Updates nothing. Skips 1."],
 ])("a plan reads as one line", (plan, summary) => {
   expect(planSummary(plan)).toBe(summary)
+})
+
+test.each([
+  ["ready", true, "Updates no system packages."],
+  ["repair", true, "Updates no system packages."],
+  ["current", false, "Updates nothing."],
+  ["missing", false, "Updates nothing."],
+  ["other_hub", false, "Updates nothing."],
+] as const)("a plan whose only computer has a %p build of Caudra starts: %p", (build, starts, summary) => {
+  const plan = { targets: [], skipped: [], nodes: [{ id: "cmp_dev", name: "dev", running: true, build }] }
+  expect(planStarts(plan)).toBe(starts)
+  expect(planSummary(plan)).toBe(summary)
+})
+
+test("a job counts Caudra in a computer apart from its packages", () => {
+  const dev = target("dev")
+  const node = { id: dev.id, name: dev.name, running: true, build: "ready" as const }
+  const item = { target: dev, progress: null, result: { result: "updated" as const }, restarted: [], followers: [] }
+  const running = { ...job(1, false, [item]), nodes: [{ target: node, result: null }] }
+  expect(jobBanner(running)).toBe("Updating 1 computer, 1 of 2 done.")
+  expect(jobBanner({ ...running, finished: true, nodes: [{ target: node, result: { result: "restarted" } }] })).toBe("Update finished: 1 updated, Caudra updated in 1 computer.")
+  expect(jobBanner({ ...running, finished: true, nodes: [{ target: node, result: { result: "failed", error: "gone" } }] })).toBe("Update finished: 1 updated, Caudra not updated in 1 computer.")
 })
 
 test("a plan says what a template publishes, who is linked, and what happens to a stopped computer or a running draft", () => {

@@ -7,6 +7,7 @@ import type { Computer, ComputerImage } from "@/computers/api"
 import { networkDetail } from "@/computers/firewall"
 import { NETWORK } from "@/computers/launches"
 import { CHANGE_SIZE } from "@/computers/size"
+import { SESSIONS } from "@/computers/sessions"
 import { endsAt, keepsText, kindOf, sourceText } from "@/computers/templates"
 import { creatorText, desktopText, imageText, isRunning, resourcesText } from "@/computers/text"
 import { useComputerTerminals, useNodeComputers, useWatchTemplates } from "@/headless/use-computers"
@@ -31,6 +32,7 @@ import { MachineMark } from "#web/nodes/machine-mark"
 import { COMPUTERS_PATH, useOpenComputerTerminal, useShowCenterTab } from "./address"
 import { AdminDialog } from "./admin-dialog"
 import { PendingCopyNotice } from "./copy-dialog"
+import { KeptSessions, SessionsSection } from "./sessions-section"
 import { FirewallButton, useFirewallOf } from "./firewall-sheet"
 import { DraftNotice, KindPills, useTemplateOf } from "./lifecycle"
 import { ComputerActions, ComputerLogs, ComputerStatePill, CreationProgress, FailedCreateCard, FailedRead, NextStartPill, OPEN_TERMINAL } from "./parts"
@@ -183,6 +185,11 @@ function DetailsSection({ node, computer, images, changeAdmin }: { node: NodeId;
   )
 }
 
+/** Whether sessions may run in `computer`. A template's draft never runs Caudra, and an older node tells no lifecycle. */
+function hasSessions(computer: Computer): boolean {
+  return computer.lifecycle != null && kindOf(computer) !== "draft"
+}
+
 /** The page's actions, none while a transfer holds the computer. */
 function HeaderActions({ node, computer, removed }: { node: NodeId; computer: Computer; removed: () => void }) {
   const held = useTransferHold(node, computer)
@@ -218,6 +225,7 @@ export function ComputerDetailPage({ node, name }: { node: NodeId; name: string 
         <>
           <PageHeader title={computer.name} topic="computers" description={`${imageText(computer, images)} · ${resourcesText(computer)}`} />
           <DetailsSection node={node} computer={computer} images={images} />
+          <KeptSessions node={node} computer={computer} />
         </>
       )}
       {computer && !offline && (
@@ -258,11 +266,13 @@ export function ComputerDetailPage({ node, name }: { node: NodeId; name: string 
             <TabsList className="max-w-full justify-start overflow-x-auto pointer-coarse:h-11">
               <TabsTrigger value="terminals">{TERMINALS}</TabsTrigger>
               {computer.capabilities.desktop && <TabsTrigger value="desktop">{DESKTOP}</TabsTrigger>}
+              {hasSessions(computer) && <TabsTrigger value="sessions">{SESSIONS}</TabsTrigger>}
               <TabsTrigger value="logs">{LOGS}</TabsTrigger>
               <TabsTrigger value="details">{DETAILS}</TabsTrigger>
             </TabsList>
             <TabsContent value="terminals" className="pt-2"><TerminalsSection node={node} computer={computer} /></TabsContent>
             {computer.capabilities.desktop && <TabsContent value="desktop" className="pt-2"><DesktopSection node={node} computer={computer} /></TabsContent>}
+            {hasSessions(computer) && <TabsContent value="sessions" className="pt-2"><SessionsSection node={node} computer={computer} /></TabsContent>}
             <TabsContent value="logs" className="pt-2"><ComputerLogs node={node} name={computer.name} /></TabsContent>
             <TabsContent value="details" className="pt-2"><DetailsSection node={node} computer={computer} images={images} changeAdmin={() => setChangingAdmin(true)} /></TabsContent>
           </Tabs>
