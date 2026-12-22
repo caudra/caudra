@@ -1,3 +1,5 @@
+pub(in crate::link) mod funding;
+
 use std::collections::BTreeSet;
 use std::sync::{Arc, OnceLock, PoisonError};
 use std::time::Duration;
@@ -8,9 +10,10 @@ use caudra_storage::auth::now_millis;
 use caudra_storage::computers::ComputerNode;
 use caudra_storage::id::ComputerId;
 use serde::{Deserialize, Serialize};
-use tokio::time;
+use tokio::{sync::watch, time};
 use tokio_util::sync::CancellationToken;
 
+use self::funding::Funding;
 use super::{FIRST_COMPUTERS_VERSION, NodeRegistry, Registry, corrupt};
 use crate::access::Scope;
 
@@ -29,6 +32,7 @@ pub(in crate::link) struct ComputerPermit {
     binding: ComputerBinding,
     deadline: Option<u64>,
     stop: CancellationToken,
+    funding: watch::Sender<u64>,
     connected: OnceLock<ComputerConnection>,
 }
 
@@ -48,10 +52,23 @@ impl ComputerPermit {
     }
 
     pub(super) fn retain(&self, registry: &Registry) -> bool {
-        if registry.bound(&self.binding, now_millis()).is_err() {
-            self.stop.cancel();
+        match registry.bound(&self.binding, now_millis()) {
+            Ok(entry) => {
+                let revision = entry.funding_revision();
+                self.funding.send_if_modified(|current| {
+                    let changed = *current != revision;
+                    *current = revision;
+                    changed
+                });
+            }
+            Err(_) => self.stop.cancel(),
         }
         !self.stop.is_cancelled()
+    }
+
+    #[cfg(all(test, caudra_computers))]
+    pub(in crate::link) fn funding(&self) -> watch::Receiver<u64> {
+        self.funding.subscribe()
     }
 
     pub(in crate::link) fn check(&self, now: u64) -> Result<&ComputerBinding> {
@@ -92,6 +109,8 @@ pub(super) struct ComputerTrust {
     archive_sha256: Option<[u8; 32]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     archive_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    funding: Option<Funding>,
     revoked_at: Option<u64>,
 }
 
@@ -160,6 +179,7 @@ impl ComputerTrust {
 
     fn revoke(&mut self, now: u64) {
         self.state = BootState::Stopped;
+        self.funding = None;
         self.revoked_at.get_or_insert(now);
     }
 }
@@ -179,6 +199,9 @@ impl Registry {
         for entry in &self.computers {
             let binding = &entry.binding;
             if binding.revision == 0
+                || entry.funding.as_ref().is_some_and(|funding| {
+                    entry.guest.is_none() || entry.revoked_at.is_some() || !funding.valid(version)
+                })
                 || entry.archive_revision.is_some_and(|revision| {
                     version <= FIRST_COMPUTERS_VERSION
                         || revision < binding.revision
@@ -293,7 +316,7 @@ impl NodeRegistry {
         self.save_revocations(now)?;
         let mut routes = self.writing.lock().unwrap_or_else(PoisonError::into_inner);
         let registry = self.read()?;
-        registry.bound(&binding, now)?;
+        let revision = registry.bound(&binding, now)?.funding_revision();
         let host_deadline = registry
             .nodes
             .iter()
@@ -314,6 +337,7 @@ impl NodeRegistry {
             binding,
             deadline,
             stop: CancellationToken::new(),
+            funding: watch::Sender::new(revision),
             connected: OnceLock::new(),
         });
         routes.push(Arc::downgrade(&permit));
@@ -469,6 +493,7 @@ impl NodeRegistry {
                 },
                 archive_sha256,
                 archive_revision: None,
+                funding: None,
                 revoked_at: None,
             });
             Ok(())
@@ -669,6 +694,7 @@ impl NodeRegistry {
                         state: BootState::Stopped,
                         archive_sha256: None,
                         archive_revision: None,
+                        funding: None,
                         revoked_at: Some(now),
                     });
                 }

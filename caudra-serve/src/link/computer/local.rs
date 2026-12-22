@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use caudra_computer::backend::ComputerState;
@@ -10,6 +11,7 @@ use caudra_link::transport::{Frames, records};
 use caudra_link::{CloseCode, ComputerInvitation, LinkError, NodeId, Result};
 use caudra_storage::computers::{ComputerNode, ComputerStore};
 use caudra_storage::id::ComputerId;
+use caudra_storage::usage_ledger::UsageLedger;
 use tokio::time::sleep;
 use tokio_util::compat::TokioAsyncReadCompatExt;
 use tokio_util::task::AbortOnDropHandle;
@@ -29,9 +31,7 @@ struct Connected<'a> {
 
 impl Connected<'_> {
     fn changed(&self) {
-        if let Some(projects) = self.hub.own_projects.get() {
-            projects.changes().computers();
-        }
+        self.hub.computer_changed();
     }
 }
 
@@ -55,6 +55,7 @@ impl LinkHub {
         let mut active = HashMap::<(NodeId, ComputerId), AbortOnDropHandle<()>>::new();
         let here = self.own_id();
         loop {
+            self.recover_inference().await;
             let state = self.store.clone();
             let candidates = blocking(move || {
                 ComputerStore::open(&state)
@@ -97,6 +98,25 @@ impl LinkHub {
             tokio::select! {
                 () = self.stop.cancelled() => return,
                 () = sleep(DISCOVER) => (),
+            }
+        }
+    }
+
+    async fn recover_inference(&self) {
+        if self.inference_recovered.load(Ordering::Acquire) {
+            return;
+        }
+        let state = self.store.clone();
+        match blocking(move || UsageLedger::open(&state)?.recover_inference()).await {
+            Ok(Ok(unresolved)) => {
+                tracing::debug!(unresolved, "recovered computer model requests");
+                self.inference_recovered.store(true, Ordering::Release);
+            }
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "could not recover computer model requests");
+            }
+            Err(error) => {
+                tracing::warn!(%error, "could not recover computer model requests");
             }
         }
     }

@@ -1220,6 +1220,7 @@ mod tests {
         TERMINALS_PATH as OWN_TERMINALS_PATH,
     };
     use crate::test_server::{RAW_MODE, Reply, TestServer, self_path, terminal_hello};
+    use caudra_link::NodeId;
     use caudra_storage::computers::ComputerStore;
 
     const NAME: &str = "dev";
@@ -2325,6 +2326,64 @@ mod tests {
         assert_eq!(store.node_enrollment(id).unwrap(), None);
         assert!(links.reserve_local_computer(&node, reviewed.boot).is_err());
         assert_eq!(rig.settled(NAME)["state"], STOPPED);
+    }
+
+    #[test]
+    fn only_a_device_reviews_what_a_computer_may_spend() {
+        const DIGEST: [u8; 32] = [9; 32];
+        const DAILY: u64 = 1_000;
+        let rig = Rig::start();
+        let vm = rig.sized(false);
+        let id = serde_json::from_value(vm["id"].clone()).unwrap();
+        let links = rig.server.server.links().unwrap();
+        let mut store = ComputerStore::open(&rig.server.state_dir).unwrap();
+        let reviewed = store.lifecycle(id).unwrap().unwrap();
+        nodes::register(&mut store, links, &reviewed, DIGEST).unwrap();
+        let node = store.node_enrollment(id).unwrap().unwrap();
+        let ask = |request| {
+            Some(json!({ "protocol": nodes::PROTOCOL, "action": "funding", "request": request }))
+        };
+        let set = |model: &str, attempts: u32| {
+            let quota = json!({
+                "maximum": { "tokens": DAILY, "cost_micros": DAILY },
+                "attempts": attempts, "concurrent": 1,
+            });
+            ask(json!({
+                "action": "set",
+                "review": {
+                    "binding": {
+                        "hub": node.hub, "host": node.host, "computer": id,
+                        "revision": node.revision, "boot": reviewed.boot, "expires_at": null,
+                    },
+                    "guest": NodeId::generate(), "revision": 0,
+                },
+                "access": {
+                    "initiation": "guest", "retention": "hub",
+                    "models": [{ "model": model, "account": "work", "output_cap": 1 }],
+                    "daily": quota, "parent": quota,
+                },
+            }))
+        };
+        let inspect = ask(json!({
+            "action": "inspect", "host": node.host, "id": id, "enrollment": node.revision,
+        }));
+        let device = rig.server.device_token();
+        let send = |body| rig.send(Method::POST, nodes::PATH, &device, body);
+
+        let secret = rig.as_secret(Method::POST, nodes::PATH, inspect.clone());
+        assert_eq!(secret.status, StatusCode::FORBIDDEN, "{}", secret.body);
+        assert_eq!(json_of(&secret)[REASON_FIELD], REASON_DEVICE_ONLY);
+        let unpaired = send(inspect);
+        assert_eq!(unpaired.status, StatusCode::CONFLICT, "{}", unpaired.body);
+        for body in [set("missing/model", 0), set("missing/model", 1)] {
+            let refused = send(body);
+            assert_eq!(
+                refused.status,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{}",
+                refused.body
+            );
+        }
     }
 
     #[test_case(IMAGE_USER, nodes::BUILD_MISSING; "missing_archive")]

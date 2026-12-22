@@ -601,6 +601,30 @@ pub(crate) fn hub_provider_accounts_join(config: &ProvidersConfig, slug: &str) -
     !config.refuses_hub_provider(slug) && custom::own_definition(slug, config).is_none()
 }
 
+pub(crate) fn pinned_local_account(
+    state: &StateDir,
+    slug: &str,
+    name: &str,
+    providers: &ProvidersConfig,
+    data: &Current,
+) -> Option<ResolvedProviderAccount> {
+    if providers.is_hub_defined(slug) {
+        return None;
+    }
+    let spec = credential_spec_in(slug, data).ok()?;
+    let stored = list_provider_accounts(state, slug).ok()?;
+    let configured = providers
+        .get(slug)
+        .map_or(&[][..], |def| def.accounts.as_slice());
+    let slots = union(slug, &spec, configured, stored);
+    let allowed = ALLOWED_SOURCES.read().ok()?;
+    slots
+        .iter()
+        .find(|slot| slot.name.as_str() == name && takes_source(slot, allowed.as_deref()))?
+        .local_provider_account()
+        .cloned()
+}
+
 fn build_snapshot(
     slug: &str,
     storage: Option<&StateDir>,

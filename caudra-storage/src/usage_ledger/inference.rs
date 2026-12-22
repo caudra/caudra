@@ -1,6 +1,7 @@
 use std::ops::Range;
 
 use rusqlite::{Connection, Row, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use super::{LedgerPurpose, TurnUsage, UsageLedger};
@@ -64,7 +65,8 @@ pub struct Attempt {
     pub number: u32,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Amounts {
     pub tokens: u64,
     pub cost_micros: u64,
@@ -84,7 +86,8 @@ pub struct Reservation {
     pub maximum: Amounts,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Quota {
     pub maximum: Amounts,
     pub attempts: u32,

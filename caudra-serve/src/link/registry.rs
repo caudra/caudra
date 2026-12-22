@@ -28,7 +28,7 @@ use crate::access::Scope;
 /// v5 names nodes by `node_` ids, which an older build would not match. v6
 /// may grant `mail:control`, which an older build would not read and no
 /// upgrade grants.
-pub(crate) const NODES_VERSION: u32 = 8;
+pub(crate) const NODES_VERSION: u32 = 9;
 const FIRST_COMPUTERS_VERSION: u32 = 7;
 const UNSCOPED_NODES_VERSION: u32 = 1;
 const PRE_MEMORY_NODES_VERSION: u32 = 2;
@@ -604,11 +604,17 @@ mod tests {
     use std::thread;
 
     use caudra_link::NodeIdentity;
+    #[cfg(caudra_computers)]
+    use caudra_storage::computer_history::Retention;
     use caudra_storage::id::ComputerId;
+    #[cfg(caudra_computers)]
+    use caudra_storage::usage_ledger::inference::{Amounts, Quota};
     use tempfile::{Builder, TempDir};
     use test_case::test_case;
 
     use super::computers::ComputerBinding;
+    #[cfg(caudra_computers)]
+    use super::computers::funding::{Access, Initiation, Selection};
     use super::*;
 
     const PAIRED_AT: u64 = 1_000;
@@ -651,6 +657,8 @@ mod tests {
     /// The nodes.json version before `mail:control`, which loads unchanged.
     const PRE_CONTROL_NODES_VERSION: u32 = 5;
     const BEFORE_COMPUTERS: u32 = 6;
+    #[cfg(caudra_computers)]
+    const BEFORE_FUNDING: u32 = 8;
 
     const NARROWED_NAMES: &[&str] = &["sessions", "mail"];
     const NARROWED: &[Scope] = &[Scope::Sessions, Scope::Mail];
@@ -817,6 +825,200 @@ mod tests {
                 [(vm, DIGEST)]
             );
         }
+    }
+
+    #[cfg(caudra_computers)]
+    fn access() -> Access {
+        let quota = |tokens, attempts| Quota {
+            maximum: Amounts {
+                tokens,
+                cost_micros: tokens,
+            },
+            attempts,
+            concurrent: 1,
+        };
+        Access {
+            initiation: Initiation::Guest,
+            retention: Retention::Hub,
+            models: vec![Selection {
+                model: "fixture/model".to_owned(),
+                account: "work".to_owned(),
+                output_cap: 10,
+            }],
+            daily: quota(1_000, 20),
+            parent: quota(100, 5),
+        }
+    }
+
+    #[cfg(caudra_computers)]
+    fn paired_computer(registry: &NodeRegistry) -> (ComputerBinding, PublicIdentity) {
+        let guest = identity();
+        let mut vm = binding(&identity());
+        vm.hub = vm.host;
+        registry.enable_computer(&vm, PAIRED_AT).unwrap();
+        registry.pair_computer(&vm, &guest, PAIRED_AT).unwrap();
+        (vm, guest)
+    }
+
+    #[cfg(caudra_computers)]
+    #[test]
+    fn funding_follows_only_the_review_the_owner_saw() {
+        let (directory, registry) = registry();
+        let (vm, _) = paired_computer(&registry);
+        let inspect = |registry: &NodeRegistry| {
+            registry
+                .inspect_funding(vm.hub, vm.host, vm.computer, vm.revision)
+                .unwrap()
+        };
+        let first = inspect(&registry);
+        assert_eq!((first.review.revision, &first.access), (0, &None));
+        let permit = registry.computer_permit(vm.clone(), LATER).unwrap();
+        let funding = permit.funding();
+        let grant = |review, access| registry.set_funding(vm.hub, review, Some((&permit, access)));
+
+        let mut wrong_guest = first.review.clone();
+        wrong_guest.guest = identity().node_id();
+        let mut wrong_boot = first.review.clone();
+        wrong_boot.binding.boot += 1;
+        for review in [&wrong_guest, &wrong_boot] {
+            assert!(grant(review, access()).is_err());
+            assert!(registry.set_funding(vm.hub, review, None).is_err());
+        }
+        assert!(
+            registry
+                .set_funding(identity().node_id(), &first.review, None)
+                .is_err()
+        );
+        assert!(!funding.has_changed().unwrap());
+
+        let granted = grant(&first.review, access()).unwrap();
+        assert_eq!(granted.access, Some(access()));
+        assert_eq!(*funding.borrow(), granted.review.revision);
+        let repeated = grant(&first.review, access()).unwrap();
+        assert_eq!(repeated.review.revision, granted.review.revision);
+        let mut wider = access();
+        wider.daily.attempts += 1;
+        assert!(grant(&first.review, wider).is_err());
+
+        let disabled = registry.set_funding(vm.hub, &granted.review, None).unwrap();
+        assert_eq!(disabled.access, None);
+        assert_eq!(*funding.borrow(), disabled.review.revision);
+        let restored = grant(&disabled.review, access()).unwrap();
+        assert!(registry.set_funding(vm.hub, &granted.review, None).is_err());
+        assert!(grant(&first.review, access()).is_err());
+
+        let reopened = NodeRegistry::open(&directory.path().canonicalize().unwrap()).unwrap();
+        let saved = inspect(&reopened);
+        assert_eq!(saved.review.revision, restored.review.revision);
+        assert_eq!(saved.access, Some(access()));
+    }
+
+    #[cfg(caudra_computers)]
+    #[test]
+    fn a_stopped_computer_can_lose_its_funding_but_not_gain_it() {
+        let (_directory, registry) = registry();
+        let (vm, _) = paired_computer(&registry);
+        let inspect = || registry.inspect_funding(vm.hub, vm.host, vm.computer, vm.revision);
+        let permit = registry.computer_permit(vm.clone(), LATER).unwrap();
+        let review = inspect().unwrap().review;
+        let granted = registry
+            .set_funding(vm.hub, &review, Some((&permit, access())))
+            .unwrap();
+        registry.stop_computer(&vm).unwrap();
+
+        let disabled = registry.set_funding(vm.hub, &granted.review, None).unwrap();
+        assert_eq!(disabled.access, None);
+        assert!(
+            registry
+                .set_funding(vm.hub, &disabled.review, Some((&permit, access())))
+                .is_err()
+        );
+
+        let revoked = BTreeSet::from([(vm.computer, vm.revision)]);
+        registry
+            .revoke_computer_bindings(vm.hub, vm.host, &revoked, LATER)
+            .unwrap();
+        assert!(inspect().is_err());
+        let next = ComputerBinding {
+            revision: vm.revision + 1,
+            ..vm.clone()
+        };
+        registry.enable_computer(&next, LATER).unwrap();
+        registry.pair_computer(&next, &identity(), LATER).unwrap();
+        let view = registry
+            .inspect_funding(next.hub, next.host, next.computer, next.revision)
+            .unwrap();
+        assert_eq!((view.review.revision, view.access), (0, None));
+    }
+
+    #[cfg(caudra_computers)]
+    #[test_case(|a| a.models.clear() ; "no_model")]
+    #[test_case(|a| a.models.push(a.models[0].clone()) ; "repeated_model")]
+    #[test_case(|a| a.models[0].model = "model".to_owned() ; "model_without_a_provider")]
+    #[test_case(|a| a.models[0].account.clear() ; "no_account")]
+    #[test_case(|a| a.models[0].output_cap = 0 ; "no_output_limit")]
+    #[test_case(|a| a.models[0].output_cap = 101 ; "output_past_the_turn")]
+    #[test_case(|a| a.retention = Retention::Incognito ; "incognito")]
+    #[test_case(|a| a.parent.maximum.cost_micros = 0 ; "no_cost_limit")]
+    #[test_case(|a| a.parent.maximum.tokens = a.daily.maximum.tokens + 1 ; "turn_past_the_day")]
+    #[test_case(|a| a.daily.concurrent = a.daily.attempts + 1 ; "more_at_once_than_in_all")]
+    #[test_case(|a| a.daily.maximum.cost_micros = u64::MAX ; "unbounded_cost")]
+    fn unusable_funding_is_neither_granted_nor_read(spoil: fn(&mut Access)) {
+        let (_directory, registry) = registry();
+        let (vm, _) = paired_computer(&registry);
+        let permit = registry.computer_permit(vm.clone(), LATER).unwrap();
+        let review = registry
+            .inspect_funding(vm.hub, vm.host, vm.computer, vm.revision)
+            .unwrap()
+            .review;
+        let mut spoiled = access();
+        spoil(&mut spoiled);
+        assert!(
+            registry
+                .set_funding(vm.hub, &review, Some((&permit, spoiled.clone())))
+                .is_err()
+        );
+
+        registry
+            .set_funding(vm.hub, &review, Some((&permit, access())))
+            .unwrap();
+        let mut stored: Value =
+            serde_json::from_slice(registry.load().unwrap().data.as_deref().unwrap()).unwrap();
+        stored["computers"][0]["funding"]["access"] = serde_json::to_value(spoiled).unwrap();
+        assert!(decode(Some(&serde_json::to_vec(&stored).unwrap())).is_err());
+    }
+
+    #[cfg(caudra_computers)]
+    #[test]
+    fn an_older_registry_funds_no_computer() {
+        let (_directory, registry) = registry();
+        let (vm, guest) = paired_computer(&registry);
+        let inspect = || registry.inspect_funding(vm.hub, vm.host, vm.computer, vm.revision);
+        let stored = || -> Value {
+            serde_json::from_slice(registry.load().unwrap().data.as_deref().unwrap()).unwrap()
+        };
+        let mut older = stored();
+        older[VERSION_FIELD] = Value::from(BEFORE_FUNDING);
+        registry
+            .file
+            .compare_exchange(
+                &registry.load().unwrap().revision,
+                Some(&serde_json::to_vec(&older).unwrap()),
+            )
+            .unwrap();
+
+        registry.authorize_computer(&vm, &guest, LATER).unwrap();
+        let review = inspect().unwrap().review;
+        assert_eq!(review.revision, 0);
+        let permit = registry.computer_permit(vm.clone(), LATER).unwrap();
+        registry
+            .set_funding(vm.hub, &review, Some((&permit, access())))
+            .unwrap();
+
+        let mut funded = stored();
+        assert_eq!(funded[VERSION_FIELD], Value::from(NODES_VERSION));
+        funded[VERSION_FIELD] = Value::from(BEFORE_FUNDING);
+        assert!(decode(Some(&serde_json::to_vec(&funded).unwrap())).is_err());
     }
 
     #[test_case(true; "local")]

@@ -545,7 +545,7 @@ impl LinkHub {
         .map_err(|_| LinkError::Timeout)?
     }
 
-    fn computer_changed(&self) {
+    pub(in crate::link) fn computer_changed(&self) {
         if let Some(projects) = self.own_projects.get() {
             projects.changes().computers();
         }

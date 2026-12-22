@@ -17,6 +17,8 @@ use crate::{
     ThinkingConfig, ToolNameAliases,
 };
 
+pub mod meter;
+
 pub const MAX_REQUEST_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_ANSWER_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_EVENT_BYTES: usize = 2 * 1024 * 1024;

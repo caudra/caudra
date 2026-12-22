@@ -8,8 +8,8 @@ use caudra_computer::backend::ComputerState;
 use caudra_computer::microsandbox::node::{BuildPin, GuestTarget, NodeArchive};
 use caudra_computer::registry::RegistryError;
 use caudra_computer::runtime::home;
-use caudra_link::LinkError;
 use caudra_link::identity::Locator;
+use caudra_link::{CloseCode, LinkError};
 use caudra_storage::auth::now_millis;
 use caudra_storage::computers::{ComputerNode, ComputerStore, Lifecycle, LifecycleError};
 use caudra_storage::id::{ComputerId, NodeId};
@@ -20,7 +20,10 @@ use serde_json::Value;
 use super::{ComputerRefusal, service, versioned};
 use crate::auth::Principal;
 use crate::lifetime::Lifetime;
-use crate::link::{ComputerTarget, LinkHub, RemoteAction, Review, spawn_blocking};
+use crate::link::{
+    ComputerTarget, FundingAction, FundingError, FundingView, LinkHub, RemoteAction, Review,
+    spawn_blocking,
+};
 use crate::node::NodeState;
 
 pub(super) const PATH: &str = "/computers/_node";
@@ -37,6 +40,9 @@ const LINK_UNAVAILABLE: &str = "Caudra could not confirm the computer's registra
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Action {
+    Funding {
+        request: FundingAction,
+    },
     PrepareWorkspace {
         target: ComputerTarget,
         directory: String,
@@ -75,6 +81,9 @@ enum Action {
 #[derive(Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub(crate) enum Registration {
+    Funding {
+        view: Box<FundingView>,
+    },
     Workspace {
         guest: NodeId,
         instance: Locator,
@@ -113,6 +122,23 @@ pub(crate) enum Registration {
 
 fn changed() -> ComputerRefusal {
     RegistryError::from(LifecycleError::Changed(CHANGED)).into()
+}
+
+fn funding_refusal(error: FundingError) -> ComputerRefusal {
+    let status = match error {
+        FundingError::Link(LinkError::Closed(CloseCode::PolicyDenied | CloseCode::Revoked)) => {
+            return changed();
+        }
+        FundingError::Link(error) => return unavailable(error),
+        FundingError::Recovering => StatusCode::SERVICE_UNAVAILABLE,
+        FundingError::Invalid | FundingError::Unsupported(_) | FundingError::OverLimit(_) => {
+            StatusCode::UNPROCESSABLE_ENTITY
+        }
+    };
+    ComputerRefusal::Request {
+        status,
+        message: error.to_string(),
+    }
 }
 
 fn unavailable(_: LinkError) -> ComputerRefusal {
@@ -202,6 +228,15 @@ pub(super) async fn apply(
     let Json(body) = body?;
     let action = versioned(body, PROTOCOL, WRONG_PROTOCOL)?;
     let _hold = lifetime.hold(NODE_UPDATE_LIMIT);
+    if let Action::Funding { request } = action {
+        let view = links
+            .computer_funding(request)
+            .await
+            .map_err(funding_refusal)?;
+        return Ok(Json(Registration::Funding {
+            view: Box::new(view),
+        }));
+    }
     if let Action::PrepareWorkspace { target, directory } = action {
         let (guest, instance, available) = links
             .prepare_computer_workspace(state.computers.as_deref(), target, directory)
@@ -311,7 +346,8 @@ pub(super) async fn apply(
     spawn_blocking(move || {
         let mut store = ComputerStore::open(&state.state_dir)?;
         let result = match action {
-            Action::PrepareWorkspace { .. }
+            Action::Funding { .. }
+            | Action::PrepareWorkspace { .. }
             | Action::Remote { .. }
             | Action::Stage { .. }
             | Action::Restart { .. } => {

@@ -145,7 +145,11 @@ const = "NODES_VERSION"
 # Loading a v3 file removes none. v5 names nodes, removed ones too, by
 # `node_` id. Loading an older file reads each fingerprint id as that node id.
 # v6 may grant `mail:control`, which loading an older file grants no node.
-# An older build refuses a v6 file.
+# An older build refuses a v6 file. v7 adds the computers bound to the hub,
+# which an older file must not hold. v8 adds the revision of the build staged
+# for a computer on a linked node. v9 adds what the owner lets each computer
+# spend on the hub's models; loading an older file funds none, and refuses one
+# that says otherwise.
 kind = "record"
 
 [[tracked]]
@@ -655,6 +659,11 @@ reason = "ACP protocol version the server's own client announces, set by the ACP
 path = "caudra-serve/src/link/registry.rs"
 const = "FIRST_COMPUTERS_VERSION"
 reason = "The first nodes.json version with computer bindings, before linked archive revisions"
+
+[[exempt]]
+path = "caudra-serve/src/link/registry/computers/funding.rs"
+const = "FIRST_FUNDING_FORMAT"
+reason = "The first nodes.json version with computer funding, tracked as NODES_VERSION"
 
 [[exempt]]
 path = "caudra-serve/src/link/registry.rs"

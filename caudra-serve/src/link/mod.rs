@@ -47,6 +47,8 @@ mod probe;
 mod projects;
 mod quic;
 mod registry;
+#[cfg(caudra_computers)]
+pub(crate) use registry::computers::funding::{FundingAction, FundingError, FundingView};
 mod relay;
 mod revocations;
 mod routing;
@@ -64,7 +66,7 @@ use std::mem;
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::process;
-#[cfg(test)]
+#[cfg(any(test, caudra_computers))]
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -535,6 +537,10 @@ pub(crate) struct LinkHub {
     lease_work: LeaseWork,
     /// What the hub knows of its own sign-ins to the MCP servers it lends.
     mcp_sign_ins: McpSignIns,
+    /// Whether the hub marked the model calls an earlier server left open as
+    /// unresolved. It funds no computer until then.
+    #[cfg(caudra_computers)]
+    inference_recovered: AtomicBool,
     /// Starts the hub's end of each link on a clock that stands still.
     #[cfg(test)]
     still_clocks: AtomicBool,
@@ -607,6 +613,8 @@ impl LinkHub {
             project_sync: projects::HubProjectSync::default(),
             lease_work: LeaseWork::default(),
             mcp_sign_ins: McpSignIns::default(),
+            #[cfg(caudra_computers)]
+            inference_recovered: AtomicBool::default(),
             #[cfg(test)]
             still_clocks: AtomicBool::default(),
         };
