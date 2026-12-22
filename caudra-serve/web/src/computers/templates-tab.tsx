@@ -8,7 +8,7 @@ import { selectAllTemplates } from "@/computers/bulk"
 import { chosenKey, chosenOf } from "@/computers/selection"
 import { candidatesOf, computersOf, CURRENT, LOADING_TEMPLATES, NO_TEMPLATES, NO_VERSION_PILL, TEMPLATES_UNSUPPORTED, templateOutdated, versionText } from "@/computers/templates"
 import {
-  COPY_AS_NEW, COPY_TO, DETACHED, DETACHED_DETAIL, homeText, MAKE_INDEPENDENT, MIRROR_READ_ONLY, mirroredOn, mirrorOf, mirrorPill, OPEN_HOME, STOP_MIRRORING, stopMirrorDetail, stopMirrorTitle, SYNC_NOW,
+  COPY_AS_NEW, COPY_TO, DETACHED, DETACHED_DETAIL, homeText, MAKE_INDEPENDENT, MIRROR_READ_ONLY, mirroredOn, mirrorHome, mirrorOf, mirrorPill, OPEN_HOME, STOP_MIRRORING, stopMirrorDetail, stopMirrorTitle, SYNC_NOW,
   type TemplateMode,
 } from "@/computers/transfers"
 import { useNodeComputers, useWatchTemplates } from "@/headless/use-computers"
@@ -116,9 +116,13 @@ function TemplateRow({ node, template, listing, section, tools }: { node: NodeId
     <span className="flex flex-wrap gap-x-3 gap-y-0.5">
       {mirrorSource && (
         <span>
-          {mirrorOf(template.name, name(mirrorSource.home_node))}
-          {" · "}
-          <Button variant="link" size="sm" className={`h-auto p-0 text-xs ${TALL}`} onClick={() => open(mirrorSource.home_node as NodeId, mirrorSource.home_template_id)} data-testid="template-open-home">{OPEN_HOME}</Button>
+          {mirrorOf(template.name, mirrorHome(node, mirrorSource, name))}
+          {mirrorSource.home_node !== node && (
+            <>
+              {" · "}
+              <Button variant="link" size="sm" className={`h-auto p-0 text-xs ${TALL}`} onClick={() => open(mirrorSource.home_node as NodeId, mirrorSource.home_template_id)} data-testid="template-open-home">{OPEN_HOME}</Button>
+            </>
+          )}
         </span>
       )}
       {mirrors.length > 0 && <span data-testid="template-home">{homeText(name(node))} · {mirroredOn(mirrors.map((mirror) => name(mirror.node)))}</span>}

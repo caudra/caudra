@@ -457,6 +457,12 @@ export function mirrorOf(name: string, machine: string): string {
   return `Mirror of ${name} on ${machine}`
 }
 
+/** The home of a mirror that `holder` keeps, as `name` names a node with its recorded label. A mirror's home is never
+ * the machine that keeps it, so a home naming `holder` was named by another hub, and only its label still says which. */
+export function mirrorHome(holder: string, mirror: { home_node: string; home_label?: string }, name: (node: string, recorded?: string) => string): string {
+  return mirror.home_node === holder && mirror.home_label ? mirror.home_label : name(mirror.home_node, mirror.home_label)
+}
+
 export function stopMirrorTitle(name: string, machine: string): string {
   return `Stop mirroring ${name} to ${machine}?`
 }

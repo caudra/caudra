@@ -1,10 +1,13 @@
 import { expect, test } from "bun:test"
 
+import { LINKED, linkedNode, listing } from "@/chat/machine/fixtures"
 import {
-  dialogTitle, fenced, itemNotes, jobPill, KEEPS_FIREWALL, markText, mirrorNotes, mirrorPill, NAME_RULES, nameProblem, outcomeText, progressTitle, RELAYED, renames, spaceText, startLabel,
-  transferMark, unusable, type MirrorPlan, type PlannedComputer, type TransferItem, type TransferJob, type TransferPlan,
+  dialogTitle, fenced, itemNotes, jobPill, KEEPS_FIREWALL, markText, mirrorHome, mirrorNotes, mirrorPill, NAME_RULES, nameProblem, outcomeText, progressTitle, RELAYED, renames, spaceText,
+  startLabel, transferMark, unusable, type MirrorPlan, type PlannedComputer, type TransferItem, type TransferJob, type TransferPlan,
 } from "@/computers/transfers"
-import { SELF_NODE, type NodeId } from "@/lib/node"
+import { SELF_NODE, shortNodeId, type NodeId } from "@/lib/node"
+import { machineName } from "@/store"
+import { testNodeId } from "@/test/ids"
 
 const WEB = "nod_web2" as NodeId
 const GIB = 1024 ** 3
@@ -154,4 +157,20 @@ test.each([
 ] as const)("a mirror's pill reads %#", (mirrorState, label, tone) => {
   const pill = mirrorPill(mirrorState as Parameters<typeof mirrorPill>[0])
   expect([pill.label, pill.tone]).toEqual([label, tone])
+})
+
+const HUB = "studio"
+const RECORDED = "old-name"
+const UNLISTED = testNodeId("gone")
+const MACHINES = { nodeListing: listing(linkedNode()), info: { version: "0.3.0", pid: 1, started_at: "2026-11-24T00:00:00Z", ephemeral: false, host: HUB } }
+const named = (node: string, recorded?: string) => machineName(MACHINES, node, recorded)
+
+test.each<[string, NodeId, string, string | undefined, string]>([
+  ["the hub by its name now, on the hub", LINKED, SELF_NODE, RECORDED, HUB],
+  ["a linked machine by its label now", SELF_NODE, LINKED, RECORDED, linkedNode().label],
+  ["a machine the hub no longer lists by its recorded label", SELF_NODE, UNLISTED, RECORDED, RECORDED],
+  ["a home another hub named by its recorded label, on the machine that keeps it", SELF_NODE, SELF_NODE, RECORDED, RECORDED],
+  ["an unlisted machine from an older node by the start of its id", SELF_NODE, UNLISTED, undefined, shortNodeId(UNLISTED)],
+])("a mirror names %s", (_, holder, home_node, home_label, expected) => {
+  expect(mirrorHome(holder, { home_node, home_label }, named)).toBe(expected)
 })

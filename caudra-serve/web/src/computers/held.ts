@@ -5,11 +5,11 @@ import { markText, transferMark, type TransferMark } from "@/computers/transfers
 import type { NodeId } from "@/lib/node"
 import { machineName, useApp } from "@/store"
 
-/** Names the machines hub answers name by node ID. */
-export function useMachineName(): (node: string) => string {
+/** Names the machines hub answers name by node ID, as `machineName` does. */
+export function useMachineName(): (node: string, recorded?: string) => string {
   const nodeListing = useApp((state) => state.nodeListing)
   const info = useApp((state) => state.info)
-  return useCallback((node: string) => machineName({ nodeListing, info }, node), [nodeListing, info])
+  return useCallback((node: string, recorded?: string) => machineName({ nodeListing, info }, node, recorded), [nodeListing, info])
 }
 
 /** How a transfer holds computer `computer` of `node`, and what its card says of it, null when nothing does. */

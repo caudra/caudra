@@ -152,11 +152,13 @@ export function machineLabel(state: Pick<AppState, "nodeListing" | "info">, node
   return remoteMachines(state).length > 0 ? hubName(state) : null
 }
 
-/** The name of the machine a hub answer names by its node ID, always named, as in text about several machines. */
-export function machineName(state: Pick<AppState, "nodeListing" | "info">, node: string): string {
+/** The name of the machine a hub answer names by its node ID, always named, as in text about several machines.
+ * `recorded` is the name the answer kept for the machine, which names it once the hub no longer lists it. */
+export function machineName(state: Pick<AppState, "nodeListing" | "info">, node: string, recorded = ""): string {
   const parsed = nodeIdSchema.safeParse(node)
-  if (!parsed.success) return node
-  return parsed.data === SELF_NODE ? hubName(state) : nodeLabel(state, parsed.data)
+  if (!parsed.success) return recorded || node
+  if (parsed.data === SELF_NODE) return hubName(state)
+  return listedNode(state, parsed.data)?.label ?? (recorded || shortNodeId(parsed.data))
 }
 
 /** The machine `node` names, as `machineLabel` names it. A session's own

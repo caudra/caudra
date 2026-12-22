@@ -226,11 +226,12 @@ const systemSchema = z.object({
   admin: adminSchema.nullish(),
 })
 /** Where a template's versions come from: `TemplateSource` in `caudra-storage/src/computers/mirrors.rs`. A mirror keeps the
- * versions of a template on another machine, and a detached one lost that machine. */
+ * versions of a template on another machine, and a detached one lost that machine. `home_label` names that machine as it
+ * was when the hub last installed a version; older nodes send none. */
 const templateSourceSchema = z.union([
   z.literal("local"),
   z.literal("detached"),
-  z.object({ mirror: z.object({ home_node: z.string(), home_template_id: z.string() }) }),
+  z.object({ mirror: z.object({ home_node: z.string(), home_template_id: z.string(), home_label: z.string().optional() }) }),
 ])
 /** How a mirror of a template on another machine stands: `MirrorStatus` in `caudra-storage/src/computers/mirrors.rs`. */
 const mirrorStatusSchema = z.union([z.enum(["synced", "syncing", "offline"]), z.object({ failed: z.object({ error: z.string() }) })])
