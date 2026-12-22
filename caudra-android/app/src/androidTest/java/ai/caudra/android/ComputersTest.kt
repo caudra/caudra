@@ -89,6 +89,7 @@ class ComputersTest {
             "archive/read" -> """{"view":{"state":"transcript","incomplete":false,"revision":1,"next":null,
                 "items":[{"id":"1","partial":false,"content":{"user":{"text":"What broke?"}}}]}}"""
             "session/watch" -> turn?.also { turn = null } ?: awaitCancellation()
+            "session/answer" -> awaitCancellation()
             else -> "{}"
         }
     }
