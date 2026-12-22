@@ -54,6 +54,9 @@ pub enum ChannelKind {
     /// The project registry of a managed node, merged into the one of the
     /// hub that manages it.
     Projects,
+    /// The hub firewall profiles a managed node holds copies of, kept in
+    /// step with the hub that manages it.
+    Firewall,
     /// An ACP client the hub opens as its agent host, which alone may open
     /// a persistent agent's conversation.
     Agent,
@@ -70,6 +73,7 @@ impl ChannelKind {
             Self::Memory => "memory",
             Self::Library => "library",
             Self::Projects => "projects",
+            Self::Firewall => "firewall",
             Self::Agent => "agent",
         }
     }
@@ -140,12 +144,12 @@ impl OpenHeader {
             return Err(LinkError::Closed(CloseCode::PolicyDenied));
         }
         match self.kind.as_str() {
-            "acp" | "http" | "mail" | "memory" | "library" | "projects" | "agent"
+            "acp" | "http" | "mail" | "memory" | "library" | "projects" | "firewall" | "agent"
                 if !self.read_only =>
             {
                 Ok(())
             }
-            "acp" | "http" | "mail" | "memory" | "library" | "projects" | "agent" => {
+            "acp" | "http" | "mail" | "memory" | "library" | "projects" | "firewall" | "agent" => {
                 Err(LinkError::Protocol(READ_ONLY_NOT_NATIVE))
             }
             "native"
@@ -808,6 +812,8 @@ mod tests {
     #[test_case(ChannelKind::Library, true => false ; "read_only_library")]
     #[test_case(ChannelKind::Projects, false => true ; "projects")]
     #[test_case(ChannelKind::Projects, true => false ; "read_only_projects")]
+    #[test_case(ChannelKind::Firewall, false => true ; "firewall")]
+    #[test_case(ChannelKind::Firewall, true => false ; "read_only_firewall")]
     fn only_a_native_channel_opens_read_only(kind: ChannelKind, read_only: bool) -> bool {
         let header = OpenHeader {
             native_version: Some(NATIVE_VERSION),

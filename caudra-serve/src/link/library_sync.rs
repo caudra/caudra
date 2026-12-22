@@ -248,7 +248,7 @@ fn ended(ended: Result<(), SyncError>, id: u32, control: &Control) {
     }
 }
 
-fn close_broken(control: &Control, id: u32) {
+pub(super) fn close_broken(control: &Control, id: u32) {
     let _ = control.send(Message::ChannelClosed {
         channel: id.to_string(),
         code: CloseCode::ProtocolError,
@@ -974,7 +974,7 @@ struct NodeChannel {
 }
 
 /// Whether `hub` manages the node whose pins `managers` reads in `tenure`.
-fn enrolled(managers: &Managers, hub: &str, tenure: &Locator) -> Result<(), String> {
+pub(super) fn enrolled(managers: &Managers, hub: &str, tenure: &Locator) -> Result<(), String> {
     match managers.enrollment(hub) {
         Ok(Some(enrollment)) if enrollment.tenure() == tenure => Ok(()),
         Ok(_) => Err(NOT_MANAGING.to_owned()),

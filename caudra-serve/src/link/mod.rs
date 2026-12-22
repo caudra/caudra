@@ -11,10 +11,14 @@ mod command;
 mod controls;
 mod dial;
 mod directory;
+#[cfg(caudra_computers)]
+mod firewall_sync;
 mod headless;
 mod hub_assignments;
 mod hub_endpoints;
 mod hub_env;
+#[cfg(caudra_computers)]
+mod hub_firewall;
 mod hub_leases;
 mod hub_library;
 mod hub_mcp;
@@ -66,6 +70,8 @@ use std::time::{Duration, Instant};
 
 use caudra_agent::library::{LibraryListener, LibraryRoots, listen};
 use caudra_agent::native::NATIVE_PROTOCOL_VERSION;
+#[cfg(caudra_computers)]
+use caudra_link::control::FIREWALL_FEATURE;
 use caudra_link::control::{
     ADDRESSES_FEATURE, Counter, DIRECT_FEATURE, DirectCandidate as OfferedCandidate, Hello, Holder,
     HubEndpoint, HubProvider, HubProviderAccount, Inventory, InventorySession, LIBRARY_FEATURE,
@@ -134,6 +140,10 @@ pub use controls::{
 };
 pub use dial::LinkStore;
 use directory::announced_name;
+#[cfg(caudra_computers)]
+use firewall_sync::HubFirewall;
+#[cfg(caudra_computers)]
+pub(crate) use firewall_sync::keep_own_firewalls;
 pub(crate) use headless::machine_name;
 pub use headless::{
     HeadlessNode, LinkedProcess, NO_PAIRED_HUB_LINE, NODE_READY_LINE, NodeError, NodeParts,
@@ -521,6 +531,10 @@ pub(crate) struct LinkHub {
     /// The library channels of the nodes it manages, and what each node
     /// last said of the entries it holds.
     library_sync: library_sync::HubLibrarySync,
+    /// The firewall profiles the hub keeps to assign, and the firewall
+    /// channels of the nodes it manages.
+    #[cfg(caudra_computers)]
+    firewall: HubFirewall,
     /// The hub's project registry, and the projects channel of each node it
     /// manages that syncs now.
     project_sync: projects::HubProjectSync,
@@ -563,6 +577,8 @@ impl LinkHub {
             tracing::warn!(%error, "could not reconcile who holds the hub's own library entries");
         }
         keep_own_grants(&hub_library, &hub_provider_accounts);
+        #[cfg(caudra_computers)]
+        let firewall = HubFirewall::open(&root.join(SERVE_DIRECTORY))?;
         let announcing = Arc::clone(&hub_library);
         let own_library = listen(move |_| announcing.own_files_changed());
         let pairing = Arc::new(Pairing {
@@ -598,6 +614,8 @@ impl LinkHub {
             hub_library,
             _own_library: own_library,
             library_sync: library_sync::HubLibrarySync::new(),
+            #[cfg(caudra_computers)]
+            firewall,
             project_sync: projects::HubProjectSync::default(),
             lease_work: LeaseWork::default(),
             mcp_sign_ins: McpSignIns::default(),
@@ -2159,6 +2177,8 @@ impl LinkHub {
         tracing::info!(node = %id, ?management, "a node changed whether this hub manages it");
         self.changed.notify_one();
         self.hub_library.announce();
+        #[cfg(caudra_computers)]
+        self.firewall_changed();
     }
 
     /// Takes every hub provider account off node `id` unless it was given them in
@@ -2376,6 +2396,8 @@ pub(crate) fn hello(identity: &PublicIdentity, instance: Locator, kind: ProcessK
             MEMORY_FEATURE.to_owned(),
             LIBRARY_FEATURE.to_owned(),
             PROJECTS_FEATURE.to_owned(),
+            #[cfg(caudra_computers)]
+            FIREWALL_FEATURE.to_owned(),
         ]),
         required_features: BTreeSet::new(),
         policy: Policy::default(),

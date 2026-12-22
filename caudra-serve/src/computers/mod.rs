@@ -75,6 +75,7 @@ pub(crate) use agent::{CALL_TIMEOUT, command_line_routes, reply};
 pub(crate) use codrive::DESKTOP_ANOTHER_RUN;
 #[cfg(debug_assertions)]
 pub use desktop::desktop_clipboard;
+pub(crate) use firewall::PATH as FIREWALLS_PATH;
 #[cfg(debug_assertions)]
 pub use observe::desktop_element_call;
 pub(crate) use service::ComputerService;
@@ -141,6 +142,8 @@ const REASON_DESKTOP_UNREACHABLE: &str = "desktop_unreachable";
 const REASON_USER_CONTROLS: &str = "user_controls";
 const REASON_SERVED_ELSEWHERE: &str = "served_elsewhere";
 const REASON_CHANGED: &str = "changed";
+const REASON_HUB_MANAGED: &str = "hub_managed";
+const REASON_DETACHED: &str = "detached";
 const REASON_NEEDS_RESTART: &str = "needs_restart";
 const REASON_ROLLED_BACK: &str = "rolled_back";
 const REASON_RESTART_FAILED: &str = "restart_failed";
@@ -335,6 +338,8 @@ fn registry_status(error: &RegistryError) -> (StatusCode, &'static str) {
             | LifecycleError::State { .. }
             | LifecycleError::Unpublished(_)
             | LifecycleError::Referenced(_) => (StatusCode::CONFLICT, REASON_CHANGED),
+            LifecycleError::HubProfile(_) => (StatusCode::CONFLICT, REASON_HUB_MANAGED),
+            LifecycleError::DetachedProfile(_) => (StatusCode::CONFLICT, REASON_DETACHED),
         },
         RegistryError::Replaced(_) => (StatusCode::CONFLICT, REASON_INVALID),
         RegistryError::NoDesktop(_) | RegistryError::DesktopUnpublished(_) => {

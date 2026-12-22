@@ -5,6 +5,7 @@ use test_case::test_case;
 
 use super::{
     DNS, FirewallError, MAX_RULES, Policy, Protocol, Reason, Rule, Warning, WarningKind, presets,
+    unknown_preset,
 };
 
 const NAME: &str = "packages.example.com";
@@ -400,6 +401,25 @@ fn preset_snapshots_are_independent_and_combine_in_catalog_order() {
 #[test_case("web@1+internet@1")]
 fn rejects_stale_or_ambiguous_presets(selection: &str) {
     assert!(Policy::from_presets(selection).is_err());
+}
+
+#[test_case("github@1+development@1" => None ; "known")]
+#[test_case("github@1+github@2" => Some("github@2") ; "newer_version")]
+#[test_case("github" => Some("github") ; "no_version")]
+fn names_the_first_preset_this_build_does_not_know(selection: &str) -> Option<&str> {
+    unknown_preset(selection)
+}
+
+#[test]
+fn equal_policies_share_a_digest_whatever_their_spelling() {
+    let spelled = Policy::restricted(vec![https("Packages.Example.com"), https(NAME)]);
+    let normalized = Policy::restricted(vec![https(NAME)]);
+
+    assert_eq!(spelled.digest().unwrap(), normalized.digest().unwrap());
+    assert_ne!(
+        normalized.digest().unwrap(),
+        Policy::offline().digest().unwrap()
+    );
 }
 
 #[test]

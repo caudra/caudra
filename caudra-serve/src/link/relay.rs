@@ -25,10 +25,11 @@ use super::{HubLink, LinkHub, NodeKind, blocking};
 use crate::access::{Action, Refusal, Requester, Resource, Scope, Target, authorize};
 use crate::node::Node;
 
-/// Admits only `native`, `mail`, `memory`, `library` and `projects`
-/// channels from a linked process. [`LinkHub`] then checks who opened a
-/// native one and its address, the grant a mail or memory one needs, and
-/// that it manages the node that opened a library or projects one.
+/// Admits only `native`, `mail`, `memory`, `library`, `projects` and
+/// `firewall` channels from a linked process. [`LinkHub`] then checks who
+/// opened a native one and its address, the grant a mail or memory one
+/// needs, and that it manages the node that opened a library, projects or
+/// firewall one.
 pub(super) fn admit_kind(header: &OpenHeader) -> Result<(), LinkError> {
     if [
         ChannelKind::Native,
@@ -36,6 +37,7 @@ pub(super) fn admit_kind(header: &OpenHeader) -> Result<(), LinkError> {
         ChannelKind::Memory,
         ChannelKind::Library,
         ChannelKind::Projects,
+        ChannelKind::Firewall,
     ]
     .iter()
     .any(|kind| header.kind == kind.as_str())
@@ -117,6 +119,18 @@ impl LinkHub {
                     responder,
                     link.link.control(),
                 ));
+                continue;
+            }
+            if header.kind == ChannelKind::Firewall.as_str() {
+                #[cfg(caudra_computers)]
+                channels.spawn(Arc::clone(self).open_firewall(
+                    id.to_owned(),
+                    kind,
+                    responder,
+                    link.link.control(),
+                ));
+                #[cfg(not(caudra_computers))]
+                let _ = responder.refuse(CloseCode::PolicyDenied);
                 continue;
             }
             if mail_only || kind != NodeKind::Local {

@@ -87,6 +87,14 @@ pub enum LifecycleError {
     Referenced(Vec<Reference>),
     #[error("a {what} named `{name}` already exists")]
     NameTaken { what: &'static str, name: String },
+    #[error(
+        "firewall profile `{0}` comes from the hub that manages this machine; edit it on the hub"
+    )]
+    HubProfile(String),
+    #[error(
+        "firewall profile `{0}` was detached from its hub; use it as a local profile before editing it"
+    )]
+    DetachedProfile(String),
 }
 
 impl From<SessionError> for LifecycleError {

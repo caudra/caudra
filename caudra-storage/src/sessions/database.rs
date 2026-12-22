@@ -187,6 +187,19 @@ macro_rules! hooks_downgrade {
     };
 }
 
+/// Undoes schema 92.
+#[cfg(test)]
+macro_rules! hub_firewall_profiles_downgrade {
+    () => {
+        "DROP INDEX computer_firewall_profiles_hub;\n\
+         ALTER TABLE computer_firewall_profiles DROP COLUMN digest;\n\
+         ALTER TABLE computer_firewall_profiles DROP COLUMN hub_profile_id;\n\
+         ALTER TABLE computer_firewall_profiles DROP COLUMN tenure;\n\
+         ALTER TABLE computer_firewall_profiles DROP COLUMN hub;\n\
+         ALTER TABLE computer_firewall_profiles DROP COLUMN source;\n"
+    };
+}
+
 /// Undoes schema 91.
 #[cfg(test)]
 macro_rules! computer_lifecycles_downgrade {
@@ -359,11 +372,12 @@ macro_rules! speed_responses_downgrade {
     };
 }
 
-/// Undoes schemas 91 to 79, including the collection generation triggers.
+/// Undoes schemas 92 to 79, including the collection generation triggers.
 #[cfg(test)]
 macro_rules! collection_generations_downgrade {
     () => {
         concat!(
+            hub_firewall_profiles_downgrade!(),
             computer_lifecycles_downgrade!(),
             computers_downgrade!(),
             session_projections_downgrade!(),
@@ -880,7 +894,7 @@ const BUCKET_COLUMNS: &str = "bucket_start, provider, provider_account, model, c
     subscription, input_tokens, output_tokens, cache_creation, cache_read, cost, priced_turns, unpriced_turns,
     project, worktree";
 
-const SCHEMA_VERSION: i64 = COMPUTER_LIFECYCLES_VERSION;
+const SCHEMA_VERSION: i64 = HUB_FIREWALL_PROFILES_VERSION;
 const PROVIDER_ACCOUNTS_VERSION: i64 = 85;
 const REASONING_ESTIMATED_VERSION: i64 = 86;
 const ENDPOINT_USAGE_VERSION: i64 = 87;
@@ -888,6 +902,7 @@ const AGENT_HOLDER_VERSION: i64 = 88;
 const SESSION_PROJECTIONS_VERSION: i64 = 89;
 const COMPUTERS_VERSION: i64 = 90;
 const COMPUTER_LIFECYCLES_VERSION: i64 = 91;
+const HUB_FIREWALL_PROFILES_VERSION: i64 = 92;
 const APPLICATION_ID: i64 = i32::from_be_bytes(*b"CAUD") as i64;
 /// Pages copied per step of the pre-migration backup. The whole file is copied
 /// under the initialization lock, so this only bounds how long the backup holds
@@ -1965,6 +1980,11 @@ const MIGRATIONS: &[Migration] = &[
         to: COMPUTER_LIFECYCLES_VERSION,
         sql: crate::computers::LIFECYCLES,
     },
+    Migration {
+        from: COMPUTER_LIFECYCLES_VERSION,
+        to: HUB_FIREWALL_PROFILES_VERSION,
+        sql: crate::computers::HUB_FIREWALL_PROFILES,
+    },
 ];
 
 /// Schema 87: a named endpoint's spend is filed under `<class>:<name>`, never
@@ -2501,6 +2521,7 @@ fn full_schema() -> String {
             projections::COLUMNS,
             crate::computers::TABLES,
             crate::computers::LIFECYCLES,
+            crate::computers::HUB_FIREWALL_PROFILES,
         ]
         .concat(),
         usage_ledger = provider_account_names(USAGE_LEDGER_TABLE),
@@ -18986,6 +19007,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let fresh = schema_objects(&db);
         db.connection
             .execute_batch(concat!(
+                hub_firewall_profiles_downgrade!(),
                 computer_lifecycles_downgrade!(),
                 computers_downgrade!(),
                 session_projections_downgrade!(),
@@ -19023,6 +19045,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let fresh = schema_objects(&db);
         db.connection
             .execute_batch(concat!(
+                hub_firewall_profiles_downgrade!(),
                 computer_lifecycles_downgrade!(),
                 computers_downgrade!(),
                 session_projections_downgrade!(),
@@ -19057,6 +19080,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let fresh = schema_objects(&db);
         db.connection
             .execute_batch(concat!(
+                hub_firewall_profiles_downgrade!(),
                 computer_lifecycles_downgrade!(),
                 computers_downgrade!()
             ))
@@ -19083,6 +19107,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let fresh = schema_objects(&db);
         db.connection
             .execute_batch(concat!(
+                hub_firewall_profiles_downgrade!(),
                 computer_lifecycles_downgrade!(),
                 "INSERT INTO computers (computer_id, name, backend, image_ref, created_by, \
                      created_ms, used_ms, settings) \
@@ -19110,6 +19135,37 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
     }
 
     #[test]
+    fn hub_firewall_profiles_migration_keeps_each_profile_local_and_matches_the_fresh_schema() {
+        let (_temp, state) = state_dir();
+        let db = SessionDatabase::open_state(&state).unwrap();
+        let fresh = schema_objects(&db);
+        db.connection
+            .execute_batch(concat!(
+                hub_firewall_profiles_downgrade!(),
+                "INSERT INTO computer_firewall_profiles (name, policy, revision, updated_ms) \
+                 VALUES ('web', '{}', 3, 1);"
+            ))
+            .unwrap();
+        db.connection
+            .pragma_update(None, "user_version", COMPUTER_LIFECYCLES_VERSION)
+            .unwrap();
+        drop(db);
+
+        let migrated = SessionDatabase::open_state(&state).unwrap();
+
+        assert_eq!(schema_objects(&migrated), fresh);
+        let kept: (String, i64, String, Option<String>) = migrated
+            .connection
+            .query_row(
+                "SELECT name, revision, source, hub_profile_id FROM computer_firewall_profiles",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(kept, ("web".to_owned(), 3, "local".to_owned(), None));
+    }
+
+    #[test]
     fn used_here_migration_keeps_every_collection_used_and_matches_the_fresh_schema() {
         let (_temp, state) = state_dir();
         let db = SessionDatabase::open_state(&state).unwrap();
@@ -19117,6 +19173,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let scope = Collection::new(SHARED_COLLECTION).unwrap().scope();
         db.connection
             .execute_batch(concat!(
+                hub_firewall_profiles_downgrade!(),
                 computer_lifecycles_downgrade!(),
                 computers_downgrade!(),
                 session_projections_downgrade!(),
@@ -19162,6 +19219,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let fresh = schema_objects(&db);
         db.connection
             .execute_batch(concat!(
+                hub_firewall_profiles_downgrade!(),
                 computer_lifecycles_downgrade!(),
                 computers_downgrade!(),
                 session_projections_downgrade!(),
@@ -19187,6 +19245,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let fresh = schema_objects(&db);
         db.connection
             .execute_batch(concat!(
+                hub_firewall_profiles_downgrade!(),
                 computer_lifecycles_downgrade!(),
                 computers_downgrade!(),
                 session_projections_downgrade!(),
@@ -21255,6 +21314,7 @@ CREATE TABLE subagent_history_items (
         connection
             .execute_batch(
                 &full_schema()
+                    .replace(crate::computers::HUB_FIREWALL_PROFILES, "")
                     .replace(crate::computers::LIFECYCLES, "")
                     .replace(crate::computers::TABLES, "")
                     .replace(projections::COLUMNS, "")
@@ -21421,6 +21481,7 @@ CREATE TABLE subagents (
         connection
             .execute_batch(
                 &full_schema()
+                    .replace(crate::computers::HUB_FIREWALL_PROFILES, "")
                     .replace(crate::computers::LIFECYCLES, "")
                     .replace(crate::computers::TABLES, "")
                     .replace(projections::COLUMNS, "")
@@ -22593,6 +22654,7 @@ CREATE TABLE subagents (
         database
             .connection
             .execute_batch(concat!(
+                hub_firewall_profiles_downgrade!(),
                 computer_lifecycles_downgrade!(),
                 computers_downgrade!(),
                 session_projections_downgrade!(),
@@ -22793,6 +22855,7 @@ CREATE TABLE subagents (
         database
             .connection
             .execute_batch(concat!(
+                hub_firewall_profiles_downgrade!(),
                 computer_lifecycles_downgrade!(),
                 computers_downgrade!(),
                 session_projections_downgrade!(),

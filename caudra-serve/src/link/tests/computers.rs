@@ -100,6 +100,12 @@ enum Via {
 
 /// A node whose computers run on the in-memory backend, linked to a hub, and those computers.
 fn computing() -> (Linked, Arc<ComputerService>) {
+    let (node, service) = computing_node();
+    (Linked::start_with(node), service)
+}
+
+/// A node whose computers run on the in-memory backend, and those computers.
+pub(super) fn computing_node() -> (TestNode, Arc<ComputerService>) {
     let mut made = None;
     let node = TestNode::local_altered(None, Arc::default(), ProcessKind::Headless, |state| {
         let policy = LiveNodePolicy::from(NodePolicy {
@@ -134,20 +140,20 @@ fn computing() -> (Linked, Arc<ComputerService>) {
             ..ImageInfo::default()
         },
     );
-    (Linked::start_with(node), service)
+    (node, service)
 }
 
 fn of(path: &str) -> String {
     path.replace(NAME_PLACEHOLDER, NAME)
 }
 
-fn json_of(reply: &Reply) -> Value {
+pub(super) fn json_of(reply: &Reply) -> Value {
     serde_json::from_str(&reply.body).unwrap()
 }
 
 /// Creates computer [`NAME`] on the node from the hub's page, and answers it once the create
 /// settled, within [`WAIT`].
-fn created(linked: &Linked) -> Value {
+pub(super) fn created(linked: &Linked) -> Value {
     let reply = linked.rig.send(
         Method::POST,
         &linked.path(COMPUTERS_PATH),

@@ -6,11 +6,13 @@ mod tests;
 
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::fmt::Write;
 use std::net::IpAddr;
 use thiserror::Error;
 
 use address::{Target, protected};
-pub use presets::{Preset, package_mirrors, presets};
+pub use presets::{Preset, package_mirrors, presets, unknown_preset};
 
 pub const VERSION: u8 = 1;
 pub const MAX_RULES: usize = 128;
@@ -165,6 +167,17 @@ impl Policy {
 
     pub fn to_json(&self) -> Result<String, FirewallError> {
         Ok(serde_json::to_string(&self.normalize()?.policy)?)
+    }
+
+    /// The SHA-256 of the normalized policy's JSON, in lowercase hex, which names its rules on
+    /// every machine.
+    pub fn digest(&self) -> Result<String, FirewallError> {
+        Ok(Sha256::digest(self.to_json()?)
+            .iter()
+            .fold(String::new(), |mut hex, byte| {
+                let _ = write!(hex, "{byte:02x}");
+                hex
+            }))
     }
 
     fn effective(&self) -> Result<(Vec<Entry<'_>>, Vec<Warning>), FirewallError> {

@@ -1,19 +1,28 @@
 use std::sync::Arc;
 
 use caudra_config::computers::ComputerNetwork;
-use caudra_storage::computers::{ComputerStore, FirewallSource};
+use caudra_storage::computers::{ComputerStore, FirewallSource, LifecycleError};
+use caudra_storage::id::HubFirewallProfileId;
 use serde_json::from_value;
 use test_case::test_case;
 
 use super::{CAPACITY_LOCK, Fixture, IMAGE, NAME, OTHER, block_on, request};
 use crate::fake::{FakeBackend, PolicyFailure};
 use crate::firewall::Policy;
-use crate::registry::{Computer, Computers, FirewallAction, FirewallTarget, RegistryError};
+use crate::registry::network::{UNKNOWN_PRESET, WRONG_DIGEST};
+use crate::registry::{
+    Computer, Computers, FirewallAction, FirewallTarget, HubProfile, MirrorOutcome, MirrorReport,
+    RegistryError,
+};
 
 const PROFILE: &str = "packages";
 const LIVE: &str = "live";
 const UNKNOWN: &str = "unknown";
 const INITIAL: u64 = 1;
+const HUB: &str = "node_hub";
+const TENURE: &str = "tenure";
+const HUB_SOURCE: &str = "hub";
+const DETACHED_SOURCE: &str = "detached";
 
 fn target(computer: &Computer, revision: u64) -> FirewallTarget {
     FirewallTarget {
@@ -255,4 +264,130 @@ fn shared_edits_check_every_target_and_report_partial_failure() {
             assert_eq!(row["status"], LIVE);
         }
     });
+}
+
+fn hub_profile(id: HubFirewallProfileId, revision: u64, policy: Policy) -> HubProfile {
+    HubProfile {
+        id,
+        name: PROFILE.to_owned(),
+        revision,
+        digest: policy.digest().unwrap(),
+        policy,
+        presets: None,
+        adopt: None,
+    }
+}
+
+fn applied(report: &MirrorReport) -> Vec<(String, String)> {
+    match &report.outcome {
+        MirrorOutcome::Applied { computers } => computers
+            .iter()
+            .map(|computer| (computer.name.clone(), computer.status.clone()))
+            .collect(),
+        MirrorOutcome::Failed { reason } => panic!("{reason}"),
+    }
+}
+
+#[test]
+fn a_hub_profile_edit_reaches_running_followers_live_and_a_withdrawal_keeps_the_rules() {
+    let fixture = Fixture::new();
+    block_on(async {
+        let computers = fixture.open().await;
+        let computer = online(&computers, NAME).await;
+        let id = HubFirewallProfileId::generate();
+        let first = computers
+            .sync_hub_profiles(HUB, TENURE, &[hub_profile(id, 1, Policy::offline())])
+            .await
+            .unwrap();
+        assert_eq!(applied(&first[0]), []);
+        let listed = computers
+            .firewall_action(FirewallAction::List)
+            .await
+            .unwrap();
+        let copy = &listed["profiles"][0];
+        assert_eq!(copy["source"]["kind"], HUB_SOURCE);
+        computers
+            .firewall_action(FirewallAction::Attach {
+                target: target(&computer, INITIAL),
+                profile: from_value(copy["id"].clone()).unwrap(),
+                revision: copy["revision"].as_u64().unwrap(),
+            })
+            .await
+            .unwrap();
+        let edit = FirewallAction::UpdateProfile {
+            profile: from_value(copy["id"].clone()).unwrap(),
+            revision: copy["revision"].as_u64().unwrap(),
+            targets: vec![target(&computer, INITIAL + 1)],
+            policy: Policy::internet(),
+        };
+        assert!(matches!(
+            computers.firewall_action(edit).await,
+            Err(RegistryError::Lifecycle(error)) if matches!(*error, LifecycleError::HubProfile(_))
+        ));
+
+        let second = computers
+            .sync_hub_profiles(HUB, TENURE, &[hub_profile(id, 2, Policy::internet())])
+            .await
+            .unwrap();
+
+        assert_eq!(applied(&second[0]), [(NAME.to_owned(), LIVE.to_owned())]);
+        assert_eq!(
+            fixture.backend.enforced_policy(NAME),
+            Some(Policy::internet())
+        );
+        computers.sync_hub_profiles(HUB, TENURE, &[]).await.unwrap();
+        let listed = computers
+            .firewall_action(FirewallAction::List)
+            .await
+            .unwrap();
+        assert_eq!(listed["profiles"][0]["source"]["kind"], DETACHED_SOURCE);
+        assert_eq!(
+            fixture.backend.enforced_policy(NAME),
+            Some(Policy::internet())
+        );
+    });
+}
+
+#[test_case(Some("github@9"), false => Some(format!("{UNKNOWN_PRESET} github@9")) ; "unknown_preset")]
+#[test_case(None, true => Some(WRONG_DIGEST.to_owned()) ; "wrong_digest")]
+#[test_case(Some("github@1"), false => None ; "known_preset")]
+fn a_hub_profile_this_machine_cannot_read_fails_and_keeps_the_copy(
+    presets: Option<&str>,
+    wrong_digest: bool,
+) -> Option<String> {
+    let fixture = Fixture::new();
+    block_on(async {
+        let computers = fixture.open().await;
+        let id = HubFirewallProfileId::generate();
+        computers
+            .sync_hub_profiles(HUB, TENURE, &[hub_profile(id, 1, Policy::offline())])
+            .await
+            .unwrap();
+        let mut next = hub_profile(id, 2, Policy::internet());
+        next.presets = presets.map(str::to_owned);
+        if wrong_digest {
+            next.digest = Policy::offline().digest().unwrap();
+        }
+
+        let reports = computers
+            .sync_hub_profiles(HUB, TENURE, &[next])
+            .await
+            .unwrap();
+
+        let listed = computers
+            .firewall_action(FirewallAction::List)
+            .await
+            .unwrap();
+        assert_eq!(listed["profiles"][0]["source"]["kind"], HUB_SOURCE);
+        match &reports[0].outcome {
+            MirrorOutcome::Failed { reason } => {
+                assert_eq!(
+                    listed["profiles"][0]["policy"],
+                    serde_json::to_value(Policy::offline()).unwrap()
+                );
+                Some(reason.clone())
+            }
+            MirrorOutcome::Applied { .. } => None,
+        }
+    })
 }

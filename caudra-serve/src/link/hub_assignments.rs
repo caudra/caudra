@@ -68,6 +68,7 @@ pub(crate) const TOO_MANY_TARGETS: &str = "One save names at most 4,096 nodes ac
 pub(crate) const TOO_LONG: &str =
     "A node id, provider, model endpoint, or MCP server name in a change is at most 128 bytes";
 const INVALID_BODY_KIND: &str = "invalid_body";
+pub(crate) const UNKNOWN_FIREWALL_PROFILE_KIND: &str = "unknown_firewall_profile";
 
 /// One of the hub's resources a node may be given: a provider account, or a
 /// custom provider's keyless definition, by the same name a node's list
@@ -84,6 +85,14 @@ pub(crate) enum Resource {
     Skill(LibraryAssignment),
     Profile(LibraryAssignment),
     Command(LibraryAssignment),
+    FirewallProfile(FirewallAssignment),
+}
+
+/// One of the hub's firewall profiles, by id.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FirewallAssignment {
+    pub id: String,
 }
 
 /// One of the hub library's entries, by id, of the kind its resource names.
@@ -142,6 +151,7 @@ impl Resource {
             Self::Skill(entry) | Self::Profile(entry) | Self::Command(entry) => {
                 held.library.contains(&entry.id).then_some(false)
             }
+            Self::FirewallProfile(profile) => held.firewall.contains(&profile.id).then_some(false),
         }
     }
 
@@ -155,6 +165,7 @@ impl Resource {
             (Self::Endpoint(endpoint), Self::Endpoint(other)) => same_endpoint(endpoint, other),
             (Self::Mcp(server), Self::Mcp(other)) => server.name == other.name,
             (Self::Variable(variable), Self::Variable(other)) => variable == other,
+            (Self::FirewallProfile(profile), Self::FirewallProfile(other)) => profile == other,
             _ => self
                 .library()
                 .is_some_and(|entry| other.library() == Some(entry)),
@@ -172,6 +183,7 @@ impl Resource {
             Self::Skill(entry) | Self::Profile(entry) | Self::Command(entry) => {
                 entry.id.len() > MAX_ENTRY_ID_BYTES
             }
+            Self::FirewallProfile(profile) => profile.id.len() > MAX_NAME_BYTES,
         }
     }
 
@@ -191,6 +203,7 @@ impl Resource {
             Self::Skill(entry) | Self::Profile(entry) | Self::Command(entry) => {
                 held.library.push(entry.id.clone());
             }
+            Self::FirewallProfile(profile) => held.firewall.push(profile.id.clone()),
         }
     }
 
@@ -210,6 +223,7 @@ impl Resource {
             Self::Skill(entry) | Self::Profile(entry) | Self::Command(entry) => {
                 held.library.retain(|given| *given != entry.id);
             }
+            Self::FirewallProfile(profile) => held.firewall.retain(|given| *given != profile.id),
         }
         Some(keyless)
     }
@@ -237,8 +251,13 @@ impl Resource {
                 .iter()
                 .find(|refusal| refusal.id == variable.id)
                 .map(|refusal| refusal.code.as_str()),
-            Self::Skill(_) | Self::Profile(_) | Self::Command(_) => None,
+            Self::Skill(_) | Self::Profile(_) | Self::Command(_) | Self::FirewallProfile(_) => None,
         }
+    }
+
+    /// Whether the hub itself may hold it: a library entry or a firewall profile.
+    fn held_by_hub(&self) -> bool {
+        self.library().is_some() || matches!(self, Self::FirewallProfile(_))
     }
 }
 
@@ -401,6 +420,8 @@ pub(crate) struct NodeHolding {
     pub refused_variables: Vec<RefusedVariable>,
     /// The ids of the hub library's entries it holds.
     pub library: Vec<String>,
+    /// The ids of the hub's firewall profiles it was given by name.
+    pub firewall_profiles: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -410,6 +431,9 @@ pub(crate) struct AssignmentsReply {
     pub nodes: Vec<NodeHolding>,
     /// The ids of the hub library's entries the hub holds itself.
     pub hub_library: Vec<String>,
+    /// The ids of the hub's firewall profiles the hub's own machine was
+    /// given by name.
+    pub hub_firewall_profiles: Vec<String>,
     /// What the change answered did for each node it named.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub results: Vec<NodeOutcome>,
@@ -457,9 +481,9 @@ struct Known<'a> {
 
 impl Known<'_> {
     /// Whether `node` may hold `resource` at all: a paired node, or the hub
-    /// itself a library entry.
+    /// itself a library entry or a firewall profile.
     fn holds_any(&self, resource: &Resource, node: &str) -> bool {
-        self.paired.contains(node) || (node == SELF_NODE && resource.library().is_some())
+        self.paired.contains(node) || (node == SELF_NODE && resource.held_by_hub())
     }
 }
 
@@ -605,14 +629,67 @@ fn applied_in_turn(
             None => return Err(Failure::Stale),
         }
     }
-    audit(principal, &results);
-    if results.iter().any(|result| {
-        result.resource.library().is_some()
-            && matches!(result.outcome, Outcome::Assigned | Outcome::Removed)
-    }) {
+    let moved = |of: fn(&Resource) -> bool| {
+        results.iter().any(|result| {
+            of(&result.resource) && matches!(result.outcome, Outcome::Assigned | Outcome::Removed)
+        })
+    };
+    let library_moved = moved(|resource| resource.library().is_some());
+    let firewall_moved = moved(|resource| matches!(resource, Resource::FirewallProfile(_)));
+    let firewall = if firewall_moved {
+        firewall_revisions(links)?
+    } else {
+        BTreeMap::new()
+    };
+    audit(principal, &results, &firewall);
+    if library_moved {
         links.library_changed();
     }
+    #[cfg(caudra_computers)]
+    if firewall_moved {
+        links.firewall_changed();
+    }
     Ok(results)
+}
+
+/// The revision of each of the hub's firewall profiles, by id.
+#[cfg(caudra_computers)]
+fn firewall_revisions(links: &LinkHub) -> Result<BTreeMap<String, u64>, Failure> {
+    let stored = links
+        .firewall()
+        .store
+        .read()
+        .map_err(|error| Failure::Unreadable(error.to_string()))?;
+    Ok(stored
+        .profiles
+        .iter()
+        .map(|profile| (profile.id.to_string(), profile.revision))
+        .collect())
+}
+
+/// None on a build without computers, which keeps no firewall profiles.
+#[cfg(not(caudra_computers))]
+fn firewall_revisions(_links: &LinkHub) -> Result<BTreeMap<String, u64>, Failure> {
+    Ok(BTreeMap::new())
+}
+
+/// Gives the hub's firewall profile `id` to the nodes `add` names and takes it off those
+/// `remove` names, at whatever revision the hub's assignments are at, as `principal` asked.
+#[cfg(caudra_computers)]
+pub(super) fn change_firewall(
+    links: &LinkHub,
+    principal: &Principal,
+    id: &str,
+    add: &[String],
+    remove: &[String],
+) -> Result<Vec<NodeOutcome>, Failure> {
+    let target = |node: &String| Target::Node(node.clone());
+    let changes = vec![Change {
+        resource: Resource::FirewallProfile(FirewallAssignment { id: id.to_owned() }),
+        add: add.iter().map(target).collect(),
+        remove: remove.iter().map(target).collect(),
+    }];
+    applied(links, principal, None, &ChangeRequest { changes })
 }
 
 /// Gives the hub's shell variable `id` to the nodes `add` names and takes
@@ -709,7 +786,7 @@ fn answer(answered: Result<Result<AssignmentsReply, Failure>, LinkError>) -> Res
 fn listing(links: &LinkHub, results: Vec<NodeOutcome>) -> Result<AssignmentsReply, Failure> {
     let tenures = tenures(links)?;
     let (revision, mut held) = links.hub_provider_accounts.held(&tenures)?;
-    let hub_library = held.remove(SELF_NODE).unwrap_or_default().library;
+    let own = held.remove(SELF_NODE).unwrap_or_default();
     let nodes = links
         .pairing
         .registry
@@ -723,6 +800,7 @@ fn listing(links: &LinkHub, results: Vec<NodeOutcome>) -> Result<AssignmentsRepl
                 mcp,
                 variables,
                 library,
+                firewall,
             } = held.remove(&node.id).unwrap_or_default();
             let refusals = links.hub_provider_accounts.refused(&node.id);
             NodeHolding {
@@ -737,6 +815,7 @@ fn listing(links: &LinkHub, results: Vec<NodeOutcome>) -> Result<AssignmentsRepl
                 variables,
                 refused_variables: refusals.variables,
                 library,
+                firewall_profiles: firewall,
                 node: node.id,
             }
         })
@@ -744,7 +823,8 @@ fn listing(links: &LinkHub, results: Vec<NodeOutcome>) -> Result<AssignmentsRepl
     Ok(AssignmentsReply {
         revision: revision.to_string(),
         nodes,
-        hub_library,
+        hub_library: own.library,
+        hub_firewall_profiles: own.firewall,
         results,
         same_name_on_node: Vec::new(),
     })
@@ -775,6 +855,14 @@ fn known<'a>(
         Some(links.hub_library.catalog()?)
     } else {
         None
+    };
+    let gives_firewall = changes.iter().any(|change| {
+        !change.add.is_empty() && matches!(change.resource, Resource::FirewallProfile(_))
+    });
+    let firewall = if gives_firewall {
+        firewall_revisions(links)?
+    } else {
+        BTreeMap::new()
     };
     let unoffered = changes
         .iter()
@@ -825,6 +913,8 @@ fn known<'a>(
                         Some(listing) => listing.problem.map(|problem| Refusal::of(problem.kind)),
                     }
                 }
+                Resource::FirewallProfile(wanted) => (!firewall.contains_key(&wanted.id))
+                    .then(|| Refusal::of(UNKNOWN_FIREWALL_PROFILE_KIND)),
             };
             refusal.map(|refusal| (change.resource.clone(), refusal))
         })
@@ -1091,9 +1181,24 @@ fn remove(
     )
 }
 
-fn audit(principal: &Principal, results: &[NodeOutcome]) {
+/// Logs each node a change gave a resource or took one off, with the revision `firewall` names
+/// for each firewall profile.
+fn audit(principal: &Principal, results: &[NodeOutcome], firewall: &BTreeMap<String, u64>) {
     let acting = principal.acting();
     for result in results {
+        if let Resource::FirewallProfile(profile) = &result.resource {
+            let revision = firewall.get(&profile.id);
+            match result.outcome {
+                Outcome::Assigned => {
+                    tracing::info!(?acting, node = %result.node, profile = %profile.id, revision, "assigned hub firewall profile")
+                }
+                Outcome::Removed => {
+                    tracing::info!(?acting, node = %result.node, profile = %profile.id, revision, "withdrew hub firewall profile")
+                }
+                _ => {}
+            }
+            continue;
+        }
         let change = match result.outcome {
             Outcome::Assigned => "assigned",
             Outcome::Removed => "removed",
@@ -1146,6 +1251,7 @@ fn audit(principal: &Principal, results: &[NodeOutcome]) {
                     "changed which hub library entries a node holds"
                 );
             }
+            Resource::FirewallProfile(_) => {}
         }
     }
 }

@@ -940,6 +940,16 @@ impl Server {
         {
             runtime.spawn(Arc::clone(&computers).reconcile());
             runtime.spawn(Arc::clone(&computers).stop_idle(Arc::clone(&terminals)));
+            if let Ok(links) = &links {
+                let (links, computers, stop) =
+                    (Arc::clone(links), Arc::clone(&computers), stop.clone());
+                runtime.spawn(async move {
+                    tokio::select! {
+                        () = link::keep_own_firewalls(links, computers) => {}
+                        () = stop.cancelled() => {}
+                    }
+                });
+            }
         }
         #[cfg(all(test, caudra_computers))]
         let computers_held = Arc::clone(&computers);
