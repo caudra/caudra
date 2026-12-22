@@ -390,8 +390,8 @@ impl ComputerBackend for MicrosandboxBackend {
         self.homes.export(id, path.to_owned()).await
     }
 
-    async fn load_home(&self, id: &str, path: &Path) -> Result<(), BackendError> {
-        self.homes.import(path.to_owned(), id).await
+    async fn load_home(&self, id: &str, path: &Path, limit: u64) -> Result<(), BackendError> {
+        self.homes.receive(path.to_owned(), id, limit).await
     }
 
     async fn create_home(&self, id: &str, disk_gib: u32) -> Result<(), BackendError> {

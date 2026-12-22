@@ -15,7 +15,7 @@ use super::{
 use crate::registry::transfer::destination;
 
 pub const TEMPLATE_PROTOCOL: u32 = 1;
-pub const TRANSFER_PROTOCOL: u32 = 1;
+pub const TRANSFER_PROTOCOL: u32 = 2;
 /// A server that lists templates with this takes the `admin` action, and `admin` when it creates
 /// a computer or a disposable from an image.
 pub const ADMIN_PROTOCOL: u32 = 1;

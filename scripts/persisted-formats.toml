@@ -13,7 +13,8 @@
 name = "computer-transfer"
 path = "caudra-computer/src/registry/transfer.rs"
 const = "JOURNAL_VERSION"
-# v2 binds each stage to the hub job it was made for.
+# v2 binds each stage to the hub job it was made for. v3 stages a home disk as the
+# blocks that hold data, and drops the base snapshot from the manifest.
 kind = "journal"
 
 [[tracked]]

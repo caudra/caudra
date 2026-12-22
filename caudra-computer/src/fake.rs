@@ -5,6 +5,8 @@
 mod templates;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::fs::File;
+use std::io::{BufReader, Read, Write};
 use std::mem;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -16,7 +18,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Value, json};
-use tempfile::TempDir;
+use tempfile::{TempDir, tempfile};
 use tokio::sync::Notify;
 use tokio::sync::mpsc::{Receiver, Sender, channel};
 use tokio::time::sleep;
@@ -37,6 +39,7 @@ use crate::firewall::Policy;
 use crate::machine::Machine;
 use crate::progress::{Layers, Meter, Moved, Phase, Progress, Report};
 use crate::registry::{UPDATE_CHECK, UPDATE_DIRECT, restricts_admin, update_command};
+use crate::sparse;
 
 pub const BACKEND_KIND: &str = "fake";
 const PREPARE_HOME: &str = include_str!("../../computer-images/prepare-home.sh");
@@ -537,18 +540,28 @@ impl ComputerBackend for FakeBackend {
         Ok(())
     }
 
+    /// Writes the home's files as a disk the way the runtime writes a home disk.
     async fn save_home(&self, id: &str, path: &Path) -> Result<(), BackendError> {
-        let state = self.state();
-        let files = state
-            .homes
-            .get(id)
-            .ok_or_else(|| BackendError::NotFound(id.into()))?;
-        fs::write(path, serde_json::to_vec(files).map_err(transfer_error)?).map_err(transfer_error)
+        let files = serde_json::to_vec(
+            self.state()
+                .homes
+                .get(id)
+                .ok_or_else(|| BackendError::NotFound(id.into()))?,
+        )
+        .map_err(transfer_error)?;
+        let mut disk = tempfile().map_err(transfer_error)?;
+        disk.write_all(&files).map_err(transfer_error)?;
+        let output = File::create_new(path).map_err(transfer_error)?;
+        sparse::encode(&disk, &output).map_err(transfer_error)
     }
 
-    async fn load_home(&self, id: &str, path: &Path) -> Result<(), BackendError> {
-        let files = serde_json::from_slice(&fs::read(path).map_err(transfer_error)?)
-            .map_err(transfer_error)?;
+    async fn load_home(&self, id: &str, path: &Path, limit: u64) -> Result<(), BackendError> {
+        let mut disk = tempfile().map_err(transfer_error)?;
+        let input = BufReader::new(File::open(path).map_err(transfer_error)?);
+        sparse::decode(input, &disk, limit).map_err(transfer_error)?;
+        let mut files = Vec::new();
+        disk.read_to_end(&mut files).map_err(transfer_error)?;
+        let files = serde_json::from_slice(&files).map_err(transfer_error)?;
         self.state().install_home(id, files)
     }
 

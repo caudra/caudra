@@ -41,7 +41,7 @@ use super::{Computers, RegistryError, TRANSFER_PROTOCOL, decode, runtime};
 use crate::backend::{BackendError, Capture, Digests};
 use crate::catalog::oci_arch;
 
-const JOURNAL_VERSION: u32 = 2;
+const JOURNAL_VERSION: u32 = 3;
 const JOURNAL: &str = "journal.json";
 const GROUP_PREFIX: &str = "transfer-";
 const EXPIRY: Duration = Duration::from_secs(24 * 60 * 60);
@@ -53,7 +53,7 @@ const OTHER_ACCESS: u32 = 0o077;
 const GIB: u64 = 1 << 30;
 const BLOCK: usize = 128 * 1024;
 const ROOT: &str = "root.msb";
-const HOME: &str = "home.raw";
+const HOME: &str = "home.sparse";
 const SHA256_LEN: usize = 64;
 const INVALID: &str = "the transfer manifest is invalid";
 const MISSING: &str = "this transfer or part does not exist";
@@ -809,7 +809,11 @@ impl Computers {
             }
             if let Some(id) = imported.home {
                 self.backend
-                    .load_home(&id.to_string(), &stage.path.join(HOME))
+                    .load_home(
+                        &id.to_string(),
+                        &stage.path.join(HOME),
+                        u64::from(self.config.max_disk_gib) * GIB,
+                    )
                     .await?;
             }
             stage.journal.phase = Phase::Verified;
@@ -949,7 +953,7 @@ mod tests {
     const DISK: u64 = DISK_GIB as u64 * GIB;
 
     #[test_case(HOME, TRANSFER_PROTOCOL, DISK, SPACE; "counts_staging_and_installed_home")]
-    #[test_case("../home.raw", TRANSFER_PROTOCOL, u64::MAX, INVALID; "no_path_traversal")]
+    #[test_case("../home.sparse", TRANSFER_PROTOCOL, u64::MAX, INVALID; "no_path_traversal")]
     #[test_case(HOME, TRANSFER_PROTOCOL + 1, u64::MAX, PROTOCOL; "future_protocol")]
     fn refuses_unsafe_imports(name: &str, protocol: u32, available: u64, message: &str) {
         let mut manifest = ExportManifest {

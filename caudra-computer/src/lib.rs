@@ -15,3 +15,4 @@ pub mod name;
 pub mod progress;
 pub mod registry;
 pub mod runtime;
+mod sparse;

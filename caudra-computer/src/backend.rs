@@ -646,7 +646,8 @@ pub trait ComputerBackend: Send + Sync {
     async fn save_home(&self, _id: &str, _path: &Path) -> Result<(), BackendError> {
         Err(unsupported())
     }
-    async fn load_home(&self, _id: &str, _path: &Path) -> Result<(), BackendError> {
+    /// Installs a home disk `save_home` wrote, refusing one larger than `limit` bytes.
+    async fn load_home(&self, _id: &str, _path: &Path, _limit: u64) -> Result<(), BackendError> {
         Err(unsupported())
     }
     async fn create_home(&self, _id: &str, _disk_gib: u32) -> Result<(), BackendError> {
