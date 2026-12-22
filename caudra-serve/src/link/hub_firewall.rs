@@ -10,6 +10,7 @@ use std::ops::Not;
 use std::path::Path;
 use std::slice;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread;
 use std::time::Duration;
 
 use axum::body::{Bytes, to_bytes};
@@ -35,6 +36,7 @@ use super::hub_provider_accounts::{Failure, StoreError, tenures};
 use super::{LinkHub, blocking};
 use crate::auth::Principal;
 use crate::computers::FIREWALLS_PATH;
+use crate::manage::LOCK_UNAVAILABLE_KIND;
 use crate::node::{Caller, SELF_NODE};
 use crate::precondition::{STALE_KIND, if_match_counter, refused, with_etag};
 use crate::routes::{AppState, get_from_node};
@@ -81,6 +83,12 @@ const NODE_REPLY: &str = "The node's answer did not list its firewall profiles";
 const NODE_REPLY_KIND: &str = "node_reply";
 const UNREADABLE: &str = "The hub's firewall profiles could not be read. See the server's log";
 const UNREADABLE_KIND: &str = "unreadable";
+const LOCK_UNAVAILABLE: &str =
+    "Another process was saving the hub's firewall profiles, so nothing was saved. Try again";
+/// Another process writes the profiles file for moments, so a write it holds up is tried again
+/// this often, this long apart, before it fails.
+const BUSY_TRIES: u32 = 20;
+const BUSY_WAIT: Duration = Duration::from_millis(50);
 
 /// One of the hub's firewall profiles. `imported_from` names the node's own profile it moved
 /// from, which that node adopts in place.
@@ -278,12 +286,14 @@ impl HubFirewallStore {
     }
 
     /// Saves what `change` made of the store, unless it answered `None`, with the revision
-    /// moved on, and answers the store as saved.
+    /// moved on, and answers the store as saved. A write another process holds up for moments
+    /// is tried again a few times before it fails.
     fn save(
         &self,
         mut change: impl FnMut(&mut Stored) -> Result<Option<()>, FirewallFailure>,
     ) -> Result<Option<Stored>, FirewallFailure> {
         let _writing = self.writing();
+        let mut tries = 1;
         loop {
             let snapshot = self.file.load().map_err(FirewallStoreError::from)?;
             let mut stored = decode(snapshot.data.as_deref())?;
@@ -295,6 +305,10 @@ impl HubFirewallStore {
             match self.file.compare_exchange(&snapshot.revision, Some(&bytes)) {
                 Ok(_) => return Ok(Some(stored)),
                 Err(PrivateFileError::Conflict) => {}
+                Err(PrivateFileError::Busy) if tries < BUSY_TRIES => {
+                    tries += 1;
+                    thread::sleep(BUSY_WAIT);
+                }
                 Err(error) => return Err(FirewallStoreError::from(error).into()),
             }
         }
@@ -660,6 +674,16 @@ impl IntoResponse for FirewallFailure {
     fn into_response(self) -> Response {
         match self {
             Self::Accounts(failure) => failure.into_response(),
+            Self::Store(FirewallStoreError::File(
+                error @ (PrivateFileError::Busy | PrivateFileError::LockUnavailable(_)),
+            )) => {
+                tracing::warn!(%error, "could not save the hub's firewall profiles");
+                refused(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    LOCK_UNAVAILABLE,
+                    LOCK_UNAVAILABLE_KIND,
+                )
+            }
             Self::Store(error) => {
                 tracing::error!(%error, "could not read the hub's firewall profiles");
                 refused(
@@ -996,16 +1020,21 @@ fn holder(
 
 #[cfg(test)]
 mod tests {
+    use std::io::ErrorKind;
+
+    use axum::response::IntoResponse;
     use caudra_computer::firewall::Policy;
     use caudra_computer::registry::{ComputerOutcome, MirrorOutcome, MirrorReport};
     use caudra_storage::id::{ComputerId, HubFirewallProfileId};
+    use caudra_storage::private_file::PrivateFileError;
+    use http::StatusCode;
     use tempfile::TempDir;
     use test_case::test_case;
 
     use super::{
-        FirewallFailure, HolderReport, HolderReports, HolderStatus, HubFirewallStore,
-        MAX_NAME_CHARS, MAX_REASON_CHARS, MAX_REPORTED_COMPUTERS, MAX_STATUS_CHARS, ProfileChange,
-        Rules, holder,
+        FirewallFailure, FirewallStoreError, HolderReport, HolderReports, HolderStatus,
+        HubFirewallStore, MAX_NAME_CHARS, MAX_REASON_CHARS, MAX_REPORTED_COMPUTERS,
+        MAX_STATUS_CHARS, ProfileChange, Rules, holder,
     };
 
     const NODE: &str = "node_one";
@@ -1162,6 +1191,15 @@ mod tests {
         assert_eq!(held.status, HolderStatus::Failed);
         assert_eq!(held.reason.as_deref(), Some(REASON));
         held.retrying
+    }
+
+    #[test_case(PrivateFileError::Busy => StatusCode::SERVICE_UNAVAILABLE ; "another_writer_keeps_it")]
+    #[test_case(PrivateFileError::LockUnavailable(ErrorKind::Unsupported) => StatusCode::SERVICE_UNAVAILABLE ; "the_filesystem_refuses_the_lock")]
+    #[test_case(PrivateFileError::UnsafePath => StatusCode::INTERNAL_SERVER_ERROR ; "the_file_does_not_read")]
+    fn a_save_held_up_by_another_writer_answers_unavailable(error: PrivateFileError) -> StatusCode {
+        let failure = FirewallFailure::Store(FirewallStoreError::File(error));
+
+        failure.into_response().status()
     }
 
     #[test]

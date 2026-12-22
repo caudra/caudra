@@ -137,6 +137,8 @@ fn sorted(
 pub(super) enum SyncError {
     #[error(transparent)]
     Io(#[from] io::Error),
+    #[error(transparent)]
+    Link(#[from] LinkError),
     #[error("firewall frame is not valid: {0}")]
     Json(#[from] serde_json::Error),
     #[error("firewall frame of {0} bytes is empty or too large")]
@@ -145,12 +147,6 @@ pub(super) enum SyncError {
     Protocol(&'static str),
     #[error("the hub's firewall profiles did not read: {0}")]
     Hub(String),
-}
-
-impl From<LinkError> for SyncError {
-    fn from(error: LinkError) -> Self {
-        Self::Io(io::Error::other(error))
-    }
 }
 
 impl SyncError {
