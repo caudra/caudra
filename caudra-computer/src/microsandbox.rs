@@ -37,7 +37,7 @@ use oci_client::errors::{OciDistributionError, OciErrorCode};
 use rustix::fs::statvfs;
 use serde::Deserialize;
 use thiserror::Error;
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, spawn_blocking};
 
 use self::homes::Homes;
 pub(crate) use self::policy::host_addresses;
@@ -45,7 +45,7 @@ use crate::backend::{
     BackendError, Cancel, Capture, ComputerBackend, ComputerInfo, ComputerState, CreateSpec,
     Digests, ExecEvent, ExecRun, ExecSpec, FileRead, FileSlice, FreshSpec, ImageInfo, JobSummary,
     LogTail, ProcessSpec, PtyAttachment, PtyEvent, PtyJob, PtySize, PtySpec, PublishedPort, Resize,
-    ResizeEffect, ResizePlan, Size, SizeField, guest_cpus,
+    ResizeEffect, ResizePlan, Size, SizeField, Usage, disk_id, guest_cpus,
 };
 use crate::catalog::oci_arch;
 use crate::firewall::Policy;
@@ -59,6 +59,7 @@ pub const BACKEND_KIND: &str = "microsandbox";
 const CONFIG_FILE: &str = "config.json";
 const CAPACITY_LOCK_FILE: &str = "caudra-capacity.lock";
 const MIB_PER_GIB: u32 = 1024;
+const STAT_BLOCK_BYTES: u64 = 512;
 /// Where the SDK publishes a port unless told otherwise.
 const PUBLISHED_HOST: &str = "127.0.0.1";
 /// Files Caudra hands a guest hold secrets, readable by root alone.
@@ -258,6 +259,24 @@ impl MicrosandboxBackend {
     }
 }
 
+/// The bytes the regular files under `path` take on disk, following no links.
+fn allocated(path: &Path) -> io::Result<u64> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error),
+    };
+    if metadata.is_file() {
+        return Ok(metadata.blocks().saturating_mul(STAT_BLOCK_BYTES));
+    }
+    if !metadata.is_dir() {
+        return Ok(0);
+    }
+    fs::read_dir(path)?.try_fold(0u64, |sum, entry| {
+        Ok(sum.saturating_add(allocated(&entry?.path())?))
+    })
+}
+
 /// The most CPUs and memory a computer of `cpus` and `memory_mib` may grow to while it runs:
 /// what this machine has, never less than the computer's own. The room costs the VM little
 /// until the guest takes it.
@@ -384,6 +403,24 @@ impl ComputerBackend for MicrosandboxBackend {
 
     async fn discard_staged_capture(&self, group: &str) -> Result<(), BackendError> {
         self.discard_group(group).await
+    }
+
+    async fn usage(&self, disk: Usage<'_>) -> Result<u64, BackendError> {
+        let path = match disk {
+            Usage::Computer(name) => {
+                disk_id(name)?;
+                self.context.sandboxes_dir().join(name)
+            }
+            Usage::Home(id) => self.homes.existing(id)?,
+            Usage::Capture(capture) => {
+                disk_id(&capture.group)?;
+                self.context.snapshots_dir().join(&capture.group)
+            }
+        };
+        spawn_blocking(move || allocated(&path))
+            .await
+            .map_err(|error| BackendError::Runtime(error.to_string()))?
+            .map_err(|error| BackendError::Runtime(format!("cannot measure a disk: {error}")))
     }
 
     async fn save_home(&self, id: &str, path: &Path) -> Result<(), BackendError> {

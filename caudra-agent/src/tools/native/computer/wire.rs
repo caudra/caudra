@@ -244,6 +244,9 @@ pub struct TransferSkip {
 
 #[derive(Deserialize)]
 pub struct TransferSpace {
+    /// About what the transfer sends: what the disks hold, not their capacity.
+    #[serde(default)]
+    pub send_bytes: u64,
     pub needed_bytes: u64,
     pub free_bytes: u64,
 }

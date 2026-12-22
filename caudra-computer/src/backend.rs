@@ -487,6 +487,15 @@ pub struct Digests {
     pub images: Vec<String>,
 }
 
+/// A disk whose blocks [`ComputerBackend::usage`] counts.
+#[derive(Debug, Clone, Copy)]
+pub enum Usage<'a> {
+    /// The disks of the computer the runtime knows by this name, without its home.
+    Computer(&'a str),
+    Home(&'a str),
+    Capture(&'a Capture),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FreshSource {
     Draft { image: String },
@@ -641,6 +650,11 @@ pub trait ComputerBackend: Send + Sync {
     }
     /// Only for a locally allocated staging group, including an interrupted SDK import.
     async fn discard_staged_capture(&self, _group: &str) -> Result<(), BackendError> {
+        Err(unsupported())
+    }
+    /// The bytes the disk's blocks take on this machine, which for a sparse disk is far less
+    /// than its capacity. Zero for a computer the runtime no longer has.
+    async fn usage(&self, _disk: Usage<'_>) -> Result<u64, BackendError> {
         Err(unsupported())
     }
     async fn save_home(&self, _id: &str, _path: &Path) -> Result<(), BackendError> {

@@ -32,7 +32,7 @@ use crate::backend::{
     BackendError, Cancel, Capture, Command, ComputerBackend, ComputerInfo, ComputerState,
     CreateSpec, Digests, ExecEvent, ExecRun, ExecSpec, FileRead, FileSlice, FreshSpec, ImageInfo,
     JobSummary, LogTail, PtyAttachment, PtyEvent, PtyJob, PtySize, PtySpec, PublishedPort, Resize,
-    ResizeEffect, ResizePlan, Size, SizeField,
+    ResizeEffect, ResizePlan, Size, SizeField, Usage,
 };
 use crate::catalog::TITLE_LABEL;
 use crate::firewall::Policy;
@@ -538,6 +538,23 @@ impl ComputerBackend for FakeBackend {
     async fn discard_staged_capture(&self, group: &str) -> Result<(), BackendError> {
         self.state().captures.remove(group);
         Ok(())
+    }
+
+    /// The size of what the disk holds, written out.
+    async fn usage(&self, disk: Usage<'_>) -> Result<u64, BackendError> {
+        let state = self.state();
+        let written = match disk {
+            Usage::Computer(name) => state
+                .computers
+                .get(name)
+                .map(|computer| serde_json::to_vec(&computer.files)),
+            Usage::Home(id) => state.homes.get(id).map(serde_json::to_vec),
+            Usage::Capture(capture) => Some(serde_json::to_vec(state.checked_capture(capture)?)),
+        };
+        Ok(written
+            .transpose()
+            .map_err(transfer_error)?
+            .map_or(0, |bytes| bytes.len() as u64))
     }
 
     /// Writes the home's files as a disk the way the runtime writes a home disk.

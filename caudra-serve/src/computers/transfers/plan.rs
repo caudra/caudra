@@ -85,7 +85,8 @@ struct Totals {
     node: String,
     arch: String,
     count: usize,
-    size_bytes: u64,
+    /// About what the transfer sends: what the disks hold, not their capacity.
+    send_bytes: u64,
     needed_bytes: u64,
     free_bytes: u64,
 }
@@ -101,9 +102,15 @@ pub(super) struct Plan {
 }
 
 impl Plan {
+    /// Free space and what a running computer's disks hold drift between reviews; whether
+    /// the selection still fits shows in what is skipped.
     pub(super) fn same_as(&self, mut prior: Self) -> bool {
-        // Free space fluctuates; whether the selection still fits is reflected in skipped.
         prior.target.free_bytes = self.target.free_bytes;
+        prior.target.send_bytes = self.target.send_bytes;
+        prior.target.needed_bytes = self.target.needed_bytes;
+        for (before, now) in prior.items.iter_mut().zip(&self.items) {
+            before.source.send_bytes = now.source.send_bytes;
+        }
         *self == prior
     }
 
@@ -322,13 +329,13 @@ impl Choice {
                 });
             }
         }
-        let size_bytes = items
+        let send_bytes = items
             .iter()
-            .map(|item| item.source.size_bytes)
+            .map(|item| item.source.send_bytes)
             .chain(mirrors.iter().map(|m| m.size_bytes))
             .fold(0u64, u64::saturating_add);
-        // Before capturing we know logical capacity, not how small the archive will compress.
-        let needed_bytes = size_bytes.saturating_mul(2);
+        // The target keeps what it received until the disks it installs from it are written.
+        let needed_bytes = send_bytes.saturating_mul(2);
         let (arch, free_bytes) = target
             .as_ref()
             .map(|(_, r)| (r.arch.clone(), r.free_bytes.min(MAX_SAFE_INTEGER)))
@@ -357,7 +364,7 @@ impl Choice {
             node: self.to.clone(),
             arch,
             count: items.len() + mirrors.iter().filter(|m| m.explicit).count(),
-            size_bytes,
+            send_bytes,
             needed_bytes,
             free_bytes,
         };

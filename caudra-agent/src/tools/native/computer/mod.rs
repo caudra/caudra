@@ -1382,6 +1382,25 @@ fn on_node(node: Option<&str>, id: &str) -> String {
     }
 }
 
+/// Takes `reviewed`'s free space and disk usage into `fresh`, as both drift while computers
+/// run and the hub checks again whether the transfer fits.
+fn keep_drift(fresh: &mut Value, reviewed: &Value) {
+    for field in ["free_bytes", "send_bytes", "needed_bytes"] {
+        if let Some(value) = fresh["target"].get_mut(field) {
+            *value = reviewed["target"][field].clone();
+        }
+    }
+    if let (Some(items), Some(before)) =
+        (fresh["items"].as_array_mut(), reviewed["items"].as_array())
+    {
+        for (item, before) in items.iter_mut().zip(before) {
+            if let Some(value) = item.get_mut("send_bytes") {
+                *value = before["send_bytes"].clone();
+            }
+        }
+    }
+}
+
 fn transfer_intent(
     plan: TransferReview,
     names: &BTreeMap<ComputerId, String>,
@@ -1814,9 +1833,7 @@ impl ToolInvocation for ComputerCall {
                             template_mode: *template_mode,
                         };
                         let mut fresh: Value = read_answer(ask(ctx, requested, &self.aim()).await)?;
-                        if let Some(space) = fresh.pointer_mut("/target/free_bytes") {
-                            *space = plan["target"]["free_bytes"].clone();
-                        }
+                        keep_drift(&mut fresh, plan);
                         if &fresh != plan {
                             return Err(ToolError::new(
                                 ToolFailure::InvalidInput,

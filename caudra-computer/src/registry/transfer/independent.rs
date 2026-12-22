@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
 use super::{GIB, INVALID, Kind, Phase, Published, Stage, TRANSFER_PROTOCOL, invalid, storage};
-use crate::backend::{BackendError, FreshSource};
+use crate::backend::{BackendError, FreshSource, Usage};
 use crate::catalog::oci_arch;
 use crate::firewall::Policy;
 use crate::name;
@@ -159,7 +159,12 @@ pub struct Candidate {
     pub settings_revision: u64,
     pub firewall_revision: u64,
     pub firewall: FirewallMapping,
+    /// The capacity of the disks the transfer carries.
     pub size_bytes: u64,
+    /// What those disks hold, which is what the transfer sends. It changes while the
+    /// computer runs, so a review compares candidates without it.
+    #[serde(default)]
+    pub send_bytes: u64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -259,6 +264,29 @@ impl Computers {
         let firewall = self
             .firewall_mapping(settings, self.stored_firewall(id).await?)
             .await?;
+        let home = settings
+            .home_gib
+            .map(|gib| (id.to_string(), u64::from(gib) * GIB));
+        let root = (state.kind != ComputerKind::Linked).then(|| {
+            (
+                runtime(&computer.record, state),
+                u64::from(settings.disk_gib) * GIB,
+            )
+        });
+        let mut size_bytes = 0u64;
+        let mut send_bytes = 0u64;
+        for (disk, capacity) in [
+            root.as_ref()
+                .map(|(name, gib)| (Usage::Computer(name), *gib)),
+            home.as_ref().map(|(id, gib)| (Usage::Home(id), *gib)),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            size_bytes = size_bytes.saturating_add(capacity);
+            send_bytes =
+                send_bytes.saturating_add(self.backend.usage(disk).await.unwrap_or(capacity));
+        }
         Ok(Candidate {
             id,
             name: computer.record.name,
@@ -280,15 +308,8 @@ impl Computers {
             settings_revision: settings.revision,
             firewall_revision: state.firewall_revision,
             firewall,
-            size_bytes: if state.kind == ComputerKind::Linked {
-                u64::from(settings.home_gib.unwrap_or_default()) * GIB
-            } else {
-                u64::from(
-                    settings
-                        .disk_gib
-                        .saturating_add(settings.home_gib.unwrap_or_default()),
-                ) * GIB
-            },
+            size_bytes,
+            send_bytes,
         })
     }
 
@@ -329,11 +350,15 @@ impl Computers {
         let (record, _lock) = self.lease(&source.name, Some(&source.id)).await?;
         let computer = self.get(&source.name).await?;
         let state = computer.lifecycle.clone();
+        let current = Candidate {
+            send_bytes: source.send_bytes,
+            ..self.candidate(computer).await?
+        };
         if source.busy
             || source.missing
             || source.kind == ComputerKind::Disposable
             || (source.kind == ComputerKind::Draft && request.moving)
-            || &self.candidate(computer).await? != source
+            || current != *source
         {
             return Err(invalid(CHANGED));
         }

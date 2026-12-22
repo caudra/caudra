@@ -298,8 +298,9 @@ fn show_plan(plan: &TransferReview, renames: &BTreeMap<ComputerId, String>) {
         TransferMode::Copy => "Copy",
     };
     eprintln!(
-        "{mode} to {}: {} needed, {} free.",
+        "{mode} to {}: about {} to send, needs up to {}, {} free.",
         plan.to,
+        HumanBytes(plan.target.send_bytes),
         HumanBytes(plan.target.needed_bytes),
         HumanBytes(plan.target.free_bytes)
     );

@@ -38,7 +38,7 @@ use tokio::time::timeout;
 
 use super::templates::SystemDisk;
 use super::{Computers, RegistryError, TRANSFER_PROTOCOL, decode, runtime};
-use crate::backend::{BackendError, Capture, Digests};
+use crate::backend::{BackendError, Capture, Digests, Usage};
 use crate::catalog::oci_arch;
 
 const JOURNAL_VERSION: u32 = 3;
@@ -112,6 +112,8 @@ pub struct ExportManifest {
     pub parts: Vec<Part>,
     pub snapshot: Option<String>,
     pub root_gib: u32,
+    /// What the root disk holds once installed, at most its capacity.
+    pub root_bytes: u64,
     /// The hub job the source exported for. The target registers the import only for it.
     #[serde(default)]
     pub job: Option<ComputerId>,
@@ -281,13 +283,12 @@ impl ExportManifest {
         {
             return Err(invalid(INVALID));
         }
-        // Both uploads still exist while the SDK installs the root and Homes copies the raw disk.
+        // The uploads still exist while the SDK installs the root and Homes writes the home.
+        let root = self.root_bytes.min(u64::from(self.root_gib) * GIB);
         let needed = self
             .parts
             .iter()
-            .try_fold(u64::from(self.root_gib) * GIB, |sum, part| {
-                sum.checked_add(part.size)
-            })
+            .try_fold(root, |sum, part| sum.checked_add(part.size))
             .and_then(|bytes| bytes.checked_add(home.map_or(0, |part| part.size)))
             .ok_or_else(|| invalid(INVALID))?;
         if needed > available {
@@ -619,17 +620,19 @@ impl Computers {
                 .save_home(&id.to_string(), &stage.path.join(HOME))
                 .await?;
         }
-        let snapshot = match capture {
+        let (snapshot, root_bytes) = match capture {
             Some(capture) => {
-                let saved = self
-                    .backend
-                    .save_capture(&capture, &stage.path.join(ROOT), &target.images)
-                    .await;
+                let saved = async {
+                    self.backend
+                        .save_capture(&capture, &stage.path.join(ROOT), &target.images)
+                        .await?;
+                    self.backend.usage(Usage::Capture(&capture)).await
+                }
+                .await;
                 self.backend.remove_capture(&capture).await?;
-                saved?;
-                Some(capture.digest)
+                (Some(capture.digest), saved?)
             }
-            None => None,
+            None => (None, 0),
         };
         Ok(ExportManifest {
             protocol: TRANSFER_PROTOCOL,
@@ -639,6 +642,7 @@ impl Computers {
             parts: stage.parts(home.is_some(), snapshot.is_some()).await?,
             snapshot,
             root_gib: if linked { 0 } else { settings.disk_gib },
+            root_bytes,
             job: None,
         })
     }
@@ -666,6 +670,7 @@ impl Computers {
         self.backend
             .save_capture(&disk.capture, &stage.path.join(ROOT), &target.images)
             .await?;
+        let root_bytes = self.backend.usage(Usage::Capture(&disk.capture)).await?;
         drop(removal);
         Ok(ExportManifest {
             protocol: TRANSFER_PROTOCOL,
@@ -678,6 +683,7 @@ impl Computers {
             parts: stage.parts(false, true).await?,
             snapshot: Some(disk.capture.digest),
             root_gib: disk.root_gib,
+            root_bytes,
             job: None,
         })
     }
@@ -968,6 +974,7 @@ mod tests {
             }],
             snapshot: None,
             root_gib: 0,
+            root_bytes: 0,
             job: None,
         };
         assert_eq!(

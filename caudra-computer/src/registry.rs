@@ -3494,6 +3494,40 @@ mod tests {
     }
 
     #[test]
+    fn a_review_sends_what_the_disks_hold_and_lets_it_grow_before_the_claim() {
+        let fixture = Fixture::new();
+        block_on(async {
+            let computers = fixture.open().await;
+            computers.create(request(NAME, IMAGE)).await.unwrap();
+            let source = computers
+                .transfer_review()
+                .await
+                .unwrap()
+                .computers
+                .remove(0);
+            assert!(source.send_bytes < source.size_bytes);
+            computers
+                .write_file(NAME, ROOT_FILE, SECOND, None)
+                .await
+                .unwrap();
+            let grown = computers
+                .transfer_review()
+                .await
+                .unwrap()
+                .computers
+                .remove(0);
+            assert!(grown.send_bytes > source.send_bytes);
+            let claim = ExportClaim {
+                job: ComputerId::generate(),
+                to: OTHER.to_owned(),
+                source,
+                moving: false,
+            };
+            computers.stop_for_export(&claim).await.unwrap();
+        });
+    }
+
+    #[test]
     fn a_repeated_settle_never_restarts_a_computer_its_user_stopped() {
         let fixture = Fixture::new();
         block_on(async {

@@ -69,7 +69,8 @@ const planSchema = z.object({
   items: z.array(plannedSchema),
   mirrors: z.array(mirrorPlanSchema),
   skipped: z.array(skippedSchema),
-  target: z.object({ arch: z.string(), needed_bytes: z.number(), free_bytes: z.number() }),
+  /** `send_bytes` is about what the disks hold, `needed_bytes` the room the target may use while it installs them. */
+  target: z.object({ arch: z.string(), send_bytes: z.number(), needed_bytes: z.number(), free_bytes: z.number() }),
 })
 const phaseSchema = z.enum(["preparing", "stopping", "capturing", "sending", "verifying", "registering", "starting", "removing_source"])
 /** What one row of a job came to: `Outcome` in `caudra-serve/src/computers/transfers.rs`. */
@@ -298,9 +299,9 @@ export function mirrorNotes(mirror: Pick<MirrorPlan, "versions" | "size_bytes" |
   return `${mirror.existing ? "Adds " : ""}${versions} · ${formatBytes(mirror.size_bytes)}`
 }
 
-/** How much room the transfer may take on the target, and how much it has. */
+/** About how much the transfer sends, how much room it may take on the target, and how much the target has. */
 export function spaceText(plan: Pick<TransferPlan, "target">, machine: string): string {
-  return `Needs up to ${formatBytes(plan.target.needed_bytes)}. ${machine} has ${formatBytes(plan.target.free_bytes)} free.`
+  return `Sends about ${formatBytes(plan.target.send_bytes)} and needs up to ${formatBytes(plan.target.needed_bytes)}. ${machine} has ${formatBytes(plan.target.free_bytes)} free.`
 }
 
 /** What a machine offers in the picker, such as "arm64 · 120 GB free". */

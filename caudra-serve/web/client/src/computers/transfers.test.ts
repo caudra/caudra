@@ -23,7 +23,7 @@ function mirror(name: string, change: Partial<MirrorPlan> = {}): MirrorPlan {
 }
 
 function plan(change: Partial<TransferPlan> = {}): TransferPlan {
-  return { to: WEB, mode: "move", items: [], mirrors: [], skipped: [], target: { arch: "x86_64", needed_bytes: 3 * GIB, free_bytes: 120 * GIB }, ...change }
+  return { to: WEB, mode: "move", items: [], mirrors: [], skipped: [], target: { arch: "x86_64", send_bytes: 1.5 * GIB, needed_bytes: 3 * GIB, free_bytes: 120 * GIB }, ...change }
 }
 
 type Holdable = Parameters<typeof transferMark>[2]
@@ -72,7 +72,7 @@ test("a mirror says the versions it gets and their size, or that it needs none",
 })
 
 test("space names what the transfer needs and what the machine has", () => {
-  expect(spaceText(plan(), "web-2")).toBe("Needs up to 3 GB. web-2 has 120 GB free.")
+  expect(spaceText(plan(), "web-2")).toBe("Sends about 1.5 GB and needs up to 3 GB. web-2 has 120 GB free.")
 })
 
 test("a machine that can take nothing says why, from the first skip", () => {

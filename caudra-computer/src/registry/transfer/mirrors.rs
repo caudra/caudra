@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{INVALID, Kind, NOT_PUBLISHED, Phase, Stage, invalid};
+use crate::backend::Usage;
 use crate::firewall::Policy;
 use crate::name;
 use crate::registry::templates::{SystemDisk, claim, private_record};
@@ -22,6 +23,7 @@ const NOT_INSTALLED: &str = "the new version is not on this machine yet";
 pub struct Published {
     pub template: ComputerId,
     pub version: u32,
+    /// What the version's disk holds, which is what a mirror receives.
     pub size_bytes: u64,
     pub digest: String,
     pub kept_for_pinned: bool,
@@ -90,10 +92,11 @@ impl Computers {
                 && let Some(version) = system.version
             {
                 let disk = SystemDisk::read(&system)?;
+                let held = self.backend.usage(Usage::Capture(&disk.capture)).await;
                 published.push(Published {
                     template,
                     version,
-                    size_bytes: system.size_bytes,
+                    size_bytes: held.unwrap_or(system.size_bytes),
                     digest: disk.capture.digest,
                     kept_for_pinned: system.kept_for_pinned,
                 });
