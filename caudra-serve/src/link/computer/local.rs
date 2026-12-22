@@ -80,12 +80,12 @@ impl LinkHub {
             if let Ok(Ok(remote)) =
                 blocking(move || pairing.registry.remote_computers(here, now_ms())).await
             {
-                for binding in remote {
+                for (binding, digest) in remote {
                     active.entry((binding.host, binding.computer)).or_insert_with(|| {
                         let hub = Arc::clone(&self);
                         let version = version.clone();
                         AbortOnDropHandle::new(tokio::spawn(async move {
-                            if let Err(error) = hub.connect_remote(&binding, version).await {
+                            if let Err(error) = hub.connect_remote(&binding, digest, version).await {
                                 tracing::debug!(computer = %binding.computer, host = %binding.host, %error, "linked computer tunnel unavailable");
                             }
                         }))

@@ -6,7 +6,8 @@ use caudra_link::control::ComputerBinding;
 use caudra_link::{ComputerInvitation, NodeId};
 use caudra_storage::auth::now_millis;
 use caudra_storage::computers::{
-    BootPurpose, ComputerKind, ComputerNode, ComputerStoreError, Firewall, LifecycleError,
+    BootPurpose, ComputerKind, ComputerNode, ComputerStoreError, Firewall, Lifecycle,
+    LifecycleError,
 };
 use caudra_storage::id::ComputerId;
 use futures_util::future::join_all;
@@ -312,6 +313,48 @@ impl Computers {
         enrollment: Option<u64>,
         digest: [u8; 32],
     ) -> Result<(), RegistryError> {
+        self.stage_archive(id, digest, move |node, _| {
+            if node.hub != node.host {
+                return Err(RegistryError::Invalid(LOCAL_ENROLLMENT.into()));
+            }
+            if enrollment.is_some_and(|expected| node.revision != expected) {
+                return Err(LifecycleError::Changed(NODE).into());
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn stage_linked_node(
+        &self,
+        binding: ComputerBinding,
+        reviewed: Lifecycle,
+        digest: [u8; 32],
+        authorized: impl FnOnce() -> bool + Send + 'static,
+    ) -> Result<(), RegistryError> {
+        self.stage_archive(binding.computer, digest, move |node, lifecycle| {
+            if node.hub == node.host
+                || binding.hub != node.hub
+                || binding.host != node.host
+                || binding.revision != node.revision
+                || binding.expires_at != node.expires_at
+                || binding.boot != lifecycle.boot
+                || reviewed != *lifecycle
+                || !authorized()
+            {
+                return Err(LifecycleError::Changed(NODE).into());
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    async fn stage_archive(
+        &self,
+        id: ComputerId,
+        digest: [u8; 32],
+        check: impl FnOnce(&ComputerNode, &Lifecycle) -> Result<(), RegistryError> + Send + 'static,
+    ) -> Result<(), RegistryError> {
         let record = self.record_of(id).await?;
         let _maintenance = self.work_lock(id, &record.name, true).await?;
         let (_, _access) = self.lock_expected(&record.name, Some(&id), true).await?;
@@ -319,16 +362,15 @@ impl Computers {
         if computer.record.id != id || computer.state != Some(ComputerState::Stopped) {
             return Err(RegistryError::Invalid(STOPPED.into()));
         }
-        let binding = self
-            .with_store(move |store| store.node_enrollment(id))
-            .await?
-            .filter(|node| node.host == node.hub && computer.settings.node_user().is_some())
-            .ok_or_else(|| RegistryError::Invalid(LOCAL_ENROLLMENT.into()))?;
-        if enrollment.is_some_and(|expected| binding.revision != expected) {
-            return Err(LifecycleError::Changed(NODE).into());
-        }
         self.with_store(move |store| {
-            store.stage_node_archive(&computer.lifecycle, &binding, digest, now_millis())
+            let binding = store
+                .node_enrollment(id)?
+                .filter(|_| computer.settings.node_user().is_some())
+                .ok_or(LifecycleError::Changed(NODE))?;
+            check(&binding, &computer.lifecycle)?;
+            store
+                .stage_node_archive(&computer.lifecycle, &binding, digest, now_millis())
+                .map_err(RegistryError::from)
         })
         .await
     }

@@ -647,6 +647,11 @@ reason = "ACP protocol version the server's own client announces, set by the ACP
 
 [[exempt]]
 path = "caudra-serve/src/link/registry.rs"
+const = "FIRST_COMPUTERS_VERSION"
+reason = "The first nodes.json version with computer bindings, before linked archive revisions"
+
+[[exempt]]
+path = "caudra-serve/src/link/registry.rs"
 const = "UNSCOPED_NODES_VERSION"
 reason = "The nodes.json version before scopes, which loading upgrades, fixed history and never written"
 

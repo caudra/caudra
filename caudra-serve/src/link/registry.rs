@@ -28,7 +28,8 @@ use crate::access::Scope;
 /// v5 names nodes by `node_` ids, which an older build would not match. v6
 /// may grant `mail:control`, which an older build would not read and no
 /// upgrade grants.
-pub(crate) const NODES_VERSION: u32 = 7;
+pub(crate) const NODES_VERSION: u32 = 8;
+const FIRST_COMPUTERS_VERSION: u32 = 7;
 const UNSCOPED_NODES_VERSION: u32 = 1;
 const PRE_MEMORY_NODES_VERSION: u32 = 2;
 const PRE_REMOVAL_NODES_VERSION: u32 = 3;
@@ -527,10 +528,10 @@ fn decode(data: Option<&[u8]>) -> Result<Registry, LinkError> {
     }
     stored[VERSION_FIELD] = Value::from(NODES_VERSION);
     let registry: Registry = serde_json::from_value(stored).map_err(corrupt)?;
-    if version < NODES_VERSION && !registry.computers.is_empty() {
+    if version < FIRST_COMPUTERS_VERSION && !registry.computers.is_empty() {
         return Err(corrupt(()));
     }
-    registry.validate_computers()?;
+    registry.validate_computers(version)?;
     for node in &registry.nodes {
         node.identity.verify().map_err(corrupt)?;
     }
@@ -683,6 +684,66 @@ mod tests {
     }
 
     #[cfg(caudra_computers)]
+    #[test]
+    fn remote_stage_preserves_the_guest_and_fences_old_confirmations() {
+        const FIRST: [u8; 32] = [3; 32];
+        const NEXT: [u8; 32] = [5; 32];
+        let (directory, registry) = registry();
+        let host = identity();
+        let guest = identity();
+        registry.trust(&host, PAIRED_AT, &Grant::default()).unwrap();
+        let mut vm = binding(&host);
+        let revision = vm.revision;
+        registry.reserve(&vm, Some(FIRST), PAIRED_AT).unwrap();
+        assert!(
+            registry
+                .check_remote_stage(&vm, revision, NEXT, LATER)
+                .is_err()
+        );
+        registry.confirm_remote(&vm, FIRST, LATER).unwrap();
+        let snapshot = registry.load().unwrap();
+        let mut stored: Value = serde_json::from_slice(snapshot.data.as_deref().unwrap()).unwrap();
+        stored[VERSION_FIELD] = Value::from(BEFORE_COMPUTERS);
+        assert!(decode(Some(&serde_json::to_vec(&stored).unwrap())).is_err());
+        stored[VERSION_FIELD] = Value::from(FIRST_COMPUTERS_VERSION);
+        registry
+            .file
+            .compare_exchange(
+                &snapshot.revision,
+                Some(&serde_json::to_vec(&stored).unwrap()),
+            )
+            .unwrap();
+        registry.activate_computer(&vm, LATER).unwrap();
+        registry.pair_computer(&vm, &guest, LATER).unwrap();
+        registry
+            .confirm_remote_stage(&vm, revision, NEXT, LATER)
+            .unwrap();
+        let reopened = NodeRegistry::open(&directory.path().canonicalize().unwrap()).unwrap();
+        reopened
+            .confirm_remote_stage(&vm, revision, NEXT, LATER)
+            .unwrap();
+        assert!(reopened.activate_computer(&vm, LATER).is_err());
+        assert!(
+            reopened
+                .confirm_remote_stage(&vm, revision, FIRST, LATER)
+                .is_err()
+        );
+        assert_eq!(
+            reopened.remote_computers(vm.hub, LATER).unwrap(),
+            [(vm.clone(), NEXT)]
+        );
+        let stopped = vm.clone();
+        vm.boot += 1;
+        assert!(!reopened.activate_computer(&vm, LATER).unwrap());
+        assert!(
+            reopened
+                .confirm_remote_stage(&stopped, revision + 1, FIRST, LATER)
+                .is_err()
+        );
+        reopened.authorize_computer(&vm, &guest, LATER).unwrap();
+    }
+
+    #[cfg(caudra_computers)]
     #[test_case(false; "lost_confirmation")]
     #[test_case(true; "revoked_before_confirmation")]
     fn remote_reservation_cannot_launch_before_confirmation(cancel: bool) {
@@ -733,7 +794,10 @@ mod tests {
             reopened.confirm_remote(&vm, DIGEST, LATER).unwrap();
             assert!(reopened.activate_computer(&vm, LATER).unwrap());
             reopened.confirm_remote(&vm, DIGEST, LATER).unwrap();
-            assert_eq!(reopened.remote_computers(vm.hub, LATER).unwrap(), [vm]);
+            assert_eq!(
+                reopened.remote_computers(vm.hub, LATER).unwrap(),
+                [(vm, DIGEST)]
+            );
         }
     }
 

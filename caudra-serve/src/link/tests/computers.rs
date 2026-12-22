@@ -26,7 +26,7 @@ use caudra_config::computers::ComputersConfig;
 use caudra_link::NodeIdentity;
 use caudra_link::control::ProcessKind;
 use caudra_storage::StateDir;
-use caudra_storage::computers::{ComputerRecord, ComputerStore};
+use caudra_storage::computers::{ComputerNode, ComputerRecord, ComputerStore};
 use caudra_storage::id::{ComputerId, NodeId};
 use caudra_storage::sessions::PermissionMode;
 use futures_util::StreamExt;
@@ -49,6 +49,7 @@ use crate::computers::{
     TERMINALS_PATH as COMPUTER_TERMINALS_PATH,
 };
 use crate::events::COMPUTERS_EVENT;
+use crate::link::dial::when_unlocked;
 use crate::link::now_ms;
 use crate::link::registry::computers::ComputerBinding;
 use crate::link::{LinkHub, LiveNodePolicy, NodePolicy, SESSION_HEADER};
@@ -92,6 +93,7 @@ const TERMINAL_ID_PLACEHOLDER: &str = "{id}";
 const NEVER_HELLO: &str = "the desktop never said hello";
 const NEVER_ACKED: &str = "the hub did not acknowledge the removed computer";
 pub(in crate::link) const ARCHIVE: [u8; 32] = [7; 32];
+pub(in crate::link) const REPLACEMENT: [u8; 32] = [9; 32];
 const MORE_CPUS: u32 = 16;
 const REASON_FIELD: &str = "reason";
 const REASON_CHANGED: &str = "changed";
@@ -401,6 +403,7 @@ fn remote_enrollment_requires_consent_and_revokes_while_offline() {
     let computer: ComputerId = serde_json::from_value(made[ID_FIELD].clone()).unwrap();
     let hub = linked.rig.hub.server.links().unwrap().own_id();
     let host = linked.node.identity.public().node_id();
+    let stop = linked.path(&of(STOP_PATH));
     let Linked {
         rig,
         mut node,
@@ -432,7 +435,7 @@ fn remote_enrollment_requires_consent_and_revokes_while_offline() {
                 .unwrap()
                 .with_computer_forwarding(grants),
         ));
-        let open = node.reconnect(&rig.hub).unwrap();
+        let open = when_unlocked(|| node.reconnect(&rig.hub)).unwrap();
         rig.until_online(&id, true);
         open
     };
@@ -469,8 +472,38 @@ fn remote_enrollment_requires_consent_and_revokes_while_offline() {
     assert_eq!(binding.archive_sha256, ARCHIVE);
     assert_eq!(json_of(&reply), json_of(&enable(&review)));
     assert_eq!(status(), json_of(&reply));
+    let stage = |revision, digest| {
+        call(
+            json!({"action":"stage", "host":host, "id":computer, "name":NAME,
+            "archive_sha256":digest, "expected":{"enrollment":binding.revision,
+            "boot":made["lifecycle"]["boot"], "revision":revision}}),
+        )
+    };
+    let revision = || store.lifecycle(computer).unwrap().unwrap().revision;
+    assert!(!stage(revision(), REPLACEMENT).status.is_success());
+    assert_eq!(rig.send(Method::POST, &stop, None).status, StatusCode::OK);
+    let before = revision();
+    assert!(!stage(before + 1, REPLACEMENT).status.is_success());
+    assert!(!stage(before, [0; 32]).status.is_success());
+    assert_eq!(store.node_enrollment(computer).unwrap().unwrap(), binding);
+    let staged = stage(before, REPLACEMENT);
+    assert_eq!(staged.status, StatusCode::OK, "{}", staged.body);
+    assert_eq!(json_of(&staged)[STATE_FIELD], "staged");
+    assert_eq!(json_of(&stage(before, REPLACEMENT)), json_of(&staged));
+    assert!(!stage(before, ARCHIVE).status.is_success());
+    assert_eq!(revision(), before + 1);
+    let binding = ComputerNode {
+        archive_sha256: REPLACEMENT,
+        ..binding
+    };
+    assert_eq!(store.node_enrollment(computer).unwrap().unwrap(), binding);
+    assert_eq!(status(), json_of(&reply));
+    let mut inspect = inspect;
+    inspect["archive_sha256"] = json!(REPLACEMENT);
+    assert!(call(inspect.clone()).status.is_success());
     policy.set_paused(true).unwrap();
     assert!(!call(inspect).status.is_success());
+    assert!(!stage(revision(), ARCHIVE).status.is_success());
     node.lose(open);
     rig.until_online(&id, false);
     assert_eq!(status()[STATE_FIELD], "disconnected");
@@ -482,7 +515,7 @@ fn remote_enrollment_requires_consent_and_revokes_while_offline() {
     assert_eq!(status()[STATE_FIELD], "disabled");
     assert_eq!(store.node_enrollment(computer).unwrap(), Some(binding));
     node.store = Some(Arc::new(LinkStore::open(node.root()).unwrap()));
-    let reconnected = node.reconnect(&rig.hub).unwrap();
+    let reconnected = when_unlocked(|| node.reconnect(&rig.hub)).unwrap();
     eventually(NEVER_ACKED, || {
         store.node_enrollment(computer).unwrap().is_none()
     });

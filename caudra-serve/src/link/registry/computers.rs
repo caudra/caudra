@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use tokio::time;
 use tokio_util::sync::CancellationToken;
 
-use super::{NodeRegistry, Registry, corrupt};
+use super::{FIRST_COMPUTERS_VERSION, NodeRegistry, Registry, corrupt};
 use crate::access::Scope;
 
 pub(in crate::link) struct ComputerPermit {
@@ -69,6 +69,8 @@ pub(super) struct ComputerTrust {
     state: BootState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     archive_sha256: Option<[u8; 32]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    archive_revision: Option<u64>,
     revoked_at: Option<u64>,
 }
 
@@ -77,6 +79,36 @@ fn denied() -> LinkError {
 }
 
 impl Registry {
+    #[cfg(caudra_computers)]
+    fn stage_target(
+        &mut self,
+        binding: &ComputerBinding,
+        revision: u64,
+        digest: [u8; 32],
+        now: u64,
+    ) -> Result<&mut ComputerTrust> {
+        self.check_host(binding, now)?;
+        self.computers
+            .iter_mut()
+            .find(|entry| {
+                let saved = &entry.binding;
+                binding.host != binding.hub
+                    && saved.same_computer(binding)
+                    && saved.hub == binding.hub
+                    && saved.revision == binding.revision
+                    && saved.expires_at == binding.expires_at
+                    && saved.boot <= binding.boot
+                    && revision >= saved.revision
+                    && entry.revoked_at.is_none()
+                    && entry.state != BootState::Pending
+                    && entry.archive_sha256.is_some()
+                    && entry.archive_revision.is_none_or(|last| {
+                        last < revision || last == revision && entry.archive_sha256 == Some(digest)
+                    })
+            })
+            .ok_or_else(denied)
+    }
+
     fn check_host(&self, binding: &ComputerBinding, now: u64) -> Result<()> {
         if binding.expires_at.is_some_and(|end| end <= now) {
             return Err(LinkError::Closed(CloseCode::Revoked));
@@ -110,7 +142,7 @@ impl ComputerTrust {
 }
 
 impl Registry {
-    pub(super) fn validate_computers(&self) -> Result<()> {
+    pub(super) fn validate_computers(&self, version: u32) -> Result<()> {
         if self.computers.is_empty() {
             return Ok(());
         }
@@ -124,6 +156,13 @@ impl Registry {
         for entry in &self.computers {
             let binding = &entry.binding;
             if binding.revision == 0
+                || entry.archive_revision.is_some_and(|revision| {
+                    version <= FIRST_COMPUTERS_VERSION
+                        || revision < binding.revision
+                        || binding.host == binding.hub
+                        || entry.archive_sha256.is_none()
+                        || matches!(entry.state, BootState::Pending | BootState::Reserved)
+                })
                 || entry.state != BootState::Stopped && entry.revoked_at.is_some()
                 || matches!(entry.state, BootState::Pending | BootState::Reserved)
                     && entry.guest.is_some()
@@ -171,7 +210,7 @@ impl NodeRegistry {
         &self,
         hub: NodeId,
         now: u64,
-    ) -> Result<Vec<ComputerBinding>> {
+    ) -> Result<Vec<(ComputerBinding, [u8; 32])>> {
         let registry = self.read()?;
         Ok(registry
             .computers
@@ -183,7 +222,7 @@ impl NodeRegistry {
                     && entry.revoked_at.is_none()
                     && registry.check_host(&entry.binding, now).is_ok()
             })
-            .map(|entry| entry.binding.clone())
+            .filter_map(|entry| Some((entry.binding.clone(), entry.archive_sha256?)))
             .collect())
     }
 
@@ -288,6 +327,37 @@ impl NodeRegistry {
     }
 
     #[cfg(caudra_computers)]
+    pub(in crate::link) fn check_remote_stage(
+        &self,
+        binding: &ComputerBinding,
+        revision: u64,
+        digest: [u8; 32],
+        now: u64,
+    ) -> Result<()> {
+        self.read()?
+            .stage_target(binding, revision, digest, now)
+            .map(drop)
+    }
+
+    #[cfg(caudra_computers)]
+    pub(in crate::link) fn confirm_remote_stage(
+        &self,
+        binding: &ComputerBinding,
+        revision: u64,
+        digest: [u8; 32],
+        now: u64,
+    ) -> Result<()> {
+        self.update(|registry| {
+            let entry = registry.stage_target(binding, revision, digest, now)?;
+            entry.archive_sha256 = Some(digest);
+            entry.archive_revision = Some(revision);
+            entry.binding.boot = binding.boot;
+            entry.state = BootState::Stopped;
+            Ok(())
+        })
+    }
+
+    #[cfg(caudra_computers)]
     pub(in crate::link) fn confirm_remote(
         &self,
         binding: &ComputerBinding,
@@ -357,6 +427,7 @@ impl NodeRegistry {
                     BootState::Reserved
                 },
                 archive_sha256,
+                archive_revision: None,
                 revoked_at: None,
             });
             Ok(())
@@ -400,7 +471,9 @@ impl NodeRegistry {
                 .find(|entry| entry.binding == *binding)
                 .ok_or_else(denied)?;
             entry.guest = Some(guest.clone());
-            registry.validate_computers().map_err(|_| denied())
+            registry
+                .validate_computers(registry.version)
+                .map_err(|_| denied())
         })
     }
 
@@ -554,6 +627,7 @@ impl NodeRegistry {
                         guest: None,
                         state: BootState::Stopped,
                         archive_sha256: None,
+                        archive_revision: None,
                         revoked_at: Some(now),
                     });
                 }

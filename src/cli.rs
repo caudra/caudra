@@ -620,7 +620,7 @@ pub enum Command {
         /// links to every paired hub
         #[arg(long = "hub", value_name = "HUB")]
         hubs: Vec<String>,
-        #[arg(long = "forward-computer", value_name = "HUB_ID:COMPUTER_ID", value_parser = parse_forwarding, help = "Let this hub enroll and connect to this computer while the node runs. Repeat for more computers")]
+        #[arg(long = "forward-computer", value_name = "HUB_ID:COMPUTER_ID", value_parser = parse_forwarding, help = "Let this hub enroll the computer, connect to its node and select a cached node update while the computer is stopped. Repeat for more computers")]
         forwarding: Vec<(NodeId, ComputerId)>,
         /// What a hub lists this machine as when it links for the first
         /// time, the host name by default. A rename on the hub wins

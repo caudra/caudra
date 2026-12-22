@@ -39,6 +39,7 @@ const EXCHANGE: Duration = Duration::from_secs(15);
 #[serde(deny_unknown_fields)]
 struct Target {
     binding: ComputerBinding,
+    archive_sha256: [u8; 32],
     epoch: Counter,
     build: String,
 }
@@ -46,6 +47,7 @@ struct Target {
 impl Target {
     fn advance(&mut self, current: Self) -> Result<()> {
         if current.binding.boot < self.binding.boot
+            || current.archive_sha256 != self.archive_sha256
             || current.epoch != self.epoch
             || current.build != self.build
         {
@@ -85,6 +87,7 @@ pub(in crate::link) struct Forwarding {
     service: Arc<ComputerService>,
     allowed: BTreeSet<ComputerId>,
     slots: Semaphore,
+    enrollment_slots: Semaphore,
 }
 
 impl Forwarding {
@@ -133,11 +136,17 @@ impl Forwarding {
             policy: policy?.0.clone(),
             service: served.node.local_computers()?,
             slots: Semaphore::new(MAX_TUNNELS),
+            enrollment_slots: Semaphore::new(MAX_TUNNELS),
         }))
     }
 
     pub(in crate::link) async fn serve(self: Arc<Self>, responder: Responder, enrollment: bool) {
-        let Ok(_slot) = self.slots.try_acquire() else {
+        let slots = if enrollment {
+            &self.enrollment_slots
+        } else {
+            &self.slots
+        };
+        let Ok(_slot) = slots.try_acquire() else {
             let _ = responder.refuse(CloseCode::PolicyDenied);
             return;
         };
@@ -151,11 +160,18 @@ impl Forwarding {
             _ = guard.revoked() => (),
             () = self.ownership_lost() => (),
             result = async {
-                if enrollment {
-                    timeout(PAIR_LIMIT, self.enrollment(responder)).await.map_err(|_| LinkError::Timeout)?
+                let mut channel = responder.accept().await?;
+                let result = if enrollment {
+                    timeout(PAIR_LIMIT, self.enrollment(&mut channel)).await.unwrap_or(Err(LinkError::Timeout))
                 } else {
-                    self.forward(responder).await
+                    self.forward(&mut channel).await
+                };
+                if let Err(error) = &result {
+                    let _ = channel.abort(error.close_code());
+                } else {
+                    channel.close().await?;
                 }
+                result
             } => {
                 if let Err(error) = result {
                     tracing::debug!(%error, "computer tunnel ended");
@@ -177,9 +193,8 @@ impl Forwarding {
         }
     }
 
-    async fn forward(&self, responder: Responder) -> Result<()> {
-        let mut channel = responder.accept().await?;
-        let mut target: Target = timeout(EXCHANGE, read_json(&mut channel, MAX_FRAME))
+    async fn forward(&self, channel: &mut Channel) -> Result<()> {
+        let mut target: Target = timeout(EXCHANGE, read_json(channel, MAX_FRAME))
             .await
             .map_err(|_| LinkError::Timeout)??;
         let (hub, host) = (self.hub, self.host);
@@ -207,6 +222,7 @@ impl Forwarding {
         })
         .await??;
         if boot < target.binding.boot
+            || node.archive_sha256 != target.archive_sha256
             || node.revision != target.binding.revision
             || node.expires_at != target.binding.expires_at
         {
@@ -218,7 +234,7 @@ impl Forwarding {
             .check_node_boot(&name, &node, boot)
             .await
             .map_err(|_| denied())?;
-        let proof = timeout(EXCHANGE, offer(&mut channel, &target))
+        let proof = timeout(EXCHANGE, offer(channel, &target))
             .await
             .map_err(|_| LinkError::Timeout)??;
         let process = timeout(
@@ -232,7 +248,7 @@ impl Forwarding {
             biased;
             () = invalidated(&computers, &node, &name, boot) => Err(denied()),
             result = async {
-                write_json(&mut channel, &target, MAX_FRAME).await?;
+                write_json(channel, &target, MAX_FRAME).await?;
                 relay(channel.compat(), process).await?;
                 Ok(())
             } => result,
@@ -297,6 +313,7 @@ impl LinkHub {
     pub(super) async fn connect_remote(
         &self,
         binding: &ComputerBinding,
+        archive_sha256: [u8; 32],
         version: String,
     ) -> Result<()> {
         if binding.hub != self.own_id() || binding.host == binding.hub {
@@ -314,6 +331,7 @@ impl LinkHub {
         }
         let mut target = Target {
             binding: binding.clone(),
+            archive_sha256,
             epoch,
             build: version.clone(),
         };
@@ -398,6 +416,7 @@ mod tests {
     use crate::test_server::private_dir;
 
     const BUILD: &str = "fixture+revision";
+    const DIGEST: [u8; 32] = [3; 32];
     const ADDRESS: &str = "ws://127.0.0.1/link";
 
     fn binding(hub: NodeId, host: NodeId) -> ComputerBinding {
@@ -415,6 +434,7 @@ mod tests {
     fn only_a_newer_boot_of_the_same_enrollment_can_replace_the_target() {
         let target = Target {
             binding: binding(NodeId::generate(), NodeId::generate()),
+            archive_sha256: DIGEST,
             epoch: Counter(1),
             build: BUILD.into(),
         };
@@ -428,6 +448,7 @@ mod tests {
         };
         reject(|t| t.epoch.0 += 1);
         reject(|t| t.build.push('x'));
+        reject(|t| t.archive_sha256[0] += 1);
         reject(|t| t.binding.boot = 0);
         reject(|t| t.binding.revision += 1);
         reject(|t| t.binding.host = NodeId::generate());
@@ -491,7 +512,8 @@ mod tests {
             while hub.forwarding_link(binding.host).is_err() {
                 yield_now().await;
             }
-            registry.reserve_computer(&binding, now_ms()).unwrap();
+            registry.reserve(&binding, Some(DIGEST), now_ms()).unwrap();
+            registry.confirm_remote(&binding, DIGEST, now_ms()).unwrap();
             let (ready, reached) = oneshot::channel();
             let answering = async {
                 let (header, responder) = outer.accept().await.unwrap();
@@ -501,6 +523,7 @@ mod tests {
                 let mut request: Target = read_json(&mut channel, MAX_FRAME).await.unwrap();
                 assert_eq!(request.epoch, epoch);
                 assert_eq!(request.binding, binding);
+                assert_eq!(request.archive_sha256, DIGEST);
                 request.binding.boot += 1;
                 let proof = offer(&mut channel, &request).await.unwrap().unwrap();
                 write_json(&mut channel, &request, MAX_FRAME).await.unwrap();
@@ -555,8 +578,11 @@ mod tests {
                         .unwrap();
                 }
             };
-            let (result, (), ()) =
-                tokio::join!(hub.connect_remote(&binding, BUILD.into()), answering, end);
+            let (result, (), ()) = tokio::join!(
+                hub.connect_remote(&binding, DIGEST, BUILD.into()),
+                answering,
+                end
+            );
             if !lost {
                 assert!(matches!(result, Err(LinkError::Closed(CloseCode::Revoked))));
             }
