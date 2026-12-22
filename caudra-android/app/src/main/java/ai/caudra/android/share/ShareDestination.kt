@@ -11,6 +11,7 @@ import ai.caudra.android.files.ROOT
 import ai.caudra.android.files.parentOf
 import ai.caudra.android.files.workbenchId
 import ai.caudra.android.key
+import ai.caudra.android.HubAvatar
 import ai.caudra.android.label
 import ai.caudra.android.network.Server
 import ai.caudra.android.network.Session
@@ -222,7 +223,9 @@ private fun location(place: Place, folder: String) = if (folder == ROOT) place.r
 
 @Composable
 private fun Hub(model: HubModel, state: HubState, server: Server, choose: (() -> Unit)?) {
-    ListItem({ Text(server.label(state.servers)) }, if (choose == null) Modifier else Modifier.clickable(onClick = choose),
+    val profile = model.profiles.display(server)
+    ListItem({ Text(profile.label(state.servers.map(model.profiles::display))) }, if (choose == null) Modifier else Modifier.clickable(onClick = choose),
+        leadingContent = { HubAvatar(profile.name, model.profiles.color(server)) },
         supportingContent = { Text(model.client.lastOrigin(server).orEmpty()) },
         trailingContent = { if (choose != null && state.active == server) Text("Change", color = MaterialTheme.colorScheme.primary) })
 }

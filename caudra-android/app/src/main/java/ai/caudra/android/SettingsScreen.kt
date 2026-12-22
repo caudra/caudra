@@ -32,7 +32,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ChatBubbleOutline
-import androidx.compose.material.icons.rounded.Computer
+import androidx.compose.material.icons.rounded.Hub
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.NotificationsNone
@@ -115,14 +115,14 @@ internal class PhonePreferences(context: Context) {
 private enum class Page(val title: String, val icon: ImageVector) {
     Appearance("Appearance", Icons.Rounded.Palette), Chat("Chat", Icons.Rounded.ChatBubbleOutline),
     Terminal("Terminal", Icons.Rounded.Terminal), Lock("App lock", Icons.Rounded.Lock), Notifications("Notifications", Icons.Rounded.NotificationsNone),
-    Privacy("Privacy", Icons.Rounded.Shield), Storage("Storage", Icons.Rounded.Folder), Connection("Connection", Icons.Rounded.Computer),
+    Privacy("Privacy", Icons.Rounded.Shield), Storage("Storage", Icons.Rounded.Folder), Connection("Connection", Icons.Rounded.Hub),
 }
 
 @Composable
 internal fun SettingsScreen(
     hub: String, offline: Boolean, origin: String?, push: PushStatus, previews: Boolean,
     update: (PhoneOptions) -> Unit, keep: (Boolean) -> Unit, reconnect: () -> Unit, forget: () -> Unit,
-    alerts: Boolean, close: () -> Unit, notifications: @Composable () -> Unit,
+    alerts: Boolean, close: () -> Unit, appearance: @Composable () -> Unit = {}, notifications: @Composable () -> Unit,
 ) {
     val phone = LocalPhone.current
     val access by LocalContext.current.vault.access.collectAsState()
@@ -191,7 +191,10 @@ internal fun SettingsScreen(
                                 Page.Notifications -> notifications()
                                 Page.Privacy -> PrivacySettings(phone, update)
                                 Page.Storage -> OfflinePreviews(hub, previews, keep)
-                                Page.Connection -> Connection(hub, origin, offline, reconnect, forget)
+                                Page.Connection -> {
+                                    appearance()
+                                    Connection(hub, origin, offline, reconnect, forget)
+                                }
                             }
                         }
                     }

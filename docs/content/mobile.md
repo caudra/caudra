@@ -37,6 +37,8 @@ On Android 17 or later, allow local network access when you pair over a LAN. The
 | Forget a hub on this phone | Tap the hub name, then `Settings` > `Connection` > `Forget this hub`. This also deletes its drafts and queued messages on the phone |
 | Revoke a sign-in on the server | Sign the device out in [Devices](/docs/serve/sign-in/#devices) |
 | Switch hubs | Tap the hub name at the top of `Home` |
+| Give a hub a nickname and color on this phone | Tap the hub name, then `Settings` > `Connection` > `Nickname and color` |
+| Lock the app immediately | If app lock is on, tap the hub name, then `Lock now` |
 | Pair another hub | Tap `Connect another hub` in the same list |
 
 ### Pair a server the app already has

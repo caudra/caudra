@@ -1,5 +1,6 @@
 package ai.caudra.android.notifications
 
+import ai.caudra.android.HubProfiles
 import ai.caudra.android.LockLifecycle
 import ai.caudra.android.PhonePreferences
 import ai.caudra.android.TodoProgress
@@ -280,7 +281,8 @@ internal object TrackerDeck {
     }
 
     fun sessions(context: Context): Flow<List<TrackedSession>> = flow {
-        val servers = runCatching { context.vault.read().map { it.server } }.getOrDefault(emptyList())
+        val profiles = HubProfiles(context)
+        val servers = runCatching { context.vault.read().map { profiles.display(it.server) } }.getOrDefault(emptyList())
         val labels = servers.associate { it.id to it.label(servers) }
         val store = LiveStore(context)
         while (true) {

@@ -29,6 +29,8 @@ import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.MoreVert
+import androidx.compose.material.icons.rounded.AltRoute
+import androidx.compose.material.icons.rounded.StopCircle
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
@@ -254,8 +256,10 @@ private fun AgentMenu(agent: Child, draft: String, send: (ChildAction) -> Unit) 
     Box {
         IconButton({ expanded = true }) { Icon(Icons.Rounded.MoreVert, "Agent actions") }
         DropdownMenu(expanded, { expanded = false }) {
-            if (agent.canGuide) DropdownMenuItem({ Text(REDIRECT) }, { expanded = false; redirect = draft })
-            if (agent.canStop) DropdownMenuItem({ Text(STOP_AGENT, color = MaterialTheme.colorScheme.error) }, { expanded = false; stop = true })
+            if (agent.canGuide) DropdownMenuItem({ Text(REDIRECT) }, { expanded = false; redirect = draft },
+                leadingIcon = { Icon(Icons.Rounded.AltRoute, null) })
+            if (agent.canStop) DropdownMenuItem({ Text(STOP_AGENT, color = MaterialTheme.colorScheme.error) }, { expanded = false; stop = true },
+                leadingIcon = { Icon(Icons.Rounded.StopCircle, null, tint = MaterialTheme.colorScheme.error) })
         }
     }
     if (stop) AlertDialog(

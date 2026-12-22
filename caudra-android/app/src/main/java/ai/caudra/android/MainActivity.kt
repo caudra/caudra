@@ -53,7 +53,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Apps
-import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Inbox
@@ -63,12 +62,10 @@ import androidx.compose.material.icons.rounded.Workspaces
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationRail
@@ -131,6 +128,7 @@ class MainActivity : GuardedActivity() {
             CompositionLocalProvider(LocalPhone provides model.phone.value) {
                 GuardedContent {
                     val state by model.state.collectAsStateWithLifecycle()
+                    val access by vault.access.collectAsStateWithLifecycle()
                     val server = state.active
                     when {
                         !state.ready || (state.busy && !state.pairing) -> Loading()
@@ -142,7 +140,7 @@ class MainActivity : GuardedActivity() {
                             LaunchedEffect(problem) { problem?.let { Toast.makeText(this@MainActivity, it.message, Toast.LENGTH_LONG).show() } }
                             if (drafts == null) Loading() else CompositionLocalProvider(LocalDrafts provides drafts.orEmpty()) {
                                 WithAlertSettings(model.client, server) {
-                                    WithSessionFollows(model.push, server) { Dashboard(model, state, server) }
+                                    WithSessionFollows(model.push, server) { Dashboard(model, state, server, if (access.enabled) ::lockNow else null) }
                                 }
                             }
                         }
@@ -222,7 +220,9 @@ private fun Loading() {
 }
 
 @Composable
-private fun Dashboard(model: HubModel, state: HubState, server: Server) {
+private fun Dashboard(model: HubModel, state: HubState, server: Server, lock: (() -> Unit)?) {
+    val profile = model.profiles.display(server)
+    val name = profile.label(state.servers.map(model.profiles::display))
     var tab by rememberSaveable { mutableStateOf(Tab.Home) }
     var filter by rememberSaveable { mutableStateOf(Filter.All) }
     var menu by remember { mutableStateOf(false) }
@@ -417,12 +417,12 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server) {
             }
             Overlay.Settings, Overlay.Notifications -> {
                 val status by model.push.status.collectAsStateWithLifecycle()
-                val name = server.label(state.servers)
                 SettingsScreen(
                     hub = name, offline = state.offline, origin = model.client.lastOrigin(server), push = status,
                     previews = state.keepPreviews, update = model.phone::update, keep = { model.previews(server, it) },
                     reconnect = model::refresh, forget = { model.forget(server) }, alerts = destination == Overlay.Notifications,
                     close = { overlay = null },
+                    appearance = { HubAppearance(server, model.profiles) },
                 ) { Notifications(model.push, name) }
             }
             Overlay.Inbox -> holder.SaveableStateProvider(Overlay.Inbox) {
@@ -446,7 +446,7 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server) {
         model.refresh()
     }
     if (tab == Tab.Home && selected == null && !menu && state.link == null && !state.offline && state.sessions != null) {
-        NotificationSetup(model.push, server.label(state.servers)) { overlay = Overlay.Notifications }
+        NotificationSetup(model.push, name) { overlay = Overlay.Notifications }
     }
     val start: (String?) -> Unit = { destinationKey = it; selected = "" }
     val select: (Tab) -> Unit = { tab = it; selected = null; fromInbox = false }
@@ -468,7 +468,8 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server) {
                         Column(Modifier.weight(1f).windowInsetsPadding(insets).widthIn(max = 780.dp).align(Alignment.CenterHorizontally)) {
                             Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                                 TextButton({ menu = true }, Modifier.weight(1f, fill = false)) {
-                                    Text(server.label(state.servers), Modifier.weight(1f, fill = false), style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                    HubAvatar(profile.name, model.profiles.color(server), compact = true)
+                                    Text(name, Modifier.weight(1f, fill = false).padding(start = 8.dp), style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
                                     Icon(Icons.Rounded.ExpandMore, "Switch hub")
                                 }
                                 Row {
@@ -499,7 +500,7 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server) {
                                         }, state.terminal?.title) { overlay = Overlay.ResumeTerminal }
                                         else -> Workspace(sessions, filter, { filter = it }, ::open, { row, action -> change(row, action) },
                                             { overlay = Overlay.Archived }, workspaceTarget, { workspaceTarget = it }, projectRefresh, { files = it }, initialProjects = projects, board = ::openBoard) {
-                                            catalog(server.name) { model.client.request(server, "GET", it) }
+                                            catalog(name) { model.client.request(server, "GET", it) }
                                         }
                                     }
                                 }
@@ -539,8 +540,10 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server) {
             }
         }
     }
-    if (menu) Servers(state.servers, server, model.client::lastOrigin, { menu = false }, { menu = false; model.select(it) },
-        { menu = false; model.pairing(true) }, { menu = false; overlay = Overlay.Settings })
+    if (menu) HubSwitcher(state, server, model.profiles, model.client::lastOrigin, dismiss = { menu = false },
+        select = { menu = false; model.select(it) }, reconnect = { menu = false; model.refresh() },
+        settings = { menu = false; overlay = Overlay.Settings }, add = { menu = false; model.pairing(true) },
+        lock = lock?.let { now -> { menu = false; now() } })
 }
 
 @Composable
@@ -556,29 +559,4 @@ private fun QueuedChats(held: List<Session>, open: (Session) -> Unit) {
                 held.forEach { row -> TextButton({ open(row) }) { Text(row.title) } }
             }
         }, confirmButton = { TextButton({ choosing = false }) { Text("Close") } })
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun Servers(servers: List<Server>, current: Server, lastOrigin: (Server) -> String?, dismiss: () -> Unit, select: (Server) -> Unit, add: () -> Unit, settings: () -> Unit) {
-    ModalBottomSheet(onDismissRequest = dismiss) {
-        Column(Modifier.verticalScroll(rememberScrollState())) {
-            Row(Modifier.fillMaxWidth().padding(horizontal = 24.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text("Hubs", Modifier.weight(1f), style = MaterialTheme.typography.headlineSmall)
-                TextButton(settings) { Text("Settings") }
-            }
-            servers.forEach { server ->
-                TextButton({ if (current.id == server.id) dismiss() else select(server) }, Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
-                    Column(Modifier.weight(1f)) {
-                        Text(server.label(servers), style = MaterialTheme.typography.titleMedium)
-                        if (servers.any { it.id != server.id && it.name == server.name }) {
-                            lastOrigin(server)?.let { Text(it, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium) }
-                        }
-                    }
-                    if (current.id == server.id) Icon(Icons.Rounded.Check, "Selected")
-                }
-            }
-            TextButton(add, Modifier.padding(horizontal = 16.dp)) { Text("Connect another hub") }
-        }
-    }
 }

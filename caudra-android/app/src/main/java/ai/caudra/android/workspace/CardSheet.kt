@@ -1,5 +1,6 @@
 package ai.caudra.android.workspace
 
+import ai.caudra.android.ActionLabel
 import ai.caudra.android.chat.Markdown
 import ai.caudra.android.network.ServerError
 import androidx.activity.compose.BackHandler
@@ -13,7 +14,17 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AccountTree
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.ArrowDownward
+import androidx.compose.material.icons.rounded.ArrowUpward
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.SwapHoriz
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -145,10 +156,10 @@ internal fun CardSheet(
                             val position = rows.indexOfFirst { it.id == card.id }
                             if (position >= 0) FlowRow {
                                 rows.getOrNull(position - 1)?.let { previous ->
-                                    TextButton({ submit { api.move(place, card, lane.id, before = previous.id) } }, enabled = !saving) { Text("Move up") }
+                                    TextButton({ submit { api.move(place, card, lane.id, before = previous.id) } }, enabled = !saving) { ActionLabel(Icons.Rounded.ArrowUpward, "Move up") }
                                 }
                                 rows.getOrNull(position + 1)?.let { next ->
-                                    TextButton({ submit { api.move(place, card, lane.id, after = next.id) } }, enabled = !saving) { Text("Move down") }
+                                    TextButton({ submit { api.move(place, card, lane.id, after = next.id) } }, enabled = !saving) { ActionLabel(Icons.Rounded.ArrowDownward, "Move down") }
                                 }
                             }
                             for (destination in board.lanes) {
@@ -163,11 +174,13 @@ internal fun CardSheet(
                             Text(card.title, style = MaterialTheme.typography.headlineSmall)
                             if (card.labels.isNotEmpty()) Text(card.labels.joinToString(" · "), color = MaterialTheme.colorScheme.primary)
                             FlowRow {
-                                TextButton({ panel.step = CardStep.Edit }, enabled = !saving) { Text("Edit") }
+                                TextButton({ panel.step = CardStep.Edit }, enabled = !saving) { ActionLabel(Icons.Rounded.Edit, "Edit") }
                                 if (board.lanes.size > 1 || board.inLane(lane.id).size > 1) {
-                                    TextButton({ panel.step = CardStep.Move }, enabled = !saving) { Text("Move") }
+                                    TextButton({ panel.step = CardStep.Move }, enabled = !saving) { ActionLabel(Icons.Rounded.SwapHoriz, "Move") }
                                 }
-                                TextButton({ deleting = true }, enabled = !saving) { Text("Delete", color = MaterialTheme.colorScheme.error) }
+                                TextButton({ deleting = true }, enabled = !saving, colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) {
+                                    ActionLabel(Icons.Rounded.DeleteOutline, "Delete")
+                                }
                             }
                             if (card.description.isNotBlank()) Markdown(card.description)
                         }
@@ -176,13 +189,15 @@ internal fun CardSheet(
             }
             if (panel.step == CardStep.Edit) {
                 Button({ submit { api.save(place, card, lane.id, panel.title, panel.description, panel.values) } }, Modifier.fillMaxWidth(),
-                    enabled = !saving && panel.title.isNotBlank() && panel.dirty) { Text(if (card == null) "Create card" else "Save changes") }
+                    enabled = !saving && panel.title.isNotBlank() && panel.dirty) {
+                    if (card == null) ActionLabel(Icons.Rounded.Add, "Create card") else ActionLabel(Icons.Rounded.Check, "Save changes")
+                }
             } else if (panel.step == CardStep.Read && card != null && !lane.done) {
                 val item = card.item(place, lane.name)
                 if (launched(item)) Text("Session started. Find it in Workspace.")
                 else FlowRow {
-                    Button({ start(item, false) }, enabled = !saving) { Text("Start session") }
-                    if (place.tree != null) TextButton({ start(item, true) }, enabled = !saving) { Text("Start in new worktree") }
+                    Button({ start(item, false) }, enabled = !saving) { ActionLabel(Icons.Rounded.PlayArrow, "Start session") }
+                    if (place.tree != null) TextButton({ start(item, true) }, enabled = !saving) { ActionLabel(Icons.Rounded.AccountTree, "Start in new worktree") }
                 }
             }
         }

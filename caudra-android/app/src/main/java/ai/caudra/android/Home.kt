@@ -42,6 +42,7 @@ import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.FrontHand
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.NotificationsActive
+import androidx.compose.material.icons.rounded.NotificationsOff
 import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.PendingActions
 import androidx.compose.material.icons.rounded.Search
@@ -307,16 +308,16 @@ private fun SessionActions(session: Session, menu: MutableState<Boolean>, follow
             if (follow != null) DropdownMenuItem(text = { Text(follow.label) }, enabled = follow.enabled, onClick = {
                 menu.value = false
                 follow.click()
-            })
+            }, leadingIcon = { Icon(if (follow.following) Icons.Rounded.NotificationsOff else Icons.Rounded.NotificationsActive, null) })
             if (arrange != null) {
                 DropdownMenuItem(text = { Text(session.pinLabel) }, onClick = {
                     menu.value = false
                     arrange(session, SessionChange.Pin)
-                })
+                }, leadingIcon = { Icon(Icons.Rounded.PushPin, null) })
                 DropdownMenuItem(text = { Text(ARCHIVE) }, enabled = session.archivable, onClick = {
                     menu.value = false
                     arrange(session, SessionChange.Archive)
-                })
+                }, leadingIcon = { Icon(Icons.Rounded.Archive, null) })
             }
         }
     }
