@@ -463,6 +463,7 @@ impl AsideRun {
             | AgentEvent::Decision(_)
             | AgentEvent::DecisionPending(_)
             | AgentEvent::DecisionSettled(_)
+            | AgentEvent::PromptProgress { .. }
             | AgentEvent::ToolAnnotation { .. }
             | AgentEvent::ToolOutput { .. } => {
                 self.cards
@@ -1111,6 +1112,7 @@ mod tests {
     )); "tool_decision")]
     #[test_case(AgentEvent::ToolOutput { id: TOOL_CALL_ID.into(), content: READ.into() }; "tool_output")]
     #[test_case(AgentEvent::ToolAnnotation { id: TOOL_CALL_ID.into(), annotation: SUMMARY.into() }; "tool_annotation")]
+    #[test_case(AgentEvent::PromptProgress { processed: 1_000, total: 4_000, cache: 500 }; "prompt_progress")]
     fn an_aside_wraps_the_main_tool_notice_without_publishing_it_to_chat(event: AgentEvent) {
         let (outbound, frames) = Outbound::channel();
         outbound.structured(true);
@@ -1285,6 +1287,23 @@ mod tests {
         };
         assert_eq!(notice["sessionId"], INCOGNITO_SESSION);
         assert!(notice["runId"].is_null());
+    }
+
+    #[test]
+    fn an_incognito_run_tells_how_much_of_the_prompt_was_read() {
+        let mut steps = IncognitoSteps::new(Arc::default(), Path::new(FIXTURE_CWD));
+        let told = steps.steps(&AgentEvent::PromptProgress {
+            processed: 1_000,
+            total: 4_000,
+            cache: 500,
+        });
+        let [Update::Event { notification }] = &told[..] else {
+            panic!("expected one notice of the progress")
+        };
+        assert_eq!(
+            notification["event"],
+            json!({"type": "prompt_progress", "processed": 1_000, "total": 4_000, "cache": 500})
+        );
     }
 
     #[test]
