@@ -35,6 +35,7 @@ const UNREPORTED: &str =
 const NO_FOLLOWERS: &str = "no computers";
 const UNREVIEWED: &str = "held back: it gives computers nobody reviewed more access. Review them with: caudra serve firewall review";
 const RETRYING: &str = "(retrying automatically)";
+const ASSIGNED_TO_ALL: &str = "Assigned to all managed machines.";
 const NOT_GIVEN_BACK: &str =
     "Its computers keep using the machine's own profile. Try giving it the hub's again with:";
 
@@ -209,11 +210,14 @@ pub fn create_hub_firewall(
             REQUEST_TIMEOUT,
         )
         .map_err(refused)?;
-    Ok(format!(
-        "Added {}. Give it to machines with: caudra serve firewall assign {} NODE...",
-        profile_line(&saved.profile),
-        saved.profile.id
-    ))
+    let added = profile_line(&saved.profile);
+    Ok(match all_nodes {
+        true => format!("Added {added}. {ASSIGNED_TO_ALL}"),
+        false => format!(
+            "Added {added}. Give it to machines with: caudra serve firewall assign {} NODE...",
+            saved.profile.id
+        ),
+    })
 }
 
 /// What saving `edit` of hub profile `id` does to computers, as each machine last said: with

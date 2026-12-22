@@ -358,11 +358,14 @@ caudra serve firewall list
 | `list` | Show each hub profile with the machines that hold it and whether each applied it |
 | `show <ID>` | Show a profile's rules and the computers each machine applied it to |
 | `create <NAME>` | Add a profile. `--all` gives it to the hub and every machine it manages, including ones it manages later |
-| `edit <ID>` | Rename a profile with `--name` or replace its rules. Every machine that holds it applies the change |
+| `edit <ID>` | Rename a profile with `--name` or replace its rules. Every machine that holds it applies the change. Rules that let computers reach more list those computers first and ask to save. Outside a terminal, add `--confirm` |
+| `review <ID>` | List the computers whose machines kept a profile's old rules because nobody reviewed them, then save so they take the new rules. Outside a terminal, add `--confirm` |
 | `assign <ID> <NODE>...` | Give a profile to machines. `--all` gives it to every machine instead |
 | `withdraw <ID> <NODE>...` | Take a profile off machines, which keep its rules as a detached profile. `--all` stops giving it to every machine, and only the machines it was assigned to by name keep it |
 | `remove <ID>` | Delete a profile. Machines that held it keep its rules as a detached profile |
 | `import <NODE>:<NAME>` | Move a machine's own profile to the hub, which gives it back to that machine. Its computers keep the same access |
+
+`assign` and `import` exit with status 1 when a machine refuses the profile. After a refused `import`, the hub keeps the profile and the machine keeps its own.
 
 `create` and `edit` take `--policy` as [`caudra computer firewall`](#computer-firewalls) does, or `--policy-file <PATH>` with a JSON policy. A profile made from presets keeps their names.
 
