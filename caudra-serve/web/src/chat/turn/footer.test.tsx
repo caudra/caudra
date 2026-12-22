@@ -30,7 +30,7 @@ const USED: ChatEvent = {
   notification: {
     sessionId: "s",
     runId: 1,
-    event: { type: "turnUsage", usage: { input_tokens: 12_400, output_tokens: 820, cache_creation_input_tokens: 300, cache_read_input_tokens: 9_000 }, costUsd: 0.04, model: "test/model", provider: "test" },
+    event: { type: "turnUsage", usage: { input_tokens: 12_400, output_tokens: 820, reasoning_output_tokens: 230, cache_creation_input_tokens: 300, cache_read_input_tokens: 9_000 }, costUsd: 0.04, model: "test/model", provider: "test" },
   },
 }
 
@@ -103,7 +103,7 @@ test("the turn details action reveals duration, model and exact billed counts", 
   expect(summary.getAttribute("aria-expanded")).toBe("true")
   expect(details?.querySelector("p")?.textContent).toBe(`${TURN_DETAILS} · <0.1s`)
   expect([...details!.querySelectorAll("dt, dd")].map((cell) => cell.textContent)).toEqual([
-    TURN_LABELS.model, "test/model", TURN_LABELS.input, "12,400", TURN_LABELS.cacheRead, "9,000", TURN_LABELS.cacheWrite, "300", TURN_LABELS.output, "820", TURN_LABELS.cost, "$0.04",
+    TURN_LABELS.model, "test/model", TURN_LABELS.input, "12,400", TURN_LABELS.cacheRead, "9,000", TURN_LABELS.cacheWrite, "300", TURN_LABELS.output, "820", TURN_LABELS.reasoning, "230", TURN_LABELS.cost, "$0.04",
   ])
 })
 

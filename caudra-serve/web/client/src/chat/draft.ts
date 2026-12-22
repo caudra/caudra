@@ -46,6 +46,13 @@ function ownEntities(draft: Draft) {
   draft.ownsEntities = true
 }
 
+export function removeItem(draft: Draft, key: string) {
+  ownEntities(draft)
+  delete draft.entities[key]
+  draft.turns.removeItem(key)
+  draft.session.revision++
+}
+
 /** Stores `item` apart from the turns. */
 function keep(draft: Draft, item: ChatItem) {
   ownEntities(draft)

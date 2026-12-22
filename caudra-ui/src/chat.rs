@@ -274,6 +274,10 @@ impl Chat {
                 self.messages_panel.clear_prompt_progress();
                 self.messages_panel.thinking_delta(&text);
             }
+            AgentEvent::ThinkingProgress { estimated_tokens } => {
+                self.messages_panel.clear_prompt_progress();
+                self.messages_panel.thinking_progress(estimated_tokens);
+            }
             AgentEvent::ThinkingBoundary => self.messages_panel.thinking_boundary(),
             AgentEvent::TextDelta { text } => {
                 self.messages_panel.clear_prompt_progress();
@@ -4545,6 +4549,32 @@ pub(crate) mod tests {
         chat.flush();
         assert_eq!(chat.message_count(), 4);
         assert_eq!(chat.last_message_text(), "new");
+    }
+
+    #[test_case(AgentEvent::ThinkingBoundary ; "block_stop")]
+    #[test_case(AgentEvent::TextDelta { text: "answer".into() } ; "answer_text")]
+    #[test_case(AgentEvent::CompactionDone { rewrite_generation: 1 } ; "flush")]
+    fn an_empty_thinking_block_shows_progress_without_leaving_a_message(end: AgentEvent) {
+        const ESTIMATE: u64 = 1_350;
+        let mut chat = chat();
+        chat.handle_event(
+            AgentEvent::ThinkingProgress {
+                estimated_tokens: None,
+            },
+            None,
+        );
+        chat.handle_event(
+            AgentEvent::ThinkingProgress {
+                estimated_tokens: Some(ESTIMATE),
+            },
+            None,
+        );
+        assert!(chat.messages_panel.thinking_is_live());
+
+        chat.handle_event(end, None);
+
+        assert!(!chat.messages_panel.thinking_is_live());
+        assert_eq!(chat.message_count(), 0);
     }
 
     fn turn_complete(text: &str, purpose: LedgerPurpose) -> AgentEvent {

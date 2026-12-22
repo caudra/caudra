@@ -8,6 +8,7 @@ export type TurnState = "running" | "finished" | "failed" | "cancelled"
 export interface UsageTotals {
   inputTokens: number
   outputTokens: number
+  reasoningTokens?: number
   cacheReadTokens: number
   cacheWriteTokens: number
   costUsd: number
@@ -56,6 +57,7 @@ export interface TurnsEdit {
   begin(key: string, state: TurnState, at: number | null): void
   /** Adds an item to the last turn, which starts without a prompt when there is none. */
   append(key: string): void
+  removeItem(key: string): void
   /** Notes that the item changed. */
   touch(key: string): void
   /** A run started: the last turn runs if it has not worked yet, else a turn without a prompt starts. */
@@ -85,9 +87,11 @@ export const NO_TURNS: Turns = { order: [], byId: {}, owner: {}, revs: {}, minte
 const TURN_PREFIX = "turn:"
 
 export function addUsage(totals: UsageTotals, change: UsageTotals, sign: 1 | -1 = 1): UsageTotals {
+  const reasoningTokens = (totals.reasoningTokens ?? 0) + sign * (change.reasoningTokens ?? 0)
   return {
     inputTokens: totals.inputTokens + sign * change.inputTokens,
     outputTokens: totals.outputTokens + sign * change.outputTokens,
+    ...(reasoningTokens ? { reasoningTokens } : {}),
     cacheReadTokens: totals.cacheReadTokens + sign * change.cacheReadTokens,
     cacheWriteTokens: totals.cacheWriteTokens + sign * change.cacheWriteTokens,
     costUsd: totals.costUsd + sign * change.costUsd,
@@ -203,12 +207,13 @@ export function editTurns(turns: Turns): TurnsEdit {
     revs[id] = (revs[id] ?? 0) + 1
   }
 
-  function assign(key: string, id: string) {
+  function assign(key: string, id: string | null) {
     if (!own.owner) {
       owner = { ...owner }
       own.owner = true
     }
-    owner[key] = id
+    if (id === null) delete owner[key]
+    else owner[key] = id
   }
 
   function items(id: string): string[] {
@@ -265,6 +270,13 @@ export function editTurns(turns: Turns): TurnsEdit {
       const id = last()?.id ?? start(null, "finished", null)
       items(id).push(key)
       assign(key, id)
+      bump(id)
+    },
+    removeItem(key) {
+      const id = owner[key]
+      change(id, { items: byId[id].items.filter((kept) => kept !== key) })
+      ownItems.add(id)
+      assign(key, null)
       bump(id)
     },
     touch(key) {

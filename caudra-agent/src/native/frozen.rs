@@ -12,8 +12,8 @@ use serde_json::Value;
 use super::NATIVE_PROTOCOL_VERSION;
 
 /// The version the recorded samples are of.
-pub const FROZEN_VERSION: u32 = 1;
-pub const MOVE_THE_VERSION: &str = "the native v1 wire changed: update its samples, or move NATIVE_PROTOCOL_VERSION once a release shipped it";
+pub const FROZEN_VERSION: u32 = 2;
+pub const MOVE_THE_VERSION: &str = "the native wire changed: update its samples, or move NATIVE_PROTOCOL_VERSION once a release shipped it";
 
 /// Fails once [`NATIVE_PROTOCOL_VERSION`] moved past the recorded samples.
 pub fn assert_frozen_version() {
@@ -103,9 +103,14 @@ mod tests {
 
     #[test]
     fn every_event_reads_back_as_frozen() {
-        let sampled = read_back::<WireFrame>(FROZEN, "WireFrame", |frame| {
-            frame.pointer("/envelope/event/type")?.as_str()
-        });
+        let sampled = [FROZEN, include_str!("wire-v2.json")]
+            .into_iter()
+            .flat_map(|samples| {
+                read_back::<WireFrame>(samples, "WireFrame", |frame| {
+                    frame.pointer("/envelope/event/type")?.as_str()
+                })
+            })
+            .collect();
         assert_every_variant("WireEvent", sampled, WireEvent::VARIANTS);
     }
 

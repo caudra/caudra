@@ -3,6 +3,7 @@ import { brief } from "@/chat/budget"
 export const THINKING_LABEL = "Thinking"
 export const THOUGHT_LABEL = "Thought"
 const HEADER_SEPARATOR = ": "
+export const MAX_HEADING_CHARS = 4096
 const TITLE_FENCE = "**"
 const PARAGRAPH_BREAK = "\n\n"
 const CRLF_PARAGRAPH_BREAK = "\r\n\r\n"
@@ -37,7 +38,7 @@ function trim(text: string): string {
  * and the block's own title after either when it names itself. */
 export function thoughtHeader(title: string | null, live: boolean): string {
   const label = live ? THINKING_LABEL : THOUGHT_LABEL
-  return title === null ? label : `${label}${HEADER_SEPARATOR}${brief(title)}`
+  return title === null ? label : `${label}${HEADER_SEPARATOR}${brief(title, MAX_HEADING_CHARS)}`
 }
 
 /** A reasoning block that opens with a bold line names itself; everything

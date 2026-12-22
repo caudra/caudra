@@ -1493,6 +1493,9 @@ pub enum ProviderEvent {
     ThinkingDelta {
         text: String,
     },
+    ThinkingProgress {
+        estimated_tokens: Option<u64>,
+    },
     ThinkingBoundary,
     ToolUseStart {
         id: String,
@@ -1531,7 +1534,10 @@ impl ProviderEvent {
     pub fn is_content(&self) -> bool {
         !matches!(
             self,
-            Self::ToolAliases { .. } | Self::PromptProgress { .. } | Self::ResponseHead
+            Self::ToolAliases { .. }
+                | Self::PromptProgress { .. }
+                | Self::ThinkingProgress { .. }
+                | Self::ResponseHead
         )
     }
 }
@@ -1593,6 +1599,7 @@ pub const THINKING_USAGE: &str = "Usage: /thinking [off|adaptive|<effort level>|
 /// Claude 4.6 introduced adaptive thinking for Opus and Sonnet; every family
 /// uses it from 4.7 onward.
 const ADAPTIVE_SINCE: (u32, u32) = (4, 7);
+const SUMMARIZED_ESTIMATES_SINCE: (u32, u32) = (5, 6);
 const EARLY_ADAPTIVE_VERSION: (u32, u32) = (4, 6);
 /// From Sonnet 5 and Haiku 5.5 a request without a `thinking` field reasons,
 /// so off has to be said. Sonnet 5.5 rejects `disabled` and names
@@ -1951,6 +1958,12 @@ impl ThinkingConfig {
 
     fn omits_adaptive_thinking(model_id: &str) -> bool {
         claude_version(model_id).is_some_and(|(_, version)| version >= ADAPTIVE_SINCE)
+    }
+
+    pub(crate) fn supports_summary_estimates(model_id: &str) -> bool {
+        claude_version(model_id).is_some_and(|(family, version)| {
+            matches!(family, OPUS | SONNET) && version >= SUMMARIZED_ESTIMATES_SINCE
+        })
     }
 
     /// Off for a model that reasons when the field is absent. Only Sonnet and

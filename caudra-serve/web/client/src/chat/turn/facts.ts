@@ -16,7 +16,7 @@ export interface TurnFacts {
   sentAt?: number
 }
 
-export type BilledTokens = Pick<UsageTotals, "inputTokens" | "outputTokens" | "cacheReadTokens" | "cacheWriteTokens">
+export type BilledTokens = Pick<UsageTotals, "inputTokens" | "outputTokens" | "reasoningTokens" | "cacheReadTokens" | "cacheWriteTokens">
 
 interface Writer {
   model?: string
@@ -60,7 +60,7 @@ export function turnFacts(transcript: Pick<Transcript, "turns" | "entities">, pr
     running: turn.state === "running",
     ...writerOf(turn, transcript.entities),
     ...(usage.reports > 0
-      ? { tokens: { inputTokens: usage.inputTokens, outputTokens: usage.outputTokens, cacheReadTokens: usage.cacheReadTokens, cacheWriteTokens: usage.cacheWriteTokens } }
+      ? { tokens: { inputTokens: usage.inputTokens, outputTokens: usage.outputTokens, reasoningTokens: usage.reasoningTokens, cacheReadTokens: usage.cacheReadTokens, cacheWriteTokens: usage.cacheWriteTokens } }
       : {}),
     ...(usage.priced > 0 ? { costUsd: usage.costUsd } : {}),
     ...(durationMs === null ? {} : { durationMs }),
@@ -73,6 +73,7 @@ function sameTokens(one: BilledTokens | undefined, other: BilledTokens | undefin
   return (
     one.inputTokens === other.inputTokens &&
     one.outputTokens === other.outputTokens &&
+    one.reasoningTokens === other.reasoningTokens &&
     one.cacheReadTokens === other.cacheReadTokens &&
     one.cacheWriteTokens === other.cacheWriteTokens
   )
@@ -94,6 +95,7 @@ export const TURN_LABELS = {
   cacheRead: "Cache read",
   cacheWrite: "Cache write",
   output: "Output",
+  reasoning: "Reasoning (included in output)",
   cost: "Cost",
 }
 
@@ -118,6 +120,7 @@ export function turnDetails(facts: TurnFacts): CountFact[] {
           { label: TURN_LABELS.cacheRead, value: tokens.cacheReadTokens.toLocaleString() },
           { label: TURN_LABELS.cacheWrite, value: tokens.cacheWriteTokens.toLocaleString() },
           { label: TURN_LABELS.output, value: tokens.outputTokens.toLocaleString() },
+          ...(tokens.reasoningTokens ? [{ label: TURN_LABELS.reasoning, value: tokens.reasoningTokens.toLocaleString() }] : []),
         ]),
     ...(costUsd === undefined ? [] : [{ label: TURN_LABELS.cost, value: formatCost(costUsd) }]),
   ]

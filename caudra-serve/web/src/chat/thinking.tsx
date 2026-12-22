@@ -16,7 +16,7 @@ import { ChatRowMenu } from "#web/chat/row-menu"
 import { COPY_SKIP, THOUGHT_TITLE } from "#web/chat/selection-markdown"
 import { keepFoldInSight, STICKY_HEADER, STICKY_SCOPE } from "#web/chat/sticky"
 import { useStreaming } from "@/chat/streaming"
-import { liveReasoningSummary, reasoningSummary, thoughtHeader } from "@/chat/reasoning-summary"
+import { liveReasoningSummary, MAX_HEADING_CHARS, reasoningSummary, thoughtHeader } from "@/chat/reasoning-summary"
 import { WindowControl } from "#web/chat/tools/window"
 import "#web/chat/streaming.css"
 import "#web/chat/thinking.css"
@@ -103,13 +103,16 @@ function ThoughtBody({ body, live }: { body: string; live: boolean }) {
 export function Thinking({ item }: { item: MessageItem }) {
   const live = useStreaming(item.key)
   const [expanded, setExpanded] = useState(true)
-  const [since] = useState(Date.now)
+  const [mountedAt] = useState(Date.now)
+  const progress = live && item.thinkingProgress !== "done" ? item.thinkingProgress : undefined
+  const tokens = progress?.estimatedTokens
   const { title, body } = live ? liveReasoningSummary(item.text) : reasoningSummary(item.text)
   const header = thoughtHeader(title, live)
   const details = messageDetails(item, live ? undefined : item.durationMs)
   const detailsKey = useRowDetailsKey(details, true)
-  const foldable = live || body !== ""
-  const time = live ? <Clock since={since} /> : item.durationMs !== undefined && formatElapsed(item.durationMs)
+  const foldable = body !== ""
+  const time = live ? <Clock since={progress?.startedAt ?? mountedAt} /> : item.durationMs !== undefined && formatElapsed(item.durationMs)
+  if (!live && item.text === "") return null
   const line = (
     <>
       <span className="thought-state" data-streaming={live || undefined}>
@@ -118,10 +121,11 @@ export function Thinking({ item }: { item: MessageItem }) {
       <BrainIcon className="tool-icon" aria-hidden />
       <span className="thought-title">{header}</span>
       {time && <span className="thought-time">· {time}</span>}
+      {tokens != null && <span className="thought-estimate">· ~{tokens.toLocaleString("en-US")} {tokens === 1 ? "token" : "tokens"}</span>}
     </>
   )
   return (
-    <section className={`thought ${STICKY_SCOPE}`} data-testid="thought" data-cite={CITE_THINKING} {...{ [THOUGHT_TITLE]: title === null ? undefined : brief(title) }} {...detailsKey.row}>
+    <section className={`thought ${STICKY_SCOPE}`} data-testid="thought" data-cite={CITE_THINKING} {...{ [THOUGHT_TITLE]: title === null ? undefined : brief(title, MAX_HEADING_CHARS) }} {...detailsKey.row}>
       <div className={`thought-header ${STICKY_HEADER}`}>
         {foldable ? (
           <button

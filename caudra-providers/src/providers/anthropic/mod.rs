@@ -26,7 +26,7 @@ use crate::provider_accounts::{
     ProviderAccountSecret, QuotaWindow, ResolvedProviderAccount, WindowKind, quota,
 };
 use crate::providers::oauth::ProviderAccountStore;
-use crate::types::{THINKING_ADAPTIVE, THINKING_BUDGET};
+use crate::types::{THINKING_ADAPTIVE, THINKING_BUDGET, ThinkingConfig};
 use crate::{
     AgentError, CacheKey, Message, ProviderEvent, ProviderUsage, RequestOptions, StreamResponse,
     UsageLimit,
@@ -45,6 +45,7 @@ const FAST_MODE_BETA: &str = "fast-mode-2026-02-01";
 const BLOCK_BINDING_BETA: &str = "thinking-binding-controls-2026-08-01";
 const DROP_BLOCK: &str = "drop_block";
 const OAUTH_BETA: &str = "oauth-2025-04-20";
+const THINKING_TOKEN_BETA: &str = "thinking-token-count-2026-05-13";
 const OAUTH_MESSAGE_BETAS: &[&str] = &[
     "claude-code-20250219",
     OAUTH_BETA,
@@ -52,7 +53,7 @@ const OAUTH_MESSAGE_BETAS: &[&str] = &[
     "prompt-caching-scope-2026-01-05",
     "context-management-2025-06-27",
     "advisor-tool-2026-03-01",
-    "thinking-token-count-2026-05-13",
+    THINKING_TOKEN_BETA,
     "extended-cache-ttl-2025-04-11",
 ];
 const MONEY_EXPONENT: u32 = 2;
@@ -798,6 +799,15 @@ impl Anthropic {
         });
         let mut betas = if oauth {
             OAUTH_MESSAGE_BETAS.to_vec()
+        } else if body["thinking"]["display"] == "summarized"
+            && auth
+                .resolved
+                .base_url
+                .as_deref()
+                .is_none_or(|url| first_party(url, None))
+            && ThinkingConfig::supports_summary_estimates(&model.id)
+        {
+            vec![THINKING_TOKEN_BETA]
         } else {
             Vec::new()
         };
@@ -2692,6 +2702,87 @@ data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":1}}\n";
                 "{RAW_TEXT_LOST}"
             );
         })
+    }
+
+    #[test_case("claude-opus-5-6", None, true ; "opus")]
+    #[test_case("claude-sonnet-5-6", None, true ; "sonnet")]
+    #[test_case("claude-sonnet-5-5", None, false ; "older_summaries")]
+    #[test_case("claude-opus-5-6", Some(THIRD_PARTY_BASE_URL.into()), false ; "third_party")]
+    fn thinking_estimates_keep_summaries(id: &str, base_url: Option<String>, estimates: bool) {
+        let provider = Anthropic::with_test_auth(
+            resolve_auth_from_key(CREDENTIAL, base_url),
+            AuthMode::ApiKey,
+        );
+        let mut model = Model::from_spec(LONG_CONTEXT_MODEL).unwrap();
+        model.id = id.into();
+        let request = provider.prepare(
+            &provider.auth_snapshot(),
+            &model,
+            &[],
+            SYSTEM_PROMPT,
+            &shell_tool(),
+            &RequestOptions {
+                thinking: ThinkingConfig::Adaptive,
+                ..Default::default()
+            },
+        );
+        assert_eq!(request.wire.body["thinking"]["display"], "summarized");
+        assert_eq!(request.betas.contains(&THINKING_TOKEN_BETA), estimates);
+    }
+
+    #[test]
+    fn thinking_estimates_accumulate_per_block_without_changing_usage() {
+        smol::block_on(async {
+            let sse = br#"event: content_block_start
+data: {"index":0,"content_block":{"type":"redacted_thinking","data":"opaque"}}
+
+event: content_block_delta
+data: {"index":0,"delta":{"type":"thinking_delta","estimated_tokens":12}}
+
+event: content_block_stop
+data: {"index":0}
+
+event: content_block_start
+data: {"index":1,"content_block":{"type":"thinking"}}
+
+event: content_block_delta
+data: {"index":1,"delta":{"type":"thinking_delta","thinking":"","estimated_tokens":150}}
+
+event: content_block_delta
+data: {"index":1,"delta":{"type":"thinking_delta","thinking":"","estimated_tokens":null}}
+
+event: content_block_delta
+data: {"index":1,"delta":{"type":"thinking_delta","thinking":"","estimated_tokens":0}}
+
+event: content_block_delta
+data: {"index":1,"delta":{"type":"thinking_delta","thinking":"summary","estimated_tokens":1200}}
+
+event: content_block_stop
+data: {"index":1}
+
+event: message_delta
+data: {"delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":43}}
+
+event: message_stop
+data: {}
+
+"#;
+            let (tx, rx) = flume::unbounded();
+            let response = parse_sse(mock_response(sse), &tx, TEST_STREAM_TIMEOUT)
+                .await
+                .unwrap();
+            assert_eq!(response.usage.output, 43);
+            assert!(matches!(rx.drain().collect::<Vec<_>>().as_slice(), [
+                ProviderEvent::ThinkingProgress { estimated_tokens: None },
+                ProviderEvent::ThinkingProgress { estimated_tokens: Some(12) },
+                ProviderEvent::ThinkingBoundary,
+                ProviderEvent::ThinkingProgress { estimated_tokens: None },
+                ProviderEvent::ThinkingProgress { estimated_tokens: Some(150) },
+                ProviderEvent::ThinkingProgress { estimated_tokens: Some(1350) },
+                ProviderEvent::ThinkingDelta { text },
+                ProviderEvent::ThinkingBoundary,
+            ] if text == "summary"));
+        });
     }
 
     #[test]
