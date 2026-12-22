@@ -45,7 +45,7 @@ import kotlinx.coroutines.launch
 @Composable
 internal fun OutputReader(title: String, ref: OutputRef, read: suspend (OutputRef) -> List<OutputSection>) {
     if (ref.bytes > MAX_OUTPUT_BYTES) {
-        Text("This result exceeds 32 MiB. Open it on your computer.")
+        Text("This result exceeds 32 MiB. Open it in the web app.")
         return
     }
     var open by rememberSaveable(ref.handle) { mutableStateOf(false) }
@@ -79,7 +79,7 @@ internal fun OutputReader(title: String, ref: OutputRef, read: suspend (OutputRe
                         Text("Couldn’t load the output. Check your connection and try again.")
                         TextButton({ attempt++ }) { Text("Retry loading") }
                     }
-                    loaded != null -> Text("Open this type of result on your computer.")
+                    loaded != null -> Text("Open this type of result in the web app.")
                     else -> CircularProgressIndicator()
                 }
             }

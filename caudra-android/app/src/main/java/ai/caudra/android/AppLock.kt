@@ -8,7 +8,6 @@ import ai.caudra.android.network.PairingVault
 import ai.caudra.android.network.vault
 import ai.caudra.android.notifications.Preference
 import ai.caudra.android.notifications.TrackerApplication
-import ai.caudra.push.LiveCards
 import android.app.Application
 import android.content.ActivityNotFoundException
 import android.content.Intent
@@ -164,10 +163,7 @@ internal class LockPrompt(app: Application) : AndroidViewModel(app) {
         val request = action ?: return
         action = null
         if (cipher == null) return finish("Android didn’t unlock the key. Try again.")
-        change {
-            vault.authenticate(request, cipher)
-            if (request == LockAction.Enable) LiveCards.clearPreviews(getApplication())
-        }
+        change { vault.authenticate(request, cipher) }
     }
 
     fun delay(value: LockDelay) = change { vault.changeDelay(value) }
@@ -191,7 +187,7 @@ abstract class GuardedActivity : FragmentActivity() {
     internal val prompt by viewModels<LockPrompt>()
     private lateinit var biometric: BiometricPrompt
     private val app get() = application as TrackerApplication
-    private val secure get() = vault.enabled || app.phone.value.screenSecurity
+    private val secure get() = app.phone.value.screenSecurity
     private var showingLock = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -237,12 +233,17 @@ abstract class GuardedActivity : FragmentActivity() {
         }
     }
 
+    internal fun lockNow() {
+        prompt.automatic = false
+        vault.lock()
+    }
+
     @Composable
     protected fun GuardedContent(content: @Composable () -> Unit) {
         val access by vault.access.collectAsState()
         val holder = rememberSaveableStateHolder()
         SideEffect { showingLock = access.locked }
-        if (access.enabled || LocalPhone.current.screenSecurity) DisposableEffect(window) {
+        if (LocalPhone.current.screenSecurity) DisposableEffect(window) {
             window.addFlags(FLAG_SECURE)
             onDispose { if (!secure) window.clearFlags(FLAG_SECURE) }
         }
@@ -287,7 +288,7 @@ internal fun LockSettings(access: Access) {
     val explanation = when {
         Build.VERSION.SDK_INT < Build.VERSION_CODES.R -> "App lock requires Android 11 or later."
         !available -> "Set a PIN, pattern or password in Android settings to use app lock."
-        else -> "Unlock all saved connections with your fingerprint, face or screen lock. Android accepts only strong biometrics and protects the key in secure hardware."
+        else -> "Require a strong biometric or your phone’s screen lock to access your hubs and linked nodes, including agents and terminals. Android protects the key in secure hardware."
     }
     Text(explanation, style = MaterialTheme.typography.bodyMedium)
     prompt.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
@@ -301,7 +302,7 @@ internal fun LockSettings(access: Access) {
         }) { Text("Open Android security settings") }
         return
     }
-    Text("App lock blocks screenshots and hides notification details and recent chat shortcuts. Open Caudra to answer requests and catch up on missed alerts.",
+    Text("With app lock on, open Caudra to answer requests. To block screenshots or hide notification details, go to Privacy.",
         style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
     if (!access.enabled) {
         Text("Removing your phone’s screen lock can make saved connections unusable. You’ll need to pair again.",
@@ -321,5 +322,5 @@ internal fun LockSettings(access: Access) {
         }
     }
     Text("If Android closes Caudra, you’ll need to unlock it again.", style = MaterialTheme.typography.bodyMedium)
-    TextButton({ prompt.automatic = false; activity.vault.lock() }, enabled = !prompt.busy) { Text("Lock now") }
+    TextButton(activity::lockNow, enabled = !prompt.busy) { ActionLabel(Icons.Rounded.Lock, "Lock now") }
 }

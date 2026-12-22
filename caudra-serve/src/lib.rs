@@ -159,7 +159,10 @@ use apps::AppFrames;
 use assets::{print_assets, web_ui_build};
 use auth::{Auth, Hosts, Principal, Secret};
 #[cfg(caudra_computers)]
-use computers::ComputerService;
+use computers::{
+    ComputerService,
+    transfers::{Transfers, settle, sync},
+};
 use connect::Connect;
 use device_proof::{KeyAge, PairingKey, PairingUnavailable};
 use device_sessions::DeviceSessions;
@@ -199,7 +202,7 @@ pub use browser::{
 };
 pub use caudra_link::{CloseCode, LinkError};
 #[cfg(caudra_computers)]
-pub use computer_reach::computer_reach;
+pub use computer_reach::{computer_reach, linked_machine};
 #[cfg(not(caudra_computers))]
 pub use computers::reach::computer_reach;
 #[cfg(all(caudra_computers, debug_assertions))]
@@ -235,6 +238,12 @@ pub use link::{
     mail_command, mail_subscriptions, mail_tokens, manage_hub, node_lines, own_node_id, pair_hub,
     pair_unless_paired, pause_mail, remove_hub, remove_mail_subscription, remove_node, reset_key,
     reset_key_preview, revoke_mail_token, revoke_node, services_in_force,
+};
+#[cfg(caudra_computers)]
+pub use link::{
+    HubFirewallReview, HubFirewallSaid, HubProfileEdit, HubRules, NO_HUB_PROFILES_LINE,
+    assign_hub_firewall, create_hub_firewall, edit_hub_firewall, hub_firewall_lines,
+    hub_firewall_profile_lines, import_hub_firewall, remove_hub_firewall, review_hub_firewall,
 };
 #[cfg(unix)]
 pub use node_instance::{NODE_RECORD_FILE, NodeRecord, read_node_record, restart_node};
@@ -501,6 +510,23 @@ pub enum ServeError {
     RevokedNode { id: String },
     #[error("{name} is not a scope. The scopes are {known}")]
     UnknownScope { name: String, known: String },
+    #[error("the hub keeps no firewall profile {id}; list them with: caudra serve firewall list")]
+    NoSuchHubFirewallProfile { id: String },
+    #[error(
+        "{node} has no firewall profile of its own named {name}. Its profiles show in: caudra computer firewall list, with --node for a linked machine"
+    )]
+    NoSuchMachineFirewallProfile { node: String, name: String },
+    #[error(
+        "the hub already keeps firewall profile {id} named {name}. Give the moved profile another name with --name NEW"
+    )]
+    HubFirewallNameTaken { name: String, id: String },
+    #[error(
+        "{reason} Name a linked machine by its label or node ID from caudra serve nodes list, or self for the hub's own machine"
+    )]
+    UnknownMachine { reason: String },
+    /// The hub refused a change to its firewall profiles, for the reason it answered.
+    #[error("{reason}")]
+    HubFirewallRefused { reason: String },
     /// The running server links no process, for the reason it answered.
     #[error("{reason}")]
     LinkingUnavailable { reason: String },
@@ -946,6 +972,16 @@ impl Server {
             }
             runtime.spawn(Arc::clone(&computers).reconcile());
             runtime.spawn(Arc::clone(&computers).stop_idle(Arc::clone(&terminals)));
+            if let Ok(links) = &links {
+                let (links, computers, stop) =
+                    (Arc::clone(links), Arc::clone(&computers), stop.clone());
+                runtime.spawn(async move {
+                    tokio::select! {
+                        () = link::keep_own_firewalls(links, computers) => {}
+                        () = stop.cancelled() => {}
+                    }
+                });
+            }
         }
         #[cfg(all(test, caudra_computers))]
         let computers_held = Arc::clone(&computers);
@@ -1043,6 +1079,8 @@ impl Server {
             restarts: access.restarts.clone(),
             sockets,
             nodes: Nodes::new(own_node, links),
+            #[cfg(caudra_computers)]
+            transfers: Transfers::default(),
             events,
             hosts: Hosts::new(reachable, &access.allowed_hosts),
             allowed_origins: access.allowed_origins,
@@ -1058,6 +1096,12 @@ impl Server {
             triggers,
             state_dir: state_dir.clone(),
         });
+        #[cfg(caudra_computers)]
+        state.transfers.recover(&state, runtime.handle());
+        #[cfg(caudra_computers)]
+        runtime.spawn(sync::worker(Arc::clone(&state)));
+        #[cfg(caudra_computers)]
+        runtime.spawn(settle::worker(Arc::clone(&state)));
         #[cfg(all(not(test), caudra_computers))]
         computer_reach::serve_sessions(&node_state, &state, runtime.handle().clone());
         #[cfg(all(test, caudra_computers))]

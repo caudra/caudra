@@ -6,11 +6,13 @@ mod tests;
 
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::fmt::Write;
 use std::net::IpAddr;
 use thiserror::Error;
 
 use address::{Target, protected};
-pub use presets::{Preset, package_mirrors, presets};
+pub use presets::{Preset, package_mirrors, presets, unknown_preset};
 
 pub const VERSION: u8 = 1;
 pub const MAX_RULES: usize = 128;
@@ -29,7 +31,8 @@ pub struct Policy {
     pub rules: Vec<Rule>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Ordered by how much a computer reaches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Mode {
     Offline,
@@ -167,6 +170,17 @@ impl Policy {
         Ok(serde_json::to_string(&self.normalize()?.policy)?)
     }
 
+    /// The SHA-256 of the normalized policy's JSON, in lowercase hex, which names its rules on
+    /// every machine.
+    pub fn digest(&self) -> Result<String, FirewallError> {
+        Ok(Sha256::digest(self.to_json()?)
+            .iter()
+            .fold(String::new(), |mut hex, byte| {
+                let _ = write!(hex, "{byte:02x}");
+                hex
+            }))
+    }
+
     fn effective(&self) -> Result<(Vec<Entry<'_>>, Vec<Warning>), FirewallError> {
         if self.version != VERSION {
             return Err(FirewallError::Version(self.version));
@@ -209,6 +223,25 @@ impl Policy {
             },
             warnings,
         })
+    }
+
+    /// Whether `next` lets a computer reach anything this policy does not: a wider mode, or a
+    /// rule none of this policy's rules covers.
+    pub fn widens(&self, next: &Self) -> Result<bool, FirewallError> {
+        let (before, _) = self.effective()?;
+        let (after, _) = next.effective()?;
+        let reach = |policy: &Self, entries: &[Entry<'_>]| match policy.mode {
+            Mode::Restricted if entries.is_empty() => Mode::Offline,
+            mode => mode,
+        };
+        let (from, to) = (reach(self, &before), reach(next, &after));
+        if from != to {
+            return Ok(to > from);
+        }
+        Ok(to == Mode::Restricted
+            && after
+                .iter()
+                .any(|entry| !before.iter().any(|held| held.covers(entry))))
     }
 
     pub fn check(

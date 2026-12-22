@@ -96,6 +96,18 @@ pub enum LifecycleError {
     Referenced(Vec<Reference>),
     #[error("a {what} named `{name}` already exists")]
     NameTaken { what: &'static str, name: String },
+    #[error(
+        "firewall profile `{0}` comes from the hub that manages this machine; edit it on the hub"
+    )]
+    HubProfile(String),
+    #[error(
+        "firewall profile `{0}` was detached from its hub; use it as a local profile before editing it"
+    )]
+    DetachedProfile(String),
+    #[error(
+        "firewall profile `{0}` is still managed by the hub; withdraw it on the hub, then use it as a local profile once it detaches"
+    )]
+    StillOnHub(String),
 }
 
 impl From<SessionError> for LifecycleError {
@@ -411,6 +423,9 @@ impl ComputerStore {
                 action: PIN,
             });
         };
+        if lifecycle.pending.is_some() {
+            return Err(LifecycleError::Changed(COMPUTER));
+        }
         if let Some(version) = pinned {
             published_version(&transaction, template, version)?;
         }

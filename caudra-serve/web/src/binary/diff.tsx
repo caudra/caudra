@@ -2,7 +2,7 @@ import { lazy, Suspense, useEffect, useState, type ReactNode } from "react"
 
 import { ToggleGroup, ToggleGroupItem } from "#web/components/ui/toggle-group"
 import { DiffPending } from "#web/diff/pending"
-import { formatBytes } from "#web/lib/bytes"
+import { formatBytes } from "@/lib/bytes"
 import { previewKind, type MediaItem, type MediaSource, type PreviewKind } from "@/media/model"
 import "#web/media/media.css"
 import { readableAsText } from "./encoding"

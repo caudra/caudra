@@ -173,11 +173,32 @@ For example, to allow HTTPS to one host, add its exact name and TCP port `443`. 
 
 Review changes before applying them. On a running computer, a confirmed change closes connections the new rules forbid. `Block internet now` switches just that computer to `Offline` and detaches it from any shared profile. A stopped computer uses its saved policy on the next start.
 
-To share rules, open `Firewalls` and choose `New profile`. Editing an individual computer affects only that computer. For a profile edit, review every affected computer and check each result. Some changes can succeed while others fail.
+To share rules, open `Firewalls` and choose `New profile` on the machine. Editing an individual computer affects only that computer. For a profile edit, review every affected computer and check each result. Some changes can succeed while others fail.
+
+### Hub firewall profiles
+
+A hub profile is a firewall profile that the hub keeps and gives to the machines you choose. Each machine keeps a copy, and its computers use the copy like any other profile. You edit a hub profile only on the hub. `caudra serve firewall` does the same from a shell, as [`caudra serve`](/docs/cli/subcommands/#caudra-serve-firewall) describes.
+
+1. On the hub, open `Firewalls` and choose `New hub profile`. The option shows once the hub links a machine or keeps a hub profile. The hub doesn't need the computers' kernel for this. Only machines whose computers use the profile need it.
+2. Name the profile, add its rules, and check the machines under `Machines`. `All machines` gives it to the hub and every machine the hub [manages](/docs/serve/nodes/#manage-a-node), including ones it manages later.
+3. Choose `Create profile`. `Status on each machine` shows `Applied`, `Updating`, `Pending (offline)`, `Needs review`, or `Failed` with the reason, and lists the computers each machine changed. A machine retries a failure it can recover from every minute while linked.
+
+Only computers that use a profile get its rules. When an edit lets them reach more, the sheet lists them under each machine and asks you to allow the access before you save. A machine the hub can't reach shows the computers it last reported, and applies the change when it reconnects. If a computer starts using the profile after your review, its machine keeps the whole profile at the old rules, for every computer there that uses it, and shows `Needs review`. Each machine holds one version of a profile. Open the profile and save again, or run `caudra serve firewall review`.
+
+A machine lists its copy under `Profiles` with a `Hub` label. `Edit on hub` opens the hub profile. When you choose a profile for a computer, the list shows the `Hub` copies apart from `This machine`'s own. A machine that is offline during a save applies the change when it reconnects.
+
+| To | Do this |
+|---|---|
+| Move a machine's own profile to the hub | Check it under `Profiles` and choose `Move to hub` in the bar at the bottom of the page. The machine keeps it as the hub's copy, and its computers keep the same access. If the machine refuses the copy, the bar says so, and the machine keeps its own profile. |
+| Choose every profile shown | Press Ctrl+A, or Command+A on macOS. Escape clears the choice. |
+| Delete several profiles at once | Check them and choose `Delete`. The page skips profiles that computers still use. |
+| Take a hub profile off a machine | Clear the machine under `Machines`, or delete the hub profile. |
+
+When the hub takes a profile off a machine or deletes it, the machine keeps the rules as a `Detached from hub` profile, and its computers keep the same access. In the profile's menu, choose `Use as local profile` to make it the machine's own, or run `caudra computer firewall keep-profile`. Choose `Replace with…` to move its computers to another profile, after which Caudra deletes the detached copy.
 
 ### Choose firewall presets
 
-Open `Firewalls` to see the exact destinations, protocols and ports in each built-in preset. Choose presets under `Network` when starting a disposable or creating a computer from a template or an image with networking enabled. You can also apply presets to an existing computer.
+Open `Firewalls` to see the exact destinations, protocols and ports in each built-in preset. Once the hub links a machine or keeps a hub profile, the presets are under `Hub profiles`. Choose presets under `Network` when starting a disposable or creating a computer from a template or an image with networking enabled. You can also apply presets to an existing computer.
 
 | Preset | Access |
 |---|---|
@@ -189,7 +210,7 @@ Open `Firewalls` to see the exact destinations, protocols and ports in each buil
 | `Kali updates` | TCP ports 80 and 443 on `kali.download`, Kali's mirror host |
 | `Internet` | Public TCP and UDP, except ports reserved for name resolution |
 
-Combine presets to allow all their destinations. Choose `Offline` or `Internet` alone. `Web browsing` already covers every port in the other restricted presets. To customize a preset for several computers, choose `Duplicate as profile`.
+Combine presets to allow all their destinations. Choose `Offline` or `Internet` alone. `Web browsing` already covers every port in the other restricted presets. To customize a preset for several computers, choose `Duplicate as profile`. Under `Hub profiles`, the copy is a hub profile you can give to any machine.
 
 Presets have version numbers. A saved shortcut, profile or computer keeps its copy of the rules when a preset changes. Select the new version to review its rules. Confirm any wider access before applying it. A shortcut never saves your confirmation.
 
@@ -249,6 +270,8 @@ A linked computer is updated through its template. Caudra upgrades the template'
 
 `caudra computer update` prints each step and a line for each computer, and exits with 1 when an update or a restart failed. `--restart-followers` restarts a template's running linked computers once it published, and `--json` prints the results as JSON. Ctrl-C cancels, and the computers the update started stop again.
 
+When the ticked computers are on several machines, **Update** updates them together. The dialog groups the plan by machine, lists the linked computers on every machine that could restart onto the new versions, and names any machine it could not reach.
+
 ### Cache a Caudra build for offline use
 
 Run `caudra computer update --stage-node ARCHIVE --sha256 DIGEST` on the machine that hosts the computers. Use the Linux musl archive for that machine's CPU, including the Linux ARM64 archive on Apple Silicon. Get the expected SHA-256 digest from a trusted release checksum list or your own build system.
@@ -271,6 +294,72 @@ The flag lets that hub enroll the computer and connect to its managed node. The 
 
 Starting `caudra node` without the flag stops forwarding. It does not erase the registration. Forwarding grants neither permission to download a build nor model access.
 
+## Move and copy computers
+
+A move sends computers to another machine the hub links and removes each original once its copy is ready. A copy leaves the originals where they are. Both work in any direction between the hub and its [linked machines](#on-linked-machines).
+
+1. Tick computers on one or more machines. The bar at the foot of the page counts them, such as `3 computers on 2 machines`. Shift-click ticks a range in one machine's list, Ctrl-A or Cmd-A ticks a whole list, and Escape clears the selection.
+2. Choose **Move to…** or **Copy to…** in the bar. On a desktop, you can also drag ticked computers onto another machine's heading to move them there.
+3. Choose the machine. The list shows each machine's processor and free disk space, and says why a machine cannot take the computers.
+4. Review the plan and choose the button that names it, such as **Move 3 computers to web-2**.
+
+The review lists:
+
+- the computers that stop, and those that start again afterwards
+- the template versions the machine installs first, under **Templates installed first**
+- the firewall each copy gets
+- about how much the transfer sends, the room it may need on the machine, and the room the machine has
+- the computers Caudra skips, each with the reason
+
+A computer whose name the machine already uses gets a new name in an editable field. **Rename** changes the name of any other copy. When something changes after the review, such as a computer that started or a name that got taken, Caudra refuses to start and asks you to review again.
+
+The progress dialog shows each computer's step, the bytes sent, and the speed. **Cancel** stops one computer and **Cancel all** stops the rest. **Close** keeps the transfer running behind a button in the page header, such as `Moving 2 of 3 · 410 MB/s`, which opens the dialog again. While a transfer holds a computer, its row says so, such as `Moving to web-2…`, and offers no actions until the transfer ends. Reopening the page shows a transfer that still runs.
+
+How a transfer treats each computer:
+
+- A running computer stops while Caudra copies its disk. After a move, it starts on the new machine. After a copy, the original and the copy both run.
+- A linked computer keeps only its `/home`. The new machine gets a [mirror](#mirror-a-template-on-another-machine) of its template first, and the computer keeps the version it was on.
+- A computer that uses a [hub profile](#hub-firewall-profiles) uses the new machine's copy of it. When the hub hasn't given that machine the profile, or its copy has other rules, the computer keeps the rules it had as its own, and the review says why. A computer on a machine's own profile always keeps the rules as its own.
+- Caudra sends what a disk holds, not its size. A home of 8 GiB that holds 200 MB sends about 200 MB and takes about 200 MB on the new machine.
+- A move skips a computer that has Caudra enabled inside it, because its pairing and sessions can't move. You can copy it. The copy keeps the projects and files, and starts without Caudra enabled.
+- Disposables and template drafts are skipped. Copy a template from the **Templates** tab instead.
+- A transfer between two linked machines passes through the hub, so it may be slower. The review marks those computers.
+- One transfer runs at a time.
+
+When Caudra cannot confirm how a transfer ended, for example because a machine went offline, the dialog lists the computer under **Needs attention** and Caudra keeps trying. The original stays locked until then. **Abandon…** stops the retries, and the original stays locked, so you cannot start, change, or remove it.
+
+From a shell, `caudra computer move NAME... --to NODE` moves computers and `caudra computer copy NAME... --to NODE` copies them. `NODE` is a machine's label or node ID. Write `NODE:NAME` for a computer on a linked machine, and `self` for the hub. `--name NEW` names the copy when `copy` copies one computer. `--yes` approves without a prompt, which a run without a terminal needs, and `--json` prints the result as JSON.
+
+The agent calls `computer.transfer_plan({ names, to, mode })`, reviews the plan, then passes it unchanged to `computer.transfer`. `computer.transfer_status(job)` waits for a job that is still running.
+
+### Mirror a template on another machine
+
+A mirror is a copy of a template on another machine that gets each version the template publishes. Linked computers on that machine start from the mirror.
+
+1. In **Templates**, open a template's menu and choose **Copy to…**, or tick templates on any machines and choose **Copy to…** in the bar. The box above a machine's templates ticks all of them.
+2. Choose the machine and review what it gets, such as `v1, v2 · 1.2 GB`.
+
+Each version travels whole, so a version that changed little from the last still sends its full disk.
+
+**Copy as new template…** copies the draft into a template of its own on the other machine. It has no published versions and no link to the original.
+
+A template with mirrors names its home and the machines that mirror it, such as `Home: hub · Mirrored on web-2, laptop`, with a status for each machine:
+
+| Status | Meaning |
+|---|---|
+| `Synced v3` | The mirror has every published version up to v3. |
+| `Syncing` | New versions are on their way. |
+| `Failed` | The last sync failed. The reason shows under the statuses. |
+| `Offline` | The machine is offline. It syncs once the machine links again. |
+| `Not allowed` | The machine does not let the hub manage its computers. |
+
+- Caudra syncs mirrors every 15 seconds. **Sync now** in the template's menu syncs every mirror at once.
+- **Stop mirroring to web-2** stops new versions reaching that machine. The versions it holds stay, and its linked computers keep running.
+- A mirror's row says `Mirror of NAME on MACHINE` with **Open home**. Change the template on its home machine.
+- A mirror whose home stopped sending versions, because you stopped mirroring or unlinked the home machine, shows **Detached**. Computers keep using its versions. **Make independent** turns it into a template of its own, with a draft you can edit. Until then, you cannot edit it or delete its versions.
+
+From a shell, `caudra computer template copy NAME --to NODE` mirrors a template, and `--fork` copies it as a new template. `caudra computer template mirrors NAME` lists its mirrors and their status, and `--remove NODE` stops mirroring to that machine. `caudra computer template list` names the home machine of each mirror and marks a detached one, and `caudra computer template make-independent ID --revision N` makes a detached mirror independent. The agent can copy a template by naming it in `computer.transfer`, as a mirror or with `template_mode: "fork"`, but cannot stop mirroring.
+
 ## Idle computers
 
 `caudra serve`, or `caudra node` on a linked machine, stops a computer after 60 minutes of idle time unless it is disposable. [What survives a stop](#choose-what-survives-a-stop) depends on the computer. A computer is idle while no terminal is open in it, nobody watches its desktop, and no command, run, or agent call uses it. A `caudra computer exec` or `shell` counts as use while it runs. `idle_stop_minutes` in [`[computers]`](/docs/configuration/#computers) sets the time. Set it to `0` to disable idle stop.
@@ -292,13 +381,13 @@ Each row shows the computer's state, image and creator. `Open desktop` appears w
 - `caudra computer exec NAME -- COMMAND` runs one command and exits with its exit code, and `caudra computer shell NAME` opens a shell.
 - `caudra computer cp` copies one file of up to 16 MiB into or out of a computer. One side is `NAME:PATH` in the computer and the other a path on this machine, as in `caudra computer cp notes.txt dev:/home/ubuntu/`. A destination that ends in `/` keeps the file's name, and so does a download into a directory that exists.
 
-`--node ID` makes a command act on the computers of a [linked machine](#on-linked-machines), through the running `caudra serve` that links it. `exec` then prints the command's output once the command ends, and stops it after 10 minutes. `shell`, `set`, and `install-kernel` work only on this machine.
+`--node NODE` makes a command act on the computers of a [linked machine](#on-linked-machines) through the running `caudra serve` that links it. `NODE` is the machine's label or node ID. `exec` then prints the command's output once the command ends, and stops it after 10 minutes. `shell`, `set`, and `install-kernel` work only on this machine.
 
 ## Agents
 
 The agent can use `computer.images({ published: true })` to find published versions. With approval, `computer.create` can pin a linked computer to a version or start a disposable for that session. Both start offline. Only you can edit a draft, publish a version other than through an [update](#update-computers), change administrator access, clone disks, keep a disposable or widen its firewall.
 
-The agent drives computers with the `computer` module of [`code`](/docs/code/#modules). `exec` runs a command to its end and returns its output, filtered as `shell` output is. `terminal` opens a shell the agent types into with `send` and reads with `since` or `screen`. `read`, `write`, `upload`, and `download` move files in and out as the image's user. `update` [upgrades the packages](#update-computers) of computers the agent names, and `update_plan` shows what it would do first. `await help("computer")` returns every call with its signature.
+The agent drives computers with the `computer` module of [`code`](/docs/code/#modules). `exec` runs a command to its end and returns its output, filtered as `shell` output is. `terminal` opens a shell the agent types into with `send` and reads with `since` or `screen`. `read`, `write`, `upload`, and `download` move files in and out as the image's user. `update` [upgrades the packages](#update-computers) of computers the agent names, and `update_plan` shows what it would do first. `transfer` [moves or copies](#move-and-copy-computers) them to another machine after `transfer_plan`. `await help("computer")` returns every call with its signature.
 
 On an image with a desktop, such as `desktop-ubuntu`, the agent can also use the desktop. `screenshot` saves a picture of the screen on your machine for the agent to look at. `click`, `double_click`, `move`, `drag`, and `scroll` point at places in that screenshot, `type` and `key` send keystrokes, and `clipboard` reads or sets the clipboard. The agent takes a screenshot before its first click or keystroke, since those go through the connection the screenshot opened. The agent still runs shell work with `exec` and terminals, which are faster and return text. On an image without a desktop, these calls fail with "image has no desktop".
 
@@ -363,6 +452,7 @@ A computer keeps the agent's commands away from your machine, and your permissio
 - Clicking, typing, pressing keys, acting on an observed element, setting the clipboard, and resizing the desktop ask. You can allow them once or for the conversation, never always, because typing into the desktop can run any command there. That holds only in that computer. A rule that denies `computer` calls refuses all desktop calls. The prompt for a click, drag, scroll, or `act` shows the screen around the target with a red marker, and the prompt for typing or keys spells out each key. The terminal UI names the file that holds the picture.
 - Reading a file in a computer asks. You can allow it once, for the session, or always, and that holds only in that computer.
 - [Updating](#update-computers) a computer asks, and so does updating through a template. The template's prompt says that it publishes a new version and names the linked computers that get it. Restarting those that run asks too. You can allow each once, for the session, or always, and that holds only in that computer or template, across its restarts. The agent can update only computers it may use, and it waits up to 8 minutes for the result before it checks again.
+- [Moving or copying](#move-and-copy-computers) computers or templates asks, naming each computer, the machines it leaves and goes to, and whether it moves or copies. What you allow holds only for that computer, source, destination, and action. Planning a transfer and checking its job ask nothing.
 - Running a command, opening a shell, and typing into a terminal ask as `shell` commands do, and writing or downloading a file asks as a file write does. The prompt names the computer, and what you allow holds only in that computer.
 - Nothing you allowed for `shell` on your machine applies inside a computer, and a grant in one computer never reaches another.
 - A command you denied for `shell` is denied in every computer, whether `exec` runs it or the agent types it into a terminal. A denied command pattern denies every command in a computer, since Caudra cannot check a pattern there.

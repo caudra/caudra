@@ -92,6 +92,11 @@ export function pickerTip(option: SelectOption): string {
 
 function Picker({ sessionId, option, ready }: PickerProps) {
   const setOption = useApp((state) => state.setOption)
+  return <OptionPicker option={option} ready={ready} choose={(value) => void setOption(sessionId, option.id, value)} />
+}
+
+/** A session option's picker as the composer bar shows it, choosing through `choose`. */
+export function OptionPicker({ option, ready, choose }: { option: SelectOption; ready: boolean; choose: (value: string) => void }) {
   const raised = raisedOption(option)
   const Icon = optionIcon(option, option.currentValue)
   const item = (choice: Choice) => {
@@ -107,7 +112,7 @@ function Picker({ sessionId, option, ready }: PickerProps) {
     <Select
       value={option.currentValue}
       disabled={!ready}
-      onValueChange={(value) => void setOption(sessionId, option.id, value)}
+      onValueChange={choose}
     >
       <SelectTrigger
         className="composer-picker"

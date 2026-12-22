@@ -5,7 +5,9 @@ use std::time::Duration;
 use caudra_config::ComputersConfig;
 use caudra_config::computers::ComputerNetwork;
 use caudra_storage::auth::now_millis;
-use caudra_storage::computers::{BootPurpose, ComputerKind, ComputerNode, ComputerStore};
+use caudra_storage::computers::{
+    BootPurpose, ComputerKind, ComputerNode, ComputerStore, ReviewedFollower,
+};
 use caudra_storage::id::NodeId;
 use test_case::test_case;
 use tokio::time::timeout;
@@ -18,12 +20,13 @@ use crate::backend::Cancel;
 use crate::fake::CannedExec;
 use crate::firewall::{Policy, package_mirrors};
 use crate::registry::update::{
-    CHECK, DIRECT, MIRRORS, MIRRORS_BLOCKED, NO_NETWORK, TEMPORARY, UNCHANGED_EXIT, UNSUPPORTED,
-    UNSUPPORTED_EXIT, update_command,
+    CHECK, DIRECT, FOLLOWER_CHANGED, MIRRORS, MIRRORS_BLOCKED, NO_NETWORK, TEMPORARY,
+    UNCHANGED_EXIT, UNSUPPORTED, UNSUPPORTED_EXIT, update_command,
 };
 use crate::registry::{
-    Computer, Computers, CreateRequest, FirewallAction, FirewallTarget, RegistryError, UpdatePhase,
-    UpdatePlan, UpdateProgress, UpdateReport, UpdateResult, UpdateSkip,
+    Computer, Computers, CreateRequest, FirewallAction, FirewallTarget, LinkedRequest,
+    RegistryError, RestartOutcome, UpdatePhase, UpdatePlan, UpdateProgress, UpdateReport,
+    UpdateResult, UpdateSkip,
 };
 
 const UBUNTU: &[u8] = b"ubuntu\n";
@@ -32,6 +35,7 @@ const FAILED_EXIT: i32 = 100;
 const APT_ERROR: &str = "E: Unable to fetch some archives";
 const PROGRESS_LINE: &str = "Unpacking libc6";
 const THIRD: &str = "third";
+const FOURTH: &str = "fourth";
 const ARCHIVE: [u8; 32] = [7; 32];
 const WORK_LIMIT: Duration = Duration::from_secs(10);
 
@@ -730,7 +734,7 @@ fn a_template_update_publishes_a_version_its_followers_restart_into() {
             Some(binding.computer)
         );
         assert_eq!(restarted.len(), 1);
-        assert!(restarted[0].0 == OTHER && restarted[0].1.is_ok());
+        assert!(restarted[0].name == OTHER && restarted[0].outcome == RestartOutcome::Restarted);
         let after = computers.get(OTHER).await.unwrap();
         let systems = computers.systems(template).await.unwrap();
         let latest = systems
@@ -745,6 +749,74 @@ fn a_template_update_publishes_a_version_its_followers_restart_into() {
                 .await
                 .is_err()
         );
+    });
+}
+
+#[test]
+fn a_reviewed_restart_touches_only_reviewed_followers_on_their_reviewed_boot() {
+    let fixture = Fixture::new();
+    ubuntu(&fixture, MIRRORS, 0);
+    block_on(async {
+        let (computers, template) = draft(&fixture).await;
+        let version = publish(&computers, template, FIRST).await;
+        let mut followers = Vec::new();
+        for name in [OTHER, THIRD, FOURTH] {
+            let request = LinkedRequest {
+                name: name.to_owned(),
+                ..linked(template, version)
+            };
+            followers.push(computers.new_linked(request).await.unwrap());
+        }
+        let (_, results) = update(&computers, &[NAME]).await;
+        let published = version + 1;
+        assert_eq!(results, [UpdateResult::Published { version: published }]);
+        let reviewed = |computer: &Computer, boot: u64| ReviewedFollower {
+            id: computer.record.id,
+            boot,
+        };
+        let boot = |computer: &Computer| computer.lifecycle.boot;
+        let approved = [
+            reviewed(&followers[0], boot(&followers[0])),
+            reviewed(&followers[1], boot(&followers[1]) + 1),
+        ];
+        let stale = computers
+            .restart_reviewed(template, version, &approved)
+            .await
+            .unwrap();
+        assert!(
+            stale.iter().all(|r| r.outcome != RestartOutcome::Restarted),
+            "{stale:?}"
+        );
+        let restarted = computers
+            .restart_reviewed(template, published, &approved)
+            .await
+            .unwrap();
+        let outcome = |id| {
+            restarted
+                .iter()
+                .find(|r| r.id == id)
+                .map(|r| r.outcome.clone())
+        };
+        assert_eq!(
+            outcome(followers[0].record.id),
+            Some(RestartOutcome::Restarted)
+        );
+        assert_eq!(
+            outcome(followers[1].record.id),
+            Some(RestartOutcome::Skipped {
+                reason: FOLLOWER_CHANGED.to_owned()
+            })
+        );
+        assert_eq!(outcome(followers[2].record.id), None);
+        for (follower, moved) in followers.iter().zip([true, false, false]) {
+            let now = computers.get(&follower.record.name).await.unwrap();
+            assert_eq!(
+                now.lifecycle.boot > boot(follower),
+                moved,
+                "{}",
+                now.record.name
+            );
+        }
     });
 }
 

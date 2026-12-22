@@ -378,7 +378,7 @@ impl Computers {
 
     /// The record of a copy of `source` named `name`, which takes its administrator access from
     /// `version`'s when it copies a template version rather than `source`'s own disk.
-    fn clone_record(
+    pub(in crate::registry) fn clone_record(
         &self,
         source: &ComputerRecord,
         kind: ComputerKind,
@@ -414,7 +414,7 @@ impl Computers {
         }
     }
 
-    async fn absent(&self, name: &str) -> Result<(), RegistryError> {
+    pub(in crate::registry) async fn absent(&self, name: &str) -> Result<(), RegistryError> {
         let owned = name.to_owned();
         if self
             .with_store(move |store| store.get(&owned))
@@ -449,7 +449,10 @@ impl Computers {
         Ok(())
     }
 
-    async fn retire_disk_password(&self, source: &ComputerRecord) -> Result<(), RegistryError> {
+    pub(in crate::registry) async fn retire_disk_password(
+        &self,
+        source: &ComputerRecord,
+    ) -> Result<(), RegistryError> {
         let current = self.expected(&source.name, Some(&source.id)).await?;
         let mut settings = decode(&current)?;
         if current.desktop_port.is_some() && !volatile_desktop(&settings) {
@@ -518,7 +521,11 @@ impl Computers {
         built
     }
 
-    async fn halt(&self, source: &ComputerRecord, state: &Lifecycle) -> Result<(), RegistryError> {
+    pub(in crate::registry) async fn halt(
+        &self,
+        source: &ComputerRecord,
+        state: &Lifecycle,
+    ) -> Result<(), RegistryError> {
         let target = runtime(source, state);
         match self.backend.info(&target).await {
             Ok(info) if info.state.is_up() => {}

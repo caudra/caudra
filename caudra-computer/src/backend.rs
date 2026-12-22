@@ -483,6 +483,21 @@ pub struct Capture {
     pub digest: String,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Digests {
+    pub images: Vec<String>,
+}
+
+/// A disk whose blocks [`ComputerBackend::usage`] counts.
+#[derive(Debug, Clone, Copy)]
+pub enum Usage<'a> {
+    /// The disks of the computer the runtime knows by this name, without its home.
+    Computer(&'a str),
+    Home(&'a str),
+    Capture(&'a Capture),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FreshSource {
     Draft { image: String },
@@ -620,6 +635,47 @@ pub trait ComputerBackend: Send + Sync {
         Err(unsupported())
     }
     async fn remove_capture(&self, _capture: &Capture) -> Result<(), BackendError> {
+        Err(unsupported())
+    }
+    fn transfer_root(&self) -> Result<PathBuf, BackendError> {
+        Err(unsupported())
+    }
+    fn free_bytes(&self) -> Result<u64, BackendError> {
+        Err(unsupported())
+    }
+    async fn digests(&self) -> Result<Digests, BackendError> {
+        Err(unsupported())
+    }
+    async fn save_capture(
+        &self,
+        _capture: &Capture,
+        _path: &Path,
+        _images: &[String],
+    ) -> Result<(), BackendError> {
+        Err(unsupported())
+    }
+    async fn load_capture(
+        &self,
+        _capture: &Capture,
+        _path: &Path,
+        _limit: u64,
+    ) -> Result<(), BackendError> {
+        Err(unsupported())
+    }
+    /// Only for a locally allocated staging group, including an interrupted SDK import.
+    async fn discard_staged_capture(&self, _group: &str) -> Result<(), BackendError> {
+        Err(unsupported())
+    }
+    /// The bytes the disk's blocks take on this machine, which for a sparse disk is far less
+    /// than its capacity. Zero for a computer the runtime no longer has.
+    async fn usage(&self, _disk: Usage<'_>) -> Result<u64, BackendError> {
+        Err(unsupported())
+    }
+    async fn save_home(&self, _id: &str, _path: &Path) -> Result<(), BackendError> {
+        Err(unsupported())
+    }
+    /// Installs a home disk `save_home` wrote, refusing one larger than `limit` bytes.
+    async fn load_home(&self, _id: &str, _path: &Path, _limit: u64) -> Result<(), BackendError> {
         Err(unsupported())
     }
     async fn create_home(&self, _id: &str, _disk_gib: u32) -> Result<(), BackendError> {

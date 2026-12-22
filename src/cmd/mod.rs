@@ -11,6 +11,7 @@ mod embeddings;
 mod endpoints;
 #[cfg(unix)]
 mod held_terminals;
+mod hub_firewall;
 mod images;
 #[cfg(unix)]
 mod keys;
@@ -811,6 +812,10 @@ pub fn dispatch(
             action: Some(ServeAction::Nodes { action }),
             ..
         }) => return serve::nodes(action).map(Finish::Exit),
+        Some(Command::Serve {
+            action: Some(ServeAction::Firewall { action }),
+            ..
+        }) => return hub_firewall::run(action).map(Finish::Exit),
         Some(Command::Serve {
             action: Some(ServeAction::Restart { migrate }),
             ..

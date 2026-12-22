@@ -44,6 +44,8 @@ use super::channels::{HostedSessions, Relayed, Served};
 use super::command::timestamp;
 use super::controls::{DialTasks, LinkActivity, LinkedControl};
 use super::dial::{self, Dialer, Hub, HubEnd, LinkStore};
+#[cfg(caudra_computers)]
+use super::firewall_sync::settle_firewalls_always;
 #[cfg(unix)]
 use super::lending_relay::LendingRelay;
 use super::lent_env::install_node_side;
@@ -797,6 +799,7 @@ impl LinkedProcess {
         let tui_links = tui_links.map(|(tuis, _)| tuis);
         #[cfg(not(unix))]
         let relayed: Option<Relayed> = None;
+        let store = Arc::new(store);
         #[cfg(caudra_computers)]
         let computers = headless.then(|| {
             let computers = Arc::new(ComputerService::new(
@@ -807,6 +810,14 @@ impl LinkedProcess {
             ));
             runtime.spawn(Arc::clone(&computers).reconcile());
             runtime.spawn(Arc::clone(&computers).stop_idle(Arc::clone(&terminals)));
+            let (settling, stopping) = (Arc::clone(&store), stop.clone());
+            let settled = Arc::clone(&computers);
+            runtime.spawn(async move {
+                tokio::select! {
+                    () = settle_firewalls_always(settling, settled) => {}
+                    () = stopping.cancelled() => {}
+                }
+            });
             computers
         });
         let node_state = Arc::new(NodeState {
@@ -849,7 +860,7 @@ impl LinkedProcess {
         let node: Arc<dyn Node> = Arc::new(LocalNode::new(Arc::clone(&node_state)));
         let dialer = Arc::new(Dialer {
             hello,
-            store: Arc::new(store),
+            store,
             policy: policy.clone(),
             activity: LinkActivity::default(),
             served: Box::new(move || Served {

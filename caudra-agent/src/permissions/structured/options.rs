@@ -1,4 +1,5 @@
 use super::POSSIBLE_WORKDIRS_ATTRIBUTE;
+use super::TRANSFER_KIND_ATTRIBUTE;
 use super::canonical_json_sha256;
 use super::{
     BROWSE_DIRECT, BROWSE_RECURSION_ATTRIBUTE, BROWSE_RECURSIVE, COMPUTER_ACTION_ATTRIBUTE,
@@ -6,12 +7,13 @@ use super::{
     PermissionCapabilityFamily, PermissionCaution, PermissionExecutorKind, PermissionLifetime,
     PermissionOptionGroup, PermissionResource, PermissionResourceAccess,
     PermissionResourceConstraint, PermissionResourceKind, PermissionResourceSelector,
-    PermissionRuleOption, PermissionSubject, StructuredPermissionEffect, StructuredPermissionRule,
-    WORKDIR_ATTRIBUTE, exact_resource_constraints, filesystem_subtree_digest,
-    is_filesystem_browse_subject, is_filesystem_read_access, is_filesystem_read_kind,
-    is_filesystem_read_subject, listed_commands, normalized_filesystem_path, pinned_digest,
-    resource_constraint, resource_value_digest, safe_summary, selected_input_digest,
-    strict_http_url, url_origin_digest, url_subtree_digest, url_subtree_roots,
+    PermissionRuleOption, PermissionSubject, SOURCE_NODE_ATTRIBUTE, StructuredPermissionEffect,
+    StructuredPermissionRule, TARGET_NODE_ATTRIBUTE, WORKDIR_ATTRIBUTE, exact_resource_constraints,
+    filesystem_subtree_digest, is_filesystem_browse_subject, is_filesystem_read_access,
+    is_filesystem_read_kind, is_filesystem_read_subject, listed_commands,
+    normalized_filesystem_path, pinned_digest, resource_constraint, resource_value_digest,
+    safe_summary, selected_input_digest, strict_http_url, url_origin_digest, url_subtree_digest,
+    url_subtree_roots,
 };
 use super::{
     PermissionRequest, ResourceCoverage,
@@ -164,10 +166,12 @@ pub enum ComputerAction {
     PublishTemplate,
     /// Restarting a template's running linked computers once it published an update.
     RestartFollowers,
+    Move,
+    Copy,
 }
 
 impl ComputerAction {
-    const ALL: [Self; 14] = [
+    const ALL: [Self; 16] = [
         Self::Exec,
         Self::Send,
         Self::Write,
@@ -182,6 +186,8 @@ impl ComputerAction {
         Self::Update,
         Self::PublishTemplate,
         Self::RestartFollowers,
+        Self::Move,
+        Self::Copy,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -200,6 +206,8 @@ impl ComputerAction {
             Self::Update => "update",
             Self::PublishTemplate => "publish_template",
             Self::RestartFollowers => "restart_followers",
+            Self::Move => "move",
+            Self::Copy => "copy",
         }
     }
 
@@ -237,6 +245,8 @@ impl ComputerAction {
             Self::RestartFollowers => {
                 "restarting this template's running linked computers after an update"
             }
+            Self::Move => "moving this computer to the chosen machine and removing the original",
+            Self::Copy => "copying this computer or template to the chosen machine",
         }
     }
 }
@@ -1196,7 +1206,16 @@ fn computer_attributes(
     resource: &PermissionResource,
 ) -> BTreeMap<String, PermissionResourceSelector> {
     let mut attributes = resource_constraint(resource).attributes;
-    attributes.retain(|name, _| name == COMPUTER_ATTRIBUTE || name == COMPUTER_ACTION_ATTRIBUTE);
+    attributes.retain(|name, _| {
+        matches!(
+            name.as_str(),
+            COMPUTER_ATTRIBUTE
+                | COMPUTER_ACTION_ATTRIBUTE
+                | SOURCE_NODE_ATTRIBUTE
+                | TARGET_NODE_ATTRIBUTE
+                | TRANSFER_KIND_ATTRIBUTE
+        )
+    });
     attributes
 }
 

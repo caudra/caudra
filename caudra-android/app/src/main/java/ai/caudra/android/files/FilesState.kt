@@ -3,6 +3,8 @@ package ai.caudra.android.files
 import ai.caudra.android.review.Load
 import ai.caudra.android.review.failure
 import ai.caudra.android.review.load
+import ai.caudra.android.review.value
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.runtime.derivedStateOf
@@ -23,6 +25,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 private const val BINARY = "This file is not text, so it does not open in the editor."
 private const val TOO_LARGE = "This file is too large to edit on a phone."
@@ -34,6 +37,8 @@ internal sealed interface FileState {
 }
 
 internal class OpenFile(val entry: Entry) {
+    var scroll = ScrollState(0)
+        private set
     var text by mutableStateOf(TextFieldState())
         private set
     var state by mutableStateOf<FileState>(FileState.Reading)
@@ -46,6 +51,7 @@ internal class OpenFile(val entry: Entry) {
     val dirty by derivedStateOf { state == FileState.Ready && !base.contentEquals(text.text) }
 
     fun fill(contents: String) {
+        scroll = ScrollState(0)
         text = TextFieldState(contents, TextRange.Zero)
     }
 }
@@ -55,6 +61,11 @@ internal class ProjectFilesState(private val api: FilesApi) {
     private val requests = mutableStateMapOf<String, Job>()
     private val scrolls = mutableMapOf<String, LazyListState>()
     val listings = mutableStateMapOf<String, Load<Listing>>()
+    private var status: Job? = null
+    var marks by mutableStateOf(emptyMap<String, String>())
+        private set
+    var partial by mutableStateOf(false)
+        private set
     val available get() = api.available
     var directory by mutableStateOf(ROOT)
         private set
@@ -71,7 +82,7 @@ internal class ProjectFilesState(private val api: FilesApi) {
 
     fun enter(path: String) {
         directory = path
-        if (listings[path] !is Load.Done) refresh(path)
+        if (listings[path] !is Load.Done) list(path)
     }
 
     fun up(): Boolean {
@@ -81,6 +92,19 @@ internal class ProjectFilesState(private val api: FilesApi) {
     }
 
     fun refresh(path: String = directory) {
+        list(path)
+        if (!api.worktree) return
+        status?.cancel()
+        status = scope.launch {
+            val result = withContext(Dispatchers.Default) {
+                load { api.status() }.value?.let { it.marks() to it.truncated }
+            }
+            marks = result?.first.orEmpty()
+            partial = result?.second == true
+        }
+    }
+
+    private fun list(path: String) {
         requests[path]?.cancel()
         if (listings[path] !is Load.Done) listings[path] = Load.Loading
         val request = scope.launch(start = CoroutineStart.LAZY) {

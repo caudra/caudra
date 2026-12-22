@@ -1,13 +1,12 @@
 <resources>
     <color name="caudra_accent">#315BFF</color>
     <string name="app_name">Caudra</string>
-    <string name="pair_title">Connect your computer</string>
-    <string name="pair_intro">Follow your chats and answer requests while you’re away.</string>
+    <string name="pair_title">Connect to your hub</string>
+    <string name="pair_intro">You need a laptop, desktop or server running Caudra Serve. This is your hub. Pair your phone to guide agents and use terminals.</string>
     <string name="scan">Scan QR code</string>
     <string name="paste">Paste link</string>
-    <string name="pair_help">Where do I find the code?</string>
-    <string name="pair_steps">On your computer, open Caudra and type /pair-phone. For first-time setup, run caudra mobile setup in a terminal.</string>
-    <string name="clean_install">Switching from the old app? Pair again here. Your drafts, pending sends, preferences and notification follows stay in the old app.</string>
+    <string name="pair_help">How do I set up a hub?</string>
+    <string name="pair_steps">Install Caudra on the machine where you work. In its terminal, run one of these commands to start the hub and get a QR code.\n\nFor remote access, run caudra mobile setup and choose Caudra Connect.\n\nFor a trusted local network, run caudra mobile setup --lan IP with the hub’s LAN address in place of IP. Join the same network on your phone. This option uses plain HTTP.\n\nKeep the hub running. Pair once to reach the hub and its linked nodes. For a new code, run caudra serve pair.</string>
     <string name="new_session">New session</string>
     <string name="home">Home</string>
     <string name="workspace">Workspace</string>

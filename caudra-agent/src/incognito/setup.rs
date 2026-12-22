@@ -5,9 +5,10 @@ use std::sync::Arc;
 use caudra_config::AgentConfig;
 use caudra_providers::model::{Model, ModelPurpose};
 use caudra_providers::provider::{Provider, custom_default, from_model_async, signed_in_defaults};
-use caudra_providers::{CacheKey, RequestOptions};
+use caudra_providers::{CacheKey, RequestOptions, ThinkingConfig};
 use caudra_storage::StateDir;
 use caudra_storage::model::read_model;
+use caudra_storage::prefs::SelectionPrefs;
 use caudra_storage::projects::project_document_dirs;
 use caudra_storage::sessions::StoredMode;
 use caudra_storage::usage_ledger::LedgerPurpose;
@@ -17,7 +18,7 @@ use crate::agent::{Instructions, build_system_prompt, load_instructions};
 use crate::context::RequestPrefix;
 use crate::memory::baseline::MemoryBaseline;
 use crate::memory::collections::Collections;
-use crate::permissions::{PermissionManager, PermissionMode};
+use crate::permissions::PermissionManager;
 use crate::prompt::ResolvedSlots;
 use crate::template::env_vars_at;
 use crate::tools::execution::{configure_declared, execution_slots};
@@ -33,6 +34,7 @@ const MODEL_NOT_ALLOWED: &str = "Your model policy does not allow";
 const INVALID_MODEL: &str = "Not a valid model";
 const PERMISSIONS_UNREADABLE: &str = "Cannot read the permission settings";
 const SETUP_STOPPED: &str = "The chat stopped before it started.";
+const UNKNOWN_EFFORT: &str = "No such effort on";
 
 struct Project {
     instructions: Instructions,
@@ -55,6 +57,8 @@ pub(super) async fn prepare(
             .map_err(|_| SETUP_STOPPED.to_owned())?
             .map_err(|error| error.to_string())?,
     );
+    let thinking = thinking(&host, &model)?;
+    let allows_yolo = host.allows_yolo();
     let config = AgentConfig {
         eager_tool_dispatch: false,
         tool_json_repair: false,
@@ -66,8 +70,7 @@ pub(super) async fn prepare(
         move || read_project(&state, &cwd, &config)
     })
     .await?;
-    project.permissions.yolo &=
-        matches!(host.max_permission_mode, None | Some(PermissionMode::Yolo));
+    project.permissions.yolo = (project.permissions.yolo || host.yolo) && allows_yolo;
     let permissions = PermissionManager::new_nonpersistent(
         project.permissions,
         cwd.to_path_buf(),
@@ -94,7 +97,10 @@ pub(super) async fn prepare(
         .map(|handle| McpSession::new(handle).with_config_tools(&config));
     ctx.timeouts = host.timeouts;
     ctx.model_policy = host.model_policy;
-    ctx.opts = RequestOptions::for_purpose(PURPOSE);
+    ctx.opts = RequestOptions {
+        thinking,
+        ..RequestOptions::for_purpose(PURPOSE)
+    };
     ctx.tool_ceiling = ToolFilter::ceiling_from_config(&config, &[]);
     ctx.config = config;
     ctx.tool_filter = super::filter(&ctx);
@@ -150,6 +156,27 @@ fn chosen_model(host: &Host) -> Result<Model, String> {
             .or_else(|| custom_default(policy))
             .ok_or_else(|| NO_MODEL.to_owned()),
     }
+}
+
+/// The effort the chat asked for, else the one a new session on `model` opens on: the
+/// configured `always_thinking`, else the level last chosen for the model.
+fn thinking(host: &Host, model: &Model) -> Result<ThinkingConfig, String> {
+    if let Some(effort) = &host.effort {
+        return ThinkingConfig::choices(model)
+            .into_iter()
+            .find(|choice| choice.to_string() == *effort)
+            .ok_or_else(|| format!("{UNKNOWN_EFFORT} {}: {effort}", model.spec()));
+    }
+    Ok(host
+        .thinking
+        .clone()
+        .or_else(|| {
+            SelectionPrefs::shared(&host.state)
+                .thinking(&model.spec())
+                .filter(|_| model.supports_thinking())
+                .map(ThinkingConfig::from)
+        })
+        .unwrap_or_default())
 }
 
 fn read_project(state: &StateDir, cwd: &Path, config: &AgentConfig) -> Result<Project, String> {

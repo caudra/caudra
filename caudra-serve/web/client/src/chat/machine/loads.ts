@@ -116,7 +116,7 @@ function redeliverAsks(ctx: Ctx, sessionId: string, events: ChatEvent[]) {
  * `ask` says the page's cwd may predate a removal that moved the session, so
  * the load asks the server where it works now. A load in `batch` replays only
  * once the loads of its batch before it have replayed theirs. */
-export function startLoad(ctx: Ctx, sessionId: string, ask: boolean, { batch = null, refresh = false }: { batch?: number | null; refresh?: boolean } = {}) {
+export function startLoad(ctx: Ctx, sessionId: string, ask: boolean, { batch = null, refresh = false, recoverHost = false }: Partial<Pick<Restoration, "batch" | "refresh" | "recoverHost">> = {}) {
   const session = ctx.m.sessions[sessionId]
   const key = session === undefined ? null : sessionKey(ctx.m, sessionId)
   const channel = key === null ? null : openChannel(ctx.m, key)
@@ -128,6 +128,7 @@ export function startLoad(ctx: Ctx, sessionId: string, ask: boolean, { batch = n
     channel,
     batch,
     refresh,
+    recoverHost,
     stage: "loading",
     cwd: session.cwd,
     title: session.title,
@@ -242,7 +243,7 @@ function replay(ctx: Ctx, restoration: Restoration) {
   }
   ctx.m.held = { ...ctx.m.held, [sessionId]: { restoration: restoration.id, events, count } }
   setRestoration(ctx, { ...restoration, stage: "loading" })
-  emit(ctx, { type: "Load", key: restoration.key, channel: restoration.channel, restoration: restoration.id, sessionId, cwd: restoration.placed! })
+  emit(ctx, { type: "Load", key: restoration.key, channel: restoration.channel, restoration: restoration.id, sessionId, cwd: restoration.placed!, recoverHost: restoration.recoverHost })
 }
 
 function loadAnswered(ctx: Ctx, restoration: Restoration, { configOptions, meta, modesMeta }: Extract<Msg, { type: "LoadAnswered" }>) {
@@ -298,8 +299,7 @@ function stopped(ctx: Ctx, sessionId: string) {
   letGoHandedOver(ctx, sessionId, true)
 }
 
-/** Loads again a session that waited for its host, now started. */
-function hostStarted(ctx: Ctx, sessionId: string) {
+function resumeStopped(ctx: Ctx, sessionId: string) {
   if (ctx.m.sessions[sessionId]?.readiness !== "stopped") return
   patchSession(ctx, sessionId, { readiness: "loading" })
   restore(ctx, sessionTarget(ctx.m, sessionId), sessionId, true)
@@ -310,7 +310,7 @@ function hostStarted(ctx: Ctx, sessionId: string) {
 function hostEnded(ctx: Ctx, key: string, sessionId: string) {
   if (sessionKey(ctx.m, sessionId) !== key || ctx.m.sessions[sessionId]?.readiness !== "ready") return
   stopped(ctx, sessionId)
-  hostStarted(ctx, sessionId)
+  startLoad(ctx, sessionId, true, { recoverHost: true })
 }
 
 function followOwner(ctx: Ctx, restoration: Restoration, error: Failure) {
@@ -499,7 +499,10 @@ function resumed(ctx: Ctx, sessionId: string | null, node: NodeId | undefined) {
   }
   if (ctx.m.activeSessionId === sessionId) return
   ctx.m.activeSessionId = sessionId
-  if (sessionId !== null) emit(ctx, { type: "ShowSession", sessionId, placement: "follow" })
+  if (sessionId !== null) {
+    emit(ctx, { type: "ShowSession", sessionId, placement: "follow" })
+    resumeStopped(ctx, sessionId)
+  }
 }
 
 /** The node the status says serves `sessionId` now: the one whose process
@@ -596,7 +599,7 @@ export function handleLoad(ctx: Ctx, msg: Msg): boolean {
       stopped(ctx, msg.sessionId)
       return true
     case "HostStarted":
-      hostStarted(ctx, msg.sessionId)
+      resumeStopped(ctx, msg.sessionId)
       return true
     case "HostEnded":
       hostEnded(ctx, msg.key, msg.sessionId)

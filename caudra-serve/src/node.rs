@@ -105,11 +105,6 @@ pub(crate) const HUB_OWN_READS: [&str; 3] = [
 /// Something that holds sessions and serves them to the hub: ACP for each
 /// browser socket, and its HTTP services for every path under its prefix.
 pub(crate) trait Node: Send + Sync {
-    #[cfg(caudra_computers)]
-    fn local_computers(&self) -> Option<Arc<ComputerService>> {
-        None
-    }
-
     /// Serves one more ACP client, as [`AcpConnector::connect`] does. A node
     /// across a link answers why the client's link ended, once that is what
     /// detached it, before it ends the client's output.
@@ -140,6 +135,13 @@ pub(crate) trait Node: Send + Sync {
     /// Notes that `devices` are signed in to the hub `hub` now, as it told
     /// across a link, so what any other device of the hub opened here ends.
     fn hub_signed_in(&self, _hub: &str, _devices: Vec<String>) {}
+
+    /// The computers the node runs, which take the firewall profiles of the
+    /// hub that manages it. `None` from a node that runs none.
+    #[cfg(caudra_computers)]
+    fn computers(&self) -> Option<Arc<ComputerService>> {
+        None
+    }
 }
 
 /// What the hub learned of a request before handing it to a node: who sent
@@ -530,31 +532,26 @@ fn serves(policy: Option<&LiveNodePolicy>, service: LinkService) -> bool {
 
 /// A node in the hub's process: its ACP host and the services over it.
 pub(crate) struct LocalNode {
-    #[cfg(caudra_computers)]
-    computers: Option<Arc<ComputerService>>,
     host: Arc<dyn AcpConnector>,
     auth: Arc<Auth>,
     services: Router,
+    #[cfg(caudra_computers)]
+    computers: Option<Arc<ComputerService>>,
 }
 
 impl LocalNode {
     pub(crate) fn new(state: Arc<NodeState>) -> Self {
         Self {
-            #[cfg(caudra_computers)]
-            computers: state.computers.clone(),
             host: Arc::clone(&state.host),
             auth: Arc::clone(&state.auth),
+            #[cfg(caudra_computers)]
+            computers: state.computers.clone(),
             services: services(state),
         }
     }
 }
 
 impl Node for LocalNode {
-    #[cfg(caudra_computers)]
-    fn local_computers(&self) -> Option<Arc<ComputerService>> {
-        self.computers.clone()
-    }
-
     fn connect_acp(&self, client: AcpClient) -> Option<oneshot::Receiver<CloseCode>> {
         let controller = Some(client.controller).filter(|label| !label.is_empty());
         self.host
@@ -596,6 +593,11 @@ impl Node for LocalNode {
         self.auth
             .devices()
             .hub_signed_in(hub, devices.into_iter().collect());
+    }
+
+    #[cfg(caudra_computers)]
+    fn computers(&self) -> Option<Arc<ComputerService>> {
+        self.computers.clone()
     }
 }
 

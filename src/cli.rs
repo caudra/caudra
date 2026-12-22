@@ -71,6 +71,7 @@ const STAGE_NODE_CONFLICT: &str =
 const COMPUTER_PATH_SEPARATOR: char = ':';
 const INVALID_FIREWALL_TARGET: &str = "Use ID:BOOT:REVISION from `computer firewall list`.";
 const INVALID_FIREWALL_PROFILE: &str = "Use a profile ID from `computer firewall list`.";
+const MACHINE_PROFILE_FORMAT: &str = "Use NODE:NAME: a machine's label, node id, or self, then the name `computer firewall list` shows.";
 /// The one character besides lowercase letters and digits that a computer name holds.
 const COMPUTER_NAME_SEPARATOR: char = '-';
 const DEFAULT_HOME_GIB: u32 = 8;
@@ -805,8 +806,8 @@ pub enum Command {
     },
     /// Create, run, and remove Linux VMs on Linux or Apple Silicon Macs
     Computer {
-        /// Act on the computers of this linked machine, by its id, through the running `caudra
-        /// serve` that links it. This machine's computers when left out
+        /// Act on the computers of this linked machine, by its name or id, through the running
+        /// `caudra serve` that links it. This machine's computers when left out
         #[arg(long, global = true, value_name = "NODE")]
         node: Option<String>,
         #[command(subcommand)]
@@ -873,6 +874,19 @@ pub enum ComputerAction {
     Start { name: String },
     /// Stop a computer. Linked computers lose all changes outside /home
     Stop { name: String },
+    /// Move computers to another machine and remove each original after its transfer succeeds
+    Move(TransferArgs),
+    /// Copy computers to another machine. Templates become mirrors unless you pass --fork
+    Copy {
+        #[command(flatten)]
+        transfer: TransferArgs,
+        /// Name the copy. Requires a single source
+        #[arg(long, value_name = "NEW")]
+        name: Option<String>,
+        /// Copy a template draft into a new template with no published versions
+        #[arg(long)]
+        fork: bool,
+    },
     /// Upgrade the packages of computers as root. Stopped computers start and stop again. A
     /// linked computer is updated through its template, which publishes a new version
     Update {
@@ -1050,6 +1064,11 @@ pub enum FirewallCommand {
             help = "Apply the policy to all reviewed computers"
         )]
         confirm: bool,
+    },
+    #[command(about = "Keep a profile detached from its hub as this machine's own")]
+    KeepProfile {
+        #[command(flatten)]
+        profile: FirewallProfileArgs,
     },
     #[command(about = "Delete an unused firewall profile")]
     DeleteProfile {
@@ -1259,8 +1278,49 @@ pub struct DisposableArgs {
     pub size: TemplateSize,
 }
 
+#[derive(Args, Debug, PartialEq, Eq)]
+pub struct TransferArgs {
+    /// Computer names. Use NODE:NAME for a source on a linked machine
+    #[arg(required = true, value_name = "NAME")]
+    pub names: Vec<String>,
+    /// Destination node ID or label, or self for the hub
+    #[arg(long, value_name = "NODE")]
+    pub to: String,
+    /// Approve the transfer without prompting. Required without a terminal
+    #[arg(long)]
+    pub yes: bool,
+    /// Print the result as JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
 #[derive(Subcommand, Debug, PartialEq, Eq)]
 pub enum TemplateCommand {
+    /// Mirror a template on another machine and sync future published versions
+    Copy {
+        /// Template name or NODE:NAME
+        name: String,
+        /// Destination node ID or label, or self for the hub
+        #[arg(long, value_name = "NODE")]
+        to: String,
+        /// Copy the draft as a new template instead of mirroring published versions
+        #[arg(long)]
+        fork: bool,
+        /// Approve without prompting. Required without a terminal
+        #[arg(long)]
+        yes: bool,
+    },
+    /// List a template's mirrors and their sync status
+    Mirrors {
+        /// Template name or NODE:NAME
+        name: String,
+        /// Stop syncing to this machine. Its copy stays usable
+        #[arg(long, value_name = "NODE")]
+        remove: Option<String>,
+        /// Approve removal without prompting. Required without a terminal
+        #[arg(long, requires = "remove")]
+        yes: bool,
+    },
     /// List local base images and the digests to check before creating a draft
     Bases,
     /// Show template IDs, revisions, sealed systems, published versions and their users
@@ -1327,6 +1387,9 @@ pub enum TemplateCommand {
     },
     /// Follow the template's current version on each new start. Only /home persists
     Follow(LinkedRevision),
+    /// Turn a detached mirror into a template of its own. Its draft starts offline from the
+    /// newest version it holds
+    MakeIndependent(TemplateRevision),
 }
 
 #[derive(Args, Debug, PartialEq, Eq)]
@@ -2268,6 +2331,12 @@ pub enum ServeAction {
         #[command(subcommand)]
         action: NodesAction,
     },
+    /// List the firewall profiles this hub gives the machines it manages, change them, and choose
+    /// which machines get each
+    Firewall {
+        #[command(subcommand)]
+        action: HubFirewallAction,
+    },
     /// List, start, stop, or restart the processes that run new local chats
     /// when [serve] session_holders is on
     Sessions {
@@ -2286,8 +2355,9 @@ pub enum SessionsAction {
         /// The session's id
         id: SessionId,
     },
-    /// Save and stop an idle session's host, which then stays stopped until
-    /// started. Works without a running server
+    #[command(
+        about = "Save and stop an idle session's host, even without a running server. Reopening the chat starts the host again"
+    )]
     Stop {
         /// The session's id
         #[arg(required_unless_present = "idle", conflicts_with = "idle")]
@@ -2505,6 +2575,141 @@ pub enum NodesAction {
         /// The node's id, as caudra serve nodes list prints it
         id: String,
     },
+}
+
+#[derive(Subcommand, Debug, PartialEq, Eq)]
+pub enum HubFirewallAction {
+    /// List each hub profile with the machines that hold it and whether each applied it
+    List {
+        /// Print the hub's listing as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show a hub profile's presets, rules, and the computers each machine applied it to,
+    /// marking those that need a review
+    Show {
+        /// The profile's name or id, as caudra serve firewall list prints them
+        #[arg(value_name = "PROFILE")]
+        id: String,
+        /// Print the profile and its machines as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Add a hub profile. Give it to machines with assign
+    Create {
+        name: String,
+        #[command(flatten)]
+        rules: HubFirewallRules,
+        /// Give it to this hub and every machine it manages, including ones it manages later
+        #[arg(long)]
+        all: bool,
+    },
+    /// Rename a hub profile or replace its rules. Every machine that holds it applies the change.
+    /// Rules that let computers reach more list those computers first and ask to confirm
+    Edit {
+        /// The profile's name or id, as caudra serve firewall list prints them
+        #[arg(value_name = "PROFILE")]
+        id: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[command(flatten)]
+        rules: HubFirewallRules,
+        /// Save without asking after listing the computers whose access widens. Required
+        /// outside a terminal
+        #[arg(long)]
+        confirm: bool,
+    },
+    /// Let the computers a machine held back a hub profile's rules for take them, after listing
+    /// them. Machines hold back rules that let computers nobody reviewed reach more
+    Review {
+        /// The profile's name or id, as caudra serve firewall list prints them
+        #[arg(value_name = "PROFILE")]
+        id: String,
+        /// Save without asking after listing the computers. Required outside a terminal
+        #[arg(long)]
+        confirm: bool,
+    },
+    /// Give a hub profile to machines: labels or node IDs from caudra serve nodes list, or self
+    /// for this hub
+    Assign {
+        /// The profile's name or id, as caudra serve firewall list prints them
+        #[arg(value_name = "PROFILE")]
+        id: String,
+        /// Machines to give it to: labels or node IDs, or self for this hub
+        #[arg(
+            value_name = "NODE",
+            required_unless_present = "all",
+            conflicts_with = "all"
+        )]
+        nodes: Vec<String>,
+        /// Give it to this hub and every machine it manages, including ones it manages later
+        #[arg(long)]
+        all: bool,
+    },
+    /// Take a hub profile off machines, named as for assign. Their copies keep its rules as
+    /// detached profiles
+    Withdraw {
+        /// The profile's name or id, as caudra serve firewall list prints them
+        #[arg(value_name = "PROFILE")]
+        id: String,
+        /// Machines to take it off: labels or node IDs, or self for this hub
+        #[arg(
+            value_name = "NODE",
+            required_unless_present = "all",
+            conflicts_with = "all"
+        )]
+        nodes: Vec<String>,
+        /// Stop giving it to every machine, so only the machines named before keep it
+        #[arg(long)]
+        all: bool,
+    },
+    /// Delete a hub profile. Machines that held it keep its rules as detached profiles
+    Remove {
+        /// The profile's name or id, as caudra serve firewall list prints them
+        #[arg(value_name = "PROFILE")]
+        id: String,
+    },
+    /// Move a machine's own profile to the hub, which gives it back to that machine. Its
+    /// computers keep the same access
+    Import {
+        /// The machine's label or node ID, or self for this hub, then the profile's name
+        #[arg(value_name = "NODE:NAME", value_parser = parse_machine_profile)]
+        profile: MachineProfile,
+        /// Name it NEW on the hub, as when the hub keeps a profile of the same name
+        #[arg(long, value_name = "NEW")]
+        name: Option<String>,
+    },
+}
+
+/// The rules of a hub profile, from the command line or a file.
+#[derive(Args, Debug, PartialEq, Eq)]
+pub struct HubFirewallRules {
+    #[arg(
+        long,
+        conflicts_with = "policy_file",
+        help = "Use offline, internet, a JSON policy or versioned presets such as github@1+development@1"
+    )]
+    pub policy: Option<String>,
+    /// Read a JSON policy from this file
+    #[arg(long, value_name = "PATH")]
+    pub policy_file: Option<PathBuf>,
+}
+
+/// One of a machine's own firewall profiles, by name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MachineProfile {
+    pub node: String,
+    pub name: String,
+}
+
+fn parse_machine_profile(input: &str) -> Result<MachineProfile, String> {
+    match input.split_once(':') {
+        Some((node, name)) if !node.is_empty() && !name.is_empty() => Ok(MachineProfile {
+            node: node.to_owned(),
+            name: name.to_owned(),
+        }),
+        _ => Err(MACHINE_PROFILE_FORMAT.to_owned()),
+    }
 }
 
 #[derive(Subcommand)]
@@ -3158,6 +3363,12 @@ mod tests {
     const AGENT_CWD: &str = "/tmp/builder";
     const AGENT_PROFILE: &str = "reviewer";
     const AGENT_NOT_PARSED: &str = "expected an agents create or edit";
+    const HUB_PROFILE_ID: &str = "fwp_01m232df0he19brhpvqh0g0vnj";
+    const HUB_PROFILE_NAME: &str = "Python";
+    const PRESETS: &str = "github@1+development@1";
+    const POLICY_FILE: &str = "/work/policy.json";
+    const MACHINE_PROFILE: &str = "node_38phrs88j1p40fz73ewyzqpehv:dev:python";
+    const MACHINE_PROFILE_NAME: &str = "dev:python";
     const PLUGIN_TOOL: &str = "probe_tool";
     const CAPITALIZED_PLUGIN_TOOL: &str = "ProbeTool";
 
@@ -3256,6 +3467,32 @@ mod tests {
         ServeAction::Nodes { action: NodesAction::Grant { id: NODE_ID.to_owned(), scopes: Vec::new(), none: true } } ;
         "grant_no_scope"
     )]
+    #[test_case(&["caudra", "serve", "firewall", "list", "--json"], ServeAction::Firewall { action: HubFirewallAction::List { json: true } } ; "list_hub_profiles")]
+    #[test_case(
+        &["caudra", "serve", "firewall", "create", HUB_PROFILE_NAME, "--policy", PRESETS, "--all"],
+        ServeAction::Firewall { action: HubFirewallAction::Create { name: HUB_PROFILE_NAME.to_owned(), rules: HubFirewallRules { policy: Some(PRESETS.to_owned()), policy_file: None }, all: true } } ;
+        "create_hub_profile_for_all_machines"
+    )]
+    #[test_case(
+        &["caudra", "serve", "firewall", "edit", HUB_PROFILE_ID, "--policy-file", POLICY_FILE, "--confirm"],
+        ServeAction::Firewall { action: HubFirewallAction::Edit { id: HUB_PROFILE_ID.to_owned(), name: None, rules: HubFirewallRules { policy: None, policy_file: Some(PathBuf::from(POLICY_FILE)) }, confirm: true } } ;
+        "edit_hub_profile_rules_from_a_file"
+    )]
+    #[test_case(
+        &["caudra", "serve", "firewall", "assign", HUB_PROFILE_ID, NODE_ID, "self"],
+        ServeAction::Firewall { action: HubFirewallAction::Assign { id: HUB_PROFILE_ID.to_owned(), nodes: vec![NODE_ID.to_owned(), "self".to_owned()], all: false } } ;
+        "assign_hub_profile"
+    )]
+    #[test_case(
+        &["caudra", "serve", "firewall", "withdraw", HUB_PROFILE_ID, "--all"],
+        ServeAction::Firewall { action: HubFirewallAction::Withdraw { id: HUB_PROFILE_ID.to_owned(), nodes: Vec::new(), all: true } } ;
+        "withdraw_hub_profile_from_all_machines"
+    )]
+    #[test_case(
+        &["caudra", "serve", "firewall", "import", MACHINE_PROFILE],
+        ServeAction::Firewall { action: HubFirewallAction::Import { profile: MachineProfile { node: NODE_ID.to_owned(), name: MACHINE_PROFILE_NAME.to_owned() }, name: None } } ;
+        "import_a_machine_profile_whose_name_has_a_colon"
+    )]
     fn serve_actions_ask_the_running_server(args: &[&str], expected: ServeAction) {
         let cli = Cli::try_parse_from(args).unwrap();
         assert!(matches!(
@@ -3265,6 +3502,18 @@ mod tests {
                 ..
             }) if action == expected
         ));
+    }
+
+    #[test_case(&["assign", HUB_PROFILE_ID], ErrorKind::MissingRequiredArgument ; "assign_to_nobody")]
+    #[test_case(&["withdraw", HUB_PROFILE_ID, NODE_ID, "--all"], ErrorKind::ArgumentConflict ; "withdraw_from_some_and_all")]
+    #[test_case(&["create", HUB_PROFILE_NAME, "--policy", PRESETS, "--policy-file", POLICY_FILE], ErrorKind::ArgumentConflict ; "rules_twice")]
+    #[test_case(&["import", NODE_ID], ErrorKind::ValueValidation ; "import_without_a_name")]
+    fn hub_firewall_refuses_unclear_commands(args: &[&str], expected: ErrorKind) {
+        let args = ["caudra", "serve", "firewall"].iter().chain(args);
+        assert_eq!(
+            Cli::try_parse_from(args).err().map(|error| error.kind()),
+            Some(expected)
+        );
     }
 
     #[test_case(&["caudra", "node", "restart"], NodeAction::Restart ; "restart")]
@@ -3382,6 +3631,10 @@ mod tests {
     #[test_case(&["caudra", "computer", "admin", COMPUTER, "restricted"], ComputerAction::Admin { name: COMPUTER.to_owned(), access: ComputerAdminArg::Restricted } ; "admin")]
     #[test_case(&["caudra", "computer", "start", COMPUTER], ComputerAction::Start { name: COMPUTER.to_owned() } ; "start")]
     #[test_case(&["caudra", "computer", "stop", COMPUTER], ComputerAction::Stop { name: COMPUTER.to_owned() } ; "stop")]
+    #[test_case(&["caudra", "computer", "move", COMPUTER, "laptop:dev", "--to", LINKED_NODE, "--yes", "--json"], ComputerAction::Move(TransferArgs { names: vec![COMPUTER.into(), "laptop:dev".into()], to: LINKED_NODE.into(), yes:true,json:true }) ; "transfer_move")]
+    #[test_case(&["caudra", "computer", "copy", COMPUTER,"--to",LINKED_NODE,"--name","second","--fork"], ComputerAction::Copy { transfer:TransferArgs { names: vec![COMPUTER.into()], to: LINKED_NODE.into(), yes:false,json:false },name:Some("second".into()),fork:true } ; "transfer_copy")]
+    #[test_case(&["caudra", "computer", "template","copy", COMPUTER,"--to",LINKED_NODE,"--yes","--fork","--json"], ComputerAction::Template {action:TemplateCommand::Copy { name:COMPUTER.into(),to:LINKED_NODE.into(),yes:true,fork:true },json:true} ; "transfer_template_fork")]
+    #[test_case(&["caudra", "computer", "template", "mirrors", COMPUTER,"--remove", LINKED_NODE,"--yes"], ComputerAction::Template {action:TemplateCommand::Mirrors { name:COMPUTER.into(),remove:Some(LINKED_NODE.into()),yes:true },json:false} ; "transfer_stop_mirror")]
     #[test_case(&["caudra", "computer", "update", COMPUTER, "--restart-followers"], ComputerAction::Update { names: vec![COMPUTER.to_owned()], all: false, stage_node: None, for_computer: None, restart_node: None, sha256: None, restart_followers: true, json: false } ; "update")]
     #[test_case(&["caudra", "computer", "update", "--all", "--json"], ComputerAction::Update { names: Vec::new(), all: true, stage_node: None, for_computer: None, restart_node: None, sha256: None, restart_followers: false, json: true } ; "update_all")]
     #[test_case(&["caudra", "computer", "update", "--stage-node", NODE_ARCHIVE, "--sha256", NODE_SHA], ComputerAction::Update { names: Vec::new(), all: false, stage_node: Some(PathBuf::from(NODE_ARCHIVE)), for_computer: None, restart_node: None, sha256: Some([0xab; 32]), restart_followers: false, json: false } ; "stage_node")]

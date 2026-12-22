@@ -1543,7 +1543,7 @@ version = 14
 
 # Runs local web and mobile chats in separate processes so work continues
 # across server restarts. Applies to new chats and to saved chats you resume
-# when no process owns them. Manually stopped hosts stay stopped. Requires
+# when no process owns them. Reopening a chat starts its stopped host. Requires
 # Linux or macOS and persistent sessions.
 # Type: bool.
 # session_holders = false

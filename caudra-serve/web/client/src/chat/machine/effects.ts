@@ -27,7 +27,7 @@ export type Effect =
   | (Over & { type: "ListPage"; restoration: number; cursor?: string })
   | { type: "AskDirectory"; target: SocketTarget; sessionId: string; restoration: number }
   | { type: "AbortDirectories"; key: string }
-  | (Over & { type: "Load"; restoration: number; sessionId: string; cwd: string })
+  | (Over & { type: "Load"; restoration: number; sessionId: string; cwd: string; recoverHost: boolean })
   | (Over & { type: "ReadSessionPage"; sessionId: string; read: number; cursor: number; snapshotId: string })
   | { type: "FetchHolder"; target: SocketTarget; restoration: number; sessionId: string }
   | { type: "AskWhereReopened"; target: SocketTarget; sessionId: string }

@@ -10,6 +10,45 @@
 # Exempt consts carry the reason they cannot break a rollback within a minor.
 
 [[tracked]]
+name = "computer-transfer"
+path = "caudra-computer/src/registry/transfer.rs"
+const = "JOURNAL_VERSION"
+# v2 binds each stage to the hub job it was made for. v3 stages a home disk as the
+# blocks that hold data, and drops the base snapshot from the manifest.
+kind = "journal"
+
+[[tracked]]
+name = "hub-template-mirrors"
+path = "caudra-serve/src/computers/transfers/sync.rs"
+const = "JOURNAL_VERSION"
+# v2 names both stages before asking for them, and keeps each follower restart's outcome.
+kind = "journal"
+
+[[tracked]]
+name = "hub-computer-transfers"
+path = "caudra-serve/src/computers/transfers.rs"
+const = "JOURNAL_VERSION"
+# v2 names both stages before asking for them, records each step a node may have taken,
+# and adds the progress sequence and mirror rows.
+kind = "journal"
+
+[[tracked]]
+name = "hub-computer-transfer-settlements"
+path = "caudra-serve/src/computers/transfers/settle.rs"
+const = "VERSION"
+# v1 is the hub's list of handoffs it could not confirm, under
+# `<state>/computer-transfer-settlements.json`, each with the journaled step it reached.
+kind = "journal"
+
+[[tracked]]
+name = "computer-transfer-settle-receipt"
+path = "caudra-computer/src/registry/transfer/independent.rs"
+const = "RECEIPT_VERSION"
+# v1 is the source's note of a restart a settle still owes, `settled-<job>-<computer>`
+# in the staging directory: the boot and revision it released.
+kind = "record"
+
+[[tracked]]
 name = "link-node-key"
 path = "caudra-link/src/identity.rs"
 const = "IDENTITY_VERSION"
@@ -66,7 +105,20 @@ const = "HUB_PROVIDER_ACCOUNTS_VERSION"
 # any node holds, which stays with the endpoint when the hub renames it.
 # Loading a v5 file gives each held endpoint a new one. A file with no
 # endpoint ids is still written as v5 or older. An older build refuses a v6
-# file.
+# file. v7 adds the ids of the hub firewall profiles each node and the hub
+# itself hold. Loading a v6 file gives every holder none. A file with no
+# firewall profiles held is still written as v6 or older. An older build
+# refuses a v7 file.
+kind = "record"
+
+[[tracked]]
+name = "serve-hub-firewall-profiles"
+path = "caudra-serve/src/link/hub_firewall.rs"
+const = "HUB_FIREWALL_PROFILES_VERSION"
+# v1 keeps the hub's firewall profiles, each a name, a normalized policy, its
+# revision and digest, whether it reaches all nodes, and the node profile it
+# moved from, with what each holder last said of each profile. An older build
+# never reads it.
 kind = "record"
 
 [[tracked]]
@@ -340,6 +392,15 @@ const = "LIBRARY_SYNC_VERSION"
 # the link. v2 manifests also name the hub's own entries, by
 # `own:<kind>:<name>` ids, which a v1 node refuses as malformed, so the hub
 # closes a v1 node's channel rather than send it a manifest it cannot read.
+kind = "protocol"
+
+[[tracked]]
+name = "firewall-sync-frames"
+path = "caudra-serve/src/link/firewall_sync.rs"
+const = "FIREWALL_SYNC_VERSION"
+# The `firewall` channel's frames, negotiated through the `firewall` hello
+# feature rather than WIRE_VERSION; another version closes the channel, not
+# the link.
 kind = "protocol"
 
 [[tracked]]
@@ -707,6 +768,11 @@ reason = "The link-limits.json version before node_ ids, which loading upgrades,
 
 [[exempt]]
 path = "caudra-serve/src/link/hub_provider_accounts.rs"
+const = "PRE_FIREWALL_HUB_PROVIDER_ACCOUNTS_VERSION"
+reason = "The hub-provider-accounts.json version before firewall profiles, which loading upgrades and a file with no firewall profiles held keeps, fixed history"
+
+[[exempt]]
+path = "caudra-serve/src/link/hub_provider_accounts.rs"
 const = "PRE_LIBRARY_HUB_PROVIDER_ACCOUNTS_VERSION"
 reason = "The hub-provider-accounts.json version before library entries, which loading upgrades, fixed history and never written"
 
@@ -797,6 +863,11 @@ reason = "The caudra.db schema version whose step adds computer templates, lifec
 
 [[exempt]]
 path = "caudra-storage/src/sessions/database.rs"
+const = "TEMPLATE_MIRRORS_VERSION"
+reason = "The caudra.db schema step for template mirrors, tracked as SCHEMA_VERSION"
+
+[[exempt]]
+path = "caudra-storage/src/sessions/database.rs"
 const = "INFERENCE_VERSION"
 reason = "The caudra.db schema version whose step adds hub inference receipts, tracked as SCHEMA_VERSION"
 
@@ -824,6 +895,11 @@ reason = "The caudra.db schema version whose step adds the subagent stream proje
 path = "caudra-storage/src/sessions/database.rs"
 const = "REASONING_ESTIMATED_VERSION"
 reason = "The caudra.db schema version whose step marks which efficiency rows estimated reasoning, tracked as SCHEMA_VERSION"
+
+[[exempt]]
+path = "caudra-storage/src/sessions/database.rs"
+const = "HUB_FIREWALL_PROFILES_VERSION"
+reason = "The caudra.db schema version whose step marks each firewall profile local, a hub's copy or detached, tracked as SCHEMA_VERSION"
 
 [[exempt]]
 path = "caudra-storage/src/sessions/peer_names.rs"

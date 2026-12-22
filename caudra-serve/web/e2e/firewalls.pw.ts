@@ -201,7 +201,8 @@ test("a person limits a computer's network, blocks it at once, and shares rules 
     await web.locator("summary").click()
     await expect(web.getByTestId("firewall-rule")).toHaveCount(2)
     await web.getByTestId("preset-duplicate").click()
-    const copy = page.getByTestId("profile-sheet")
+    // A machine another spec linked moves the presets to the hub's profiles.
+    const copy = page.getByTestId("profile-sheet").or(page.getByTestId("hub-profile-sheet"))
     await copy.getByTestId("firewall-rule-remove").first().click()
     await expect(copy.getByTestId("firewall-rule")).toHaveCount(1)
     await page.keyboard.press("Escape")

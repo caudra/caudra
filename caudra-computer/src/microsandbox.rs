@@ -3,6 +3,7 @@
 
 mod homes;
 mod initial_home;
+mod loads;
 pub mod node;
 mod policy;
 mod templates;
@@ -36,18 +37,19 @@ use microsandbox_image::{
     progress_channel,
 };
 use oci_client::errors::{OciDistributionError, OciErrorCode};
+use rustix::fs::statvfs;
 use serde::Deserialize;
 use thiserror::Error;
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, spawn_blocking};
 
 use self::homes::Homes;
 use self::node::{BuildPin, GuestTarget, NodeDevices, NodeLaunch, NodeProcess};
 pub(crate) use self::policy::host_addresses;
 use crate::backend::{
     BackendError, Cancel, Capture, ComputerBackend, ComputerInfo, ComputerState, CreateSpec,
-    ExecEvent, ExecRun, ExecSpec, FileRead, FileSlice, FreshSpec, ImageInfo, JobSummary, LogTail,
-    ProcessSpec, PtyAttachment, PtyEvent, PtyJob, PtySize, PtySpec, PublishedPort, Resize,
-    ResizeEffect, ResizePlan, Size, SizeField, guest_cpus,
+    Digests, ExecEvent, ExecRun, ExecSpec, FileRead, FileSlice, FreshSpec, ImageInfo, JobSummary,
+    LogTail, ProcessSpec, PtyAttachment, PtyEvent, PtyJob, PtySize, PtySpec, PublishedPort, Resize,
+    ResizeEffect, ResizePlan, Size, SizeField, Usage, disk_id, guest_cpus,
 };
 use crate::catalog::oci_arch;
 use crate::firewall::Policy;
@@ -61,6 +63,7 @@ pub const BACKEND_KIND: &str = "microsandbox";
 const CONFIG_FILE: &str = "config.json";
 const CAPACITY_LOCK_FILE: &str = "caudra-capacity.lock";
 const MIB_PER_GIB: u32 = 1024;
+const STAT_BLOCK_BYTES: u64 = 512;
 /// Where the SDK publishes a port unless told otherwise.
 const PUBLISHED_HOST: &str = "127.0.0.1";
 /// Files Caudra hands a guest hold secrets, readable by root alone.
@@ -260,6 +263,24 @@ impl MicrosandboxBackend {
     }
 }
 
+/// The bytes the regular files under `path` take on disk, following no links.
+fn allocated(path: &Path) -> io::Result<u64> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error),
+    };
+    if metadata.is_file() {
+        return Ok(metadata.blocks().saturating_mul(STAT_BLOCK_BYTES));
+    }
+    if !metadata.is_dir() {
+        return Ok(0);
+    }
+    fs::read_dir(path)?.try_fold(0u64, |sum, entry| {
+        Ok(sum.saturating_add(allocated(&entry?.path())?))
+    })
+}
+
 /// The most CPUs and memory a computer of `cpus` and `memory_mib` may grow to while it runs:
 /// what this machine has, never less than the computer's own. The room costs the VM little
 /// until the guest takes it.
@@ -350,6 +371,68 @@ impl ComputerBackend for MicrosandboxBackend {
 
     async fn remove_capture(&self, capture: &Capture) -> Result<(), BackendError> {
         self.delete_capture(capture).await
+    }
+
+    fn transfer_root(&self) -> Result<PathBuf, BackendError> {
+        Ok(self.capacity_lock.with_file_name("caudra-transfers"))
+    }
+
+    fn free_bytes(&self) -> Result<u64, BackendError> {
+        let space = statvfs(self.capacity_lock.with_file_name("."))
+            .map_err(|error| BackendError::Runtime(error.to_string()))?;
+        Ok(space.f_bavail.saturating_mul(space.f_frsize))
+    }
+
+    async fn digests(&self) -> Result<Digests, BackendError> {
+        self.local_digests().await
+    }
+
+    async fn save_capture(
+        &self,
+        capture: &Capture,
+        path: &Path,
+        images: &[String],
+    ) -> Result<(), BackendError> {
+        self.archive(capture, path, images).await
+    }
+
+    async fn load_capture(
+        &self,
+        capture: &Capture,
+        path: &Path,
+        limit: u64,
+    ) -> Result<(), BackendError> {
+        self.unarchive(capture, path, limit).await
+    }
+
+    async fn discard_staged_capture(&self, group: &str) -> Result<(), BackendError> {
+        self.discard_group(group).await
+    }
+
+    async fn usage(&self, disk: Usage<'_>) -> Result<u64, BackendError> {
+        let path = match disk {
+            Usage::Computer(name) => {
+                disk_id(name)?;
+                self.context.sandboxes_dir().join(name)
+            }
+            Usage::Home(id) => self.homes.existing(id)?,
+            Usage::Capture(capture) => {
+                disk_id(&capture.group)?;
+                self.context.snapshots_dir().join(&capture.group)
+            }
+        };
+        spawn_blocking(move || allocated(&path))
+            .await
+            .map_err(|error| BackendError::Runtime(error.to_string()))?
+            .map_err(|error| BackendError::Runtime(format!("cannot measure a disk: {error}")))
+    }
+
+    async fn save_home(&self, id: &str, path: &Path) -> Result<(), BackendError> {
+        self.homes.export(id, path.to_owned()).await
+    }
+
+    async fn load_home(&self, id: &str, path: &Path, limit: u64) -> Result<(), BackendError> {
+        self.homes.receive(path.to_owned(), id, limit).await
     }
 
     async fn create_home(&self, id: &str, disk_gib: u32) -> Result<(), BackendError> {
@@ -873,6 +956,10 @@ impl ComputerBackend for MicrosandboxBackend {
     ) -> Result<Vec<String>, BackendError> {
         let cache = GlobalCache::new(&self.context.cache_dir())
             .map_err(|error| backend_error(error.into()))?;
+        let tmp = cache.tmp_dir().to_path_buf();
+        spawn_blocking(move || loads::sweep_abandoned(&tmp))
+            .await
+            .map_err(|error| BackendError::Runtime(error.to_string()))?;
         let (mut events, sender) = progress_channel();
         let options = ImageLoadOptions {
             tags: tags.to_vec(),

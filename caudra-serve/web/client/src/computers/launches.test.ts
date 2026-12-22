@@ -11,7 +11,7 @@ function system(id: number, state: TemplateSystem["state"], version: number | nu
   return { id, template: TEMPLATE_ID, version, state, parent: null, size_bytes: 1, notes: "", sealed_ms: id, published_ms: version === null ? null : id, references: [] }
 }
 
-const TEMPLATE: Template = { id: TEMPLATE_ID, name: "web-dev", current: 1, revision: 3, created_ms: 1, systems: [system(1, "published", 1), system(2, "published", 2), system(3, "tested", null)] }
+const TEMPLATE: Template = { id: TEMPLATE_ID, name: "web-dev", current: 1, revision: 3, created_ms: 1, source: "local", mirrors: [], systems: [system(1, "published", 1), system(2, "published", 2), system(3, "tested", null)] }
 
 function disposable(system: number | null): Pick<Computer, "id" | "lifecycle"> {
   const lifecycle: Lifecycle = { kind: "disposable", template: null, pinned: null, system, boot: 1, revision: 1, pending: null, deadline_ms: 1 }

@@ -15,13 +15,14 @@ val diagramFiles = mapOf(
     "pele/LICENSE" to "311bccc30de6f7b9cbfb64232bb0c911ccb2191abe316550813ae25b2c7925b9",
     "dompurify/LICENSE" to "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
 )
-val diagramModules = tasks.register<Exec>("diagramModules") {
+val theme = modules.resolve("material-icon-theme")
+val webModules = tasks.register<Exec>("webModules") {
     workingDir(web)
-    onlyIf { diagramFiles.keys.any { !modules.resolve(it).isFile } }
+    onlyIf { !theme.resolve("dist/material-icons.json").isFile || diagramFiles.keys.any { !modules.resolve(it).isFile } }
     commandLine("bun", "install", "--frozen-lockfile", "--ignore-scripts")
 }
 val diagramAssets = tasks.register<Sync>("diagramAssets") {
-    dependsOn(diagramModules)
+    dependsOn(webModules)
     inputs.property("files", diagramFiles)
     inputs.files(diagramFiles.keys.map { modules.resolve(it) })
     from(modules) {
@@ -33,6 +34,23 @@ val diagramAssets = tasks.register<Sync>("diagramAssets") {
         }
     }
     into(layout.buildDirectory.dir("generated/diagrams"))
+}
+
+val icons = file("../scripts/icons")
+val iconModules = tasks.register<Exec>("iconModules") {
+    workingDir(icons)
+    inputs.files(icons.resolve("package.json"), icons.resolve("bun.lock"))
+    outputs.dir(icons.resolve("node_modules"))
+    commandLine("bun", "install", "--frozen-lockfile", "--ignore-scripts")
+}
+val iconAssets = tasks.register<Exec>("iconAssets") {
+    dependsOn(webModules, iconModules)
+    workingDir(icons)
+    inputs.files(icons.resolve("generate.ts"), icons.resolve("bun.lock"), web.resolve("src/lib/file-icons.ts"), web.resolve("package.json"))
+    inputs.dir(theme)
+    val output = layout.buildDirectory.dir("generated/icons")
+    outputs.dir(output)
+    commandLine("bun", "generate.ts", output.get().asFile)
 }
 
 android {
@@ -51,6 +69,7 @@ android {
     packaging { resources { merges += "META-INF/LICENSE.txt" } }
     sourceSets.named("main") {
         assets.directories.add("build/generated/diagrams")
+        assets.directories.add("build/generated/icons")
         providers.gradleProperty("releaseAssets").orNull?.let { assets.directories.add(it) }
         jniLibs.directories.add("../terminal-core/generated/jniLibs")
         resources.directories.add("../terminal-core/generated/resources")
@@ -79,7 +98,7 @@ android {
     if (googlePush) buildTypes.forEach { sourceSets.getByName(it.name).manifest.srcFile("src/embedded/AndroidManifest.xml") }
 }
 
-tasks.named("preBuild") { dependsOn(diagramAssets) }
+tasks.named("preBuild") { dependsOn(diagramAssets, iconAssets) }
 
 dependencies {
     implementation(libs.core)

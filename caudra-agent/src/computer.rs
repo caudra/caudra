@@ -917,7 +917,12 @@ mod tests {
                 .any(|message| message.first_text_content() == Some(FIRST))
         );
         let mut saved = script.saved.lock().unwrap()[0].clone();
-        saved.retain(|item| !matches!(item, Content::User { text } if text.starts_with(REMINDER)));
+        assert!(
+            !saved
+                .iter()
+                .any(|item| matches!(item, Content::User { text } if text.contains(REMINDER)))
+        );
+        saved.retain(|item| !matches!(item, Content::User { text } if text.trim().is_empty()));
         assert!(saved == [user(PROMPT), assistant(FIRST), user(FOLLOW_UP)]);
         let items = fixture.items();
         for expected in [

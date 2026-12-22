@@ -96,9 +96,11 @@ impl Computers {
         let exclusive =
             system.is_some() || !matches!(action, Action::Read { .. } | Action::List { .. });
         let draft = self.draft_record(template).await?;
-        let (draft, _lock) = self
-            .lock_expected(&draft.name, Some(&template), exclusive)
-            .await?;
+        let (draft, _lock) = if exclusive {
+            self.lease(&draft.name, Some(&template)).await?
+        } else {
+            self.access(&draft.name, Some(&template)).await?
+        };
         let state = self.ready_at(&draft, boot).await?;
         if state.kind != ComputerKind::Draft || self.template(template).await?.revision != revision
         {

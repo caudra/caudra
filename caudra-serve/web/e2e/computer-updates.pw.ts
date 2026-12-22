@@ -7,6 +7,7 @@ import { promisify } from "node:util"
 
 import { ALREADY_RUNNING } from "../client/src/computers/bulk"
 import { RUNNING_DRAFT_NOTE, STOPPED_NOTE, UPDATE_PROTOCOL, UPDATES_ROUTE, type UpdateJob, type UpdatePlan } from "../client/src/computers/updates"
+import { selectionAction } from "./menus"
 
 const COMPUTERS_PAGE = "/hub/computers"
 const DEVICE_TOKEN = "caudra-device-token"
@@ -133,15 +134,15 @@ test("a person updates chosen computers and restarts a linked computer onto the 
     const bar = page.getByRole("toolbar", { name: "Selected computers" })
     await row(page, second).getByTestId("computer-select").click()
     await expect(bar).toContainText("1 selected")
-    await bar.getByTestId("computers-bulk-stop").click()
+    await selectionAction(page, "computers-bulk-stop")
     await expect(page.getByTestId("computers-bulk-outcomes")).toContainText("1 stopped")
     await expect(row(page, second).getByTestId("computer-state")).toHaveAttribute("data-state", "stopped")
 
     await row(page, first).getByTestId("computer-select").click()
     await expect(bar).toContainText("2 selected")
-    await bar.getByTestId("computers-bulk-start").click()
+    await selectionAction(page, "computers-bulk-start")
     await expect(page.getByTestId("computers-bulk-outcomes")).toContainText("1 started, 1 skipped")
-    await expect(page.locator(`[data-testid="computers-bulk-outcome"][data-computer="${first}"]`)).toContainText(ALREADY_RUNNING)
+    await expect(page.locator(`[data-testid="computers-bulk-outcome"][data-name="${first}"]`)).toContainText(ALREADY_RUNNING)
     await expect(row(page, second).getByTestId("computer-state")).toHaveAttribute("data-state", "running")
 
     const target = { id: created!.id, name: first, template: false, running: true, linked: [] }
@@ -155,7 +156,7 @@ test("a person updates chosen computers and restarts a linked computer onto the 
     ])
     const route = updates({ targets: [target, TEMPLATE], skipped: [SKIPPED] }, [running, running, finished])
     await page.route(UPDATES, route.handle)
-    await bar.getByTestId("computers-bulk-update").click()
+    await selectionAction(page, "computers-bulk-update")
     const dialog = page.getByTestId("computer-update-dialog")
     await expect(dialog.getByTestId("computer-update-summary")).toHaveText("Updates 2 computers, 1 of them a template. Skips 1.")
     const planned = dialog.locator(`[data-testid="computer-update-target"][data-computer="${TEMPLATE.name}"]`)
@@ -216,12 +217,11 @@ test("updating a stopped computer upgrades it and leaves it stopped", async ({ p
     await create(page, [name])
     const state = row(page, name).getByTestId("computer-state")
     await expect(state).toHaveAttribute("data-state", "running")
-    const bar = page.getByRole("toolbar", { name: "Selected computers" })
     await row(page, name).getByTestId("computer-select").click()
-    await bar.getByTestId("computers-bulk-stop").click()
+    await selectionAction(page, "computers-bulk-stop")
     await expect(state).toHaveAttribute("data-state", "stopped")
 
-    await bar.getByTestId("computers-bulk-update").click()
+    await selectionAction(page, "computers-bulk-update")
     const dialog = page.getByTestId("computer-update-dialog")
     await expect(dialog.getByTestId("computer-update-summary")).toHaveText("Updates 1 computer.")
     await expect(dialog.locator(`[data-testid="computer-update-target"][data-computer="${name}"]`)).toContainText(STOPPED_NOTE)

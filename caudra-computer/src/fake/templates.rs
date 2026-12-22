@@ -3,6 +3,8 @@ use std::mem;
 use std::path::Path;
 use std::time::Instant;
 
+use serde::{Deserialize, Serialize};
+
 use super::{DISK_ONLY_GROWS, FAILED_CREATE, FakeBackend, FakeComputer, FakeFile, FakeState};
 use crate::backend::{
     BackendError, Capture, ComputerInfo, ComputerState, CreateSpec, FreshSource, FreshSpec,
@@ -29,8 +31,10 @@ pub enum PolicyFailure {
     SavedOnly,
 }
 
+#[derive(Serialize, Deserialize)]
 pub(super) struct FakeCapture {
-    digest: String,
+    pub(super) digest: String,
+    #[serde(skip)]
     source: Option<String>,
     disk_gib: u32,
     image: String,
@@ -83,9 +87,12 @@ impl FakeComputer {
 impl FakeState {
     pub(super) fn capture(&mut self, name: &str, group: &str) -> Result<Capture, BackendError> {
         disk_id(group)?;
+        if self.captures.contains_key(group) {
+            return Err(BackendError::Invalid("the capture already exists".into()));
+        }
         let computer = self
             .computers
-            .get(name)
+            .get_mut(name)
             .ok_or_else(|| BackendError::NotFound(name.into()))?;
         if computer.state != ComputerState::Stopped {
             return Err(BackendError::StillRunning(name.into()));
@@ -95,9 +102,6 @@ impl FakeState {
                 "Cannot capture a computer with private Caudra disks attached.".into(),
             ));
         }
-        if self.captures.contains_key(group) {
-            return Err(BackendError::Invalid("the capture already exists".into()));
-        }
         self.next_capture += 1;
         let digest = format!("sha256:{:064x}", self.next_capture);
         let separate_home = computer.home.is_some();
@@ -106,13 +110,14 @@ impl FakeState {
             let path = Path::new(path);
             !(path.starts_with(SHARED_MEMORY) || separate_home && path.starts_with(HOME))
         });
+        let (disk_gib, image) = (computer.spec.disk_gib, computer.spec.image.clone());
         self.captures.insert(
             group.into(),
             FakeCapture {
                 digest: digest.clone(),
                 source: Some(name.into()),
-                disk_gib: computer.spec.disk_gib,
-                image: computer.spec.image.clone(),
+                disk_gib,
+                image,
                 separate_home,
                 files,
             },

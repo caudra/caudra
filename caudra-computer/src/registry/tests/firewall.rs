@@ -1,19 +1,33 @@
+use std::io::{self, Read};
 use std::sync::Arc;
 
+use bytes::Bytes;
 use caudra_config::computers::ComputerNetwork;
-use caudra_storage::computers::{ComputerStore, FirewallSource};
-use serde_json::from_value;
+use caudra_storage::computers::{ComputerStore, FirewallSource, LifecycleError};
+use caudra_storage::id::HubFirewallProfileId;
+use futures_util::stream;
+use serde_json::{Value, from_value};
 use test_case::test_case;
 
-use super::{CAPACITY_LOCK, Fixture, IMAGE, NAME, OTHER, block_on, request};
+use super::{CAPACITY_LOCK, Fixture, IMAGE, NAME, OTHER, block_on, claimed, request};
 use crate::fake::{FakeBackend, PolicyFailure};
 use crate::firewall::Policy;
-use crate::registry::{Computer, Computers, FirewallAction, FirewallTarget, RegistryError};
+use crate::registry::network::{UNKNOWN_PRESET, WRONG_DIGEST};
+use crate::registry::transfer::{ExportSource, FirewallBinding};
+use crate::registry::{
+    Computer, Computers, FirewallAction, FirewallTarget, HubProfile, MirrorOutcome, MirrorReport,
+    RegistryError, UnreadHubProfile,
+};
 
 const PROFILE: &str = "packages";
 const LIVE: &str = "live";
 const UNKNOWN: &str = "unknown";
 const INITIAL: u64 = 1;
+const HUB: &str = "node_hub";
+const TENURE: &str = "tenure";
+const HUB_SOURCE: &str = "hub";
+const DETACHED_SOURCE: &str = "detached";
+const UNREAD_REASON: &str = "unknown field `quota`";
 
 fn target(computer: &Computer, revision: u64) -> FirewallTarget {
     FirewallTarget {
@@ -254,5 +268,269 @@ fn shared_edits_check_every_target_and_report_partial_failure() {
             );
             assert_eq!(row["status"], LIVE);
         }
+    });
+}
+
+fn hub_profile(id: HubFirewallProfileId, revision: u64, policy: Policy) -> HubProfile {
+    HubProfile {
+        id,
+        name: PROFILE.to_owned(),
+        revision,
+        digest: policy.digest().unwrap(),
+        policy,
+        presets: None,
+        adopt: None,
+        reviewed: Vec::new(),
+    }
+}
+
+fn applied(report: &MirrorReport) -> Vec<(String, String)> {
+    match &report.outcome {
+        MirrorOutcome::Applied { computers } => computers
+            .iter()
+            .map(|computer| (computer.name.clone(), computer.status.clone()))
+            .collect(),
+        outcome => panic!("{outcome:?}"),
+    }
+}
+
+#[test]
+fn a_hub_profile_edit_reaches_running_followers_live_and_a_withdrawal_keeps_the_rules() {
+    let fixture = Fixture::new();
+    block_on(async {
+        let computers = fixture.open().await;
+        let computer = online(&computers, NAME).await;
+        let id = HubFirewallProfileId::generate();
+        let first = computers
+            .sync_hub_profiles(HUB, TENURE, &[hub_profile(id, 1, Policy::offline())], &[])
+            .await
+            .unwrap();
+        assert_eq!(applied(&first[0]), []);
+        let listed = computers
+            .firewall_action(FirewallAction::List)
+            .await
+            .unwrap();
+        let copy = &listed["profiles"][0];
+        assert_eq!(copy["source"]["kind"], HUB_SOURCE);
+        computers
+            .firewall_action(FirewallAction::Attach {
+                target: target(&computer, INITIAL),
+                profile: from_value(copy["id"].clone()).unwrap(),
+                revision: copy["revision"].as_u64().unwrap(),
+            })
+            .await
+            .unwrap();
+        let edit = FirewallAction::UpdateProfile {
+            profile: from_value(copy["id"].clone()).unwrap(),
+            revision: copy["revision"].as_u64().unwrap(),
+            targets: vec![target(&computer, INITIAL + 1)],
+            policy: Policy::internet(),
+        };
+        assert!(matches!(
+            computers.firewall_action(edit).await,
+            Err(RegistryError::Lifecycle(error)) if matches!(*error, LifecycleError::HubProfile(_))
+        ));
+
+        let unreviewed = computers
+            .sync_hub_profiles(HUB, TENURE, &[hub_profile(id, 2, Policy::internet())], &[])
+            .await
+            .unwrap();
+        assert!(
+            matches!(&unreviewed[0].outcome, MirrorOutcome::Unreviewed { computers } if computers[0].id == computer.record.id)
+        );
+        assert_eq!(
+            fixture.backend.enforced_policy(NAME),
+            Some(Policy::offline())
+        );
+        let reviewed = HubProfile {
+            reviewed: vec![computer.record.id],
+            ..hub_profile(id, 2, Policy::internet())
+        };
+
+        let second = computers
+            .sync_hub_profiles(HUB, TENURE, &[reviewed], &[])
+            .await
+            .unwrap();
+
+        assert_eq!(applied(&second[0]), [(NAME.to_owned(), LIVE.to_owned())]);
+        assert_eq!(
+            fixture.backend.enforced_policy(NAME),
+            Some(Policy::internet())
+        );
+        computers
+            .sync_hub_profiles(HUB, TENURE, &[], &[])
+            .await
+            .unwrap();
+        let listed = computers
+            .firewall_action(FirewallAction::List)
+            .await
+            .unwrap();
+        assert_eq!(listed["profiles"][0]["source"]["kind"], DETACHED_SOURCE);
+        assert_eq!(
+            fixture.backend.enforced_policy(NAME),
+            Some(Policy::internet())
+        );
+    });
+}
+
+#[test_case(Some("github@9"), false, false => Some(format!("{UNKNOWN_PRESET} github@9")) ; "unknown_preset")]
+#[test_case(None, true, false => Some(WRONG_DIGEST.to_owned()) ; "wrong_digest")]
+#[test_case(None, false, true => Some(UNREAD_REASON.to_owned()) ; "unread")]
+#[test_case(Some("github@1"), false, false => None ; "known_preset")]
+fn a_hub_profile_this_machine_cannot_read_fails_and_keeps_the_copy(
+    presets: Option<&str>,
+    wrong_digest: bool,
+    unread: bool,
+) -> Option<String> {
+    let fixture = Fixture::new();
+    block_on(async {
+        let computers = fixture.open().await;
+        let id = HubFirewallProfileId::generate();
+        computers
+            .sync_hub_profiles(HUB, TENURE, &[hub_profile(id, 1, Policy::offline())], &[])
+            .await
+            .unwrap();
+        let mut next = hub_profile(id, 2, Policy::internet());
+        next.presets = presets.map(str::to_owned);
+        if wrong_digest {
+            next.digest = Policy::offline().digest().unwrap();
+        }
+        let (read, unread) = match unread {
+            true => (
+                Vec::new(),
+                vec![UnreadHubProfile {
+                    id,
+                    revision: 2,
+                    reason: UNREAD_REASON.to_owned(),
+                }],
+            ),
+            false => (vec![next], Vec::new()),
+        };
+
+        let reports = computers
+            .sync_hub_profiles(HUB, TENURE, &read, &unread)
+            .await
+            .unwrap();
+
+        let listed = computers
+            .firewall_action(FirewallAction::List)
+            .await
+            .unwrap();
+        assert_eq!(listed["profiles"][0]["source"]["kind"], HUB_SOURCE);
+        match &reports[0].outcome {
+            MirrorOutcome::Failed { reason, retrying } => {
+                assert!(!retrying, "{reason}");
+                assert_eq!(
+                    listed["profiles"][0]["policy"],
+                    serde_json::to_value(Policy::offline()).unwrap()
+                );
+                Some(reason.clone())
+            }
+            MirrorOutcome::Applied { .. } | MirrorOutcome::Unreviewed { .. } => None,
+        }
+    })
+}
+
+/// Copies the only computer of `computers`, stopped, to `receiver` and answers the copy there.
+async fn copied(computers: &Computers, receiver: &Computers) -> Computer {
+    let claim = claimed(computers).await;
+    let job = Some(claim.job);
+    let computer = claim.source.id;
+    let export = computers
+        .export_for_job(
+            ExportSource::Computer { computer },
+            Default::default(),
+            job,
+            None,
+        )
+        .await
+        .unwrap();
+    let id = receiver
+        .prepare_import(export.manifest.clone(), job, None)
+        .await
+        .unwrap()
+        .import;
+    for part in &export.manifest.parts {
+        let (mut file, _) = computers.export_part(export.export, &part.name).unwrap();
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).unwrap();
+        let body = stream::iter([Ok::<_, io::Error>(Bytes::from(bytes))]);
+        receiver
+            .receive_part(id, &part.name, 0..part.size, part.size, body)
+            .await
+            .unwrap();
+    }
+    receiver.finish_import(id).await.unwrap();
+    receiver.adopt_import(id, NAME, job).await.unwrap();
+    receiver.activate_import(id, false, job).await.unwrap();
+    receiver.commit_import(id, false, job).await.unwrap();
+    receiver.get(NAME).await.unwrap()
+}
+
+/// A computer that follows a hub profile's copy follows the target's copy only while it holds
+/// the same rules, and otherwise takes the rules it had as its own, never wider ones.
+#[test_case(Some(Policy::offline()), true ; "same_rules")]
+#[test_case(Some(Policy::internet()), false ; "other_rules")]
+#[test_case(None, false ; "no_copy")]
+fn a_transferred_computer_follows_the_targets_copy_of_its_hub_profile(
+    held: Option<Policy>,
+    follows: bool,
+) {
+    let source = Fixture::new();
+    let target_machine = Fixture::new();
+    block_on(async {
+        let computers = source.open().await;
+        let receiver = target_machine.open().await;
+        let computer = online(&computers, NAME).await;
+        let id = HubFirewallProfileId::generate();
+        computers
+            .sync_hub_profiles(HUB, TENURE, &[hub_profile(id, 1, Policy::offline())], &[])
+            .await
+            .unwrap();
+        let listed = computers
+            .firewall_action(FirewallAction::List)
+            .await
+            .unwrap();
+        let copy = &listed["profiles"][0];
+        computers
+            .firewall_action(FirewallAction::Attach {
+                target: target(&computer, INITIAL),
+                profile: from_value(copy["id"].clone()).unwrap(),
+                revision: copy["revision"].as_u64().unwrap(),
+            })
+            .await
+            .unwrap();
+        let given: Vec<HubProfile> = held
+            .map(|policy| hub_profile(id, 1, policy))
+            .into_iter()
+            .collect();
+        receiver
+            .sync_hub_profiles(HUB, TENURE, &given, &[])
+            .await
+            .unwrap();
+
+        let copies = receiver.transfer_review().await.unwrap().hub_profiles;
+        let mapping = computers.transfer_review().await.unwrap().computers[0]
+            .firewall
+            .onto(OTHER, &copies);
+        let moved = copied(&computers, &receiver).await;
+
+        assert_eq!(
+            matches!(mapping.destination, FirewallBinding::HubProfile(_)),
+            follows
+        );
+        assert_eq!(mapping.reason.is_none(), follows, "{:?}", mapping.reason);
+        let view = receiver.network_view(&moved).await.unwrap();
+        let held_copy = receiver
+            .firewall_action(FirewallAction::List)
+            .await
+            .unwrap()["profiles"][0]["id"]
+            .clone();
+        let followed = if follows { held_copy } else { Value::Null };
+        assert_eq!(view["profile"], followed, "{view}");
+        assert_eq!(
+            from_value::<Policy>(view["policy"].clone()).unwrap(),
+            Policy::offline()
+        );
     });
 }

@@ -1,7 +1,8 @@
 use std::collections::HashMap;
 
 use caudra_storage::computers::{
-    ComputerKind, Intent, Lifecycle, LifecycleError, Reference, SystemId, SystemState, Template,
+    ComputerKind, Intent, Lifecycle, LifecycleError, Mirror, Reference, SystemId, SystemState,
+    Template,
 };
 use caudra_storage::id::ComputerId;
 use serde::{Deserialize, Serialize};
@@ -11,8 +12,10 @@ use super::{
     AdminAccess, Computer, Computers, DraftRequest, LinkedRequest, PREVIEW_CREATOR, RegistryError,
     SystemDisk,
 };
+use crate::registry::transfer::destination;
 
 pub const TEMPLATE_PROTOCOL: u32 = 1;
+pub const TRANSFER_PROTOCOL: u32 = 2;
 /// A server that lists templates with this takes the `admin` action, and `admin` when it creates
 /// a computer or a disposable from an image.
 pub const ADMIN_PROTOCOL: u32 = 1;
@@ -27,6 +30,8 @@ pub struct LifecycleView {
     pub boot: u64,
     pub revision: u64,
     pub pending: Option<Intent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transferring_to: Option<String>,
     pub deadline_ms: Option<u64>,
     #[serde(default)]
     pub task: bool,
@@ -46,6 +51,7 @@ impl From<&Lifecycle> for LifecycleView {
             boot: state.boot,
             revision: state.revision,
             pending: state.pending.as_ref().map(|pending| pending.intent),
+            transferring_to: destination(state),
             deadline_ms: state.launch.deadline_ms,
             task: state.launch.job.is_some(),
             preview: state.launch.by.as_deref() == Some(PREVIEW_CREATOR),
@@ -95,6 +101,11 @@ pub enum TemplateAction {
         id: ComputerId,
         admin: AdminAccess,
     },
+    /// Turns a detached mirror into a template of its own, with a draft from its newest version.
+    MakeIndependent {
+        template: ComputerId,
+        revision: u64,
+    },
 }
 
 pub enum TemplateResult {
@@ -110,10 +121,16 @@ pub struct TemplateView {
     #[serde(flatten)]
     pub template: Template,
     pub systems: Vec<SystemView>,
+    #[serde(default)]
+    pub mirrors: Vec<Mirror>,
+    #[serde(default)]
+    pub has_draft: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct SystemView {
+    #[serde(default)]
+    pub kept_for_pinned: bool,
     pub id: SystemId,
     pub template: ComputerId,
     pub version: Option<u32>,
@@ -182,7 +199,17 @@ impl Computers {
                 revision,
                 system,
             } => TemplateResult::Revision(self.retire_system(template, revision, system).await?),
+            TemplateAction::MakeIndependent { template, revision } => {
+                TemplateResult::Revision(self.make_independent(template, revision, None).await?)
+            }
             TemplateAction::Admin { id, admin } => {
+                if self
+                    .with_store(move |store| store.template(id))
+                    .await?
+                    .is_some()
+                {
+                    self.draft_record(id).await?;
+                }
                 let name = self.record_of(id).await?.name;
                 TemplateResult::Computer(Box::new(self.set_admin(&name, &id, admin).await?))
             }
@@ -222,6 +249,7 @@ impl Computers {
                         .collect();
                     let admin = SystemDisk::read(&system).ok().map(|disk| disk.admin);
                     systems.push(SystemView {
+                        kept_for_pinned: system.kept_for_pinned,
                         id: system.id,
                         template: template.id,
                         version: system.version,
@@ -235,7 +263,14 @@ impl Computers {
                         admin,
                     });
                 }
-                views.push(TemplateView { template, systems });
+                let mirrors = store.mirrors(template.id, None)?;
+                let has_draft = store.lifecycle(template.id)?.is_some();
+                views.push(TemplateView {
+                    template,
+                    systems,
+                    mirrors,
+                    has_draft,
+                });
             }
             Ok::<_, LifecycleError>(views)
         })

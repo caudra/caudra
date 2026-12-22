@@ -5,17 +5,22 @@
 mod templates;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::iter;
+use std::fs::File;
+use std::future::pending;
+use std::io::{BufReader, Read, Write};
 use std::mem;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
+use std::{fmt, fs, iter};
 
 use async_trait::async_trait;
 use bytes::Bytes;
 use caudra_storage::id::ComputerId;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Value, json};
+use tempfile::{TempDir, tempfile};
 use tokio::sync::Notify;
 use tokio::sync::mpsc::{Receiver, Sender, channel};
 use tokio::time::sleep;
@@ -27,15 +32,16 @@ pub use self::templates::{
 use crate::archive;
 use crate::backend::{
     BackendError, Cancel, Capture, Command, ComputerBackend, ComputerInfo, ComputerState,
-    CreateSpec, ExecEvent, ExecRun, ExecSpec, FileRead, FileSlice, FreshSpec, ImageInfo,
+    CreateSpec, Digests, ExecEvent, ExecRun, ExecSpec, FileRead, FileSlice, FreshSpec, ImageInfo,
     JobSummary, LogTail, PtyAttachment, PtyEvent, PtyJob, PtySize, PtySpec, PublishedPort, Resize,
-    ResizeEffect, ResizePlan, Size, SizeField,
+    ResizeEffect, ResizePlan, Size, SizeField, Usage,
 };
 use crate::catalog::TITLE_LABEL;
 use crate::firewall::Policy;
 use crate::machine::Machine;
 use crate::progress::{Layers, Meter, Moved, Phase, Progress, Report};
 use crate::registry::{UPDATE_CHECK, UPDATE_DIRECT, restricts_admin, update_command};
+use crate::sparse;
 
 pub const BACKEND_KIND: &str = "fake";
 const PREPARE_HOME: &str = include_str!("../../computer-images/prepare-home.sh");
@@ -90,13 +96,27 @@ pub struct CannedExec {
 }
 
 /// A file in a fake computer.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum FakeFile {
-    Regular(Bytes),
+    Regular(
+        #[serde(
+            serialize_with = "serialize_bytes",
+            deserialize_with = "deserialize_bytes"
+        )]
+        Bytes,
+    ),
     /// A device, socket or directory.
     Special,
     /// A file of this many bytes, which a read past the size check fails on.
     Huge(u64),
+}
+
+fn serialize_bytes<S: Serializer>(bytes: &Bytes, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_bytes(bytes)
+}
+
+fn deserialize_bytes<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Bytes, D::Error> {
+    Vec::<u8>::deserialize(deserializer).map(Bytes::from)
 }
 
 #[derive(Default)]
@@ -109,6 +129,7 @@ pub struct FakeBackend {
 
 #[derive(Default)]
 struct FakeState {
+    transfers: Option<TempDir>,
     computers: BTreeMap<String, FakeComputer>,
     captures: HashMap<String, FakeCapture>,
     homes: HashMap<String, BTreeMap<String, FakeFile>>,
@@ -126,6 +147,8 @@ struct FakeState {
     held_create: Option<(Progress, Arc<Notify>)>,
     /// What the next save of a size tells once it waits, and what lets it go on.
     held_save: Option<(Arc<Notify>, Arc<Notify>)>,
+    /// What the next capture tells once it holds its disk and waits, as a long capture does.
+    held_capture: Option<Arc<Notify>>,
     /// How long each step of a create's download takes, for an image not on this machine.
     download_pace: Option<Duration>,
     /// How many starts to come find a published port taken, as if another process held it.
@@ -243,6 +266,10 @@ impl FakeComputer {
     }
 }
 
+fn transfer_error(error: impl fmt::Display) -> BackendError {
+    BackendError::Runtime(error.to_string())
+}
+
 impl FakeBackend {
     pub fn node_disks(&self, name: &str) -> Option<ComputerId> {
         self.state().computers.get(name)?.node
@@ -295,6 +322,13 @@ impl FakeBackend {
         release
     }
 
+    /// Makes the next capture take its disk, notify the answer, and then wait for good.
+    pub fn hold_next_capture(&self) -> Arc<Notify> {
+        let waiting = Arc::new(Notify::new());
+        self.state().held_capture = Some(Arc::clone(&waiting));
+        waiting
+    }
+
     /// Makes the next save of a size notify the first [`Notify`] and wait for the second.
     pub fn hold_next_save(&self) -> (Arc<Notify>, Arc<Notify>) {
         let (waiting, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
@@ -330,6 +364,12 @@ impl FakeBackend {
     /// Drops a computer as if the backend lost it.
     pub fn forget(&self, name: &str) {
         self.state().forget(name);
+    }
+
+    /// The digests of the system captures it holds.
+    pub fn captures(&self) -> Vec<String> {
+        let state = self.state();
+        state.captures.values().map(|c| c.digest.clone()).collect()
     }
 
     /// Puts `file` at `path` in a running computer.
@@ -443,7 +483,15 @@ impl ComputerBackend for FakeBackend {
     }
 
     async fn capture(&self, name: &str, group: &str) -> Result<Capture, BackendError> {
-        self.state().capture(name, group)
+        let (capture, held) = {
+            let mut state = self.state();
+            (state.capture(name, group)?, state.held_capture.take())
+        };
+        if let Some(waiting) = held {
+            waiting.notify_one();
+            pending::<()>().await;
+        }
+        Ok(capture)
     }
 
     async fn recover_capture(
@@ -460,6 +508,107 @@ impl ComputerBackend for FakeBackend {
 
     async fn remove_capture(&self, capture: &Capture) -> Result<(), BackendError> {
         self.state().remove_capture(capture)
+    }
+
+    fn transfer_root(&self) -> Result<PathBuf, BackendError> {
+        let mut state = self.state();
+        if let Some(dir) = &state.transfers {
+            return Ok(dir.path().join("transfers"));
+        }
+        let dir = TempDir::new().map_err(transfer_error)?;
+        Ok(state.transfers.insert(dir).path().join("transfers"))
+    }
+
+    fn free_bytes(&self) -> Result<u64, BackendError> {
+        Ok(u64::MAX)
+    }
+
+    async fn digests(&self) -> Result<Digests, BackendError> {
+        let state = self.state();
+        Ok(Digests {
+            images: state
+                .images
+                .values()
+                .filter_map(|image| image.digest.clone())
+                .collect(),
+        })
+    }
+
+    async fn save_capture(
+        &self,
+        capture: &Capture,
+        path: &Path,
+        _: &[String],
+    ) -> Result<(), BackendError> {
+        let state = self.state();
+        let saved = state.checked_capture(capture)?;
+        let archive = serde_json::to_vec(saved).map_err(transfer_error)?;
+        fs::write(path, archive).map_err(transfer_error)
+    }
+
+    async fn load_capture(
+        &self,
+        capture: &Capture,
+        path: &Path,
+        _: u64,
+    ) -> Result<(), BackendError> {
+        let saved: FakeCapture = serde_json::from_slice(&fs::read(path).map_err(transfer_error)?)
+            .map_err(transfer_error)?;
+        let mut state = self.state();
+        if saved.digest != capture.digest || state.captures.contains_key(&capture.group) {
+            return Err(BackendError::Invalid(
+                "the imported snapshot does not match".into(),
+            ));
+        }
+        state.captures.insert(capture.group.clone(), saved);
+        Ok(())
+    }
+
+    async fn discard_staged_capture(&self, group: &str) -> Result<(), BackendError> {
+        self.state().captures.remove(group);
+        Ok(())
+    }
+
+    /// The size of what the disk holds, written out.
+    async fn usage(&self, disk: Usage<'_>) -> Result<u64, BackendError> {
+        let state = self.state();
+        let written = match disk {
+            Usage::Computer(name) => state
+                .computers
+                .get(name)
+                .map(|computer| serde_json::to_vec(&computer.files)),
+            Usage::Home(id) => state.homes.get(id).map(serde_json::to_vec),
+            Usage::Capture(capture) => Some(serde_json::to_vec(state.checked_capture(capture)?)),
+        };
+        Ok(written
+            .transpose()
+            .map_err(transfer_error)?
+            .map_or(0, |bytes| bytes.len() as u64))
+    }
+
+    /// Writes the home's files as a disk the way the runtime writes a home disk.
+    async fn save_home(&self, id: &str, path: &Path) -> Result<(), BackendError> {
+        let files = serde_json::to_vec(
+            self.state()
+                .homes
+                .get(id)
+                .ok_or_else(|| BackendError::NotFound(id.into()))?,
+        )
+        .map_err(transfer_error)?;
+        let mut disk = tempfile().map_err(transfer_error)?;
+        disk.write_all(&files).map_err(transfer_error)?;
+        let output = File::create_new(path).map_err(transfer_error)?;
+        sparse::encode(&disk, &output).map_err(transfer_error)
+    }
+
+    async fn load_home(&self, id: &str, path: &Path, limit: u64) -> Result<(), BackendError> {
+        let mut disk = tempfile().map_err(transfer_error)?;
+        let input = BufReader::new(File::open(path).map_err(transfer_error)?);
+        sparse::decode(input, &disk, limit).map_err(transfer_error)?;
+        let mut files = Vec::new();
+        disk.read_to_end(&mut files).map_err(transfer_error)?;
+        let files = serde_json::from_slice(&files).map_err(transfer_error)?;
+        self.state().install_home(id, files)
     }
 
     async fn create_home(&self, id: &str, disk_gib: u32) -> Result<(), BackendError> {
@@ -1140,7 +1289,7 @@ impl ExecRun for FakeRun {
     /// The canned events, then, for a command that hangs, nothing until it is killed.
     async fn next(&mut self) -> Result<Option<ExecEvent>, BackendError> {
         match self.events.pop_front() {
-            None if self.hangs => std::future::pending().await,
+            None if self.hangs => pending().await,
             event => Ok(event),
         }
     }

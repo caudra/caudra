@@ -1,5 +1,8 @@
 package ai.caudra.android.terminal
 
+import ai.caudra.android.ActionLabel
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import ai.caudra.android.LocalPhone
 import android.view.HapticFeedbackConstants
 import android.view.KeyEvent
@@ -24,6 +27,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.KeyboardReturn
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.SelectAll
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.ExpandMore
@@ -93,11 +98,11 @@ fun TerminalScreen(link: TerminalLink, onBack: () -> Unit, switch: () -> Unit) =
     Surface(Modifier.fillMaxSize()) {
         Column(Modifier.windowInsetsPadding(WindowInsets.safeDrawing)) {
             if (terminal.selecting) {
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
                     IconButton(onClick = terminal::clearSelection) { Icon(Icons.Rounded.Close, "Clear selection") }
-                    TextButton(onClick = terminal::selectAll) { Text("Select all") }
-                    TextButton(onClick = { terminal.copySelection() }) { Text("Copy") }
-                    TextButton(onClick = { terminal.paste() }) { Text("Paste") }
+                    TextButton(onClick = terminal::selectAll) { ActionLabel(Icons.Rounded.SelectAll, "Select all") }
+                    TextButton(onClick = { terminal.copySelection() }) { ActionLabel(Icons.Rounded.ContentCopy, "Copy") }
+                    TextButton(onClick = { terminal.paste() }) { ActionLabel(Icons.Rounded.ContentPaste, "Paste") }
                 }
             } else Row(Modifier.padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                 IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Back") }

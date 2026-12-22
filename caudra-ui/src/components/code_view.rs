@@ -5324,7 +5324,10 @@ mod tests {
                 SpanSource::Range(source) => Some(
                     &rendered.source.text[source.range.start as usize..source.range.end as usize],
                 ),
-                SpanSource::Chrome | SpanSource::Unknown => None,
+                SpanSource::Chrome
+                | SpanSource::Unknown
+                | SpanSource::Cell(_)
+                | SpanSource::TableBorder => None,
             })
             .collect();
         assert_eq!(copied, LONG, "{NUMBERED_ONCE}");

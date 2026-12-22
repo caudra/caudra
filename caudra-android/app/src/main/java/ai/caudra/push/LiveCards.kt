@@ -1,6 +1,5 @@
 package ai.caudra.push
 
-import ai.caudra.android.network.vault
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -58,7 +57,7 @@ internal enum class Previews(val label: String) {
 }
 
 internal val Context.notificationPreviews: Previews
-  get() = if (vault.enabled) Previews.Hidden else LiveStore(this).previews
+  get() = LiveStore(this).previews
 
 internal interface LivePresentation {
   fun presentLive(instance: String, payload: JSONObject?): Boolean

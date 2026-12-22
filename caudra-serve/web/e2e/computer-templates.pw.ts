@@ -109,6 +109,7 @@ test("a person makes a template, publishes a tried version and links a computer 
     await installKernel(page)
     await page.getByTestId("computers-tab-templates").click()
     await expect(page.getByTestId("templates-empty").or(page.getByTestId("templates"))).toBeVisible()
+    await shot(page, "list", testInfo)
     await page.getByTestId("template-new").click()
     const dialog = page.getByTestId("template-new-dialog")
     await dialog.getByTestId("template-new-name").fill(name)

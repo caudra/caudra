@@ -391,7 +391,10 @@ fn source_byte(row: &LineProvenance) -> Option<u32> {
         .iter()
         .find_map(|span| match span {
             SpanSource::Range(source) => Some(source.range.start),
-            SpanSource::Chrome | SpanSource::Unknown => None,
+            SpanSource::Chrome
+            | SpanSource::Unknown
+            | SpanSource::Cell(_)
+            | SpanSource::TableBorder => None,
         })
         .or_else(|| row.line.as_ref().map(|range| range.start))
 }

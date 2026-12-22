@@ -1426,6 +1426,9 @@ fn run_incognito(cli: Cli) -> Result<Finish> {
         Arc::new(config.provider.model_policy),
     );
     host.default_model = config.provider.default_model;
+    host.thinking = config
+        .always_thinking
+        .map(caudra_providers::ThinkingConfig::from);
     host.timeouts = Timeouts {
         connect: config.provider.connect_timeout,
         stream: config.provider.stream_timeout,

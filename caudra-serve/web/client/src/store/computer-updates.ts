@@ -1,7 +1,10 @@
 import type { StateCreator } from "zustand/vanilla"
 
 import { computerRefusal as refusalOf, OUTDATED, type ComputerRefusal } from "@/computers/api"
-import { jobGone, NO_UPDATE_ROUTE_TEXT, outdatedUpdates, runningJob, UPDATE_GONE, updateRunning, updatesApi, type RestartResult, type RestartTarget, type UpdateJob, type UpdatePlan, type UpdatesApi } from "@/computers/updates"
+import {
+  fleetUpdatesApi, jobGone, NO_UPDATE_ROUTE_TEXT, outdatedUpdates, runningJob, silent, UPDATE_GONE, updateRunning, updatesApi,
+  type FleetFollower, type FleetPick, type FleetPlan, type RestartResult, type RestartTarget, type UpdateJob, type UpdatePlan, type UpdatesApi,
+} from "@/computers/updates"
 import type { NodeId } from "@/lib/node"
 import type { AppState } from "@/store"
 import { isComputerRefusal } from "@/store/computers"
@@ -31,6 +34,10 @@ export interface ComputerUpdatesState {
   /** Restarts each of `targets` that still runs the boot it names, then reads the computers and the job again. */
   restartUpdated: (node: NodeId, targets: RestartTarget[]) => Promise<RestartResult[] | ComputerRefusal>
   dismissComputerUpdate: (node: NodeId) => void
+  /** What updating `items`, on any machines, would do on each machine that owns their drafts. */
+  planFleetUpdate: (items: FleetPick[]) => Promise<FleetPlan | ComputerRefusal>
+  /** Starts updating `items` on every machine and shows each machine's job, answering the machines that refused. */
+  startFleetUpdate: (items: FleetPick[], followers: FleetFollower[] | null) => Promise<{ node: string; error: string }[] | ComputerRefusal>
 }
 
 /** What `error` says, in words that ask for a newer Caudra when the node predates updates. */
@@ -45,6 +52,7 @@ export function nodeUpdate(state: Pick<ComputerUpdatesState, "computerUpdates">,
 export function createComputerUpdatesSlice(fetch: Fetch, storage: TokenStorage): StateCreator<AppState, [], [], ComputerUpdatesState> {
   return (set, get) => {
     const api = (node: NodeId) => updatesApi(fetch, storage, node)
+    const fleet = fleetUpdatesApi(fetch, storage)
 
     function show(node: NodeId, job: UpdateJob) {
       set({ computerUpdates: { ...get().computerUpdates, [node]: { job, error: null } } })
@@ -121,6 +129,13 @@ export function createComputerUpdatesSlice(fetch: Fetch, storage: TokenStorage):
         const rest = { ...get().computerUpdates }
         delete rest[node]
         set({ computerUpdates: rest })
+      },
+      planFleetUpdate: (items) => settle(() => fleet.plan(items)),
+      startFleetUpdate: async (items, followers) => {
+        const machines = await settle(() => fleet.start(items, followers))
+        if (isComputerRefusal(machines)) return machines
+        for (const machine of machines) if (!silent(machine)) show(machine.node as NodeId, machine)
+        return machines.filter(silent)
       },
     }
   }

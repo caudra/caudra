@@ -165,6 +165,25 @@ pub(crate) struct NodeView {
     pub incompatible: bool,
 }
 
+impl NodeView {
+    /// The ID of the linked machine `name` names by its ID or its label, among `nodes`.
+    pub(crate) fn find(nodes: &[Self], name: &str) -> Result<String, String> {
+        let id = canonical_id::<Node>(name);
+        let active = nodes.iter().filter(|n| n.revoked_at.is_none());
+        if let Some(node) = active.clone().find(|n| n.id == id) {
+            return Ok(node.id.clone());
+        }
+        let mut matches = active.filter(|n| n.label == name);
+        match (matches.next(), matches.next()) {
+            (Some(node), None) => Ok(node.id.clone()),
+            (None, _) => Err(format!("No linked machine named {name}.")),
+            _ => Err(format!(
+                "More than one machine is named {name}. Use its node ID."
+            )),
+        }
+    }
+}
+
 /// One process of a node with a link open.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct InstanceView {
@@ -224,7 +243,7 @@ pub(crate) struct NodeChange {
 }
 
 pub(crate) fn routes() -> Router<Arc<AppState>> {
-    Router::new()
+    let routes = Router::new()
         .route(NODES_PATH, get(list))
         .route(INVITATIONS_PATH, post(invite))
         .route(NODE_PATH, patch(change).delete(revoke))
@@ -236,7 +255,10 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
         .merge(hub_mcp::routes())
         .merge(hub_env::routes())
         .merge(hub_library::routes())
-        .merge(hub_projects::routes())
+        .merge(hub_projects::routes());
+    #[cfg(caudra_computers)]
+    let routes = routes.merge(super::hub_firewall::routes());
+    routes
 }
 
 pub(super) fn links(state: &AppState) -> Result<&Arc<LinkHub>, Box<Response>> {

@@ -5,7 +5,7 @@ use std::slice;
 use caudra_agent::tools::native::computer::wire::AgentRequest;
 use caudra_computer::firewall::{Decision, Policy, Protocol, Reason, Review, WarningKind};
 use caudra_computer::registry::{FIREWALL_PROTOCOL, FirewallAction, FirewallTarget};
-use caudra_storage::computers::FirewallProfileId;
+use caudra_storage::computers::{FirewallProfileId, ProfileSource};
 use caudra_storage::id::ComputerId;
 use color_eyre::Result;
 use color_eyre::eyre::{Context, OptionExt, bail};
@@ -18,6 +18,9 @@ const PROTOCOL: &str = "protocol";
 const LIVE: &str = "live";
 const NEXT_START: &str = "next_start";
 const UNKNOWN: &str = "unknown";
+const LOCAL_SOURCE: &str = "local";
+const HUB_SOURCE: &str = "hub";
+const DETACHED_SOURCE: &str = "detached";
 const INVALID_POLICY: &str =
     "Use offline, internet, a versioned preset or a firewall policy in JSON.";
 const LIMITS: &str = "@public means any public address. Rules limit destinations and ports, not HTTP methods or uploads.";
@@ -40,13 +43,19 @@ fn policy(input: &FirewallPolicy) -> Result<Policy> {
     parse_policy(&input.policy)
 }
 
-pub(super) fn parse_policy(input: &str) -> Result<Policy> {
+pub(crate) fn parse_policy(input: &str) -> Result<Policy> {
     match input.trim() {
         "offline" => Ok(Policy::offline()),
         "internet" => Ok(Policy::internet()),
-        keys if !keys.starts_with('{') && keys.contains('@') => Ok(Policy::from_presets(keys)?),
+        keys if presets_of(keys).is_some() => Ok(Policy::from_presets(keys)?),
         json => serde_json::from_str(json).context(INVALID_POLICY),
     }
+}
+
+/// The versioned presets `input` names, such as `github@1+development@1`, when it names any.
+pub(crate) fn presets_of(input: &str) -> Option<&str> {
+    let keys = input.trim();
+    (!keys.starts_with('{') && keys.contains('@')).then_some(keys)
 }
 
 pub(super) fn request(command: &FirewallCommand) -> Result<FirewallAction> {
@@ -104,6 +113,10 @@ pub(super) fn request(command: &FirewallCommand) -> Result<FirewallAction> {
                 policy: policy(input)?,
             }
         }
+        FirewallCommand::KeepProfile { profile } => FirewallAction::KeepProfile {
+            profile: profile.profile,
+            revision: profile.profile_revision,
+        },
         FirewallCommand::DeleteProfile { profile, .. } => FirewallAction::RemoveProfile {
             profile: profile.profile,
             revision: profile.profile_revision,
@@ -149,9 +162,33 @@ struct Profile {
     name: String,
     revision: u64,
     policy: Policy,
+    #[serde(default)]
+    source: Option<ProfileSource>,
 }
 
 impl Profile {
+    /// Where the profile comes from, naming the hub profile a hub's copy follows or a detached one
+    /// kept.
+    fn source_text(&self) -> String {
+        match &self.source {
+            None | Some(ProfileSource::Local) => LOCAL_SOURCE.to_owned(),
+            Some(ProfileSource::Hub { profile, .. }) => format!("{HUB_SOURCE} {profile}"),
+            Some(ProfileSource::Detached { profile, .. }) => format!("{DETACHED_SOURCE} {profile}"),
+        }
+    }
+
+    fn print_row(&self) -> Result<()> {
+        println!(
+            "{}  {}  {}  {}  {}",
+            self.id,
+            self.name,
+            self.revision,
+            self.source_text(),
+            serde_json::to_string(&self.policy)?
+        );
+        Ok(())
+    }
+
     fn print(&self) -> Result<()> {
         println!(
             "Profile {}  {}  revision {}  {}",
@@ -190,8 +227,11 @@ fn print_computers(
             if computers.is_empty() && profiles.is_empty() {
                 println!("No computers or firewall profiles yet.");
             }
+            if !profiles.is_empty() {
+                println!("PROFILE  NAME  REVISION  SOURCE  POLICY");
+            }
             for profile in profiles {
-                profile.print()?;
+                profile.print_row()?;
             }
             if !computers.is_empty() {
                 println!("NAME  STATUS  ID:BOOT:REVISION  PROFILE  POLICY");
@@ -295,7 +335,7 @@ pub(super) fn print(command: &FirewallCommand, answer: &Value, json: bool) -> Re
                 }
             }
         }
-        FirewallCommand::CreateProfile { .. } => {
+        FirewallCommand::CreateProfile { .. } | FirewallCommand::KeepProfile { .. } => {
             let profile = Profile::deserialize(answer).context(UNREADABLE)?;
             if !json {
                 profile.print()?;
@@ -331,10 +371,17 @@ mod tests {
     use serde_json::{Value, json};
     use test_case::test_case;
 
-    use super::{DUPLICATE_TARGET, INCOMPLETE, LIVE, NEXT_START, UNKNOWN, print, request};
+    use super::{
+        DUPLICATE_TARGET, INCOMPLETE, LIVE, LOCAL_SOURCE, NEXT_START, Profile, UNKNOWN, print,
+        request,
+    };
     use crate::cli::{Cli, Command, ComputerAction, FirewallCommand};
 
     const ID: &str = "pc_01m232df0he19brhpvqh0g0vnj";
+    const HUB: &str = "node_hub";
+    const HUB_PROFILE: &str = "fwp_01m232df0he19brhpvqh0g0vnj";
+    const HUB_COPY: &str = "hub fwp_01m232df0he19brhpvqh0g0vnj";
+    const DETACHED_COPY: &str = "detached fwp_01m232df0he19brhpvqh0g0vnj";
     const SECOND: &str = "pc_01m232df0he19brhpvqh0g0vnk";
     const FIRST_TARGET: &str = "pc_01m232df0he19brhpvqh0g0vnj:3:0";
     const SECOND_TARGET: &str = "pc_01m232df0he19brhpvqh0g0vnk:4:2";
@@ -395,6 +442,16 @@ mod tests {
     }
 
     #[test]
+    fn keep_profile_names_the_detached_copy_at_its_revision() {
+        let command =
+            parse(&["keep-profile", "--profile", "7", "--profile-revision", "2"]).unwrap();
+        let FirewallAction::KeepProfile { profile, revision } = request(&command).unwrap() else {
+            unreachable!()
+        };
+        assert_eq!((profile.get(), revision), (7, 2));
+    }
+
+    #[test]
     fn review_keeps_duplicate_rules_for_warnings() {
         let rule = json!({"destination":"example.org", "protocol":"tcp", "port":443});
         let policy = json!({"version":1,"mode":"restricted", "rules":[rule,rule]}).to_string();
@@ -423,6 +480,18 @@ mod tests {
             print(&parse(UPDATE).unwrap(), &answer, json).unwrap(),
             expected
         );
+    }
+
+    #[test_case(Value::Null, LOCAL_SOURCE ; "older_machine")]
+    #[test_case(json!({"kind":"local"}), LOCAL_SOURCE ; "local")]
+    #[test_case(json!({"kind":"hub","hub":HUB,"tenure":"tenure","profile":HUB_PROFILE}), HUB_COPY ; "hub_copy")]
+    #[test_case(json!({"kind":"detached","hub":HUB,"profile":HUB_PROFILE}), DETACHED_COPY ; "detached")]
+    fn listing_names_each_profiles_source(source: Value, expected: &str) {
+        let profile: Profile = serde_json::from_value(json!({
+            "id":7,"name":"dev","revision":1,"policy":{"version":1,"mode":"offline"},"source":source
+        }))
+        .unwrap();
+        assert_eq!(profile.source_text(), expected);
     }
 
     #[test_case(json!([{"id":ID,"name":"first","status":LIVE,"boot":3,"revision":1}]); "missing_computer")]

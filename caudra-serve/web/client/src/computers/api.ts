@@ -92,6 +92,8 @@ const lifecycleSchema = z.object({
   revision: z.number(),
   /** The operation that did not finish yet. */
   pending: z.string().nullable(),
+  /** The machine a transfer sends it to, while one holds it. */
+  transferring_to: z.string().nullish(),
   /** When a disposable computer ends. */
   deadline_ms: z.number().nullable(),
   /** Whether a disposable computer runs one foreground task and ends with it. */
@@ -223,6 +225,24 @@ const systemSchema = z.object({
   /** What computers that start from it get, null when the node could not read it. Older nodes name none. */
   admin: adminSchema.nullish(),
 })
+/** Where a template's versions come from: `TemplateSource` in `caudra-storage/src/computers/mirrors.rs`. A mirror keeps the
+ * versions of a template on another machine, and a detached one lost that machine. `home_label` names that machine as it
+ * was when the hub last installed a version; older nodes send none. */
+const templateSourceSchema = z.union([
+  z.literal("local"),
+  z.literal("detached"),
+  z.object({ mirror: z.object({ home_node: z.string(), home_template_id: z.string(), home_label: z.string().optional() }) }),
+])
+/** How a mirror of a template on another machine stands: `MirrorStatus` in `caudra-storage/src/computers/mirrors.rs`. */
+const mirrorStatusSchema = z.union([z.enum(["synced", "syncing", "offline"]), z.object({ failed: z.object({ error: z.string() }) })])
+const mirrorSchema = z.object({
+  node: z.string(),
+  versions: z.array(z.number()),
+  /** The newest version the mirror holds. */
+  synced: z.number().nullable(),
+  status: mirrorStatusSchema,
+  stopping: z.boolean(),
+})
 const templateSchema = z.object({
   /** The ID of its draft computer. */
   id: z.string(),
@@ -233,6 +253,9 @@ const templateSchema = z.object({
   revision: z.number(),
   created_ms: z.number(),
   systems: z.array(systemSchema),
+  source: templateSourceSchema.default("local"),
+  /** The machines that keep a mirror of it, on its home machine. */
+  mirrors: z.array(mirrorSchema).default([]),
 })
 const templatesSchema = z.object({
   protocol: z.literal(TEMPLATE_PROTOCOL),
@@ -291,6 +314,8 @@ export type Lifecycle = z.infer<typeof lifecycleSchema>
 export type TemplateSystem = z.infer<typeof systemSchema>
 export type SystemState = TemplateSystem["state"]
 export type Template = z.infer<typeof templateSchema>
+export type TemplateSource = Template["source"]
+export type TemplateMirror = z.infer<typeof mirrorSchema>
 export type TemplateAnswer = z.infer<typeof templateAnswerSchema>
 
 export type TaskOutput = z.infer<typeof taskSchema>

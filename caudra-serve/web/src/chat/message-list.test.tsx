@@ -205,6 +205,22 @@ describe("what a change to the transcript draws again", () => {
     }
   })
 
+  test("a continuous reply keeps painting without a gap between chunks", () => {
+    jest.useFakeTimers()
+    try {
+      const { store, container } = shown(reduce(working(), [{ type: "turn-started", promptId: "p1" }, reply("live", "Long reply. ".repeat(36))]))
+      const tickMs = 10
+      const ticksPerPaint = 5
+      for (let i = 1; i <= BURST; i++) {
+        publish(store, [reply("live", ` word${i}`)])
+        act(() => jest.advanceTimersByTime(tickMs))
+        if (i % ticksPerPaint === 0) expect(container.textContent).toContain(`word${i}`)
+      }
+    } finally {
+      jest.useRealTimers()
+    }
+  })
+
   test("a hidden page skips live reply paints and catches up on return, even with a pending paint", () => {
     const hidden = Object.getOwnPropertyDescriptor(document, "hidden")
     const hide = (value: boolean) => {

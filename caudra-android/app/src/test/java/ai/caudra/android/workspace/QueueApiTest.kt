@@ -56,17 +56,55 @@ private class FakeServer(private val replies: Map<String, String>) {
 }
 
 class QueueApiTest {
-    @Test fun cardsListOpenCardsInLaneOrder() = runTest {
-        val server = FakeServer(mapOf(BOARD to board(card("b", "doing"), card("a", "todo"), card("old", "todo", archived = true), card("shipped", "done"))))
-        val items = server.api.cards(place)
-        assertEquals(listOf("a", "b"), items.map(QueueItem::key))
-        assertEquals(listOf("To do", "In-Progress"), items.map(QueueItem::detail))
-        assertTrue(items.all { it.card && it.place == place })
+    @Test fun allLanesIncludeDoneAndLongListsInServerOrderButNotArchivedCards() = runTest {
+        val cards = (1..28).map { card("c$it", "todo") }
+        val server = FakeServer(mapOf(BOARD to board(*cards.toTypedArray(), card("old", "todo", archived = true), card("shipped", "done"))))
+        val shown = server.api.board(place)
+        assertEquals(lanes.map { it.first }, shown.lanes.map { it.id })
+        assertEquals(cards.map { it.getString("id") }, shown.inLane("todo").map { it.id })
+        assertTrue(shown.inLane("doing").isEmpty())
+        assertEquals("shipped", shown.inLane("done").single().id)
         assertEquals(listOf("GET" to BOARD), server.calls)
     }
 
+    @Test fun writesUseTheSelectedNodeAndReturnTheWholeBoard() = runTest {
+        val data = board(card("a", "todo", revision = 9).put("labels", JSONArray(listOf("ui, mobile"))))
+        val server = FakeServer(mapOf(BOARD to data, "$BOARD/card/create" to data, "$BOARD/card/update" to data,
+            "$BOARD/card/move" to data, "$BOARD/card/delete" to board()))
+        val api = server.api
+        val created = api.save(place, null, "todo", "  title  ", "details", listOf("ui, mobile")).cards.single()
+        assertEquals(listOf("ui, mobile"), created.labels)
+        api.save(place, created, "todo", "edited", "", emptyList())
+        api.move(place, created, "done")
+        api.move(place, created, "todo", before = "b")
+        assertTrue(api.delete(place, created).cards.isEmpty())
+        assertEquals(listOf("create", "update", "update", "move", "delete").map { "POST" to "$BOARD/card/$it" },
+            server.calls.filter { it.first == "POST" })
+        val (create, edit, move, reorder, delete) = server.bodies
+        assertEquals("todo", create.getString("lane"))
+        assertEquals("title", create.getString("title"))
+        assertEquals("ui, mobile", create.getJSONArray("labels").getString(0))
+        assertEquals(9L, edit.getLong("revision"))
+        assertEquals("", edit.getString("description"))
+        assertFalse(edit.has("lane"))
+        assertEquals("done", move.getString("lane"))
+        assertEquals(9L, move.getLong("revision"))
+        assertEquals("b", reorder.getString("before"))
+        assertFalse(reorder.has("after"))
+        assertEquals("a", delete.getString("card"))
+    }
+
+    @Test fun changedCardIsNotDeletedAndStaleWritesNeverReplay() = runTest {
+        val shown = FakeServer(mapOf(BOARD to board(card("a", "todo")))).api.board(place).cards.single()
+        val server = FakeServer(mapOf(BOARD to board(card("a", "doing", revision = 2))))
+        assertEquals(CARD_CHANGED, runCatching { server.api.delete(place, shown) }.exceptionOrNull()?.message)
+        assertEquals(listOf("GET" to BOARD), server.calls)
+        assertTrue(runCatching { server.api.save(place, shown, "todo", "edit", "", emptyList()) }.isFailure)
+        assertEquals(1, server.bodies.size)
+    }
+
     @Test fun cardHandoffAsksForTheCardAndTracksItsRevisionAndLane() = runTest {
-        val item = FakeServer(mapOf(BOARD to board(card("c1", "todo")))).api.cards(place).single()
+        val item = FakeServer(mapOf(BOARD to board(card("c1", "todo")))).api.board(place).cards.single().item(place, "To do")
         val shown = FakeServer(mapOf(BOARD to board(card("c1", "todo", revision = 3)))).api.read(item)
         val instruction = "Keep board card `c1` current with the `board` module of the `code` tool: " +
             "move it to \"In-Progress\" when you start and to \"Code review\" when you finish. Never move it to a done lane."
@@ -123,7 +161,7 @@ class QueueApiTest {
 
     @Test fun ambiguousCardIdsAreRejectedBeforeDisplay() = runTest {
         val server = FakeServer(mapOf(BOARD to board(card("c", "todo"), card("c", "doing"))))
-        assertTrue(runCatching { server.api.cards(place) }.exceptionOrNull() is IOException)
+        assertTrue(runCatching { server.api.board(place) }.exceptionOrNull() is IOException)
     }
 
     @Test fun linkMarksTheSessionLaunchedAndRequiresItOnTheCard() = runTest {
@@ -139,7 +177,7 @@ class QueueApiTest {
     @Test fun relativePathSegmentsNeverReachTheServer() = runTest {
         val server = FakeServer(emptyMap())
         for (tree in listOf("", "..", ".")) {
-            assertTrue(runCatching { server.api.cards(place.copy(tree = tree)) }.exceptionOrNull() is IOException)
+            assertTrue(runCatching { server.api.board(place.copy(tree = tree)) }.exceptionOrNull() is IOException)
         }
         assertTrue(runCatching { server.api.link(".", "tree", "c1", "s1") }.exceptionOrNull() is IOException)
         assertEquals(emptyList<Pair<String, String>>(), server.calls)

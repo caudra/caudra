@@ -85,8 +85,11 @@ pub(crate) const FLEET_REFRESH_PATH: &str = "/api/hub-provider-accounts/refresh"
 /// adds the origin of each provider a node holds, which a file of version 4
 /// holds none of: each gets one when the file is next opened. 6 adds the
 /// origin of each model endpoint a node holds, likewise: a file that holds
-/// none is still written as 5.
-pub(crate) const HUB_PROVIDER_ACCOUNTS_VERSION: u32 = 6;
+/// none is still written as 5. 7 adds the hub firewall profiles each node
+/// and the hub itself hold: a file that holds none is still written as an
+/// older version.
+pub(crate) const HUB_PROVIDER_ACCOUNTS_VERSION: u32 = 7;
+const PRE_FIREWALL_HUB_PROVIDER_ACCOUNTS_VERSION: u32 = 6;
 const PRE_VARIABLES_HUB_PROVIDER_ACCOUNTS_VERSION: u32 = 1;
 const PRE_NODE_ID_HUB_PROVIDER_ACCOUNTS_VERSION: u32 = 2;
 const PRE_LIBRARY_HUB_PROVIDER_ACCOUNTS_VERSION: u32 = 3;
@@ -188,6 +191,9 @@ struct Stored {
     /// The ids of the hub library's entries the hub holds itself.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     hub_library: Vec<String>,
+    /// The ids of the hub firewall profiles the hub holds itself.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    hub_firewall: Vec<String>,
     /// A random id for each provider any node holds, which stays with it
     /// when the hub renames it, by slug.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -277,6 +283,9 @@ struct Given {
     /// The ids of the hub library's entries.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     library: Vec<String>,
+    /// The ids of the hub firewall profiles.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    firewall: Vec<String>,
 }
 
 impl Given {
@@ -288,6 +297,7 @@ impl Given {
             mcp: Vec::new(),
             variables: Vec::new(),
             library: Vec::new(),
+            firewall: Vec::new(),
         }
     }
 
@@ -297,6 +307,7 @@ impl Given {
             && self.mcp.is_empty()
             && self.variables.is_empty()
             && self.library.is_empty()
+            && self.firewall.is_empty()
     }
 }
 
@@ -329,10 +340,14 @@ pub(crate) struct Held {
     pub variables: Vec<String>,
     /// The ids of the hub library's entries it holds.
     pub library: Vec<String>,
+    /// The ids of the hub firewall profiles it holds.
+    pub firewall: Vec<String>,
 }
 
 impl Held {
     fn sorted(mut self) -> Self {
+        self.firewall.sort();
+        self.firewall.dedup();
         self.provider_accounts.sort();
         self.provider_accounts.dedup();
         self.endpoints.sort();
@@ -348,11 +363,12 @@ impl Held {
 }
 
 /// What each node `tenures` names holds in `stored`, of what it was given
-/// in that tenure, nothing for the rest, and the library entries the hub
-/// holds itself under [`SELF_NODE`].
+/// in that tenure, nothing for the rest, and the library entries and
+/// firewall profiles the hub holds itself under [`SELF_NODE`].
 fn held_in(stored: &Stored, tenures: &Tenures) -> BTreeMap<String, Held> {
     let own = Held {
         library: stored.hub_library.clone(),
+        firewall: stored.hub_firewall.clone(),
         ..Held::default()
     };
     tenures
@@ -368,6 +384,7 @@ fn held_in(stored: &Stored, tenures: &Tenures) -> BTreeMap<String, Held> {
                     mcp: given.mcp.clone(),
                     variables: given.variables.clone(),
                     library: given.library.clone(),
+                    firewall: given.firewall.clone(),
                 })
                 .unwrap_or_default();
             (id.clone(), held.sorted())
@@ -703,6 +720,34 @@ impl HubProviderAccountsStore {
             }
             if stored.hub_library.iter().any(|held| held == entry) {
                 stored.hub_library.retain(|held| held != entry);
+                withdrawn.push(SELF_NODE.to_owned());
+            }
+            stored.nodes.retain(|_, given| !given.is_empty());
+            (!withdrawn.is_empty()).then_some(())
+        })?;
+        for node in &withdrawn {
+            self.moved_on(node);
+        }
+        self.announce(saved);
+        Ok(withdrawn)
+    }
+
+    /// Takes the hub firewall profile `profile` off every node that holds
+    /// it, whatever its tenure, and off the hub itself, answering each
+    /// holder.
+    pub(crate) fn withdraw_firewall(&self, profile: &str) -> Result<Vec<String>, StoreError> {
+        let mut withdrawn = Vec::new();
+        let writing = self.writing();
+        let saved = self.save(&writing, |stored| {
+            withdrawn.clear();
+            for (node, given) in &mut stored.nodes {
+                if given.firewall.iter().any(|held| held == profile) {
+                    given.firewall.retain(|held| held != profile);
+                    withdrawn.push(node.clone());
+                }
+            }
+            if stored.hub_firewall.iter().any(|held| held == profile) {
+                stored.hub_firewall.retain(|held| held != profile);
                 withdrawn.push(SELF_NODE.to_owned());
             }
             stored.nodes.retain(|_, given| !given.is_empty());
@@ -1210,6 +1255,20 @@ impl HubProviderAccountsStore {
         Ok(given.map(|given| given.variables).unwrap_or_default())
     }
 
+    /// The hub firewall profiles node `id` was given in `tenure`, none
+    /// without one, or those the hub holds itself under [`SELF_NODE`].
+    pub(super) fn firewall(
+        &self,
+        id: &str,
+        tenure: Option<&Locator>,
+    ) -> Result<Vec<String>, StoreError> {
+        if id == SELF_NODE {
+            return Ok(self.read()?.hub_firewall);
+        }
+        let (_, given) = self.given(id, tenure)?;
+        Ok(given.map(|given| given.firewall).unwrap_or_default())
+    }
+
     /// Whether node `id` may be lent `provider`'s `provider_account` in `tenure`,
     /// which no keyless assignment allows.
     pub(crate) fn allows(
@@ -1471,13 +1530,17 @@ impl HubProviderAccountsStore {
                     continue;
                 }
                 match id == SELF_NODE {
-                    true => stored.hub_library.clone_from(&held.library),
+                    true => {
+                        stored.hub_library.clone_from(&held.library);
+                        stored.hub_firewall.clone_from(&held.firewall);
+                    }
                     false => give(stored, &id, tenures.get(&id), |given| {
                         given.assigned = held.provider_accounts.clone();
                         given.endpoints = held.endpoints.clone();
                         given.mcp = held.mcp.clone();
                         given.variables = held.variables.clone();
                         given.library = held.library.clone();
+                        given.firewall = held.firewall.clone();
                     }),
                 }
                 moved.insert(id, held);
@@ -1607,8 +1670,15 @@ impl HubProviderAccountsStore {
 fn encode(stored: &mut Stored) -> Result<Vec<u8>, StoreError> {
     let holds_library = !stored.hub_library.is_empty()
         || stored.nodes.values().any(|given| !given.library.is_empty());
-    stored.version = if !stored.endpoint_origins.is_empty() {
+    let holds_firewall = !stored.hub_firewall.is_empty()
+        || stored
+            .nodes
+            .values()
+            .any(|given| !given.firewall.is_empty());
+    stored.version = if holds_firewall {
         HUB_PROVIDER_ACCOUNTS_VERSION
+    } else if !stored.endpoint_origins.is_empty() {
+        PRE_FIREWALL_HUB_PROVIDER_ACCOUNTS_VERSION
     } else if !stored.origins.is_empty() {
         PRE_ENDPOINT_ORIGIN_HUB_PROVIDER_ACCOUNTS_VERSION
     } else if holds_library {
@@ -1629,7 +1699,8 @@ fn decode(data: Option<&[u8]>) -> Result<Stored, StoreError> {
     let mut stored: Stored = serde_json::from_slice(data).map_err(|_| StoreError::Corrupt)?;
     match stored.version {
         HUB_PROVIDER_ACCOUNTS_VERSION => Ok(stored),
-        PRE_ENDPOINT_ORIGIN_HUB_PROVIDER_ACCOUNTS_VERSION
+        PRE_FIREWALL_HUB_PROVIDER_ACCOUNTS_VERSION
+        | PRE_ENDPOINT_ORIGIN_HUB_PROVIDER_ACCOUNTS_VERSION
         | PRE_ORIGIN_HUB_PROVIDER_ACCOUNTS_VERSION
         | PRE_LIBRARY_HUB_PROVIDER_ACCOUNTS_VERSION => {
             stored.version = HUB_PROVIDER_ACCOUNTS_VERSION;
@@ -2703,6 +2774,7 @@ pub(super) fn unreadable(error: &dyn Display) -> Response {
 }
 
 /// Why a request got no list.
+#[derive(Debug)]
 pub(super) enum Failure {
     NoNode,
     Stale,
@@ -3040,9 +3112,10 @@ mod tests {
         HUB_PROVIDER_ACCOUNTS_VERSION, HubProvider, HubProviderAccount, HubProviderAccountsStore,
         Lending, LendingFollower, MAX_CONTROL_MESSAGE, MEASURED_TENURE, ModelClass, NodeReading,
         PRE_ENDPOINT_ORIGIN_HUB_PROVIDER_ACCOUNTS_VERSION,
-        PRE_LIBRARY_HUB_PROVIDER_ACCOUNTS_VERSION, PRE_NODE_ID_HUB_PROVIDER_ACCOUNTS_VERSION,
-        PRE_ORIGIN_HUB_PROVIDER_ACCOUNTS_VERSION, PRE_VARIABLES_HUB_PROVIDER_ACCOUNTS_VERSION,
-        RETIRED_HUB_PROVIDER_ACCOUNTS_FILE, SERVE_DIRECTORY, Stored, WireKind, decode, encode,
+        PRE_FIREWALL_HUB_PROVIDER_ACCOUNTS_VERSION, PRE_LIBRARY_HUB_PROVIDER_ACCOUNTS_VERSION,
+        PRE_NODE_ID_HUB_PROVIDER_ACCOUNTS_VERSION, PRE_ORIGIN_HUB_PROVIDER_ACCOUNTS_VERSION,
+        PRE_VARIABLES_HUB_PROVIDER_ACCOUNTS_VERSION, RETIRED_HUB_PROVIDER_ACCOUNTS_FILE, SELF_NODE,
+        SERVE_DIRECTORY, Stored, WireKind, decode, encode,
     };
 
     const ENDPOINT_ORIGINS_FIELD: &str = "endpoint_origins";
@@ -3051,6 +3124,7 @@ mod tests {
     const OTHER_NODE: &str = "node_48phrs88j1p40fz73ewyzqpehv";
     const IDLE_NODE: &str = "node_58phrs88j1p40fz73ewyzqpehv";
     const ENTRY: &str = "lib_38phrs88j1p40fz73ewyzqpehv";
+    const FIREWALL_PROFILE: &str = "fwp_38phrs88j1p40fz73ewyzqpehv";
     const SPARE: &str = "spare";
     const RENAMED: &str = "team";
     const SMALL: &str = "small";
@@ -3559,27 +3633,37 @@ mod tests {
     }
 
     /// A file stays readable by the oldest build that knows all it holds.
-    #[test_case(false, false, false, false, PRE_LIBRARY_HUB_PROVIDER_ACCOUNTS_VERSION ; "no_entries")]
-    #[test_case(true, false, false, false, PRE_ORIGIN_HUB_PROVIDER_ACCOUNTS_VERSION ; "a_node_holds_one")]
-    #[test_case(false, true, false, false, PRE_ORIGIN_HUB_PROVIDER_ACCOUNTS_VERSION ; "the_hub_holds_one")]
-    #[test_case(false, false, true, false, PRE_ENDPOINT_ORIGIN_HUB_PROVIDER_ACCOUNTS_VERSION ; "a_provider_has_an_origin")]
-    #[test_case(false, false, false, true, HUB_PROVIDER_ACCOUNTS_VERSION ; "an_endpoint_has_an_origin")]
+    #[test_case(false, false, false, false, None, PRE_LIBRARY_HUB_PROVIDER_ACCOUNTS_VERSION ; "no_entries")]
+    #[test_case(true, false, false, false, None, PRE_ORIGIN_HUB_PROVIDER_ACCOUNTS_VERSION ; "a_node_holds_one")]
+    #[test_case(false, true, false, false, None, PRE_ORIGIN_HUB_PROVIDER_ACCOUNTS_VERSION ; "the_hub_holds_one")]
+    #[test_case(false, false, true, false, None, PRE_ENDPOINT_ORIGIN_HUB_PROVIDER_ACCOUNTS_VERSION ; "a_provider_has_an_origin")]
+    #[test_case(false, false, false, true, None, PRE_FIREWALL_HUB_PROVIDER_ACCOUNTS_VERSION ; "an_endpoint_has_an_origin")]
+    #[test_case(false, false, false, false, Some(NODE), HUB_PROVIDER_ACCOUNTS_VERSION ; "a_node_holds_a_firewall_profile")]
+    #[test_case(false, false, false, false, Some(SELF_NODE), HUB_PROVIDER_ACCOUNTS_VERSION ; "the_hub_holds_a_firewall_profile")]
     fn a_file_is_written_at_the_oldest_version_that_holds_it(
         node_holds: bool,
         hub_holds: bool,
         has_origin: bool,
         has_endpoint_origin: bool,
+        firewall_holder: Option<&str>,
         written: u32,
     ) {
         let mut given = Given::new(MEASURED_TENURE);
         if node_holds {
             given.library.push(ENTRY.to_owned());
         }
+        if firewall_holder == Some(NODE) {
+            given.firewall.push(FIREWALL_PROFILE.to_owned());
+        }
         let mut stored = Stored {
             version: HUB_PROVIDER_ACCOUNTS_VERSION,
             revision: 0,
             nodes: BTreeMap::from([(NODE.to_owned(), given)]),
             hub_library: hub_holds.then(|| ENTRY.to_owned()).into_iter().collect(),
+            hub_firewall: (firewall_holder == Some(SELF_NODE))
+                .then(|| FIREWALL_PROFILE.to_owned())
+                .into_iter()
+                .collect(),
             origins: has_origin
                 .then(|| (SMALL.to_owned(), MEASURED_TENURE))
                 .into_iter()

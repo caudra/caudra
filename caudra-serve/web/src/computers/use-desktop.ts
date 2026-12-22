@@ -24,7 +24,7 @@ import { signedIn } from "@/lib/api"
 import type { NodeId } from "@/lib/node"
 import { connectViewer, type ConnectionState } from "#web/browser/connection"
 import { usePageVisible } from "#web/hooks/use-page-visible"
-import { formatBytes } from "#web/lib/bytes"
+import { formatBytes } from "@/lib/bytes"
 import type { ScreenFrame } from "#web/browser/screencast"
 import { connectDesktop, type DesktopFrame } from "./desktop-client"
 

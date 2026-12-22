@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
 
-import { formatBytes } from "#web/lib/bytes"
+import { formatBytes } from "@/lib/bytes"
 import { humanTimeLeft, readTransfer, STALL_AFTER_MS, TEXT_EVERY_MS, WAITING, type Readout, type Transfer } from "./transfer-progress-model"
 
 const KEY = "downloading"

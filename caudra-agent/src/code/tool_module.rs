@@ -3082,6 +3082,9 @@ static COMPUTER: ToolBacking = ToolBacking {
         action("update_plan"),
         action("update"),
         action("update_status"),
+        action("transfer_plan"),
+        action("transfer"),
+        action("transfer_status"),
     ],
 };
 
@@ -3093,6 +3096,30 @@ const COMPUTER_NAMES: Param = Param::required(
 );
 /// Which linked machine a call acts on, which the module page explains once.
 const COMPUTER_NODE: Param = Param::optional(NODE_PARAM, Type::Str, Fallback::Null, "");
+const TRANSFER_NAMES: Param = Param::optional(
+    "names",
+    Type::List(&Type::Str),
+    Fallback::Null,
+    "Required. Use name for a local computer or node:name for a linked one.",
+);
+const TRANSFER_TO: Param = Param::optional(
+    "to",
+    Type::Str,
+    Fallback::Null,
+    "Required. The destination node ID, or self for the hub.",
+);
+const TRANSFER_MODE: Param = Param::optional(
+    "mode",
+    Type::OneOf(&["move", "copy"]),
+    Fallback::Null,
+    "Required. A move removes the source after the destination is ready.",
+);
+const TEMPLATE_MODE: Param = Param::optional(
+    "template_mode",
+    Type::OneOf(&["mirror", "fork"]),
+    Fallback::Null,
+    "Copy a template as a mirror of published versions or fork the draft into a new template.",
+);
 /// What `computer.run` and `computer.step` take: a goal for a new run, or `resume` and what the
 /// held run lacked.
 const COMPUTER_RUN_PARAMS: &[Param] = &[
@@ -3202,7 +3229,7 @@ pub static COMPUTER_DOC: ModuleDoc = ModuleDoc {
     cues: &["computer", "sandbox", "virtual machine", "linux box"],
     namespace: COMPUTER_MODULE,
     summary: "`computer`: Linux microVMs; sandboxes, shells, desktops",
-    page: "computer: Linux computers, each a microVM with its own disk, that `caudra serve` runs and the user sees on its Computers page. A computer is named by `name` and boots from an image that `images` lists. Creating, starting, stopping or removing one, and uploading a file into one, asks the user every time, unless they run Caudra with `--yolo`. Other calls ask as shell commands do, and what the user allows holds only in that computer: nothing allowed on this machine reaches a computer. A command denied on this machine is denied in every computer, whether `exec` runs it or a line `send` submits does, and a denied command pattern denies every command in a computer, since a pattern cannot be checked there. Keys holding a control other than Tab and Enter, such as Ctrl-U or an arrow key, ask every time, since the line they leave cannot be read from them. Changing a terminal another session opened asks every time, and reading one asks once a session. `exec` runs a command to the end; `terminal` opens a shell you drive with `send` and read with `since` or `screen`. Every call takes `node` in its options, the id of a linked machine whose computers it acts on instead of this session's own machine.\n\
+    page: "computer: Linux computers, each a microVM with its own disk, that `caudra serve` runs and the user sees on its Computers page. A computer is named by `name` and boots from an image that `images` lists. Creating, starting, stopping or removing one, and uploading a file into one, asks the user every time, unless they run Caudra with `--yolo`. Other calls ask as shell commands do, and what the user allows holds only in that computer: nothing allowed on this machine reaches a computer. A command denied on this machine is denied in every computer, whether `exec` runs it or a line `send` submits does, and a denied command pattern denies every command in a computer, since a pattern cannot be checked there. Keys holding a control other than Tab and Enter, such as Ctrl-U or an arrow key, ask every time, since the line they leave cannot be read from them. Changing a terminal another session opened asks every time, and reading one asks once a session. `exec` runs a command to the end; `terminal` opens a shell you drive with `send` and read with `since` or `screen`. For a linked machine, pass its ID as `node` in the options. Transfers run on the hub instead: use `node:name` for a remote source and `to` for the destination.\n\
 Example: `await computer.create(\"box\", \"ubuntu\")`, then `const run = await computer.exec(\"box\", \"uname -a\")` and `run.output`.",
     members: &[
         MemberDoc {
@@ -3819,6 +3846,51 @@ Example: `await computer.create(\"box\", \"ubuntu\")`, then `const run = await c
             replay_safe: true,
             read_first: false,
             page: "Waits for update `job` as `update` does, and returns it the same way. A session sees only the jobs it started, and a job is kept for 10 minutes after it ends.",
+        },
+        MemberDoc {
+            name: "transfer_plan",
+            params: &[TRANSFER_NAMES, TRANSFER_TO, TRANSFER_MODE, TEMPLATE_MODE],
+            returns: Type::Dict,
+            replay_safe: true,
+            read_first: false,
+            page: "Preview a move or copy without stopping anything. Pass `{ names, to, mode, template_mode? }`. Review `items`, `mirrors`, `skipped` and `target` space. Templates can only be copied. The default is a mirror, which receives future versions.",
+        },
+        MemberDoc {
+            name: "transfer",
+            params: &[
+                TRANSFER_NAMES,
+                TRANSFER_TO,
+                TRANSFER_MODE,
+                TEMPLATE_MODE,
+                Param::optional(
+                    "plan",
+                    Type::Dict,
+                    Fallback::Null,
+                    "Required. The full result of transfer_plan.",
+                ),
+                Param::optional(
+                    "names_map",
+                    Type::Dict,
+                    Fallback::Null,
+                    "Source IDs mapped to new names at the destination.",
+                ),
+            ],
+            returns: Type::Dict,
+            replay_safe: false,
+            read_first: false,
+            page: "Pass the same options as `transfer_plan`, plus `plan`. A changed plan is refused. Running computers stop for the transfer. A move removes the original only after the destination is ready. Waits up to 8 minutes or the snippet deadline. Returns `{job, done, items}`. Check each `result.status` or call `transfer_status(job)` if not done.",
+        },
+        MemberDoc {
+            name: "transfer_status",
+            params: &[Param::required(
+                "job",
+                Type::Str,
+                "The job ID from transfer.",
+            )],
+            returns: Type::Dict,
+            replay_safe: true,
+            read_first: false,
+            page: "Waits again for a transfer this session started. The hub keeps the most recent transfer.",
         },
     ],
 };

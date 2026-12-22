@@ -5,11 +5,12 @@ use caudra_storage::auth::now_millis;
 use caudra_storage::computers::{
     BootPurpose, Claim, ComputerKind, ComputerNode, ComputerRecord, ComputerStoreError, Intent,
     Launch, Lease, Lifecycle, LifecycleError, Origin, Sealed, SystemId, SystemState, Template,
-    TemplateSystem,
+    TemplateSource, TemplateSystem,
 };
 use caudra_storage::id::ComputerId;
 use serde::{Deserialize, Serialize};
 
+use super::network::FirstFirewall;
 use super::{
     AdminAccess, Computer, ComputerSettings, Computers, Creating, RegistryError, USER_CREATOR,
     check_size, decode, encode, free_loopback_port, name, port_taken, secret,
@@ -38,6 +39,7 @@ const UNSUPPORTED: &str = "this computer runtime does not support templates";
 const UNSUPPORTED_BASE: &str = "choose a trusted local copy of one of Caudra's catalog images";
 const BASE_IMAGE: &str = "base image digest";
 pub(super) const TEMPLATE_VERSION: &str = "template version";
+pub const DETACHED_MIRROR: &str = "This mirror is detached. Make it independent before you edit it or retire its versions, with Make independent on the Templates page or `caudra computer template make-independent`.";
 const MISSING_HOME: &str = "the computer has no private home disk";
 const NEEDS_RECOVERY: &str =
     "a previous operation did not finish. Recover the computer before starting it";
@@ -74,7 +76,7 @@ impl ComputerSettings {
     }
 }
 
-fn claim(plan: Option<String>) -> Claim {
+pub(super) fn claim(plan: Option<String>) -> Claim {
     Claim {
         owner: USER_CREATOR.to_owned(),
         plan,
@@ -107,9 +109,9 @@ pub struct LinkedRequest {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct SystemDisk {
-    capture: Capture,
-    root_gib: u32,
+pub(super) struct SystemDisk {
+    pub(super) capture: Capture,
+    pub(super) root_gib: u32,
     /// Builds that predate the field refuse a version that restricts administrator access,
     /// rather than start it unrestricted.
     #[serde(default, skip_serializing_if = "AdminAccess::is_allowed")]
@@ -117,7 +119,7 @@ struct SystemDisk {
 }
 
 impl SystemDisk {
-    fn read(system: &TemplateSystem) -> Result<Self, RegistryError> {
+    pub(super) fn read(system: &TemplateSystem) -> Result<Self, RegistryError> {
         serde_json::from_str(&system.artifact).map_err(|error| {
             RegistryError::Invalid(format!("cannot read the saved system: {error}"))
         })
@@ -246,7 +248,7 @@ impl Computers {
         size: Size,
         home_gib: u32,
     ) -> Result<ComputerRecord, RegistryError> {
-        let draft = self.draft_record(template).await?;
+        let draft = self.record_of(template).await?;
         let mut settings = decode(&draft)?;
         settings.admin = SystemDisk::read(&self.system(system).await?)?.admin;
         settings.cpus = size.cpus;
@@ -317,6 +319,7 @@ impl Computers {
         revision: u64,
         system: SystemId,
     ) -> Result<Computer, RegistryError> {
+        let draft = self.draft_record(template).await?;
         let candidate = self.system(system).await?;
         if candidate.template != template
             || !matches!(
@@ -327,7 +330,6 @@ impl Computers {
         {
             return Err(LifecycleError::Changed(TEMPLATE_VERSION).into());
         }
-        let draft = self.draft_record(template).await?;
         let mut settings = decode(&draft)?;
         settings.network = ComputerNetwork::None;
         settings.revision = 0;
@@ -369,6 +371,35 @@ impl Computers {
 
     async fn draft_record(&self, template: ComputerId) -> Result<ComputerRecord, RegistryError> {
         let draft = self.template(template).await?;
+        match draft.source {
+            TemplateSource::Mirror {
+                home_node,
+                home_label,
+                ..
+            } => {
+                let home = if home_label.is_empty() {
+                    home_node
+                } else {
+                    home_label
+                };
+                return Err(RegistryError::Invalid(format!(
+                    "This template is a mirror. Edit it on {home}."
+                )));
+            }
+            TemplateSource::Detached => {
+                return Err(RegistryError::Invalid(DETACHED_MIRROR.into()));
+            }
+            TemplateSource::Local => (),
+        }
+        if self
+            .with_store(move |store| store.lifecycle(template))
+            .await?
+            .is_none()
+        {
+            return Err(RegistryError::Invalid(
+                "This template has published versions but no editable draft.".into(),
+            ));
+        }
         self.expected(&draft.name, Some(&template)).await
     }
 
@@ -404,7 +435,7 @@ impl Computers {
             if cancel.is_cancelled() {
                 return Err(RegistryError::Cancelled(record.name.clone()));
             }
-            self.boot_private(&record, &state, Some(source), Some(firewall))
+            self.boot_private(&record, &state, Some(source), Some(firewall.into()))
                 .await?;
             if cancel.is_cancelled() {
                 return Err(RegistryError::Cancelled(record.name.clone()));
@@ -431,7 +462,7 @@ impl Computers {
     }
 
     /// What a fresh boot of `record` starts from, and the administrator access it boots with.
-    async fn source_for(
+    pub(super) async fn source_for(
         &self,
         record: &ComputerRecord,
         lease: &Lease,
@@ -508,14 +539,14 @@ impl Computers {
         }
     }
 
-    async fn boot_private(
+    pub(super) async fn boot_private(
         &self,
         record: &ComputerRecord,
         state: &Lifecycle,
         source: Option<(FreshSource, AdminAccess)>,
-        new_home_policy: Option<Policy>,
+        initial_policy: Option<FirstFirewall>,
     ) -> Result<(), RegistryError> {
-        let new_home = new_home_policy.is_some();
+        let new_home = initial_policy.is_some() && !super::transfer::fenced(state);
         let mut settings = decode(record)?;
         if let Some((_, admin)) = source
             && admin != settings.admin
@@ -555,7 +586,7 @@ impl Computers {
                 .vnc_port
                 .zip(port)
                 .map(|(guest, host)| PublishedPort { host, guest });
-            let (policy, revision) = self.fresh_policy(record.id, new_home_policy).await?;
+            let (policy, revision) = self.fresh_policy(record.id, initial_policy).await?;
             let spec = FreshSpec {
                 name: name.clone(),
                 source,
@@ -601,7 +632,7 @@ impl Computers {
         check_deadline(state, now_millis())
     }
 
-    async fn end_boot(
+    pub(super) async fn end_boot(
         &self,
         record: &ComputerRecord,
         state: &Lifecycle,
@@ -630,7 +661,7 @@ impl Computers {
         Ok(())
     }
 
-    async fn drop_private_record(
+    pub(super) async fn drop_private_record(
         &self,
         record: &ComputerRecord,
         kind: ComputerKind,
@@ -657,7 +688,7 @@ impl Computers {
         Ok(())
     }
 
-    async fn begin_operation(
+    pub(super) async fn begin_operation(
         &self,
         lifecycle: &Lifecycle,
         intent: Intent,
@@ -669,7 +700,11 @@ impl Computers {
             .await
     }
 
-    async fn finish_operation(&self, lease: Lease, running: bool) -> Result<(), RegistryError> {
+    pub(super) async fn finish_operation(
+        &self,
+        lease: Lease,
+        running: bool,
+    ) -> Result<(), RegistryError> {
         self.with_store(move |store| store.finish(&lease, running))
             .await?;
         Ok(())
@@ -847,7 +882,7 @@ impl Computers {
         Ok(record.id)
     }
 
-    async fn discard_private(
+    pub(super) async fn discard_private(
         &self,
         record: &ComputerRecord,
         state: &Lifecycle,
@@ -917,6 +952,9 @@ impl Computers {
                 return Ok(true);
             }
             match lease.intent {
+                Intent::Create if super::transfer::making_independent(&state) => {
+                    self.undo_independent(&record, &state).await?
+                }
                 Intent::Create | Intent::Discard => self.discard_private(&record, &state).await?,
                 Intent::Start | Intent::Stop => {
                     self.end_boot(&record, &state, state.kind == ComputerKind::Linked)
@@ -1137,7 +1175,7 @@ fn check_deadline(state: &Lifecycle, now_ms: u64) -> Result<(), RegistryError> {
     Ok(())
 }
 
-fn private_record(
+pub(super) fn private_record(
     name: &str,
     backend: &str,
     image_ref: String,

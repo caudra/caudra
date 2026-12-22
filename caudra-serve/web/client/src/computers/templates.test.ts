@@ -18,6 +18,8 @@ const TEMPLATE: Template = {
   current: 2,
   revision: 7,
   created_ms: 1,
+  source: "local",
+  mirrors: [],
   systems: [system(1, "published", 1), system(2, "published", 2), system(3, "stale", null), system(4, "tested", null), system(5, "retired", null)],
 }
 

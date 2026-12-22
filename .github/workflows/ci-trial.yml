@@ -1,0 +1,189 @@
+name: CI trial
+
+on: workflow_dispatch
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_NET_RETRY: 10
+  CAUDRA_ENABLE_UPDATE_CHECK: "0"
+  BUILD_JOBS: 2
+  CARGO_BUILD_JOBS: 2
+  CAUDRA_SERIAL_HEAVY_UNITS: 1
+  NEXTEST_TEST_THREADS: 2
+  NEXTEST_EXPERIMENTAL_LIBTEST_JSON: 1
+
+jobs:
+  relay:
+    runs-on: ubuntu-24.04
+    steps:
+      - &checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - run: docker buildx create --use
+      - run: CAUDRA_RELAY_SMOKE=1 python3 scripts/test-relay-release.py
+
+  prepare:
+    name: Prepare
+    runs-on: ubuntu-24.04
+    outputs:
+      runners: ${{ steps.runners.outputs.runners }}
+    steps:
+      - *checkout
+      - id: runners
+        run: python3 scripts/ci-runners.py >> "$GITHUB_OUTPUT"
+        env:
+          CAUDRA_RUNNER_PROFILE: ${{ vars.CAUDRA_RUNNER_PROFILE || 'github' }}
+      - &python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.15.1"
+      - run: |
+          .github/scripts/retry.sh curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors -o bun.zip \
+            "https://github.com/oven-sh/bun/releases/download/bun-v1.4.3/bun-linux-x64.zip"
+          unzip -o -j bun.zip bun-linux-x64/bun -d "$RUNNER_TEMP/bun"
+          rm bun.zip
+          echo "$RUNNER_TEMP/bun" >> "$GITHUB_PATH"
+      - run: make web
+      - run: python3 scripts/web-ui-stamp.py caudra-serve/web/dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: caudra-web-ui
+          path: caudra-serve/web/dist
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 1
+      - run: |
+          make js-guest syntax-guest msb-agentd
+          tar czf guests.tgz target/{js-guest,syntax-guest,msb-agentd}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: guests-${{ github.run_attempt }}
+          path: guests.tgz
+          compression-level: 0
+          retention-days: 1
+
+  control:
+    name: Control ${{ matrix.shard }}
+    needs: prepare
+    runs-on: &runner ${{ fromJSON(needs.prepare.outputs.runners).linux_x64_heavy }}
+    strategy: &shards
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    env:
+      SHARD: ${{ matrix.shard }}
+    steps: &build
+      - *checkout
+      - *python
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: test
+          save-if: "false"
+      - uses: ./.github/actions/compiler-cache
+      - run: echo 'SCCACHE_GHA_RW_MODE=READ_ONLY' >> "$GITHUB_ENV"
+      - &web
+        uses: ./.github/actions/web-ui
+      - &nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+      - uses: actions/download-artifact@v8
+        with:
+          name: guests-${{ github.run_attempt }}
+      - run: |
+          tar xzf guests.tgz
+          rm guests.tgz
+          echo "WORKCELL_JS_GUEST_WASM=$PWD/target/js-guest/js-guest.wasm" >> "$GITHUB_ENV"
+          echo "WORKCELL_TYPESCRIPT_JS_GZ=$PWD/target/js-guest/typescript.js.gz" >> "$GITHUB_ENV"
+          echo "WORKCELL_SYNTAX_GUEST_WASM=$PWD/target/syntax-guest/syntax-guest.wasm" >> "$GITHUB_ENV"
+          echo "MSB_EMBED_AGENTD_PATH=$PWD/target/msb-agentd/agentd-x86_64" >> "$GITHUB_ENV"
+          python3 scripts/test-build-js-guest.py
+          python3 scripts/test-build-syntax-guest.py
+      - &setup
+        run: |
+          sudo apt-get -o Acquire::Retries=5 install -y ripgrep
+          sudo fallocate -l 8G "$RUNNER_TEMP/caudra-test.swap"
+          sudo chmod 600 "$RUNNER_TEMP/caudra-test.swap"
+          sudo mkswap "$RUNNER_TEMP/caudra-test.swap"
+          sudo swapon "$RUNNER_TEMP/caudra-test.swap"
+          rustup show active-toolchain
+      - &measure
+        run: bash .github/scripts/watch-test.sh python3 scripts/nextest_trial.py "$GITHUB_JOB"
+      - name: Run make gen-docs-check
+        if: env.SHARD == '1'
+        run: cargo run --locked -p caudra-docgen -- --check
+      - id: archive
+        if: github.job == 'producer'
+        run: echo "sha256=$(sha256sum tests.tar.zst | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v7
+        if: github.job == 'producer'
+        with:
+          name: tests-${{ github.run_attempt }}
+          path: tests.tar.zst
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+      - &report
+        uses: actions/upload-artifact@v7
+        with:
+          name: evidence-${{ github.run_attempt }}-${{ github.job }}-${{ env.SHARD }}
+          path: evidence/*.json
+          if-no-files-found: error
+          retention-days: 1
+
+  producer:
+    name: Producer
+    needs: prepare
+    runs-on: *runner
+    outputs:
+      sha256: ${{ steps.archive.outputs.sha256 }}
+    steps: *build
+
+  candidate:
+    name: Candidate ${{ matrix.shard }}
+    needs: [prepare, producer]
+    runs-on: *runner
+    strategy: *shards
+    env:
+      SHARD: ${{ matrix.shard }}
+    steps:
+      - *checkout
+      - *python
+      - *web
+      - *nextest
+      - *setup
+      - uses: actions/download-artifact@v8
+        with:
+          name: tests-${{ github.run_attempt }}
+      - run: |
+          test ! -e target
+          echo "$SHA256  tests.tar.zst" | sha256sum --check
+        env:
+          SHA256: ${{ needs.producer.outputs.sha256 }}
+      - *measure
+      - name: Run make gen-docs-check
+        if: env.SHARD == '1'
+        run: target/debug/caudra-docgen --check
+      - *report
+
+  compare:
+    needs: [control, candidate]
+    runs-on: ubuntu-24.04
+    steps:
+      - *checkout
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: evidence-${{ github.run_attempt }}-*
+          merge-multiple: true
+          path: evidence
+      - run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" > jobs.json
+          python3 scripts/nextest_trial.py compare >> "$GITHUB_STEP_SUMMARY"
+        env:
+          GH_TOKEN: ${{ github.token }}

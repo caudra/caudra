@@ -57,7 +57,8 @@ import { Textarea } from "#web/components/ui/textarea"
 import { Field } from "#web/env/env-sections"
 import { useFocusReturn } from "#web/hooks/use-focus-return"
 import { When } from "#web/apps/manage/parts"
-import { CANCEL, CPUS, DISK, MachineSelect, MEMORY, NAME, NAME_HINT, ON_THIS_MACHINE } from "./create-dialog"
+import { useNewComputer } from "./address"
+import { CANCEL, CPUS, DISK, MachineSelect, MEMORY, NAME, NAME_HINT, NEW_COMPUTER, ON_THIS_MACHINE } from "./create-dialog"
 import { FailedRead, MemoryNotice, sentence } from "./parts"
 import { useStartingFirewall } from "./launch-network"
 
@@ -211,12 +212,13 @@ function SubmitLabel({ busy, icon, label }: { busy: boolean; icon: ReactNode; la
   )
 }
 
-/** Makes a template on one of `machines` from an image already there, which pins its digest, and starts its draft
+/** Makes a template on one of `machines`, `on` or else the first unless the person picks another, from an image already there, which pins its digest, and starts its draft
  * offline. Answers the template once the draft runs. */
-export function NewTemplateDialog({ machines, close, created }: { machines: NodeId[]; close: () => void; created: (node: NodeId, template: string) => void }) {
+export function NewTemplateDialog({ machines, on, close, created }: { machines: NodeId[]; on?: NodeId; close: () => void; created: (node: NodeId, template: string) => void }) {
   const id = useId()
   const returnFocus = useFocusReturn(true)
-  const [picked, setPicked] = useState<NodeId | null>(null)
+  const newComputer = useNewComputer()
+  const [picked, setPicked] = useState<NodeId | null>(on ?? null)
   const node = picked !== null && machines.includes(picked) ? picked : machines[0]!
   const images = useApp((state) => nodeComputers(state, node).images)
   const imagesError = useApp((state) => nodeComputers(state, node).imagesError)
@@ -250,7 +252,7 @@ export function NewTemplateDialog({ machines, close, created }: { machines: Node
             <MachineSelect machines={machines} node={node} pick={(machine) => { setPicked(machine); setChosen(null) }} disabled={busy} testId="template-new-machine" />
             {imagesError && images === null && <FailedRead refusal={imagesError} retry={() => void readImages(node)} />}
             {images === null && !imagesError && <p role="status" className="text-sm text-muted-foreground">{READING_IMAGES}</p>}
-            {images !== null && bases.length === 0 && <Notice tone="warning" data-testid="template-no-base">{NO_TEMPLATE_BASE}</Notice>}
+            {images !== null && bases.length === 0 && <Notice tone="warning" action={<Button type="button" size="sm" variant="outline" className="pointer-coarse:min-h-11" onClick={() => newComputer(node)} data-testid="template-no-base-create">{NEW_COMPUTER}</Button>} data-testid="template-no-base">{NO_TEMPLATE_BASE}</Notice>}
             {base && (
               <div className="flex flex-col gap-1 text-sm">
                 <span id={`${id}-base`} className="font-medium">{BASE}</span>

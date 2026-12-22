@@ -3,6 +3,7 @@ import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-rout
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
+import type { GroupId } from "@/center/model"
 import { linkedNode, listing, LINKED } from "@/chat/machine/fixtures"
 import { ADMIN_RESTRICTED, ADMIN_RESTRICTED_PILL, FROM_VERSION } from "@/computers/admin"
 import { computersPath, type Computer } from "@/computers/api"
@@ -23,6 +24,8 @@ const OTHER_TERMINAL_ID = 4
 const NOT_CLOSED = "the terminal did not close"
 const DESKTOP_FAILED = "its start command was killed"
 const LINKED_LIST = computersPath(LINKED)
+const IDLE = "idle"
+const NOT_OPENED = "the computer runs no terminals yet"
 const ACTIONS = ["computer-start", "computer-stop", "computer-menu", "computer-open-terminal", "computer-open-desktop"]
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
@@ -104,6 +107,15 @@ test("a computer's page lists its own terminals, names each close button, and sa
 
   expect(closeTerminal.mock.calls).toEqual([[TERMINAL_ID, SELF_NODE]])
   expect(testId("computer-terminal-close-failed")!.textContent).toBe(NOT_CLOSED)
+})
+
+test("a running computer with no terminal open offers to open one, and says why it did not", async () => {
+  const { store } = await mount(IDLE, [computer(IDLE, "running")])
+  const openComputerTerminal = mock(async (_node: NodeId, _name: string, _group?: GroupId) => ({ error: NOT_OPENED, reason: "failed" }))
+  await act(async () => store.setState({ openComputerTerminal }))
+  await act(async () => testId("computer-terminals-empty")!.click())
+  expect(openComputerTerminal.mock.calls).toEqual([[SELF_NODE, IDLE, undefined]])
+  expect(testId("computer-terminal-open-failed")!.textContent).toBe(NOT_OPENED)
 })
 
 test("a stopped computer says to start it for a terminal", async () => {

@@ -1,12 +1,15 @@
 package ai.caudra.android.files
 
+import ai.caudra.android.ActionLabel
 import ai.caudra.android.network.Server
 import ai.caudra.android.network.ServerClient
 import ai.caudra.android.review.Load
 import ai.caudra.android.review.Loaded
 import ai.caudra.android.review.Loading
 import ai.caudra.android.review.Notice
+import ai.caudra.android.review.STATUS_WORDS
 import ai.caudra.android.review.Tone
+import ai.caudra.android.review.statusColor
 import ai.caudra.android.workspace.Place
 import android.content.ClipData
 import android.os.Build
@@ -16,6 +19,7 @@ import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -26,17 +30,18 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.ChevronRight
-import androidx.compose.material.icons.rounded.Description
-import androidx.compose.material.icons.rounded.Folder
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.MoreVert
+import androidx.compose.material.icons.rounded.QuestionAnswer
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Save
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -46,6 +51,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -65,15 +71,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
-import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModelProvider
@@ -116,16 +119,20 @@ private const val DIMMED = 0.6f
 private val gutter = 16.dp
 
 @Composable
-internal fun ProjectFiles(client: ServerClient, server: Server, place: Place, back: () -> Unit) {
+internal fun rememberProjectFiles(client: ServerClient, server: Server, place: Place): ProjectFilesState =
     key(client, server.id, place.key) {
         val files = rememberFiles(JSONArray(listOf(server.id, place.key)).toString()) {
             ProjectFilesState(FilesApi(client, server, place))
         }
         LaunchedEffect(files) { files.start() }
-        when (val open = files.file) {
-            null -> Browser(files, place, back)
-            else -> Editor(files, open)
-        }
+        files
+    }
+
+@Composable
+internal fun ProjectFiles(files: ProjectFilesState, place: Place, draft: (String) -> Unit, back: () -> Unit) {
+    when (val open = files.file) {
+        null -> Browser(files, place, back)
+        else -> Editor(files, open, draft)
     }
 }
 
@@ -150,6 +157,8 @@ private fun rememberFiles(retained: String, create: () -> ProjectFilesState): Pr
 @Composable
 private fun Browser(files: ProjectFilesState, place: Place, back: () -> Unit) {
     val directory = files.directory
+    val assets = LocalContext.current.assets
+    val icons = remember(assets) { FileIcons(assets) }
     val leave = { if (!files.up()) back() }
     BackHandler(onBack = leave)
     Scaffold(
@@ -178,18 +187,18 @@ private fun Browser(files: ProjectFilesState, place: Place, back: () -> Unit) {
                 Notice(UNAVAILABLE, Modifier.padding(gutter), Tone.Warning)
                 return@Column
             }
-            Breadcrumbs(place.label, directory, files::enter)
+            Breadcrumbs(place.label, directory, icons, files::enter)
             val listing = files.listings[directory] ?: Load.Loading
             if (files.refreshing(directory) && listing is Load.Done) LinearProgressIndicator(Modifier.fillMaxWidth())
             Loaded(listing, READING, { files.refresh() }) { found ->
-                Entries(found, files, files::enter, files::open)
+                Entries(found, files, icons, files::enter, files::open)
             }
         }
     }
 }
 
 @Composable
-private fun Breadcrumbs(label: String, directory: String, enter: (String) -> Unit) {
+private fun Breadcrumbs(label: String, directory: String, icons: FileIcons, enter: (String) -> Unit) {
     val parts = if (directory == ROOT) emptyList() else directory.split('/')
     val crumbs = listOf(label to ROOT) + parts.mapIndexed { index, name -> name to parts.take(index + 1).joinToString("/") }
     LazyRow(
@@ -200,7 +209,8 @@ private fun Breadcrumbs(label: String, directory: String, enter: (String) -> Uni
             Row(verticalAlignment = Alignment.CenterVertically) {
                 if (index > 0) Icon(Icons.Rounded.ChevronRight, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
                 TextButton({ enter(path) }, enabled = path != directory) {
-                    Text(name, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    if (path == directory) FileIcon(icons, name, directory = true, expanded = true)
+                    Text(name, Modifier.padding(start = 4.dp), maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
         }
@@ -208,10 +218,11 @@ private fun Breadcrumbs(label: String, directory: String, enter: (String) -> Uni
 }
 
 @Composable
-private fun Entries(listing: Listing, files: ProjectFilesState, enter: (String) -> Unit, open: (Entry) -> Unit) {
+private fun Entries(listing: Listing, files: ProjectFilesState, icons: FileIcons, enter: (String) -> Unit, open: (Entry) -> Unit) {
     val context = LocalContext.current
     LazyColumn(Modifier.fillMaxSize(), files.scroll(files.directory), PaddingValues(bottom = gutter)) {
         if (listing.truncated) item("truncated") { Notice(TRUNCATED, Modifier.padding(gutter), Tone.Warning) }
+        if (files.partial) item { Notice("Git status shows only some changes.", Modifier.padding(gutter), Tone.Warning) }
         if (listing.entries.isEmpty()) item("empty") { Text(EMPTY, Modifier.padding(gutter)) }
         items(listing.entries, key = Entry::path) { entry ->
             val details = buildList {
@@ -225,20 +236,18 @@ private fun Entries(listing: Listing, files: ProjectFilesState, enter: (String) 
                 if (entry.ignored) add(IGNORED)
             }.joinToString(" · ")
             val enabled = entry.kind == Kind.Directory || entry.editable
+            val mark = files.marks[entry.path]
             ListItem(
                 headlineContent = { Text(entry.name, maxLines = 2, overflow = TextOverflow.Ellipsis) },
                 supportingContent = { Text(details, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                 leadingContent = {
-                    Icon(
-                        when {
-                            entry.kind == Kind.Directory -> Icons.Rounded.Folder
-                            entry.kind == Kind.Unknown -> Icons.Rounded.Block
-                            entry.symlink -> Icons.Rounded.Link
-                            else -> Icons.Rounded.Description
-                        },
-                        null,
-                    )
+                    if (entry.kind == Kind.Unknown) Icon(Icons.Rounded.Block, null)
+                    else FileIcon(icons, entry.name, entry.kind == Kind.Directory)
                 },
+                trailingContent = mark?.let { code -> {
+                    Text(if (code == "?") "Untracked" else STATUS_WORDS[code] ?: code,
+                        color = statusColor(code), style = MaterialTheme.typography.labelMedium)
+                } },
                 modifier = Modifier
                     .alpha(if (entry.ignored || !enabled) DIMMED else 1f)
                     .clickable(enabled = enabled) { if (entry.kind == Kind.Directory) enter(entry.path) else open(entry) },
@@ -249,7 +258,7 @@ private fun Entries(listing: Listing, files: ProjectFilesState, enter: (String) 
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun Editor(files: ProjectFilesState, open: OpenFile) {
+private fun Editor(files: ProjectFilesState, open: OpenFile, draft: (String) -> Unit) {
     val name = open.entry.name
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
@@ -257,6 +266,10 @@ private fun Editor(files: ProjectFilesState, open: OpenFile) {
     var leaving by rememberSaveable(open.entry.path) { mutableStateOf(false) }
     var discarding by rememberSaveable(open.entry.path) { mutableStateOf(false) }
     var menu by remember { mutableStateOf(false) }
+    var finding by remember(open.text) { mutableStateOf(false) }
+    val text = open.text.text.toString()
+    val lines = remember(text) { SourceLines(text) }
+    var pending by remember(lines) { mutableStateOf<IntRange?>(null) }
     val close = {
         if (open.dirty) {
             leaving = true
@@ -264,10 +277,9 @@ private fun Editor(files: ProjectFilesState, open: OpenFile) {
     }
     val canSave = open.dirty && !open.saving && !open.conflict
 
-    fun copy() {
-        val text = open.text.text.toString()
+    fun copy(value: String = text) {
         scope.launch {
-            clipboard.setClipEntry(ClipEntry(ClipData.newPlainText(name, text)))
+            clipboard.setClipEntry(ClipEntry(ClipData.newPlainText(name, value)))
             if (Build.VERSION.SDK_INT < COPY_HINT_SDK) snackbar.showSnackbar(COPIED)
         }
     }
@@ -277,6 +289,7 @@ private fun Editor(files: ProjectFilesState, open: OpenFile) {
     }
 
     BackHandler(onBack = close)
+    BackHandler(finding) { finding = false }
     Scaffold(
         modifier = Modifier.imePadding(),
         topBar = {
@@ -298,16 +311,33 @@ private fun Editor(files: ProjectFilesState, open: OpenFile) {
                 },
                 navigationIcon = { IconButton(close) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, CLOSE) } },
                 actions = {
-                    TextButton({ files.save() }, enabled = canSave) { Text(if (open.saving) SAVING else SAVE) }
+                    if (open.dirty || open.saving) TextButton({ files.save() }, enabled = canSave) {
+                        ActionLabel(Icons.Rounded.Save, if (open.saving) SAVING else SAVE)
+                    }
+                    if (open.state == FileState.Ready && !finding) IconButton({ finding = true }) { Icon(Icons.Rounded.Search, "Find in file") }
                     IconButton({ menu = true }) { Icon(Icons.Rounded.MoreVert, MORE) }
                     DropdownMenu(menu, { menu = false }) {
+                        if (open.state == FileState.Ready) {
+                            val range = lines.range(open.text.selection)
+                            val reference = range.reference(open.entry.path)
+                            Text(reference, Modifier.padding(horizontal = gutter, vertical = 6.dp), style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            DropdownMenuItem({ Text("Explain with agent") }, {
+                                menu = false
+                                draft(lines.prompt(open.entry.path, range, null, open.dirty))
+                            }, leadingIcon = { Icon(Icons.Rounded.QuestionAnswer, null) })
+                            DropdownMenuItem({ Text("Request changes") }, { menu = false; pending = range }, leadingIcon = { Icon(Icons.Rounded.Edit, null) })
+                            DropdownMenuItem({ Text("Copy reference") }, { menu = false; copy(reference) }, leadingIcon = { Icon(Icons.Rounded.Link, null) })
+                        }
                         DropdownMenuItem(
                             { Text(if (open.dirty) DISCARD_CHANGES else RELOAD) },
                             { menu = false; reload() },
+                            leadingIcon = { Icon(Icons.Rounded.Refresh, null) },
                             enabled = !open.saving,
                         )
                         DropdownMenuItem(
                             { Text(COPY) }, { menu = false; copy() },
+                            leadingIcon = { Icon(Icons.Rounded.ContentCopy, null) },
                             enabled = open.state == FileState.Ready,
                         )
                     }
@@ -320,9 +350,9 @@ private fun Editor(files: ProjectFilesState, open: OpenFile) {
             if (open.saving) LinearProgressIndicator(Modifier.fillMaxWidth())
             if (open.conflict) {
                 Notice(CONFLICT, Modifier.padding(horizontal = gutter, vertical = gutter / 2), Tone.Danger)
-                Row(Modifier.padding(horizontal = gutter), horizontalArrangement = Arrangement.spacedBy(gutter / 2)) {
-                    TextButton({ copy() }) { Text(COPY_MINE) }
-                    TextButton({ reload() }) { Text(RELOAD) }
+                FlowRow(Modifier.padding(horizontal = gutter), horizontalArrangement = Arrangement.spacedBy(gutter / 2)) {
+                    TextButton({ copy() }) { ActionLabel(Icons.Rounded.ContentCopy, COPY_MINE) }
+                    TextButton({ reload() }) { ActionLabel(Icons.Rounded.Refresh, RELOAD) }
                 }
             }
             open.error?.let { message ->
@@ -338,17 +368,23 @@ private fun Editor(files: ProjectFilesState, open: OpenFile) {
                     state.message, Modifier.padding(gutter), if (state.retry) Tone.Danger else Tone.Warning,
                     if (state.retry) files::reload else null,
                 )
-                FileState.Ready -> BasicTextField(
-                    open.text,
-                    Modifier.fillMaxSize().padding(gutter),
-                    textStyle = MaterialTheme.typography.bodyMedium.copy(
-                        fontFamily = FontFamily.Monospace, color = MaterialTheme.colorScheme.onSurface,
-                    ),
-                    keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.None, autoCorrectEnabled = false),
-                    cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                )
+                FileState.Ready -> SourceEditor(open, lines, finding) { finding = false }
             }
         }
+    }
+    pending?.let { range ->
+        var request by remember { mutableStateOf("") }
+        AlertDialog(onDismissRequest = { pending = null }, title = { Text("Request changes") },
+            text = { Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text(range.reference(open.entry.path), style = MaterialTheme.typography.labelLarge)
+                OutlinedTextField(request, { request = it }, Modifier.fillMaxWidth(), minLines = 2, maxLines = 5,
+                    label = { Text("What should change?") })
+            } },
+            confirmButton = { TextButton({
+                draft(lines.prompt(open.entry.path, range, request, open.dirty))
+                pending = null
+            }, enabled = request.isNotBlank()) { Text("Review draft") } },
+            dismissButton = { TextButton({ pending = null }) { Text("Cancel") } })
     }
     if (leaving) AlertDialog(
         onDismissRequest = { leaving = false },

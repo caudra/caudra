@@ -7,7 +7,7 @@ use caudra_link::{ComputerInvitation, NodeId};
 use caudra_storage::auth::now_millis;
 use caudra_storage::computers::{
     BootPurpose, ComputerKind, ComputerNode, ComputerStoreError, Firewall, Lifecycle,
-    LifecycleError,
+    LifecycleError, ReviewedFollower, TemplateSource,
 };
 use caudra_storage::id::ComputerId;
 use futures_util::future::join_all;
@@ -46,6 +46,11 @@ const PUBLISH_NOTES: &str = "Package updates";
 pub(super) const TEMPORARY: &str = "temporary computers are not updated";
 pub(super) const NO_NETWORK: &str = "it has no network";
 const NO_TEMPLATE: &str = "its template is missing";
+pub(super) const FOLLOWER_CHANGED: &str =
+    "it started again since you agreed, so it was left as it is";
+const FOLLOWER_STOPPED: &str =
+    "it stopped since you agreed; it gets the new version when it next starts";
+const VERSION_CHANGED: &str = "its template no longer uses the version you agreed to";
 pub(super) const UNSUPPORTED: &str = "its system uses none of apt, dnf, apk and pacman";
 pub(super) const MIRRORS_BLOCKED: &str =
     "its firewall blocks its package mirrors. Allow them first";
@@ -78,6 +83,32 @@ pub struct UpdateSkip {
 pub struct UpdatePlan {
     pub targets: Vec<UpdateTarget>,
     pub skipped: Vec<UpdateSkip>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remote: Vec<MirrorUpdate>,
+}
+
+/// What became of a follower a person agreed to restart.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FollowerRestart {
+    pub id: ComputerId,
+    pub name: String,
+    #[serde(flatten)]
+    pub outcome: RestartOutcome,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum RestartOutcome {
+    Restarted,
+    Skipped { reason: String },
+    Failed { error: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MirrorUpdate {
+    pub home_node: String,
+    pub template: ComputerId,
+    pub linked: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -196,6 +227,29 @@ impl Computers {
                 })
                 .collect::<Result<_, _>>()?,
         };
+        self.plan_chosen(&listed, chosen).await
+    }
+
+    /// [`Self::plan_update`] for computers named by ID, which a rename cannot redirect.
+    pub async fn plan_update_ids(&self, ids: &[ComputerId]) -> Result<UpdatePlan, RegistryError> {
+        let listed = self.list().await?;
+        let chosen = ids
+            .iter()
+            .map(|id| {
+                listed
+                    .iter()
+                    .find(|computer| computer.record.id == *id)
+                    .ok_or_else(|| ComputerStoreError::Unknown(id.to_string()))
+            })
+            .collect::<Result<_, _>>()?;
+        self.plan_chosen(&listed, chosen).await
+    }
+
+    async fn plan_chosen(
+        &self,
+        listed: &[Computer],
+        chosen: Vec<&Computer>,
+    ) -> Result<UpdatePlan, RegistryError> {
         let mut plan = UpdatePlan::default();
         for computer in chosen {
             let name = &computer.record.name;
@@ -212,6 +266,26 @@ impl Computers {
                     {
                         Some(draft) => (draft, Some(name)),
                         None => {
+                            if let Some(id) = template
+                                && let TemplateSource::Mirror {
+                                    home_node,
+                                    home_template_id,
+                                    ..
+                                } = self.template(id).await?.source
+                            {
+                                if let Some(target) = plan.remote.iter_mut().find(|t| {
+                                    t.template == home_template_id && t.home_node == home_node
+                                }) {
+                                    target.linked.push(name.clone());
+                                } else {
+                                    plan.remote.push(MirrorUpdate {
+                                        home_node,
+                                        template: home_template_id,
+                                        linked: vec![name.clone()],
+                                    });
+                                }
+                                continue;
+                            }
                             plan.skip(name, NO_TEMPLATE);
                             continue;
                         }
@@ -816,17 +890,67 @@ impl Computers {
     pub async fn restart_followers(
         &self,
         template: ComputerId,
-    ) -> Result<Vec<(String, Result<(), RegistryError>)>, RegistryError> {
+    ) -> Result<Vec<FollowerRestart>, RegistryError> {
         let mut restarted = Vec::new();
         for follower in self.followers(template).await? {
             if follower.state.is_some_and(|state| state.is_up()) {
-                let result = self
+                let outcome = match self
                     .restart(follower.record.id, follower.lifecycle.boot)
-                    .await;
-                restarted.push((follower.record.name, result));
+                    .await
+                {
+                    Ok(()) => RestartOutcome::Restarted,
+                    Err(error) => RestartOutcome::Failed {
+                        error: error.to_string(),
+                    },
+                };
+                restarted.push(FollowerRestart {
+                    id: follower.record.id,
+                    name: follower.record.name,
+                    outcome,
+                });
             }
         }
         Ok(restarted)
+    }
+
+    /// Restarts each follower a person reviewed, so it runs `version`, unless it booted or
+    /// stopped since, or the template no longer follows `version`.
+    pub async fn restart_reviewed(
+        &self,
+        template: ComputerId,
+        version: u32,
+        reviewed: &[ReviewedFollower],
+    ) -> Result<Vec<FollowerRestart>, RegistryError> {
+        let current = self.template(template).await?.current;
+        let mut outcomes = Vec::new();
+        for follower in self.followers(template).await? {
+            let Some(approved) = reviewed.iter().find(|r| r.id == follower.record.id) else {
+                continue;
+            };
+            let skip = |reason: &str| RestartOutcome::Skipped {
+                reason: reason.to_owned(),
+            };
+            let outcome = if follower.lifecycle.boot != approved.boot {
+                skip(FOLLOWER_CHANGED)
+            } else if !follower.state.is_some_and(|state| state.is_up()) {
+                skip(FOLLOWER_STOPPED)
+            } else if current != Some(version) {
+                skip(VERSION_CHANGED)
+            } else {
+                match self.restart(follower.record.id, approved.boot).await {
+                    Ok(()) => RestartOutcome::Restarted,
+                    Err(error) => RestartOutcome::Failed {
+                        error: error.to_string(),
+                    },
+                }
+            };
+            outcomes.push(FollowerRestart {
+                id: follower.record.id,
+                name: follower.record.name,
+                outcome,
+            });
+        }
+        Ok(outcomes)
     }
 
     /// Stops computer `id` when it still runs boot `boot`, then starts it again.

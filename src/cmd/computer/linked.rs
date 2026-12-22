@@ -17,7 +17,7 @@ use caudra_computer::registry::{
     AdminAccess, LifecycleView, RegistryError, TEMPLATE_PROTOCOL, TemplateAction,
 };
 use caudra_config::computers::ComputerNetwork;
-use caudra_serve::computer_reach;
+use caudra_serve::{computer_reach, linked_machine};
 use caudra_storage::StateDir;
 use caudra_storage::id::ComputerId;
 use color_eyre::Result;
@@ -63,8 +63,11 @@ struct Target {
     lifecycle: Option<LifecycleView>,
 }
 
-pub(super) fn run(action: ComputerAction, node: String) -> Result<ExitCode> {
-    let reach = computer_reach(StateDir::resolve().context("resolve state directory")?);
+/// Runs `action` on linked machine `given`, its name or id, which the hints it prints repeat.
+pub(super) fn run(action: ComputerAction, given: String) -> Result<ExitCode> {
+    let state_dir = StateDir::resolve().context("resolve state directory")?;
+    let node = linked_machine(&state_dir, &given).map_err(|error| eyre!(error))?;
+    let reach = computer_reach(state_dir);
     if let ComputerAction::Launch(command) = action {
         let host = launches::Host::Linked(launches::Remote {
             node: &node,
@@ -118,12 +121,14 @@ pub(super) fn run(action: ComputerAction, node: String) -> Result<ExitCode> {
         (AgentReply::Error(refusal), ComputerAction::Rm { name, stop: false })
             if refusal == RegistryError::Running(name.clone()).to_string() =>
         {
-            bail!(running_hint(name, Some(&node)))
+            bail!(running_hint(name, Some(&given)))
         }
         (AgentReply::Error(refusal), _) => bail!(refusal),
     };
     match action {
         ComputerAction::Launch(_)
+        | ComputerAction::Move(_)
+        | ComputerAction::Copy { .. }
         | ComputerAction::Admin { .. }
         | ComputerAction::Update { .. } => {
             unreachable!()
@@ -132,7 +137,7 @@ pub(super) fn run(action: ComputerAction, node: String) -> Result<ExitCode> {
             return firewall::print(&action, &answer, json);
         }
         ComputerAction::Template { action, json } => {
-            templates::print_linked(&action, answer, json, &node)?
+            templates::print_linked(&action, answer, json, &given)?
         }
         ComputerAction::List { json } => print_list(&answer, json)?,
         ComputerAction::Create { name, .. } => {
@@ -204,6 +209,8 @@ pub(super) fn call(node: String, request: AgentRequest) -> AgentCall {
 fn request(action: &ComputerAction) -> Result<AgentRequest> {
     Ok(match action {
         ComputerAction::Launch(_)
+        | ComputerAction::Move(_)
+        | ComputerAction::Copy { .. }
         | ComputerAction::Admin { .. }
         | ComputerAction::Update { .. } => {
             unreachable!()

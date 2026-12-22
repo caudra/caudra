@@ -9,13 +9,15 @@ use color_eyre::eyre::bail;
 use crate::cli::{Cli, ComputerAction};
 
 #[cfg(caudra_computers)]
-mod firewall;
+pub(super) mod firewall;
 #[cfg(caudra_computers)]
 mod launches;
 #[cfg(caudra_computers)]
 mod linked;
 #[cfg(caudra_computers)]
 mod templates;
+#[cfg(caudra_computers)]
+mod transfer;
 #[cfg(caudra_computers)]
 mod update;
 
@@ -40,6 +42,9 @@ pub(super) fn run(action: ComputerAction, node: Option<String>, cli: &Cli) -> Re
     } = action
     {
         return update::stage_node(&archive, sha256, json, None);
+    }
+    if let Some(command) = transfer::Command::from_action(&action) {
+        return command.run(node.as_deref());
     }
     match node {
         Some(node) => linked::run(action, node),
@@ -243,6 +248,7 @@ mod local {
             ComputerAction::Template { action, json } => {
                 runtime.block_on(templates::local(computers, &action, json))?;
             }
+            ComputerAction::Move(_) | ComputerAction::Copy { .. } => unreachable!(),
             ComputerAction::Update {
                 stage_node: Some(archive),
                 for_computer: Some(id),
@@ -925,7 +931,7 @@ mod local {
         Ok(())
     }
 
-    fn confirm(question: &str) -> Result<bool> {
+    pub(super) fn confirm(question: &str) -> Result<bool> {
         eprint!("{question}");
         io::stderr().flush()?;
         let mut answer = String::new();

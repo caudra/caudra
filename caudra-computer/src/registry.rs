@@ -52,6 +52,7 @@ mod admin;
 mod guest;
 mod network;
 mod templates;
+pub mod transfer;
 mod update;
 
 pub use admin::AdminAccess;
@@ -59,10 +60,14 @@ pub use admin::AdminAccess;
 use admin::restrict_spec;
 #[cfg(debug_assertions)]
 pub(crate) use admin::restricts_admin;
-pub use network::{FIREWALL_PROTOCOL, FirewallAction, FirewallTarget};
+pub use network::{
+    AdoptedProfile, ComputerOutcome, FIREWALL_PROTOCOL, FirewallAction, FirewallTarget, HubProfile,
+    MirrorOutcome, MirrorReport, UnreadHubProfile, sync_stored_hub_profiles,
+};
+pub use templates::DETACHED_MIRROR;
 pub use templates::actions::{
-    ADMIN_PROTOCOL, LifecycleView, SystemView, TEMPLATE_PROTOCOL, TemplateAction, TemplateResult,
-    TemplateView,
+    ADMIN_PROTOCOL, LifecycleView, SystemView, TEMPLATE_PROTOCOL, TRANSFER_PROTOCOL,
+    TemplateAction, TemplateResult, TemplateView,
 };
 #[cfg(debug_assertions)]
 pub(crate) use templates::cloning::CONTROL_SCRIPT;
@@ -78,7 +83,8 @@ pub use templates::{DraftRequest, LinkedRequest};
 #[cfg(debug_assertions)]
 pub use update::{CHECK as UPDATE_CHECK, DIRECT as UPDATE_DIRECT, update_command};
 pub use update::{
-    UpdatePhase, UpdatePlan, UpdateProgress, UpdateReport, UpdateResult, UpdateSkip, UpdateTarget,
+    FollowerRestart, RestartOutcome, UpdatePhase, UpdatePlan, UpdateProgress, UpdateReport,
+    UpdateResult, UpdateSkip, UpdateTarget,
 };
 
 /// `created_by` for a computer a person made rather than a session.
@@ -185,6 +191,8 @@ pub enum RegistryError {
     Creating(String),
     #[error("another operation is changing computer `{0}`. Try again when it finishes")]
     Busy(String),
+    #[error("this transfer already registered its computer, so it can no longer be undone")]
+    TransferCommitted,
     #[error("could not lock computer `{name}`: {source}")]
     OperationLock {
         name: String,
@@ -564,6 +572,7 @@ pub struct Computers {
     cancels: Mutex<HashMap<String, Canceller>>,
     /// The boots of restricted computers whose restriction this process enforced.
     restricted_boots: Mutex<HashSet<(ComputerId, u64)>>,
+    underway: transfer::Underway,
 }
 
 /// The operations under way on each computer, by name, and when the last one on each ended.
@@ -674,7 +683,13 @@ impl Computers {
             creates: Creates::default(),
             cancels: Mutex::default(),
             restricted_boots: Mutex::default(),
+            underway: transfer::Underway::default(),
         };
+        if computers.supports_templates()
+            && let Err(error) = computers.expire_transfers().await
+        {
+            tracing::warn!(%error, "could not clean up expired computer transfers");
+        }
         let missing: Vec<String> = computers
             .list()
             .await?
@@ -985,7 +1000,7 @@ impl Computers {
         }
         let firewall = if spec.firewall.is_some() && self.backend.supports_firewall() {
             Some(
-                self.fresh_policy(computer, spec.firewall.clone())
+                self.fresh_policy(computer, spec.firewall.clone().map(Into::into))
                     .await
                     .map_err(Unmade::before_vm)?,
             )
@@ -2349,7 +2364,11 @@ impl Computers {
         name: &str,
         expected: Option<&ComputerId>,
     ) -> Result<(ComputerRecord, Option<OperationLock>), RegistryError> {
-        self.lock_expected(name, expected, true).await
+        let held = self.lock_expected(name, expected, true).await?;
+        if transfer::fenced(&self.lifecycle(held.0.id).await?) {
+            return Err(RegistryError::Busy(name.to_owned()));
+        }
+        Ok(held)
     }
 
     async fn access(
@@ -2751,20 +2770,25 @@ mod tests {
     mod update;
 
     use std::collections::BTreeMap;
-    use std::fs::File;
+    use std::fs::{File, read_dir};
     use std::future::{Future, pending};
+    use std::io::{self, Read};
     use std::net::{Ipv4Addr, TcpListener as StdListener};
     use std::path::PathBuf;
     use std::sync::Arc;
     use std::time::Duration;
+    use std::time::UNIX_EPOCH;
 
+    use bytes::Bytes;
     use caudra_config::ComputersConfig;
     use caudra_config::computers::ComputerNetwork;
     use caudra_storage::StateDir;
+    use caudra_storage::auth::now_millis;
     use caudra_storage::computers::{
         Claim, ComputerKind, ComputerStore, ComputerStoreError, Intent, SystemId,
     };
-    use caudra_storage::id::ComputerId;
+    use caudra_storage::id::{ComputerId, NodeId};
+    use futures_util::{StreamExt, stream};
     use rusqlite::Connection;
     use serde_json::{from_value, json};
     use tempfile::TempDir;
@@ -2774,6 +2798,7 @@ mod tests {
     use tokio::task::JoinHandle;
     use tokio::time::timeout;
 
+    use super::transfer::{ENROLLED, ExportClaim, ExportSource, Kind, MISMATCH};
     use super::{
         AdminAccess, BOOT_SHELL, Computer, ComputerSettings, Computers, CreateRequest,
         DEFAULT_LIFETIME_MINUTES, DETACH_ARGV0, DETACH_SCRIPT, DesktopState, DisposableRequest,
@@ -2800,6 +2825,7 @@ mod tests {
     use crate::name::NameError;
     use crate::progress::{Phase, Progress};
 
+    const NODE_ARCHIVE: [u8; 32] = [7; 32];
     const NAME: &str = "web-test";
     const OTHER: &str = "other";
     const IMAGE: &str = "ubuntu:24.04";
@@ -2842,9 +2868,13 @@ mod tests {
     const CAPACITY_WAIT: Duration = Duration::from_millis(100);
     const REFUSE_SETTINGS: &str = "CREATE TRIGGER refuse_settings BEFORE UPDATE OF settings ON computers BEGIN SELECT RAISE(FAIL, 'refused'); END;";
     const UNREADABLE_SETTINGS: &str = "UPDATE computers SET settings = 'not settings';";
+    const REFUSE_RELEASE: &str = "CREATE TRIGGER refuse_release BEFORE UPDATE OF intent ON computer_lifecycles WHEN NEW.intent IS NULL BEGIN SELECT RAISE(FAIL, 'refused'); END;";
+    const ALLOW_RELEASE: &str = "DROP TRIGGER refuse_release;";
     const VNC_GREETING: &[u8] = b"RFB 003.008\n";
     const BOOT_CHUNK: usize = 4096;
     const STALL: Duration = Duration::from_secs(1);
+    /// Far longer than an abort takes, so a hung abort fails the test instead of stalling it.
+    const ABORT_WAIT: Duration = Duration::from_secs(30);
     const DEFAULT_CPUS: u32 = 2;
     const DEFAULT_MEMORY_MIB: u32 = 4096;
     const DEFAULT_DISK_GIB: u32 = 16;
@@ -3376,6 +3406,340 @@ mod tests {
             .publish_template(id, revision, system, String::new())
             .await
             .unwrap()
+    }
+
+    #[test_case(true; "corrupt_last_part")]
+    #[test_case(false; "resume_after_reopen")]
+    fn transfer_verifies_both_disks_before_install_and_expires_unclaimed_imports(corrupt: bool) {
+        let source = Fixture::new();
+        let target = Fixture::new();
+        block_on(async {
+            let (computers, computer) = draft(&source).await;
+            let request = || ExportSource::Computer { computer };
+            assert!(matches!(
+                computers
+                    .prepare_export(request(), Default::default())
+                    .await,
+                Err(RegistryError::Running(_))
+            ));
+            computers.stop(NAME, Some(&computer)).await.unwrap();
+            let export = computers
+                .prepare_export(request(), Default::default())
+                .await
+                .unwrap();
+            assert_eq!(export.manifest.parts.len(), 2);
+            let receiver = target.open().await;
+            let id = receiver
+                .prepare_import(export.manifest.clone(), None, None)
+                .await
+                .unwrap()
+                .import;
+            for (index, part) in export.manifest.parts.iter().enumerate() {
+                let (mut file, _) = computers.export_part(export.export, &part.name).unwrap();
+                let mut bytes = Vec::new();
+                file.read_to_end(&mut bytes).unwrap();
+                if corrupt && index == 1 {
+                    bytes[0] ^= 1;
+                }
+                let body = stream::iter([Ok::<_, io::Error>(Bytes::from(bytes))]);
+                receiver
+                    .receive_part(id, &part.name, 0..part.size, part.size, body)
+                    .await
+                    .unwrap();
+            }
+            computers.delete_export(export.export).await.unwrap();
+            drop(receiver);
+            let receiver = target.open().await;
+            let status = receiver.import_status(id).unwrap();
+            for part in &export.manifest.parts {
+                assert_eq!(status.received[&part.name], part.size);
+            }
+            let result = receiver.finish_import(id).await;
+            if corrupt {
+                assert_eq!(result.unwrap_err().to_string(), MISMATCH);
+                assert!(target.backend.captures().is_empty());
+            } else {
+                let installed = result.unwrap();
+                assert_eq!(installed.home, Some(id));
+                target
+                    .backend
+                    .validate_capture(&installed.capture.unwrap())
+                    .await
+                    .unwrap();
+                assert!(receiver.import_status(id).unwrap().verified);
+                assert!(receiver.list().await.unwrap().is_empty());
+            }
+            drop(receiver);
+            let path = target.backend.transfer_root().unwrap().join(id.to_string());
+            for file in read_dir(&path).unwrap() {
+                File::open(file.unwrap().path())
+                    .unwrap()
+                    .set_modified(UNIX_EPOCH)
+                    .unwrap();
+            }
+            let reopened = target.open().await;
+            assert!(reopened.import_status(id).is_err());
+            assert!(!path.exists());
+            assert!(target.backend.captures().is_empty());
+            target
+                .backend
+                .create_home(&id.to_string(), HOME_GIB)
+                .await
+                .unwrap();
+        });
+    }
+
+    #[test]
+    fn transfer_distinguishes_template_versions_and_linked_homes() {
+        let source = Fixture::new();
+        block_on(async {
+            let (computers, template) = draft(&source).await;
+            let version = publish(&computers, template, FIRST).await;
+            let linked = computers
+                .new_linked(linked(template, version))
+                .await
+                .unwrap();
+            let computer = linked.record.id;
+            computers.stop(OTHER, Some(&computer)).await.unwrap();
+            let home = computers
+                .prepare_export(ExportSource::Computer { computer }, Default::default())
+                .await
+                .unwrap();
+            assert!(matches!(home.manifest.kind, Kind::Linked));
+            assert!(home.manifest.snapshot.is_none());
+            assert_eq!(home.manifest.record["version"], version);
+            computers.start(NAME, Some(&template)).await.unwrap();
+            let version = publish(&computers, template, SECOND).await;
+            let export = computers
+                .prepare_export(
+                    ExportSource::Template { template, version },
+                    Default::default(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(export.manifest.parts.len(), 1);
+            assert!(matches!(export.manifest.kind, Kind::Template));
+            computers.delete_export(export.export).await.unwrap();
+            assert_eq!(source.backend.captures().len(), 2);
+        });
+    }
+
+    async fn running(computers: &Computers) -> bool {
+        computers
+            .get(NAME)
+            .await
+            .unwrap()
+            .state
+            .is_some_and(|state| state.is_up())
+    }
+
+    async fn claimed(computers: &Computers) -> ExportClaim {
+        let source = computers
+            .transfer_review()
+            .await
+            .unwrap()
+            .computers
+            .remove(0);
+        let claim = ExportClaim {
+            job: ComputerId::generate(),
+            to: OTHER.to_owned(),
+            source,
+            moving: false,
+        };
+        computers.stop_for_export(&claim).await.unwrap();
+        claim
+    }
+
+    #[test]
+    fn a_review_sends_what_the_disks_hold_and_lets_it_grow_before_the_claim() {
+        let fixture = Fixture::new();
+        block_on(async {
+            let computers = fixture.open().await;
+            computers.create(request(NAME, IMAGE)).await.unwrap();
+            let source = computers
+                .transfer_review()
+                .await
+                .unwrap()
+                .computers
+                .remove(0);
+            assert!(source.send_bytes < source.size_bytes);
+            computers
+                .write_file(NAME, ROOT_FILE, SECOND, None)
+                .await
+                .unwrap();
+            let grown = computers
+                .transfer_review()
+                .await
+                .unwrap()
+                .computers
+                .remove(0);
+            assert!(grown.send_bytes > source.send_bytes);
+            let claim = ExportClaim {
+                job: ComputerId::generate(),
+                to: OTHER.to_owned(),
+                source,
+                moving: false,
+            };
+            computers.stop_for_export(&claim).await.unwrap();
+        });
+    }
+
+    #[test_case(false; "copy")]
+    #[test_case(true; "move")]
+    fn an_enrolled_computer_can_be_copied_without_its_private_disks_but_not_moved(moving: bool) {
+        let fixture = Fixture::new();
+        fixture.backend.add_image(
+            IMAGE,
+            ImageInfo {
+                labels: BTreeMap::from([(USER_LABEL.to_owned(), IMAGE_USER.to_owned())]),
+                ..ImageInfo::default()
+            },
+        );
+        block_on(async {
+            let computers = fixture.open().await;
+            let created = computers.create(request(NAME, IMAGE)).await.unwrap();
+            let computer = created.record.id;
+            let hub = NodeId::generate();
+            ComputerStore::open(&fixture.state)
+                .unwrap()
+                .enroll_node(&created.lifecycle, hub, hub, NODE_ARCHIVE, now_millis())
+                .unwrap();
+            computers.stop(NAME, None).await.unwrap();
+            computers.start(NAME, None).await.unwrap();
+            assert_eq!(fixture.backend.node_disks(NAME), Some(computer));
+            let source = computers
+                .transfer_review()
+                .await
+                .unwrap()
+                .computers
+                .remove(0);
+            assert!(source.enrolled);
+            let claim = ExportClaim {
+                job: ComputerId::generate(),
+                to: OTHER.to_owned(),
+                source,
+                moving,
+            };
+            let stopped = computers.stop_for_export(&claim).await;
+            if moving {
+                assert_eq!(stopped.unwrap_err().to_string(), ENROLLED);
+                assert!(running(&computers).await);
+                return;
+            }
+            stopped.unwrap();
+            let source = ExportSource::Computer { computer };
+            computers
+                .export_for_job(source, Default::default(), Some(claim.job), None)
+                .await
+                .unwrap();
+            assert_eq!(fixture.backend.node_disks(NAME), None);
+            computers.settle_export(&claim, false).await.unwrap();
+            assert_eq!(fixture.backend.node_disks(NAME), Some(computer));
+        });
+    }
+
+    #[test]
+    fn a_repeated_settle_never_restarts_a_computer_its_user_stopped() {
+        let fixture = Fixture::new();
+        block_on(async {
+            let computers = fixture.open().await;
+            computers.create(request(NAME, IMAGE)).await.unwrap();
+            let claim = claimed(&computers).await;
+            assert!(!running(&computers).await);
+            computers.settle_export(&claim, false).await.unwrap();
+            assert!(running(&computers).await);
+            computers.stop(NAME, None).await.unwrap();
+            computers.settle_export(&claim, false).await.unwrap();
+            assert!(!running(&computers).await);
+        });
+    }
+
+    #[test]
+    fn a_committed_import_refuses_abort_and_its_commit_repeats() {
+        let source = Fixture::new();
+        let target = Fixture::new();
+        block_on(async {
+            let computers = source.open().await;
+            computers.create(request(NAME, IMAGE)).await.unwrap();
+            let claim = claimed(&computers).await;
+            let job = Some(claim.job);
+            let computer = claim.source.id;
+            let export = computers
+                .export_for_job(
+                    ExportSource::Computer { computer },
+                    Default::default(),
+                    job,
+                    None,
+                )
+                .await
+                .unwrap();
+            let receiver = target.open().await;
+            let id = receiver
+                .prepare_import(export.manifest.clone(), job, None)
+                .await
+                .unwrap()
+                .import;
+            for part in &export.manifest.parts {
+                let (mut file, _) = computers.export_part(export.export, &part.name).unwrap();
+                let mut bytes = Vec::new();
+                file.read_to_end(&mut bytes).unwrap();
+                let body = stream::iter([Ok::<_, io::Error>(Bytes::from(bytes))]);
+                receiver
+                    .receive_part(id, &part.name, 0..part.size, part.size, body)
+                    .await
+                    .unwrap();
+            }
+            receiver.finish_import(id).await.unwrap();
+            receiver.adopt_import(id, NAME, job).await.unwrap();
+            receiver.activate_import(id, false, job).await.unwrap();
+            target.database(REFUSE_RELEASE);
+            assert!(receiver.commit_import(id, false, job).await.is_err());
+            assert!(matches!(
+                receiver.abort_import(id).await,
+                Err(RegistryError::TransferCommitted)
+            ));
+            target.database(ALLOW_RELEASE);
+            for _ in 0..2 {
+                receiver.commit_import(id, false, job).await.unwrap();
+            }
+            receiver.abort_import(id).await.unwrap();
+            assert!(receiver.import_status(id).is_err());
+            assert_eq!(receiver.get(NAME).await.unwrap().record.id, id);
+        });
+    }
+
+    #[test]
+    fn an_abort_ends_an_upload_whose_sender_went_quiet() {
+        let source = Fixture::new();
+        let target = Fixture::new();
+        block_on(async {
+            let computers = source.open().await;
+            computers.create(request(NAME, IMAGE)).await.unwrap();
+            computers.stop(NAME, None).await.unwrap();
+            let computer = computers.get(NAME).await.unwrap().record.id;
+            let export = computers
+                .prepare_export(ExportSource::Computer { computer }, Default::default())
+                .await
+                .unwrap();
+            let receiver = target.open().await;
+            let id = receiver
+                .prepare_import(export.manifest.clone(), None, None)
+                .await
+                .unwrap()
+                .import;
+            let part = &export.manifest.parts[0];
+            let (mut file, _) = computers.export_part(export.export, &part.name).unwrap();
+            let mut first = [0; 1];
+            file.read_exact(&mut first).unwrap();
+            let body = stream::iter([Ok::<_, io::Error>(Bytes::copy_from_slice(&first))])
+                .chain(stream::pending());
+            let upload = receiver.receive_part(id, &part.name, 0..part.size, part.size, body);
+            let both = async { tokio::join!(biased; upload, receiver.abort_import(id)) };
+            let (received, aborted) = timeout(ABORT_WAIT, both).await.unwrap();
+            assert!(received.is_err());
+            aborted.unwrap();
+            assert!(receiver.import_status(id).is_err());
+        });
     }
 
     #[test_case(true; "launch_fails")]

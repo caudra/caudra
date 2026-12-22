@@ -9,7 +9,7 @@ use std::path::PathBuf;
 #[cfg(debug_assertions)]
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
 use caudra_browser::codrive::Waiting;
@@ -27,7 +27,10 @@ use caudra_computer::desktop::fake::FakeDesktops;
 use caudra_computer::fake::FakeBackend;
 use caudra_computer::microsandbox::{MicrosandboxBackend, OpenError};
 use caudra_computer::progress::{Phase, Progress, Report};
-use caudra_computer::registry::{Computer, Computers, CreateRequest, Opened};
+use caudra_computer::registry::{
+    Computer, Computers, CreateRequest, HubProfile, MirrorReport, Opened, RegistryError,
+    UnreadHubProfile, sync_stored_hub_profiles,
+};
 use caudra_computer::runtime::home;
 use caudra_computer::runtime::kernel::{self, KernelError, KernelOffer, KernelStatus};
 use caudra_config::ComputersConfig;
@@ -35,7 +38,7 @@ use caudra_config::computers::ComputerNetwork;
 use caudra_storage::StateDir;
 use caudra_storage::auth::now_millis;
 use caudra_storage::computers::{
-    ComputerKind, ComputerStore, ComputerStoreError, FirewallRevision, Template,
+    ComputerKind, ComputerStore, ComputerStoreError, FirewallRevision, ProfileSource, Template,
 };
 use caudra_storage::id::{ComputerId, SessionId};
 use caudra_storage::sessions::SessionName;
@@ -55,6 +58,7 @@ use super::updates::Updates;
 use super::windows::WindowReads;
 use crate::link::spawn_blocking;
 use crate::node::{NodeChanges, SessionNames};
+use crate::routes::AppState;
 use crate::terminal::Terminals;
 
 /// Set to `1` in a debug build, computers run on the in-memory backend, with an in-memory
@@ -285,6 +289,7 @@ pub(crate) struct ComputerService {
     codrives: CoDrives,
     pub(super) jobs: Jobs,
     pub(super) updates: Updates,
+    pub(crate) hub: OnceLock<Weak<AppState>>,
     names: Mutex<SessionNames>,
 }
 
@@ -337,6 +342,7 @@ impl ComputerService {
             codrives: CoDrives::default(),
             jobs: Jobs::default(),
             updates: Updates::default(),
+            hub: OnceLock::new(),
             names: Mutex::default(),
         }
     }
@@ -572,6 +578,9 @@ impl ComputerService {
         let Some(computers) = self.recorded().await else {
             return Vec::new();
         };
+        if let Err(error) = computers.expire_transfers().await {
+            tracing::warn!(%error, "could not delete expired transfer files");
+        }
         let listed = match computers.list().await {
             Ok(listed) => listed,
             Err(error) => {
@@ -661,6 +670,70 @@ impl ComputerService {
                 None
             }
         }
+    }
+
+    /// Brings this machine's copies of hub `hub`'s firewall profiles, while it manages the
+    /// machine in `tenure`, to `profiles`, as [`Computers::sync_hub_profiles`] does, and tells
+    /// the change. On a machine whose runtime is not installed the store alone takes them. A
+    /// machine that holds no copy of the hub and is sent none opens nothing.
+    pub(crate) async fn sync_hub_profiles(
+        self: &Arc<Self>,
+        hub: &str,
+        tenure: &str,
+        profiles: Vec<HubProfile>,
+        unread: Vec<UnreadHubProfile>,
+    ) -> Result<Vec<MirrorReport>, ComputerRefusal> {
+        let (state_dir, from) = (self.state_dir.clone(), hub.to_owned());
+        let holds_any = spawn_blocking(move || {
+            let profiles = ComputerStore::open(&state_dir)?
+                .profiles()
+                .map_err(RegistryError::from)?;
+            Ok::<_, ComputerRefusal>(profiles.iter().any(
+                |profile| matches!(&profile.source, ProfileSource::Hub { hub, .. } if *hub == from),
+            ))
+        });
+        if profiles.is_empty() && unread.is_empty() && !holds_any.await?? {
+            return Ok(Vec::new());
+        }
+        let reports = match self.computers().await {
+            Ok(computers) => {
+                computers
+                    .sync_hub_profiles(hub, tenure, &profiles, &unread)
+                    .await?
+            }
+            Err(ComputerRefusal::RuntimeMissing) => {
+                let (state_dir, hub, tenure) =
+                    (self.state_dir.clone(), hub.to_owned(), tenure.to_owned());
+                spawn_blocking(move || {
+                    let mut store = ComputerStore::open(&state_dir)?;
+                    Ok::<_, ComputerRefusal>(sync_stored_hub_profiles(
+                        &mut store, &hub, &tenure, &profiles, &unread,
+                    )?)
+                })
+                .await??
+            }
+            Err(error) => return Err(error),
+        };
+        Arc::clone(self).relist();
+        Ok(reports)
+    }
+
+    /// Detaches every copy of a hub's firewall profile but those of a hub and tenure `kept`
+    /// names, keeping their rules, and tells the change. Blocks.
+    pub(crate) fn detach_hub_profiles(
+        self: &Arc<Self>,
+        kept: &[(&str, &str)],
+    ) -> Result<usize, ComputerRefusal> {
+        let detached = ComputerStore::open(&self.state_dir)?
+            .detach_mirrors(kept)
+            .map_err(RegistryError::from)?;
+        for profile in &detached {
+            tracing::info!(profile = %profile.id, name = %profile.name, "detached a hub firewall profile as its hub stopped managing this machine, keeping its rules");
+        }
+        if !detached.is_empty() {
+            self.changes.computers();
+        }
+        Ok(detached.len())
     }
 
     /// Lists the computers in a task of its own, which tells the change a stop made.

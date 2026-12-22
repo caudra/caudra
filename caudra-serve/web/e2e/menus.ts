@@ -22,6 +22,16 @@ export async function chatAction(page: Page, testId: string, phone: boolean) {
   await page.getByTestId(testId).filter({ visible: true }).click()
 }
 
+/** Clicks the selection bar's action `testId` on the Computers page, which a phone keeps in the bar's menu, and waits
+ * for that menu to close, since its trigger takes no click until then. */
+export async function selectionAction(page: Page, testId: string) {
+  const bar = page.getByTestId("computers-bulk-bar")
+  if (page.viewportSize()!.width >= PHONE_LAYOUT_PX) return bar.getByTestId(testId).click()
+  await bar.getByTestId("computers-bulk-more").click()
+  await page.getByRole("menuitem").and(page.getByTestId(testId)).click()
+  await expect(page.getByRole("menu")).toHaveCount(0)
+}
+
 /** Runs `check` on the chat's machine chip, which a phone keeps in the Session menu, whose button
  * stays whole on screen however long the machine's name. */
 export async function checkMachineChip(page: Page, check: (chip: Locator) => Promise<void>) {

@@ -57,9 +57,9 @@ import { Textarea } from "#web/components/ui/textarea"
 import { Field } from "#web/env/env-sections"
 import { useFocusReturn } from "#web/hooks/use-focus-return"
 import { useClock } from "#web/hooks/use-now"
-import { useOpenComputerDesktop, useOpenComputerTerminal, useShowComputers } from "./address"
+import { useNewComputer, useOpenComputerDesktop, useOpenComputerTerminal, useShowComputers } from "./address"
 import { RestrictAdminField } from "./admin-access"
-import { CANCEL, MachineSelect } from "./create-dialog"
+import { CANCEL, MachineSelect, NEW_COMPUTER } from "./create-dialog"
 import { LaunchNetwork, SaveShortcut, ShortcutPicker } from "./launch-network"
 import { MemoryNotice, sentence } from "./parts"
 import { ChoiceCards, KEEPS_STARTING, SizeFields, sizeOf, typedSize, type SizeDraft } from "./template-dialogs"
@@ -158,6 +158,7 @@ export function StartDisposableSheet({ machines, start, close }: { machines: Nod
   const launch = useApp((state) => state.launchComputer)
   const openDesktop = useOpenComputerDesktop()
   const openTerminal = useOpenComputerTerminal()
+  const newComputer = useNewComputer()
   const showComputers = useShowComputers()
   const restricts = useApp((state) => adminSupported(nodeComputers(state, node).templates))
   const [restricted, setRestricted] = useState(false)
@@ -284,7 +285,7 @@ export function StartDisposableSheet({ machines, start, close }: { machines: Nod
             {gone && <Notice tone="warning" data-testid="disposable-shortcut-gone">{SHORTCUT_GONE}</Notice>}
             {unavailable && <Notice tone="warning" data-testid="disposable-unavailable">{unavailable}</Notice>}
             {!read && unavailable === null && <p role="status" className="text-sm text-muted-foreground">{READING_SOURCES}</p>}
-            {empty && <Notice tone="warning" data-testid="disposable-no-source">{NO_DISPOSABLE_SOURCE}</Notice>}
+            {empty && <Notice tone="warning" action={<Button type="button" size="sm" variant="outline" className="pointer-coarse:min-h-11" onClick={() => newComputer(node)} data-testid="disposable-no-source-create">{NEW_COMPUTER}</Button>} data-testid="disposable-no-source">{NO_DISPOSABLE_SOURCE}</Notice>}
             {sources.length > 0 && unavailable === null && <SourceSelect sources={sources} value={gone ? "" : option?.key ?? ""} choose={choose} disabled={busy} />}
             {option && unavailable === null && !gone && (
               <>

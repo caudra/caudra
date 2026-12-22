@@ -36,6 +36,7 @@ private val ticketPattern = Regex("[A-Za-z0-9_-]+")
 
 internal data class PrivateTurn(
     val question: String, val answer: String = "", val tools: List<String> = emptyList(), val error: String? = null,
+    val thinking: String = "",
 )
 
 internal class PrivatePermission(val id: String, tool: String, detail: String) {
@@ -261,6 +262,7 @@ internal class PrivateChat(
             require(event.length() == if (type == "permission" || type == "usage") 4 else 2)
             when (type) {
                 "text" -> mutable.value = chat.last(turn.copy(answer = turn.answer + event.string("text")))
+                "thinking" -> mutable.value = chat.last(turn.copy(thinking = turn.thinking + event.string("text")))
                 "tool" -> {
                     val name = event.string("name")
                     require(!jsBlank(name) && safeText(name))

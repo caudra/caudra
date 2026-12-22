@@ -67,7 +67,23 @@ const jobsSchema = z.object({ jobs: z.array(jobSchema) })
 const refusalSchema = z.object({ error: z.string(), reason: z.string() })
 const restartedSchema = z.object({ results: z.array(z.object({ id: z.string(), error: z.string().nullable() })) })
 
+/** Why a machine gave no answer to an update across machines. */
+const silentSchema = z.object({ node: z.string(), error: z.string() })
+/** A linked computer on any machine that follows a template the update publishes. */
+const fleetFollowerSchema = z.object({ node: z.string(), id: z.string(), name: z.string(), boot: z.number(), running: z.boolean() })
+const fleetPlanSchema = z.object({
+  machines: z.array(z.union([planSchema.extend({ node: z.string() }), silentSchema])),
+  followers: z.array(fleetFollowerSchema),
+  /** The machines with followers that did not answer. */
+  unavailable: z.array(z.object({ node: z.string(), error: z.string() })),
+})
+const fleetStartSchema = z.object({ machines: z.array(z.union([jobSchema.extend({ node: z.string() }), silentSchema])) })
+
 export type UpdateTarget = z.infer<typeof targetSchema>
+export type FleetPlan = z.infer<typeof fleetPlanSchema>
+export type FleetMachinePlan = FleetPlan["machines"][number]
+export type FleetFollower = z.infer<typeof fleetFollowerSchema>
+export type FleetStart = z.infer<typeof fleetStartSchema>["machines"]
 export type UpdateSkip = z.infer<typeof skipSchema>
 export type UpdatePlan = z.infer<typeof planSchema>
 export type UpdatePhase = (typeof UPDATE_PHASES)[number]
@@ -163,6 +179,48 @@ export function updatesApi(fetch: Fetch, storage: TokenStorage, node: NodeId): U
     status: async (job, cancel) => jobSchema.parse(await send({ action: cancel ? "cancel" : "status", job })),
     restart: async (targets) => restartedSchema.parse(await send({ action: "restart", targets })).results,
   }
+}
+
+/** A computer an update across machines names. */
+export interface FleetPick {
+  node: NodeId
+  id: string
+}
+
+export interface FleetUpdatesApi {
+  /** What updating `items` does on each machine that owns their drafts, and every follower they reach. */
+  plan: (items: FleetPick[]) => Promise<FleetPlan>
+  /** Starts the update on each machine, restarting `followers` onto the new versions, or none when null. */
+  start: (items: FleetPick[], followers: FleetFollower[] | null) => Promise<FleetStart>
+}
+
+/** The hub's update route for computers on many machines: `UPDATES` in `caudra-serve/src/computers/transfers.rs`. */
+export const FLEET_UPDATES_PATH = "/api/computers/_updates"
+
+export function fleetUpdatesApi(fetch: Fetch, storage: TokenStorage): FleetUpdatesApi {
+  const signed = signedIn(fetch, storage)
+  const send = async (body: object) => (await signed(FLEET_UPDATES_PATH, { method: POST, headers: JSON_HEADERS, body: JSON.stringify(body) })).json()
+  return {
+    plan: async (items) => fleetPlanSchema.parse(await send({ action: "plan", items })),
+    start: async (items, followers) =>
+      fleetStartSchema.parse(await send({ action: "start", items, restart_followers: followers !== null, followers: (followers ?? []).map(({ node, id, boot }) => ({ node, id, boot })) })).machines,
+  }
+}
+
+/** Whether a machine gave no answer of its own, only why. */
+export function silent<T extends object>(machine: T): machine is Extract<T, { error: string }> {
+  return "error" in machine
+}
+
+export function fleetUpdateTitle(machines: number): string {
+  return `Update computers on ${machines} machines`
+}
+
+export const FOLLOWERS_ACROSS = "Restart linked computers onto the new versions"
+export const FOLLOWERS_ACROSS_DETAIL = "Choose running computers that follow these templates, on any machine. Each restarts once its machine has the new version. A restart ends their programs. Files in /home stay."
+
+export function unavailableText(machine: string, error: string): string {
+  return `Can't check ${machine} for linked computers: ${error}`
 }
 
 /** The job a page that opens shows: the one still running, if any. */

@@ -838,13 +838,15 @@ impl Dialer {
 
     /// `end`, once the node emptied its hub-managed library unless the hub
     /// that wrote it still manages it, as a removal or a revocation ends
-    /// that.
+    /// that, and told that which hub manages it may have changed, as
+    /// another process may have forgotten the hub.
     async fn ended(&self, end: HubEnd) -> HubEnd {
         if !matches!(end, HubEnd::Stopped) {
             let store = Arc::clone(&self.store);
             if let Ok(Err(error)) = blocking(move || settle_library(&store)).await {
                 tracing::warn!(%error, "could not read which hub manages this node to empty its hub-managed library");
             }
+            self.store.management_changed();
         }
         end
     }

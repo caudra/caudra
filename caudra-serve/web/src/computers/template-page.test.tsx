@@ -73,7 +73,7 @@ function system(id: number, state: TemplateSystem["state"], version: number | nu
 }
 
 function template(systems: TemplateSystem[], current: number | null = 1): Template {
-  return { id: TEMPLATE_ID, name: DRAFT, current, revision: 9, created_ms: 1, systems }
+  return { id: TEMPLATE_ID, name: DRAFT, current, revision: 9, created_ms: 1, source: "local", mirrors: [], systems }
 }
 
 const ready = (shown: Template) => ({ protocol: 1, supported: true, templates: [shown] })
@@ -137,8 +137,11 @@ test("the Templates tab says a node too old for templates offers none, and a cur
   act(() => mounted.pop()!.unmount())
 
   await mount("computers", [], { protocol: 1, supported: true, templates: [] })
-  expect(testId("templates-empty")!.textContent).toBe(NO_TEMPLATES)
+  expect(testId("templates-empty")!.textContent).toContain(NO_TEMPLATES)
   expect(testId("template-new")!.hasAttribute("disabled")).toBe(false)
+  await act(async () => testId("templates-empty")!.click())
+  await settled()
+  expect(testId("template-new-dialog")).not.toBeNull()
 })
 
 test("sealing a running draft asks first, then stops it by its boot and seals the template revision it showed", async () => {

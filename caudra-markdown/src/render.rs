@@ -160,6 +160,18 @@ pub enum SpanSource {
     Chrome,
     /// No provenance available; consumers fall back to the rendered text.
     Unknown,
+    Cell(TableCell),
+    TableBorder,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TableCell {
+    pub table: Range<u32>,
+    pub row: u32,
+    pub column: u32,
+    pub offset: u32,
+    pub opens: bool,
+    pub closes: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -176,9 +188,13 @@ impl Span {
     pub fn chrome(text: impl Into<String>, style: StyleToken) -> Self {
         Self {
             text: text.into(),
+            source: if style == StyleToken::TableBorder {
+                SpanSource::TableBorder
+            } else {
+                SpanSource::Chrome
+            },
             style,
             emphasis: Emphasis::default(),
-            source: SpanSource::Chrome,
             link: None,
         }
     }
@@ -234,6 +250,12 @@ impl Span {
             }) => SpanSource::Range(Source::verbatim(
                 range.start + start as u32..range.start + end as u32,
             )),
+            SpanSource::Cell(cell) => SpanSource::Cell(TableCell {
+                offset: cell.offset + start as u32,
+                opens: cell.opens && start == 0,
+                closes: cell.closes && end == self.text.len(),
+                ..cell.clone()
+            }),
             other => other.clone(),
         };
         Self {
@@ -653,18 +675,16 @@ fn render_block(
                     .resize_with(state.table_idx + 1, Vec::new);
             }
             let pw = &mut state.table_col_widths[state.table_idx];
+            let first = row_sources.first().unwrap_or(separator);
+            let last = row_sources.last().unwrap_or(separator);
             let table = TableSource {
                 rows: row_sources,
                 separator,
+                whole: first.start.min(separator.start)..last.end.max(separator.end),
             };
-            lines.extend(render_table(
-                rows,
-                *header_end,
-                ctx.width,
-                pw,
-                &table,
-                ctx.math,
-            ));
+            let mut table_lines = render_table(rows, *header_end, ctx.width, pw, &table, ctx.math);
+            mark_table_edges(&mut table_lines);
+            lines.extend(table_lines);
             ensure_blank_line(lines);
             state.table_idx += 1;
         }
@@ -1029,6 +1049,10 @@ fn wrap_spans(spans: Vec<Span>, max_width: usize) -> Vec<Vec<Span>> {
     let mut remaining = max_width;
 
     for span in spans {
+        if span.text.is_empty() && matches!(span.source, SpanSource::Cell(_)) {
+            current.push(span);
+            continue;
+        }
         let mut taken = 0;
 
         while taken < span.text.len() {
@@ -1075,10 +1099,10 @@ fn spans_width(spans: &[Span]) -> usize {
 }
 
 /// Cells arrive as owned strings with their pipe offsets already lost, so
-/// every cell span points atomically at the whole source row. Selecting into
-/// a table therefore copies parseable rows rather than bare cell text.
-fn cell_spans(cell: &str, header: bool, row: Option<&Range<u32>>, math: MathStyle) -> Vec<Span> {
-    parse_inline(cell)
+/// every cell span names its place in the table rather than a source slice.
+fn cell_spans(cell: &str, header: bool, at: Option<&TableCell>, math: MathStyle) -> Vec<Span> {
+    let mut offset = 0u32;
+    let mut spans: Vec<_> = parse_inline(cell)
         .into_iter()
         .map(
             |InlineSpan {
@@ -1099,16 +1123,47 @@ fn cell_spans(cell: &str, header: bool, row: Option<&Range<u32>>, math: MathStyl
                     SpanKind::Text => (StyleToken::Text, text),
                 };
                 let link = link.filter(|_| kind != SpanKind::Image);
-                match row {
-                    Some(range) => {
-                        Span::sourced(text, style, emphasis, Source::atomic(range.clone()))
-                    }
-                    None => Span::with_emphasis(text, style, emphasis),
+                let start = offset;
+                offset += text.len() as u32;
+                let mut span = Span::with_emphasis(text, style, emphasis).with_link(link);
+                if let Some(at) = at {
+                    span.source = SpanSource::Cell(TableCell {
+                        offset: start,
+                        ..at.clone()
+                    });
                 }
-                .with_link(link)
+                span
             },
         )
-        .collect()
+        .collect();
+    if spans.is_empty()
+        && let Some(at) = at
+    {
+        let mut empty = Span::new("", StyleToken::Text);
+        empty.source = SpanSource::Cell(at.clone());
+        spans.push(empty);
+    }
+    spans
+}
+
+fn mark_table_edges(lines: &mut [Line]) {
+    let has_text = lines
+        .iter()
+        .flat_map(|line| &line.spans)
+        .any(|span| matches!(span.source, SpanSource::Cell(_)) && !span.text.is_empty());
+    let mut cells = lines
+        .iter_mut()
+        .flat_map(|line| &mut line.spans)
+        .filter(|span| !has_text || !span.text.is_empty())
+        .filter_map(|span| match &mut span.source {
+            SpanSource::Cell(cell) => Some(cell),
+            _ => None,
+        });
+    let Some(first) = cells.next() else {
+        return;
+    };
+    first.opens = true;
+    cells.next_back().unwrap_or(first).closes = true;
 }
 
 /// Source lines for a table. Cells are detached from the text by the time
@@ -1116,6 +1171,20 @@ fn cell_spans(cell: &str, header: bool, row: Option<&Range<u32>>, math: MathStyl
 struct TableSource<'a> {
     rows: &'a [Range<u32>],
     separator: &'a Range<u32>,
+    whole: Range<u32>,
+}
+
+impl TableSource<'_> {
+    fn cell(&self, row: usize, column: usize) -> TableCell {
+        TableCell {
+            table: self.whole.clone(),
+            row: row as u32,
+            column: column as u32,
+            offset: 0,
+            opens: false,
+            closes: false,
+        }
+    }
 }
 
 fn render_table(
@@ -1181,7 +1250,7 @@ fn render_table(
             .map(|c| {
                 let cell = row.get(c).map(String::as_str).unwrap_or("");
                 wrap_spans(
-                    cell_spans(cell, header, table.rows.get(ri), math),
+                    cell_spans(cell, header, Some(&table.cell(ri, c)), math),
                     col_widths[c],
                 )
             })
@@ -1330,7 +1399,7 @@ fn render_table_compact(
             if c > 0 {
                 spans.push(Span::chrome(CELL_SEP, StyleToken::TableBorder));
             }
-            spans.extend(cell_spans(cell, header, row_source(ri).as_ref(), math));
+            spans.extend(cell_spans(cell, header, Some(&table.cell(ri, c)), math));
         }
         for row_spans in wrap_spans(spans, width as usize) {
             lines.push(Line {
@@ -1347,6 +1416,7 @@ fn render_table_compact(
 mod tests {
     use super::*;
     use caudra_highlight::{Highlighter, syntax_for_token};
+    use std::collections::BTreeMap;
     use test_case::test_case;
 
     const TEST_WIDTH: u16 = 80;
@@ -1624,6 +1694,65 @@ mod tests {
             .expect("header row");
         let width = |l: &Line| l.spans.iter().map(|s| s.text.width()).sum::<usize>();
         assert_eq!(width(body), width(header), "columns must line up");
+    }
+
+    const CELL_TABLE: &str =
+        "| Name | Notes |\n| :-- | --: |\n| **é界** | a long note that wraps |";
+
+    fn cell_spans_of(lines: &[Line]) -> Vec<(&Span, &TableCell)> {
+        lines
+            .iter()
+            .flat_map(|line| &line.spans)
+            .filter_map(|span| match &span.source {
+                SpanSource::Cell(cell) => Some((span, cell)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test_case(TEST_WIDTH; "boxed")]
+    #[test_case(22; "boxed_wrapped")]
+    #[test_case(12; "compact_wrapped")]
+    fn table_cell_spans_rejoin_into_their_cells(width: u16) {
+        let lines = render(CELL_TABLE, width);
+        let mut cells: BTreeMap<(u32, u32), String> = BTreeMap::new();
+        for (span, cell) in cell_spans_of(&lines) {
+            assert_eq!(cell.table, 0..CELL_TABLE.len() as u32);
+            let text = cells.entry((cell.row, cell.column)).or_default();
+            let gap = (cell.offset as usize).saturating_sub(text.len());
+            text.push_str(&" ".repeat(gap));
+            text.push_str(&span.text);
+        }
+        let expected = BTreeMap::from([
+            ((0, 0), "Name".to_owned()),
+            ((0, 1), "Notes".to_owned()),
+            ((1, 0), "é界".to_owned()),
+            ((1, 1), "a long note that wraps".to_owned()),
+        ]);
+        assert_eq!(cells, expected);
+    }
+
+    #[test_case(TEST_WIDTH; "boxed")]
+    #[test_case(22; "boxed_wrapped")]
+    #[test_case(12; "compact_wrapped")]
+    fn only_the_first_and_last_table_text_mark_its_edges(width: u16) {
+        let lines = render(CELL_TABLE, width);
+        let spans = cell_spans_of(&lines);
+        let opens: Vec<&str> = spans
+            .iter()
+            .filter(|(_, cell)| cell.opens)
+            .map(|(span, _)| span.text.as_str())
+            .collect();
+        let closes: Vec<&str> = spans
+            .iter()
+            .filter(|(_, cell)| cell.closes)
+            .map(|(span, _)| span.text.as_str())
+            .collect();
+        assert_eq!(opens, ["Name"]);
+        assert_eq!(closes.len(), 1);
+        assert!(closes[0].ends_with("wraps"), "{closes:?}");
+        assert!(spans.first().is_some_and(|(_, cell)| cell.opens));
+        assert!(spans.last().is_some_and(|(_, cell)| cell.closes));
     }
 
     #[test]

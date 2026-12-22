@@ -372,8 +372,9 @@ test("Default names the effort the node opens the session on, and leaves it to t
   expect(setOption).not.toHaveBeenCalled()
 })
 
-test("the effort resets on catalog invalidation and stays out of incognito", async () => {
+test.each([true, false])("effort resets on catalog changes but survives toggling incognito with options=%s", async (options) => {
   const { store, container } = mountStarter({ cwd: APP.root, offersIncognito: true })
+  spyOn(store.getState().incognito, "takesOptions").mockReturnValue(options)
   await act(async () => store.setState({ serverFeatures: ["session/new/model"], modelCatalog: CATALOG }))
   await chooseEffort(container, "high")
   act(() => store.setState({ modelCatalog: { ...CATALOG, models: [{ ...MODEL, efforts: [] }] } }))
@@ -383,9 +384,10 @@ test("the effort resets on catalog invalidation and stays out of incognito", asy
   await chooseEffort(container, "high")
   const toggle = container.querySelector<HTMLButtonElement>('[data-testid="incognito-switch"]')!
   act(() => toggle.click())
-  expect(effortChip(container)).toBeNull()
+  if (options) expect(effortChip(container)?.textContent).toBe("Effort: high")
+  else expect(effortChip(container)).toBeNull()
   act(() => toggle.click())
-  expect(effortChip(container)?.textContent).toBe("Effort: Default")
+  expect(effortChip(container)?.textContent).toBe("Effort: high")
 })
 
 test("effort is disabled during creation and never sends an unsupported choice", async () => {

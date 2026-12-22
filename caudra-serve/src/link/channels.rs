@@ -41,6 +41,8 @@ use tokio_util::compat::FuturesAsyncReadCompatExt;
 use super::acp_scope;
 use super::controls::LinkActivity;
 use super::dial::{Hub, LinkStore};
+#[cfg(caudra_computers)]
+use super::firewall_sync::keep_firewalls;
 use super::hub_leases::{HubLeases, LinkedHub, TERMS_CHECKED_EVERY};
 use super::lending_relay::LendingRelay;
 use super::library_sync::keep_library;
@@ -348,6 +350,13 @@ pub(crate) async fn serve_link(
             None => future::pending().await,
         }
     };
+    #[cfg(caudra_computers)]
+    let projects = future::or(projects, async {
+        match (&pins, served.node.computers()) {
+            (Some(store), Some(computers)) => keep_firewalls(&link, store, &hub, &computers).await,
+            _ => future::pending().await,
+        }
+    });
     let ended = future::or(
         future::or(
             future::or(accepting, disabled),

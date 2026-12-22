@@ -7,16 +7,16 @@ import { promisify } from "node:util"
 import { STOPPED_PLACEHOLDER } from "../client/src/headless/composer"
 import { SESSION_HOSTS_PATH, STOP_HOST, type SessionHosts } from "../client/src/sessions/hosts"
 import { startSession } from "./actions"
+import { runtime, signIn } from "./linked-machine"
 import { appAction } from "./menus"
-import { HOLD_DONE, HOLD_PROMPT, HOLD_STATUS, SMOKE_PROMPT, SMOKE_REPLY } from "./model"
+import { HOLD_DONE, HOLD_PROMPT, HOLD_STATUS, SMOKE_PROMPT, SMOKE_REPLY, STREAM_PROMPT } from "./model"
+import { expectStreamingReply } from "./timeline"
 
 const exec = promisify(execFile)
 const DEVICE_TOKEN = "caudra-device-token"
 const LOAD_METHOD = "session/load"
 const HOSTS_PAGE = "/hub/session-hosts"
 const SESSION_TITLE = "Release checklist"
-/** How long a reloaded page with a stopped chat is watched for a second load. */
-const RECONNECT_WINDOW_MS = 3_000
 
 /** The server's session hosts, as the browser signed in on `page` reads them. */
 function hosts(page: Page): Promise<SessionHosts> {
@@ -30,8 +30,17 @@ async function hostOf(page: Page, sessionId: string) {
   return (await hosts(page)).hosts.find((host) => host.session === sessionId) ?? null
 }
 
+test("a session holder's reply grows before the turn ends", async ({ page }) => {
+  const hub = await runtime()
+  await signIn(page, hub)
+  const sessionId = (await startSession(page, hub.project, STREAM_PROMPT)).split("/").at(-1)!
+  await expectStreamingReply(page.getByTestId("chat"), async () => {
+    await expect.poll(() => hostOf(page, sessionId)).toMatchObject({ state: "running", busy: true })
+  })
+})
+
 /** Started with `bun e2e/run.ts e2e/managed-sessions.pw.ts`, which turns session hosts on for this server alone. */
-test("a new chat runs in a session host that the Manage page and the session menu restart, stop and start, keeping the draft", async ({ page }, info) => {
+test("stopped hosts leave Manage and reopen with the chat and its draft", async ({ page }, info) => {
   test.skip(info.project.name === "phone", "the sidebar session menu is the desktop's")
   test.setTimeout(180_000)
   page.setDefaultTimeout(20_000)
@@ -104,24 +113,35 @@ test("a new chat runs in a session host that the Manage page and the session men
   await expect(chat.getByTestId("host-stopped")).toBeVisible()
   await expect(input).toHaveValue(SMOKE_PROMPT)
   await expect(input).toHaveAttribute("placeholder", STOPPED_PLACEHOLDER)
-  await expect.poll(async () => (await hostOf(page, sessionId))?.state).toBe("stopped")
-
-  await page.goto(HOSTS_PAGE)
-  await expect(row).toHaveAttribute("data-state", "stopped")
-  await row.getByRole("button", { name: SESSION_TITLE, exact: true }).press("Enter")
-  await expect(page).toHaveURL(url => url.pathname === path)
-  await expect(chat.getByTestId("host-stopped")).toBeVisible()
+  await expect.poll(() => hostOf(page, sessionId)).toBeNull()
 
   loads.length = 0
-  await page.reload()
-  await expect(chat.getByTestId("host-stopped")).toBeVisible()
-  await page.waitForTimeout(RECONNECT_WINDOW_MS)
-  expect(loads.filter((id) => id === sessionId).length).toBeLessThanOrEqual(1)
-  await expect(input).toHaveValue(SMOKE_PROMPT)
-
-  await chat.getByTestId("start-host").click()
-  await expect(chat.getByTestId("host-stopped")).toHaveCount(0)
+  await sessionRow.click()
   await expect(chat.getByTestId("send")).toBeEnabled()
+  await expect(chat.getByTestId("host-stopped")).toHaveCount(0)
+  await expect(input).toHaveValue(SMOKE_PROMPT)
+  expect(loads.filter((id) => id === sessionId)).toHaveLength(1)
+  await expect.poll(async () => (await hostOf(page, sessionId))?.state).toBe("running")
+
+  await exec(runtime.binary, ["serve", "sessions", "stop", sessionId], { env: runtime.env, cwd: runtime.project })
+  await expect(chat.getByTestId("host-stopped")).toBeVisible()
+  await expect.poll(() => hostOf(page, sessionId)).toBeNull()
+  loads.length = 0
+  await page.reload()
+  await expect(chat.getByTestId("send")).toBeEnabled()
+  await expect(chat.getByTestId("host-stopped")).toHaveCount(0)
+  await expect(input).toHaveValue(SMOKE_PROMPT)
+  expect(loads.filter((id) => id === sessionId)).toHaveLength(1)
+
+  await page.goto(HOSTS_PAGE)
+  await expect(row).toHaveAttribute("data-state", "running")
+  await row.getByTestId("host-stop").click()
+  await expect(row).toHaveCount(0)
+  await expect.poll(() => hostOf(page, sessionId)).toBeNull()
+  await page.goto(path)
+  await expect(chat.getByTestId("send")).toBeEnabled()
+  await expect(chat.getByTestId("host-stopped")).toHaveCount(0)
+  await expect(input).toHaveValue(SMOKE_PROMPT)
   await input.press("Enter")
   await expect(chat.getByText(SMOKE_REPLY, { exact: true })).toHaveCount(2)
   await expect.poll(async () => (await hostOf(page, sessionId))?.state).toBe("running")

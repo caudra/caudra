@@ -188,6 +188,7 @@ macro_rules! hooks_downgrade {
     };
 }
 
+/// Undoes schema 98.
 #[cfg(test)]
 macro_rules! computer_history_downgrade {
     () => {
@@ -195,6 +196,7 @@ macro_rules! computer_history_downgrade {
     };
 }
 
+/// Undoes schema 97 and later.
 #[cfg(test)]
 macro_rules! node_restart_downgrade {
     () => {
@@ -206,6 +208,7 @@ macro_rules! node_restart_downgrade {
     };
 }
 
+/// Undoes schema 96 and later.
 #[cfg(test)]
 macro_rules! computer_nodes_downgrade {
     () => {
@@ -217,6 +220,7 @@ macro_rules! computer_nodes_downgrade {
     };
 }
 
+/// Undoes schema 95 and later.
 #[cfg(test)]
 macro_rules! boot_purpose_downgrade {
     () => {
@@ -228,6 +232,7 @@ macro_rules! boot_purpose_downgrade {
     };
 }
 
+/// Undoes schema 94 and later.
 #[cfg(test)]
 macro_rules! inference_downgrade {
     () => {
@@ -238,15 +243,39 @@ macro_rules! inference_downgrade {
     };
 }
 
-/// Undoes schemas 92 and 91.
+/// Undoes schema 93 and later.
 #[cfg(test)]
-macro_rules! computer_lifecycles_downgrade {
+macro_rules! template_mirrors_downgrade {
     () => {
         concat!(
             inference_downgrade!(),
-            "DROP TABLE computer_lifecycles; DROP TABLE computer_template_systems; \
-             DROP TABLE computer_templates; DROP TABLE computer_firewall_profiles;\n"
+            "DROP TABLE computer_template_mirrors; \
+             ALTER TABLE computer_templates DROP COLUMN source; \
+             ALTER TABLE computer_templates DROP COLUMN manager; \
+             ALTER TABLE computer_template_systems DROP COLUMN kept_for_pinned;\n"
         )
+    };
+}
+
+/// Undoes schema 92.
+#[cfg(test)]
+macro_rules! hub_firewall_profiles_downgrade {
+    () => {
+        "DROP INDEX computer_firewall_profiles_hub;\n\
+         ALTER TABLE computer_firewall_profiles DROP COLUMN digest;\n\
+         ALTER TABLE computer_firewall_profiles DROP COLUMN hub_profile_id;\n\
+         ALTER TABLE computer_firewall_profiles DROP COLUMN tenure;\n\
+         ALTER TABLE computer_firewall_profiles DROP COLUMN hub;\n\
+         ALTER TABLE computer_firewall_profiles DROP COLUMN source;\n"
+    };
+}
+
+/// Undoes schema 91.
+#[cfg(test)]
+macro_rules! computer_lifecycles_downgrade {
+    () => {
+        "DROP TABLE computer_lifecycles; DROP TABLE computer_template_systems; \
+         DROP TABLE computer_templates; DROP TABLE computer_firewall_profiles;\n"
     };
 }
 
@@ -418,6 +447,8 @@ macro_rules! speed_responses_downgrade {
 macro_rules! collection_generations_downgrade {
     () => {
         concat!(
+            template_mirrors_downgrade!(),
+            hub_firewall_profiles_downgrade!(),
             computer_lifecycles_downgrade!(),
             computers_downgrade!(),
             session_projections_downgrade!(),
@@ -934,7 +965,7 @@ const BUCKET_COLUMNS: &str = "bucket_start, provider, provider_account, model, c
     subscription, input_tokens, output_tokens, cache_creation, cache_read, cost, priced_turns, unpriced_turns,
     project, worktree";
 
-const SCHEMA_VERSION: i64 = 96;
+const SCHEMA_VERSION: i64 = 98;
 const PROVIDER_ACCOUNTS_VERSION: i64 = 85;
 const REASONING_ESTIMATED_VERSION: i64 = 86;
 const ENDPOINT_USAGE_VERSION: i64 = 87;
@@ -942,10 +973,12 @@ const AGENT_HOLDER_VERSION: i64 = 88;
 const SESSION_PROJECTIONS_VERSION: i64 = 89;
 const COMPUTERS_VERSION: i64 = 90;
 const COMPUTER_LIFECYCLES_VERSION: i64 = 91;
-const INFERENCE_VERSION: i64 = 92;
-const BOOT_PURPOSE_VERSION: i64 = 93;
-const COMPUTER_NODES_VERSION: i64 = 94;
-const NODE_RESTART_VERSION: i64 = 95;
+const HUB_FIREWALL_PROFILES_VERSION: i64 = 92;
+const TEMPLATE_MIRRORS_VERSION: i64 = 93;
+const INFERENCE_VERSION: i64 = 94;
+const BOOT_PURPOSE_VERSION: i64 = 95;
+const COMPUTER_NODES_VERSION: i64 = 96;
+const NODE_RESTART_VERSION: i64 = 97;
 const APPLICATION_ID: i64 = i32::from_be_bytes(*b"CAUD") as i64;
 /// Pages copied per step of the pre-migration backup. The whole file is copied
 /// under the initialization lock, so this only bounds how long the backup holds
@@ -2025,6 +2058,16 @@ const MIGRATIONS: &[Migration] = &[
     },
     Migration {
         from: COMPUTER_LIFECYCLES_VERSION,
+        to: HUB_FIREWALL_PROFILES_VERSION,
+        sql: crate::computers::HUB_FIREWALL_PROFILES,
+    },
+    Migration {
+        from: HUB_FIREWALL_PROFILES_VERSION,
+        to: TEMPLATE_MIRRORS_VERSION,
+        sql: crate::computers::TEMPLATE_MIRRORS,
+    },
+    Migration {
+        from: TEMPLATE_MIRRORS_VERSION,
         to: INFERENCE_VERSION,
         sql: crate::usage_ledger::inference::TABLES,
     },
@@ -2584,6 +2627,8 @@ fn full_schema() -> String {
             projections::COLUMNS,
             crate::computers::TABLES,
             crate::computers::LIFECYCLES,
+            crate::computers::HUB_FIREWALL_PROFILES,
+            crate::computers::TEMPLATE_MIRRORS,
             crate::usage_ledger::inference::TABLES,
             crate::computers::BOOT_PURPOSE,
             crate::computers::NODE_BINDINGS,
@@ -19110,6 +19155,8 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let fresh = schema_objects(&db);
         db.connection
             .execute_batch(concat!(
+                template_mirrors_downgrade!(),
+                hub_firewall_profiles_downgrade!(),
                 computer_lifecycles_downgrade!(),
                 computers_downgrade!(),
                 session_projections_downgrade!(),
@@ -19147,6 +19194,8 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let fresh = schema_objects(&db);
         db.connection
             .execute_batch(concat!(
+                template_mirrors_downgrade!(),
+                hub_firewall_profiles_downgrade!(),
                 computer_lifecycles_downgrade!(),
                 computers_downgrade!(),
                 session_projections_downgrade!(),
@@ -19181,6 +19230,8 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let fresh = schema_objects(&db);
         db.connection
             .execute_batch(concat!(
+                template_mirrors_downgrade!(),
+                hub_firewall_profiles_downgrade!(),
                 computer_lifecycles_downgrade!(),
                 computers_downgrade!()
             ))
@@ -19207,6 +19258,8 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let fresh = schema_objects(&db);
         db.connection
             .execute_batch(concat!(
+                template_mirrors_downgrade!(),
+                hub_firewall_profiles_downgrade!(),
                 computer_lifecycles_downgrade!(),
                 "INSERT INTO computers (computer_id, name, backend, image_ref, created_by, \
                      created_ms, used_ms, settings) \
@@ -19259,13 +19312,75 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let before = db.usage_buckets(None).unwrap();
         db.connection.execute_batch(inference_downgrade!()).unwrap();
         db.connection
-            .pragma_update(None, "user_version", COMPUTER_LIFECYCLES_VERSION)
+            .pragma_update(None, "user_version", TEMPLATE_MIRRORS_VERSION)
             .unwrap();
         drop(db);
 
         let migrated = SessionDatabase::open_state(&state).unwrap();
         assert_eq!(schema_objects(&migrated), fresh);
         assert_eq!(migrated.usage_buckets(None).unwrap(), before);
+    }
+
+    #[test]
+    fn hub_firewall_profiles_migration_keeps_each_profile_local_and_matches_the_fresh_schema() {
+        let (_temp, state) = state_dir();
+        let db = SessionDatabase::open_state(&state).unwrap();
+        let fresh = schema_objects(&db);
+        db.connection
+            .execute_batch(concat!(
+                template_mirrors_downgrade!(),
+                hub_firewall_profiles_downgrade!(),
+                "INSERT INTO computer_firewall_profiles (name, policy, revision, updated_ms) \
+                 VALUES ('web', '{}', 3, 1);"
+            ))
+            .unwrap();
+        db.connection
+            .pragma_update(None, "user_version", COMPUTER_LIFECYCLES_VERSION)
+            .unwrap();
+        drop(db);
+
+        let migrated = SessionDatabase::open_state(&state).unwrap();
+
+        assert_eq!(schema_objects(&migrated), fresh);
+        let kept: (String, i64, String, Option<String>) = migrated
+            .connection
+            .query_row(
+                "SELECT name, revision, source, hub_profile_id FROM computer_firewall_profiles",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(kept, ("web".to_owned(), 3, "local".to_owned(), None));
+    }
+
+    #[test]
+    fn template_mirrors_migration_keeps_published_versions_local() {
+        let (_temp, state) = state_dir();
+        let db = SessionDatabase::open_state(&state).unwrap();
+        let fresh = schema_objects(&db);
+        db.connection
+            .execute_batch(concat!(
+                template_mirrors_downgrade!(),
+                "INSERT INTO computers (computer_id, name, backend, image_ref, created_by, \
+                     created_ms, used_ms, settings) \
+                 VALUES ('pc_old', 'old', 'fake', 'image', 'user', 1, 1, '{}'); \
+                 INSERT INTO computer_templates VALUES ('pc_old', 'old', 1, 1, 3, 1); \
+                 INSERT INTO computer_template_systems (template_id,version,state,artifact,size_bytes,notes,sealed_ms) \
+                 VALUES ('pc_old', 1, 'published', '{}', 0, '', 1);"
+            ))
+            .unwrap();
+        db.connection
+            .pragma_update(None, "user_version", HUB_FIREWALL_PROFILES_VERSION)
+            .unwrap();
+        drop(db);
+
+        let migrated = SessionDatabase::open_state(&state).unwrap();
+        assert_eq!(schema_objects(&migrated), fresh);
+        let local: bool = migrated.connection.query_row(
+            "SELECT json_extract(source,'$')='local' AND manager IS NULL AND NOT kept_for_pinned \
+             FROM computer_templates JOIN computer_template_systems USING(template_id) WHERE current_version=version",
+            [], |row| row.get(0)).unwrap();
+        assert!(local);
     }
 
     #[test]
@@ -19276,6 +19391,8 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let scope = Collection::new(SHARED_COLLECTION).unwrap().scope();
         db.connection
             .execute_batch(concat!(
+                template_mirrors_downgrade!(),
+                hub_firewall_profiles_downgrade!(),
                 computer_lifecycles_downgrade!(),
                 computers_downgrade!(),
                 session_projections_downgrade!(),
@@ -19321,6 +19438,8 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let fresh = schema_objects(&db);
         db.connection
             .execute_batch(concat!(
+                template_mirrors_downgrade!(),
+                hub_firewall_profiles_downgrade!(),
                 computer_lifecycles_downgrade!(),
                 computers_downgrade!(),
                 session_projections_downgrade!(),
@@ -19346,6 +19465,8 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let fresh = schema_objects(&db);
         db.connection
             .execute_batch(concat!(
+                template_mirrors_downgrade!(),
+                hub_firewall_profiles_downgrade!(),
                 computer_lifecycles_downgrade!(),
                 computers_downgrade!(),
                 session_projections_downgrade!(),
@@ -21419,7 +21540,9 @@ CREATE TABLE subagent_history_items (
                     .replace(crate::computers::NODE_BINDINGS, "")
                     .replace(crate::computers::BOOT_PURPOSE, "")
                     .replace(crate::usage_ledger::inference::TABLES, "")
+                    .replace(crate::computers::HUB_FIREWALL_PROFILES, "")
                     .replace(crate::computers::LIFECYCLES, "")
+                    .replace(crate::computers::TEMPLATE_MIRRORS, "")
                     .replace(crate::computers::TABLES, "")
                     .replace(projections::COLUMNS, "")
                     .replace(crate::agents::HOLDER_SESSION, "")
@@ -21590,7 +21713,9 @@ CREATE TABLE subagents (
                     .replace(crate::computers::NODE_BINDINGS, "")
                     .replace(crate::computers::BOOT_PURPOSE, "")
                     .replace(crate::usage_ledger::inference::TABLES, "")
+                    .replace(crate::computers::HUB_FIREWALL_PROFILES, "")
                     .replace(crate::computers::LIFECYCLES, "")
+                    .replace(crate::computers::TEMPLATE_MIRRORS, "")
                     .replace(crate::computers::TABLES, "")
                     .replace(projections::COLUMNS, "")
                     .replace(crate::agents::HOLDER_SESSION, "")
@@ -22762,6 +22887,8 @@ CREATE TABLE subagents (
         database
             .connection
             .execute_batch(concat!(
+                template_mirrors_downgrade!(),
+                hub_firewall_profiles_downgrade!(),
                 computer_lifecycles_downgrade!(),
                 computers_downgrade!(),
                 session_projections_downgrade!(),
@@ -22962,6 +23089,8 @@ CREATE TABLE subagents (
         database
             .connection
             .execute_batch(concat!(
+                template_mirrors_downgrade!(),
+                hub_firewall_profiles_downgrade!(),
                 computer_lifecycles_downgrade!(),
                 computers_downgrade!(),
                 session_projections_downgrade!(),

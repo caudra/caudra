@@ -8,14 +8,15 @@ use microsandbox::sandbox::{
 };
 use microsandbox::snapshot::SnapshotVerifyCoverage;
 use microsandbox::{
-    Checkpoint, Context, MicrosandboxError, Snapshot, SnapshotSourceStatus, SnapshotStateKind,
+    Checkpoint, Context, Image, MicrosandboxError, Snapshot, SnapshotSourceStatus,
+    SnapshotStateKind,
 };
 
 use super::node::NodeDevices;
 use super::policy::{compile_policy, with_policy};
 use super::{MIB_PER_GIB, MicrosandboxBackend, backend_error, headroom, size_of};
 use crate::backend::{
-    BackendError, Capture, ComputerBackend, ComputerInfo, FreshSource, FreshSpec, disk_id,
+    BackendError, Capture, ComputerBackend, ComputerInfo, Digests, FreshSource, FreshSpec, disk_id,
 };
 
 const HOME: &str = "/home";
@@ -26,6 +27,68 @@ const UNSAFE_MOUNTS: &str = "the computer's disk layout does not match the saved
 const WRONG_SETTINGS: &str = "the computer did not start with the requested settings";
 
 impl MicrosandboxBackend {
+    pub(super) async fn local_digests(&self) -> Result<Digests, BackendError> {
+        let images = Image::list_local(&self.context)
+            .await
+            .map_err(template_error)?
+            .iter()
+            .filter_map(|image| image.manifest_digest().map(str::to_owned))
+            .collect();
+        Ok(Digests { images })
+    }
+
+    pub(super) async fn archive(
+        &self,
+        capture: &Capture,
+        path: &Path,
+        images: &[String],
+    ) -> Result<(), BackendError> {
+        let checkpoint = self.checked_capture(capture).await?;
+        let manifest = checkpoint.manifest().await.map_err(template_error)?;
+        let bundled = !images.contains(&manifest.image.manifest_digest);
+        Box::pin(checkpoint.save_with(path, |options| {
+            if bundled {
+                options.with_image()
+            } else {
+                options
+            }
+        }))
+        .await
+        .map_err(template_error)
+    }
+
+    pub(super) async fn unarchive(
+        &self,
+        capture: &Capture,
+        path: &Path,
+        limit: u64,
+    ) -> Result<(), BackendError> {
+        disk_id(&capture.group)?;
+        Box::pin(self.context.snapshots().load_with(
+            &capture.group,
+            &[path.to_owned()],
+            |options| options.maximum_disk_bytes(limit),
+        ))
+        .await
+        .map_err(template_error)?;
+        self.validate_capture(capture).await
+    }
+
+    pub(super) async fn discard_group(&self, id: &str) -> Result<(), BackendError> {
+        disk_id(id)?;
+        if !group_missing(&self.context.snapshots_dir(), id) {
+            self.context
+                .snapshots()
+                .get(id)
+                .await
+                .map_err(template_error)?
+                .remove()
+                .await
+                .map_err(template_error)?;
+        }
+        Ok(())
+    }
+
     pub(super) async fn verify_attachment(
         &self,
         name: &str,

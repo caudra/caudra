@@ -1131,7 +1131,7 @@ pub fn nodes(action: NodesAction) -> Result<ExitCode> {
 }
 
 /// The server running for this state, or `None` once it said none runs.
-fn running_hub() -> Result<Option<Running>> {
+pub(super) fn running_hub() -> Result<Option<Running>> {
     let storage = StateDir::resolve().context("resolve data directory")?;
     match Instance::claim(&storage, CLAIM_BUDGET)? {
         Claim::Won(_) => {

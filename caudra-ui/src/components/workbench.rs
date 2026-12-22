@@ -275,7 +275,8 @@ mod tests {
     #[test_case(LIST, "fir", "fir" ; "list item fragment")]
     #[test_case(LIST, "sec", "sec" ; "styled list item fragment")]
     #[test_case(FENCE, "x = 1", "x = 1" ; "fenced code fragment")]
-    #[test_case(TABLE, "alp", "| alpha | beta |" ; "atomic table row")]
+    #[test_case(TABLE, "alp", "alp" ; "partial table cell")]
+    #[test_case(TABLE, "alpha │ beta", "alpha\tbeta" ; "table cells of one row")]
     #[test_case(DIAGRAM, "tar", DIAGRAM ; "atomic diagram")]
     #[test_case(UNICODE, "é界e\u{301}", "é界e\u{301}" ; "unicode scalar endpoints")]
     fn partial_selections_follow_transcript_provenance(source: &str, shown: &str, expected: &str) {

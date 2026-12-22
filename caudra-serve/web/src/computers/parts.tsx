@@ -1,6 +1,6 @@
 import { useState, type ComponentProps, type ReactNode } from "react"
 import { cn } from "cn"
-import { CopyIcon, DownloadIcon, FileDownIcon, LayersIcon, LoaderCircleIcon, MonitorIcon, PencilRulerIcon, PinIcon, PinOffIcon, PlayIcon, RotateCcwIcon, ScalingIcon, ShieldIcon, SquareIcon, SquareTerminalIcon, Trash2Icon, XIcon, type LucideIcon } from "lucide-react"
+import { CopyIcon, DownloadIcon, FileDownIcon, LayersIcon, LoaderCircleIcon, LockIcon, MonitorIcon, PencilRulerIcon, PinIcon, PinOffIcon, PlayIcon, RotateCcwIcon, ScalingIcon, ShieldIcon, SquareIcon, SquareTerminalIcon, Trash2Icon, XIcon, type LucideIcon } from "lucide-react"
 import { toast } from "sonner"
 
 import { adminEditable, CHANGE_ADMIN } from "@/computers/admin"
@@ -21,6 +21,7 @@ import { RefreshButton } from "#web/components/surfaces/panel-header"
 import { StatusPill } from "#web/components/surfaces/status-pill"
 import { TransferProgress } from "#web/components/surfaces/transfer-progress"
 import { Button } from "#web/components/ui/button"
+import { Tooltip, TooltipContent, TooltipTrigger } from "#web/components/ui/tooltip"
 import { ResourceActions } from "#web/hub-provider-accounts/providers-page"
 import { useOpenAdminTerminal, useOpenComputerDesktop, useOpenComputerTerminal, useOpenTemplate } from "./address"
 import { KeepDialogs, type KeepDialog } from "./copy-dialog"
@@ -46,6 +47,7 @@ export const DOWNLOADING_KERNEL_TITLE = "Downloading the Linux kernel"
 export const NO_OUTPUT = "No output yet."
 export const LOADING_LOGS = "Loading logs…"
 export const LOGS_TRUNCATED = "Only the end of the output is shown."
+export const LOCKED = "Locked"
 
 /** A server's message, which starts lowercase, as a sentence. */
 export function sentence(text: string): string {
@@ -144,8 +146,9 @@ function desktopOpens(computer: Pick<Computer, "state" | "capabilities" | "deskt
  * template and admin terminal, and a linked computer pins or follows. While a confirmation is open, it shows and acts on
  * the computer as it was listed when the confirmation opened, so confirming never reaches a later boot or another
  * computer that took the name. Answers once the computer is gone through `removed`. A draft or an independent computer
- * on a node that tells its administrator access offers `changeAdmin` in its menu. */
-export function ComputerActions({ node, computer: listed, layout, removed, changeSize, changeAdmin }: { node: NodeId; computer: Computer; layout: "row" | "header"; removed?: () => void; changeSize?: () => void; changeAdmin?: () => void }) {
+ * on a node that tells its administrator access offers `changeAdmin` in its menu. While a transfer holds it, `locked`
+ * says why, and it offers nothing. */
+export function ComputerActions({ node, computer: listed, layout, removed, changeSize, changeAdmin, locked }: { node: NodeId; computer: Computer; layout: "row" | "header"; removed?: () => void; changeSize?: () => void; changeAdmin?: () => void; locked?: string | null }) {
   const [asking, setAsking] = useState<{ confirm: "remove" | "reset"; reviewed: Computer } | null>(null)
   const computer = asking?.reviewed ?? listed
   const ask = (confirm: "remove" | "reset" | null) => setAsking(confirm && { confirm, reviewed: listed })
@@ -166,6 +169,23 @@ export function ComputerActions({ node, computer: listed, layout, removed, chang
   const up = isUp(computer)
   const kind = kindOf(computer)
   const { lifecycle } = computer
+  if (locked) {
+    return (
+      <ResourceActions>
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <span tabIndex={0} className="inline-flex rounded-md outline-none focus-visible:ring-2 focus-visible:ring-ring" aria-label={`${LOCKED}: ${locked}`} data-testid="computer-locked">
+              <Button size="sm" variant="outline" disabled className="pointer-coarse:min-h-11" tabIndex={-1}>
+                <LockIcon aria-hidden />
+                {LOCKED}
+              </Button>
+            </span>
+          </TooltipTrigger>
+          <TooltipContent className="max-w-64">{locked}</TooltipContent>
+        </Tooltip>
+      </ResourceActions>
+    )
+  }
   if (computer.state === "creating") {
     return (
       <ResourceActions>

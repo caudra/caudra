@@ -1,7 +1,7 @@
 import type { StateCreator } from "zustand/vanilla"
 
 import type { LinkEnd } from "@/lib/link-end"
-import { SELF_NODE, shortNodeId, type NodeId } from "@/lib/node"
+import { nodeIdSchema, SELF_NODE, shortNodeId, type NodeId } from "@/lib/node"
 import { LinkingUnavailable, nodesApi, type Invitation, type LinkedNode } from "@/nodes/api"
 import { instancePolicy, NO_INSTANCE, sessionOn, targetKey } from "@/nodes/routing"
 import type { NodePresence } from "@/events/stream"
@@ -64,6 +64,11 @@ function heardNodes(nodes: LinkedNode[], told: Map<NodeId, NodePresence>): Linke
  * projects are the server's own. */
 export function remoteMachines(state: Pick<NodesState, "nodeListing">): LinkedNode[] {
   return listedNodes(state).filter((node) => node.kind === "remote" && node.revoked_at === null)
+}
+
+/** Every machine: the server's own, then each paired one. */
+export function everyMachine(state: Pick<NodesState, "nodeListing">): NodeId[] {
+  return [SELF_NODE, ...remoteMachines(state).map((machine) => machine.id)]
 }
 
 function count(total: number, noun: string, nouns = `${noun}s`): string {
@@ -145,6 +150,15 @@ export function hubName(state: Pick<AppState, "info">): string {
 export function machineLabel(state: Pick<AppState, "nodeListing" | "info">, node: NodeId): string | null {
   if (node !== SELF_NODE) return nodeLabel(state, node)
   return remoteMachines(state).length > 0 ? hubName(state) : null
+}
+
+/** The name of the machine a hub answer names by its node ID, always named, as in text about several machines.
+ * `recorded` is the name the answer kept for the machine, which names it once the hub no longer lists it. */
+export function machineName(state: Pick<AppState, "nodeListing" | "info">, node: string, recorded = ""): string {
+  const parsed = nodeIdSchema.safeParse(node)
+  if (!parsed.success) return recorded || node
+  if (parsed.data === SELF_NODE) return hubName(state)
+  return listedNode(state, parsed.data)?.label ?? (recorded || shortNodeId(parsed.data))
 }
 
 /** The machine `node` names, as `machineLabel` names it. A session's own

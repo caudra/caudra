@@ -149,7 +149,7 @@ impl Forwarding {
             epoch: negotiated.selected.link_epoch,
             state: StateDir::from_path(pins.root().to_path_buf()),
             policy: policy?.0.clone(),
-            service: served.node.local_computers()?,
+            service: served.node.computers()?,
             slots: Semaphore::new(MAX_TUNNELS),
             enrollment_slots: Semaphore::new(MAX_TUNNELS),
             work_slots: Semaphore::new(MAX_TUNNELS),

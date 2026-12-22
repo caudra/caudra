@@ -49,6 +49,17 @@ private class FakeServer(private val reply: (String, String, JSONObject?) -> Str
 }
 
 class FilesApiTest {
+    @Test fun gitMarksStayInTheCheckoutAndConflictsTakePriorityOnParentFolders() = runTest {
+        val server = FakeServer { _, _, _ -> """{
+            "staged":[{"path":"src/new.kt","status":"A"}],"unstaged":[{"path":"src/ui/a.kt","status":"M"}],
+            "conflicts":[{"path":"src/c.kt","status":"U"}],"truncated":false,
+            "untracked":[{"path":"assets/","status":"A"},{"path":"../escape","status":"A"}]
+        }""" }
+        assertEquals(mapOf("src" to "U", "src/new.kt" to "A", "src/c.kt" to "U", "src/ui" to "M",
+            "src/ui/a.kt" to "M", "assets" to "?"), server.api().status().marks())
+        assertEquals(listOf("GET" to "${PREFIX}git/status"), server.calls)
+    }
+
     @Test fun pathsStayInsideTheWorktree() {
         listOf("a.txt", "src/main.kt", ".github/ci.yml", "dir/.gitignore").forEach { assertTrue(it, safePath(it)) }
         listOf(

@@ -1,5 +1,5 @@
 use std::fs::{self, DirBuilder, File, Metadata};
-use std::io::{self, ErrorKind};
+use std::io::{self, BufReader, ErrorKind};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
@@ -10,6 +10,7 @@ use rustix::process::geteuid;
 use tokio::task::spawn_blocking;
 
 use crate::backend::{BackendError, disk_id};
+use crate::sparse;
 
 const DIRECTORY: &str = "caudra-homes";
 const OWNER_ONLY: u32 = 0o700;
@@ -72,17 +73,51 @@ impl Homes {
 
     pub(super) async fn copy(&self, source: &str, target: &str) -> Result<(), BackendError> {
         let source = self.existing(source)?;
+        self.import(source, target).await
+    }
+
+    /// Writes only the blocks that hold data, so a mostly empty disk travels small.
+    pub(super) async fn export(&self, source: &str, path: PathBuf) -> Result<(), BackendError> {
+        let source = self.existing(source)?;
+        spawn_blocking(move || {
+            let source = lock_disk(&source)?;
+            let output = File::options()
+                .write(true)
+                .create_new(true)
+                .mode(PRIVATE_FILE)
+                .open(path)?;
+            sparse::encode(&source, &output)?;
+            output.sync_all()
+        })
+        .await
+        .map_err(|error| BackendError::Runtime(error.to_string()))?
+        .map_err(disk_error)
+    }
+
+    pub(super) async fn import(&self, source: PathBuf, target: &str) -> Result<(), BackendError> {
         self.install(target, move |_, file| {
             let source = lock_disk(&source)?;
-            let needed = source.metadata()?.blocks().saturating_mul(STAT_BLOCK_BYTES);
-            let space = fstatvfs(file)?;
-            let available = space.f_bavail.saturating_mul(space.f_frsize);
-            if available < needed {
-                return Err(io::Error::new(ErrorKind::StorageFull, format!(
-                    "copying the home disk needs {needed} bytes but only {available} are available"
-                )));
-            }
+            room(
+                file,
+                source.metadata()?.blocks().saturating_mul(STAT_BLOCK_BYTES),
+            )?;
             copy_file_handles(&source, file).map(drop)
+        })
+        .await
+    }
+
+    /// Installs a disk [`Self::export`] wrote, as large as `limit` at most, with holes where
+    /// it holds no data.
+    pub(super) async fn receive(
+        &self,
+        source: PathBuf,
+        target: &str,
+        limit: u64,
+    ) -> Result<(), BackendError> {
+        self.install(target, move |_, file| {
+            let source = File::open(source)?;
+            room(file, source.metadata()?.len())?;
+            sparse::decode(BufReader::new(source), file, limit)
         })
         .await
     }
@@ -162,6 +197,20 @@ impl Homes {
     }
 }
 
+fn room(file: &File, needed: u64) -> io::Result<()> {
+    let space = fstatvfs(file)?;
+    let available = space.f_bavail.saturating_mul(space.f_frsize);
+    if available < needed {
+        return Err(io::Error::new(
+            ErrorKind::StorageFull,
+            format!(
+                "copying the home disk needs {needed} bytes but only {available} are available"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 fn remove_partial(directory: &File, partial: &Path) -> io::Result<()> {
     match private_disk(partial) {
         Ok(_) => {
@@ -227,8 +276,17 @@ mod tests {
 
     const SOURCE: &str = "source-04";
     const TARGET: &str = "target-15";
+    const OTHER: &str = "other-27";
     const MAGIC_OFFSET: u64 = 1024 + 56;
     const EXT4_MAGIC: [u8; 2] = [0x53, 0xef];
+    const HOME_GIB: u32 = 2;
+    const DATA: u8 = 0x5a;
+    const DATA_BYTES: usize = 1 << 20;
+    const DATA_AT: u64 = 3 << 29;
+    const STAGED: &str = "home.sparse";
+    /// What sets a sent or stored size apart from the disk's capacity.
+    const SMALL: u64 = 16;
+    const CHUNK: usize = 8 << 20;
 
     #[test_case(true; "retry_directly")]
     #[test_case(false; "remove_before_retry")]
@@ -364,6 +422,41 @@ mod tests {
         let mut bytes = [0; 2];
         copy.read_exact_at(&mut bytes, MAGIC_OFFSET).unwrap();
         assert_eq!(bytes, EXT4_MAGIC);
+    }
+
+    #[tokio::test]
+    async fn a_mostly_empty_home_is_sent_small_and_lands_sparse() {
+        let root = TempDir::new().unwrap();
+        let homes = Homes::new(root.path());
+        homes.create(SOURCE, HOME_GIB).await.unwrap();
+        let disk = homes.existing(SOURCE).unwrap();
+        File::options()
+            .write(true)
+            .open(&disk)
+            .unwrap()
+            .write_all_at(&[DATA; DATA_BYTES], DATA_AT)
+            .unwrap();
+        let staged = root.path().join(STAGED);
+        homes.export(SOURCE, staged.clone()).await.unwrap();
+        let sent = fs::metadata(&staged).unwrap().len();
+        assert!(sent < GIB / SMALL, "{sent}");
+        homes
+            .receive(staged.clone(), TARGET, u64::from(HOME_GIB) * GIB)
+            .await
+            .unwrap();
+        let landed = homes.existing(TARGET).unwrap();
+        let metadata = fs::metadata(&landed).unwrap();
+        assert_eq!(metadata.len(), u64::from(HOME_GIB) * GIB);
+        assert!(metadata.blocks() * STAT_BLOCK_BYTES < GIB / SMALL);
+        let (source, target) = (File::open(disk).unwrap(), File::open(landed).unwrap());
+        let mut chunks = [vec![0; CHUNK], vec![0; CHUNK]];
+        for offset in (0..metadata.len()).step_by(CHUNK) {
+            source.read_exact_at(&mut chunks[0], offset).unwrap();
+            target.read_exact_at(&mut chunks[1], offset).unwrap();
+            assert!(chunks[0] == chunks[1], "differs at {offset}");
+        }
+        assert!(homes.receive(staged, OTHER, GIB).await.is_err());
+        assert!(homes.existing(OTHER).is_err());
     }
 
     #[test_case("../escape"; "parent")]
