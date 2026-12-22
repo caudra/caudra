@@ -56,18 +56,26 @@ internal data class PrivateState(
     val error: String? = null,
     val permissions: List<PrivatePermission> = emptyList(),
     val prefill: Prefill? = null,
-)
+    val controls: ChatControls? = null,
+) {
+    val yolo get() = controls?.elevated == true
+}
+
+internal data class PrivateAccess(val version: Int, val yolo: Boolean? = null)
+
+internal data class PrivateStart(val place: Place, val access: PrivateAccess, val models: ModelCatalog?)
 
 private val Place.privatePath get() = "${nodePrefix(node)}/incognito"
 
-internal suspend fun privateVersion(client: ServerClient, server: Server, place: Place): Int? =
-    privateVersion(place) { client.request(server, "GET", it) }
+internal suspend fun privateAccess(client: ServerClient, server: Server, place: Place): PrivateAccess? =
+    privateAccess(place) { client.request(server, "GET", it) }
 
-internal suspend fun privateVersion(place: Place, get: suspend (String) -> String): Int? = try {
+internal suspend fun privateAccess(place: Place, get: suspend (String) -> String): PrivateAccess? = try {
     val reply = stepObject(get("${place.privatePath}?versions"))
     val versions = reply.optJSONArray("versions")
     val spoken = if (versions == null) listOf(reply.opt("version")) else (0 until versions.length()).map(versions::opt)
     listOf(PRIVATE_STEPS, PRIVATE_TEXT).firstOrNull { it in spoken }
+        ?.let { version -> PrivateAccess(version, (reply.opt("yolo") as? Boolean).takeIf { version == PRIVATE_STEPS }) }
 } catch (cancelled: CancellationException) {
     throw cancelled
 } catch (_: Exception) {
@@ -132,9 +140,14 @@ private class Memory {
 private fun PrivateState.request(root: String, question: String, memory: Memory?): String? {
     if (question.utf8Size() > MAX_QUESTION_BYTES) return null
     val body = JSONObject().put("version", if (memory == null) PRIVATE_TEXT else PRIVATE_STEPS).put("cwd", root).put("question", question)
+    controls?.picked(MODEL_OPTION)?.let { body.put("model", it) }
+    controls?.picked(EFFORT_OPTION)?.let { body.put("effort", it) }
+    if (yolo) body.put("yolo", true)
     if (memory != null) body.put("items", memory.items).put("chat", memory.chat) else body.put("history", history() ?: return null)
     return body.toString().takeIf { it.utf8Size() <= MAX_BYTES }
 }
+
+private fun ChatControls.picked(id: String) = option(id)?.current?.takeIf { it != NODE_DEFAULT }
 
 private fun PrivateState.history(): JSONArray? {
     val history = JSONArray()
@@ -147,27 +160,37 @@ private fun PrivateState.history(): JSONArray? {
 }
 
 internal class PrivateChat(
-    val place: Place,
-    version: Int,
+    private val start: PrivateStart,
+    private val choices: StartChoices,
     private val scope: CoroutineScope,
     private val request: suspend (String, String) -> String,
     private val connect: suspend (String, List<String>, WebSocketListener) -> WebSocket,
 ) {
-    constructor(client: ServerClient, server: Server, place: Place, version: Int, scope: CoroutineScope) : this(
-        place, version, scope,
+    constructor(client: ServerClient, server: Server, start: PrivateStart, choices: StartChoices, scope: CoroutineScope) : this(
+        start, choices, scope,
         { method, path -> client.request(server, method, path) },
         { path, protocols, listener -> client.socket(server, path, protocols, listener) },
     )
 
-    private val mutable = MutableStateFlow(PrivateState())
+    val place = start.place
+    private val mutable = MutableStateFlow(PrivateState(controls = controls()))
     val state: StateFlow<PrivateState> = mutable.asStateFlow()
-    private var memory = if (version == PRIVATE_STEPS) Memory() else null
+    private var memory = if (start.access.version == PRIVATE_STEPS) Memory() else null
     private var active: Run? = null
     private var cleared = false
 
     @Synchronized fun draft(text: String) {
         if (cleared) return
         mutable.value = state.value.copy(draft = text, error = null)
+    }
+
+    private fun controls() = choices.privateControls(place.node, start.models, start.access)
+
+    @Synchronized fun configure(option: String, value: String) {
+        if (cleared || state.value.controls?.option(option)?.choice(value) == null) return
+        choices.choose(place.node, start.models, option, value, incognito = true)
+        mutable.value = state.value.copy(controls = controls())
+        active?.steer()
     }
 
     @Synchronized fun send() {
@@ -180,7 +203,7 @@ internal class PrivateChat(
             mutable.value = chat.copy(error = TOO_LARGE)
             return
         }
-        val run = Run(body)
+        val run = Run(body, chat.yolo)
         active = run
         mutable.value = chat.copy(draft = "", error = null, running = true, turns = chat.turns + PrivateTurn(question))
         run.job.invokeOnCompletion { finish(run, INTERRUPTED) }
@@ -225,7 +248,7 @@ internal class PrivateChat(
             .copy(running = false, permissions = emptyList(), prefill = null)
     }
 
-    private inner class Run(var body: String?) : WebSocketListener() {
+    private inner class Run(var body: String?, private var yolo: Boolean) : WebSocketListener() {
         var socket: WebSocket? = null
         private var remaining = MAX_BYTES.toLong()
         private val steps = memory
@@ -266,14 +289,20 @@ internal class PrivateChat(
             return sent
         }
 
+        fun steer() {
+            val wanted = state.value.yolo
+            if (body != null || yolo == wanted) return
+            yolo = wanted
+            send(JSONObject().put("type", "yolo").put("on", wanted).toString())
+        }
+
         override fun onOpen(webSocket: WebSocket, response: Response) = synchronized(this@PrivateChat) {
             if (active !== this || !job.isActive) return@synchronized webSocket.cancel()
             socket = webSocket
             if (response.headers("Sec-WebSocket-Protocol") != listOf(PROTOCOL)) return@synchronized finish(this, INVALID)
             val question = body ?: return@synchronized finish(this, INVALID)
             body = null
-            send(question)
-            Unit
+            if (send(question)) steer()
         }
 
         override fun onMessage(webSocket: WebSocket, bytes: ByteString) = finish(this, INVALID)

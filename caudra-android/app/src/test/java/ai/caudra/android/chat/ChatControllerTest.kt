@@ -48,6 +48,7 @@ private class FakeServer : ChatLink {
     var prompts = JSONObject()
     var settings = JSONObject("""{"configOptions":[{"id":"permissions","type":"select","currentValue":"ask","options":[]}]}""")
     var creation = JSONObject().put("sessionId", CREATED)
+    var catalog: JSONObject? = null
     var open = false
     var projects = """[{"id":"p","root":"$PROJECT_ROOT","name":"app"}]"""
     var nodes = "[]"
@@ -104,7 +105,9 @@ private class FakeServer : ChatLink {
             INITIALIZE -> {
                 val caps = if (retry) JSONObject("""{"_meta":{"caudra":{"features":["promptRetry"]}}}""") else JSONObject()
                 if (childSessions) caps.put("_meta", JSONObject("""{"caudra":{"childWork":true,"childSessions":true}}"""))
-                answer(frame, JSONObject().put("agentCapabilities", caps.put("promptCapabilities", prompts)))
+                if (catalog != null) caps.put("_meta", JSONObject().put("caudra", JSONObject().put("features", JSONArray().put(START_MODEL_FEATURE))))
+                answer(frame, JSONObject().put("agentCapabilities", caps.put("promptCapabilities", prompts))
+                    .put("_meta", JSONObject().put("caudra", catalog ?: JSONObject())))
             }
             SESSION_LOAD -> if (sessionHeld) {
                 push(JSONObject().put("id", frame.get("id")).put("error", JSONObject().put("code", -32001).put("message", REFUSED)))
@@ -140,10 +143,10 @@ class ChatControllerTest {
     private val server = FakeServer()
     private var ids = 0
 
-    private fun TestScope.controller(opening: Opening? = Opening(SESSION, SELF_NODE, "Title"), launch: Launch? = null): ChatController {
+    private fun TestScope.controller(opening: Opening? = Opening(SESSION, SELF_NODE, "Title"), launch: Launch? = null, choices: StartChoices = memoryChoices()): ChatController {
         val dispatcher = StandardTestDispatcher(testScheduler)
         return ChatController(server, opening, Outbox(folder.root, "server", dispatcher), dispatcher, worker = dispatcher,
-            target = launch?.shown?.item?.place?.key, initialFresh = if (launch?.fresh == true) Fresh() else null, handoff = launch) { "id${ids++}" }
+            target = launch?.shown?.item?.place?.key, initialFresh = if (launch?.fresh == true) Fresh() else null, handoff = launch, choices = choices) { "id${ids++}" }
     }
 
     private fun ChatController.texts() = state.value.entries.map { (it as Message).text }
@@ -1231,6 +1234,98 @@ class ChatControllerTest {
         assertEquals(PROJECT_ROOT, server.sentFor(SESSION_NEW).single().getJSONObject("params").getString("cwd"))
         assertEquals(CREATED, server.sentFor(SESSION_PROMPT).single().getJSONObject("params").getString("sessionId"))
         assertEquals(CREATED, chat.state.value.sessionId)
+        chat.close()
+    }
+
+    private fun options(model: String, effort: String = "low", permissions: String = "ask") = JSONObject().put("configOptions", JSONArray("""[
+        {"id":"model","type":"select","currentValue":"$model","options":[{"value":"a/one"},{"value":"b/two"}]},
+        {"id":"effort","type":"select","currentValue":"$effort","options":[{"value":"low"},{"value":"high"}]},
+        {"id":"permissions","type":"select","currentValue":"$permissions","options":[{"value":"ask"},{"value":"yolo"}]}]"""))
+
+    private fun catalog(vararg models: String) = JSONObject().put("defaultModel", models.first()).put("models", JSONArray(models.map {
+        JSONObject().put("id", it).put("efforts", JSONArray(listOf("low", "high")))
+    }))
+
+    private fun TestScope.starting(choices: StartChoices = memoryChoices()): ChatController {
+        server.catalog = catalog("a/one", "b/two")
+        val chat = controller(null, choices = choices)
+        chat.start()
+        advanceUntilIdle()
+        return chat
+    }
+
+    @Test fun startChoicesAreSetAndConfirmedBeforeTheFirstPrompt() = runTest {
+        val choices = memoryChoices()
+        val chat = starting(choices)
+        chat.configure(MODEL_OPTION, "b/two")
+        chat.configure(EFFORT_OPTION, "high")
+        chat.configure(PERMISSIONS_OPTION, "yolo")
+        assertTrue(server.sentFor(SET_CONFIG_OPTION).isEmpty())
+        server.creation = options("b/two").put("sessionId", CREATED)
+        assertTrue(chat.send("build it"))
+        runCurrent()
+        assertEquals("b/two", server.sentFor(SESSION_NEW).single().getJSONObject("params").getJSONObject("_meta").getJSONObject("caudra").getString("model"))
+        server.answer(server.sentFor(SET_CONFIG_OPTION).single(), options("b/two", "high"))
+        runCurrent()
+        val last = server.sentFor(SET_CONFIG_OPTION).last()
+        assertEquals(PERMISSIONS_OPTION, last.getJSONObject("params").getString("configId"))
+        assertTrue(server.sentFor(SESSION_PROMPT).isEmpty())
+        server.answer(last, options("b/two", "high", "yolo"))
+        runCurrent()
+        assertEquals(1, server.sentFor(SESSION_PROMPT).size)
+        assertNull(chat.state.value.notice)
+        chat.close()
+        val next = starting(choices)
+        assertEquals("YOLO (elevated) · b/two · high", next.state.value.start?.startSummary)
+        next.close()
+    }
+
+    @Test fun anUnconfirmedStartChoiceReturnsTheDraft() = runTest {
+        val refusals = listOf<Pair<String, (JSONObject) -> Unit>>(
+            EFFORT_OPTION to { server.answer(it, options("a/one")) },
+            PERMISSIONS_OPTION to { server.push(JSONObject().put("id", it.get("id")).put("error", JSONObject().put("code", -32000).put("message", REFUSED))) },
+        )
+        for ((option, refuse) in refusals) {
+            server.sent.clear()
+            val chat = starting()
+            chat.configure(option, if (option == EFFORT_OPTION) "high" else "yolo")
+            server.creation = options("a/one").put("sessionId", CREATED)
+            assertTrue(chat.send("build it"))
+            runCurrent()
+            refuse(server.sentFor(SET_CONFIG_OPTION).single())
+            runCurrent()
+            assertEquals(Draft("build it"), chat.state.value.returned)
+            assertTrue(chat.state.value.notice!!.startsWith("Couldn’t set"))
+            assertTrue(server.sentFor(SESSION_PROMPT).isEmpty())
+            chat.close()
+        }
+    }
+
+    @Test fun aSessionOnAnotherModelOrElevatedUnaskedIsReviewedFirst() = runTest {
+        val chosen = starting()
+        chosen.configure(MODEL_OPTION, "b/two")
+        server.creation = options("a/one").put("sessionId", CREATED)
+        chosen.send("build it")
+        advanceUntilIdle()
+        assertEquals(Draft("build it"), chosen.state.value.returned)
+        chosen.close()
+        val followed = starting()
+        server.creation = options("a/one", permissions = "yolo").put("sessionId", CREATED)
+        followed.send("build it")
+        advanceUntilIdle()
+        assertEquals(Draft("build it"), followed.state.value.returned)
+        assertTrue(server.sentFor(SESSION_PROMPT).isEmpty())
+        followed.close()
+    }
+
+    @Test fun aChangedCatalogUpdatesTheStartChoices() = runTest {
+        val chat = starting()
+        chat.configure(MODEL_OPTION, "b/two")
+        server.push(JSONObject().put("method", MODELS_CHANGED).put("params", catalog("c/three")))
+        runCurrent()
+        val model = chat.state.value.start?.option(MODEL_OPTION)
+        assertEquals(NODE_DEFAULT, model?.current)
+        assertTrue(model?.description!!.contains("b/two"))
         chat.close()
     }
 

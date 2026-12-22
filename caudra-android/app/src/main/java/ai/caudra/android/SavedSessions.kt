@@ -1,6 +1,7 @@
 package ai.caudra.android
 
 import ai.caudra.android.chat.ReadPositions
+import ai.caudra.android.chat.StartChoices
 import ai.caudra.android.network.Server
 import ai.caudra.android.network.Session
 import android.content.Context
@@ -60,6 +61,7 @@ internal class SessionCache(private val context: Context) {
     @Synchronized fun remove(server: Server) {
         privacy.edit { remove(server.id) }
         ReadPositions(context, server).forget()
+        StartChoices.forget(context, server)
         file(server).delete()
     }
 
