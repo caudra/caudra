@@ -48,6 +48,8 @@ import org.json.JSONObject
 
 private const val THUMBNAIL = 768
 private const val MAX_ENCODED = (MAX_IMAGE_BYTES + 2) / 3 * 4
+private const val MAX_PDF_BYTES = 16L * 1024 * 1024
+private const val MAX_ENCODED_PDF = (MAX_PDF_BYTES + 2) / 3 * 4
 private const val MAX_LOADS = 2
 private val HASH = Regex("[a-f0-9]{64}")
 private val IMAGE_LABEL = Regex("""\[image: (.+) (\S+B) (\d+)x(\d+)(.*)\]""")
@@ -70,10 +72,16 @@ internal sealed interface ToolImage {
 internal fun inlineImage(type: String?, data: String?): ToolImage.Inline? =
     if (type in IMAGE_TYPES && data != null && data.length in 1..MAX_ENCODED) ToolImage.Inline(data) else null
 
-internal fun storedImage(source: JSONObject): ToolImage.Stored? {
+internal fun inlinePdf(data: String?): ToolImage.Inline? = data?.takeIf { it.length in 1..MAX_ENCODED_PDF }?.let(ToolImage::Inline)
+
+internal fun storedImage(source: JSONObject): ToolImage.Stored? = stored(source, MAX_IMAGE_BYTES)
+
+internal fun storedPdf(source: JSONObject): ToolImage.Stored? = stored(source, MAX_PDF_BYTES)
+
+private fun stored(source: JSONObject, limit: Long): ToolImage.Stored? {
     val hash = source.text("sha256")?.takeIf(HASH::matches) ?: return null
     val size = source.opt("bytes") as? Int ?: return null
-    return if (size in 1..MAX_IMAGE_BYTES) ToolImage.Stored(hash, size) else null
+    return if (size in 1..limit) ToolImage.Stored(hash, size) else null
 }
 
 internal fun imageResult(kind: String, fields: JSONObject): ToolBody.Media {
@@ -102,12 +110,23 @@ internal class ToolImages(private val client: ServerClient, private val server: 
         override fun sizeOf(key: ToolImage.Stored, value: ByteArray) = value.size
     }
 
-    suspend fun bytes(source: ToolImage.Stored): ByteArray = cache.get(source) ?: client.readResource(server, source.path(node, session)) {
-        imageBytes(it, source.hash).also { bytes -> require(bytes.size == source.size) }
-    }.also { cache.put(source, it) }
+    suspend fun bytes(source: ToolImage.Stored): ByteArray =
+        cache.get(source) ?: read(source, MAX_IMAGE_BYTES).also { cache.put(source, it) }
+
+    suspend fun pdf(source: ToolImage.Stored): ByteArray = read(source, MAX_PDF_BYTES)
+
+    private suspend fun read(source: ToolImage.Stored, limit: Long) = client.readResource(server, source.path(node, session)) {
+        imageBytes(it, source.hash, limit).also { bytes -> require(bytes.size == source.size) }
+    }
 }
 
-private suspend fun ToolImage.load(images: ToolImages?, thumbnail: Boolean): ImageBitmap = loads.withPermit {
+internal suspend fun ToolImage.pdf(images: ToolImages?): ByteArray = when (this) {
+    is ToolImage.Inline -> Base64.decode(data)
+    is ToolImage.Stored -> requireNotNull(images).pdf(this)
+    is ToolImage.File -> error("Project files open in the file viewer")
+}
+
+internal suspend fun ToolImage.load(images: ToolImages?, limit: Int = DISPLAY_LIMIT): ImageBitmap = loads.withPermit {
     withContext(Dispatchers.Default) {
         val bytes = when (this@load) {
             is ToolImage.Inline -> Base64.decode(data)
@@ -115,7 +134,7 @@ private suspend fun ToolImage.load(images: ToolImages?, thumbnail: Boolean): Ima
             is ToolImage.File -> error("Project files open in the file viewer")
         }
         require(bytes.size <= MAX_IMAGE_BYTES)
-        if (thumbnail) decodeImage(bytes, THUMBNAIL) else decodeImage(bytes)
+        decodeImage(bytes, limit)
     }
 }
 
@@ -135,7 +154,7 @@ internal fun ToolImagePreview(media: ToolBody.Media) {
         var open by remember { mutableStateOf(false) }
         LaunchedEffect(attempt) {
             result = try {
-                Result.success(source.load(images, thumbnail = true))
+                Result.success(source.load(images, THUMBNAIL))
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
@@ -168,6 +187,6 @@ internal fun ToolImagePreview(media: ToolBody.Media) {
                 }
             }
         }
-        if (open) ChatImage(media.caption, { source.load(images, thumbnail = false) }) { open = false }
+        if (open) ChatImage(media.caption, { source.load(images) }) { open = false }
     }
 }

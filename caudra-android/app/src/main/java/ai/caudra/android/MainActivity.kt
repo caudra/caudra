@@ -235,6 +235,10 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server, lock: ((
     var workspaceTarget by rememberSaveable { mutableStateOf<String?>(null) }
     var files by rememberSaveable(stateSaver = fileLocation) { mutableStateOf<Place?>(null) }
     var projectRefresh by remember { mutableIntStateOf(0) }
+    fun reload() {
+        projectRefresh++
+        model.refresh(indicate = true)
+    }
     var projects by rememberSaveable { mutableStateOf(false) }
     var appLink by remember { mutableStateOf<String?>(null) }
     var draftGeneration by rememberSaveable { mutableIntStateOf(0) }
@@ -500,7 +504,7 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server, lock: ((
                                 Row {
                                     IconButton({ overlay = Overlay.Inbox }) { Icon(Icons.Rounded.Inbox, "Inbox") }
                                     IconButton({ overlay = Overlay.Terminals }) { Icon(Icons.Rounded.Terminal, "Terminals") }
-                                    if (tab != Tab.Apps) IconButton({ projectRefresh++; model.refresh() }) { Icon(Icons.Rounded.Refresh, "Refresh sessions") }
+                                    if (tab != Tab.Apps) IconButton(::reload) { Icon(Icons.Rounded.Refresh, "Refresh sessions") }
                                 }
                             }
                             state.problem?.let { Text(it, Modifier.padding(20.dp, 8.dp), color = MaterialTheme.colorScheme.error) }
@@ -514,7 +518,7 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server, lock: ((
                                 holder.SaveableStateProvider(tab) {
                                     when {
                                         tab == Tab.Apps -> AppsScreen(model.client, server, appLink) { appLink = null }
-                                        state.offline -> OfflineHome(state.saved, model::refresh)
+                                        state.offline -> OfflineHome(state.saved, state.refreshing, ::reload)
                                         sessions == null -> Loading()
                                         tab == Tab.Home -> Home(sessions, state.last, ::open, {
                                             holder.removeState(Tab.Workspace)
@@ -522,9 +526,10 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server, lock: ((
                                             projects = false
                                             filter = it
                                             select(Tab.Workspace)
-                                        }, state.terminal?.title) { overlay = Overlay.ResumeTerminal }
+                                        }, state.terminal?.title, { overlay = Overlay.ResumeTerminal }, state.refreshing, ::reload)
                                         else -> Workspace(sessions, filter, { filter = it }, ::open, { row, action -> change(row, action) },
-                                            { overlay = Overlay.Archived }, workspaceTarget, { workspaceTarget = it }, projectRefresh, { selected = null; files = it }, initialProjects = projects, board = ::openBoard) {
+                                            { overlay = Overlay.Archived }, workspaceTarget, { workspaceTarget = it }, projectRefresh, { selected = null; files = it }, initialProjects = projects, board = ::openBoard,
+                                            refreshing = state.refreshing, pull = ::reload) {
                                             catalog(name) { model.client.request(server, "GET", it) }
                                         }
                                     }

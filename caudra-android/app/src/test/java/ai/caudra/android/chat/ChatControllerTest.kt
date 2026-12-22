@@ -42,6 +42,7 @@ private class FakeServer : ChatLink {
     var holdLoad = false
     var refuseNew = false
     var sessionHeld = false
+    var holders = "[]"
     var retry = false
     var childSessions = false
     var prompts = JSONObject()
@@ -84,6 +85,7 @@ private class FakeServer : ChatLink {
             path == TICKET_PATH -> """{"ticket":"t${requests.size}"}"""
             path.endsWith("/projects") -> projects
             path == "/api/nodes" -> nodes
+            path.endsWith("/sessions/held") -> holders
             path.contains("/sessions/") -> """{"cwd":"$PROJECT_ROOT"}"""
             else -> throw IOException(path)
         }
@@ -737,13 +739,64 @@ class ChatControllerTest {
         chat.close()
     }
 
+    @Test fun modelAndEffortCanChangeWhileAPromptRunsWithoutChangingPermissions() = runTest {
+        fun options(model: String, effort: String) = JSONObject("""{"configOptions":[
+            {"id":"model","type":"select","currentValue":"$model","options":[{"value":"first"},{"value":"second"}]},
+            {"id":"effort","type":"select","currentValue":"$effort","options":[{"value":"low"},{"value":"high"}]},
+            {"id":"permissions","type":"select","currentValue":"ask","options":[{"value":"ask"},{"value":"yolo"}]}]}""")
+        server.settings = options("first", "low")
+        val chat = controller()
+        chat.start()
+        advanceUntilIdle()
+        assertTrue(chat.send("work"))
+        advanceUntilIdle()
+        assertTrue(chat.state.value.running)
+        assertFalse(chat.state.value.canSend)
+        chat.configure(PERMISSIONS_OPTION, "yolo")
+        chat.configure(MODEL_OPTION, "second")
+        chat.configure(EFFORT_OPTION, "high")
+        runCurrent()
+        val model = server.sentFor(SET_CONFIG_OPTION).single()
+        assertEquals(MODEL_OPTION, model.getJSONObject("params").getString("configId"))
+        assertTrue(chat.state.value.configuring)
+        server.answer(model, options("second", "low"))
+        advanceUntilIdle()
+        assertFalse(chat.state.value.configuring)
+        assertEquals("second", chat.state.value.controls?.option(MODEL_OPTION)?.current)
+        chat.configure(EFFORT_OPTION, "high")
+        runCurrent()
+        val effort = server.sentFor(SET_CONFIG_OPTION).last()
+        assertEquals(EFFORT_OPTION, effort.getJSONObject("params").getString("configId"))
+        server.answer(effort, options("second", "high"))
+        advanceUntilIdle()
+        assertEquals("high", chat.state.value.controls?.option(EFFORT_OPTION)?.current)
+        assertTrue(chat.state.value.running)
+        assertEquals(1, server.sentFor(SESSION_PROMPT).size)
+        server.push(JSONObject("""{"method":"$TURN_ENDED","params":{"sessionId":"$SESSION"}}"""))
+        server.answer(server.sentFor(SESSION_PROMPT).single())
+        advanceUntilIdle()
+        chat.configure(MODEL_OPTION, "first")
+        advanceUntilIdle()
+        assertTrue(chat.state.value.phase is Phase.Offline)
+        assertFalse(chat.state.value.configuring)
+        assertEquals(3, server.sentFor(SET_CONFIG_OPTION).size)
+        chat.close()
+    }
+
     @Test fun anUnlinkedHolderIsNotAConnectionFailureOrAnOfflineSendTarget() = runTest {
         server.sessionHeld = true
+        server.holders = """[{"id":"other","takeOver":true}]"""
         val chat = controller()
         chat.start()
         advanceUntilIdle()
         assertTrue((chat.state.value.phase as Phase.Offline).held)
+        assertFalse((chat.state.value.phase as Phase.Offline).reason.contains("web app"))
         assertFalse(chat.send("not yet"))
+        server.holders = """[{"id":"$SESSION","takeOver":true}]"""
+        chat.reconnect()
+        advanceUntilIdle()
+        assertTrue((chat.state.value.phase as Phase.Offline).reason.contains("web app"))
+        assertEquals(2, server.sentFor(SESSION_LOAD).size)
         server.sessionHeld = false
         chat.reconnect()
         advanceUntilIdle()
@@ -797,6 +850,7 @@ class ChatControllerTest {
         advanceUntilIdle()
         assertTrue(chat.send("edited", files))
         advanceUntilIdle()
+        assertEquals("saved", (chat.state.value.entries.single() as Message).sent?.files?.single()?.text)
         val request = server.sentFor(SESSION_PROMPT).single().getJSONObject("params")
         val blocks = request.getJSONArray("prompt")
         assertEquals("edited", blocks.getJSONObject(0).getString("text"))

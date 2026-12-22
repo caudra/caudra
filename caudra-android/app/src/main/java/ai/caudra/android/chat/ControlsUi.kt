@@ -15,8 +15,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
@@ -69,7 +71,7 @@ private fun settingsHiddenNote(count: Int): String = "$count more settings not s
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun ControlsSheet(controls: ChatControls, busy: Boolean, dismiss: () -> Unit, change: (String, String) -> Unit, session: Session? = null) {
+internal fun ControlsSheet(controls: ChatControls, state: ChatState, dismiss: () -> Unit, change: (String, String) -> Unit, session: Session? = null) {
     var notifications by remember(session?.node, session?.id) { mutableStateOf(false) }
     var openId by rememberSaveable { mutableStateOf<String?>(null) }
     var raising by remember { mutableStateOf<Pair<String, String>?>(null) }
@@ -77,13 +79,13 @@ internal fun ControlsSheet(controls: ChatControls, busy: Boolean, dismiss: () ->
     ModalBottomSheet(onDismissRequest = dismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
         BackHandler(open != null || notifications) { openId = null; notifications = false }
         Column(Modifier.fillMaxWidth().imePadding()) {
-            if (busy) LinearProgressIndicator(modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp))
+            if (state.configuring) LinearProgressIndicator(modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp))
             if (notifications && session != null) {
                 SessionAlerts(session) { notifications = false }
             } else if (open == null) {
-                Overview(controls, busy, if (session == null) null else ({ notifications = true })) { openId = it }
+                Overview(controls, state, if (session == null) null else ({ notifications = true })) { openId = it }
             } else {
-                Choices(controls, open, busy, { openId = null }) { value ->
+                Choices(controls, open, !state.canConfigure(open.id), { openId = null }) { value ->
                     if (controls.elevates(open.id, value)) raising = open.id to value
                     else {
                         change(open.id, value)
@@ -95,7 +97,7 @@ internal fun ControlsSheet(controls: ChatControls, busy: Boolean, dismiss: () ->
         raising?.let { (id, value) ->
             val option = controls.option(id) ?: return@let
             val choice = option.choice(value)?.takeIf { controls.elevates(id, value) } ?: return@let
-            RaiseDialog(option, choice, busy, { raising = null }) {
+            RaiseDialog(option, choice, !state.canConfigure(option.id), { raising = null }) {
                 raising = null
                 openId = null
                 change(id, value)
@@ -112,7 +114,7 @@ private fun RaiseDialog(option: ControlOption, choice: ControlChoice, busy: Bool
         icon = { Icon(Icons.Rounded.Warning, null, tint = colors.error) },
         title = { Text(RAISE_TITLE + choice.name + QUESTION_MARK) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 choice.description?.let { Text(it, style = MaterialTheme.typography.bodyLarge) }
                 Text(RAISE_WARNING, style = MaterialTheme.typography.bodyMedium)
                 option.description?.let { ControlNote(it) }
@@ -128,16 +130,25 @@ private fun RaiseDialog(option: ControlOption, choice: ControlChoice, busy: Bool
 }
 
 @Composable
-private fun Overview(controls: ChatControls, busy: Boolean, notifications: (() -> Unit)?, open: (String) -> Unit) {
+private fun Overview(controls: ChatControls, state: ChatState, notifications: (() -> Unit)?, open: (String) -> Unit) {
     LazyColumn(Modifier.fillMaxWidth(), contentPadding = PaddingValues(horizontal = 20.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)) {
         item { Text(CONTROLS_TITLE, style = MaterialTheme.typography.titleLarge) }
         if (controls.elevated) item { ElevatedBanner(controls) }
         if (notifications != null) item { TextButton(notifications) { Text("Notifications") } }
-        item { ControlNote(SETTINGS_NOTE) }
+        state.notice?.let { notice -> item { Text(notice, color = MaterialTheme.colorScheme.error) } }
+        item {
+            ControlNote(when {
+                controls.options.isEmpty() -> "This session doesn't offer settings here."
+                state.configuring -> "Saving changes…"
+                state.stopping -> "Wait for the turn to stop before changing settings."
+                state.running || state.asks.isNotEmpty() -> "Model and effort changes apply to the next prompt. Change mode and permissions when the session is idle."
+                else -> SETTINGS_NOTE
+            })
+        }
         controls.pendingMode?.let { pending -> item { ControlNote(pending.text) } }
         items(controls.options, key = { it.id }) { option ->
-            OptionRow(option, controls.elevates(option.id, option.current), busy) { open(option.id) }
+            OptionRow(option, controls.elevates(option.id, option.current), !state.canConfigure(option.id)) { open(option.id) }
         }
         controls.omitted?.let { count -> item { ControlNote(settingsHiddenNote(count)) } }
     }

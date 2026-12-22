@@ -1,6 +1,5 @@
 package ai.caudra.push
 
-import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
@@ -31,14 +30,8 @@ private const val OPENED = "opened"
 private const val OPENED_INSTANCE = "opened.instance"
 private const val UNREGISTERED = "unregistered"
 private const val ALLOWED = "allowed."
-internal const val SESSIONS_CHANNEL = "caudra.sessions"
-private const val CHANNEL_NAME = "Sessions"
-private const val QUIET_CHANNEL = "caudra.quiet"
-private const val QUIET_CHANNEL_NAME = "Quiet session updates"
 private const val NOTIFICATION_ID = 0
 private const val NOTIFICATION_PERMISSION_API = Build.VERSION_CODES.TIRAMISU
-private const val TEST_ID = "push-test"
-private const val DIGEST_ID = "digest"
 private const val PROBE = "probe"
 private const val FAILURE = "failure"
 private const val SUMMARY = "summary"
@@ -213,13 +206,6 @@ internal object AppVisibility {
   fun shows(instance: String): Boolean = visible && shown == instance
 }
 
-internal data class AlertChannel(val id: String, val name: String, val importance: Int)
-
-/** A quiet alert, such as a routine finished turn, goes to a low-importance channel: no sound and no heads-up banner. */
-internal fun alertChannel(payload: JSONObject): AlertChannel =
-  if (payload.optBoolean("quiet")) AlertChannel(QUIET_CHANNEL, QUIET_CHANNEL_NAME, NotificationManager.IMPORTANCE_LOW)
-  else AlertChannel(SESSIONS_CHANNEL, CHANNEL_NAME, NotificationManager.IMPORTANCE_HIGH)
-
 internal data class AlertText(val title: String, val body: String)
 
 internal data class AlertTexts(val shown: AlertText, val locked: AlertText)
@@ -390,10 +376,12 @@ internal object PushNotifications {
   /** Posts `payload` under `tag`, saying whether it could; a numbered alert keeps its `seq` and joins its server's group. */
   @Synchronized fun notify(context: Context, payload: JSONObject, instance: String, tag: String, seq: Long? = null): Boolean {
     if (!permitted(context)) return false
-    val manager = NotificationManagerCompat.from(context)
+    val manager = context.getSystemService(NotificationManager::class.java)
     val channel = alertChannel(payload)
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-      manager.createNotificationChannel(NotificationChannel(channel.id, channel.name, channel.importance))
+    if (manager.blocked(channel)) {
+      manager.cancel(tag, NOTIFICATION_ID)
+      tidyGroup(manager, instance)
+      return true
     }
     val previews = context.notificationPreviews
     val (shown, locked) = alertTexts(payload, previews)
@@ -420,7 +408,7 @@ internal object PushNotifications {
       notification.addExtras(bundleOf(EXTRA_SEQ to seq)).setGroup(instance)
       summarize(context, instance, channel.id, locked.title)
     }
-    return manager.post(tag, notification)
+    return NotificationManagerCompat.from(context).post(tag, notification)
   }
 
   fun openIntent(context: Context, path: String, instance: String): PendingIntent {

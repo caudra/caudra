@@ -1,18 +1,23 @@
 package ai.caudra.android.chat
 
+import ai.caudra.android.ActionLabel
 import android.graphics.BitmapFactory
 import android.util.Base64
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
@@ -23,12 +28,18 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Help
+import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckBox
 import androidx.compose.material.icons.rounded.CheckBoxOutlineBlank
+import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.EditNote
+import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.RadioButtonChecked
 import androidx.compose.material.icons.rounded.RadioButtonUnchecked
 import androidx.compose.material3.Button
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -48,11 +59,14 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
@@ -86,7 +100,11 @@ private const val ALLOW_ONCE = "Allow once"
 private const val DENY = "Deny"
 private const val CONFIRM = "Confirm: "
 private const val CANCEL = "Cancel"
-private const val SEND = "Send"
+private const val SEND = "Send answer"
+private const val SEND_ALL = "Send answers"
+private const val REVIEW_ANSWERS = "Review answers"
+private const val MAX_HEADING = 28
+private val ACTION_PADDING = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
 private const val ADD_NOTE = "Add note"
 private const val NOTE_LABEL = "Note for the agent"
 private const val DISMISS = "Dismiss"
@@ -95,7 +113,6 @@ private const val SCROLL_TO_ANSWER = "Scroll to the end to answer"
 private const val ANSWER_EVERY = "Check your answers and fill in the required fields."
 private const val ANSWER_ON_WEB = "Answer this question in the web app, or dismiss it here."
 private const val UNSUPPORTED_REQUEST = "This app can’t show the full request. Answer it in the web app, or decline it here."
-private const val ALLOW_ALWAYS_KIND = "allow_always"
 private const val PREVIEW_ASPECT = 240f / 108f
 private const val MAX_PREVIEW_PIXELS = 4_194_304L
 private const val DIFF_SAME = "  "
@@ -121,24 +138,20 @@ internal fun AskPanel(ask: Ask, waiting: Int, controller: ChatController) {
         }
         Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(24.dp), color = MaterialTheme.colorScheme.surfaceContainer) {
             Column(Modifier.padding(horizontal = 20.dp, vertical = 8.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) { AskHeading((ask as? PermissionAsk)?.review, waiting) }
-                    if (ask is PermissionAsk) {
-                        OutlinedButton({ ask.denyOnce?.let { controller.select(ask, it, false) } ?: controller.dismiss(ask) }) { Text(DENY) }
-                    } else {
-                        TextButton({ controller.dismiss(ask) }) {
-                            Text(if (ask is QuestionAsk && !ask.secret) DISMISS else DECLINE)
-                        }
+                val heading = (ask as? QuestionAsk)?.takeIf { it.takesNote && it.answerable }
+                    ?.questions?.singleOrNull()?.header?.takeIf { it.isNotBlank() && it.length <= MAX_HEADING }
+                Row(Modifier.heightIn(min = 40.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) { AskHeading((ask as? PermissionAsk)?.review, waiting, heading) }
+                    if (ask !is PermissionAsk && !(ask is QuestionAsk && ask.canEnterSecret)) {
+                        TextButton({ controller.dismiss(ask) }) { Text(if (ask is QuestionAsk && !ask.secret) DISMISS else DECLINE) }
                     }
                 }
-                Column(Modifier.weight(1f, fill = false).verticalScroll(scroll).padding(vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    when (ask) {
-                        is PermissionAsk -> PermissionCard(ask, seen, controller)
-                        is QuestionAsk -> QuestionCard(ask, seen, controller) { review++ }
-                        is UnsupportedAsk -> {
-                            Text(ask.message, style = MaterialTheme.typography.bodyLarge)
-                            Muted(UNSUPPORTED_REQUEST)
-                        }
+                when (ask) {
+                    is PermissionAsk -> PermissionCard(ask, scroll, seen, controller)
+                    is QuestionAsk -> QuestionCard(ask, scroll, heading, seen, controller) { review++ }
+                    is UnsupportedAsk -> ReviewBody(scroll) {
+                        Text(ask.message, style = MaterialTheme.typography.bodyLarge)
+                        Muted(UNSUPPORTED_REQUEST)
                     }
                 }
             }
@@ -147,9 +160,26 @@ internal fun AskPanel(ask: Ask, waiting: Int, controller: ChatController) {
 }
 
 @Composable
-private fun AskHeading(review: PermissionReview?, waiting: Int) {
+private fun ColumnScope.ReviewBody(scroll: ScrollState, content: @Composable ColumnScope.() -> Unit) {
+    Column(Modifier.weight(1f, fill = false).verticalScroll(scroll).padding(vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp), content = content)
+}
+
+@Composable
+private fun Actions(scroll: ScrollState, hint: String?, content: @Composable RowScope.(Boolean) -> Unit) {
+    if (scroll.canScrollForward) HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+    if (hint != null && scroll.canScrollForward) Muted(hint)
+    BoxWithConstraints(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+        val compact = maxWidth < 296.dp * LocalDensity.current.fontScale
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)) { content(compact) }
+    }
+}
+
+@Composable
+private fun AskHeading(review: PermissionReview?, waiting: Int, heading: String?) {
     val colors = MaterialTheme.colorScheme
-    val label = if (review == null) QUESTION_ASKED else PERMISSION_NEEDED
+    val label = heading ?: if (review == null) QUESTION_ASKED else PERMISSION_NEEDED
     Row(verticalAlignment = Alignment.CenterVertically) {
         if (review != null) {
             val kind = when (review.action) {
@@ -267,14 +297,45 @@ private fun previewImage(data: String?): ImageBitmap? = remember(data) {
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun PermissionCard(ask: PermissionAsk, seen: Boolean, controller: ChatController) {
+private fun ColumnScope.PermissionCard(ask: PermissionAsk, scroll: ScrollState, seen: Boolean, controller: ChatController) {
     val review = ask.review
-    val colors = MaterialTheme.colorScheme
     val image = previewImage(review.preview?.image)
     val faithful = review.faithful && (review.preview?.image == null || image != null)
     var confirm by remember { mutableStateOf<PermissionOption?>(null) }
     val once = ask.allowOnce
     val lasting = ask.lasting
+    ReviewBody(scroll) {
+        PermissionEvidence(ask, image)
+        Muted(if (!faithful) REVIEW_ON_WEB else if (once != null) THIS_CALL_ONLY else AS_LONG_AS_NAMED)
+        if (faithful && lasting.isNotEmpty()) {
+            Muted(REMEMBER)
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                lasting.forEach { option ->
+                    OutlinedButton({ confirm = option }, enabled = !option.allows || seen) { Text(option.name) }
+                }
+            }
+        }
+    }
+    val needsReview = faithful && !seen && (once != null || lasting.any { it.allows })
+    Actions(scroll, SCROLL_TO_ALLOW.takeIf { needsReview }) { compact ->
+        OutlinedButton({ ask.denyOnce?.let { controller.select(ask, it, false) } ?: controller.dismiss(ask) },
+            Modifier.weight(if (faithful && once != null) 0.7f else 1f)) { Text(DENY) }
+        if (faithful && once != null) Button({ controller.select(ask, once, seen) }, Modifier.weight(1f), enabled = seen) {
+            if (compact) Text(ALLOW_ONCE) else ActionLabel(Icons.Rounded.Check, ALLOW_ONCE)
+        }
+    }
+    confirm?.let { chosen ->
+        AlertDialog(onDismissRequest = { confirm = null }, title = { Text(CONFIRM + chosen.name) },
+            text = { Text(review.title, Modifier.verticalScroll(rememberScrollState())) },
+            confirmButton = { Button({ controller.select(ask, chosen, seen, confirmed = true) }, enabled = !chosen.allows || seen) { Text(chosen.name) } },
+            dismissButton = { TextButton({ confirm = null }) { Text(CANCEL) } })
+    }
+}
+
+@Composable
+private fun PermissionEvidence(ask: PermissionAsk, image: ImageBitmap?) {
+    val review = ask.review
+    val colors = MaterialTheme.colorScheme
     Evidence {
         ask.requester?.let { Muted("Requested by $it") }
         Text(review.title, style = MaterialTheme.typography.titleMedium)
@@ -308,37 +369,18 @@ private fun PermissionCard(ask: PermissionAsk, seen: Boolean, controller: ChatCo
             target.details.forEach { Muted(it) }
         }
     }
-    Muted(if (!faithful) REVIEW_ON_WEB else if (once != null) THIS_CALL_ONLY else AS_LONG_AS_NAMED)
-    if (faithful && !seen && (once != null || lasting.any { it.kind == ALLOW_ALWAYS_KIND })) Muted(SCROLL_TO_ALLOW)
-    if (faithful && once != null) Button({ controller.select(ask, once, seen) }, enabled = seen) { Text(ALLOW_ONCE) }
-    if (faithful && lasting.isNotEmpty()) {
-        Muted(REMEMBER)
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            lasting.forEach { option ->
-                OutlinedButton({ confirm = option }, enabled = option.kind != ALLOW_ALWAYS_KIND || seen) { Text(option.name) }
-            }
-        }
-        confirm?.let { chosen ->
-            AlertDialog(onDismissRequest = { confirm = null }, title = { Text(CONFIRM + chosen.name) },
-                text = { Text(review.title) },
-                confirmButton = { Button({ controller.select(ask, chosen, seen, confirmed = true) }, enabled = !chosen.allows || seen) { Text(chosen.name) } },
-                dismissButton = { TextButton({ confirm = null }) { Text(CANCEL) } })
-        }
-    }
 }
 
 @Composable
-private fun QuestionCard(ask: QuestionAsk, seen: Boolean, controller: ChatController, reviewAgain: () -> Unit) {
+private fun ColumnScope.QuestionCard(ask: QuestionAsk, scroll: ScrollState, heading: String?, seen: Boolean, controller: ChatController, reviewAgain: () -> Unit) {
     var drafts by remember { mutableStateOf(ask.questions.map { it.initialDraft() }) }
     var reviewing by remember { mutableStateOf(false) }
     var note by remember { mutableStateOf("") }
     var noting by remember { mutableStateOf(false) }
     val reply = ask.reply(drafts, note)
-    if (ask.deferred) Muted("This question can wait. Dismissing it only hides it here.")
     val form = controller.formFor(ask)
     if (form != null) {
         val side = controller.side
-        TextButton({ side.show(form) }) { Text("Ask about this") }
         if (side.about === form) {
             val state by controller.state.collectAsStateWithLifecycle()
             SideSheet(side, state, controller::askSide, controller::stopSide, controller::output, controller::reconnect,
@@ -351,27 +393,46 @@ private fun QuestionCard(ask: QuestionAsk, seen: Boolean, controller: ChatContro
                 })
         }
     }
-    Evidence {
+    ReviewBody(scroll) {
+        if (ask.deferred) Muted("This question can wait. Dismissing it only hides it here.")
+        if (form != null) TextButton({ controller.side.show(form) }) { Text("Ask about this") }
         ask.sender?.let { Muted("Requested by $it") }
-        Text(ask.title, style = MaterialTheme.typography.titleMedium)
+        if (!ask.takesNote) Text(ask.title, style = MaterialTheme.typography.titleMedium)
         ask.questions.forEachIndexed { index, question ->
-            if (question.header.isNotEmpty()) {
+            if (question.header.isNotEmpty() && question.header != heading) {
                 Text(question.header, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
             }
-            Text(question.text, style = MaterialTheme.typography.bodyLarge)
+            SelectionContainer {
+                val paragraph = remember(question) {
+                    if (ask.takesNote && question.text.length <= PREVIEW_SOURCE_CHARS) parseMarkdown(question.text).singleOrNull() as? Block.Paragraph else null
+                }
+                val spans = paragraph?.spans?.takeIf { it.isNotEmpty() && it.none { span -> span.target != null } }
+                Text(if (spans == null) AnnotatedString(question.text) else previewText(spans), style = MaterialTheme.typography.bodyLarge)
+            }
             if (ask.answerable) {
                 val draft = drafts[index]
                 val update = { next: QuestionDraft -> drafts = drafts.toMutableList().also { it[index] = next } }
+                var writing by remember { mutableStateOf(false) }
                 if (question.optional && !question.custom) Muted("Optional")
                 question.choices.forEach { choice ->
-                    ChoiceRow(choice, choice.label in draft.picked, question.multiple) { update(question.pick(draft, choice.label)) }
+                    ChoiceRow(choice, choice.label in draft.picked, question.multiple) {
+                        if (!question.multiple) writing = false
+                        update(question.pick(draft, choice.label))
+                    }
                 }
-                if (question.typed || question.custom) {
+                if (question.custom && !question.typed && !writing && draft.typed.isEmpty()) {
+                    TextButton({
+                        writing = true
+                        if (!question.multiple) update(QuestionDraft(emptyList(), ""))
+                    }) { ActionLabel(Icons.Rounded.Edit, "Write another answer") }
+                } else if (question.typed || question.custom) {
+                    val focus = remember { FocusRequester() }
+                    LaunchedEffect(writing) { if (writing) focus.requestFocus() }
                     OutlinedTextField(
                         value = draft.typed,
                         onValueChange = { update(QuestionDraft(if (question.multiple) draft.picked else emptyList(), it)) },
                         label = { Text(if (question.choices.isEmpty()) "Your answer" else "Other answer") },
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier.fillMaxWidth().focusRequester(focus),
                         singleLine = question.answer is AnswerKind.Number,
                         keyboardOptions = KeyboardOptions(
                             keyboardType = if (question.answer is AnswerKind.Number) KeyboardType.Decimal else KeyboardType.Text,
@@ -380,25 +441,40 @@ private fun QuestionCard(ask: QuestionAsk, seen: Boolean, controller: ChatContro
                 }
             }
         }
+        when {
+            ask.canEnterSecret -> if (ask.replacesSecret) Muted("This replaces the current value of ${ask.secretName} in this session.")
+            !ask.answerable -> Muted(ANSWER_ON_WEB)
+            seen && reply == null -> Muted(ANSWER_EVERY)
+        }
+        if (ask.takesNote && note.isNotBlank()) Text(note, style = MaterialTheme.typography.bodyMedium)
     }
-    if (ask.canEnterSecret) {
-        SecretEntry(ask, seen, controller)
-        return
-    }
-    when {
-        !ask.answerable -> Muted(ANSWER_ON_WEB)
-        !seen -> Muted(SCROLL_TO_ANSWER)
-        reply == null -> Muted(ANSWER_EVERY)
-    }
+    if (ask.canEnterSecret) return SecretEntry(ask, scroll, seen, controller)
     if (!ask.answerable) return
-    if (ask.takesNote) {
-        if (noting || note.isNotBlank()) {
-            OutlinedTextField(note, { note = it }, Modifier.fillMaxWidth(), label = { Text(NOTE_LABEL) })
-        } else TextButton({ noting = true }) { Text(ADD_NOTE) }
-    }
     val skips = drafts.any { it.picked.isEmpty() && it.typed.isBlank() }
-    Button({ if (skips) reviewing = true else controller.submit(ask, drafts, seen, note) }, enabled = seen && reply != null) {
-        Text(if (skips && reply != null) "Review answers" else SEND)
+    val send = if (ask.questions.size == 1) SEND else SEND_ALL
+    val label = if (skips && reply != null) REVIEW_ANSWERS else send
+    Actions(scroll, SCROLL_TO_ANSWER.takeUnless { seen }) { compact ->
+        if (ask.takesNote) OutlinedButton({ noting = true }, contentPadding = ACTION_PADDING) {
+            val action = if (note.isBlank()) ADD_NOTE else "Edit note"
+            if (compact) Text(action) else ActionLabel(Icons.Rounded.EditNote, action)
+        }
+        Button({ if (skips) reviewing = true else controller.submit(ask, drafts, seen, note) }, Modifier.weight(1f),
+            contentPadding = ACTION_PADDING, enabled = seen && reply != null) {
+            if (compact || skips) Text(label) else ActionLabel(Icons.AutoMirrored.Rounded.Send, label)
+        }
+    }
+    if (noting) {
+        var edit by remember { mutableStateOf(note) }
+        val focus = remember { FocusRequester() }
+        AlertDialog(onDismissRequest = { noting = false }, title = { Text(NOTE_LABEL) },
+            text = {
+                OutlinedTextField(edit, { edit = it }, Modifier.fillMaxWidth().focusRequester(focus), minLines = 2, maxLines = 6)
+                LaunchedEffect(focus) { focus.requestFocus() }
+            },
+            confirmButton = { Button({ note = edit.trim(); noting = false }, enabled = edit != note) {
+                Text(if (note.isNotBlank() && edit.isBlank()) "Remove note" else "Save")
+            } },
+            dismissButton = { TextButton({ noting = false }) { Text(CANCEL) } })
     }
     if (reviewing) AlertDialog(onDismissRequest = { reviewing = false }, title = { Text("Send with unanswered questions?") },
         text = {
@@ -409,7 +485,7 @@ private fun QuestionCard(ask: QuestionAsk, seen: Boolean, controller: ChatContro
                 }
             }
         },
-        confirmButton = { Button({ controller.submit(ask, drafts, seen, note) }) { Text(SEND) } },
+        confirmButton = { Button({ controller.submit(ask, drafts, seen, note) }, enabled = seen) { Text(send) } },
         dismissButton = { TextButton({ reviewing = false }) { Text("Keep editing") } })
 }
 
@@ -441,10 +517,14 @@ private fun ChoiceRow(choice: Choice, selected: Boolean, multiple: Boolean, onCl
 }
 
 @Composable
-private fun SecretEntry(ask: QuestionAsk, seen: Boolean, controller: ChatController) {
+private fun SecretEntry(ask: QuestionAsk, scroll: ScrollState, seen: Boolean, controller: ChatController) {
     var entering by remember { mutableStateOf(false) }
-    if (ask.replacesSecret) Muted("This replaces the current value of ${ask.secretName} in this session.")
-    Button({ entering = true }, enabled = seen) { Text("Enter secret") }
+    Actions(scroll, SCROLL_TO_ANSWER.takeUnless { seen }) { compact ->
+        OutlinedButton({ controller.dismiss(ask) }) { Text(DECLINE) }
+        Button({ entering = true }, Modifier.weight(1f), enabled = seen) {
+            if (compact) Text("Enter secret") else ActionLabel(Icons.Rounded.Key, "Enter secret")
+        }
+    }
     if (!entering) return
     var secret by remember { mutableStateOf("") }
     AlertDialog(onDismissRequest = { entering = false }, properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),

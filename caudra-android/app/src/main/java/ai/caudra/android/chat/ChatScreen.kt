@@ -65,12 +65,14 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.ListAlt
+import androidx.compose.material.icons.rounded.LockClock
 import androidx.compose.material.icons.rounded.RateReview
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Button
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Icon
@@ -372,6 +374,7 @@ internal fun Chat(
                 }
             }
             val ask = state.asks.firstOrNull()?.takeIf { state.phase == Phase.Ready }
+            val held = (state.phase as? Phase.Offline)?.takeIf { it.held }
             var searching by remember(state.sessionId, ask) { mutableStateOf(false) }
             val find = remember(state.sessionId) { ConversationFind() }
             val canSearch = ask == null && state.entries.isNotEmpty() && state.source == null
@@ -417,7 +420,7 @@ internal fun Chat(
             val next = onNext.takeIf { state.phase == Phase.Ready && ask == null && !state.sending && session?.blocker == null }
             if (!searching && (controls != null || next != null || showSide || work.count > 0)) {
                 ChatActions(controls, { settings = true }, work.count, { showingWork = true }, next, side.takeIf { showSide })
-                if (controls != null && settings) ControlsSheet(controls, !state.canSend, { settings = false }, controller::configure, session)
+                if (controls != null && settings) ControlsSheet(controls, state, { settings = false }, controller::configure, session)
             }
             if (ask != null) {
                 Box(Modifier.weight(1f).widthIn(max = MAX_CONTENT_WIDTH).windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars)).padding(12.dp)) {
@@ -428,7 +431,8 @@ internal fun Chat(
                     state.source != null && handoff != null -> QueueReview(state, controller, handoff)
                     state.sessionId == null && state.entries.isEmpty() -> Welcome(state, controller, queue, startPrivate)
                     state.entries.isEmpty() && state.phase == Phase.Connecting -> Centered { CircularProgressIndicator() }
-                    state.entries.isEmpty() && state.phase is Phase.Offline -> Centered { Text(if (state.phase.held) "Session in use" else "Reconnect to load this conversation.") }
+                    state.entries.isEmpty() && held != null -> HeldSession(held.reason, controller::reconnect)
+                    state.entries.isEmpty() && state.phase is Phase.Offline -> Centered { Text("Reconnect to load this conversation.") }
                     state.entries.isEmpty() && state.history == null && !state.running -> Centered { Text("Send a message to get started.") }
                     else -> CompositionLocalProvider(LocalDelegations provides agents) {
                         Conversation(state, list, searching, controller::earlier, { insert(it) }, { passages = it }, find, reading.marker, controller::output)
@@ -443,13 +447,13 @@ internal fun Chat(
                     .padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                (state.phase as? Phase.Offline)?.let {
+                (state.phase as? Phase.Offline)?.takeUnless { it.held && state.entries.isEmpty() }?.let {
                     val reason = when {
-                        it.held || !state.queueReady || state.sessionId == null -> it.reason
+                        it.held || it.reason == CONFIG_TIMEOUT || !state.queueReady || state.sessionId == null -> it.reason
                         state.held.isNotEmpty() -> "Messages stay on this phone until this chat reconnects."
                         else -> "Queue messages to send when this chat reconnects."
                     }
-                    Offline(reason, controller::reconnect)
+                    Offline(reason, it.held, controller::reconnect)
                 }
                 if (state.held.isNotEmpty()) PendingMessages(state, controller)
                 if (!searching) FlowRow {
@@ -459,7 +463,7 @@ internal fun Chat(
                     }
                 }
                 state.notice?.let { Notice(it, controller::dismissNotice) }
-                if (state.source == null && !searching) key(state.sessionId ?: state.place?.key) {
+                if (state.source == null && !searching && held == null) key(state.sessionId ?: state.place?.key) {
                     Composer(
                         draft = draft,
                         onDraft = onDraft,
@@ -689,11 +693,22 @@ private fun Centered(content: @Composable () -> Unit) {
 }
 
 @Composable
-private fun Offline(reason: String, reconnect: () -> Unit) {
+private fun HeldSession(reason: String, reconnect: () -> Unit) {
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(28.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp, Alignment.CenterVertically), horizontalAlignment = Alignment.CenterHorizontally) {
+        Icon(Icons.Rounded.LockClock, null, Modifier.size(36.dp), tint = MaterialTheme.colorScheme.primary)
+        Text("Session in use", style = MaterialTheme.typography.titleLarge)
+        Text(reason, Modifier.widthIn(max = 380.dp), textAlign = TextAlign.Center, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Button(reconnect) { Text(RECONNECT) }
+    }
+}
+
+@Composable
+private fun Offline(reason: String, held: Boolean, reconnect: () -> Unit) {
     val colors = MaterialTheme.colorScheme
     Surface(shape = RoundedCornerShape(18.dp), color = colors.surfaceContainerHigh) {
         Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 6.dp, top = 6.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-            Icon(Icons.Rounded.CloudOff, null, Modifier.size(20.dp), tint = colors.onSurfaceVariant)
+            Icon(if (held) Icons.Rounded.LockClock else Icons.Rounded.CloudOff, null, Modifier.size(20.dp), tint = colors.onSurfaceVariant)
             Text(reason, Modifier.weight(1f).padding(horizontal = 12.dp), style = MaterialTheme.typography.bodyMedium)
             TextButton(reconnect) { Text(RECONNECT) }
         }

@@ -2,6 +2,7 @@ package ai.caudra.android.chat
 
 import ai.caudra.android.CaudraTheme
 import android.graphics.Bitmap
+import android.graphics.pdf.PdfDocument
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.test.assertIsDisplayed
@@ -20,6 +21,7 @@ import androidx.compose.ui.test.swipeRight
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.height
+import androidx.test.platform.app.InstrumentationRegistry
 import java.io.ByteArrayOutputStream
 import kotlin.io.encoding.Base64
 import org.junit.Assert.assertEquals
@@ -36,6 +38,15 @@ class AttachmentGalleryTest {
         bitmap.compress(Bitmap.CompressFormat.PNG, 100, stream)
         bitmap.recycle()
         return Attachment("first", name, "image/png", Base64.encode(stream.toByteArray()), stream.size())
+    }
+
+    private fun pdf(pages: Int): Attachment {
+        val document = PdfDocument()
+        repeat(pages) { document.finishPage(document.startPage(PdfDocument.PageInfo.Builder(200, 300, it + 1).create())) }
+        val stream = ByteArrayOutputStream()
+        document.writeTo(stream)
+        document.close()
+        return Attachment("report", "report.pdf", PDF_TYPE, Base64.encode(stream.toByteArray()), stream.size())
     }
 
     private fun awaitImage(name: String) {
@@ -96,12 +107,43 @@ class AttachmentGalleryTest {
         ui.onNodeWithText(text.name).performClick()
         ui.onNodeWithText(text.data).assertIsDisplayed()
         ui.onNodeWithText("Close").performClick()
-        ui.onNodeWithText(third.name).performClick()
+        ui.onNodeWithContentDescription("Preview third.png").performClick()
         awaitImage(third.name)
         ui.onNodeWithContentDescription("Next image").assertDoesNotExist()
         ui.onNodeWithContentDescription("Remove image third.png").performClick()
         ui.onNodeWithContentDescription("Close image").assertDoesNotExist()
         ui.runOnIdle { assertEquals(listOf(text), files.value) }
+    }
+
+    @Test fun sentFilesOpenNativePreviewsAndNameTheOnesWithoutContents() {
+        val note = Attachment("notes", "notes.txt", TEXT_TYPE, "hello", 5)
+        val files = listOf(image("photo.png"), note, pdf(2)).map { it.sentFile() } + SentFile(FileKind.Pdf, "old.pdf")
+        val message = Message("user:a", Role.User, "Check", SentContent("Check", files, more = false))
+        ui.setContent { CaudraTheme { EntryRow(message, { error("No output") }, true, {}, {}) } }
+        ui.onNodeWithContentDescription("Preview photo.png").performClick()
+        awaitImage("photo.png")
+        ui.onNodeWithContentDescription("Close image").performClick()
+        ui.onNodeWithText(note.name).performClick()
+        ui.onNodeWithText(note.data).assertIsDisplayed()
+        ui.onNodeWithText("Close").performClick()
+        ui.onNodeWithText("report.pdf").performClick()
+        awaitImage("Page 1 of report.pdf")
+        ui.onNodeWithContentDescription("Previous page").assertIsNotEnabled()
+        ui.onNodeWithContentDescription("Next page").performClick()
+        awaitImage("Page 2 of report.pdf")
+        ui.onNodeWithContentDescription("Next page").assertIsNotEnabled()
+        ui.onNodeWithContentDescription("Close PDF").performClick()
+        ui.onNodeWithText("PDF · Preview unavailable").assertIsDisplayed()
+    }
+
+    @Test fun pdfPreviewsLeaveNoFileBehindAndReportDamage() {
+        val cache = InstrumentationRegistry.getInstrumentation().targetContext.cacheDir
+        openPdf(cache, Base64.decode(pdf(1).data)).use { assertEquals(1, it.pageCount) }
+        val broken = Attachment("broken", "broken.pdf", PDF_TYPE, Base64.encode("%PDF-broken".encodeToByteArray()), 11)
+        ui.setContent { CaudraTheme { AttachmentStrip(listOf(broken)) {} } }
+        ui.onNodeWithText(broken.name).performClick()
+        ui.waitUntil(5000) { ui.onAllNodesWithText(PDF_UNREADABLE).fetchSemanticsNodes().isNotEmpty() }
+        assertTrue(cache.list().orEmpty().none { it.startsWith(PDF_STAGING_PREFIX) })
     }
 
     @Test fun failedPreviewKeepsNavigationAndRespectsDisabledRemoval() {
