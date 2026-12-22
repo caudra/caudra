@@ -216,6 +216,8 @@ You can also open a subagent from the call that started it. Swipe between siblin
 
 Use `Attach file` to add an image, a PDF, or a UTF-8 text file. You can also [share files to Caudra](#share-to-caudra) from another app. Use `Controls` to choose among the modes, models, and [permission settings](/docs/permissions/) available to this session.
 
+Tap a thumbnail to zoom in, a PDF to turn pages, or a text file to preview it. You can preview attachments before sending, in queued messages and in chat. Older messages may have only a file label if the hub no longer has the attachment.
+
 ### Devices and archived sessions
 
 Tap the hub name, then `Settings` to change notifications, terminal text size, or chat preferences. Use [Devices in the web UI](/docs/serve/sign-in/#devices) to revoke a sign-in.
@@ -227,6 +229,8 @@ Tap the hub name, then `Settings` to change notifications, terminal text size, o
 Open `Archived sessions` to find sessions you archived.
 
 ### Approve a call
+
+For questions, choose an answer or tap `Write another answer`. `Add note` lets you include context for the agent. The buttons stay at the bottom as you scroll. If you skip an optional question, `Review answers` shows what you left blank before you send.
 
 A permission request opens a sheet that names the asking agent and asks about the call the way the terminal prompt does, such as `Allow shell command?`. A tool Caudra does not ship keeps its name in the title.
 

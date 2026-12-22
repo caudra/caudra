@@ -133,7 +133,7 @@ internal fun EntryRow(
             CompositionLocalProvider(LocalFindHighlight provides find) {
                 when (entry) {
                     is Message -> when (entry.role) {
-                        Role.User -> UserMessage(entry.text)
+                        Role.User -> UserMessage(entry.sent?.text ?: entry.text, entry.sent)
                         Role.Agent -> Markdown(entry.text, streaming = streaming, start = start)
                         Role.Thought -> Thought(entry.text, streaming)
                     }
@@ -262,23 +262,26 @@ internal fun Working(stopping: Boolean) {
 }
 
 @Composable
-private fun UserMessage(text: String) {
+private fun UserMessage(text: String, sent: SentContent?) {
     val colors = MaterialTheme.colorScheme
     val review = remember(text) { reviewedMessage(text) }
     Surface(shape = RoundedCornerShape(22.dp, 22.dp, 6.dp, 22.dp), color = colors.primaryContainer) {
-        val padding = Modifier.padding(horizontal = 16.dp, vertical = 11.dp)
-        if (review == null) Markdown(text, padding) else Column(padding, verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            if (review.prefix.isNotEmpty()) Markdown(review.prefix)
-            review.notes.forEachIndexed { index, note ->
-                if (index > 0 || review.prefix.isNotEmpty()) HorizontalDivider(color = colors.primary.copy(alpha = 0.25f))
-                SelectionContainer {
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text(note.label, style = MaterialTheme.typography.labelMedium)
-                        if (note.quote.isNotEmpty()) Text(note.quote, Modifier.quoteBar(colors.primary), style = MaterialTheme.typography.bodyMedium)
-                        Text(note.comment, style = MaterialTheme.typography.bodyLarge)
+        Column(Modifier.padding(horizontal = 16.dp, vertical = 11.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            if (review == null && text.isNotBlank()) Markdown(text)
+            if (review != null) {
+                if (review.prefix.isNotEmpty()) Markdown(review.prefix)
+                review.notes.forEachIndexed { index, note ->
+                    if (index > 0 || review.prefix.isNotEmpty()) HorizontalDivider(color = colors.primary.copy(alpha = 0.25f))
+                    SelectionContainer {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(note.label, style = MaterialTheme.typography.labelMedium)
+                            if (note.quote.isNotEmpty()) Text(note.quote, Modifier.quoteBar(colors.primary), style = MaterialTheme.typography.bodyMedium)
+                            Text(note.comment, style = MaterialTheme.typography.bodyLarge)
+                        }
                     }
                 }
             }
+            if (sent != null) SentFiles(sent.files, sent.more)
         }
     }
 }

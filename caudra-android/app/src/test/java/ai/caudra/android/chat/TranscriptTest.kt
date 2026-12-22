@@ -60,7 +60,7 @@ class TranscriptTest {
     }
 
     @Test fun documentOnlyEchoKeepsTheLocalPromptAndOtherLabels() {
-        val files = listOf("Image: page.png", "Text file: notes.txt", "PDF: Q3 report.pdf")
+        val files = listOf(SentFile(FileKind.Image, "page.png"), SentFile(FileKind.Text, "notes.txt"), SentFile(FileKind.Pdf, "Q3 report.pdf"))
         transcript.sent("p", "Check this", files)
         val expected = listOf(Role.User to "Check this\nImage: page.png\nText file: notes.txt\nPDF: Q3 report.pdf")
         assertEquals(expected, texts())
@@ -71,18 +71,19 @@ class TranscriptTest {
     }
 
     @Test fun partialEchoesKeepPromptTextAndDoNotDuplicateAttachments() {
-        transcript.sent("p", "Check", listOf("Image: page.png"))
+        val page = SentFile(FileKind.Image, "page.png")
+        transcript.sent("p", "Check", listOf(page))
         transcript.apply(chunk("user_message_chunk", "Check", "p"))
         assertEquals(listOf(Role.User to "Check\nImage: page.png"), texts())
         transcript.apply(user("p", JSONObject().put("type", "image")))
-        transcript.sent("q", "", listOf("Image: page.png"))
+        transcript.sent("q", "", listOf(page))
         transcript.apply(user("q", JSONObject().put("type", "image")))
         transcript.withdraw("q")
         assertEquals(listOf(Role.User to "Check\nImage", Role.User to "Image"), texts())
     }
 
     @Test fun fullEchoAndReplayFoldTextResourcesImagesAndDocumentsIntoOneMessage() {
-        transcript.sent("p", "Check", listOf("Text file: notes.txt", "Image: photo.png", "PDF: report.pdf"))
+        transcript.sent("p", "Check", listOf(SentFile(FileKind.Text, "notes.txt"), SentFile(FileKind.Image, "photo.png"), SentFile(FileKind.Pdf, "report.pdf")))
         val text = "Check\n--- attachment:one/Q3%20notes.txt ---\n![read](photo.png)\n--- attachment:two/a%2Bb.txt ---\nsecret"
         val image = JSONObject().put("type", "image").put("mimeType", "image/png").put("data", "encoded")
         repeat(2) {
@@ -93,6 +94,48 @@ class TranscriptTest {
             transcript.clear()
             image.put("data", "").put("_meta", JSONObject().put("caudra", JSONObject().put("media", JSONObject().put("sha256", "opaque"))))
         }
+    }
+
+    private fun files(index: Int = 0) = (transcript.snapshot()[index] as Message).sent!!.files
+
+    @Test fun sentFilesKeepLocalPreviewsUntilTheServerStoresThem() {
+        val files = listOf(
+            Attachment("i", "page.png", "image/png", "aW1n", 3), Attachment("t", "notes.txt", TEXT_TYPE, "hello", 5),
+            Attachment("d", "report.pdf", PDF_TYPE, "cGRm", 3),
+        ).map { it.sentFile() }
+        transcript.sent("p", "Check", files = files)
+        assertEquals(files, files())
+        val hash = "ab".repeat(32)
+        val update = documents("p", "report.pdf")
+        update.getJSONObject("_meta").getJSONObject("caudra").getJSONArray("documents").getJSONObject(0)
+            .put("stored", JSONObject().put("sha256", hash).put("bytes", 12 * 1024 * 1024))
+        transcript.apply(update)
+        val pdf = SentFile(FileKind.Pdf, "report.pdf", ToolImage.Stored(hash, 12 * 1024 * 1024), pages = 2)
+        assertEquals(files.take(2) + pdf, files())
+        assertEquals("Check", (transcript.snapshot().single() as Message).sent?.text)
+    }
+
+    @Test fun replayKeepsStoredImagesAndTextFileContents() {
+        val hash = "ab".repeat(32)
+        val media = JSONObject().put("caudra", JSONObject().put("media", JSONObject().put("sha256", hash).put("bytes", 42)))
+        val long = "a".repeat(TEXT_PREVIEW_CHARS + 1)
+        transcript.apply(chunk("user_message_chunk", "Check\n--- attachment:one/a.txt ---\nfirst\n\n--- attachment:two/b.txt ---\n$long", "p"))
+        transcript.apply(user("p", JSONObject().put("type", "image").put("mimeType", "image/png").put("data", "").put("_meta", media)))
+        assertEquals(listOf(
+            SentFile(FileKind.Text, "a.txt", text = "first\n"),
+            SentFile(FileKind.Text, "b.txt", text = long.dropLast(1), shortened = true),
+            SentFile(FileKind.Image, media = ToolImage.Stored(hash, 42)),
+        ), files())
+    }
+
+    @Test fun oldestInlinePreviewsGoFirstWhenTheChatHoldsTooMuch() {
+        val image = SentFile(FileKind.Image, "page.png", ToolImage.Inline("a".repeat(6 * 1024 * 1024)))
+        for (id in listOf("one", "two", "three")) transcript.sent(id, "", files = listOf(image))
+        assertEquals(listOf(false, true, true), List(3) { files(it).single().previewable })
+        assertEquals(Role.User to "Image: page.png", texts().first())
+        transcript.withdraw("two")
+        transcript.sent("four", "", files = listOf(image))
+        assertEquals(listOf(false, true, true), List(3) { files(it).single().previewable })
     }
 
     @Test fun repeatedPromptsAndRepeatedImagesStayDistinct() {
@@ -115,7 +158,7 @@ class TranscriptTest {
     }
 
     @Test fun labelsAreBoundedAndCannotInjectMarkdownOrHiddenText() {
-        transcript.sent("p", "Keep", listOf("Image: ![open](photo.png)", "[link](https://bad.test): x"))
+        transcript.sent("p", "Keep", listOf(SentFile(FileKind.Image, "![open](photo.png)"), SentFile(FileKind.Other, "[link](https://bad.test): x")))
         transcript.apply(chunk("user_message_chunk", "--- attachment:id/%5Bopen%5D(file) ---\nprivate", "q"))
         transcript.apply(documents("q", "name\u202Efdp", "a".repeat(5000), "<https://bad.test>"))
         assertEquals(listOf(Role.User to "Keep\nImage\nFile", Role.User to "Text file\nPDF\nPDF\nPDF"), texts())

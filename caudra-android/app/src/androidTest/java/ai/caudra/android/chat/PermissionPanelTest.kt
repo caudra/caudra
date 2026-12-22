@@ -8,7 +8,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasScrollAction
+import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -22,6 +24,7 @@ import okhttp3.WebSocketListener
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.After
+import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
 
@@ -54,10 +57,36 @@ class PermissionPanelTest {
         ui.onNodeWithText("No answer").assertIsDisplayed()
         ui.onNodeWithText("Keep editing").performClick()
         ui.onNodeWithText("Europe").performClick()
+        ui.onNodeWithText("Other answer").assertDoesNotExist()
+        ui.onNodeWithText("Write another answer").performClick()
         ui.onNodeWithText("Other answer").performTextInput("Asia")
-        ui.onNodeWithText("Send").assertIsEnabled()
+        ui.onNodeWithText("Send answer").assertIsEnabled()
         ui.onNodeWithText("Europe").performClick()
         ui.onNodeWithText("Asia").assertDoesNotExist()
+    }
+
+    @Test fun questionActionsStayPinnedAndNotesDoNotSkipReview() {
+        val options = JSONArray()
+        repeat(12) { options.put(JSONObject().put("label", "Choice $it")) }
+        val question = JSONObject().put("header", "Web packages").put("question", "Run `bun install`?").put("options", options)
+        val params = JSONObject().put("sessionId", "s").put("question", JSONObject().put("questions", JSONArray().put(question)))
+        val request = parseAsk(Inbound.Request(RpcId.Number(9), NATIVE_QUESTION, params))!!
+        ui.setContent { CaudraTheme { Box(Modifier.height(380.dp)) { AskPanel(request, 1, controller) } } }
+        ui.onNodeWithText("Web packages").assertIsDisplayed()
+        ui.onNodeWithText("The agent asks").assertDoesNotExist()
+        ui.onNodeWithText("Run bun install?").assertIsDisplayed()
+        ui.onNodeWithText("Choice 0").performClick()
+        val send = ui.onNodeWithText("Send answer").assertIsDisplayed().assertIsNotEnabled()
+        val bottom = send.getUnclippedBoundsInRoot().bottom
+        ui.onNodeWithText("Add note").performClick()
+        ui.onNode(hasSetTextAction()).performTextInput("Only for this project")
+        ui.onNodeWithText("Save").performClick()
+        ui.onNodeWithText("Edit note").assertIsDisplayed()
+        send.assertIsNotEnabled()
+        repeat(4) { ui.onNode(hasScrollAction()).performTouchInput { swipeUp() } }
+        ui.onNodeWithText("Only for this project").assertIsDisplayed()
+        send.assertIsDisplayed().assertIsEnabled()
+        assertEquals(bottom, send.getUnclippedBoundsInRoot().bottom)
     }
 
     @Test fun replacementRequiresFreshScrollAndConfirmation() {
@@ -68,7 +97,7 @@ class PermissionPanelTest {
         ui.onNodeWithText("Confirm: Always allow").assertIsDisplayed()
         ui.runOnIdle { request.value = ask(List(28) { "echo line $it" }.joinToString("\n")) }
         ui.onNodeWithText("Confirm: Always allow").assertDoesNotExist()
-        ui.onNodeWithText("Allow once").assertIsNotEnabled()
+        ui.onNodeWithText("Allow once").assertIsDisplayed().assertIsNotEnabled()
         ui.onNodeWithText("Deny").assertIsDisplayed().assertIsEnabled()
         repeat(4) { ui.onNode(hasScrollAction()).performTouchInput { swipeUp() } }
         ui.onNodeWithText("Allow once").assertIsEnabled()

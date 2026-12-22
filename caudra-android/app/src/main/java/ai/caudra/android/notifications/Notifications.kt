@@ -123,14 +123,16 @@ internal fun WithSessionFollows(push: PushManager, server: Server, content: @Com
     }
     CompositionLocalProvider(LocalSessionFollows provides follows, content = content)
     if (setup && status.serverId == server.id) ModalBottomSheet(onDismissRequest = { setup = false }) {
-        Column(Modifier.verticalScroll(rememberScrollState()).padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Text("Notifications for ${server.name}", style = MaterialTheme.typography.titleLarge)
-            if (status.registered) Text("Notifications are on. Press and hold a session, then choose Follow live progress.")
-            else {
-                status.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-                if (status.loading) LinearProgressIndicator(Modifier.fillMaxWidth()) else Registration(push, status)
+        Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp)) {
+            Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text("Notifications for ${server.name}", style = MaterialTheme.typography.titleLarge)
+                if (status.registered) Text("Notifications are on. Press and hold a session, then choose Follow live progress.")
+                else {
+                    status.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                    if (status.loading) LinearProgressIndicator(Modifier.fillMaxWidth()) else Registration(push, status)
+                }
             }
-            TextButton({ setup = false }) { Text("Close") }
+            TextButton({ setup = false }, Modifier.align(Alignment.End)) { Text("Close") }
         }
     }
 }

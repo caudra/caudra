@@ -855,7 +855,7 @@ internal class ChatController(
                 change { outbox.replace(attempt, entry) }
                 return
             }
-            transcript.sent(entry.messageId, entry.text, entry.files.map { it.label })
+            transcript.sent(entry.messageId, entry.text, entry.files.map { it.sentFile() })
             flush()
             connection.activePrompt = entry.promptId
             mutableState.update { it.copy(running = true) }

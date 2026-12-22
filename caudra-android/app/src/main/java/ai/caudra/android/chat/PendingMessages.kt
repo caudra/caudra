@@ -57,9 +57,10 @@ internal fun PendingMessages(state: ChatState, controller: ChatController) {
                 Text("Sending pauses while you review this list. Close it to resume. Edit moves a message back to your draft.", Modifier.padding(vertical = 8.dp))
             }
             items(held, key = { it.messageId }) { entry ->
+                val files = remember(entry.files) { entry.files.map { it.sentFile() } }
                 Column {
                     if (entry.text.isNotEmpty()) Text(entry.text, maxLines = 6, overflow = TextOverflow.Ellipsis)
-                    entry.files.forEach { Text(it.label, style = MaterialTheme.typography.bodyMedium) }
+                    if (files.isNotEmpty()) SentFiles(files)
                     val supported = state.attachments.accepts(entry.files)
                     if (state.phase == Phase.Ready && !supported) Text(UNSUPPORTED_ATTACHMENT, color = MaterialTheme.colorScheme.error)
                     if (entry.delivery == Delivery.Uncertain) {
@@ -80,7 +81,7 @@ internal fun PendingMessages(state: ChatState, controller: ChatController) {
                                             Text("The agent could run the same request twice. Check the conversation first.", color = MaterialTheme.colorScheme.error)
                                         }
                                         if (entry.text.isNotEmpty()) Text(entry.text)
-                                        entry.files.forEach { Text(it.label) }
+                                        if (files.isNotEmpty()) SentFiles(files)
                                     }
                                 },
                                 confirmButton = { TextButton({ controller.resend(entry, controls); expanded = false }) { Text("Send") } },

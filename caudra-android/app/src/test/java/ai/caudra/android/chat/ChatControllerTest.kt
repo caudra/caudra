@@ -797,6 +797,7 @@ class ChatControllerTest {
         advanceUntilIdle()
         assertTrue(chat.send("edited", files))
         advanceUntilIdle()
+        assertEquals("saved", (chat.state.value.entries.single() as Message).sent?.files?.single()?.text)
         val request = server.sentFor(SESSION_PROMPT).single().getJSONObject("params")
         val blocks = request.getJSONArray("prompt")
         assertEquals("edited", blocks.getJSONObject(0).getString("text"))
