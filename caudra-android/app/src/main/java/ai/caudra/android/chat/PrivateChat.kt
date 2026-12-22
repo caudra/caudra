@@ -4,6 +4,7 @@ import ai.caudra.android.network.Server
 import ai.caudra.android.network.ServerClient
 import ai.caudra.android.workspace.Place
 import ai.caudra.android.workspace.available
+import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -21,9 +22,12 @@ import okio.utf8Size
 import org.json.JSONArray
 import org.json.JSONObject
 
-private const val VERSION = 1
+internal const val PRIVATE_TEXT = 1
+internal const val PRIVATE_STEPS = 2
 private const val PROTOCOL = "caudra.incognito"
 private const val MAX_BYTES = 1024 * 1024
+private const val MAX_STEP_BYTES = 4 * MAX_BYTES
+private const val MAX_NESTING = 128
 private const val MAX_QUESTION_BYTES = 64 * 1024
 private const val MAX_EXCHANGES = 128
 private const val INTERRUPTED = "Disconnected. The question was not resent."
@@ -51,20 +55,42 @@ internal data class PrivateState(
     val running: Boolean = false,
     val error: String? = null,
     val permissions: List<PrivatePermission> = emptyList(),
+    val prefill: Prefill? = null,
 )
 
 private val Place.privatePath get() = "${nodePrefix(node)}/incognito"
 
-internal suspend fun availablePrivate(client: ServerClient, server: Server, place: Place): Boolean =
-    availablePrivate(place) { client.request(server, "GET", it) }
+internal suspend fun privateVersion(client: ServerClient, server: Server, place: Place): Int? =
+    privateVersion(place) { client.request(server, "GET", it) }
 
-internal suspend fun availablePrivate(place: Place, get: suspend (String) -> String): Boolean = try {
-    val reply = privateObject(get(place.privatePath))
-    reply.length() == 1 && reply.opt("version") == VERSION
+internal suspend fun privateVersion(place: Place, get: suspend (String) -> String): Int? = try {
+    val reply = stepObject(get("${place.privatePath}?versions"))
+    val versions = reply.optJSONArray("versions")
+    val spoken = if (versions == null) listOf(reply.opt("version")) else (0 until versions.length()).map(versions::opt)
+    listOf(PRIVATE_STEPS, PRIVATE_TEXT).firstOrNull { it in spoken }
 } catch (cancelled: CancellationException) {
     throw cancelled
 } catch (_: Exception) {
-    false
+    null
+}
+
+private fun stepObject(text: String): JSONObject {
+    require(text.utf8Size() <= MAX_STEP_BYTES)
+    var quoted = false
+    var escaped = false
+    var depth = 0
+    for (char in text) {
+        when {
+            escaped -> escaped = false
+            quoted && char == '\\' -> escaped = true
+            char == '"' -> quoted = !quoted
+            quoted -> continue
+            char == '{' || char == '[' -> require(++depth <= MAX_NESTING)
+            char == '}' || char == ']' -> depth--
+        }
+    }
+    require(strictJson(text))
+    return JSONObject(text)
 }
 
 private fun privateObject(text: String): JSONObject {
@@ -98,32 +124,44 @@ private fun JSONObject.count(name: String): Boolean = when (val value = opt(name
     else -> false
 }
 
-private fun PrivateState.request(root: String, question: String): String? {
+private class Memory {
+    val chat = UUID.randomUUID().toString()
+    var items = JSONArray()
+}
+
+private fun PrivateState.request(root: String, question: String, memory: Memory?): String? {
     if (question.utf8Size() > MAX_QUESTION_BYTES) return null
+    val body = JSONObject().put("version", if (memory == null) PRIVATE_TEXT else PRIVATE_STEPS).put("cwd", root).put("question", question)
+    if (memory != null) body.put("items", memory.items).put("chat", memory.chat) else body.put("history", history() ?: return null)
+    return body.toString().takeIf { it.utf8Size() <= MAX_BYTES }
+}
+
+private fun PrivateState.history(): JSONArray? {
     val history = JSONArray()
     for (turn in turns) {
         if (turn.error != null) continue
         if (history.length() == MAX_EXCHANGES) return null
         history.put(JSONObject().put("question", turn.question).put("answer", turn.answer))
     }
-    return JSONObject().put("version", VERSION).put("cwd", root).put("question", question)
-        .put("history", history).toString().takeIf { it.utf8Size() <= MAX_BYTES }
+    return history
 }
 
 internal class PrivateChat(
     val place: Place,
+    version: Int,
     private val scope: CoroutineScope,
     private val request: suspend (String, String) -> String,
     private val connect: suspend (String, List<String>, WebSocketListener) -> WebSocket,
 ) {
-    constructor(client: ServerClient, server: Server, place: Place, scope: CoroutineScope) : this(
-        place, scope,
+    constructor(client: ServerClient, server: Server, place: Place, version: Int, scope: CoroutineScope) : this(
+        place, version, scope,
         { method, path -> client.request(server, method, path) },
         { path, protocols, listener -> client.socket(server, path, protocols, listener) },
     )
 
     private val mutable = MutableStateFlow(PrivateState())
     val state: StateFlow<PrivateState> = mutable.asStateFlow()
+    private var memory = if (version == PRIVATE_STEPS) Memory() else null
     private var active: Run? = null
     private var cleared = false
 
@@ -137,7 +175,7 @@ internal class PrivateChat(
         val chat = state.value
         val question = chat.draft.trim()
         if (question.isEmpty()) return
-        val body = chat.request(place.root, question)
+        val body = chat.request(place.root, question, memory)
         if (body == null) {
             mutable.value = chat.copy(error = TOO_LARGE)
             return
@@ -156,6 +194,7 @@ internal class PrivateChat(
     @Synchronized fun clear() {
         cleared = true
         release()
+        memory = null
         mutable.value = PrivateState()
     }
 
@@ -183,12 +222,16 @@ internal class PrivateChat(
         val chat = state.value
         val turn = chat.turns.last()
         mutable.value = chat.last(turn.copy(error = error, answer = answer ?: turn.answer))
-            .copy(running = false, permissions = emptyList())
+            .copy(running = false, permissions = emptyList(), prefill = null)
     }
 
     private inner class Run(var body: String?) : WebSocketListener() {
         var socket: WebSocket? = null
         private var remaining = MAX_BYTES.toLong()
+        private val steps = memory
+        private val calls = HashSet<String>()
+        private var answering: String? = null
+        private var reasoning: String? = null
         val job = scope.launch(start = CoroutineStart.LAZY) {
             try {
                 if (!place.available { request("GET", it) }) {
@@ -245,10 +288,61 @@ internal class PrivateChat(
             if (active !== this || !job.isActive) return@synchronized
             try {
                 require(body == null && socket === webSocket)
-                receive(privateObject(text), text.utf8Size())
+                if (steps == null) receive(privateObject(text), text.utf8Size()) else step(stepObject(text), steps)
             } catch (_: Exception) {
                 finish(this, INVALID)
             }
+        }
+
+        private fun keep(text: String): String {
+            remaining -= text.utf8Size()
+            require(remaining >= 0)
+            return text
+        }
+
+        private fun step(event: JSONObject, memory: Memory) {
+            val chat = state.value
+            when (event.string("type")) {
+                "session" -> event.optJSONObject("update")?.let { mutable.value = chat.updated(it) }
+                "event" -> event.optJSONObject("notification")?.optJSONObject("event")?.takeIf { it.text("type") == PROMPT_PROGRESS }
+                    ?.let { mutable.value = chat.copy(prefill = chat.prefill.after(it, monotonicMs())) }
+                "settled" -> {
+                    val id = event.string("id")
+                    mutable.value = chat.copy(permissions = chat.permissions.filterNot { it.id == id })
+                }
+                "done" -> {
+                    val items = event.optJSONArray("items")
+                    receive(event.apply { remove("items") }, 0)
+                    if (items != null) memory.items = items
+                }
+                "permission", "usage", "error" -> receive(event, 0)
+            }
+        }
+
+        private fun PrivateState.updated(update: JSONObject): PrivateState {
+            val turn = turns.last()
+            val kind = update.text("sessionUpdate")
+            val id = update.text("messageId")
+            val text = blockText(update.optJSONObject("content"))
+            val next = when (kind) {
+                "agent_message_chunk" -> {
+                    val gap = if (turn.answer.isNotEmpty() && text.isNotEmpty() && id != answering) "\n\n" else ""
+                    if (text.isNotEmpty()) answering = id
+                    turn.copy(answer = turn.answer + keep(gap + text))
+                }
+                "agent_thought_chunk" -> {
+                    val gap = if (turn.thinking.isNotEmpty() && text.isNotEmpty() && id != reasoning) "\n\n" else ""
+                    if (text.isNotEmpty()) reasoning = id
+                    turn.copy(thinking = turn.thinking + keep(gap + text))
+                }
+                "tool_call" -> {
+                    val name = (update.optJSONObject("_meta")?.optJSONObject("caudra")?.text("toolName") ?: update.text("title"))
+                        ?.takeIf { !jsBlank(it) && safeText(it) }
+                    if (name != null && calls.add(update.string("toolCallId"))) turn.copy(tools = turn.tools + keep(name)) else turn
+                }
+                else -> return this
+            }
+            return last(next).copy(prefill = null)
         }
 
         private fun receive(event: JSONObject, bytes: Long) {

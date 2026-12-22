@@ -4,12 +4,15 @@ import ai.caudra.android.chat.ChatState
 import ai.caudra.android.chat.Conversation
 import ai.caudra.android.chat.Message
 import ai.caudra.android.chat.Phase
+import ai.caudra.android.chat.Prefill
 import ai.caudra.android.chat.Role
+import ai.caudra.android.chat.monotonicMs
 import ai.caudra.android.network.Session
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.test.assertHasClickAction
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
@@ -18,6 +21,7 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.performScrollToKey
+import androidx.compose.ui.unit.height
 import androidx.test.espresso.Espresso.pressBack
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -93,9 +97,13 @@ class StepLineTest {
         ui.setContent { CaudraTheme { Conversation(state.value, rememberLazyListState(), false, {}, {}, {}) { emptyList() } } }
         ui.onNodeWithContentDescription("3 of 7 done. Run tests").assertIsDisplayed()
         ui.onNodeWithText("Working…").assertDoesNotExist()
+        val height = ui.onNodeWithContentDescription("3 of 7 done. Run tests").getUnclippedBoundsInRoot().height
+        ui.runOnIdle { state.value = state.value.copy(prefill = Prefill(620, 1_000, 0, monotonicMs() - 2_000)) }
+        val reading = ui.onNodeWithContentDescription("Reading prompt, 50%. 3 of 7 done. Run tests").assertIsDisplayed()
+        assertEquals(height, reading.getUnclippedBoundsInRoot().height)
         ui.onNode(hasScrollAction()).performScrollToIndex(30)
         ui.onNodeWithText("Reply 30").assertIsDisplayed()
-        ui.runOnIdle { state.value = state.value.copy(progress = null) }
+        ui.runOnIdle { state.value = state.value.copy(progress = null, prefill = null) }
         ui.onNodeWithText("Reply 30").assertIsDisplayed()
         ui.onNodeWithContentDescription("Jump to latest").performClick()
         ui.onNodeWithText("Working…").assertIsDisplayed()

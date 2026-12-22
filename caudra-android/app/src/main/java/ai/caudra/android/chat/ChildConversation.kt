@@ -70,6 +70,8 @@ internal class ChildConversation(paged: Boolean) {
     private var stale = false
     private var failed = false
 
+    val prefill get() = live.prefill
+
     val hasEarlier get() = paged && pages.size < MAX_PAGES && pages.firstEntry()?.value?.previous != null
 
     fun shown(entries: List<Entry>): ChildShown = when {

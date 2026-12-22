@@ -7,7 +7,9 @@ import ai.caudra.android.rememberSlide
 import ai.caudra.android.revealOffset
 import ai.caudra.android.revealed
 import android.content.ClipData
+import android.content.Context
 import android.os.Build
+import android.text.format.DateUtils
 import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -197,6 +199,10 @@ private fun RowActions(
 ) {
     val context = LocalContext.current
     DropdownMenu(true, close) {
+        if (entry is Message) entryId(entry.key)?.let(MessageIds::createdAt)?.let { at ->
+            Text("${if (entry.role == Role.User) "Sent" else "Created"} ${moment(context, at)}", Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
         if (details != null) DropdownMenuItem({ Text(EXECUTION_DETAILS) }, { close(); details() }, leadingIcon = { Icon(Icons.Rounded.Info, null) })
         sources.forEach { source ->
             val action = when (source.label) {
@@ -224,6 +230,11 @@ private fun RowActions(
             else review(sources)
         }, leadingIcon = { Icon(Icons.AutoMirrored.Rounded.FactCheck, null) }, enabled = enabled)
     }
+}
+
+private fun moment(context: Context, at: Long): String {
+    val date = if (DateUtils.isToday(at)) 0 else DateUtils.FORMAT_SHOW_DATE or DateUtils.FORMAT_ABBREV_MONTH
+    return DateUtils.formatDateTime(context, at, DateUtils.FORMAT_SHOW_TIME or date)
 }
 
 @Composable
@@ -254,8 +265,10 @@ private fun ExecutionDetails(call: ToolCall, close: () -> Unit) {
 }
 
 @Composable
-internal fun Working(stopping: Boolean) {
-    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+internal fun Working(stopping: Boolean, prefill: Prefill? = null) {
+    val reading = lastingPrefill(prefill)
+    if (reading != null && !stopping) PrefillRow(reading)
+    else Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
         Text(if (stopping) STOPPING else WORKING, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }

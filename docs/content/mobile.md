@@ -133,6 +133,16 @@ A long session opens on its latest messages. Scroll to the top to load earlier o
 
 For a session in a Git worktree, open `Review changes`, then `History`. Press Back to return to the chat.
 
+### Prompt progress
+
+While a provider reads a long prompt, the chat replaces `Working…` with `Reading prompt`, a bar, the percentage and the read speed. This works in regular, subagent, side and incognito chats.
+
+- The lighter part of the bar is the share read from cache.
+- Tap the line for token counts and an estimate of the time left.
+- In a session with a task list, the bar takes the place of the step dots. Tap the line to see the counts above the steps.
+
+The line stays on `Working…` when the prompt takes less than about a second or the provider does not report progress. llama.cpp reports it. Update the hub and its nodes to see progress in side and incognito chats.
+
 ### Tool output
 
 Tap a tool call to read its output in chat, in a subagent conversation, or in a side answer. Tap its line again to close it.
@@ -165,7 +175,7 @@ A line above the message box counts the waiting prompts, such as `2 queued`. Tap
 
 ### Row and prompt actions
 
-Swipe left on a chat row and tap `More`. With TalkBack, use the row's actions menu. With a keyboard, focus the row and press `Shift+F10`.
+Swipe left on a chat row and tap `More`. With TalkBack, use the row's actions menu. With a keyboard, focus the row and press `Shift+F10`. For a prompt or reply, the menu starts with the time it was sent or created. Messages from another day also show the date.
 
 Choose `Review passages` in the main chat to comment on a prompt, reply, reasoning, tool input or loaded output. Tap a line. To include more lines, choose `Extend selection` and tap the other end. Tap `Add note`, write your comment and tap `Save`.
 
