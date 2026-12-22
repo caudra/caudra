@@ -1,4 +1,4 @@
-import { useState, type DragEvent, type KeyboardEvent } from "react"
+import { useState, type DragEvent } from "react"
 import { useRouter, useRouterState } from "@tanstack/react-router"
 import { MonitorIcon, PlusIcon, TimerIcon } from "lucide-react"
 import { useShallow } from "zustand/react/shallow"
@@ -27,11 +27,10 @@ import { useDocsNavigation } from "#web/docs/navigation"
 import { usePhoneLayout } from "#web/hooks/use-mobile"
 import topics from "#web/docs/topics.json"
 import { PageHeader } from "#web/fleet/layout"
-import { isTextField } from "#web/lib/soft-keyboard"
 import { MachineMark } from "#web/nodes/machine-mark"
 import { computersSearch, COMPUTERS_PATH, FIREWALLS_TAB, TEMPLATES_TAB, useOpenTemplate, type ComputersSearch } from "./address"
 import { ComputerCard, OFFLINE, OFFLINE_LISTED, OFFLINE_UNLISTED, type RowDrag, type RowSelection } from "./computer-card"
-import { ComputersBulkBar, MachineBar, useMachineSelection, type ChosenComputer } from "./computer-selection"
+import { ComputersBulkBar, MachineBar, selectionKeys, useMachineSelection, type ChosenComputer } from "./computer-selection"
 import { NEW_COMPUTER } from "./create-dialog"
 import { FirewallsTab } from "./firewalls-tab"
 import { FleetUpdateDialog } from "./fleet-update-dialog"
@@ -65,7 +64,6 @@ function HowComputersWork() {
 }
 
 const NO_TASKS: LaunchedTask[] = []
-const SELECT_ALL_KEY = "a"
 export const DROP_TO_MOVE = "Drop to move here"
 
 /** The tasks this page started on `node`, then those it lists that run one, which a reload left unnamed. */
@@ -128,16 +126,7 @@ function MachineComputers({ node, offline, unavailable, selection, updating, upd
   const available = useComputerUpdate(node, !offline && listing !== null && installed)
   const dismissUpdate = useApp((state) => state.dismissComputerUpdate)
   const section = sectionOf(node, listing)
-  const keys = (event: KeyboardEvent<HTMLDivElement>) => {
-    if (event.defaultPrevented || !(event.target instanceof Element) || !event.currentTarget.contains(event.target) || isTextField(event.target)) return
-    if (event.key === "Escape" && selection.selection.keys.size > 0) {
-      event.preventDefault()
-      selection.clear()
-    } else if (event.key.toLowerCase() === SELECT_ALL_KEY && (event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey && section.length > 0) {
-      event.preventDefault()
-      selection.chooseAll(section, true)
-    }
-  }
+  const keys = selectionKeys(selection, section)
   if (offline) {
     return (
       <>

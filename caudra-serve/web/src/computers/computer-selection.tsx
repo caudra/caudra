@@ -1,4 +1,4 @@
-import { useEffect, useId, useState, type MouseEvent } from "react"
+import { useEffect, useId, useState, type KeyboardEvent, type MouseEvent } from "react"
 import { ArrowRightLeftIcon, CopyIcon, CopyPlusIcon, DownloadIcon, LoaderCircleIcon, PlayIcon, SquareIcon, Trash2Icon, XIcon, type LucideIcon } from "lucide-react"
 
 import type { Computer } from "@/computers/api"
@@ -19,10 +19,12 @@ import { Button } from "#web/components/ui/button"
 import { Checkbox } from "#web/components/ui/checkbox"
 import { Label } from "#web/components/ui/label"
 import { usePhoneLayout } from "#web/hooks/use-mobile"
+import { isTextField } from "#web/lib/soft-keyboard"
 import { REMOVE, START, STOP } from "./parts"
 
 const TALL = "pointer-coarse:min-h-11"
 const MORE_ACTIONS = "More actions"
+const SELECT_ALL_KEY = "a"
 export const SELECTED_TEMPLATES = "Selected templates"
 
 /** The selection across machines' lists, which drops what `shown` no longer holds. */
@@ -38,6 +40,20 @@ export function useMachineSelection(shown: readonly string[]) {
     pick: (section: readonly string[], chosen: string, extend: boolean) => setSelection((current) => (extend ? range(current, section, chosen) : toggle(current, chosen))),
     chooseAll: (section: readonly string[], on: boolean) => setSelection((current) => chooseAll(current, section, on)),
     clear: () => setSelection(NO_SELECTION),
+  }
+}
+
+/** The keys of one machine's list: Escape leaves everything chosen, and Ctrl or Cmd with A chooses all of `section`. */
+export function selectionKeys(selection: ReturnType<typeof useMachineSelection>, section: readonly string[]) {
+  return (event: KeyboardEvent<HTMLElement>) => {
+    if (event.defaultPrevented || !(event.target instanceof Element) || !event.currentTarget.contains(event.target) || isTextField(event.target)) return
+    if (event.key === "Escape" && selection.selection.keys.size > 0) {
+      event.preventDefault()
+      selection.clear()
+    } else if (event.key.toLowerCase() === SELECT_ALL_KEY && (event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey && section.length > 0) {
+      event.preventDefault()
+      selection.chooseAll(section, true)
+    }
   }
 }
 
@@ -70,7 +86,7 @@ export function MachineBar({ machine, section, selection, chooseAll, updateAll }
 }
 
 /** A row's box. A press toggles the row, and with Shift adds the rows from the last one picked. */
-export function SelectBox({ name, chosen, pick }: { name: string; chosen: boolean; pick: (extend: boolean) => void }) {
+export function SelectBox({ name, chosen, pick, testId = "computer-select" }: { name: string; chosen: boolean; pick: (extend: boolean) => void; testId?: string }) {
   return (
     <Checkbox
       checked={chosen}
@@ -80,7 +96,7 @@ export function SelectBox({ name, chosen, pick }: { name: string; chosen: boolea
       }}
       aria-label={selectComputer(name)}
       className="mt-2 pointer-coarse:size-5"
-      data-testid="computer-select"
+      data-testid={testId}
     />
   )
 }

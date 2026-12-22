@@ -1,7 +1,7 @@
 import type { StateCreator } from "zustand/vanilla"
 
 import { computerRefusal, type ComputerRefusal } from "@/computers/api"
-import { running, transfersApi, type ReviewedPlan, type Settlement, type TransferChoice, type TransferJob, type TransfersApi } from "@/computers/transfers"
+import { running, transfersApi, type ReviewedPlan, type Settlement, type TransferChoice, type MirrorSync, type TransferJob, type TransfersApi } from "@/computers/transfers"
 import type { NodeId } from "@/lib/node"
 import type { AppState } from "@/store"
 import { isComputerRefusal } from "@/store/computers"
@@ -35,6 +35,13 @@ export interface ComputerTransfersState {
   syncMirrors: (nodes: NodeId[]) => Promise<ComputerRefusal | null>
   stopMirror: (home: NodeId, template: string, node: NodeId) => Promise<ComputerRefusal | null>
   makeIndependent: (node: NodeId, template: string, revision: number) => Promise<ComputerRefusal | null>
+}
+
+/** The refusal, or the first mirror that failed, null when every mirror went through. */
+function firstFailure(answer: MirrorSync[] | ComputerRefusal): ComputerRefusal | null {
+  if (isComputerRefusal(answer)) return answer
+  const failed = answer.find((mirror) => mirror.error !== null)
+  return failed?.error ? { error: failed.error, reason: null } : null
 }
 
 /** The machines a job reads from and writes to. */
@@ -121,14 +128,12 @@ export function createComputerTransfersSlice(fetch: Fetch, storage: TokenStorage
       syncMirrors: async (nodes) => {
         const answer = await settle(() => api.sync())
         refreshTemplates(nodes)
-        if (isComputerRefusal(answer)) return answer
-        const failed = answer.find((mirror) => mirror.error !== null)
-        return failed ? { error: failed.error!, reason: null } : null
+        return firstFailure(answer)
       },
       stopMirror: async (home, template, node) => {
         const answer = await settle(() => api.stopMirror(home, template, node))
         refreshTemplates([home, node])
-        return isComputerRefusal(answer) ? answer : null
+        return firstFailure(answer)
       },
       makeIndependent: async (node, template, revision) => {
         const answer = await settle(() => api.makeIndependent(node, template, revision))
