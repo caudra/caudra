@@ -21,6 +21,7 @@ use super::{Linked, Rig, eventually};
 use crate::computers::{ComputerService, FIREWALLS_PATH};
 use crate::instance::SERVE_DIRECTORY;
 use crate::link::LinkHub;
+use crate::link::firewall_sync::settle_firewalls_always;
 use crate::link::hub_firewall::{
     HUB_FIREWALL_IMPORT_PATH, HUB_FIREWALL_PATH, HUB_FIREWALL_PROFILE_PATH,
     HUB_FIREWALL_PROFILES_PATH,
@@ -389,6 +390,55 @@ fn a_copy_the_hub_no_longer_gives_detaches_and_keeps_its_rules(loss: Loss) {
     assert_eq!(json_of(&kept)["source"]["kind"], LOCAL_SOURCE);
     let edit = edit_on_node(&linked, &detached, &json_of(&kept)["revision"], &computer);
     assert_eq!(edit.status, StatusCode::OK, "{}", edit.body);
+}
+
+/// A node that forgets its hub while unlinked detaches the hub's copies with no link to say so,
+/// and keeps one as a profile of its own.
+#[test]
+fn forgetting_the_hub_while_unlinked_detaches_its_copies() {
+    let (linked, service, id, computer) = following();
+    let store = Arc::clone(linked.node.store.as_ref().unwrap());
+    linked.node.runtime.spawn(settle_firewalls_always(
+        Arc::clone(&store),
+        Arc::clone(&service),
+    ));
+    linked.open.lose();
+    linked.rig.until_online(&linked.id, false);
+    let before = copy_in(&own_firewalls(&linked, &service), &id).unwrap();
+    assert_eq!(before["source"]["kind"], HUB_SOURCE);
+
+    let hub = store.pins().unwrap().remove(0).id;
+    assert!(store.remove(&hub).unwrap());
+
+    let mut detached = None;
+    eventually(NEVER_COPIED, || {
+        detached = copy_in(&own_firewalls(&linked, &service), &id)
+            .filter(|copy| copy["source"]["kind"] == DETACHED_SOURCE);
+        detached.is_some()
+    });
+    let detached = detached.unwrap();
+    let kept = linked.node.runtime.block_on(async {
+        service
+            .mutate(move |computers| async move {
+                Ok(computers
+                    .firewall_action(FirewallAction::KeepProfile {
+                        profile: serde_json::from_value(detached["id"].clone()).unwrap(),
+                        revision: detached["revision"].as_u64().unwrap(),
+                    })
+                    .await?)
+            })
+            .await
+            .unwrap()
+    });
+    assert_eq!(kept["source"]["kind"], LOCAL_SOURCE);
+    let view = own_firewalls(&linked, &service)["computers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|view| view["id"] == computer["id"])
+        .cloned()
+        .unwrap();
+    assert_eq!(view["profile"], kept["id"]);
 }
 
 /// A node's own profile moved to the hub stays the same profile on the node, its computers'

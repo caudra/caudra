@@ -576,6 +576,24 @@ async fn settle_firewalls(
     }
 }
 
+/// Detaches the copies of every hub that no longer manages this node, as the process starts and
+/// each time which hub manages it may have changed, whether or not a link to any hub is up, so
+/// a hub forgotten or left while unlinked leaves no copy it still manages. Never resolves.
+pub(super) async fn settle_firewalls_always(
+    store: Arc<LinkStore>,
+    computers: Arc<ComputerService>,
+) {
+    let mut changes = store.management_changes();
+    loop {
+        changes.borrow_and_update();
+        settle_firewalls(&store, &computers).await;
+        if changes.changed().await.is_err() {
+            break;
+        }
+    }
+    future::pending().await
+}
+
 /// Keeps this node's copies of hub `hub`'s firewall profiles in step with it over `link` while
 /// the hub offers the `firewall` feature and manages this node, detaches them once another hub
 /// manages the node or none does, and opens the channel again a while after it ends or the hub
