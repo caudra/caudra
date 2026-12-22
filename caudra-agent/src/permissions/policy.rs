@@ -185,7 +185,7 @@ pub(super) fn project_read_rules(project: &Path) -> Vec<PermissionRule> {
     PROJECT_READ_TOOLS
         .iter()
         .map(|tool| PermissionRule {
-            tool: ToolKey::native(*tool),
+            tool: ToolKey::native(tool),
             scope: Some(format!("{}/**", project.display())),
             effect: Effect::Allow,
         })
