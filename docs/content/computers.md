@@ -263,7 +263,8 @@ The review lists:
 
 - the computers that stop, and those that start again afterwards
 - the template versions the machine installs first, under **Templates installed first**
-- the firewall each copy gets, and the space the transfer needs
+- the firewall each copy gets
+- about how much the transfer sends, the room it may need on the machine, and the room the machine has
 - the computers Caudra skips, each with the reason
 
 A computer whose name the machine already uses gets a new name in an editable field. **Rename** changes the name of any other copy. When something changes after the review, such as a computer that started or a name that got taken, Caudra refuses to start and asks you to review again.
@@ -274,13 +275,14 @@ How a transfer treats each computer:
 
 - A running computer stops while Caudra copies its disk. After a move, it starts on the new machine. After a copy, the original and the copy both run.
 - A linked computer keeps only its `/home`. The new machine gets a [mirror](#mirror-a-template-on-another-machine) of its template first, and the computer keeps the version it was on.
+- Caudra sends what a disk holds, not its size. A home of 8 GiB that holds 200 MB sends about 200 MB and takes about 200 MB on the new machine.
 - Disposables and template drafts are skipped. Copy a template from the **Templates** tab instead.
 - A transfer between two linked machines passes through the hub, so it may be slower. The review marks those computers.
 - One transfer runs at a time.
 
 When Caudra cannot confirm how a transfer ended, for example because a machine went offline, the dialog lists the computer under **Needs attention** and Caudra keeps trying. The original stays locked until then. **Abandon…** stops the retries, and the original stays locked, so you cannot start, change, or remove it.
 
-From a shell, `caudra computer move NAME... --to NODE` moves computers and `caudra computer copy NAME... --to NODE` copies them. Write `NODE:NAME` for a computer on a linked machine, and `self` for the hub. `--name NEW` names the copy when `copy` copies one computer. `--yes` approves without a prompt, which a run without a terminal needs, and `--json` prints the result as JSON.
+From a shell, `caudra computer move NAME... --to NODE` moves computers and `caudra computer copy NAME... --to NODE` copies them. `NODE` is a machine's label or node ID. Write `NODE:NAME` for a computer on a linked machine, and `self` for the hub. `--name NEW` names the copy when `copy` copies one computer. `--yes` approves without a prompt, which a run without a terminal needs, and `--json` prints the result as JSON.
 
 The agent calls `computer.transfer_plan({ names, to, mode })`, reviews the plan, then passes it unchanged to `computer.transfer`. `computer.transfer_status(job)` waits for a job that is still running.
 
@@ -290,6 +292,8 @@ A mirror is a copy of a template on another machine that gets each version the t
 
 1. In **Templates**, open a template's menu and choose **Copy to…**, or tick templates on any machines and choose **Copy to…** in the bar.
 2. Choose the machine and review what it gets, such as `v1, v2 · 1.2 GB`.
+
+Each version travels whole, so a version that changed little from the last still sends its full disk.
 
 **Copy as new template…** copies the draft into a template of its own on the other machine. It has no published versions and no link to the original.
 
@@ -306,9 +310,9 @@ A template with mirrors names its home and the machines that mirror it, such as 
 - Caudra syncs mirrors every 15 seconds. **Sync now** in the template's menu syncs every mirror at once.
 - **Stop mirroring to web-2** stops new versions reaching that machine. The versions it holds stay, and its linked computers keep running.
 - A mirror's row says `Mirror of NAME on MACHINE` with **Open home**. Change the template on its home machine.
-- A mirror whose home stopped sending versions, because you stopped mirroring or unlinked the home machine, shows **Detached**. Computers keep using its versions. **Make independent** turns it into a template of its own, with a draft you can edit.
+- A mirror whose home stopped sending versions, because you stopped mirroring or unlinked the home machine, shows **Detached**. Computers keep using its versions. **Make independent** turns it into a template of its own, with a draft you can edit. Until then, you cannot edit it or delete its versions.
 
-From a shell, `caudra computer template copy NAME --to NODE` mirrors a template, and `--fork` copies it as a new template. `caudra computer template mirrors NAME` lists its mirrors and their status, and `--remove NODE` stops mirroring to that machine. The agent can copy a template by naming it in `computer.transfer`, as a mirror or with `template_mode: "fork"`, but cannot stop mirroring.
+From a shell, `caudra computer template copy NAME --to NODE` mirrors a template, and `--fork` copies it as a new template. `caudra computer template mirrors NAME` lists its mirrors and their status, and `--remove NODE` stops mirroring to that machine. `caudra computer template list` names the home machine of each mirror and marks a detached one, and `caudra computer template make-independent ID --revision N` makes a detached mirror independent. The agent can copy a template by naming it in `computer.transfer`, as a mirror or with `template_mode: "fork"`, but cannot stop mirroring.
 
 ## Idle computers
 
@@ -331,7 +335,7 @@ Each row shows the computer's state, image and creator. `Open desktop` appears w
 - `caudra computer exec NAME -- COMMAND` runs one command and exits with its exit code, and `caudra computer shell NAME` opens a shell.
 - `caudra computer cp` copies one file of up to 16 MiB into or out of a computer. One side is `NAME:PATH` in the computer and the other a path on this machine, as in `caudra computer cp notes.txt dev:/home/ubuntu/`. A destination that ends in `/` keeps the file's name, and so does a download into a directory that exists.
 
-`--node ID` makes a command act on the computers of a [linked machine](#on-linked-machines), through the running `caudra serve` that links it. `exec` then prints the command's output once the command ends, and stops it after 10 minutes. `shell`, `set`, and `install-kernel` work only on this machine.
+`--node NODE` makes a command act on the computers of a [linked machine](#on-linked-machines) through the running `caudra serve` that links it. `NODE` is the machine's label or node ID. `exec` then prints the command's output once the command ends, and stops it after 10 minutes. `shell`, `set`, and `install-kernel` work only on this machine.
 
 ## Agents
 

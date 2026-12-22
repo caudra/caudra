@@ -617,7 +617,7 @@ caudra computer image load <archive> [--tag <image>]
 caudra computer install-kernel [--yes]
 ```
 
-`--node <id>` acts on a linked machine through the running server. Run `shell`, `set`, `image load` and `install-kernel` on the machine itself. [Computers from a shell](/docs/computers/#from-a-shell) covers output and file limits.
+`--node <node>` acts on a linked machine, named by its label or node ID, through the running server. Run `shell`, `set`, `image load` and `install-kernel` on the machine itself. [Computers from a shell](/docs/computers/#from-a-shell) covers output and file limits.
 
 ### Computer templates
 
@@ -636,9 +636,12 @@ caudra computer template pin <computer> --revision <n> --version <n>
 caudra computer template follow <computer> --revision <n>
 caudra computer template revert <template> --revision <n> --version <n>
 caudra computer template retire <template> --revision <n> --system <id>
+caudra computer template make-independent <template> --revision <n>
 ```
 
 `pin` and `follow` take the linked computer ID and its revision from `caudra computer list --json`. A linked computer keeps only `/home` when it restarts.
+
+`make-independent` turns a detached [mirror](/docs/computers/#mirror-a-template-on-another-machine) into a template of its own and starts its draft offline from the newest version it holds.
 
 ### Disposables and clones
 
