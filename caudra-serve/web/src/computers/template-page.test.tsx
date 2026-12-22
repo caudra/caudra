@@ -73,7 +73,7 @@ function system(id: number, state: TemplateSystem["state"], version: number | nu
 }
 
 function template(systems: TemplateSystem[], current: number | null = 1): Template {
-  return { id: TEMPLATE_ID, name: DRAFT, current, revision: 9, created_ms: 1, systems }
+  return { id: TEMPLATE_ID, name: DRAFT, current, revision: 9, created_ms: 1, source: "local", mirrors: [], systems }
 }
 
 const ready = (shown: Template) => ({ protocol: 1, supported: true, templates: [shown] })

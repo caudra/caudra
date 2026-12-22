@@ -3,7 +3,7 @@ import { act, type ReactElement } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { TransferProgress, type TransferStep } from "#web/components/surfaces/transfer-progress"
-import { formatBytes } from "#web/lib/bytes"
+import { formatBytes } from "@/lib/bytes"
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 

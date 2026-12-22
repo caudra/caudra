@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test"
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
-import { formatBytes } from "#web/lib/bytes"
+import { formatBytes } from "@/lib/bytes"
 import type { BinarySideInfo } from "./source"
 import { BINARY_CHANGED, BinarySummary, binaryStatus, UNKNOWN_SIZE } from "./summary"
 

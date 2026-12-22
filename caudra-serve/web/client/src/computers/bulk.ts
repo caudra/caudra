@@ -2,7 +2,7 @@ import type { Computer, ComputerRefusal } from "@/computers/api"
 import { kindOf } from "@/computers/templates"
 import { canStart, isUp } from "@/computers/text"
 
-export type PowerAction = "start" | "stop"
+export type PowerAction = "start" | "stop" | "remove"
 
 /** What a start or stop came to on one computer. */
 export interface PowerOutcome {
@@ -18,7 +18,7 @@ export const ALREADY_RUNNING = "Already running"
 export const ALREADY_STOPPED = "Already stopped"
 export const DISCARD_INSTEAD = "Disposable computers are discarded, not stopped."
 export const NOT_READY = "Not created yet"
-const DONE_LABELS: Record<PowerAction, string> = { start: "Started", stop: "Stopped" }
+const DONE_LABELS: Record<PowerAction, string> = { start: "Started", stop: "Stopped", remove: "Removed" }
 const OUTCOME_ORDER: PowerOutcome["outcome"][] = ["done", "failed", "skipped"]
 
 export function selectedLabel(count: number): string {
@@ -33,6 +33,12 @@ export function selectAllComputers(machine: string | null): string {
   return machine === null ? "Select all computers" : `Select all computers on ${machine}`
 }
 
+export function removeManyTitle(count: number): string {
+  return count === 1 ? "Remove 1 computer?" : `Remove ${count} computers?`
+}
+
+export const REMOVE_MANY_DETAIL = "Caudra stops any that run, then deletes their disks and everything on them. This cannot be undone."
+
 export function stopTitle(count: number): string {
   return count === 1 ? "Stop 1 computer?" : `Stop ${count} computers?`
 }
@@ -45,6 +51,7 @@ export function stopDetail(linked: readonly string[]): string {
 /** Why `action` leaves `computer` as it is, null when it acts on it. */
 export function powerSkip(computer: Pick<Computer, "state" | "lifecycle">, action: PowerAction): string | null {
   if (computer.state === "creating") return NOT_READY
+  if (action === "remove") return null
   if (action === "start") return canStart(computer) ? null : ALREADY_RUNNING
   if (kindOf(computer) === "disposable") return DISCARD_INSTEAD
   return isUp(computer) ? null : ALREADY_STOPPED

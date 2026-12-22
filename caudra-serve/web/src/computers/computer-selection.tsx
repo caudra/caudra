@@ -1,122 +1,225 @@
-import { useId, useState } from "react"
-import { DownloadIcon, LoaderCircleIcon, PlayIcon, SquareIcon, XIcon, type LucideIcon } from "lucide-react"
+import { useEffect, useId, useState, type MouseEvent } from "react"
+import { ArrowRightLeftIcon, CopyIcon, CopyPlusIcon, DownloadIcon, LoaderCircleIcon, PlayIcon, SquareIcon, Trash2Icon, XIcon, type LucideIcon } from "lucide-react"
 
 import type { Computer } from "@/computers/api"
 import {
-  CLEAR_SELECTION, outcomeLabel, SELECT_ALL, selectComputer, powerOutcome, powerSkip, powerSummary, SELECTED_COMPUTERS, selectAllComputers, selectedLabel, stopDetail, stopTitle,
-  type PowerAction, type PowerOutcome,
+  CLEAR_SELECTION, outcomeLabel, powerOutcome, powerSkip, powerSummary, REMOVE_MANY_DETAIL, removeManyTitle, SELECT_ALL, SELECTED_COMPUTERS, selectAllComputers, selectComputer,
+  selectedLabel, stopDetail, stopTitle, type PowerAction, type PowerOutcome,
 } from "@/computers/bulk"
+import { chooseAll, NO_SELECTION, prune, range, selectionSummary, toggle, type Chosen, type MachineSelection } from "@/computers/selection"
 import { kindOf, STOP_AND_RESET } from "@/computers/templates"
-import { DISMISS } from "@/computers/text"
+import { DISMISS, isUp } from "@/computers/text"
+import { COPY_AS_NEW, COPY_TO, MOVE_TO } from "@/computers/transfers"
 import { UPDATE, UPDATE_ALL } from "@/computers/updates"
 import type { NodeId } from "@/lib/node"
 import { useApp } from "@/store"
 import { ConfirmAction } from "#web/components/surfaces/confirm-action"
+import { RowMenu, type RowAction } from "#web/components/surfaces/list-card"
 import { Button } from "#web/components/ui/button"
 import { Checkbox } from "#web/components/ui/checkbox"
 import { Label } from "#web/components/ui/label"
-import { START, STOP } from "./parts"
+import { usePhoneLayout } from "#web/hooks/use-mobile"
+import { REMOVE, START, STOP } from "./parts"
 
 const TALL = "pointer-coarse:min-h-11"
+const MORE_ACTIONS = "More actions"
+export const SELECTED_TEMPLATES = "Selected templates"
 
-/** The box that chooses every computer of a machine, and the button that updates them all. */
-export function MachineBar({ machine, computers, chosen, choose, updateAll }: { machine: string | null; computers: readonly Computer[]; chosen: ReadonlySet<string>; choose: (ids: ReadonlySet<string>) => void; updateAll: () => void }) {
+/** The selection across machines' lists, which drops what `shown` no longer holds. */
+export function useMachineSelection(shown: readonly string[]) {
+  const [selection, setSelection] = useState<MachineSelection>(NO_SELECTION)
+  const key = shown.join(" ")
+  useEffect(() => {
+    setSelection((current) => prune(current, new Set(key === "" ? [] : key.split(" "))))
+  }, [key])
+  return {
+    selection,
+    /** Toggles `chosen`, or with `extend` adds the rows of `section` from the last one picked. */
+    pick: (section: readonly string[], chosen: string, extend: boolean) => setSelection((current) => (extend ? range(current, section, chosen) : toggle(current, chosen))),
+    chooseAll: (section: readonly string[], on: boolean) => setSelection((current) => chooseAll(current, section, on)),
+    clear: () => setSelection(NO_SELECTION),
+  }
+}
+
+/** Whether a press on a box extends the range, as Shift does on the Board. */
+function extending(event: MouseEvent): boolean {
+  return event.shiftKey
+}
+
+/** The box that chooses every row of one machine's list, and the button that updates them all. */
+export function MachineBar({ machine, section, selection, chooseAll, updateAll }: { machine: string | null; section: readonly string[]; selection: MachineSelection; chooseAll: (on: boolean) => void; updateAll?: () => void }) {
   const id = useId()
-  const count = computers.filter((computer) => chosen.has(computer.id)).length
-  const all = count === 0 ? false : count === computers.length ? true : "indeterminate"
+  const count = section.filter((key) => selection.keys.has(key)).length
+  const all = count === 0 ? false : count === section.length ? true : "indeterminate"
   return (
     <div className="flex flex-wrap items-center gap-x-4 gap-y-2" data-testid="computers-machine-bar">
-      {computers.length > 0 && (
+      {section.length > 0 && (
         <div className="flex items-center gap-2">
-          <Checkbox id={`${id}-all`} checked={all} onCheckedChange={() => choose(new Set(count < computers.length ? computers.map((computer) => computer.id) : []))} aria-label={selectAllComputers(machine)} className="pointer-coarse:size-5" data-testid="computers-select-all" />
+          <Checkbox id={`${id}-all`} checked={all} onCheckedChange={() => chooseAll(count < section.length)} aria-label={selectAllComputers(machine)} className="pointer-coarse:size-5" data-testid="computers-select-all" />
           <Label htmlFor={`${id}-all`} className="text-sm text-muted-foreground">{count > 0 ? selectedLabel(count) : SELECT_ALL}</Label>
         </div>
       )}
-      <Button size="sm" variant="outline" className={`ml-auto ${TALL}`} onClick={updateAll} data-testid="computers-update-all">
-        <DownloadIcon aria-hidden />
-        {UPDATE_ALL}
-      </Button>
+      {updateAll && (
+        <Button size="sm" variant="outline" className={`ml-auto ${TALL}`} onClick={updateAll} data-testid="computers-update-all">
+          <DownloadIcon aria-hidden />
+          {UPDATE_ALL}
+        </Button>
+      )}
     </div>
   )
 }
 
-/** A computer's box, which chooses it for the bar's actions. */
-export function SelectBox({ name, chosen, choose }: { name: string; chosen: boolean; choose: (on: boolean) => void }) {
-  return <Checkbox checked={chosen} onCheckedChange={(checked) => choose(checked === true)} aria-label={selectComputer(name)} className="mt-2 pointer-coarse:size-5" data-testid="computer-select" />
+/** A row's box. A press toggles the row, and with Shift adds the rows from the last one picked. */
+export function SelectBox({ name, chosen, pick }: { name: string; chosen: boolean; pick: (extend: boolean) => void }) {
+  return (
+    <Checkbox
+      checked={chosen}
+      onClick={(event) => {
+        event.preventDefault()
+        pick(extending(event))
+      }}
+      aria-label={selectComputer(name)}
+      className="mt-2 pointer-coarse:size-5"
+      data-testid="computer-select"
+    />
+  )
 }
 
-/** Update, start and stop for the computers chosen, stuck to the foot of the page, with what each start or stop came to. */
-export function ComputersBulkBar({ node, chosen, update, clear }: { node: NodeId; chosen: Computer[]; update: () => void; clear: () => void }) {
+/** A computer chosen on a machine, as the page lists it. */
+export interface ChosenComputer {
+  node: NodeId
+  machine: string | null
+  computer: Computer
+}
+
+interface BarAction {
+  label: string
+  icon: LucideIcon
+  onClick: () => void
+  action?: PowerAction
+  testId: string
+  destructive?: boolean
+}
+
+/** The bar's actions as buttons, or on a phone the count, a menu of them all, and Clear. */
+function ActionBar({ label, summary, actions, busy, clear }: { label: string; summary: string; actions: BarAction[]; busy: PowerAction | null; clear: () => void }) {
+  const phone = usePhoneLayout()
+  const clearButton = (
+    <Button type="button" size="sm" variant="ghost" className={`shrink-0 ${TALL}`} onClick={clear} data-testid="computers-bulk-clear">
+      <XIcon aria-hidden />
+      {CLEAR_SELECTION}
+    </Button>
+  )
+  const menu: RowAction[] = actions.map(({ label: name, icon, onClick, testId, destructive }) => ({ label: name, icon, onSelect: onClick, testId, destructive, disabled: busy !== null, movesFocus: true }))
+  return (
+    <div role="toolbar" aria-label={label} className="flex flex-wrap items-center gap-1 rounded-xl border bg-card p-1 pl-3 shadow-sm" data-testid="computers-bulk-bar">
+      <span className="shrink-0 text-sm font-medium tabular-nums" aria-live="polite" data-testid="computers-bulk-summary">{summary}</span>
+      <span className="flex-1" />
+      {phone ? (
+        <RowMenu label={MORE_ACTIONS} actions={menu} testId="computers-bulk-more" />
+      ) : (
+        actions.map(({ label: name, icon: Icon, onClick, action, testId, destructive }) => (
+          <Button key={testId} type="button" size="sm" variant="ghost" className={`shrink-0 ${TALL} ${destructive ? "text-destructive hover:text-destructive" : ""}`} disabled={busy !== null} aria-busy={action !== undefined && busy === action} onClick={onClick} data-testid={testId}>
+            {action !== undefined && busy === action ? <LoaderCircleIcon aria-hidden className="animate-spin motion-reduce:animate-none" /> : <Icon aria-hidden />}
+            {name}
+          </Button>
+        ))
+      )}
+      {clearButton}
+    </div>
+  )
+}
+
+/** What a start, stop or remove came to on each computer, by machine. */
+interface Outcomes {
+  action: PowerAction
+  items: { machine: string | null; outcome: PowerOutcome }[]
+}
+
+/** Start, stop, update, move, copy and remove for the computers chosen on any machines, stuck to the foot of the page,
+ * with what each start, stop or remove came to. */
+export function ComputersBulkBar({ chosen, update, move, copy, clear }: { chosen: ChosenComputer[]; update: () => void; move: () => void; copy: () => void; clear: () => void }) {
   const start = useApp((state) => state.startComputer)
   const stop = useApp((state) => state.stopComputer)
+  const remove = useApp((state) => state.removeComputer)
   const [busy, setBusy] = useState<PowerAction | null>(null)
-  const [outcomes, setOutcomes] = useState<{ action: PowerAction; items: PowerOutcome[] } | null>(null)
-  const [confirming, setConfirming] = useState<Computer[] | null>(null)
-  const run = async (action: PowerAction, computers: readonly Computer[]) => {
+  const [outcomes, setOutcomes] = useState<Outcomes | null>(null)
+  const [confirming, setConfirming] = useState<{ action: "stop" | "remove"; computers: ChosenComputer[] } | null>(null)
+  const run = async (action: PowerAction, computers: readonly ChosenComputer[]) => {
     setBusy(action)
     setOutcomes(null)
-    const call = action === "start" ? start : stop
-    const items = await Promise.all(computers.map(async (computer): Promise<PowerOutcome> => {
+    const items = await Promise.all(computers.map(async ({ node, machine, computer }) => {
       const skip = powerSkip(computer, action)
-      if (skip !== null) return { name: computer.name, outcome: "skipped", reason: skip }
-      return powerOutcome(computer.name, await call(node, computer))
+      if (skip !== null) return { machine, outcome: { name: computer.name, outcome: "skipped" as const, reason: skip } }
+      const refusal = action === "start" ? await start(node, computer) : action === "stop" ? await stop(node, computer) : await remove(node, computer, isUp(computer))
+      return { machine, outcome: powerOutcome(computer.name, refusal) }
     }))
     setBusy(null)
     setOutcomes({ action, items })
   }
+  const resets = (computers: readonly ChosenComputer[]) => computers.filter(({ computer }) => kindOf(computer) === "linked" && powerSkip(computer, "stop") === null)
   const stopping = () => {
-    const linked = chosen.filter((computer) => kindOf(computer) === "linked" && powerSkip(computer, "stop") === null)
-    if (linked.length > 0) setConfirming(chosen)
+    if (resets(chosen).length > 0) setConfirming({ action: "stop", computers: chosen })
     else void run("stop", chosen)
   }
-  const linkedNames = (confirming ?? []).filter((computer) => kindOf(computer) === "linked" && powerSkip(computer, "stop") === null).map((computer) => computer.name)
-  const shown = outcomes?.items.filter((item) => item.outcome !== "done") ?? []
-  const button = (label: string, Icon: LucideIcon, onClick: () => void, action?: PowerAction, testId?: string) => (
-    <Button type="button" size="sm" variant="ghost" className={`shrink-0 ${TALL}`} disabled={busy !== null} aria-busy={action !== undefined && busy === action} onClick={onClick} data-testid={testId}>
-      {action !== undefined && busy === action ? <LoaderCircleIcon aria-hidden className="animate-spin motion-reduce:animate-none" /> : <Icon aria-hidden />}
-      {label}
-    </Button>
-  )
+  const manyMachines = new Set(chosen.map((item) => item.node)).size > 1
+  const shown = outcomes?.items.filter((item) => item.outcome.outcome !== "done") ?? []
+  const actions: BarAction[] = [
+    { label: START, icon: PlayIcon, onClick: () => void run("start", chosen), action: "start", testId: "computers-bulk-start" },
+    { label: STOP, icon: SquareIcon, onClick: stopping, action: "stop", testId: "computers-bulk-stop" },
+    { label: UPDATE, icon: DownloadIcon, onClick: update, testId: "computers-bulk-update" },
+    { label: MOVE_TO, icon: ArrowRightLeftIcon, onClick: move, testId: "computers-bulk-move" },
+    { label: COPY_TO, icon: CopyIcon, onClick: copy, testId: "computers-bulk-copy" },
+    { label: REMOVE, icon: Trash2Icon, onClick: () => setConfirming({ action: "remove", computers: chosen }), action: "remove", testId: "computers-bulk-remove", destructive: true },
+  ]
+  const asking = confirming?.computers ?? []
   return (
     <div className="sticky bottom-0 z-10 -mx-1 flex flex-col gap-2 bg-background/95 px-1 pt-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] backdrop-blur supports-backdrop-filter:bg-background/80">
       {outcomes && (
         <div className="flex flex-col gap-1 rounded-lg border bg-card p-2 pl-3 text-sm" data-testid="computers-bulk-outcomes">
           <div className="flex items-center gap-2">
-            <span role="status" className="flex-1">{powerSummary(outcomes.action, outcomes.items)}</span>
+            <span role="status" className="flex-1">{powerSummary(outcomes.action, outcomes.items.map((item) => item.outcome))}</span>
             <Button size="sm" variant="ghost" className={TALL} onClick={() => setOutcomes(null)}>{DISMISS}</Button>
           </div>
           {shown.length > 0 && (
             <ul className="flex flex-col gap-0.5 text-xs">
-              {shown.map((item) => (
-                <li key={item.name} className="flex flex-wrap gap-x-2" data-testid="computers-bulk-outcome" data-computer={item.name} data-outcome={item.outcome}>
-                  <span className="font-medium break-all">{item.name}</span>
-                  <span className={item.outcome === "failed" ? "text-destructive" : "text-muted-foreground"}>{outcomeLabel(outcomes.action, item.outcome)}{item.reason && `: ${item.reason}`}</span>
+              {shown.map(({ machine, outcome }, index) => (
+                <li key={index} className="flex flex-wrap gap-x-2" data-testid="computers-bulk-outcome" data-computer={outcome.name} data-outcome={outcome.outcome}>
+                  <span className="font-medium break-all">{outcome.name}</span>
+                  {manyMachines && machine && <span className="text-muted-foreground">{machine}</span>}
+                  <span className={outcome.outcome === "failed" ? "text-destructive" : "text-muted-foreground"}>{outcomeLabel(outcomes.action, outcome.outcome)}{outcome.reason && `: ${outcome.reason}`}</span>
                 </li>
               ))}
             </ul>
           )}
         </div>
       )}
-      <div role="toolbar" aria-label={SELECTED_COMPUTERS} className="flex flex-wrap items-center gap-1 rounded-xl border bg-card p-1 pl-3 shadow-sm" data-testid="computers-bulk-bar">
-        <span className="shrink-0 text-sm font-medium tabular-nums" aria-live="polite">{selectedLabel(chosen.length)}</span>
-        <span className="flex-1" />
-        {button(UPDATE, DownloadIcon, update, undefined, "computers-bulk-update")}
-        {button(START, PlayIcon, () => void run("start", chosen), "start", "computers-bulk-start")}
-        {button(STOP, SquareIcon, stopping, "stop", "computers-bulk-stop")}
-        {button(CLEAR_SELECTION, XIcon, clear, undefined, "computers-bulk-clear")}
-      </div>
+      <ActionBar label={SELECTED_COMPUTERS} summary={selectionSummary(chosen, "computer")} actions={actions} busy={busy} clear={clear} />
       <ConfirmAction
-        title={stopTitle(confirming?.length ?? 0)}
-        detail={stopDetail(linkedNames)}
-        confirm={STOP_AND_RESET}
+        title={confirming?.action === "remove" ? removeManyTitle(asking.length) : stopTitle(asking.length)}
+        detail={confirming?.action === "remove" ? REMOVE_MANY_DETAIL : stopDetail(resets(asking).map(({ computer }) => computer.name))}
+        confirm={confirming?.action === "remove" ? REMOVE : STOP_AND_RESET}
         open={confirming !== null}
         onOpenChange={(open) => { if (!open) setConfirming(null) }}
         onConfirm={() => {
-          if (confirming) void run("stop", confirming)
+          if (confirming) void run(confirming.action, confirming.computers)
           setConfirming(null)
         }}
-        testId="computers-bulk-stop-confirm"
+        testId={confirming?.action === "remove" ? "computers-bulk-remove-confirm" : "computers-bulk-stop-confirm"}
       />
+    </div>
+  )
+}
+
+/** Copy to another machine, as a mirror or as a template of its own, for the templates chosen on any machines. */
+export function TemplatesBulkBar({ chosen, copy, fork, clear }: { chosen: Chosen[]; copy: () => void; fork: () => void; clear: () => void }) {
+  const actions: BarAction[] = [
+    { label: COPY_TO, icon: CopyIcon, onClick: copy, testId: "templates-bulk-copy" },
+    { label: COPY_AS_NEW, icon: CopyPlusIcon, onClick: fork, testId: "templates-bulk-fork" },
+  ]
+  return (
+    <div className="sticky bottom-0 z-10 -mx-1 bg-background/95 px-1 pt-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] backdrop-blur supports-backdrop-filter:bg-background/80">
+      <ActionBar label={SELECTED_TEMPLATES} summary={selectionSummary(chosen, "template")} actions={actions} busy={null} clear={clear} />
     </div>
   )
 }

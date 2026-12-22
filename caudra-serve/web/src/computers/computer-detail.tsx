@@ -33,6 +33,7 @@ import { PendingCopyNotice } from "./copy-dialog"
 import { FirewallButton, useFirewallOf } from "./firewall-sheet"
 import { DraftNotice, KindPills, useTemplateOf } from "./lifecycle"
 import { ComputerActions, ComputerLogs, ComputerStatePill, CreationProgress, FailedCreateCard, FailedRead, NextStartPill } from "./parts"
+import { useTransferHold } from "./held"
 import { ChangeSizeDialog } from "./size-dialog"
 
 export const ALL_COMPUTERS = "All computers"
@@ -164,6 +165,12 @@ function DetailsSection({ node, computer, images, changeAdmin }: { node: NodeId;
   )
 }
 
+/** The page's actions, none while a transfer holds the computer. */
+function HeaderActions({ node, computer, removed }: { node: NodeId; computer: Computer; removed: () => void }) {
+  const held = useTransferHold(node, computer)
+  return <ComputerActions node={node} computer={computer} layout="header" removed={removed} locked={held?.detail} />
+}
+
 /** Computer `name` on `node`: its state and actions, its terminals, its desktop when it has one, the end of its logs, and
  * what it was created with. While `node` is offline, only what it was created with, as last listed. */
 export function ComputerDetailPage({ node, name }: { node: NodeId; name: string }) {
@@ -201,7 +208,7 @@ export function ComputerDetailPage({ node, name }: { node: NodeId; name: string 
             title={computer.name}
             topic="computers"
             description={`${imageText(computer, images)} · ${resourcesText(computer)}`}
-            actions={<ComputerActions node={node} computer={computer} layout="header" removed={() => void navigate({ to: COMPUTERS_PATH })} />}
+            actions={<HeaderActions node={node} computer={computer} removed={() => void navigate({ to: COMPUTERS_PATH })} />}
           />
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground" data-testid="computer-meta">
             <ComputerStatePill computer={computer} />

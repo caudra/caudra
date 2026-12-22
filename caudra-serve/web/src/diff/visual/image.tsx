@@ -6,7 +6,7 @@ import { highlightImages, highlightRefusal, pixelRefusal } from "#web/binary/hig
 import { imageSize, MAX_IMAGE_PIXELS, svgSize } from "#web/binary/image-size"
 import { sideBytes, SIDES, type BinarySideName, type BinarySource } from "#web/binary/source"
 import { ToggleGroup, ToggleGroupItem } from "#web/components/ui/toggle-group"
-import { formatBytes } from "#web/lib/bytes"
+import { formatBytes } from "@/lib/bytes"
 import { svgDataUrl } from "#web/media/client"
 import { errorMessage } from "@/lib/error-message"
 import { previewKind } from "@/media/model"

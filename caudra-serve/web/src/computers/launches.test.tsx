@@ -59,7 +59,7 @@ function system(id: number, version: number): TemplateSystem {
   return { id, template: TEMPLATE_ID, version, state: "published", parent: null, size_bytes: 1 << 30, notes: "", sealed_ms: id, published_ms: id, references: [] }
 }
 
-const TEMPLATE: Template = { id: TEMPLATE_ID, name: DRAFT, current: 2, revision: 9, created_ms: 1, systems: [system(1, 1), system(2, 2)] }
+const TEMPLATE: Template = { id: TEMPLATE_ID, name: DRAFT, current: 2, revision: 9, created_ms: 1, source: "local", mirrors: [], systems: [system(1, 1), system(2, 2)] }
 const SUPPORTED = { protocol: 1, supported: true, launches: LAUNCH_PROTOCOL, templates: [TEMPLATE] }
 
 const testId = (id: string, within: ParentNode = document) => within.querySelector<HTMLElement>(`[data-testid="${id}"]`)

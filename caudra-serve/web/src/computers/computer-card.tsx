@@ -1,6 +1,6 @@
-import { useState } from "react"
+import { useState, type DragEvent } from "react"
 import { useNavigate } from "@tanstack/react-router"
-import { LoaderCircleIcon, MonitorIcon } from "lucide-react"
+import { ArrowRightLeftIcon, LoaderCircleIcon, MonitorIcon } from "lucide-react"
 
 import type { Computer, ComputerImage } from "@/computers/api"
 import { COPYING } from "@/computers/launches"
@@ -19,6 +19,7 @@ import { FirewallButton } from "./firewall-sheet"
 import { KindPills, useTemplateOf } from "./lifecycle"
 import { ComputerActions, ComputerStatePill, CreationProgress, NextStartPill } from "./parts"
 import { ChangeSizeDialog } from "./size-dialog"
+import { useTransferHold } from "./held"
 
 export const DESKTOP = "Desktop"
 export const OFFLINE = "Offline"
@@ -29,15 +30,23 @@ function usedText(computer: Computer) {
   return computer.used_ms > 0 ? <span>Used <When at={computer.used_ms} /></span> : null
 }
 
-/** Whether a row is chosen for the actions on many computers, and how to choose it. */
+/** Whether a row is chosen for the actions on many computers, and how to choose it: alone, or with `extend` the rows from
+ * the last one picked. */
 export interface RowSelection {
   chosen: boolean
-  choose: (on: boolean) => void
+  pick: (extend: boolean) => void
+}
+
+/** Starting and ending a drag of the row onto another machine's heading. */
+export interface RowDrag {
+  start: (event: DragEvent<HTMLElement>) => void
+  end: () => void
 }
 
 /** A computer's row, which opens it and offers its actions only while its machine is `reachable`. With `selection`, a box
- * chooses it. */
-export function ComputerCard({ node, computer, images, reachable, selection }: { node: NodeId; computer: Computer; images: ComputerImage[] | null; reachable: boolean; selection?: RowSelection }) {
+ * chooses it, and with `drag` it can be dropped on another machine's heading. While a transfer holds it, it says so and
+ * offers no action. */
+export function ComputerCard({ node, computer, images, reachable, selection, drag }: { node: NodeId; computer: Computer; images: ComputerImage[] | null; reachable: boolean; selection?: RowSelection; drag?: RowDrag }) {
   const navigate = useNavigate()
   const [sizing, setSizing] = useState(false)
   const [admin, setAdmin] = useState(false)
@@ -46,13 +55,15 @@ export function ComputerCard({ node, computer, images, reachable, selection }: {
   const keeps = keepsText(kindOf(computer))
   const copying = useApp((state) => (state.copyingComputers[node] ?? []).includes(computer.id))
   const updating = useApp((state) => isUpdating(nodeUpdate(state, node)?.job, computer.id))
+  const held = useTransferHold(node, computer)
+  const stuck = held?.mark.kind === "outgoing" && held.mark.mode === null
   return (
     <ListCard
       icon={MonitorIcon}
       title={computer.name}
       onOpen={reachable ? () => void navigate({ to: "/hub/computers/$node/$name", params: { node, name: computer.name } }) : undefined}
       wholeCard
-      leading={selection && <SelectBox name={computer.name} chosen={selection.chosen} choose={selection.choose} />}
+      leading={selection && <SelectBox name={computer.name} chosen={selection.chosen} pick={selection.pick} />}
       pills={
         <>
           <ComputerStatePill computer={computer} />
@@ -62,7 +73,8 @@ export function ComputerCard({ node, computer, images, reachable, selection }: {
           {computer.state !== "creating" && <FirewallButton node={node} computer={computer} reachable={reachable} />}
           {copying && <StatusPill size="sm" tone="busy" icon={LoaderCircleIcon} spin label={COPYING} data-testid="computer-copying" />}
           {updating && <StatusPill size="sm" tone="busy" icon={LoaderCircleIcon} spin label={UPDATING} data-testid="computer-updating" />}
-          {reachable && <ComputerActions node={node} computer={computer} layout="row" changeSize={() => setSizing(true)} changeAdmin={() => setAdmin(true)} />}
+          {held && <StatusPill size="sm" tone={stuck ? "warn" : "busy"} icon={stuck ? ArrowRightLeftIcon : LoaderCircleIcon} spin={!stuck} label={held.label} data-testid="computer-transfer" data-kind={held.mark.kind} />}
+          {reachable && <ComputerActions node={node} computer={computer} layout="row" changeSize={() => setSizing(true)} changeAdmin={() => setAdmin(true)} locked={held?.detail} />}
         </>
       }
       meta={
@@ -77,6 +89,9 @@ export function ComputerCard({ node, computer, images, reachable, selection }: {
       }
       data-testid="computer-row"
       data-computer={computer.name}
+      draggable={drag !== undefined}
+      onDragStart={drag?.start}
+      onDragEnd={drag?.end}
     >
       {reachable && <CreationProgress computer={computer} image={imageText(computer, images)} className="mt-2" />}
       {reachable && <PendingCopyNotice node={node} computer={computer} className="mt-2" />}

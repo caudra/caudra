@@ -4,7 +4,7 @@ import { createRoot, type Root } from "react-dom/client"
 
 import { CapturesButton, DOWNLOAD_CAPTURE, OPEN_TRACE, type CaptureActions } from "#web/browser/captures"
 import { RECORDING, WRITING, captureLine } from "#web/browser/model"
-import { formatBytes } from "#web/lib/bytes"
+import { formatBytes } from "@/lib/bytes"
 import { capturesSchema, type Capture } from "@/browser/schema"
 
 declare global {

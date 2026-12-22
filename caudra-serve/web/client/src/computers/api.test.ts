@@ -67,7 +67,7 @@ test("missing size and archive routes mean an outdated node, not a missing compu
 })
 
 const TEMPLATES = `${computersPath(LINKED)}/_templates`
-const TEMPLATE = { id: "cmp_draft", name: "web-dev", current: null, revision: 2, created_ms: 1, systems: [] }
+const TEMPLATE = { id: "cmp_draft", name: "web-dev", current: null, revision: 2, created_ms: 1, systems: [], source: "local" as const, mirrors: [] }
 
 test.each([400, 404, 405])("a node that answers %i for templates is too old for them", async (status) => {
   const old = computersApi(async () => Response.json({ error: "no computer named _templates", reason: "not_found" }, { status }), STORAGE, LINKED)

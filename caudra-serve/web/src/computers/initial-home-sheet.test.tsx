@@ -57,7 +57,7 @@ const draft: Computer = {
   lifecycle: { kind: "draft", template: TEMPLATE_ID, pinned: null, system: null, boot: BOOT, revision: 4, pending: null, deadline_ms: null },
 }
 const candidate: TemplateSystem = { id: 3, template: TEMPLATE_ID, version: null, state: "tested", parent: null, size_bytes: 1 << 30, notes: "", sealed_ms: 3, published_ms: null, references: [] }
-const template: Template = { id: TEMPLATE_ID, name: DRAFT, current: null, revision: REVISION, created_ms: 1, systems: [candidate] }
+const template: Template = { id: TEMPLATE_ID, name: DRAFT, current: null, revision: REVISION, created_ms: 1, source: "local", mirrors: [], systems: [candidate] }
 
 const testId = (id: string, within: ParentNode = document) => within.querySelector<HTMLElement>(`[data-testid="${id}"]`)
 const all = (id: string, within: ParentNode = document) => [...within.querySelectorAll<HTMLElement>(`[data-testid="${id}"]`)]

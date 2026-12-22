@@ -363,7 +363,7 @@ test("a bare 404 on the computers is a server that runs none, and on one compute
 
 const TEMPLATES = `${LIST}/_templates`
 const DRAFT = "web-dev"
-const READY_TEMPLATES = { protocol: 1, supported: true, templates: [{ id: `cmp_${DRAFT}`, name: DRAFT, current: null, revision: 2, created_ms: 1, systems: [] }] }
+const READY_TEMPLATES = { protocol: 1, supported: true, templates: [{ id: `cmp_${DRAFT}`, name: DRAFT, current: null, revision: 2, created_ms: 1, systems: [], source: "local" as const, mirrors: [] }] }
 
 function draft(state: Computer["state"] = RUNNING): Computer {
   return { ...computer(DRAFT, state), lifecycle: { kind: "draft", template: `cmp_${DRAFT}`, pinned: null, system: null, boot: 5, revision: 1, pending: null, deadline_ms: null } }

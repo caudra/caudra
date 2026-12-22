@@ -4,7 +4,7 @@ import { toast } from "sonner"
 
 import { byteLength, draftRefusal, type Draft } from "@/composer/draft"
 import { EDIT_PASTE_TITLE, holdsChip, linesLabel, replacePaste, spliced } from "@/composer/pastes"
-import { formatBytes } from "#web/lib/bytes"
+import { formatBytes } from "@/lib/bytes"
 import { Button } from "#web/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "#web/components/ui/dialog"
 import { editField } from "#web/composer/paste-field"

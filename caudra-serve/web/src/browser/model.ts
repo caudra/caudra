@@ -2,7 +2,7 @@ import type { Project } from "@/projects/api"
 import type { BrowserStatus, Capture, CaptureKind, InstallProgress, ServerMessage, Tab } from "@/browser/schema"
 import { within } from "@/lib/paths"
 import type { Transfer } from "#web/components/surfaces/transfer-progress-model"
-import { formatBytes } from "#web/lib/bytes"
+import { formatBytes } from "@/lib/bytes"
 
 export const INCOGNITO = "Incognito"
 const BLOCKED_COUNT_CAP = 999

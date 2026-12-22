@@ -4,7 +4,7 @@ import { toast } from "sonner"
 
 import { StatusPill } from "#web/components/surfaces/status-pill"
 import { Popover, PopoverBody, PopoverContent, PopoverDescription, PopoverHeader, PopoverTitle, PopoverTrigger } from "#web/components/ui/popover"
-import { formatBytes } from "#web/lib/bytes"
+import { formatBytes } from "@/lib/bytes"
 import { downloadUrl, mediaError } from "#web/media/client"
 import { relativeTime } from "@/apps/text"
 import type { Capture } from "@/browser/schema"

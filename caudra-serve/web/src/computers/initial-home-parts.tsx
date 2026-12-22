@@ -5,7 +5,7 @@ import { EXCLUDED, EXCLUDED_IMPORT, EXCLUDED_INITIAL, EXECUTABLE, FOLDER, folder
 import { ServerText } from "#web/components/server-text"
 import { StatusPill } from "#web/components/surfaces/status-pill"
 import { Button } from "#web/components/ui/button"
-import { formatBytes } from "#web/lib/bytes"
+import { formatBytes } from "@/lib/bytes"
 
 const ROOT = "~"
 

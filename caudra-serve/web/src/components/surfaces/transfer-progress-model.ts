@@ -1,4 +1,4 @@
-import { formatBytes } from "#web/lib/bytes"
+import { formatBytes } from "@/lib/bytes"
 
 /** The most often the text line changes, so the numbers stay readable. */
 export const TEXT_EVERY_MS = 1000

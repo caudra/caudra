@@ -1,6 +1,6 @@
 import { useId } from "react"
 
-import { formatBytes } from "#web/lib/bytes"
+import { formatBytes } from "@/lib/bytes"
 import type { BinarySideInfo } from "./source"
 
 export const BINARY_CHANGED = "Binary file changed. A text diff is not available."

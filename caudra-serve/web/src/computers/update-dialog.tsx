@@ -97,7 +97,7 @@ function PlanStep({ node, request, started }: { node: NodeId; request: UpdateReq
   )
 }
 
-function PlanView({ plan }: { plan: UpdatePlan }) {
+export function PlanView({ plan }: { plan: UpdatePlan }) {
   return (
     <>
       <p data-testid="computer-update-summary">{plan.targets.length === 0 ? NOTHING_TO_UPDATE : planSummary(plan)}</p>
