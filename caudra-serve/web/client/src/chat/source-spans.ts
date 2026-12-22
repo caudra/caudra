@@ -3,8 +3,9 @@ import type { Properties, Root, RootContent } from "hast"
 export const SOURCE_START = "data-source-start"
 export const SOURCE_END = "data-source-end"
 export const SOURCE_ATOMIC = "data-source-atomic"
+export const SOURCE_TABLE = "data-source-table"
 /** Elements a copy takes whole, since part of one is not Markdown that draws the same. */
-const ATOMIC_TAGS = new Set(["a", "img", "input", "pre", "sup", "table"])
+const ATOMIC_TAGS = new Set(["a", "img", "input", "pre", "sup"])
 const MATH_CLASSES = new Set(["math-inline", "math-display"])
 
 function atomic(tagName: string, properties: Properties): boolean {
@@ -20,6 +21,7 @@ function stamp(node: Root | RootContent, base: number) {
       node.properties.dataSourceStart = base + start
       node.properties.dataSourceEnd = base + end
       if (atomic(node.tagName, node.properties)) node.properties.dataSourceAtomic = true
+      if (node.tagName === "table") node.properties.dataSourceTable = true
     }
   }
   if ("children" in node) for (const child of node.children) stamp(child, base)
@@ -39,5 +41,6 @@ export function sourceAttributes(properties: Properties | undefined) {
     [SOURCE_START]: properties?.dataSourceStart as number | undefined,
     [SOURCE_END]: properties?.dataSourceEnd as number | undefined,
     [SOURCE_ATOMIC]: properties?.dataSourceAtomic === undefined ? undefined : true,
+    [SOURCE_TABLE]: properties?.dataSourceTable === undefined ? undefined : true,
   }
 }

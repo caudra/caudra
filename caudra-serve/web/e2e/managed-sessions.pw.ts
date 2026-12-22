@@ -7,8 +7,10 @@ import { promisify } from "node:util"
 import { STOPPED_PLACEHOLDER } from "../client/src/headless/composer"
 import { SESSION_HOSTS_PATH, STOP_HOST, type SessionHosts } from "../client/src/sessions/hosts"
 import { startSession } from "./actions"
+import { runtime, signIn } from "./linked-machine"
 import { appAction } from "./menus"
-import { HOLD_DONE, HOLD_PROMPT, HOLD_STATUS, SMOKE_PROMPT, SMOKE_REPLY } from "./model"
+import { HOLD_DONE, HOLD_PROMPT, HOLD_STATUS, SMOKE_PROMPT, SMOKE_REPLY, STREAM_PROMPT } from "./model"
+import { expectStreamingReply } from "./timeline"
 
 const exec = promisify(execFile)
 const DEVICE_TOKEN = "caudra-device-token"
@@ -27,6 +29,15 @@ function hosts(page: Page): Promise<SessionHosts> {
 async function hostOf(page: Page, sessionId: string) {
   return (await hosts(page)).hosts.find((host) => host.session === sessionId) ?? null
 }
+
+test("a session holder's reply grows before the turn ends", async ({ page }) => {
+  const hub = await runtime()
+  await signIn(page, hub)
+  const sessionId = (await startSession(page, hub.project, STREAM_PROMPT)).split("/").at(-1)!
+  await expectStreamingReply(page.getByTestId("chat"), async () => {
+    await expect.poll(() => hostOf(page, sessionId)).toMatchObject({ state: "running", busy: true })
+  })
+})
 
 /** Started with `bun e2e/run.ts e2e/managed-sessions.pw.ts`, which turns session hosts on for this server alone. */
 test("stopped hosts leave Manage and reopen with the chat and its draft", async ({ page }, info) => {

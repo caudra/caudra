@@ -5,6 +5,7 @@ type ScriptedCall = { name: string } & ({ arguments: Record<string, unknown> } |
 export interface ScriptedTurn {
   hold?: boolean
   text?: string
+  parts?: string[]
   thinking?: string
   tool?: ScriptedCall
   /** Calls made together in one response, in place of `tool`. */
@@ -26,6 +27,12 @@ export const IMAGE_REPLY = "The pasted image reached the scripted model."
 export const HOLD_PROMPT = "Hold this composer turn until released."
 export const HOLD_STATUS = "The composer test turn is waiting for release."
 export const HOLD_DONE = "The held turn has finished."
+export const STREAM_PROMPT = "Write the checkpoints in one continuous answer."
+export const STREAM_PARTS = [
+  "First checkpoint.",
+  "\n\n" + Array.from({ length: 32 }, (_, i) => `Another line of the long reply at step ${i}.`).join("\n\n") + "\n\nSecond checkpoint.",
+  "\n\nFinal checkpoint.",
+]
 export const STEER_PROMPT = "Use this steering instruction in the active turn."
 export const STEER_REPLY = "The steering instruction reached the active turn."
 export const QUEUE_PROMPT = "Run the edited composer follow-up."
@@ -678,6 +685,7 @@ export const SCENARIOS: Scenario[] = [{
     { text: W8B_MARKDOWN },
   ] },
   { prompt: HOLD_PROMPT, turns: [{ text: HOLD_STATUS, hold: true, tool: { name: "file_read", arguments: { filePath: "fixture.txt" } } }, { text: HOLD_DONE }] },
+  { prompt: STREAM_PROMPT, turns: [{ parts: STREAM_PARTS }] },
   { prompt: STEER_PROMPT, turns: [{ text: STEER_REPLY }] },
   { prompt: QUEUE_PROMPT, turns: [{ text: QUEUE_REPLY }] },
   { prompt: QUEUE_SECOND_PROMPT, turns: [{ text: QUEUE_SECOND_REPLY }] },
@@ -870,12 +878,15 @@ export function scriptedModel(record: (entry: unknown) => void) {
           const send = (delta: unknown, finish_reason: string | null = null) => controller.enqueue(encoder.encode(`data: ${JSON.stringify({ id: "scripted", object: "chat.completion.chunk", model: "scripted", choices: [{ index: 0, delta, finish_reason }] })}\n\n`))
           send({ role: "assistant" })
           if (turn.thinking) send({ reasoning_content: turn.thinking })
-          for (const word of turn.text?.match(/\S+\s*/g) ?? []) send({ content: word })
           const released = () => new Promise<void>((resolve) => {
             const release = () => { held.delete(release); request.signal.removeEventListener("abort", release); resolve() }
             held.add(release)
             request.signal.addEventListener("abort", release, { once: true })
           })
+          for (const [index, part] of (turn.parts ?? [turn.text ?? ""]).entries()) {
+            if (index > 0) await released()
+            for (const content of part.match(/\s+|\S+\s*/g) ?? []) send({ content })
+          }
           if (turn.hold) await released()
           const calls = turn.tools ?? (turn.tool ? [turn.tool] : [])
           const order = ++requests

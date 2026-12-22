@@ -5,10 +5,11 @@ import { promisify } from "node:util"
 
 import { lastLogged, loggedSince, startSession } from "./actions"
 import { finger } from "./finger"
-import { HOLD_PROMPT, HOLD_STATUS, IMAGE_PROMPT, IMAGE_REPLY, QUEUE_PROMPT, QUEUE_REPLY, STEER_PROMPT, STEER_REPLY } from "./model"
+import { runtime, signIn } from "./linked-machine"
+import { HOLD_PROMPT, HOLD_STATUS, IMAGE_PROMPT, IMAGE_REPLY, QUEUE_PROMPT, QUEUE_REPLY, STEER_PROMPT, STEER_REPLY, STREAM_PROMPT } from "./model"
 import { LIST_TOP_PX } from "../client/src/chat/follow"
 import { chooseTab, openNewTab } from "./tabs"
-import { backToLatest, revealEarlier, shoot } from "./timeline"
+import { backToLatest, expectStreamingReply, revealEarlier, shoot } from "./timeline"
 
 const CODE_LINES = 2100
 const DELTAS = 12
@@ -142,6 +143,13 @@ async function followsGrowth(page: Page) {
   await expect(page.getByText("Growing paragraph 29.", { exact: true })).toBeVisible()
   await expect.poll(() => page.getByTestId("message-list").evaluate((node) => node.scrollHeight - node.clientHeight - node.scrollTop)).toBeLessThanOrEqual(BOTTOM_SLOP_PX)
 }
+
+test("a saved reply grows before the turn ends", async ({ page }) => {
+  const hub = await runtime()
+  await signIn(page, hub)
+  await startSession(page, hub.project, STREAM_PROMPT)
+  await expectStreamingReply(page.getByTestId("chat"))
+})
 
 test("wheeling back to the bottom resumes following new rows and stream growth", async ({ page }) => {
   await start(page)

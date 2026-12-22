@@ -17,6 +17,9 @@ use unicode_width::UnicodeWidthChar;
 
 use crate::selection::{ScreenSelection, col_range, line_chars, wrap_breaks};
 
+const CELL_SEPARATOR: char = '\t';
+const ROW_SEPARATOR: char = '\n';
+
 /// Provenance for one painted line. `spans` is parallel to the line's
 /// ratatui spans.
 #[derive(Clone, Debug, Default)]
@@ -52,7 +55,10 @@ impl LineProvenance {
                     bridged(group.iter().flat_map(|row| &row.spans).filter_map(
                         |span| match span {
                             SpanSource::Range(source) => Some(source.range.clone()),
-                            SpanSource::Chrome | SpanSource::Unknown => None,
+                            SpanSource::Chrome
+                            | SpanSource::Unknown
+                            | SpanSource::Cell(_)
+                            | SpanSource::TableBorder => None,
                         },
                     ));
                 for row in group {
@@ -242,12 +248,25 @@ impl Provenance {
     /// bold text, which `source_text` would break onto a line of its own.
     fn swept_source(&self, lines: &[Line<'_>], covered: &[Option<Range<usize>>]) -> Option<String> {
         let whole = |index: usize| covered[index] == Some(0..char_count(&lines[index]));
-        let mut ranges: Vec<Range<u32>> = Vec::new();
+        let mut ranges = Vec::new();
+        let mut sweeps = Vec::new();
         let mut index = 0;
         while let Some(first) = (index..lines.len()).find(|&at| covered[at].is_some()) {
+            let row = &self.lines[first];
+            if row
+                .spans
+                .iter()
+                .any(|span| matches!(span, SpanSource::Cell(_) | SpanSource::TableBorder))
+            {
+                if let Some(chars) = covered[first].as_ref() {
+                    sweep_cells(&lines[first], row, chars, &mut ranges, &mut sweeps);
+                }
+                index = first + 1;
+                continue;
+            }
             let run = self.block_lines(first);
             index = run.end;
-            let block = self.lines[first].line.as_ref();
+            let block = row.line.as_ref();
             if let Some(range) = block
                 && run.clone().all(whole)
             {
@@ -265,7 +284,28 @@ impl Provenance {
                 None => ranges.extend(spans),
             }
         }
-        Some(render::source_text(&self.source, ranges))
+        sweeps.retain(|sweep| !sweep.opened || !sweep.closed);
+        if sweeps.is_empty() {
+            return Some(render::source_text(&self.source, ranges));
+        }
+        let mut tables = sweeps.into_iter().peekable();
+        let mut text = String::new();
+        for range in render::merge_source_ranges(&self.source, ranges) {
+            if !text.is_empty() {
+                text.push(ROW_SEPARATOR);
+            }
+            let mut start = range.start;
+            while let Some(table) = tables.next_if(|table| table.table.end <= range.end) {
+                text.push_str(
+                    self.source
+                        .get(start as usize..table.table.start as usize)?,
+                );
+                start = table.table.end;
+                table.append_to(&mut text);
+            }
+            text.push_str(self.source.get(start as usize..range.end as usize)?);
+        }
+        Some(text)
     }
 
     /// The lines the block painted on line `index` was broken onto: its
@@ -291,6 +331,89 @@ fn char_count(line: &Line<'_>) -> usize {
 /// One slice from the first byte `spans` cover to the last.
 fn bridged(spans: impl Iterator<Item = Range<u32>>) -> Option<Range<u32>> {
     spans.reduce(|a, b| a.start.min(b.start)..a.end.max(b.end))
+}
+
+#[derive(Default)]
+struct TableSweep<'a> {
+    table: Range<u32>,
+    opened: bool,
+    closed: bool,
+    fragments: Vec<Fragment<'a>>,
+}
+
+struct Fragment<'a> {
+    cell: (u32, u32),
+    offset: u32,
+    text: &'a str,
+}
+
+impl TableSweep<'_> {
+    fn append_to(mut self, out: &mut String) {
+        self.fragments
+            .sort_unstable_by_key(|fragment| (fragment.cell, fragment.offset));
+        let mut previous = None;
+        let mut end = 0;
+        for Fragment { cell, offset, text } in self.fragments {
+            if let Some((row, column)) = previous {
+                if row != cell.0 {
+                    out.push(ROW_SEPARATOR);
+                } else if column != cell.1 {
+                    out.push(CELL_SEPARATOR);
+                } else {
+                    out.extend(iter::repeat_n(' ', offset.saturating_sub(end) as usize));
+                }
+            }
+            out.push_str(text);
+            end = offset + text.len() as u32;
+            previous = Some(cell);
+        }
+    }
+}
+
+fn sweep_cells<'a>(
+    line: &'a Line<'_>,
+    provenance: &LineProvenance,
+    covered: &Range<usize>,
+    ranges: &mut Vec<Range<u32>>,
+    sweeps: &mut Vec<TableSweep<'a>>,
+) {
+    let mut at = 0usize;
+    for (span, source) in line.spans.iter().zip(&provenance.spans) {
+        let start = at;
+        at += span.content.chars().count();
+        let SpanSource::Cell(cell) = source else {
+            continue;
+        };
+        let (low, high) = (covered.start.max(start), covered.end.min(at));
+        if low > high || (low == high && !span.content.is_empty()) {
+            continue;
+        }
+        if sweeps.last().is_none_or(|sweep| sweep.table != cell.table) {
+            ranges.push(cell.table.clone());
+            sweeps.push(TableSweep {
+                table: cell.table.clone(),
+                ..TableSweep::default()
+            });
+        }
+        let Some(sweep) = sweeps.last_mut() else {
+            return;
+        };
+        sweep.opened |= cell.opens && low == start;
+        sweep.closed |= cell.closes && high == at;
+        let from = char_byte(&span.content, low - start);
+        let to = char_byte(&span.content, high - start);
+        sweep.fragments.push(Fragment {
+            cell: (cell.row, cell.column),
+            offset: cell.offset + from as u32,
+            text: &span.content[from..to],
+        });
+    }
+}
+
+fn char_byte(text: &str, index: usize) -> usize {
+    text.char_indices()
+        .nth(index)
+        .map_or(text.len(), |(byte, _)| byte)
 }
 
 /// Char index at which each display row of a wrapped line starts.
@@ -372,12 +495,7 @@ fn span_byte(line: &Line<'_>, provenance: &LineProvenance, index: usize) -> Opti
         if !source.verbatim {
             return None;
         }
-        let byte = span
-            .content
-            .char_indices()
-            .nth(index - at)
-            .map_or(span.content.len(), |(byte, _)| byte) as u32;
-        return Some(source.range.start + byte);
+        return Some(source.range.start + char_byte(&span.content, index - at) as u32);
     }
     None
 }
@@ -408,18 +526,13 @@ fn span_ranges(
             continue;
         }
         match source {
-            SpanSource::Chrome => {}
+            SpanSource::Chrome | SpanSource::Cell(_) | SpanSource::TableBorder => {}
             SpanSource::Unknown => return None,
             SpanSource::Range(source) if !source.verbatim => out.push(source.range.clone()),
             SpanSource::Range(source) => {
                 let lo = covered.start.saturating_sub(start);
                 let hi = (covered.end - start).min(len);
-                let bytes = |n: usize| {
-                    span.content
-                        .char_indices()
-                        .nth(n)
-                        .map_or(span.content.len(), |(b, _)| b) as u32
-                };
+                let bytes = |n: usize| char_byte(&span.content, n) as u32;
                 out.push(source.range.start + bytes(lo)..source.range.start + bytes(hi));
             }
         }
@@ -460,6 +573,21 @@ mod tests {
     const BLANK_CODE: &str = "```text\nalpha\n\nbeta\n\ngamma\n```";
     const CODE_FIRST: &str = "alpha";
     const INVALID_ROWS: &str = "the retained rows are outside the source";
+    const TABLE: &str = "| Name | Qty |\n| :--- | ---: |\n| **apple** | 42 |\n| pear | 42 |";
+    const WRAPPED_TABLE: &str = "| Item | Notes |\n| --- | --- |\n| tea | a long note that wraps |";
+    const EMPTY_CELLS: &str = "| a | | c |\n| --- | --- | --- |\n| | e | |";
+    const UNICODE_TABLE: &str = "| 名前 | café |\n| --- | --- |\n| 界 | ü |";
+    const OTHER_TABLE: &str = "| k | v |\n| - | - |\n| x | y |";
+    const BEFORE: &str = "Before.";
+    const AFTER: &str = "After.";
+    const BOXED_WRAP_WIDTH: u16 = 22;
+    const COMPACT_WIDTH: u16 = 12;
+    const TABLE_WIDTHS: [u16; 3] = [WIDTH, BOXED_WRAP_WIDTH, COMPACT_WIDTH];
+    const NO_NEEDLE: &str = "the painted table does not show";
+    const CELLS_LOST: &str =
+        "a partial table selection did not copy exactly the cell text it covered";
+    const TABLE_LOST: &str = "a selection over all of a table's text did not copy its Markdown";
+    const HIDDEN_COPIED: &str = "a clipped table copied source that is not on screen";
 
     fn painted(text: &str, width: u16) -> (Vec<Line<'static>>, Provenance) {
         let (painted, parsed) = text_to_painted(
@@ -828,5 +956,244 @@ mod tests {
         let (lines, provenance) = painted(TEXT, WIDTH);
 
         assert_eq!(provenance.byte_at(&lines, WIDTH, 0, 2), None, "{NOT_INERT}");
+    }
+
+    fn find(lines: &[Line<'_>], needle: &str, nth: usize) -> ((usize, usize), (usize, usize)) {
+        lines
+            .iter()
+            .enumerate()
+            .flat_map(|(row, line)| {
+                let text = line_text(line);
+                text.match_indices(needle)
+                    .map(|(byte, _)| {
+                        let start = text[..byte].chars().count();
+                        ((row, start), (row, start + needle.chars().count()))
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .nth(nth)
+            .unwrap_or_else(|| panic!("{NO_NEEDLE} {needle}"))
+    }
+
+    fn swept(
+        lines: &[Line<'_>],
+        provenance: &Provenance,
+        width: u16,
+        start: (usize, usize),
+        end: (usize, usize),
+    ) -> String {
+        let copied = provenance.extract_rows(lines, start, end).expect(NO_COPY);
+        let column = |(row, char): (usize, usize)| {
+            line_chars(&lines[row])[..char]
+                .iter()
+                .map(|ch| ch.width().unwrap_or(0).max(1))
+                .sum::<usize>() as u16
+        };
+        let selection = ScreenSelection {
+            start_row: start.0 as u16,
+            start_col: column(start),
+            end_row: end.0 as u16,
+            end_col: column((end.0, end.1 - 1)),
+        };
+        assert_eq!(
+            provenance.extract(lines, width, &selection, start.0 as u16, end.0 as u16 + 1),
+            Some(copied.clone()),
+            "{SOURCE_LOST}"
+        );
+        copied
+    }
+
+    fn sweep_between(text: &str, width: u16, from: (&str, usize), to: (&str, usize)) -> String {
+        let (lines, provenance) = painted(text, width);
+        let (start, _) = find(&lines, from.0, from.1);
+        let (_, end) = find(&lines, to.0, to.1);
+        swept(&lines, &provenance, width, start, end)
+    }
+
+    fn cell_text_bounds(
+        lines: &[Line<'_>],
+        provenance: &Provenance,
+    ) -> ((usize, usize), (usize, usize)) {
+        let mut bounds: Vec<(usize, usize)> = Vec::new();
+        for (row, (line, sources)) in lines.iter().zip(&provenance.lines).enumerate() {
+            let mut at = 0;
+            for (span, source) in line.spans.iter().zip(&sources.spans) {
+                let len = span.content.chars().count();
+                if matches!(source, SpanSource::Cell(_)) && len > 0 {
+                    bounds.push((row, at));
+                    bounds.push((row, at + len));
+                }
+                at += len;
+            }
+        }
+        (bounds[0], bounds[bounds.len() - 1])
+    }
+
+    #[test_case(("4", 0), ("4", 0), "4"; "partial_word")]
+    #[test_case(("42", 1), ("42", 1), "42"; "repeated_value")]
+    #[test_case(("ppl", 0), ("ppl", 0), "ppl"; "formatted_value")]
+    #[test_case(("apple", 0), ("42", 0), "apple\t42"; "cells_of_one_row")]
+    #[test_case(("Qty", 0), ("apple", 0), "Qty\napple"; "header_and_body")]
+    #[test_case(("ple", 0), ("pe", 0), "ple\t42\npe"; "across_rows")]
+    #[test_case(("Name", 0), ("pear", 0), "Name\tQty\napple\t42\npear"; "all_but_the_last_cell")]
+    #[test_case(("Qty", 0), ("42", 1), "Qty\napple\t42\npear\t42"; "all_but_the_first_cell")]
+    fn partial_table_selections_copy_only_the_cells_they_cover(
+        from: (&str, usize),
+        to: (&str, usize),
+        expected: &str,
+    ) {
+        for width in [WIDTH, COMPACT_WIDTH] {
+            assert_eq!(
+                sweep_between(TABLE, width, from, to),
+                expected,
+                "{CELLS_LOST} at width {width}"
+            );
+        }
+    }
+
+    #[test_case(TABLE; "formatted")]
+    #[test_case(WRAPPED_TABLE; "wrapped")]
+    #[test_case(EMPTY_CELLS; "empty_cells")]
+    #[test_case(UNICODE_TABLE; "unicode")]
+    fn a_sweep_from_the_first_cell_text_to_the_last_copies_the_table(table: &str) {
+        for width in TABLE_WIDTHS {
+            let (lines, provenance) = painted(table, width);
+            let (start, end) = cell_text_bounds(&lines, &provenance);
+
+            assert_eq!(
+                swept(&lines, &provenance, width, start, end),
+                table,
+                "{TABLE_LOST} at width {width}"
+            );
+            assert_eq!(copy_all(&lines, &provenance, width), table, "{TABLE_LOST}");
+        }
+    }
+
+    #[test_case(WIDTH; "unwrapped")]
+    #[test_case(BOXED_WRAP_WIDTH; "boxed")]
+    #[test_case(COMPACT_WIDTH; "compact")]
+    fn a_wrapped_cell_rejoins_with_the_spaces_its_wrap_dropped(width: u16) {
+        assert_eq!(
+            sweep_between(WRAPPED_TABLE, width, ("note", 0), ("wraps", 0)),
+            "note that wraps",
+            "{CELLS_LOST}"
+        );
+    }
+
+    #[test]
+    fn empty_cells_copy_as_nothing_between_tabs() {
+        for width in [WIDTH, COMPACT_WIDTH] {
+            let (lines, provenance) = painted(EMPTY_CELLS, width);
+            let (row, _) = find(&lines, "e", 0).0;
+            assert_eq!(
+                provenance
+                    .extract_rows(&lines, (row, 0), end_of(&lines, row))
+                    .as_deref(),
+                Some("\te\t"),
+                "{CELLS_LOST}"
+            );
+            assert_eq!(
+                sweep_between(EMPTY_CELLS, width, ("c", 0), ("e", 0)),
+                "c\n\te",
+                "{CELLS_LOST}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_table_with_only_empty_cells_still_has_source() {
+        const EMPTY: &str = "| | |\n| --- | --- |\n| | |";
+        for width in [WIDTH, COMPACT_WIDTH] {
+            let (lines, provenance) = painted(EMPTY, width);
+            assert_eq!(copy_all(&lines, &provenance, width), EMPTY, "{TABLE_LOST}");
+        }
+    }
+
+    #[test]
+    fn unicode_cells_copy_whole_characters() {
+        for width in [WIDTH, COMPACT_WIDTH] {
+            assert_eq!(
+                sweep_between(UNICODE_TABLE, width, ("前", 0), ("界", 0)),
+                "前\tcafé\n界",
+                "{CELLS_LOST}"
+            );
+        }
+    }
+
+    #[test_case(("fore.", 0), ("4", 0), "fore.\n\nName\tQty\napple\t4"; "prose_into_a_table")]
+    #[test_case(("pear", 0), (AFTER, 0), "pear\t42\n\n| k | v |\n| - | - |\n| x | y |\n\nAfter."; "a_table_into_prose")]
+    #[test_case(("pear", 0), ("x", 0), "pear\t42\n\nk\tv\nx"; "one_table_into_another")]
+    #[test_case(("Name", 0), (AFTER, 0), "| Name | Qty |\n| :--- | ---: |\n| **apple** | 42 |\n| pear | 42 |\n\n| k | v |\n| - | - |\n| x | y |\n\nAfter."; "whole_tables_and_prose")]
+    fn selections_crossing_table_edges_keep_prose_as_markdown(
+        from: (&str, usize),
+        to: (&str, usize),
+        expected: &str,
+    ) {
+        let document = format!("{BEFORE}\n\n{TABLE}\n\n{OTHER_TABLE}\n\n{AFTER}");
+        for width in [WIDTH, COMPACT_WIDTH] {
+            assert_eq!(
+                sweep_between(&document, width, from, to),
+                expected,
+                "{CELLS_LOST} at width {width}"
+            );
+        }
+    }
+
+    #[test_case(TABLE, WIDTH, "pear", "Name\tQty\napple\t42"; "boxed_last_row")]
+    #[test_case(TABLE, COMPACT_WIDTH, "pear", "Name\tQty\napple\t42"; "compact_last_row")]
+    #[test_case(WRAPPED_TABLE, BOXED_WRAP_WIDTH, "wraps", "Item\tNotes\ntea\ta long note that"; "boxed_last_wrapped_line")]
+    #[test_case(WRAPPED_TABLE, COMPACT_WIDTH, "wraps", "Item\tNotes\ntea\ta long note"; "compact_last_wrapped_line")]
+    fn clipping_a_tables_last_lines_copies_only_the_cells_shown(
+        table: &str,
+        width: u16,
+        hidden: &str,
+        expected: &str,
+    ) {
+        let (lines, provenance) = painted(table, width);
+        let kept = 0..find(&lines, hidden, 0).0.0;
+        let retained = Provenance::new(
+            Arc::clone(provenance.source()),
+            provenance.kept_lines(kept.clone()).expect(INVALID_ROWS),
+        );
+
+        assert_eq!(
+            copy_all(&lines[kept], &retained, width),
+            expected,
+            "{HIDDEN_COPIED}"
+        );
+    }
+
+    #[test]
+    fn clipping_a_tables_first_row_copies_only_the_cells_shown() {
+        for width in TABLE_WIDTHS {
+            let (lines, provenance) = painted(TABLE, width);
+            let kept = find(&lines, "apple", 0).0.0..lines.len();
+            let retained = Provenance::new(
+                Arc::clone(provenance.source()),
+                provenance.kept_lines(kept.clone()).expect(INVALID_ROWS),
+            );
+
+            assert_eq!(
+                copy_all(&lines[kept], &retained, width),
+                "apple\t42\npear\t42",
+                "{HIDDEN_COPIED} at width {width}"
+            );
+        }
+    }
+
+    #[test]
+    fn clipping_only_a_tables_borders_still_copies_its_markdown() {
+        let (lines, provenance) = painted(TABLE, WIDTH);
+        let kept = 1..lines.len() - 1;
+        let retained = Provenance::new(
+            Arc::clone(provenance.source()),
+            provenance.kept_lines(kept.clone()).expect(INVALID_ROWS),
+        );
+
+        assert_eq!(
+            copy_all(&lines[kept], &retained, WIDTH),
+            TABLE,
+            "{TABLE_LOST}"
+        );
     }
 }
