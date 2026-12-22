@@ -14,6 +14,10 @@ on:
   pull_request:
     branches: ["main", "release/**"]
 
+concurrency:
+  group: rust-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
@@ -25,7 +29,8 @@ jobs:
     name: Detect changes
     runs-on: ubuntu-24.04
     outputs:
-      code: ${{ inputs.source-sha != '' && 'true' || steps.filter.outputs.code }}
+      desktop: ${{ (inputs.source-sha != '' || steps.filter.outcome == 'skipped') && 'true' || steps.filter.outputs.desktop }}
+      android: ${{ (inputs.source-sha != '' || steps.filter.outcome == 'skipped') && 'true' || steps.filter.outputs.android }}
       profile: ${{ steps.runners.outputs.profile }}
       runners: ${{ steps.runners.outputs.runners }}
     steps:
@@ -47,11 +52,12 @@ jobs:
         if: startsWith(github.base_ref || github.ref_name, 'release/')
         run: python3 scripts/persisted-formats.py check
       - uses: dorny/paths-filter@v4
-        if: inputs.source-sha == ''
+        if: inputs.source-sha == '' && (github.event_name != 'pull_request' || (github.event.pull_request.changed_files > 0 && github.event.pull_request.changed_files < 3000))
         id: filter
         with:
+          predicate-quantifier: some-with-excludes
           filters: |
-            code:
+            desktop:
               - "Cargo.toml"
               - "Cargo.lock"
               - "rust-toolchain.toml"
@@ -93,11 +99,29 @@ jobs:
               - ".github/actions/web-ui/**"
               - "scripts/cargo-cache.mk"
               - ".cargo/config.toml"
+              - ".github/scripts/retry.sh"
+              - "!caudra-android/**"
+            android:
+              - "caudra-android/**"
+              - "Makefile"
+              - "scripts/cargo-cache.mk"
+              - "rust-toolchain.toml"
+              - ".cargo/config.toml"
+              - ".gitattributes"
+              - "THIRD_PARTY_LICENSES/**"
+              - "caudra-serve/web/package.json"
+              - "caudra-serve/web/bun.lock"
+              - "caudra-serve/web/bunfig.toml"
+              - "caudra-serve/web/patches/**"
+              - "caudra-serve/web/client/src/chat/todos/focus-vectors.json"
+              - "caudra-ui/testdata/review.json"
+              - ".github/scripts/retry.sh"
+              - ".github/workflows/rust.yml"
 
   web-assets:
     name: Web UI
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.desktop == 'true'
     runs-on: ubuntu-24.04
     env:
       BUN_VERSION: "1.4.3"
@@ -135,7 +159,7 @@ jobs:
   mobile:
     name: Android app
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.android == 'true'
     runs-on: ubuntu-24.04
     env:
       BUN_VERSION: "1.4.3"
@@ -161,7 +185,7 @@ jobs:
   fmt:
     name: Format (Rust)
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.desktop == 'true'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -173,7 +197,7 @@ jobs:
   fmt-lua:
     name: Format (Lua)
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.desktop == 'true'
     runs-on: ubuntu-24.04
     env:
       STYLUA_VERSION: v2.6.0
@@ -193,7 +217,7 @@ jobs:
   lint:
     name: Lint
     needs: [changes, web-assets]
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.desktop == 'true'
     runs-on: ${{ fromJSON(needs.changes.outputs.runners).linux_x64 }}
     steps:
       - uses: actions/checkout@v7
@@ -218,7 +242,7 @@ jobs:
   test:
     name: Test (shard ${{ matrix.shard }})
     needs: [changes, web-assets]
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.desktop == 'true'
     runs-on: ${{ fromJSON(needs.changes.outputs.runners).linux_x64_heavy }}
     # The whole suite takes over an hour on one runner, and a job's log only shows once it ends, so
     # each shard runs a quarter of the tests to report failures sooner.
@@ -294,7 +318,7 @@ jobs:
   machete:
     name: Unused deps
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.desktop == 'true'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -312,7 +336,7 @@ jobs:
   advisories:
     name: RustSec advisories
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.desktop == 'true'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -327,7 +351,7 @@ jobs:
   workcell-native:
     name: Workcell native features
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.desktop == 'true'
     runs-on: ${{ fromJSON(needs.changes.outputs.runners).linux_x64 }}
     steps:
       - uses: actions/checkout@v7
@@ -350,7 +374,7 @@ jobs:
   build:
     name: Build
     needs: [changes, web-assets]
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.desktop == 'true'
     runs-on: ${{ fromJSON(needs.changes.outputs.runners).linux_x64_heavy }}
     steps:
       - uses: actions/checkout@v7
@@ -388,7 +412,7 @@ jobs:
   web-e2e:
     name: Web e2e (Chromium, shard ${{ matrix.shard }})
     needs: [changes, web-assets, build]
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.desktop == 'true'
     runs-on: ubuntu-24.04
     # One after another the specs take over two hours locally, diff-scroll alone 20 min, so it runs
     # on a shard of its own and the others share the rest.
@@ -426,7 +450,7 @@ jobs:
         working-directory: caudra-serve/web
       - id: playwright
         run: echo "version=$(jq -r '.devDependencies["@playwright/test"] // .dependencies["@playwright/test"]' caudra-serve/web/package.json)" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@v6.1.0
+      - uses: actions/cache/restore@v6.1.0
         id: chromium
         with:
           key: playwright-${{ runner.os }}-${{ runner.arch }}-${{ steps.playwright.outputs.version }}
@@ -434,6 +458,11 @@ jobs:
       - if: steps.chromium.outputs.cache-hit != 'true'
         run: bun x --no-install playwright install --with-deps chromium
         working-directory: caudra-serve/web
+      - uses: actions/cache/save@v6.1.0
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.shard == 1 && steps.chromium.outputs.cache-hit != 'true'
+        with:
+          key: ${{ steps.chromium.outputs.cache-primary-key }}
+          path: ~/.cache/ms-playwright
       - if: steps.chromium.outputs.cache-hit == 'true'
         run: bun x --no-install playwright install-deps chromium
         working-directory: caudra-serve/web
@@ -481,7 +510,7 @@ jobs:
   macos:
     name: Check + Test + Build (macOS)
     needs: [changes, web-assets]
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.desktop == 'true'
     runs-on: ${{ fromJSON(needs.changes.outputs.runners).macos_arm64 }}
     steps:
       - uses: actions/checkout@v7
@@ -543,7 +572,7 @@ jobs:
   windows:
     name: Lint + Build (Windows)
     needs: [changes, web-assets]
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.desktop == 'true'
     runs-on: ${{ fromJSON(needs.changes.outputs.runners).windows_x64 }}
     defaults:
       run:
@@ -600,9 +629,19 @@ jobs:
     needs: [changes, web-assets, mobile, fmt, fmt-lua, lint, test, machete, advisories, workcell-native, build, web-e2e, macos, windows]
     runs-on: ubuntu-24.04
     steps:
-      - if: >-
-          needs.changes.result != 'success' ||
-          contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') ||
-          (needs.changes.outputs.code == 'true' && contains(needs.*.result, 'skipped')) ||
-          (inputs.source-sha != '' && needs.changes.outputs.code != 'true')
-        run: exit 1
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: |
+            .github/workflows
+            scripts/ci-gate.py
+            scripts/test-ci-gate.py
+          sparse-checkout-cone-mode: false
+      - run: python3 scripts/test-ci-gate.py
+      - run: >-
+          python3 scripts/ci-gate.py android=mobile
+          desktop=web-assets,fmt,fmt-lua,lint,test,machete,advisories,workcell-native,build,web-e2e,macos,windows
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+          FORCED: ${{ inputs.source-sha != '' }}

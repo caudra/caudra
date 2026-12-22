@@ -218,6 +218,7 @@ pylint:
 	ty check scripts/
 
 distribution-tests:
+	$(PYTHON) scripts/test-ci-gate.py
 	$(PYTHON) scripts/test-ci-runners.py
 	$(PYTHON) scripts/test-runner-check.py
 	$(PYTHON) scripts/test-sweep-target.py
