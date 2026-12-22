@@ -566,6 +566,7 @@ pub struct Computers {
     cancels: Mutex<HashMap<String, Canceller>>,
     /// The boots of restricted computers whose restriction this process enforced.
     restricted_boots: Mutex<HashSet<(ComputerId, u64)>>,
+    uploads: transfer::Uploads,
 }
 
 /// The operations under way on each computer, by name, and when the last one on each ended.
@@ -670,6 +671,7 @@ impl Computers {
             creates: Creates::default(),
             cancels: Mutex::default(),
             restricted_boots: Mutex::default(),
+            uploads: transfer::Uploads::default(),
         };
         if computers.supports_templates()
             && let Err(error) = computers.expire_transfers().await
@@ -2730,7 +2732,7 @@ mod tests {
         Claim, ComputerKind, ComputerStore, ComputerStoreError, Intent, SystemId,
     };
     use caudra_storage::id::ComputerId;
-    use futures_util::stream;
+    use futures_util::{StreamExt, stream};
     use rusqlite::Connection;
     use serde_json::{from_value, json};
     use tempfile::TempDir;
@@ -2814,6 +2816,8 @@ mod tests {
     const VNC_GREETING: &[u8] = b"RFB 003.008\n";
     const BOOT_CHUNK: usize = 4096;
     const STALL: Duration = Duration::from_secs(1);
+    /// Far longer than an abort takes, so a hung abort fails the test instead of stalling it.
+    const ABORT_WAIT: Duration = Duration::from_secs(30);
     const DEFAULT_CPUS: u32 = 2;
     const DEFAULT_MEMORY_MIB: u32 = 4096;
     const DEFAULT_DISK_GIB: u32 = 16;
@@ -3568,6 +3572,40 @@ mod tests {
             receiver.abort_import(id).await.unwrap();
             assert!(receiver.import_status(id).is_err());
             assert_eq!(receiver.get(NAME).await.unwrap().record.id, id);
+        });
+    }
+
+    #[test]
+    fn an_abort_ends_an_upload_whose_sender_went_quiet() {
+        let source = Fixture::new();
+        let target = Fixture::new();
+        block_on(async {
+            let computers = source.open().await;
+            computers.create(request(NAME, IMAGE)).await.unwrap();
+            computers.stop(NAME, None).await.unwrap();
+            let computer = computers.get(NAME).await.unwrap().record.id;
+            let export = computers
+                .prepare_export(ExportSource::Computer { computer }, Default::default())
+                .await
+                .unwrap();
+            let receiver = target.open().await;
+            let id = receiver
+                .prepare_import(export.manifest.clone(), None, None)
+                .await
+                .unwrap()
+                .import;
+            let part = &export.manifest.parts[0];
+            let (mut file, _) = computers.export_part(export.export, &part.name).unwrap();
+            let mut first = [0; 1];
+            file.read_exact(&mut first).unwrap();
+            let body = stream::iter([Ok::<_, io::Error>(Bytes::copy_from_slice(&first))])
+                .chain(stream::pending());
+            let upload = receiver.receive_part(id, &part.name, 0..part.size, part.size, body);
+            let both = async { tokio::join!(biased; upload, receiver.abort_import(id)) };
+            let (received, aborted) = timeout(ABORT_WAIT, both).await.unwrap();
+            assert!(received.is_err());
+            aborted.unwrap();
+            assert!(receiver.import_status(id).is_err());
         });
     }
 

@@ -10,7 +10,7 @@ pub use independent::{
 };
 pub(super) use independent::{destination, fenced};
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::env::consts::ARCH;
 use std::fmt::{Display, Write as _};
 use std::fs::{self, DirBuilder, File};
@@ -18,6 +18,7 @@ use std::io::{self, ErrorKind, Read, Write};
 use std::ops::Range;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
@@ -31,7 +32,9 @@ use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 use tokio::fs::{File as AsyncFile, remove_dir_all};
 use tokio::io::AsyncWriteExt;
+use tokio::sync::watch;
 use tokio::task::spawn_blocking;
+use tokio::time::timeout;
 
 use super::templates::SystemDisk;
 use super::{Computers, RegistryError, TRANSFER_PROTOCOL, decode, runtime};
@@ -42,6 +45,8 @@ const JOURNAL_VERSION: u32 = 2;
 const JOURNAL: &str = "journal.json";
 const GROUP_PREFIX: &str = "transfer-";
 const EXPIRY: Duration = Duration::from_secs(24 * 60 * 60);
+/// How long an abort waits for a stopped upload to let go of its stage.
+const UPLOAD_STOP: Duration = Duration::from_secs(10);
 const PRIVATE_DIRECTORY: u32 = 0o700;
 const PRIVATE_FILE: u32 = 0o600;
 const OTHER_ACCESS: u32 = 0o077;
@@ -61,6 +66,7 @@ const NOT_PUBLISHED: &str = "choose a published template version";
 const DISPOSABLE: &str = "Disposable computers and previews can't be moved or copied";
 const OTHER_JOB: &str = "this import belongs to another transfer";
 const BASE_MISSING: &str = "the base snapshot is missing; start a full transfer";
+const ABORTED: &str = "the transfer was cancelled";
 
 #[derive(Debug)]
 pub enum ExportSource {
@@ -159,6 +165,55 @@ struct Stage {
     path: PathBuf,
     directory: File,
     journal: Journal,
+}
+
+/// The uploads under way, by import, so an abort can end one whose sender went quiet.
+#[derive(Default)]
+pub(super) struct Uploads(Mutex<HashMap<ComputerId, Arc<watch::Sender<bool>>>>);
+
+/// Unlists its upload when the upload ends.
+struct Upload<'a> {
+    uploads: &'a Uploads,
+    id: ComputerId,
+    stop: Arc<watch::Sender<bool>>,
+}
+
+impl Uploads {
+    fn map(&self) -> MutexGuard<'_, HashMap<ComputerId, Arc<watch::Sender<bool>>>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn list(&self, id: ComputerId, stop: Arc<watch::Sender<bool>>) -> Upload<'_> {
+        self.map().insert(id, Arc::clone(&stop));
+        Upload {
+            uploads: self,
+            id,
+            stop,
+        }
+    }
+
+    /// Ends the upload into `id`, if one runs, and waits until it lets go of the stage.
+    async fn stop(&self, id: ComputerId) {
+        let Some(stop) = self.map().get(&id).cloned() else {
+            return;
+        };
+        stop.send_replace(true);
+        if timeout(UPLOAD_STOP, stop.closed()).await.is_err() {
+            tracing::warn!(%id, "a cancelled upload is still writing");
+        }
+    }
+}
+
+impl Drop for Upload<'_> {
+    fn drop(&mut self) {
+        let mut map = self.uploads.map();
+        if map
+            .get(&self.id)
+            .is_some_and(|s| Arc::ptr_eq(s, &self.stop))
+        {
+            map.remove(&self.id);
+        }
+    }
 }
 
 fn invalid(error: impl Display) -> RegistryError {
@@ -707,6 +762,9 @@ impl Computers {
         total: u64,
         mut body: impl Stream<Item = Result<Bytes, E>> + Unpin,
     ) -> Result<ImportTicket, RegistryError> {
+        // Dropped after the stage and the file, so an abort waiting on it finds them unlocked.
+        let stop = Arc::new(watch::Sender::new(false));
+        let mut stopped = stop.subscribe();
         let stage = Stage::open(&self.staging()?, id)?;
         if stage.journal.phase != Phase::Receiving {
             return Err(invalid(MISSING));
@@ -726,9 +784,17 @@ impl Computers {
         if file.metadata().map_err(storage)?.len() != range.start {
             return Err(invalid(OFFSET));
         }
+        let _upload = self.uploads.list(id, stop);
         let mut file = AsyncFile::from_std(file);
         let mut remaining = range.end - range.start;
-        while let Some(chunk) = body.next().await {
+        loop {
+            let chunk = tokio::select! {
+                chunk = body.next() => chunk,
+                _ = stopped.changed() => return Err(invalid(ABORTED)),
+            };
+            let Some(chunk) = chunk else {
+                break;
+            };
             let chunk = chunk.map_err(storage)?;
             remaining = remaining
                 .checked_sub(chunk.len() as u64)
@@ -833,6 +899,7 @@ impl Computers {
 
     pub async fn abort_import(&self, id: ComputerId) -> Result<(), RegistryError> {
         let root = self.staging()?;
+        self.uploads.stop(id).await;
         if !root.join(id.to_string()).try_exists().map_err(storage)? {
             return Ok(());
         }

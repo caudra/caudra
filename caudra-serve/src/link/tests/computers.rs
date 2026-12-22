@@ -572,6 +572,44 @@ fn transfer_cancel_during_stream_releases_the_fence_and_restarts_the_source(item
     assert_eq!(targets(&linked), json!([]));
 }
 
+/// The node holds the upload open after the hub stops sending, so only the abort can end it.
+#[test]
+fn transfer_cancel_to_a_linked_machine_ends_its_upload_and_restarts_the_source() {
+    let (linked, _service) = computing();
+    let copy = transfer_body(&linked, &created(&linked), "copy");
+    let copied = transfer_result(&linked, &start_transfer(&linked, copy));
+    assert_eq!(copied["status"], "copied", "{copied}");
+    let state = linked.rig.hub.server.state();
+    let sending = state.transfers.pause_send.get_or_init(Arc::default);
+    let mut body = json!({
+        "items":[{"node":SELF_NODE,"id":copied[ID_FIELD]}], "mode":"move", "to":linked.id,
+    });
+    let review = linked.rig.send(Method::POST, PLAN, Some(body.clone()));
+    assert_eq!(review.status, StatusCode::OK, "{}", review.body);
+    body["plan"] = json_of(&review);
+    let path = start_transfer(&linked, body);
+    if linked
+        .rig
+        .hub
+        .block_on(async { time::timeout(WAIT, sending.notified()).await })
+        .is_err()
+    {
+        panic!("{}", linked.rig.send(Method::GET, &path, None).body);
+    }
+    let cancel = linked.rig.send(Method::DELETE, &path, None);
+    assert_eq!(cancel.status, StatusCode::OK, "{}", cancel.body);
+    let ended = transfer_ended(&linked, &path);
+    assert_eq!(
+        ended["items"][0]["result"]["status"], "cancelled",
+        "{ended}"
+    );
+    let overview = json_of(&linked.rig.send(Method::GET, TRANSFERS, None));
+    assert_eq!(overview["settlements"], json!([]), "{overview}");
+    let source = targets(&linked);
+    assert_eq!(source[0][STATE_FIELD], RUNNING, "{source}");
+    assert_eq!(listed(&linked).as_array().unwrap().len(), 1);
+}
+
 #[test_case(false; "rolls back before handoff")]
 #[test_case(true; "finishes after handoff")]
 fn transfer_recovers_after_target_activation(committed: bool) {
