@@ -261,6 +261,8 @@ To repair a running node without rebooting the computer, add `--restart-node REV
 
 The command confirms the installation. The local hub reconnects the node separately. If you enabled the node after the computer started, stop the computer and start it normally once to attach the private disks.
 
+When you ask the hub to prepare a workspace, the node creates `~/workspace` inside the computer if needed. Put projects in that directory. The node checks each directory in the project path and refuses symbolic links. The connection alone does not keep an idle computer running.
+
 ### Allow a linked hub to enroll a computer
 
 On the machine that hosts the computer, run `caudra node --forward-computer HUB_ID:COMPUTER_ID`. Use the hub ID from `caudra link list` and the computer ID from `caudra computer list --json`. Repeat the flag for each pair. A name or wildcard does not work.

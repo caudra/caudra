@@ -1,4 +1,5 @@
 mod enrollment;
+mod work;
 
 use std::collections::BTreeSet;
 use std::io;
@@ -29,6 +30,7 @@ use crate::access::Scope;
 use crate::computers::ComputerService;
 use crate::computers::nodes::NODE_UPDATE_LIMIT;
 use crate::link::channels::Served;
+use crate::link::registry::computers::WorkHost;
 use crate::link::{LinkStore, LiveNodePolicy, NodeKind, PolicyAdmission};
 pub(crate) use enrollment::{RemoteAction, Review};
 
@@ -89,9 +91,21 @@ pub(in crate::link) struct Forwarding {
     allowed: BTreeSet<ComputerId>,
     slots: Semaphore,
     enrollment_slots: Semaphore,
+    work_slots: Semaphore,
+    active: work::Tunnels,
 }
 
 impl Forwarding {
+    pub(in crate::link) fn kind(header: &OpenHeader) -> Option<ChannelKind> {
+        [
+            ChannelKind::ComputerEnrollment,
+            ChannelKind::ComputerTunnel,
+            ChannelKind::ComputerWork,
+        ]
+        .into_iter()
+        .find(|kind| header.kind == kind.as_str())
+    }
+
     pub(in crate::link) async fn for_link(
         link: &Link,
         hub: &PublicIdentity,
@@ -138,14 +152,20 @@ impl Forwarding {
             service: served.node.local_computers()?,
             slots: Semaphore::new(MAX_TUNNELS),
             enrollment_slots: Semaphore::new(MAX_TUNNELS),
+            work_slots: Semaphore::new(MAX_TUNNELS),
+            active: work::Tunnels::default(),
         }))
     }
 
-    pub(in crate::link) async fn serve(self: Arc<Self>, responder: Responder, enrollment: bool) {
-        let slots = if enrollment {
-            &self.enrollment_slots
-        } else {
-            &self.slots
+    pub(in crate::link) async fn serve(self: Arc<Self>, responder: Responder, kind: ChannelKind) {
+        let slots = match kind {
+            ChannelKind::ComputerEnrollment => &self.enrollment_slots,
+            ChannelKind::ComputerTunnel => &self.slots,
+            ChannelKind::ComputerWork => &self.work_slots,
+            _ => {
+                let _ = responder.refuse(CloseCode::PolicyDenied);
+                return;
+            }
         };
         let Ok(_slot) = slots.try_acquire() else {
             let _ = responder.refuse(CloseCode::PolicyDenied);
@@ -156,28 +176,31 @@ impl Forwarding {
             None,
             PolicyAdmission(self.policy.snapshot().revision),
         );
-        tokio::select! {
+        let mut channel = tokio::select! {
             biased;
-            _ = guard.revoked() => (),
-            () = self.ownership_lost() => (),
+            _ = guard.revoked() => return,
+            accepted = responder.accept() => match accepted {
+                Ok(channel) => channel,
+                Err(_) => return,
+            },
+        };
+        let result = tokio::select! {
+            biased;
+            _ = guard.revoked() => Err(denied()),
+            () = self.ownership_lost() => Err(denied()),
             result = async {
-                let mut channel = responder.accept().await?;
-                let result = if enrollment {
-                    timeout(NODE_UPDATE_LIMIT, self.enrollment(&mut channel)).await.unwrap_or(Err(LinkError::Timeout))
-                } else {
-                    self.forward(&mut channel).await
-                };
-                if let Err(error) = &result {
-                    let _ = channel.abort(error.close_code());
-                } else {
-                    channel.close().await?;
+                match kind {
+                    ChannelKind::ComputerEnrollment => timeout(NODE_UPDATE_LIMIT, self.enrollment(&mut channel)).await.unwrap_or(Err(LinkError::Timeout)),
+                    ChannelKind::ComputerWork => self.active.work(&self.service, &mut channel).await,
+                    _ => self.forward(&mut channel).await,
                 }
-                result
-            } => {
-                if let Err(error) = result {
-                    tracing::debug!(%error, "computer tunnel ended");
-                }
-            }
+            } => result,
+        };
+        if let Err(error) = result {
+            let _ = channel.abort(error.close_code());
+            tracing::debug!(%error, "computer tunnel ended");
+        } else {
+            let _ = channel.close().await;
         }
     }
 
@@ -245,6 +268,7 @@ impl Forwarding {
         .await
         .map_err(|_| LinkError::Timeout)?
         .map_err(io::Error::other)?;
+        let _active = self.active.track(channel.id(), &target.binding, &node)?;
         tokio::select! {
             biased;
             () = invalidated(&computers, &node, &name, boot) => Err(denied()),
@@ -381,7 +405,8 @@ impl LinkHub {
                     }
                     Ok(())
                 }).await.map_err(|_| LinkError::Timeout)??;
-                self.accept_computer(&route, binding.host, records(channel), version).await
+                let via = WorkHost::Linked { link: link.clone(), tunnel: id };
+                self.accept_computer(&route, binding.host, records(channel), version, via).await
             } => result,
         };
         if let Err(error) = &result {
@@ -398,7 +423,10 @@ impl LinkHub {
 mod tests {
     use std::sync::Arc;
 
-    use caudra_config::LinkService;
+    use caudra_computer::backend::ImageInfo;
+    use caudra_computer::catalog::USER_LABEL;
+    use caudra_computer::registry::{CreateRequest, USER_CREATOR};
+    use caudra_config::{ComputersConfig, LinkService};
     use caudra_link::control::{ComputerBinding, Counter, ProcessKind, read_json, write_json};
     use caudra_link::identity::random_id;
     use caudra_link::invitation::INVITATION_TTL;
@@ -407,7 +435,10 @@ mod tests {
         ChannelKind, CloseCode, ComputerHub, HubTrust, Invitation, Link, LinkError, LinkOptions,
         NodeIdentity, PIPE_CAPACITY, Session,
     };
+    use caudra_storage::StateDir;
+    use caudra_storage::computers::ComputerStore;
     use caudra_storage::id::{ComputerId, NodeId};
+    use futures_lite::io::AsyncWriteExt;
     use test_case::test_case;
     use tokio::io::duplex;
     use tokio::sync::oneshot;
@@ -416,9 +447,11 @@ mod tests {
     use tokio_util::compat::{FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
     use url::Url;
 
-    use super::{EXCHANGE, MAX_FRAME, Target, offer, relay};
+    use super::work::Tunnels;
+    use super::{ComputerService, EXCHANGE, MAX_FRAME, Target, offer, relay};
     use crate::link::channels::admit_from_hub;
-    use crate::link::computer::{drive, options};
+    use crate::link::computer::{ComputerTarget, drive, options, sessions};
+    use crate::link::registry::computers::WorkHost;
     use crate::link::tests::link_hub;
     use crate::link::{Grant, hello, now_ms};
     use crate::route::tests::loopback;
@@ -427,6 +460,8 @@ mod tests {
     const BUILD: &str = "fixture+revision";
     const DIGEST: [u8; 32] = [3; 32];
     const ADDRESS: &str = "ws://127.0.0.1/link";
+    const IMAGE: &str = "docker.io/library/ubuntu:24.04";
+    const NAME: &str = "workspace";
 
     fn binding(hub: NodeId, host: NodeId) -> ComputerBinding {
         ComputerBinding {
@@ -503,7 +538,40 @@ mod tests {
         .unwrap();
         let driver = tokio::spawn(driver);
         let serving = tokio::spawn(Arc::clone(&hub).serve(accepted.unwrap(), loopback(), None));
-        let binding = binding(hub.own_id(), host.public().node_id());
+        let state = StateDir::from_path(machine.path().canonicalize().unwrap());
+        let service = ComputerService::new(
+            state.clone(),
+            ComputersConfig::default(),
+            Default::default(),
+            Default::default(),
+        );
+        service.fake_backend().unwrap().add_image(
+            IMAGE,
+            ImageInfo {
+                labels: [(USER_LABEL.to_owned(), "ubuntu".into())].into(),
+                ..ImageInfo::default()
+            },
+        );
+        let computers = service.computers().await.unwrap();
+        let vm = computers
+            .create(CreateRequest {
+                name: NAME.into(),
+                image: IMAGE.into(),
+                created_by: USER_CREATOR.into(),
+                ..CreateRequest::default()
+            })
+            .await
+            .unwrap();
+        let mut binding = binding(hub.own_id(), host.public().node_id());
+        let enrolled = ComputerStore::open(&state)
+            .unwrap()
+            .enroll_node(&vm.lifecycle, binding.hub, binding.host, DIGEST, now_ms())
+            .unwrap();
+        binding.computer = enrolled.computer;
+        binding.revision = enrolled.revision;
+        binding.boot = vm.lifecycle.boot;
+        computers.stop(NAME, None).await.unwrap();
+        computers.start(NAME, None).await.unwrap();
         let registry = &hub.pairing.registry;
         let connected = || {
             registry.connected_boot(
@@ -535,6 +603,19 @@ mod tests {
                 assert_eq!(request.archive_sha256, DIGEST);
                 request.binding.boot += 1;
                 let proof = offer(&mut channel, &request).await.unwrap().unwrap();
+                let active = Tunnels::default();
+                let _guard = active
+                    .track(channel.id(), &request.binding, &enrolled)
+                    .unwrap();
+                let work = async {
+                    for _ in 0..2 {
+                        let (header, responder) = outer.accept().await.unwrap();
+                        assert_eq!(header.kind, ChannelKind::ComputerWork.as_str());
+                        let mut work = responder.accept().await.unwrap();
+                        active.work(&service, &mut work).await.unwrap();
+                        work.close().await.unwrap();
+                    }
+                };
                 write_json(&mut channel, &request, MAX_FRAME).await.unwrap();
                 let (machine, vm) = duplex(PIPE_CAPACITY);
                 let guest = async {
@@ -554,9 +635,14 @@ mod tests {
                         BUILD.into(),
                     )
                     .unwrap();
-                    drive(session, opts, || ready.send(()).unwrap()).await
+                    drive(session, opts, |link| async {
+                        ready.send(()).unwrap();
+                        sessions::serve(link, guest.path().canonicalize().unwrap()).await
+                    })
+                    .await
                 };
-                let (forwarded, _) = tokio::join!(relay(channel.compat(), machine), guest);
+                let (forwarded, _, ()) =
+                    tokio::join!(relay(channel.compat(), machine), guest, work);
                 if !lost {
                     let error = forwarded.unwrap_err();
                     assert!(
@@ -578,6 +664,45 @@ mod tests {
                 assert_eq!(connected(), Some(binding.boot + 1));
                 let mut current = binding.clone();
                 current.boot += 1;
+                let target = |boot| ComputerTarget {
+                    host: current.host,
+                    id: current.computer,
+                    enrollment: current.revision,
+                    boot,
+                };
+                assert!(
+                    hub.prepare_computer_workspace(None, target(binding.boot), ".".into())
+                        .await
+                        .is_err()
+                );
+                let (peer, _, available) = hub
+                    .prepare_computer_workspace(None, target(current.boot), ".".into())
+                    .await
+                    .unwrap();
+                assert!(available);
+                assert_eq!(peer, identity.public().node_id());
+                assert!(guest.path().join(NAME).is_dir());
+                assert!(!machine.path().join(NAME).exists());
+                let permit = registry
+                    .connected_computer(
+                        current.hub,
+                        current.host,
+                        current.computer,
+                        current.revision,
+                        now_ms(),
+                    )
+                    .unwrap();
+                let WorkHost::Linked { link, tunnel } = &permit.connection().unwrap().via else {
+                    panic!()
+                };
+                let idle = || computers.stop_if_idle(NAME, current.computer, u64::MAX, || false);
+                hub.linked_work(&current, link, *tunnel, async {
+                    assert!(!idle().await.unwrap());
+                    Ok(())
+                })
+                .await
+                .unwrap();
+                assert!(idle().await.unwrap());
                 registry
                     .authorize_computer(&current, identity.public(), now_ms())
                     .unwrap();

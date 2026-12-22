@@ -1,0 +1,267 @@
+use std::time::Duration;
+
+use caudra_link::control::{ComputerBinding, read_json, write_json};
+use caudra_link::identity::{Locator, random_id};
+use caudra_link::{ChannelKind, CloseCode, Link, LinkError, NodeId, OpenHeader, Result};
+use caudra_storage::id::ComputerId;
+use futures_lite::io::AsyncWriteExt;
+use serde::{Deserialize, Serialize};
+use tokio::time::timeout;
+
+use super::{ComputerPermit, LinkHub, now_ms};
+use crate::computers::ComputerService;
+use crate::link::registry::computers::WorkHost;
+
+const MAX_FRAME: usize = 4096;
+const MAX_DIRECTORY: usize = 1024;
+const EXCHANGE: Duration = Duration::from_secs(15);
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ComputerTarget {
+    pub host: NodeId,
+    pub id: ComputerId,
+    pub enrollment: u64,
+    pub boot: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+enum Request {
+    PrepareWorkspace { directory: String },
+}
+
+fn denied() -> LinkError {
+    LinkError::Closed(CloseCode::PolicyDenied)
+}
+
+fn valid(directory: &str) -> bool {
+    directory == "."
+        || (directory.len() <= MAX_DIRECTORY
+            && !directory.chars().any(char::is_control)
+            && !directory.contains('\\')
+            && directory
+                .split('/')
+                .all(|segment| !matches!(segment, "" | "." | "..")))
+}
+
+impl LinkHub {
+    async fn computer_work<T>(
+        &self,
+        service: Option<&ComputerService>,
+        permit: &ComputerPermit,
+        task: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
+        let binding = permit.check(now_ms())?;
+        let connection = permit.connection()?;
+        let work = async {
+            match &connection.via {
+                WorkHost::Local(node) if binding.host == self.own_id() => {
+                    let computers = service
+                        .ok_or_else(denied)?
+                        .computers()
+                        .await
+                        .map_err(|_| denied())?;
+                    computers
+                        .run_node_work(node, binding.boot, task)
+                        .await
+                        .map_err(|_| denied())?
+                }
+                WorkHost::Linked { link, tunnel } if binding.host != self.own_id() => {
+                    self.linked_work(binding, link, *tunnel, task).await
+                }
+                _ => Err(denied()),
+            }
+        };
+        tokio::select! {
+            biased;
+            () = permit.ended() => Err(LinkError::Closed(CloseCode::Revoked)),
+            result = work => {
+                permit.check(now_ms())?;
+                result
+            }
+        }
+    }
+
+    pub(crate) async fn prepare_computer_workspace(
+        &self,
+        service: Option<&ComputerService>,
+        target: ComputerTarget,
+        directory: String,
+    ) -> Result<(NodeId, Locator, bool)> {
+        let permit = self
+            .pairing
+            .registry
+            .connected_computer(
+                self.own_id(),
+                target.host,
+                target.id,
+                target.enrollment,
+                now_ms(),
+            )
+            .ok_or_else(denied)?;
+        let binding = permit.check(now_ms())?;
+        if binding.boot != target.boot || !valid(&directory) {
+            return Err(denied());
+        }
+        let connection = permit.connection()?;
+        let operation = async {
+            let instance = connection.link.ready().await?.peer.instance;
+            let available = prepare(&connection.link, binding, directory).await?;
+            Ok((connection.guest, instance, available))
+        };
+        timeout(EXCHANGE, self.computer_work(service, &permit, operation))
+            .await
+            .map_err(|_| LinkError::Timeout)?
+    }
+}
+
+pub(super) async fn prepare(
+    link: &Link,
+    binding: &ComputerBinding,
+    directory: String,
+) -> Result<bool> {
+    let header = OpenHeader::new(
+        ChannelKind::ComputerSession,
+        random_id()?.to_string(),
+        binding.hub.to_string(),
+    );
+    let mut channel = link.open(header).await?;
+    write_json(
+        &mut channel,
+        &Request::PrepareWorkspace { directory },
+        MAX_FRAME,
+    )
+    .await?;
+    let available = read_json(&mut channel, MAX_FRAME).await?;
+    channel.close().await?;
+    Ok(available)
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(super) use guest::serve;
+
+#[cfg(any(target_os = "linux", test))]
+mod guest {
+    use std::fs;
+    use std::io::ErrorKind;
+    use std::os::unix::fs::MetadataExt;
+    use std::path::{Path, PathBuf};
+
+    use caudra_link::control::{read_json, write_json};
+    use caudra_link::{Channel, ChannelKind, CloseCode, Link, LinkError, Result};
+    use futures_lite::io::AsyncWriteExt;
+    use tokio::task::JoinSet;
+    use tokio::time::timeout;
+
+    use super::{EXCHANGE, MAX_FRAME, Request, valid};
+    use crate::link::blocking;
+    use crate::roots::Roots;
+
+    const WORKSPACE: &str = "workspace";
+    const MAX_OPEN: usize = 8;
+
+    fn workspace(home: &Path, directory: &str) -> Option<PathBuf> {
+        if !valid(directory) {
+            return None;
+        }
+        let root = home.join(WORKSPACE);
+        if let Err(error) = fs::create_dir(&root)
+            && error.kind() != ErrorKind::AlreadyExists
+        {
+            return None;
+        }
+        let device = fs::metadata(home).ok()?.dev();
+        let mut path = home.to_path_buf();
+        for component in std::iter::once(WORKSPACE).chain(directory.split('/')) {
+            path.push(component);
+            let entry = fs::symlink_metadata(&path).ok()?;
+            if !entry.is_dir() || entry.dev() != device {
+                return None;
+            }
+        }
+        Roots::resolved(vec![root]).resolve(&path)
+    }
+
+    async fn handle(channel: &mut Channel, home: PathBuf) -> Result<()> {
+        let Request::PrepareWorkspace { directory } = read_json(channel, MAX_FRAME).await?;
+        let available = blocking(move || workspace(&home, &directory).is_some()).await?;
+        write_json(channel, &available, MAX_FRAME).await
+    }
+
+    pub(in crate::link::computer) async fn serve(link: Link, home: PathBuf) -> Result<()> {
+        let mut sessions = JoinSet::new();
+        loop {
+            let (header, responder) = tokio::select! {
+                biased;
+                _ = sessions.join_next(), if !sessions.is_empty() => continue,
+                opened = link.accept() => opened?,
+            };
+            if sessions.len() >= MAX_OPEN || header.kind != ChannelKind::ComputerSession.as_str() {
+                let _ = responder.refuse(CloseCode::PolicyDenied);
+                continue;
+            }
+            let home = home.clone();
+            sessions.spawn(async move {
+                let Ok(mut channel) = responder.accept().await else {
+                    return;
+                };
+                match timeout(EXCHANGE, handle(&mut channel, home))
+                    .await
+                    .unwrap_or(Err(LinkError::Timeout))
+                {
+                    Ok(()) => {
+                        let _ = channel.close().await;
+                    }
+                    Err(error) => {
+                        let _ = channel.abort(error.close_code());
+                    }
+                }
+            });
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
+        use test_case::test_case;
+
+        use super::{WORKSPACE, workspace};
+        use crate::test_server::private_dir;
+
+        #[test_case("/etc")]
+        #[test_case("../.caudra-managed")]
+        #[test_case("repo/../repo")]
+        #[test_case("repo//src")]
+        #[test_case("repo\\src")]
+        #[test_case("repo\0src")]
+        #[test_case("")]
+        fn malformed_paths_do_not_create_the_workspace(directory: &str) {
+            let home = private_dir();
+            assert!(workspace(home.path(), directory).is_none());
+            assert!(!home.path().join(WORKSPACE).exists());
+        }
+
+        #[test]
+        fn only_real_project_directories_inside_the_guest_workspace_are_eligible() {
+            let home = private_dir();
+            let home = home.path().canonicalize().unwrap();
+            let root = home.join(WORKSPACE);
+            let state = home.join(".caudra-managed");
+            fs::create_dir(&state).unwrap();
+            symlink(&state, &root).unwrap();
+            assert!(workspace(&home, ".").is_none());
+            fs::remove_file(&root).unwrap();
+            assert_eq!(workspace(&home, ".").unwrap(), root);
+            let src = root.join("repo/src");
+            fs::create_dir_all(&src).unwrap();
+            assert_eq!(workspace(&home, "repo/src").unwrap(), src);
+            symlink(&state, root.join("repo/link")).unwrap();
+            assert!(workspace(&home, "repo/link").is_none());
+            fs::write(root.join("file"), []).unwrap();
+            assert!(workspace(&home, "file").is_none());
+        }
+    }
+}

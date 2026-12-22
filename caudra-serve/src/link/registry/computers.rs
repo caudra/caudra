@@ -1,11 +1,11 @@
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, PoisonError};
+use std::sync::{Arc, OnceLock, PoisonError};
 use std::time::Duration;
 
 pub(crate) use caudra_link::control::ComputerBinding;
-use caudra_link::{CloseCode, LinkError, NodeId, PublicIdentity, Result};
+use caudra_link::{CloseCode, Link, LinkError, NodeId, PublicIdentity, Result};
 use caudra_storage::auth::now_millis;
+use caudra_storage::computers::ComputerNode;
 use caudra_storage::id::ComputerId;
 use serde::{Deserialize, Serialize};
 use tokio::time;
@@ -14,16 +14,37 @@ use tokio_util::sync::CancellationToken;
 use super::{FIRST_COMPUTERS_VERSION, NodeRegistry, Registry, corrupt};
 use crate::access::Scope;
 
+pub(in crate::link) enum WorkHost {
+    Local(ComputerNode),
+    Linked { link: Link, tunnel: u32 },
+}
+
+pub(in crate::link) struct ComputerConnection {
+    pub link: Link,
+    pub guest: NodeId,
+    pub via: WorkHost,
+}
+
 pub(in crate::link) struct ComputerPermit {
     binding: ComputerBinding,
     deadline: Option<u64>,
     stop: CancellationToken,
-    connected: AtomicBool,
+    connected: OnceLock<ComputerConnection>,
 }
 
 impl ComputerPermit {
-    pub(in crate::link) fn set_connected(&self, connected: bool) {
-        self.connected.store(connected, Ordering::Release);
+    pub(in crate::link) fn publish(&self, connection: ComputerConnection) -> Result<()> {
+        self.check(now_millis())?;
+        self.connected.set(connection).map_err(|_| denied())
+    }
+
+    pub(in crate::link) fn connection(&self) -> Result<&ComputerConnection> {
+        self.check(now_millis())?;
+        self.connected.get().ok_or_else(denied)
+    }
+
+    pub(in crate::link) fn disconnect(&self) {
+        self.stop.cancel();
     }
 
     pub(super) fn retain(&self, registry: &Registry) -> bool {
@@ -236,6 +257,18 @@ impl NodeRegistry {
         revision: u64,
         now: u64,
     ) -> Option<u64> {
+        self.connected_computer(hub, host, computer, revision, now)
+            .map(|permit| permit.binding.boot)
+    }
+
+    pub(in crate::link) fn connected_computer(
+        &self,
+        hub: NodeId,
+        host: NodeId,
+        computer: ComputerId,
+        revision: u64,
+        now: u64,
+    ) -> Option<Arc<ComputerPermit>> {
         self.writing
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -247,8 +280,8 @@ impl NodeRegistry {
                     && binding.host == host
                     && binding.computer == computer
                     && binding.revision == revision
-                    && permit.connected.load(Ordering::Acquire))
-                .then_some(binding.boot)
+                    && permit.connected.get().is_some())
+                .then_some(permit)
             })
     }
 
@@ -281,7 +314,7 @@ impl NodeRegistry {
             binding,
             deadline,
             stop: CancellationToken::new(),
-            connected: AtomicBool::new(false),
+            connected: OnceLock::new(),
         });
         routes.push(Arc::downgrade(&permit));
         Ok(permit)

@@ -16,6 +16,7 @@ use tokio_util::task::AbortOnDropHandle;
 
 use super::{ComputerLink, ComputerPermit, LinkHub, blocking, build, now_ms};
 use crate::computers::ComputerService;
+use crate::link::registry::computers::{ComputerConnection, WorkHost};
 
 const DISCOVER: Duration = Duration::from_secs(10);
 pub(super) const RECHECK: Duration = Duration::from_secs(1);
@@ -26,8 +27,7 @@ struct Connected<'a> {
 }
 
 impl Connected<'_> {
-    fn publish(&self, connected: bool) {
-        self.permit.set_connected(connected);
+    fn changed(&self) {
         if let Some(projects) = self.hub.own_projects.get() {
             projects.changes().computers();
         }
@@ -36,7 +36,8 @@ impl Connected<'_> {
 
 impl Drop for Connected<'_> {
     fn drop(&mut self) {
-        self.publish(false);
+        self.permit.disconnect();
+        self.changed();
     }
 }
 
@@ -150,7 +151,7 @@ impl LinkHub {
         tokio::select! {
             biased;
             () = invalidated(&computers, node, name, boot) => Err(denied()),
-            result = self.accept_computer(&route, here, records(process.compat()), version) => result,
+            result = self.accept_computer(&route, here, records(process.compat()), version, WorkHost::Local(node.clone())) => result,
         }
     }
 
@@ -176,16 +177,21 @@ impl LinkHub {
         host: NodeId,
         frames: Frames,
         version: String,
+        via: WorkHost,
     ) -> Result<()> {
         let session = route.accept(&self.acceptor, host, frames).await?;
+        let guest = session.peer_identity().node_id();
         route
-            .serve(session, version, || {
+            .serve(session, version, |link| {
                 let connected = Connected {
                     hub: self,
                     permit: &route.permit,
                 };
-                connected.publish(true);
-                connected
+                route
+                    .permit
+                    .publish(ComputerConnection { link, guest, via })?;
+                connected.changed();
+                Ok(connected)
             })
             .await
     }

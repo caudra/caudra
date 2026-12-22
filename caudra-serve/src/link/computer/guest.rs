@@ -123,7 +123,11 @@ fn run(value: &[u8]) -> Result<()> {
                 }
             };
             let options = options(&session, &binding, ProcessKind::Headless, version)?;
-            drive(session, options, || ()).await
+            let home = root
+                .parent()
+                .ok_or(LinkError::Authentication)?
+                .to_path_buf();
+            drive(session, options, |link| super::sessions::serve(link, home)).await
         })
 }
 

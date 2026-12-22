@@ -3,6 +3,10 @@ mod guest;
 #[cfg(caudra_computers)]
 mod local;
 #[cfg(caudra_computers)]
+mod sessions;
+#[cfg(caudra_computers)]
+pub(crate) use sessions::ComputerTarget;
+#[cfg(caudra_computers)]
 mod tunnel;
 #[cfg(target_os = "linux")]
 pub use guest::managed_computer_node;
@@ -11,6 +15,7 @@ pub(super) use tunnel::Forwarding;
 #[cfg(caudra_computers)]
 pub(crate) use tunnel::{RemoteAction, Review};
 
+use std::future::pending;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -56,21 +61,36 @@ fn options(
     if hub.node_id() != binding.hub || [binding.host, binding.hub].contains(&guest.node_id()) {
         return Err(LinkError::Authentication);
     }
+    let guest_service = kind == ProcessKind::Headless;
     let mut hello = hello(session.local_identity(), random_id()?, kind);
     hello.computer = Some(binding.clone());
     hello.app_version = version;
     hello.native_version = None;
     hello.features = [COMPUTER_NODE_FEATURE.to_owned()].into();
     hello.required_features.clone_from(&hello.features);
+    let controller = binding.hub.to_string();
     Ok(LinkOptions {
         addresses: Vec::new(),
         hello,
         link_epoch: Counter(binding.boot),
-        authorize: Arc::new(|_| Err(LinkError::Closed(CloseCode::PolicyDenied))),
+        authorize: Arc::new(move |header| {
+            if guest_service
+                && header.kind == COMPUTER_NODE_FEATURE
+                && header.controller == controller
+            {
+                Ok(())
+            } else {
+                Err(LinkError::Closed(CloseCode::PolicyDenied))
+            }
+        }),
     })
 }
 
-async fn drive<G>(session: Session, options: LinkOptions, ready: impl FnOnce() -> G) -> Result<()> {
+async fn drive<F: Future<Output = Result<()>>>(
+    session: Session,
+    options: LinkOptions,
+    ready: impl FnOnce(Link) -> F,
+) -> Result<()> {
     let peer = match options.hello.process_kind {
         ProcessKind::Server => ProcessKind::Headless,
         ProcessKind::Headless => ProcessKind::Server,
@@ -85,9 +105,14 @@ async fn drive<G>(session: Session, options: LinkOptions, ready: impl FnOnce() -
             if negotiated.peer.process_kind != peer || negotiated.selected.link_epoch != boot {
                 return Err(LinkError::Authentication);
             }
-            let _connected = ready();
-            link.control().recv().await?;
-            Err(LinkError::Closed(CloseCode::PolicyDenied))
+            let mut control = link.control();
+            tokio::select! {
+                result = ready(link) => result,
+                message = control.recv() => {
+                    message?;
+                    Err(LinkError::Closed(CloseCode::PolicyDenied))
+                }
+            }
         } => result,
     }
 }
@@ -147,14 +172,17 @@ impl ComputerLink {
         &self,
         session: Session,
         version: String,
-        ready: impl FnOnce() -> G,
+        ready: impl FnOnce(Link) -> Result<G>,
     ) -> Result<()> {
         let binding = self.permit.check(now_ms())?;
         let options = options(&session, binding, ProcessKind::Server, version)?;
         tokio::select! {
             biased;
             () = self.permit.ended() => Err(LinkError::Closed(CloseCode::Revoked)),
-            result = drive(session, options, ready) => result,
+            result = drive(session, options, |link| async move {
+                let _guard = ready(link)?;
+                pending().await
+            }) => result,
         }
     }
 
@@ -248,6 +276,8 @@ impl HubAuthenticator for ComputerLink {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(not(caudra_computers))]
+    use std::future::pending;
     use std::sync::Arc;
 
     use caudra_link::control::{Counter, Hello, ProcessKind};
@@ -256,6 +286,7 @@ mod tests {
         Acceptor, ChannelKind, CloseCode, ComputerHub, ComputerInvitation, HubPins, HubTrust,
         LinkError, Management, NodeIdentity, OpenHeader, Session,
     };
+    use caudra_storage::computers::ComputerNode;
     use caudra_storage::id::ComputerId;
     use test_case::test_case;
     use tokio::sync::{Mutex, oneshot};
@@ -265,6 +296,7 @@ mod tests {
         ComputerBinding, ComputerLink, PAIR_LIMIT, Pairing, Trust, drive, now_ms, options,
     };
     use crate::link::registry::NodeRegistry;
+    use crate::link::registry::computers::{ComputerConnection, WorkHost};
     use crate::test_server::private_dir;
 
     const BUILD: &str = "test+revision";
@@ -323,6 +355,15 @@ mod tests {
             assert!((node.authorize)(&header).is_err());
             assert!((server.authorize)(&header).is_err());
         }
+        let mut header = OpenHeader::new(
+            ChannelKind::ComputerSession,
+            host.to_string(),
+            host.to_string(),
+        );
+        assert!((node.authorize)(&header).is_ok());
+        assert!((server.authorize)(&header).is_err());
+        header.controller = keys.public().node_id().to_string();
+        assert!((node.authorize)(&header).is_err());
         let reject = |change: fn(&mut Hello)| {
             let mut changed = node.hello.clone();
             change(&mut changed);
@@ -341,6 +382,10 @@ mod tests {
                 NodeIdentity::generate().unwrap().public().node_id()
         });
         reject(|hello| hello.required_features.clear());
+        reject(|hello| {
+            hello.features = ["computer_node_v1".into()].into();
+            hello.required_features.clone_from(&hello.features);
+        });
         reject(|hello| hello.policy.allow_new_sessions = true);
         reject(|hello| hello.management = Management::Managing);
         reject(|hello| {
@@ -355,6 +400,24 @@ mod tests {
             node_rx.await.unwrap();
             hub_rx.await.unwrap();
             assert_eq!(connected(), Some(binding.boot));
+            #[cfg(caudra_computers)]
+            {
+                let connection = route.permit.connection().unwrap();
+                assert_eq!(connection.guest, keys.public().node_id());
+                for (directory, allowed) in [
+                    (".", true),
+                    ("/", false),
+                    ("../.caudra-managed", false),
+                    ("missing", false),
+                ] {
+                    assert_eq!(
+                        super::sessions::prepare(&connection.link, &binding, directory.into())
+                            .await
+                            .unwrap(),
+                        allowed
+                    );
+                }
+            }
             if revoke {
                 registry
                     .revoke_computer_bindings(
@@ -371,10 +434,35 @@ mod tests {
         };
         let (_, result, ()) = timeout(PAIR_LIMIT, async {
             tokio::join!(
-                drive(guest, node, || node_tx.send(()).unwrap()),
-                route.serve(hub, BUILD.into(), || {
-                    route.permit.set_connected(true);
+                drive(guest, node, |link| async {
+                    node_tx.send(()).unwrap();
+                    #[cfg(caudra_computers)]
+                    return super::sessions::serve(link, guest_home.path().canonicalize().unwrap())
+                        .await;
+                    #[cfg(not(caudra_computers))]
+                    {
+                        drop(link);
+                        pending().await
+                    }
+                }),
+                route.serve(hub, BUILD.into(), |link| {
+                    let via = WorkHost::Local(ComputerNode {
+                        computer: binding.computer,
+                        hub: host,
+                        host,
+                        revision: binding.revision,
+                        expires_at: None,
+                        archive_sha256: [0; 32],
+                        restart_revision: None,
+                        restart_verified: false,
+                    });
+                    route.permit.publish(ComputerConnection {
+                        link,
+                        guest: keys.public().node_id(),
+                        via,
+                    })?;
                     hub_tx.send(()).unwrap();
+                    Ok(())
                 }),
                 stop
             )

@@ -9,9 +9,10 @@ use caudra_computer::microsandbox::node::{BuildPin, GuestTarget, NodeArchive};
 use caudra_computer::registry::RegistryError;
 use caudra_computer::runtime::home;
 use caudra_link::LinkError;
+use caudra_link::identity::Locator;
 use caudra_storage::auth::now_millis;
 use caudra_storage::computers::{ComputerNode, ComputerStore, Lifecycle, LifecycleError};
-use caudra_storage::id::ComputerId;
+use caudra_storage::id::{ComputerId, NodeId};
 use http::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -19,7 +20,7 @@ use serde_json::Value;
 use super::{ComputerRefusal, service, versioned};
 use crate::auth::Principal;
 use crate::lifetime::Lifetime;
-use crate::link::{LinkHub, RemoteAction, Review, spawn_blocking};
+use crate::link::{ComputerTarget, LinkHub, RemoteAction, Review, spawn_blocking};
 use crate::node::NodeState;
 
 pub(super) const PATH: &str = "/computers/_node";
@@ -36,6 +37,10 @@ const LINK_UNAVAILABLE: &str = "Caudra could not confirm the computer's registra
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Action {
+    PrepareWorkspace {
+        target: ComputerTarget,
+        directory: String,
+    },
     Remote {
         request: RemoteAction,
     },
@@ -70,6 +75,11 @@ enum Action {
 #[derive(Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub(crate) enum Registration {
+    Workspace {
+        guest: NodeId,
+        instance: Locator,
+        available: bool,
+    },
     Review {
         review: Review,
     },
@@ -192,6 +202,17 @@ pub(super) async fn apply(
     let Json(body) = body?;
     let action = versioned(body, PROTOCOL, WRONG_PROTOCOL)?;
     let _hold = lifetime.hold(NODE_UPDATE_LIMIT);
+    if let Action::PrepareWorkspace { target, directory } = action {
+        let (guest, instance, available) = links
+            .prepare_computer_workspace(state.computers.as_deref(), target, directory)
+            .await
+            .map_err(unavailable)?;
+        return Ok(Json(Registration::Workspace {
+            guest,
+            instance,
+            available,
+        }));
+    }
     if let Action::Remote { request } = action {
         return links
             .remote_node(request)
@@ -290,7 +311,10 @@ pub(super) async fn apply(
     spawn_blocking(move || {
         let mut store = ComputerStore::open(&state.state_dir)?;
         let result = match action {
-            Action::Remote { .. } | Action::Stage { .. } | Action::Restart { .. } => {
+            Action::PrepareWorkspace { .. }
+            | Action::Remote { .. }
+            | Action::Stage { .. }
+            | Action::Restart { .. } => {
                 return Err(changed());
             }
             Action::Status { id } => {

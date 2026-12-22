@@ -25,8 +25,8 @@ use crate::{
     channel::{Channel, Closures, TrackedStream},
     clock::{Clock, Liveness, SystemClock},
     control::{
-        Control, Counter, Hello, HelloAck, MAX_CONTROL_MESSAGE, Message, read_bytes, read_json,
-        write_bytes, write_json,
+        COMPUTER_NODE_FEATURE, Control, Counter, Hello, HelloAck, MAX_CONTROL_MESSAGE, Message,
+        read_bytes, read_json, write_bytes, write_json,
     },
     handshake::{Permit, deadline},
     identity::Locator,
@@ -57,6 +57,8 @@ pub enum ChannelKind {
     ComputerRevocations,
     ComputerTunnel,
     ComputerEnrollment,
+    ComputerWork,
+    ComputerSession,
     /// An ACP client the hub opens as its agent host, which alone may open
     /// a persistent agent's conversation.
     Agent,
@@ -76,6 +78,8 @@ impl ChannelKind {
             Self::ComputerRevocations => "computer_revocations_v1",
             Self::ComputerTunnel => "computer_tunnel_v2",
             Self::ComputerEnrollment => "computer_enrollment_v3",
+            Self::ComputerWork => "computer_work_v1",
+            Self::ComputerSession => COMPUTER_NODE_FEATURE,
             Self::Agent => "agent",
         }
     }
@@ -147,6 +151,8 @@ impl OpenHeader {
         }
         match self.kind.as_str() {
             kind if kind == ChannelKind::ComputerRevocations.as_str()
+                || kind == ChannelKind::ComputerSession.as_str()
+                || kind == ChannelKind::ComputerWork.as_str()
                 || kind == ChannelKind::ComputerEnrollment.as_str()
                 || kind == ChannelKind::ComputerTunnel.as_str() =>
             {
@@ -818,6 +824,8 @@ mod tests {
     #[test_case(ChannelKind::ComputerRevocations; "revocations")]
     #[test_case(ChannelKind::ComputerTunnel; "tunnel")]
     #[test_case(ChannelKind::ComputerEnrollment; "enrollment")]
+    #[test_case(ChannelKind::ComputerWork; "work")]
+    #[test_case(ChannelKind::ComputerSession; "session")]
     fn computer_channels_require_negotiation_and_no_delegation(kind: ChannelKind) {
         let mut header = OpenHeader::new(kind, REQUEST.into(), CONTROLLER.into());
         let mut selected = negotiated();

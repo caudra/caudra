@@ -293,13 +293,11 @@ pub(crate) async fn serve_link(
                 Err(error) => return error,
             };
             #[cfg(caudra_computers)]
-            let enrollment = header.kind == ChannelKind::ComputerEnrollment.as_str();
-            #[cfg(caudra_computers)]
-            if enrollment || header.kind == ChannelKind::ComputerTunnel.as_str() {
+            if let Some(kind) = super::computer::Forwarding::kind(&header) {
                 if let Some(forwarding) = &forwarding
                     && header.controller == hub
                 {
-                    channels.spawn(Arc::clone(forwarding).serve(responder, enrollment));
+                    channels.spawn(Arc::clone(forwarding).serve(responder, kind));
                 } else {
                     let _ = responder.refuse(CloseCode::PolicyDenied);
                 }
@@ -395,9 +393,7 @@ pub(crate) async fn serve_link(
 /// node hears of one.
 pub(super) fn admit_from_hub(header: &OpenHeader) -> Result<(), LinkError> {
     #[cfg(caudra_computers)]
-    if header.kind == ChannelKind::ComputerTunnel.as_str()
-        || header.kind == ChannelKind::ComputerEnrollment.as_str()
-    {
+    if super::computer::Forwarding::kind(header).is_some() {
         return Ok(());
     }
     if FROM_HUB.iter().any(|kind| header.kind == kind.as_str()) && acts_as_it_may(header) {
