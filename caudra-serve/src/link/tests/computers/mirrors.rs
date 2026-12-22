@@ -12,7 +12,7 @@ use super::{
     start_transfer, targets, transfer_result,
 };
 use crate::computers::NODE_MIRRORS;
-use crate::computers::transfers::{MIRRORS, PLAN, UPDATES};
+use crate::computers::transfers::{MIRRORS, PLAN, UPDATES, detached_there, independent_there};
 
 const FOLLOWER: &str = "work";
 const PINNED: &str = "pinned";
@@ -174,12 +174,37 @@ fn transfer_linked_move_syncs_new_versions_and_keeps_a_retired_pin() {
     assert_eq!(mirror["systems"][0]["version"], 1);
 }
 
+/// Why a plan to copy each of `items`, an id and its kind, from the linked machine to the hub
+/// skips it, and what the plan calls the hub.
+fn refusals(l: &Linked, items: &[(&Value, &str)]) -> (Vec<String>, String) {
+    let items: Vec<Value> = items
+        .iter()
+        .map(|(id, kind)| json!({"node":l.id,"id":id,"kind":kind}))
+        .collect();
+    let plan = post(
+        l,
+        PLAN,
+        json!({"items":items,"to":SELF_NODE,"mode":"copy","template_mode":"mirror"}),
+    );
+    let reasons = plan["skipped"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["reason"].as_str().unwrap().to_owned())
+        .collect();
+    (
+        reasons,
+        plan["labels"][SELF_NODE].as_str().unwrap().to_owned(),
+    )
+}
+
 #[test_case(true;"unlink")]
 #[test_case(false;"stop mirroring")]
 fn transfer_detaches_a_mirror_without_losing_versions(unlink: bool) {
     let (l, _) = computing();
     let id = draft(&l);
     publish(&l, &id);
+    let pinned = link(&l, &id, false);
     transfer(&l, &id, "template", "copy", "mirror");
     if unlink {
         assert_eq!(l.rig.revoke(&l.id), StatusCode::NO_CONTENT);
@@ -202,6 +227,12 @@ fn transfer_detaches_a_mirror_without_losing_versions(unlink: bool) {
         ),
     );
     assert!(refused.body.contains(DETACHED_MIRROR), "{}", refused.body);
+    let name = mirror["name"].as_str().unwrap().to_owned();
+    let ids = [(&id, "template"), (&pinned[ID_FIELD], "linked")];
+    if !unlink {
+        let (reasons, hub) = refusals(&l, &ids);
+        assert_eq!(reasons, vec![detached_there(&name, &hub); ids.len()]);
+    }
     let independent =
         json!({"action":"make_independent","template":id,"revision":mirror["revision"]});
     if unlink {
@@ -212,6 +243,10 @@ fn transfer_detaches_a_mirror_without_losing_versions(unlink: bool) {
     let independent = catalog(&l, true);
     assert_eq!(independent["source"], "local");
     assert_eq!(independent["has_draft"], true, "{independent}");
+    if !unlink {
+        let (reasons, hub) = refusals(&l, &ids);
+        assert_eq!(reasons, vec![independent_there(&name, &hub); ids.len()]);
+    }
     let stopped = l.rig.send(Method::POST, &self_path(&of(STOP_PATH)), None);
     assert_eq!(stopped.status, StatusCode::OK, "{}", stopped.body);
     publish_at(&l, true, &id);

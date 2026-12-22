@@ -300,6 +300,7 @@ impl Choice {
                                 to,
                                 node: &node,
                                 target: &self.to,
+                                target_label: &to_label,
                             };
                             plan_mirror(&mut mirrors, &mut used, &route, template, version, mirror)
                                 .err()
@@ -460,6 +461,21 @@ struct MirrorRoute<'a> {
     to: &'a Review,
     node: &'a str,
     target: &'a str,
+    target_label: &'a str,
+}
+
+/// The same id on both machines keeps linked computers on their template, so a copy there that
+/// no longer mirrors this one has to go before the template can be mirrored there again.
+pub(crate) fn detached_there(name: &str, machine: &str) -> String {
+    format!(
+        "{machine} keeps a detached mirror of {name} that no longer syncs. Remove {name} on {machine}, then review again."
+    )
+}
+
+pub(crate) fn independent_there(name: &str, machine: &str) -> String {
+    format!(
+        "{machine} has its own template {name}, made independent from this one. Remove it on {machine}, then review again."
+    )
 }
 
 fn plan_mirror(
@@ -475,6 +491,7 @@ fn plan_mirror(
         to,
         node,
         target,
+        target_label,
     } = *route;
     let template = from.templates.iter().find(|t| t.id == id).ok_or(LINKED)?;
     let home = match &template.source {
@@ -495,10 +512,13 @@ fn plan_mirror(
     if target == home {
         return if held { Ok(()) } else { Err(LINKED.into()) };
     }
-    if let Some(t) = existing
-        && !matches!(&t.source,TemplateSource::Mirror{home_node,..} if home_node==home)
-    {
-        return Err(LINKED.into());
+    if let Some(t) = existing {
+        match &t.source {
+            TemplateSource::Mirror { home_node, .. } if home_node == home => (),
+            TemplateSource::Mirror { .. } => return Err(LINKED.into()),
+            TemplateSource::Detached => return Err(detached_there(&t.name, target_label)),
+            TemplateSource::Local => return Err(independent_there(&t.name, target_label)),
+        }
     }
     if held && !explicit {
         return Ok(());

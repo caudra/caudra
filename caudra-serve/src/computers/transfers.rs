@@ -42,6 +42,8 @@ use tokio_util::sync::CancellationToken;
 
 pub(super) use self::calls::request;
 use self::plan::{Choice, MirrorPlan, Plan, Planned};
+#[cfg(test)]
+pub(crate) use self::plan::{detached_there, independent_there};
 use self::settle::{Settlement, Settlements};
 use super::relay::Relay;
 use super::transfer::{EXPORTS, IMPORTS, SETTLE, STOP};
